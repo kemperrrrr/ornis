@@ -13,7 +13,8 @@
 //! wrapper is instrumented whatever `RUSTFLAGS` says. It also sets
 //! `CARGO_ENCODED_RUSTFLAGS`, which outranks `RUSTFLAGS`.
 //!
-//! [`scrub`] removes all of it. Every place that spawns a nested `wasm32` build
+//! `scrub` removes all of it, and `wasm32_installed` / `wasm32_required` say
+//! whether a missing target is a skip or a failure. Every place that spawns a nested `wasm32` build
 //! — `xtask build-shaders`, `ornis-wasm2gpu-testkit::compile_wasm`, the
 //! `abi_parity` gate, the `llvm2gpu` end-to-end tests — calls it, so the list
 //! has one definition. The outer test binary is still measured; only the shader
