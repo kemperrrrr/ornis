@@ -138,6 +138,12 @@ fn imports(ir: &str) -> Vec<String> {
     called
 }
 
+/// Build one kernel for wasm32 and return its LLVM IR.
+///
+/// `None` only when the wasm32 target is not installed and nothing requires it.
+/// Any other failure panics: a build that broke must not be reported as a skip,
+/// which is how this gate silently stopped checking anything under
+/// `cargo llvm-cov`.
 fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) -> Option<String> {
     std::fs::create_dir_all(directory.join("src")).ok()?;
     let manifest = match dependency {
@@ -151,7 +157,19 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
     };
     std::fs::write(directory.join("Cargo.toml"), manifest).ok()?;
     std::fs::write(directory.join("src/lib.rs"), source).ok()?;
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    // The kernel is a nested wasm32 build: it must not inherit coverage
+    // instrumentation (wasm32 has no `profiler_builtins`) or a cache wrapper.
+    ornis_gpu_abi::coverage::scrub(&mut command);
+    if !ornis_gpu_abi::coverage::wasm32_installed() {
+        assert!(
+            !ornis_gpu_abi::coverage::wasm32_required(),
+            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but wasm32-unknown-unknown is not \
+             installed; run `rustup target add wasm32-unknown-unknown`"
+        );
+        return None;
+    }
+    let status = command
         .current_dir(directory)
         .args([
             "rustc",
@@ -172,9 +190,10 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
         ])
         .status()
         .ok()?;
-    if !status.success() {
-        return None;
-    }
+    assert!(
+        status.success(),
+        "the {name} kernel did not build for wasm32; this is a failure, not a skip"
+    );
     let deps = directory
         .join("target")
         .join("wasm32-unknown-unknown")
@@ -198,12 +217,14 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
 fn typed_kernel_calls_the_same_imports_as_the_raw_one() {
     let root = std::env::temp_dir().join(format!("gpu-shader-parity-{}", std::process::id()));
     let sdk = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // `build` returns `None` only when the wasm32 target is absent and nothing
+    // requires it; a build that fails panics there instead.
     let Some(raw) = build(&root.join("raw"), "raw-kernel", RAW, None) else {
-        eprintln!("SKIPPED (wasm32 target or cargo unavailable)");
+        eprintln!("SKIPPED (wasm32 target not installed)");
         return;
     };
     let Some(typed) = build(&root.join("typed"), "typed-kernel", TYPED, Some(sdk)) else {
-        eprintln!("SKIPPED (the typed kernel did not build)");
+        eprintln!("SKIPPED (wasm32 target not installed)");
         return;
     };
     assert_eq!(

@@ -70,6 +70,15 @@ pub fn compile_wasm() -> Vec<u8> {
     };
     let target_dir = guest_target_dir(&target_root);
     let mut cmd = Command::new(cargo);
+    // A nested wasm32 build under `cargo llvm-cov` inherits the instrumentation
+    // and fails on the missing `profiler_builtins`; `ornis-gpu-abi`'s shared
+    // scrub removes the wrapper and the flags. The optimisation level this
+    // build wants is appended to what survives.
+    let mut rustflags = ornis_gpu_abi::coverage::scrub(&mut cmd);
+    if !rustflags.is_empty() {
+        rustflags.push(' ');
+    }
+    rustflags.push_str("-C opt-level=z -C codegen-units=1 -C panic=abort");
     cmd.current_dir(workspace)
         .args([
             "build",
@@ -82,12 +91,7 @@ pub fn compile_wasm() -> Vec<u8> {
             "--target-dir",
         ])
         .arg(&target_dir)
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env(
-            "RUSTFLAGS",
-            "-C opt-level=z -C codegen-units=1 -C panic=abort",
-        );
+        .env("RUSTFLAGS", &rustflags);
     let built = cmd.output().expect("spawn cargo");
     if !built.status.success() {
         panic!(

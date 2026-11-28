@@ -22,3 +22,7 @@ workspace = true
 
 [dev-dependencies]
 trybuild = "1"
+# The parity gate builds a wasm32 kernel in-process and must not inherit
+# `cargo llvm-cov`'s instrumentation: `ornis-gpu-abi` owns the scrub that keeps
+# the nested build out of it.
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
