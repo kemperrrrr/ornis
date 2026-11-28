@@ -138,8 +138,10 @@ pub(crate) fn unary_math(callee: &str) -> Option<naga::MathFunction> {
         // `floorf`/`truncf`.
         ("llvm.trunc", F::Trunc),
         // `rint`/`nearbyint` round to nearest with ties to even, which is what
-        // WGSL `round` does. `llvm.round` is *not* on this list: it rounds ties
-        // away from zero, so it is built from `trunc` in `round_away`.
+        // WGSL `round` does, so they lower directly. `llvm.round` is a
+        // different operation — it rounds ties away from zero — and is
+        // deliberately absent: it is rejected by the translator rather than
+        // silently replaced by the nearest-even rounding WGSL provides.
         ("llvm.rint", F::Round),
         ("llvm.nearbyint", F::Round),
     ]

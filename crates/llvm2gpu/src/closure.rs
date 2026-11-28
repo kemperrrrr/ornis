@@ -9,9 +9,10 @@
 //!
 //! The merge is order-independent. Two modules that define one symbol keep it
 //! once when the bodies agree and are rejected when they do not, so a collision
-//! can never silently pick one body; the surviving function order is the order
-//! the caller passes the modules in, which `xtask` sorts by crate name so a
-//! parallel build cannot reorder the emitted WGSL.
+//! can never silently pick one body. The merged functions are ordered by name
+//! rather than by the order the modules arrived in: cargo reports artifacts in
+//! build-completion order, which a parallel build does not keep stable, and the
+//! emitted WGSL follows the function order.
 
 use crate::emit::{self, Translated};
 use crate::error::TranslateError;
@@ -235,10 +236,144 @@ fn declared_calls(llvm_ir: &str) -> Vec<&str> {
 ///   `#[inline(always)]` and vanish into the caller, and the declarations they
 ///   leave behind carry the SDK crate in their mangled name.
 ///
+/// The crate name is matched as a whole mangling segment (`16ornis_gpu_shader`,
+/// the length prefix included), not as a substring: `ornis-gpu-shaders` and
+/// `ornis-gpu-shaders-cross-crate` are ordinary crates whose functions must pull
+/// the closure in, and their symbols contain `ornis_gpu_shader` too.
+///
 /// Everything else the module does not define is another crate's function: its
 /// body is in that crate's module.
 fn is_boundary_symbol(callee: &str) -> bool {
     callee.starts_with("llvm.")
-        || callee.contains("ornis_gpu_shader")
-        || callee.contains("ornis_gpu_abi")
+        || names_crate(callee, SDK_CRATE)
+        || names_crate(callee, ABI_CRATE)
+        // A bare name is not a Rust symbol: rustc always mangles its own
+        // functions, so an unmangled callee can only be one of the module's
+        // `ornis_gpu` imports (`storage_write_f32` in hand-written IR, and the
+        // same names in the SDK's own `extern "C"` declarations).
+        || !is_mangled(callee)
+}
+
+/// The shader SDK crate, whose `import_*` wrappers lower to WGSL builtins.
+const SDK_CRATE: &str = "ornis_gpu_shader";
+/// The raw ABI crate the SDK wraps; a kernel may call it directly in tests.
+const ABI_CRATE: &str = "ornis_gpu_abi";
+
+/// Whether `symbol` is a mangled Rust name rather than a bare IR name.
+///
+/// `_R` is the v0 scheme and `_ZN` the legacy one; the ABI is also reached
+/// through `extern "C"` declarations, which are never mangled.
+fn is_mangled(symbol: &str) -> bool {
+    symbol.starts_with("_R") || symbol.starts_with("_ZN")
+}
+
+/// Whether a mangled `symbol` names `crate_` as one whole segment.
+///
+/// A v0 symbol spells every production as its decimal length followed by that
+/// many identifier characters, so `ornis_gpu_shader` is `16ornis_gpu_shader`.
+/// Requiring the length digit keeps the prefix of `ornis_gpu_shaders_cross_crate`
+/// (`25ornis_gpu_shaders_cross_crate`) from matching, which a substring test
+/// would accept.
+fn names_crate(symbol: &str, crate_: &str) -> bool {
+    let segment = format!("{}{crate_}", crate_.len());
+    symbol
+        .match_indices(&segment)
+        .any(|(at, _)| at == 0 || !symbol.as_bytes()[at - 1].is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A module whose entry calls `callee` without defining it.
+    fn caller_of(callee: &str) -> String {
+        format!(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @{callee}(float)
+define dso_local void @cs_main(i32 %id) {{
+start:
+  %v = call float @{callee}(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}}
+"#
+        )
+    }
+
+    /// A call into another crate needs the closure; a call to an intrinsic or
+    /// to an SDK wrapper does not, because the translator lowers those itself.
+    #[test]
+    fn only_a_call_the_module_does_not_define_needs_the_closure() {
+        let foreign = caller_of("_RNvCs1234_7mycrate5twice");
+        assert!(
+            needs_dependency_closure(&foreign),
+            "a foreign call needs it"
+        );
+
+        let intrinsic = caller_of("llvm.fabs.f32");
+        assert!(
+            !needs_dependency_closure(&intrinsic),
+            "an intrinsic is lowered by the translator"
+        );
+
+        let sdk = caller_of("_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi17import_vertex_index");
+        assert!(
+            !needs_dependency_closure(&sdk),
+            "an SDK wrapper is not a cross-crate body"
+        );
+
+        let defined = r#"
+define dso_local float @_RNvCs1234_7mycrate5twice(float %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+"#;
+        assert!(
+            !needs_dependency_closure(defined),
+            "a module that defines everything it calls needs nothing"
+        );
+    }
+
+    /// `ornis-gpu-shaders` is an ordinary crate: its name starts with the SDK's,
+    /// so a substring test would classify its functions as SDK wrappers and skip
+    /// the closure build. Only the whole mangled segment counts.
+    #[test]
+    fn a_crate_whose_name_starts_with_the_sdk_is_still_foreign() {
+        // `ornis_gpu_shaders_cross_crate` is `25ornis_gpu_shaders_cross_crate`
+        // in a v0 symbol, which contains `16ornis_gpu_shader` as a substring.
+        let sibling = caller_of("_RNvCs1234_25ornis_gpu_shaders_cross_crate10wave4wave");
+        assert!(
+            !names_crate(
+                "_RNvCs1234_25ornis_gpu_shaders_cross_crate10wave4wave",
+                "ornis_gpu_shader"
+            ),
+            "the sibling crate must not match the SDK segment"
+        );
+        assert!(
+            needs_dependency_closure(&sibling),
+            "a function of a sibling crate needs the closure"
+        );
+        assert!(
+            names_crate(
+                "_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi1f",
+                "ornis_gpu_shader"
+            ),
+            "the SDK segment itself still matches"
+        );
+        assert!(
+            needs_dependency_closure(&caller_of("_RNvCs1234_25ornis_gpu_shaders10twice")),
+            "a plain ornis-gpu-shaders function needs the closure"
+        );
+    }
+
+    /// A module that does not parse must not request the closure: the
+    /// translator reports the parse error itself, and asking here would only
+    /// move where it surfaces.
+    #[test]
+    fn an_unparsable_module_does_not_request_the_closure() {
+        assert!(!needs_dependency_closure("this is not llvm ir"));
+        assert!(!needs_dependency_closure(""));
+    }
 }
