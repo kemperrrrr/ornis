@@ -392,9 +392,10 @@ const EMIT_IR_FLAGS: &str = "--emit=llvm-ir";
 /// the build leaves no `.ll` files behind at all.
 ///
 /// Setting the global variable has a cost the caller has to know about: for
-/// this build it *replaces* any `CARGO_TARGET_*_RUSTFLAGS`, including the
-/// `-C opt-level` the workspace may set for wasm32. [`closure_build_env`]
-/// warns about that before running.
+/// this build it *replaces* any `CARGO_TARGET_*_RUSTFLAGS` (including the
+/// `-C opt-level` the workspace may set for wasm32) **and** the rustflags from
+/// `.cargo/config*.toml` (`build.rustflags`, `target.<triple>.rustflags`).
+/// [`closure_build_env`] warns when a target-scoped variable is set.
 fn emit_ir_rustflags(inherited: Option<&str>) -> String {
     match inherited.map(str::trim) {
         Some(existing) if !existing.is_empty() => format!("{existing} {EMIT_IR_FLAGS}"),
@@ -432,14 +433,45 @@ struct ClosureEnv {
 /// target-scoped flags still in force, so it is reported rather than hidden.
 fn closure_env(inherited_rustflags: Option<&str>, target_scoped: Option<&str>) -> ClosureEnv {
     ClosureEnv {
-        set: vec![("RUSTFLAGS", emit_ir_rustflags(inherited_rustflags))],
-        remove: vec!["RUSTC_WRAPPER", "SCCACHE_GHA_ENABLED"],
+        set: vec![(
+            "RUSTFLAGS",
+            ornis_llvm2gpu::without_coverage_instrumentation(&emit_ir_rustflags(
+                inherited_rustflags,
+            )),
+        )],
+        remove: COVERAGE_ENV
+            .iter()
+            .copied()
+            .chain(["RUSTC_WRAPPER", "SCCACHE_GHA_ENABLED"])
+            .collect(),
         ignored_target_scoped: target_scoped
             .map(str::trim)
             .filter(|flags| !flags.is_empty())
             .map(str::to_string),
     }
 }
+
+/// Environment variables `cargo-llvm-cov` sets for the run it measures.
+///
+/// The instrumentation does not only come through `RUSTFLAGS`: newer
+/// `cargo-llvm-cov` exports its own `RUSTC_WRAPPER` and hands the flags to that
+/// wrapper in `__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS`. A nested build that
+/// keeps the wrapper is instrumented no matter what `RUSTFLAGS` says — which is
+/// how `-C instrument-coverage` reached the wasm32 build in the first place.
+///
+/// Removing these makes the nested build a plain one; the outer test binary is
+/// still measured, only the shader it compiles is not.
+const COVERAGE_ENV: &[&str] = &[
+    "RUSTC_WORKSPACE_WRAPPER",
+    "LLVM_PROFILE_FILE",
+    "CARGO_LLVM_COV",
+    "CARGO_LLVM_COV_SHOW_ENV",
+    "CARGO_LLVM_COV_TARGET_DIR",
+    "CARGO_LLVM_COV_BUILD_DIR",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+];
 
 /// The closure environment for this process, warning about ignored flags.
 fn closure_build_env() -> ClosureEnv {
@@ -552,7 +584,25 @@ fn remove_stale_ir(ir: &Path, package: &str, keep: &Path) {
 
 fn run_cargo_rustc(root: &Path, args: &Args, ll: &Path) -> Result<(), String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
+    let mut command = Command::new(cargo);
+    // The shader crate is compiled for wasm32 too, and wasm32 has no
+    // `profiler_builtins`: a coverage run's `-C instrument-coverage` makes this
+    // nested build fail with `can't find crate for profiler_builtins`. The IR is
+    // what is wanted here, not a measured binary, so the instrumentation is
+    // removed — that is what makes `cargo llvm-cov` able to run this at all.
+    let inherited = std::env::var("RUSTFLAGS").unwrap_or_default();
+    command.env(
+        "RUSTFLAGS",
+        ornis_llvm2gpu::without_coverage_instrumentation(&inherited),
+    );
+    for key in [
+        "LLVM_PROFILE_FILE",
+        "CARGO_LLVM_COV",
+        "CARGO_LLVM_COV_TARGET_DIR",
+    ] {
+        command.env_remove(key);
+    }
+    let status = command
         .current_dir(root)
         .args(["rustc", "-p", &args.package, "--target", DEFAULT_TARGET])
         .arg("--release")
@@ -570,9 +620,36 @@ fn run_cargo_rustc(root: &Path, args: &Args, ll: &Path) -> Result<(), String> {
         .status()
         .map_err(|error| format!("spawn cargo: {error}"))?;
     if !status.success() {
-        return Err(format!("cargo rustc failed with {status}"));
+        return Err(format!(
+            "cargo rustc failed with {status}{}",
+            profiler_hint()
+        ));
     }
     Ok(())
+}
+
+/// A hint appended to a nested-build failure when coverage is involved.
+///
+/// The failure itself is `can't find crate for profiler_builtins`, printed by
+/// rustc into a cargo error that this command does not capture; the hint names
+/// the cause and the fix so the message does not read as a broken shader.
+fn profiler_hint() -> &'static str {
+    if coverage_active() {
+        " (the shader build still received coverage instrumentation; \
+         build-shaders strips `-C instrument-coverage` — please report the flags \
+         that leaked)"
+    } else {
+        ""
+    }
+}
+
+/// Whether this process looks like a `cargo llvm-cov` run.
+fn coverage_active() -> bool {
+    std::env::var("LLVM_PROFILE_FILE").is_ok()
+        || std::env::var("CARGO_LLVM_COV").is_ok()
+        || std::env::var("RUSTFLAGS")
+            .map(|flags| flags.contains("instrument-coverage"))
+            .unwrap_or(false)
 }
 
 /// `0:2,1:0` → `[(0, 2), (1, 0)]`.
@@ -779,6 +856,15 @@ mod tests {
         assert!(args.multisampled);
     }
 
+    /// The `RUSTFLAGS` value `closure_env` produced.
+    fn closure_rustflags(env: &ClosureEnv) -> &str {
+        env.set
+            .iter()
+            .find(|(key, _)| *key == "RUSTFLAGS")
+            .map(|(_, value)| value.as_str())
+            .expect("RUSTFLAGS is set")
+    }
+
     /// The emit flag is appended to whatever the caller had, never replacing it:
     /// the CI shards set `-C link-arg=-fuse-ld=mold` and the closure build still
     /// needs it.
@@ -806,12 +892,7 @@ mod tests {
     #[test]
     fn the_emit_flag_goes_into_the_global_rustflags() {
         let env = closure_env(Some("-C link-arg=-fuse-ld=mold"), None);
-        let rustflags = env
-            .set
-            .iter()
-            .find(|(key, _)| *key == "RUSTFLAGS")
-            .map(|(_, value)| value.as_str())
-            .expect("RUSTFLAGS is set");
+        let rustflags = closure_rustflags(&env);
         assert!(
             rustflags.contains("--emit=llvm-ir"),
             "the emit flag must be in RUSTFLAGS, got {rustflags:?}"
@@ -927,5 +1008,76 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A coverage run must not instrument the nested wasm32 build: wasm32 has no
+    /// `profiler_builtins`, so `-C instrument-coverage` reaching it fails with
+    /// `can't find crate for profiler_builtins`. That is what made Coverage
+    /// Nightly red on master.
+    #[test]
+    fn coverage_instrumentation_is_stripped_from_the_nested_build() {
+        let env = closure_env(Some("-C instrument-coverage -C codegen-units=1"), None);
+        let rustflags = closure_rustflags(&env);
+        assert!(
+            !rustflags.contains("instrument-coverage"),
+            "coverage instrumentation must be removed, got {rustflags:?}"
+        );
+        assert!(
+            rustflags.contains("codegen-units=1"),
+            "the rest of the flags must survive, got {rustflags:?}"
+        );
+        assert!(
+            rustflags.contains("--emit=llvm-ir"),
+            "the emit flag is still added, got {rustflags:?}"
+        );
+        // The profiler environment is removed too: a nested build without the
+        // flag but with these set is still the coverage profile.
+        for key in ["LLVM_PROFILE_FILE", "CARGO_LLVM_COV"] {
+            assert!(env.remove.contains(&key), "{key} must be removed: {env:?}");
+        }
+    }
+
+    /// A coverage run is recognised, so a leaked instrumentation flag produces
+    /// an actionable message rather than a bare "cargo rustc failed".
+    #[test]
+    fn a_coverage_run_is_recognised() {
+        // The unit tests share the process environment, so this asserts the
+        // predicate against the inherited state rather than mutating it.
+        let expected = std::env::var("LLVM_PROFILE_FILE").is_ok()
+            || std::env::var("CARGO_LLVM_COV").is_ok()
+            || std::env::var("RUSTFLAGS")
+                .map(|flags| flags.contains("instrument-coverage"))
+                .unwrap_or(false);
+        assert_eq!(coverage_active(), expected);
+        if !expected {
+            assert_eq!(profiler_hint(), "");
+        }
+    }
+
+    /// `cargo-llvm-cov` instruments through its own `RUSTC_WRAPPER` and the
+    /// `__CARGO_LLVM_COV_*` variables, so removing `-C instrument-coverage`
+    /// from `RUSTFLAGS` alone is not enough: the nested wasm32 build would still
+    /// be instrumented and fail on the missing `profiler_builtins`.
+    #[test]
+    fn the_coverage_wrapper_and_its_flags_are_removed() {
+        let env = closure_env(Some("-C instrument-coverage --cfg=coverage"), None);
+        for key in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+            "LLVM_PROFILE_FILE",
+            "CARGO_LLVM_COV",
+        ] {
+            assert!(env.remove.contains(&key), "{key} must be removed: {env:?}");
+        }
+        let rustflags = closure_rustflags(&env);
+        assert!(
+            !rustflags.contains("instrument-coverage"),
+            "got {rustflags:?}"
+        );
+        assert!(rustflags.contains("--cfg=coverage"), "got {rustflags:?}");
+        assert!(rustflags.contains("--emit=llvm-ir"), "got {rustflags:?}");
     }
 }

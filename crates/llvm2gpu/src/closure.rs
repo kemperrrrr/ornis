@@ -186,6 +186,35 @@ pub(crate) fn translate(
     emit::emit(&lowering.finish())
 }
 
+/// Remove coverage instrumentation from a flag string.
+///
+/// `cargo llvm-cov` instruments through `-C instrument-coverage` (or the
+/// nightly `-Zinstrument-coverage`) plus its own `RUSTC_WRAPPER` and
+/// `__CARGO_LLVM_COV_*` variables. A nested build that keeps any of it fails:
+/// `wasm32-unknown-unknown` ships no `profiler_builtins`, so the shader compile
+/// stops with `error[E0463]: can't find crate for \`profiler_builtins\`` —
+/// which is what made Coverage Nightly red on master.
+///
+/// Both `xtask build-shaders` and the shader tests build wasm32 in-process, so
+/// this lives here and is called from both: one implementation is what keeps
+/// them stripping the same flags. The `-C` that introduced the flag goes with
+/// it, so no orphaned `-C` is left to swallow the next one.
+#[must_use]
+pub fn without_coverage_instrumentation(flags: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut tokens = flags.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            "-C" if tokens.peek() == Some(&"instrument-coverage") => {
+                tokens.next();
+            }
+            "-Zinstrument-coverage" => {}
+            _ => kept.push(token),
+        }
+    }
+    kept.join(" ")
+}
+
 /// Whether `llvm_ir` calls a function the module does not define.
 ///
 /// A `declare` that some `define` does not satisfy is a call into another
@@ -269,21 +298,53 @@ fn is_mangled(symbol: &str) -> bool {
 
 /// Whether a mangled `symbol` names `crate_` as one whole segment.
 ///
-/// A v0 symbol spells every production as its decimal length followed by that
-/// many identifier characters, so `ornis_gpu_shader` is `16ornis_gpu_shader`.
-/// Requiring the length digit keeps the prefix of `ornis_gpu_shaders_cross_crate`
-/// (`25ornis_gpu_shaders_cross_crate`) from matching, which a substring test
-/// would accept.
+/// Both Rust mangling schemes spell an identifier as its decimal length
+/// followed by that many characters — `ornis_gpu_shader` is
+/// `16ornis_gpu_shader` in v0 and in legacy `_ZN` symbols alike. The check is
+/// therefore not "does the text appear", but "does the decimal run immediately
+/// before it equal its length": that keeps
+/// `ornis_gpu_shaders_cross_crate` (`29ornis_gpu_shaders_cross_crate`, which
+/// merely *starts* with the name) and any longer segment ending in it
+/// (`26ornis_gpu_shader`) from matching, which a substring test would accept.
 fn names_crate(symbol: &str, crate_: &str) -> bool {
-    let segment = format!("{}{crate_}", crate_.len());
-    symbol
-        .match_indices(&segment)
-        .any(|(at, _)| at == 0 || !symbol.as_bytes()[at - 1].is_ascii_digit())
+    symbol.match_indices(crate_).any(|(at, _)| {
+        let digits: String = symbol[..at]
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        digits.parse::<usize>() == Ok(crate_.len())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both spellings go, together with the `-C` that introduced them, and an
+    /// unrelated flag that merely mentions the text is left alone.
+    #[test]
+    fn every_spelling_of_the_instrumentation_flag_is_stripped() {
+        let strip = without_coverage_instrumentation;
+        assert_eq!(strip("-C instrument-coverage"), "");
+        assert_eq!(strip("-Zinstrument-coverage"), "");
+        assert_eq!(
+            strip("-Zinstrument-coverage -C opt-level=1"),
+            "-C opt-level=1"
+        );
+        assert_eq!(
+            strip("-C  instrument-coverage  -C debuginfo=0"),
+            "-C debuginfo=0"
+        );
+        assert_eq!(
+            strip("-C link-arg=-fuse-ld=mold"),
+            "-C link-arg=-fuse-ld=mold"
+        );
+        assert_eq!(strip(""), "");
+    }
 
     /// A module whose entry calls `callee` without defining it.
     fn caller_of(callee: &str) -> String {
@@ -341,30 +402,91 @@ start:
     /// the closure build. Only the whole mangled segment counts.
     #[test]
     fn a_crate_whose_name_starts_with_the_sdk_is_still_foreign() {
-        // `ornis_gpu_shaders_cross_crate` is `25ornis_gpu_shaders_cross_crate`
-        // in a v0 symbol, which contains `16ornis_gpu_shader` as a substring.
-        let sibling = caller_of("_RNvCs1234_25ornis_gpu_shaders_cross_crate10wave4wave");
+        // `ornis_gpu_shaders_cross_crate` is `29ornis_gpu_shaders_cross_crate`
+        // in a v0 symbol. That does *not* contain `16ornis_gpu_shader` (the
+        // digit in front changes it), which is exactly why the length prefix
+        // has to be part of the match; a plain `contains("ornis_gpu_shader")`
+        // would still hit.
+        let sibling = "_RNvCs1234_29ornis_gpu_shaders_cross_crate10wave4wave";
         assert!(
-            !names_crate(
-                "_RNvCs1234_25ornis_gpu_shaders_cross_crate10wave4wave",
-                "ornis_gpu_shader"
-            ),
+            !names_crate(sibling, SDK_CRATE),
             "the sibling crate must not match the SDK segment"
         );
         assert!(
-            needs_dependency_closure(&sibling),
+            needs_dependency_closure(&caller_of(sibling)),
             "a function of a sibling crate needs the closure"
         );
         assert!(
+            needs_dependency_closure(&caller_of("_RNvCs1234_17ornis_gpu_shaders10twice")),
+            "a plain ornis-gpu-shaders function needs the closure"
+        );
+        assert!(
             names_crate(
-                "_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi1f",
-                "ornis_gpu_shader"
+                "_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi17import_vertex_index",
+                SDK_CRATE
             ),
             "the SDK segment itself still matches"
         );
         assert!(
-            needs_dependency_closure(&caller_of("_RNvCs1234_25ornis_gpu_shaders10twice")),
-            "a plain ornis-gpu-shaders function needs the closure"
+            names_crate("_RNvNtCs7qzl3DdH8fB_13ornis_gpu_abi3a4read", ABI_CRATE),
+            "the ABI crate matches by its own segment"
+        );
+    }
+
+    /// Only a segment whose own length prefix equals its length matches.
+    ///
+    /// `26ornis_gpu_shader` is a different crate whose segment merely *ends*
+    /// with the SDK's name, so only the length prefix separates them. A check
+    /// that merely looked for "a non-digit in front of the name" would accept
+    /// it: the letter before `16` there is part of a longer production.
+    #[test]
+    fn only_a_segment_with_its_own_length_prefix_matches() {
+        assert!(
+            !names_crate("_RNvCs1_26ornis_gpu_shader4call", SDK_CRATE),
+            "a longer segment ending in the name is another crate"
+        );
+        assert!(
+            !names_crate("_RNvXs1_26ornis_gpu_shader3foo", SDK_CRATE),
+            "the same, behind a different path prefix"
+        );
+        assert!(
+            names_crate("_RNvCs1_16ornis_gpu_shader4call", SDK_CRATE),
+            "the whole segment matches"
+        );
+        // The legacy `_ZN` scheme spells the same length-prefixed production.
+        assert!(
+            names_crate("_ZN16ornis_gpu_shader4callE", SDK_CRATE),
+            "legacy mangling matches too"
+        );
+        assert!(
+            !names_crate("_ZN26ornis_gpu_shader4callE", SDK_CRATE),
+            "legacy mangling with a different length is another crate"
+        );
+    }
+
+    /// A bare (unmangled) callee is one of the module's `ornis_gpu` imports.
+    ///
+    /// rustc always mangles its own functions, so an unmangled name can only be
+    /// an `extern "C"` declaration: hand-written IR, or the SDK's own import
+    /// declarations. It is not a cross-crate body and must not pull the closure
+    /// in — otherwise every hand-written test kernel would build it for nothing.
+    #[test]
+    fn a_bare_callee_is_an_abi_import_not_a_cross_crate_body() {
+        assert!(
+            !needs_dependency_closure(&caller_of("storage_write_f32")),
+            "a bare ABI import needs no closure"
+        );
+        assert!(
+            !needs_dependency_closure(&caller_of("uniform_field_f32")),
+            "another bare ABI import needs no closure"
+        );
+        // A `#[no_mangle]` function of a dependency is a bare name too, and the
+        // answer is the same "no closure": by name alone it cannot be told from
+        // an import, and the translator reports the call it cannot lower with
+        // the callee named rather than silently substituting anything.
+        assert!(
+            !needs_dependency_closure(&caller_of("my_dependency_helper")),
+            "an unmangled name is treated as an import, and the translator names it if unknown"
         );
     }
 

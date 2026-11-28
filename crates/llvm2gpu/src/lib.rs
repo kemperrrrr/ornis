@@ -81,6 +81,7 @@ mod site;
 mod symbol;
 
 pub use closure::needs_dependency_closure;
+pub use closure::without_coverage_instrumentation;
 pub use emit::Translated;
 pub use error::TranslateError;
 pub use meta::{
