@@ -313,6 +313,14 @@ fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
             "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
             EMIT_IR_FLAGS,
         )
+        // sccache answers from its cache when the flags match a crate it has
+        // already compiled, and a cached compilation writes no `.ll`: the
+        // artifacts would then be missing even though the build succeeded.
+        // The closure build is one extra compile of the shader's own
+        // dependencies, so running it unwrapped costs little and keeps the
+        // emitted IR as a real output rather than a cache side effect.
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("SCCACHE_GHA_ENABLED")
         .output()
         .map_err(|error| format!("spawn cargo: {error}"))?;
     if !output.status.success() {
@@ -323,14 +331,13 @@ fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let wanted = args.package.replace('-', "_");
-    let mut modules = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
     for line in stdout.lines() {
         let Some((name, ir)) = parse_artifact(line)? else {
             continue;
         };
         // The package's own module is the caller's IR, built with `--opt`.
-        if name == wanted || !seen.insert(ir.clone()) {
+        if name == wanted {
             continue;
         }
         // A dependency the shader crate never calls contributes nothing, and
@@ -339,9 +346,27 @@ fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
         if !text.contains("\ndefine ") {
             continue;
         }
-        modules.push(ir);
+        found.push((name, ir));
     }
-    Ok(modules)
+    // Cargo reports artifacts in build-completion order, which is not stable
+    // under a parallel build. The merge keeps the functions in the order its
+    // modules arrive, so the emitted WGSL would drift between machines unless
+    // the crates are sorted here.
+    found.sort();
+    found.dedup();
+    if found.is_empty() {
+        // The caller already decided this shader needs the closure, so an
+        // empty set means the build did not emit the IR it was asked for.
+        // Continuing would translate the shader alone and report a confusing
+        // "outside the supported subset" for a call the closure should have
+        // resolved.
+        return Err(format!(
+            "the closure build of `{}` emitted no per-crate LLVM IR; \
+             rerun after `cargo clean -p {}`",
+            args.package, args.package
+        ));
+    }
+    Ok(found.into_iter().map(|(_, ir)| ir).collect())
 }
 
 /// `--emit` of the closure build: text IR for the dependency crates.
@@ -376,7 +401,12 @@ fn parse_artifact(line: &str) -> Result<Option<(String, PathBuf)>, String> {
         return Ok(None);
     };
     for filename in filenames.iter().filter_map(|name| name.as_str()) {
-        if !filename.contains("/target/wasm32-unknown-unknown/") || !filename.ends_with(".rmeta") {
+        // Only a `.rmeta` has a `.ll` of the same stem next to it. A host
+        // build (a proc-macro's dependencies) carries the same `lib` kind and
+        // no `.ll`, so the existence check below filters it — and unlike a
+        // `target/` path test this also holds when `CARGO_TARGET_DIR` points
+        // somewhere else.
+        if !filename.ends_with(".rmeta") {
             continue;
         }
         let Some(stem) = filename
