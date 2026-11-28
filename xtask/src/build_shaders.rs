@@ -192,6 +192,12 @@ fn translate_package(root: &Path, args: &Args) -> Result<ornis_llvm2gpu::Transla
     } else {
         Vec::new()
     };
+    // Name the linked modules: a caller (and the cross-crate test) can see which
+    // bodies went into the translation, and a missing one is visible instead of
+    // guessed at from the WGSL.
+    for path in &dependencies {
+        eprintln!("xtask build-shaders: linked module {}", path.display());
+    }
     let module_texts: Vec<String> = std::iter::once(Ok(ir.clone()))
         .chain(dependencies.iter().map(|path| {
             std::fs::read_to_string(path).map_err(|error| io_error("read", path, &error))
@@ -286,9 +292,9 @@ fn compile(root: &Path, args: &Args) -> Result<PathBuf, String> {
 /// workspace crate, or a `no_std` crate from crates.io — gets an external
 /// `declare` in its own IR; the body lives in the dependency's module and only
 /// linking the whole closure puts both in one module. `xtask` asks cargo for
-/// every crate's IR with a target-scoped `--emit=llvm-ir` (host proc-macros
-/// stay untouched), maps each artifact back to its `.ll`, and hands the set to
-/// the translator next to the shader crate's own IR.
+/// every crate's IR (with `--emit=llvm-ir` appended to the global `RUSTFLAGS`,
+/// see [`emit_ir_rustflags`]), maps each artifact back to its `.ll`, and hands
+/// the set to the translator next to the shader crate's own IR.
 ///
 /// The shader crate itself is left out: its IR comes from the `cargo rustc`
 /// above, which is what pins `-C opt-level=<--opt>` for it. The build here
@@ -299,30 +305,21 @@ fn compile(root: &Path, args: &Args) -> Result<PathBuf, String> {
 /// # Errors
 ///
 /// When cargo fails, when an artifact has no `.ll` next to it, or when the
-/// package itself is missing from the closure.
+/// closure comes back empty.
 fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
+    let env = closure_build_env();
+    let mut command = Command::new(cargo);
+    command
         .current_dir(root)
         .args(["build", "-p", &args.package, "--target", DEFAULT_TARGET])
         .arg("--release")
         .args(["--message-format=json"])
-        // `--emit` goes in the global `RUSTFLAGS`, not in the target-scoped
-        // `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`. Cargo ignores the
-        // target-scoped variable entirely when a global `RUSTFLAGS` is set, and
-        // the CI test shard exports `RUSTFLAGS=-C link-arg=-fuse-ld=mold` — so
-        // the closure build silently produced no `.ll` there while working
-        // locally. Whatever the caller already had is kept; only the emit flag
-        // is appended.
-        .env("RUSTFLAGS", emit_ir_rustflags())
-        // sccache answers from its cache when the flags match a crate it has
-        // already compiled, and a cached compilation writes no `.ll`: the
-        // artifacts would then be missing even though the build succeeded.
-        // The closure build is one extra compile of the shader's own
-        // dependencies, so running it unwrapped costs little and keeps the
-        // emitted IR as a real output rather than a cache side effect.
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("SCCACHE_GHA_ENABLED")
+        .envs(env.set.iter().map(|(key, value)| (key, value)));
+    for key in &env.remove {
+        command.env_remove(key);
+    }
+    let output = command
         .output()
         .map_err(|error| format!("spawn cargo: {error}"))?;
     if !output.status.success() {
@@ -332,30 +329,7 @@ fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
         ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let wanted = args.package.replace('-', "_");
-    let mut found: Vec<(String, PathBuf)> = Vec::new();
-    for line in stdout.lines() {
-        let Some((name, ir)) = parse_artifact(line)? else {
-            continue;
-        };
-        // The package's own module is the caller's IR, built with `--opt`.
-        if name == wanted {
-            continue;
-        }
-        // A dependency the shader crate never calls contributes nothing, and
-        // an empty module (every function `#[inline(always)]`) is normal.
-        let text = std::fs::read_to_string(&ir).map_err(|error| io_error("read", &ir, &error))?;
-        if !text.contains("\ndefine ") {
-            continue;
-        }
-        found.push((name, ir));
-    }
-    // Cargo reports artifacts in build-completion order, which is not stable
-    // under a parallel build. The merge keeps the functions in the order its
-    // modules arrive, so the emitted WGSL would drift between machines unless
-    // the crates are sorted here.
-    found.sort();
-    found.dedup();
+    let mut found = collect_closure_modules(&stdout, &args.package)?;
     if found.is_empty() {
         // The caller already decided this shader needs the closure, so an
         // empty set means the build did not emit the IR it was asked for.
@@ -368,25 +342,127 @@ fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
             args.package, args.package
         ));
     }
+    found.shrink_to_fit();
+    Ok(found)
+}
+
+/// The dependency modules cargo reported, sorted and with the package's own
+/// module dropped.
+///
+/// Split from [`compile_closure`] so the mapping and the filtering can be tested
+/// on a recorded `--message-format=json` stream without running cargo.
+fn collect_closure_modules(stdout: &str, package: &str) -> Result<Vec<PathBuf>, String> {
+    let wanted = package.replace('-', "_");
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for line in stdout.lines() {
+        let Some((name, ir)) = parse_artifact(line)? else {
+            continue;
+        };
+        // The package's own module is the caller's IR, built with `--opt`.
+        if name == wanted {
+            continue;
+        }
+        // A dependency the shader crate never calls contributes nothing, and
+        // an empty module (every function `#[inline(always)]`) is normal.
+        let text = std::fs::read_to_string(&ir).map_err(|error| io_error("read", &ir, &error))?;
+        if !defines_anything(&text) {
+            continue;
+        }
+        found.push((name, ir));
+    }
+    // Cargo reports artifacts in build-completion order, which is not stable
+    // under a parallel build. `closure::merge` sorts the functions by name, so
+    // the WGSL does not depend on this order, but a stable list keeps the
+    // error messages and the tests deterministic too.
+    found.sort();
+    found.dedup();
     Ok(found.into_iter().map(|(_, ir)| ir).collect())
 }
 
 /// `--emit` of the closure build: text IR for the dependency crates.
 const EMIT_IR_FLAGS: &str = "--emit=llvm-ir";
 
-/// The global `RUSTFLAGS` the closure build runs with.
+/// The global `RUSTFLAGS` the closure build runs with, from the inherited value.
 ///
 /// The caller's flags are kept (the CI test shard needs its `-fuse-ld=mold`
-/// link argument) and the emit flag is appended. It has to be here rather than
-/// in `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`: cargo applies the
-/// target-scoped variable only when the global one is unset, so with CI's
-/// `RUSTFLAGS` in place the target-scoped emit flag was dropped and the build
-/// left no `.ll` files behind at all.
-fn emit_ir_rustflags() -> String {
-    match std::env::var("RUSTFLAGS") {
-        Ok(existing) if !existing.trim().is_empty() => format!("{existing} {EMIT_IR_FLAGS}"),
+/// link argument) and the emit flag is appended. It has to go in the global
+/// `RUSTFLAGS` rather than in `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`:
+/// cargo applies the target-scoped variable only when the global one is unset,
+/// so with CI's `RUSTFLAGS` in place a target-scoped emit flag is dropped and
+/// the build leaves no `.ll` files behind at all.
+///
+/// Setting the global variable has a cost the caller has to know about: for
+/// this build it *replaces* any `CARGO_TARGET_*_RUSTFLAGS`, including the
+/// `-C opt-level` the workspace may set for wasm32. [`closure_build_env`]
+/// warns about that before running.
+fn emit_ir_rustflags(inherited: Option<&str>) -> String {
+    match inherited.map(str::trim) {
+        Some(existing) if !existing.is_empty() => format!("{existing} {EMIT_IR_FLAGS}"),
         _ => EMIT_IR_FLAGS.to_string(),
     }
+}
+
+/// The target-scoped variable cargo silently stops applying once `RUSTFLAGS`
+/// is set, named once so the warning and the docs agree.
+const TARGET_SCOPED_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
+
+/// The environment the closure build runs with: the flags, and the wrapper
+/// variables it must drop.
+///
+/// Returned as data rather than applied to a `Command` so a test can assert the
+/// whole set — the emit flag in `RUSTFLAGS`, and the cache wrapper gone — without
+/// spawning cargo or mutating the process environment.
+#[derive(Debug)]
+struct ClosureEnv {
+    /// Every variable the build sets.
+    set: Vec<(&'static str, String)>,
+    /// Variables the build removes, so a cached compilation cannot answer
+    /// without writing the `.ll` the closure is collected from.
+    remove: Vec<&'static str>,
+    /// The target-scoped flags the build cannot apply, when the caller set any.
+    ignored_target_scoped: Option<String>,
+}
+
+/// Build the closure environment from the values that vary with the caller.
+///
+/// `inherited_rustflags` is the caller's `RUSTFLAGS`; `target_scoped` is
+/// `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`, which cargo will **not**
+/// apply to this build because `RUSTFLAGS` is set. That is a real difference
+/// from the shader crate's own IR, which `cargo rustc` builds with the
+/// target-scoped flags still in force, so it is reported rather than hidden.
+fn closure_env(inherited_rustflags: Option<&str>, target_scoped: Option<&str>) -> ClosureEnv {
+    ClosureEnv {
+        set: vec![("RUSTFLAGS", emit_ir_rustflags(inherited_rustflags))],
+        remove: vec!["RUSTC_WRAPPER", "SCCACHE_GHA_ENABLED"],
+        ignored_target_scoped: target_scoped
+            .map(str::trim)
+            .filter(|flags| !flags.is_empty())
+            .map(str::to_string),
+    }
+}
+
+/// The closure environment for this process, warning about ignored flags.
+fn closure_build_env() -> ClosureEnv {
+    let inherited = std::env::var("RUSTFLAGS").ok();
+    let target_scoped = std::env::var(TARGET_SCOPED_RUSTFLAGS).ok();
+    let env = closure_env(inherited.as_deref(), target_scoped.as_deref());
+    if let Some(flags) = &env.ignored_target_scoped {
+        eprintln!(
+            "xtask build-shaders: {TARGET_SCOPED_RUSTFLAGS}={flags} cannot apply to the \
+             dependency-closure build (cargo ignores it while RUSTFLAGS is set); the closure \
+             modules may be compiled with different flags than the shader crate's own IR"
+        );
+    }
+    env
+}
+
+/// Whether a module text defines at least one function.
+///
+/// A line test rather than `contains("\ndefine ")`: the first line has no
+/// newline in front of it, so a module whose text starts with a `define`
+/// (hand-written IR, or a trimmed module) would be mistaken for an empty one.
+fn defines_anything(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with("define "))
 }
 
 /// The target name and `.ll` a cargo `compiler-artifact` message produced.
@@ -701,5 +777,155 @@ mod tests {
         assert!(parse(&raw).is_err());
         let args = parse(&["--multisampled".to_string()]).expect("flag");
         assert!(args.multisampled);
+    }
+
+    /// The emit flag is appended to whatever the caller had, never replacing it:
+    /// the CI shards set `-C link-arg=-fuse-ld=mold` and the closure build still
+    /// needs it.
+    #[test]
+    fn emit_flags_are_appended_not_replaced() {
+        assert_eq!(emit_ir_rustflags(None), "--emit=llvm-ir");
+        assert_eq!(emit_ir_rustflags(Some("")), "--emit=llvm-ir");
+        assert_eq!(emit_ir_rustflags(Some("   ")), "--emit=llvm-ir");
+        assert_eq!(
+            emit_ir_rustflags(Some("-C link-arg=-fuse-ld=mold")),
+            "-C link-arg=-fuse-ld=mold --emit=llvm-ir"
+        );
+        // No leading or trailing blank from a padded inherited value.
+        assert_eq!(
+            emit_ir_rustflags(Some("  -C debuginfo=0  ")),
+            "-C debuginfo=0 --emit=llvm-ir"
+        );
+    }
+
+    /// The flag has to be in `RUSTFLAGS`. Cargo drops the target-scoped
+    /// variable when `RUSTFLAGS` is set, which is how the CI test shard — where
+    /// it *is* set — ended up with an empty closure while a developer shell
+    /// worked. A build that puts the flag in `CARGO_TARGET_*_RUSTFLAGS` instead
+    /// fails this test.
+    #[test]
+    fn the_emit_flag_goes_into_the_global_rustflags() {
+        let env = closure_env(Some("-C link-arg=-fuse-ld=mold"), None);
+        let rustflags = env
+            .set
+            .iter()
+            .find(|(key, _)| *key == "RUSTFLAGS")
+            .map(|(_, value)| value.as_str())
+            .expect("RUSTFLAGS is set");
+        assert!(
+            rustflags.contains("--emit=llvm-ir"),
+            "the emit flag must be in RUSTFLAGS, got {rustflags:?}"
+        );
+        assert!(
+            rustflags.contains("-fuse-ld=mold"),
+            "the caller's flags must survive, got {rustflags:?}"
+        );
+        assert!(
+            !env.set
+                .iter()
+                .any(|(key, _)| key.starts_with("CARGO_TARGET_")),
+            "nothing may go into a target-scoped variable: cargo ignores it"
+        );
+    }
+
+    /// A cached compilation answers without writing the `.ll` the closure is
+    /// collected from, so the build must not run under a wrapper.
+    #[test]
+    fn the_cache_wrapper_is_removed_from_the_closure_build() {
+        let env = closure_env(None, None);
+        assert!(env.remove.contains(&"RUSTC_WRAPPER"), "{env:?}");
+        assert!(env.remove.contains(&"SCCACHE_GHA_ENABLED"), "{env:?}");
+        assert!(env.ignored_target_scoped.is_none());
+    }
+
+    /// A target-scoped `-C opt-level` cannot apply to the closure build, and
+    /// silently ignoring it would compile the dependencies differently from the
+    /// shader crate's own IR. It is recorded so `compile_closure` can say so.
+    #[test]
+    fn a_target_scoped_rustflags_is_reported_as_ignored() {
+        let env = closure_env(None, Some("-C opt-level=1"));
+        assert_eq!(env.ignored_target_scoped.as_deref(), Some("-C opt-level=1"));
+        let empty = closure_env(None, Some("  "));
+        assert!(
+            empty.ignored_target_scoped.is_none(),
+            "an empty variable ignores nothing"
+        );
+    }
+
+    /// `collect_closure_modules` keeps dependency modules and drops the
+    /// package's own, in a stable order, so the artifact does not follow
+    /// cargo's build-completion order.
+    #[test]
+    fn the_closure_collects_dependencies_and_drops_the_package() {
+        let dir = std::env::temp_dir().join(format!("xtask-closure-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let guard = TempDir(dir.clone());
+        let module = |name: &str, defines: bool| {
+            let path = dir.join(format!("{name}.ll"));
+            let body = if defines {
+                "define dso_local float @f(float %x) {\nstart:\n  ret float %x\n}\n"
+            } else {
+                "; every function is #[inline(always)]\n"
+            };
+            std::fs::write(&path, body).expect("write module");
+            path
+        };
+        let wave = module("ornis_gpu_wave-aaaa", true);
+        let libm = module("libm-bbbb", true);
+        let empty = module("ornis_gpu_shader-cccc", false);
+        let own = module("ornis_gpu_shaders_cross_crate-dddd", true);
+        // Cargo names the rlib `.rmeta` `lib<stem>.rmeta` while the sibling
+        // `.ll` is plain `<stem>.ll`, which is exactly the mapping under test.
+        let artifact = |name: &str, path: &std::path::Path| {
+            let stem = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let meta = dir.join(format!("lib{stem}.rmeta"));
+            std::fs::write(&meta, b"").expect("rmeta");
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "name": name, "kind": ["lib"] },
+                "filenames": [meta.to_string_lossy()],
+            })
+            .to_string()
+        };
+        // A host artifact (a proc-macro's dependency) has no `.ll`: the same
+        // `lib` kind, but nothing next to its `.rmeta`.
+        let host = {
+            let path = dir.join("proc_macro2-eeee").with_extension("rmeta");
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": { "name": "proc_macro2", "kind": ["lib"] },
+                "filenames": [path.to_string_lossy()],
+            })
+            .to_string()
+        };
+        // Deliberately out of order, as a parallel build reports them.
+        let stdout = [
+            host,
+            artifact("ornis_gpu_shaders_cross_crate", &own),
+            artifact("ornis_gpu_wave", &wave),
+            artifact("libm", &libm),
+            artifact("ornis_gpu_shader", &empty),
+        ]
+        .join("\n");
+        let found =
+            collect_closure_modules(&stdout, "ornis-gpu-shaders-cross-crate").expect("collect");
+        assert_eq!(
+            found,
+            vec![libm, wave],
+            "deps sorted, the package's own module and empty modules dropped"
+        );
+        drop(guard);
+    }
+
+    /// Removes a scratch directory on drop, including when a test fails.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
