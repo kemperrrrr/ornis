@@ -72,6 +72,10 @@ const LEVEL1_IDS: [&str; 16] = [
 ];
 const CI_IDS: [&str; 4] = ["doc", "wasm-check", "editor-viewport", "build-shaders"];
 const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
+/// Stages the `build-shaders` id reports: the id itself plus one per
+/// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
+/// of the stage counter has to match the `check_shader_artifact` calls below.
+const SHADER_CHECKS: usize = 32;
 const BENCH_IDS: [&str; 1] = ["criterion"];
 const DEEP_IDS: [&str; 3] = ["mutants", "fuzz-scene", "fuzz-editor"];
 
@@ -162,8 +166,8 @@ impl QualityFlags {
     ///
     /// The clippy stage runs two commands (the workspace lint and the
     /// render-bench lint under `test-util`), and `build-shaders` checks
-    /// thirty artifacts, so that id counts thirty times: the denominator has
-    /// to be right before the first stage prints its header.
+    /// [`SHADER_CHECKS`] commands, so that id counts that many times: the
+    /// denominator has to be right before the first stage prints its header.
     fn total_stages(&self) -> usize {
         let stages = self
             .active_ids()
@@ -174,8 +178,9 @@ impl QualityFlags {
         // artifact: cull, clusters, gtao, histogram, adapt, ssao, gtao 4x,
         // ssao 4x, the AO blur, the translated post passes (composite, hdr,
         // fog 1x/4x, bloom, aa edge, aa taa 1x/4x, gbuffer, gbuffer
-        // vertex-only) and the stats blit.
-        let shader_checks = 30 * usize::from(self.ci && self.enabled("build-shaders"));
+        // vertex-only), the stats blit and the cross-crate fixture.
+        let shader_checks =
+            (SHADER_CHECKS - 1) * usize::from(self.ci && self.enabled("build-shaders"));
         stages + usize::from(self.enabled("clippy")) + shader_checks
     }
 }
@@ -2342,6 +2347,16 @@ fn ci_stages(stages: &mut StageList<'_>) {
         "crates/runner/src/stats/blit_generated.wgsl",
         "cargo xtask build-shaders --check (stats blit WGSL drift)",
     );
+    // The cross-crate fixture: its kernel calls non-`#[inline]` functions of
+    // another workspace crate and of `libm`, so this stage only passes when the
+    // dependency closure is linked into one module before translation.
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-shaders-cross-crate"),
+        Some("cs_main"),
+        "crates/gpu-shaders-cross-crate/src/cross_crate_generated.wgsl",
+        "cargo xtask build-shaders --check (cross-crate WGSL drift)",
+    );
 }
 
 /// One checked-in WGSL artifact. `package` is omitted for the default crate.
@@ -3934,8 +3949,8 @@ mod tests {
         assert_eq!(only_fmt.total_stages(), 1);
         let only_shaders =
             QualityFlags::parse(&["--ci".to_string(), "--only=build-shaders".to_string()]);
-        // One stage per checked-in artifact.
-        assert_eq!(only_shaders.total_stages(), 31);
+        // The id plus one stage per checked-in artifact.
+        assert_eq!(only_shaders.total_stages(), SHADER_CHECKS);
     }
 
     #[test]

@@ -150,41 +150,13 @@ fn parse_workgroup(value: &str) -> Result<[u32; 3], String> {
 }
 
 fn build(root: &Path, args: &Args) -> Result<(), String> {
-    let ll = compile(root, args)?;
-    let ir =
-        std::fs::read_to_string(&ll).map_err(|error| format!("read {}: {error}", ll.display()))?;
-    let sampling = match (&args.multisampled_textures, args.multisampled) {
-        (bindings, _) if !bindings.is_empty() => {
-            ornis_llvm2gpu::TextureSampling::Listed(bindings.clone())
-        }
-        (_, true) => ornis_llvm2gpu::TextureSampling::Multisampled,
-        (_, false) => ornis_llvm2gpu::TextureSampling::SingleSample,
-    };
-    let records = ornis_llvm2gpu::extract_meta(&ir)
-        .map_err(|error| format!("translate {}: {error}", args.package))?;
-    let translated = if records.is_empty() {
-        if args.multisampled {
-            return Err("--multisampled needs a kernel with entry metadata".to_string());
-        }
-        let structs: Vec<&[u8]> = if args.types.is_empty() {
-            Vec::new()
-        } else {
-            vec![args.types.as_slice()]
-        };
-        ornis_llvm2gpu::translate_with_types_and_workgroup(&ir, &structs, args.workgroup)
-    } else if let Some(entry) = &args.entry {
-        ornis_llvm2gpu::translate_entry_with_sampling(&ir, entry, sampling)
-    } else {
-        ornis_llvm2gpu::translate_with_meta_and_sampling(&ir, sampling)
-    }
-    .map_err(|error| format!("translate {}: {error}", args.package))?;
+    let translated = translate_package(root, args)?;
 
     let out = resolve(root, &args.out);
-    std::fs::create_dir_all(&out).map_err(|error| format!("create {}: {error}", out.display()))?;
+    std::fs::create_dir_all(&out).map_err(|error| io_error("create", &out, &error))?;
     let stem = args.entry.as_deref().unwrap_or("module");
     let wgsl = out.join(format!("{stem}.wgsl"));
-    std::fs::write(&wgsl, &translated.wgsl)
-        .map_err(|error| format!("write {}: {error}", wgsl.display()))?;
+    std::fs::write(&wgsl, &translated.wgsl).map_err(|error| io_error("write", &wgsl, &error))?;
     // The translator emits SPIR-V for the compute entry only; a raster artifact
     // is WGSL-only, so no empty `.spv` is left behind for it.
     if !translated.compute_spirv.is_empty() {
@@ -194,34 +166,96 @@ fn build(root: &Path, args: &Args) -> Result<(), String> {
             .flat_map(|word| word.to_le_bytes())
             .collect();
         let spv = out.join(format!("{stem}.spv"));
-        std::fs::write(&spv, bytes).map_err(|error| format!("write {}: {error}", spv.display()))?;
+        std::fs::write(&spv, bytes).map_err(|error| io_error("write", &spv, &error))?;
     }
 
     if let Some(artifact) = &args.artifact {
-        let artifact = resolve(root, artifact);
-        if args.check {
-            let current = std::fs::read_to_string(&artifact)
-                .map_err(|error| format!("read {}: {error}", artifact.display()))?;
-            if current != translated.wgsl {
-                return Err(format!(
-                    "artifact {} is stale ({}); run `{}`",
-                    artifact.display(),
-                    drift(&current, &translated.wgsl),
-                    rebuild_command(args, &artifact)
-                ));
-            }
-            eprintln!("xtask build-shaders: {} is current", artifact.display());
-        } else {
-            std::fs::write(&artifact, &translated.wgsl)
-                .map_err(|error| format!("write {}: {error}", artifact.display()))?;
-            eprintln!("xtask build-shaders: wrote {}", artifact.display());
-        }
+        check_or_write_artifact(root, args, artifact, &translated.wgsl)?;
     }
     eprintln!(
         "xtask build-shaders: {} -> {}",
         translated.entries.join("+"),
         wgsl.display()
     );
+    Ok(())
+}
+
+/// Compile the package's closure and translate its entries.
+fn translate_package(root: &Path, args: &Args) -> Result<ornis_llvm2gpu::Translated, String> {
+    let ll = compile(root, args)?;
+    let ir = std::fs::read_to_string(&ll).map_err(|error| io_error("read", &ll, &error))?;
+    // A shader that only calls `ornis_gpu` imports translates from its own
+    // module: building the dependency closure would cost a second cargo
+    // invocation for nothing, and most shaders are that shape.
+    let dependencies = if ornis_llvm2gpu::needs_dependency_closure(&ir) {
+        compile_closure(root, args)?
+    } else {
+        Vec::new()
+    };
+    let module_texts: Vec<String> = std::iter::once(Ok(ir.clone()))
+        .chain(dependencies.iter().map(|path| {
+            std::fs::read_to_string(path).map_err(|error| io_error("read", path, &error))
+        }))
+        .collect::<Result<_, _>>()?;
+    let modules: Vec<&str> = module_texts.iter().map(String::as_str).collect();
+    let sampling = match (&args.multisampled_textures, args.multisampled) {
+        (bindings, _) if !bindings.is_empty() => {
+            ornis_llvm2gpu::TextureSampling::Listed(bindings.clone())
+        }
+        (_, true) => ornis_llvm2gpu::TextureSampling::Multisampled,
+        (_, false) => ornis_llvm2gpu::TextureSampling::SingleSample,
+    };
+    let records = ornis_llvm2gpu::extract_meta(&ir)
+        .map_err(|error| format!("translate {}: {error}", args.package))?;
+    if records.is_empty() {
+        if args.multisampled {
+            return Err("--multisampled needs a kernel with entry metadata".to_string());
+        }
+        let structs: Vec<&[u8]> = if args.types.is_empty() {
+            Vec::new()
+        } else {
+            vec![args.types.as_slice()]
+        };
+        return ornis_llvm2gpu::translate_types_modules_and_workgroup(
+            &modules,
+            &structs,
+            args.workgroup,
+        )
+        .map_err(|error| format!("translate {}: {error}", args.package));
+    }
+    let translated = match &args.entry {
+        Some(entry) => {
+            ornis_llvm2gpu::translate_modules_entry_with_sampling(&modules, entry, sampling)
+        }
+        None => ornis_llvm2gpu::translate_modules_with_meta_and_sampling(&modules, sampling),
+    };
+    translated.map_err(|error| format!("translate {}: {error}", args.package))
+}
+
+/// Compare the artifact with `fresh`, or overwrite it.
+fn check_or_write_artifact(
+    root: &Path,
+    args: &Args,
+    artifact: &Path,
+    fresh: &str,
+) -> Result<(), String> {
+    let artifact = resolve(root, artifact);
+    if !args.check {
+        std::fs::write(&artifact, fresh).map_err(|error| io_error("write", &artifact, &error))?;
+        eprintln!("xtask build-shaders: wrote {}", artifact.display());
+        return Ok(());
+    }
+    let current =
+        std::fs::read_to_string(&artifact).map_err(|error| io_error("read", &artifact, &error))?;
+    if current != fresh {
+        return Err(format!(
+            "artifact {} is stale ({}); run `{}`",
+            artifact.display(),
+            drift(&current, fresh),
+            rebuild_command(args, &artifact)
+        ));
+    }
+    eprintln!("xtask build-shaders: {} is current", artifact.display());
     Ok(())
 }
 
@@ -244,6 +278,124 @@ fn compile(root: &Path, args: &Args) -> Result<PathBuf, String> {
     // Keep only this run's IR so the directory does not grow without bound.
     remove_stale_ir(&ir, &args.package, &ll);
     Ok(ll)
+}
+
+/// Write one LLVM IR text per crate of the package's dependency closure.
+///
+/// A shader crate calling a non-`#[inline]` function of another crate — another
+/// workspace crate, or a `no_std` crate from crates.io — gets an external
+/// `declare` in its own IR; the body lives in the dependency's module and only
+/// linking the whole closure puts both in one module. `xtask` asks cargo for
+/// every crate's IR with a target-scoped `--emit=llvm-ir` (host proc-macros
+/// stay untouched), maps each artifact back to its `.ll`, and hands the set to
+/// the translator next to the shader crate's own IR.
+///
+/// The shader crate itself is left out: its IR comes from the `cargo rustc`
+/// above, which is what pins `-C opt-level=<--opt>` for it. The build here
+/// deliberately does not set an optimisation level, so every dependency keeps
+/// the level its release profile gives it — that is what the checked-in
+/// artifacts were built against, and changing it would move their WGSL.
+///
+/// # Errors
+///
+/// When cargo fails, when an artifact has no `.ll` next to it, or when the
+/// package itself is missing from the closure.
+fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args(["build", "-p", &args.package, "--target", DEFAULT_TARGET])
+        .arg("--release")
+        .args(["--message-format=json"])
+        // A target-scoped flag, so the host build of a proc-macro dependency
+        // keeps whatever the workspace already uses.
+        .env(
+            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
+            EMIT_IR_FLAGS,
+        )
+        .output()
+        .map_err(|error| format!("spawn cargo: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo build for the shader closure failed with {}",
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let wanted = args.package.replace('-', "_");
+    let mut modules = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in stdout.lines() {
+        let Some((name, ir)) = parse_artifact(line)? else {
+            continue;
+        };
+        // The package's own module is the caller's IR, built with `--opt`.
+        if name == wanted || !seen.insert(ir.clone()) {
+            continue;
+        }
+        // A dependency the shader crate never calls contributes nothing, and
+        // an empty module (every function `#[inline(always)]`) is normal.
+        let text = std::fs::read_to_string(&ir).map_err(|error| io_error("read", &ir, &error))?;
+        if !text.contains("\ndefine ") {
+            continue;
+        }
+        modules.push(ir);
+    }
+    Ok(modules)
+}
+
+/// `--emit` of the closure build: text IR for the dependency crates.
+const EMIT_IR_FLAGS: &str = "--emit=llvm-ir";
+
+/// The target name and `.ll` a cargo `compiler-artifact` message produced.
+///
+/// Cargo reports `.rlib`/`.rmeta` paths, and the emitted `.ll` sits next to them
+/// under the same stem (`libfoo-<hash>.rlib` → `foo-<hash>.ll`). Only wasm32
+/// libraries count: a proc-macro runs on the host and contributes no shader
+/// code.
+fn parse_artifact(line: &str) -> Result<Option<(String, PathBuf)>, String> {
+    let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+        return Ok(None);
+    };
+    if message.get("reason").and_then(|reason| reason.as_str()) != Some("compiler-artifact") {
+        return Ok(None);
+    }
+    let target = message.get("target").ok_or("artifact without a target")?;
+    let kinds: Vec<&str> = target
+        .get("kind")
+        .and_then(|kind| kind.as_array())
+        .map(|kinds| kinds.iter().filter_map(|kind| kind.as_str()).collect())
+        .unwrap_or_default();
+    if !kinds.iter().any(|kind| matches!(*kind, "lib" | "rlib")) {
+        return Ok(None);
+    }
+    let Some(name) = target.get("name").and_then(|name| name.as_str()) else {
+        return Ok(None);
+    };
+    let Some(filenames) = message.get("filenames").and_then(|f| f.as_array()) else {
+        return Ok(None);
+    };
+    for filename in filenames.iter().filter_map(|name| name.as_str()) {
+        if !filename.contains("/target/wasm32-unknown-unknown/") || !filename.ends_with(".rmeta") {
+            continue;
+        }
+        let Some(stem) = filename
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_prefix("lib"))
+            .and_then(|name| name.strip_suffix(".rmeta"))
+        else {
+            continue;
+        };
+        let Some(dir) = std::path::Path::new(filename).parent() else {
+            continue;
+        };
+        let ir = dir.join(format!("{stem}.ll"));
+        if ir.exists() {
+            return Ok(Some((name.to_string(), ir)));
+        }
+    }
+    Ok(None)
 }
 
 /// Unique suffix that changes on every run, including within the same process.
@@ -333,6 +485,11 @@ fn parse_types(value: &str) -> Result<Vec<u8>, String> {
                 .map_err(|error| format!("invalid field tag `{tag}`: {error}"))
         })
         .collect()
+}
+
+/// `read <path>: <error>`, the shape every file operation here reports with.
+fn io_error(action: &str, path: &Path, error: &std::io::Error) -> String {
+    format!("{action} {}: {error}", path.display())
 }
 
 fn resolve(root: &Path, path: &Path) -> PathBuf {
