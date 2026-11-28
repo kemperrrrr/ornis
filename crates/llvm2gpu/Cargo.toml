@@ -24,6 +24,8 @@ serde_json = "1"
 # this fixture crate, so a cross-crate call that lowered to something else fails
 # a numeric comparison instead of only a string one.
 ornis-gpu-shaders-cross-crate = { path = "../gpu-shaders-cross-crate", version = "0.1.0" }
+# The coverage scrub for the nested wasm32 builds these tests spawn.
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
 
 [lints]
 workspace = true

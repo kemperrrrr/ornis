@@ -87,6 +87,8 @@ pub use error::TranslateError;
 pub use meta::{
     ShaderMeta, extract as extract_meta, extract_entry as extract_meta_for, parse as parse_meta,
 };
+/// The flags a nested `wasm32` build runs with, from the caller's flags.
+pub use ornis_gpu_abi::coverage::scrubbed_flags as closure_rustflags;
 
 /// How the translator declares texture bindings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

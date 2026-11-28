@@ -1878,36 +1878,15 @@ fn unique_ir_path(base: &std::path::Path) -> PathBuf {
     base.with_file_name(format!("{stem}-{nanos}.ll"))
 }
 
-/// Environment a nested wasm32 build must not inherit from a coverage run.
+/// Strip the coverage and cache environment from a nested `wasm32` build.
 ///
-/// `cargo llvm-cov` instruments through its own `RUSTC_WRAPPER` and the
-/// `__CARGO_LLVM_COV_*` variables, not only through `RUSTFLAGS`. wasm32 has no
-/// `profiler_builtins`, so any of it reaching a shader compile fails with
-/// `error[E0463]`. The tests below build shaders in-process, so they need the
-/// same sanitising `xtask` does.
+/// The list and the flag stripping live in `ornis-gpu-abi` next to the other
+/// nested builds (`xtask`, the testkit, `abi_parity`), so all of them remove the
+/// same variables. `cargo llvm-cov` instruments through its own wrapper, not
+/// only through `RUSTFLAGS`, and wasm32 has no `profiler_builtins`.
 fn without_coverage(command: &mut Command) -> &mut Command {
-    for key in [
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "LLVM_PROFILE_FILE",
-        "CARGO_LLVM_COV",
-        "CARGO_LLVM_COV_SHOW_ENV",
-        "CARGO_LLVM_COV_TARGET_DIR",
-        "CARGO_LLVM_COV_BUILD_DIR",
-        "__CARGO_LLVM_COV_RUSTC_WRAPPER",
-        "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
-        "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
-        "SCCACHE_GHA_ENABLED",
-    ] {
-        command.env_remove(key);
-    }
-    // The translator's own helper: the duplicate list has to match what
-    // `xtask` strips, and one implementation is what keeps them matching.
-    let inherited = std::env::var("RUSTFLAGS").unwrap_or_default();
-    command.env(
-        "RUSTFLAGS",
-        ornis_llvm2gpu::without_coverage_instrumentation(&inherited),
-    )
+    ornis_gpu_abi::coverage::scrub(command);
+    command
 }
 
 /// Runs `cargo rustc` and asks rustc to emit LLVM IR at `ll`.
@@ -3764,39 +3743,6 @@ start:
 "#,
 );
 
-/// Whether the `wasm32-unknown-unknown` target is actually *installed*.
-///
-/// `rustc --print target-list` is the set of targets rustc knows about, so it
-/// lists wasm32 on every toolchain: asking it would make the skip branch below
-/// unreachable and fail a build instead of skipping. The sysroot check is what
-/// `xtask/src/quality.rs::wasm_target_installed` does with `rustup target list
-/// --installed`, without requiring rustup to be the installer.
-fn wasm32_installed() -> bool {
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let Ok(output) = Command::new(rustc).args(["--print", "sysroot"]).output() else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    std::path::Path::new(&sysroot)
-        .join("lib/rustlib/wasm32-unknown-unknown")
-        .is_dir()
-}
-
-/// Whether this environment requires the wasm32 target to be installed.
-///
-/// `ORNIS_REQUIRE_WASM` is set by the shards that run `rustup target add
-/// wasm32-unknown-unknown` (the `test` and `gpu` jobs), so a missing target
-/// there is a broken environment rather than a reason to pass. `ORNIS_REQUIRE_GPU`
-/// implies it: the GPU parity gate cannot compile its kernel without the target.
-/// Every other environment (Coverage Nightly, a developer shell) skips.
-fn wasm32_required() -> bool {
-    std::env::var_os("ORNIS_REQUIRE_GPU").is_some()
-        || std::env::var_os("ORNIS_REQUIRE_WASM").is_some()
-}
-
 /// A scratch directory removed on drop, whether the test passed or panicked.
 struct ScratchDir(std::path::PathBuf);
 
@@ -3837,9 +3783,9 @@ impl Drop for ScratchDir {
 /// Returns `None` only when the wasm32 target is not installed; any other
 /// failure panics with the xtask output.
 fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
-    if !wasm32_installed() {
+    if !ornis_gpu_abi::coverage::wasm32_installed() {
         assert!(
-            !wasm32_required(),
+            !ornis_gpu_abi::coverage::wasm32_required(),
             "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
              target is not installed, so the cross-crate shader cannot be compiled; \
              run `rustup target add wasm32-unknown-unknown`"
@@ -4330,9 +4276,9 @@ start:
 /// tests pin from the other side.
 #[test]
 fn the_closure_survives_a_warm_target_and_a_global_rustflags() {
-    if !wasm32_installed() {
+    if !ornis_gpu_abi::coverage::wasm32_installed() {
         assert!(
-            !wasm32_required(),
+            !ornis_gpu_abi::coverage::wasm32_required(),
             "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
              target is not installed; run `rustup target add wasm32-unknown-unknown`"
         );

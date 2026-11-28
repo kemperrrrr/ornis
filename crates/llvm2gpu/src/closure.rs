@@ -188,32 +188,12 @@ pub(crate) fn translate(
 
 /// Remove coverage instrumentation from a flag string.
 ///
-/// `cargo llvm-cov` instruments through `-C instrument-coverage` (or the
-/// nightly `-Zinstrument-coverage`) plus its own `RUSTC_WRAPPER` and
-/// `__CARGO_LLVM_COV_*` variables. A nested build that keeps any of it fails:
-/// `wasm32-unknown-unknown` ships no `profiler_builtins`, so the shader compile
-/// stops with `error[E0463]: can't find crate for \`profiler_builtins\`` —
-/// which is what made Coverage Nightly red on master.
-///
-/// Both `xtask build-shaders` and the shader tests build wasm32 in-process, so
-/// this lives here and is called from both: one implementation is what keeps
-/// them stripping the same flags. The `-C` that introduced the flag goes with
-/// it, so no orphaned `-C` is left to swallow the next one.
-#[must_use]
-pub fn without_coverage_instrumentation(flags: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut tokens = flags.split_whitespace().peekable();
-    while let Some(token) = tokens.next() {
-        match token {
-            "-C" if tokens.peek() == Some(&"instrument-coverage") => {
-                tokens.next();
-            }
-            "-Zinstrument-coverage" => {}
-            _ => kept.push(token),
-        }
-    }
-    kept.join(" ")
-}
+/// The implementation lives in `ornis-gpu-abi`, next to the environment list it
+/// belongs with: every place that spawns a nested `wasm32` build — `xtask
+/// build-shaders`, `ornis-wasm2gpu-testkit::compile_wasm`, the `abi_parity`
+/// gate and the tests here — strips the same flags, and one definition is what
+/// keeps them stripping the same ones. See [`ornis_gpu_abi::coverage`].
+pub use ornis_gpu_abi::coverage::without_coverage_instrumentation;
 
 /// Whether `llvm_ir` calls a function the module does not define.
 ///
@@ -324,28 +304,6 @@ fn names_crate(symbol: &str, crate_: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Both spellings go, together with the `-C` that introduced them, and an
-    /// unrelated flag that merely mentions the text is left alone.
-    #[test]
-    fn every_spelling_of_the_instrumentation_flag_is_stripped() {
-        let strip = without_coverage_instrumentation;
-        assert_eq!(strip("-C instrument-coverage"), "");
-        assert_eq!(strip("-Zinstrument-coverage"), "");
-        assert_eq!(
-            strip("-Zinstrument-coverage -C opt-level=1"),
-            "-C opt-level=1"
-        );
-        assert_eq!(
-            strip("-C  instrument-coverage  -C debuginfo=0"),
-            "-C debuginfo=0"
-        );
-        assert_eq!(
-            strip("-C link-arg=-fuse-ld=mold"),
-            "-C link-arg=-fuse-ld=mold"
-        );
-        assert_eq!(strip(""), "");
-    }
-
     /// A module whose entry calls `callee` without defining it.
     fn caller_of(callee: &str) -> String {
         format!(
@@ -453,6 +411,16 @@ start:
             names_crate("_RNvCs1_16ornis_gpu_shader4call", SDK_CRATE),
             "the whole segment matches"
         );
+        // A longer length prefix that merely ends in "16": the digits are
+        // maximal, so they read as 116, which is not this crate's length.
+        assert!(
+            !names_crate("_RNvCs1_116ornis_gpu_shader4call", SDK_CRATE),
+            "a 116-digit segment is another crate"
+        );
+        assert!(
+            !names_crate("_ZN116ornis_gpu_shader4callE", SDK_CRATE),
+            "the same under legacy mangling"
+        );
         // The legacy `_ZN` scheme spells the same length-prefixed production.
         assert!(
             names_crate("_ZN16ornis_gpu_shader4callE", SDK_CRATE),
@@ -487,6 +455,16 @@ start:
         assert!(
             !needs_dependency_closure(&caller_of("my_dependency_helper")),
             "an unmangled name is treated as an import, and the translator names it if unknown"
+        );
+        // ... and that "if unknown" is a real, named failure rather than a
+        // silently wrong shader: the translation stops and says which callee it
+        // could not resolve.
+        let error = crate::translate(&caller_of("my_dependency_helper"))
+            .expect_err("an unknown bare callee cannot be lowered");
+        let message = error.to_string();
+        assert!(
+            message.contains("my_dependency_helper"),
+            "the message must name the callee: {message}"
         );
     }
 
