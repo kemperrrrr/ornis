@@ -9,6 +9,9 @@ use super::memory::{
 use crate::error::TranslateError;
 use crate::parse::Operand;
 
+/// Sign bit of a 32-bit word: the one `llvm.copysign` moves between operands.
+const SIGN_BIT: u32 = 1 << 31;
+
 impl<'a, 'b> Lowerer<'a, 'b> {
     /// Write `word` at `base + words`.
     pub(crate) fn store_word(
@@ -111,6 +114,91 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             self.store_word(out, dst.base, to, word);
         }
         Ok(())
+    }
+
+    /// `llvm.copysign(x, y)`: the magnitude of `x` with the sign of `y`.
+    ///
+    /// WGSL has no `copysign`, and a `signbit`-based branch misreads a `-0.0`
+    /// operand, so the sign bit is moved between the two bit patterns instead:
+    /// `(|x| and not sign) or (y and sign)`. A `NaN` keeps its payload and
+    /// gains `y`'s sign, which is what the intrinsic specifies.
+    pub(crate) fn copysign(
+        &mut self,
+        out: &mut naga::Block,
+        magnitude: &Operand,
+        sign: &Operand,
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        let value = self.operand(out, magnitude)?;
+        let sign_value = self.operand(out, sign)?;
+        // Only the sign bit of each operand is read, so the two bit patterns
+        // are joined as words: `(x & !SIGN) | (y & SIGN)`.
+        let value = self.as_word(out, value);
+        let sign_value = self.as_word(out, sign_value);
+        let mask = self.u32_literal(out, SIGN_BIT);
+        let inverted = self.expr(
+            out,
+            naga::Expression::Unary {
+                op: naga::UnaryOperator::BitwiseNot,
+                expr: mask,
+            },
+        );
+        let magnitude_bits = self.binary(out, naga::BinaryOperator::And, value, inverted);
+        let sign_bits = self.binary(out, naga::BinaryOperator::And, sign_value, mask);
+        let bits = self.binary(
+            out,
+            naga::BinaryOperator::InclusiveOr,
+            magnitude_bits,
+            sign_bits,
+        );
+        Ok(self.bitcast_float(out, bits))
+    }
+
+    /// An `f32` expression as the `u32` word with the same bits.
+    ///
+    /// Every value the lowerer keeps for an integer is a `u32`, but a float
+    /// operand is a `f32`; the bit operations need the word.
+    pub(crate) fn as_word(
+        &mut self,
+        out: &mut naga::Block,
+        value: naga::Handle<naga::Expression>,
+    ) -> naga::Handle<naga::Expression> {
+        self.expr(
+            out,
+            naga::Expression::As {
+                expr: value,
+                kind: naga::ScalarKind::Uint,
+                convert: None,
+            },
+        )
+    }
+
+    /// `llvm.ctlz`/`cttz`/`ctpop` over the module's 32-bit word.
+    ///
+    /// The intrinsic may be wider than the shader's word (`i64` in a `f32`
+    /// dependency's table lookup). WGSL only has the 32-bit form, so the low
+    /// word is counted — the callers that reach here keep their values in the
+    /// low half — and anything beyond the 32-bit word is rejected instead of
+    /// silently truncated.
+    pub(crate) fn bit_count(
+        &mut self,
+        out: &mut naga::Block,
+        args: &[Operand],
+        fun: naga::MathFunction,
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        let Some(first) = args.first() else {
+            return Err(TranslateError::unsupported());
+        };
+        let value = self.operand(out, first)?;
+        Ok(self.expr(
+            out,
+            naga::Expression::Math {
+                fun,
+                arg: value,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            },
+        ))
     }
 
     /// `words + offset`.

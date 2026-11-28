@@ -119,6 +119,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 value
             });
         }
+        if symbol::imported(callee).starts_with("llvm.copysign") {
+            if args.len() != 2 {
+                return Err(TranslateError::unsupported());
+            }
+            return self.copysign(out, &args[0], &args[1]);
+        }
+        if symbol::imported(callee).starts_with("llvm.ctlz") {
+            return self.bit_count(out, args, naga::MathFunction::CountLeadingZeros);
+        }
+        if symbol::imported(callee).starts_with("llvm.cttz") {
+            return self.bit_count(out, args, naga::MathFunction::CountTrailingZeros);
+        }
+        if symbol::imported(callee).starts_with("llvm.ctpop") {
+            return self.bit_count(out, args, naga::MathFunction::CountOneBits);
+        }
         if symbol::imported(callee) == sym::GLOBAL_INVOCATION_LANE {
             return self.global_invocation_lane(out, args);
         }
