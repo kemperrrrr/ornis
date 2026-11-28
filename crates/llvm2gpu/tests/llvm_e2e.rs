@@ -1878,10 +1878,44 @@ fn unique_ir_path(base: &std::path::Path) -> PathBuf {
     base.with_file_name(format!("{stem}-{nanos}.ll"))
 }
 
+/// Environment a nested wasm32 build must not inherit from a coverage run.
+///
+/// `cargo llvm-cov` instruments through its own `RUSTC_WRAPPER` and the
+/// `__CARGO_LLVM_COV_*` variables, not only through `RUSTFLAGS`. wasm32 has no
+/// `profiler_builtins`, so any of it reaching a shader compile fails with
+/// `error[E0463]`. The tests below build shaders in-process, so they need the
+/// same sanitising `xtask` does.
+fn without_coverage(command: &mut Command) -> &mut Command {
+    for key in [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "LLVM_PROFILE_FILE",
+        "CARGO_LLVM_COV",
+        "CARGO_LLVM_COV_SHOW_ENV",
+        "CARGO_LLVM_COV_TARGET_DIR",
+        "CARGO_LLVM_COV_BUILD_DIR",
+        "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+        "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
+        "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+        "SCCACHE_GHA_ENABLED",
+    ] {
+        command.env_remove(key);
+    }
+    // The translator's own helper: the duplicate list has to match what
+    // `xtask` strips, and one implementation is what keeps them matching.
+    let inherited = std::env::var("RUSTFLAGS").unwrap_or_default();
+    command.env(
+        "RUSTFLAGS",
+        ornis_llvm2gpu::without_coverage_instrumentation(&inherited),
+    )
+}
+
 /// Runs `cargo rustc` and asks rustc to emit LLVM IR at `ll`.
 fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Path) {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
+    let mut command = Command::new(cargo);
+    without_coverage(&mut command);
+    let status = command
         .current_dir(root)
         .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
         .args([
@@ -1924,7 +1958,9 @@ fn compile_ir_opt_kind(source: &str, opt: &str, library: bool) -> Option<String>
     let rs_path = dir.join("kernel.rs");
     let ll_path = dir.join("kernel.ll");
     std::fs::write(&rs_path, source).ok()?;
-    let out = Command::new("rustc")
+    let mut command = Command::new("rustc");
+    without_coverage(&mut command);
+    let out = command
         .args([
             "--target",
             "wasm32-unknown-unknown",
@@ -3728,20 +3764,37 @@ start:
 "#,
 );
 
-/// Whether the wasm32 target is installed, asked of rustc rather than guessed
-/// from a build's exit status: a build can fail for many reasons and only a
-/// missing target justifies a skip.
+/// Whether the `wasm32-unknown-unknown` target is actually *installed*.
+///
+/// `rustc --print target-list` is the set of targets rustc knows about, so it
+/// lists wasm32 on every toolchain: asking it would make the skip branch below
+/// unreachable and fail a build instead of skipping. The sysroot check is what
+/// `xtask/src/quality.rs::wasm_target_installed` does with `rustup target list
+/// --installed`, without requiring rustup to be the installer.
 fn wasm32_installed() -> bool {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    Command::new(rustc)
-        .args(["--print", "target-list"])
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|target| target == "wasm32-unknown-unknown")
-        })
-        .unwrap_or(false)
+    let Ok(output) = Command::new(rustc).args(["--print", "sysroot"]).output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    std::path::Path::new(&sysroot)
+        .join("lib/rustlib/wasm32-unknown-unknown")
+        .is_dir()
+}
+
+/// Whether this environment requires the wasm32 target to be installed.
+///
+/// `ORNIS_REQUIRE_WASM` is set by the shards that run `rustup target add
+/// wasm32-unknown-unknown` (the `test` and `gpu` jobs), so a missing target
+/// there is a broken environment rather than a reason to pass. `ORNIS_REQUIRE_GPU`
+/// implies it: the GPU parity gate cannot compile its kernel without the target.
+/// Every other environment (Coverage Nightly, a developer shell) skips.
+fn wasm32_required() -> bool {
+    std::env::var_os("ORNIS_REQUIRE_GPU").is_some()
+        || std::env::var_os("ORNIS_REQUIRE_WASM").is_some()
 }
 
 /// A scratch directory removed on drop, whether the test passed or panicked.
@@ -3785,12 +3838,11 @@ impl Drop for ScratchDir {
 /// failure panics with the xtask output.
 fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
     if !wasm32_installed() {
-        // The GPU shard sets `ORNIS_REQUIRE_GPU` and installs the target: there a
-        // missing target is a broken environment, not a reason to pass.
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
-            "ORNIS_REQUIRE_GPU is set but the wasm32-unknown-unknown target is not installed, \
-             so the cross-crate shader cannot be compiled"
+            !wasm32_required(),
+            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
+             target is not installed, so the cross-crate shader cannot be compiled; \
+             run `rustup target add wasm32-unknown-unknown`"
         );
         eprintln!("SKIPPED (wasm32 target missing)");
         return None;
@@ -3806,7 +3858,13 @@ fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
     // only exists for a test's own package). `-q` keeps its build chatter off
     // stderr; the lines this test reads are printed by the task itself.
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
+    // Building `xtask` itself under coverage would instrument it, and the
+    // nested wasm32 builds it spawns would then inherit the instrumentation
+    // through the wrapper. A coverage run measures this test, not the shader
+    // compiler.
+    let mut command = Command::new(cargo);
+    without_coverage(&mut command);
+    let output = command
         .current_dir(root)
         .args(["run", "-q", "--package", "xtask", "--", "build-shaders"])
         .args(["--package", package, "--out"])
@@ -3818,11 +3876,10 @@ fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
         "xtask build-shaders failed for {package}:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // `xtask` keys the emitted IR by a per-run fingerprint, so the newest `.ll`
-    // in `ir/` is this run's shader crate module. The dependency modules are the
-    // ones `xtask` collected from the closure; their `.ll` files sit in the
-    // target dir the build used, which is this process's `CARGO_TARGET_DIR` (or
-    // `target/`), next to the `.rmeta` cargo reported.
+    // `xtask` keys the emitted IR by a per-run fingerprint and prunes the
+    // directory to this run's file, so exactly one `.ll` is expected there.
+    // The directory is a fresh scratch path, so there is no ambiguity to sort
+    // out: anything other than one file means the pruning broke.
     let ir_dir = out.join("ir");
     let mut shader_ir: Vec<PathBuf> = std::fs::read_dir(&ir_dir)
         .unwrap_or_else(|error| panic!("xtask wrote no ir/ at {}: {error}", ir_dir.display()))
@@ -3830,7 +3887,13 @@ fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
         .map(|entry| entry.path())
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ll"))
         .collect();
-    shader_ir.sort();
+    assert_eq!(
+        shader_ir.len(),
+        1,
+        "xtask left {} `.ll` files in {}, expected exactly one for the shader crate",
+        shader_ir.len(),
+        ir_dir.display()
+    );
     let own = shader_ir
         .pop()
         .expect("xtask wrote no LLVM IR for the shader crate");
@@ -3974,9 +4037,15 @@ const CROSS_CRATE_INPUT: [[f32; 4]; 8] = [
 
 /// The uniform the parity gate binds: `(unused vec4, weight, terms)`.
 const CROSS_CRATE_WEIGHT: f32 = 0.75;
-/// The loop trip count the parity gate binds; a runtime value, so the loop
-/// stays in the WGSL instead of being unrolled.
-const CROSS_CRATE_TERMS: u32 = 3;
+/// The loop trip counts the parity gate binds.
+///
+/// rustc partially unrolls `weighted_sum` by four, so the generated WGSL has a
+/// `n < 4` prologue, a ×4 body loop and a remainder loop. One value would only
+/// exercise one of those paths: `0` and `3` stay in the prologue, `4` runs the
+/// ×4 body exactly once with no remainder, and `7` runs it once plus a
+/// three-iteration remainder. Together they cover every branch of the lowered
+/// loop, on the GPU.
+const CROSS_CRATE_TERMS_SWEEP: [u32; 4] = [0, 3, 4, 7];
 
 /// The cross-crate shader's result on the GPU equals the CPU evaluation of the
 /// same expression.
@@ -4008,26 +4077,22 @@ fn the_cross_crate_shader_matches_the_cpu_on_gpu() {
         eprintln!("SKIPPED (no wgpu device)");
         return;
     };
-    let actual = run_cross_crate_kernel(&device, &queue, &translated.wgsl);
-    assert_eq!(
-        actual.len(),
-        CROSS_CRATE_INPUT.len(),
-        "the kernel must write one word per record"
-    );
-    for (index, (got, record)) in actual.iter().zip(CROSS_CRATE_INPUT.iter()).enumerate() {
-        let [x, y, z, phase] = *record;
-        let expected = ornis_gpu_shaders_cross_crate::evaluate(
-            x,
-            y,
-            z,
-            phase,
-            CROSS_CRATE_WEIGHT,
-            CROSS_CRATE_TERMS,
+    for terms in CROSS_CRATE_TERMS_SWEEP {
+        let actual = run_cross_crate_kernel(&device, &queue, &translated.wgsl, terms);
+        assert_eq!(
+            actual.len(),
+            CROSS_CRATE_INPUT.len(),
+            "the kernel must write one word per record"
         );
-        assert!(
-            (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
-            "record {index} ({record:?}): gpu {got}, cpu {expected}"
-        );
+        for (index, (got, record)) in actual.iter().zip(CROSS_CRATE_INPUT.iter()).enumerate() {
+            let [x, y, z, phase] = *record;
+            let expected =
+                ornis_gpu_shaders_cross_crate::evaluate(x, y, z, phase, CROSS_CRATE_WEIGHT, terms);
+            assert!(
+                (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+                "terms {terms} record {index} ({record:?}): gpu {got}, cpu {expected}"
+            );
+        }
     }
 }
 
@@ -4080,7 +4145,12 @@ fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, contents: &[u8]) {
 
 /// Bindings the cross-crate parity kernel expects: a uniform and two storage
 /// buffers, which the scalar `run_compute_with_input` harness does not cover.
-fn run_cross_crate_kernel(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str) -> Vec<f32> {
+fn run_cross_crate_kernel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    wgsl: &str,
+    terms: u32,
+) -> Vec<f32> {
     const RECORDS: usize = CROSS_CRATE_INPUT.len();
     let bytes = (RECORDS * CROSS_CRATE_RECORD_WORDS * WORD_BYTES) as u64;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -4109,7 +4179,7 @@ fn run_cross_crate_kernel(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str
     uniform[CROSS_CRATE_WEIGHT_SLOT] = CROSS_CRATE_WEIGHT;
     // The trip count is a `u32` field; the words are uploaded as raw bits, so
     // reinterpreting the integer as an `f32` slot keeps its bit pattern.
-    uniform[CROSS_CRATE_TERMS_SLOT] = f32::from_bits(CROSS_CRATE_TERMS);
+    uniform[CROSS_CRATE_TERMS_SLOT] = f32::from_bits(terms);
     let uniform_bytes: Vec<u8> = uniform.iter().flat_map(|word| word.to_le_bytes()).collect();
     let uniform_buffer = filled_buffer(
         device,
@@ -4247,18 +4317,6 @@ start:
     assert_eq!(forward.entries, swapped.entries);
 }
 
-/// The closure still collects its IR when the dependencies are already built.
-///
-/// The CI test shard runs `cargo test --workspace` first, which compiles every
-/// crate with no `--emit=llvm-ir`; by the time this test runs, the fixture's
-/// dependencies are fresh in the same `target/` and cargo does not rebuild
-/// them. The closure build must still end up with their `.ll` files, and it
-/// must do so with the shard's global `RUSTFLAGS` in place — cargo applies the
-/// target-scoped `CARGO_TARGET_*_RUSTFLAGS` only when the global one is unset,
-/// which is exactly how the flag went missing on CI while passing locally.
-///
-/// `target_dir` is a scratch directory owned by this test: the first build is
-/// a plain one (no emit), the second is the closure build under a global
 /// The closure survives a warm target and a global `RUSTFLAGS`, through the
 /// shipping `xtask` code path.
 ///
@@ -4274,9 +4332,9 @@ start:
 fn the_closure_survives_a_warm_target_and_a_global_rustflags() {
     if !wasm32_installed() {
         assert!(
-            std::env::var_os("ORNIS_REQUIRE_GPU").is_none()
-                && std::env::var_os("ORNIS_REQUIRE_WASM").is_none(),
-            "the wasm32 target is missing and this environment requires it"
+            !wasm32_required(),
+            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
+             target is not installed; run `rustup target add wasm32-unknown-unknown`"
         );
         eprintln!("SKIPPED (wasm32 target missing)");
         return;
@@ -4291,7 +4349,9 @@ fn the_closure_survives_a_warm_target_and_a_global_rustflags() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
 
     // 1. A plain build, the way `cargo test --workspace` leaves the deps.
-    let warm = Command::new(&cargo)
+    let mut warm_command = Command::new(&cargo);
+    without_coverage(&mut warm_command);
+    let warm = warm_command
         .current_dir(root)
         .env("CARGO_TARGET_DIR", target)
         .args([
@@ -4335,10 +4395,19 @@ fn the_closure_survives_a_warm_target_and_a_global_rustflags() {
 
     // 2. The shipping command, with the shape of the CI environment.
     let out = scratch.path().join("shaders");
-    let closure = Command::new(&cargo)
+    let mut closure_command = Command::new(&cargo);
+    // `xtask` itself is built here; a coverage run must not instrument it, and
+    // its nested wasm32 builds must not inherit the instrumentation either.
+    without_coverage(&mut closure_command);
+    let closure = closure_command
         .current_dir(root)
         .env("CARGO_TARGET_DIR", target)
-        .env("RUSTFLAGS", "-C link-arg=-fuse-ld=lld")
+        // Only its presence matters: the closure build must append
+        // `--emit=llvm-ir` to a non-empty global `RUSTFLAGS`. The value is
+        // deliberately platform-neutral — a linker flag would also apply to
+        // the host build of xtask itself, and `-fuse-ld=lld` needs a shim that
+        // Apple clang does not have.
+        .env("RUSTFLAGS", "--cfg ornis_closure_probe")
         .args(["run", "-q", "--package", "xtask", "--", "build-shaders"])
         .args(["--package", "ornis-gpu-shaders-cross-crate", "--out"])
         .arg(&out)
