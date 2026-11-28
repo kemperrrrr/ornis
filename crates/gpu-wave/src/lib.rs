@@ -50,7 +50,9 @@ pub fn wave(x: f32, phase: f32) -> f32 {
 ///
 /// This is the shape `opt-level=1` keeps structured; it exists so the fixture
 /// exercises multi-block control flow in a helper of another crate, not only
-/// straight-line arithmetic.
+/// straight-line arithmetic. It only stays a loop when `n` is not a constant at
+/// the call site — the fixture passes a uniform, so the trip count is unknown
+/// until the shader runs.
 #[must_use]
 pub fn weighted_sum(x: f32, n: u32) -> f32 {
     let mut total = 0.0;

@@ -13,8 +13,8 @@
 //!   body with a module constant table and a five-arm `phi`, which is exactly the
 //!   IR a hand-written kernel never produces.
 //!
-//! `libm` is also what the host build runs, so `cross_crate_reference` below is
-//! the parity oracle: the GPU result of the same expression has to match it.
+//! `libm` is also what the host build runs, so [`evaluate`] is the parity
+//! oracle: the GPU result of the same expression has to match it.
 //! `ornis-gpu-wave` is `no_std` too, so the host build of this crate computes
 //! with the same functions the shader calls.
 
@@ -44,9 +44,19 @@ const LANE_PHASE: u32 = 3;
 const TAG_VEC4: u8 = ornis_gpu_shader::TYPE_TAG_VEC4;
 /// Field tag of an `f32` in `ornis_gpu.types`.
 const TAG_F32: u8 = ornis_gpu_shader::TYPE_TAG_F32;
+/// Field tag of a `u32` in `ornis_gpu.types`.
+const TAG_U32: u8 = ornis_gpu_shader::TYPE_TAG_U32;
 
 /// Field index of the wave weight in [`CrossParams`].
 pub const WEIGHT_FIELD: usize = 1;
+/// Field index of the loop's trip count in [`CrossParams`].
+///
+/// The count comes from the uniform rather than a constant on purpose: with a
+/// constant `n` the caller's `weighted_sum` is inlined and fully unrolled, so
+/// the checked-in WGSL would contain a straight-line expression and prove
+/// nothing about lowering a loop from another crate. A runtime trip count keeps
+/// the `loop` in the artifact.
+pub const TERMS_FIELD: usize = 2;
 
 /// Half-width of the `smoothstep` window [`evaluate`] shapes the wave with.
 const BUMP_EDGE: f32 = 1.0;
@@ -56,10 +66,8 @@ const FLOOR_SCALE: f32 = 4.0;
 const FLOOR_BIAS: f32 = 0.5;
 /// `z` value whose `libm::copysignf` result flips the bump's sign.
 const SIGN_PIVOT: f32 = 0.25;
-/// Terms [`ornis_gpu_wave::weighted_sum`] adds: one small bounded loop.
-const WEIGHTED_TERMS: u32 = 3;
 
-/// Group-0 binding-0 uniform: one `vec4` the kernel never reads and the weight.
+/// Group-0 binding-0 uniform: one `vec4`, the weight, and the loop's trip count.
 ///
 /// The leading `vec4` keeps the weight at a 16-byte boundary, which is where a
 /// std140 scalar after a vector lives; a single-field struct would not exercise
@@ -68,7 +76,7 @@ pub struct CrossParams;
 
 impl GpuStruct for CrossParams {
     const ID: u32 = 0;
-    const FIELD_TAGS: &'static [u8] = &[TAG_VEC4, TAG_F32];
+    const FIELD_TAGS: &'static [u8] = &[TAG_VEC4, TAG_F32, TAG_U32];
 }
 
 /// One shader invocation: a cross-crate wave plus the `libm` floor and sign.
@@ -93,21 +101,19 @@ pub fn cs_main(
     let z = src.load(base + LANE_Z);
     let phase = src.load(base + LANE_PHASE);
     let weight = params.field_f32::<WEIGHT_FIELD>();
-    dst.store(id, evaluate(x, y, z, phase, weight));
+    let terms = params.field_u32::<TERMS_FIELD>();
+    dst.store(id, evaluate(x, y, z, phase, weight, terms));
 }
 
 /// The shader expression, callable from the host as the parity oracle.
 ///
-/// Kept next to [`cs_main`] and identical to it so the reference is written
-/// once: the entry would otherwise have to duplicate the arithmetic, and a
-/// parity test comparing two hand-copied expressions proves nothing.
-///
-/// The `#[inline(always)]` here is for the *host* build only — this function is
-/// not part of the kernel — and it is what keeps the cross-crate calls visible
-/// instead of hiding them behind a local helper.
+/// `cs_main` calls it, and the parity test calls it with the same arguments it
+/// binds on the GPU. The `#[inline(always)]` only affects how the *host* build
+/// compiles it; inside the kernel the body is inlined into the entry, while the
+/// cross-crate calls it makes stay calls.
 #[inline(always)]
 #[must_use]
-pub fn evaluate(x: f32, y: f32, z: f32, phase: f32, weight: f32) -> f32 {
+pub fn evaluate(x: f32, y: f32, z: f32, phase: f32, weight: f32, terms: u32) -> f32 {
     // Workspace crate, three calls, none of them inlineable across the boundary.
     let waved = ornis_gpu_wave::wave(x, phase);
     let bump = ornis_gpu_wave::smoothstep(y - BUMP_EDGE, y + BUMP_EDGE, z);
@@ -115,7 +121,8 @@ pub fn evaluate(x: f32, y: f32, z: f32, phase: f32, weight: f32) -> f32 {
     let floored = libm::floorf(waved * FLOOR_SCALE + FLOOR_BIAS);
     let signed = libm::copysignf(bump, z - SIGN_PIVOT);
     let magnitude = libm::fabsf(z);
-    // One bounded loop, in the workspace crate, weighted by the uniform.
-    let sum = ornis_gpu_wave::weighted_sum(weight, WEIGHTED_TERMS);
+    // A real loop in the workspace crate: `terms` is a uniform, so the trip
+    // count is unknown at compile time and the loop survives into the WGSL.
+    let sum = ornis_gpu_wave::weighted_sum(weight, terms);
     floored + signed + magnitude + sum
 }

@@ -861,13 +861,26 @@ cs_main, block body: %r = frem float 1.0, 3.0`). Место пишут и пар
 (не `#[inline]`) функции другого крейта — своего воркспейса или `no_std`-крейта
 с crates.io. rustc печатает такой вызов как внешний `declare` в модуле
 вызывающего, поэтому `xtask build-shaders` собирает `.ll` всего замыкания
-зависимостей (`--emit=llvm-ir` для каждой wasm32-библиотеки сборки; host
-proc-macros не пересобираются, флаг таргет-скоупный) и передаёт набор в
+зависимостей (второй `cargo build` с `--emit=llvm-ir` в **глобальном**
+`RUSTFLAGS`) и передаёт набор в
 `ornis_llvm2gpu::translate_modules_with_meta_and_sampling`. Слияние модулей
 повторяет `llvm-link`: одинаковое определение в двух модулях сворачивается,
 расходящееся — `TranslateError::UnsupportedType` (тихо взять одно тело нельзя).
 `translate_types_modules_and_workgroup` делает то же для кернела без
 `#[gpu_entry]`-метаданных.
+
+Флаг обязан быть в глобальном `RUSTFLAGS`, а не в
+`CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`: cargo применяет
+target-scoped переменную только когда глобальный `RUSTFLAGS` пуст, а CI-шард
+test экспортирует `RUSTFLAGS=-C link-arg=-fuse-ld=mold` — с target-scoped
+формой флаг молча терялся и сборка не писала `.ll`. Обратная сторона: пока
+`RUSTFLAGS` задан, cargo **перестаёт применять** `CARGO_TARGET_*_RUSTFLAGS` к
+этой сборке, включая возможный `-C opt-level` для wasm32. Собственный IR
+шейдера при этом собирается отдельным `cargo rustc`, который target-scoped
+флаги ещё видит, поэтому тела зависимостей и шейдера могут разойтись по
+оптимизации; `xtask` предупреждает, если такая переменная задана. Для
+host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` при
+`--target` не применяется, так что они не затронуты.
 
 Что именно расширено в подмножестве — только формы, которые порождает чужой
 код, и каждая с явной ошибкой при несовпадении:
@@ -903,7 +916,7 @@ proc-macros не пересобираются, флаг таргет-скоуп�
 
 | Крейт | Что проверено |
 | --- | --- |
-| `ornis-gpu-wave` (воркспейс, фикстура) | обычные `pub fn` без `#[inline]`: `smoothstep`, `wave` (зовёт `smoothstep` через ту же границу), `weighted_sum` (natural loop) |
+| `ornis-gpu-wave` (воркспейс, фикстура) | обычные `pub fn` без `#[inline]`: `smoothstep`, `wave` (зовёт `smoothstep` через ту же границу), `weighted_sum` (настоящий `loop` в WGSL: число итераций приходит из uniform, поэтому цикл не разворачивается) |
 | `libm` 0.2 (crates.io) | `floorf` (битовые операции + таблица + пятиплечий `phi`), `copysignf`, `fabsf`, `fdimf`, `fmaxf`, `fminf`, `truncf`, `ceilf`, `roundf`, `logf` |
 | `micromath` 2 (crates.io, ручная проверка) | `abs`, `sqrt`, `sin`, `cos`, `floor`, `ceil`, `round`, `fract`, `signum` |
 
