@@ -75,7 +75,7 @@ pub(super) enum PtrBase {
 }
 
 /// One internal constant the module indexes through memory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct GlobalConst {
     /// Symbol name without `@`.
     pub(super) name: String,
@@ -84,7 +84,7 @@ pub(super) struct GlobalConst {
 }
 
 /// One supported instruction.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Instr {
     /// `fadd float %a, %b`
     FAdd { dst: Name, a: Operand, b: Operand },
@@ -207,7 +207,7 @@ pub(super) enum Instr {
 }
 
 /// Block terminator.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Terminator {
     /// Return with optional scalar value.
     Ret(Option<Operand>),
@@ -239,7 +239,7 @@ pub(super) enum Terminator {
 }
 
 /// One basic block.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct BasicBlock {
     /// Label without the trailing `:` (e.g. `start`, `bb2`).
     pub(super) label: String,
@@ -250,7 +250,7 @@ pub(super) struct BasicBlock {
 }
 
 /// One LLVM function definition.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct LlvmFunc {
     /// Function name without `@`.
     pub(super) name: String,
@@ -278,7 +278,9 @@ pub(super) struct Module {
 ///
 /// A helper the kernel calls is lowered into the same Naga module; one that is
 /// outside the subset is skipped here, with the reason, and only reported if a
-/// kernel calls it.
+/// kernel calls it. A module with no function at all is not an error: a crate
+/// whose every function is `#[inline(always)]` legitimately emits one, and a
+/// linked closure may hold several.
 pub(super) fn parse_module(text: &str) -> Result<Module, TranslateError> {
     let globals = parse_globals(text);
     let mut module = parse_header(text, &globals)?;
@@ -409,9 +411,6 @@ fn parse_header(text: &str, globals: &[GlobalConst]) -> Result<Module, Translate
             Err(error) if is_entry(&define_name(trimmed)) => return Err(error),
             Err(error) => skipped.push((define_name(trimmed), error.to_string())),
         }
-    }
-    if out.is_empty() {
-        return Err(TranslateError::Parse("no define in llvm ir".to_string()));
     }
     Ok(Module {
         funcs: out,
