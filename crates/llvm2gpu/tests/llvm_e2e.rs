@@ -3728,117 +3728,157 @@ start:
 "#,
 );
 
+/// Whether the wasm32 target is installed, asked of rustc rather than guessed
+/// from a build's exit status: a build can fail for many reasons and only a
+/// missing target justifies a skip.
+fn wasm32_installed() -> bool {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    Command::new(rustc)
+        .args(["--print", "target-list"])
+        .output()
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|target| target == "wasm32-unknown-unknown")
+        })
+        .unwrap_or(false)
+}
+
+/// A scratch directory removed on drop, whether the test passed or panicked.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "llvm2gpu-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&path).expect("create scratch dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Compile a whole dependency closure of `package` the way `build-shaders`
-/// does: the crate's own IR plus one module per dependency crate.
+/// does, and return the IR text of every module it translated.
 ///
-/// Returns `None` when the wasm32 target is missing, like the other compile
-/// helpers of this file.
+/// This runs the real `xtask build-shaders` binary. That is the point: the
+/// closure build, its `RUSTFLAGS` handling and its artifact mapping are the
+/// code under review, and a test that re-told cargo what to do would keep
+/// passing if they regressed. The IR is read back from the directory `xtask`
+/// wrote it to, which is the same `--out`.
+///
+/// Returns `None` only when the wasm32 target is not installed; any other
+/// failure panics with the xtask output.
 fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
+    if !wasm32_installed() {
+        // The GPU shard sets `ORNIS_REQUIRE_GPU` and installs the target: there a
+        // missing target is a broken environment, not a reason to pass.
+        assert!(
+            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            "ORNIS_REQUIRE_GPU is set but the wasm32-unknown-unknown target is not installed, \
+             so the cross-crate shader cannot be compiled"
+        );
+        eprintln!("SKIPPED (wasm32 target missing)");
+        return None;
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest
         .parent()
         .and_then(|path| path.parent())
         .expect("workspace root");
-    let ll = std::env::temp_dir().join(format!(
-        "llvm2gpu-closure-{package}-{}.ll",
-        std::process::id()
-    ));
-    let ll = unique_ir_path(&ll);
-    cargo_rustc_llvm_ir(root, package, &ll);
-    if !ll.exists() {
-        eprintln!("SKIPPED (wasm32 target missing)");
-        return None;
-    }
-    let own = std::fs::read_to_string(&ll).expect("read the shader crate IR");
-    let _ = std::fs::remove_file(&ll);
-    let mut modules = vec![own];
-    modules.extend(compile_dependency_modules(root, package));
+    let scratch = ScratchDir::new("closure");
+    let out = scratch.path().join("shaders");
+    // `xtask` is a binary of another package, so cargo runs it (`CARGO_BIN_EXE_*`
+    // only exists for a test's own package). `-q` keeps its build chatter off
+    // stderr; the lines this test reads are printed by the task itself.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args(["run", "-q", "--package", "xtask", "--", "build-shaders"])
+        .args(["--package", package, "--out"])
+        .arg(&out)
+        .output()
+        .expect("run xtask build-shaders");
+    assert!(
+        output.status.success(),
+        "xtask build-shaders failed for {package}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // `xtask` keys the emitted IR by a per-run fingerprint, so the newest `.ll`
+    // in `ir/` is this run's shader crate module. The dependency modules are the
+    // ones `xtask` collected from the closure; their `.ll` files sit in the
+    // target dir the build used, which is this process's `CARGO_TARGET_DIR` (or
+    // `target/`), next to the `.rmeta` cargo reported.
+    let ir_dir = out.join("ir");
+    let mut shader_ir: Vec<PathBuf> = std::fs::read_dir(&ir_dir)
+        .unwrap_or_else(|error| panic!("xtask wrote no ir/ at {}: {error}", ir_dir.display()))
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("ll"))
+        .collect();
+    shader_ir.sort();
+    let own = shader_ir
+        .pop()
+        .expect("xtask wrote no LLVM IR for the shader crate");
+    let mut modules = vec![
+        std::fs::read_to_string(&own)
+            .unwrap_or_else(|error| panic!("read {}: {error}", own.display())),
+    ];
+    let dependencies = xtask_linked_modules(&output.stderr);
+    assert!(
+        !dependencies.is_empty(),
+        "xtask linked no dependency module for {package}; the fixture no longer proves a \
+         cross-crate call:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    modules.extend(dependencies.into_iter().map(|(_, text)| text));
     Some(modules)
 }
 
-/// One IR text per dependency crate of `package`, asked of cargo directly.
+/// The dependency modules `xtask build-shaders` linked, by crate name, as IR
+/// text.
 ///
-/// This mirrors `xtask`'s closure build: `--emit=llvm-ir` makes every wasm32
-/// library of the closure write its IR next to its `.rlib`, which is what puts a
-/// non-`#[inline]` callee and its caller in one place. The flag goes in the
-/// global `RUSTFLAGS` because cargo drops the target-scoped variable when a
-/// global one is set — and the CI test shard exports one.
-fn compile_dependency_modules(root: &std::path::Path, package: &str) -> Vec<String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let inherited = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let output = Command::new(cargo)
-        .current_dir(root)
-        .env("RUSTFLAGS", format!("{inherited} --emit=llvm-ir"))
-        .args(["build", "-p", package, "--target", "wasm32-unknown-unknown"])
-        .arg("--release")
-        .args(["--message-format=json"])
-        // sccache answers a cached compilation without writing the `.ll` the
-        // closure needs, and the CI test shard sets RUSTC_WRAPPER=sccache.
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("SCCACHE_GHA_ENABLED")
-        .output()
-        .expect("cargo build for the closure");
-    assert!(output.status.success(), "cargo build for {package} failed");
-    let wanted = package.replace('-', "_");
-    let mut modules: Vec<(String, String)> = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+/// `xtask` names every module it passed to the translator, so this reads the
+/// real closure — the same files the shipping translation used — instead of
+/// re-deriving it here and risking a test that agrees with itself.
+fn xtask_linked_modules(stderr: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(stderr);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("xtask build-shaders: linked module ") else {
             continue;
         };
-        if message.get("reason").and_then(|reason| reason.as_str()) != Some("compiler-artifact") {
+        let path = rest.split_whitespace().next().unwrap_or("");
+        if path.is_empty() {
             continue;
         }
-        let Some(name) = message
-            .get("target")
-            .and_then(|target| target.get("name"))
-            .and_then(|name| name.as_str())
-        else {
-            continue;
-        };
-        if name == wanted {
-            continue;
-        }
-        let Some(filenames) = message.get("filenames").and_then(|f| f.as_array()) else {
-            continue;
-        };
-        for filename in filenames.iter().filter_map(|name| name.as_str()) {
-            // A `.rmeta` has a `.ll` of the same stem next to it; a host
-            // build (proc-macro dependencies) carries the same kind and none.
-            if !filename.ends_with(".rmeta") {
-                continue;
-            }
-            let Some(stem) = filename
-                .rsplit('/')
-                .next()
-                .and_then(|name| name.strip_prefix("lib"))
-                .and_then(|name| name.strip_suffix(".rmeta"))
-            else {
-                continue;
-            };
-            let Some(dir) = PathBuf::from(filename)
-                .parent()
-                .map(std::path::Path::to_path_buf)
-            else {
-                continue;
-            };
-            let ir = dir.join(format!("{stem}.ll"));
-            if let Ok(text) = std::fs::read_to_string(&ir)
-                && text.contains("\ndefine ")
-            {
-                modules.push((name.to_string(), text));
-            }
-        }
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("")
+            .rsplit_once('-')
+            .map(|(crate_name, _hash)| crate_name.to_string())
+            .unwrap_or_default();
+        let contents =
+            std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {path}: {error}"));
+        out.push((name, contents));
     }
-    // Left in cargo's report order on purpose: the translator sorts the merged
-    // functions itself, and `the_linked_wgsl_does_not_depend_on_module_order`
-    // is what proves the artifact does not inherit the build's ordering.
-    let modules: Vec<String> = modules.into_iter().map(|(_, text)| text).collect();
-    assert!(
-        !modules.is_empty(),
-        "the closure of {package} reported no dependency module; the fixture no longer \
-         proves a cross-crate call"
-    );
-    modules
+    out.sort();
+    out
 }
 
 /// The checked-in WGSL of the cross-crate fixture, regenerated here.
@@ -3932,8 +3972,11 @@ const CROSS_CRATE_INPUT: [[f32; 4]; 8] = [
     [-0.5, 2.0, -2.0, 0.75],
 ];
 
-/// The uniform the parity gate binds: `(unused vec4, weight)`.
+/// The uniform the parity gate binds: `(unused vec4, weight, terms)`.
 const CROSS_CRATE_WEIGHT: f32 = 0.75;
+/// The loop trip count the parity gate binds; a runtime value, so the loop
+/// stays in the WGSL instead of being unrolled.
+const CROSS_CRATE_TERMS: u32 = 3;
 
 /// The cross-crate shader's result on the GPU equals the CPU evaluation of the
 /// same expression.
@@ -3973,7 +4016,14 @@ fn the_cross_crate_shader_matches_the_cpu_on_gpu() {
     );
     for (index, (got, record)) in actual.iter().zip(CROSS_CRATE_INPUT.iter()).enumerate() {
         let [x, y, z, phase] = *record;
-        let expected = ornis_gpu_shaders_cross_crate::evaluate(x, y, z, phase, CROSS_CRATE_WEIGHT);
+        let expected = ornis_gpu_shaders_cross_crate::evaluate(
+            x,
+            y,
+            z,
+            phase,
+            CROSS_CRATE_WEIGHT,
+            CROSS_CRATE_TERMS,
+        );
         assert!(
             (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
             "record {index} ({record:?}): gpu {got}, cpu {expected}"
@@ -3989,6 +4039,8 @@ const CROSS_CRATE_UNIFORM_BYTES: u64 = 32;
 const CROSS_CRATE_UNIFORM_SLOTS: usize = 8;
 /// Index of the weight slot in the block above.
 const CROSS_CRATE_WEIGHT_SLOT: usize = 4;
+/// Index of the loop trip count, the `u32` field after the weight.
+const CROSS_CRATE_TERMS_SLOT: usize = 5;
 /// Bytes one `f32` occupies in a buffer.
 const WORD_BYTES: usize = 4;
 
@@ -4055,6 +4107,9 @@ fn run_cross_crate_kernel(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str
     // The uniform is `vec4<f32>` then `f32` at 16 bytes, std140.
     let mut uniform = [0f32; CROSS_CRATE_UNIFORM_SLOTS];
     uniform[CROSS_CRATE_WEIGHT_SLOT] = CROSS_CRATE_WEIGHT;
+    // The trip count is a `u32` field; the words are uploaded as raw bits, so
+    // reinterpreting the integer as an `f32` slot keeps its bit pattern.
+    uniform[CROSS_CRATE_TERMS_SLOT] = f32::from_bits(CROSS_CRATE_TERMS);
     let uniform_bytes: Vec<u8> = uniform.iter().flat_map(|word| word.to_le_bytes()).collect();
     let uniform_buffer = filled_buffer(
         device,
@@ -4204,22 +4259,41 @@ start:
 ///
 /// `target_dir` is a scratch directory owned by this test: the first build is
 /// a plain one (no emit), the second is the closure build under a global
-/// `RUSTFLAGS`, so both hazards are present at once.
+/// The closure survives a warm target and a global `RUSTFLAGS`, through the
+/// shipping `xtask` code path.
+///
+/// The CI test shard runs `cargo test --workspace` first (deps fresh, compiled
+/// with no `--emit=llvm-ir`) and exports `RUSTFLAGS`; the docs shard runs with
+/// no `RUSTFLAGS` at all. Both used to disagree about the closure, because cargo
+/// ignores `CARGO_TARGET_*_RUSTFLAGS` once `RUSTFLAGS` is set. This test builds
+/// that exact state on a scratch target dir and then runs `xtask build-shaders`
+/// with a global `RUSTFLAGS`, asserting the modules it linked. It fails when the
+/// emit flag goes back into a target-scoped variable, which the xtask unit
+/// tests pin from the other side.
 #[test]
 fn the_closure_survives_a_warm_target_and_a_global_rustflags() {
+    if !wasm32_installed() {
+        assert!(
+            std::env::var_os("ORNIS_REQUIRE_GPU").is_none()
+                && std::env::var_os("ORNIS_REQUIRE_WASM").is_none(),
+            "the wasm32 target is missing and this environment requires it"
+        );
+        eprintln!("SKIPPED (wasm32 target missing)");
+        return;
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest
         .parent()
         .and_then(|path| path.parent())
         .expect("workspace root");
-    let target = std::env::temp_dir().join(format!("llvm2gpu-warm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&target);
+    let scratch = ScratchDir::new("warm");
+    let target = scratch.path();
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
 
     // 1. A plain build, the way `cargo test --workspace` leaves the deps.
     let warm = Command::new(&cargo)
         .current_dir(root)
-        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_TARGET_DIR", target)
         .args([
             "build",
             "-p",
@@ -4230,50 +4304,136 @@ fn the_closure_survives_a_warm_target_and_a_global_rustflags() {
         ])
         .output()
         .expect("warm build");
-    if !warm.status.success() {
-        eprintln!("SKIPPED (wasm32 target missing)");
-        return;
-    }
+    assert!(
+        warm.status.success(),
+        "the warm build failed:\n{}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
     let deps = target.join("wasm32-unknown-unknown/release/deps");
-    let emitted = |dir: &std::path::Path| -> usize {
-        std::fs::read_dir(dir)
+    // The dependency `.ll` files, by crate: `libm-<hash>.ll`, `ornis_gpu_wave-…`.
+    let emitted = |dir: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
             .map(|entries| {
                 entries
                     .flatten()
-                    .filter(|entry| {
-                        entry.path().extension().and_then(|ext| ext.to_str()) == Some("ll")
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        (path.extension().and_then(|ext| ext.to_str()) == Some("ll"))
+                            .then(|| path.file_name()?.to_str().map(str::to_string))?
                     })
-                    .count()
+                    .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        names.sort();
+        names
     };
-    assert_eq!(
-        emitted(&deps),
-        0,
-        "the warm build must not have written any .ll, or the test proves nothing"
-    );
-
-    // 2. The closure build, with the shape of the CI environment.
-    let closure = Command::new(&cargo)
-        .current_dir(root)
-        .env("CARGO_TARGET_DIR", &target)
-        .env("RUSTFLAGS", "-C link-arg=-fuse-ld=lld --emit=llvm-ir")
-        .args([
-            "build",
-            "-p",
-            "ornis-gpu-shaders-cross-crate",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-        ])
-        .output()
-        .expect("closure build");
-    assert!(closure.status.success(), "the closure build failed");
     assert!(
-        emitted(&deps) >= 2,
-        "the closure build wrote {} .ll files, expected at least 2 \
-         (the workspace crate and libm)",
+        emitted(&deps).is_empty(),
+        "the warm build must not have written any .ll, or the test proves nothing: {:?}",
         emitted(&deps)
     );
-    let _ = std::fs::remove_dir_all(&target);
+
+    // 2. The shipping command, with the shape of the CI environment.
+    let out = scratch.path().join("shaders");
+    let closure = Command::new(&cargo)
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", target)
+        .env("RUSTFLAGS", "-C link-arg=-fuse-ld=lld")
+        .args(["run", "-q", "--package", "xtask", "--", "build-shaders"])
+        .args(["--package", "ornis-gpu-shaders-cross-crate", "--out"])
+        .arg(&out)
+        .output()
+        .expect("closure build");
+    let stderr = String::from_utf8_lossy(&closure.stderr);
+    assert!(
+        closure.status.success(),
+        "xtask build-shaders failed:\n{stderr}"
+    );
+    let linked = xtask_linked_modules(&closure.stderr);
+    let names: Vec<&str> = linked.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        names.contains(&"ornis_gpu_wave"),
+        "xtask linked {names:?}, expected the workspace crate; stderr:\n{stderr}"
+    );
+    assert!(
+        names.contains(&"libm"),
+        "xtask linked {names:?}, expected libm; stderr:\n{stderr}"
+    );
+    // And the files exist next to the `.rmeta` they came from, which is what the
+    // old target-scoped form failed to produce.
+    let written = emitted(&deps);
+    assert!(
+        written
+            .iter()
+            .any(|name| name.starts_with("ornis_gpu_wave")),
+        "no .ll for the workspace crate in {deps:?}; wrote {written:?}"
+    );
+    assert!(
+        written.iter().any(|name| name.starts_with("libm")),
+        "no .ll for libm in {deps:?}; wrote {written:?}"
+    );
+}
+
+/// The fixture's own module alone leaves the cross-crate calls unresolved.
+///
+/// This is what the closure link fixes, and the test keeps it honest: without
+/// the dependencies, translating only the shader crate's IR reports the foreign
+/// callee by name. A test that only showed "the closure translates" would keep
+/// passing if the translator silently substituted a zero for the foreign body.
+#[test]
+fn a_cross_crate_call_without_the_closure_names_the_missing_body() {
+    let Some(modules) = compile_closure_modules("ornis-gpu-shaders-cross-crate") else {
+        return;
+    };
+    let alone: Vec<&str> = modules[..1].iter().map(String::as_str).collect();
+    let error =
+        ornis_llvm2gpu::translate_modules_with_meta_and_sampling(&alone, Default::default())
+            .expect_err("the shader crate alone cannot lower a foreign call");
+    let message = error.to_string();
+    let names_callee = message.contains("ornis_gpu_wave4wave") || message.contains("4libm");
+    assert!(
+        names_callee,
+        "the message must name the foreign callee: {message}"
+    );
+    assert!(
+        message.contains("outside the supported subset") || message.contains("cannot be lowered"),
+        "the message must say the call is unsupported: {message}"
+    );
+}
+
+/// The shader crate's own IR asks for the closure; a fully resolved module does
+/// not.
+///
+/// `xtask` uses this to skip the second cargo invocation for the many shaders
+/// that only call `ornis_gpu` imports, so a false `false` would translate a
+/// kernel with an unresolved call and a false `true` would cost every shader an
+/// extra build.
+#[test]
+fn the_fixture_module_asks_for_the_closure_and_a_resolved_one_does_not() {
+    let Some(modules) = compile_closure_modules("ornis-gpu-shaders-cross-crate") else {
+        return;
+    };
+    assert!(
+        ornis_llvm2gpu::needs_dependency_closure(&modules[0]),
+        "the shader crate's own module calls a dependency it does not define"
+    );
+    // Hand-written IR that defines everything it calls and only uses the ABI.
+    let resolved = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @local(float %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @local(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    assert!(
+        !ornis_llvm2gpu::needs_dependency_closure(resolved),
+        "a module that defines what it calls and only uses the ABI needs no closure"
+    );
 }
