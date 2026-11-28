@@ -307,12 +307,14 @@ fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
         .args(["build", "-p", &args.package, "--target", DEFAULT_TARGET])
         .arg("--release")
         .args(["--message-format=json"])
-        // A target-scoped flag, so the host build of a proc-macro dependency
-        // keeps whatever the workspace already uses.
-        .env(
-            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
-            EMIT_IR_FLAGS,
-        )
+        // `--emit` goes in the global `RUSTFLAGS`, not in the target-scoped
+        // `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`. Cargo ignores the
+        // target-scoped variable entirely when a global `RUSTFLAGS` is set, and
+        // the CI test shard exports `RUSTFLAGS=-C link-arg=-fuse-ld=mold` — so
+        // the closure build silently produced no `.ll` there while working
+        // locally. Whatever the caller already had is kept; only the emit flag
+        // is appended.
+        .env("RUSTFLAGS", emit_ir_rustflags())
         // sccache answers from its cache when the flags match a crate it has
         // already compiled, and a cached compilation writes no `.ll`: the
         // artifacts would then be missing even though the build succeeded.
@@ -371,6 +373,21 @@ fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
 
 /// `--emit` of the closure build: text IR for the dependency crates.
 const EMIT_IR_FLAGS: &str = "--emit=llvm-ir";
+
+/// The global `RUSTFLAGS` the closure build runs with.
+///
+/// The caller's flags are kept (the CI test shard needs its `-fuse-ld=mold`
+/// link argument) and the emit flag is appended. It has to be here rather than
+/// in `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`: cargo applies the
+/// target-scoped variable only when the global one is unset, so with CI's
+/// `RUSTFLAGS` in place the target-scoped emit flag was dropped and the build
+/// left no `.ll` files behind at all.
+fn emit_ir_rustflags() -> String {
+    match std::env::var("RUSTFLAGS") {
+        Ok(existing) if !existing.trim().is_empty() => format!("{existing} {EMIT_IR_FLAGS}"),
+        _ => EMIT_IR_FLAGS.to_string(),
+    }
+}
 
 /// The target name and `.ll` a cargo `compiler-artifact` message produced.
 ///

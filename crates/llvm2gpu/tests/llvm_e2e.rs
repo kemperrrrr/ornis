@@ -3758,17 +3758,17 @@ fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
 
 /// One IR text per dependency crate of `package`, asked of cargo directly.
 ///
-/// This mirrors `xtask`'s closure build: a target-scoped `--emit=llvm-ir` makes
-/// every wasm32 library of the closure write its IR next to its `.rlib`, which
-/// is what puts a non-`#[inline]` callee and its caller in one place.
+/// This mirrors `xtask`'s closure build: `--emit=llvm-ir` makes every wasm32
+/// library of the closure write its IR next to its `.rlib`, which is what puts a
+/// non-`#[inline]` callee and its caller in one place. The flag goes in the
+/// global `RUSTFLAGS` because cargo drops the target-scoped variable when a
+/// global one is set — and the CI test shard exports one.
 fn compile_dependency_modules(root: &std::path::Path, package: &str) -> Vec<String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let inherited = std::env::var("RUSTFLAGS").unwrap_or_default();
     let output = Command::new(cargo)
         .current_dir(root)
-        .env(
-            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
-            "--emit=llvm-ir",
-        )
+        .env("RUSTFLAGS", format!("{inherited} --emit=llvm-ir"))
         .args(["build", "-p", package, "--target", "wasm32-unknown-unknown"])
         .arg("--release")
         .args(["--message-format=json"])
@@ -4190,4 +4190,90 @@ start:
         "swapping two dependency modules changed the emitted WGSL"
     );
     assert_eq!(forward.entries, swapped.entries);
+}
+
+/// The closure still collects its IR when the dependencies are already built.
+///
+/// The CI test shard runs `cargo test --workspace` first, which compiles every
+/// crate with no `--emit=llvm-ir`; by the time this test runs, the fixture's
+/// dependencies are fresh in the same `target/` and cargo does not rebuild
+/// them. The closure build must still end up with their `.ll` files, and it
+/// must do so with the shard's global `RUSTFLAGS` in place — cargo applies the
+/// target-scoped `CARGO_TARGET_*_RUSTFLAGS` only when the global one is unset,
+/// which is exactly how the flag went missing on CI while passing locally.
+///
+/// `target_dir` is a scratch directory owned by this test: the first build is
+/// a plain one (no emit), the second is the closure build under a global
+/// `RUSTFLAGS`, so both hazards are present at once.
+#[test]
+fn the_closure_survives_a_warm_target_and_a_global_rustflags() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root");
+    let target = std::env::temp_dir().join(format!("llvm2gpu-warm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&target);
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+
+    // 1. A plain build, the way `cargo test --workspace` leaves the deps.
+    let warm = Command::new(&cargo)
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", &target)
+        .args([
+            "build",
+            "-p",
+            "ornis-gpu-shaders-cross-crate",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+        ])
+        .output()
+        .expect("warm build");
+    if !warm.status.success() {
+        eprintln!("SKIPPED (wasm32 target missing)");
+        return;
+    }
+    let deps = target.join("wasm32-unknown-unknown/release/deps");
+    let emitted = |dir: &std::path::Path| -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry.path().extension().and_then(|ext| ext.to_str()) == Some("ll")
+                    })
+                    .count()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        emitted(&deps),
+        0,
+        "the warm build must not have written any .ll, or the test proves nothing"
+    );
+
+    // 2. The closure build, with the shape of the CI environment.
+    let closure = Command::new(&cargo)
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("RUSTFLAGS", "-C link-arg=-fuse-ld=lld --emit=llvm-ir")
+        .args([
+            "build",
+            "-p",
+            "ornis-gpu-shaders-cross-crate",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+        ])
+        .output()
+        .expect("closure build");
+    assert!(closure.status.success(), "the closure build failed");
+    assert!(
+        emitted(&deps) >= 2,
+        "the closure build wrote {} .ll files, expected at least 2 \
+         (the workspace crate and libm)",
+        emitted(&deps)
+    );
+    let _ = std::fs::remove_dir_all(&target);
 }
