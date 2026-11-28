@@ -873,8 +873,11 @@ cs_main, block body: %r = frem float 1.0, 3.0`). Место пишут и пар
 не только через `RUSTFLAGS`, но и через собственный `RUSTC_WRAPPER` и
 `__CARGO_LLVM_COV_*`, а у wasm32 нет `profiler_builtins` — с
 `-C instrument-coverage` сборка падает с `can't find crate for
-profiler_builtins`. `xtask` снимает обёртку, профильные переменные и сам флаг
-для обеих вложенных сборок; внешний тестовый бинарь при этом измеряется.
+profiler_builtins`. Общий хелпер `ornis_gpu_abi::coverage` снимает обёртку,
+профильные переменные, `CARGO_ENCODED_RUSTFLAGS` и сам флаг; его зовут все
+места, где рождается вложенная wasm32-сборка — `xtask` (обе сборки шейдера),
+`ornis-wasm2gpu-testkit::compile_wasm`, `abi_parity` и тесты `llvm2gpu`.
+Внешний тестовый бинарь при этом измеряется.
 
 Флаг обязан быть в глобальном `RUSTFLAGS`, а не в
 `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`: cargo применяет
@@ -888,8 +891,6 @@ test экспортирует `RUSTFLAGS=-C link-arg=-fuse-ld=mold` — с targe
 оптимизации; `xtask` предупреждает, если такая переменная задана. Для
 host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` при
 `--target` не применяется, так что они не затронуты. Заданный `RUSTFLAGS`
-перекрывает и rustflags из `.cargo/config*.toml` (`build.rustflags`,
-`target.<triple>.rustflags`) — они тоже не дойдут до сборки замыкания. Заданный `RUSTFLAGS`
 перекрывает и rustflags из `.cargo/config*.toml` (`build.rustflags`,
 `target.<triple>.rustflags`) — они тоже не дойдут до сборки замыкания.
 
@@ -927,7 +928,7 @@ host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` 
 
 | Крейт | Что проверено |
 | --- | --- |
-| `ornis-gpu-wave` (воркспейс, фикстура) | обычные `pub fn` без `#[inline]`: `smoothstep`, `wave` (зовёт `smoothstep` через ту же границу), `weighted_sum` (настоящий `loop` в WGSL: число итераций приходит из uniform, поэтому цикл не разворачивается) |
+| `ornis-gpu-wave` (воркспейс, фикстура) | обычные `pub fn` без `#[inline]`: `smoothstep`, `wave` (зовёт `smoothstep` через ту же границу), `weighted_sum` (число итераций приходит из uniform, поэтому цикл остаётся `loop`; rustc всё равно частично разворачивает его ×4 — пролог `n < 4`, тело по 4 итерации и остаток, — и паритетный гейт гоняет `n = 0, 3, 4, 7`, покрывая все три ветки) |
 | `libm` 0.2 (crates.io) | `floorf` (битовые операции + таблица + пятиплечий `phi`), `copysignf`, `fabsf`, `fdimf`, `fmaxf`, `fminf`, `truncf`, `ceilf`, `roundf`, `logf` |
 | `micromath` 2 (crates.io, ручная проверка) | `abs`, `sqrt`, `sin`, `cos`, `floor`, `ceil`, `round`, `fract`, `signum` |
 

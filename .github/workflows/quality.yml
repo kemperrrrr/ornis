@@ -297,8 +297,9 @@ jobs:
       ORNIS_REQUIRE_GPU: "1"
       # The cross-crate shader tests compile a kernel for wasm32, and this
       # shard installs the target below. A missing target is a broken
-      # environment here, not a reason to skip (Coverage Nightly, which does
-      # not set this, skips instead).
+      # environment here, not a reason to skip. Coverage Nightly does not set
+      # this flag, but it sets ORNIS_REQUIRE_GPU, which implies the same
+      # requirement — and it installs the target too.
       ORNIS_REQUIRE_WASM: "1"
       # `init_script_is_valid_javascript` runs `node --check`. Hosted
       # runners already ship Node; this latch fails the shard if node
