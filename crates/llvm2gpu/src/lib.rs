@@ -70,6 +70,7 @@
 
 #![warn(missing_docs)]
 
+mod closure;
 mod emit;
 mod error;
 mod inline;
@@ -79,6 +80,7 @@ mod parse;
 mod site;
 mod symbol;
 
+pub use closure::needs_dependency_closure;
 pub use emit::Translated;
 pub use error::TranslateError;
 pub use meta::{
@@ -145,8 +147,8 @@ pub fn translate_with_meta_and_sampling(
     llvm_ir: &str,
     sampling: TextureSampling,
 ) -> Result<Translated, TranslateError> {
-    translate_module(
-        llvm_ir,
+    closure::translate(
+        closure::from_single(llvm_ir, Workgroup::PerEntry)?,
         None,
         sampling,
         Workgroup::PerEntry,
@@ -166,8 +168,8 @@ pub fn translate_entry_with_sampling(
     entry: &str,
     sampling: TextureSampling,
 ) -> Result<Translated, TranslateError> {
-    translate_module(
-        llvm_ir,
+    closure::translate(
+        closure::from_single(llvm_ir, Workgroup::PerEntry)?,
         Some(entry),
         sampling,
         Workgroup::PerEntry,
@@ -204,8 +206,8 @@ pub fn translate_modules_with_meta_and_sampling(
     if let [only] = modules {
         return translate_with_meta_and_sampling(only, sampling);
     }
-    translate_funcs(
-        merge_modules(modules)?,
+    closure::translate(
+        closure::merge(modules)?,
         None,
         sampling,
         Workgroup::PerEntry,
@@ -228,185 +230,13 @@ pub fn translate_modules_entry_with_sampling(
     if let [only] = modules {
         return translate_entry_with_sampling(only, entry, sampling);
     }
-    translate_funcs(
-        merge_modules(modules)?,
+    closure::translate(
+        closure::merge(modules)?,
         Some(entry),
         sampling,
         Workgroup::PerEntry,
         Tables::FromMeta,
     )
-}
-
-/// Everything the parser and the metadata reader produced for a closure.
-///
-/// A single-module call fills it from one text; a linked closure merges one
-/// entry per crate.
-struct ClosedModule {
-    /// Functions that parsed, entries and helpers alike.
-    funcs: Vec<parse::LlvmFunc>,
-    /// Names of the stage entries the caller's own module declares.
-    ///
-    /// `--entry all` means "every entry of this shader", not "every entry of
-    /// every crate linked into it": a dependency may have an entry of its own
-    /// (the quad vertex stage is a `no_std` crate's `#[gpu_entry]`), and
-    /// emitting it into another pass's module would add a function nobody
-    /// asked for.
-    entries: Vec<String>,
-    /// Helpers the per-module parse rejected, with the reason a call names.
-    skipped: Vec<(String, String)>,
-    /// `noreturn` declarations of every crate (each has its own panic shims).
-    noreturn: Vec<String>,
-    /// The `#[gpu_entry]` records of every crate.
-    meta: Vec<meta::ShaderMeta>,
-}
-
-/// Parse every module of a closure and merge the definitions into one set.
-///
-/// `modules[0]` is the shader crate itself, and its stage entries are the ones
-/// an "every entry" translation emits. A name two modules define is kept once
-/// when both bodies are the same — the `linkonce_odr` generic instantiation
-/// `llvm-link` would fold, or a crate's own helper a shader crate re-exported —
-/// and rejected otherwise, because picking one silently would translate a
-/// different program than the linker would.
-fn merge_modules(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
-    let mut closure = ClosedModule {
-        funcs: Vec::new(),
-        entries: Vec::new(),
-        skipped: Vec::new(),
-        noreturn: Vec::new(),
-        meta: Vec::new(),
-    };
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (index, text) in modules.iter().enumerate() {
-        let parsed = parse::parse_module(text)?;
-        closure.meta.extend(meta::extract(text)?);
-        closure.skipped.extend(parsed.skipped);
-        closure.noreturn.extend(parsed.noreturn);
-        if index == 0 {
-            closure.entries = parsed
-                .funcs
-                .iter()
-                .filter(|func| parse::is_entry(&func.name))
-                .map(|func| func.name.clone())
-                .collect();
-        }
-        for func in parsed.funcs {
-            match seen.get(&func.name) {
-                Some(&seen_at) => {
-                    if !same_definition(&closure.funcs[seen_at], &func) {
-                        return Err(TranslateError::UnsupportedType(format!(
-                            "`{}` is defined in two linked modules with different bodies; the \
-                             closure is not consistent, so no one body can be translated",
-                            func.name
-                        )));
-                    }
-                }
-                None => {
-                    seen.insert(func.name.clone(), closure.funcs.len());
-                    closure.funcs.push(func);
-                }
-            }
-        }
-    }
-    Ok(closure)
-}
-
-/// Whether two modules define `name` with the same signature and body.
-fn same_definition(left: &parse::LlvmFunc, right: &parse::LlvmFunc) -> bool {
-    left.ret_ty == right.ret_ty && left.params == right.params && left.blocks == right.blocks
-}
-
-/// Translate every entry, or only `entry` when one is named.
-///
-/// `workgroup` is [`Workgroup::PerEntry`] for a kernel built with
-/// `#[gpu_entry]`, whose metadata carries the size, and a fixed size for the
-/// hand-written IR of the tests, which has no metadata to read it from.
-fn translate_module(
-    llvm_ir: &str,
-    only: Option<&str>,
-    sampling: TextureSampling,
-    workgroup: Workgroup,
-    tables: Tables<'_>,
-) -> Result<Translated, TranslateError> {
-    // Every define is parsed: a kernel may call a function of its own crate,
-    // and those helpers are lowered into the same module. A helper whose
-    // signature carries a pointer is inlined first — WGSL has no pointer
-    // parameters — so its body is lowered where the pointer's base is known.
-    let parsed = parse::parse_module(llvm_ir)?;
-    let metas = match workgroup {
-        Workgroup::PerEntry => meta::extract(llvm_ir)?,
-        Workgroup::Fixed(_) => Vec::new(),
-    };
-    let entries = parsed
-        .funcs
-        .iter()
-        .filter(|func| parse::is_entry(&func.name))
-        .map(|func| func.name.clone())
-        .collect();
-    translate_funcs(
-        ClosedModule {
-            funcs: parsed.funcs,
-            entries,
-            skipped: parsed.skipped,
-            noreturn: parsed.noreturn,
-            meta: metas,
-        },
-        only,
-        sampling,
-        workgroup,
-        tables,
-    )
-}
-
-/// Lower the closure's functions and emit the module.
-fn translate_funcs(
-    closure: ClosedModule,
-    only: Option<&str>,
-    sampling: TextureSampling,
-    workgroup: Workgroup,
-    tables: Tables<'_>,
-) -> Result<Translated, TranslateError> {
-    let struct_vecs: Vec<Vec<u8>> = match tables {
-        Tables::FromMeta => merge_tables(&closure.meta)?,
-        Tables::Explicit(structs) => structs.iter().map(|tags| tags.to_vec()).collect(),
-    };
-    let structs: Vec<&[u8]> = struct_vecs.iter().map(Vec::as_slice).collect();
-    let module = inline::inline_pointer_calls(closure.funcs)?;
-    let funcs: Vec<&parse::LlvmFunc> = match only {
-        Some(entry) => vec![
-            module
-                .iter()
-                .find(|func| func.name == entry)
-                .ok_or_else(TranslateError::unsupported)?,
-        ],
-        None => closure
-            .entries
-            .iter()
-            .filter_map(|entry| module.iter().find(|func| func.name == *entry))
-            .collect(),
-    };
-    if funcs.is_empty() {
-        return Err(TranslateError::unsupported());
-    }
-    let mut lowering = lower::Lowering::new(&structs, sampling);
-    lowering.reserve_skipped(closure.skipped);
-    lowering.reserve_noreturn(closure.noreturn);
-    lowering.reserve_diverging(&module);
-    lowering.reserve_definitions(&module);
-    lowering.reserve_barriers(&module);
-    lowering.add_helpers(&module, &funcs)?;
-    for func in &funcs {
-        let size = match workgroup {
-            Workgroup::PerEntry => closure
-                .meta
-                .iter()
-                .find(|meta| meta.entry == func.name)
-                .map_or(ornis_gpu_abi::symbols::CS_WORKGROUP, |meta| meta.workgroup),
-            Workgroup::Fixed(size) => size,
-        };
-        lowering.push(func, size)?;
-    }
-    emit::emit(&lowering.finish())
 }
 
 /// Where the uniform-struct table comes from.
@@ -512,71 +342,13 @@ pub fn translate_types_modules_and_workgroup(
     if let [only] = modules {
         return translate_with_types_and_workgroup(only, structs, workgroup);
     }
-    translate_funcs(
-        merge_modules(modules)?,
+    closure::translate(
+        closure::merge(modules)?,
         None,
         TextureSampling::SingleSample,
         Workgroup::Fixed(workgroup),
         Tables::Explicit(structs),
     )
-}
-
-/// Whether `llvm_ir` calls a function the module does not define.
-///
-/// A `declare` that some `define` does not satisfy is a call into another
-/// crate: rustc emits the callee there and expects the linker to bring the body
-/// in. `xtask build-shaders` uses this to skip the dependency-closure build for
-/// the many shaders that only call `ornis_gpu` imports — those translate from
-/// their own module alone, exactly as before.
-///
-/// Intrinsics (`llvm.*`) and the `ornis_gpu` ABI imports are declared and never
-/// defined, and the translator lowers them itself, so a module that calls only
-/// those answers `false`.
-#[must_use]
-pub fn needs_dependency_closure(llvm_ir: &str) -> bool {
-    let Ok(parsed) = parse::parse_module(llvm_ir) else {
-        // A module that does not parse is reported by the translator itself;
-        // asking for the closure here would only move the error.
-        return false;
-    };
-    let defined: std::collections::HashSet<&str> =
-        parsed.funcs.iter().map(|func| func.name.as_str()).collect();
-    declared_calls(llvm_ir)
-        .into_iter()
-        .any(|callee| !defined.contains(callee) && !is_boundary_symbol(callee))
-}
-
-/// Every `@callee` a `call` in `llvm_ir` names.
-fn declared_calls(llvm_ir: &str) -> Vec<&str> {
-    llvm_ir
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let at = line.find("call ")?;
-            let rest = &line[at..];
-            let name = rest.find('@')?;
-            let rest = &rest[name + 1..];
-            Some(rest.split('(').next()?.trim().trim_matches('"'))
-        })
-        .collect()
-}
-
-/// Whether `callee` is lowered by the translator rather than linked in.
-///
-/// Two kinds of declaration never get a definition in any module and are not a
-/// cross-crate call:
-///
-/// * the `llvm.*` intrinsics, which the translator turns into WGSL builtins;
-/// * the `ornis_gpu` ABI, which the SDK wrappers call. Those wrappers are
-///   `#[inline(always)]` and vanish into the caller, and the declarations they
-///   leave behind carry the SDK crate in their mangled name.
-///
-/// Everything else the module does not define is another crate's function: its
-/// body is in that crate's module.
-fn is_boundary_symbol(callee: &str) -> bool {
-    callee.starts_with("llvm.")
-        || callee.contains("ornis_gpu_shader")
-        || callee.contains("ornis_gpu_abi")
 }
 
 /// Translate with uniform metadata and an explicit `@workgroup_size(x,y,z)`.
@@ -592,11 +364,12 @@ pub fn translate_with_types_and_workgroup(
     structs: &[&[u8]],
     workgroup: [u32; 3],
 ) -> Result<Translated, TranslateError> {
-    translate_module(
-        llvm_ir,
+    let workgroup = Workgroup::Fixed(workgroup);
+    closure::translate(
+        closure::from_single(llvm_ir, workgroup)?,
         None,
         TextureSampling::SingleSample,
-        Workgroup::Fixed(workgroup),
+        workgroup,
         Tables::Explicit(structs),
     )
 }

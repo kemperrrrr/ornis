@@ -1,0 +1,244 @@
+//! Linking a shader crate's dependency closure into one LLVM module.
+//!
+//! A kernel that calls a non-`#[inline]` function of another crate gets an
+//! external `declare` in the caller's IR; the body lives in the dependency's
+//! module, and only linking the whole closure (or `-C lto`) puts both in one
+//! place. This module is the translator's half of that link: it merges the
+//! per-crate modules the way `llvm-link` merges them, and answers whether a
+//! module needs the closure at all.
+//!
+//! The merge is order-independent. Two modules that define one symbol keep it
+//! once when the bodies agree and are rejected when they do not, so a collision
+//! can never silently pick one body; the surviving function order is the order
+//! the caller passes the modules in, which `xtask` sorts by crate name so a
+//! parallel build cannot reorder the emitted WGSL.
+
+use crate::emit::{self, Translated};
+use crate::error::TranslateError;
+use crate::meta;
+use crate::parse;
+use crate::parse::LlvmFunc;
+use crate::{Tables, TextureSampling, Workgroup, inline, lower, merge_tables};
+
+/// Everything the parser and the metadata reader produced for a closure.
+///
+/// A single-module call fills it from one text; a linked closure merges one
+/// entry per crate.
+pub(crate) struct ClosedModule {
+    /// Functions that parsed, entries and helpers alike.
+    pub(crate) funcs: Vec<LlvmFunc>,
+    /// Names of the stage entries the caller's own module declares.
+    ///
+    /// `--entry all` means "every entry of this shader", not "every entry of
+    /// every crate linked into it": a dependency may have an entry of its own
+    /// (the quad vertex stage is a `no_std` crate's `#[gpu_entry]`), and
+    /// emitting it into another pass's module would add a function nobody
+    /// asked for.
+    entries: Vec<String>,
+    /// Helpers the per-module parse rejected, with the reason a call names.
+    skipped: Vec<(String, String)>,
+    /// `noreturn` declarations of every crate (each has its own panic shims).
+    noreturn: Vec<String>,
+    /// The `#[gpu_entry]` records of every crate.
+    meta: Vec<meta::ShaderMeta>,
+}
+
+/// Parse one module: the shader crate's own IR, translated on its own.
+pub(crate) fn from_single(
+    llvm_ir: &str,
+    workgroup: Workgroup,
+) -> Result<ClosedModule, TranslateError> {
+    // Every define is parsed: a kernel may call a function of its own crate,
+    // and those helpers are lowered into the same module. A helper whose
+    // signature carries a pointer is inlined first — WGSL has no pointer
+    // parameters — so its body is lowered where the pointer's base is known.
+    let parsed = parse::parse_module(llvm_ir)?;
+    let meta = match workgroup {
+        Workgroup::PerEntry => meta::extract(llvm_ir)?,
+        Workgroup::Fixed(_) => Vec::new(),
+    };
+    let entries = entry_names(&parsed.funcs);
+    Ok(ClosedModule {
+        funcs: parsed.funcs,
+        entries,
+        skipped: parsed.skipped,
+        noreturn: parsed.noreturn,
+        meta,
+    })
+}
+
+/// Parse every module of a closure and merge the definitions into one set.
+///
+/// `modules[0]` is the shader crate itself, and its stage entries are the ones
+/// an "every entry" translation emits. A name two modules define is kept once
+/// when both bodies are the same — the `linkonce_odr` generic instantiation
+/// `llvm-link` would fold, or a crate's own helper a shader crate re-exported —
+/// and rejected otherwise, because picking one silently would translate a
+/// different program than the linker would.
+pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
+    let mut closure = ClosedModule {
+        funcs: Vec::new(),
+        entries: Vec::new(),
+        skipped: Vec::new(),
+        noreturn: Vec::new(),
+        meta: Vec::new(),
+    };
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (index, text) in modules.iter().enumerate() {
+        let parsed = parse::parse_module(text)?;
+        closure.meta.extend(meta::extract(text)?);
+        closure.skipped.extend(parsed.skipped);
+        closure.noreturn.extend(parsed.noreturn);
+        if index == 0 {
+            closure.entries = entry_names(&parsed.funcs);
+        }
+        for func in parsed.funcs {
+            match seen.get(&func.name) {
+                Some(&seen_at) => {
+                    if !same_definition(&closure.funcs[seen_at], &func) {
+                        return Err(TranslateError::UnsupportedType(format!(
+                            "`{}` is defined in two linked modules with different bodies; the \
+                             closure is not consistent, so no one body can be translated",
+                            func.name
+                        )));
+                    }
+                }
+                None => {
+                    seen.insert(func.name.clone(), closure.funcs.len());
+                    closure.funcs.push(func);
+                }
+            }
+        }
+    }
+    // The order the modules arrive in is the order cargo finished building
+    // them, which a parallel build does not keep stable between machines. The
+    // emitted WGSL follows the function order, so it is sorted by name here:
+    // one input set must translate to one text, whoever built it.
+    closure
+        .funcs
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(closure)
+}
+
+/// The stage entries of one module, in declaration order.
+fn entry_names(funcs: &[LlvmFunc]) -> Vec<String> {
+    funcs
+        .iter()
+        .filter(|func| parse::is_entry(&func.name))
+        .map(|func| func.name.clone())
+        .collect()
+}
+
+/// Whether two modules define `name` with the same signature and body.
+fn same_definition(left: &LlvmFunc, right: &LlvmFunc) -> bool {
+    left.ret_ty == right.ret_ty && left.params == right.params && left.blocks == right.blocks
+}
+
+/// Lower a closure's functions and emit its module.
+pub(crate) fn translate(
+    closure: ClosedModule,
+    only: Option<&str>,
+    sampling: TextureSampling,
+    workgroup: Workgroup,
+    tables: Tables<'_>,
+) -> Result<Translated, TranslateError> {
+    let struct_vecs: Vec<Vec<u8>> = match tables {
+        Tables::FromMeta => merge_tables(&closure.meta)?,
+        Tables::Explicit(structs) => structs.iter().map(|tags| tags.to_vec()).collect(),
+    };
+    let structs: Vec<&[u8]> = struct_vecs.iter().map(Vec::as_slice).collect();
+    let module = inline::inline_pointer_calls(closure.funcs)?;
+    let funcs: Vec<&LlvmFunc> = match only {
+        Some(entry) => vec![
+            module
+                .iter()
+                .find(|func| func.name == entry)
+                .ok_or_else(TranslateError::unsupported)?,
+        ],
+        None => closure
+            .entries
+            .iter()
+            .filter_map(|entry| module.iter().find(|func| func.name == *entry))
+            .collect(),
+    };
+    if funcs.is_empty() {
+        return Err(TranslateError::unsupported());
+    }
+    let mut lowering = lower::Lowering::new(&structs, sampling);
+    lowering.reserve_skipped(closure.skipped);
+    lowering.reserve_noreturn(closure.noreturn);
+    lowering.reserve_diverging(&module);
+    lowering.reserve_definitions(&module);
+    lowering.reserve_barriers(&module);
+    lowering.add_helpers(&module, &funcs)?;
+    for func in &funcs {
+        let size = match workgroup {
+            Workgroup::PerEntry => closure
+                .meta
+                .iter()
+                .find(|meta| meta.entry == func.name)
+                .map_or(ornis_gpu_abi::symbols::CS_WORKGROUP, |meta| meta.workgroup),
+            Workgroup::Fixed(size) => size,
+        };
+        lowering.push(func, size)?;
+    }
+    emit::emit(&lowering.finish())
+}
+
+/// Whether `llvm_ir` calls a function the module does not define.
+///
+/// A `declare` that some `define` does not satisfy is a call into another
+/// crate: rustc emits the callee there and expects the linker to bring the body
+/// in. `xtask build-shaders` uses this to skip the dependency-closure build for
+/// the many shaders that only call `ornis_gpu` imports — those translate from
+/// their own module alone, exactly as before.
+///
+/// Intrinsics (`llvm.*`) and the `ornis_gpu` ABI imports are declared and never
+/// defined, and the translator lowers them itself, so a module that calls only
+/// those answers `false`.
+#[must_use]
+pub fn needs_dependency_closure(llvm_ir: &str) -> bool {
+    let Ok(parsed) = parse::parse_module(llvm_ir) else {
+        // A module that does not parse is reported by the translator itself;
+        // asking for the closure here would only move the error.
+        return false;
+    };
+    let defined: std::collections::HashSet<&str> =
+        parsed.funcs.iter().map(|func| func.name.as_str()).collect();
+    declared_calls(llvm_ir)
+        .into_iter()
+        .any(|callee| !defined.contains(callee) && !is_boundary_symbol(callee))
+}
+
+/// Every `@callee` a `call` in `llvm_ir` names.
+fn declared_calls(llvm_ir: &str) -> Vec<&str> {
+    llvm_ir
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let at = line.find("call ")?;
+            let rest = &line[at..];
+            let name = rest.find('@')?;
+            let rest = &rest[name + 1..];
+            Some(rest.split('(').next()?.trim().trim_matches('"'))
+        })
+        .collect()
+}
+
+/// Whether `callee` is lowered by the translator rather than linked in.
+///
+/// Two kinds of declaration never get a definition in any module and are not a
+/// cross-crate call:
+///
+/// * the `llvm.*` intrinsics, which the translator turns into WGSL builtins;
+/// * the `ornis_gpu` ABI, which the SDK wrappers call. Those wrappers are
+///   `#[inline(always)]` and vanish into the caller, and the declarations they
+///   leave behind carry the SDK crate in their mangled name.
+///
+/// Everything else the module does not define is another crate's function: its
+/// body is in that crate's module.
+fn is_boundary_symbol(callee: &str) -> bool {
+    callee.starts_with("llvm.")
+        || callee.contains("ornis_gpu_shader")
+        || callee.contains("ornis_gpu_abi")
+}

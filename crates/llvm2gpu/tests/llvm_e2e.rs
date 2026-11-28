@@ -3772,11 +3772,15 @@ fn compile_dependency_modules(root: &std::path::Path, package: &str) -> Vec<Stri
         .args(["build", "-p", package, "--target", "wasm32-unknown-unknown"])
         .arg("--release")
         .args(["--message-format=json"])
+        // sccache answers a cached compilation without writing the `.ll` the
+        // closure needs, and the CI test shard sets RUSTC_WRAPPER=sccache.
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("SCCACHE_GHA_ENABLED")
         .output()
         .expect("cargo build for the closure");
     assert!(output.status.success(), "cargo build for {package} failed");
     let wanted = package.replace('-', "_");
-    let mut modules = Vec::new();
+    let mut modules: Vec<(String, String)> = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -3798,9 +3802,9 @@ fn compile_dependency_modules(root: &std::path::Path, package: &str) -> Vec<Stri
             continue;
         };
         for filename in filenames.iter().filter_map(|name| name.as_str()) {
-            if !filename.contains("/target/wasm32-unknown-unknown/")
-                || !filename.ends_with(".rmeta")
-            {
+            // A `.rmeta` has a `.ll` of the same stem next to it; a host
+            // build (proc-macro dependencies) carries the same kind and none.
+            if !filename.ends_with(".rmeta") {
                 continue;
             }
             let Some(stem) = filename
@@ -3821,10 +3825,14 @@ fn compile_dependency_modules(root: &std::path::Path, package: &str) -> Vec<Stri
             if let Ok(text) = std::fs::read_to_string(&ir)
                 && text.contains("\ndefine ")
             {
-                modules.push(text);
+                modules.push((name.to_string(), text));
             }
         }
     }
+    // Left in cargo's report order on purpose: the translator sorts the merged
+    // functions itself, and `the_linked_wgsl_does_not_depend_on_module_order`
+    // is what proves the artifact does not inherit the build's ordering.
+    let modules: Vec<String> = modules.into_iter().map(|(_, text)| text).collect();
     assert!(
         !modules.is_empty(),
         "the closure of {package} reported no dependency module; the fixture no longer \
@@ -4129,4 +4137,57 @@ fn run_cross_crate_kernel(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str
         .take(RECORDS)
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
+}
+
+/// A closure's WGSL must not depend on the order its modules arrive in.
+///
+/// `xtask build-shaders` collects the per-crate IR from cargo's artifact list,
+/// and cargo reports artifacts in build-completion order — which a parallel
+/// build does not keep stable between machines. The checked-in artifact drifted
+/// for exactly that reason, so the merge sorts its functions by name and this
+/// test pins it with three hand-written modules: the root defines the entry and
+/// each dependency owns one helper, so only their order varies.
+#[test]
+fn the_linked_wgsl_does_not_depend_on_module_order() {
+    let root = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @ornis_alpha(float)
+declare float @ornis_beta(float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = call float @ornis_alpha(float 1.000000e+00)
+  %b = call float @ornis_beta(float %a)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %b)
+  ret void
+}
+"#;
+    let alpha = r#"
+define dso_local float @ornis_alpha(float %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+"#;
+    let beta = r#"
+define dso_local float @ornis_beta(float %x) {
+start:
+  %r = fadd float %x, 1.000000e+00
+  ret float %r
+}
+"#;
+    let forward = ornis_llvm2gpu::translate_modules_with_meta_and_sampling(
+        &[root, alpha, beta],
+        Default::default(),
+    )
+    .expect("the closure translates");
+    let swapped = ornis_llvm2gpu::translate_modules_with_meta_and_sampling(
+        &[root, beta, alpha],
+        Default::default(),
+    )
+    .expect("the swapped closure translates");
+    assert_eq!(
+        forward.wgsl, swapped.wgsl,
+        "swapping two dependency modules changed the emitted WGSL"
+    );
+    assert_eq!(forward.entries, swapped.entries);
 }
