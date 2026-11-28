@@ -3699,3 +3699,434 @@ done:
         "the message must quote the instruction: {message}"
     );
 }
+
+/// IR of the cross-crate fixture with a symbol two modules define differently.
+///
+/// The closure merge must reject that, because picking one body would translate
+/// a different program than the linker would — a silent substitution.
+const CONFLICTING_CLOSURE: (&str, &str) = (
+    r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local noundef float @ornis_conflict(float noundef %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+define dso_local void @cs_main(i32 noundef %id) {
+start:
+  %v = call float @ornis_conflict(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#,
+    r#"
+define dso_local noundef float @ornis_conflict(float noundef %x) {
+start:
+  %r = fmul float %x, 3.000000e+00
+  ret float %r
+}
+"#,
+);
+
+/// Compile a whole dependency closure of `package` the way `build-shaders`
+/// does: the crate's own IR plus one module per dependency crate.
+///
+/// Returns `None` when the wasm32 target is missing, like the other compile
+/// helpers of this file.
+fn compile_closure_modules(package: &str) -> Option<Vec<String>> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root");
+    let ll = std::env::temp_dir().join(format!(
+        "llvm2gpu-closure-{package}-{}.ll",
+        std::process::id()
+    ));
+    let ll = unique_ir_path(&ll);
+    cargo_rustc_llvm_ir(root, package, &ll);
+    if !ll.exists() {
+        eprintln!("SKIPPED (wasm32 target missing)");
+        return None;
+    }
+    let own = std::fs::read_to_string(&ll).expect("read the shader crate IR");
+    let _ = std::fs::remove_file(&ll);
+    let mut modules = vec![own];
+    modules.extend(compile_dependency_modules(root, package));
+    Some(modules)
+}
+
+/// One IR text per dependency crate of `package`, asked of cargo directly.
+///
+/// This mirrors `xtask`'s closure build: a target-scoped `--emit=llvm-ir` makes
+/// every wasm32 library of the closure write its IR next to its `.rlib`, which
+/// is what puts a non-`#[inline]` callee and its caller in one place.
+fn compile_dependency_modules(root: &std::path::Path, package: &str) -> Vec<String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .env(
+            "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS",
+            "--emit=llvm-ir",
+        )
+        .args(["build", "-p", package, "--target", "wasm32-unknown-unknown"])
+        .arg("--release")
+        .args(["--message-format=json"])
+        .output()
+        .expect("cargo build for the closure");
+    assert!(output.status.success(), "cargo build for {package} failed");
+    let wanted = package.replace('-', "_");
+    let mut modules = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message.get("reason").and_then(|reason| reason.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        let Some(name) = message
+            .get("target")
+            .and_then(|target| target.get("name"))
+            .and_then(|name| name.as_str())
+        else {
+            continue;
+        };
+        if name == wanted {
+            continue;
+        }
+        let Some(filenames) = message.get("filenames").and_then(|f| f.as_array()) else {
+            continue;
+        };
+        for filename in filenames.iter().filter_map(|name| name.as_str()) {
+            if !filename.contains("/target/wasm32-unknown-unknown/")
+                || !filename.ends_with(".rmeta")
+            {
+                continue;
+            }
+            let Some(stem) = filename
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_prefix("lib"))
+                .and_then(|name| name.strip_suffix(".rmeta"))
+            else {
+                continue;
+            };
+            let Some(dir) = PathBuf::from(filename)
+                .parent()
+                .map(std::path::Path::to_path_buf)
+            else {
+                continue;
+            };
+            let ir = dir.join(format!("{stem}.ll"));
+            if let Ok(text) = std::fs::read_to_string(&ir)
+                && text.contains("\ndefine ")
+            {
+                modules.push(text);
+            }
+        }
+    }
+    assert!(
+        !modules.is_empty(),
+        "the closure of {package} reported no dependency module; the fixture no longer \
+         proves a cross-crate call"
+    );
+    modules
+}
+
+/// The checked-in WGSL of the cross-crate fixture, regenerated here.
+///
+/// `xtask build-shaders --check` gates the same file in CI; comparing it here
+/// too means a translator change that broke cross-crate calls fails a unit test
+/// as well, not only the artifact stage.
+const CROSS_CRATE_ARTIFACT: &str =
+    include_str!("../../gpu-shaders-cross-crate/src/cross_crate_generated.wgsl");
+
+/// A shader whose calls cross a crate boundary must translate, and its WGSL
+/// must be the checked-in artifact.
+///
+/// Before the closure was linked, the first call to a non-`#[inline]` function
+/// of another crate was an external `declare` and the translator rejected the
+/// module. This test pins both halves: the calls lower, and the module is
+/// byte-for-byte what the fixture ships.
+#[test]
+fn a_shader_calling_another_crate_translates_to_the_artifact() {
+    let Some(modules) = compile_closure_modules("ornis-gpu-shaders-cross-crate") else {
+        return;
+    };
+    let refs: Vec<&str> = modules.iter().map(String::as_str).collect();
+    let translated =
+        ornis_llvm2gpu::translate_modules_with_meta_and_sampling(&refs, Default::default())
+            .expect("the linked closure translates");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert_eq!(
+        translated.wgsl, CROSS_CRATE_ARTIFACT,
+        "the cross-crate artifact drifted from a fresh build of the fixture"
+    );
+    // The bodies of the foreign functions are in the module: a `declare` left
+    // behind would have failed the translation, and a call to an import would
+    // not name the crate.
+    assert!(
+        translated.wgsl.contains("ornis_gpu_wave4wave"),
+        "the workspace crate's function must be lowered into the module:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("4libm4math5floor6floorf"),
+        "the crates.io crate's function must be lowered into the module:\n{}",
+        translated.wgsl
+    );
+    // naga has already validated the module in `emit`; a second WGSL parse makes
+    // the check explicit for a reader.
+    naga::front::wgsl::parse_str(&translated.wgsl).expect("the WGSL artifact parses");
+}
+
+/// Two modules defining one symbol differently is an error, not a coin flip.
+#[test]
+fn two_modules_defining_one_symbol_differently_are_rejected() {
+    let (first, second) = CONFLICTING_CLOSURE;
+    let error = ornis_llvm2gpu::translate_modules_with_meta_and_sampling(
+        &[first, second],
+        Default::default(),
+    )
+    .expect_err("a conflicting symbol cannot be translated");
+    let message = error.to_string();
+    assert!(message.contains("ornis_conflict"), "{message}");
+    assert!(
+        message.contains("different bodies"),
+        "the message must say why: {message}"
+    );
+}
+
+/// The same symbol defined the same way in two modules is folded, not rejected.
+///
+/// A generic instantiation two crates share is emitted in both modules; the
+/// linker folds such a `linkonce_odr` copy, and so does this merge.
+#[test]
+fn identical_definitions_in_two_modules_are_folded() {
+    let (first, _) = CONFLICTING_CLOSURE;
+    let translated = ornis_llvm2gpu::translate_modules_with_meta_and_sampling(
+        &[first, first],
+        Default::default(),
+    )
+    .expect("an identical duplicate is folded");
+    assert_eq!(translated.entries, ["cs_main"]);
+}
+
+/// One input record of the cross-crate fixture: `(x, y, z, phase)`.
+const CROSS_CRATE_INPUT: [[f32; 4]; 8] = [
+    [-0.75, 0.25, -0.5, 0.125],
+    [0.0, 0.5, 0.0, 0.0],
+    [0.5, -0.25, 0.75, -0.125],
+    [1.75, 1.5, -1.0, 0.25],
+    [-2.0, 0.0, 0.5, 0.5],
+    [0.125, 0.125, -0.125, -0.5],
+    [3.0, -1.5, 1.25, 0.0],
+    [-0.5, 2.0, -2.0, 0.75],
+];
+
+/// The uniform the parity gate binds: `(unused vec4, weight)`.
+const CROSS_CRATE_WEIGHT: f32 = 0.75;
+
+/// The cross-crate shader's result on the GPU equals the CPU evaluation of the
+/// same expression.
+///
+/// This is the parity gate the issue asks for: the *same* arithmetic, spelled
+/// once in `ornis_gpu_shaders_cross_crate::evaluate`, runs on the CPU through
+/// the workspace crate's plain `pub fn`s and `libm`, and on the GPU through the
+/// linked closure the translator lowered. A cross-crate call that lowered to
+/// something else — or to nothing, with a zero substituted — shows up here as a
+/// mismatch on at least one record.
+///
+/// `None` (a logged skip) when the wasm32 target or a GPU adapter is missing;
+/// the CI GPU shard sets `ORNIS_REQUIRE_GPU`, which turns a missing adapter into
+/// a failure.
+#[test]
+fn the_cross_crate_shader_matches_the_cpu_on_gpu() {
+    let Some(modules) = compile_closure_modules("ornis-gpu-shaders-cross-crate") else {
+        return;
+    };
+    let refs: Vec<&str> = modules.iter().map(String::as_str).collect();
+    let translated =
+        ornis_llvm2gpu::translate_modules_with_meta_and_sampling(&refs, Default::default())
+            .expect("the linked closure translates");
+    let Some((device, queue)) = device() else {
+        assert!(
+            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu device"
+        );
+        eprintln!("SKIPPED (no wgpu device)");
+        return;
+    };
+    let actual = run_cross_crate_kernel(&device, &queue, &translated.wgsl);
+    assert_eq!(
+        actual.len(),
+        CROSS_CRATE_INPUT.len(),
+        "the kernel must write one word per record"
+    );
+    for (index, (got, record)) in actual.iter().zip(CROSS_CRATE_INPUT.iter()).enumerate() {
+        let [x, y, z, phase] = *record;
+        let expected = ornis_gpu_shaders_cross_crate::evaluate(x, y, z, phase, CROSS_CRATE_WEIGHT);
+        assert!(
+            (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
+            "record {index} ({record:?}): gpu {got}, cpu {expected}"
+        );
+    }
+}
+
+/// `f32` words in one cross-crate input record: `(x, y, z, phase)`.
+const CROSS_CRATE_RECORD_WORDS: usize = 4;
+/// The uniform block: a `vec4<f32>` and the weight at its 16-byte boundary.
+const CROSS_CRATE_UNIFORM_BYTES: u64 = 32;
+/// `f32` slots in that block; the weight is the first scalar after the vector.
+const CROSS_CRATE_UNIFORM_SLOTS: usize = 8;
+/// Index of the weight slot in the block above.
+const CROSS_CRATE_WEIGHT_SLOT: usize = 4;
+/// Bytes one `f32` occupies in a buffer.
+const WORD_BYTES: usize = 4;
+
+/// A `(group, binding)` storage buffer description for the parity kernel.
+fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// A buffer the parity kernel binds, written once before the dispatch.
+fn filled_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Write `contents` into `buffer` before the dispatch.
+fn upload(queue: &wgpu::Queue, buffer: &wgpu::Buffer, contents: &[u8]) {
+    queue.write_buffer(buffer, 0, contents);
+}
+
+/// Bindings the cross-crate parity kernel expects: a uniform and two storage
+/// buffers, which the scalar `run_compute_with_input` harness does not cover.
+fn run_cross_crate_kernel(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str) -> Vec<f32> {
+    const RECORDS: usize = CROSS_CRATE_INPUT.len();
+    let bytes = (RECORDS * CROSS_CRATE_RECORD_WORDS * WORD_BYTES) as u64;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("cross-crate"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("cross-crate layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            storage_entry(1, true),
+            storage_entry(2, false),
+        ],
+    });
+    // The uniform is `vec4<f32>` then `f32` at 16 bytes, std140.
+    let mut uniform = [0f32; CROSS_CRATE_UNIFORM_SLOTS];
+    uniform[CROSS_CRATE_WEIGHT_SLOT] = CROSS_CRATE_WEIGHT;
+    let uniform_bytes: Vec<u8> = uniform.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let uniform_buffer = filled_buffer(
+        device,
+        "cross-crate uniform",
+        CROSS_CRATE_UNIFORM_BYTES,
+        wgpu::BufferUsages::UNIFORM,
+    );
+    upload(queue, &uniform_buffer, &uniform_bytes);
+    let input_bytes: Vec<u8> = CROSS_CRATE_INPUT
+        .iter()
+        .flatten()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let input_buffer = filled_buffer(
+        device,
+        "cross-crate input",
+        bytes,
+        wgpu::BufferUsages::STORAGE,
+    );
+    upload(queue, &input_buffer, &input_bytes);
+    let output_buffer = filled_buffer(
+        device,
+        "cross-crate output",
+        bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    upload(queue, &output_buffer, &vec![0u8; bytes as usize]);
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("cross-crate bg"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: input_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: output_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("cross-crate pl"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("cross-crate pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("cs_main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cross-crate readback"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("cross-crate pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output_buffer, 0, &readback, 0, bytes);
+    queue.submit([encoder.finish()]);
+    map_bytes(device, &readback)
+        .chunks_exact(WORD_BYTES)
+        .take(RECORDS)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}

@@ -3000,6 +3000,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-shaders-cross-crate"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "ornis-gpu-shader",
+ "ornis-gpu-wave",
+]
+
+[[package]]
 name = "ornis-gpu-si"
 version = "0.1.0"
 dependencies = [
@@ -3022,6 +3031,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-wave"
+version = "0.1.0"
+
+[[package]]
 name = "ornis-input"
 version = "0.1.0"
 
@@ -3032,7 +3045,9 @@ dependencies = [
  "naga",
  "ornis-gpu-abi",
  "ornis-gpu-shader",
+ "ornis-gpu-shaders-cross-crate",
  "pollster",
+ "serde_json",
  "wgpu",
 ]
 

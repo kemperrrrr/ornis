@@ -1,0 +1,22 @@
+[package]
+name = "ornis-gpu-shaders-cross-crate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shader kernel that calls ordinary (non-inline) functions of a workspace crate and of a no_std crate from crates.io"
+
+[dependencies]
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+# An ordinary workspace crate whose functions are not `#[inline]`: the kernel
+# can only call them once the closure is linked into one module.
+ornis-gpu-wave = { path = "../gpu-wave", version = "0.1.0" }
+# A third-party `no_std` crate from crates.io, used exactly as any kernel would.
+libm = "0.2"
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true
