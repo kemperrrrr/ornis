@@ -869,6 +869,13 @@ cs_main, block body: %r = frem float 1.0, 3.0`). Место пишут и пар
 `translate_types_modules_and_workgroup` делает то же для кернела без
 `#[gpu_entry]`-метаданных.
 
+Вложенная wasm32-сборка идёт **без покрытия**: `cargo llvm-cov` инструментирует
+не только через `RUSTFLAGS`, но и через собственный `RUSTC_WRAPPER` и
+`__CARGO_LLVM_COV_*`, а у wasm32 нет `profiler_builtins` — с
+`-C instrument-coverage` сборка падает с `can't find crate for
+profiler_builtins`. `xtask` снимает обёртку, профильные переменные и сам флаг
+для обеих вложенных сборок; внешний тестовый бинарь при этом измеряется.
+
 Флаг обязан быть в глобальном `RUSTFLAGS`, а не в
 `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`: cargo применяет
 target-scoped переменную только когда глобальный `RUSTFLAGS` пуст, а CI-шард
@@ -880,7 +887,11 @@ test экспортирует `RUSTFLAGS=-C link-arg=-fuse-ld=mold` — с targe
 флаги ещё видит, поэтому тела зависимостей и шейдера могут разойтись по
 оптимизации; `xtask` предупреждает, если такая переменная задана. Для
 host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` при
-`--target` не применяется, так что они не затронуты.
+`--target` не применяется, так что они не затронуты. Заданный `RUSTFLAGS`
+перекрывает и rustflags из `.cargo/config*.toml` (`build.rustflags`,
+`target.<triple>.rustflags`) — они тоже не дойдут до сборки замыкания. Заданный `RUSTFLAGS`
+перекрывает и rustflags из `.cargo/config*.toml` (`build.rustflags`,
+`target.<triple>.rustflags`) — они тоже не дойдут до сборки замыкания.
 
 Что именно расширено в подмножестве — только формы, которые порождает чужой
 код, и каждая с явной ошибкой при несовпадении:

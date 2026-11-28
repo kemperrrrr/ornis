@@ -295,6 +295,11 @@ jobs:
       # GPU device tests must really execute here (mesa/lavapipe is
       # installed below): a missing adapter panics instead of skipping.
       ORNIS_REQUIRE_GPU: "1"
+      # The cross-crate shader tests compile a kernel for wasm32, and this
+      # shard installs the target below. A missing target is a broken
+      # environment here, not a reason to skip (Coverage Nightly, which does
+      # not set this, skips instead).
+      ORNIS_REQUIRE_WASM: "1"
       # `init_script_is_valid_javascript` runs `node --check`. Hosted
       # runners already ship Node; this latch fails the shard if node
       # disappears from PATH instead of silently skipping the brace check.
@@ -366,6 +371,9 @@ jobs:
       # test-wasm2gpu skips its GPU half unless this is set. Lavapipe is
       # installed below, so a missing adapter must fail the shard.
       ORNIS_REQUIRE_GPU: "1"
+      # This shard installs wasm32 for the wasm2gpu and cross-crate shaders:
+      # a missing target must fail rather than skip the compile half.
+      ORNIS_REQUIRE_WASM: "1"
       # The wasm2gpu compute ABI test validates the atomic SPIR-V with this tool.
       ORNIS_REQUIRE_SPIRV_VAL: "1"
     steps:
