@@ -1004,7 +1004,7 @@ fn parse_void_line(line: &str) -> Result<Option<Instr>, TranslateError> {
     Ok(None)
 }
 
-/// Drop the `volatile` ordering marker from a memory instruction.
+/// Drop the `volatile` access marker from a memory instruction.
 ///
 /// The GPU has no volatile memory this subset could address, so a volatile
 /// access is lowered exactly like a plain one. Only the marker is erased; the
@@ -1028,6 +1028,37 @@ fn reject_atomic(rest: &str) -> Result<(), TranslateError> {
     Ok(())
 }
 
+/// Reject a pointer in an address space other than LLVM's default.
+///
+/// The subset's `load`/`store` address only allocas and private constants,
+/// both in the default address space. `addrspace(N)` would otherwise become an
+/// opaque pointer name and fail later with a generic message.
+fn reject_address_space(ptr: &str) -> Result<(), TranslateError> {
+    if ptr.trim_start().starts_with("addrspace(") {
+        return Err(TranslateError::Parse(
+            "non-default pointer address spaces are outside the supported subset".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strip the `ptr ` prefix, reject a non-default address space, and return
+/// the pointer name. `side` names the operand in the error, such as
+/// `load source`.
+fn parse_memory_pointer<'a>(tail: &'a str, side: &str) -> Result<&'a str, TranslateError> {
+    let ptr = tail
+        .trim()
+        .strip_prefix("ptr ")
+        .ok_or_else(|| TranslateError::Parse(format!("{side} is not a pointer")))?;
+    reject_address_space(ptr)?;
+    Ok(ptr
+        .split(',')
+        .next()
+        .unwrap_or(ptr)
+        .trim()
+        .trim_start_matches('%'))
+}
+
 /// `load float, ptr %p, align 4` or `load volatile float, ptr %p, align 4`.
 fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
     let rest = rhs
@@ -1039,17 +1070,7 @@ fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("load without a pointer".to_string()))?;
     let ty = parse_ty(ty.trim())?;
-    let ptr = tail
-        .trim()
-        .strip_prefix("ptr ")
-        .ok_or_else(|| TranslateError::Parse("load source is not a pointer".to_string()))?;
-    let ptr = ptr
-        .split(',')
-        .next()
-        .unwrap_or(ptr)
-        .trim()
-        .trim_start_matches('%')
-        .to_string();
+    let ptr = parse_memory_pointer(tail, "load source")?.to_string();
     Ok(Instr::Load {
         dst: dst.to_string(),
         ptr,
@@ -1073,17 +1094,7 @@ fn parse_store(rhs: &str) -> Result<Instr, TranslateError> {
     let value = parts
         .next()
         .ok_or_else(|| TranslateError::Parse("store without a value".to_string()))?;
-    let ptr = tail
-        .trim()
-        .strip_prefix("ptr ")
-        .ok_or_else(|| TranslateError::Parse("store target is not a pointer".to_string()))?;
-    let ptr = ptr
-        .split(',')
-        .next()
-        .unwrap_or(ptr)
-        .trim()
-        .trim_start_matches('%')
-        .to_string();
+    let ptr = parse_memory_pointer(tail, "store target")?.to_string();
     Ok(Instr::Store {
         ptr,
         value: parse_operand(value)?,

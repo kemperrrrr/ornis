@@ -8,14 +8,14 @@ use super::texture::Elem;
 use crate::error::TranslateError;
 use crate::parse::{BasicBlock, Instr, Operand, Ty};
 
-/// The zero of a result type, or a clear rejection when Naga cannot spell
+/// The zero of a result type, or an unsupported error when Naga cannot spell
 /// that scalar.
 ///
-/// The branch is defensive: helper result types are validated before their
-/// bodies, so a helper that returns a pointer is rejected before an
-/// `unreachable` arm ever asks for its zero. Keeping the two checks separate
-/// means adding a result type later cannot silently emit a value-less return.
-pub(super) fn zero_of(ty: Ty) -> Result<naga::Expression, TranslateError> {
+/// `build_helper` validates a helper's result through `scalar_of` before its
+/// body is lowered, and the two accepted type sets are the same; the error is
+/// therefore unreachable through the public path. It stays as a guard so the
+/// two sets cannot diverge into a value-less return.
+fn zero_of(ty: Ty) -> Result<naga::Expression, TranslateError> {
     let literal = match ty {
         Ty::Float => naga::Literal::F32(0.0),
         Ty::I32 => naga::Literal::U32(0),

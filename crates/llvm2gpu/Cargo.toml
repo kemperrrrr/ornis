@@ -17,9 +17,6 @@ naga = { version = "30", features = ["wgsl-in", "wgsl-out", "spv-in", "spv-out"]
 [dev-dependencies]
 wgpu = "30"
 pollster = "1.0"
-# Parsing `cargo build --message-format=json` to collect a dependency closure,
-# exactly as `xtask build-shaders` does when it links a shader.
-serde_json = "1"
 # The cross-crate parity gate evaluates the same expression on the CPU through
 # this fixture crate, so a cross-crate call that lowered to something else fails
 # a numeric comparison instead of only a string one.

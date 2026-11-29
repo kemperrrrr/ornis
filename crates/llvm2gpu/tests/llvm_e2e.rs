@@ -1548,7 +1548,7 @@ define dso_local void @cs_main(i32 %id) {
 start:
   %slot = alloca float, align 4
   store float 1.000000e+00, ptr %slot, align 4
-  %v = load atomic volatile float, ptr %slot, align 4
+  %v = load atomic volatile float, ptr %slot unordered, align 4
   ret void
 }
 "#,
@@ -1560,7 +1560,7 @@ define dso_local void @cs_main(i32 %id) {
 start:
   %slot = alloca float, align 4
   store float 1.000000e+00, ptr %slot, align 4
-  %v = load atomic float, ptr %slot, align 4
+  %v = load atomic float, ptr %slot seq_cst, align 4
   ret void
 }
 "#,
@@ -1571,7 +1571,7 @@ start:
 define dso_local void @cs_main(i32 %id) {
 start:
   %slot = alloca float, align 4
-  store atomic volatile float 1.000000e+00, ptr %slot, align 4
+  store atomic volatile float 1.000000e+00, ptr %slot unordered, align 4
   ret void
 }
 "#,
@@ -1582,7 +1582,7 @@ start:
 define dso_local void @cs_main(i32 %id) {
 start:
   %slot = alloca float, align 4
-  store atomic float 1.000000e+00, ptr %slot, align 4
+  store atomic float 1.000000e+00, ptr %slot seq_cst, align 4
   ret void
 }
 "#,
@@ -1598,6 +1598,61 @@ start:
         assert!(
             message.contains("plain and volatile"),
             "{what}: the error must name the accepted alternatives: {message}"
+        );
+    }
+}
+
+/// A volatile marker does not widen the accepted value type or address space.
+///
+/// `i8` and vectors have no scalar lowering, and a non-default address space
+/// cannot name an alloca or a private constant. Each case must fail with its
+/// own message instead of being mistaken for a supported volatile access.
+#[test]
+fn volatile_accesses_outside_the_subset_are_rejected() {
+    let cases = [
+        (
+            "i8 load",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  %v = load volatile i8, ptr %slot, align 4
+  ret void
+}
+"#,
+            "unknown llvm type i8",
+        ),
+        (
+            "vector load",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  %v = load volatile <4 x float>, ptr %slot, align 4
+  ret void
+}
+"#,
+            "unknown llvm type <4 x float>",
+        ),
+        (
+            "address-space load",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  %v = load volatile float, ptr addrspace(3) %slot, align 4
+  ret void
+}
+"#,
+            "non-default pointer address spaces",
+        ),
+    ];
+    for (what, ir, expected) in cases {
+        let error = translate(ir).expect_err(what);
+        let message = error.to_string();
+        assert!(
+            message.contains(expected),
+            "{what}: expected `{expected}` in `{message}`"
         );
     }
 }
@@ -2038,10 +2093,10 @@ fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Pa
 
 /// LLVM IR of the crates.io `libm` the workspace already depends on.
 ///
-/// The cross-crate fixture pulls `libm` in, so its source is in the cargo
-/// cache; compiling that exact package is what makes the end-to-end test below
-/// exercise the real `expf`/`atanf`/`atan2f` bodies instead of a hand-written
-/// copy of the IR they produce.
+/// `cargo rustc -p libm` from the workspace root compiles the exact version in
+/// the workspace lock file. Compiling the registry source through
+/// `--manifest-path` instead would make cargo resolve that package as a
+/// separate root and could write a lock file into the cargo cache.
 ///
 /// Returns `None` only when the `wasm32` target is missing; every other
 /// failure is a test failure, because the fixture cannot translate without the
@@ -2064,28 +2119,6 @@ fn compile_libm_ir() -> Option<String> {
         .expect("workspace root");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let scratch = ScratchDir::new("libm");
-    let metadata = Command::new(&cargo)
-        .current_dir(root)
-        .args(["metadata", "--format-version", "1"])
-        .output()
-        .expect("run cargo metadata");
-    assert!(
-        metadata.status.success(),
-        "cargo metadata failed:\n{}",
-        String::from_utf8_lossy(&metadata.stderr)
-    );
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&metadata.stdout).expect("cargo metadata is JSON");
-    let libm_manifest = metadata["packages"]
-        .as_array()
-        .and_then(|packages| {
-            packages
-                .iter()
-                .find(|package| package["name"] == "libm")
-                .and_then(|package| package["manifest_path"].as_str())
-        })
-        .map(PathBuf::from)
-        .expect("the workspace dependency graph contains libm");
     let ll = scratch.path().join("libm.ll");
     let mut command = Command::new(&cargo);
     without_coverage(&mut command);
@@ -2093,8 +2126,7 @@ fn compile_libm_ir() -> Option<String> {
         .current_dir(root)
         .env("CARGO_TARGET_DIR", scratch.path().join("target"))
         .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
-        .args(["rustc", "--manifest-path"])
-        .arg(&libm_manifest)
+        .args(["rustc", "-p", "libm"])
         .args([
             "--target",
             "wasm32-unknown-unknown",
@@ -2111,10 +2143,8 @@ fn compile_libm_ir() -> Option<String> {
         ])
         .arg(format!("--emit=llvm-ir={}", ll.display()))
         .status()
-        .unwrap_or_else(|error| {
-            panic!("spawn cargo rustc for {}: {error}", libm_manifest.display())
-        });
-    assert!(status.success(), "cargo rustc for libm failed");
+        .unwrap_or_else(|error| panic!("spawn cargo rustc -p libm: {error}"));
+    assert!(status.success(), "cargo rustc -p libm failed");
     Some(
         std::fs::read_to_string(&ll)
             .unwrap_or_else(|error| panic!("read {}: {error}", ll.display())),
@@ -3305,7 +3335,6 @@ fn constant_table_and_local_array_lower_through_memory() {
     assert!(wgsl.contains("bitcast<f32>"), "{wgsl}");
 }
 
-///
 /// Every parsed function carries its module's globals, but the helper build
 /// used to leave the previous function's table in place (empty for the first
 /// helper). A helper that read a constant table then failed at its
@@ -3344,13 +3373,13 @@ start:
 
 /// A `[N x float]` table, the shape rustc emits for a switch lookup.
 ///
-/// LLVM usually writes the elements as hexadecimal doubles, which have to keep
-/// their exact bits: the table is addressed as words and the load bitcasts to
-/// `f32`. The last element is decimal, covering both literal parsers.
+/// LLVM writes the elements as hexadecimal doubles or decimals, which have to
+/// keep their exact bits: the table is addressed as words and the load
+/// bitcasts to `f32`.
 #[test]
 fn a_float_constant_table_indexes_by_a_runtime_value() {
     let ir = r#"
-@table = private unnamed_addr constant [3 x float] [float 0x3FE921FB60000000, float -0.000000e+00, float 1.500000e+00], align 4
+@table = private unnamed_addr constant [2 x float] [float 0x3FE921FB60000000, float -0.000000e+00], align 4
 
 define dso_local float @lookup(i32 %i) {
 start:
@@ -3361,7 +3390,7 @@ start:
 
 define dso_local float @cs_main(i32 %id) {
 start:
-  %i = urem i32 %id, 3
+  %i = and i32 %id, 1
   %v = call float @lookup(i32 %i)
   ret float %v
 }
@@ -3373,8 +3402,18 @@ start:
         translated.wgsl
     );
     assert!(
-        translated.wgsl.contains("array<u32, 3>"),
+        translated.wgsl.contains("array<u32, 2>"),
         "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("1061752795u"),
+        "the hex double keeps the f32 bits of pi/4: {}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("2147483648u"),
+        "the decimal -0.0 keeps its sign bit: {}",
         translated.wgsl
     );
     assert!(
@@ -3546,6 +3585,33 @@ fn memset_zeroes_a_local_array_before_a_dynamic_loop() {
     assert!(wgsl.contains("acc[(0u + 3u)] = 0u;"), "{wgsl}");
 }
 
+/// The volatile flag of `llvm.memset`/`llvm.memcpy` is ignored, just like
+/// the load/store marker.
+///
+/// Both intrinsics address allocas or private constants through the same
+/// `MemoryBase`, so an `i1 true` argument cannot add cross-invocation ordering
+/// here. The calls stay word copies; the flag must not make them unsupported.
+#[test]
+fn volatile_memcpy_and_memset_lower_as_plain_word_copies() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  %b = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr align 4 %a, i8 0, i64 16, i1 true)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 4 %b, ptr align 4 %a, i64 16, i1 true)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("volatile memory intrinsics lower");
+    let wgsl = &translated.wgsl;
+    assert!(wgsl.contains("var a: array<u32, 4>;"), "{wgsl}");
+    assert!(wgsl.contains("var b: array<u32, 4>;"), "{wgsl}");
+    assert!(wgsl.contains("a[0u] = 0u;"), "{wgsl}");
+    assert!(wgsl.contains("b[0u] = _e"), "{wgsl}");
+    assert!(!translated.compute_spirv.is_empty());
+}
+
 #[test]
 fn memset_zeroed_array_matches_the_cpu_on_gpu() {
     let Some(ir) = compile_ir(DYNAMIC_ARRAY_RS) else {
@@ -3616,6 +3682,40 @@ fn helper_functions_lower_into_module_functions() {
     assert!(wgsl.contains("fn cs_main"), "{wgsl}");
 }
 
+/// `unreachable` outside a `switch` is the same panic path as its default.
+///
+/// A helper with a result type has to return a value from every path Naga
+/// sees, so the panic block returns the result type's zero. The path itself is
+/// undefined behaviour in LLVM; the point is that the helper still lowers and
+/// validates instead of failing with a value-less return.
+#[test]
+fn a_helper_unreachable_outside_switch_returns_a_zero() {
+    let ir = r#"
+define dso_local float @guarded(i32 %x) {
+start:
+  %bad = icmp slt i32 %x, 0
+  br i1 %bad, label %panic, label %ok
+panic:
+  unreachable
+ok:
+  ret float 1.000000e+00
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %v = call float @guarded(i32 %id)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a helper panic block returns its zero");
+    assert!(
+        translated.wgsl.contains("return 0f"),
+        "the panic block returns the result type's zero: {}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
 /// A helper returning `i1` lowers as a WGSL `bool`.
 ///
 /// `libm`'s `Float::biteq` is such a helper; without a bool result type the
@@ -3642,6 +3742,33 @@ start:
     let translated = translate(ir).expect("an i1 helper lowers");
     assert!(translated.wgsl.contains("fn same("), "{}", translated.wgsl);
     assert!(translated.wgsl.contains("-> bool"), "{}", translated.wgsl);
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A helper accepts `i1` as a parameter, the same bool mapping used for its
+/// result.
+#[test]
+fn a_helper_accepting_i1_lowers_as_a_wgsl_bool() {
+    let ir = r#"
+define dso_local float @pick(i1 %flag, float %a, float %b) {
+start:
+  %v = select i1 %flag, float %a, float %b
+  ret float %v
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %v = call float @pick(i1 %is_zero, float 1.000000e+00, float 2.000000e+00)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("an i1 parameter lowers");
+    assert!(
+        translated.wgsl.contains("flag: bool"),
+        "the parameter keeps its bool type: {}",
+        translated.wgsl
+    );
     assert!(!translated.compute_spirv.is_empty());
 }
 

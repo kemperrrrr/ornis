@@ -65,7 +65,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     ///
     /// The size and the fill byte must be immediates and the size a multiple of
     /// four, which is what `[value; N]` initialization and rustc's array
-    /// zeroing produce.
+    /// zeroing produce. The trailing `i1 isvolatile` is ignored: the target is
+    /// a `Local`/`Constant` base, where the flag adds no observable ordering.
     pub(crate) fn memset(
         &mut self,
         out: &mut naga::Block,
@@ -88,6 +89,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     /// `llvm.memcpy(dst, src, size, …)`: copy whole words.
+    ///
+    /// The trailing `i1 isvolatile` is ignored for the same reason as in
+    /// [`Self::memset`]: both pointers name `Local`/`Constant` bases.
     pub(crate) fn memcpy(
         &mut self,
         out: &mut naga::Block,

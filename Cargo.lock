@@ -3048,7 +3048,6 @@ dependencies = [
  "ornis-gpu-shader",
  "ornis-gpu-shaders-cross-crate",
  "pollster",
- "serde_json",
  "wgpu",
 ]
 

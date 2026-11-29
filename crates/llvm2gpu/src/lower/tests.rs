@@ -819,19 +819,3 @@ fn cached_sample(
         clamp_to_edge: false,
     }
 }
-
-/// The defensive zero for an `unreachable` arm must reject a result type Naga
-/// cannot spell, not panic or emit a value-less return.
-///
-/// Helper result types are validated before their bodies, so this branch is
-/// covered directly; an IR helper returning `ptr` never reaches it.
-#[test]
-pub(crate) fn zero_of_rejects_an_unsupported_result_type() {
-    let error =
-        super::blocks::zero_of(crate::parse::Ty::Ptr).expect_err("a pointer has no scalar zero");
-    let message = error.to_string();
-    assert!(
-        message.contains("outside the supported subset"),
-        "the error must say the type is outside the subset: {message}"
-    );
-}
