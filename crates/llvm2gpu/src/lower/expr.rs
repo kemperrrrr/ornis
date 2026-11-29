@@ -83,6 +83,29 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.expr(out, naga::Expression::Literal(naga::Literal::U32(value)))
     }
 
+    /// An `f32` whose bit pattern is not a WGSL literal.
+    ///
+    /// `NaN` and the infinities have no literal spelling in WGSL, and Naga
+    /// rejects `f32::NAN` even though the bits are well defined. A dependency's
+    /// `NAN`/`INFINITY` constants are ordinary `f32` immediates in its IR, so
+    /// the value is materialised as the bits it is instead of being rejected —
+    /// or, worse, replaced by a number.
+    pub(crate) fn float_bits(
+        &mut self,
+        out: &mut naga::Block,
+        bits: u32,
+    ) -> naga::Handle<naga::Expression> {
+        let word = self.u32_literal(out, bits);
+        self.expr(
+            out,
+            naga::Expression::As {
+                expr: word,
+                kind: naga::ScalarKind::Float,
+                convert: None,
+            },
+        )
+    }
+
     /// Bitcast a stored `u32` word to `f32`.
     pub(crate) fn bitcast_float(
         &mut self,
@@ -265,7 +288,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 .copied()
                 .ok_or_else(TranslateError::unsupported)?,
             Operand::F32(value) => {
-                self.expr(out, naga::Expression::Literal(naga::Literal::F32(*value)))
+                // WGSL has no NaN or infinity literal and Naga rejects one, so
+                // the bit pattern is moved into place instead: an infinite
+                // `f32` is what an overflowing literal is, and wrapping one is
+                // exactly what a dependency's `INFINITY`/`NAN` constant means.
+                if value.is_finite() {
+                    self.expr(out, naga::Expression::Literal(naga::Literal::F32(*value)))
+                } else {
+                    self.float_bits(out, value.to_bits())
+                }
             }
             Operand::U32(value) => {
                 self.expr(out, naga::Expression::Literal(naga::Literal::U32(*value)))

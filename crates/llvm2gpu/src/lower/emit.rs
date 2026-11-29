@@ -20,13 +20,16 @@ pub(crate) fn scalar(
     module: &mut naga::Module,
     kind: naga::ScalarKind,
 ) -> naga::Handle<naga::Type> {
+    // WGSL has one boolean type and it is one wide; a 4-byte `bool` is the
+    // width Naga rejects. Numeric scalars keep the shader's 32-bit word.
+    let width = match kind {
+        naga::ScalarKind::Bool => 1,
+        _ => SCALAR_WIDTH,
+    };
     module.types.insert(
         naga::Type {
             name: None,
-            inner: naga::TypeInner::Scalar(naga::Scalar {
-                kind,
-                width: SCALAR_WIDTH,
-            }),
+            inner: naga::TypeInner::Scalar(naga::Scalar { kind, width }),
         },
         naga::Span::default(),
     )

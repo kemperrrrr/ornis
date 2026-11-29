@@ -133,6 +133,17 @@ pub(crate) fn unary_math(callee: &str) -> Option<naga::MathFunction> {
         ("llvm.log2", F::Log2),
         ("llvm.floor", F::Floor),
         ("llvm.ceil", F::Ceil),
+        // A `no_std` crate round-tripping an `f32` through its bit pattern
+        // reaches these instead of the Rust method they came from: libm's
+        // `floorf`/`truncf`.
+        ("llvm.trunc", F::Trunc),
+        // `rint`/`nearbyint` round to nearest with ties to even, which is what
+        // WGSL `round` does, so they lower directly. `llvm.round` is a
+        // different operation — it rounds ties away from zero — and is
+        // deliberately absent: it is rejected by the translator rather than
+        // silently replaced by the nearest-even rounding WGSL provides.
+        ("llvm.rint", F::Round),
+        ("llvm.nearbyint", F::Round),
     ]
     .into_iter()
     .find(|(name, _)| symbol.starts_with(name));

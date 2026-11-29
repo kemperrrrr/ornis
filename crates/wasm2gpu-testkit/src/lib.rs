@@ -22,8 +22,20 @@ pub use ornis_gpu_abi::symbols;
 pub mod compute_lift;
 pub mod cull;
 
-/// Isolated target subtree for the nested guest build.
+/// The guest target subtree, and the flags the guest is built with.
+///
+/// The guest is a `wasm32` crate, so it gets its own flags rather than the
+/// harness's: size-optimized, one codegen unit, no unwinding.
 const GUEST_TARGET_SUBDIR: &str = "wasm2gpu-e2e";
+
+/// `RUSTFLAGS` the guest build runs with, replacing whatever the caller had.
+///
+/// A nested `wasm32` build must not inherit the host's flags: a host link
+/// argument such as `-C link-arg=-Wl,-z,relro` is rejected by `rust-lld` for
+/// `wasm32`, and `-C target-cpu=native` produces a wall of warnings. The
+/// coverage and cache environment is removed by
+/// [`ornis_gpu_abi::coverage::scrub`]; this is the rest of the isolation.
+pub(crate) const GUEST_RUSTFLAGS: &str = "-C opt-level=z -C codegen-units=1 -C panic=abort";
 
 /// Serializes nested Cargo invocations.
 ///
@@ -69,7 +81,30 @@ pub fn compile_wasm() -> Vec<u8> {
         workspace.join(target_root)
     };
     let target_dir = guest_target_dir(&target_root);
+    let built = guest_command(&cargo, workspace, &target_dir)
+        .output()
+        .expect("spawn cargo");
+    if !built.status.success() {
+        panic!(
+            "wasm32 build failed\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    }
+    let path = target_dir.join("wasm32-unknown-unknown/release/ornis_wasm2gpu_shader.wasm");
+    std::fs::read(&path).unwrap_or_else(|err| panic!("read {path:?}: {err}"))
+}
+
+/// The cargo invocation that builds the guest.
+///
+/// Split from [`compile_wasm`] so its environment is testable without running
+/// a build: the guest is a `wasm32` crate and gets its own flags, not the
+/// harness's, and the coverage/cache environment is removed first.
+fn guest_command(cargo: &str, workspace: &Path, target_dir: &Path) -> Command {
     let mut cmd = Command::new(cargo);
+    // `scrub` removes the coverage environment (under `cargo llvm-cov` the
+    // instrumentation would otherwise reach the guest and fail on the missing
+    // `profiler_builtins`) and the cache wrapper.
+    ornis_gpu_abi::coverage::scrub(&mut cmd);
     cmd.current_dir(workspace)
         .args([
             "build",
@@ -81,22 +116,10 @@ pub fn compile_wasm() -> Vec<u8> {
             "--locked",
             "--target-dir",
         ])
-        .arg(&target_dir)
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env(
-            "RUSTFLAGS",
-            "-C opt-level=z -C codegen-units=1 -C panic=abort",
-        );
-    let built = cmd.output().expect("spawn cargo");
-    if !built.status.success() {
-        panic!(
-            "wasm32 build failed\n{}",
-            String::from_utf8_lossy(&built.stderr)
-        );
-    }
-    let path = target_dir.join("wasm32-unknown-unknown/release/ornis_wasm2gpu_shader.wasm");
-    std::fs::read(&path).unwrap_or_else(|err| panic!("read {path:?}: {err}"))
+        .arg(target_dir)
+        // Replaced outright, not appended: see `GUEST_RUSTFLAGS`.
+        .env("RUSTFLAGS", GUEST_RUSTFLAGS);
+    cmd
 }
 
 /// The (device, queue) pair of the preferred adapter, or `None` on
@@ -208,7 +231,7 @@ pub fn put_f32(bytes: &mut [u8], offset: u32, value: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GUEST_TARGET_SUBDIR, guest_target_dir};
+    use super::{GUEST_RUSTFLAGS, GUEST_TARGET_SUBDIR, guest_command, guest_target_dir};
 
     #[test]
     fn nested_guest_target_directory_is_not_duplicated() {
@@ -216,5 +239,55 @@ mod tests {
         let guest = root.join(GUEST_TARGET_SUBDIR);
         assert_eq!(guest_target_dir(root), guest);
         assert_eq!(guest_target_dir(&guest), guest);
+    }
+
+    /// The guest is built for `wasm32`, so it gets this build's flags and not
+    /// the harness's. A host link argument reaching the guest breaks the wasm
+    /// link (`rust-lld` rejects `-Wl,-z,relro`), and the coverage environment
+    /// would fail it on the missing `profiler_builtins`.
+    #[test]
+    fn the_guest_build_uses_its_own_flags_and_no_coverage_environment() {
+        let command = guest_command(
+            "cargo",
+            std::path::Path::new("."),
+            std::path::Path::new("t"),
+        );
+        let env: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
+            .collect();
+        let rustflags = env
+            .get("RUSTFLAGS")
+            .and_then(|value| *value)
+            .and_then(|value| value.to_str())
+            .expect("RUSTFLAGS is set on the guest build");
+        assert_eq!(
+            rustflags, GUEST_RUSTFLAGS,
+            "the guest build must replace the caller's flags, not extend them"
+        );
+        assert!(
+            !rustflags.contains("link-arg"),
+            "a host link argument must never reach the guest: {rustflags}"
+        );
+        for key in [
+            "RUSTC_WRAPPER",
+            "LLVM_PROFILE_FILE",
+            "CARGO_ENCODED_RUSTFLAGS",
+        ] {
+            assert_eq!(
+                env.get(key),
+                Some(&None),
+                "{key} must be marked removed, got {env:?}"
+            );
+        }
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(&"wasm32-unknown-unknown".to_string()),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--locked".to_string()), "{args:?}");
     }
 }

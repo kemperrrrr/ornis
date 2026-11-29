@@ -2979,6 +2979,7 @@ name = "ornis-gpu-shader"
 version = "0.1.0"
 dependencies = [
  "libm",
+ "ornis-gpu-abi",
  "ornis-gpu-shader-macros",
  "trybuild",
 ]
@@ -2997,6 +2998,15 @@ name = "ornis-gpu-shaders"
 version = "0.1.0"
 dependencies = [
  "ornis-gpu-shader",
+]
+
+[[package]]
+name = "ornis-gpu-shaders-cross-crate"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "ornis-gpu-shader",
+ "ornis-gpu-wave",
 ]
 
 [[package]]
@@ -3022,6 +3032,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-wave"
+version = "0.1.0"
+
+[[package]]
 name = "ornis-input"
 version = "0.1.0"
 
@@ -3032,7 +3046,9 @@ dependencies = [
  "naga",
  "ornis-gpu-abi",
  "ornis-gpu-shader",
+ "ornis-gpu-shaders-cross-crate",
  "pollster",
+ "serde_json",
  "wgpu",
 ]
 
@@ -5730,6 +5746,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "ornis-gpu-abi",
  "ornis-llvm2gpu",
  "serde",
  "serde_json",

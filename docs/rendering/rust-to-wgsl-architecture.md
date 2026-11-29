@@ -857,6 +857,96 @@ cs_main, block body: %r = frem float 1.0, 3.0`). Место пишут и пар
   `or disjoint` и прочие флаговые варианты опкодов; `opt-level=3` может
   развернуть циклы вне подмножества.
 
+**Межкрейтовый код (issue #282, 2026-11-28).** Шейдер может вызывать обычные
+(не `#[inline]`) функции другого крейта — своего воркспейса или `no_std`-крейта
+с crates.io. rustc печатает такой вызов как внешний `declare` в модуле
+вызывающего, поэтому `xtask build-shaders` собирает `.ll` всего замыкания
+зависимостей (второй `cargo build` с `--emit=llvm-ir` в **глобальном**
+`RUSTFLAGS`) и передаёт набор в
+`ornis_llvm2gpu::translate_modules_with_meta_and_sampling`. Слияние модулей
+повторяет `llvm-link`: одинаковое определение в двух модулях сворачивается,
+расходящееся — `TranslateError::UnsupportedType` (тихо взять одно тело нельзя).
+`translate_types_modules_and_workgroup` делает то же для кернела без
+`#[gpu_entry]`-метаданных.
+
+Вложенная wasm32-сборка идёт **без покрытия**: `cargo llvm-cov` инструментирует
+не только через `RUSTFLAGS`, но и через собственный `RUSTC_WRAPPER` и
+`__CARGO_LLVM_COV_*`, а у wasm32 нет `profiler_builtins` — с
+`-C instrument-coverage` сборка падает с `can't find crate for
+profiler_builtins`. Общий хелпер `ornis_gpu_abi::coverage` снимает обёртку,
+семейство `__CARGO_LLVM_COV_*` (по префиксу: при уже заданном `RUSTC_WRAPPER`
+0.8.7 добавляет `__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING`),
+`CARGO_ENCODED_RUSTFLAGS` (cargo предпочитает его `RUSTFLAGS`, поэтому иначе
+теряется дописанный `--emit=llvm-ir`) и сам флаг, оставляя остальные флаги
+вызывающего. `scrub` зовут `ornis-wasm2gpu-testkit::compile_wasm`, `abi_parity`,
+тесты `llvm2gpu` и сборка самого шейдера в `xtask`; сборка замыкания в `xtask`
+берёт тот же список у `nested_build_removals`, потому что ей нужно дописать
+`--emit=llvm-ir` к сохранённым флагам.
+Тест-кит при этом заменяет `RUSTFLAGS` своими флагами целиком: гость — это
+wasm32, и хостовые флаги (`-C link-arg=-Wl,-z,relro`, `target-cpu=native`) ломают
+его сборку. Внешний тестовый бинарь при этом измеряется.
+
+Флаг обязан быть в глобальном `RUSTFLAGS`, а не в
+`CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`: cargo применяет
+target-scoped переменную только когда глобальный `RUSTFLAGS` пуст, а CI-шард
+test экспортирует `RUSTFLAGS=-C link-arg=-fuse-ld=mold` — с target-scoped
+формой флаг молча терялся и сборка не писала `.ll`. Обратная сторона: пока
+`RUSTFLAGS` задан, cargo **перестаёт применять** `CARGO_TARGET_*_RUSTFLAGS` к
+этой сборке, включая возможный `-C opt-level` для wasm32. Собственный IR
+шейдера при этом собирается отдельным `cargo rustc`, который target-scoped
+флаги ещё видит, поэтому тела зависимостей и шейдера могут разойтись по
+оптимизации; `xtask` предупреждает, если такая переменная задана. Для
+host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` при
+`--target` не применяется, так что они не затронуты. Заданный `RUSTFLAGS`
+перекрывает и rustflags из `.cargo/config*.toml` (`build.rustflags`,
+`target.<triple>.rustflags`) — они тоже не дойдут до сборки замыкания.
+
+Что именно расширено в подмножестве — только формы, которые порождает чужой
+код, и каждая с явной ошибкой при несовпадении:
+
+- `llvm.copysign.f32` — перенос бита знака (`(x & !SIGN) | (y & SIGN)`), а не
+  ветвление по `signbit`: ветвление неверно читает `-0.0`;
+- `llvm.trunc`, `llvm.rint`/`llvm.nearbyint` (в WGSL `trunc`/`round`;
+  `llvm.round` в список не входит — он округляет половину от нуля, поэтому
+  отвергается, а не подменяется);
+- `llvm.ctlz`/`llvm.cttz`/`llvm.ctpop` → `countLeadingZeros`/
+  `countTrailingZeros`/`countOneBits`;
+- `f32`-непосредственные `NaN`/`±inf`: в WGSL для них нет литерала, и naga
+  отвергает `NaN`. Значение собирается из его битов (`bitcast<f32>(u32)`),
+  поэтому таблица `INFINITY`/`NAN` из `libm`/`micromath` не превращается в
+  другое число;
+- `bool` шириной один байт (`Naga::BOOL_WIDTH`): `bool` в IR четырёхбайтный,
+  а WGSL знает только однобайтный, и naga отвергал тип;
+- функция, все пути которой дивергентны (паник-шим чужого крейта): её вызов
+  отбрасывается, тело не опускается. Раньше `add_helpers` пытался опустить
+  такое тело и валил модуль на панике, до которой исполнение не доходит.
+
+Опускаются только функции, **достижимые** из entry (`reachable_helpers`):
+замыкание приносит весь код зависимости — `f64`-таблицы `libm`, её
+паник-шимы — и трансляция не должна падать из-за конструкции, которую шейдер
+никогда не вызывает.
+
+Быстрый путь: `ornis_llvm2gpu::needs_dependency_closure` отвечает, есть ли в
+модуле вызов, которого он сам не определяет (кроме `llvm.*`-интринсиков и
+импортов SDK). У большинства шейдеров таких нет, и `xtask build-shaders` не
+делает вторую сборку cargo — время сборки шейдеров не изменилось.
+
+Поддерживаемые и проверенные крейты и функции:
+
+| Крейт | Что проверено |
+| --- | --- |
+| `ornis-gpu-wave` (воркспейс, фикстура) | обычные `pub fn` без `#[inline]`: `smoothstep`, `wave` (зовёт `smoothstep` через ту же границу), `weighted_sum` (число итераций приходит из uniform, поэтому цикл остаётся `loop`; rustc всё равно частично разворачивает его ×4 — пролог `n < 4`, тело по 4 итерации и остаток, — и паритетный гейт гоняет `n = 0, 3, 4, 7`, покрывая все три ветки) |
+| `libm` 0.2 (crates.io) | `floorf` (битовые операции + таблица + пятиплечий `phi`), `copysignf`, `fabsf`, `fdimf`, `fmaxf`, `fminf`, `truncf`, `ceilf`, `roundf`, `logf` |
+| `micromath` 2 (crates.io, ручная проверка) | `abs`, `sqrt`, `sin`, `cos`, `floor`, `ceil`, `round`, `fract`, `signum` |
+
+Не поддержано и отвергается с понятной ошибкой: `f64`-арифметика
+(`fpext`/`fptrunc`, `double` — `libm::sinf`/`cosf`/`tanf` идут через double и
+падают на `%x64 = fpext float %x to double`), `volatile`-загрузки
+(`libm::expf`, `atanf`), 16-битные скаляры в памяти (`libm::sqrtf` читает
+таблицу `i16`). `#[inline(always)]` этого не обходит: тело всё равно вне
+подмножества, помогает только функция без `f64`/`volatile` в теле — либо
+внешний интринсик, который транслятор уже знает (`llvm.sqrt`).
+
 **Прочие ограничения:** stable rustc; read-only storage остаётся `var<storage>`,
 а запись в тот же биндинг повышает его до `read_write` (два типа на одном
 биндинге отвергаются; запись в `Storage<_, ReadOnly>` по-прежнему

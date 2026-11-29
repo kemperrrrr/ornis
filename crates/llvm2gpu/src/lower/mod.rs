@@ -7,6 +7,7 @@ use self::stage::{Stage, is_barrier};
 use self::stage_io::entry_stage;
 use crate::error::TranslateError;
 use crate::parse::{Instr, LlvmFunc, Terminator};
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const EXIT: &str = "$exit";
 
@@ -140,14 +141,32 @@ impl Lowering {
     /// actually reaches it is an error. A cycle is never resolved, so recursion
     /// is rejected.
     ///
+    /// `roots` are the entry functions: when a shader is linked out of several
+    /// crates, the module also holds every other function of those crates, and
+    /// lowering them all would spend the translation on code the shader never
+    /// calls — and reject the module for it. Only what the entries can reach is
+    /// lowered.
+    ///
     /// # Errors
     ///
     /// [`TranslateError::Unsupported`] when the helpers call each other in a
     /// cycle, which a shader cannot express.
-    pub(crate) fn add_helpers(&mut self, funcs: &[LlvmFunc]) -> Result<(), TranslateError> {
+    pub(crate) fn add_helpers(
+        &mut self,
+        funcs: &[LlvmFunc],
+        roots: &[&LlvmFunc],
+    ) -> Result<(), TranslateError> {
+        let reachable = reachable_helpers(funcs, roots);
         let mut pending: Vec<&LlvmFunc> = funcs
             .iter()
             .filter(|func| Stage::of(&func.name).is_none())
+            .filter(|func| reachable.contains(&func.name))
+            // A function whose every path diverges has no `ret` to lower: a
+            // shader has nowhere to report the panic to, so its call sites are
+            // dropped (see `reserve_diverging`). Lowering its body anyway would
+            // fail on the very panic call the entry never makes — which is what
+            // made linking a dependency's panic shim into the module an error.
+            .filter(|func| !self.builders.diverging.contains(&func.name))
             .collect();
         let mut skipped: Vec<&str> = Vec::new();
         while !pending.is_empty() {
@@ -194,8 +213,12 @@ impl Lowering {
         func.blocks.iter().all(|block| {
             block.instrs.iter().all(|instr| match instr {
                 Instr::Call { callee, .. } | Instr::CallVoid { callee, .. } => {
+                    // A diverging helper is never lowered, so waiting for it
+                    // would leave the caller pending forever and report a
+                    // cycle that does not exist.
                     !self.builders.defined.contains(callee)
                         || self.builders.helpers.contains_key(callee)
+                        || self.builders.diverging.contains(callee)
                         || skipped.contains(&callee.as_str())
                 }
                 _ => true,
@@ -298,6 +321,43 @@ mod uniform_fields;
 mod uniforms;
 mod word_ops;
 mod workgroups;
+
+/// Names of the module's functions the given roots can reach.
+///
+/// A shader crate linked with its dependencies carries every function of every
+/// crate in the closure, most of which the shader never calls. Lowering them
+/// would translate dead code and — worse — reject the module for a construct
+/// the shader never reaches, so the walk starts at the entries and follows the
+/// calls the module defines.
+///
+/// A pointer-taking helper is inlined before this runs, so the call graph here
+/// is the one the lowerer will walk.
+fn reachable_helpers(funcs: &[LlvmFunc], roots: &[&LlvmFunc]) -> HashSet<String> {
+    let by_name: HashMap<&str, &LlvmFunc> = funcs
+        .iter()
+        .map(|func| (func.name.as_str(), func))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stack: Vec<&str> = roots.iter().map(|root| root.name.as_str()).collect();
+    while let Some(name) = stack.pop() {
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        let Some(func) = by_name.get(name) else {
+            continue;
+        };
+        for block in &func.blocks {
+            for instr in &block.instrs {
+                if let Instr::Call { callee, .. } | Instr::CallVoid { callee, .. } = instr
+                    && by_name.contains_key(callee.as_str())
+                {
+                    stack.push(callee.as_str());
+                }
+            }
+        }
+    }
+    seen
+}
 
 #[cfg(test)]
 mod tests;

@@ -9,6 +9,9 @@ publish = false
 
 [dependencies]
 ornis-llvm2gpu = { path = "../crates/llvm2gpu", version = "0.1.0" }
+# The coverage scrub the nested wasm32 builds use; one definition for xtask,
+# the testkit and the in-process shader tests.
+ornis-gpu-abi = { path = "../crates/gpu-abi", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

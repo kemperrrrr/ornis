@@ -43,9 +43,34 @@
 //! `Uniform`: the wrapper methods inline into direct `ornis_gpu` import calls,
 //! and the entry, workgroup, and field tags come from the record
 //! [`ShaderMeta`] describes.
+//!
+//! # Cross-crate code
+//!
+//! A shader may call functions of another crate — another workspace crate, or a
+//! `no_std` crate from crates.io — as long as their bodies stay in the same
+//! subset. rustc emits such a call as an external `declare` in the caller's
+//! module, so the callee's body has to be linked in first:
+//! [`translate_modules_with_meta_and_sampling`] takes one IR text per crate of
+//! the dependency closure and merges them the way `llvm-link` does.
+//! `xtask build-shaders` collects the closure (`--emit=llvm-ir` for every
+//! wasm32 library of the build) and only pays for it when
+//! [`needs_dependency_closure`] sees a call the shader's own module does not
+//! define.
+//!
+//! Cross-crate calls bring shapes a hand-written kernel never produces, so the
+//! subset covers them explicitly: `llvm.copysign`, `llvm.trunc`/`rint`, the
+//! `ctlz`/`cttz`/`ctpop` bit counts, `f32` immediates that are `NaN` or an
+//! infinity (WGSL has no literal for either), and a `bool` that is one byte
+//! wide in the IR. Everything else is rejected with the instruction named —
+//! there is no silent substitution for a body the translator cannot read.
+//!
+//! Only functions the entries reach are lowered. A dependency carries all of
+//! its code — `f64` transcendental tables, panic shims — and lowering it would
+//! reject a shader for a construct it never calls.
 
 #![warn(missing_docs)]
 
+mod closure;
 mod emit;
 mod error;
 mod inline;
@@ -55,6 +80,7 @@ mod parse;
 mod site;
 mod symbol;
 
+pub use closure::needs_dependency_closure;
 pub use emit::Translated;
 pub use error::TranslateError;
 pub use meta::{
@@ -121,8 +147,8 @@ pub fn translate_with_meta_and_sampling(
     llvm_ir: &str,
     sampling: TextureSampling,
 ) -> Result<Translated, TranslateError> {
-    translate_module(
-        llvm_ir,
+    closure::translate(
+        closure::from_single(llvm_ir, Workgroup::PerEntry)?,
         None,
         sampling,
         Workgroup::PerEntry,
@@ -142,8 +168,8 @@ pub fn translate_entry_with_sampling(
     entry: &str,
     sampling: TextureSampling,
 ) -> Result<Translated, TranslateError> {
-    translate_module(
-        llvm_ir,
+    closure::translate(
+        closure::from_single(llvm_ir, Workgroup::PerEntry)?,
         Some(entry),
         sampling,
         Workgroup::PerEntry,
@@ -151,71 +177,66 @@ pub fn translate_entry_with_sampling(
     )
 }
 
-/// Translate every entry, or only `entry` when one is named.
+/// Translate the linked closure of a shader crate: one IR text per crate.
 ///
-/// `workgroup` is [`Workgroup::PerEntry`] for a kernel built with
-/// `#[gpu_entry]`, whose metadata carries the size, and a fixed size for the
-/// hand-written IR of the tests, which has no metadata to read it from.
-fn translate_module(
-    llvm_ir: &str,
-    only: Option<&str>,
+/// A kernel that calls a non-`#[inline]` function of another crate needs that
+/// crate's module linked in, because rustc emits the callee as an external
+/// `declare` in the caller's IR and only linking the whole closure (or `-C lto`)
+/// puts its body in the same module. `xtask build-shaders` collects the
+/// per-crate `.ll` files of the shader's dependency closure and passes them
+/// here.
+///
+/// The modules are merged the way `llvm-link` merges them: a symbol defined in
+/// more than one module (`linkonce_odr`, a generic instantiation two crates
+/// share) is kept once when the definitions agree, and rejected when they do
+/// not, so a collision can never pick one body silently. Only functions the
+/// entries actually reach are lowered, so a dependency's unused code (its panic
+/// shims, its `f64` transcendental tables) cannot fail a shader that never calls
+/// it.
+///
+/// # Errors
+///
+/// Same as [`translate_with_meta`], plus [`TranslateError::UnsupportedType`]
+/// when two modules define one symbol differently, and
+/// [`TranslateError::Unsupported`] when none of them defines a stage entry.
+pub fn translate_modules_with_meta_and_sampling(
+    modules: &[&str],
     sampling: TextureSampling,
-    workgroup: Workgroup,
-    tables: Tables<'_>,
 ) -> Result<Translated, TranslateError> {
-    // Every define is parsed: a kernel may call a function of its own crate,
-    // and those helpers are lowered into the same module. A helper whose
-    // signature carries a pointer is inlined first — WGSL has no pointer
-    // parameters — so its body is lowered where the pointer's base is known.
-    let parsed = parse::parse_module(llvm_ir)?;
-    let skipped = parsed.skipped;
-    let noreturn = parsed.noreturn;
-    let module = inline::inline_pointer_calls(parsed.funcs)?;
-    let funcs: Vec<&parse::LlvmFunc> = match only {
-        Some(entry) => vec![
-            module
-                .iter()
-                .find(|func| func.name == entry)
-                .ok_or_else(TranslateError::unsupported)?,
-        ],
-        None => module
-            .iter()
-            .filter(|func| parse::is_entry(&func.name))
-            .collect(),
-    };
-    if funcs.is_empty() {
-        return Err(TranslateError::unsupported());
+    if let [only] = modules {
+        return translate_with_meta_and_sampling(only, sampling);
     }
-    let metas = match workgroup {
-        Workgroup::PerEntry => meta::extract(llvm_ir)?,
-        Workgroup::Fixed(_) => Vec::new(),
-    };
-    let merged;
-    let refs: Vec<&[u8]> = match tables {
-        Tables::FromMeta => {
-            merged = merge_tables(&metas)?;
-            merged.iter().map(Vec::as_slice).collect()
-        }
-        Tables::Explicit(structs) => structs.to_vec(),
-    };
-    let mut lowering = lower::Lowering::new(&refs, sampling);
-    lowering.reserve_skipped(skipped);
-    lowering.reserve_noreturn(noreturn);
-    lowering.reserve_diverging(&module);
-    lowering.reserve_definitions(&module);
-    lowering.reserve_barriers(&module);
-    lowering.add_helpers(&module)?;
-    for func in &funcs {
-        let size = match workgroup {
-            Workgroup::PerEntry => metas
-                .iter()
-                .find(|meta| meta.entry == func.name)
-                .map_or(ornis_gpu_abi::symbols::CS_WORKGROUP, |meta| meta.workgroup),
-            Workgroup::Fixed(size) => size,
-        };
-        lowering.push(func, size)?;
+    closure::translate(
+        closure::merge(modules)?,
+        None,
+        sampling,
+        Workgroup::PerEntry,
+        Tables::FromMeta,
+    )
+}
+
+/// Translate one named entry of a linked closure.
+///
+/// # Errors
+///
+/// Same as [`translate_modules_with_meta_and_sampling`], plus
+/// [`TranslateError::Unsupported`] when the closure defines no entry called
+/// `entry`.
+pub fn translate_modules_entry_with_sampling(
+    modules: &[&str],
+    entry: &str,
+    sampling: TextureSampling,
+) -> Result<Translated, TranslateError> {
+    if let [only] = modules {
+        return translate_entry_with_sampling(only, entry, sampling);
     }
-    emit::emit(&lowering.finish())
+    closure::translate(
+        closure::merge(modules)?,
+        Some(entry),
+        sampling,
+        Workgroup::PerEntry,
+        Tables::FromMeta,
+    )
 }
 
 /// Where the uniform-struct table comes from.
@@ -302,6 +323,34 @@ pub fn translate_with_types(
     translate_with_types_and_workgroup(llvm_ir, structs, ornis_gpu_abi::symbols::CS_WORKGROUP)
 }
 
+/// Translate the linked closure of a crate that has no `#[gpu_entry]` metadata.
+///
+/// The hand-written-IR form of [`translate_with_types_and_workgroup`]: a kernel
+/// whose entry is a bare `cs_main` with the caller's uniform table and a fixed
+/// workgroup, but which still calls functions of its dependency crates.
+///
+/// # Errors
+///
+/// Same as [`translate_with_types_and_workgroup`], plus
+/// [`TranslateError::UnsupportedType`] when two modules define one symbol
+/// differently.
+pub fn translate_types_modules_and_workgroup(
+    modules: &[&str],
+    structs: &[&[u8]],
+    workgroup: [u32; 3],
+) -> Result<Translated, TranslateError> {
+    if let [only] = modules {
+        return translate_with_types_and_workgroup(only, structs, workgroup);
+    }
+    closure::translate(
+        closure::merge(modules)?,
+        None,
+        TextureSampling::SingleSample,
+        Workgroup::Fixed(workgroup),
+        Tables::Explicit(structs),
+    )
+}
+
 /// Translate with uniform metadata and an explicit `@workgroup_size(x,y,z)`.
 ///
 /// Production kernels choose their own workgroup (culling uses 64); the
@@ -315,11 +364,12 @@ pub fn translate_with_types_and_workgroup(
     structs: &[&[u8]],
     workgroup: [u32; 3],
 ) -> Result<Translated, TranslateError> {
-    translate_module(
-        llvm_ir,
+    let workgroup = Workgroup::Fixed(workgroup);
+    closure::translate(
+        closure::from_single(llvm_ir, workgroup)?,
         None,
         TextureSampling::SingleSample,
-        Workgroup::Fixed(workgroup),
+        workgroup,
         Tables::Explicit(structs),
     )
 }

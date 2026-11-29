@@ -37,6 +37,11 @@ pub mod shader {
     pub use ornis_gpu_abi_macros::fragment;
     pub use ornis_gpu_abi_macros::vertex;
 }
+/// Keeping coverage instrumentation out of nested `wasm32` builds.
+///
+/// Host-only: the shaders themselves never need it, and it spawns processes.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod coverage;
 /// Import names the offline translator recognizes.
 pub mod symbols;
 

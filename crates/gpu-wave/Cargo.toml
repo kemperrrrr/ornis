@@ -1,0 +1,11 @@
+[package]
+name = "ornis-gpu-wave"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Scalar wave/bump math used by the cross-crate shader fixture to prove non-inline calls link"
+
+[lints]
+workspace = true

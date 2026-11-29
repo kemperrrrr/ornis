@@ -30,3 +30,6 @@ editor_test.html
 .codegraph/
 
 target-ci-run/
+
+# `cargo llvm-cov` profile data, written to the working directory by default
+*.profraw
