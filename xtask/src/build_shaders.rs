@@ -308,17 +308,7 @@ fn compile(root: &Path, args: &Args) -> Result<PathBuf, String> {
 /// closure comes back empty.
 fn compile_closure(root: &Path, args: &Args) -> Result<Vec<PathBuf>, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let env = closure_build_env();
-    let mut command = Command::new(cargo);
-    command
-        .current_dir(root)
-        .args(["build", "-p", &args.package, "--target", DEFAULT_TARGET])
-        .arg("--release")
-        .args(["--message-format=json"])
-        .envs(env.set.iter().map(|(key, value)| (key, value)));
-    for key in &env.remove {
-        command.env_remove(key);
-    }
+    let mut command = closure_command(&cargo, args, root);
     let output = command
         .output()
         .map_err(|error| format!("spawn cargo: {error}"))?;
@@ -407,19 +397,41 @@ fn emit_ir_rustflags(inherited: Option<&str>) -> String {
 /// is set, named once so the warning and the docs agree.
 const TARGET_SCOPED_RUSTFLAGS: &str = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
 
-/// The environment the closure build runs with: the flags, and the wrapper
-/// variables it must drop.
+/// The cargo invocation that builds the dependency closure.
+///
+/// Split from [`compile_closure`] so the environment it runs with is testable:
+/// the emit flag has to be in `RUSTFLAGS`, the coverage and cache environment
+/// gone, and `CARGO_ENCODED_RUSTFLAGS` dropped (cargo gives it precedence over
+/// `RUSTFLAGS`, which would throw the emit flag away).
+fn closure_command(cargo: &std::ffi::OsStr, args: &Args, root: &Path) -> Command {
+    let env = closure_build_env();
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(root)
+        .args(["build", "-p", &args.package, "--target", DEFAULT_TARGET])
+        .arg("--release")
+        .args(["--message-format=json"])
+        .envs(env.set.iter().map(|(key, value)| (key, value)));
+    for key in &env.remove {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// The environment the closure build runs with: the flags, and the variables it
+/// must drop.
 ///
 /// Returned as data rather than applied to a `Command` so a test can assert the
-/// whole set — the emit flag in `RUSTFLAGS`, and the cache wrapper gone — without
-/// spawning cargo or mutating the process environment.
+/// whole set — the emit flag in `RUSTFLAGS`, the coverage and cache environment
+/// gone — without spawning cargo or mutating the process environment.
 #[derive(Debug)]
 struct ClosureEnv {
     /// Every variable the build sets.
     set: Vec<(&'static str, String)>,
     /// Variables the build removes, so a cached compilation cannot answer
-    /// without writing the `.ll` the closure is collected from.
-    remove: Vec<&'static str>,
+    /// without writing the `.ll` the closure is collected from, and the
+    /// coverage wrapper cannot instrument it.
+    remove: Vec<String>,
     /// The target-scoped flags the build cannot apply, when the caller set any.
     ignored_target_scoped: Option<String>,
 }
@@ -431,16 +443,31 @@ struct ClosureEnv {
 /// apply to this build because `RUSTFLAGS` is set. That is a real difference
 /// from the shader crate's own IR, which `cargo rustc` builds with the
 /// target-scoped flags still in force, so it is reported rather than hidden.
-fn closure_env(inherited_rustflags: Option<&str>, target_scoped: Option<&str>) -> ClosureEnv {
+///
+/// `present` is the set of variable *names* in the environment: the coverage
+/// family is matched by prefix, and
+/// `__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING` only exists when a wrapper was
+/// already configured (`coverage.yml` sets `RUSTC_WRAPPER=sccache`), so a fixed
+/// list would not be complete.
+fn closure_env(
+    inherited_rustflags: Option<&str>,
+    target_scoped: Option<&str>,
+    present: &[&str],
+) -> ClosureEnv {
+    let mut remove: Vec<String> =
+        ornis_gpu_abi::coverage::coverage_var_names(present.iter().copied());
+    // Cargo's own encoded form outranks `RUSTFLAGS`: leaving it would drop the
+    // `--emit=llvm-ir` appended below and re-introduce the caller's flags.
+    remove.push("CARGO_ENCODED_RUSTFLAGS".to_string());
     ClosureEnv {
         set: vec![(
             "RUSTFLAGS",
             // Scrub first, then append the emit flag: the caller's flags (and
             // whatever `--opt` implies) survive, the instrumentation does not,
             // and `--emit` is what the closure build exists for.
-            ornis_llvm2gpu::closure_rustflags(Some(&emit_ir_rustflags(inherited_rustflags))),
+            ornis_gpu_abi::coverage::scrubbed_flags(Some(&emit_ir_rustflags(inherited_rustflags))),
         )],
-        remove: ornis_gpu_abi::coverage::removed_vars(),
+        remove,
         ignored_target_scoped: target_scoped
             .map(str::trim)
             .filter(|flags| !flags.is_empty())
@@ -452,7 +479,11 @@ fn closure_env(inherited_rustflags: Option<&str>, target_scoped: Option<&str>) -
 fn closure_build_env() -> ClosureEnv {
     let inherited = std::env::var("RUSTFLAGS").ok();
     let target_scoped = std::env::var(TARGET_SCOPED_RUSTFLAGS).ok();
-    let env = closure_env(inherited.as_deref(), target_scoped.as_deref());
+    let present: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.to_str().map(str::to_string))
+        .collect();
+    let present: Vec<&str> = present.iter().map(String::as_str).collect();
+    let env = closure_env(inherited.as_deref(), target_scoped.as_deref(), &present);
     if let Some(flags) = &env.ignored_target_scoped {
         eprintln!(
             "xtask build-shaders: {TARGET_SCOPED_RUSTFLAGS}={flags} cannot apply to the \
@@ -562,11 +593,11 @@ fn run_cargo_rustc(root: &Path, args: &Args, ll: &Path) -> Result<(), String> {
     let mut command = Command::new(cargo);
     // The shader crate is compiled for wasm32 too, and wasm32 has no
     // `profiler_builtins`: under `cargo llvm-cov` this nested build would fail
-    // with `can't find crate for profiler_builtins`. The scrub removes the
-    // wrapper and the instrumentation, so the IR this task wants is produced.
-    let inherited = ornis_gpu_abi::coverage::scrub(&mut command);
-    let rustflags = ornis_llvm2gpu::without_coverage_instrumentation(&inherited);
-    command.env("RUSTFLAGS", rustflags);
+    // with `can't find crate for profiler_builtins`. `scrub` removes the
+    // wrapper, the profile environment and the instrumentation, and leaves
+    // `RUSTFLAGS` holding the caller's remaining flags — which is exactly what
+    // this `cargo rustc` should compile with.
+    ornis_gpu_abi::coverage::scrub(&mut command);
     let status = command
         .current_dir(root)
         .args(["rustc", "-p", &args.package, "--target", DEFAULT_TARGET])
@@ -858,7 +889,7 @@ mod tests {
         // A codegen flag the shader build legitimately inherits. A host link
         // flag (`-fuse-ld=…`) deliberately does not survive — `rust-lld`
         // rejects it — and is covered by the gpu-abi tests.
-        let env = closure_env(Some("-C debuginfo=0"), None);
+        let env = closure_env(Some("-C debuginfo=0"), None, &[]);
         let rustflags = closure_rustflags(&env);
         assert!(
             rustflags.contains("--emit=llvm-ir"),
@@ -877,13 +908,50 @@ mod tests {
     }
 
     /// A cached compilation answers without writing the `.ll` the closure is
-    /// collected from, so the build must not run under a wrapper.
+    /// collected from, so the build must not run under a wrapper — and a
+    /// coverage wrapper would instrument it, which wasm32 cannot link.
     #[test]
-    fn the_cache_wrapper_is_removed_from_the_closure_build() {
-        let env = closure_env(None, None);
-        assert!(env.remove.contains(&"RUSTC_WRAPPER"), "{env:?}");
-        assert!(env.remove.contains(&"SCCACHE_GHA_ENABLED"), "{env:?}");
+    fn the_cache_and_coverage_environment_is_removed_from_the_closure_build() {
+        let env = closure_env(None, None, &[]);
+        for key in ["RUSTC_WRAPPER", "SCCACHE_GHA_ENABLED", "CARGO_LLVM_COV"] {
+            assert!(
+                env.remove.iter().any(|name| name == key),
+                "{key} must be removed: {env:?}"
+            );
+        }
         assert!(env.ignored_target_scoped.is_none());
+    }
+
+    /// `CARGO_ENCODED_RUSTFLAGS` outranks `RUSTFLAGS` in cargo, so a closure
+    /// build that leaves it set loses the `--emit=llvm-ir` appended to
+    /// `RUSTFLAGS` — and with it the `.ll` files the closure is collected from.
+    /// The variable must be in the removal list, and the list must follow the
+    /// coverage `PRE_EXISTING` member that `cargo-llvm-cov` adds when a wrapper
+    /// (sccache in `coverage.yml`) was already configured.
+    #[test]
+    fn the_closure_build_drops_the_encoded_rustflags() {
+        let env = closure_env(None, None, &[]);
+        assert!(
+            env.remove
+                .iter()
+                .any(|name| name == "CARGO_ENCODED_RUSTFLAGS"),
+            "the encoded flags outrank RUSTFLAGS and must be removed: {env:?}"
+        );
+        let present = [
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING",
+            "CARGO_TARGET_DIR",
+        ];
+        let env = closure_env(None, None, &present);
+        assert!(
+            env.remove
+                .iter()
+                .any(|name| name == "__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING"),
+            "the pre-existing-wrapper variable must be removed: {env:?}"
+        );
+        assert!(
+            !env.remove.iter().any(|name| name == "CARGO_TARGET_DIR"),
+            "the target directory is not a coverage variable: {env:?}"
+        );
     }
 
     /// A target-scoped `-C opt-level` cannot apply to the closure build, and
@@ -891,9 +959,9 @@ mod tests {
     /// shader crate's own IR. It is recorded so `compile_closure` can say so.
     #[test]
     fn a_target_scoped_rustflags_is_reported_as_ignored() {
-        let env = closure_env(None, Some("-C opt-level=1"));
+        let env = closure_env(None, Some("-C opt-level=1"), &[]);
         assert_eq!(env.ignored_target_scoped.as_deref(), Some("-C opt-level=1"));
-        let empty = closure_env(None, Some("  "));
+        let empty = closure_env(None, Some("  "), &[]);
         assert!(
             empty.ignored_target_scoped.is_none(),
             "an empty variable ignores nothing"
@@ -983,7 +1051,7 @@ mod tests {
     /// Nightly red on master.
     #[test]
     fn coverage_instrumentation_is_stripped_from_the_nested_build() {
-        let env = closure_env(Some("-C instrument-coverage -C codegen-units=1"), None);
+        let env = closure_env(Some("-C instrument-coverage -C codegen-units=1"), None, &[]);
         let rustflags = closure_rustflags(&env);
         assert!(
             !rustflags.contains("instrument-coverage"),
@@ -1000,7 +1068,10 @@ mod tests {
         // The profiler environment is removed too: a nested build without the
         // flag but with these set is still the coverage profile.
         for key in ["LLVM_PROFILE_FILE", "CARGO_LLVM_COV"] {
-            assert!(env.remove.contains(&key), "{key} must be removed: {env:?}");
+            assert!(
+                env.remove.iter().any(|name| name == key),
+                "{key} must be removed: {env:?}"
+            );
         }
     }
 
@@ -1017,10 +1088,21 @@ mod tests {
     /// `cargo-llvm-cov` instruments through its own `RUSTC_WRAPPER` and the
     /// `__CARGO_LLVM_COV_*` variables, so removing `-C instrument-coverage`
     /// from `RUSTFLAGS` alone is not enough: the nested wasm32 build would still
-    /// be instrumented and fail on the missing `profiler_builtins`.
+    /// be instrumented and fail on the missing `profiler_builtins`. The family is
+    /// matched by prefix, so `present` is what supplies its members.
     #[test]
     fn the_coverage_wrapper_and_its_flags_are_removed() {
-        let env = closure_env(Some("-C instrument-coverage --cfg=coverage"), None);
+        let present = [
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+            "CARGO_LLVM_COV_SHOW_ENV",
+        ];
+        let env = closure_env(
+            Some("-C instrument-coverage --cfg=coverage"),
+            None,
+            &present,
+        );
         for key in [
             "RUSTC_WRAPPER",
             "RUSTC_WORKSPACE_WRAPPER",
@@ -1030,7 +1112,10 @@ mod tests {
             "LLVM_PROFILE_FILE",
             "CARGO_LLVM_COV",
         ] {
-            assert!(env.remove.contains(&key), "{key} must be removed: {env:?}");
+            assert!(
+                env.remove.iter().any(|name| name == key),
+                "{key} must be removed: {env:?}"
+            );
         }
         let rustflags = closure_rustflags(&env);
         assert!(
@@ -1071,5 +1156,40 @@ mod tests {
             collect_closure_modules(stdout, "some-package").expect("ignored"),
             Vec::<std::path::PathBuf>::new()
         );
+    }
+
+    /// The command the closure build actually spawns carries the emit flag in
+    /// `RUSTFLAGS`, and marks `CARGO_ENCODED_RUSTFLAGS` removed. Cargo gives the
+    /// encoded form precedence, so a build that left it set would drop
+    /// `--emit=llvm-ir` and collect no modules at all — the exact failure that
+    /// `cargo clean` in the error message hints at.
+    #[test]
+    fn the_closure_command_marks_the_encoded_rustflags_removed() {
+        let args = parse(&[]).expect("defaults");
+        let command = closure_command(
+            std::ffi::OsStr::new("cargo"),
+            &args,
+            std::path::Path::new("."),
+        );
+        let env: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
+            .collect();
+        assert_eq!(
+            env.get("CARGO_ENCODED_RUSTFLAGS"),
+            Some(&None),
+            "the encoded flags outrank RUSTFLAGS and must be removed: {env:?}"
+        );
+        let rustflags = env
+            .get("RUSTFLAGS")
+            .and_then(|value| *value)
+            .and_then(|value| value.to_str())
+            .expect("RUSTFLAGS is set");
+        assert!(
+            rustflags.contains("--emit=llvm-ir"),
+            "the closure needs the emit flag: {rustflags:?}"
+        );
+        assert_eq!(env.get("RUSTC_WRAPPER"), Some(&None), "{env:?}");
+        assert_eq!(env.get("RUSTC_WORKSPACE_WRAPPER"), Some(&None), "{env:?}");
     }
 }
