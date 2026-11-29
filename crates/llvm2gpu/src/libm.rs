@@ -9,6 +9,26 @@
 //! `sincosf` is deliberately absent: its `{ float, float }` result is the
 //! aggregate return of issue #292, and until that lands the call is rejected
 //! rather than folded into one of the two results.
+//!
+//! # Replacement contract
+//!
+//! This is a domain contract, not bit-for-bit parity with libm:
+//!
+//! * `powf` with a negative base and an integer exponent is lowered to
+//!   `sign * pow(abs(x), y)`, with the sign taken from the exponent's parity.
+//!   A negative base with a non-integer exponent becomes `NaN`, and `0` raised
+//!   to a negative power becomes `+inf`, matching C; signed zero and NaN
+//!   payloads are not preserved.
+//! * `logf` is only defined for `x > 0`, `sqrtf` only for `x >= 0`. Outside
+//!   those domains libm returns `NaN` or `-inf`, while WGSL leaves the
+//!   builtin's result undefined; a shader must not rely on a particular value.
+//! * `sin`/`cos` are guaranteed on `[-π, π]`; outside it the backend chooses
+//!   the range reduction. `tan`, `exp` and `pow` are not ~1 ulp accurate.
+//!   Parity tests therefore compare at `1e-4` relative and keep their inputs
+//!   where both implementations are defined.
+//!
+//! See `docs/rendering/rust-to-wgsl-architecture.md` for the same contract in
+//! the shader pipeline documentation.
 
 use crate::symbol;
 

@@ -461,6 +461,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if let Some(fun) = binary_math(callee, args.len()) {
             let arg = self.operand(out, &args[0])?;
             let arg1 = self.operand(out, &args[1])?;
+            if fun == naga::MathFunction::Pow {
+                return Ok(self.pow_call(out, arg, arg1));
+            }
             return Ok(self.expr(
                 out,
                 naga::Expression::Math {
@@ -532,6 +535,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         if args.len() != argc {
             return Err(TranslateError::unsupported());
+        }
+        if fun == F::Pow {
+            let (base, exponent) = self.two_operands(out, args)?;
+            return Ok(self.pow_call(out, base, exponent));
         }
         let arg = self.operand(out, &args[0])?;
         let arg1 = if argc == 2 {

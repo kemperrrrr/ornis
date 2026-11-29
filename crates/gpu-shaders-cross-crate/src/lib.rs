@@ -153,7 +153,22 @@ pub fn evaluate(x: f32, y: f32, z: f32, phase: f32, weight: f32, terms: u32) -> 
     let decay = libm::logf(domain);
     let root = libm::sqrtf(domain);
     let power = libm::powf(root, ROOT_POWER);
+    // A negative base with an integer exponent is the domain WGSL `pow`
+    // leaves undefined; `terms` is the uniform's integer count, so the sign
+    // is well defined and the parity sweep covers even and odd exponents.
+    let negative_power = libm::powf(-domain, terms as f32);
     let direction = libm::atan2f(y, x + DIRECTION_PIVOT);
     let wrap = libm::fmodf(waved * WRAP_SCALE + WRAP_BIAS, WRAP_DIVISOR);
-    floored + signed + magnitude + sum + trig + growth + decay + root + power + direction + wrap
+    floored
+        + signed
+        + magnitude
+        + sum
+        + trig
+        + growth
+        + decay
+        + root
+        + power
+        + negative_power
+        + direction
+        + wrap
 }

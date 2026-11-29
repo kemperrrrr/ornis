@@ -10,6 +10,12 @@
 
 use crate::error::TranslateError;
 
+/// FNV-1a's 64-bit offset basis, for [`LlvmFunc::stable_fingerprint`].
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a's 64-bit prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 /// One LLVM operation result name without the leading `%`.
 pub(super) type Name = String;
 
@@ -262,6 +268,30 @@ pub(super) struct LlvmFunc {
     pub(super) blocks: Vec<BasicBlock>,
     /// Module-level constants the function can index.
     pub(super) globals: Vec<GlobalConst>,
+}
+
+impl LlvmFunc {
+    /// A hash of the definition that survives a rebuild's crate hashes.
+    ///
+    /// Two symbols can normalize to one WGSL name when they differ only in a
+    /// disambiguator: two versions of a crate, or two monomorphizations of one
+    /// generic in the legacy scheme. The body, not the symbol, is the stable
+    /// difference; its debug text is normalised before hashing so a callee's
+    /// environment hash cannot leak back in. Name collisions on top of equal
+    /// bodies are resolved by the caller with an ordinal.
+    pub(crate) fn stable_fingerprint(&self) -> u64 {
+        let body = format!(
+            "{:?}{:?}{:?}{:?}",
+            self.ret_ty, self.params, self.blocks, self.globals
+        );
+        let normalized = crate::symbol::normalize_environment_hashes(&body);
+        let mut hash = FNV_OFFSET_BASIS;
+        for byte in normalized.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash
+    }
 }
 
 /// Everything one module's functions say about themselves.

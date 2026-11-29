@@ -3949,8 +3949,8 @@ fn a_shader_calling_another_crate_translates_to_the_artifact() {
 /// A checked-in artifact must not depend on rustc's build-environment hash.
 ///
 /// The two inputs differ only in the v0 disambiguator (`Cs…_`) that rustc
-/// derives from the build environment; normalizing names in `emit` must make
-/// the WGSL identical.
+/// derives from the build environment; naming helpers when the module is built
+/// must make the WGSL identical.
 #[test]
 fn emitted_wgsl_is_independent_of_crate_hashes() {
     fn with_hash(hash: &str) -> String {
@@ -4469,6 +4469,62 @@ start:
         "swapping two dependency modules changed the emitted WGSL"
     );
     assert_eq!(forward.entries, swapped.entries);
+}
+
+/// Two symbols that differ only in a crate hash must stay two WGSL functions.
+///
+/// A hash is exactly what normalisation drops, so two versions of a crate (or
+/// two legacy monomorphizations) can collapse to one name. The body fingerprint
+/// has to keep them apart without reintroducing the environment-dependent
+/// hash, and the result must not change when the hashes do.
+#[test]
+fn colliding_stable_names_stay_distinct_and_deterministic() {
+    fn with_hashes(first: &str, second: &str) -> String {
+        const IR: &str = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define float @_RNvNtNtCsFIRST_4demo4math3add3add(float %x, float %y) {
+start:
+  %r = fadd float %x, %y
+  ret float %r
+}
+define float @_RNvNtNtCsSECOND_4demo4math3add3add(float %x, float %y) {
+start:
+  %r = fmul float %x, %y
+  ret float %r
+}
+define void @cs_main(i32 %id) {
+start:
+  %a = call float @_RNvNtNtCsFIRST_4demo4math3add3add(float 1.000000e+00, float 2.000000e+00)
+  %b = call float @_RNvNtNtCsSECOND_4demo4math3add3add(float %a, float 3.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %b)
+  ret void
+}
+"#;
+        IR.replace("FIRST", first).replace("SECOND", second)
+    }
+    let forward = translate(&with_hashes("aaa", "bbb")).expect("the collision translates");
+    let swapped = translate(&with_hashes("ccc", "ddd")).expect("the swapped hashes translate");
+    assert_eq!(
+        forward.wgsl, swapped.wgsl,
+        "changing only the crate hashes changed the emitted WGSL"
+    );
+    let parsed = naga::front::wgsl::parse_str(&forward.wgsl).expect("the WGSL parses");
+    let mut names: Vec<String> = parsed
+        .functions
+        .iter()
+        .filter_map(|(_, function)| function.name.clone())
+        .filter(|name| name.starts_with("_RNvNtNtCs_4demo4math3add3add"))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names.len(),
+        2,
+        "both helpers must be in the module: {names:?}"
+    );
+    assert_ne!(
+        names[0], names[1],
+        "the two helpers collapsed to one WGSL name"
+    );
 }
 
 /// The closure survives a warm target and a global `RUSTFLAGS`, through the

@@ -114,11 +114,18 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
     }
     // The order the modules arrive in is the order cargo finished building
     // them, which a parallel build does not keep stable between machines. The
-    // emitted WGSL follows the function order, so it is sorted by name here:
-    // one input set must translate to one text, whoever built it.
-    closure
-        .funcs
-        .sort_by(|left, right| left.name.cmp(&right.name));
+    // emitted WGSL follows the function order, so it is sorted by the stable
+    // spelling here: the raw symbols contain environment hashes, and sorting
+    // those would order two crates (or two versions of one) differently on
+    // every build. The body fingerprint breaks a tie between symbols that
+    // normalize to the same name without reintroducing the hash; equal bodies
+    // have the same text either way, so the raw name is only the last resort.
+    closure.funcs.sort_by(|left, right| {
+        crate::symbol::stable_name(&left.name)
+            .cmp(&crate::symbol::stable_name(&right.name))
+            .then_with(|| left.stable_fingerprint().cmp(&right.stable_fingerprint()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
     Ok(closure)
 }
 

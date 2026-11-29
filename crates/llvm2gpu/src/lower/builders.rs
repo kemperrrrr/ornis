@@ -54,6 +54,12 @@ pub(crate) struct Builders {
     /// caller's own `unreachable` end the invocation: a shader has no place to
     /// report a panic to.
     pub(crate) diverging: HashSet<String>,
+    /// WGSL names assigned to lowered helpers.
+    ///
+    /// Normalising a build hash can make two different symbols equal; the set
+    /// catches that and forces a suffix instead of silently emitting two WGSL
+    /// functions with one name.
+    function_names: HashSet<String>,
     /// `ornis_gpu.types` field tags per struct id.
     pub(crate) structs: Vec<Vec<u8>>,
     /// Which textures declare the multisampled type (and load sample 0).
@@ -80,8 +86,34 @@ impl Builders {
             defined: HashSet::new(),
             barriered: HashSet::new(),
             diverging: HashSet::new(),
+            function_names: HashSet::new(),
             structs: structs.iter().map(|tags| tags.to_vec()).collect(),
             sampling,
+        }
+    }
+
+    /// A WGSL name for a helper whose symbol may collide after normalisation.
+    ///
+    /// The base is the environment-independent spelling. If another function
+    /// already took it, the body fingerprint distinguishes the two without
+    /// bringing a build hash back; an ordinal is the final fallback for equal
+    /// bodies, whose emitted text is the same whichever one gets it.
+    pub(crate) fn stable_function_name(&mut self, symbol: &str, fingerprint: u64) -> String {
+        let base = crate::symbol::stable_name(symbol);
+        if self.function_names.insert(base.clone()) {
+            return base;
+        }
+        let mut candidate = format!("{base}_{fingerprint:016x}");
+        if self.function_names.insert(candidate.clone()) {
+            return candidate;
+        }
+        let mut ordinal = 2;
+        loop {
+            candidate = format!("{base}_{fingerprint:016x}_{ordinal}");
+            if self.function_names.insert(candidate.clone()) {
+                return candidate;
+            }
+            ordinal += 1;
         }
     }
 

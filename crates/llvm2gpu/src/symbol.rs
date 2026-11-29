@@ -62,31 +62,90 @@ pub(crate) fn stable_name(symbol: &str) -> String {
 
 /// Replace every v0 crate disambiguator (`Cs` + base62 + `_`) with `Cs_`.
 ///
-/// A disambiguator follows a production character, so requiring an alphabetic
-/// byte before it keeps an ordinary identifier that happens to start with
-/// `Cs` (a length-prefixed segment follows a digit) untouched.
+/// v0 spells every identifier as a decimal length followed by that many
+/// characters. The scan therefore copies a length-prefixed segment whole and
+/// only looks for a disambiguator between productions. That keeps an ordinary
+/// identifier starting with `Cs` untouched even when the preceding production
+/// ends in a digit (`…3f32Cs…_…`): `3f32` is skipped as a segment, while the
+/// `Cs…_` after it is seen as a production.
 fn stable_v0(symbol: &str) -> String {
     let bytes = symbol.as_bytes();
     let mut stable = String::with_capacity(symbol.len());
     let mut at = 0;
     while at < bytes.len() {
-        let is_disambiguator = bytes[at] == b'C'
-            && bytes.get(at + 1) == Some(&b's')
-            && at > 0
-            && bytes[at - 1].is_ascii_alphabetic();
-        if is_disambiguator {
-            let mut end = at + 2;
-            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
-                end += 1;
+        if bytes[at].is_ascii_digit() {
+            let mut digits_end = at;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
             }
-            if end > at + 2 && bytes.get(end) == Some(&b'_') {
-                stable.push_str("Cs_");
-                at = end + 1;
+            let length = symbol[at..digits_end].parse::<usize>().unwrap_or(0);
+            let end = digits_end.saturating_add(length);
+            if length > 0
+                && end <= bytes.len()
+                && bytes[digits_end..end]
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                stable.push_str(&symbol[at..end]);
+                at = end;
                 continue;
             }
         }
+        if let Some(end) = v0_disambiguator_end(bytes, at) {
+            stable.push_str("Cs_");
+            at = end;
+            continue;
+        }
         stable.push(bytes[at] as char);
         at += 1;
+    }
+    stable
+}
+
+/// The end just past a v0 `Cs` + base62 + `_` disambiguator starting at `at`.
+fn v0_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b'C') || bytes.get(at + 1) != Some(&b's') {
+        return None;
+    }
+    let mut end = at + 2;
+    while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    (end > at + 2 && bytes.get(end) == Some(&b'_')).then_some(end + 1)
+}
+
+/// Replace environment hashes inside arbitrary text, for stable fingerprints.
+///
+/// Unlike [`stable_name`], this does not need a symbol boundary: it is used on
+/// debug text of a function body, where call targets appear inside quotes and
+/// only the hash itself matters. Every `Cs` + base62 + `_` and every legacy
+/// `17h` + 16 hex digits is replaced by a fixed marker.
+pub(crate) fn normalize_environment_hashes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut stable = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(end) = v0_disambiguator_end(bytes, at) {
+            stable.push_str("Cs_");
+            at = end;
+            continue;
+        }
+        const HASH_LEN: usize = 19;
+        if at + HASH_LEN <= bytes.len()
+            && &bytes[at..at + 3] == b"17h"
+            && bytes[at + 3..at + HASH_LEN]
+                .iter()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            stable.push_str("17h");
+            at += HASH_LEN;
+            continue;
+        }
+        // `at` only stops between characters: every branch above either
+        // advances past an ASCII run or copies one whole `char`.
+        let ch = text[at..].chars().next().unwrap_or('\0');
+        stable.push(ch);
+        at += ch.len_utf8();
     }
     stable
 }
@@ -206,9 +265,14 @@ mod tests {
         assert_eq!(stable_name("cs_main"), "cs_main");
         assert_eq!(stable_name("llvm.sin.f32"), "llvm.sin.f32");
         assert_eq!(
-            stable_name("_RNvNt4demo8Cs123_foo"),
-            "_RNvNt4demo8Cs123_foo",
+            stable_name("_RNvNt4demo9Cs123_foo"),
+            "_RNvNt4demo9Cs123_foo",
             "an identifier that merely starts with `Cs` is not a disambiguator"
+        );
+        assert_eq!(
+            stable_name("_RNvNtNt3f32CsgbZAWc0afCF_4libm4math4sinf4sinf"),
+            "_RNvNtNt3f32Cs_4libm4math4sinf4sinf",
+            "a disambiguator after an identifier ending in a digit is still a hash"
         );
     }
 

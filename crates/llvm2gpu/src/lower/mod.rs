@@ -236,7 +236,11 @@ impl Lowering {
     /// Lower one helper into a Naga function.
     pub(crate) fn lower_helper(&mut self, func: &LlvmFunc) -> Result<(), TranslateError> {
         let cfg = Cfg::new(func)?;
-        let function = self.builders.build_helper(func, &cfg)?;
+        let mut function = self.builders.build_helper(func, &cfg)?;
+        function.name = Some(
+            self.builders
+                .stable_function_name(&func.name, func.stable_fingerprint()),
+        );
         let handle = self
             .builders
             .module
@@ -318,6 +322,7 @@ mod loops;
 mod lowerer;
 mod memory;
 mod memory_ops;
+mod pow;
 mod stage;
 mod stage_io;
 mod stage_out;
