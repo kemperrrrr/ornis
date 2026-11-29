@@ -449,29 +449,33 @@ mod tests {
     #[test]
     fn the_nested_build_list_holds_every_variable_and_the_encoded_flags() {
         let names = nested_build_removals(["__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING"]);
-        for key in [
-            "RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER",
-            "LLVM_PROFILE_FILE",
-            // Always removed, even though it is not in `present`.
+        // Written out independently of the implementation, and compared whole:
+        // a membership loop would not notice a variable the list stopped
+        // removing, only one it never had.
+        let expected = [
+            "CARGO_ENCODED_RUSTFLAGS",
             "CARGO_LLVM_COV",
+            "LLVM_PROFILE_FILE",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTC_WRAPPER",
             "SCCACHE_GHA_ENABLED",
             "__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING",
-            ENCODED_RUSTFLAGS,
-        ] {
-            assert!(
-                names.iter().any(|name| name == key),
-                "{key} must be in {names:?}"
-            );
-        }
+        ];
+        assert_eq!(names, expected, "the nested-build list changed");
+        // A member of the family the caller did not have is not invented, and a
+        // variable the nested build needs is not removed.
         assert!(
             !names.iter().any(|name| name == "CARGO_TARGET_DIR"),
             "the target directory is not a coverage variable: {names:?}"
         );
-        // The plan carries the same list for the same environment, so `scrub`
-        // and the closure build cannot disagree.
-        let (planned, _) = scrub_plan(None, ["__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING"]);
-        assert_eq!(planned, names);
+        // `scrub` and the closure build both go through this list, so a name
+        // added here reaches both; the plan is what proves that wiring.
+        let (planned, rustflags) = scrub_plan(
+            Some("-C instrument-coverage -C debuginfo=0"),
+            ["__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING"],
+        );
+        assert_eq!(planned, expected, "the plan must carry the same list");
+        assert_eq!(rustflags, "-C debuginfo=0");
     }
 
     /// The two entry points agree: a caller that composes its own flags gets

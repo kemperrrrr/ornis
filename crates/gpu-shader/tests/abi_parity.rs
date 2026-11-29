@@ -303,6 +303,17 @@ fn the_kernel_build_pins_its_own_target_directory() {
         .iter()
         .position(|arg| arg == "--target-dir")
         .unwrap_or_else(|| panic!("--target-dir is missing from {args:?}"));
+    // Before the `--`: what follows belongs to rustc, and rustc does not know
+    // `--target-dir`. A flag that moved past the separator would leave this
+    // test green while the real build failed.
+    let rustc_args = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or_else(|| panic!("the rustc separator is missing from {args:?}"));
+    assert!(
+        at < rustc_args,
+        "--target-dir must be a cargo argument, before `--`: {args:?}"
+    );
     assert_eq!(
         args.get(at + 1).map(String::as_str),
         Some(directory.join("target").to_string_lossy().as_ref()),
@@ -320,6 +331,64 @@ fn the_kernel_build_pins_its_own_target_directory() {
     assert_eq!(env.get("RUSTC_WRAPPER"), Some(&None), "{env:?}");
 }
 
+/// A scratch directory removed on drop, whether the test passed or panicked.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "gpu-shader-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&path).expect("create the scratch directory");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Serializes the panic hook swap: it is process-global, and tests in this
+/// binary run in parallel, so a second swap while one is installed would leave
+/// the silent hook behind and hide an unrelated panic.
+static PANIC_HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f`, returning its panic message instead of letting it reach the default
+/// hook.
+///
+/// `catch_unwind` alone still prints the panic through the hook, so a test that
+/// asserts on a deliberate panic would litter the CI log with a backtrace that
+/// looks like a failure. The hook is replaced for the duration, under
+/// [`PANIC_HOOK`] so two tests cannot interleave, and restored afterwards.
+fn panic_message(f: impl FnOnce() -> String + std::panic::UnwindSafe) -> Option<String> {
+    let _guard = PANIC_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let caught = std::panic::catch_unwind(f);
+    std::panic::set_hook(hook);
+    let panic = caught.err()?;
+    Some(
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_string()))
+            .unwrap_or_else(|| String::from("<not a string panic>")),
+    )
+}
+
 /// A build that succeeded but left no IR is a failure, not a skip.
 ///
 /// This is the branch that used to return `None` and print `SKIPPED`, which let
@@ -328,29 +397,25 @@ fn the_kernel_build_pins_its_own_target_directory() {
 /// toolchain.
 #[test]
 fn a_build_without_ir_is_a_failure_not_a_skip() {
-    let directory = std::env::temp_dir().join(format!("gpu-shader-empty-{}", std::process::id()));
-    let deps = directory
+    let scratch = ScratchDir::new("empty");
+    let deps = scratch
+        .path()
         .join("target")
         .join("wasm32-unknown-unknown")
         .join("release")
         .join("deps");
     std::fs::create_dir_all(&deps).expect("create the empty deps directory");
-    let panic = std::panic::catch_unwind(|| newest_ir("raw-kernel", &deps))
-        .expect_err("an empty deps directory must panic");
-    let message = panic
-        .downcast_ref::<String>()
-        .cloned()
-        .unwrap_or_else(|| String::from("<not a string panic>"));
+    let message = panic_message(|| newest_ir("raw-kernel", &deps))
+        .expect("an empty deps directory must panic");
     assert!(
         message.contains("no `.ll`") && message.contains("raw-kernel"),
         "the message must name the missing IR: {message}"
     );
-    let _ = std::fs::remove_dir_all(&directory);
 
     // A path that does not exist at all is a failure too, not a silent skip.
-    let missing = directory.join("does-not-exist");
+    let missing = scratch.path().join("does-not-exist");
     assert!(
-        std::panic::catch_unwind(|| newest_ir("raw-kernel", &missing)).is_err(),
+        panic_message(|| newest_ir("raw-kernel", &missing)).is_some(),
         "a missing deps directory must panic"
     );
 }
