@@ -558,21 +558,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let one = self.u32_literal(out, 1);
         let minus_one = self.u32_literal(out, MINUS_ONE_BYTE);
         let zero = self.u32_literal(out, 0);
-        let negative = self.expr(
-            out,
-            naga::Expression::Select {
-                condition: less,
-                accept: minus_one,
-                reject: zero,
-            },
-        );
-        Ok(self.expr(
-            out,
-            naga::Expression::Select {
-                condition: greater,
-                accept: one,
-                reject: negative,
-            },
-        ))
+        let negative = self.select_expr(out, less, minus_one, zero);
+        Ok(self.select_expr(out, greater, one, negative))
     }
 }

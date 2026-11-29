@@ -317,6 +317,7 @@ mod build;
 mod builder_types;
 mod builders;
 mod calls;
+mod casts;
 mod cfg;
 mod control;
 mod dominance;

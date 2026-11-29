@@ -101,17 +101,6 @@ pub(super) enum CastOp {
     Trunc,
 }
 
-impl CastOp {
-    /// How IR spells this operation, for a message that quotes it.
-    pub(super) fn spelling(self) -> &'static str {
-        match self {
-            CastOp::Zext => "zext",
-            CastOp::Sext => "sext",
-            CastOp::Trunc => "trunc",
-        }
-    }
-}
-
 /// One supported instruction.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Instr {
@@ -869,6 +858,9 @@ fn parse_term(line: &str) -> Result<Option<Terminator>, TranslateError> {
     Ok(None)
 }
 
+/// The byte range an `i8` switch case is folded into.
+const BYTE_VALUE_MASK: u32 = 0xFF;
+
 /// `i32 %x, label %default [ i32 0, label %a i32 1, label %b ]`.
 ///
 /// The case list is scanned token by token: `i32 <value>, label %<name>`
@@ -922,7 +914,7 @@ fn parse_switch(rest: &str) -> Result<Terminator, TranslateError> {
             .parse()
             .map_err(|_| TranslateError::Parse(format!("switch case value `{value}`")))?;
         let value = match ty {
-            Ty::I8 => value as u32 & 0xFF,
+            Ty::I8 => value as u32 & BYTE_VALUE_MASK,
             _ => value as u32,
         };
         if tokens.next() != Some("label") {
@@ -1601,6 +1593,16 @@ fn is_type_token(token: &str) -> bool {
     )
 }
 
+/// Index of the first token at or after `from` that is not an instruction
+/// flag (`nneg`, `nuw`, `fast`, …).
+fn skip_flags(tokens: &[String], from: usize) -> usize {
+    let mut index = from;
+    while index < tokens.len() && is_flag(&tokens[index]) {
+        index += 1;
+    }
+    index
+}
+
 /// Index of the first operand token after `from`, skipping flags and types.
 fn operand_index(tokens: &[String], from: usize) -> Result<usize, TranslateError> {
     let mut index = from;
@@ -1616,13 +1618,9 @@ fn operand_index(tokens: &[String], from: usize) -> Result<usize, TranslateError
 }
 
 fn parse_bin_operands(tokens: &[String]) -> Result<(Ty, Operand, Operand), TranslateError> {
-    let mut ty_index = 1;
-    while ty_index < tokens.len() && is_flag(&tokens[ty_index]) {
-        ty_index += 1;
-    }
     let ty = parse_ty(
         tokens
-            .get(ty_index)
+            .get(skip_flags(tokens, 1))
             .ok_or_else(|| TranslateError::Parse("binary without type".to_string()))?,
     )?;
     let index = operand_index(tokens, 1)?;
@@ -1652,18 +1650,12 @@ fn check_int_ty(ty: Ty, opcode: &str) -> Result<(), TranslateError> {
 
 /// `fcmp <flags> <pred> <type> %a, %b` / `icmp <flags> <pred> <type> …`.
 fn parse_compare(tokens: &[String]) -> Result<(String, Ty, Operand, Operand), TranslateError> {
-    let mut index = 1;
-    while index < tokens.len() && is_flag(&tokens[index]) {
-        index += 1;
-    }
+    let mut index = skip_flags(tokens, 1);
     let pred = tokens
         .get(index)
         .ok_or_else(|| TranslateError::Parse("compare without predicate".to_string()))?
         .clone();
-    index += 1;
-    while index < tokens.len() && is_flag(&tokens[index]) {
-        index += 1;
-    }
+    index = skip_flags(tokens, index + 1);
     let ty = parse_ty(
         tokens
             .get(index)
@@ -1820,10 +1812,7 @@ fn parse_cast(dst: &str, tokens: &[String]) -> Result<Option<Instr>, TranslateEr
         "sext" => CastOp::Sext,
         _ => CastOp::Trunc,
     };
-    let mut index = 1;
-    while index < tokens.len() && is_flag(&tokens[index]) {
-        index += 1;
-    }
+    let mut index = skip_flags(tokens, 1);
     let from = parse_ty(
         tokens
             .get(index)
@@ -1842,7 +1831,7 @@ fn parse_cast(dst: &str, tokens: &[String]) -> Result<Option<Instr>, TranslateEr
             .get(index + 2)
             .ok_or_else(|| TranslateError::Parse("cast without a destination".to_string()))?,
     )?;
-    check_cast(op, from, to)?;
+    check_cast(op, &tokens[0], from, to)?;
     // Counting a bool is already the select the rest of the subset uses.
     if op == CastOp::Zext && from == Ty::I1 {
         return Ok(Some(Instr::Select {
@@ -1863,7 +1852,7 @@ fn parse_cast(dst: &str, tokens: &[String]) -> Result<Option<Instr>, TranslateEr
 }
 
 /// The width changes the one-word representation can express.
-fn check_cast(op: CastOp, from: Ty, to: Ty) -> Result<(), TranslateError> {
+fn check_cast(op: CastOp, opcode: &str, from: Ty, to: Ty) -> Result<(), TranslateError> {
     let allowed = match op {
         CastOp::Zext => matches!((from, to), (Ty::I1, Ty::I8 | Ty::I32) | (Ty::I8, Ty::I32)),
         CastOp::Sext => matches!((from, to), (Ty::I8, Ty::I32)),
@@ -1878,11 +1867,10 @@ fn check_cast(op: CastOp, from: Ty, to: Ty) -> Result<(), TranslateError> {
         return Ok(());
     }
     Err(TranslateError::UnsupportedType(format!(
-        "{}: `{} {} to {}` is outside the subset — the translator carries `i1`, `i8` \
-         and `i32` in one 32-bit word, so only those widths can be widened or \
+        "{}: `{opcode} {} to {}` is outside the subset — the translator carries `i1`, \
+         `i8` and `i32` in one 32-bit word, so only those widths can be widened or \
          truncated",
         crate::site::describe(),
-        op.spelling(),
         from.spelling(),
         to.spelling()
     )))
