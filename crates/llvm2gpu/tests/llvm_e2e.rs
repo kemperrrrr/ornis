@@ -2677,6 +2677,48 @@ fn a_nneg_hint_on_a_bool_zext_still_lowers() {
     assert!(translated.wgsl.contains("select("), "{}", translated.wgsl);
 }
 
+/// `icmp` on a pointer is not the byte arithmetic the integer path accepts.
+const PTR_COMPARE_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %same = icmp eq ptr %left, %right
+  %value = uitofp i1 %same to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn comparing_pointers_names_the_pointer_rule() {
+    let error = translate(PTR_COMPARE_IR).expect_err("pointer identity is outside the subset");
+    let message = error.to_string();
+    assert!(message.contains("`icmp` on `ptr`"), "{message}");
+    assert!(
+        !message.contains("unknown llvm type"),
+        "the pointer type is recognised: {message}"
+    );
+}
+
+/// A vector comparison is not scalar; the message must name the shape, not `<4`.
+const VECTOR_FCMP_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %less = fcmp olt <4 x float> %left, %right
+  %value = uitofp i1 %less to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn comparing_vectors_says_lane_by_lane() {
+    let error = translate(VECTOR_FCMP_IR).expect_err("vector comparison is outside the subset");
+    let message = error.to_string();
+    assert!(message.contains("`fcmp` on a vector"), "{message}");
+    assert!(
+        !message.contains("unknown llvm type"),
+        "the vector shape is named: {message}"
+    );
+}
+
 /// `freeze` only promises a stable value; every value here is already stable.
 const FREEZE_IR: &str = r#"
 define dso_local float @cs_main(i32 %id) {
@@ -2745,6 +2787,42 @@ fn i8_values_are_carried_as_masked_words() {
         let byte = (id as u32 + 250) & 0xFF;
         let sign = (byte as i32) << 24 >> 24;
         let want = byte as f32 + sign as f32;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// `i8 -1` is the byte `0xFF`, not the `i32` word `0xFFFFFFFF`.
+const I8_NEGATIVE_LITERAL_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %odd = and i32 %id, 1
+  %is_odd = icmp eq i32 %odd, 1
+  %byte = select i1 %is_odd, i8 -1, i8 1
+  %sign = sext i8 %byte to i32
+  %zero = zext i8 %byte to i32
+  %sign_float = sitofp i32 %sign to float
+  %zero_float = uitofp i32 %zero to float
+  %sum = fadd float %sign_float, %zero_float
+  ret float %sum
+}
+"#;
+
+#[test]
+fn a_negative_i8_literal_is_folded_into_the_byte() {
+    let translated = translate(I8_NEGATIVE_LITERAL_IR).expect("the byte select lowers");
+    assert!(
+        !translated.wgsl.contains("4294967295u"),
+        "`i8 -1` is the byte 255, not a full i32 word: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = if id % 2 == 1 { 254.0 } else { 2.0 };
         assert!(
             (got - want).abs() < 1e-6,
             "id {id}: gpu {got} expected {want}"

@@ -791,12 +791,12 @@ fn parse_ret(rhs: &str) -> Result<Instr, TranslateError> {
     if ty == "void" {
         return Ok(Instr::RetVoid);
     }
-    let _ = parse_ty(ty)?;
+    let ty = parse_ty(ty)?;
     let rest = parts
         .next()
         .ok_or(TranslateError::Parse("ret without value".to_string()))?;
     Ok(Instr::Ret {
-        a: parse_operand(rest.trim())?,
+        a: parse_typed_operand(rest.trim(), ty)?,
     })
 }
 
@@ -858,7 +858,7 @@ fn parse_term(line: &str) -> Result<Option<Terminator>, TranslateError> {
     Ok(None)
 }
 
-/// The byte range an `i8` switch case is folded into.
+/// Mask that folds an `i8` literal into the byte the translator carries.
 const BYTE_VALUE_MASK: u32 = 0xFF;
 
 /// `i32 %x, label %default [ i32 0, label %a i32 1, label %b ]`.
@@ -1487,7 +1487,8 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
             Ok(Some(op(a, b)))
         }
         "fcmp" => {
-            let (pred, _, a, b) = parse_compare(&tokens)?;
+            let (pred, ty, a, b) = parse_compare(&tokens)?;
+            check_float_ty(ty)?;
             Ok(Some(Instr::Fcmp { dst, pred, a, b }))
         }
         "icmp" => {
@@ -1634,18 +1635,56 @@ fn parse_bin_operands(tokens: &[String]) -> Result<(Ty, Operand, Operand), Trans
     Ok((ty, a, b))
 }
 
-/// Reject a binary operation whose IR width is carried but never computed on.
+/// Reject an integer operation whose type is carried but never computed on.
 fn check_int_ty(ty: Ty, opcode: &str) -> Result<(), TranslateError> {
     if matches!(ty, Ty::I32 | Ty::I1) {
         return Ok(());
     }
+    let fix = if ty == Ty::I8 {
+        "a byte value is carried as a zero-extended word but is not computed on, so widen \
+         it with `zext`/`sext` to `i32` first"
+    } else {
+        "integer operations here read one 32-bit word, so keep the value in `i32`"
+    };
     Err(TranslateError::UnsupportedType(format!(
-        "{}: `{opcode}` on `{}` is outside the subset — a byte value is carried as a \
-         zero-extended word but is not computed on, so widen it with `zext`/`sext` to \
-         `i32` first",
+        "{}: `{opcode}` on `{}` is outside the subset — {fix}",
         crate::site::describe(),
         ty.spelling()
     )))
+}
+
+/// Reject a floating comparison whose type is not the one `f32`.
+fn check_float_ty(ty: Ty) -> Result<(), TranslateError> {
+    if ty == Ty::Float {
+        return Ok(());
+    }
+    Err(TranslateError::UnsupportedType(format!(
+        "{}: `fcmp` on `{}` is outside the subset — only `float` comparisons are lowered",
+        crate::site::describe(),
+        ty.spelling()
+    )))
+}
+
+/// The type a comparison reads, with the non-scalar shapes named.
+///
+/// The IR spells a vector type as `<4 x float>`; reading only the first token
+/// would report `unknown llvm type <4`, and a `ptr` comparison would otherwise
+/// fall through to the integer path with a message about bytes.
+fn parse_compare_ty(op: &str, token: &str) -> Result<Ty, TranslateError> {
+    if token == "ptr" {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: `{op}` on `ptr` is outside the subset — pointers only reach memory here, \
+             so compare the values a load returns instead",
+            crate::site::describe()
+        )));
+    }
+    if token.starts_with('<') {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: `{op}` on a vector is outside the subset — compare one lane at a time",
+            crate::site::describe()
+        )));
+    }
+    parse_ty(token)
 }
 
 /// `fcmp <flags> <pred> <type> %a, %b` / `icmp <flags> <pred> <type> …`.
@@ -1656,7 +1695,8 @@ fn parse_compare(tokens: &[String]) -> Result<(String, Ty, Operand, Operand), Tr
         .ok_or_else(|| TranslateError::Parse("compare without predicate".to_string()))?
         .clone();
     index = skip_flags(tokens, index + 1);
-    let ty = parse_ty(
+    let ty = parse_compare_ty(
+        &tokens[0],
         tokens
             .get(index)
             .ok_or_else(|| TranslateError::Parse("compare without type".to_string()))?,
@@ -1718,7 +1758,17 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
         {
             continue;
         }
-        args.push(parse_call_argument(&arg)?);
+        // `i32 noundef %id` and `float 1.0`: the declared type is the first
+        // token `parse_ty` understands, the value the last token. An `i8`
+        // literal is folded into that byte.
+        let arg_ty = arg
+            .split_whitespace()
+            .find_map(|token| parse_ty(token).ok());
+        let operand = parse_call_argument(arg)?;
+        args.push(match arg_ty {
+            Some(ty) => canonical_i8(ty, operand),
+            None => operand,
+        });
     }
     Ok((result, callee, args))
 }
@@ -1750,6 +1800,18 @@ fn is_call_attribute(token: &str) -> bool {
         )
 }
 
+/// Fold an `i8` integer literal into the low byte, the canonical carrier.
+///
+/// LLVM prints `i8 -1` as a negative decimal. Keeping the `i32` bit pattern
+/// (`0xFFFFFFFF`) beside the canonical `0xFF` would make one byte two words,
+/// so every typed site that admits a literal funnels it through here.
+fn canonical_i8(ty: Ty, operand: Operand) -> Operand {
+    match (ty, operand) {
+        (Ty::I8, Operand::U32(value)) => Operand::U32(value & BYTE_VALUE_MASK),
+        (_, operand) => operand,
+    }
+}
+
 /// An operand whose `poison`/`undef` becomes a zero of the expected type.
 ///
 /// LLVM marks values it proved unobservable as `poison`; a shader has to pick
@@ -1758,7 +1820,7 @@ fn is_call_attribute(token: &str) -> bool {
 fn parse_typed_operand(word: &str, ty: Ty) -> Result<Operand, TranslateError> {
     let word = word.trim().trim_matches(',');
     if word != "poison" && word != "undef" {
-        return parse_operand(word);
+        return Ok(canonical_i8(ty, parse_operand(word)?));
     }
     Ok(match ty {
         Ty::Float => Operand::F32(0.0),
@@ -1822,7 +1884,7 @@ fn parse_cast(dst: &str, tokens: &[String]) -> Result<Option<Instr>, TranslateEr
     let value = tokens
         .get(index)
         .ok_or_else(|| TranslateError::Parse("cast without a value".to_string()))?;
-    let value = parse_operand(value.trim_end_matches(','))?;
+    let value = parse_typed_operand(value.trim_end_matches(','), from)?;
     if tokens.get(index + 1).map(String::as_str) != Some("to") {
         return Err(TranslateError::Parse("cast without `to`".to_string()));
     }

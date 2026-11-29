@@ -71,9 +71,10 @@
 //! translator cannot read.
 //!
 //! Integer widths are the boundary `libm` runs into: all integer arithmetic is
-//! one 32-bit word, so `i16`/`i64`/`i128` are rejected by width. `powf`
-//! therefore lowers into its body and stops at `sqrtf`'s `i16` load, and
-//! `fmodf` stops at its first `i64` cast.
+//! one 32-bit word, so `i16`/`i64`/`i128` are rejected by width. When a call
+//! is lowered by translating its body, the body stops at its first such value:
+//! `powf` stops at `sqrtf`'s `i16` load and `fmodf` at its first `i64` cast.
+//! A call the translator maps to a builtin never reads that body.
 //!
 //! Only functions the entries reach are lowered. A dependency carries all of
 //! its code — `f64` transcendental tables, panic shims — and lowering it would
