@@ -6,7 +6,7 @@ use super::emit::scalar;
 use super::flow::{case_flow_returns, switch_case};
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
-use crate::parse::{Operand, Terminator};
+use crate::parse::{Operand, Terminator, Ty};
 use std::collections::HashSet;
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -216,6 +216,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     pub(crate) fn emit_switch(
         &mut self,
         label: &'a str,
+        ty: Ty,
         selector: &Operand,
         default: &'a str,
         cases: &'a [(u32, String)],
@@ -229,6 +230,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .ok_or_else(TranslateError::unsupported)?;
         self.check_merge_in_loop(merge, ctx)?;
         let selector_expr = self.operand(out, selector)?;
+        // An `i8` selector is a byte of the stored word; the case values are
+        // bytes too, so mask both into the same range.
+        let selector_expr = if ty == Ty::I8 {
+            self.mask_u8(out, selector_expr)
+        } else {
+            selector_expr
+        };
         let outer_env = self.env.clone();
         let outer_depth = self.enter_control(selector);
         let mut targets: Vec<(&'a str, Vec<u32>)> = Vec::new();
@@ -241,6 +249,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let mut naga_cases = Vec::new();
         let mut returned = false;
+        // A `switch` whose every arm leaves the function has the exit as its
+        // post-dominator, so there is no merge block to fall through to; it is
+        // terminal exactly like an `if` whose both arms return.
         let mut all_returned = true;
         for (target, values) in targets {
             let (mut body, flow) = self.emit_arm(label, target, merge, &outer_env, ctx)?;

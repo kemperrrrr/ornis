@@ -3,7 +3,12 @@
 use super::emit::push_emit;
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
-use crate::parse::Operand;
+use crate::parse::{CastOp, Operand, Ty};
+
+/// Mask that keeps the low byte of a word.
+const BYTE_MASK: u32 = 0xFF;
+/// Shift that moves the low byte to the top of a 32-bit word.
+const BYTE_BITS: u32 = 24;
 
 impl<'a, 'b> Lowerer<'a, 'b> {
     pub(crate) fn assign_binary(
@@ -72,6 +77,82 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 convert: None,
             },
         )
+    }
+
+    /// The low byte of a word, zero-extended: the canonical `i8` value.
+    pub(crate) fn mask_u8(
+        &mut self,
+        out: &mut naga::Block,
+        value: naga::Handle<naga::Expression>,
+    ) -> naga::Handle<naga::Expression> {
+        let mask = self.u32_literal(out, BYTE_MASK);
+        self.binary(out, naga::BinaryOperator::And, value, mask)
+    }
+
+    /// The low byte of a word, sign-extended to 32 bits.
+    ///
+    /// `(x << 24) >> 24` in `i32`: the left shift drops the upper bytes, the
+    /// arithmetic right shift copies the byte's sign bit into them, and the
+    /// result is the stored `u32` word again.
+    pub(crate) fn sign_extend_u8(
+        &mut self,
+        out: &mut naga::Block,
+        value: naga::Handle<naga::Expression>,
+    ) -> naga::Handle<naga::Expression> {
+        let low = self.mask_u8(out, value);
+        let shift = self.u32_literal(out, BYTE_BITS);
+        let low = self.binary(out, naga::BinaryOperator::ShiftLeft, low, shift);
+        let signed = self.bitcast_sint(out, low);
+        let high = self.binary(out, naga::BinaryOperator::ShiftRight, signed, shift);
+        self.bitcast_uint(out, high)
+    }
+
+    /// Whether the low bit of a word is set: `trunc <int> to i1`.
+    pub(crate) fn low_bit(
+        &mut self,
+        out: &mut naga::Block,
+        value: naga::Handle<naga::Expression>,
+    ) -> naga::Handle<naga::Expression> {
+        let one = self.u32_literal(out, 1);
+        let bit = self.binary(out, naga::BinaryOperator::And, value, one);
+        let zero = self.u32_literal(out, 0);
+        self.binary(out, naga::BinaryOperator::NotEqual, bit, zero)
+    }
+
+    /// `zext`/`sext`/`trunc` between the widths one word can carry.
+    ///
+    /// # Errors
+    ///
+    /// [`TranslateError::UnsupportedType`] for a width pair the parser let
+    /// through but the representation cannot express.
+    pub(crate) fn emit_cast(
+        &mut self,
+        dst: &str,
+        op: CastOp,
+        from: Ty,
+        to: Ty,
+        a: &Operand,
+        out: &mut naga::Block,
+    ) -> Result<(), TranslateError> {
+        let value = self.operand(out, a)?;
+        let value = match (op, from, to) {
+            (CastOp::Zext, Ty::I8, Ty::I32) | (CastOp::Trunc, Ty::I32 | Ty::I8, Ty::I8) => {
+                self.mask_u8(out, value)
+            }
+            (CastOp::Sext, Ty::I8, Ty::I32) => self.sign_extend_u8(out, value),
+            (CastOp::Trunc, Ty::I32 | Ty::I8, Ty::I1) => self.low_bit(out, value),
+            _ => {
+                return Err(TranslateError::UnsupportedType(format!(
+                    "{}: `{} {} to {}` is outside the subset",
+                    crate::site::describe(),
+                    op.spelling(),
+                    from.spelling(),
+                    to.spelling()
+                )));
+            }
+        };
+        self.bind(dst, value, out);
+        Ok(())
     }
 
     /// A `u32` literal expression.

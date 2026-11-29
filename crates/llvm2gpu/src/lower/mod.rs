@@ -243,6 +243,10 @@ impl Lowering {
 
     /// Lower one helper into a Naga function.
     pub(crate) fn lower_helper(&mut self, func: &LlvmFunc) -> Result<(), TranslateError> {
+        // A helper's body walk has to name itself: an error raised before the
+        // first block (`Cfg::new`) would otherwise quote the function the
+        // parser last visited.
+        crate::site::enter_function(&func.name);
         let cfg = Cfg::new(func)?;
         let mut function = self.builders.build_helper(func, &cfg)?;
         function.name = Some(

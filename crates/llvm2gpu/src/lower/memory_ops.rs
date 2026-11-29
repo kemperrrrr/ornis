@@ -111,6 +111,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match ty {
             Ty::I32 => Ok(word),
             Ty::Float => Ok(self.bitcast_float(out, word)),
+            // A `load i8` reads one byte out of a word. There is no byte
+            // lane, and building one would silently drop the other three,
+            // so the access is rejected instead.
+            Ty::I8 => Err(TranslateError::UnsupportedType(format!(
+                "{}: a `load i8` is outside the subset — GPU memory is read and written in \
+                 32-bit words, so a byte lane would lose the other three; keep the buffer's \
+                 scalars `i32`/`f32`",
+                crate::site::describe()
+            ))),
             _ => Err(TranslateError::unsupported()),
         }
     }
@@ -128,6 +137,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let value = match ty {
             Ty::I32 => value,
             Ty::Float => self.bitcast_uint(out, value),
+            Ty::I8 => {
+                return Err(TranslateError::UnsupportedType(format!(
+                    "{}: a `store i8` is outside the subset — GPU memory is read and written in \
+                     32-bit words, so a byte lane would leave the other three untouched; keep \
+                     the buffer's scalars `i32`/`f32`",
+                    crate::site::describe()
+                )));
+            }
             _ => return Err(TranslateError::unsupported()),
         };
         self.store_word(out, pointer.base, pointer.words, value);

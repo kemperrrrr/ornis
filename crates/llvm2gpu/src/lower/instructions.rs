@@ -160,6 +160,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     self.bind(dst, value, out);
                 }
             }
+            Instr::Cast {
+                dst,
+                op,
+                from,
+                to,
+                a,
+            } => self.emit_cast(dst, *op, *from, *to, a, out)?,
+            Instr::Freeze { dst, a, .. } => {
+                // Every value the lowerer tracks is already stable.
+                let value = self.operand(out, a)?;
+                self.bind(dst, value, out);
+            }
             Instr::Call {
                 dst,
                 ty,

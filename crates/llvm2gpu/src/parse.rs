@@ -57,6 +57,13 @@ pub(super) enum Ty {
     Float,
     /// `i32`.
     I32,
+    /// `i8`.
+    ///
+    /// A byte value is carried as one 32-bit word whose upper bits are zero,
+    /// so `-1i8` is `0xFF` here, not `0xFFFF_FFFF`. Arithmetic on it is
+    /// rejected: only [`Instr::Cast`], `phi`, `select`, calls, returns, and
+    /// `switch` carry the type.
+    I8,
     /// `i1`.
     I1,
     /// `void`.
@@ -81,6 +88,28 @@ pub(super) struct GlobalConst {
     pub(super) name: String,
     /// Raw contents, little-endian.
     pub(super) bytes: Vec<u8>,
+}
+
+/// The integer-width change one [`Instr::Cast`] performs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CastOp {
+    /// `zext`: fill the wider word with zeros.
+    Zext,
+    /// `sext`: fill the wider word with the sign bit.
+    Sext,
+    /// `trunc`: keep the low bits.
+    Trunc,
+}
+
+impl CastOp {
+    /// How IR spells this operation, for a message that quotes it.
+    pub(super) fn spelling(self) -> &'static str {
+        match self {
+            CastOp::Zext => "zext",
+            CastOp::Sext => "sext",
+            CastOp::Trunc => "trunc",
+        }
+    }
 }
 
 /// One supported instruction.
@@ -161,6 +190,20 @@ pub(super) enum Instr {
         to: Ty,
         a: Operand,
     },
+    /// `zext i8 %a to i32` / `sext i8 %a to i32` / `trunc i32 %a to i8`.
+    Cast {
+        dst: Name,
+        op: CastOp,
+        from: Ty,
+        to: Ty,
+        a: Operand,
+    },
+    /// `freeze i32 %a` — LLVM's promise that the value is stable.
+    ///
+    /// Every value the translator reads is already treated that way, so the
+    /// instruction is the operand itself. The type travels with it because a
+    /// value that crosses a loop still has to be spilled at its width.
+    Freeze { dst: Name, ty: Ty, a: Operand },
     /// `call float @name(...)`
     Call {
         dst: Name,
@@ -226,9 +269,12 @@ pub(super) enum Terminator {
     Unreachable,
     /// `switch i32 %x, label %default [ i32 0, label %a i32 1, label %b ]`
     ///
-    /// The selector is an `i32` whose bits the lowerer keeps as `u32`, so the
-    /// case values are the same bits.
+    /// The selector is an `i32` — or an `i8`, which `libm` uses for the sign
+    /// of a comparison — carried as a `u32` or a byte of one. Case values keep
+    /// the same representation: the low byte for `i8`, so `i8 -1` is `255`.
     Switch {
+        /// Width of the selector and its case values.
+        ty: Ty,
         /// Value the switch dispatches on.
         selector: Operand,
         /// Label taken when no case matches.
@@ -646,7 +692,7 @@ fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
     let mut ret_ty = None;
     for w in words.by_ref() {
         // strip attributes that are not types (`hidden`, `dso_local`, …)
-        if w == "float" || w == "i32" || w == "i1" || w == "void" {
+        if w == "float" || w == "i32" || w == "i8" || w == "i1" || w == "void" {
             ret_ty = Some(parse_ty(w)?);
             break;
         }
@@ -709,11 +755,39 @@ fn parse_ty(word: &str) -> Result<Ty, TranslateError> {
     match word {
         "float" => Ok(Ty::Float),
         "i32" => Ok(Ty::I32),
+        "i8" => Ok(Ty::I8),
         "i1" => Ok(Ty::I1),
         "void" => Ok(Ty::Void),
         "ptr" => Ok(Ty::Ptr),
+        // A wide integer is not a malformed line: it is a value the subset
+        // cannot carry, and the reader deserves the width named.
+        "i16" | "i64" | "i128" => Err(wide_int_type(word)),
         _ => Err(TranslateError::Parse(format!("unknown llvm type {word}"))),
     }
+}
+
+impl Ty {
+    /// How IR spells this type, for a message that quotes the instruction.
+    pub(super) fn spelling(self) -> &'static str {
+        match self {
+            Ty::Float => "float",
+            Ty::I32 => "i32",
+            Ty::I8 => "i8",
+            Ty::I1 => "i1",
+            Ty::Void => "void",
+            Ty::Ptr => "ptr",
+        }
+    }
+}
+
+/// Rejection for an integer wider than the one 32-bit word the translator has.
+fn wide_int_type(ty: &str) -> TranslateError {
+    TranslateError::UnsupportedType(format!(
+        "{}: `{ty}` values are outside the subset — every integer the translator lowers is one \
+         32-bit word, so a value the IR keeps in `{ty}` has no representation; keep the \
+         kernel's arithmetic in `i32`/`u32`",
+        crate::site::describe()
+    ))
 }
 
 fn parse_ret(rhs: &str) -> Result<Instr, TranslateError> {
@@ -808,30 +882,49 @@ fn parse_switch(rest: &str) -> Result<Terminator, TranslateError> {
         .trim_end()
         .strip_suffix(']')
         .ok_or_else(|| TranslateError::Parse("switch case list is not closed".to_string()))?;
-    let mut head = head.trim().splitn(2, ',');
-    let selector = head
-        .next()
-        .and_then(|part| part.split_whitespace().nth(1))
-        .ok_or_else(|| TranslateError::Parse("switch selector".to_string()))?;
-    let selector = parse_operand(selector)?;
-    let default = head
+    let mut parts = head.trim().splitn(2, ',');
+    let head = parts.next().unwrap_or_default();
+    let default = parts
         .next()
         .ok_or_else(|| TranslateError::Parse("switch default".to_string()))?;
+    let mut head = head.split_whitespace();
+    let token = head
+        .next()
+        .ok_or_else(|| TranslateError::Parse("switch selector".to_string()))?;
+    let ty = parse_ty(token)?;
+    if !matches!(ty, Ty::I8 | Ty::I32) {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: `switch` on `{}` is outside the subset — only `i32` and `i8` \
+             selectors are lowered",
+            crate::site::describe(),
+            ty.spelling(),
+        )));
+    }
+    let selector = head
+        .next()
+        .ok_or_else(|| TranslateError::Parse("switch selector".to_string()))?;
+    let selector = parse_operand(selector)?;
     let mut parsed = Vec::new();
     let mut tokens = cases.split_whitespace();
     while let Some(token) = tokens.next() {
-        if token != "i32" {
+        let case_ty = parse_ty(token)?;
+        if case_ty != ty {
             return Err(TranslateError::Parse(format!(
-                "switch case starts with `{token}`"
+                "switch case type `{token}` does not match selector `{}`",
+                ty.spelling()
             )));
         }
         let value = tokens
             .next()
             .ok_or_else(|| TranslateError::Parse("switch case value".to_string()))?;
-        let value: i32 = value
+        let value: i64 = value
             .trim_end_matches(',')
             .parse()
             .map_err(|_| TranslateError::Parse(format!("switch case value `{value}`")))?;
+        let value = match ty {
+            Ty::I8 => value as u32 & 0xFF,
+            _ => value as u32,
+        };
         if tokens.next() != Some("label") {
             return Err(TranslateError::Parse(
                 "switch case target is not a label".to_string(),
@@ -843,9 +936,10 @@ fn parse_switch(rest: &str) -> Result<Terminator, TranslateError> {
         let label = label
             .strip_prefix('%')
             .ok_or_else(|| TranslateError::Parse("switch case label".to_string()))?;
-        parsed.push((value as u32, label.to_string()));
+        parsed.push((value, label.to_string()));
     }
     Ok(Terminator::Switch {
+        ty,
         selector,
         default: switch_label(default)?,
         cases: parsed,
@@ -1298,7 +1392,7 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
             Ok(Some(Instr::Phi { dst, ty, incoming }))
         }
         "fadd" | "fmul" | "fsub" | "fdiv" => {
-            let (a, b) = parse_bin_operands(&tokens)?;
+            let (_, a, b) = parse_bin_operands(&tokens)?;
             let op = |a: Operand, b: Operand| match tokens[0].as_str() {
                 "fadd" => Instr::FAdd {
                     dst: dst.clone(),
@@ -1329,7 +1423,8 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         }
         "add" | "sub" | "mul" | "udiv" | "sdiv" | "urem" | "srem" | "and" | "or" | "xor"
         | "shl" | "lshr" | "ashr" => {
-            let (a, b) = parse_bin_operands(&tokens)?;
+            let (ty, a, b) = parse_bin_operands(&tokens)?;
+            check_int_ty(ty, tokens[0].as_str())?;
             let op = |a: Operand, b: Operand| match tokens[0].as_str() {
                 "add" => Instr::Add {
                     dst: dst.clone(),
@@ -1400,11 +1495,12 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
             Ok(Some(op(a, b)))
         }
         "fcmp" => {
-            let (pred, a, b) = parse_compare(&tokens)?;
+            let (pred, _, a, b) = parse_compare(&tokens)?;
             Ok(Some(Instr::Fcmp { dst, pred, a, b }))
         }
         "icmp" => {
-            let (pred, a, b) = parse_compare(&tokens)?;
+            let (pred, ty, a, b) = parse_compare(&tokens)?;
+            check_int_ty(ty, "icmp")?;
             Ok(Some(Instr::Icmp { dst, pred, a, b }))
         }
         "select" => {
@@ -1437,7 +1533,28 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
             let a = parse_operand(tokens[operand_index(&tokens, 1)?].trim_end_matches(','))?;
             Ok(Some(Instr::Fptosi { dst, a }))
         }
-        "zext" => parse_zext(&dst, &tokens),
+        "zext" | "sext" | "trunc" => parse_cast(&dst, &tokens),
+        "freeze" => {
+            // `freeze i64 %x` — the type is read so a wide value is named,
+            // but the value itself is the instruction.
+            let mut index = 1;
+            while index < tokens.len() && is_flag(&tokens[index]) {
+                index += 1;
+            }
+            let ty = parse_ty(
+                tokens
+                    .get(index)
+                    .ok_or_else(|| TranslateError::Parse("freeze without a type".to_string()))?,
+            )?;
+            let a = tokens
+                .get(index + 1)
+                .ok_or_else(|| TranslateError::Parse("freeze without a value".to_string()))?;
+            Ok(Some(Instr::Freeze {
+                dst,
+                ty,
+                a: parse_operand(a.trim_end_matches(','))?,
+            }))
+        }
         "bitcast" => {
             // `bitcast i32 %a to float`
             let from = parse_ty(&tokens[1])?;
@@ -1480,7 +1597,7 @@ fn is_flag(token: &str) -> bool {
 fn is_type_token(token: &str) -> bool {
     matches!(
         token.trim_end_matches(','),
-        "float" | "i1" | "i32" | "void" | "ptr"
+        "float" | "i1" | "i8" | "i32" | "void" | "ptr"
     )
 }
 
@@ -1498,7 +1615,16 @@ fn operand_index(tokens: &[String], from: usize) -> Result<usize, TranslateError
     Ok(index)
 }
 
-fn parse_bin_operands(tokens: &[String]) -> Result<(Operand, Operand), TranslateError> {
+fn parse_bin_operands(tokens: &[String]) -> Result<(Ty, Operand, Operand), TranslateError> {
+    let mut ty_index = 1;
+    while ty_index < tokens.len() && is_flag(&tokens[ty_index]) {
+        ty_index += 1;
+    }
+    let ty = parse_ty(
+        tokens
+            .get(ty_index)
+            .ok_or_else(|| TranslateError::Parse("binary without type".to_string()))?,
+    )?;
     let index = operand_index(tokens, 1)?;
     let a = parse_operand(tokens[index].trim_end_matches(','))?;
     let b = parse_operand(
@@ -1507,25 +1633,43 @@ fn parse_bin_operands(tokens: &[String]) -> Result<(Operand, Operand), Translate
             .ok_or(TranslateError::Parse("binary without rhs".to_string()))?
             .trim_end_matches(','),
     )?;
-    Ok((a, b))
+    Ok((ty, a, b))
+}
+
+/// Reject a binary operation whose IR width is carried but never computed on.
+fn check_int_ty(ty: Ty, opcode: &str) -> Result<(), TranslateError> {
+    if matches!(ty, Ty::I32 | Ty::I1) {
+        return Ok(());
+    }
+    Err(TranslateError::UnsupportedType(format!(
+        "{}: `{opcode}` on `{}` is outside the subset — a byte value is carried as a \
+         zero-extended word but is not computed on, so widen it with `zext`/`sext` to \
+         `i32` first",
+        crate::site::describe(),
+        ty.spelling()
+    )))
 }
 
 /// `fcmp <flags> <pred> <type> %a, %b` / `icmp <flags> <pred> <type> …`.
-fn parse_compare(tokens: &[String]) -> Result<(String, Operand, Operand), TranslateError> {
+fn parse_compare(tokens: &[String]) -> Result<(String, Ty, Operand, Operand), TranslateError> {
     let mut index = 1;
     while index < tokens.len() && is_flag(&tokens[index]) {
         index += 1;
     }
     let pred = tokens
         .get(index)
-        .ok_or(TranslateError::Parse(
-            "compare without predicate".to_string(),
-        ))?
+        .ok_or_else(|| TranslateError::Parse("compare without predicate".to_string()))?
         .clone();
     index += 1;
-    while index < tokens.len() && (is_flag(&tokens[index]) || is_type_token(&tokens[index])) {
+    while index < tokens.len() && is_flag(&tokens[index]) {
         index += 1;
     }
+    let ty = parse_ty(
+        tokens
+            .get(index)
+            .ok_or_else(|| TranslateError::Parse("compare without type".to_string()))?,
+    )?;
+    index += 1;
     let a = parse_operand(
         tokens
             .get(index)
@@ -1538,7 +1682,7 @@ fn parse_compare(tokens: &[String]) -> Result<(String, Operand, Operand), Transl
             .ok_or(TranslateError::Parse("compare without rhs".to_string()))?
             .trim_end_matches(','),
     )?;
-    Ok((pred, a, b))
+    Ok((pred, ty, a, b))
 }
 
 /// Parse `call float @name(float %a, float %b)`.
@@ -1665,35 +1809,83 @@ const LLVM_F32_HEX_DIGITS: usize = 16;
 /// Radix of that pattern.
 const HEX_RADIX: u32 = 16;
 
-/// Token index of the source type in `zext <ty> <value> to <ty>`.
-const ZEXT_FROM: usize = 1;
-/// Token index of the widened value.
-const ZEXT_VALUE: usize = 2;
-/// Token index of the destination type (`to` sits between the value and it).
-const ZEXT_TO: usize = 4;
-
-/// `zext i1 %c to i32`: rustc counts a bool by widening it to 0 or 1.
-fn parse_zext(dst: &str, tokens: &[String]) -> Result<Option<Instr>, TranslateError> {
-    let (Some(from_tok), Some(value_tok), Some(to_tok)) = (
-        tokens.get(ZEXT_FROM),
-        tokens.get(ZEXT_VALUE),
-        tokens.get(ZEXT_TO),
-    ) else {
-        return Err(TranslateError::Parse("zext".to_string()));
+/// `zext nneg i1 %c to i32` / `sext i8 %a to i32` / `trunc i32 %a to i8`.
+///
+/// The leading flags (`nneg` on a widening of a value rustc proved
+/// non-negative, `nuw`/`nsw` on a truncation) are hints the lowering already
+/// satisfies, so they are skipped rather than read as a type.
+fn parse_cast(dst: &str, tokens: &[String]) -> Result<Option<Instr>, TranslateError> {
+    let op = match tokens[0].as_str() {
+        "zext" => CastOp::Zext,
+        "sext" => CastOp::Sext,
+        _ => CastOp::Trunc,
     };
-    let from = parse_ty(from_tok)?;
-    let value = parse_operand(value_tok.trim_end_matches(','))?;
-    let to = parse_ty(to_tok)?;
-    if from != Ty::I1 || to != Ty::I32 {
-        return Err(TranslateError::unsupported());
+    let mut index = 1;
+    while index < tokens.len() && is_flag(&tokens[index]) {
+        index += 1;
     }
-    Ok(Some(Instr::Select {
+    let from = parse_ty(
+        tokens
+            .get(index)
+            .ok_or_else(|| TranslateError::Parse("cast without a type".to_string()))?,
+    )?;
+    index += 1;
+    let value = tokens
+        .get(index)
+        .ok_or_else(|| TranslateError::Parse("cast without a value".to_string()))?;
+    let value = parse_operand(value.trim_end_matches(','))?;
+    if tokens.get(index + 1).map(String::as_str) != Some("to") {
+        return Err(TranslateError::Parse("cast without `to`".to_string()));
+    }
+    let to = parse_ty(
+        tokens
+            .get(index + 2)
+            .ok_or_else(|| TranslateError::Parse("cast without a destination".to_string()))?,
+    )?;
+    check_cast(op, from, to)?;
+    // Counting a bool is already the select the rest of the subset uses.
+    if op == CastOp::Zext && from == Ty::I1 {
+        return Ok(Some(Instr::Select {
+            dst: dst.to_string(),
+            ty: to,
+            c: value,
+            a: Operand::U32(1),
+            b: Operand::U32(0),
+        }));
+    }
+    Ok(Some(Instr::Cast {
         dst: dst.to_string(),
-        ty: Ty::I32,
-        c: value,
-        a: Operand::U32(1),
-        b: Operand::U32(0),
+        op,
+        from,
+        to,
+        a: value,
     }))
+}
+
+/// The width changes the one-word representation can express.
+fn check_cast(op: CastOp, from: Ty, to: Ty) -> Result<(), TranslateError> {
+    let allowed = match op {
+        CastOp::Zext => matches!((from, to), (Ty::I1, Ty::I8 | Ty::I32) | (Ty::I8, Ty::I32)),
+        CastOp::Sext => matches!((from, to), (Ty::I8, Ty::I32)),
+        CastOp::Trunc => {
+            matches!(
+                (from, to),
+                (Ty::I8 | Ty::I32, Ty::I8) | (Ty::I8 | Ty::I32, Ty::I1)
+            )
+        }
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(TranslateError::UnsupportedType(format!(
+        "{}: `{} {} to {}` is outside the subset — the translator carries `i1`, `i8` \
+         and `i32` in one 32-bit word, so only those widths can be widened or \
+         truncated",
+        crate::site::describe(),
+        op.spelling(),
+        from.spelling(),
+        to.spelling()
+    )))
 }
 
 /// LLVM prints an `f32` immediate as the 64-bit pattern of that value widened
@@ -1778,7 +1970,9 @@ impl Instr {
             | Self::Sitofp { dst, a }
             | Self::Fptoui { dst, a }
             | Self::Fptosi { dst, a }
-            | Self::Bitcast { dst, a, .. } => {
+            | Self::Bitcast { dst, a, .. }
+            | Self::Cast { dst, a, .. }
+            | Self::Freeze { dst, a, .. } => {
                 define(dst);
                 apply(a)?;
             }
@@ -1857,6 +2051,8 @@ impl Instr {
             | Self::Fptoui { a, .. }
             | Self::Fptosi { a, .. }
             | Self::Bitcast { a, .. }
+            | Self::Cast { a, .. }
+            | Self::Freeze { a, .. }
             | Self::Ret { a } => {
                 visit(a);
             }
@@ -1904,6 +2100,8 @@ impl Instr {
             | Self::Fptoui { dst, .. }
             | Self::Fptosi { dst, .. }
             | Self::Bitcast { dst, .. }
+            | Self::Cast { dst, .. }
+            | Self::Freeze { dst, .. }
             | Self::Call { dst, .. }
             | Self::Phi { dst, .. }
             | Self::Alloca { dst, .. }
@@ -1942,6 +2140,8 @@ impl Instr {
             | Self::Fptoui { dst, .. }
             | Self::Fptosi { dst, .. }
             | Self::Bitcast { dst, .. }
+            | Self::Cast { dst, .. }
+            | Self::Freeze { dst, .. }
             | Self::Call { dst, .. }
             | Self::Phi { dst, .. }
             | Self::Alloca { dst, .. }
@@ -1978,6 +2178,8 @@ impl Instr {
             Self::Fcmp { .. } | Self::Icmp { .. } => Some(Ty::I1),
             Self::Phi { ty, .. } => Some(*ty),
             Self::Bitcast { to, .. } => Some(*to),
+            Self::Cast { to, .. } => Some(*to),
+            Self::Freeze { ty, .. } => Some(*ty),
             Self::Select { ty, .. } => Some(*ty),
             Self::Call { ty, .. } => Some(*ty),
             Self::Load { ty, .. } => Some(*ty),

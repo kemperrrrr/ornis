@@ -2633,6 +2633,263 @@ pub extern "C" fn cs_main(id: u32) -> f32 {
     assert!(translated.wgsl.contains("20u, 30u"), "{}", translated.wgsl);
 }
 
+/// `nneg` on a `zext` is an attribute, not the operand's type.
+///
+/// `libm` emits `zext nneg i32 %x to i64`; reading the word after `zext` as the
+/// type used to fail with `unknown llvm type nneg`.
+const NNEG_WIDE_ZEXT_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %wide = zext nneg i32 %id to i64
+  %back = trunc i64 %wide to i32
+  %value = sitofp i32 %back to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn a_nneg_hint_on_zext_is_skipped_not_read_as_a_type() {
+    let error = translate(NNEG_WIDE_ZEXT_IR).expect_err("i64 is still outside the subset");
+    let message = error.to_string();
+    assert!(
+        message.contains("i64"),
+        "the message must name the width: {message}"
+    );
+    assert!(
+        !message.contains("unknown llvm type nneg"),
+        "`nneg` is a hint, not a type: {message}"
+    );
+}
+
+const NNEG_BOOL_ZEXT_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %zero = zext nneg i1 %is_zero to i32
+  %value = uitofp i32 %zero to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn a_nneg_hint_on_a_bool_zext_still_lowers() {
+    let translated = translate(NNEG_BOOL_ZEXT_IR).expect("nneg is only a hint");
+    assert!(translated.wgsl.contains("select("), "{}", translated.wgsl);
+}
+
+/// `freeze` only promises a stable value; every value here is already stable.
+const FREEZE_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %as_float = sitofp i32 %id to float
+  %stable_float = freeze float %as_float
+  %stable_id = freeze i32 %id
+  %next = add i32 %stable_id, 1
+  %next_float = sitofp i32 %next to float
+  %sum = fadd float %stable_float, %next_float
+  ret float %sum
+}
+"#;
+
+#[test]
+fn freeze_keeps_the_value_and_lowers_to_nothing() {
+    let translated = translate(FREEZE_IR).expect("freeze lowers");
+    assert!(!translated.wgsl.contains("freeze"), "{}", translated.wgsl);
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = id as f32 + (id as f32 + 1.0);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// An `i8` is carried as the low byte of a zero-extended word.
+///
+/// `trunc` drops the upper bytes, `zext` masks to the byte and `sext` copies
+/// the byte's sign bit; the arithmetic itself stays in `i32`.
+const I8_CASTS_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %wide = add i32 %id, 250
+  %byte = trunc i32 %wide to i8
+  %zero = zext i8 %byte to i32
+  %sign = sext i8 %byte to i32
+  %zero_float = uitofp i32 %zero to float
+  %sign_float = sitofp i32 %sign to float
+  %sum = fadd float %zero_float, %sign_float
+  ret float %sum
+}
+"#;
+
+#[test]
+fn i8_values_are_carried_as_masked_words() {
+    let translated = translate(I8_CASTS_IR).expect("the byte casts lower");
+    assert!(
+        !translated.wgsl.contains("i8"),
+        "WGSL has no byte type: {}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("255u"),
+        "the byte is kept by masking: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let byte = (id as u32 + 250) & 0xFF;
+        let sign = (byte as i32) << 24 >> 24;
+        let want = byte as f32 + sign as f32;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+const I8_ARITHMETIC_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %sum = add i8 %byte, 1
+  %word = zext i8 %sum to i32
+  %value = uitofp i32 %word to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn i8_arithmetic_names_the_widening_fix() {
+    let error = translate(I8_ARITHMETIC_IR).expect_err("i8 arithmetic is outside the subset");
+    let message = error.to_string();
+    assert!(message.contains("`add` on `i8`"), "{message}");
+    assert!(message.contains("zext"), "{message}");
+}
+
+/// `llvm.scmp`/`llvm.ucmp` turn a comparison into `-1`, `0` or `1`.
+///
+/// `libm`'s `powf` starts with `call i8 @llvm.scmp.i8.i32` and switches on the
+/// result, so both the intrinsic and the `i8` result have to lower.
+const SCMP_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %a = add i32 %id, -1
+  %signed = call i8 @llvm.scmp.i8.i32(i32 %a, i32 0)
+  %unsigned = call i8 @llvm.ucmp.i8.i32(i32 %a, i32 0)
+  %signed_word = sext i8 %signed to i32
+  %unsigned_word = zext i8 %unsigned to i32
+  %signed_float = sitofp i32 %signed_word to float
+  %unsigned_float = uitofp i32 %unsigned_word to float
+  %scaled = fmul float %unsigned_float, 1.000000e+02
+  %sum = fadd float %signed_float, %scaled
+  ret float %sum
+}
+"#;
+
+#[test]
+fn scmp_and_ucmp_produce_minus_one_zero_or_one() {
+    let translated = translate(SCMP_IR).expect("the sign comparisons lower");
+    assert!(
+        translated.wgsl.contains("select("),
+        "the sign result is two selects: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let a = id as i32 - 1;
+        let signed = a.signum() as f32;
+        // `ucmp` reads the same bits unsigned: `-1` is the largest word.
+        let unsigned = if (a as u32) > 0 { 1.0 } else { 0.0 };
+        let want = signed + unsigned * 100.0;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// A `switch` on an `i8` selector, as `libm`'s `powf` emits for the sign.
+const SWITCH_I8_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %biased = add i32 %id, 255
+  %byte = trunc i32 %biased to i8
+  switch i8 %byte, label %other [ i8 -1, label %negative i8 0, label %zero i8 1, label %one ]
+negative:
+  br label %merge
+zero:
+  br label %merge
+one:
+  br label %merge
+other:
+  br label %merge
+merge:
+  %value = phi float [ 1.000000e+00, %negative ], [ 2.000000e+00, %zero ], [ 3.000000e+00, %one ], [ 4.000000e+00, %other ]
+  ret float %value
+}
+"#;
+
+#[test]
+fn switch_on_an_i8_selector_masks_the_case_values() {
+    let translated = translate(SWITCH_I8_IR).expect("the byte switch lowers");
+    assert!(
+        translated.wgsl.contains("case 255"),
+        "`i8 -1` is the byte 255: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = id as f32 + 1.0;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// A `switch` whose every arm returns has no merge block; the `switch`
+/// itself is terminal, which is how `libm`'s `powf` ends one of its own.
+const TERMINAL_SWITCH_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  switch i32 %id, label %other [ i32 0, label %zero i32 1, label %one ]
+zero:
+  ret float 1.000000e+00
+one:
+  ret float 2.000000e+00
+other:
+  ret float 3.000000e+00
+}
+"#;
+
+#[test]
+fn a_switch_whose_arms_all_return_is_terminal() {
+    let translated = translate(TERMINAL_SWITCH_IR).expect("the terminal switch lowers");
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = match id {
+            0 => 1.0,
+            1 => 2.0,
+            _ => 3.0,
+        };
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
 const LOOP_KERNEL_RS: &str = r#"
 #![no_std]
 #![no_main]
@@ -4799,6 +5056,25 @@ fn xtask_linked_modules(stderr: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// The `@name` of the definition in `module` whose mangled tail contains
+/// `needle`.
+fn defined_symbol(module: &str, needle: &str) -> String {
+    for line in module.lines() {
+        let Some(rest) = line.strip_prefix("define ") else {
+            continue;
+        };
+        if !line.contains(needle) {
+            continue;
+        }
+        return rest
+            .split_once('@')
+            .and_then(|(_, tail)| tail.split_once('('))
+            .map(|(name, _)| name.to_string())
+            .unwrap_or_else(|| panic!("no name in definition: {line}"));
+    }
+    panic!("no definition matching `{needle}` in the libm module");
+}
+
 /// The checked-in WGSL of the cross-crate fixture, regenerated here.
 ///
 /// `xtask build-shaders --check` gates the same file in CI; comparing it here
@@ -6344,6 +6620,64 @@ fn a_cross_crate_call_without_the_closure_names_the_missing_body() {
     assert!(
         message.contains("outside the supported subset") || message.contains("cannot be lowered"),
         "the message must say the call is unsupported: {message}"
+    );
+}
+
+/// `libm`'s `powf` and `fmodf` are the two functions #293 started from.
+///
+/// `powf` lowers through its `llvm.scmp` call, its `switch i8` and the
+/// terminal `switch` after it, and stops only at `sqrtf`, which needs `i16`;
+/// `fmodf` still stops at its first `i64` value. Neither message may be about
+/// the constructs this change added.
+#[test]
+fn libm_powf_and_fmodf_stop_at_their_integer_widths() {
+    let Some(modules) = compile_closure_modules("ornis-gpu-shaders-cross-crate") else {
+        return;
+    };
+    let libm = modules
+        .iter()
+        .find(|module| module.contains("4powf4powf"))
+        .expect("xtask linked the module that defines libm's powf");
+    let powf = defined_symbol(libm, "4powf4powf");
+    let fmodf = defined_symbol(libm, "4fmod5fmodf");
+    let error = |symbol: &str| {
+        let wrapper = format!(
+            "define dso_local float @cs_main(i32 %id) {{\nstart:\n  %value = call float \
+             @{symbol}(float 2.000000e+00, float 3.000000e+00)\n  ret float %value\n}}\n"
+        );
+        ornis_llvm2gpu::translate_modules_with_meta_and_sampling(
+            &[wrapper.as_str(), libm.as_str()],
+            Default::default(),
+        )
+        .expect_err("neither function is fully supported yet")
+        .to_string()
+    };
+
+    let message = error(&powf);
+    assert!(
+        message.contains("5sqrtf"),
+        "powf lowers into its body and reaches sqrtf: {message}"
+    );
+    for stale in ["unknown llvm type", "nneg", "freeze", "scmp", "switch"] {
+        assert!(
+            !message.contains(stale),
+            "`{stale}` must not block powf: {message}"
+        );
+    }
+
+    let message = error(&fmodf);
+    assert!(
+        message.contains(&format!("`{fmodf}` cannot be lowered")),
+        "fmodf is still skipped as a whole: {message}"
+    );
+    assert!(message.contains("i64"), "the width is named: {message}");
+    assert!(
+        !message.contains("unknown llvm type"),
+        "the type is recognised, only its width is out of reach: {message}"
+    );
+    assert!(
+        !message.contains("freeze"),
+        "the parse stops at the i64 cast, not at the freeze: {message}"
     );
 }
 

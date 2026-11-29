@@ -60,9 +60,20 @@
 //! Cross-crate calls bring shapes a hand-written kernel never produces, so the
 //! subset covers them explicitly: `llvm.copysign`, `llvm.trunc`/`rint`, the
 //! `ctlz`/`cttz`/`ctpop` bit counts, `f32` immediates that are `NaN` or an
-//! infinity (WGSL has no literal for either), and a `bool` that is one byte
-//! wide in the IR. Everything else is rejected with the instruction named —
-//! there is no silent substitution for a body the translator cannot read.
+//! infinity (WGSL has no literal for either), a `bool` that is one byte wide
+//! in the IR, `i8` values (a byte is carried as a zero-extended word, which is
+//! what lets `switch i8` dispatch on one and make a `switch` whose every arm
+//! returns terminal), a `freeze` (its operand: the translator never invents
+//! poison), the `llvm.scmp`/`llvm.ucmp` three-way compare (two `select`s
+//! yielding `-1`, `0`, or `1`), and instruction flags such as `nneg`, which
+//! are hints rather than types. Everything else is rejected with the
+//! instruction named — there is no silent substitution for a body the
+//! translator cannot read.
+//!
+//! Integer widths are the boundary `libm` runs into: all integer arithmetic is
+//! one 32-bit word, so `i16`/`i64`/`i128` are rejected by width. `powf`
+//! therefore lowers into its body and stops at `sqrtf`'s `i16` load, and
+//! `fmodf` stops at its first `i64` cast.
 //!
 //! Only functions the entries reach are lowered. A dependency carries all of
 //! its code — `f64` transcendental tables, panic shims — and lowering it would
