@@ -8,6 +8,23 @@ use super::texture::Elem;
 use crate::error::TranslateError;
 use crate::parse::{BasicBlock, Instr, Operand, Ty};
 
+/// The zero of a result type, or a clear rejection when Naga cannot spell
+/// that scalar.
+///
+/// The branch is defensive: helper result types are validated before their
+/// bodies, so a helper that returns a pointer is rejected before an
+/// `unreachable` arm ever asks for its zero. Keeping the two checks separate
+/// means adding a result type later cannot silently emit a value-less return.
+pub(super) fn zero_of(ty: Ty) -> Result<naga::Expression, TranslateError> {
+    let literal = match ty {
+        Ty::Float => naga::Literal::F32(0.0),
+        Ty::I32 => naga::Literal::U32(0),
+        Ty::I1 => naga::Literal::Bool(false),
+        _ => return Err(TranslateError::unsupported()),
+    };
+    Ok(naga::Expression::Literal(literal))
+}
+
 impl<'a, 'b> Lowerer<'a, 'b> {
     pub(crate) fn emit_block(
         &mut self,
@@ -72,7 +89,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 None if self.ret_ty == Ty::Void => None,
                 // An `unreachable` arm still has to spell a value Naga
                 // accepts; the path itself is undefined behaviour.
-                None => Some(self.zero_of(out)?),
+                None => {
+                    let zero = zero_of(self.ret_ty)?;
+                    Some(self.expr(out, zero))
+                }
             };
             out.push(naga::Statement::Return { value }, naga::Span::default());
             self.saw_return = true;
@@ -95,20 +115,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         );
         self.saw_return = true;
         Ok(Flow::Returned)
-    }
-
-    /// A zero of the declared result type.
-    fn zero_of(
-        &mut self,
-        out: &mut naga::Block,
-    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
-        let expr = match self.ret_ty {
-            Ty::Float => naga::Expression::Literal(naga::Literal::F32(0.0)),
-            Ty::I32 => naga::Expression::Literal(naga::Literal::U32(0)),
-            Ty::I1 => naga::Expression::Literal(naga::Literal::Bool(false)),
-            _ => return Err(TranslateError::unsupported()),
-        };
-        Ok(self.expr(out, expr))
     }
 
     /// Assign every `phi` of `to` the value arriving from `from`.

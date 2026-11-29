@@ -1013,12 +1013,28 @@ fn strip_volatile(rest: &str) -> &str {
     rest.strip_prefix("volatile ").unwrap_or(rest)
 }
 
+/// Reject an atomic access instead of letting the type parser call it an
+/// unknown type.
+///
+/// The subset has no ordering or atomicity guarantee to give a GPU access, so
+/// `atomic` is a boundary whether or not `volatile` follows it.
+fn reject_atomic(rest: &str) -> Result<(), TranslateError> {
+    if rest.starts_with("atomic ") {
+        return Err(TranslateError::Parse(
+            "atomic memory is outside the supported subset; only plain and volatile accesses are translated"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// `load float, ptr %p, align 4` or `load volatile float, ptr %p, align 4`.
 fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
     let rest = rhs
         .strip_prefix("load ")
         .ok_or_else(|| TranslateError::Parse("load".to_string()))?;
     let rest = strip_volatile(rest);
+    reject_atomic(rest)?;
     let (ty, tail) = rest
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("load without a pointer".to_string()))?;
@@ -1044,6 +1060,7 @@ fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
 /// `store float %v, ptr %p, align 4` or `store volatile float %v, ptr %p`.
 fn parse_store(rhs: &str) -> Result<Instr, TranslateError> {
     let rhs = strip_volatile(rhs);
+    reject_atomic(rhs)?;
     let (ty, tail) = rhs
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("store without a pointer".to_string()))?;

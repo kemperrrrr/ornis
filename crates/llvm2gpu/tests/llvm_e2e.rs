@@ -1531,6 +1531,77 @@ start:
     naga::front::wgsl::parse_str(&volatile.wgsl).expect("the volatile kernel's WGSL parses");
 }
 
+/// Atomic accesses are a different boundary from `volatile` and must stay
+/// rejected.
+///
+/// `strip_volatile` erases only the exact `volatile ` prefix, so an `atomic`
+/// marker remains and is rejected before the type parser sees it. The loop
+/// covers both access kinds, each with and without `volatile`, so a later
+/// widening of the strip cannot silently make an atomic access look plain.
+#[test]
+fn atomic_memory_is_rejected_not_stripped_as_volatile() {
+    let cases = [
+        (
+            "load atomic volatile",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store float 1.000000e+00, ptr %slot, align 4
+  %v = load atomic volatile float, ptr %slot, align 4
+  ret void
+}
+"#,
+        ),
+        (
+            "load atomic",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store float 1.000000e+00, ptr %slot, align 4
+  %v = load atomic float, ptr %slot, align 4
+  ret void
+}
+"#,
+        ),
+        (
+            "store atomic volatile",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store atomic volatile float 1.000000e+00, ptr %slot, align 4
+  ret void
+}
+"#,
+        ),
+        (
+            "store atomic",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store atomic float 1.000000e+00, ptr %slot, align 4
+  ret void
+}
+"#,
+        ),
+    ];
+    for (what, ir) in cases {
+        let error = translate(ir).expect_err(what);
+        let message = error.to_string();
+        assert!(
+            message.contains("atomic memory is outside the supported subset"),
+            "{what}: {message}"
+        );
+        assert!(
+            message.contains("plain and volatile"),
+            "{what}: the error must name the accepted alternatives: {message}"
+        );
+    }
+}
+
 #[test]
 fn infinite_loop_is_rejected_not_mistranslated() {
     let ir = r#"
@@ -3273,12 +3344,13 @@ start:
 
 /// A `[N x float]` table, the shape rustc emits for a switch lookup.
 ///
-/// LLVM writes the elements as hexadecimal doubles, which have to keep their
-/// exact bits: the table is addressed as words and the load bitcasts to `f32`.
+/// LLVM usually writes the elements as hexadecimal doubles, which have to keep
+/// their exact bits: the table is addressed as words and the load bitcasts to
+/// `f32`. The last element is decimal, covering both literal parsers.
 #[test]
 fn a_float_constant_table_indexes_by_a_runtime_value() {
     let ir = r#"
-@table = private unnamed_addr constant [2 x float] [float 0x3FE921FB60000000, float -0.000000e+00], align 4
+@table = private unnamed_addr constant [3 x float] [float 0x3FE921FB60000000, float -0.000000e+00, float 1.500000e+00], align 4
 
 define dso_local float @lookup(i32 %i) {
 start:
@@ -3289,7 +3361,7 @@ start:
 
 define dso_local float @cs_main(i32 %id) {
 start:
-  %i = and i32 %id, 1
+  %i = urem i32 %id, 3
   %v = call float @lookup(i32 %i)
   ret float %v
 }
@@ -3301,7 +3373,7 @@ start:
         translated.wgsl
     );
     assert!(
-        translated.wgsl.contains("array<u32, 2>"),
+        translated.wgsl.contains("array<u32, 3>"),
         "{}",
         translated.wgsl
     );
