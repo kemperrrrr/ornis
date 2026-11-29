@@ -394,6 +394,46 @@ fn decode_byte_string(line: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Decode a `[N x float]` initializer into little-endian bytes.
+///
+/// LLVM prints a float constant either as a decimal literal or as a 16-digit
+/// hexadecimal double whose value is exactly representable as `f32`; the
+/// switch tables rustc emits use the hexadecimal form.
+fn decode_float_array(tail: &str) -> Option<Vec<u8>> {
+    let type_start = tail.find('[')?;
+    let type_end = tail[type_start..].find(']')? + type_start;
+    let (count, element) = tail[type_start + 1..type_end].trim().split_once(" x ")?;
+    if element.trim() != "float" {
+        return None;
+    }
+    let count: usize = count.trim().parse().ok()?;
+    let values_start = tail[type_end + 1..].find('[')? + type_end + 1;
+    let values_end = tail[values_start..].find(']')? + values_start;
+    let mut bytes = Vec::with_capacity(count * 4);
+    let mut parsed = 0;
+    for value in tail[values_start + 1..values_end].split(',') {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let (ty, literal) = value.split_once(' ')?;
+        if ty != "float" {
+            return None;
+        }
+        bytes.extend_from_slice(&decode_float(literal.trim())?.to_le_bytes());
+        parsed += 1;
+    }
+    (parsed == count).then_some(bytes)
+}
+
+/// One LLVM float literal: decimal or a hexadecimal double bit pattern.
+fn decode_float(text: &str) -> Option<f32> {
+    match text.strip_prefix("0x") {
+        Some(bits) => Some(f64::from_bits(u64::from_str_radix(bits, 16).ok()?) as f32),
+        None => text.parse().ok(),
+    }
+}
+
 /// Module-level constants that hold a byte initializer.
 fn parse_globals(text: &str) -> Vec<GlobalConst> {
     let mut globals = Vec::new();
@@ -408,10 +448,11 @@ fn parse_globals(text: &str) -> Vec<GlobalConst> {
         if !tail.contains("constant ") {
             continue;
         }
-        let Some(start) = line.find("c\"") else {
-            continue;
+        let bytes = match line.find("c\"") {
+            Some(start) => decode_byte_string(&line[start..]),
+            None => decode_float_array(tail),
         };
-        let Some(bytes) = decode_byte_string(&line[start..]) else {
+        let Some(bytes) = bytes else {
             continue;
         };
         globals.push(GlobalConst {
@@ -963,11 +1004,21 @@ fn parse_void_line(line: &str) -> Result<Option<Instr>, TranslateError> {
     Ok(None)
 }
 
-/// `load float, ptr %p, align 4`.
+/// Drop the `volatile` ordering marker from a memory instruction.
+///
+/// The GPU has no volatile memory this subset could address, so a volatile
+/// access is lowered exactly like a plain one. Only the marker is erased; the
+/// pointer, the type and the value keep their meaning.
+fn strip_volatile(rest: &str) -> &str {
+    rest.strip_prefix("volatile ").unwrap_or(rest)
+}
+
+/// `load float, ptr %p, align 4` or `load volatile float, ptr %p, align 4`.
 fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
     let rest = rhs
         .strip_prefix("load ")
         .ok_or_else(|| TranslateError::Parse("load".to_string()))?;
+    let rest = strip_volatile(rest);
     let (ty, tail) = rest
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("load without a pointer".to_string()))?;
@@ -990,8 +1041,9 @@ fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
     })
 }
 
-/// `store float %v, ptr %p, align 4`.
+/// `store float %v, ptr %p, align 4` or `store volatile float %v, ptr %p`.
 fn parse_store(rhs: &str) -> Result<Instr, TranslateError> {
+    let rhs = strip_volatile(rhs);
     let (ty, tail) = rhs
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("store without a pointer".to_string()))?;

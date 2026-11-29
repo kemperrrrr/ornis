@@ -62,6 +62,9 @@ pub(crate) struct Lowerer<'a, 'b> {
     /// Whether `ret` returns a value (a helper) instead of storing it (the
     /// `cs_main(i32) -> f32` toy shape).
     pub(crate) returns_value: bool,
+    /// Declared result type, used to give an unreachable helper path a
+    /// syntactically valid `return`.
+    pub(crate) ret_ty: Ty,
     /// Image queries already emitted, so a second lane of the same texel
     /// reads a component instead of sampling again.
     pub(crate) images: ImageCache,

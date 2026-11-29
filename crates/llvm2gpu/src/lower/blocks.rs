@@ -69,7 +69,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if self.returns_value {
             let value = match value {
                 Some(op) => Some(self.operand(out, op)?),
-                None => None,
+                None if self.ret_ty == Ty::Void => None,
+                // An `unreachable` arm still has to spell a value Naga
+                // accepts; the path itself is undefined behaviour.
+                None => Some(self.zero_of(out)?),
             };
             out.push(naga::Statement::Return { value }, naga::Span::default());
             self.saw_return = true;
@@ -92,6 +95,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         );
         self.saw_return = true;
         Ok(Flow::Returned)
+    }
+
+    /// A zero of the declared result type.
+    fn zero_of(
+        &mut self,
+        out: &mut naga::Block,
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        let expr = match self.ret_ty {
+            Ty::Float => naga::Expression::Literal(naga::Literal::F32(0.0)),
+            Ty::I32 => naga::Expression::Literal(naga::Literal::U32(0)),
+            Ty::I1 => naga::Expression::Literal(naga::Literal::Bool(false)),
+            _ => return Err(TranslateError::unsupported()),
+        };
+        Ok(self.expr(out, expr))
     }
 
     /// Assign every `phi` of `to` the value arriving from `from`.

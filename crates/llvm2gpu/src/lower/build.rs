@@ -2,7 +2,7 @@
 
 use super::builders::Builders;
 use super::cfg::Cfg;
-use super::emit::{append, push_emit, scalar};
+use super::emit::{append, push_emit};
 use super::flow::uniform_values;
 use super::image_cache::ImageCache;
 use super::lowerer::Lowerer;
@@ -27,11 +27,7 @@ impl Builders {
         };
         let io = scan_io(func, stage)?;
         let uniform = uniform_values(func);
-        self.module_constants = func
-            .globals
-            .iter()
-            .map(|global| (global.name.clone(), global.bytes.clone()))
-            .collect();
+        self.use_module_constants(func);
         let args = stage_arguments(&mut self.module, func, stage, &io, &mut function)?;
         let stage_out = stage_output(&mut self.module, stage, &io, &mut function)?;
         let mut lowerer = Lowerer {
@@ -60,6 +56,7 @@ impl Builders {
             constants: HashMap::new(),
             diverged: false,
             returns_value: false,
+            ret_ty: func.ret_ty,
             images: ImageCache::default(),
         };
         if let Some((id_x, (_, name))) = args.id_x.zip(func.params.first()) {
@@ -87,17 +84,15 @@ impl Builders {
         func: &LlvmFunc,
         cfg: &Cfg<'_>,
     ) -> Result<naga::Function, TranslateError> {
+        crate::site::enter_function(&func.name);
+        self.use_module_constants(func);
         let mut function = naga::Function {
             name: Some(func.name.clone()),
             ..Default::default()
         };
         let mut args = Vec::new();
         for (index, (ty, name)) in func.params.iter().enumerate() {
-            let ty = match ty {
-                Ty::Float => scalar(&mut self.module, naga::ScalarKind::Float),
-                Ty::I32 => scalar(&mut self.module, naga::ScalarKind::Uint),
-                _ => return Err(TranslateError::unsupported()),
-            };
+            let ty = scalar_of(&mut self.module, *ty).ok_or_else(TranslateError::unsupported)?;
             function.arguments.push(naga::FunctionArgument {
                 name: Some(name.clone()),
                 ty,
@@ -143,6 +138,7 @@ impl Builders {
             constants: HashMap::new(),
             diverged: false,
             returns_value: true,
+            ret_ty: func.ret_ty,
             images: ImageCache::default(),
         };
         for (name, arg) in args {
@@ -158,5 +154,21 @@ impl Builders {
             ));
         }
         Ok(function)
+    }
+
+    /// The constants of `func`'s module, addressable by `getelementptr`.
+    ///
+    /// Every parsed function carries the globals of the module it came from,
+    /// so an entry and every helper build against the same table. Helpers used
+    /// to keep the table of whatever function was built last — empty for the
+    /// first helper of a translated closure — which made a helper's
+    /// `getelementptr` into a module constant fail to lower even though the
+    /// body was otherwise inside the subset.
+    fn use_module_constants(&mut self, func: &LlvmFunc) {
+        self.module_constants = func
+            .globals
+            .iter()
+            .map(|global| (global.name.clone(), global.bytes.clone()))
+            .collect();
     }
 }

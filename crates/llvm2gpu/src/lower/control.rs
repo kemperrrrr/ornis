@@ -241,9 +241,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let mut naga_cases = Vec::new();
         let mut returned = false;
+        let mut all_returned = true;
         for (target, values) in targets {
             let (mut body, flow) = self.emit_arm(label, target, merge, &outer_env, ctx)?;
-            returned |= case_flow_returns(flow)?;
+            let returns = case_flow_returns(flow)?;
+            returned |= returns;
+            all_returned &= returns;
             for (index, value) in values.iter().enumerate() {
                 let last = index + 1 == values.len();
                 let filled = if last {
@@ -255,7 +258,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
         }
         let (default_body, default_flow) = self.emit_arm(label, default, merge, &outer_env, ctx)?;
-        returned |= case_flow_returns(default_flow)?;
+        let default_returns = case_flow_returns(default_flow)?;
+        returned |= default_returns;
+        all_returned &= default_returns;
         naga_cases.push(switch_case(naga::SwitchValue::Default, default_body, false));
         self.divergent_depth = outer_depth;
         self.env = outer_env;
@@ -271,6 +276,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             naga::Span::default(),
         );
         if merge == EXIT {
+            if all_returned {
+                return Ok(Flow::Returned);
+            }
             return Err(TranslateError::unsupported());
         }
         if stop == Some(merge) {

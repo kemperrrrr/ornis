@@ -1486,6 +1486,51 @@ fn scalar_subset_lowesr_and_validates() {
     assert!(!translated.compute_spirv.is_empty());
 }
 
+/// A volatile access is a plain access: the marker changes nothing.
+///
+/// The GPU has no volatile memory for this subset, so the parser erases the
+/// marker and the lowerer sees the same instruction. Translating IR that
+/// differs only by `volatile` must therefore produce the same module, not a
+/// module that merely happens to validate.
+#[test]
+fn volatile_load_and_store_are_plain_memory_accesses() {
+    let plain = r#"
+define dso_local noundef float @cs_main(i32 noundef %id) {
+start:
+  %slot = alloca float, align 4
+  %x = uitofp i32 %id to float
+  store float %x, ptr %slot, align 4
+  %v = load float, ptr %slot, align 4
+  ret float %v
+}
+"#;
+    let volatile = r#"
+define dso_local noundef float @cs_main(i32 noundef %id) {
+start:
+  %slot = alloca float, align 4
+  %x = uitofp i32 %id to float
+  store volatile float %x, ptr %slot, align 4
+  %v = load volatile float, ptr %slot, align 4
+  ret float %v
+}
+"#;
+    let plain = translate(plain).expect("plain memory translates");
+    let volatile = translate(volatile).expect("volatile memory translates");
+    assert_eq!(
+        volatile.wgsl, plain.wgsl,
+        "erasing the volatile marker must not change the emitted WGSL"
+    );
+    assert_eq!(
+        volatile.compute_spirv, plain.compute_spirv,
+        "erasing the volatile marker must not change the emitted SPIR-V"
+    );
+    assert!(
+        !volatile.compute_spirv.is_empty(),
+        "the volatile kernel must still emit SPIR-V"
+    );
+    naga::front::wgsl::parse_str(&volatile.wgsl).expect("the volatile kernel's WGSL parses");
+}
+
 #[test]
 fn infinite_loop_is_rejected_not_mistranslated() {
     let ir = r#"
@@ -1918,6 +1963,104 @@ fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Pa
         .status()
         .unwrap_or_else(|error| panic!("spawn cargo rustc -p {package}: {error}"));
     assert!(status.success(), "cargo rustc -p {package} failed");
+}
+
+/// LLVM IR of the crates.io `libm` the workspace already depends on.
+///
+/// The cross-crate fixture pulls `libm` in, so its source is in the cargo
+/// cache; compiling that exact package is what makes the end-to-end test below
+/// exercise the real `expf`/`atanf`/`atan2f` bodies instead of a hand-written
+/// copy of the IR they produce.
+///
+/// Returns `None` only when the `wasm32` target is missing; every other
+/// failure is a test failure, because the fixture cannot translate without the
+/// crate.
+fn compile_libm_ir() -> Option<String> {
+    if !ornis_gpu_abi::coverage::wasm32_installed() {
+        assert!(
+            !ornis_gpu_abi::coverage::wasm32_required(),
+            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
+             target is not installed, so libm cannot be compiled; \
+             run `rustup target add wasm32-unknown-unknown`"
+        );
+        eprintln!("SKIPPED (wasm32 target missing)");
+        return None;
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let scratch = ScratchDir::new("libm");
+    let metadata = Command::new(&cargo)
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1"])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        metadata.status.success(),
+        "cargo metadata failed:\n{}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata.stdout).expect("cargo metadata is JSON");
+    let libm_manifest = metadata["packages"]
+        .as_array()
+        .and_then(|packages| {
+            packages
+                .iter()
+                .find(|package| package["name"] == "libm")
+                .and_then(|package| package["manifest_path"].as_str())
+        })
+        .map(PathBuf::from)
+        .expect("the workspace dependency graph contains libm");
+    let ll = scratch.path().join("libm.ll");
+    let mut command = Command::new(&cargo);
+    without_coverage(&mut command);
+    let status = command
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", scratch.path().join("target"))
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
+        .args(["rustc", "--manifest-path"])
+        .arg(&libm_manifest)
+        .args([
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "panic=abort",
+            "-C",
+            "target-cpu=mvp",
+            "-C",
+            "codegen-units=1",
+        ])
+        .arg(format!("--emit=llvm-ir={}", ll.display()))
+        .status()
+        .unwrap_or_else(|error| {
+            panic!("spawn cargo rustc for {}: {error}", libm_manifest.display())
+        });
+    assert!(status.success(), "cargo rustc for libm failed");
+    Some(
+        std::fs::read_to_string(&ll)
+            .unwrap_or_else(|error| panic!("read {}: {error}", ll.display())),
+    )
+}
+
+/// The mangled name `ir` defines for the libm function whose symbol ends with
+/// `suffix` (for example `4expf4expf`).
+fn defined_symbol(ir: &str, suffix: &str) -> String {
+    ir.lines()
+        .filter_map(|line| line.strip_prefix("define "))
+        .filter_map(|rest| rest.split_once('@'))
+        .filter_map(|(_, tail)| tail.split_once('('))
+        .map(|(name, _)| name)
+        .find(|name| name.contains(suffix))
+        .unwrap_or_else(|| panic!("the IR defines no symbol containing {suffix}"))
+        .to_string()
 }
 
 fn compile_ir_opt(source: &str, opt: &str) -> Option<String> {
@@ -3091,6 +3234,127 @@ fn constant_table_and_local_array_lower_through_memory() {
     assert!(wgsl.contains("bitcast<f32>"), "{wgsl}");
 }
 
+///
+/// Every parsed function carries its module's globals, but the helper build
+/// used to leave the previous function's table in place (empty for the first
+/// helper). A helper that read a constant table then failed at its
+/// `getelementptr`, even though the instruction itself is supported.
+#[test]
+fn a_helper_indexes_a_module_constant_by_a_runtime_value() {
+    let ir = r#"
+@table = private unnamed_addr constant [8 x i8] c"\00\00\80?\00\00\00@", align 4
+
+define dso_local float @lookup(i32 %i) {
+start:
+  %p = getelementptr inbounds float, ptr @table, i32 %i
+  %v = load float, ptr %p, align 4
+  ret float %v
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %v = call float @lookup(i32 %id)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a helper reads a module constant");
+    assert!(
+        translated.wgsl.contains("var<private> const_table"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("bitcast<f32>"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A `[N x float]` table, the shape rustc emits for a switch lookup.
+///
+/// LLVM writes the elements as hexadecimal doubles, which have to keep their
+/// exact bits: the table is addressed as words and the load bitcasts to `f32`.
+#[test]
+fn a_float_constant_table_indexes_by_a_runtime_value() {
+    let ir = r#"
+@table = private unnamed_addr constant [2 x float] [float 0x3FE921FB60000000, float -0.000000e+00], align 4
+
+define dso_local float @lookup(i32 %i) {
+start:
+  %p = getelementptr inbounds float, ptr @table, i32 %i
+  %v = load float, ptr %p, align 4
+  ret float %v
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %i = and i32 %id, 1
+  %v = call float @lookup(i32 %i)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a helper reads a float table");
+    assert!(
+        translated.wgsl.contains("var<private> const_table"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("array<u32, 2>"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("bitcast<f32>"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A `switch` whose default arm is `unreachable`, as rustc emits for an
+/// exhaustive match with no valid fallback.
+///
+/// The unreachable default makes the common post-dominator `EXIT`; every other
+/// arm still returns through the merge, so the switch itself has to return.
+/// The helper's default also needs a spelled return value because Naga rejects
+/// a value-less `return` in a function with a result type.
+#[test]
+fn a_switch_with_an_unreachable_default_lowers_its_returning_arms() {
+    let ir = r#"
+define dso_local float @choose(i32 %x) {
+start:
+  switch i32 %x, label %bad [
+    i32 0, label %zero
+    i32 1, label %one
+  ]
+bad:
+  unreachable
+zero:
+  br label %merge
+one:
+  br label %merge
+merge:
+  ret float 2.000000e+00
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %v = call float @choose(i32 %id)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a switch default may be unreachable");
+    assert!(translated.wgsl.contains("switch"), "{}", translated.wgsl);
+    assert!(
+        translated.wgsl.contains("return 0f"),
+        "the unreachable arm still returns a value of the result type: {}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
 /// The same kernel on the GPU: the constant table and the local array have to
 /// produce the value the CPU reference computes.
 #[test]
@@ -3278,6 +3542,35 @@ fn helper_functions_lower_into_module_functions() {
     assert_eq!(wgsl.matches("lerp(").count(), 2, "{wgsl}");
     assert!(wgsl.contains("square("), "{wgsl}");
     assert!(wgsl.contains("fn cs_main"), "{wgsl}");
+}
+
+/// A helper returning `i1` lowers as a WGSL `bool`.
+///
+/// `libm`'s `Float::biteq` is such a helper; without a bool result type the
+/// translator skipped it, and `atan2f` could not call the skipped helper.
+#[test]
+fn a_helper_returning_i1_lowers_as_a_wgsl_bool() {
+    let ir = r#"
+define dso_local i1 @same(float %a, float %b) {
+start:
+  %ai = bitcast float %a to i32
+  %bi = bitcast float %b to i32
+  %eq = icmp eq i32 %ai, %bi
+  ret i1 %eq
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %same = call i1 @same(float %x, float 1.000000e+00)
+  %v = select i1 %same, float 1.000000e+00, float 0.000000e+00
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("an i1 helper lowers");
+    assert!(translated.wgsl.contains("fn same("), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("-> bool"), "{}", translated.wgsl);
+    assert!(!translated.compute_spirv.is_empty());
 }
 
 #[test]
@@ -5247,6 +5540,69 @@ start:
     );
 }
 
+/// The real `libm` crate still translates when its bodies contain `load volatile`.
+///
+/// These were the functions #291 named: their C sources force evaluation with
+/// `read_volatile`, and the translator used to reject the resulting
+/// `load volatile`. `expf` and `atan2f` are now WGSL builtins, so the call is
+/// substituted and the software body is not lowered. `atanf` is not in that
+/// mapping, so its real body — volatile loads and `switch` tables — is lowered
+/// and the mangled name, with the build hash normalised away, stays in the module.
+#[test]
+fn libm_expf_atanf_atan2f_translate_from_the_real_crate() {
+    let Some(libm) = compile_libm_ir() else {
+        return;
+    };
+    let expf = defined_symbol(&libm, "4expf4expf");
+    let atanf = defined_symbol(&libm, "5atanf5atanf");
+    let atan2f = defined_symbol(&libm, "6atan2f6atan2f");
+    let root = format!(
+        r#"
+declare float @{expf}(float)
+declare float @{atanf}(float)
+declare float @{atan2f}(float, float)
+define dso_local noundef float @cs_main(i32 noundef %id) {{
+start:
+  %x = uitofp i32 %id to float
+  %e = call float @{expf}(float %x)
+  %a = call float @{atanf}(float %x)
+  %t = call float @{atan2f}(float %x, float 2.000000e+00)
+  %ea = fadd float %e, %a
+  %out = fadd float %ea, %t
+  ret float %out
+}}
+"#
+    );
+    let translated = ornis_llvm2gpu::translate_types_modules_and_workgroup(
+        &[root.as_str(), libm.as_str()],
+        &[],
+        ornis_gpu_abi::symbols::CS_WORKGROUP,
+    )
+    .expect("the real libm volatile paths translate");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert!(
+        translated.wgsl.contains("exp(") && translated.wgsl.contains("atan2("),
+        "expf and atan2f must lower to WGSL builtins:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.wgsl.contains("4expf4expf") && !translated.wgsl.contains("6atan2f6atan2f"),
+        "builtin libm bodies must not be lowered:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("5atanf5atanf"),
+        "atanf is not a builtin and must be lowered from its real body:\n{}",
+        translated.wgsl
+    );
+    // `emit` already validated the module; parsing the text again keeps the
+    // requirement visible in the test and catches a writer/parser disagreement.
+    naga::front::wgsl::parse_str(&translated.wgsl).expect("the emitted WGSL parses");
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the volatile kernel must emit SPIR-V"
+    );
+}
 /// The closure survives a warm target and a global `RUSTFLAGS`, through the
 /// shipping `xtask` code path.
 ///
