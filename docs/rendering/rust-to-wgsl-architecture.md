@@ -874,10 +874,14 @@ cs_main, block body: %r = frem float 1.0, 3.0`). Место пишут и пар
 `__CARGO_LLVM_COV_*`, а у wasm32 нет `profiler_builtins` — с
 `-C instrument-coverage` сборка падает с `can't find crate for
 profiler_builtins`. Общий хелпер `ornis_gpu_abi::coverage` снимает обёртку,
-профильные переменные, `CARGO_ENCODED_RUSTFLAGS` и сам флаг; его зовут все
-места, где рождается вложенная wasm32-сборка — `xtask` (обе сборки шейдера),
+семейство `__CARGO_LLVM_COV_*` (по префиксу: при уже заданном `RUSTC_WRAPPER`
+0.8.7 добавляет `__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING`),
+`CARGO_ENCODED_RUSTFLAGS` и сам флаг; его зовут все места, где рождается
+вложенная wasm32-сборка — `xtask` (обе сборки шейдера),
 `ornis-wasm2gpu-testkit::compile_wasm`, `abi_parity` и тесты `llvm2gpu`.
-Внешний тестовый бинарь при этом измеряется.
+Тест-кит при этом заменяет `RUSTFLAGS` своими флагами целиком: гость — это
+wasm32, и хостовые флаги (`-C link-arg=-Wl,-z,relro`, `target-cpu=native`) ломают
+его сборку. Внешний тестовый бинарь при этом измеряется.
 
 Флаг обязан быть в глобальном `RUSTFLAGS`, а не в
 `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS`: cargo применяет

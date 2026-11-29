@@ -186,15 +186,6 @@ pub(crate) fn translate(
     emit::emit(&lowering.finish())
 }
 
-/// Remove coverage instrumentation from a flag string.
-///
-/// The implementation lives in `ornis-gpu-abi`, next to the environment list it
-/// belongs with: every place that spawns a nested `wasm32` build — `xtask
-/// build-shaders`, `ornis-wasm2gpu-testkit::compile_wasm`, the `abi_parity`
-/// gate and the tests here — strips the same flags, and one definition is what
-/// keeps them stripping the same ones. See [`ornis_gpu_abi::coverage`].
-pub use ornis_gpu_abi::coverage::without_coverage_instrumentation;
-
 /// Whether `llvm_ir` calls a function the module does not define.
 ///
 /// A `declare` that some `define` does not satisfy is a call into another
