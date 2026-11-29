@@ -138,78 +138,50 @@ fn imports(ir: &str) -> Vec<String> {
     called
 }
 
-/// Build one kernel for wasm32 and return its LLVM IR.
+/// The cargo invocation that builds one kernel for `wasm32`.
 ///
-/// `None` only when the wasm32 target is not installed and nothing requires it.
-/// Any other failure panics: a build that broke must not be reported as a skip,
-/// which is how this gate silently stopped checking anything under
-/// `cargo llvm-cov`.
-fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) -> Option<String> {
-    std::fs::create_dir_all(directory.join("src"))
-        .unwrap_or_else(|error| panic!("create {}/src: {error}", directory.display()));
-    let manifest = match dependency {
-        Some(path) => format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
-             [lib]\ncrate-type = [\"rlib\"]\n\
-             [dependencies]\nornis-gpu-shader = {{ path = \"{}\" }}\n",
-            path.display()
-        ),
-        None => format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-    };
-    std::fs::write(directory.join("Cargo.toml"), manifest)
-        .unwrap_or_else(|error| panic!("write the {name} manifest: {error}"));
-    std::fs::write(directory.join("src/lib.rs"), source)
-        .unwrap_or_else(|error| panic!("write the {name} source: {error}"));
+/// Split from [`build`] so its arguments are testable. `--target-dir` is passed
+/// explicitly: `CARGO_TARGET_DIR` (and `CARGO_BUILD_TARGET_DIR`, and
+/// `build.target-dir` in a cargo config) would otherwise send the build
+/// somewhere other than `<directory>/target`, where the IR is read from —
+/// `abi_parity` had been relying on clearing one of those variables, which
+/// missed the other two. A flag beats all of them.
+fn kernel_command(directory: &Path) -> Command {
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     // The kernel is a nested wasm32 build: it must not inherit coverage
     // instrumentation (wasm32 has no `profiler_builtins`) or a cache wrapper.
     ornis_gpu_abi::coverage::scrub(&mut command);
-    // Nor the caller's target directory: under `cargo llvm-cov` that is the
-    // instrumented tree, and the build would write there instead of under this
-    // directory, where the IR is read from.
-    command.env_remove("CARGO_TARGET_DIR");
-    if !ornis_gpu_abi::coverage::wasm32_installed() {
-        assert!(
-            !ornis_gpu_abi::coverage::wasm32_required(),
-            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but wasm32-unknown-unknown is not \
-             installed; run `rustup target add wasm32-unknown-unknown`"
-        );
-        return None;
-    }
-    let status = command
-        .current_dir(directory)
-        .args([
-            "rustc",
-            "-q",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--",
-            "-C",
-            "opt-level=1",
-            "-C",
-            "panic=abort",
-            "-C",
-            "target-cpu=mvp",
-            "-C",
-            "codegen-units=1",
-            "--emit=llvm-ir",
-        ])
-        .status()
-        .unwrap_or_else(|error| panic!("spawn cargo for the {name} kernel: {error}"));
-    assert!(
-        status.success(),
-        "the {name} kernel did not build for wasm32; this is a failure, not a skip"
-    );
-    let deps = directory
-        .join("target")
-        .join("wasm32-unknown-unknown")
-        .join("release")
-        .join("deps");
-    // A build that succeeded must have produced the IR this gate reads: a
-    // missing file means the gate would silently check nothing.
+    command.current_dir(directory).args([
+        "rustc",
+        "-q",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--release",
+        "--target-dir",
+    ]);
+    command.arg(directory.join("target")).args([
+        "--",
+        "-C",
+        "opt-level=1",
+        "-C",
+        "panic=abort",
+        "-C",
+        "target-cpu=mvp",
+        "-C",
+        "codegen-units=1",
+        "--emit=llvm-ir",
+    ]);
+    command
+}
+
+/// The newest `.ll` under `deps`, or a panic when the build left none.
+///
+/// A build that succeeded but produced no IR means the gate would silently
+/// compare nothing, so that is a failure rather than a skip — the same reason
+/// every other step of [`build`] panics instead of returning `None`.
+fn newest_ir(name: &str, deps: &Path) -> String {
     let entries =
-        std::fs::read_dir(&deps).unwrap_or_else(|error| panic!("read {}: {error}", deps.display()));
+        std::fs::read_dir(deps).unwrap_or_else(|error| panic!("read {}: {error}", deps.display()));
     let mut newest: Option<(std::time::SystemTime, String)> = None;
     for entry in entries {
         let path = entry
@@ -228,17 +200,59 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
             newest = Some((modified, text));
         }
     }
-    Some(
-        newest
-            .unwrap_or_else(|| {
-                panic!(
-                    "the {name} kernel built but left no `.ll` in {}: the parity gate would \
-                     have nothing to compare",
-                    deps.display()
-                )
-            })
-            .1,
-    )
+    newest
+        .unwrap_or_else(|| {
+            panic!(
+                "the {name} kernel built but left no `.ll` in {}: the parity gate would have \
+                 nothing to compare",
+                deps.display()
+            )
+        })
+        .1
+}
+
+/// Build one kernel for wasm32 and return its LLVM IR.
+///
+/// `None` only when the wasm32 target is not installed and nothing requires it.
+/// Any other failure panics: a build that broke must not be reported as a skip,
+/// which is how this gate silently checked nothing for a while.
+fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) -> Option<String> {
+    if !ornis_gpu_abi::coverage::wasm32_installed() {
+        assert!(
+            !ornis_gpu_abi::coverage::wasm32_required(),
+            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but wasm32-unknown-unknown is not \
+             installed; run `rustup target add wasm32-unknown-unknown`"
+        );
+        return None;
+    }
+    std::fs::create_dir_all(directory.join("src"))
+        .unwrap_or_else(|error| panic!("create {}/src: {error}", directory.display()));
+    let manifest = match dependency {
+        Some(path) => format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\ncrate-type = [\"rlib\"]\n\
+             [dependencies]\nornis-gpu-shader = {{ path = \"{}\" }}\n",
+            path.display()
+        ),
+        None => format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    };
+    std::fs::write(directory.join("Cargo.toml"), manifest)
+        .unwrap_or_else(|error| panic!("write the {name} manifest: {error}"));
+    std::fs::write(directory.join("src/lib.rs"), source)
+        .unwrap_or_else(|error| panic!("write the {name} source: {error}"));
+    let status = kernel_command(directory)
+        .status()
+        .unwrap_or_else(|error| panic!("spawn cargo for the {name} kernel: {error}"));
+    assert!(
+        status.success(),
+        "the {name} kernel did not build for wasm32; this is a failure, not a skip"
+    );
+    let deps = directory
+        .join("target")
+        .join("wasm32-unknown-unknown")
+        .join("release")
+        .join("deps");
+    Some(newest_ir(name, &deps))
 }
 
 #[test]
@@ -268,4 +282,75 @@ fn typed_kernel_calls_the_same_imports_as_the_raw_one() {
     // The record is what the builder reads instead of CLI flags.
     let meta = ornis_gpu_shader::meta::GLOBAL;
     assert!(typed.contains(meta), "typed kernel lost `{meta}`: {typed}");
+}
+
+/// The kernel build writes under its own `target/`, whatever the caller set.
+///
+/// `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and `build.target-dir` in a
+/// cargo config all redirect a build. Clearing one variable only covers one of
+/// them, so the flag is what the test pins: `--target-dir <dir>/target` beats
+/// every variable and config, which is why the IR is always where the gate
+/// reads it.
+#[test]
+fn the_kernel_build_pins_its_own_target_directory() {
+    let directory = Path::new("/tmp/some-kernel");
+    let command = kernel_command(directory);
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let at = args
+        .iter()
+        .position(|arg| arg == "--target-dir")
+        .unwrap_or_else(|| panic!("--target-dir is missing from {args:?}"));
+    assert_eq!(
+        args.get(at + 1).map(String::as_str),
+        Some(directory.join("target").to_string_lossy().as_ref()),
+        "the build must write under <directory>/target: {args:?}"
+    );
+    assert!(
+        args.iter().any(|arg| arg == "--emit=llvm-ir"),
+        "the gate reads LLVM IR: {args:?}"
+    );
+    // The nested build still does not run under the coverage wrapper.
+    let env: std::collections::HashMap<_, _> = command
+        .get_envs()
+        .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
+        .collect();
+    assert_eq!(env.get("RUSTC_WRAPPER"), Some(&None), "{env:?}");
+}
+
+/// A build that succeeded but left no IR is a failure, not a skip.
+///
+/// This is the branch that used to return `None` and print `SKIPPED`, which let
+/// the parity gate pass without comparing anything. It is checked here rather
+/// than through the real build so the assertion does not need a wasm32
+/// toolchain.
+#[test]
+fn a_build_without_ir_is_a_failure_not_a_skip() {
+    let directory = std::env::temp_dir().join(format!("gpu-shader-empty-{}", std::process::id()));
+    let deps = directory
+        .join("target")
+        .join("wasm32-unknown-unknown")
+        .join("release")
+        .join("deps");
+    std::fs::create_dir_all(&deps).expect("create the empty deps directory");
+    let panic = std::panic::catch_unwind(|| newest_ir("raw-kernel", &deps))
+        .expect_err("an empty deps directory must panic");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_else(|| String::from("<not a string panic>"));
+    assert!(
+        message.contains("no `.ll`") && message.contains("raw-kernel"),
+        "the message must name the missing IR: {message}"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+
+    // A path that does not exist at all is a failure too, not a silent skip.
+    let missing = directory.join("does-not-exist");
+    assert!(
+        std::panic::catch_unwind(|| newest_ir("raw-kernel", &missing)).is_err(),
+        "a missing deps directory must panic"
+    );
 }
