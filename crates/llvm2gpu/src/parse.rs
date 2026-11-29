@@ -409,7 +409,7 @@ fn decode_float_array(tail: &str) -> Option<Vec<u8>> {
     let count: usize = count.trim().parse().ok()?;
     let values_start = tail[type_end + 1..].find('[')? + type_end + 1;
     let values_end = tail[values_start..].find(']')? + values_start;
-    let mut bytes = Vec::with_capacity(count * 4);
+    let mut bytes = Vec::with_capacity(count * core::mem::size_of::<f32>());
     let mut parsed = 0;
     for value in tail[values_start + 1..values_end].split(',') {
         let value = value.trim();
@@ -429,7 +429,7 @@ fn decode_float_array(tail: &str) -> Option<Vec<u8>> {
 /// One LLVM float literal: decimal or a hexadecimal double bit pattern.
 fn decode_float(text: &str) -> Option<f32> {
     match text.strip_prefix("0x") {
-        Some(bits) => Some(f64::from_bits(u64::from_str_radix(bits, 16).ok()?) as f32),
+        Some(bits) => Some(f64::from_bits(u64::from_str_radix(bits, HEX_RADIX).ok()?) as f32),
         None => text.parse().ok(),
     }
 }
