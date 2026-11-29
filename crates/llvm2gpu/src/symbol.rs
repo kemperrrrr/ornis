@@ -42,6 +42,73 @@ pub(crate) fn is_mangled(symbol: &str) -> bool {
     symbol.starts_with("_R") || symbol.starts_with("_ZN")
 }
 
+/// A build-environment-independent spelling of a mangled Rust symbol.
+///
+/// rustc's disambiguators (`Cs…_` in v0 and the trailing `17h…` in the
+/// legacy scheme) hash the build environment, so writing them into WGSL makes
+/// an artifact differ between machines even when the IR is identical. This
+/// replaces each hash with a fixed marker while keeping the symbol's path and
+/// function name; a bare name is returned unchanged. It is not a demangler:
+/// the rest of the symbol is left as rustc spelled it.
+pub(crate) fn stable_name(symbol: &str) -> String {
+    if symbol.starts_with("_R") {
+        stable_v0(symbol)
+    } else if symbol.starts_with("_ZN") {
+        stable_legacy(symbol)
+    } else {
+        symbol.to_string()
+    }
+}
+
+/// Replace every v0 crate disambiguator (`Cs` + base62 + `_`) with `Cs_`.
+///
+/// A disambiguator follows a production character, so requiring an alphabetic
+/// byte before it keeps an ordinary identifier that happens to start with
+/// `Cs` (a length-prefixed segment follows a digit) untouched.
+fn stable_v0(symbol: &str) -> String {
+    let bytes = symbol.as_bytes();
+    let mut stable = String::with_capacity(symbol.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let is_disambiguator = bytes[at] == b'C'
+            && bytes.get(at + 1) == Some(&b's')
+            && at > 0
+            && bytes[at - 1].is_ascii_alphabetic();
+        if is_disambiguator {
+            let mut end = at + 2;
+            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end > at + 2 && bytes.get(end) == Some(&b'_') {
+                stable.push_str("Cs_");
+                at = end + 1;
+                continue;
+            }
+        }
+        stable.push(bytes[at] as char);
+        at += 1;
+    }
+    stable
+}
+
+/// Drop the legacy scheme's final `17h` + 16 hex-digit hash.
+fn stable_legacy(symbol: &str) -> String {
+    let Some(body) = symbol.strip_suffix('E') else {
+        return symbol.to_string();
+    };
+    const HASH_LEN: usize = 19;
+    if body.len() < HASH_LEN {
+        return symbol.to_string();
+    }
+    let hash_at = body.len() - HASH_LEN;
+    let hash = &body[hash_at..];
+    if hash.starts_with("17h") && hash[3..].bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("{}E", &body[..hash_at])
+    } else {
+        symbol.to_string()
+    }
+}
+
 /// Whether a mangled `symbol` names `crate_` as one whole segment.
 ///
 /// Both Rust mangling schemes spell an identifier as its decimal length
@@ -102,7 +169,7 @@ fn segment(symbol: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::imported;
+    use super::{imported, stable_name};
 
     /// Both spellings of an import reduce to the bare symbol, and names that
     /// merely contain it do not.
@@ -122,6 +189,26 @@ mod tests {
             imported("_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi21texture_load_2d_f32x4"),
             "texture_load_2d_f32x4",
             "a segment without the `import_` prefix is not an import name"
+        );
+    }
+
+    /// A generated artifact must not depend on rustc's environment hash.
+    #[test]
+    fn stable_names_drop_build_environment_hashes() {
+        let a = stable_name("_RNvNtNtCsgbZAWc0afCF_4libm4math8copysign9copysignf");
+        let b = stable_name("_RNvNtNtCs2xIMOK3TZhz_4libm4math8copysign9copysignf");
+        assert_eq!(a, b);
+        assert_eq!(a, "_RNvNtNtCs_4libm4math8copysign9copysignf");
+        assert_eq!(
+            stable_name("_ZN4libm4math4sinf4sinf17h0123456789abcdefE"),
+            "_ZN4libm4math4sinf4sinfE"
+        );
+        assert_eq!(stable_name("cs_main"), "cs_main");
+        assert_eq!(stable_name("llvm.sin.f32"), "llvm.sin.f32");
+        assert_eq!(
+            stable_name("_RNvNt4demo8Cs123_foo"),
+            "_RNvNt4demo8Cs123_foo",
+            "an identifier that merely starts with `Cs` is not a disambiguator"
         );
     }
 

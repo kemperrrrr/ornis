@@ -551,6 +551,24 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         ))
     }
 
+    /// The two operands of a binary call, rejecting any other arity.
+    fn two_operands(
+        &mut self,
+        out: &mut naga::Block,
+        args: &[Operand],
+    ) -> Result<
+        (
+            naga::Handle<naga::Expression>,
+            naga::Handle<naga::Expression>,
+        ),
+        TranslateError,
+    > {
+        if args.len() != 2 {
+            return Err(TranslateError::unsupported());
+        }
+        Ok((self.operand(out, &args[0])?, self.operand(out, &args[1])?))
+    }
+
     /// `x - y * trunc(x / y)`: C `fmodf` without a WGSL `fmod` builtin.
     ///
     /// The sign follows the dividend, as C's does. The formula rounds twice
@@ -562,11 +580,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         args: &[Operand],
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
-        if args.len() != 2 {
-            return Err(TranslateError::unsupported());
-        }
-        let x = self.operand(out, &args[0])?;
-        let y = self.operand(out, &args[1])?;
+        let (x, y) = self.two_operands(out, args)?;
         let quotient = self.binary(out, naga::BinaryOperator::Divide, x, y);
         let truncated = self.expr(
             out,

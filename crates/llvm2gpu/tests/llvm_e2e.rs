@@ -3946,6 +3946,42 @@ fn a_shader_calling_another_crate_translates_to_the_artifact() {
     naga::front::wgsl::parse_str(&translated.wgsl).expect("the WGSL artifact parses");
 }
 
+/// A checked-in artifact must not depend on rustc's build-environment hash.
+///
+/// The two inputs differ only in the v0 disambiguator (`Cs…_`) that rustc
+/// derives from the build environment; normalizing names in `emit` must make
+/// the WGSL identical.
+#[test]
+fn emitted_wgsl_is_independent_of_crate_hashes() {
+    fn with_hash(hash: &str) -> String {
+        const IR: &str = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define float @_RNvNtNtCsHASH_4libm4math8copysign9copysignf(float %x) {
+start:
+  %y = fadd float %x, 1.000000e+00
+  ret float %y
+}
+define void @cs_main(i32 %id) {
+start:
+  %v = call float @_RNvNtNtCsHASH_4libm4math8copysign9copysignf(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+        IR.replace("HASH", hash)
+    }
+    let first = translate(&with_hash("gbZAWc0afCF")).expect("first hash translates");
+    let second = translate(&with_hash("2xIMOK3TZhz")).expect("second hash translates");
+    assert_eq!(first.wgsl, second.wgsl);
+    assert!(
+        first
+            .wgsl
+            .contains("_RNvNtNtCs_4libm4math8copysign9copysignf"),
+        "the emitted name keeps the symbol path without the hash:\n{}",
+        first.wgsl
+    );
+}
+
 /// Every libm `f32` math function of the issue lowers to its WGSL builtin.
 ///
 /// The declarations are the v0 symbols libm 0.2 emits on this toolchain — the

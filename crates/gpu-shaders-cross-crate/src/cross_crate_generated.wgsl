@@ -11,21 +11,21 @@ var<uniform> uniform_struct_0_0_: UniformStruct0_;
 @group(0) @binding(2) 
 var<storage, read_write> storage_0_2_: array<f32>;
 
-fn _RNvCs2XXy5W5bNz9_14ornis_gpu_wave10smoothstep(edge0_: f32, edge1_: f32, x: f32) -> f32 {
+fn _RNvCs_14ornis_gpu_wave10smoothstep(edge0_: f32, edge1_: f32, x: f32) -> f32 {
     let _e5 = ((x - edge0_) / (edge1_ - edge0_));
     let _e9 = select(_e5, 0f, (_e5 < 0f));
     let _e13 = select(_e9, 1f, (_e9 > 1f));
     return ((_e13 * _e13) * (3f - (_e13 * 2f)));
 }
 
-fn _RNvCs2XXy5W5bNz9_14ornis_gpu_wave4wave(x_1: f32, phase: f32) -> f32 {
+fn _RNvCs_14ornis_gpu_wave4wave(x_1: f32, phase: f32) -> f32 {
     let _e5 = ((x_1 + 1f) * 0.5f);
     let _e9 = select(_e5, 0f, (_e5 < 0f));
     let _e13 = select(_e9, 1f, (_e9 > 1f));
     return (phase + (((_e13 * _e13) * (3f - (_e13 * 2f))) * 0.5f));
 }
 
-fn _RNvNtNtCsgbZAWc0afCF_4libm4math8copysign9copysignf(x_2: f32, y: f32) -> f32 {
+fn _RNvNtNtCs_4libm4math8copysign9copysignf(x_2: f32, y: f32) -> f32 {
     return bitcast<f32>(((bitcast<u32>(x_2) & ~(2147483648u)) | (bitcast<u32>(y) & 2147483648u)));
 }
 
@@ -58,10 +58,10 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let _e26 = storage_0_1_[(_e8 | 3u)];
     let _e29 = uniform_struct_0_0_.f1_;
     let _e32 = uniform_struct_0_0_.f2_;
-    let _e33 = _RNvCs2XXy5W5bNz9_14ornis_gpu_wave4wave(_e11, _e26);
-    let _e38 = _RNvCs2XXy5W5bNz9_14ornis_gpu_wave10smoothstep((_e16 + -1f), (_e16 + 1f), _e21);
+    let _e33 = _RNvCs_14ornis_gpu_wave4wave(_e11, _e26);
+    let _e38 = _RNvCs_14ornis_gpu_wave10smoothstep((_e16 + -1f), (_e16 + 1f), _e21);
     let _e40 = (_e33 * 4f);
-    let _e46 = _RNvNtNtCsgbZAWc0afCF_4libm4math8copysign9copysignf(_e38, (_e21 + -0.25f));
+    let _e46 = _RNvNtNtCs_4libm4math8copysign9copysignf(_e38, (_e21 + -0.25f));
     let _e47 = abs(_e21);
     if (_e32 == 0u) {
         total_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 0f;
