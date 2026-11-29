@@ -7143,6 +7143,39 @@ start:
     assert!(translated.wgsl.contains(".y"), "{}", translated.wgsl);
 }
 
+/// The same closure must print the same WGSL on machines whose rustc metadata
+/// hashes differ: the v0 crate disambiguator never reaches a function name.
+#[test]
+fn emitted_names_do_not_depend_on_the_crate_hash() {
+    let module = |hash: &str| {
+        format!(
+            r#"declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @_RNvCs{hash}_6kernel5twice(float %x) {{
+start:
+  %r = fmul float %x, %x
+  ret float %r
+}}
+define dso_local void @cs_main(i32 noundef %id) {{
+start:
+  %x = uitofp i32 %id to float
+  %v = call float @_RNvCs{hash}_6kernel5twice(float %x)
+  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %v)
+  ret void
+}}
+"#,
+        )
+    };
+    let first = translate(&module("aaaaaaaa")).expect("the first hash translates");
+    let second = translate(&module("bbbbbbbb")).expect("the second hash translates");
+    assert_eq!(
+        first.wgsl, second.wgsl,
+        "a crate hash must not move the emitted WGSL"
+    );
+    assert!(first.wgsl.contains("_RNv6kernel5twice"), "{}", first.wgsl);
+    assert!(!first.wgsl.contains("Csaaaaaaaa"), "{}", first.wgsl);
+    assert!(!second.wgsl.contains("Csbbbbbbbb"), "{}", second.wgsl);
+}
+
 /// One entry outside the subset must not hide the entry next to it.
 #[test]
 fn one_bad_entry_does_not_hide_another() {

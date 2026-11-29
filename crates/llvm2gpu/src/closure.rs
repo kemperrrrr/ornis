@@ -199,51 +199,11 @@ pub(crate) fn translate(
         Tables::Explicit(structs) => structs.iter().map(|tags| tags.to_vec()).collect(),
     };
     let structs: Vec<&[u8]> = struct_vecs.iter().map(Vec::as_slice).collect();
-    let mut failures: Vec<EntryFailure> = Vec::new();
-    match only {
-        Some(entry) => {
-            // A selected entry whose body did not parse fails on its own,
-            // before any lowering: report the parse error rather than a
-            // generic "not found".
-            if let Some(index) = closure
-                .entry_errors
-                .iter()
-                .position(|(name, _)| name == entry)
-            {
-                let (_, error) = closure.entry_errors.swap_remove(index);
-                return Err(entry_rejected(entry, error));
-            }
-        }
-        None => {
-            let entries = closure.entries.clone();
-            failures.extend(
-                closure
-                    .entry_errors
-                    .drain(..)
-                    .filter(|(entry, _)| entries.contains(entry))
-                    .map(|(entry, error)| EntryFailure { entry, error }),
-            );
-        }
-    }
+    let mut failures = entry_failures(&mut closure, only)?;
     let module = inline::inline_pointer_calls(closure.funcs)?;
-    let funcs: Vec<&LlvmFunc> = match only {
-        Some(entry) => vec![
-            module
-                .iter()
-                .find(|func| func.name == entry)
-                .ok_or_else(TranslateError::unsupported)?,
-        ],
-        None => closure
-            .entries
-            .iter()
-            .filter_map(|entry| module.iter().find(|func| func.name == *entry))
-            .collect(),
-    };
+    let funcs = select_entries(&module, &closure.entries, only)?;
     if funcs.is_empty() {
-        return Err(failures
-            .into_iter()
-            .next()
-            .map_or_else(TranslateError::unsupported, |failure| failure.error));
+        return Err(first_failure(failures));
     }
     let mut lowering = lower::Lowering::new(&structs, sampling);
     lowering.reserve_skipped(closure.skipped);
@@ -252,24 +212,101 @@ pub(crate) fn translate(
     lowering.reserve_definitions(&module);
     lowering.reserve_barriers(&module);
     lowering.add_helpers(&module, &funcs)?;
+    let (translated, rejected) = lower_entries(&mut lowering, &funcs, &closure.meta, workgroup);
+    failures.extend(rejected);
+    if translated == 0 {
+        return Err(first_failure(failures));
+    }
+    let mut emitted = emit::emit(&lowering.finish())?;
+    emitted.failures = failures;
+    Ok(emitted)
+}
+
+/// Seed failures from entries whose body did not parse.
+///
+/// A selected entry reports its parse error immediately; an all-entry
+/// translation keeps the failures of the caller's own entries and lowers the
+/// rest of the module.
+fn entry_failures(
+    closure: &mut ClosedModule,
+    only: Option<&str>,
+) -> Result<Vec<EntryFailure>, TranslateError> {
+    match only {
+        Some(entry) => {
+            if let Some(index) = closure
+                .entry_errors
+                .iter()
+                .position(|(name, _)| name == entry)
+            {
+                let (_, error) = closure.entry_errors.swap_remove(index);
+                return Err(entry_rejected(entry, error));
+            }
+            Ok(Vec::new())
+        }
+        None => {
+            let entries = closure.entries.clone();
+            Ok(closure
+                .entry_errors
+                .drain(..)
+                .filter(|(entry, _)| entries.contains(entry))
+                .map(|(entry, error)| EntryFailure { entry, error })
+                .collect())
+        }
+    }
+}
+
+/// The functions to lower, in the caller's entry order or as one selection.
+fn select_entries<'a>(
+    module: &'a [LlvmFunc],
+    entries: &[String],
+    only: Option<&str>,
+) -> Result<Vec<&'a LlvmFunc>, TranslateError> {
+    match only {
+        Some(entry) => module
+            .iter()
+            .find(|func| func.name == entry)
+            .map(|func| vec![func])
+            .ok_or_else(TranslateError::unsupported),
+        None => Ok(entries
+            .iter()
+            .filter_map(|entry| module.iter().find(|func| func.name == *entry))
+            .collect()),
+    }
+}
+
+/// The error that ends a translation when no entry survived.
+fn first_failure(failures: Vec<EntryFailure>) -> TranslateError {
+    failures
+        .into_iter()
+        .next()
+        .map_or_else(TranslateError::unsupported, |failure| failure.error)
+}
+
+/// Lower every selected entry, restoring the module after each rejection.
+///
+/// One entry's failure must not leave a half-built function, global or type
+/// behind: the module is restored to the state before the attempt and the next
+/// entry starts from there. Cloning is cheap next to lowering a body, and it
+/// keeps the module independent of the order entries happen to fail in.
+fn lower_entries(
+    lowering: &mut lower::Lowering,
+    funcs: &[&LlvmFunc],
+    shader_meta: &[meta::ShaderMeta],
+    workgroup: Workgroup,
+) -> (usize, Vec<EntryFailure>) {
     let mut translated = 0usize;
-    for func in &funcs {
+    let mut failures = Vec::new();
+    for func in funcs {
         let size = match workgroup {
-            Workgroup::PerEntry => closure
-                .meta
+            Workgroup::PerEntry => shader_meta
                 .iter()
                 .find(|meta| meta.entry == func.name)
                 .map_or(ornis_gpu_abi::symbols::CS_WORKGROUP, |meta| meta.workgroup),
             Workgroup::Fixed(size) => size,
         };
-        // One entry's failure must not leave a half-built function, global or
-        // type behind: the module is restored to the state before the attempt
-        // and the next entry starts from there. Cloning is cheap next to
-        // lowering a body, and it keeps the module independent of the order
-        // entries happen to fail in.
         let before = lowering.clone();
         if let Err(error) = lowering.push(func, size) {
-            lowering = before;
+            *lowering = before;
             failures.push(EntryFailure {
                 entry: func.name.clone(),
                 error,
@@ -278,15 +315,7 @@ pub(crate) fn translate(
         }
         translated += 1;
     }
-    if translated == 0 {
-        return Err(failures
-            .into_iter()
-            .next()
-            .map_or_else(TranslateError::unsupported, |failure| failure.error));
-    }
-    let mut emitted = emit::emit(&lowering.finish())?;
-    emitted.failures = failures;
-    Ok(emitted)
+    (translated, failures)
 }
 
 /// Wrap an entry's rejection with the entry it belongs to.

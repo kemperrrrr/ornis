@@ -1677,6 +1677,9 @@ fn parse_extractvalue(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
     })
 }
 
+/// The aggregate, one value and one index.
+const INSERTVALUE_PARTS: usize = 3;
+
 /// `insertvalue { float, float } %pair, float %v, 1`.
 fn parse_insertvalue(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
     let rest = rhs
@@ -1690,7 +1693,7 @@ fn parse_insertvalue(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
         )));
     }
     let parts = split_top(rest);
-    if parts.len() != 3 {
+    if parts.len() != INSERTVALUE_PARTS {
         return Err(TranslateError::Parse(format!(
             "insertvalue takes an aggregate, one value and one index, got {} parts",
             parts.len()

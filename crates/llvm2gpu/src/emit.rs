@@ -64,25 +64,28 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
 /// stage the module declares — compute, vertex and fragment alike. It used to
 /// be compute-only, back when the subset was one scalar kernel.
 pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> {
-    // Helper names were already normalised (and collisions resolved) while the
-    // module was built; validating the module here must not need a copy.
+    // Function names are already normalised while the module is built. This
+    // pass rewrites constants and globals with the same `stable_name` rule.
+    // Entry names are read after it, so `Translated::entries` matches the WGSL.
+    let mut module = module.clone();
+    crate::symbol::stable_module(&mut module);
+    let entries: Vec<String> = module
+        .entry_points
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
     let info =
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(module))
-            .validate(module)
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&module))
+            .validate(&module)
             .map_err(|err| TranslateError::Naga(naga_chain(&err)))?;
     let wgsl =
-        naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty())
+        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
             .map_err(|err| TranslateError::Naga(err.to_string()))?;
     let parsed = naga::front::wgsl::parse_str(&wgsl)
         .map_err(|err| TranslateError::Naga(err.emit_to_string(&wgsl)))?;
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&parsed))
         .validate(&parsed)
         .map_err(|err| TranslateError::Naga(naga_chain(&err)))?;
-    let entries: Vec<String> = module
-        .entry_points
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect();
     // SPIR-V names one entry point, and `xtask` builds one artifact per
     // compute entry; a module with several compute entries therefore reports
     // no single word list instead of an arbitrary one.
@@ -95,10 +98,10 @@ pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> 
         compute_entries.clone().next(),
     ) {
         (1, Some(entry)) => {
-            let words = spirv(module, &info, &entry.name)?;
+            let words = spirv(&module, &info, &entry.name)?;
             // Naga's SPIR-V parser rejects the atomic workgroup initializer
             // that Native mode emits, so this round-trip stops at WGSL.
-            if !workgroup_has_atomic(module) {
+            if !workgroup_has_atomic(&module) {
                 reparse_spirv(&words)?;
             }
             words

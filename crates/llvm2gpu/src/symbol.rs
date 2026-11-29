@@ -290,6 +290,40 @@ fn segment(symbol: &str) -> Option<&str> {
     None
 }
 
+/// Strip build-host hashes from every function, entry, constant and global name.
+///
+/// The rewrite uses [`stable_name`]: v0 disambiguators become `Cs_` and legacy
+/// hashes are dropped. It runs in place so validation does not clone the module.
+pub(crate) fn stable_module(module: &mut naga::Module) {
+    for (_, function) in module.functions.iter_mut() {
+        if let Some(name) = function.name.as_mut() {
+            *name = stable_module_name(name);
+        }
+    }
+    for entry in &mut module.entry_points {
+        entry.name = stable_module_name(&entry.name);
+    }
+    for (_, constant) in module.constants.iter_mut() {
+        if let Some(name) = constant.name.as_mut() {
+            *name = stable_module_name(name);
+        }
+    }
+    for (_, global) in module.global_variables.iter_mut() {
+        if let Some(name) = global.name.as_mut() {
+            *name = stable_module_name(name);
+        }
+    }
+}
+
+/// A Naga name, which may carry the translator's `const_` prefix before a
+/// Rust symbol (`const__RNv...`).
+fn stable_module_name(name: &str) -> String {
+    match name.strip_prefix("const_") {
+        Some(symbol) => format!("const_{}", stable_name(symbol)),
+        None => stable_name(name),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{imported, stable_name};
@@ -371,5 +405,29 @@ mod tests {
             imported("_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi23import_fragment_uv_lane"),
             "fragment_uv_lane"
         );
+    }
+
+    #[test]
+    fn crate_hashes_are_replaced_with_the_stable_marker() {
+        assert_eq!(
+            stable_name("_RNvNtCs1a2b_6kernel16load_checked"),
+            "_RNvNtCs_6kernel16load_checked"
+        );
+        assert_eq!(
+            stable_name("_RNvNtNtCsgbZAWc0afCF_4libm4math5floor6floorf"),
+            "_RNvNtNtCs_4libm4math5floor6floorf"
+        );
+        assert_eq!(
+            stable_name("_RNvCs1234_7mycrate5twice"),
+            "_RNvCs_7mycrate5twice"
+        );
+    }
+
+    #[test]
+    fn names_without_a_crate_disambiguator_are_unchanged() {
+        assert_eq!(stable_name("cs_main"), "cs_main");
+        // The identifier itself is length-prefixed, so its leading `Cs` is not
+        // a crate root and must survive.
+        assert_eq!(stable_name("_RNv6Csharp3new"), "_RNv6Csharp3new");
     }
 }
