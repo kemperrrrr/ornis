@@ -876,9 +876,12 @@ cs_main, block body: %r = frem float 1.0, 3.0`). Место пишут и пар
 profiler_builtins`. Общий хелпер `ornis_gpu_abi::coverage` снимает обёртку,
 семейство `__CARGO_LLVM_COV_*` (по префиксу: при уже заданном `RUSTC_WRAPPER`
 0.8.7 добавляет `__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING`),
-`CARGO_ENCODED_RUSTFLAGS` и сам флаг; его зовут все места, где рождается
-вложенная wasm32-сборка — `xtask` (обе сборки шейдера),
-`ornis-wasm2gpu-testkit::compile_wasm`, `abi_parity` и тесты `llvm2gpu`.
+`CARGO_ENCODED_RUSTFLAGS` (cargo предпочитает его `RUSTFLAGS`, поэтому иначе
+теряется дописанный `--emit=llvm-ir`) и сам флаг, оставляя остальные флаги
+вызывающего. `scrub` зовут `ornis-wasm2gpu-testkit::compile_wasm`, `abi_parity`,
+тесты `llvm2gpu` и сборка самого шейдера в `xtask`; сборка замыкания в `xtask`
+берёт тот же список у `nested_build_removals`, потому что ей нужно дописать
+`--emit=llvm-ir` к сохранённым флагам.
 Тест-кит при этом заменяет `RUSTFLAGS` своими флагами целиком: гость — это
 wasm32, и хостовые флаги (`-C link-arg=-Wl,-z,relro`, `target-cpu=native`) ломают
 его сборку. Внешний тестовый бинарь при этом измеряется.

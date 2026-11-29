@@ -19,13 +19,15 @@
 //! `CARGO_ENCODED_RUSTFLAGS` — matters for a different reason: cargo gives it
 //! precedence over `RUSTFLAGS`, so it has to go for the emit flag to apply.
 //!
-//! `scrub` removes all of it, and `wasm32_installed` / `wasm32_required` say
-//! whether a missing target is a skip or a failure. The places that spawn a
-//! nested `wasm32` build and call it are `xtask build-shaders` (both of its
-//! builds, the first through `scrub` itself and the closure build through the
-//! same variable list), `ornis-wasm2gpu-testkit::compile_wasm`, the `abi_parity`
-//! gate and the `llvm2gpu` end-to-end tests. The outer test binary is still
-//! measured; only the shader it compiles is not.
+//! `scrub` removes all of it and keeps the caller's remaining flags.
+//! `nested_build_removals` is the same list for a caller that composes its own
+//! `RUSTFLAGS` (the closure build), and `wasm32_installed` / `wasm32_required`
+//! say whether a missing target is a skip or a failure. The places that spawn a
+//! nested `wasm32` build are `xtask build-shaders` (its shader build through
+//! `scrub`, its closure build through `nested_build_removals`),
+//! `ornis-wasm2gpu-testkit::compile_wasm`, the `abi_parity` gate and the
+//! `llvm2gpu` end-to-end tests, which all call `scrub`. The outer test binary is
+//! still measured; only the shader it compiles is not.
 
 use std::process::Command;
 
@@ -44,15 +46,26 @@ pub const COVERAGE_ENV_PREFIXES: &[&str] = &["__CARGO_LLVM_COV_", "CARGO_LLVM_CO
 /// file is the output of a measured run, meaningless for a nested build.
 /// `SCCACHE_GHA_ENABLED` keeps a cache wrapper active even after
 /// `RUSTC_WRAPPER` is gone.
+///
+/// These are always removed, whether or not the calling process has them: a
+/// nested build states its environment positively rather than inheriting an
+/// unknown one. That is why `CARGO_LLVM_COV` is listed even though the
+/// `CARGO_LLVM_COV` prefix would also match the bare name.
 pub const COVERAGE_ENV: &[&str] = &[
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "LLVM_PROFILE_FILE",
-    // The bare marker: the prefix family below is `CARGO_LLVM_COV*`, and this
-    // name has no suffix, so it needs its own entry.
     "CARGO_LLVM_COV",
     "SCCACHE_GHA_ENABLED",
 ];
+
+/// Cargo's encoded flags: the `\x1f`-separated form that outranks `RUSTFLAGS`.
+///
+/// Not an `llvm-cov` variable — `cargo-llvm-cov` 0.8.7 does not set it — but a
+/// nested build must drop it all the same: cargo prefers it, so anything a
+/// caller puts there (instrumentation included) would silently replace the
+/// `RUSTFLAGS` the build composes.
+pub const ENCODED_RUSTFLAGS: &str = "CARGO_ENCODED_RUSTFLAGS";
 
 /// Whether a variable name belongs to the coverage machinery.
 #[must_use]
@@ -154,15 +167,51 @@ pub fn without_coverage_instrumentation(flags: &str) -> String {
     kept.join(" ")
 }
 
+/// Every variable a nested `wasm32` build removes, given the names present.
+///
+/// The single list both `scrub` and the closure build use: the coverage
+/// families by prefix, the exact names above (always, present or not), and
+/// [`ENCODED_RUSTFLAGS`]. Keeping it in one function is what stops the closure
+/// build and the other nested builds from drifting apart again.
+#[must_use]
+pub fn nested_build_removals<S: AsRef<str>>(present: impl IntoIterator<Item = S>) -> Vec<String> {
+    let mut names = coverage_var_names(present);
+    names.push(ENCODED_RUSTFLAGS.to_string());
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Apply the removal list and the flag stripping to an inherited environment.
+///
+/// The pure core of [`scrub`]: `inherited_rustflags` is the caller's
+/// `RUSTFLAGS`, `present` the variable names in its environment. Returns the
+/// names to remove and the `RUSTFLAGS` value the nested build should use.
+///
+/// The caller's flags *are* kept — minus the instrumentation, `--cfg=coverage`
+/// and host link flags, which `wasm32` cannot link. `xtask`'s shader build
+/// relies on that: it wants the workspace's codegen flags, just not the
+/// coverage wrapper's.
+#[must_use]
+pub fn scrub_plan(
+    inherited_rustflags: Option<&str>,
+    present: impl IntoIterator<Item = impl AsRef<str>>,
+) -> (Vec<String>, String) {
+    (
+        nested_build_removals(present),
+        without_coverage_instrumentation(inherited_rustflags.unwrap_or_default()),
+    )
+}
+
 /// Strip the coverage and cache environment from `command`, and take the
 /// instrumentation out of the flags it would inherit.
 ///
-/// `CARGO_ENCODED_RUSTFLAGS` is dropped rather than rewritten: it is cargo's
-/// encoded form (flags separated by `\x1f`) and outranks `RUSTFLAGS`, so
-/// leaving it would re-introduce the caller's flags — the instrumentation among
-/// them — and would also silently discard whatever the caller sets on
-/// `RUSTFLAGS` afterwards. A nested build does not need the caller's flags at
-/// all.
+/// The caller's flags are kept, minus the instrumentation, `--cfg=coverage` and
+/// host link flags — a nested `wasm32` build wants the workspace's codegen
+/// flags but not the coverage wrapper's, and not `-fuse-ld`, which `rust-lld`
+/// rejects. `CARGO_ENCODED_RUSTFLAGS` is dropped rather than rewritten: cargo
+/// gives it precedence over `RUSTFLAGS`, so leaving it would discard whatever
+/// this function sets next.
 ///
 /// Returns the `RUSTFLAGS` value the build now runs with, so a caller can
 /// replace it with its own (the testkit does: the guest needs a fixed
@@ -171,16 +220,13 @@ pub fn scrub(command: &mut Command) -> String {
     let present: Vec<String> = std::env::vars_os()
         .filter_map(|(name, _)| name.to_str().map(str::to_string))
         .collect();
-    for name in coverage_var_names(present) {
+    let inherited = std::env::var("RUSTFLAGS").ok();
+    let (remove, rustflags) = scrub_plan(inherited.as_deref(), present);
+    for name in remove {
         command.env_remove(name);
     }
-    // Not in the prefix list: it is not an `llvm-cov` variable, it is cargo's
-    // own, and it outranks `RUSTFLAGS`.
-    command.env_remove("CARGO_ENCODED_RUSTFLAGS");
-    let inherited = std::env::var("RUSTFLAGS").unwrap_or_default();
-    let scrubbed = without_coverage_instrumentation(&inherited);
-    command.env("RUSTFLAGS", &scrubbed);
-    scrubbed
+    command.env("RUSTFLAGS", &rustflags);
+    rustflags
 }
 
 /// The flags a nested `wasm32` build runs with, from the caller's flags.
@@ -368,18 +414,64 @@ mod tests {
     /// nested build needs.
     #[test]
     fn scrub_keeps_the_caller_flags_that_are_not_instrumentation() {
+        // Fixed inputs, not the process environment: the point of the test is
+        // that a caller's codegen flags survive while the instrumentation does
+        // not. `run_cargo_rustc` depends on exactly this.
+        let (_, rustflags) = scrub_plan(
+            Some("-C debuginfo=0 -C instrument-coverage --cfg=coverage"),
+            ["RUSTC_WRAPPER"],
+        );
+        assert_eq!(rustflags, "-C debuginfo=0", "got {rustflags:?}");
+        assert!(!rustflags.contains("instrument-coverage"), "{rustflags}");
+        assert!(!rustflags.contains("--cfg=coverage"), "{rustflags}");
+
+        // A caller with no flags gets an empty value, not a missing one.
+        let (_, empty) = scrub_plan(None, std::iter::empty::<&str>());
+        assert_eq!(empty, "");
+
+        // And the command a caller hands over carries that same value.
         let mut command = Command::new("cargo");
         let returned = scrub(&mut command);
-        assert!(!returned.contains("instrument-coverage"), "{returned}");
-        // The value the command carries is the one returned.
         let (_, value) = command
             .get_envs()
             .find(|(key, _)| *key == "RUSTFLAGS")
             .expect("RUSTFLAGS is set");
         assert_eq!(
             value.and_then(|value| value.to_str()),
-            Some(returned.as_str())
+            Some(returned.as_str()),
+            "the command must run with the value `scrub` returns"
         );
+    }
+
+    /// `nested_build_removals` is the one full list: the coverage families by
+    /// prefix, the exact names whether present or not, and cargo's encoded
+    /// flags. The closure build uses it, so it must not drift from `scrub`.
+    #[test]
+    fn the_nested_build_list_holds_every_variable_and_the_encoded_flags() {
+        let names = nested_build_removals(["__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING"]);
+        for key in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "LLVM_PROFILE_FILE",
+            // Always removed, even though it is not in `present`.
+            "CARGO_LLVM_COV",
+            "SCCACHE_GHA_ENABLED",
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING",
+            ENCODED_RUSTFLAGS,
+        ] {
+            assert!(
+                names.iter().any(|name| name == key),
+                "{key} must be in {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|name| name == "CARGO_TARGET_DIR"),
+            "the target directory is not a coverage variable: {names:?}"
+        );
+        // The plan carries the same list for the same environment, so `scrub`
+        // and the closure build cannot disagree.
+        let (planned, _) = scrub_plan(None, ["__CARGO_LLVM_COV_RUSTC_WRAPPER_PRE_EXISTING"]);
+        assert_eq!(planned, names);
     }
 
     /// The two entry points agree: a caller that composes its own flags gets

@@ -454,11 +454,10 @@ fn closure_env(
     target_scoped: Option<&str>,
     present: &[&str],
 ) -> ClosureEnv {
-    let mut remove: Vec<String> =
-        ornis_gpu_abi::coverage::coverage_var_names(present.iter().copied());
-    // Cargo's own encoded form outranks `RUSTFLAGS`: leaving it would drop the
-    // `--emit=llvm-ir` appended below and re-introduce the caller's flags.
-    remove.push("CARGO_ENCODED_RUSTFLAGS".to_string());
+    // The whole nested-build removal list, including cargo's encoded flags, in
+    // one place shared with `scrub`: keeping a second copy here is how the two
+    // drifted apart before.
+    let remove = ornis_gpu_abi::coverage::nested_build_removals(present.iter().copied());
     ClosureEnv {
         set: vec![(
             "RUSTFLAGS",
