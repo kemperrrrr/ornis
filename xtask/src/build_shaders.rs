@@ -151,6 +151,15 @@ fn parse_workgroup(value: &str) -> Result<[u32; 3], String> {
 
 fn build(root: &Path, args: &Args) -> Result<(), String> {
     let translated = translate_package(root, args)?;
+    // A module can carry several entries; one outside the subset is reported
+    // here rather than hiding the ones beside it. The artifact still gets every
+    // entry that did translate.
+    for failure in &translated.failures {
+        eprintln!(
+            "xtask build-shaders: warning: entry {} was skipped: {}",
+            failure.entry, failure.error
+        );
+    }
 
     let out = resolve(root, &args.out);
     std::fs::create_dir_all(&out).map_err(|error| io_error("create", &out, &error))?;

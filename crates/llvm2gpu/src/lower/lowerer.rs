@@ -116,6 +116,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             // for every incoming edge.
             Ty::Ptr => naga::ScalarKind::Uint,
             Ty::I1 => naga::ScalarKind::Bool,
+            // A phi of a literal pair stores the whole struct in its slot.
+            Ty::FloatPair => return Ok(self.builders.pair_type()),
             Ty::Void => return Err(TranslateError::unsupported()),
         };
         Ok(scalar(&mut self.builders.module, kind))

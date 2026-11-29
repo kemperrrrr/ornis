@@ -89,6 +89,28 @@ impl Instr {
                 let _ = write!(out, "{dst}=load:{}({ptr})", ty_tag(*ty));
             }
             Self::Store { ptr, value, ty } => render_store(out, ptr, value, *ty),
+            Self::ExtractValue {
+                dst,
+                aggregate,
+                index,
+            } => {
+                let _ = write!(out, "{dst}=extract:{index} ");
+                aggregate.render(out);
+            }
+            Self::InsertValue {
+                dst,
+                aggregate,
+                value,
+                index,
+            } => {
+                let _ = write!(out, "{dst}=insert:{index}");
+                if let Some(aggregate) = aggregate {
+                    out.push(' ');
+                    aggregate.render(out);
+                }
+                out.push(' ');
+                value.render(out);
+            }
         }
     }
 }
@@ -116,6 +138,7 @@ pub(crate) fn ty_tag(ty: Ty) -> &'static str {
         Ty::I32 => "i",
         Ty::I8 => "i8",
         Ty::I1 => "b",
+        Ty::FloatPair => "pair",
         Ty::Void => "v",
         Ty::Ptr => "p",
     }

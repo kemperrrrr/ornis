@@ -74,7 +74,8 @@ impl Builders {
         Ok(function)
     }
 
-    /// Lower a helper function: scalar parameters, scalar or void result.
+    /// Lower a helper function: scalar parameters, scalar, literal-pair or void
+    /// result.
     ///
     /// A helper has no stage interface and no invocation id; its body is the
     /// same subset as an entry's, and `ret` returns the value instead of
@@ -114,6 +115,10 @@ impl Builders {
         }
         function.result = match func.ret_ty {
             Ty::Void => None,
+            Ty::FloatPair => Some(naga::FunctionResult {
+                ty: self.pair_type(),
+                binding: None,
+            }),
             ret => Some(naga::FunctionResult {
                 ty: scalar_of(&mut self.module, ret).ok_or_else(TranslateError::unsupported)?,
                 binding: None,

@@ -99,6 +99,7 @@ pub(crate) struct SampleTarget {
 /// The kind decides what a load returns, `dim` how the coordinate is read, and
 /// `arrayed` whether a layer index comes with it — a 2D array and a cube array
 /// are different types, so one binding cannot serve both.
+#[derive(Clone)]
 pub(crate) struct TextureBinding {
     /// What a load or sample of the binding returns.
     pub(crate) kind: TextureKind,

@@ -12,6 +12,29 @@ pub struct Translated {
     pub compute_spirv: Vec<u32>,
     /// Entry point names in the module, in the order the IR declared them.
     pub entries: Vec<String>,
+    /// Entries that could not be translated, one record per function.
+    ///
+    /// A module with several entries translates the ones outside the failing
+    /// subset and names the rest here. Translation only fails outright when no
+    /// entry survives; that error is the first record below, unchanged.
+    pub failures: Vec<EntryFailure>,
+}
+
+/// One entry point the translator could not lower.
+#[derive(Debug)]
+pub struct EntryFailure {
+    /// IR name of the entry (`cs_main`, a stage name, or the name selected by
+    /// the caller).
+    pub entry: String,
+    /// Why that entry was rejected, with the same function/block/instruction
+    /// site an outright failure would carry.
+    pub error: TranslateError,
+}
+
+impl std::fmt::Display for EntryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}`: {}", self.entry, self.error)
+    }
 }
 
 /// Capabilities the module's types need beyond the core language.
@@ -86,6 +109,7 @@ pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> 
         wgsl,
         compute_spirv,
         entries,
+        failures: Vec::new(),
     })
 }
 

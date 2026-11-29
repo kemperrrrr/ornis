@@ -49,6 +49,7 @@ pub(crate) const WORD_3: u32 = WORD_2 + WORD_BYTES;
 /// a fragment entry of the same pass share one set of globals — which is what a
 /// pipeline needs: both stages read the same bind group. Each call to
 /// [`Self::push`] adds one entry point.
+#[derive(Clone)]
 pub(crate) struct Lowering {
     builders: Builders,
 }

@@ -11,6 +11,7 @@ use crate::error::TranslateError;
 use crate::parse::Ty;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone)]
 pub(crate) struct Builders {
     pub(crate) module: naga::Module,
     /// One storage variable per `(group, binding)`. A second element type is
@@ -153,6 +154,37 @@ impl Builders {
             incoming_ray_payload: None,
         });
         Ok(())
+    }
+
+    /// The Naga struct one literal `{ float, float }` lowers to.
+    ///
+    /// A struct rather than a `vec2<f32>`: the IR aggregate is a value, and a
+    /// Naga struct value supports `AccessIndex`/`Compose` exactly like a
+    /// vector, while its WGSL spelling (`FloatPair`) keeps the two members
+    /// visible in the artifact. Identical types are deduplicated by naga's
+    /// `UniqueArena`, so every caller gets the same handle.
+    pub(crate) fn pair_type(&mut self) -> naga::Handle<naga::Type> {
+        let f32_ty = scalar(&mut self.module, naga::ScalarKind::Float);
+        let members = [0u32, WORD_BYTES]
+            .into_iter()
+            .enumerate()
+            .map(|(index, offset)| naga::StructMember {
+                name: Some(if index == 0 { "x" } else { "y" }.to_string()),
+                ty: f32_ty,
+                binding: None,
+                offset,
+            })
+            .collect();
+        self.module.types.insert(
+            naga::Type {
+                name: Some("FloatPair".to_string()),
+                inner: naga::TypeInner::Struct {
+                    members,
+                    span: WORD_BYTES * 2,
+                },
+            },
+            naga::Span::default(),
+        )
     }
 
     pub(crate) fn storage_global(

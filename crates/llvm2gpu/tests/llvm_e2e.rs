@@ -5473,6 +5473,16 @@ fn a_shader_calling_another_crate_translates_to_the_artifact() {
         "libm software bodies must not be lowered:\n{}",
         translated.wgsl
     );
+    assert!(
+        translated.wgsl.contains("FloatPair") && translated.wgsl.contains("split_pair"),
+        "the libm pair must cross a helper boundary as a struct:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.failures.is_empty(),
+        "the fixture must translate every entry: {:?}",
+        translated.failures
+    );
     // naga has already validated the module in `emit`; a second WGSL parse makes
     // the check explicit for a reader.
     naga::front::wgsl::parse_str(&translated.wgsl).expect("the WGSL artifact parses");
@@ -7062,5 +7072,157 @@ start:
     assert!(
         !ornis_llvm2gpu::needs_dependency_closure(resolved),
         "a module that defines what it calls and only uses the ABI needs no closure"
+    );
+}
+
+/// A helper may return a literal `{ float, float }` and the caller may read
+/// its members back: the shape `libm::sincosf`/`modff` produce.
+#[test]
+fn a_float_pair_round_trips_through_a_helper() {
+    let ir = r#"
+define dso_local { float, float } @pair(float %x) {
+start:
+  %a = fadd float %x, 1.000000e+00
+  %b = fadd float %x, 2.000000e+00
+  %first = insertvalue { float, float } undef, float %a, 0
+  %both = insertvalue { float, float } %first, float %b, 1
+  ret { float, float } %both
+}
+define dso_local float @cs_main(i32 noundef %id) {
+start:
+  %x = uitofp i32 %id to float
+  %p = call { float, float } @pair(float %x)
+  %a = extractvalue { float, float } %p, 0
+  %b = extractvalue { float, float } %p, 1
+  %sum = fadd float %a, %b
+  ret float %sum
+}
+"#;
+    let translated = translate(ir).expect("a pair return and both inserts lower");
+    assert!(
+        translated.wgsl.contains("FloatPair"),
+        "the pair struct is missing from:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the compute entry must emit SPIR-V"
+    );
+    assert!(translated.failures.is_empty());
+}
+
+/// An aggregate `ret` on a branch, the other common spelling in libm.
+#[test]
+fn an_early_aggregate_return_lowers() {
+    let ir = r#"
+define dso_local { float, float } @split(float %x) {
+start:
+  %zero = fcmp oeq float %x, 0.000000e+00
+  br i1 %zero, label %at_zero, label %nonzero
+at_zero:
+  %z = insertvalue { float, float } undef, float %x, 0
+  %z1 = insertvalue { float, float } %z, float 0.000000e+00, 1
+  ret { float, float } %z1
+nonzero:
+  %one = insertvalue { float, float } undef, float %x, 0
+  %one1 = insertvalue { float, float } %one, float 1.000000e+00, 1
+  ret { float, float } %one1
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %p = call { float, float } @split(float %x)
+  %a = extractvalue { float, float } %p, 0
+  %b = extractvalue { float, float } %p, 1
+  %sum = fadd float %a, %b
+  ret float %sum
+}
+"#;
+    let translated = translate(ir).expect("both aggregate returns lower");
+    assert!(translated.wgsl.contains(".x"), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains(".y"), "{}", translated.wgsl);
+}
+
+/// One entry outside the subset must not hide the entry next to it.
+#[test]
+fn one_bad_entry_does_not_hide_another() {
+    let ir = r#"
+define dso_local float @cs_main(i32 noundef %id) {
+start:
+  %x = uitofp i32 %id to float
+  %y = fadd float %x, 1.000000e+00
+  ret float %y
+}
+define dso_local void @fs_main() {
+start:
+  %x = extractvalue { i32, i32 } undef, 0
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("the compute entry survives the raster entry");
+    assert_eq!(
+        translated.failures.len(),
+        1,
+        "exactly the bad entry is reported: {:?}",
+        translated.failures
+    );
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the surviving compute entry must emit SPIR-V"
+    );
+    let err = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "fs_main",
+        ornis_llvm2gpu::TextureSampling::SingleSample,
+    )
+    .expect_err("selecting the bad entry reports it");
+    let message = err.to_string();
+    assert!(message.contains("fs_main"), "{message}");
+    assert!(
+        message.contains("struct") || message.contains("literal struct"),
+        "{message}"
+    );
+}
+
+/// The `sincosf` shape: a pair-returning helper whose body is outside the
+/// subset must not fail the module, only the entry that calls it.
+#[test]
+fn a_sincosf_shaped_helper_fails_only_its_caller() {
+    let ir = r#"
+define dso_local { float, float } @sincosf(float %x) {
+start:
+  %d = bitcast double 1.000000e+00 to i64
+  %a = insertvalue { float, float } poison, float %x, 0
+  %b = insertvalue { float, float } %a, float %x, 1
+  ret { float, float } %b
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  ret float %x
+}
+define dso_local void @fs_main() {
+start:
+  %p = call { float, float } @sincosf(float 0.000000e+00)
+  %s = extractvalue { float, float } %p, 0
+  %c = extractvalue { float, float } %p, 1
+  %sum = fadd float %s, %c
+  call void @storage_write_f32(i32 0, i32 2, i32 0, float %sum)
+  call void @fragment_store_f32x4(float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00)
+  ret void
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+declare void @fragment_store_f32x4(float, float, float, float)
+"#;
+    let translated = translate(ir).expect("the compute entry survives a skipped helper");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert_eq!(translated.failures.len(), 1, "{:?}", translated.failures);
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    let message = translated.failures[0].error.to_string();
+    assert!(message.contains("sincosf"), "{message}");
+    assert!(
+        message.contains("double") || message.contains("f64"),
+        "{message}"
     );
 }

@@ -14,7 +14,7 @@
 //! build-completion order, which a parallel build does not keep stable, and the
 //! emitted WGSL follows the function order.
 
-use crate::emit::{self, Translated};
+use crate::emit::{self, EntryFailure, Translated};
 use crate::error::TranslateError;
 use crate::meta;
 use crate::parse;
@@ -43,6 +43,8 @@ pub(crate) struct ClosedModule {
     noreturn: Vec<String>,
     /// The `#[gpu_entry]` records of every crate.
     meta: Vec<meta::ShaderMeta>,
+    /// Entries whose body did not parse, with the failure that rejected them.
+    entry_errors: Vec<(String, TranslateError)>,
 }
 
 /// Parse one module: the shader crate's own IR, translated on its own.
@@ -59,13 +61,14 @@ pub(crate) fn from_single(
         Workgroup::PerEntry => meta::extract(llvm_ir)?,
         Workgroup::Fixed(_) => Vec::new(),
     };
-    let entries = entry_names(&parsed.funcs);
+    let entries = entry_names(&parsed.funcs, &parsed.entry_errors);
     Ok(ClosedModule {
         funcs: parsed.funcs,
         entries,
         skipped: parsed.skipped,
         noreturn: parsed.noreturn,
         meta,
+        entry_errors: parsed.entry_errors,
     })
 }
 
@@ -84,6 +87,7 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
         skipped: Vec::new(),
         noreturn: Vec::new(),
         meta: Vec::new(),
+        entry_errors: Vec::new(),
     };
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (index, text) in modules.iter().enumerate() {
@@ -92,8 +96,9 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
         closure.skipped.extend(parsed.skipped);
         closure.noreturn.extend(parsed.noreturn);
         if index == 0 {
-            closure.entries = entry_names(&parsed.funcs);
+            closure.entries = entry_names(&parsed.funcs, &parsed.entry_errors);
         }
+        closure.entry_errors.extend(parsed.entry_errors);
         for func in parsed.funcs {
             match seen.get(&func.name) {
                 Some(&seen_at) => {
@@ -158,12 +163,22 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
 }
 
 /// The stage entries of one module, in declaration order.
-fn entry_names(funcs: &[LlvmFunc]) -> Vec<String> {
-    funcs
+///
+/// An entry whose body failed to parse is still an entry: it is appended after
+/// the ones that parsed so the translator can report it against its own name
+/// while the rest of the module goes through.
+fn entry_names(funcs: &[LlvmFunc], errors: &[(String, TranslateError)]) -> Vec<String> {
+    let mut names: Vec<String> = funcs
         .iter()
         .filter(|func| parse::is_entry(&func.name))
         .map(|func| func.name.clone())
-        .collect()
+        .collect();
+    for (name, _) in errors {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 /// Whether two modules define `name` with the same signature and body.
@@ -173,7 +188,7 @@ fn same_definition(left: &LlvmFunc, right: &LlvmFunc) -> bool {
 
 /// Lower a closure's functions and emit its module.
 pub(crate) fn translate(
-    closure: ClosedModule,
+    mut closure: ClosedModule,
     only: Option<&str>,
     sampling: TextureSampling,
     workgroup: Workgroup,
@@ -184,6 +199,32 @@ pub(crate) fn translate(
         Tables::Explicit(structs) => structs.iter().map(|tags| tags.to_vec()).collect(),
     };
     let structs: Vec<&[u8]> = struct_vecs.iter().map(Vec::as_slice).collect();
+    let mut failures: Vec<EntryFailure> = Vec::new();
+    match only {
+        Some(entry) => {
+            // A selected entry whose body did not parse fails on its own,
+            // before any lowering: report the parse error rather than a
+            // generic "not found".
+            if let Some(index) = closure
+                .entry_errors
+                .iter()
+                .position(|(name, _)| name == entry)
+            {
+                let (_, error) = closure.entry_errors.swap_remove(index);
+                return Err(entry_rejected(entry, error));
+            }
+        }
+        None => {
+            let entries = closure.entries.clone();
+            failures.extend(
+                closure
+                    .entry_errors
+                    .drain(..)
+                    .filter(|(entry, _)| entries.contains(entry))
+                    .map(|(entry, error)| EntryFailure { entry, error }),
+            );
+        }
+    }
     let module = inline::inline_pointer_calls(closure.funcs)?;
     let funcs: Vec<&LlvmFunc> = match only {
         Some(entry) => vec![
@@ -199,7 +240,10 @@ pub(crate) fn translate(
             .collect(),
     };
     if funcs.is_empty() {
-        return Err(TranslateError::unsupported());
+        return Err(failures
+            .into_iter()
+            .next()
+            .map_or_else(TranslateError::unsupported, |failure| failure.error));
     }
     let mut lowering = lower::Lowering::new(&structs, sampling);
     lowering.reserve_skipped(closure.skipped);
@@ -208,6 +252,7 @@ pub(crate) fn translate(
     lowering.reserve_definitions(&module);
     lowering.reserve_barriers(&module);
     lowering.add_helpers(&module, &funcs)?;
+    let mut translated = 0usize;
     for func in &funcs {
         let size = match workgroup {
             Workgroup::PerEntry => closure
@@ -217,9 +262,40 @@ pub(crate) fn translate(
                 .map_or(ornis_gpu_abi::symbols::CS_WORKGROUP, |meta| meta.workgroup),
             Workgroup::Fixed(size) => size,
         };
-        lowering.push(func, size)?;
+        // One entry's failure must not leave a half-built function, global or
+        // type behind: the module is restored to the state before the attempt
+        // and the next entry starts from there. Cloning is cheap next to
+        // lowering a body, and it keeps the module independent of the order
+        // entries happen to fail in.
+        let before = lowering.clone();
+        if let Err(error) = lowering.push(func, size) {
+            lowering = before;
+            failures.push(EntryFailure {
+                entry: func.name.clone(),
+                error,
+            });
+            continue;
+        }
+        translated += 1;
     }
-    emit::emit(&lowering.finish())
+    if translated == 0 {
+        return Err(failures
+            .into_iter()
+            .next()
+            .map_or_else(TranslateError::unsupported, |failure| failure.error));
+    }
+    let mut emitted = emit::emit(&lowering.finish())?;
+    emitted.failures = failures;
+    Ok(emitted)
+}
+
+/// Wrap an entry's rejection with the entry it belongs to.
+///
+/// Lowering already names the function, block and instruction when it can; a
+/// parse failure of the body does not, and the caller of the whole module still
+/// has to see *which* entry it can drop.
+fn entry_rejected(entry: &str, error: TranslateError) -> TranslateError {
+    TranslateError::UnsupportedType(format!("entry `{entry}` cannot be translated: {error}"))
 }
 
 /// Whether `llvm_ir` calls a function the module does not define.

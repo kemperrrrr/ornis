@@ -76,6 +76,17 @@
 //! `powf` stops at `sqrtf`'s `i16` load and `fmodf` at its first `i64` cast.
 //! A call the translator maps to a builtin never reads that body.
 //!
+//! A helper may also return a literal `{ float, float }` — the shape
+//! `libm::sincosf` and `libm::modff` use — and its caller can read the members
+//! back with `extractvalue` or replace one with `insertvalue`. The aggregate
+//! lowers to a two-field struct, so it stays one value through a `ret` or a
+//! `call`; other literal structs are still rejected.
+//!
+//! One entry leaving the subset does not hide the entries beside it: their
+//! bodies are lowered independently, the survivors are emitted together, and
+//! the rejected names and errors are returned in [`Translated::failures`].
+//! Translation fails outright only when no entry survives.
+//!
 //! Only functions the entries reach are lowered. A dependency carries all of
 //! its code — `f64` transcendental tables, panic shims — and lowering it would
 //! reject a shader for a construct it never calls.
@@ -95,7 +106,7 @@ mod site;
 mod symbol;
 
 pub use closure::needs_dependency_closure;
-pub use emit::Translated;
+pub use emit::{EntryFailure, Translated};
 pub use error::TranslateError;
 pub use libm::fmod_reference;
 pub use meta::{
