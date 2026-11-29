@@ -145,7 +145,8 @@ fn imports(ir: &str) -> Vec<String> {
 /// which is how this gate silently stopped checking anything under
 /// `cargo llvm-cov`.
 fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) -> Option<String> {
-    std::fs::create_dir_all(directory.join("src")).ok()?;
+    std::fs::create_dir_all(directory.join("src"))
+        .unwrap_or_else(|error| panic!("create {}/src: {error}", directory.display()));
     let manifest = match dependency {
         Some(path) => format!(
             "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
@@ -155,12 +156,18 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
         ),
         None => format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
     };
-    std::fs::write(directory.join("Cargo.toml"), manifest).ok()?;
-    std::fs::write(directory.join("src/lib.rs"), source).ok()?;
+    std::fs::write(directory.join("Cargo.toml"), manifest)
+        .unwrap_or_else(|error| panic!("write the {name} manifest: {error}"));
+    std::fs::write(directory.join("src/lib.rs"), source)
+        .unwrap_or_else(|error| panic!("write the {name} source: {error}"));
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     // The kernel is a nested wasm32 build: it must not inherit coverage
     // instrumentation (wasm32 has no `profiler_builtins`) or a cache wrapper.
     ornis_gpu_abi::coverage::scrub(&mut command);
+    // Nor the caller's target directory: under `cargo llvm-cov` that is the
+    // instrumented tree, and the build would write there instead of under this
+    // directory, where the IR is read from.
+    command.env_remove("CARGO_TARGET_DIR");
     if !ornis_gpu_abi::coverage::wasm32_installed() {
         assert!(
             !ornis_gpu_abi::coverage::wasm32_required(),
@@ -189,7 +196,7 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
             "--emit=llvm-ir",
         ])
         .status()
-        .ok()?;
+        .unwrap_or_else(|error| panic!("spawn cargo for the {name} kernel: {error}"));
     assert!(
         status.success(),
         "the {name} kernel did not build for wasm32; this is a failure, not a skip"
@@ -199,18 +206,39 @@ fn build(directory: &Path, name: &str, source: &str, dependency: Option<&Path>) 
         .join("wasm32-unknown-unknown")
         .join("release")
         .join("deps");
+    // A build that succeeded must have produced the IR this gate reads: a
+    // missing file means the gate would silently check nothing.
+    let entries =
+        std::fs::read_dir(&deps).unwrap_or_else(|error| panic!("read {}: {error}", deps.display()));
     let mut newest: Option<(std::time::SystemTime, String)> = None;
-    for entry in std::fs::read_dir(deps).ok()? {
-        let path = entry.ok()?.path();
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|error| panic!("read an entry of {}: {error}", deps.display()))
+            .path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("ll") {
             continue;
         }
-        let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+        let modified = std::fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+            .modified()
+            .unwrap_or_else(|error| panic!("mtime of {}: {error}", path.display()));
         if newest.as_ref().is_none_or(|(best, _)| modified > *best) {
-            newest = Some((modified, std::fs::read_to_string(path).ok()?));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            newest = Some((modified, text));
         }
     }
-    Some(newest?.1)
+    Some(
+        newest
+            .unwrap_or_else(|| {
+                panic!(
+                    "the {name} kernel built but left no `.ll` in {}: the parity gate would \
+                     have nothing to compare",
+                    deps.display()
+                )
+            })
+            .1,
+    )
 }
 
 #[test]
