@@ -5553,6 +5553,10 @@ fn libm_expf_atanf_atan2f_translate_from_the_real_crate() {
     let Some(libm) = compile_libm_ir() else {
         return;
     };
+    assert!(
+        libm.contains("load volatile"),
+        "the compiled libm IR no longer exercises the volatile path this test pins"
+    );
     let expf = defined_symbol(&libm, "4expf4expf");
     let atanf = defined_symbol(&libm, "5atanf5atanf");
     let atan2f = defined_symbol(&libm, "6atan2f6atan2f");
