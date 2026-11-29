@@ -8,10 +8,13 @@
 //!   linked into one module, translating this kernel failed on the first call
 //!   (`llvm ir is outside the supported subset … Call { callee: …
 //!   ornis_gpu_wave4wave }`).
-//! * `libm::floorf`/`copysignf`/`fabsf` are a third-party `no_std` crate from
-//!   crates.io, used the way a real kernel would. `floorf` alone is a bit-twiddling
-//!   body with a module constant table and a five-arm `phi`, which is exactly the
-//!   IR a hand-written kernel never produces.
+//! * `libm::floorf`/`copysignf`/`fabsf` and the math functions
+//!   (`sinf`/`cosf`/`tanf`/`expf`/`logf`/`sqrtf`/`powf`/`atan2f`/`fmodf`) are a
+//!   third-party `no_std` crate from crates.io, used the way a real kernel
+//!   would. Their software bodies are exactly the kind of IR the translator
+//!   cannot lower (`f64`, integer tables, a `phi` forest); a call that survives
+//!   inlining must become a WGSL builtin instead. `copysignf` still proves the
+//!   ordinary linked-body path.
 //!
 //! `libm` is also what the host build runs, so [`evaluate`] is the parity
 //! oracle: the GPU result of the same expression has to match it.
@@ -66,6 +69,20 @@ const FLOOR_SCALE: f32 = 4.0;
 const FLOOR_BIAS: f32 = 0.5;
 /// `z` value whose `libm::copysignf` result flips the bump's sign.
 const SIGN_PIVOT: f32 = 0.25;
+/// Scale applied before the trigonometry, keeping `tan` away from its poles.
+const TRIG_SCALE: f32 = 0.5;
+/// Offset that keeps `log`, `sqrt` and `pow` on positive inputs.
+const DOMAIN_BIAS: f32 = 2.0;
+/// Exponent of the `pow` term; unlike `sqrtf`, it also exercises `powf`.
+const ROOT_POWER: f32 = 0.5;
+/// Offset of the `atan2` denominator, so it never crosses zero.
+const DIRECTION_PIVOT: f32 = 3.0;
+/// Scale and bias of the `fmod` dividend.
+const WRAP_SCALE: f32 = 4.0;
+/// Bias of the `fmod` dividend.
+const WRAP_BIAS: f32 = 1.0;
+/// Divisor of the `fmod` term.
+const WRAP_DIVISOR: f32 = 2.0;
 
 /// Group-0 binding-0 uniform: one `vec4`, the weight, and the loop's trip count.
 ///
@@ -124,5 +141,19 @@ pub fn evaluate(x: f32, y: f32, z: f32, phase: f32, weight: f32, terms: u32) -> 
     // A real loop in the workspace crate: `terms` is a uniform, so the trip
     // count is unknown at compile time and the loop survives into the WGSL.
     let sum = ornis_gpu_wave::weighted_sum(weight, terms);
-    floored + signed + magnitude + sum
+    // The remaining f32 math of the third-party crate. Their software bodies
+    // compute in `f64` or walk integer tables, neither of which WGSL has, so a
+    // surviving call becomes a builtin. `logf`'s f32-only body is inlined by
+    // rustc at this opt level and lowers directly; every operation is still
+    // here, so the parity gate covers the whole set on a real GPU.
+    let angle = waved * TRIG_SCALE;
+    let trig = libm::sinf(angle) + libm::cosf(angle) + libm::tanf(angle);
+    let domain = magnitude + DOMAIN_BIAS;
+    let growth = libm::expf(phase);
+    let decay = libm::logf(domain);
+    let root = libm::sqrtf(domain);
+    let power = libm::powf(root, ROOT_POWER);
+    let direction = libm::atan2f(y, x + DIRECTION_PIVOT);
+    let wrap = libm::fmodf(waved * WRAP_SCALE + WRAP_BIAS, WRAP_DIVISOR);
+    floored + signed + magnitude + sum + trig + growth + decay + root + power + direction + wrap
 }

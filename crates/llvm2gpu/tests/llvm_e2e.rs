@@ -3927,14 +3927,182 @@ fn a_shader_calling_another_crate_translates_to_the_artifact() {
         "the workspace crate's function must be lowered into the module:\n{}",
         translated.wgsl
     );
+    // The third-party math calls are the exception: they lower to WGSL
+    // builtins, so their software bodies must not appear even though the
+    // closure linked them in.
     assert!(
-        translated.wgsl.contains("4libm4math5floor6floorf"),
-        "the crates.io crate's function must be lowered into the module:\n{}",
+        translated.wgsl.contains("floor(") && translated.wgsl.contains("sin("),
+        "libm math must lower to builtins:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.wgsl.contains("4libm4math5floor6floorf")
+            && !translated.wgsl.contains("4libm4math4sinf4sinf"),
+        "libm software bodies must not be lowered:\n{}",
         translated.wgsl
     );
     // naga has already validated the module in `emit`; a second WGSL parse makes
     // the check explicit for a reader.
     naga::front::wgsl::parse_str(&translated.wgsl).expect("the WGSL artifact parses");
+}
+
+/// Every libm `f32` math function of the issue lowers to its WGSL builtin.
+///
+/// The declarations are the v0 symbols libm 0.2 emits on this toolchain — the
+/// same names `xtask build-shaders` links into the cross-crate fixture — and
+/// they carry no body: a missed mapping is an unresolved `declare` and the
+/// translation fails here.
+#[test]
+fn libm_f32_math_calls_lower_to_wgsl_builtins() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4sinf4sinf(float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4cosf4cosf(float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4tanf4tanf(float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4expf4expf(float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4logf4logf(float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4sqrt5sqrtf(float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4powf4powf(float, float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math6atan2f6atan2f(float, float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float, float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math5floor6floorf(float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %sin = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4sinf4sinf(float 5.000000e-01)
+  %cos = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4cosf4cosf(float 5.000000e-01)
+  %tan = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4tanf4tanf(float 5.000000e-01)
+  %exp = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4expf4expf(float 5.000000e-01)
+  %log = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4logf4logf(float 5.000000e-01)
+  %sqrt = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4sqrt5sqrtf(float 2.000000e+00)
+  %pow = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4powf4powf(float 2.000000e+00, float 3.000000e+00)
+  %atan2 = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math6atan2f6atan2f(float 1.000000e+00, float 2.000000e+00)
+  %fmod = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float 5.500000e+00, float 2.000000e+00)
+  %floor = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math5floor6floorf(float 1.500000e+00)
+  %s0 = fadd float %sin, %cos
+  %s1 = fadd float %s0, %tan
+  %s2 = fadd float %s1, %exp
+  %s3 = fadd float %s2, %log
+  %s4 = fadd float %s3, %sqrt
+  %s5 = fadd float %s4, %pow
+  %s6 = fadd float %s5, %atan2
+  %s7 = fadd float %s6, %fmod
+  %s8 = fadd float %s7, %floor
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %s8)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("libm math calls lower to builtins");
+    for builtin in [
+        "sin(", "cos(", "tan(", "exp(", "log(", "sqrt(", "pow(", "atan2(", "trunc(", "floor(",
+    ] {
+        assert!(
+            translated.wgsl.contains(builtin),
+            "the WGSL must call {builtin}:\n{}",
+            translated.wgsl
+        );
+    }
+    assert!(
+        !translated.wgsl.contains("4libm4math"),
+        "no libm body may be lowered:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the compute entry emits SPIR-V"
+    );
+}
+
+/// The LLVM math intrinsics of the same operations lower to the same builtins.
+///
+/// `llvm.fmod` and `llvm.frem` are both the C fmod contract (sign of the
+/// dividend); both become `x - y * trunc(x / y)`.
+#[test]
+fn llvm_math_intrinsics_lower_to_wgsl_builtins() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @llvm.sin.f32(float)
+declare float @llvm.cos.f32(float)
+declare float @llvm.tan.f32(float)
+declare float @llvm.exp.f32(float)
+declare float @llvm.log.f32(float)
+declare float @llvm.sqrt.f32(float)
+declare float @llvm.pow.f32(float, float)
+declare float @llvm.atan2.f32(float, float)
+declare float @llvm.fmod.f32(float, float)
+declare float @llvm.frem.f32(float, float)
+declare float @llvm.floor.f32(float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %sin = call float @llvm.sin.f32(float 5.000000e-01)
+  %cos = call float @llvm.cos.f32(float 5.000000e-01)
+  %tan = call float @llvm.tan.f32(float 5.000000e-01)
+  %exp = call float @llvm.exp.f32(float 5.000000e-01)
+  %log = call float @llvm.log.f32(float 5.000000e-01)
+  %sqrt = call float @llvm.sqrt.f32(float 2.000000e+00)
+  %pow = call float @llvm.pow.f32(float 2.000000e+00, float 3.000000e+00)
+  %atan2 = call float @llvm.atan2.f32(float 1.000000e+00, float 2.000000e+00)
+  %fmod = call float @llvm.fmod.f32(float 5.500000e+00, float 2.000000e+00)
+  %frem = call float @llvm.frem.f32(float -5.500000e+00, float 2.000000e+00)
+  %floor = call float @llvm.floor.f32(float 1.500000e+00)
+  %s0 = fadd float %sin, %cos
+  %s1 = fadd float %s0, %tan
+  %s2 = fadd float %s1, %exp
+  %s3 = fadd float %s2, %log
+  %s4 = fadd float %s3, %sqrt
+  %s5 = fadd float %s4, %pow
+  %s6 = fadd float %s5, %atan2
+  %s7 = fadd float %s6, %fmod
+  %s8 = fadd float %s7, %frem
+  %s9 = fadd float %s8, %floor
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %s9)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("LLVM math intrinsics lower to builtins");
+    for builtin in [
+        "sin(", "cos(", "tan(", "exp(", "log(", "sqrt(", "pow(", "atan2(", "trunc(", "floor(",
+    ] {
+        assert!(
+            translated.wgsl.contains(builtin),
+            "the WGSL must call {builtin}:\n{}",
+            translated.wgsl
+        );
+    }
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the compute entry emits SPIR-V"
+    );
+}
+
+/// A linked libm body is dead code: the call lowers to the builtin and the
+/// software implementation stays out of the WGSL.
+#[test]
+fn a_defined_libm_body_is_not_translated() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @_RNvNtNtCsgbZAWc0afCF_4libm4math4sinf4sinf(float %x) {
+start:
+  %wrong = fmul float %x, 2.000000e+00
+  ret float %wrong
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4sinf4sinf(float 5.000000e-01)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("the call is a builtin even with a body present");
+    assert!(
+        translated.wgsl.contains("sin("),
+        "the builtin is emitted:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.wgsl.contains("4libm4math"),
+        "the body is not lowered:\n{}",
+        translated.wgsl
+    );
 }
 
 /// Two modules defining one symbol differently is an error, not a coin flip.
@@ -4002,6 +4170,10 @@ const CROSS_CRATE_TERMS_SWEEP: [u32; 4] = [0, 3, 4, 7];
 /// linked closure the translator lowered. A cross-crate call that lowered to
 /// something else — or to nothing, with a zero substituted — shows up here as a
 /// mismatch on at least one record.
+///
+/// The comparison tolerance is `1e-4` relative: the GPU builtins are not
+/// bit-exact with libm, and `fmodf` is spelled `x - y * trunc(x / y)`, whose two
+/// rounded products can differ from libm's exact remainder by an ulp.
 ///
 /// `None` (a logged skip) when the wasm32 target or a GPU adapter is missing;
 /// the CI GPU shard sets `ORNIS_REQUIRE_GPU`, which turns a missing adapter into

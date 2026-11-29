@@ -19,6 +19,7 @@ use crate::error::TranslateError;
 use crate::meta;
 use crate::parse;
 use crate::parse::LlvmFunc;
+use crate::symbol::{is_mangled, names_crate};
 use crate::{Tables, TextureSampling, Workgroup, inline, lower, merge_tables};
 
 /// Everything the parser and the metadata reader produced for a closure.
@@ -232,6 +233,8 @@ fn declared_calls(llvm_ir: &str) -> Vec<&str> {
 /// cross-crate call:
 ///
 /// * the `llvm.*` intrinsics, which the translator turns into WGSL builtins;
+/// * the libm math functions, which lower to the same builtins instead of to
+///   the crate's software body (see [`crate::libm`]);
 /// * the `ornis_gpu` ABI, which the SDK wrappers call. Those wrappers are
 ///   `#[inline(always)]` and vanish into the caller, and the declarations they
 ///   leave behind carry the SDK crate in their mangled name.
@@ -245,6 +248,7 @@ fn declared_calls(llvm_ir: &str) -> Vec<&str> {
 /// body is in that crate's module.
 fn is_boundary_symbol(callee: &str) -> bool {
     callee.starts_with("llvm.")
+        || crate::libm::callee(callee).is_some()
         || names_crate(callee, SDK_CRATE)
         || names_crate(callee, ABI_CRATE)
         // A bare name is not a Rust symbol: rustc always mangles its own
@@ -258,38 +262,6 @@ fn is_boundary_symbol(callee: &str) -> bool {
 const SDK_CRATE: &str = "ornis_gpu_shader";
 /// The raw ABI crate the SDK wraps; a kernel may call it directly in tests.
 const ABI_CRATE: &str = "ornis_gpu_abi";
-
-/// Whether `symbol` is a mangled Rust name rather than a bare IR name.
-///
-/// `_R` is the v0 scheme and `_ZN` the legacy one; the ABI is also reached
-/// through `extern "C"` declarations, which are never mangled.
-fn is_mangled(symbol: &str) -> bool {
-    symbol.starts_with("_R") || symbol.starts_with("_ZN")
-}
-
-/// Whether a mangled `symbol` names `crate_` as one whole segment.
-///
-/// Both Rust mangling schemes spell an identifier as its decimal length
-/// followed by that many characters — `ornis_gpu_shader` is
-/// `16ornis_gpu_shader` in v0 and in legacy `_ZN` symbols alike. The check is
-/// therefore not "does the text appear", but "does the decimal run immediately
-/// before it equal its length": that keeps
-/// `ornis_gpu_shaders_cross_crate` (`29ornis_gpu_shaders_cross_crate`, which
-/// merely *starts* with the name) and any longer segment ending in it
-/// (`26ornis_gpu_shader`) from matching, which a substring test would accept.
-fn names_crate(symbol: &str, crate_: &str) -> bool {
-    symbol.match_indices(crate_).any(|(at, _)| {
-        let digits: String = symbol[..at]
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        digits.parse::<usize>() == Ok(crate_.len())
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -331,6 +303,12 @@ start:
         assert!(
             !needs_dependency_closure(&sdk),
             "an SDK wrapper is not a cross-crate body"
+        );
+
+        let libm = caller_of("_RNvNtNtCsgbZAWc0afCF_4libm4math4sinf4sinf");
+        assert!(
+            !needs_dependency_closure(&libm),
+            "libm math is lowered to a WGSL builtin, not linked"
         );
 
         let defined = r#"

@@ -74,6 +74,7 @@ mod closure;
 mod emit;
 mod error;
 mod inline;
+mod libm;
 mod lower;
 pub mod meta;
 mod parse;

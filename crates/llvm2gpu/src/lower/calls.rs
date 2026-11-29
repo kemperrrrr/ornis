@@ -67,6 +67,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         callee: &str,
         args: &[Operand],
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        // A libm math call is the operation itself: its software body is not
+        // part of the shader, and it may well be outside the subset (f64,
+        // integer tables). Recognise it before the helper table, because a
+        // linked libm module defines the same name.
+        if let Some(call) = crate::libm::callee(callee) {
+            return self.libm_call(out, call, args);
+        }
+        if crate::libm::fmod_intrinsic(callee) {
+            return self.fmod_call(out, args);
+        }
         if let Some(reason) = self.builders.skipped_helpers.get(callee) {
             return Err(TranslateError::UnsupportedType(format!(
                 "`{callee}` cannot be lowered ({reason}); mark it `#[inline(always)]` so its body \
@@ -494,5 +504,81 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ));
         }
         Err(TranslateError::unsupported())
+    }
+
+    /// Lower one libm `f32` call to the WGSL builtin with the same meaning.
+    fn libm_call(
+        &mut self,
+        out: &mut naga::Block,
+        call: crate::libm::MathCall,
+        args: &[Operand],
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        use crate::libm::MathCall;
+        use naga::MathFunction as F;
+        let (fun, argc) = match call {
+            MathCall::Sin => (F::Sin, 1),
+            MathCall::Cos => (F::Cos, 1),
+            MathCall::Tan => (F::Tan, 1),
+            MathCall::Exp => (F::Exp, 1),
+            MathCall::Log => (F::Log, 1),
+            MathCall::Sqrt => (F::Sqrt, 1),
+            MathCall::Floor => (F::Floor, 1),
+            MathCall::Pow => (F::Pow, 2),
+            MathCall::Atan2 => (F::Atan2, 2),
+            // WGSL has no `fmod`: C fmod is the remainder of a truncating
+            // division, which is exactly this expression. The sign follows the
+            // dividend, as the C function's does.
+            MathCall::Fmod => return self.fmod_call(out, args),
+        };
+        if args.len() != argc {
+            return Err(TranslateError::unsupported());
+        }
+        let arg = self.operand(out, &args[0])?;
+        let arg1 = if argc == 2 {
+            Some(self.operand(out, &args[1])?)
+        } else {
+            None
+        };
+        Ok(self.expr(
+            out,
+            naga::Expression::Math {
+                fun,
+                arg,
+                arg1,
+                arg2: None,
+                arg3: None,
+            },
+        ))
+    }
+
+    /// `x - y * trunc(x / y)`: C `fmodf` without a WGSL `fmod` builtin.
+    ///
+    /// The sign follows the dividend, as C's does. The formula rounds twice
+    /// where C's remainder is exact, and a quotient that overflows makes the
+    /// result NaN; the parity test stays in the range where both are defined
+    /// and compares at `1e-4` relative.
+    fn fmod_call(
+        &mut self,
+        out: &mut naga::Block,
+        args: &[Operand],
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        if args.len() != 2 {
+            return Err(TranslateError::unsupported());
+        }
+        let x = self.operand(out, &args[0])?;
+        let y = self.operand(out, &args[1])?;
+        let quotient = self.binary(out, naga::BinaryOperator::Divide, x, y);
+        let truncated = self.expr(
+            out,
+            naga::Expression::Math {
+                fun: naga::MathFunction::Trunc,
+                arg: quotient,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            },
+        );
+        let product = self.binary(out, naga::BinaryOperator::Multiply, truncated, y);
+        Ok(self.binary(out, naga::BinaryOperator::Subtract, x, product))
     }
 }

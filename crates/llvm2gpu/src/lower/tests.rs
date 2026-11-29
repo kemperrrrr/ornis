@@ -1,7 +1,7 @@
 //! Tests for the lowering passes: translation, stage IO and uniformity.
 
 use super::flow::uniform_callee;
-use super::helpers::{derivative_axis, unary_math};
+use super::helpers::{binary_math, derivative_axis, unary_math};
 use super::memory::local_label;
 use super::texture::{SampleMip, SampleShape, compare_import, sample_import};
 use super::{Lowering, VEC2_LANES, VEC3_LANES};
@@ -102,6 +102,20 @@ pub(crate) fn unary_math_maps_the_sdk_symbols() {
     assert_eq!(unary_math("gpu_ceil"), Some(naga::MathFunction::Ceil));
     assert_eq!(unary_math("llvm.sqrt.f32"), Some(naga::MathFunction::Sqrt));
     assert_eq!(unary_math("llvm.fabs.f32"), Some(naga::MathFunction::Abs));
+    assert_eq!(unary_math("llvm.exp.f32"), Some(naga::MathFunction::Exp));
+    assert_eq!(unary_math("llvm.log.f32"), Some(naga::MathFunction::Log));
+    assert_eq!(unary_math("llvm.tan.f32"), Some(naga::MathFunction::Tan));
+    assert_eq!(
+        binary_math("llvm.pow.f32", 2),
+        Some(naga::MathFunction::Pow)
+    );
+    assert_eq!(
+        binary_math("llvm.atan2.f32", 2),
+        Some(naga::MathFunction::Atan2)
+    );
+    // The prefix must end at the dot: these are different operations.
+    assert_eq!(unary_math("llvm.sincos.f32"), None);
+    assert_eq!(binary_math("llvm.powi.f32", 2), None);
 }
 
 #[test]

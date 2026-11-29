@@ -904,6 +904,13 @@ host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` 
 Что именно расширено в подмножестве — только формы, которые порождает чужой
 код, и каждая с явной ошибкой при несовпадении:
 
+- `libm`-математика `f32` (`sinf`, `cosf`, `tanf`, `expf`, `logf`,
+  `sqrtf`, `powf`, `atan2f`, `fmodf`, `floorf`): вызов заменяется
+  WGSL-builtin'ом, а software-тело не опускается — иначе оно упирается в
+  `f64`/таблицы. `fmodf` — `x - y * trunc(x / y)` (знак делимого, как в C);
+  `sincosf` пока не входит: пара `{ float, float }` — это #292. Если rustc
+  встроил тело libm-функции в caller ещё до IR (`logf` при `opt-level=1`),
+  вызова нет и опускается тело; замена работает для вызовов, доживших до IR;
 - `llvm.copysign.f32` — перенос бита знака (`(x & !SIGN) | (y & SIGN)`), а не
   ветвление по `signbit`: ветвление неверно читает `-0.0`;
 - `llvm.trunc`, `llvm.rint`/`llvm.nearbyint` (в WGSL `trunc`/`round`;
@@ -936,16 +943,18 @@ host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` 
 | Крейт | Что проверено |
 | --- | --- |
 | `ornis-gpu-wave` (воркспейс, фикстура) | обычные `pub fn` без `#[inline]`: `smoothstep`, `wave` (зовёт `smoothstep` через ту же границу), `weighted_sum` (число итераций приходит из uniform, поэтому цикл остаётся `loop`; rustc всё равно частично разворачивает его ×4 — пролог `n < 4`, тело по 4 итерации и остаток, — и паритетный гейт гоняет `n = 0, 3, 4, 7`, покрывая все три ветки) |
-| `libm` 0.2 (crates.io) | `floorf` (битовые операции + таблица + пятиплечий `phi`), `copysignf`, `fabsf`, `fdimf`, `fmaxf`, `fminf`, `truncf`, `ceilf`, `roundf`, `logf` |
+| `libm` 0.2 (crates.io) | `copysignf` — обычное тело из замыкания; `sinf`/`cosf`/`tanf`/`expf`/`logf`/`sqrtf`/`powf`/`atan2f`/`fmodf`/`floorf` — не тело, а WGSL-builtin (`fmodf` — `x - y * trunc(x / y)`); `fabsf`/`fdimf`/`fmaxf`/`fminf`/`truncf`/`ceilf`/`roundf` — известные интринсики |
 | `micromath` 2 (crates.io, ручная проверка) | `abs`, `sqrt`, `sin`, `cos`, `floor`, `ceil`, `round`, `fract`, `signum` |
 
 Не поддержано и отвергается с понятной ошибкой: `f64`-арифметика
-(`fpext`/`fptrunc`, `double` — `libm::sinf`/`cosf`/`tanf` идут через double и
-падают на `%x64 = fpext float %x to double`), `volatile`-загрузки
-(`libm::expf`, `atanf`), 16-битные скаляры в памяти (`libm::sqrtf` читает
-таблицу `i16`). `#[inline(always)]` этого не обходит: тело всё равно вне
-подмножества, помогает только функция без `f64`/`volatile` в теле — либо
-внешний интринсик, который транслятор уже знает (`llvm.sqrt`).
+(`fpext`/`fptrunc`, `double`) в теле helper'а, `volatile`-загрузки,
+16-битные скаляры в памяти. Для `libm`-функций из таблицы выше это больше не
+препятствие: вызов заменяется WGSL-builtin'ом, а software-тело не опускается
+(и не обязано быть в подмножестве). `sincosf` пока отвергается: его результат
+— пара `{ float, float }`, это issue #292. `#[inline(always)]` для остальных
+helper'ов ничего не меняет: тело всё равно вне подмножества, помогает только
+функция без `f64`/`volatile` в теле — либо внешний интринсик, который
+транслятор уже знает (`llvm.sqrt`).
 
 **Прочие ограничения:** stable rustc; read-only storage остаётся `var<storage>`,
 а запись в тот же биндинг повышает его до `read_write` (два типа на одном

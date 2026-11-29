@@ -38,8 +38,32 @@ pub(crate) fn imported(callee: &str) -> &str {
 /// `_R` is the v0 scheme and `_ZN` the legacy one. The check is not cosmetic:
 /// a bare ABI name such as `texture_load_2d_f32x4` ends in `3` + `2x4`, which
 /// a length-prefixed scan would happily read as a segment.
-fn is_mangled(symbol: &str) -> bool {
+pub(crate) fn is_mangled(symbol: &str) -> bool {
     symbol.starts_with("_R") || symbol.starts_with("_ZN")
+}
+
+/// Whether a mangled `symbol` names `crate_` as one whole segment.
+///
+/// Both Rust mangling schemes spell an identifier as its decimal length
+/// followed by that many characters — `ornis_gpu_shader` is
+/// `16ornis_gpu_shader` in v0 and in legacy `_ZN` symbols alike. The check is
+/// therefore not "does the text appear", but "does the decimal run immediately
+/// before it equal its length": that keeps
+/// `ornis_gpu_shaders_cross_crate` (`29ornis_gpu_shaders_cross_crate`, which
+/// merely *starts* with the name) and any longer segment ending in it
+/// (`26ornis_gpu_shader`) from matching, which a substring test would accept.
+pub(crate) fn names_crate(symbol: &str, crate_: &str) -> bool {
+    symbol.match_indices(crate_).any(|(at, _)| {
+        let digits: String = symbol[..at]
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        digits.parse::<usize>() == Ok(crate_.len())
+    })
 }
 
 /// Last `<length><identifier>` production of a mangled Rust symbol.

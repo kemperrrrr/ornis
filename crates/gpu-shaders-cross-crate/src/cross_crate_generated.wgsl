@@ -25,44 +25,16 @@ fn _RNvCs2XXy5W5bNz9_14ornis_gpu_wave4wave(x_1: f32, phase: f32) -> f32 {
     return (phase + (((_e13 * _e13) * (3f - (_e13 * 2f))) * 0.5f));
 }
 
-fn _RNvNtNtCs2xIMOK3TZhz_4libm4math5floor6floorf(x_2: f32) -> f32 {
-    var _0_u002e_sroa_u002e_0_u002e_0_: f32;
-
-    let _e1 = bitcast<u32>(x_2);
-    let _e5 = ((_e1 >> 23u) & 255u);
-    let _e7 = (_e5 + 4294967169u);
-    if (_e5 > 149u) {
-        _0_u002e_sroa_u002e_0_u002e_0_ = x_2;
-        let _e12 = _0_u002e_sroa_u002e_0_u002e_0_;
-        return _e12;
-    }
-    if (_e5 > 126u) {
-        let _e16 = (8388607u >> _e7);
-        if ((_e16 & _e1) == 0u) {
-            _0_u002e_sroa_u002e_0_u002e_0_ = x_2;
-            let _e22 = _0_u002e_sroa_u002e_0_u002e_0_;
-            return _e22;
-        }
-        _0_u002e_sroa_u002e_0_u002e_0_ = bitcast<f32>(((select(0u, _e16, (bitcast<i32>(_e1) < bitcast<i32>(0u))) + _e1) & bitcast<u32>((bitcast<i32>(4286578688u) >> _e7))));
-    } else {
-        if (bitcast<i32>(_e1) > bitcast<i32>(4294967295u)) {
-            _0_u002e_sroa_u002e_0_u002e_0_ = 0f;
-            let _e44 = _0_u002e_sroa_u002e_0_u002e_0_;
-            return _e44;
-        }
-        _0_u002e_sroa_u002e_0_u002e_0_ = select(-1f, x_2, (x_2 == 0f));
-    }
-    let _e51 = _0_u002e_sroa_u002e_0_u002e_0_;
-    return _e51;
-}
-
-fn _RNvNtNtCs2xIMOK3TZhz_4libm4math8copysign9copysignf(x_3: f32, y: f32) -> f32 {
-    return bitcast<f32>(((bitcast<u32>(x_3) & ~(2147483648u)) | (bitcast<u32>(y) & 2147483648u)));
+fn _RNvNtNtCsgbZAWc0afCF_4libm4math8copysign9copysignf(x_2: f32, y: f32) -> f32 {
+    return bitcast<f32>(((bitcast<u32>(x_2) & ~(2147483648u)) | (bitcast<u32>(y) & 2147483648u)));
 }
 
 @compute @workgroup_size(64, 1, 1) 
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     var total_u002e_sroa_u002e_0_u002e_0_u002e_lcssa: f32;
+    var _0_u002e_sroa_u002e_0_u002e_0_: f32;
+    var ix_u002e_sroa_u002e_0_u002e_0_: u32;
+    var k_u002e_sroa_u002e_0_u002e_0_: u32;
     var total_u002e_sroa_u002e_0_u002e_06_: f32;
     var sroa_u002e_0_u002e_05_: u32;
     var niter: u32;
@@ -88,8 +60,9 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let _e32 = uniform_struct_0_0_.f2_;
     let _e33 = _RNvCs2XXy5W5bNz9_14ornis_gpu_wave4wave(_e11, _e26);
     let _e38 = _RNvCs2XXy5W5bNz9_14ornis_gpu_wave10smoothstep((_e16 + -1f), (_e16 + 1f), _e21);
-    let _e43 = _RNvNtNtCs2xIMOK3TZhz_4libm4math5floor6floorf(((_e33 * 4f) + 0.5f));
-    let _e46 = _RNvNtNtCs2xIMOK3TZhz_4libm4math8copysign9copysignf(_e38, (_e21 + -0.25f));
+    let _e40 = (_e33 * 4f);
+    let _e46 = _RNvNtNtCsgbZAWc0afCF_4libm4math8copysign9copysignf(_e38, (_e21 + -0.25f));
+    let _e47 = abs(_e21);
     if (_e32 == 0u) {
         total_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 0f;
     } else {
@@ -174,6 +147,55 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         }
     }
     let _e174 = total_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
-    storage_0_2_[global_invocation_id.x] = ((abs(_e21) + (_e43 + _e46)) + _e174);
+    let _e176 = (_e33 * 0.5f);
+    let _e183 = (_e47 + 2f);
+    let _e185 = bitcast<u32>(_e183);
+    if (bitcast<i32>(_e185) > bitcast<i32>(8388607u)) {
+        if (_e185 > 2139095039u) {
+            _0_u002e_sroa_u002e_0_u002e_0_ = _e183;
+        } else {
+            if (_e185 == 1065353216u) {
+                _0_u002e_sroa_u002e_0_u002e_0_ = 0f;
+            } else {
+                ix_u002e_sroa_u002e_0_u002e_0_ = _e185;
+                k_u002e_sroa_u002e_0_u002e_0_ = 4294967169u;
+                let _e205 = ix_u002e_sroa_u002e_0_u002e_0_;
+                let _e207 = k_u002e_sroa_u002e_0_u002e_0_;
+                let _e209 = (_e205 + 4913933u);
+                let _e219 = (bitcast<f32>(((_e209 & 8388607u) + 1060439283u)) + -1f);
+                let _e222 = (_e219 / (_e219 + 2f));
+                let _e223 = (_e222 * _e222);
+                let _e224 = (_e223 * _e223);
+                let _e238 = (_e219 * (_e219 * 0.5f));
+                let _e240 = f32(bitcast<i32>(((_e209 >> 23u) + _e207)));
+                _0_u002e_sroa_u002e_0_u002e_0_ = ((_e240 * 0.6931381f) + (_e219 + (((_e240 * 0.000009058001f) + (_e222 * (_e238 + ((_e223 * ((_e224 * 0.28498787f) + 0.6666666f)) + (_e224 * ((_e224 * 0.24279079f) + 0.40000972f)))))) - _e238)));
+            }
+        }
+    } else {
+        if (_e183 == 0f) {
+            _0_u002e_sroa_u002e_0_u002e_0_ = (-1f / (_e183 * _e183));
+        } else {
+            if (bitcast<i32>(_e185) > bitcast<i32>(4294967295u)) {
+                ix_u002e_sroa_u002e_0_u002e_0_ = bitcast<u32>((_e183 * 33554432f));
+                k_u002e_sroa_u002e_0_u002e_0_ = 4294967144u;
+                let _e265 = ix_u002e_sroa_u002e_0_u002e_0_;
+                let _e267 = k_u002e_sroa_u002e_0_u002e_0_;
+                let _e269 = (_e265 + 4913933u);
+                let _e279 = (bitcast<f32>(((_e269 & 8388607u) + 1060439283u)) + -1f);
+                let _e282 = (_e279 / (_e279 + 2f));
+                let _e283 = (_e282 * _e282);
+                let _e284 = (_e283 * _e283);
+                let _e298 = (_e279 * (_e279 * 0.5f));
+                let _e300 = f32(bitcast<i32>(((_e269 >> 23u) + _e267)));
+                _0_u002e_sroa_u002e_0_u002e_0_ = ((_e300 * 0.6931381f) + (_e279 + (((_e300 * 0.000009058001f) + (_e282 * (_e298 + ((_e283 * ((_e284 * 0.28498787f) + 0.6666666f)) + (_e284 * ((_e284 * 0.24279079f) + 0.40000972f)))))) - _e298)));
+            } else {
+                _0_u002e_sroa_u002e_0_u002e_0_ = ((_e183 - _e183) / 0f);
+            }
+        }
+    }
+    let _e317 = _0_u002e_sroa_u002e_0_u002e_0_;
+    let _e318 = sqrt(_e183);
+    let _e325 = (_e40 + 1f);
+    storage_0_2_[global_invocation_id.x] = ((((((exp(_e26) + (((_e47 + (floor((_e40 + 0.5f)) + _e46)) + _e174) + ((sin(_e176) + cos(_e176)) + tan(_e176)))) + _e317) + _e318) + pow(_e318, 0.5f)) + atan2(_e16, (_e11 + 3f))) + (_e325 - (trunc((_e325 / 2f)) * 2f)));
     return;
 }
