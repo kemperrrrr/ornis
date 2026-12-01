@@ -2982,6 +2982,44 @@ fn byte_float_conversions_keep_the_byte_width() {
     }
 }
 
+/// Out-of-range float-to-byte conversions wrap into the canonical byte.
+///
+/// LLVM makes an out-of-range `fptosi`/`fptoui` poison, so wrapping is a
+/// valid lowering: `300.0` → `44`, `-200.0` → `56`, unsigned `300.0` →
+/// `44`, `-129.0` → `127`. Each result must still be a masked byte.
+const I8_FLOAT_OVERFLOW_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %signed_high = fptosi float 3.000000e+02 to i8
+  %signed_low = fptosi float -2.000000e+02 to i8
+  %unsigned_high = fptoui float 3.000000e+02 to i8
+  %signed_negative = fptosi float -1.290000e+02 to i8
+  %zero_or_negative = select i1 %is_zero, i8 %signed_high, i8 %signed_negative
+  %one_or_zero = select i1 %is_one, i8 %signed_low, i8 %zero_or_negative
+  %two_or_rest = select i1 %is_two, i8 %unsigned_high, i8 %one_or_zero
+  %word = zext i8 %two_or_rest to i32
+  %value = uitofp i32 %word to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn byte_float_conversions_wrap_out_of_range_values() {
+    let translated = translate(I8_FLOAT_OVERFLOW_IR).expect("out-of-range conversions lower");
+    assert!(!translated.wgsl.contains("i8"), "{}", translated.wgsl);
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    let want = [44.0, 56.0, 44.0, 127.0];
+    for value in &outputs {
+        assert!((0.0..=255.0).contains(value), "not a byte: {value}");
+    }
+    assert_gpu_floats(&outputs, &want, "overflow");
+}
+
 /// The byte instructions the subset refuses, and the rule each error names.
 const I8_REJECTIONS: &[(&str, &str, &str)] = &[
     (
