@@ -14,6 +14,10 @@ use crate::state::{Store, component_icon, entity_icon, send_command, set_compone
 
 /// Debounce window of the component editors (legacy `debounce(…, 250)`).
 const EDIT_DEBOUNCE_MS: u32 = 250;
+/// Roughness assumed when a material variant omits it.
+const DEFAULT_ROUGHNESS: f64 = 0.5;
+/// Linear-channel → byte scale of the `#rrggbb` picker value.
+const RGB_BYTE_SCALE: f64 = 255.0;
 
 /// The right panel: entity head, inspector sections, component picker stub.
 #[component]
@@ -236,7 +240,9 @@ fn TransformSection(entity: EntitySnapshot) -> Element {
     }
 }
 
-/// One labelled vec3 row of number inputs (step 0.1, commit on change).
+/// One labelled vec3 row of number inputs (commit on change). `step: "any"`
+/// keeps server-authored f32 values (e.g. -5.5999999) from failing the
+/// browser's native step validation.
 #[component]
 fn VecField(
     label: &'static str,
@@ -251,7 +257,7 @@ fn VecField(
                     span { class: "vec-cell",
                         input {
                             r#type: "number",
-                            step: "0.1",
+                            step: "any",
                             value: "{value}",
                             onchange: move |event: Event<FormData>| {
                                 let parsed = event.value().parse::<f64>().unwrap_or(0.0);
@@ -285,7 +291,7 @@ fn MaterialSection(entity: EntitySnapshot) -> Element {
         return rsx! {};
     }
     let base_color = vec3(&variant["base_color"], [1.0, 1.0, 1.0]);
-    let roughness = variant["roughness"].as_f64().unwrap_or(0.5);
+    let roughness = variant["roughness"].as_f64().unwrap_or(DEFAULT_ROUGHNESS);
     let signature = format!("{base_color:?}{roughness}");
 
     let mut draft = use_signal(|| None::<(String, f64, String)>);
@@ -388,7 +394,7 @@ fn vec3(value: &Value, fallback: [f64; 3]) -> [f64; 3] {
 fn rgb_to_hex(rgb: [f64; 3]) -> String {
     let mut out = String::from("#");
     for channel in rgb {
-        let byte = (channel.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let byte = (channel.clamp(0.0, 1.0) * RGB_BYTE_SCALE).round() as u32;
         out.push_str(&format!("{byte:02x}"));
     }
     out

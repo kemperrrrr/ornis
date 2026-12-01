@@ -112,6 +112,7 @@ paths = [
     "crates/gpu-shader-macros/**",
     "crates/gltf/**",
     "crates/texture/**",
+    "crates/editor-protocol/**",
 ]
 
 [architecture.layers.domain]
@@ -135,6 +136,7 @@ paths = ["crates/app/**", "crates/editor/**"]
 [architecture.layers.adapters]
 paths = [
     "crates/editor-backend/**",
+    "crates/editor-web/**",
     "crates/wasm/**",
     "crates/runner/**",
     "crates/shell/**",
@@ -195,7 +197,9 @@ ornis_wgpu_backend = "domain"
 ornis_macros = "domain"
 ornis_app = "application"
 editor_backend = "adapters"
+editor_protocol = "foundation"
 ornis_editor = "application"
+ornis_editor_web = "adapters"
 ornis_wasm = "adapters"
 
 # Solver isolation: the two physics solvers meet only at the seams

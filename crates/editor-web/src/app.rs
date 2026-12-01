@@ -14,9 +14,10 @@ pub(crate) fn App() -> Element {
 }
 
 fn current_root() -> Root {
-    let location = web_sys::window()
-        .expect("editor-web runs in a browser window")
-        .location();
+    let Some(window) = web_sys::window() else {
+        return Root::Launcher;
+    };
+    let location = window.location();
     pick_root(
         &location.pathname().unwrap_or_default(),
         &location.search().unwrap_or_default(),

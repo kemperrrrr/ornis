@@ -23,6 +23,10 @@ pub const POLL_MS: u32 = 1500;
 pub const RECONNECT_MS: u32 = 2000;
 /// Console history cap (legacy behaviour).
 pub const CONSOLE_CAP: usize = 200;
+/// `HH:MM:SS` prefix length of the browser wall-clock stamp.
+const TIME_CHARS: usize = 8;
+/// Recent-projects list cap (legacy behaviour).
+const MAX_RECENTS: usize = 8;
 /// localStorage key of the recent-projects list, shared with the launcher.
 pub const RECENT_KEY: &str = "ornis.recentProjects";
 
@@ -168,7 +172,7 @@ impl EditorState {
         #[cfg(target_arch = "wasm32")]
         let time: String = String::from(js_sys::Date::new_0().to_time_string())
             .chars()
-            .take(8)
+            .take(TIME_CHARS)
             .collect();
         #[cfg(not(target_arch = "wasm32"))]
         let time = String::new();
@@ -434,7 +438,7 @@ pub fn remember_project(name: &str, path: Option<&str>) {
             date: "just now".into(),
         },
     );
-    recents.truncate(8);
+    recents.truncate(MAX_RECENTS);
     if let Ok(raw) = serde_json::to_string(&recents) {
         let _ = storage.set_item(RECENT_KEY, &raw);
     }

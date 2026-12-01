@@ -357,6 +357,7 @@ fn effective_rotate_label(requested: &str) -> String {
 /// booted, channel unquantized) renders empty; a step that differs from the
 /// requested one is prefixed with `≈`.
 fn format_effective_label(requested: &str, step: Option<f64>) -> String {
+    const STEP_EPSILON: f64 = 1e-3;
     let Some(step) = step else {
         return String::new();
     };
@@ -364,7 +365,7 @@ fn format_effective_label(requested: &str, step: Option<f64>) -> String {
         return String::new();
     }
     let requested = requested.parse::<f64>().unwrap_or(f64::NAN);
-    let coerced = !requested.is_finite() || (step - requested).abs() > 1e-3;
+    let coerced = !requested.is_finite() || (step - requested).abs() > STEP_EPSILON;
     let number = format!("{step:.3}");
     let number = number.trim_end_matches('0').trim_end_matches('.');
     format!("{}{number}°", if coerced { "≈" } else { "" })
