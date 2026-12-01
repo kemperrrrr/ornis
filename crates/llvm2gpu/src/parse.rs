@@ -627,6 +627,7 @@ type Header = (String, Ty, Vec<(Ty, Name)>);
 
 #[allow(clippy::type_complexity)]
 fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
+    validate_pointer_address_spaces(line)?;
     let at = line
         .find('@')
         .ok_or_else(|| TranslateError::Parse("define without @".to_string()))?;
@@ -1034,8 +1035,16 @@ fn reject_atomic(rest: &str) -> Result<(), TranslateError> {
 const ADDRESS_SPACE_PREFIX: &str = "addrspace(";
 
 /// Whether `space` is LLVM's default address space.
+///
+/// The contents must be a decimal space number: a missing close would otherwise
+/// make the rest of the line look like a huge, non-default space.
 fn require_default_address_space(space: &str) -> Result<(), TranslateError> {
-    if space.trim() == "0" {
+    let Ok(space) = space.trim().parse::<u32>() else {
+        return Err(TranslateError::Parse(
+            "malformed pointer address space".to_string(),
+        ));
+    };
+    if space == 0 {
         return Ok(());
     }
     Err(TranslateError::Parse(
@@ -1045,10 +1054,11 @@ fn require_default_address_space(space: &str) -> Result<(), TranslateError> {
 
 /// Strip an explicit `addrspace(0)` qualifier from a pointer type.
 ///
-/// `load`/`store` pointers and `getelementptr` bases go through this path.
-/// LLVM normally omits the default space, but hand-written IR may spell it;
-/// leaving it attached would turn the base into an opaque name and fail later
-/// with a generic message.
+/// `load`/`store` pointers and `getelementptr` bases use this directly; the
+/// other instruction forms are normalized as a whole by
+/// [`strip_default_address_spaces`]. LLVM normally omits the default space,
+/// but hand-written IR may spell it; leaving it attached would turn the base
+/// into an opaque name and fail later with a generic message.
 fn parse_pointer_address_space(ptr: &str) -> Result<&str, TranslateError> {
     let ptr = ptr.trim();
     let Some(rest) = ptr.strip_prefix(ADDRESS_SPACE_PREFIX) else {
@@ -1059,6 +1069,28 @@ fn parse_pointer_address_space(ptr: &str) -> Result<&str, TranslateError> {
         .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
     require_default_address_space(&rest[..close])?;
     Ok(rest[close + 1..].trim_start())
+}
+
+/// Remove every explicit `addrspace(0)` from one instruction line.
+///
+/// All pointer-bearing instruction forms share this normalization: `load` and
+/// `store` operands, `getelementptr` bases, `phi` and `select` pointer types,
+/// compares, call result types, and call arguments. A non-zero space keeps the
+/// named rejection; an unterminated qualifier is a parse error.
+fn strip_default_address_spaces(text: &str) -> Result<String, TranslateError> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(ADDRESS_SPACE_PREFIX) {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + ADDRESS_SPACE_PREFIX.len()..];
+        let close = after
+            .find(')')
+            .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
+        require_default_address_space(&after[..close])?;
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Validate every explicit address space in a pointer type or call argument.
@@ -1228,6 +1260,8 @@ fn parse_phi(rhs: &str, ty: Ty) -> Result<Vec<(Operand, String)>, TranslateError
 }
 
 fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
+    let normalized = strip_default_address_spaces(line)?;
+    let line = normalized.as_str();
     // `call void @name(...)` without assignment.
     let stripped = line.strip_prefix("tail ").unwrap_or(line).trim();
     if stripped.starts_with("call ") {
@@ -1560,7 +1594,6 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
 /// Whether `token` is a call attribute rather than the result type.
 fn is_call_attribute(token: &str) -> bool {
     token.starts_with("range(")
-        || token.starts_with("ptr")
         || matches!(
             token,
             "noundef"
@@ -2000,4 +2033,68 @@ fn split_top(text: &str) -> Vec<String> {
         out.push(current);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Instr, Operand, Ty, parse_instr};
+
+    /// Every instruction form that can spell a pointer type accepts the
+    /// explicit default space exactly like a bare `ptr`.
+    #[test]
+    fn explicit_default_address_space_is_stripped_from_pointer_operands() {
+        let local = |name: &str| Operand::Local(name.to_string());
+        let cases = [
+            (
+                "%p = phi ptr addrspace(0) [ %a, %left ], [ %b, %right ]",
+                Instr::Phi {
+                    dst: "p".to_string(),
+                    ty: Ty::Ptr,
+                    incoming: vec![
+                        (local("a"), "left".to_string()),
+                        (local("b"), "right".to_string()),
+                    ],
+                },
+            ),
+            (
+                "%s = select i1 %c, ptr addrspace(0) %a, ptr addrspace(0) %b",
+                Instr::Select {
+                    dst: "s".to_string(),
+                    ty: Ty::Ptr,
+                    c: local("c"),
+                    a: local("a"),
+                    b: local("b"),
+                },
+            ),
+            (
+                "%c = icmp eq ptr addrspace(0) %a, %b",
+                Instr::Icmp {
+                    dst: "c".to_string(),
+                    pred: "eq".to_string(),
+                    a: local("a"),
+                    b: local("b"),
+                },
+            ),
+            (
+                "store ptr addrspace(0) %v, ptr %slot",
+                Instr::Store {
+                    ptr: "slot".to_string(),
+                    value: local("v"),
+                    ty: Ty::Ptr,
+                },
+            ),
+            (
+                "%r = call ptr addrspace(0) @f()",
+                Instr::Call {
+                    dst: "r".to_string(),
+                    ty: Ty::Ptr,
+                    callee: "f".to_string(),
+                    args: Vec::new(),
+                },
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(parse_instr(line).expect(line), Some(expected), "{line}");
+        }
+    }
 }

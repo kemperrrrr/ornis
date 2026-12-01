@@ -1772,6 +1772,50 @@ start:
     assert!(!translated.compute_spirv.is_empty());
 }
 
+/// A non-default space is named, not left for a generic type error, on the
+/// pointer operands this branch added.
+#[test]
+fn non_default_address_space_is_rejected_on_gep_and_call_arguments() {
+    let cases = [
+        (
+            "getelementptr base",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  %at = getelementptr float, ptr addrspace(3) %buf, i32 0
+  ret void
+}
+"#,
+        ),
+        (
+            "call argument",
+            r#"
+define internal float @first(ptr %p) {
+start:
+  %at = getelementptr float, ptr %p, i32 0
+  %value = load float, ptr %at, align 4
+  ret float %value
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  %v = call float @first(ptr addrspace(3) %buf)
+  ret void
+}
+"#,
+        ),
+    ];
+    for (what, ir) in cases {
+        let error = translate(ir).expect_err(what);
+        let message = error.to_string();
+        assert!(
+            message.contains("non-default pointer address spaces"),
+            "{what}: {message}"
+        );
+    }
+}
+
 /// A missing `)` after an address space is a parse error, not a pointer name.
 #[test]
 fn malformed_pointer_address_space_is_rejected() {
