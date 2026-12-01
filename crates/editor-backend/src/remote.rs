@@ -1268,6 +1268,9 @@ fn route_request(
 
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => serve_static(root, "index.html"),
+        // The Dioxus editor root; `dioxus.html` is the entry until the old
+        // HTML/JS frontend is removed (issue #268, step 7).
+        ("GET", "/editor") => serve_static(root, "dioxus.html"),
         ("GET", "/api/status") => json_response(&snapshots.status),
         ("GET", "/api/scene") => json_response(&snapshots.scene),
         ("GET", "/api/events") => {

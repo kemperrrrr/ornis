@@ -216,6 +216,22 @@ fn editor(args: &[String]) {
                 .current_dir(&root),
             "wasm-pack build",
         );
+        let web_out_dir = editor_dir.join("pkg-web");
+        eprintln!(
+            "xtask: wasm-pack build crates/editor-web --target web --out-dir {}",
+            web_out_dir.display()
+        );
+        run(
+            Command::new("wasm-pack")
+                .arg("build")
+                .arg(root.join("crates/editor-web"))
+                .arg("--target")
+                .arg("web")
+                .arg("--out-dir")
+                .arg(&web_out_dir)
+                .current_dir(&root),
+            "wasm-pack build (editor-web)",
+        );
     }
 
     // ── 2. Run the engine with the remote editor ─────────────────────
