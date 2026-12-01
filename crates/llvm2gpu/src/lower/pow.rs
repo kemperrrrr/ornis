@@ -5,20 +5,22 @@
 //! returns `+inf` for `0` raised to a negative power. The lowering keeps the
 //! builtin for the magnitude and selects the C result around it.
 //!
-//! The select is only emitted when the sign can vary at runtime: a constant
-//! exponent is folded (`2.0` to `x * x`, the rest to a plain `pow`) and a base
-//! proven non-negative is a plain `pow`.
+//! How much of that is emitted depends on what the lowerer can prove:
+//!
+//! * a base proven non-negative (`abs`, `sqrt`, `exp`, `max(x, 0)`) is a plain
+//!   `pow` — there is no negative-base domain to repair;
+//! * a constant integer exponent on a possibly-negative base is
+//!   `select(pow(abs(x), c), -pow(abs(x), c), x < 0)` for an odd `c`, and a
+//!   plain `pow(abs(x), c)` for an even one: one `select`, no runtime branch on
+//!   the exponent, and `powf(-2.0, 3.0)` is `-8` as in C;
+//! * a runtime exponent on a possibly-negative base gets the full branch: sign
+//!   from the exponent's parity, `NaN` for a non-integer exponent, `+inf` for
+//!   `0` raised to a negative power.
 
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
+use crate::libm::{CANONICAL_NAN_BITS, POSITIVE_INFINITY_BITS};
 use crate::parse::Operand;
-
-/// C's canonical quiet `NaN`, returned for a negative base with a
-/// non-integer exponent.
-const CANONICAL_NAN_BITS: u32 = 0x7fc0_0000;
-
-/// The `+inf` C returns for `0` raised to a negative power.
-const POSITIVE_INFINITY_BITS: u32 = 0x7f80_0000;
 
 /// The exponent lowered to multiplication instead of a builtin call.
 const SQUARE_EXPONENT: f32 = 2.0;
@@ -29,16 +31,17 @@ const HALF: f32 = 0.5;
 impl<'a, 'b> Lowerer<'a, 'b> {
     /// `powf` with the negative-base domain WGSL `pow` leaves undefined.
     ///
-    /// A constant exponent never emits the runtime branch: `2.0` becomes
-    /// `x * x`, every other constant stays a plain `pow`, and a base the
-    /// lowerer can prove non-negative (`abs`, `sqrt`, `exp`, `max(x, 0)`) is
-    /// plain too. Only a runtime exponent on a possibly-negative base gets the
-    /// C parity handling below.
+    /// A constant integer exponent keeps the builtin for the magnitude and
+    /// repairs the sign with one `select` when it is odd; `2.0` becomes
+    /// `x * x`. A constant non-integer exponent on a possibly-negative base is a
+    /// plain `pow`: C returns `NaN` there and WGSL's domain is undefined, so
+    /// there is no value to select between.
     ///
-    /// For such an integer exponent the sign is the exponent's parity and the
-    /// magnitude is `pow(abs(x), y)`; a non-integer exponent gives the `NaN` C
-    /// returns, and `0` raised to a negative power gives `+inf`. Signed zero,
-    /// NaN payloads and overflow still follow the backend, not libm.
+    /// A runtime exponent on a possibly-negative base emits the full branch:
+    /// for an integer exponent the sign is its parity and the magnitude is
+    /// `pow(abs(x), y)`; a non-integer exponent gives the `NaN` C returns, and
+    /// `0` raised to a negative power gives `+inf`. Signed zero, NaN payloads
+    /// and overflow still follow the backend, not libm.
     pub(super) fn pow_call(
         &mut self,
         out: &mut naga::Block,
@@ -48,19 +51,38 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let exponent_operand = exponent;
         let base = self.operand(out, base)?;
         let exponent = self.operand(out, exponent)?;
+        // A non-negative base has no negative-base domain for the branch to
+        // repair; `max(dot, 0)` is the common PBR shape.
+        if self.known_non_negative(base) {
+            return Ok(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
+        }
         // A constant exponent cannot change the sign of the result at runtime:
         // the C branch is either always taken or never taken. Emitting it would
         // expand every `powf(x, 2.0)` in a production shader. `x * x` is also
         // cheaper than the builtin and exact for finite `x`.
         if let Operand::F32(value) = exponent_operand {
-            if *value == SQUARE_EXPONENT {
+            let value = *value;
+            if value == SQUARE_EXPONENT {
                 return Ok(self.binary(out, naga::BinaryOperator::Multiply, base, base));
             }
-            return Ok(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
-        }
-        // A non-negative base has no negative-base domain for the branch to
-        // repair; `max(dot, 0)` is the common PBR shape.
-        if self.known_non_negative(base) {
+            if value.fract() == 0.0 && value.is_finite() {
+                let abs_base = self.math_expr(out, naga::MathFunction::Abs, base, None);
+                let magnitude =
+                    self.math_expr(out, naga::MathFunction::Pow, abs_base, Some(exponent));
+                if value % SQUARE_EXPONENT == 0.0 {
+                    return Ok(magnitude);
+                }
+                let zero = self.expr(out, naga::Expression::Literal(naga::Literal::F32(0.0)));
+                let negative_base = self.binary(out, naga::BinaryOperator::Less, base, zero);
+                let negative = self.expr(
+                    out,
+                    naga::Expression::Unary {
+                        op: naga::UnaryOperator::Negate,
+                        expr: magnitude,
+                    },
+                );
+                return Ok(self.select_expr(out, negative_base, negative, magnitude));
+            }
             return Ok(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
         }
         let floor = self.math_expr(out, naga::MathFunction::Floor, exponent, None);
@@ -88,13 +110,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             negative_base,
             is_integer,
         );
-        let not_integer = self.expr(
-            out,
-            naga::Expression::Unary {
-                op: naga::UnaryOperator::LogicalNot,
-                expr: is_integer,
-            },
-        );
+        let not_integer = self.negate(out, is_integer);
         let negative_non_integer = self.binary(
             out,
             naga::BinaryOperator::LogicalAnd,
@@ -156,44 +172,5 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ),
             _ => false,
         }
-    }
-
-    /// One `naga::Expression::Math` node; the four AST fields are otherwise
-    /// repeated at every call site.
-    fn math_expr(
-        &mut self,
-        out: &mut naga::Block,
-        fun: naga::MathFunction,
-        arg: naga::Handle<naga::Expression>,
-        arg1: Option<naga::Handle<naga::Expression>>,
-    ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::Math {
-                fun,
-                arg,
-                arg1,
-                arg2: None,
-                arg3: None,
-            },
-        )
-    }
-
-    /// One `naga::Expression::Select` node.
-    fn select_expr(
-        &mut self,
-        out: &mut naga::Block,
-        condition: naga::Handle<naga::Expression>,
-        accept: naga::Handle<naga::Expression>,
-        reject: naga::Handle<naga::Expression>,
-    ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::Select {
-                condition,
-                accept,
-                reject,
-            },
-        )
     }
 }

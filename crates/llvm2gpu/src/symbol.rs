@@ -103,7 +103,7 @@ fn stable_v0(symbol: &str) -> String {
 }
 
 /// The end just past a v0 `Cs` + base62 + `_` disambiguator starting at `at`.
-fn v0_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
+pub(crate) fn v0_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
     if bytes.get(at) != Some(&b'C') || bytes.get(at + 1) != Some(&b's') {
         return None;
     }
@@ -168,28 +168,89 @@ fn stable_legacy(symbol: &str) -> String {
     }
 }
 
-/// Whether a mangled `symbol` names `crate_` as one whole segment.
+/// Whether a mangled `symbol` belongs to the crate named `crate_`.
 ///
-/// Both Rust mangling schemes spell an identifier as its decimal length
-/// followed by that many characters — `ornis_gpu_shader` is
-/// `16ornis_gpu_shader` in v0 and in legacy `_ZN` symbols alike. The check is
-/// therefore not "does the text appear", but "does the decimal run immediately
-/// before it equal its length": that keeps
-/// `ornis_gpu_shaders_cross_crate` (`29ornis_gpu_shaders_cross_crate`, which
-/// merely *starts* with the name) and any longer segment ending in it
-/// (`26ornis_gpu_shader`) from matching, which a substring test would accept.
+/// The test is not "does this text appear anywhere in the path" but "is this
+/// the crate the symbol was defined in". A path module can be spelled like a
+/// crate: `mycrate::libm::sinf` mangles to `_RNvNtCs…_7mycrate4libm4sinf`,
+/// which a segment-at-any-depth test reads as libm and lowers to a builtin —
+/// silently replacing the kernel's own `libm` module. [`crate_name`] answers
+/// from the one position that names the crate root, so only a real `libm`
+/// symbol matches.
 pub(crate) fn names_crate(symbol: &str, crate_: &str) -> bool {
-    symbol.match_indices(crate_).any(|(at, _)| {
-        let digits: String = symbol[..at]
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        digits.parse::<usize>() == Ok(crate_.len())
-    })
+    crate_name(symbol) == Some(crate_)
+}
+
+/// The crate a mangled `symbol` was defined in, by its mangling path.
+///
+/// Both schemes spell a path as `<length><identifier>` productions, and both
+/// name the crate root in a fixed position:
+///
+/// * v0 puts it right after the crate disambiguator: `_RNvNtNtCs<hash>_4libm…`
+///   is crate `libm`, module `math`;
+/// * legacy puts it first: `_ZN4libm4math…E`.
+///
+/// Reading the root instead of scanning for the text keeps a module of the same
+/// name (`mycrate::libm`) and a longer crate that ends in the name
+/// (`26ornis_gpu_shader` is not `16ornis_gpu_shader`) from matching. A bare
+/// name is not a Rust symbol and has no crate.
+pub(crate) fn crate_name(symbol: &str) -> Option<&str> {
+    if let Some(inner) = symbol.strip_prefix("_ZN").and_then(|s| s.strip_suffix('E')) {
+        return production(inner).map(|(name, _)| name);
+    }
+    if !symbol.starts_with("_R") {
+        return None;
+    }
+    let bytes = symbol.as_bytes();
+    // Past the `_R` scheme prefix: the scheme tag is a bare letter.
+    let mut at = 2;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_digit() {
+            // An ordinary `<length><identifier>` production, which may itself
+            // begin with `Cs` (`9Cs123_foo` is one identifier, not a hash).
+            let Some((_, end)) = production(&symbol[at..]) else {
+                at += 1;
+                continue;
+            };
+            at += end;
+            continue;
+        }
+        if let Some(end) =
+            v0_disambiguator_end(bytes, at).or_else(|| normalized_disambiguator_end(bytes, at))
+        {
+            // The production right after the crate disambiguator is the crate.
+            return production(&symbol[end..]).map(|(name, _)| name);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// One `<length><identifier>` production: the identifier and the bytes it spans.
+pub(crate) fn production(text: &str) -> Option<(&str, usize)> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let length: usize = text.get(..digits)?.parse().ok()?;
+    let end = digits.checked_add(length)?;
+    let name = text.get(digits..end)?;
+    name.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        .then_some((name, end))
+}
+
+/// End just past an already-normalised `Cs_` disambiguator at `at`.
+///
+/// [`stable_name`] replaces every `Cs<hash>_` with `Cs_`, and normalisation has
+/// to stay idempotent: a second pass over `…Cs_4libm…` must read the same
+/// crate. [`v0_disambiguator_end`] requires at least one hash character, so the
+/// empty form needs its own check.
+pub(crate) fn normalized_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
+    (bytes.get(at) == Some(&b'C')
+        && bytes.get(at + 1) == Some(&b's')
+        && bytes.get(at + 2) == Some(&b'_'))
+    .then_some(at + 3)
 }
 
 /// Last `<length><identifier>` production of a mangled Rust symbol.

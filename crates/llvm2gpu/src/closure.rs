@@ -216,7 +216,7 @@ pub fn needs_dependency_closure(llvm_ir: &str) -> bool {
         parsed.funcs.iter().map(|func| func.name.as_str()).collect();
     declared_calls(llvm_ir)
         .into_iter()
-        .any(|callee| !defined.contains(callee) && !is_boundary_symbol(callee))
+        .any(|callee| !defined.contains(callee) && !is_boundary_symbol(callee, &defined))
 }
 
 /// Every `@callee` a `call` in `llvm_ir` names.
@@ -253,9 +253,17 @@ fn declared_calls(llvm_ir: &str) -> Vec<&str> {
 ///
 /// Everything else the module does not define is another crate's function: its
 /// body is in that crate's module.
-fn is_boundary_symbol(callee: &str) -> bool {
+fn is_boundary_symbol(callee: &str, defined: &std::collections::HashSet<&str>) -> bool {
     callee.starts_with("llvm.")
-        || crate::libm::callee(callee).is_some()
+        || crate::libm::replacement(
+            callee,
+            if defined.contains(callee) {
+                crate::libm::Owner::Defined
+            } else {
+                crate::libm::Owner::Imported
+            },
+        )
+        .is_some()
         || names_crate(callee, SDK_CRATE)
         || names_crate(callee, ABI_CRATE)
         // A bare name is not a Rust symbol: rustc always mangles its own
@@ -451,5 +459,93 @@ start:
     fn an_unparsable_module_does_not_request_the_closure() {
         assert!(!needs_dependency_closure("this is not llvm ir"));
         assert!(!needs_dependency_closure(""));
+    }
+
+    /// `names_crate` reads the crate root, not any path segment.
+    ///
+    /// A module of the kernel's own can be called `libm`: replacing
+    /// `mycrate::libm::sinf` with the `sin` builtin would translate a program
+    /// the crate never wrote.
+    #[test]
+    fn a_crate_name_is_read_from_the_crate_root() {
+        use super::names_crate;
+        // v0: the crate root follows the crate disambiguator.
+        assert!(names_crate("_RNvNtNtCs1_4libm4math4sinf4sinf", "libm"));
+        assert!(!names_crate("_RNvNtNtCs1_7mycrate4libm4sinf", "libm"));
+        // Legacy: the crate root is the first production.
+        assert!(names_crate(
+            "_ZN4libm4math4sinf4sinf17h0123456789abcdefE",
+            "libm"
+        ));
+        assert!(!names_crate("_ZN7mycrate4libm4sinfE", "libm"));
+        // A longer crate name is another crate, in both schemes.
+        assert!(!names_crate("_RNvNtCs1_9mylibm4sinf4sinf", "libm"));
+        assert!(!names_crate(
+            "_ZN26ornis_gpu_shader4callE",
+            "ornis_gpu_shader"
+        ));
+        // The disambiguator still separates the SDK from its longer sibling.
+        assert!(names_crate(
+            "_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi17import_vertex_index",
+            "ornis_gpu_shader"
+        ));
+        assert!(!names_crate(
+            "_RNvCs1234_29ornis_gpu_shaders_cross_crate10wave4wave",
+            "ornis_gpu_shader"
+        ));
+        // An already-normalised symbol still names its crate.
+        assert!(names_crate("_RNvNtNtCs_4libm4math4sinf4sinf", "libm"));
+        // A bare name has no crate at all.
+        assert!(!names_crate("sinf", "libm"));
+        assert!(!names_crate("llvm.sin.f32", "libm"));
+    }
+
+    /// The body fingerprint is a property of the IR, not of `Debug` output.
+    ///
+    /// It is what distinguishes two symbols that normalise to one name, so it
+    /// has to change when the body changes and stay the same across rebuilds —
+    /// including for a callee whose own symbol carries a crate hash.
+    #[test]
+    fn the_body_fingerprint_tracks_the_body_not_the_formatting() {
+        let one = crate::translate(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @_RNvNtNtCsFIRST_4demo3run3run(float %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @_RNvNtNtCsFIRST_4demo3run3run(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#,
+        )
+        .expect("a helper translates");
+        let rebuilt = crate::translate(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @_RNvNtNtCsOTHER_4demo3run3run(float %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @_RNvNtNtCsOTHER_4demo3run3run(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#,
+        )
+        .expect("the same helper under another hash translates");
+        assert_eq!(
+            one.wgsl, rebuilt.wgsl,
+            "the crate hash must not reach the fingerprint"
+        );
     }
 }

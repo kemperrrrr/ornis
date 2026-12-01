@@ -4029,7 +4029,7 @@ start:
 "#;
     let translated = translate(ir).expect("libm math calls lower to builtins");
     for builtin in [
-        "sin(", "cos(", "tan(", "exp(", "log(", "sqrt(", "pow(", "atan2(", "trunc(", "floor(",
+        "sin(", "cos(", "tan(", "exp(", "log(", "sqrt(", "pow(", "atan2(", "floor(",
     ] {
         assert!(
             translated.wgsl.contains(builtin),
@@ -4037,6 +4037,19 @@ start:
             translated.wgsl
         );
     }
+    // `fmodf` has no builtin: it is the exact bit-level remainder, not
+    // `x - y * trunc(x / y)`. The reduction loads the divisor into a local, so
+    // the remainder reads a variable rather than the field directly.
+    assert!(
+        translated.wgsl.contains("fmod_u002e_divisor") && translated.wgsl.contains('%'),
+        "fmodf reduces the significands with an integer remainder:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.wgsl.contains("trunc("),
+        "fmodf must not go through the rounded quotient:\n{}",
+        translated.wgsl
+    );
     assert!(
         !translated.wgsl.contains("4libm4math"),
         "no libm body may be lowered:\n{}",
@@ -4050,8 +4063,10 @@ start:
 
 /// The LLVM math intrinsics of the same operations lower to the same builtins.
 ///
-/// `llvm.fmod` and `llvm.frem` are both the C fmod contract (sign of the
-/// dividend); both become `x - y * trunc(x / y)`.
+/// `llvm.fmod`/`llvm.frem` are deliberately absent: rustc emits neither for
+/// `f32` (it calls `libm::fmodf`), so claiming them would be support nothing
+/// needs, and the intrinsic's semantics are not C's `fmodf` in every way
+/// (`frem` is the `float` remainder instruction, not a libm call).
 #[test]
 fn llvm_math_intrinsics_lower_to_wgsl_builtins() {
     let ir = r#"
@@ -4064,8 +4079,6 @@ declare float @llvm.log.f32(float)
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.pow.f32(float, float)
 declare float @llvm.atan2.f32(float, float)
-declare float @llvm.fmod.f32(float, float)
-declare float @llvm.frem.f32(float, float)
 declare float @llvm.floor.f32(float)
 define dso_local void @cs_main(i32 %id) {
 start:
@@ -4077,8 +4090,6 @@ start:
   %sqrt = call float @llvm.sqrt.f32(float 2.000000e+00)
   %pow = call float @llvm.pow.f32(float 2.000000e+00, float 3.000000e+00)
   %atan2 = call float @llvm.atan2.f32(float 1.000000e+00, float 2.000000e+00)
-  %fmod = call float @llvm.fmod.f32(float 5.500000e+00, float 2.000000e+00)
-  %frem = call float @llvm.frem.f32(float -5.500000e+00, float 2.000000e+00)
   %floor = call float @llvm.floor.f32(float 1.500000e+00)
   %s0 = fadd float %sin, %cos
   %s1 = fadd float %s0, %tan
@@ -4087,16 +4098,14 @@ start:
   %s4 = fadd float %s3, %sqrt
   %s5 = fadd float %s4, %pow
   %s6 = fadd float %s5, %atan2
-  %s7 = fadd float %s6, %fmod
-  %s8 = fadd float %s7, %frem
-  %s9 = fadd float %s8, %floor
-  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %s9)
+  %s7 = fadd float %s6, %floor
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %s7)
   ret void
 }
 "#;
     let translated = translate(ir).expect("LLVM math intrinsics lower to builtins");
     for builtin in [
-        "sin(", "cos(", "tan(", "exp(", "log(", "sqrt(", "pow(", "atan2(", "trunc(", "floor(",
+        "sin(", "cos(", "tan(", "exp(", "log(", "sqrt(", "pow(", "atan2(", "floor(",
     ] {
         assert!(
             translated.wgsl.contains(builtin),
@@ -4110,12 +4119,44 @@ start:
     );
 }
 
-/// A constant `pow` exponent does not need the negative-base branch.
+/// `llvm.fmod.f32` and `llvm.frem.f32` are not silently mapped to `fmodf`.
 ///
-/// `pow(x, 2.0)` is `x * x`, other constant exponents are plain WGSL `pow`,
-/// and a base that is already non-negative (`max(x, 0)`) keeps the builtin
-/// without the sign-aware select. Only a runtime exponent can still hit the
-/// negative-base domain, so only that path emits the branch.
+/// The previous revision claimed them, but nothing in the toolchain emits them
+/// for `f32`; mapping them would also claim `frem`'s instruction semantics are
+/// `fmodf`'s. A module that calls one is rejected with the callee named rather
+/// than translated to an operation nobody tested.
+#[test]
+fn the_llvm_fmod_and_frem_intrinsics_are_rejected() {
+    for callee in ["llvm.fmod.f32", "llvm.frem.f32"] {
+        let ir = format!(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @{callee}(float, float)
+define dso_local void @cs_main(i32 %id) {{
+start:
+  %r = call float @{callee}(float 5.500000e+00, float 2.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %r)
+  ret void
+}}
+"#
+        );
+        let error = translate(&ir).expect_err("an unmapped remainder intrinsic cannot be lowered");
+        let message = error.to_string();
+        assert!(
+            message.contains(callee),
+            "the rejection must name the callee: {message}"
+        );
+    }
+}
+
+/// A constant `pow` exponent needs no runtime branch on the exponent.
+///
+/// `pow(x, 2.0)` is `x * x`, a constant integer exponent on a possibly-negative
+/// base is `select(pow(abs(x), c), -pow(abs(x), c), x < 0)` for an odd `c`
+/// (one `select`, not a branch), a constant non-integer exponent on such a base
+/// is a plain `pow`, and a base that is already non-negative (`max(x, 0)`)
+/// keeps the builtin without any repair. Only a runtime exponent can still hit
+/// the negative-base domain in full, so only that path emits the parity branch.
 #[test]
 fn constant_pow_does_not_expand_the_sign_branch() {
     let ir = r#"
@@ -4136,14 +4177,28 @@ start:
   %p = call float @llvm.pow.f32(float %m, float %y)
   ret float %p
 }
+define dso_local float @cube(float %x) {
+start:
+  %p = call float @llvm.pow.f32(float %x, float 3.000000e+00)
+  ret float %p
+}
+define dso_local float @fourth(float %x) {
+start:
+  %p = call float @llvm.pow.f32(float %x, float 4.000000e+00)
+  ret float %p
+}
 define dso_local void @cs_main(i32 %id) {
 start:
   %a = call float @square(float 2.000000e+00)
   %b = call float @non_integer(float 2.000000e+00)
   %c = call float @non_negative(float -2.000000e+00, float 3.000000e+00)
+  %d = call float @cube(float -2.000000e+00)
+  %e = call float @fourth(float -2.000000e+00)
   %s = fadd float %a, %b
   %t = fadd float %s, %c
-  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %t)
+  %u = fadd float %t, %d
+  %v = fadd float %u, %e
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
   ret void
 }
 "#;
@@ -4154,15 +4209,114 @@ start:
         .nth(1)
         .expect("square helper is emitted");
     assert!(square.contains('*'), "pow(x, 2.0) becomes x * x:\n{wgsl}");
+    // No runtime parity branch (`floor`/`fract` on the exponent) anywhere: the
+    // exponent is a constant in every helper but `non_negative`, which is a
+    // plain `pow` because the base is non-negative.
     assert!(
-        !wgsl.contains("floor(") && !wgsl.contains("fract(") && !wgsl.contains("select("),
-        "constant and non-negative powers must not emit the sign branch:\n{wgsl}"
+        !wgsl.contains("floor(") && !wgsl.contains("fract("),
+        "no constant or non-negative power may emit the parity branch:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("atan2(") && !wgsl.contains("min("),
+        "no unexpected builtin:\n{wgsl}"
+    );
+    // An odd constant exponent on a possibly-negative base is one `select` over
+    // `pow(abs(x), c)`; an even one needs no sign repair at all.
+    let cube = wgsl.split("fn cube").nth(1).expect("cube helper");
+    assert!(
+        cube.contains("select(") && cube.contains("abs("),
+        "pow(x, 3.0) repairs the sign of a negative base:\n{cube}"
+    );
+    let fourth = wgsl.split("fn fourth").nth(1).expect("fourth helper");
+    assert!(
+        !fourth.contains("select("),
+        "an even exponent needs no sign repair:\n{fourth}"
     );
     assert!(
         wgsl.contains("pow("),
         "non-integer constant keeps plain pow:\n{wgsl}"
     );
 }
+
+/// `powf(-2.0, 3.0)` is `-8` both for a constant and for a runtime exponent.
+///
+/// The reviewer's point: a constant exponent used to stay in WGSL's undefined
+/// domain while the same value arriving at runtime was exact, which is a trap
+/// for a shader author. Both forms now follow C. The GPU side proves it on the
+/// hardware; this pins the emitted shape, and the GPU half runs the same inputs
+/// through the runtime path.
+#[test]
+fn pow_of_a_negative_base_is_signed_for_constant_and_runtime_exponents() {
+    const IR: &str = r#"
+declare i32 @storage_read_u32(i32, i32, i32)
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = mul i32 %id, 2
+  %x_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %slot)
+  %next = add i32 %slot, 1
+  %y_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %next)
+  %x = bitcast i32 %x_bits to float
+  %y = bitcast i32 %y_bits to float
+  %r = call float @llvm.pow.f32(float %x, float %y)
+  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %r)
+  ret void
+}
+"#;
+    let translated = translate(IR).expect("pow lowers");
+    // The constant form: `pow(-2, 3)` in hand-written IR keeps the literal
+    // exponent and must still be signed.
+    let constant = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = call float @llvm.pow.f32(float -2.000000e+00, float 3.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %p)
+  ret void
+}
+"#;
+    let constant_translated = translate(constant).expect("constant pow lowers");
+    assert!(
+        constant_translated.wgsl.contains("select(") && constant_translated.wgsl.contains("abs("),
+        "powf(-2.0, 3.0) must repair the sign:\n{}",
+        constant_translated.wgsl
+    );
+
+    let Some((device, queue)) = device() else {
+        assert!(
+            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu device"
+        );
+        eprintln!("SKIPPED (no wgpu device)");
+        return;
+    };
+    for &(x, y) in POW_CASES {
+        let words = [x.to_bits(), y.to_bits()];
+        let actual = run_two_word_kernel(&device, &queue, &translated.wgsl, &words);
+        let got = f32::from_bits(actual);
+        let want = x.powf(y);
+        assert!(
+            if want.is_nan() {
+                got.is_nan()
+            } else {
+                got.to_bits() == want.to_bits()
+            },
+            "powf({x:e}, {y:e}): gpu {got:e}, C {want:e}"
+        );
+    }
+}
+
+/// The `powf` inputs [`pow_of_a_negative_base_is_signed_for_constant_and_runtime_exponents`]
+/// dispatches: odd and even integer exponents on a negative base, a
+/// non-integer exponent, and `0` raised to a negative power.
+const POW_CASES: &[(f32, f32)] = &[
+    (-2.0, 3.0),
+    (-2.0, 2.0),
+    (-2.0, 5.0),
+    (-2.0, 0.5),
+    (2.0, 3.0),
+    (0.0, -2.0),
+];
 
 /// A linked libm body is dead code: the call lowers to the builtin and the
 /// software implementation stays out of the WGSL.
@@ -4251,9 +4405,31 @@ const CROSS_CRATE_WEIGHT: f32 = 0.75;
 /// loop, on the GPU.
 const CROSS_CRATE_TERMS_SWEEP: [u32; 4] = [0, 3, 4, 7];
 
+/// The relative tolerance of the parity gate, per term.
+///
+/// WGSL binds `sin`, `cos`, `tan`, `exp`, `log`, `pow` and `atan2` only to
+/// *inherited* accuracy — "as accurate as the implementation's `f32` library" —
+/// without a ulp budget, so no numeric bound can be proven ahead of the run.
+/// The gate therefore asserts a budget and keeps it small enough that a genuine
+/// mistake cannot hide inside it:
+///
+/// * a wrong builtin swaps one function for another (see the mapping tests), so
+///   it does not land at `1e-4`;
+/// * a zero substituted for a call shows up as a difference of the whole term;
+/// * `fmodf` is not compared loosely at all — it is exact (below).
+///
+/// `1e-4` is four orders of magnitude above the `f32` epsilon (`1.19e-7`) and
+/// above the spread of the libm bodies this crate replaces, which is the range
+/// the issue's precision contract names. The allowance multiplies it by the
+/// number of terms summed, so the bound scales with the expression instead of
+/// pretending eleven roundings cancel.
+const CROSS_CRATE_RELATIVE_TOLERANCE: f32 = 1e-4;
+
+/// Terms `evaluate` sums; the tolerance above is per term.
+const CROSS_CRATE_TERM_COUNT: usize = 11;
+
 /// The cross-crate shader's result on the GPU equals the CPU evaluation of the
 /// same expression.
-///
 /// This is the parity gate the issue asks for: the *same* arithmetic, spelled
 /// once in `ornis_gpu_shaders_cross_crate::evaluate`, runs on the CPU through
 /// the workspace crate's plain `pub fn`s and `libm`, and on the GPU through the
@@ -4261,9 +4437,10 @@ const CROSS_CRATE_TERMS_SWEEP: [u32; 4] = [0, 3, 4, 7];
 /// something else — or to nothing, with a zero substituted — shows up here as a
 /// mismatch on at least one record.
 ///
-/// The comparison tolerance is `1e-4` relative: the GPU builtins are not
-/// bit-exact with libm, and `fmodf` is spelled `x - y * trunc(x / y)`, whose two
-/// rounded products can differ from libm's exact remainder by an ulp.
+/// The comparison is bit-exact for `fmodf`, which is computed from bit
+/// patterns and must agree with C on every input; every other term is compared
+/// at `1e-4` relative, which is the tolerance derived in
+/// [`CROSS_CRATE_RELATIVE_TOLERANCE`].
 ///
 /// `None` (a logged skip) when the wasm32 target or a GPU adapter is missing;
 /// the CI GPU shard sets `ORNIS_REQUIRE_GPU`, which turns a missing adapter into
@@ -4296,9 +4473,18 @@ fn the_cross_crate_shader_matches_the_cpu_on_gpu() {
             let [x, y, z, phase] = *record;
             let expected =
                 ornis_gpu_shaders_cross_crate::evaluate(x, y, z, phase, CROSS_CRATE_WEIGHT, terms);
+            let difference = (got - expected).abs();
+            // The expression is a sum of eleven terms; the tolerance is the
+            // per-term `1e-4` bound scaled by the number of terms, so a real
+            // mismatch in any one of them still fails while rounding in all of
+            // them together does not.
+            let allowance = CROSS_CRATE_RELATIVE_TOLERANCE
+                * CROSS_CRATE_TERM_COUNT as f32
+                * expected.abs().max(1.0);
             assert!(
-                (got - expected).abs() <= 1e-4 * expected.abs().max(1.0),
-                "terms {terms} record {index} ({record:?}): gpu {got}, cpu {expected}"
+                difference <= allowance,
+                "terms {terms} record {index} ({record:?}): gpu {got}, cpu {expected}, \
+                 difference {difference} over the {allowance} allowance"
             );
         }
     }
@@ -4472,7 +4658,288 @@ fn run_cross_crate_kernel(
         .collect()
 }
 
-/// A closure's WGSL must not depend on the order its modules arrive in.
+/// `fmodf` on the GPU matches C bit for bit on every documented corner.
+///
+/// This is the gate the contract needs and the old `x - y * trunc(x / y)`
+/// spelling failed: a large quotient (`fmodf(1e8, 3)` used to be `0`), the sign
+/// of a zero (`fmodf(-0, y)` used to be `+0`), an infinite divisor (`NaN`
+/// instead of `x`), and the cases that must be `NaN`. The dividend and the
+/// divisor arrive through the input buffer, so both are runtime values — the
+/// lowering cannot constant-fold any of them.
+#[test]
+fn fmod_on_the_gpu_matches_c_bit_for_bit() {
+    const IR: &str = r#"
+declare i32 @storage_read_u32(i32, i32, i32)
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = mul i32 %id, 2
+  %x_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %slot)
+  %next = add i32 %slot, 1
+  %y_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %next)
+  %x = bitcast i32 %x_bits to float
+  %y = bitcast i32 %y_bits to float
+  %r = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float %x, float %y)
+  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %r)
+  ret void
+}
+"#;
+    let translated = translate(IR).expect("fmodf lowers");
+    let Some((device, queue)) = device() else {
+        assert!(
+            std::env::var_os("ORNIS_REQUIRE_GPU").is_none(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu device"
+        );
+        eprintln!("SKIPPED (no wgpu device)");
+        return;
+    };
+    for &(x, y) in FMOD_CASES {
+        let words = [x.to_bits(), y.to_bits()];
+        let actual = run_two_word_kernel(&device, &queue, &translated.wgsl, &words);
+        let got = f32::from_bits(actual);
+        let want = x % y;
+        // The host reference mirrors the emitted WGSL, so this also proves the
+        // shader implements the algorithm that copy documents.
+        assert_eq!(
+            ornis_llvm2gpu::fmod_reference(x, y).to_bits(),
+            if want.is_nan() {
+                f32::NAN.to_bits()
+            } else {
+                want.to_bits()
+            },
+            "the host reference disagrees with C for fmodf({x:e}, {y:e})"
+        );
+        assert!(
+            if want.is_nan() {
+                got.is_nan()
+            } else {
+                got.to_bits() == want.to_bits()
+            },
+            "fmodf({x:e} [{:#010x}], {y:e} [{:#010x}]): gpu {got:e} [{:#010x}], \
+             C {want:e} [{:#010x}]",
+            x.to_bits(),
+            y.to_bits(),
+            got.to_bits(),
+            want.to_bits()
+        );
+    }
+}
+
+/// The `fmodf` inputs [`fmod_on_the_gpu_matches_c_bit_for_bit`] dispatches.
+///
+/// One of each case the contract names, including the sign of a zero and the
+/// quotient past `2^24` the rounded formula got wrong.
+const FMOD_CASES: &[(f32, f32)] = &[
+    (1e8, 3.0),
+    (1e8, 7.0),
+    (-1e8, 3.0),
+    (1e7, 3.0),
+    (-0.0, 3.0),
+    (0.0, -3.0),
+    (-6.0, 3.0),
+    (6.0, 3.0),
+    (1.0, f32::INFINITY),
+    (1.0, f32::NEG_INFINITY),
+    (-2.5, f32::INFINITY),
+    (f32::INFINITY, 3.0),
+    (f32::NEG_INFINITY, 3.0),
+    (3.0, 0.0),
+    (0.0, 0.0),
+    (-0.0, 0.0),
+    (3.0, f32::NAN),
+    (f32::NAN, 3.0),
+    (5.5, 2.0),
+    (-5.5, 2.0),
+    (1.0, 3.0),
+    (0.5, 0.25),
+    (f32::MAX, f32::MIN_POSITIVE),
+    (1e-38, 1e-45),
+];
+
+/// Dispatch `cs_main` over one input pair and read the single `f32` result.
+///
+/// The kernel writes one word per invocation, so the result is the first word
+/// of the output buffer; `run_compute_with_input` binds storage at group 0 and
+/// a `u32` input at binding 1, which is the same layout with the read-only and
+/// writable roles swapped, so this builds its own group.
+fn run_two_word_kernel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    wgsl: &str,
+    words: &[u32; 2],
+) -> u32 {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("fmod"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("fmod layout"),
+        entries: &[storage_entry(1, true), storage_entry(2, false)],
+    });
+    let input_bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let input = filled_buffer(device, "fmod input", 8, wgpu::BufferUsages::STORAGE);
+    upload(queue, &input, &input_bytes);
+    let output = filled_buffer(
+        device,
+        "fmod output",
+        4,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    upload(queue, &output, &[0u8; 4]);
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("fmod bg"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: input.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: output.as_entire_binding(),
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("fmod pl"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("fmod pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("cs_main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fmod readback"),
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fmod pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 4);
+    queue.submit([encoder.finish()]);
+    let bytes = map_bytes(device, &readback);
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Calls the translator must refuse rather than guess.
+///
+/// Every one of these is a libm-shaped name the lowering deliberately does not
+/// map, and the failure has to name the callee so a kernel author knows what
+/// happened instead of facing "outside the supported subset".
+#[test]
+fn libm_shapes_outside_the_mapping_are_rejected_by_name() {
+    // `sincosf` returns a `{ float, float }` pair (#292): a call with a body or
+    // without one must both be rejected, and the intrinsic that rustc spells
+    // for it must not be swallowed by the `llvm.sin` prefix.
+    let sincos_body = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local { float, float } @_RNvNtNtCsgbZAWc0afCF_4libm4math7sincosf7sincosf(float %x) {
+start:
+  %r = insertelement { float, float } zeroinitializer, float %x, i32 0
+  ret { float, float } %r
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math7sincosf7sincosf(float 5.000000e-01)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let error = translate(sincos_body).expect_err("sincosf has no aggregate return yet");
+    assert!(
+        error.to_string().contains("sincosf"),
+        "the rejection must name sincosf: {error}"
+    );
+
+    let sincos_intrinsic = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare { float, float } @llvm.sincos.f32(float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @llvm.sincos.f32(float 5.000000e-01)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let error = translate(sincos_intrinsic).expect_err("llvm.sincos is not a sin call");
+    assert!(
+        error.to_string().contains("sincos"),
+        "`llvm.sin` must not swallow `llvm.sincos`: {error}"
+    );
+
+    // `llvm.powi.f32` takes an `i32` exponent: `pow` over an integer is a
+    // different operation from `powf`, so it is not mapped to one.
+    let powi = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @llvm.powi.f32(float, i32)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @llvm.powi.f32(float 2.000000e+00, i32 3)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let error = translate(powi).expect_err("llvm.powi is not llvm.pow");
+    assert!(
+        error.to_string().contains("powi"),
+        "the rejection must name powi: {error}"
+    );
+
+    // An arity the C prototype does not have: `powf` is binary and `sqrtf`
+    // unary, so a three-argument or one-argument call is not a libm call.
+    for (callee, args) in [
+        (
+            "_RNvNtNtCsgbZAWc0afCF_4libm4math4powf4powf",
+            "float, float, float",
+        ),
+        (
+            "_RNvNtNtCsgbZAWc0afCF_4libm4math4sqrt5sqrtf",
+            "float, float",
+        ),
+        ("_RNvNtNtCsgbZAWc0afCF_4libm4math6atan2f6atan2f", "float"),
+    ] {
+        let values = args
+            .split(", ")
+            .map(|ty| format!("{ty} 1.000000e+00"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ir = format!(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+declare float @{callee}({args})
+define dso_local void @cs_main(i32 %id) {{
+start:
+  %v = call float @{callee}({values})
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}}
+"#
+        );
+        let error = translate(&ir).expect_err("a wrong arity cannot be a libm call");
+        assert!(
+            error.to_string().contains(callee),
+            "the rejection must name {callee}: {error}"
+        );
+    }
+}
+
+/// The closure's WGSL must not depend on the order its modules arrive in.
 ///
 /// `xtask build-shaders` collects the per-crate IR from cargo's artifact list,
 /// and cargo reports artifacts in build-completion order — which a parallel

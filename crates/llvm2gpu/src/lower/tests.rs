@@ -59,16 +59,24 @@ pub(crate) fn uniform_members(module: &naga::Module, name: &str) -> (Vec<u32>, u
 }
 
 /// Lower `cs_main` with the given uniform-struct tag table.
+///
+/// The module's own definitions are registered, so a call to a bare name the
+/// module defines — `powf` — is a helper call rather than a libm builtin,
+/// exactly as the closure path arranges it.
 pub(crate) fn lower_compute(ir: &str, structs: &[&[u8]]) -> naga::Module {
-    let func = crate::parse::parse_module(ir)
-        .expect("parse")
+    let module = crate::parse::parse_module(ir).expect("parse");
+    let func = module
         .funcs
-        .into_iter()
+        .iter()
         .find(|func| func.name == ornis_gpu_abi::symbols::CS_MAIN)
         .expect("entry");
     let mut lowering = Lowering::new(structs, crate::TextureSampling::SingleSample);
+    lowering.reserve_definitions(&module.funcs);
     lowering
-        .push(&func, ornis_gpu_abi::symbols::CS_WORKGROUP)
+        .add_helpers(&module.funcs, &[func])
+        .expect("lower helpers");
+    lowering
+        .push(func, ornis_gpu_abi::symbols::CS_WORKGROUP)
         .expect("lower");
     lowering.finish()
 }
@@ -116,6 +124,64 @@ pub(crate) fn unary_math_maps_the_sdk_symbols() {
     // The prefix must end at the dot: these are different operations.
     assert_eq!(unary_math("llvm.sincos.f32"), None);
     assert_eq!(binary_math("llvm.powi.f32", 2), None);
+}
+
+/// A bare `powf` the module defines is that function, not the C library.
+///
+/// The name alone cannot tell `libm::powf` from a dependency's
+/// `#[no_mangle] fn powf`, so the module's own definition decides: with one, the
+/// call is a helper call and lowers its body; without one, it is the C function
+/// and becomes the builtin.
+#[test]
+pub(crate) fn a_defined_bare_math_name_lowers_as_a_helper() {
+    // The same call twice: defined, then only declared.
+    let ir = |definition: &str| {
+        format!(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+{definition}
+define dso_local void @cs_main(i32 %id) {{
+start:
+  %v = call float @powf(float 2.000000e+00, float 3.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}}
+"#
+        )
+    };
+    let body = r#"define dso_local float @powf(float %x, float %y) {
+start:
+  %r = fadd float %x, %y
+  ret float %r
+}"#;
+    let defined = lowered_wgsl(&ir(body));
+    assert!(
+        !defined.contains("pow("),
+        "a defined `powf` must lower its own body, not the builtin:\n{defined}"
+    );
+    assert!(
+        defined.contains("fn powf"),
+        "the helper keeps its own name:\n{defined}"
+    );
+
+    let imported = lowered_wgsl(&ir("declare float @powf(float, float)"));
+    assert!(
+        imported.contains("pow("),
+        "an imported `powf` is the builtin:\n{imported}"
+    );
+}
+
+/// Lower `cs_main` from `ir` and print the WGSL.
+fn lowered_wgsl(ir: &str) -> String {
+    let module = lower_compute(ir, &[]);
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .expect("the module validates");
+    naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+        .expect("the module prints")
 }
 
 #[test]

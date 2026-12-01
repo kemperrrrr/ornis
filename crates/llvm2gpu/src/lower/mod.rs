@@ -170,7 +170,14 @@ impl Lowering {
             // A libm math call is lowered to a WGSL builtin at its call site;
             // its software body is dead code and must not be translated (it
             // computes in `f64`, which WGSL does not have).
-            .filter(|func| crate::libm::callee(&func.name).is_none())
+            .filter(|func| {
+                let owner = if self.builders.defined.contains(&func.name) {
+                    crate::libm::Owner::Defined
+                } else {
+                    crate::libm::Owner::Imported
+                };
+                crate::libm::replacement(&func.name, owner).is_none()
+            })
             .collect();
         let mut skipped: Vec<&str> = Vec::new();
         while !pending.is_empty() {
@@ -224,9 +231,10 @@ impl Lowering {
                         || self.builders.helpers.contains_key(callee)
                         || self.builders.diverging.contains(callee)
                         || skipped.contains(&callee.as_str())
-                        // The module may define the libm body, but the call is
-                        // lowered to a builtin and never waits for it.
-                        || crate::libm::callee(callee).is_some()
+                        // The module may define the libm body, but a mangled
+                        // libm call is lowered to a builtin and never waits
+                        // for it.
+                        || crate::libm::replacement(callee, crate::libm::Owner::Defined).is_some()
                 }
                 _ => true,
             })
@@ -364,7 +372,7 @@ fn reachable_helpers(funcs: &[LlvmFunc], roots: &[&LlvmFunc]) -> HashSet<String>
                     && by_name.contains_key(callee.as_str())
                     // A linked libm body is present but replaced by a builtin;
                     // following it would lower code the shader never runs.
-                    && crate::libm::callee(callee).is_none()
+                    && crate::libm::replacement(callee, crate::libm::Owner::Defined).is_none()
                 {
                     stack.push(callee.as_str());
                 }

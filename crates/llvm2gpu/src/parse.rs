@@ -10,12 +10,6 @@
 
 use crate::error::TranslateError;
 
-/// FNV-1a's 64-bit offset basis, for [`LlvmFunc::stable_fingerprint`].
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// FNV-1a's 64-bit prime.
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
 /// One LLVM operation result name without the leading `%`.
 pub(super) type Name = String;
 
@@ -276,19 +270,39 @@ impl LlvmFunc {
     /// Two symbols can normalize to one WGSL name when they differ only in a
     /// disambiguator: two versions of a crate, or two monomorphizations of one
     /// generic in the legacy scheme. The body, not the symbol, is the stable
-    /// difference; its debug text is normalised before hashing so a callee's
-    /// environment hash cannot leak back in. Name collisions on top of equal
-    /// bodies are resolved by the caller with an ordinal.
+    /// difference. The hash walks the parsed definition itself: `Debug` output
+    /// is a formatting detail of `std`, and a toolchain that changed it would
+    /// silently renumber every collision suffix and with it the emitted
+    /// artifacts. Call targets are normalised before they are folded in, so a
+    /// callee's environment hash cannot leak back into the result. Name
+    /// collisions on top of equal bodies are resolved by the caller with an
+    /// ordinal.
     pub(crate) fn stable_fingerprint(&self) -> u64 {
-        let body = format!(
-            "{:?}{:?}{:?}{:?}",
-            self.ret_ty, self.params, self.blocks, self.globals
-        );
-        let normalized = crate::symbol::normalize_environment_hashes(&body);
-        let mut hash = FNV_OFFSET_BASIS;
-        for byte in normalized.bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
+        let mut hash = crate::render::FNV_OFFSET_BASIS;
+        hash = crate::render::fnv_hash_str(hash, crate::render::ty_tag(self.ret_ty));
+        for (ty, name) in &self.params {
+            hash = crate::render::fnv_hash_str(hash, crate::render::ty_tag(*ty));
+            hash = crate::render::fnv_hash_str(hash, name);
+        }
+        hash = crate::render::fnv_hash_u32(hash, self.blocks.len() as u32);
+        for block in &self.blocks {
+            hash = crate::render::fnv_hash_str(hash, &block.label);
+            hash = crate::render::fnv_hash_u32(hash, block.instrs.len() as u32);
+            for instr in &block.instrs {
+                // `Operand::Symbol` and `Call` callees carry the callee's
+                // environment hash; `normalized_render` replaces it so two
+                // builds of one crate fingerprint the same.
+                hash = crate::render::fnv_hash_str(hash, &crate::render::normalized_render(instr));
+            }
+            hash = crate::render::fnv_hash_str(hash, &block.term.label());
+        }
+        hash = crate::render::fnv_hash_u32(hash, self.globals.len() as u32);
+        for global in &self.globals {
+            hash = crate::render::fnv_hash_str(hash, &global.name);
+            hash = crate::render::fnv_hash_u32(hash, global.bytes.len() as u32);
+            for byte in &global.bytes {
+                hash = crate::render::fnv_hash_byte(hash, *byte);
+            }
         }
         hash
     }
