@@ -7574,7 +7574,10 @@ start:
 /// both positions where an aggregate can appear.
 #[test]
 fn non_pair_structs_are_rejected_in_ret_and_call() {
-    let ret = r#"
+    let cases = [
+        (
+            "ret",
+            r#"
 define dso_local { float, float } @pair(float %x) {
 start:
   ret { float, i32 } undef
@@ -7584,24 +7587,29 @@ start:
   %p = call { float, float } @pair(float 1.000000e+00)
   ret float 0.000000e+00
 }
-"#;
-    let message = translate(ret)
-        .expect_err("a mixed struct is not the carried pair")
-        .to_string();
-    assert!(message.contains("only `{ float, float }`"), "{message}");
-
-    let call = r#"
+"#,
+        ),
+        (
+            "call",
+            r#"
 declare { float, float } @pair(float)
 define dso_local float @cs_main(i32 %id) {
 start:
   %p = call { float, i32 } @pair(float 1.000000e+00)
   ret float 0.000000e+00
 }
-"#;
-    let message = translate(call)
-        .expect_err("a mixed struct in a call is not the carried pair")
-        .to_string();
-    assert!(message.contains("only `{ float, float }`"), "{message}");
+"#,
+        ),
+    ];
+    for (position, ir) in cases {
+        let message = translate(ir)
+            .expect_err("a mixed struct is not the carried pair")
+            .to_string();
+        assert!(
+            message.contains("only `{ float, float }`"),
+            "{position}: {message}"
+        );
+    }
 }
 
 /// An entry cannot return the pair: the error names the entry and the required

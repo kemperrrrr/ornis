@@ -278,7 +278,8 @@ impl Lowering {
     ///
     /// [`TranslateError::Unsupported`] for an entry shape outside the subset
     /// (an unknown name, a raster entry with parameters, a compute entry that
-    /// is neither `(i32)` nor `()`), and whatever the body lowers to.
+    /// is neither `(i32)` nor `()`, or a literal aggregate result), and whatever
+    /// the body lowers to.
     pub(crate) fn push(
         &mut self,
         func: &LlvmFunc,
@@ -290,6 +291,14 @@ impl Lowering {
         // the message: an entry name without a stage prefix is the mistake
         // that reaching for `ret void` sends the reader away from.
         crate::site::enter_function(&func.name);
+        if func.ret_ty == crate::parse::Ty::FloatPair {
+            return Err(TranslateError::UnsupportedType(format!(
+                "for {}: entry `{}` returns a literal aggregate `{{ float, float }}`; an entry result \
+                 must be `float` or `void` — return the two floats separately",
+                crate::site::describe(),
+                func.name
+            )));
+        }
         let stage = entry_stage(func)?;
         self.lower_entry(func, stage, workgroup)
     }
