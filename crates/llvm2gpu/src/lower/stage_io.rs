@@ -195,7 +195,8 @@ pub(crate) struct StageArguments {
 ///
 /// A compute entry takes nothing or one `i32` (its invocation id) and may
 /// return `f32`; a raster entry is `void` with no parameters, because its
-/// builtins and interface come from the stage-IO imports.
+/// builtins and interface come from the stage-IO imports. A literal aggregate
+/// is not an entry result: the entry must return its two floats separately.
 pub(crate) fn entry_stage(func: &LlvmFunc) -> Result<Stage, TranslateError> {
     // The stage comes from the *Rust* name, not the exported symbol: the export
     // is a link-time attribute, while `#[gpu_entry]` names the symbol after the
@@ -209,6 +210,14 @@ pub(crate) fn entry_stage(func: &LlvmFunc) -> Result<Stage, TranslateError> {
             Stage::PREFIX_LIST
         )));
     };
+    if func.ret_ty == Ty::FloatPair {
+        return Err(TranslateError::UnsupportedType(format!(
+            "for {}: entry `{}` returns a literal aggregate `{{ float, float }}`; an entry result \
+             must be `float` or `void` — return the two floats separately",
+            crate::site::describe(),
+            func.name
+        )));
+    }
     let shape_ok = match stage {
         Stage::Compute => matches!(
             (func.ret_ty, func.params.as_slice()),

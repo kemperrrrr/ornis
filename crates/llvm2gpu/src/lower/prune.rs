@@ -7,10 +7,10 @@
 /// Keep only the functions an entry point can reach.
 ///
 /// A Naga module has no function removal API, so the arena is rebuilt in its
-/// original order and every `CallResult` is remapped. Unreachable functions are
-/// exactly the helpers of an entry whose lowering was rolled back.
+/// original order and every call reference — value and void, in helpers and in
+/// entry bodies — is remapped. Unreachable functions are exactly the helpers of
+/// an entry whose lowering was rolled back.
 // qual:allow(iosp) reason: "reachability starts at the entry functions, then walks the arena to decide which helpers survive"
-// qual:allow(complexity, error_handling) reason: "the remap expect documents an invariant of that walk, not an input error"
 pub(super) fn prune_unreachable_functions(module: &mut naga::Module) {
     let count = module.functions.len();
     if count == 0 {
@@ -42,14 +42,64 @@ pub(super) fn prune_unreachable_functions(module: &mut naga::Module) {
         }
     }
     for (_, function) in functions.iter_mut() {
-        for (_, expression) in function.expressions.iter_mut() {
-            if let naga::Expression::CallResult(callee) = expression {
-                *callee =
-                    mapping[callee.index()].expect("a reachable caller's callee is reachable");
-            }
-        }
+        remap_function(function, &mapping);
+    }
+    for entry in &mut module.entry_points {
+        remap_function(&mut entry.function, &mapping);
     }
     module.functions = functions;
+}
+
+/// Rewrite every call in one function after the arena has moved.
+///
+/// A value call has both a `CallResult` expression and a `Statement::Call`;
+/// a void call has only the statement. Entries live outside `module.functions`,
+/// so they need the same walk as helpers.
+// qual:allow(iosp) reason: "the pass is two arena walks and a remap call; the remapping is the logic"
+fn remap_function(function: &mut naga::Function, mapping: &[Option<naga::Handle<naga::Function>>]) {
+    for (_, expression) in function.expressions.iter_mut() {
+        if let naga::Expression::CallResult(callee) = expression {
+            *callee = remapped(*callee, mapping);
+        }
+    }
+    remap_block_calls(&mut function.body, mapping);
+}
+
+/// Rewrite the `Statement::Call` in `block` and every block nested in it.
+// qual:allow(iosp) reason: "one recursive statement walk rewrites every call site in nested blocks, ifs, switches and loops"
+fn remap_block_calls(block: &mut naga::Block, mapping: &[Option<naga::Handle<naga::Function>>]) {
+    for statement in block.iter_mut() {
+        match statement {
+            naga::Statement::Call { function, .. } => {
+                *function = remapped(*function, mapping);
+            }
+            naga::Statement::Block(block) => remap_block_calls(block, mapping),
+            naga::Statement::If { accept, reject, .. } => {
+                remap_block_calls(accept, mapping);
+                remap_block_calls(reject, mapping);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases {
+                    remap_block_calls(&mut case.body, mapping);
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                remap_block_calls(body, mapping);
+                remap_block_calls(continuing, mapping);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The new handle for a callee that the reachability walk kept.
+fn remapped(
+    callee: naga::Handle<naga::Function>,
+    mapping: &[Option<naga::Handle<naga::Function>>],
+) -> naga::Handle<naga::Function> {
+    mapping[callee.index()].expect("a reachable caller's callee is reachable")
 }
 
 /// Push every callee handle in `function`'s body.

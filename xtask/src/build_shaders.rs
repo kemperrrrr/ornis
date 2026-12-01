@@ -164,7 +164,10 @@ fn build(root: &Path, args: &Args) -> Result<(), String> {
     // A module can carry several entries; one outside the subset is reported
     // here rather than hiding the ones beside it. By default that is an error:
     // a partial module must be an explicit decision, never a silent success.
-    report_skipped(args, &translated.failures)?;
+    let summary = std::env::var_os("GITHUB_STEP_SUMMARY")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    report_skipped(args, &translated.failures, summary.as_deref())?;
 
     let out = resolve(root, &args.out);
     std::fs::create_dir_all(&out).map_err(|error| io_error("create", &out, &error))?;
@@ -209,7 +212,11 @@ fn build(root: &Path, args: &Args) -> Result<(), String> {
 /// The final `::error` and the job-summary line are for CI: a warning buried
 /// in a long `quality` log used to leave the missing stage invisible while the
 /// command still exited zero.
-fn report_skipped(args: &Args, failures: &[ornis_llvm2gpu::EntryFailure]) -> Result<(), String> {
+fn report_skipped(
+    args: &Args,
+    failures: &[ornis_llvm2gpu::EntryFailure],
+    summary: Option<&Path>,
+) -> Result<(), String> {
     if failures.is_empty() {
         return Ok(());
     }
@@ -234,7 +241,7 @@ fn report_skipped(args: &Args, failures: &[ornis_llvm2gpu::EntryFailure]) -> Res
     // A GitHub Actions annotation has to stay on one line; names and the flag
     // are enough, while the per-entry reason was printed above.
     eprintln!("::error title=build-shaders::{message}");
-    append_job_summary(&format!("build-shaders: {message}"));
+    append_job_summary(summary, &format!("build-shaders: {message}"));
     Err(message)
 }
 
@@ -247,21 +254,20 @@ fn skipped_names(failures: &[ornis_llvm2gpu::EntryFailure]) -> String {
         .join(", ")
 }
 
-/// Add `line` to `GITHUB_STEP_SUMMARY`, if the variable is set.
+/// Add `line` to the caller-supplied job-summary `path`, if there is one.
 ///
-/// Failing to write the summary must not mask the translation error, so an I/O
-/// error here is only a warning.
-fn append_job_summary(line: &str) {
-    let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") else {
+/// Resolving `GITHUB_STEP_SUMMARY` in [`build`] keeps this append out of unit
+/// tests, where the variable names the real CI job summary. Failing to write
+/// the summary must not mask the translation error, so an I/O error here is
+/// only a warning.
+fn append_job_summary(path: Option<&Path>, line: &str) {
+    let Some(path) = path else {
         return;
     };
-    if path.is_empty() {
-        return;
-    }
     let result = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
         .and_then(|mut file| writeln!(file, "{line}"));
     if let Err(error) = result {
         eprintln!("xtask build-shaders: warning: cannot append to GITHUB_STEP_SUMMARY: {error}");
@@ -932,17 +938,34 @@ mod tests {
     fn skipped_entries_fail_by_default() {
         let args = parse(&[]).expect("defaults");
         let failures = [skipped("fs_main")];
-        let message = report_skipped(&args, &failures).expect_err("partial module is an error");
+        let dir = std::env::temp_dir().join(format!(
+            "ornis-build-shaders-summary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let summary = dir.join("summary.md");
+        let message = report_skipped(&args, &failures, Some(&summary))
+            .expect_err("partial module is an error");
         assert!(message.contains("fs_main"), "{message}");
         assert!(message.contains("--allow-skipped-entries"), "{message}");
         assert_eq!(skipped_names(&failures), "fs_main");
+        let written = std::fs::read_to_string(&summary).expect("summary file");
+        assert!(
+            written.contains("build-shaders: skipped entries: fs_main"),
+            "{written}"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
     fn allow_flag_accepts_a_partial_module() {
         let args = parse(&["--allow-skipped-entries".to_string()]).expect("flag");
         assert!(args.allow_skipped_entries);
-        report_skipped(&args, &[skipped("fs_main")]).expect("explicit partial module");
+        report_skipped(&args, &[skipped("fs_main")], None).expect("explicit partial module");
         assert!(!parse(&[]).expect("defaults").allow_skipped_entries);
     }
 
