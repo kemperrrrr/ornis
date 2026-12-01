@@ -1235,13 +1235,34 @@ fn parse_phi(rhs: &str, ty: Ty) -> Result<Vec<(Operand, String)>, TranslateError
     Ok(out)
 }
 
+/// Tail-position markers LLVM prints before `call`.
+///
+/// They qualify the call's position, not its meaning, and the subset has no
+/// tail calls to distinguish.
+const CALL_MARKERS: [&str; 3] = ["tail", "musttail", "notail"];
+
+/// Drop the tail-position markers LLVM prints before `call`.
+///
+/// The marker is erased so the call is judged by its own form. Without this,
+/// a marked spelling would fall through to the generic subset rejection and
+/// lose the named error for the call it holds.
+fn strip_call_markers(line: &str) -> &str {
+    let mut rest = line.trim();
+    while let Some((first, tail)) = rest.split_once(' ')
+        && CALL_MARKERS.contains(&first)
+    {
+        rest = tail.trim_start();
+    }
+    rest
+}
+
 /// Parse one instruction line.
 ///
 /// `line` has already been through [`strip_default_address_spaces`] by the
 /// body loop.
 fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
     // `call void @name(...)` without assignment.
-    let stripped = line.strip_prefix("tail ").unwrap_or(line).trim();
+    let stripped = strip_call_markers(line);
     if stripped.starts_with("call ") {
         return Ok(Some(parse_call_void(stripped)?));
     }
@@ -1250,9 +1271,7 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         return parse_void_line(stripped);
     };
     let dst = lhs.trim().trim_start_matches('%').to_string();
-    let rhs = rhs.trim();
-    // Strip `tail` marker.
-    let rhs = rhs.strip_prefix("tail ").unwrap_or(rhs).trim();
+    let rhs = strip_call_markers(rhs);
     if rhs.starts_with("call ") {
         let (ty, callee, args) = parse_call(rhs)?;
         let ty = ty.ok_or_else(|| TranslateError::Parse("void call with a result".to_string()))?;
@@ -2098,5 +2117,50 @@ mod tests {
             func.blocks[0].term,
             Terminator::Ret(Some(Operand::Local("p".to_string())))
         );
+    }
+
+    /// A discarded `void` call keeps its arguments whatever marker precedes it,
+    /// because the marker qualifies the call's position and not its shape.
+    #[test]
+    fn a_tail_marker_is_dropped_before_a_discarded_call() {
+        for line in [
+            "call void @f()",
+            "tail call void @f()",
+            "musttail call void @f()",
+            "notail call void @f()",
+        ] {
+            assert_eq!(
+                body_instr(line),
+                Instr::CallVoid {
+                    callee: "f".to_string(),
+                    args: Vec::new(),
+                },
+                "{line}"
+            );
+        }
+    }
+
+    /// A discarded `ptr` result is rejected by name at the parse step, so it
+    /// never becomes an untyped `CallVoid` that lowering cannot check.
+    #[test]
+    fn a_discarded_pointer_call_is_rejected_at_the_parse_step() {
+        for line in [
+            "call ptr @f()",
+            "tail call ptr @f()",
+            "musttail call ptr @f()",
+            "notail call ptr @f()",
+        ] {
+            let body = vec![
+                "start:".to_string(),
+                line.to_string(),
+                "ret void".to_string(),
+            ];
+            let error = parse_body("f", Ty::Void, &[], &body, &[]).expect_err(line);
+            let message = error.to_string();
+            assert!(
+                message.contains("call to `f` returns a pointer"),
+                "{line}: {message}"
+            );
+        }
     }
 }

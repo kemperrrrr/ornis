@@ -1702,6 +1702,37 @@ start:
     assert!(!translated.compute_spirv.is_empty());
 }
 
+/// A `define` header may spell the default address space on a pointer
+/// parameter, exactly like the instructions in its body.
+#[test]
+fn addrspace_zero_is_stripped_from_a_define_header() {
+    let ir = r#"
+define internal float @first(ptr addrspace(0) %p) {
+start:
+  %at = getelementptr float, ptr %p, i32 0
+  %value = load float, ptr %at, align 4
+  ret float %value
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  store float 1.000000e+00, ptr %buf, align 4
+  %v = call float @first(ptr %buf)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from a define header");
+    assert!(!translated.wgsl.contains("fn first"), "{}", translated.wgsl);
+    assert!(
+        translated.wgsl.contains("storage_0_0_"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
 /// A call argument may spell the default address space on its pointer type.
 #[test]
 fn addrspace_zero_is_stripped_from_a_call_argument() {
@@ -4495,6 +4526,39 @@ declare ptr @f()
 define dso_local void @cs_main(i32 %id) {
 start:
   call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result behind a tail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  tail call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result behind a musttail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  musttail call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result behind a notail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  notail call ptr @f()
   ret void
 }
 "#,
