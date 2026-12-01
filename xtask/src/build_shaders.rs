@@ -980,12 +980,12 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
+        let _guard = TempDir(dir.clone());
         let spv = dir.join("cs_main.spv");
         std::fs::write(&spv, [0u8; 4]).expect("stale spv");
         remove_stale(&spv).expect("remove stale");
         assert!(!spv.exists(), "the stale SPIR-V must be gone");
         remove_stale(&spv).expect("missing is already clean");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
