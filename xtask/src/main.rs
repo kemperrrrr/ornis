@@ -54,9 +54,10 @@ fn usage(code: i32) -> ! {
          with the remote editor at http://127.0.0.1:3420\n      \
          --skip-wasm    reuse the existing editor-v2/pkg build\n      \
           --editor-dir   editor frontend directory (default: <workspace>/editor-v2)\n  \
-           build-shaders [--package ornis-gpu-shaders] [--entry cs_main]\n                         [--opt 1] [--out target/shaders]\n                         [--artifact <wgsl>] [--check]\n      \
+           build-shaders [--package ornis-gpu-shaders] [--entry cs_main]\n                         [--opt 1] [--out target/shaders]\n                         [--artifact <wgsl>] [--check]\n                         [--allow-skipped-entries]\n      \
           Compile a no_std shader crate with cargo, translate its LLVM IR\n      \
-          to WGSL/SPIR-V, and write/check the checked-in renderer artifact\n  \
+          to WGSL/SPIR-V, and write/check the checked-in renderer artifact.\n      \
+          A skipped entry fails the build unless --allow-skipped-entries is set.\n  \
            e2e [--port 3420] [--out <dir>]\n      \
           Manual live-pixel e2e for the WASM viewport (honest SKIP\n      \
           without a browser/WebGPU adapter; see docs/WASM_PIXEL_E2E.md)\n  \

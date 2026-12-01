@@ -7075,6 +7075,47 @@ start:
     );
 }
 
+/// Asymmetric pair arithmetic: swapping the two struct fields changes the
+/// result, so a mis-ordered `insertvalue`/`extractvalue` cannot pass.
+const PAIR_GPU_RS: &str = r#"
+#![no_std]
+#![no_main]
+use core::panic::PanicInfo;
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! { core::arch::wasm32::unreachable() }
+#[inline(never)]
+fn pair(x: f32) -> (f32, f32) {
+    (x + 1.0, x + 2.0)
+}
+#[no_mangle]
+pub extern "C" fn cs_main(id: u32) -> f32 {
+    let (a, b) = pair(id as f32);
+    a - 2.0 * b
+}
+"#;
+
+/// Run the asymmetric pair on the GPU and compare every lane with the CPU.
+#[test]
+fn aggregate_pair_fields_keep_their_order_on_gpu() {
+    let Some((translated, outputs)) = gpu_run(PAIR_GPU_RS) else {
+        return;
+    };
+    assert!(
+        translated.wgsl.contains("FloatPair"),
+        "the pair struct is missing from:\n{}",
+        translated.wgsl
+    );
+    assert!(translated.failures.is_empty(), "{:?}", translated.failures);
+    for (id, actual) in outputs.iter().enumerate() {
+        let x = id as f32;
+        let expected = (x + 1.0) - 2.0 * (x + 2.0);
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "id {id}: gpu {actual}, cpu {expected}"
+        );
+    }
+}
+
 /// A helper may return a literal `{ float, float }` and the caller may read
 /// its members back: the shape `libm::sincosf`/`modff` produce.
 #[test]
@@ -7094,7 +7135,8 @@ start:
   %p = call { float, float } @pair(float %x)
   %a = extractvalue { float, float } %p, 0
   %b = extractvalue { float, float } %p, 1
-  %sum = fadd float %a, %b
+  %scaled = fmul float %b, 2.000000e+00
+  %sum = fsub float %a, %scaled
   ret float %sum
 }
 "#;
@@ -7134,7 +7176,8 @@ start:
   %p = call { float, float } @split(float %x)
   %a = extractvalue { float, float } %p, 0
   %b = extractvalue { float, float } %p, 1
-  %sum = fadd float %a, %b
+  %scaled = fmul float %b, 2.000000e+00
+  %sum = fsub float %a, %scaled
   ret float %sum
 }
 "#;
@@ -7171,7 +7214,11 @@ start:
         first.wgsl, second.wgsl,
         "a crate hash must not move the emitted WGSL"
     );
-    assert!(first.wgsl.contains("_RNv6kernel5twice"), "{}", first.wgsl);
+    assert!(
+        first.wgsl.contains("_RNvCs_6kernel5twice"),
+        "{}",
+        first.wgsl
+    );
     assert!(!first.wgsl.contains("Csaaaaaaaa"), "{}", first.wgsl);
     assert!(!second.wgsl.contains("Csbbbbbbbb"), "{}", second.wgsl);
 }
@@ -7258,4 +7305,131 @@ declare void @fragment_store_f32x4(float, float, float, float)
         message.contains("double") || message.contains("f64"),
         "{message}"
     );
+
+    let err = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "fs_main",
+        ornis_llvm2gpu::TextureSampling::SingleSample,
+    )
+    .expect_err("selecting the lowering failure reports it");
+    let message = err.to_string();
+    assert!(message.contains("fs_main"), "{message}");
+    assert!(message.contains("sincosf"), "{message}");
+}
+
+/// A literal aggregate in a helper signature fails before entry isolation can
+/// hide it, and the message says which parameter is outside the subset.
+#[test]
+fn an_aggregate_helper_parameter_names_the_parameter() {
+    let ir = r#"
+define dso_local { float, float } @pair(float %x) {
+start:
+  %a = insertvalue { float, float } undef, float %x, 0
+  %b = insertvalue { float, float } %a, float %x, 1
+  ret { float, float } %b
+}
+define dso_local float @take_pair({ float, float } %p) {
+start:
+  %a = extractvalue { float, float } %p, 0
+  ret float %a
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %p = call { float, float } @pair(float %x)
+  %v = call float @take_pair({ float, float } %p)
+  ret float %v
+}
+"#;
+    let message = translate(ir)
+        .expect_err("an aggregate parameter is outside the subset")
+        .to_string();
+    assert!(message.contains("take_pair"), "{message}");
+    assert!(message.contains("parameter"), "{message}");
+    assert!(message.contains("aggregate"), "{message}");
+}
+
+/// Aggregate `phi` and `select` are rejected by name, not by the struct-type
+/// parser's unterminated-type error.
+#[test]
+fn aggregate_phi_and_select_are_named() {
+    let phi = r#"
+define dso_local float @cs_main(i32 %id) {
+entry:
+  br label %merge
+merge:
+  %p = phi { float, float } [ undef, %entry ]
+  ret float 0.000000e+00
+}
+"#;
+    let message = translate(phi)
+        .expect_err("aggregate phi is outside the subset")
+        .to_string();
+    assert!(message.contains("aggregate phi"), "{message}");
+
+    let select = r#"
+define dso_local float @cs_main(i32 %id) {
+entry:
+  %p = select i1 true, { float, float } undef, { float, float } undef
+  ret float 0.000000e+00
+}
+"#;
+    let message = translate(select)
+        .expect_err("aggregate select is outside the subset")
+        .to_string();
+    assert!(message.contains("aggregate select"), "{message}");
+}
+
+/// The edges of the one aggregate the subset carries: a bad member index, a
+/// composite index, a nested struct and an aggregate poison all fail with a
+/// message that names the rule.
+#[test]
+fn aggregate_edge_cases_are_rejected() {
+    let with_body = |body: &str| {
+        format!(
+            r#"define dso_local {{float, float}} @pair(float %x) {{
+start:
+  %a = insertvalue {{ float, float }} undef, float %x, 0
+  %b = insertvalue {{ float, float }} %a, float %x, 1
+  ret {{ float, float }} %b
+}}
+define dso_local float @cs_main(i32 %id) {{
+start:
+  %x = uitofp i32 %id to float
+  %p = call {{ float, float }} @pair(float %x)
+{body}
+  ret float 0.000000e+00
+}}
+"#
+        )
+    };
+    let index = with_body("  %x = extractvalue { float, float } %p, 2");
+    let message = translate(&index)
+        .expect_err("a two-field struct has no member 2")
+        .to_string();
+    assert!(message.contains("no member 2"), "{message}");
+
+    let composite = with_body("  %x = extractvalue { float, float } %p, 0, 1");
+    let message = translate(&composite)
+        .expect_err("a composite index is not one member")
+        .to_string();
+    assert!(message.contains("extractvalue takes"), "{message}");
+
+    let nested = with_body("  %x = extractvalue { { float, float }, float } %p, 0");
+    let message = translate(&nested)
+        .expect_err("a nested struct is outside the subset")
+        .to_string();
+    assert!(message.contains("only `{ float, float }`"), "{message}");
+
+    let poison = r#"
+define dso_local { float, float } @cs_main(i32 %id) {
+start:
+  ret { float, float } poison
+}
+"#;
+    let message = translate(poison)
+        .expect_err("an aggregate poison has no scalar zero")
+        .to_string();
+    assert!(message.contains("aggregate"), "{message}");
+    assert!(message.contains("poison"), "{message}");
 }

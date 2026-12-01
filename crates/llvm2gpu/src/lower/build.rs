@@ -96,9 +96,9 @@ impl Builders {
             let ty = match ty {
                 Ty::Float => scalar(&mut self.module, naga::ScalarKind::Float),
                 Ty::I32 | Ty::I8 => scalar(&mut self.module, naga::ScalarKind::Uint),
-                // `i1` is a helper parameter (#291). Anything else has to
-                // choose an ABI when a new `Ty` variant appears.
+                // `i1` is a helper parameter (#291). A pair is not an ABI value.
                 Ty::I1 => scalar(&mut self.module, naga::ScalarKind::Bool),
+                Ty::FloatPair => return Err(aggregate_parameter(&func.name, name)),
                 Ty::Ptr | Ty::Void => return Err(TranslateError::unsupported()),
             };
             function.arguments.push(naga::FunctionArgument {
@@ -183,4 +183,12 @@ impl Builders {
             .map(|global| (global.name.clone(), global.bytes.clone()))
             .collect();
     }
+}
+
+/// The named rejection of a literal-pair helper parameter.
+fn aggregate_parameter(func: &str, name: &str) -> TranslateError {
+    TranslateError::UnsupportedType(format!(
+        "{}: helper `{func}` parameter `{name}` is a literal aggregate `{{ float, float }}`; aggregate parameters are outside the subset, pass the two floats separately",
+        crate::site::describe()
+    ))
 }

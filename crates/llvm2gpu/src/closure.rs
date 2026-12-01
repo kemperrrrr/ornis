@@ -213,11 +213,24 @@ pub(crate) fn translate(
     lowering.reserve_barriers(&module);
     lowering.add_helpers(&module, &funcs)?;
     let (translated, rejected) = lower_entries(&mut lowering, &funcs, &closure.meta, workgroup);
-    failures.extend(rejected);
+    // An all-entry run reports each failure as an `EntryFailure`, whose Display
+    // already names the entry. A selected entry returns the error itself, so
+    // wrap it here to keep that caller-facing message explicit.
+    failures.extend(if only.is_some() {
+        rejected
+            .into_iter()
+            .map(|failure| EntryFailure {
+                error: entry_rejected(&failure.entry, failure.error),
+                entry: failure.entry,
+            })
+            .collect()
+    } else {
+        rejected
+    });
     if translated == 0 {
         return Err(first_failure(failures));
     }
-    let mut emitted = emit::emit(&lowering.finish())?;
+    let mut emitted = emit::emit(lowering.finish())?;
     emitted.failures = failures;
     Ok(emitted)
 }

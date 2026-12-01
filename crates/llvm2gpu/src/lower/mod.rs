@@ -308,8 +308,14 @@ impl Lowering {
     }
 
     /// The finished module, with every entry point pushed so far.
+    ///
+    /// Helpers are lowered before entries because an entry's call sites need
+    /// them, so a helper reached only by an entry that later failed is still in
+    /// the module. Drop those before validation and printing.
     pub(crate) fn finish(self) -> naga::Module {
-        self.builders.module
+        let mut module = self.builders.module;
+        prune::prune_unreachable_functions(&mut module);
+        module
     }
 }
 
@@ -340,6 +346,7 @@ mod lowerer;
 mod memory;
 mod memory_ops;
 mod pow;
+mod prune;
 mod stage;
 mod stage_io;
 mod stage_out;

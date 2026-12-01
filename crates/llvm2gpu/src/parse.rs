@@ -1420,6 +1420,24 @@ fn strip_call_markers(line: &str) -> &str {
 ///
 /// `line` has already been through [`strip_default_address_spaces`] by the
 /// body loop.
+
+/// Reject a literal-aggregate `phi`/`select` by name.
+///
+/// Without this, `phi { float, float } …` falls into `split_type_prefix` and
+/// reports an unterminated struct type, which names neither the instruction nor
+/// the aggregate rule. Aggregates travel through returns, calls,
+/// `extractvalue` and `insertvalue`; choosing between two aggregates would
+/// need a Naga struct select the lowerer does not have.
+fn reject_aggregate_type(tokens: &[String], opcode: &str) -> Result<(), TranslateError> {
+    if tokens.iter().any(|token| token.starts_with('{')) {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: literal aggregate `{{ float, float }}` is carried through returns, calls, extractvalue and insertvalue only; aggregate {opcode} is outside the subset",
+            crate::site::describe()
+        )));
+    }
+    Ok(())
+}
+
 fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
     // `call void @name(...)` without assignment.
     let stripped = strip_call_markers(line);
@@ -1451,6 +1469,7 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         "getelementptr" => Ok(Some(parse_gep(&dst, rhs)?)),
         "load" => Ok(Some(parse_load(&dst, rhs)?)),
         "phi" => {
+            reject_aggregate_type(&tokens, "phi")?;
             let ty = parse_ty(&tokens[1])?;
             // `parse_phi` expects the tail after `phi <type>`.
             let tail = rhs.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
@@ -1572,6 +1591,7 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         }
         "select" => {
             // `select i1 %c, float %a, float %b`
+            reject_aggregate_type(&tokens, "select")?;
             let value_ty = parse_ty(&tokens[3])?;
             let c = parse_operand(tokens[2].trim_end_matches(','))?;
             let a = parse_typed_operand(tokens[4].trim_end_matches(','), value_ty)?;

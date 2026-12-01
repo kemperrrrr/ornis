@@ -11,12 +11,23 @@ pub struct Translated {
     /// none, or has several.
     pub compute_spirv: Vec<u32>,
     /// Entry point names in the module, in the order the IR declared them.
+    ///
+    /// These are the stable names after crate-disambiguator normalization, so
+    /// they are exactly the names WGSL and SPIR-V use.
     pub entries: Vec<String>,
     /// Entries that could not be translated, one record per function.
     ///
     /// A module with several entries translates the ones outside the failing
-    /// subset and names the rest here. Translation only fails outright when no
-    /// entry survives; that error is the first record below, unchanged.
+    /// subset and names the rest here. A non-empty vector still returns
+    /// `Ok`: callers that need a complete pipeline must treat it as a failure
+    /// and show which entry was skipped. `xtask build-shaders` does that by
+    /// default and only accepts a partial module with
+    /// `--allow-skipped-entries`.
+    ///
+    /// Translation returns `Err` instead when no entry survives; that error is
+    /// the first record, unchanged. Naga validation runs once for the assembled
+    /// module, so a validation error names the surviving entries but is not
+    /// split per entry the way lowering failures are.
     pub failures: Vec<EntryFailure>,
 }
 
@@ -63,11 +74,10 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
 /// The SPIR-V is the same module the WGSL is printed from, so it covers every
 /// stage the module declares — compute, vertex and fragment alike. It used to
 /// be compute-only, back when the subset was one scalar kernel.
-pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> {
-    // Function names are already normalised while the module is built. This
-    // pass rewrites constants and globals with the same `stable_name` rule.
-    // Entry names are read after it, so `Translated::entries` matches the WGSL.
-    let mut module = module.clone();
+pub(super) fn emit(mut module: naga::Module) -> Result<Translated, TranslateError> {
+    // Normalize in place with the shared `stable_name` before the module is
+    // validated or printed. The caller reports the same names, so
+    // `Translated::entries` matches the WGSL and SPIR-V.
     crate::symbol::stable_module(&mut module);
     let entries: Vec<String> = module
         .entry_points
@@ -77,15 +87,15 @@ pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> 
     let info =
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&module))
             .validate(&module)
-            .map_err(|err| TranslateError::Naga(naga_chain(&err)))?;
+            .map_err(|err| entry_context(&entries, naga_chain(&err)))?;
     let wgsl =
         naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|err| TranslateError::Naga(err.to_string()))?;
+            .map_err(|err| entry_context(&entries, err.to_string()))?;
     let parsed = naga::front::wgsl::parse_str(&wgsl)
-        .map_err(|err| TranslateError::Naga(err.emit_to_string(&wgsl)))?;
+        .map_err(|err| entry_context(&entries, err.emit_to_string(&wgsl)))?;
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&parsed))
         .validate(&parsed)
-        .map_err(|err| TranslateError::Naga(naga_chain(&err)))?;
+        .map_err(|err| entry_context(&entries, naga_chain(&err)))?;
     // SPIR-V names one entry point, and `xtask` builds one artifact per
     // compute entry; a module with several compute entries therefore reports
     // no single word list instead of an arbitrary one.
@@ -98,7 +108,8 @@ pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> 
         compute_entries.clone().next(),
     ) {
         (1, Some(entry)) => {
-            let words = spirv(&module, &info, &entry.name)?;
+            let words = spirv(&module, &info, &entry.name)
+                .map_err(|err| entry_context(&entries, err.to_string()))?;
             // Naga's SPIR-V parser rejects the atomic workgroup initializer
             // that Native mode emits, so this round-trip stops at WGSL.
             if !workgroup_has_atomic(&module) {
@@ -114,6 +125,20 @@ pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> 
         entries,
         failures: Vec::new(),
     })
+}
+
+/// Name the entry points a Naga error is about.
+///
+/// Validation covers the whole module, and its errors otherwise say only
+/// "Entry point ..." or an expression handle. The entry names here are the
+/// stable ones, so the message matches what the user sees in WGSL.
+fn entry_context(entries: &[String], message: String) -> TranslateError {
+    let scope = if entries.is_empty() {
+        "module".to_string()
+    } else {
+        format!("entry {}", entries.join("+"))
+    };
+    TranslateError::Naga(format!("{scope}: {message}"))
 }
 
 fn spirv(

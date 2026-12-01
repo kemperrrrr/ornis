@@ -149,10 +149,11 @@ pub fn evaluate(x: f32, y: f32, z: f32, phase: f32, weight: f32, terms: u32) -> 
     // Third-party `no_std` crate: a bit-twiddling floor and a sign transfer.
     let floored = libm::floorf(waved * FLOOR_SCALE + FLOOR_BIAS);
     let signed = libm::copysignf(bump, z - SIGN_PIVOT);
-    // `modff`'s pair reassembles to the same magnitude through a real aggregate
-    // return, so the linked call carries `{ float, float }` across a function.
+    // `modff`'s pair crosses a real aggregate return, so the linked call carries
+    // `{ float, float }` across a function. Scale one member and subtract the
+    // other: swapping the fields changes the host oracle, not just the GPU.
     let (fraction, integral) = split_pair(z);
-    let magnitude = libm::fabsf(integral) + libm::fabsf(fraction);
+    let magnitude = integral * 2.0 - fraction;
     // A real loop in the workspace crate: `terms` is a uniform, so the trip
     // count is unknown at compile time and the loop survives into the WGSL.
     let sum = ornis_gpu_wave::weighted_sum(weight, terms);
