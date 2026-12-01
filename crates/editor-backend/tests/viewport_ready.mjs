@@ -1,19 +1,20 @@
 // Ornis editor-v2 — executable check of the viewport readiness queue.
 //
 // Runs the real `editor-v2/viewport.js` in Node against a stub wasm package
-// and a minimal DOM, so the onReady queue, the effective-step repaint and the
-// subscriber error isolation are exercised instead of grepped for. The label
-// renderer is extracted from the real `live.js` and executed, not copied.
-// Node builtins only — no npm dependencies. Driven by
+// and a minimal DOM, so the onReady queue, the boot repaint and the subscriber
+// error isolation are exercised instead of grepped for. The effective-step
+// *label* is Dioxus now (`format_effective_label`, crates/editor-web
+// src/editor/toolbar.rs) and is covered by Rust unit tests; this harness owns
+// the glue: the null read-back contract, the boot mirror re-apply and the
+// ready-subscriber queue. Node builtins only — no npm dependencies. Driven by
 // `editor_v2_viewport_ready_runs_in_node` (crates/editor-backend/src/remote.rs).
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const editorDir = fileURLToPath(new URL('../../../editor-v2/', import.meta.url));
-const liveSource = readFileSync(join(editorDir, 'live.js'), 'utf8');
 
 // The stub mirrors crates/editor/src/snap.rs: the step is coerced to a divisor
 // of 360° and the coarse end is clamped to a half-turn. `undefined` for an
@@ -131,40 +132,6 @@ async function sandbox(failInit) {
     return { dir, wasm, api: globalThis.window.OrnisViewport, canvas: els.get('canvas') };
 }
 
-// Pulls a whole function out of live.js by brace depth, so the label text is
-// produced by the shipped code rather than by a paraphrase of it.
-function extractFunction(source, name) {
-    const start = source.indexOf(`function ${name}(`);
-    assert.ok(start >= 0, `live.js must define ${name}`);
-    let depth = 0;
-    for (let i = source.indexOf('{', start); i < source.length; i += 1) {
-        if (source[i] === '{') depth += 1;
-        else if (source[i] === '}') {
-            depth -= 1;
-            if (depth === 0) return source.slice(start, i + 1);
-        }
-    }
-    throw new Error(`unbalanced braces in ${name}`);
-}
-
-// The extracted function is loaded as a module of its own: its two free
-// variables become module-level bindings, while `window` stays a global lookup
-// so it resolves to the sandbox the call is made from.
-async function loadLabelRenderer(dir) {
-    const file = join(dir, 'label.mjs');
-    writeFileSync(
-        file,
-        `export const label = { textContent: '' };
-export const rotateInput = { value: '25' };
-const snapRotateEffective = label;
-const snapRotate = rotateInput;
-${extractFunction(liveSource, 'renderEffectiveRotateStep')}
-export { renderEffectiveRotateStep };
-`,
-    );
-    return import(pathToFileURL(file).href);
-}
-
 async function settle(predicate) {
     for (let i = 0; i < 200 && !predicate(); i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -178,7 +145,7 @@ function captureErrors() {
     return { seen, restore: () => { console.error = realError; } };
 }
 
-// ── healthy boot: queue order, repaint, subscriber isolation ───────────────
+// ── healthy boot: queue order, mirror re-apply, subscriber isolation ───────
 const s = await sandbox(false);
 const { api, wasm } = s;
 assert.equal(typeof api.onReady, 'function', 'onReady must be exposed');
@@ -189,15 +156,11 @@ api.setSnap({ enabled: true, translate: 0.5, rotateDeg: 25, scale: 0.25 });
 assert.equal(api.effectiveRotateStep(), null, 'the mirror alone cannot answer');
 assert.ok(!wasm.calls.includes('set_snap'), 'the replica is not written before boot');
 
-const { label, rotateInput, renderEffectiveRotateStep: render } = await loadLabelRenderer(s.dir);
-render();
-assert.equal(label.textContent, '', 'before boot the label stays empty');
-
 // A throwing subscriber must not stop the next one, and must not reach
 // boot().catch — the renderer is up, so the canvas is not a WebGPU failure.
 const ran = [];
 api.onReady(() => { throw new Error('cb boom'); });
-api.onReady(() => { ran.push('second'); render(); });
+api.onReady(() => { ran.push('second'); });
 assert.deepEqual(ran, [], 'subscribers wait for boot');
 
 const bootErrors = captureErrors();
@@ -214,21 +177,19 @@ assert.ok(
 assert.ok(!s.canvas.added.includes('failed'), 'the canvas must not be marked failed');
 assert.equal(s.canvas.title, '', 'no "WebGPU init failed" title for a subscriber throw');
 assert.ok(Math.abs(api.effectiveRotateStep() - 360 / 14) < 1e-3, 'the grid coerces 25°');
-assert.equal(label.textContent, '≈25.714°', 'the repaint shows the coerced step');
 
-// ── label text across the grid cases ───────────────────────────────────────
-for (const [requested, expected] of [['15', '15°'], ['300', '≈180°'], ['7', '≈7.059°']]) {
-    rotateInput.value = requested;
+// ── read-back across the grid cases ────────────────────────────────────────
+for (const [requested, expected] of [['15', 15], ['300', 180], ['7', 360 / 51]]) {
     api.setSnap({ enabled: true, translate: 0.5, rotateDeg: Number(requested), scale: 0.25 });
-    render();
-    assert.equal(label.textContent, expected, `requested ${requested}°`);
+    assert.ok(
+        Math.abs(api.effectiveRotateStep() - expected) < 1e-3,
+        `requested ${requested}° coerces to ${expected}°`,
+    );
 }
 
 // Snap off: the stub returns undefined, the API must normalize it to null.
 api.setSnap({ enabled: false, translate: 0.5, rotateDeg: 15, scale: 0.25 });
 assert.equal(api.effectiveRotateStep(), null, 'undefined must be normalized to null');
-render();
-assert.equal(label.textContent, '', 'an unquantized channel shows no step');
 
 // ── subscribing after boot ─────────────────────────────────────────────────
 let late = 0;
@@ -253,4 +214,4 @@ assert.ok(
 );
 assert.equal(bad.api.effectiveRotateStep(), null, 'without a replica there is no grid');
 
-console.log('OK: onReady queue, effective-step repaint and error isolation verified in Node');
+console.log('OK: onReady queue, boot mirror re-apply and error isolation verified in Node');

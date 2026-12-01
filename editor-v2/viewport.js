@@ -14,15 +14,13 @@
 // Build: `cargo xtask editor` (wasm-pack writes `editor-v2/pkg`). In native
 // mode the package is never imported, so nothing is fetched or started — the
 // `import()` is dynamic for exactly that reason. The module owns the backing
-// store and applies the pointer/wheel orbit input; this file boots it, keeps
-// the 2D grid overlay in sync with `viewport_state_json()` and mirrors the
-// applied viewport mode on the toolbar buttons. Same wire shape as
-// `editor/viewport.js`.
+// store and applies the pointer/wheel orbit input; this file boots it and
+// keeps the 2D grid overlay in sync with `viewport_state_json()`. The Dioxus
+// toolbar owns the mode/gizmo/snap buttons and drives them through
+// `window.OrnisViewport`; this glue no longer mirrors them.
 const canvasEl = document.getElementById('canvas');
 const viewportEl = document.getElementById('viewport');
 const gridEl = document.getElementById('plane-grid');
-const btn3d = document.getElementById('mode-3d');
-const btn2d = document.getElementById('mode-2d');
 const noticeEl = document.getElementById('viewport-notice');
 const noticeTitleEl = document.getElementById('viewport-notice-title');
 const noticeBodyEl = document.getElementById('viewport-notice-body');
@@ -503,9 +501,6 @@ function gameKeyCodes(code) {
     }
 }
 
-if (btn3d) btn3d.addEventListener('click', () => applyMode('perspective3d'));
-if (btn2d) btn2d.addEventListener('click', () => applyMode('plane2d'));
-
 // The WASM exports only exist after `init()`; queue nothing before then —
 // the boot flash is short and a click on an uninitialized wrapper throws.
 function applyMode(mode) {
@@ -559,21 +554,12 @@ function undoGizmoDrag() {
 }
 
 // Overlay: pointer-events:none div over the canvas, driven by
-// `viewport_state_json()`. Minor/major grid lines via layered gradients;
-// the mode buttons mirror the applied mode in the same pass.
+// `viewport_state_json()`. Minor/major grid lines via layered gradients.
 const paintOverlay = () => {
     if (!wasm) return;
     let state = null;
     try { state = JSON.parse(wasm.viewport_state_json()); } catch (e) { /* keep overlay hidden */ }
     const is2d = !!(state && state.mode === 'plane2d');
-    if (btn3d) {
-        btn3d.classList.toggle('active', !is2d);
-        btn3d.setAttribute('aria-pressed', String(!is2d));
-    }
-    if (btn2d) {
-        btn2d.classList.toggle('active', is2d);
-        btn2d.setAttribute('aria-pressed', String(is2d));
-    }
     const grid = is2d ? state.grid : null;
     if (!gridEl || !grid) {
         if (gridEl) gridEl.hidden = true;
@@ -708,8 +694,8 @@ boot().catch((err) => {
     }
 });
 
-// The welcome flow switches modes through the same module (no direct import
-// from app.js, which is a classic script).
+// The Dioxus toolbar (a separate wasm module) drives the viewport through
+// this global API; the glue keeps the replica mirrors and ready-subscribers.
 window.OrnisViewport = {
     setMode(mode) {
         return applyMode(mode);

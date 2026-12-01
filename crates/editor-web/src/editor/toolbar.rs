@@ -350,7 +350,14 @@ pub fn ViewportChrome() -> Element {
 
 /// The effective rotate step label; `≈` marks a coerced grid step.
 fn effective_rotate_label(requested: &str) -> String {
-    let Some(step) = viewport::effective_rotate_step() else {
+    format_effective_label(requested, viewport::effective_rotate_step())
+}
+
+/// Pure half of [`effective_rotate_label`]: `None`/non-finite step (module not
+/// booted, channel unquantized) renders empty; a step that differs from the
+/// requested one is prefixed with `≈`.
+fn format_effective_label(requested: &str, step: Option<f64>) -> String {
+    let Some(step) = step else {
         return String::new();
     };
     if !step.is_finite() {
@@ -361,4 +368,23 @@ fn effective_rotate_label(requested: &str) -> String {
     let number = format!("{step:.3}");
     let number = number.trim_end_matches('0').trim_end_matches('.');
     format!("{}{number}°", if coerced { "≈" } else { "" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_effective_label;
+
+    #[test]
+    fn effective_label_empty_until_the_grid_reports_a_step() {
+        assert_eq!(format_effective_label("15", None), "");
+        assert_eq!(format_effective_label("15", Some(f64::NAN)), "");
+    }
+
+    #[test]
+    fn effective_label_marks_coerced_steps_and_trims_zeros() {
+        assert_eq!(format_effective_label("15", Some(15.0)), "15°");
+        assert_eq!(format_effective_label("15", Some(12.0)), "≈12°");
+        assert_eq!(format_effective_label("7", Some(7.5)), "≈7.5°");
+        assert_eq!(format_effective_label("abc", Some(15.0)), "≈15°");
+    }
 }

@@ -1268,9 +1268,9 @@ fn route_request(
 
     match (method.as_str(), path) {
         ("GET", "/") | ("GET", "/index.html") => serve_static(root, "index.html"),
-        // The Dioxus editor root; `dioxus.html` is the entry until the old
-        // HTML/JS frontend is removed (issue #268, step 7).
-        ("GET", "/editor") => serve_static(root, "dioxus.html"),
+        // The editor root serves the same Dioxus entry; the wasm app picks
+        // the editor root from the `/editor` pathname (issue #268).
+        ("GET", "/editor") => serve_static(root, "index.html"),
         ("GET", "/api/status") => json_response(&snapshots.status),
         ("GET", "/api/scene") => json_response(&snapshots.scene),
         ("GET", "/api/events") => {
@@ -2602,17 +2602,12 @@ mod tests {
 
     /// The default frontend must stay self-contained: both static servers
     /// reject `..` segments, so any `../editor/…` reference in `editor-v2/`
-    /// would 404 in the browser and in the native shell.
+    /// would 404 in the browser and in the native shell. The UI itself is
+    /// Dioxus (`crates/editor-web`); `index.html` is only the wasm entry.
     #[test]
     fn editor_v2_frontend_is_self_contained() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../editor-v2");
-        for entry in [
-            "index.html",
-            "app.js",
-            "live.js",
-            "viewport.js",
-            "styles.css",
-        ] {
+        for entry in ["index.html", "viewport.js", "styles.css"] {
             let text = std::fs::read_to_string(root.join(entry))
                 .unwrap_or_else(|e| panic!("read editor-v2/{entry}: {e}"));
             assert!(
@@ -2622,11 +2617,18 @@ mod tests {
         }
         let index = std::fs::read_to_string(root.join("index.html")).expect("editor-v2 index");
         assert!(
-            index.contains("id=\"canvas\""),
+            index.contains("pkg-web/ornis_editor_web.js"),
+            "the entry must boot the Dioxus wasm frontend"
+        );
+        let web = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../crates/editor-web/src");
+        let toolbar = std::fs::read_to_string(web.join("editor/toolbar.rs")).expect("toolbar");
+        assert!(
+            toolbar.contains("id: \"canvas\""),
             "live viewport canvas missing"
         );
+        let tabs = std::fs::read_to_string(web.join("editor/tabs.rs")).expect("tabs");
         assert!(
-            index.contains("id=\"scene-tabs\""),
+            tabs.contains("id: \"scene-tabs\""),
             "scene tab strip missing"
         );
         // The viewport loads the wasm-pack package `cargo xtask editor` builds
@@ -2642,19 +2644,22 @@ mod tests {
     /// The rotate grid coerces the requested step (divisor of 360°, half-turn
     /// at the coarse end), so the toolbar must show the effective step next
     /// to the field and read it back from the replica rather than re-deriving
-    /// it in JS (E4 review, Editor 2).
+    /// it in the UI (E4 review, Editor 2).
     #[test]
     fn editor_v2_shows_the_effective_rotate_step() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../editor-v2");
-        let index = std::fs::read_to_string(root.join("index.html")).expect("editor-v2 index");
+        let toolbar = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/editor-web/src/editor/toolbar.rs"),
+        )
+        .expect("toolbar");
         assert!(
-            index.contains("id=\"snap-rotate-effective\""),
+            toolbar.contains("id: \"snap-rotate-effective\""),
             "the effective rotate step must have a slot next to the step field"
         );
-        let live = std::fs::read_to_string(root.join("live.js")).expect("editor-v2 live");
         assert!(
-            live.contains("snap-rotate-effective") && live.contains("effectiveRotateStep()"),
-            "live.js must fill the slot from the replica's effective step"
+            toolbar.contains("viewport::effective_rotate_step()"),
+            "the toolbar must fill the slot from the replica's effective step"
         );
         let viewport =
             std::fs::read_to_string(root.join("viewport.js")).expect("editor-v2 viewport");
@@ -2665,17 +2670,22 @@ mod tests {
     }
 
     /// Snap can be enabled before the wasm module finishes loading: the click
-    /// only updates the JS mirror then, so the effective-step label reads back
-    /// `null` and stays empty until the next field edit. Boot re-applies the
-    /// mirror and must notify the toolbar afterwards, and the toolbar must
+    /// only updates the replica mirror then, so the effective-step label reads
+    /// back `null` and stays empty until the next field edit. Boot re-applies
+    /// the mirror and must notify the toolbar afterwards, and the toolbar must
     /// subscribe (E4 review, Editor 3).
     #[test]
     fn editor_v2_repaints_the_effective_rotate_step_after_boot() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../editor-v2");
-        let live = std::fs::read_to_string(root.join("live.js")).expect("editor-v2 live");
+        let toolbar = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/editor-web/src/editor/toolbar.rs"),
+        )
+        .expect("toolbar");
         assert!(
-            live.contains("onReady(renderEffectiveRotateStep)"),
-            "live.js must repaint the effective step once the viewport is ready"
+            toolbar.contains("viewport::on_ready(")
+                && toolbar.contains("effective.set(effective_rotate_label"),
+            "the toolbar must repaint the effective step once the viewport is ready"
         );
         let viewport =
             std::fs::read_to_string(root.join("viewport.js")).expect("editor-v2 viewport");
@@ -2710,10 +2720,10 @@ mod tests {
 
     /// The `editor_v2_*` checks above read the sources; this one executes them.
     /// `tests/viewport_ready.mjs` imports the real `viewport.js` against a stub
-    /// wasm package and runs the label renderer extracted from `live.js`, so
-    /// the onReady queue, the repaint, the subscriber error isolation and the
-    /// `null` contract are covered by behaviour, not by substrings (E4 review,
-    /// Editor 2).
+    /// wasm package, so the onReady queue, the boot mirror re-apply, the
+    /// subscriber error isolation and the `null` contract are covered by
+    /// behaviour, not by substrings (E4 review, Editor 2). The effective-step
+    /// label itself is Dioxus (`format_effective_label`) with Rust unit tests.
     ///
     /// Node is preinstalled on the CI runners and already used by the `e2e`
     /// stage; the harness needs no npm package. A box without Node skips, as

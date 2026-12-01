@@ -12,8 +12,8 @@ pub enum Root {
 /// Picks the root from the page URL parts.
 ///
 /// `/editor` boots the editor; every other path boots the launcher. The
-/// `root=editor` query override lets the development entry (`dioxus.html`)
-/// reach the editor before the backend grows the `/editor` route.
+/// `root=editor` query override lets a plain static file server (no backend
+/// routing) reach the editor root as well.
 pub fn pick_root(pathname: &str, search: &str) -> Root {
     if pathname == "/editor" || search.split(['?', '&']).any(|part| part == "root=editor") {
         Root::Editor
@@ -29,9 +29,9 @@ mod tests {
     #[test]
     fn editor_path_and_dev_override_select_the_editor() {
         assert_eq!(pick_root("/editor", ""), Root::Editor);
-        assert_eq!(pick_root("/dioxus.html", "?root=editor"), Root::Editor);
+        assert_eq!(pick_root("/index.html", "?root=editor"), Root::Editor);
         assert_eq!(pick_root("/", ""), Root::Launcher);
-        assert_eq!(pick_root("/index.html", "?nowelcome"), Root::Launcher);
+        assert_eq!(pick_root("/index.html", "?v=2"), Root::Launcher);
         assert_eq!(pick_root("/editorial", ""), Root::Launcher);
         assert_eq!(pick_root("/", "?root=launcher"), Root::Launcher);
     }
