@@ -1,23 +1,30 @@
 //! Editor ↔ engine IPC protocol.
 //!
-//! Command and event types exchanged between the browser editor and the
-//! engine over crossbeam-channels (see `remote.rs`: `POST /api/command`
-//! → `UiCommand`, engine events → `GET /api/events` ← `GameEvent`).
+//! In-process command and event types exchanged between the editor
+//! transport and the engine over crossbeam-channels (see `remote.rs`:
+//! `POST /api/command` → `UiCommand`, engine events → `GET /api/events`
+//! ← `GameEvent`). The serde wire types (transport ids, wire names,
+//! command tags, typed payloads) live in `editor-protocol` — shared with
+//! the wasm frontend — and are re-exported here so existing callers keep
+//! their `ipc::…` paths.
 //!
-//! The variant set is the protocol surface for the roadmap (engine↔editor
-//! command handler, `GET /api/scene`): `Custom`/`CustomEvent` carry
-//! entity-level commands (create/destroy/list), `SetComponent` is produced
-//! by `remote.rs` for `{"type":"set_component"}` posts and executed
-//! generically through the component registry (F0, audit §10 D2), and
-//! `ComponentUpdated` reports successful edits back. The HTTP transport adds
-//! request acknowledgements and snapshot sequence metadata in `remote.rs`,
-//! while wrapped commands receive correlated completion events. The remaining
-//! typed variants
-//! are reserved and marked `#[allow(dead_code)]`.
+//! `Custom`/`CustomEvent` carry entity-level commands (create/destroy/list),
+//! `SetComponent` is produced by `remote.rs` for `{"type":"set_component"}`
+//! posts and executed generically through the component registry (F0, audit
+//! §10 D2), and `ComponentUpdated` reports successful edits back. The HTTP
+//! transport adds request acknowledgements and snapshot sequence metadata in
+//! `remote.rs`, while wrapped commands receive correlated completion events.
+//! The remaining typed variants are reserved and marked
+//! `#[allow(dead_code)]`.
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use ornis_input::{KeyCode, MouseButton};
+
+pub use editor_protocol::{
+    CommandName, ComponentName, EditorCommand, EventSeq, RequestId, SelectError, SelectPayload,
+    SetComponentError, SetComponentPayload,
+};
 
 /// Browser input snapshot forwarded over WebSocket / `POST /api/input`.
 ///
@@ -74,346 +81,6 @@ impl BrowserInput {
             .filter_map(|&code| MouseButton::from_code(code))
             .collect()
     }
-}
-
-/// Transport request id: correlates an HTTP `/api/command` acknowledgement
-/// with the engine's [`GameEvent::CommandCompleted`].
-///
-/// Transparent over `u64`: serializes as a plain JSON number, so ack and
-/// event payloads are byte-identical to the former bare-`u64` form.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestId(u64);
-
-/// Transport event sequence: the replay cursor of `/api/events`.
-/// Transparent over `u64` (plain JSON number, as before).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EventSeq(u64);
-
-/// Shared implementation of the transparent `u64` transport ids above.
-macro_rules! impl_transport_id {
-    ($ty:ident) => {
-        impl $ty {
-            /// Wraps a raw id.
-            pub fn new(id: u64) -> Self {
-                Self(id)
-            }
-
-            /// Returns the raw id.
-            pub fn get(self) -> u64 {
-                self.0
-            }
-
-            /// Returns the next id, saturating instead of wrapping and
-            /// skipping the reserved `0` (client cursors start there).
-            #[must_use]
-            pub fn next(self) -> Self {
-                Self(self.0.saturating_add(1).max(1))
-            }
-        }
-
-        impl From<u64> for $ty {
-            /// Wraps a raw id.
-            fn from(id: u64) -> Self {
-                Self(id)
-            }
-        }
-
-        impl From<$ty> for u64 {
-            /// Unwraps back to the raw id.
-            fn from(id: $ty) -> Self {
-                id.0
-            }
-        }
-
-        impl PartialEq<u64> for $ty {
-            /// Compares against a raw id (ack/event shorthand in tests).
-            fn eq(&self, other: &u64) -> bool {
-                self.0 == *other
-            }
-        }
-
-        impl PartialEq<$ty> for u64 {
-            /// Compares a raw id against a typed id.
-            fn eq(&self, other: &$ty) -> bool {
-                *self == other.0
-            }
-        }
-
-        impl std::fmt::Display for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.0)
-            }
-        }
-
-        impl serde::Serialize for $ty {
-            /// Encodes as the plain underlying number.
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_u64(self.0)
-            }
-        }
-
-        impl<'de> serde::Deserialize<'de> for $ty {
-            /// Decodes from the plain underlying number.
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                u64::deserialize(deserializer).map(Self)
-            }
-        }
-    };
-}
-
-impl_transport_id!(RequestId);
-impl_transport_id!(EventSeq);
-
-/// Wire-level component name: the registry key of a `set_component` payload.
-///
-/// Owned (`Box<str>`) mirror of `ornis_core::ComponentName` without pulling
-/// the whole ECS into this crate; lookups accept `&str`, so existing
-/// `type_name: "Health".into()` call sites keep compiling.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ComponentName(Box<str>);
-
-/// Arbitrary command/event tag for forward-compat `Custom` payloads
-/// (`"ping"`, `"scene_saved"`, …).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CommandName(Box<str>);
-
-/// Shared implementation of the `Box<str>` wire names above.
-macro_rules! impl_wire_name {
-    ($ty:ident) => {
-        impl $ty {
-            /// Wraps a `'static` wire name without extra bookkeeping.
-            pub fn from_static(name: &'static str) -> Self {
-                Self(name.into())
-            }
-
-            /// Wire name as a string slice.
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl std::borrow::Borrow<str> for $ty {
-            fn borrow(&self) -> &str {
-                self.as_str()
-            }
-        }
-
-        impl AsRef<str> for $ty {
-            fn as_ref(&self) -> &str {
-                self.as_str()
-            }
-        }
-
-        impl std::fmt::Display for $ty {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-
-        impl From<&str> for $ty {
-            fn from(name: &str) -> Self {
-                Self(name.into())
-            }
-        }
-
-        impl From<String> for $ty {
-            fn from(name: String) -> Self {
-                Self(name.into_boxed_str())
-            }
-        }
-
-        impl From<&String> for $ty {
-            fn from(name: &String) -> Self {
-                Self(name.as_str().into())
-            }
-        }
-
-        impl PartialEq<&str> for $ty {
-            /// Compares against a plain tag (wire shorthand in handlers).
-            fn eq(&self, other: &&str) -> bool {
-                self.as_str() == *other
-            }
-        }
-
-        impl serde::Serialize for $ty {
-            /// Encodes as the plain wire string.
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(self.as_str())
-            }
-        }
-
-        impl<'de> serde::Deserialize<'de> for $ty {
-            /// Decodes from the plain wire string.
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                String::deserialize(deserializer).map(Self::from)
-            }
-        }
-    };
-}
-
-impl_wire_name!(ComponentName);
-impl_wire_name!(CommandName);
-
-/// Typed `type`-tag vocabulary of the `/api/command` envelope
-/// (`{"type": …, "data": …}`).
-///
-/// This is the `tag = "type"` side of the protocol: known commands are
-/// first-class variants, anything else arrives as [`EditorCommand::Custom`]
-/// so old and future JSON payloads keep parsing instead of rejecting the
-/// whole post. Serializes as the plain tag string.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum EditorCommand {
-    /// Spawn a new entity with default components.
-    CreateEntity,
-    /// Despawn the entity with this id (any generation).
-    DestroyEntity,
-    /// List entities (`entity_list` event).
-    ListEntities,
-    /// Generic component upsert by registry name.
-    SetComponent,
-    /// Set or clear the authoritative viewport selection.
-    Select,
-    /// Persist the scene to disk.
-    SaveScene,
-    /// Load the scene from disk.
-    LoadScene,
-    /// Browser input snapshot (WS / `POST /api/input`).
-    Input,
-    /// Connectivity probe.
-    Ping,
-    /// Forward-compat command/event tag.
-    Custom(CommandName),
-}
-
-impl EditorCommand {
-    /// Canonical tag string (`"create_entity"`, …, or the custom tag).
-    pub fn as_str(&self) -> &str {
-        match self {
-            EditorCommand::CreateEntity => "create_entity",
-            EditorCommand::DestroyEntity => "destroy_entity",
-            EditorCommand::ListEntities => "list_entities",
-            EditorCommand::SetComponent => "set_component",
-            EditorCommand::Select => "select",
-            EditorCommand::SaveScene => "save_scene",
-            EditorCommand::LoadScene => "load_scene",
-            EditorCommand::Input => "input",
-            EditorCommand::Ping => "ping",
-            EditorCommand::Custom(name) => name.as_str(),
-        }
-    }
-}
-
-impl std::fmt::Display for EditorCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl From<&str> for EditorCommand {
-    /// Maps known tags to variants; anything else becomes `Custom`
-    /// (never fails, so unknown wire tags keep parsing).
-    fn from(tag: &str) -> Self {
-        match tag {
-            "create_entity" => EditorCommand::CreateEntity,
-            "destroy_entity" => EditorCommand::DestroyEntity,
-            "list_entities" => EditorCommand::ListEntities,
-            "set_component" => EditorCommand::SetComponent,
-            "select" => EditorCommand::Select,
-            "save_scene" => EditorCommand::SaveScene,
-            "load_scene" => EditorCommand::LoadScene,
-            "input" => EditorCommand::Input,
-            "ping" => EditorCommand::Ping,
-            other => EditorCommand::Custom(CommandName::from(other)),
-        }
-    }
-}
-
-impl From<String> for EditorCommand {
-    fn from(tag: String) -> Self {
-        Self::from(tag.as_str())
-    }
-}
-
-impl From<&String> for EditorCommand {
-    fn from(tag: &String) -> Self {
-        Self::from(tag.as_str())
-    }
-}
-
-impl PartialEq<&str> for EditorCommand {
-    /// Compares against a plain tag (handler shorthand).
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl serde::Serialize for EditorCommand {
-    /// Encodes as the plain tag string.
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for EditorCommand {
-    /// Decodes from the plain tag string (unknown tags → `Custom`).
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self::from)
-    }
-}
-
-/// Typed `set_component` wire payload
-/// (`{"id": u32, "generation"?: u32, "component": name, "value": {…}}`).
-///
-/// Deserializes `id`/`generation` directly as `u32` (serde rejects
-/// out-of-range numbers instead of truncating them) and converts into
-/// [`UiCommand::SetComponent`] through [`TryFrom`]. Field aliases accept
-/// the in-process names (`entity_id`/`type_name`/`json_data`); old
-/// `{"id","component","value"}` posts parse unchanged.
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-pub struct SetComponentPayload {
-    /// Id of the entity to edit.
-    #[serde(alias = "entity_id")]
-    pub id: u32,
-    /// `None` matches any alive generation.
-    #[serde(default)]
-    pub generation: Option<u32>,
-    /// Registry name of the component.
-    #[serde(alias = "type_name")]
-    pub component: ComponentName,
-    /// serde-canonical JSON of the whole component (full replace).
-    #[serde(alias = "json_data")]
-    pub value: serde_json::Value,
-}
-
-/// Rejection of a [`SetComponentPayload`] → [`UiCommand`] conversion.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SetComponentError {
-    /// The component name is empty (no registry entry can match it).
-    #[error("component name is empty")]
-    EmptyComponent,
-}
-
-/// Typed `select` wire payload (`{"id"?: u32, "generation"?: u32}`).
-///
-/// An absent `id` clears the selection; `generation` is only meaningful
-/// together with an id and is rejected on its own. Deserializes `id` as
-/// `u32` so out-of-range numbers are rejected instead of truncated.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-pub struct SelectPayload {
-    /// Id to select; `None` clears the selection.
-    #[serde(default, alias = "entity_id")]
-    pub id: Option<u32>,
-    /// `None` matches any alive generation.
-    #[serde(default)]
-    pub generation: Option<u32>,
-}
-
-/// Rejection of a [`SelectPayload`] → [`UiCommand`] conversion.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum SelectError {
-    /// A generation without an id cannot resolve to an entity.
-    #[error("generation requires an id")]
-    GenerationWithoutId,
 }
 
 /// Commands sent from UI (JS) to the game thread
@@ -749,30 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn editor_command_tags_round_trip_and_keep_unknown_tags() {
-        // Known tags map to variants and serialize back byte-identically.
-        for (tag, command) in [
-            ("create_entity", EditorCommand::CreateEntity),
-            ("set_component", EditorCommand::SetComponent),
-            ("select", EditorCommand::Select),
-            ("ping", EditorCommand::Ping),
-        ] {
-            assert_eq!(EditorCommand::from(tag), command);
-            assert_eq!(command.as_str(), tag);
-            assert_eq!(serde_json::to_string(&command).unwrap(), format!("{tag:?}"));
-        }
-        // Unknown tags stay visible as `Custom`, never rejected (old and
-        // future JSON keep parsing).
-        let custom = EditorCommand::from("frobnicate");
-        assert!(matches!(custom, EditorCommand::Custom(_)));
-        assert_eq!(custom.as_str(), "frobnicate");
-        assert_eq!(
-            EditorCommand::from("status".to_string()),
-            EditorCommand::Custom(CommandName::from("status"))
-        );
-    }
-
-    #[test]
     fn set_component_payload_converts_without_truncation() {
         // Canonical wire shape converts losslessly.
         let payload: SetComponentPayload = serde_json::from_value(serde_json::json!({
@@ -844,14 +487,6 @@ mod tests {
                 .is_err(),
             "u32 overflow must not truncate"
         );
-    }
-
-    #[test]
-    fn transport_ids_serialize_as_plain_numbers() {
-        assert_eq!(serde_json::to_string(&RequestId::new(99)).unwrap(), "99");
-        assert_eq!(serde_json::to_string(&EventSeq::new(12)).unwrap(), "12");
-        assert_eq!(RequestId::new(41).next(), RequestId::new(42));
-        assert_eq!(EventSeq::new(0).next(), EventSeq::new(1));
     }
 
     #[test]

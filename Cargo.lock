@@ -1021,12 +1021,22 @@ name = "editor-backend"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "editor-protocol",
  "ornis-input",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tiny_http",
  "tungstenite",
+]
+
+[[package]]
+name = "editor-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

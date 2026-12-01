@@ -50,6 +50,7 @@ members = [
     "crates/assets",
     "crates/gameplay",
     "crates/editor-backend",
+    "crates/editor-protocol",
     "crates/editor",
     "crates/mesh-editor",
     "crates/gltf",

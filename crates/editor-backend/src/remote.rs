@@ -40,6 +40,7 @@ use tungstenite::{Bytes, Message, Utf8Bytes, WebSocket, accept_hdr_with_config};
 use crate::ipc::{
     EditorCommand, EventSeq, GameEvent, RequestId, SelectPayload, SetComponentPayload, UiCommand,
 };
+use editor_protocol::CommandAck;
 
 /// HTTP accept poll interval (ms).
 const HTTP_ACCEPT_POLL_MS: u64 = 100;
@@ -896,30 +897,11 @@ fn add_sequence(body: &str, sequence: EventSeq) -> String {
     serde_json::to_string(&value).unwrap_or_else(|_| body.to_owned())
 }
 
-/// A synchronous acknowledgement for one accepted or rejected HTTP command.
-/// The engine may complete the command later; `accepted` only means that the
-/// message was validated and queued successfully.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CommandAck {
-    request_id: RequestId,
-    accepted: bool,
-    error: Option<String>,
-}
-
+/// Serialize the shared [`CommandAck`] wire type. Field order (`accepted`,
+/// `request_id`, optional `error`) is pinned by the protocol crate and stays
+/// byte-identical to the former manual `json!` assembly.
 fn command_ack_json(ack: &CommandAck) -> String {
-    match &ack.error {
-        Some(error) => serde_json::json!({
-            "accepted": ack.accepted,
-            "request_id": ack.request_id,
-            "error": error,
-        })
-        .to_string(),
-        None => serde_json::json!({
-            "accepted": ack.accepted,
-            "request_id": ack.request_id,
-        })
-        .to_string(),
-    }
+    serde_json::to_string(ack).expect("CommandAck is plain serde data")
 }
 
 fn allocate_request_id(next_request_id: &mut RequestId) -> RequestId {
