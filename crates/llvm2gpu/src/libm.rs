@@ -14,11 +14,15 @@
 //!
 //! This is a domain contract, not bit-for-bit parity with libm:
 //!
-//! * `powf` with a negative base and an integer exponent is lowered to
+//! * `powf` with a negative base and a runtime integer exponent is lowered to
 //!   `sign * pow(abs(x), y)`, with the sign taken from the exponent's parity.
-//!   A negative base with a non-integer exponent becomes `NaN`, and `0` raised
-//!   to a negative power becomes `+inf`, matching C; signed zero and NaN
-//!   payloads are not preserved.
+//!   A runtime non-integer exponent on a negative base becomes `NaN`, and `0`
+//!   raised to a negative power becomes `+inf`, matching C; signed zero and
+//!   NaN payloads are not preserved. The branch is not emitted for a constant
+//!   exponent (`2.0` becomes `x * x`, every other constant is plain `pow`) or
+//!   for a base the lowerer can prove non-negative (`abs`, `sqrt`, `exp`,
+//!   `max(x, 0)`), so a constant power of a negative base stays in WGSL's
+//!   undefined domain.
 //! * `logf` is only defined for `x > 0`, `sqrtf` only for `x >= 0`. Outside
 //!   those domains libm returns `NaN` or `-inf`, while WGSL leaves the
 //!   builtin's result undefined; a shader must not rely on a particular value.

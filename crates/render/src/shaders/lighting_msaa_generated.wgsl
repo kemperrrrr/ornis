@@ -431,7 +431,8 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         let _e872 = (_e386 * _e386);
         let _e876 = max((1f - _e872), 0f);
         let _e878 = (sqrt(_e876) / _e868);
-        let _e891 = pow(((_e868 + -1f) / (_e868 + 1f)), 2f);
+        let _e889 = ((_e868 + -1f) / (_e868 + 1f));
+        let _e891 = (_e889 * _e889);
         let _e895 = (((bitcast<f32>(_e668) * 1000f) * (_e868 * 12.566371f)) * sqrt(max((1f - (_e878 * _e878)), 0f)));
         let _e906 = (_e891 * 2f);
         let _e912 = (1f - (_e891 * _e891));
@@ -457,7 +458,7 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         let _e961 = bitcast<f32>(_e583);
         let _e964 = !((_e940 <= 0f));
         if _e964 {
-            let _e970 = (1f - ((1f - pow(_e950, 2f)) / (_e941 * _e941)));
+            let _e970 = (1f - ((1f - (_e950 * _e950)) / (_e941 * _e941)));
             let _e972 = (1f - _e970);
             let _e973 = (_e958 * _e944);
             let _e986 = (_e957 * _e944);
@@ -1013,7 +1014,8 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
                     let _e3346 = coat_bsdf_u002e_sroa_u002e_5_u002e_0_;
                     let _e3348 = coat_bsdf_u002e_sroa_u002e_8_u002e_0_;
                     if !((_e1151 <= 0f)) {
-                        let _e3372 = ((_e2821 * ((1f / ((_e1156 * (((1f / _e386) + (1f / _e2805)) + -2f)) + 1f)) * (_e1156 / (pow((((_e1156 + -1f) * _e2948) + 1f), 2f) * 3.1415927f)))) / max(((_e386 * 4f) * _e2805), 0.000001f));
+                        let _e3351 = (((_e1156 + -1f) * _e2948) + 1f);
+                        let _e3372 = ((_e2821 * ((1f / ((_e1156 * (((1f / _e386) + (1f / _e2805)) + -2f)) + 1f)) * (_e1156 / ((_e3351 * _e3351) * 3.1415927f)))) / max(((_e386 * 4f) * _e2805), 0.000001f));
                         fuzz_bsdf_u002e_sroa_u002e_0_u002e_0_ = ((_e3372 * bitcast<f32>(_e608)) * _e1151);
                         fuzz_bsdf_u002e_sroa_u002e_5_u002e_0_ = ((_e3372 * bitcast<f32>(_e613)) * _e1151);
                         fuzz_bsdf_u002e_sroa_u002e_8_u002e_0_ = ((_e3372 * bitcast<f32>(_e618)) * _e1151);

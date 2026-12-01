@@ -195,15 +195,12 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     }
     let _e317 = _0_u002e_sroa_u002e_0_u002e_0_;
     let _e318 = sqrt(_e183);
-    let _e321 = (0.5f == floor(0.5f));
-    let _e328 = pow(abs(_e318), 0.5f);
-    let _e332 = (_e318 < 0f);
-    let _e346 = -(_e183);
-    let _e347 = f32(_e32);
-    let _e349 = (_e347 == floor(_e347));
-    let _e356 = pow(abs(_e346), _e347);
-    let _e360 = (_e346 < 0f);
-    let _e378 = (_e40 + 1f);
-    storage_0_2_[global_invocation_id.x] = (((((((exp(_e26) + (((_e47 + (floor((_e40 + 0.5f)) + _e46)) + _e174) + ((sin(_e176) + cos(_e176)) + tan(_e176)))) + _e317) + _e318) + select(select(select(_e328, select(_e328, -(_e328), (fract((abs(0.5f) * 0.5f)) == 0.5f)), (_e332 && _e321)), bitcast<f32>(2143289344u), (_e332 && !(_e321))), bitcast<f32>(2139095040u), ((_e318 == 0f) && (0.5f < 0f)))) + select(select(select(_e356, select(_e356, -(_e356), (fract((abs(_e347) * 0.5f)) == 0.5f)), (_e360 && _e349)), bitcast<f32>(2143289344u), (_e360 && !(_e349))), bitcast<f32>(2139095040u), ((_e346 == 0f) && (_e347 < 0f)))) + atan2(_e16, (_e11 + 3f))) + (_e378 - (trunc((_e378 / 2f)) * 2f)));
+    let _e321 = -(_e183);
+    let _e322 = f32(_e32);
+    let _e324 = (_e322 == floor(_e322));
+    let _e331 = pow(abs(_e321), _e322);
+    let _e335 = (_e321 < 0f);
+    let _e353 = (_e40 + 1f);
+    storage_0_2_[global_invocation_id.x] = (((((((exp(_e26) + (((_e47 + (floor((_e40 + 0.5f)) + _e46)) + _e174) + ((sin(_e176) + cos(_e176)) + tan(_e176)))) + _e317) + _e318) + pow(_e318, 0.5f)) + select(select(select(_e331, select(_e331, -(_e331), (fract((abs(_e322) * 0.5f)) == 0.5f)), (_e335 && _e324)), bitcast<f32>(2143289344u), (_e335 && !(_e324))), bitcast<f32>(2139095040u), ((_e321 == 0f) && (_e322 < 0f)))) + atan2(_e16, (_e11 + 3f))) + (_e353 - (trunc((_e353 / 2f)) * 2f)));
     return;
 }

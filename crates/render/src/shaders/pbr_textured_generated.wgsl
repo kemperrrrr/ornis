@@ -302,7 +302,8 @@ fn fs_main_textured(@builtin(position) position: vec4<f32>, @location(0) in0_: v
     let _e632 = (_e47 * _e47);
     let _e636 = max((1f - _e632), 0f);
     let _e638 = (sqrt(_e636) / _e398);
-    let _e651 = pow(((_e398 + -1f) / (_e398 + 1f)), 2f);
+    let _e649 = ((_e398 + -1f) / (_e398 + 1f));
+    let _e651 = (_e649 * _e649);
     let _e655 = (((bitcast<f32>(_e391) * 1000f) * (_e398 * 12.566371f)) * sqrt(max((1f - (_e638 * _e638)), 0f)));
     let _e666 = (_e651 * 2f);
     let _e672 = (1f - (_e651 * _e651));
@@ -316,7 +317,7 @@ fn fs_main_textured(@builtin(position) position: vec4<f32>, @location(0) in0_: v
     let _e709 = (_e459 * _e75);
     let _e712 = !((_e339 <= 0f));
     if _e712 {
-        let _e718 = (1f - ((1f - pow(_e704, 2f)) / (_e380 * _e380)));
+        let _e718 = (1f - ((1f - (_e704 * _e704)) / (_e380 * _e380)));
         let _e720 = (1f - _e718);
         let _e721 = (_e709 * _e111);
         let _e734 = (_e708 * _e111);
@@ -669,7 +670,8 @@ fn fs_main_textured(@builtin(position) position: vec4<f32>, @location(0) in0_: v
                 let _e2199 = coat_u002e_sroa_u002e_5_u002e_0_;
                 let _e2201 = coat_u002e_sroa_u002e_8_u002e_0_;
                 if !((_e309 <= 0f)) {
-                    let _e2225 = ((_e1847 * ((1f / ((_e864 * (((1f / _e47) + (1f / _e1837)) + -2f)) + 1f)) * (_e864 / (pow((((_e864 + -1f) * _e1980) + 1f), 2f) * 3.1415927f)))) / max(((_e47 * 4f) * _e1837), 0.000001f));
+                    let _e2204 = (((_e864 + -1f) * _e1980) + 1f);
+                    let _e2225 = ((_e1847 * ((1f / ((_e864 * (((1f / _e47) + (1f / _e1837)) + -2f)) + 1f)) * (_e864 / ((_e2204 * _e2204) * 3.1415927f)))) / max(((_e47 * 4f) * _e1837), 0.000001f));
                     fuzz_u002e_sroa_u002e_0_u002e_0_ = ((_e2225 * bitcast<f32>(_e320)) * _e309);
                     fuzz_u002e_sroa_u002e_5_u002e_0_ = ((_e2225 * bitcast<f32>(_e326)) * _e309);
                     fuzz_u002e_sroa_u002e_8_u002e_0_ = ((_e2225 * bitcast<f32>(_e332)) * _e309);

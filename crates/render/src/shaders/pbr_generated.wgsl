@@ -277,7 +277,8 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
     let _e566 = (_e46 * _e46);
     let _e570 = max((1f - _e566), 0f);
     let _e572 = (sqrt(_e570) / _e396);
-    let _e585 = pow(((_e396 + -1f) / (_e396 + 1f)), 2f);
+    let _e583 = ((_e396 + -1f) / (_e396 + 1f));
+    let _e585 = (_e583 * _e583);
     let _e589 = (((bitcast<f32>(_e389) * 1000f) * (_e396 * 12.566371f)) * sqrt(max((1f - (_e572 * _e572)), 0f)));
     let _e600 = (_e585 * 2f);
     let _e606 = (1f - (_e585 * _e585));
@@ -291,7 +292,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
     let _e643 = (_e74 * _e104);
     let _e646 = !((_e337 <= 0f));
     if _e646 {
-        let _e652 = (1f - ((1f - pow(_e638, 2f)) / (_e378 * _e378)));
+        let _e652 = (1f - ((1f - (_e638 * _e638)) / (_e378 * _e378)));
         let _e654 = (1f - _e652);
         let _e655 = (_e643 * _e110);
         let _e668 = (_e642 * _e110);
@@ -644,7 +645,8 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
                 let _e2133 = coat_u002e_sroa_u002e_5_u002e_0_;
                 let _e2135 = coat_u002e_sroa_u002e_8_u002e_0_;
                 if !((_e307 <= 0f)) {
-                    let _e2159 = ((_e1781 * ((1f / ((_e798 * (((1f / _e46) + (1f / _e1771)) + -2f)) + 1f)) * (_e798 / (pow((((_e798 + -1f) * _e1914) + 1f), 2f) * 3.1415927f)))) / max(((_e46 * 4f) * _e1771), 0.000001f));
+                    let _e2138 = (((_e798 + -1f) * _e1914) + 1f);
+                    let _e2159 = ((_e1781 * ((1f / ((_e798 * (((1f / _e46) + (1f / _e1771)) + -2f)) + 1f)) * (_e798 / ((_e2138 * _e2138) * 3.1415927f)))) / max(((_e46 * 4f) * _e1771), 0.000001f));
                     fuzz_u002e_sroa_u002e_0_u002e_0_ = ((_e2159 * bitcast<f32>(_e318)) * _e307);
                     fuzz_u002e_sroa_u002e_5_u002e_0_ = ((_e2159 * bitcast<f32>(_e324)) * _e307);
                     fuzz_u002e_sroa_u002e_8_u002e_0_ = ((_e2159 * bitcast<f32>(_e330)) * _e307);

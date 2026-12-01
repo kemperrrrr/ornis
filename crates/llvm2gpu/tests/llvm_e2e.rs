@@ -4110,6 +4110,60 @@ start:
     );
 }
 
+/// A constant `pow` exponent does not need the negative-base branch.
+///
+/// `pow(x, 2.0)` is `x * x`, other constant exponents are plain WGSL `pow`,
+/// and a base that is already non-negative (`max(x, 0)`) keeps the builtin
+/// without the sign-aware select. Only a runtime exponent can still hit the
+/// negative-base domain, so only that path emits the branch.
+#[test]
+fn constant_pow_does_not_expand_the_sign_branch() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @square(float %x) {
+start:
+  %p = call float @llvm.pow.f32(float %x, float 2.000000e+00)
+  ret float %p
+}
+define dso_local float @non_integer(float %x) {
+start:
+  %p = call float @llvm.pow.f32(float %x, float 2.500000e+00)
+  ret float %p
+}
+define dso_local float @non_negative(float %x, float %y) {
+start:
+  %m = call float @llvm.maxnum.f32(float %x, float 0.000000e+00)
+  %p = call float @llvm.pow.f32(float %m, float %y)
+  ret float %p
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = call float @square(float 2.000000e+00)
+  %b = call float @non_integer(float 2.000000e+00)
+  %c = call float @non_negative(float -2.000000e+00, float 3.000000e+00)
+  %s = fadd float %a, %b
+  %t = fadd float %s, %c
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %t)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("constant pow lowers");
+    let wgsl = &translated.wgsl;
+    let square = wgsl
+        .split("fn square")
+        .nth(1)
+        .expect("square helper is emitted");
+    assert!(square.contains('*'), "pow(x, 2.0) becomes x * x:\n{wgsl}");
+    assert!(
+        !wgsl.contains("floor(") && !wgsl.contains("fract(") && !wgsl.contains("select("),
+        "constant and non-negative powers must not emit the sign branch:\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains("pow("),
+        "non-integer constant keeps plain pow:\n{wgsl}"
+    );
+}
+
 /// A linked libm body is dead code: the call lowers to the builtin and the
 /// software implementation stays out of the WGSL.
 #[test]

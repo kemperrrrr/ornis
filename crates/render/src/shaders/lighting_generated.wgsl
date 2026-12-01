@@ -340,7 +340,8 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     let _e695 = (_e195 * _e195);
     let _e699 = max((1f - _e695), 0f);
     let _e701 = (sqrt(_e699) / _e691);
-    let _e714 = pow(((_e691 + -1f) / (_e691 + 1f)), 2f);
+    let _e712 = ((_e691 + -1f) / (_e691 + 1f));
+    let _e714 = (_e712 * _e712);
     let _e718 = (((bitcast<f32>(_e477) * 1000f) * (_e691 * 12.566371f)) * sqrt(max((1f - (_e701 * _e701)), 0f)));
     let _e729 = (_e714 * 2f);
     let _e735 = (1f - (_e714 * _e714));
@@ -366,7 +367,7 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     let _e784 = bitcast<f32>(_e392);
     let _e787 = !((_e763 <= 0f));
     if _e787 {
-        let _e793 = (1f - ((1f - pow(_e773, 2f)) / (_e764 * _e764)));
+        let _e793 = (1f - ((1f - (_e773 * _e773)) / (_e764 * _e764)));
         let _e795 = (1f - _e793);
         let _e796 = (_e781 * _e767);
         let _e809 = (_e780 * _e767);
@@ -927,7 +928,8 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
                 let _e3181 = coat_bsdf_u002e_sroa_u002e_5_u002e_0_;
                 let _e3183 = coat_bsdf_u002e_sroa_u002e_8_u002e_0_;
                 if !((_e986 <= 0f)) {
-                    let _e3207 = ((_e2656 * ((1f / ((_e991 * (((1f / _e195) + (1f / _e2640)) + -2f)) + 1f)) * (_e991 / (pow((((_e991 + -1f) * _e2783) + 1f), 2f) * 3.1415927f)))) / max(((_e195 * 4f) * _e2640), 0.000001f));
+                    let _e3186 = (((_e991 + -1f) * _e2783) + 1f);
+                    let _e3207 = ((_e2656 * ((1f / ((_e991 * (((1f / _e195) + (1f / _e2640)) + -2f)) + 1f)) * (_e991 / ((_e3186 * _e3186) * 3.1415927f)))) / max(((_e195 * 4f) * _e2640), 0.000001f));
                     fuzz_bsdf_u002e_sroa_u002e_0_u002e_0_ = ((_e3207 * bitcast<f32>(_e417)) * _e986);
                     fuzz_bsdf_u002e_sroa_u002e_5_u002e_0_ = ((_e3207 * bitcast<f32>(_e422)) * _e986);
                     fuzz_bsdf_u002e_sroa_u002e_8_u002e_0_ = ((_e3207 * bitcast<f32>(_e427)) * _e986);
