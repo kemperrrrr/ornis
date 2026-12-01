@@ -1681,6 +1681,116 @@ start:
     assert!(!translated.compute_spirv.is_empty());
 }
 
+/// `addrspace(0)` is also the default on a `getelementptr` base.
+#[test]
+fn addrspace_zero_is_stripped_from_a_gep_base() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  %at = getelementptr float, ptr addrspace(0) %buf, i32 0
+  %v = load float, ptr %at, align 4
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from the GEP base");
+    assert!(
+        translated.wgsl.contains("var buf: array<u32, 4>;"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A call argument may spell the default address space on its pointer type.
+#[test]
+fn addrspace_zero_is_stripped_from_a_call_argument() {
+    let ir = r#"
+define internal float @first(ptr %p) {
+start:
+  %at = getelementptr float, ptr %p, i32 0
+  %value = load float, ptr %at, align 4
+  ret float %value
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  store float 1.000000e+00, ptr %buf, align 4
+  %v = call float @first(ptr addrspace(0) %buf)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from a call argument");
+    assert!(!translated.wgsl.contains("fn first"), "{}", translated.wgsl);
+    assert!(
+        translated.wgsl.contains("storage_0_0_"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// `llvm.memset` takes its destination as a pointer argument.
+#[test]
+fn addrspace_zero_is_stripped_from_memset() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr addrspace(0) align 4 %a, i8 0, i64 16, i1 false)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from memset");
+    assert!(
+        translated.wgsl.contains("a[0u] = 0u;"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// `llvm.memcpy` takes both source and destination as pointer arguments.
+#[test]
+fn addrspace_zero_is_stripped_from_memcpy() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  %b = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr align 4 %a, i8 0, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr addrspace(0) align 4 %b, ptr addrspace(0) align 4 %a, i64 16, i1 false)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from memcpy");
+    let wgsl = &translated.wgsl;
+    assert_eq!(wgsl.matches(" = a[").count(), 4, "{wgsl}");
+    assert_eq!(wgsl.matches("b[").count(), 4, "{wgsl}");
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A missing `)` after an address space is a parse error, not a pointer name.
+#[test]
+fn malformed_pointer_address_space_is_rejected() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr addrspace(0 align 4 %a, i8 0, i64 16, i1 false)
+  ret void
+}
+"#;
+    let error = translate(ir).expect_err("a missing address-space close is malformed");
+    let message = error.to_string();
+    assert!(
+        message.contains("malformed pointer address space"),
+        "{message}"
+    );
+}
+
 #[test]
 fn infinite_loop_is_rejected_not_mistranslated() {
     let ir = r#"
@@ -3747,7 +3857,13 @@ start:
         "the panic block returns the result type's zero: {wgsl}"
     );
     assert!(wgsl.contains("fn guarded("), "{wgsl}");
-    let call = wgsl
+    let main_start = wgsl.find("fn cs_main(").expect("cs_main is emitted");
+    let main_rest = &wgsl[main_start..];
+    let main_end = main_rest[1..]
+        .find("\nfn ")
+        .map_or(main_rest.len(), |offset| offset + 1);
+    let main = &main_rest[..main_end];
+    let call = main
         .lines()
         .find(|line| line.contains("= guarded("))
         .expect("cs_main calls guarded");
@@ -3759,9 +3875,9 @@ start:
     let stored = format!("= {result};");
     let returned = format!("return {result};");
     assert!(
-        wgsl.lines()
+        main.lines()
             .any(|line| line.trim_end().ends_with(&stored) || line.trim() == returned),
-        "cs_main uses the helper result: {wgsl}"
+        "cs_main uses the helper result: {main}"
     );
     assert!(!translated.compute_spirv.is_empty());
 }

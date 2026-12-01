@@ -659,6 +659,7 @@ fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
     if !inner.trim().is_empty() {
         for param in split_top(inner) {
             let param = param.trim();
+            validate_pointer_address_spaces(param)?;
             let mut pct = None;
             for token in param.split_whitespace() {
                 let t = token.trim_matches(',');
@@ -957,6 +958,7 @@ fn split_gep(rhs: &str) -> Result<(String, String, Vec<String>), TranslateError>
     let tail = tail
         .strip_prefix("ptr ")
         .ok_or_else(|| TranslateError::Parse("getelementptr base is not a pointer".to_string()))?;
+    let tail = parse_pointer_address_space(tail)?;
     let (base, indices) = tail
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("getelementptr without an index".to_string()))?;
@@ -1028,26 +1030,54 @@ fn reject_atomic(rest: &str) -> Result<(), TranslateError> {
     Ok(())
 }
 
-/// Strip an explicit `addrspace(0)` qualifier and reject any other space.
+/// Prefix of an LLVM pointer address-space qualifier.
+const ADDRESS_SPACE_PREFIX: &str = "addrspace(";
+
+/// Whether `space` is LLVM's default address space.
+fn require_default_address_space(space: &str) -> Result<(), TranslateError> {
+    if space.trim() == "0" {
+        return Ok(());
+    }
+    Err(TranslateError::Parse(
+        "non-default pointer address spaces are outside the supported subset".to_string(),
+    ))
+}
+
+/// Strip an explicit `addrspace(0)` qualifier from a pointer type.
 ///
-/// The subset's `load`/`store` address only allocas and private constants,
-/// both in LLVM's default address space. LLVM normally omits `addrspace(0)`,
-/// but hand-written IR may spell it; `addrspace(N)` would otherwise become an
-/// opaque pointer name and fail later with a generic message.
+/// `load`/`store` pointers and `getelementptr` bases go through this path.
+/// LLVM normally omits the default space, but hand-written IR may spell it;
+/// leaving it attached would turn the base into an opaque name and fail later
+/// with a generic message.
 fn parse_pointer_address_space(ptr: &str) -> Result<&str, TranslateError> {
     let ptr = ptr.trim();
-    let Some(rest) = ptr.strip_prefix("addrspace(") else {
+    let Some(rest) = ptr.strip_prefix(ADDRESS_SPACE_PREFIX) else {
         return Ok(ptr);
     };
     let close = rest
         .find(')')
         .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
-    if rest[..close].trim() != "0" {
-        return Err(TranslateError::Parse(
-            "non-default pointer address spaces are outside the supported subset".to_string(),
-        ));
-    }
+    require_default_address_space(&rest[..close])?;
     Ok(rest[close + 1..].trim_start())
+}
+
+/// Validate every explicit address space in a pointer type or call argument.
+///
+/// Call arguments keep their parameter attributes between the type and the
+/// value (`ptr addrspace(0) align 4 %a`), so the type is checked in place and
+/// the operand is read as the last token. `llvm.memcpy`/`llvm.memset` use this
+/// same path.
+fn validate_pointer_address_spaces(text: &str) -> Result<(), TranslateError> {
+    let mut rest = text;
+    while let Some(open) = rest.find(ADDRESS_SPACE_PREFIX) {
+        let after = &rest[open + ADDRESS_SPACE_PREFIX.len()..];
+        let close = after
+            .find(')')
+            .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
+        require_default_address_space(&after[..close])?;
+        rest = &after[close + 1..];
+    }
+    Ok(())
 }
 
 /// Strip the `ptr ` prefix, accept the default address space, and return the
@@ -1065,6 +1095,17 @@ fn parse_memory_pointer<'a>(tail: &'a str, side: &str) -> Result<&'a str, Transl
         .unwrap_or(ptr)
         .trim()
         .trim_start_matches('%'))
+}
+
+/// Parse one call argument, validating an explicit pointer address space.
+fn parse_call_argument(arg: &str) -> Result<Operand, TranslateError> {
+    let arg = arg.trim();
+    validate_pointer_address_spaces(arg)?;
+    let value = arg
+        .split_whitespace()
+        .next_back()
+        .ok_or_else(|| TranslateError::Parse("empty call argument".to_string()))?;
+    parse_operand(value)
 }
 
 /// `load float, ptr %p, align 4` or `load volatile float, ptr %p, align 4`.
@@ -1502,16 +1543,16 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
         return Ok((result, callee, args));
     }
     for arg in split_top(inner) {
-        // `i32 noundef %id` and `float 1.0`: the value is the last token.
-        if let Some(value) = arg.split_whitespace().next_back() {
-            // `metadata !159` is an annotation, not an argument: the
-            // noalias-scope intrinsics take nothing else, and the call is
-            // dropped at lowering.
-            if value.starts_with('!') {
-                continue;
-            }
-            args.push(parse_operand(value)?);
+        // `metadata !159` is an annotation, not an argument: the noalias-scope
+        // intrinsics take nothing else, and the call is dropped at lowering.
+        if arg
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|value| value.starts_with('!'))
+        {
+            continue;
         }
+        args.push(parse_call_argument(&arg)?);
     }
     Ok((result, callee, args))
 }
