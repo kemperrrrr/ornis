@@ -7441,6 +7441,117 @@ start:
     );
 }
 
+/// A pruned helper shifts the arena; a call must keep its own target even when
+/// the neighbour has the same signature. The helper also nests calls in a
+/// `switch` and a loop, so the whole remap walk is exercised.
+#[test]
+fn pruning_remaps_same_signature_calls_and_nested_blocks() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @dead(float %x) {
+start:
+  %r = fmul float %x, 3.000000e+00
+  ret float %r
+}
+define dso_local float @live(float %x) {
+start:
+  %n = call float @neighbour(float %x)
+  call void @route(i32 1)
+  %r = fadd float %n, 1.000000e+00
+  ret float %r
+}
+define dso_local float @neighbour(float %x) {
+start:
+  %r = fadd float %x, 1.000000e+02
+  ret float %r
+}
+define dso_local void @route(i32 %id) {
+start:
+  switch i32 %id, label %loop [ i32 0, label %zero ]
+zero:
+  call void @mark()
+  br label %done
+loop:
+  %i = phi i32 [ 0, %start ], [ %next, %latch ]
+  call void @mark()
+  %next = add i32 %i, 1
+  %again = icmp ult i32 %next, 2
+  br i1 %again, label %latch, label %done
+latch:
+  br label %loop
+done:
+  ret void
+}
+define dso_local void @mark() {
+start:
+  ret void
+}
+define dso_local void @sink(float %v, i32 %id) {
+start:
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+define dso_local void @fs_main() {
+start:
+  %v = call float @dead(float 2.000000e+00)
+  %p = insertvalue { float, float } undef, float 1.000000e+00, 0
+  %q = insertvalue { float, float } %p, float 2.000000e+00, 1
+  %bad = extractvalue { float, float } %q, 2
+  ret void
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %v = call float @live(float %x)
+  call void @sink(float %v, i32 %id)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("the live entry must survive pruning");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert_eq!(translated.failures.len(), 1, "{:?}", translated.failures);
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    assert!(
+        !matches!(
+            translated.failures[0].error,
+            ornis_llvm2gpu::TranslateError::Parse(_)
+        ),
+        "fs_main must parse before lowering fails: {:?}",
+        translated.failures[0].error
+    );
+    assert!(
+        translated.failures[0]
+            .error
+            .to_string()
+            .contains("no member 2"),
+        "{:?}",
+        translated.failures[0].error
+    );
+    assert!(!translated.wgsl.contains("dead"), "{}", translated.wgsl);
+    assert!(!translated.wgsl.contains("* 3f"), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("switch "), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("loop "), "{}", translated.wgsl);
+    // The call in cs_main must name live, not the same-signature neighbour that
+    // takes live's old handle after dead is removed.
+    let entry = translated
+        .wgsl
+        .split("fn cs_main")
+        .nth(1)
+        .expect("cs_main in WGSL");
+    let entry = entry.split("\nfn ").next().expect("entry body");
+    assert!(entry.contains("live("), "{entry}");
+    assert!(!entry.contains("neighbour("), "{entry}");
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    assert_eq!(
+        outputs,
+        vec![101.0, 102.0, 103.0, 104.0],
+        "live(x) = neighbour(x) + 1; a stale same-signature call gives 100..: {}",
+        translated.wgsl
+    );
+}
+
 /// A literal aggregate in a helper signature fails before entry isolation can
 /// hide it, and the message says which parameter is outside the subset.
 #[test]
@@ -7557,17 +7668,29 @@ start:
     assert!(message.contains("aggregate"), "{message}");
     assert!(message.contains("poison"), "{message}");
 
+    // The entry check rejects a pair result before this body is lowered, so
+    // put the undef in a reachable helper: libm can return one from a helper.
     let undef = r#"
-define dso_local { float, float } @cs_main(i32 %id) {
+define dso_local { float, float } @undef_pair() {
 start:
   ret { float, float } undef
 }
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = call { float, float } @undef_pair()
+  %a = extractvalue { float, float } %p, 0
+  ret float %a
+}
 "#;
     let message = translate(undef)
-        .expect_err("an aggregate undef has no scalar zero")
+        .expect_err("an aggregate undef in a helper has no scalar zero")
         .to_string();
     assert!(message.contains("aggregate"), "{message}");
     assert!(message.contains("undef"), "{message}");
+    assert!(
+        !message.contains("returns a literal aggregate"),
+        "{message}"
+    );
 }
 
 /// Only `{ float, float }` is carried; a different member type is rejected in

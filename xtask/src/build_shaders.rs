@@ -947,6 +947,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
+        let _guard = TempDir(dir.clone());
         let summary = dir.join("summary.md");
         let message = report_skipped(&args, &failures, Some(&summary))
             .expect_err("partial module is an error");
@@ -958,7 +959,6 @@ mod tests {
             written.contains("build-shaders: skipped entries: fs_main"),
             "{written}"
         );
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
