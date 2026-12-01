@@ -933,7 +933,9 @@ host-сборок (build-scripts, proc-macros) глобальный `RUSTFLAGS` 
   `fmodf(-0, y) = -0`, `fmodf(x, ±inf) = x` и `NaN` для `fmodf(±inf, y)` и
   `fmodf(x, 0)`; на GPU это отдельный гейт
   `fmod_on_the_gpu_matches_c_bit_for_bit`.
-  `sincosf` пока не входит: пара `{ float, float }` — это #292. Если rustc
+  `sincosf` builtin'ом не заменяется: литеральная пара `{ float, float }` уже
+  опускается, но настоящее тело считает в `double` и в подмножество не входит.
+  Если rustc
   встроил тело libm-функции в caller ещё до IR (`logf` при `opt-level=1`),
   вызова нет и опускается тело; замена работает для вызовов, доживших до IR.
   Один и тот же `logf` поэтому может дать libm-тело или WGSL `log` в
