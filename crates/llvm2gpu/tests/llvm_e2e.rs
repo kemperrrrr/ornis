@@ -4461,27 +4461,57 @@ start:
 }
 
 /// A pointer result used to be swallowed by the call-attribute filter, which
-/// produced "call without a result type" before the lowerer saw the call. It
-/// now reaches lowering, and the rejection still names the call site.
+/// produced "call without a result type" before the lowerer saw the call.
+/// Both the value form and the discarded-result form now reject by name, and a
+/// declaration of the callee does not change the rejection.
 #[test]
 fn pointer_returning_call_is_rejected_at_its_call_site() {
-    let ir = r#"
+    let cases = [
+        (
+            "assigned result",
+            r#"
 define dso_local void @cs_main(i32 %id) {
 start:
   %p = call ptr @f()
   ret void
 }
-"#;
-    let error = translate(ir).expect_err("a pointer-returning call is outside the subset");
-    let message = error.to_string();
-    assert!(
-        message.contains("outside the supported subset"),
-        "the rejection must be the named unsupported error: {message}"
-    );
-    assert!(
-        message.contains("call to `f` returns a pointer") && message.contains("cs_main"),
-        "the rejection must name the callee and the function: {message}"
-    );
+"#,
+        ),
+        (
+            "declared, assigned result",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  call ptr @f()
+  ret void
+}
+"#,
+        ),
+    ];
+    for (case, ir) in cases {
+        let error = translate(ir).expect_err(case);
+        let message = error.to_string();
+        assert!(
+            message.contains("outside the supported subset"),
+            "{case}: the rejection must be the named unsupported error: {message}"
+        );
+        assert!(
+            message.contains("call to `f` returns a pointer") && message.contains("cs_main"),
+            "{case}: the rejection must name the callee and the function: {message}"
+        );
+    }
 }
 
 /// A rejection has to point at the IR line it rejected, not just at the

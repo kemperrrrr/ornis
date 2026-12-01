@@ -167,10 +167,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 args,
             } => {
                 if *ty == Ty::Ptr {
-                    return Err(TranslateError::UnsupportedType(format!(
-                        "call to `{callee}` returns a pointer, which is outside the supported subset ({})",
-                        crate::site::describe()
-                    )));
+                    return Err(TranslateError::pointer_returning_call(callee));
                 }
                 let v = self.call_value(out, callee, args)?;
                 self.bind(dst, v, out);

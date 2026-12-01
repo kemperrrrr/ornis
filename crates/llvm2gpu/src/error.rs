@@ -29,6 +29,18 @@ impl TranslateError {
     pub(crate) fn unsupported() -> Self {
         Self::Unsupported(crate::site::describe())
     }
+
+    /// A call returns `ptr`, which WGSL cannot bind as a value.
+    ///
+    /// Both the value and the discarded-result forms reach this rejection, so
+    /// the message names the callee and the IR site instead of falling back to
+    /// a generic parse failure.
+    pub(crate) fn pointer_returning_call(callee: &str) -> Self {
+        Self::UnsupportedType(format!(
+            "call to `{callee}` returns a pointer, which is outside the supported subset ({})",
+            crate::site::describe()
+        ))
+    }
 }
 
 impl fmt::Display for TranslateError {

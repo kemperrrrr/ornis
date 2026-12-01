@@ -573,7 +573,10 @@ fn parse_body(
             continue;
         }
         let term_line = collect_terminator(inner, &mut lines)?;
-        if let Some(term) = parse_term(&term_line)? {
+        // Normalize once for the whole body pass: both parsers below see the
+        // same text, and no instruction form gets a second scanner path.
+        let normalized = strip_default_address_spaces(&term_line)?;
+        if let Some(term) = parse_term(&normalized)? {
             cur_term = Some(term);
             // `unreachable` ends a path just like `ret`: the panic shim is a
             // function whose only terminator is `unreachable`.
@@ -581,7 +584,7 @@ fn parse_body(
             // Terminator closes the block; the next label begins a new one.
             continue;
         }
-        if let Some(instr) = parse_instr(inner)? {
+        if let Some(instr) = parse_instr(&normalized)? {
             cur_instrs.push(instr);
         }
     }
@@ -735,9 +738,11 @@ fn parse_ret(rhs: &str) -> Result<Instr, TranslateError> {
 }
 
 /// Parse a terminator line: `ret ...`, `br label ...`, `br i1 ..., label ..., label ...`.
+///
+/// `line` has already been through [`strip_default_address_spaces`] by the
+/// body loop.
 fn parse_term(line: &str) -> Result<Option<Terminator>, TranslateError> {
-    let normalized = strip_default_address_spaces(line)?;
-    let trimmed = normalized.trim();
+    let trimmed = line.trim();
     if let Some(rhs) = trimmed.strip_prefix("ret ") {
         let instr = parse_ret(rhs)?;
         let value = match instr {
@@ -991,16 +996,25 @@ fn pointer_base(base: &str) -> Result<PtrBase, TranslateError> {
     )))
 }
 
+/// Parse a call whose result is discarded: `call void @name(...)`.
+///
+/// A discarded `ptr` result is still outside the subset; reject it here rather
+/// than dropping the type and producing an untyped `CallVoid`.
+fn parse_call_void(line: &str) -> Result<Instr, TranslateError> {
+    let (ty, callee, args) = parse_call(line)?;
+    if ty == Some(Ty::Ptr) {
+        return Err(TranslateError::pointer_returning_call(&callee));
+    }
+    Ok(Instr::CallVoid { callee, args })
+}
+
 /// A line without a result: `store`, `call void`, or nothing this subset knows.
 fn parse_void_line(line: &str) -> Result<Option<Instr>, TranslateError> {
     if let Some(rest) = line.strip_prefix("store ") {
         return Ok(Some(parse_store(rest)?));
     }
     if line.starts_with("call ") {
-        // `call void @name(...)` — the type is `void`, so the result type the
-        // value form parses carries nothing here.
-        let (_, callee, args) = parse_call(line)?;
-        return Ok(Some(Instr::CallVoid { callee, args }));
+        return Ok(Some(parse_call_void(line)?));
     }
     if line.starts_with("load ") || line.contains("getelementptr") || line.contains("call") {
         return Err(TranslateError::unsupported());
@@ -1221,14 +1235,15 @@ fn parse_phi(rhs: &str, ty: Ty) -> Result<Vec<(Operand, String)>, TranslateError
     Ok(out)
 }
 
+/// Parse one instruction line.
+///
+/// `line` has already been through [`strip_default_address_spaces`] by the
+/// body loop.
 fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
-    let normalized = strip_default_address_spaces(line)?;
-    let line = normalized.as_str();
     // `call void @name(...)` without assignment.
     let stripped = line.strip_prefix("tail ").unwrap_or(line).trim();
     if stripped.starts_with("call ") {
-        let (_, callee, args) = parse_call(stripped)?;
-        return Ok(Some(Instr::CallVoid { callee, args }));
+        return Ok(Some(parse_call_void(stripped)?));
     }
     // `%dst = ...`
     let Some((lhs, rhs)) = line.split_once('=') else {
@@ -1999,7 +2014,20 @@ fn split_top(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Instr, Operand, Terminator, Ty, parse_instr, parse_term};
+    use super::{Instr, Operand, Terminator, Ty, parse_body};
+
+    /// Run one instruction through the body parser, which owns the single
+    /// address-space scan, and return the instruction it produced.
+    fn body_instr(line: &str) -> Instr {
+        let body = vec![
+            "start:".to_string(),
+            line.to_string(),
+            "ret void".to_string(),
+        ];
+        let func = parse_body("f", Ty::Void, &[], &body, &[]).expect(line);
+        assert_eq!(func.blocks.len(), 1, "{line}");
+        func.blocks[0].instrs[0].clone()
+    }
 
     /// Every instruction form that can spell a pointer type accepts the
     /// explicit default space exactly like a bare `ptr`.
@@ -2056,17 +2084,19 @@ mod tests {
             ),
         ];
         for (line, expected) in cases {
-            assert_eq!(parse_instr(line).expect(line), Some(expected), "{line}");
+            assert_eq!(body_instr(line), expected, "{line}");
         }
     }
 
-    /// The body parses terminators without going through `parse_instr`, so the
-    /// same default-space stripping has to happen there too.
+    /// The body owns the single address-space scan and hands the normalized
+    /// terminator to `parse_term`.
     #[test]
-    fn explicit_default_address_space_is_stripped_from_a_terminator() {
+    fn explicit_default_address_space_is_stripped_from_a_body_terminator() {
+        let body = vec!["start:".to_string(), "ret ptr addrspace(0) %p".to_string()];
+        let func = parse_body("f", Ty::Void, &[], &body, &[]).expect("ret");
         assert_eq!(
-            parse_term("ret ptr addrspace(0) %p").expect("ret"),
-            Some(Terminator::Ret(Some(Operand::Local("p".to_string()))))
+            func.blocks[0].term,
+            Terminator::Ret(Some(Operand::Local("p".to_string())))
         );
     }
 }
