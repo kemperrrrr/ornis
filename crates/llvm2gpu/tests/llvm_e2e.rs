@@ -7441,9 +7441,34 @@ start:
     );
 }
 
-/// A pruned helper shifts the arena; a call must keep its own target even when
-/// the neighbour has the same signature. The helper also nests calls in a
-/// `switch` and a loop, so the whole remap walk is exercised.
+/// A pruned helper shifts the arena; a call in the entry must keep its own
+/// target even when the neighbour has the same signature.
+///
+/// Helpers are lowered in rounds (`lower/mod.rs::add_helpers`): each round
+/// lowers the functions whose callees are already in the module, in file order
+/// within the round. `dead`, `live`, `twin` and `mark` call nothing, so they
+/// fill round 1; `route` waits for `mark` and is appended in round 2. The arena
+/// is therefore `dead`#0, `live`#1, `twin`#2, `mark`#3, `route`#4.
+///
+/// `fs_main` has to *parse*: its call to `dead` is what makes the helper
+/// reachable, and only a reachable helper is lowered. It then fails during
+/// entry lowering for returning a literal aggregate, and the rollback leaves
+/// `dead` in the module for the prune to drop. A `fs_main` that failed while
+/// parsing would add nothing to the arena and the prune would return early on
+/// "every function is reachable" — which is why this entry returns a pair
+/// rather than the `extractvalue ..., 2` the sibling tests use.
+///
+/// Dropping `dead` shifts every survivor down one slot, and `cs_main` still
+/// holds the old handles: `live`#1 now names `twin` (same `float -> float`
+/// signature, so nothing about the call's shape is wrong) and `route`#4 is past
+/// the end of the four-function arena. That second handle is what turns the
+/// stale module into a validation error, so with these helpers the shift is
+/// caught rather than run; the WGSL targets and the subtracted value are what
+/// pin the *remapped* handles to the helpers the IR called.
+///
+/// `route` keeps the nested-block half of the walk in e2e: its `switch` case
+/// and loop body both call `mark`, so a `Statement::Call` inside a nested block
+/// has to be remapped too.
 #[test]
 fn pruning_remaps_same_signature_calls_and_nested_blocks() {
     let ir = r#"
@@ -7455,15 +7480,17 @@ start:
 }
 define dso_local float @live(float %x) {
 start:
-  %n = call float @neighbour(float %x)
-  call void @route(i32 1)
-  %r = fadd float %n, 1.000000e+00
+  %r = fadd float %x, 1.000000e+00
   ret float %r
 }
-define dso_local float @neighbour(float %x) {
+define dso_local float @twin(float %x) {
 start:
   %r = fadd float %x, 1.000000e+02
   ret float %r
+}
+define dso_local void @mark() {
+start:
+  ret void
 }
 define dso_local void @route(i32 %id) {
 start:
@@ -7482,28 +7509,21 @@ latch:
 done:
   ret void
 }
-define dso_local void @mark() {
-start:
-  ret void
-}
-define dso_local void @sink(float %v, i32 %id) {
-start:
-  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
-  ret void
-}
-define dso_local void @fs_main() {
+define dso_local { float, float } @fs_main() {
 start:
   %v = call float @dead(float 2.000000e+00)
-  %p = insertvalue { float, float } undef, float 1.000000e+00, 0
-  %q = insertvalue { float, float } %p, float 2.000000e+00, 1
-  %bad = extractvalue { float, float } %q, 2
-  ret void
+  %p = insertvalue { float, float } undef, float %v, 0
+  %q = insertvalue { float, float } %p, float %v, 1
+  ret { float, float } %q
 }
 define dso_local void @cs_main(i32 %id) {
 start:
   %x = uitofp i32 %id to float
-  %v = call float @live(float %x)
-  call void @sink(float %v, i32 %id)
+  %a = call float @live(float %x)
+  %b = call float @twin(float %x)
+  %d = fsub float %a, %b
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %d)
+  call void @route(i32 1)
   ret void
 }
 "#;
@@ -7516,14 +7536,14 @@ start:
             translated.failures[0].error,
             ornis_llvm2gpu::TranslateError::Parse(_)
         ),
-        "fs_main must parse before lowering fails: {:?}",
+        "fs_main must parse so its call puts `dead` in the arena: {:?}",
         translated.failures[0].error
     );
     assert!(
         translated.failures[0]
             .error
             .to_string()
-            .contains("no member 2"),
+            .contains("returns a literal aggregate"),
         "{:?}",
         translated.failures[0].error
     );
@@ -7531,8 +7551,8 @@ start:
     assert!(!translated.wgsl.contains("* 3f"), "{}", translated.wgsl);
     assert!(translated.wgsl.contains("switch "), "{}", translated.wgsl);
     assert!(translated.wgsl.contains("loop "), "{}", translated.wgsl);
-    // The call in cs_main must name live, not the same-signature neighbour that
-    // takes live's old handle after dead is removed.
+    // Both calls in cs_main must keep their own target: a stale `live` handle
+    // would name `twin` and drop `live` from the entry body entirely.
     let entry = translated
         .wgsl
         .split("fn cs_main")
@@ -7540,14 +7560,15 @@ start:
         .expect("cs_main in WGSL");
     let entry = entry.split("\nfn ").next().expect("entry body");
     assert!(entry.contains("live("), "{entry}");
-    assert!(!entry.contains("neighbour("), "{entry}");
+    assert!(entry.contains("twin("), "{entry}");
+    assert!(entry.contains("route("), "{entry}");
     let Some(outputs) = gpu_outputs(&translated) else {
         return;
     };
     assert_eq!(
         outputs,
-        vec![101.0, 102.0, 103.0, 104.0],
-        "live(x) = neighbour(x) + 1; a stale same-signature call gives 100..: {}",
+        vec![-99.0, -99.0, -99.0, -99.0],
+        "live(x) - twin(x) = -99; a stale live handle calls twin instead: {}",
         translated.wgsl
     );
 }
