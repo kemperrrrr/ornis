@@ -1657,6 +1657,30 @@ start:
     }
 }
 
+/// `addrspace(0)` is LLVM's default address space spelled explicitly.
+///
+/// LLVM's printer normally omits it, but hand-written IR may keep it; the
+/// parser must treat it exactly like a bare `ptr`, for both loads and stores.
+#[test]
+fn addrspace_zero_is_the_default_pointer() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store volatile float 1.000000e+00, ptr addrspace(0) %slot, align 4
+  %v = load volatile float, ptr addrspace(0) %slot, align 4
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is the default pointer");
+    assert!(
+        translated.wgsl.contains("var slot: array<u32, 1>;"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
 #[test]
 fn infinite_loop_is_rejected_not_mistranslated() {
     let ir = r#"
@@ -3608,7 +3632,16 @@ start:
     assert!(wgsl.contains("var a: array<u32, 4>;"), "{wgsl}");
     assert!(wgsl.contains("var b: array<u32, 4>;"), "{wgsl}");
     assert!(wgsl.contains("a[0u] = 0u;"), "{wgsl}");
-    assert!(wgsl.contains("b[0u] = _e"), "{wgsl}");
+    assert_eq!(
+        wgsl.matches(" = a[").count(),
+        4,
+        "memcpy reads all four words: {wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches("b[").count(),
+        4,
+        "memcpy writes all four words: {wgsl}"
+    );
     assert!(!translated.compute_spirv.is_empty());
 }
 
@@ -3708,10 +3741,27 @@ start:
 }
 "#;
     let translated = translate(ir).expect("a helper panic block returns its zero");
+    let wgsl = &translated.wgsl;
     assert!(
-        translated.wgsl.contains("return 0f"),
-        "the panic block returns the result type's zero: {}",
-        translated.wgsl
+        wgsl.contains("return 0f"),
+        "the panic block returns the result type's zero: {wgsl}"
+    );
+    assert!(wgsl.contains("fn guarded("), "{wgsl}");
+    let call = wgsl
+        .lines()
+        .find(|line| line.contains("= guarded("))
+        .expect("cs_main calls guarded");
+    let result = call
+        .split('=')
+        .next()
+        .and_then(|lhs| lhs.trim().strip_prefix("let "))
+        .expect("the call result is bound to a name");
+    let stored = format!("= {result};");
+    let returned = format!("return {result};");
+    assert!(
+        wgsl.lines()
+            .any(|line| line.trim_end().ends_with(&stored) || line.trim() == returned),
+        "cs_main uses the helper result: {wgsl}"
     );
     assert!(!translated.compute_spirv.is_empty());
 }

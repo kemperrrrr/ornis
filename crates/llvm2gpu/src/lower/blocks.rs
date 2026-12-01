@@ -14,8 +14,9 @@ use crate::parse::{BasicBlock, Instr, Operand, Ty};
 /// `build_helper` validates a helper's result through `scalar_of` before its
 /// body is lowered, and the two accepted type sets are the same; the error is
 /// therefore unreachable through the public path. It stays as a guard so the
-/// two sets cannot diverge into a value-less return.
-fn zero_of(ty: Ty) -> Result<naga::Expression, TranslateError> {
+/// two sets cannot diverge into a value-less return, and the unit test below
+/// covers that guard directly.
+pub(super) fn zero_of(ty: Ty) -> Result<naga::Expression, TranslateError> {
     let literal = match ty {
         Ty::Float => naga::Literal::F32(0.0),
         Ty::I32 => naga::Literal::U32(0),

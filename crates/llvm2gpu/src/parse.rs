@@ -1028,29 +1028,37 @@ fn reject_atomic(rest: &str) -> Result<(), TranslateError> {
     Ok(())
 }
 
-/// Reject a pointer in an address space other than LLVM's default.
+/// Strip an explicit `addrspace(0)` qualifier and reject any other space.
 ///
 /// The subset's `load`/`store` address only allocas and private constants,
-/// both in the default address space. `addrspace(N)` would otherwise become an
+/// both in LLVM's default address space. LLVM normally omits `addrspace(0)`,
+/// but hand-written IR may spell it; `addrspace(N)` would otherwise become an
 /// opaque pointer name and fail later with a generic message.
-fn reject_address_space(ptr: &str) -> Result<(), TranslateError> {
-    if ptr.trim_start().starts_with("addrspace(") {
+fn parse_pointer_address_space(ptr: &str) -> Result<&str, TranslateError> {
+    let ptr = ptr.trim();
+    let Some(rest) = ptr.strip_prefix("addrspace(") else {
+        return Ok(ptr);
+    };
+    let close = rest
+        .find(')')
+        .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
+    if rest[..close].trim() != "0" {
         return Err(TranslateError::Parse(
             "non-default pointer address spaces are outside the supported subset".to_string(),
         ));
     }
-    Ok(())
+    Ok(rest[close + 1..].trim_start())
 }
 
-/// Strip the `ptr ` prefix, reject a non-default address space, and return
-/// the pointer name. `side` names the operand in the error, such as
+/// Strip the `ptr ` prefix, accept the default address space, and return the
+/// pointer name. `side` names the operand in the error, such as
 /// `load source`.
 fn parse_memory_pointer<'a>(tail: &'a str, side: &str) -> Result<&'a str, TranslateError> {
     let ptr = tail
         .trim()
         .strip_prefix("ptr ")
         .ok_or_else(|| TranslateError::Parse(format!("{side} is not a pointer")))?;
-    reject_address_space(ptr)?;
+    let ptr = parse_pointer_address_space(ptr)?;
     Ok(ptr
         .split(',')
         .next()
