@@ -101,6 +101,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         Ok(())
     }
 
+    /// The Naga type of a value.
+    ///
+    /// The match is exhaustive on `Ty` on purpose: a variant added by a
+    /// neighbouring change (`FloatPair`, say) has to choose its representation
+    /// here instead of falling into a catch-all.
     pub(crate) fn ty(&mut self, ty: Ty) -> Result<naga::Handle<naga::Type>, TranslateError> {
         let kind = match ty {
             Ty::Float => naga::ScalarKind::Float,
@@ -111,7 +116,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             // for every incoming edge.
             Ty::Ptr => naga::ScalarKind::Uint,
             Ty::I1 => naga::ScalarKind::Bool,
-            _ => return Err(TranslateError::unsupported()),
+            Ty::Void => return Err(TranslateError::unsupported()),
         };
         Ok(scalar(&mut self.builders.module, kind))
     }

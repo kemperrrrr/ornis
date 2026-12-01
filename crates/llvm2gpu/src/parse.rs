@@ -164,14 +164,15 @@ pub(super) enum Instr {
         a: Operand,
         b: Operand,
     },
-    /// `uitofp i32 %a to float`.
-    Uitofp { dst: Name, a: Operand },
-    /// `sitofp i32 %a to float` — the value is a two's-complement `i32`.
-    Sitofp { dst: Name, a: Operand },
-    /// `fptoui float %a to i32`. Pixel coordinates arrive as `f32`.
-    Fptoui { dst: Name, a: Operand },
-    /// `fptosi float %a to i32`. The result keeps its two's-complement bits.
-    Fptosi { dst: Name, a: Operand },
+    /// `uitofp i32 %a to float` / `uitofp i8 %a to float`.
+    Uitofp { dst: Name, from: Ty, a: Operand },
+    /// `sitofp i32 %a to float` — the value is a two's-complement integer.
+    Sitofp { dst: Name, from: Ty, a: Operand },
+    /// `fptoui float %a to i32` / `fptoui float %a to i8`.
+    Fptoui { dst: Name, to: Ty, a: Operand },
+    /// `fptosi float %a to i32` / `fptosi float %a to i8`. The result keeps
+    /// its two's-complement bits and is canonicalized to the byte for `i8`.
+    Fptosi { dst: Name, to: Ty, a: Operand },
     /// `bitcast i32 %a to float` / `bitcast float %a to i32`
     Bitcast {
         dst: Name,
@@ -1512,19 +1513,20 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         }
         "uitofp" | "sitofp" => {
             // `uitofp nneg i32 %a to float` — rustc marks unsigned casts `nneg`.
-            let a = parse_operand(tokens[operand_index(&tokens, 1)?].trim_end_matches(','))?;
+            let (from, to, a) = parse_convert(&tokens)?;
+            check_int_to_float(&tokens[0], from, to)?;
             if tokens[0] == "sitofp" {
-                return Ok(Some(Instr::Sitofp { dst, a }));
+                return Ok(Some(Instr::Sitofp { dst, from, a }));
             }
-            Ok(Some(Instr::Uitofp { dst, a }))
+            Ok(Some(Instr::Uitofp { dst, from, a }))
         }
-        "fptoui" => {
-            let a = parse_operand(tokens[operand_index(&tokens, 1)?].trim_end_matches(','))?;
-            Ok(Some(Instr::Fptoui { dst, a }))
-        }
-        "fptosi" => {
-            let a = parse_operand(tokens[operand_index(&tokens, 1)?].trim_end_matches(','))?;
-            Ok(Some(Instr::Fptosi { dst, a }))
+        "fptoui" | "fptosi" => {
+            let (from, to, a) = parse_convert(&tokens)?;
+            check_float_to_int(&tokens[0], from, to)?;
+            if tokens[0] == "fptosi" {
+                return Ok(Some(Instr::Fptosi { dst, to, a }));
+            }
+            Ok(Some(Instr::Fptoui { dst, to, a }))
         }
         "zext" | "sext" | "trunc" => parse_cast(&dst, &tokens),
         "freeze" => {
@@ -1863,6 +1865,77 @@ const LLVM_F32_HEX_DIGITS: usize = 16;
 /// Radix of that pattern.
 const HEX_RADIX: u32 = 16;
 
+/// `uitofp`/`sitofp`/`fptosi`/`fptoui`: `op <from> %v to <to>`.
+///
+/// Both types are part of the semantics: a byte is carried zero-extended, so
+/// a conversion that reads the word instead of the byte turns `-1i8` into
+/// `255.0`.
+fn parse_convert(tokens: &[String]) -> Result<(Ty, Ty, Operand), TranslateError> {
+    let mut parts = tokens[skip_flags(tokens, 1)..].iter();
+    let from =
+        parse_ty(parts.next().ok_or_else(|| {
+            TranslateError::Parse("conversion without a source type".to_string())
+        })?)?;
+    let value = parts
+        .next()
+        .ok_or_else(|| TranslateError::Parse("conversion without a value".to_string()))?;
+    if parts.next().map(String::as_str) != Some("to") {
+        return Err(TranslateError::Parse("conversion without `to`".to_string()));
+    }
+    let to =
+        parse_ty(parts.next().ok_or_else(|| {
+            TranslateError::Parse("conversion without a destination".to_string())
+        })?)?;
+    Ok((from, to, parse_typed_operand(value, from)?))
+}
+
+/// The integer a float conversion may start from.
+fn check_int_to_float(op: &str, from: Ty, to: Ty) -> Result<(), TranslateError> {
+    if to != Ty::Float {
+        return Err(convert_error(op, from, to, "only `float` is converted to"));
+    }
+    if !matches!(from, Ty::I8 | Ty::I32) {
+        return Err(convert_error(
+            op,
+            from,
+            to,
+            "an integer converts to `float` from `i8` or `i32`",
+        ));
+    }
+    Ok(())
+}
+
+/// The integer a float conversion may land in.
+fn check_float_to_int(op: &str, from: Ty, to: Ty) -> Result<(), TranslateError> {
+    if from != Ty::Float {
+        return Err(convert_error(
+            op,
+            from,
+            to,
+            "only `float` is converted from",
+        ));
+    }
+    if !matches!(to, Ty::I8 | Ty::I32) {
+        return Err(convert_error(
+            op,
+            from,
+            to,
+            "a float converts to `i8` or `i32`",
+        ));
+    }
+    Ok(())
+}
+
+/// The named rejection for an unsupported conversion width pair.
+fn convert_error(op: &str, from: Ty, to: Ty, fix: &str) -> TranslateError {
+    TranslateError::UnsupportedType(format!(
+        "{}: `{op}` from `{}` to `{}` is outside the subset — {fix}",
+        crate::site::describe(),
+        from.spelling(),
+        to.spelling()
+    ))
+}
+
 /// `zext nneg i1 %c to i32` / `sext i8 %a to i32` / `trunc i32 %a to i8`.
 ///
 /// The leading flags (`nneg` on a widening of a value rustc proved
@@ -2016,10 +2089,10 @@ impl Instr {
                 apply(b)?;
             }
             Self::FNeg { dst, a }
-            | Self::Uitofp { dst, a }
-            | Self::Sitofp { dst, a }
-            | Self::Fptoui { dst, a }
-            | Self::Fptosi { dst, a }
+            | Self::Uitofp { dst, a, .. }
+            | Self::Sitofp { dst, a, .. }
+            | Self::Fptoui { dst, a, .. }
+            | Self::Fptosi { dst, a, .. }
             | Self::Bitcast { dst, a, .. }
             | Self::Cast { dst, a, .. }
             | Self::Freeze { dst, a, .. } => {
@@ -2222,9 +2295,8 @@ impl Instr {
             | Self::Xor { .. }
             | Self::Shl { .. }
             | Self::LShr { .. }
-            | Self::AShr { .. }
-            | Self::Fptoui { .. }
-            | Self::Fptosi { .. } => Some(Ty::I32),
+            | Self::AShr { .. } => Some(Ty::I32),
+            Self::Fptoui { to, .. } | Self::Fptosi { to, .. } => Some(*to),
             Self::Fcmp { .. } | Self::Icmp { .. } => Some(Ty::I1),
             Self::Phi { ty, .. } => Some(*ty),
             Self::Bitcast { to, .. } => Some(*to),

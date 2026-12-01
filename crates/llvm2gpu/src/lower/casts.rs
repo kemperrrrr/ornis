@@ -8,7 +8,7 @@
 use super::lowerer::Lowerer;
 use super::memory::{BYTE_BITS, BYTE_MASK, WORD_BITS};
 use crate::error::TranslateError;
-use crate::parse::{CastOp, Instr, Ty};
+use crate::parse::{CastOp, Instr, Operand, Ty};
 
 impl<'a, 'b> Lowerer<'a, 'b> {
     /// The low byte of a word, zero-extended: the canonical `i8` value.
@@ -49,6 +49,110 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let bit = self.binary(out, naga::BinaryOperator::And, value, one);
         let zero = self.u32_literal(out, 0);
         self.binary(out, naga::BinaryOperator::NotEqual, bit, zero)
+    }
+
+    /// `uitofp`/`sitofp`/`fptosi`/`fptoui`: the byte is widened before the
+    /// conversion, or masked after it.
+    ///
+    /// The IR spells both widths, so a byte is never read as the zero-extended
+    /// word that carries it: `sitofp i8` sign-extends first (a canonical
+    /// `0xFF` becomes `-1.0`, not `255.0`) and `fptosi i8` masks the result.
+    ///
+    /// # Errors
+    ///
+    /// [`TranslateError::UnsupportedType`] for a width pair the parser let
+    /// through but the value model cannot express.
+    pub(crate) fn emit_convert(
+        &mut self,
+        out: &mut naga::Block,
+        instr: &Instr,
+    ) -> Result<(), TranslateError> {
+        match instr {
+            Instr::Uitofp { dst, from, a } => {
+                let value = self.int_to_float(out, "uitofp", *from, a, false)?;
+                self.bind(dst, value, out);
+            }
+            Instr::Sitofp { dst, from, a } => {
+                let value = self.int_to_float(out, "sitofp", *from, a, true)?;
+                self.bind(dst, value, out);
+            }
+            Instr::Fptoui { dst, to, a } => {
+                let value = self.float_to_int(out, "fptoui", *to, a, false)?;
+                self.bind(dst, value, out);
+            }
+            Instr::Fptosi { dst, to, a } => {
+                let value = self.float_to_int(out, "fptosi", *to, a, true)?;
+                self.bind(dst, value, out);
+            }
+            _ => return Err(TranslateError::unsupported()),
+        }
+        Ok(())
+    }
+
+    /// An integer widened to its value before converting to `float`.
+    fn int_to_float(
+        &mut self,
+        out: &mut naga::Block,
+        op: &str,
+        from: Ty,
+        a: &Operand,
+        signed: bool,
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        let value = self.operand(out, a)?;
+        let value = match (from, signed) {
+            (Ty::I8, false) => self.mask_u8(out, value),
+            (Ty::I8, true) => self.sign_extend_u8(out, value),
+            (Ty::I32, _) => value,
+            _ => {
+                return Err(TranslateError::UnsupportedType(format!(
+                    "{}: `{op}` from `{}` is outside the subset — a conversion reads an \
+                     `i8` or `i32` source",
+                    crate::site::describe(),
+                    from.spelling()
+                )));
+            }
+        };
+        let kind = naga::ScalarKind::Float;
+        Ok(if signed {
+            self.cast_signed_expr(out, value, kind)
+        } else {
+            self.cast_expr(out, value, kind)
+        })
+    }
+
+    /// A float converted to an integer, masked when it lands in a byte.
+    fn float_to_int(
+        &mut self,
+        out: &mut naga::Block,
+        op: &str,
+        to: Ty,
+        a: &Operand,
+        signed: bool,
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        let value = self.operand(out, a)?;
+        let kind = if signed {
+            naga::ScalarKind::Sint
+        } else {
+            naga::ScalarKind::Uint
+        };
+        let value = self.cast_expr(out, value, kind);
+        Ok(match (to, signed) {
+            (Ty::I8, true) => {
+                let value = self.bitcast_uint(out, value);
+                self.mask_u8(out, value)
+            }
+            (Ty::I8, false) => self.mask_u8(out, value),
+            (Ty::I32, true) => self.bitcast_uint(out, value),
+            (Ty::I32, false) => value,
+            _ => {
+                return Err(TranslateError::UnsupportedType(format!(
+                    "{}: `{op}` to `{}` is outside the subset — a conversion lands in \
+                     `i8` or `i32`",
+                    crate::site::describe(),
+                    to.spelling()
+                )));
+            }
+        })
     }
 
     /// `zext`/`sext`/`trunc` between the widths one word can carry.

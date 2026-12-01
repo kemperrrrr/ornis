@@ -120,24 +120,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 );
                 self.bind(dst, v, out);
             }
-            Instr::Uitofp { dst, a } => {
-                let value = self.cast(out, a, naga::ScalarKind::Float)?;
-                self.bind(dst, value, out);
-            }
-            Instr::Sitofp { dst, a } => {
-                let value = self.cast_signed(out, a, naga::ScalarKind::Float)?;
-                self.bind(dst, value, out);
-            }
-            Instr::Fptosi { dst, a } => {
-                // A signed truncation: convert to `i32`, then keep the bits.
-                let value = self.cast(out, a, naga::ScalarKind::Sint)?;
-                let value = self.bitcast_uint(out, value);
-                self.bind(dst, value, out);
-            }
-            Instr::Fptoui { dst, a } => {
-                let value = self.cast(out, a, naga::ScalarKind::Uint)?;
-                self.bind(dst, value, out);
-            }
+            Instr::Uitofp { .. }
+            | Instr::Sitofp { .. }
+            | Instr::Fptosi { .. }
+            | Instr::Fptoui { .. } => self.emit_convert(out, instr)?,
             Instr::Bitcast { dst, from, to, a } => {
                 if from == to {
                     let value = self.operand(out, a)?;

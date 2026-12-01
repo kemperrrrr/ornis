@@ -2752,12 +2752,18 @@ fn freeze_keeps_the_value_and_lowers_to_nothing() {
 /// An `i8` is carried as the low byte of a zero-extended word.
 ///
 /// `trunc` drops the upper bytes, `zext` masks to the byte and `sext` copies
-/// the byte's sign bit; the arithmetic itself stays in `i32`.
+/// the byte's sign bit; the arithmetic itself stays in `i32`. The four
+/// invocation ids are the boundaries: `-128`, `127`, `-1` and `0`.
 const I8_CASTS_IR: &str = r#"
 define dso_local float @cs_main(i32 %id) {
 start:
-  %wide = add i32 %id, 250
-  %byte = trunc i32 %wide to i8
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %tail = select i1 %is_two, i32 255, i32 0
+  %mid = select i1 %is_one, i32 127, i32 %tail
+  %raw = select i1 %is_zero, i32 128, i32 %mid
+  %byte = trunc i32 %raw to i8
   %zero = zext i8 %byte to i32
   %sign = sext i8 %byte to i32
   %zero_float = uitofp i32 %zero to float
@@ -2783,8 +2789,9 @@ fn i8_values_are_carried_as_masked_words() {
     let Some(outputs) = gpu_outputs(&translated) else {
         return;
     };
+    let boundaries = [128u32, 127, 255, 0];
     for (id, got) in outputs.iter().enumerate() {
-        let byte = (id as u32 + 250) & 0xFF;
+        let byte = boundaries[id] as u8;
         let sign = (byte as i32) << 24 >> 24;
         let want = byte as f32 + sign as f32;
         assert!(
@@ -2847,6 +2854,215 @@ fn i8_arithmetic_names_the_widening_fix() {
     let message = error.to_string();
     assert!(message.contains("`add` on `i8`"), "{message}");
     assert!(message.contains("zext"), "{message}");
+}
+
+/// The byte boundaries the float conversions have to read: `-128`, `-1`, `0`
+/// and `127` (as `0x80`, `0xFF`, `0x00`, `0x7F`).
+const I8_FLOAT_CONVERSION_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %tail = select i1 %is_two, i32 0, i32 127
+  %mid = select i1 %is_one, i32 255, i32 %tail
+  %raw = select i1 %is_zero, i32 128, i32 %mid
+  %byte = trunc i32 %raw to i8
+  %sign = sitofp i8 %byte to float
+  %zero = uitofp i8 %byte to float
+  %scaled = fmul float %zero, 1.000000e+03
+  %sum = fadd float %sign, %scaled
+  ret float %sum
+}
+"#;
+
+/// A negative byte literal converts as the byte, not as its carrier word.
+///
+/// The literal is folded to `0xFF`; `uitofp i8 -1` is `255.0`, so a conversion
+/// that reads the whole word (`4294967295.0`) fails the GPU comparison.
+const I8_LITERAL_CONVERSION_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %signed = sitofp i8 -1 to float
+  %unsigned = uitofp i8 -1 to float
+  %scaled = fmul float %unsigned, 1.000000e+03
+  %sum = fadd float %signed, %scaled
+  ret float %sum
+}
+"#;
+
+#[test]
+fn a_negative_byte_literal_converts_as_the_byte() {
+    let translated = translate(I8_LITERAL_CONVERSION_IR).expect("the literal conversions lower");
+    assert!(
+        !translated.wgsl.contains("4294967295u"),
+        "{}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    assert_gpu_floats(&outputs, &[254999.0; 4], "literal");
+}
+
+/// `fptosi`/`fptoui` to `i8` land in the canonical byte, not a full word.
+const I8_FLOAT_BACK_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %tail = select i1 %is_two, i32 0, i32 127
+  %mid = select i1 %is_one, i32 255, i32 %tail
+  %raw = select i1 %is_zero, i32 128, i32 %mid
+  %byte = trunc i32 %raw to i8
+  %sign = sitofp i8 %byte to float
+  %zero = uitofp i8 %byte to float
+  %back_signed = fptosi float %sign to i8
+  %back_unsigned = fptoui float %zero to i8
+  %signed_word = sext i8 %back_signed to i32
+  %unsigned_word = zext i8 %back_unsigned to i32
+  %signed_float = sitofp i32 %signed_word to float
+  %unsigned_float = uitofp i32 %unsigned_word to float
+  %scaled = fmul float %unsigned_float, 1.000000e+03
+  %sum = fadd float %signed_float, %scaled
+  ret float %sum
+}
+"#;
+
+/// The float conversions read and land in the byte, not in its carrier word.
+///
+/// `0xFF` is `-1i8`, so `sitofp i8` gives `-1.0` while `uitofp i8` gives
+/// `255.0`; `fptosi`/`fptoui` to `i8` return the same bytes. Reading or
+/// returning the whole word shows up in the GPU results below.
+#[test]
+fn byte_float_conversions_keep_the_byte_width() {
+    let cases = [
+        ("sitofp/uitofp", I8_FLOAT_CONVERSION_IR),
+        ("fptosi/fptoui", I8_FLOAT_BACK_IR),
+    ];
+    for (case, ir) in cases {
+        let translated = translate(ir).expect(case);
+        assert!(
+            !translated.wgsl.contains("i8"),
+            "{case}: {}",
+            translated.wgsl
+        );
+        let Some(outputs) = gpu_outputs(&translated) else {
+            return;
+        };
+        let want = [127872.0, 254999.0, 0.0, 127127.0];
+        assert_gpu_floats(&outputs, &want, case);
+    }
+}
+
+/// The byte instructions the subset refuses, and the rule each error names.
+const I8_REJECTIONS: &[(&str, &str, &str)] = &[
+    (
+        "icmp",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %same = icmp eq i8 %byte, %byte
+  %value = uitofp i1 %same to float
+  ret float %value
+}
+"#,
+        "`icmp` on `i8`",
+    ),
+    (
+        "shl",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %shifted = shl i8 %byte, 1
+  %value = uitofp i8 %shifted to float
+  ret float %value
+}
+"#,
+        "`shl` on `i8`",
+    ),
+    (
+        "sdiv",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %quotient = sdiv i8 %byte, 2
+  %value = uitofp i8 %quotient to float
+  ret float %value
+}
+"#,
+        "`sdiv` on `i8`",
+    ),
+    (
+        "load",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = alloca i32
+  %value = load i8, ptr %p
+  %flat = uitofp i8 %value to float
+  ret float %flat
+}
+"#,
+        "`load i8`",
+    ),
+    (
+        "store",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = alloca i32
+  store i8 1, ptr %p
+  ret float 0.000000e+00
+}
+"#,
+        "`store i8`",
+    ),
+];
+
+#[test]
+fn byte_operations_name_the_widening_fix() {
+    for (case, ir, want) in I8_REJECTIONS {
+        let error = translate(ir).expect_err(case);
+        assert!(error.to_string().contains(want), "{case}: {error}");
+    }
+}
+
+#[test]
+fn float_conversions_reject_a_wide_integer_by_name() {
+    let cases = [
+        (
+            "sitofp",
+            r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %wide = sitofp i64 %id to float
+  ret float %wide
+}
+"#,
+        ),
+        (
+            "fptosi",
+            r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %float = sitofp i32 %id to float
+  %wide = fptosi float %float to i64
+  ret float %float
+}
+"#,
+        ),
+    ];
+    for (case, ir) in cases {
+        let error = translate(ir).expect_err(case);
+        let message = error.to_string();
+        assert!(message.contains("`i64`"), "{case}: {message}");
+        assert!(message.contains("32-bit word"), "{case}: {message}");
+    }
 }
 
 /// `llvm.scmp`/`llvm.ucmp` turn a comparison into `-1`, `0` or `1`.
@@ -3427,6 +3643,17 @@ fn gpu_run(source: &str) -> Option<(ornis_llvm2gpu::Translated, Vec<f32>)> {
     let translated = translate(&ir).expect("translate");
     let outputs = gpu_outputs(&translated)?;
     Some((translated, outputs))
+}
+
+/// Compare the four invocation results with their expected boundary values.
+fn assert_gpu_floats(outputs: &[f32], want: &[f32], case: &str) {
+    assert_eq!(outputs.len(), want.len(), "{case}: invocation count");
+    for (id, (got, want)) in outputs.iter().zip(want).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-3,
+            "{case} id {id}: gpu {got} expected {want}"
+        );
+    }
 }
 
 /// Run a translated compute entry and return the four `storage_0_0` lanes.
