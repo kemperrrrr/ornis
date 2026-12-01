@@ -54,3 +54,87 @@ fn remapped(
 ) -> naga::Handle<naga::Function> {
     mapping[callee.index()].expect("a reachable caller's callee is reachable")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::remap_block_calls;
+
+    #[test]
+    fn remap_walks_switch_cases_and_loop_continuing() {
+        let mut old_functions = naga::Arena::new();
+        let old_switch = old_functions.append(naga::Function::default(), naga::Span::default());
+        let old_body = old_functions.append(naga::Function::default(), naga::Span::default());
+        let old_continuing = old_functions.append(naga::Function::default(), naga::Span::default());
+
+        let mut new_functions = naga::Arena::new();
+        let new_switch = new_functions.append(naga::Function::default(), naga::Span::default());
+        let new_body = new_functions.append(naga::Function::default(), naga::Span::default());
+        let new_continuing = new_functions.append(naga::Function::default(), naga::Span::default());
+        let mapping = [Some(new_switch), Some(new_body), Some(new_continuing)];
+
+        let call = |function| naga::Statement::Call {
+            function,
+            arguments: Vec::new(),
+            result: None,
+        };
+        let mut switch_body = naga::Block::new();
+        switch_body.push(call(old_switch), naga::Span::default());
+        let mut loop_body = naga::Block::new();
+        loop_body.push(call(old_body), naga::Span::default());
+        let mut continuing = naga::Block::new();
+        continuing.push(call(old_continuing), naga::Span::default());
+
+        let mut expressions = naga::Arena::new();
+        let selector = expressions.append(
+            naga::Expression::Literal(naga::Literal::U32(0)),
+            naga::Span::default(),
+        );
+        let mut block = naga::Block::new();
+        block.push(
+            naga::Statement::Switch {
+                selector,
+                cases: vec![naga::SwitchCase {
+                    value: naga::SwitchValue::U32(0),
+                    body: switch_body,
+                    fall_through: false,
+                }],
+            },
+            naga::Span::default(),
+        );
+        block.push(
+            naga::Statement::Loop {
+                body: loop_body,
+                continuing,
+                break_if: None,
+            },
+            naga::Span::default(),
+        );
+
+        remap_block_calls(&mut block, &mapping);
+
+        match &block[0] {
+            naga::Statement::Switch { cases, .. } => match &cases[0].body[0] {
+                naga::Statement::Call { function, .. } => assert_eq!(*function, new_switch),
+                other => panic!("expected a switch call, got {other:?}"),
+            },
+            other => panic!("expected a switch, got {other:?}"),
+        }
+        match &block[1] {
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                match &body[0] {
+                    naga::Statement::Call { function, .. } => assert_eq!(*function, new_body),
+                    other => panic!("expected a loop-body call, got {other:?}"),
+                }
+                match &continuing[0] {
+                    naga::Statement::Call { function, .. } => {
+                        assert_eq!(*function, new_continuing);
+                    }
+                    other => panic!("expected a continuing call, got {other:?}"),
+                }
+            }
+            other => panic!("expected a loop, got {other:?}"),
+        }
+    }
+}
