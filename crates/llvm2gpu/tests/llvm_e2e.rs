@@ -1775,7 +1775,7 @@ start:
 /// A non-default space is named, not left for a generic type error, on the
 /// pointer operands this branch added.
 #[test]
-fn non_default_address_space_is_rejected_on_gep_and_call_arguments() {
+fn non_default_address_space_is_rejected_on_pointer_operands() {
     let cases = [
         (
             "getelementptr base",
@@ -1802,6 +1802,55 @@ start:
   %buf = alloca [4 x float], align 4
   %v = call float @first(ptr addrspace(3) %buf)
   ret void
+}
+"#,
+        ),
+        (
+            "phi pointer",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = phi ptr addrspace(3) [ %a, %left ]
+  ret void
+}
+"#,
+        ),
+        (
+            "select pointer",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %s = select i1 true, ptr addrspace(3) %a, ptr %b
+  ret void
+}
+"#,
+        ),
+        (
+            "icmp pointer",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %c = icmp eq ptr addrspace(3) %a, %b
+  ret void
+}
+"#,
+        ),
+        (
+            "stored pointer value",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  store ptr addrspace(3) %v, ptr %slot
+  ret void
+}
+"#,
+        ),
+        (
+            "terminator",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  ret ptr addrspace(3) %p
 }
 "#,
         ),
@@ -4409,6 +4458,30 @@ start:
     let message = format!("{error}");
     assert!(message.contains("ptrtoint"), "{message}");
     assert!(message.contains("index the buffer"), "{message}");
+}
+
+/// A pointer result used to be swallowed by the call-attribute filter, which
+/// produced "call without a result type" before the lowerer saw the call. It
+/// now reaches lowering, and the rejection still names the call site.
+#[test]
+fn pointer_returning_call_is_rejected_at_its_call_site() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = call ptr @f()
+  ret void
+}
+"#;
+    let error = translate(ir).expect_err("a pointer-returning call is outside the subset");
+    let message = error.to_string();
+    assert!(
+        message.contains("outside the supported subset"),
+        "the rejection must be the named unsupported error: {message}"
+    );
+    assert!(
+        message.contains("call to `f` returns a pointer") && message.contains("cs_main"),
+        "the rejection must name the callee and the function: {message}"
+    );
 }
 
 /// A rejection has to point at the IR line it rejected, not just at the

@@ -627,7 +627,8 @@ type Header = (String, Ty, Vec<(Ty, Name)>);
 
 #[allow(clippy::type_complexity)]
 fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
-    validate_pointer_address_spaces(line)?;
+    let normalized = strip_default_address_spaces(line)?;
+    let line = normalized.as_str();
     let at = line
         .find('@')
         .ok_or_else(|| TranslateError::Parse("define without @".to_string()))?;
@@ -660,7 +661,6 @@ fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
     if !inner.trim().is_empty() {
         for param in split_top(inner) {
             let param = param.trim();
-            validate_pointer_address_spaces(param)?;
             let mut pct = None;
             for token in param.split_whitespace() {
                 let t = token.trim_matches(',');
@@ -736,7 +736,8 @@ fn parse_ret(rhs: &str) -> Result<Instr, TranslateError> {
 
 /// Parse a terminator line: `ret ...`, `br label ...`, `br i1 ..., label ..., label ...`.
 fn parse_term(line: &str) -> Result<Option<Terminator>, TranslateError> {
-    let trimmed = line.trim();
+    let normalized = strip_default_address_spaces(line)?;
+    let trimmed = normalized.trim();
     if let Some(rhs) = trimmed.strip_prefix("ret ") {
         let instr = parse_ret(rhs)?;
         let value = match instr {
@@ -958,8 +959,8 @@ fn split_gep(rhs: &str) -> Result<(String, String, Vec<String>), TranslateError>
     let tail = tail.trim();
     let tail = tail
         .strip_prefix("ptr ")
-        .ok_or_else(|| TranslateError::Parse("getelementptr base is not a pointer".to_string()))?;
-    let tail = parse_pointer_address_space(tail)?;
+        .ok_or_else(|| TranslateError::Parse("getelementptr base is not a pointer".to_string()))?
+        .trim_start();
     let (base, indices) = tail
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("getelementptr without an index".to_string()))?;
@@ -1052,31 +1053,14 @@ fn require_default_address_space(space: &str) -> Result<(), TranslateError> {
     ))
 }
 
-/// Strip an explicit `addrspace(0)` qualifier from a pointer type.
+/// Remove every explicit `addrspace(0)` from one instruction or terminator
+/// line.
 ///
-/// `load`/`store` pointers and `getelementptr` bases use this directly; the
-/// other instruction forms are normalized as a whole by
-/// [`strip_default_address_spaces`]. LLVM normally omits the default space,
-/// but hand-written IR may spell it; leaving it attached would turn the base
-/// into an opaque name and fail later with a generic message.
-fn parse_pointer_address_space(ptr: &str) -> Result<&str, TranslateError> {
-    let ptr = ptr.trim();
-    let Some(rest) = ptr.strip_prefix(ADDRESS_SPACE_PREFIX) else {
-        return Ok(ptr);
-    };
-    let close = rest
-        .find(')')
-        .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
-    require_default_address_space(&rest[..close])?;
-    Ok(rest[close + 1..].trim_start())
-}
-
-/// Remove every explicit `addrspace(0)` from one instruction line.
-///
-/// All pointer-bearing instruction forms share this normalization: `load` and
-/// `store` operands, `getelementptr` bases, `phi` and `select` pointer types,
-/// compares, call result types, and call arguments. A non-zero space keeps the
-/// named rejection; an unterminated qualifier is a parse error.
+/// Every pointer-bearing form shares this normalization: `load` and `store`
+/// operands, `getelementptr` bases, `phi` and `select` pointer types, compares,
+/// call result types, call arguments, terminators, and `define` headers. A
+/// non-zero space keeps the named rejection; an unterminated qualifier is a
+/// parse error.
 fn strip_default_address_spaces(text: &str) -> Result<String, TranslateError> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -1093,34 +1077,13 @@ fn strip_default_address_spaces(text: &str) -> Result<String, TranslateError> {
     Ok(out)
 }
 
-/// Validate every explicit address space in a pointer type or call argument.
-///
-/// Call arguments keep their parameter attributes between the type and the
-/// value (`ptr addrspace(0) align 4 %a`), so the type is checked in place and
-/// the operand is read as the last token. `llvm.memcpy`/`llvm.memset` use this
-/// same path.
-fn validate_pointer_address_spaces(text: &str) -> Result<(), TranslateError> {
-    let mut rest = text;
-    while let Some(open) = rest.find(ADDRESS_SPACE_PREFIX) {
-        let after = &rest[open + ADDRESS_SPACE_PREFIX.len()..];
-        let close = after
-            .find(')')
-            .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
-        require_default_address_space(&after[..close])?;
-        rest = &after[close + 1..];
-    }
-    Ok(())
-}
-
-/// Strip the `ptr ` prefix, accept the default address space, and return the
-/// pointer name. `side` names the operand in the error, such as
-/// `load source`.
+/// Strip the `ptr ` prefix and return the pointer name. `side` names the
+/// operand in the error, such as `load source`.
 fn parse_memory_pointer<'a>(tail: &'a str, side: &str) -> Result<&'a str, TranslateError> {
     let ptr = tail
         .trim()
         .strip_prefix("ptr ")
         .ok_or_else(|| TranslateError::Parse(format!("{side} is not a pointer")))?;
-    let ptr = parse_pointer_address_space(ptr)?;
     Ok(ptr
         .split(',')
         .next()
@@ -1129,10 +1092,9 @@ fn parse_memory_pointer<'a>(tail: &'a str, side: &str) -> Result<&'a str, Transl
         .trim_start_matches('%'))
 }
 
-/// Parse one call argument, validating an explicit pointer address space.
+/// Parse one call argument.
 fn parse_call_argument(arg: &str) -> Result<Operand, TranslateError> {
     let arg = arg.trim();
-    validate_pointer_address_spaces(arg)?;
     let value = arg
         .split_whitespace()
         .next_back()
@@ -2037,7 +1999,7 @@ fn split_top(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Instr, Operand, Ty, parse_instr};
+    use super::{Instr, Operand, Terminator, Ty, parse_instr, parse_term};
 
     /// Every instruction form that can spell a pointer type accepts the
     /// explicit default space exactly like a bare `ptr`.
@@ -2096,5 +2058,15 @@ mod tests {
         for (line, expected) in cases {
             assert_eq!(parse_instr(line).expect(line), Some(expected), "{line}");
         }
+    }
+
+    /// The body parses terminators without going through `parse_instr`, so the
+    /// same default-space stripping has to happen there too.
+    #[test]
+    fn explicit_default_address_space_is_stripped_from_a_terminator() {
+        assert_eq!(
+            parse_term("ret ptr addrspace(0) %p").expect("ret"),
+            Some(Terminator::Ret(Some(Operand::Local("p".to_string()))))
+        );
     }
 }
