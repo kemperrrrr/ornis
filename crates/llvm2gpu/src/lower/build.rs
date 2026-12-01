@@ -92,7 +92,14 @@ impl Builders {
         };
         let mut args = Vec::new();
         for (index, (ty, name)) in func.params.iter().enumerate() {
-            let ty = scalar_of(&mut self.module, *ty).ok_or_else(TranslateError::unsupported)?;
+            let ty = match ty {
+                Ty::Float => scalar(&mut self.module, naga::ScalarKind::Float),
+                Ty::I32 | Ty::I8 => scalar(&mut self.module, naga::ScalarKind::Uint),
+                // `i1` is a helper parameter (#291). Anything else has to
+                // choose an ABI when a new `Ty` variant appears.
+                Ty::I1 => scalar(&mut self.module, naga::ScalarKind::Bool),
+                Ty::Ptr | Ty::Void => return Err(TranslateError::unsupported()),
+            };
             function.arguments.push(naga::FunctionArgument {
                 name: Some(name.clone()),
                 ty,

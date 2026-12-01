@@ -1827,7 +1827,10 @@ fn parse_typed_operand(word: &str, ty: Ty) -> Result<Operand, TranslateError> {
     Ok(match ty {
         Ty::Float => Operand::F32(0.0),
         Ty::I1 => Operand::Bool(false),
-        _ => Operand::U32(0),
+        Ty::I8 | Ty::I32 | Ty::Ptr => Operand::U32(0),
+        // `void` has no value to fill; spelling it out keeps a new `Ty`
+        // variant from silently becoming a zero word.
+        Ty::Void => return Err(TranslateError::unsupported()),
     })
 }
 

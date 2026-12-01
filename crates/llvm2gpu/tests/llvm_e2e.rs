@@ -2905,6 +2905,32 @@ fn a_negative_byte_literal_converts_as_the_byte() {
     assert_gpu_floats(&outputs, &[254999.0; 4], "literal");
 }
 
+/// A negative byte literal reaches a word-wide consumer as the byte.
+///
+/// `llvm.memset` repeats its `i8` fill across a word, so the carrier is
+/// observable: `-2i8` must produce `0xFEFE_FEFE`, not `0xFFFF_FFFE`. If
+/// literal folding stops masking the byte, the GPU comparison fails.
+const I8_LITERAL_MEMSET_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %buf = alloca [1 x i32], align 4
+  call void @llvm.memset.p0.i32(ptr align 4 %buf, i8 -2, i32 4, i1 false)
+  %word = load i32, ptr %buf, align 4
+  %value = sitofp i32 %word to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn a_negative_byte_literal_fills_the_whole_word() {
+    let translated = translate(I8_LITERAL_MEMSET_IR).expect("the literal fill canonicalizes");
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    let want = 0xFEFE_FEFEu32 as i32 as f32;
+    assert_gpu_floats(&outputs, &[want; 4], "literal memset");
+}
+
 /// `fptosi`/`fptoui` to `i8` land in the canonical byte, not a full word.
 const I8_FLOAT_BACK_IR: &str = r#"
 define dso_local float @cs_main(i32 %id) {
@@ -2941,15 +2967,15 @@ fn byte_float_conversions_keep_the_byte_width() {
         ("sitofp/uitofp", I8_FLOAT_CONVERSION_IR),
         ("fptosi/fptoui", I8_FLOAT_BACK_IR),
     ];
+    let mut translated = Vec::new();
     for (case, ir) in cases {
-        let translated = translate(ir).expect(case);
-        assert!(
-            !translated.wgsl.contains("i8"),
-            "{case}: {}",
-            translated.wgsl
-        );
-        let Some(outputs) = gpu_outputs(&translated) else {
-            return;
+        let module = translate(ir).expect(case);
+        assert!(!module.wgsl.contains("i8"), "{case}: {}", module.wgsl);
+        translated.push((case, module));
+    }
+    for (case, module) in translated {
+        let Some(outputs) = gpu_outputs(&module) else {
+            continue;
         };
         let want = [127872.0, 254999.0, 0.0, 127127.0];
         assert_gpu_floats(&outputs, &want, case);

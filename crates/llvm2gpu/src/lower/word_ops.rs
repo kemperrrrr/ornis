@@ -3,9 +3,7 @@
 use super::WORD_BYTES;
 use super::emit::scalar;
 use super::lowerer::Lowerer;
-use super::memory::{
-    BYTE_MASK, MEMORY_INTRINSIC_ARGS, MemoryBase, MemoryPointer, repeated_byte, word_count,
-};
+use super::memory::{MEMORY_INTRINSIC_ARGS, MemoryBase, MemoryPointer, repeated_byte, word_count};
 use crate::error::TranslateError;
 use crate::parse::Operand;
 
@@ -74,7 +72,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     ) -> Result<(), TranslateError> {
         let (pointer, fill, bytes) = self.intrinsic_target(args)?;
         let byte = match fill {
-            Operand::U32(value) => *value & BYTE_MASK,
+            // The fill is an `i8`, so its carrier is the canonical byte;
+            // masking it again would hide a literal that was not folded.
+            Operand::U32(value) => *value,
             Operand::Bool(value) => u32::from(*value),
             Operand::F32(_) | Operand::Local(_) | Operand::Symbol(_) => {
                 return Err(TranslateError::unsupported());
