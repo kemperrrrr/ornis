@@ -23,8 +23,14 @@ impl Instr {
     /// fingerprint a property of the IR: a `Debug` format change in `std` must
     /// not renumber collision suffixes and move checked-in WGSL artifacts.
     pub(crate) fn render(&self, out: &mut String) {
+        use std::fmt::Write;
+        let args = |out: &mut String, list: &[Operand]| {
+            for operand in list {
+                out.push(' ');
+                operand.render(out);
+            }
+        };
         match self {
-            // Arithmetic and bitwise operations
             Self::FAdd { dst, a, b } => render_binary(out, "fadd", dst, a, b),
             Self::FMul { dst, a, b } => render_binary(out, "fmul", dst, a, b),
             Self::FSub { dst, a, b } => render_binary(out, "fsub", dst, a, b),
@@ -43,116 +49,78 @@ impl Instr {
             Self::LShr { dst, a, b } => render_binary(out, "lshr", dst, a, b),
             Self::AShr { dst, a, b } => render_binary(out, "ashr", dst, a, b),
             Self::FNeg { dst, a } => render_unary(out, "fneg", dst, a),
-
-            // Conversions
             Self::Uitofp { dst, a } => render_unary(out, "uitofp", dst, a),
             Self::Sitofp { dst, a } => render_unary(out, "sitofp", dst, a),
             Self::Fptoui { dst, a } => render_unary(out, "fptoui", dst, a),
             Self::Fptosi { dst, a } => render_unary(out, "fptosi", dst, a),
             Self::Bitcast {
                 dst, from, to, a, ..
-            } => self.render_bitcast(out, dst, *from, *to, a),
-
-            // Comparisons
-            Self::Fcmp { dst, pred, a, b } | Self::Icmp { dst, pred, a, b } => {
-                render_cmp(out, dst, pred, a, b);
+            } => {
+                let _ = write!(out, "{dst}=bitcast:{}>{} ", ty_tag(*from), ty_tag(*to));
+                a.render(out);
             }
-
-            // Select and aggregates
+            Self::Fcmp { dst, pred, a, b } | Self::Icmp { dst, pred, a, b } => {
+                let _ = write!(out, "{dst}=cmp:{pred} ");
+                a.render(out);
+                out.push(' ');
+                b.render(out);
+            }
             Self::Select {
                 dst, ty, c, a, b, ..
-            } => self.render_select(out, dst, *ty, c, a, b),
-            Self::Phi { dst, ty, incoming } => self.render_phi(out, dst, *ty, incoming),
-
-            // Calls
+            } => {
+                let _ = write!(out, "{dst}=select:{} ", ty_tag(*ty));
+                c.render(out);
+                out.push(' ');
+                a.render(out);
+                out.push(' ');
+                b.render(out);
+            }
+            Self::Phi { dst, ty, incoming } => {
+                let _ = write!(out, "{dst}=phi:{}", ty_tag(*ty));
+                for (operand, label) in incoming {
+                    out.push(' ');
+                    operand.render(out);
+                    let _ = write!(out, "@{label}");
+                }
+            }
             Self::Call {
                 dst,
                 ty,
                 callee,
                 args: list,
-            } => self.render_call(out, dst, *ty, callee, list),
-            Self::CallVoid { callee, args: list } => {
-                self.render_call_void(out, callee, list);
+            } => {
+                let _ = write!(out, "{dst}=call:{callee}:{}", ty_tag(*ty));
+                args(out, list);
             }
-
-            // Control flow and memory
-            Self::Ret { a } => render_ret(out, a),
+            Self::CallVoid { callee, args: list } => {
+                let _ = write!(out, "call:{callee}");
+                args(out, list);
+            }
+            Self::Ret { a } => {
+                out.push_str("ret ");
+                a.render(out);
+            }
             Self::RetVoid => out.push_str("ret:void"),
-            Self::Alloca { dst, bytes } => render_alloca(out, dst, *bytes),
+            Self::Alloca { dst, bytes } => {
+                let _ = write!(out, "{dst}=alloca:{bytes}");
+            }
             Self::GetElementPtr {
                 dst,
                 base,
                 stride,
                 index,
-            } => self.render_gep(out, dst, base, *stride, index),
-            Self::Load { dst, ptr, ty } => render_load(out, dst, ptr, *ty),
-            Self::Store { ptr, value, ty } => render_store(out, ptr, value, *ty),
+            } => {
+                let _ = write!(out, "{dst}=gep:{stride}:{base:?} ");
+                index.render(out);
+            }
+            Self::Load { dst, ptr, ty } => {
+                let _ = write!(out, "{dst}=load:{}({ptr})", ty_tag(*ty));
+            }
+            Self::Store { ptr, value, ty } => {
+                let _ = write!(out, "store:{}[{ptr}] ", ty_tag(*ty));
+                value.render(out);
+            }
         }
-    }
-
-    fn render_bitcast(&self, out: &mut String, dst: &str, from: Ty, to: Ty, a: &Operand) {
-        use std::fmt::Write;
-        let _ = write!(out, "{dst}=bitcast:{}>{} ", ty_tag(from), ty_tag(to));
-        a.render(out);
-    }
-
-    fn render_select(
-        &self,
-        out: &mut String,
-        dst: &str,
-        ty: Ty,
-        c: &Operand,
-        a: &Operand,
-        b: &Operand,
-    ) {
-        use std::fmt::Write;
-        let _ = write!(out, "{dst}=select:{} ", ty_tag(ty));
-        c.render(out);
-        out.push(' ');
-        a.render(out);
-        out.push(' ');
-        b.render(out);
-    }
-
-    fn render_phi(&self, out: &mut String, dst: &str, ty: Ty, incoming: &[(Operand, String)]) {
-        use std::fmt::Write;
-        let _ = write!(out, "{dst}=phi:{}", ty_tag(ty));
-        for (operand, label) in incoming {
-            out.push(' ');
-            operand.render(out);
-            let _ = write!(out, "@{label}");
-        }
-    }
-
-    fn render_call(&self, out: &mut String, dst: &str, ty: Ty, callee: &str, list: &[Operand]) {
-        use std::fmt::Write;
-        let _ = write!(out, "{dst}=call:{callee}:{}", ty_tag(ty));
-        for operand in list {
-            out.push(' ');
-            operand.render(out);
-        }
-    }
-
-    fn render_call_void(&self, out: &mut String, callee: &str, list: &[Operand]) {
-        use std::fmt::Write;
-        let _ = write!(out, "call:{callee}");
-        for operand in list {
-            out.push(' ');
-            operand.render(out);
-        }
-    }
-
-    fn render_gep(
-        &self,
-        out: &mut String,
-        dst: &str,
-        base: &crate::parse::PtrBase,
-        stride: u32,
-        index: &Operand,
-    ) {
-        use std::fmt::Write;
-        let _ = write!(out, "{dst}=gep:{stride}:{base:?} ");
-        index.render(out);
     }
 }
 
@@ -216,35 +184,6 @@ fn render_unary(out: &mut String, op: &str, dst: &str, a: &Operand) {
     use std::fmt::Write;
     let _ = write!(out, "{dst}={op} ");
     a.render(out);
-}
-
-fn render_cmp(out: &mut String, dst: &str, pred: &str, a: &Operand, b: &Operand) {
-    use std::fmt::Write;
-    let _ = write!(out, "{dst}=cmp:{pred} ");
-    a.render(out);
-    out.push(' ');
-    b.render(out);
-}
-
-fn render_ret(out: &mut String, a: &Operand) {
-    out.push_str("ret ");
-    a.render(out);
-}
-
-fn render_alloca(out: &mut String, dst: &str, bytes: u32) {
-    use std::fmt::Write;
-    let _ = write!(out, "{dst}=alloca:{bytes}");
-}
-
-fn render_load(out: &mut String, dst: &str, ptr: &str, ty: Ty) {
-    use std::fmt::Write;
-    let _ = write!(out, "{dst}=load:{}({ptr})", ty_tag(ty));
-}
-
-fn render_store(out: &mut String, ptr: &str, value: &Operand, ty: Ty) {
-    use std::fmt::Write;
-    let _ = write!(out, "store:{}[{ptr}] ", ty_tag(ty));
-    value.render(out);
 }
 
 impl Terminator {
