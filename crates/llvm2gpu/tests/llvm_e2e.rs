@@ -2646,48 +2646,62 @@ fn run_compute(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str) -> Vec<f3
     run_compute_with_input(device, queue, wgsl, &[0; 4])
 }
 
-/// Create a bind group from layout and entries.
-fn create_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    entries: &[wgpu::BindGroupEntry],
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout,
-        entries,
-    })
+/// Configuration for dispatching a compute kernel.
+struct ComputeKernelSetup<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    shader: &'a wgpu::ShaderModule,
+    layout: &'a wgpu::BindGroupLayout,
+    entries: &'a [wgpu::BindGroupEntry<'a>],
+    source: &'a wgpu::Buffer,
+    readback_size: u64,
 }
 
-/// Dispatch compute, copy to readback, and read back bytes.
-fn dispatch_and_readback(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &wgpu::ComputePipeline,
-    bind_group: &wgpu::BindGroup,
-    source: &wgpu::Buffer,
-    readback_size: u64,
-) -> Vec<u8> {
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+/// Set up and dispatch a compute kernel: bind group, pipeline, dispatch, and readback.
+fn run_compute_kernel(setup: &ComputeKernelSetup) -> Vec<u8> {
+    let bind_group = setup.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: setup.layout,
+        entries: setup.entries,
+    });
+    let pipeline_layout = setup
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(setup.layout)],
+            immediate_size: 0,
+        });
+    let pipeline = setup
+        .device
+        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pipeline_layout),
+            module: setup.shader,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+    let readback = setup.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
-        size: readback_size,
+        size: setup.readback_size,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
+    let mut encoder = setup
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("pass"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(1, 1, 1);
     }
-    encoder.copy_buffer_to_buffer(source, 0, &readback, 0, readback_size);
-    queue.submit([encoder.finish()]);
-    map_bytes(device, &readback)
+    encoder.copy_buffer_to_buffer(setup.source, 0, &readback, 0, setup.readback_size);
+    setup.queue.submit([encoder.finish()]);
+    map_bytes(setup.device, &readback)
 }
 
 /// Run a compute entry with a read-only `u32` input at binding 1.
@@ -2743,10 +2757,12 @@ fn run_compute_with_input(
     });
     let input_bytes: Vec<u8> = input.iter().flat_map(|word| word.to_le_bytes()).collect();
     queue.write_buffer(&input_buffer, 0, &input_bytes);
-    let bind_group = create_bind_group(
+    let bytes = run_compute_kernel(&ComputeKernelSetup {
         device,
-        &layout,
-        &[
+        queue,
+        shader: &shader,
+        layout: &layout,
+        entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: storage.as_entire_binding(),
@@ -2756,21 +2772,9 @@ fn run_compute_with_input(
                 resource: input_buffer.as_entire_binding(),
             },
         ],
-    );
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("llvm2gpu pl"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
+        source: &storage,
+        readback_size: 16,
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("llvm2gpu pipeline"),
-        layout: Some(&pipeline_layout),
-        module: &shader,
-        entry_point: Some("cs_main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let bytes = dispatch_and_readback(device, queue, &pipeline, &bind_group, &storage, 16);
     let mut out = vec![0f32; 4];
     for (i, chunk) in bytes.chunks_exact(4).enumerate() {
         out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -4813,10 +4817,12 @@ fn run_two_word_kernel(
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
     upload(queue, &output, &[0u8; 4]);
-    let bind_group = create_bind_group(
+    let bytes = run_compute_kernel(&ComputeKernelSetup {
         device,
-        &layout,
-        &[
+        queue,
+        shader: &shader,
+        layout: &layout,
+        entries: &[
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: input.as_entire_binding(),
@@ -4826,21 +4832,9 @@ fn run_two_word_kernel(
                 resource: output.as_entire_binding(),
             },
         ],
-    );
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("fmod pl"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
+        source: &output,
+        readback_size: 4,
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("fmod pipeline"),
-        layout: Some(&pipeline_layout),
-        module: &shader,
-        entry_point: Some("cs_main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let bytes = dispatch_and_readback(device, queue, &pipeline, &bind_group, &output, 4);
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
