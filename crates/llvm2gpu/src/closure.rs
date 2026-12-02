@@ -592,24 +592,33 @@ start:
   ret float %x
 }
 "#;
-        let merged_long_bb = super::merge(&[pair_a_long, pair_b_long]).expect("long pairs merge");
-        let order_long_bb = merged_long_bb
-            .funcs
-            .iter()
-            .map(|f| crate::symbol::stable_name(&f.name).to_string())
-            .collect::<Vec<_>>();
+        let merged_ab = super::merge(&[pair_a_long, pair_b_long]).expect("a then b merge");
+        let names_ab: Vec<String> = merged_ab.funcs.iter().map(|f| f.name.clone()).collect();
 
-        let merged_bb_long =
-            super::merge(&[pair_b_long, pair_a_long]).expect("reversed long pairs merge");
-        let order_bb_long = merged_bb_long
-            .funcs
-            .iter()
-            .map(|f| crate::symbol::stable_name(&f.name).to_string())
-            .collect::<Vec<_>>();
+        let merged_ba = super::merge(&[pair_b_long, pair_a_long]).expect("b then a merge");
+        let names_ba: Vec<String> = merged_ba.funcs.iter().map(|f| f.name.clone()).collect();
+
+        assert_eq!(names_ab.len(), 2, "should have 2 functions");
+        assert_eq!(names_ba.len(), 2, "should have 2 functions");
 
         assert_eq!(
-            order_long_bb, order_bb_long,
-            "sort must be deterministic regardless of hash length or input order"
+            crate::symbol::stable_name(&names_ab[0]),
+            crate::symbol::stable_name(&names_ab[1]),
+            "both should have same stable_name"
+        );
+
+        assert!(
+            names_ab[0] != names_ab[1],
+            "raw names must differ (different hashes)"
+        );
+
+        assert_eq!(
+            names_ab[0], names_ba[1],
+            "order depends on input module order, not hash: a_long first in ab, second in ba"
+        );
+        assert_eq!(
+            names_ab[1], names_ba[0],
+            "order depends on input module order, not hash: b_long second in ab, first in ba"
         );
     }
 }

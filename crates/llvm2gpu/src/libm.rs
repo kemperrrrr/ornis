@@ -45,6 +45,9 @@
 //!   (`select(pow(abs(x), c), -pow(abs(x), c), x < 0)` for odd `c`), so
 //!   `powf(-2.0, 3.0)` is `-8`. A constant non-integer exponent on such a base
 //!   is still plain `pow`: C returns `NaN` there and WGSL's domain is undefined.
+//!   A constant integer exponent on a zero base with negative exponent
+//!   (`pow(abs(0), -c)`) emits plain `pow`, which is undefined in WGSL;
+//!   the runtime path correctly returns `+inf` matching C.
 //! * `atan2f` is WGSL's `atan2` with one explicit case: at the origin
 //!   (`atan2f(±0, ±0)`) C returns `±0` for `x = +0` and `±π` for `x = -0`, with
 //!   the sign of the zero in `y`, while WGSL does not bound the result. The

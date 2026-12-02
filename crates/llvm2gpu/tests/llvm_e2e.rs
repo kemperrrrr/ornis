@@ -4390,15 +4390,10 @@ start:
 }
 "#;
     let translated = translate(ir).expect("constant pow lowers");
-    // The lowering must handle negative base with constant odd exponent
-    // (emits select for sign of pow(abs(x), exp)).
-    let Some((_device, _queue)) = device() else {
-        eprintln!("SKIPPED (no wgpu device)");
-        return;
-    };
     assert!(
         translated.wgsl.contains("select("),
-        "constant pow with negative base and odd exponent must emit sign repair"
+        "constant pow with negative base and odd exponent must emit sign repair: {}",
+        translated.wgsl
     );
 }
 
@@ -4489,28 +4484,17 @@ const CROSS_CRATE_WEIGHT: f32 = 0.75;
 /// loop, on the GPU.
 const CROSS_CRATE_TERMS_SWEEP: [u32; 4] = [0, 3, 4, 7];
 
-/// The relative tolerance of the parity gate, per term.
+/// The relative tolerance of the parity gate: `1e-4 * expected.abs().max(1.0)`.
 ///
-/// WGSL binds `sin`, `cos`, `tan`, `exp`, `log`, `pow` and `atan2` only to
-/// *inherited* accuracy — "as accurate as the implementation's `f32` library" —
-/// without a ulp budget, so no numeric bound can be proven ahead of the run.
-/// The gate therefore asserts a budget and keeps it small enough that a genuine
-/// mistake cannot hide inside it:
-///
-/// * a wrong builtin swaps one function for another (see the mapping tests), so
-///   it does not land at `1e-4`;
-/// * a zero substituted for a call shows up as a difference of the whole term;
-/// * `fmodf` is not compared loosely at all — it is exact (see the dedicated
-///   `fmod_on_the_gpu_matches_c_bit_for_bit` test).
-///
-/// `1e-4` is relative tolerance on the whole sum. This is approximately 840 times
-/// the `f32` epsilon (`1.19e-7`) and above the spread of the libm bodies this
-/// crate replaces.
+/// This is applied to the whole summed expression. WGSL binds `sin`, `cos`, `tan`,
+/// `exp`, `log`, `pow` and `atan2` only to *inherited* accuracy — "as accurate as
+/// the implementation's `f32` library" — without a ulp budget. The tolerance is
+/// approximately 840 times the `f32` epsilon (`1.19e-7`) and above the spread of
+/// the libm bodies this crate replaces. A wrong builtin would swap one function for
+/// another and not land inside the bound; a zero substituted for a call shows up as
+/// a full-expression difference. The summed test does NOT compare fmodf bit-exact;
+/// see the dedicated `fmod_on_the_gpu_matches_c_bit_for_bit` test for that.
 const CROSS_CRATE_RELATIVE_TOLERANCE: f32 = 1e-4;
-
-/// Terms `evaluate` sums; kept for reference but not used in tolerance scaling.
-#[allow(dead_code)]
-const CROSS_CRATE_TERM_COUNT: usize = 11;
 
 /// The cross-crate shader's result on the GPU equals the CPU evaluation of the
 /// same expression.
@@ -4849,32 +4833,51 @@ const FMOD_CASES: &[(f32, f32)] = &[
 #[test]
 fn fmod_reduction_loop_guard_prevents_timeout_on_edge_cases() {
     const IR: &str = r#"
+declare i32 @storage_read_u32(i32, i32, i32)
 declare void @storage_write_f32(i32, i32, i32, float)
+declare float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float, float)
 define dso_local void @cs_main(i32 %id) {
 start:
-  %r1 = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float 1.0, float 3.0)
-  call void @storage_write_f32(i32 0, i32 0, i32 0, float %r1)
-  %r2 = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float -0.0, float 3.0)
-  call void @storage_write_f32(i32 0, i32 0, i32 1, float %r2)
-  %r3 = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float 1.0, float 0x7f80000000000000)
-  call void @storage_write_f32(i32 0, i32 0, i32 2, float %r3)
-  %r4 = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float 1.0, float 0x7fc00000e0000000)
-  call void @storage_write_f32(i32 0, i32 0, i32 3, float %r4)
+  %slot = mul i32 %id, 2
+  %x_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %slot)
+  %next = add i32 %slot, 1
+  %y_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %next)
+  %x = bitcast i32 %x_bits to float
+  %y = bitcast i32 %y_bits to float
+  %r = call float @_RNvNtNtCsgbZAWc0afCF_4libm4math4fmod5fmodf(float %x, float %y)
+  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %r)
   ret void
 }
 "#;
     let translated = translate(IR).expect("fmodf edge cases lower");
-    let Some((_device, _queue)) = device() else {
+    assert!(
+        translated.wgsl.contains("select(") && translated.wgsl.contains("fmod"),
+        "fmodf WGSL must contain the loop guard (select with shift=0 on invalid||keep_x)"
+    );
+    let Some((device, queue)) = device() else {
         eprintln!("SKIPPED (no wgpu device)");
         return;
     };
-    // The shader must compile and not hang during lowering; the guard is
-    // verified by the WGSL assertion above. If this passes without timeout,
-    // the edge cases all hit the guard and return early.
-    assert!(
-        !translated.wgsl.is_empty(),
-        "fmodf edge cases must lower to valid WGSL"
-    );
+    const EDGE_CASES: &[(f32, f32)] = &[
+        (1.0, 3.0),
+        (-0.0, 3.0),
+        (1.0, f32::INFINITY),
+        (1.0, f32::NAN),
+    ];
+    for &(x, y) in EDGE_CASES {
+        let words = [x.to_bits(), y.to_bits()];
+        let actual = run_two_word_kernel(&device, &queue, &translated.wgsl, &words);
+        let got = f32::from_bits(actual);
+        let want = x % y;
+        assert!(
+            if want.is_nan() {
+                got.is_nan()
+            } else {
+                got.to_bits() == want.to_bits()
+            },
+            "fmodf({x:e}, {y:e}): gpu {got:e}, C {want:e}"
+        );
+    }
 }
 
 /// Create a bind group from storage buffers at bindings 1 and 2.
