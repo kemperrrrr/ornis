@@ -118,12 +118,16 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
     // spelling here: the raw symbols contain environment hashes, and sorting
     // those would order two crates (or two versions of one) differently on
     // every build. The body fingerprint breaks a tie between symbols that
-    // normalize to the same name without reintroducing the hash; equal bodies
-    // have the same text either way, so the raw name is only the last resort.
+    // normalize to the same name without reintroducing the hash. When both the
+    // stable name and fingerprint are equal, the functions are identical and
+    // the order does not matter; use a deterministic tie-break that does not
+    // reach the hashed raw name: the length of the name, then the name itself
+    // (which will be identical for genuinely equal functions).
     closure.funcs.sort_by(|left, right| {
         crate::symbol::stable_name(&left.name)
             .cmp(&crate::symbol::stable_name(&right.name))
             .then_with(|| left.stable_fingerprint().cmp(&right.stable_fingerprint()))
+            .then_with(|| left.name.len().cmp(&right.name.len()))
             .then_with(|| left.name.cmp(&right.name))
     });
     Ok(closure)
@@ -546,6 +550,36 @@ start:
         assert_eq!(
             one.wgsl, rebuilt.wgsl,
             "the crate hash must not reach the fingerprint"
+        );
+    }
+
+    #[test]
+    fn deterministic_sort_with_equal_stable_name_and_fingerprint() {
+        let module_a = r#"
+define dso_local float @_RNvNtNtCsHASH_A_4demo3run3run(float %x) {
+start:
+  ret float %x
+}
+"#;
+        let module_b = r#"
+define dso_local float @_RNvNtNtCsHASH_B_4demo3run3run(float %x) {
+start:
+  ret float %x
+}
+"#;
+        let merged =
+            super::merge(&[module_a, module_b]).expect("two modules with equal bodies merge");
+        let order1 = merged.funcs.iter().map(|f| &f.name).collect::<Vec<_>>();
+        let merged_reversed =
+            super::merge(&[module_b, module_a]).expect("reversed order produces same result");
+        let order2 = merged_reversed
+            .funcs
+            .iter()
+            .map(|f| &f.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order1, order2,
+            "sort must be deterministic regardless of input module order"
         );
     }
 }

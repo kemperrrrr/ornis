@@ -203,7 +203,11 @@ fn render_gep(
     index: &Operand,
 ) {
     use std::fmt::Write;
-    let _ = write!(out, "{dst}=gep:{stride}:{base:?} ");
+    let base_spelling = match base {
+        crate::parse::PtrBase::Global(name) => format!("@{name}"),
+        crate::parse::PtrBase::Local(name) => name.to_string(),
+    };
+    let _ = write!(out, "{dst}=gep:{stride}:{base_spelling} ");
     index.render(out);
 }
 

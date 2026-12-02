@@ -4092,10 +4092,9 @@ start:
 
 /// The LLVM math intrinsics of the same operations lower to the same builtins.
 ///
-/// `llvm.fmod`/`llvm.frem` are deliberately absent: rustc emits neither for
-/// `f32` (it calls `libm::fmodf`), so claiming them would be support nothing
-/// needs, and the intrinsic's semantics are not C's `fmodf` in every way
-/// (`frem` is the `float` remainder instruction, not a libm call).
+/// LLVM `frem` is the `f32` remainder instruction; rustc emits it for the `%`
+/// operator on `f32`, and it matches C's `fmodf`. Intrinsics `llvm.fmod.f32`
+/// and `llvm.frem.f32` do not exist. The `frem` instruction is still unsupported.
 #[test]
 fn llvm_math_intrinsics_lower_to_wgsl_builtins() {
     let ir = r#"
@@ -4148,12 +4147,10 @@ start:
     );
 }
 
-/// `llvm.fmod.f32` and `llvm.frem.f32` are not silently mapped to `fmodf`.
+/// Intrinsics `llvm.fmod.f32` and `llvm.frem.f32` are rejected.
 ///
-/// The previous revision claimed them, but nothing in the toolchain emits them
-/// for `f32`; mapping them would also claim `frem`'s instruction semantics are
-/// `fmodf`'s. A module that calls one is rejected with the callee named rather
-/// than translated to an operation nobody tested.
+/// These intrinsics do not exist in LLVM; rustc only uses the `frem` instruction
+/// for the `%` operator. A module that calls one is rejected with the callee named.
 #[test]
 fn the_llvm_fmod_and_frem_intrinsics_are_rejected() {
     for callee in ["llvm.fmod.f32", "llvm.frem.f32"] {
@@ -4206,6 +4203,18 @@ start:
   %p = call float @llvm.pow.f32(float %m, float %y)
   ret float %p
 }
+define dso_local float @max_then_square(float %x) {
+start:
+  %m = call float @llvm.maxnum.f32(float %x, float 0.000000e+00)
+  %p = call float @llvm.pow.f32(float %m, float 2.000000e+00)
+  ret float %p
+}
+define dso_local float @abs_then_square(float %x) {
+start:
+  %a = call float @llvm.fabs.f32(float %x)
+  %p = call float @llvm.pow.f32(float %a, float 2.000000e+00)
+  ret float %p
+}
 define dso_local float @cube(float %x) {
 start:
   %p = call float @llvm.pow.f32(float %x, float 3.000000e+00)
@@ -4221,23 +4230,40 @@ start:
   %a = call float @square(float 2.000000e+00)
   %b = call float @non_integer(float 2.000000e+00)
   %c = call float @non_negative(float -2.000000e+00, float 3.000000e+00)
-  %d = call float @cube(float -2.000000e+00)
-  %e = call float @fourth(float -2.000000e+00)
+  %d = call float @max_then_square(float -2.000000e+00)
+  %e = call float @abs_then_square(float -2.000000e+00)
+  %f = call float @cube(float -2.000000e+00)
+  %g = call float @fourth(float -2.000000e+00)
   %s = fadd float %a, %b
   %t = fadd float %s, %c
   %u = fadd float %t, %d
   %v = fadd float %u, %e
-  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  %w = fadd float %v, %f
+  %z = fadd float %w, %g
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %z)
   ret void
 }
 "#;
     let translated = translate(ir).expect("constant pow lowers");
     let wgsl = &translated.wgsl;
-    let square = wgsl
-        .split("fn square")
-        .nth(1)
-        .expect("square helper is emitted");
+    let extract_function = |name: &str| {
+        wgsl.split(&format!("fn {name}"))
+            .nth(1)
+            .and_then(|rest| rest.split("fn ").next())
+            .expect(&format!("{name} helper is emitted"))
+    };
+    let square = extract_function("square");
     assert!(square.contains('*'), "pow(x, 2.0) becomes x * x:\n{wgsl}");
+    let max_then_square = extract_function("max_then_square");
+    assert!(
+        !max_then_square.contains("pow("),
+        "pow(max(x,0), 2.0) must become * not pow:\n{max_then_square}"
+    );
+    let abs_then_square = extract_function("abs_then_square");
+    assert!(
+        !abs_then_square.contains("pow("),
+        "pow(abs(x), 2.0) must become * not pow:\n{abs_then_square}"
+    );
     // No runtime parity branch (`floor`/`fract` on the exponent) anywhere: the
     // exponent is a constant in every helper but `non_negative`, which is a
     // plain `pow` because the base is non-negative.
@@ -4852,7 +4878,7 @@ fn libm_shapes_outside_the_mapping_are_rejected_by_name() {
 declare void @storage_write_f32(i32, i32, i32, float)
 define dso_local { float, float } @_RNvNtNtCsgbZAWc0afCF_4libm4math7sincosf7sincosf(float %x) {
 start:
-  %r = insertelement { float, float } zeroinitializer, float %x, i32 0
+  %r = insertvalue { float, float } zeroinitializer, float %x, 0
   ret { float, float } %r
 }
 define dso_local void @cs_main(i32 %id) {
@@ -4863,8 +4889,9 @@ start:
 }
 "#;
     let error = translate(sincos_body).expect_err("sincosf has no aggregate return yet");
+    let error_str = error.to_string();
     assert!(
-        error.to_string().contains("sincosf"),
+        error_str.contains("sincosf"),
         "the rejection must name sincosf: {error}"
     );
 

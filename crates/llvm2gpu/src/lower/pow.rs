@@ -50,11 +50,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         let base = self.operand(out, base)?;
         let exponent = self.operand(out, exponent_operand)?;
-        if self.known_non_negative(base) {
-            return Ok(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
-        }
         if let Some(result) = self.pow_const_exponent(out, base, exponent, exponent_operand) {
             return Ok(result);
+        }
+        if self.known_non_negative(base) {
+            return Ok(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
         }
         let (is_integer, is_odd) = self.pow_classify_runtime_exp(out, exponent);
         let abs_base = self.math_expr(out, naga::MathFunction::Abs, base, None);

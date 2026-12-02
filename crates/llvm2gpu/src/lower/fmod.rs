@@ -32,7 +32,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let first_remainder =
             self.binary(out, naga::BinaryOperator::Modulo, x_mantissa, y_mantissa);
         let first_shift = self.binary(out, naga::BinaryOperator::Subtract, x_shift, y_shift);
-        self.store_local(out, shift_var, first_shift);
+        let zero_word = self.u32_literal(out, 0);
+        let invalid_or_keep = self.binary(out, naga::BinaryOperator::LogicalOr, invalid, keep_x);
+        let initial_shift = self.select_expr(out, invalid_or_keep, zero_word, first_shift);
+        self.store_local(out, shift_var, initial_shift);
         self.store_local(out, remainder_var, first_remainder);
         self.store_local(out, divisor_var, y_mantissa);
         self.fmod_reduction_loop(out, shift_var, remainder_var, divisor_var);

@@ -106,8 +106,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         )
     }
 
-    /// Numerically convert a `u32` expression to `f32` (`f32(x)`, not a
-    /// bitcast).
     /// Bitcast a stored `u32` word to `f32`.
     pub(crate) fn bitcast_float(
         &mut self,

@@ -56,7 +56,7 @@
 //!   input: the sign of `x` (including `fmodf(-0, y) = -0` for `y != 0`), a
 //!   large quotient (`fmodf(1e8, 3) = 1`, not `0`), `fmodf(x, ±inf) = x` for
 //!   finite `x`, and `NaN` for `fmodf(±inf, y)` and `fmodf(x, 0)`. See
-//!   [`crate::lower::calls::Lowerer::fmod_call`].
+//!   [`crate::lower::fmod::Lowerer::fmod_call`].
 //! * `logf` is only defined for `x > 0`, `sqrtf` only for `x >= 0`. Outside
 //!   those domains libm returns `NaN` or `-inf`, while WGSL leaves the
 //!   builtin's result undefined; a shader must not rely on a particular value.
@@ -82,8 +82,9 @@ pub(crate) const POSITIVE_INFINITY_BITS: u32 = 0x7f80_0000;
 /// The shader's `fmodf` is written from bit patterns, so the same arithmetic
 /// runs here on the CPU: the parity gate compares the GPU result against this
 /// and against C, and a test that only compared with C would not tell which of
-/// the two the WGSL implements. Mirrors `fmod_call` step for step; the
-/// integration test asserts the two agree on the corner cases.
+/// the two the WGSL implements. Implements the musl integer reduction algorithm
+/// with the same guard against infinite iterations for edge cases (`invalid || |x| < |y|`);
+/// the integration test asserts the results agree on corner cases.
 #[must_use]
 pub fn fmod_reference(x: f32, y: f32) -> f32 {
     const SIGN: u32 = 1 << 31;
@@ -349,9 +350,8 @@ mod tests {
         assert_eq!(imported("_RNvCs1_7mycrate5floor"), None);
         assert_eq!(imported("llvm.sin.f32"), None);
         assert_eq!(imported("llvm.sincos.f32"), None);
-        // The `llvm.fmod`/`llvm.frem` intrinsics are not mapped: rustc emits
-        // neither for `f32` (it calls `libm`), and a mapping invented for a
-        // hand-written test would claim support the toolchain never needs.
+        // Intrinsics `llvm.fmod.f32` and `llvm.frem.f32` do not exist. LLVM `frem`
+        // is the f32 remainder instruction, not an intrinsic. The instruction is unsupported.
         assert_eq!(imported("llvm.fmod.f32"), None);
         assert_eq!(imported("llvm.frem.f32"), None);
     }
