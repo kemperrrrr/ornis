@@ -4247,10 +4247,11 @@ start:
     let translated = translate(ir).expect("constant pow lowers");
     let wgsl = &translated.wgsl;
     let extract_function = |name: &str| {
+        let msg = format!("{name} helper is emitted");
         wgsl.split(&format!("fn {name}"))
             .nth(1)
             .and_then(|rest| rest.split("fn ").next())
-            .expect(&format!("{name} helper is emitted"))
+            .expect(&msg)
     };
     let square = extract_function("square");
     assert!(square.contains('*'), "pow(x, 2.0) becomes x * x:\n{wgsl}");
@@ -4508,6 +4509,7 @@ const CROSS_CRATE_TERMS_SWEEP: [u32; 4] = [0, 3, 4, 7];
 const CROSS_CRATE_RELATIVE_TOLERANCE: f32 = 1e-4;
 
 /// Terms `evaluate` sums; kept for reference but not used in tolerance scaling.
+#[allow(dead_code)]
 const CROSS_CRATE_TERM_COUNT: usize = 11;
 
 /// The cross-crate shader's result on the GPU equals the CPU evaluation of the

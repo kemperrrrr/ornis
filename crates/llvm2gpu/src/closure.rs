@@ -580,20 +580,8 @@ start:
     #[test]
     fn deterministic_sort_with_equal_stable_name_and_fingerprint() {
         // Test with two pairs: same function body but different hashes (varying lengths)
-        let pair_a_short = r#"
-define dso_local float @_RNvNtNtCsAA_4demo3run3run(float %x) {
-start:
-  ret float %x
-}
-"#;
         let pair_a_long = r#"
 define dso_local float @_RNvNtNtCsVERYLONGHASH_4demo3run3run(float %x) {
-start:
-  ret float %x
-}
-"#;
-        let pair_b_short = r#"
-define dso_local float @_RNvNtNtCsBB_4demo3run3run(float %x) {
 start:
   ret float %x
 }
