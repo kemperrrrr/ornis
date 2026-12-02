@@ -7457,9 +7457,10 @@ start:
 ///
 /// A stale `twin#2` without remap is out-of-bounds (new arena has 2 entries),
 /// so translation fails at Naga validation without ever reaching the GPU.
-/// The silent-substitution case (same signature, in-bounds) is isolated in
-/// the remap unit test. Here, the remap must succeed and the WGSL must be
-/// valid: `-99 = live(x) - twin(x)` verifies the targets are correct.
+/// The substitution-by-index case (old_live#1 → new_twin#1 without remap) is
+/// tested in the remap unit test. This e2e checks that remap succeeds and
+/// the WGSL is valid: `-99 = live(x) - twin(x)` verifies the targets are
+/// correct after remap.
 #[test]
 fn pruning_remaps_stale_same_signature_entry_calls() {
     let ir = r#"

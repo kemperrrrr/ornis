@@ -141,19 +141,20 @@ mod tests {
     #[test]
     fn stale_same_signature_calls_are_remapped() {
         // After pruning, a stale handle can point to a different survivor
-        // occupying its old index. If both survivors have the same call
-        // signature, the type system does not distinguish them and the remap
-        // is the only thing that corrects the target.
+        // occupying its old index. Without remap, the old index name is
+        // preserved but names the new occupant. The remap corrects the target
+        // to the right survivor.
         //
         // Arena before prune: [dead, live, twin] where dead is pruned.
         // After shifting: [live, twin] = [new_live#0, new_twin#1].
         // Mapping: dead#0→None, live#1→new_live#0, twin#2→new_twin#1.
         //
         // A stale old_live#1: without remap, it stays old_live#1, which indexes
-        // into the new arena and names new_twin#1 (wrong). With remap, it
-        // becomes new_live#0 (correct).
+        // into the new arena at [1] and names new_twin#1 (silent substitution
+        // by index). With remap, it becomes new_live#0 (correct).
         // A stale old_twin#2: without remap, it's out-of-bounds (new arena has
-        // only 2 entries). With remap, it becomes new_twin#1 (correct).
+        // only 2 entries). Both CallResult and void Call are tested to be
+        // remapped correctly.
 
         let mut old_functions = naga::Arena::new();
         let _old_dead = old_functions.append(naga::Function::default(), naga::Span::default());
@@ -170,13 +171,13 @@ mod tests {
         let mut func = naga::Function::default();
 
         // A CallResult with stale old_live#1: without remap, it names
-        // new_twin#1 (wrong but in-bounds). Verify it's the wrong target first.
+        // new_twin#1 (wrong but in-bounds). The remap must fix it to new_live#0.
         let stale_live_expr = func.expressions.append(
             naga::Expression::CallResult(old_live),
             naga::Span::default(),
         );
-        // A void call statement with stale old_twin#2 would be out-of-bounds,
-        // but we check the remap on the CallResult instead.
+        // Also test that a Statement::Call with stale old_twin#2 is remapped
+        // from out-of-bounds to new_twin#1.
         func.body.push(
             naga::Statement::Call {
                 function: old_twin,
