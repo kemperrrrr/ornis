@@ -2646,6 +2646,50 @@ fn run_compute(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str) -> Vec<f3
     run_compute_with_input(device, queue, wgsl, &[0; 4])
 }
 
+/// Create a bind group from layout and entries.
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    entries: &[wgpu::BindGroupEntry],
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries,
+    })
+}
+
+/// Dispatch compute, copy to readback, and read back bytes.
+fn dispatch_and_readback(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    source: &wgpu::Buffer,
+    readback_size: u64,
+) -> Vec<u8> {
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: readback_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(source, 0, &readback, 0, readback_size);
+    queue.submit([encoder.finish()]);
+    map_bytes(device, &readback)
+}
+
 /// Run a compute entry with a read-only `u32` input at binding 1.
 fn run_compute_with_input(
     device: &wgpu::Device,
@@ -2699,10 +2743,10 @@ fn run_compute_with_input(
     });
     let input_bytes: Vec<u8> = input.iter().flat_map(|word| word.to_le_bytes()).collect();
     queue.write_buffer(&input_buffer, 0, &input_bytes);
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("llvm2gpu bg"),
-        layout: &layout,
-        entries: &[
+    let bind_group = create_bind_group(
+        device,
+        &layout,
+        &[
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: storage.as_entire_binding(),
@@ -2712,7 +2756,7 @@ fn run_compute_with_input(
                 resource: input_buffer.as_entire_binding(),
             },
         ],
-    });
+    );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("llvm2gpu pl"),
         bind_group_layouts: &[Some(&layout)],
@@ -2726,26 +2770,7 @@ fn run_compute_with_input(
         compilation_options: Default::default(),
         cache: None,
     });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("readback"),
-        size: 4 * 4,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, 16);
-    queue.submit([encoder.finish()]);
-    let bytes = map_bytes(device, &readback);
+    let bytes = dispatch_and_readback(device, queue, &pipeline, &bind_group, &storage, 16);
     let mut out = vec![0f32; 4];
     for (i, chunk) in bytes.chunks_exact(4).enumerate() {
         out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -4788,10 +4813,10 @@ fn run_two_word_kernel(
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
     upload(queue, &output, &[0u8; 4]);
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("fmod bg"),
-        layout: &layout,
-        entries: &[
+    let bind_group = create_bind_group(
+        device,
+        &layout,
+        &[
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: input.as_entire_binding(),
@@ -4801,7 +4826,7 @@ fn run_two_word_kernel(
                 resource: output.as_entire_binding(),
             },
         ],
-    });
+    );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("fmod pl"),
         bind_group_layouts: &[Some(&layout)],
@@ -4815,26 +4840,7 @@ fn run_two_word_kernel(
         compilation_options: Default::default(),
         cache: None,
     });
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("fmod readback"),
-        size: 4,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut encoder =
-        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("enc") });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("fmod pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, 4);
-    queue.submit([encoder.finish()]);
-    let bytes = map_bytes(device, &readback);
+    let bytes = dispatch_and_readback(device, queue, &pipeline, &bind_group, &output, 4);
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 

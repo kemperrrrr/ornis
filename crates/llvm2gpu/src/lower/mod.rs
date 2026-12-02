@@ -318,6 +318,7 @@ mod control;
 mod dominance;
 mod emit;
 mod expr;
+mod expr_helpers;
 mod flow;
 mod fmod;
 mod helper_calls;
