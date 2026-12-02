@@ -4563,6 +4563,17 @@ start:
 }
 "#,
         ),
+        (
+            "declared, assigned result behind a tail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = tail call ptr @f()
+  ret void
+}
+"#,
+        ),
     ];
     for (case, ir) in cases {
         let error = translate(ir).expect_err(case);

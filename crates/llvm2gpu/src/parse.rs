@@ -2163,4 +2163,45 @@ mod tests {
             );
         }
     }
+
+    /// A tail marker drops but does not change the result type or arguments of
+    /// a call with a typed result, like a float-returning one.
+    #[test]
+    fn a_tail_marker_is_dropped_before_a_valued_call() {
+        let local = |name: &str| Operand::Local(name.to_string());
+        for line in [
+            "%v = call float @g()",
+            "%v = tail call float @g()",
+            "%v = musttail call float @g()",
+            "%v = notail call float @g()",
+        ] {
+            assert_eq!(
+                body_instr(line),
+                Instr::Call {
+                    dst: "v".to_string(),
+                    ty: Ty::Float,
+                    callee: "g".to_string(),
+                    args: Vec::new(),
+                },
+                "{line}"
+            );
+        }
+        for line in [
+            "%v = call float @g(float %x)",
+            "%v = tail call float @g(float %x)",
+            "%v = musttail call float @g(float %x)",
+            "%v = notail call float @g(float %x)",
+        ] {
+            assert_eq!(
+                body_instr(line),
+                Instr::Call {
+                    dst: "v".to_string(),
+                    ty: Ty::Float,
+                    callee: "g".to_string(),
+                    args: vec![local("x")],
+                },
+                "{line}"
+            );
+        }
+    }
 }
