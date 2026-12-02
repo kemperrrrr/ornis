@@ -7441,8 +7441,8 @@ start:
     );
 }
 
-/// A pruned helper shifts the arena; calls must keep their target when the
-/// replacement helper has the same signature.
+/// After pruning, a stale handle can point to the new occupant of its old
+/// arena slot. The remap corrects the target.
 ///
 /// Helpers are lowered in rounds (`lower/mod.rs::add_helpers`): each round
 /// lowers functions whose callees are already in the module, in file order
@@ -7455,11 +7455,11 @@ start:
 /// arena is `live`#0, `twin`#1, with mapping `dead#0→None`, `live#1→new_live#0`,
 /// `twin#2→new_twin#1`.
 ///
-/// `cs_main` holds two calls to `live` and `twin`. A stale `live#1` without
-/// remap would index the new arena at [1], which is now `twin` — same
-/// `float -> float` signature, so the call type is satisfied, but the target
-/// is wrong. The remap corrects it to `new_live#0`. The GPU value
-/// `live(x) - twin(x) = -99` pins the right targets.
+/// A stale `twin#2` without remap is out-of-bounds (new arena has 2 entries),
+/// so translation fails at Naga validation without ever reaching the GPU.
+/// The silent-substitution case (same signature, in-bounds) is isolated in
+/// the remap unit test. Here, the remap must succeed and the WGSL must be
+/// valid: `-99 = live(x) - twin(x)` verifies the targets are correct.
 #[test]
 fn pruning_remaps_stale_same_signature_entry_calls() {
     let ir = r#"
@@ -7518,8 +7518,8 @@ start:
     );
     assert!(!translated.wgsl.contains("dead"), "{}", translated.wgsl);
     assert!(!translated.wgsl.contains("* 3f"), "{}", translated.wgsl);
-    // Both calls in cs_main must name their targets: a stale `live` handle
-    // would name `twin` instead, and the value would show the mistake.
+    // The remap must have succeeded and the WGSL must be valid. Both calls
+    // must name their targets: `live` and `twin`.
     let entry = translated
         .wgsl
         .split("fn cs_main")
@@ -7534,7 +7534,7 @@ start:
     assert_eq!(
         outputs,
         vec![-99.0, -99.0, -99.0, -99.0],
-        "live(x) - twin(x) = -99; a stale live handle calls twin instead: {}",
+        "live(x) - twin(x) = -99; verifies targets are correct after remap: {}",
         translated.wgsl
     );
 }
@@ -7617,9 +7617,19 @@ start:
         .split("fn route")
         .nth(1)
         .expect("route in WGSL");
-    // `mark` calls are in switch case and loop body; they must be present
-    // in the WGSL, which means they were remapped and not omitted.
-    assert!(route_body.contains("mark"), "mark must be called in route");
+    let route_body = route_body
+        .split("\nfn ")
+        .next()
+        .expect("route function body");
+    // `mark` must be called in both the switch case and the loop body, so two
+    // occurrences. This verifies that Statement::Call in nested blocks was
+    // remapped correctly.
+    let mark_count = route_body.matches("mark(").count();
+    assert!(
+        mark_count >= 2,
+        "mark must be called at least twice in route (switch case and loop), got {}",
+        mark_count
+    );
 }
 
 /// A literal aggregate in a helper signature fails before entry isolation can

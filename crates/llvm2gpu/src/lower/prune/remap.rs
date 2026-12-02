@@ -140,29 +140,25 @@ mod tests {
 
     #[test]
     fn stale_same_signature_calls_are_remapped() {
-        // After pruning, a stale handle with the same signature as its new
-        // target is type-safe but names the wrong helper. Without remap, Naga
-        // would not reject it (no call-typing error), so only the value or the
-        // WGSL target name would catch the mistake.
+        // After pruning, a stale handle can point to a different survivor
+        // occupying its old index. If both survivors have the same call
+        // signature, the type system does not distinguish them and the remap
+        // is the only thing that corrects the target.
         //
-        // Arena before prune: [dead, live, twin] with live and twin having the
-        // same signature (both `float -> float`). After removing dead and
-        // shifting: [live, twin] = [new_live#0, new_twin#1].
+        // Arena before prune: [dead, live, twin] where dead is pruned.
+        // After shifting: [live, twin] = [new_live#0, new_twin#1].
         // Mapping: dead#0→None, live#1→new_live#0, twin#2→new_twin#1.
         //
-        // A CallResult with the stale handle `old_twin#2` remaps to new_twin#1
-        // (correct). But if the remap is skipped, old_twin#2 is an out-of-bounds
-        // handle (new arena has only 2 entries) and Naga rejects it.
-        //
-        // For a silent mistake: a CallResult with stale old_live#1 (which also
-        // exists as a valid index in the new arena) would stay as old_live#1,
-        // but that now points to new_twin#1 instead of new_live#0 (same
-        // signature, so the type system sees no error). The remap corrects it.
+        // A stale old_live#1: without remap, it stays old_live#1, which indexes
+        // into the new arena and names new_twin#1 (wrong). With remap, it
+        // becomes new_live#0 (correct).
+        // A stale old_twin#2: without remap, it's out-of-bounds (new arena has
+        // only 2 entries). With remap, it becomes new_twin#1 (correct).
 
         let mut old_functions = naga::Arena::new();
         let _old_dead = old_functions.append(naga::Function::default(), naga::Span::default());
         let old_live = old_functions.append(naga::Function::default(), naga::Span::default());
-        let _old_twin = old_functions.append(naga::Function::default(), naga::Span::default());
+        let old_twin = old_functions.append(naga::Function::default(), naga::Span::default());
 
         let mut new_functions = naga::Arena::new();
         let new_live = new_functions.append(naga::Function::default(), naga::Span::default());
@@ -171,34 +167,59 @@ mod tests {
         // Mapping after pruning dead#0: old index → new index.
         let mapping = [None, Some(new_live), Some(new_twin)];
 
-        // A CallResult with old_live#1 (stale on account of the prune,
-        // misremembered from before dead was removed) is now in-bounds: index 1
-        // exists in the new arena. Without remap, it names new_twin#1 (wrong but
-        // type-safe). The remap fixes it to new_live#0.
         let mut func = naga::Function::default();
+
+        // A CallResult with stale old_live#1: without remap, it names
+        // new_twin#1 (wrong but in-bounds). Verify it's the wrong target first.
         let stale_live_expr = func.expressions.append(
             naga::Expression::CallResult(old_live),
             naga::Span::default(),
         );
+        // A void call statement with stale old_twin#2 would be out-of-bounds,
+        // but we check the remap on the CallResult instead.
         func.body.push(
-            naga::Statement::Store {
-                pointer: stale_live_expr,
-                value: stale_live_expr,
+            naga::Statement::Call {
+                function: old_twin,
+                arguments: Vec::new(),
+                result: None,
             },
             naga::Span::default(),
         );
 
+        // Before remap: stale old_live#1 would name new_twin#1 (index 1 exists).
+        assert_eq!(
+            old_live.index(),
+            1,
+            "old_live should be at index 1 before remap"
+        );
+        assert_eq!(
+            new_twin.index(),
+            1,
+            "new_twin should be at index 1 in the new arena"
+        );
+
         remap_function(&mut func, &mapping);
 
-        // After remap, the stale old_live#1 should map to new_live#0.
+        // After remap: old_live#1 should map to new_live#0 (not new_twin#1).
         match &func.expressions[stale_live_expr] {
             naga::Expression::CallResult(handle) => {
                 assert_eq!(
                     *handle, new_live,
-                    "stale old_live#1 should remap to new_live#0"
+                    "stale old_live#1 should remap to new_live#0, not stay as index 1"
                 );
             }
             other => panic!("expected CallResult, got {other:?}"),
+        }
+
+        // The void call with old_twin#2 should also remap to new_twin#1.
+        match &func.body[0] {
+            naga::Statement::Call { function, .. } => {
+                assert_eq!(
+                    *function, new_twin,
+                    "void call with old_twin#2 should remap to new_twin#1"
+                );
+            }
+            other => panic!("expected Call statement, got {other:?}"),
         }
     }
 }
