@@ -4444,16 +4444,44 @@ start:
 }
 "#;
     let translated_const = translate(ir_const).expect("const pow(abs(0), -n) lowers");
-    // The const form should emit plain pow, not the runtime +inf select (0x7f800000).
+    // The const form should emit plain pow, not the runtime +inf select.
+    // The runtime +inf select is emitted as bitcast<f32>(2139095040u) (0x7f800000).
     assert!(
         translated_const.wgsl.contains("pow("),
         "const pow(abs(0), -n) must include plain pow; got:\n{}",
         translated_const.wgsl
     );
     assert!(
-        !translated_const.wgsl.contains("7f800000u"),
-        "const pow(abs(0), -n) must NOT emit +inf select (0x7f800000); got:\n{}",
+        !translated_const.wgsl.contains("bitcast<f32>(2139095040u)"),
+        "const pow(abs(0), -n) must NOT emit +inf select bitcast; got:\n{}",
         translated_const.wgsl
+    );
+
+    // Contrast: IR with runtime base and runtime exponent should emit the +inf
+    // select for zero base with negative exponent. This proves the bitcast pattern
+    // is the real runtime +inf select.
+    let ir_runtime = r#"
+declare i32 @storage_read_u32(i32, i32, i32)
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %base_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 0)
+  %exp_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 1)
+  %base = bitcast i32 %base_bits to float
+  %exp = bitcast i32 %exp_bits to float
+  %r = call float @llvm.pow.f32(float %base, float %exp)
+  call void @storage_write_f32(i32 0, i32 0, i32 0, float %r)
+  ret void
+}
+"#;
+    let translated_runtime = translate(ir_runtime).expect("runtime pow(base, exp) lowers");
+    // The runtime form *must* emit the +inf select for zero base with negative exponent.
+    assert!(
+        translated_runtime
+            .wgsl
+            .contains("bitcast<f32>(2139095040u)"),
+        "runtime pow(base, exp) must emit +inf select bitcast for zero handling; got:\n{}",
+        translated_runtime.wgsl
     );
 }
 
