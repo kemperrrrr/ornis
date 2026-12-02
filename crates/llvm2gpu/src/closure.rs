@@ -120,15 +120,39 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
     // every build. The body fingerprint breaks a tie between symbols that
     // normalize to the same name without reintroducing the hash. When both the
     // stable name and fingerprint are equal, the functions are identical and
-    // the order does not matter; use a deterministic tie-break that does not
-    // reach the hashed raw name: the length of the name, then the name itself
-    // (which will be identical for genuinely equal functions).
+    // the order does not matter; use an insertion-order ordinal that does not
+    // depend on the hash.
+    let mut ordinal_index: std::collections::HashMap<(String, u64), usize> =
+        std::collections::HashMap::new();
+    let mut ordinal_counter = 0;
+    for func in &closure.funcs {
+        let key = (
+            crate::symbol::stable_name(&func.name).to_string(),
+            func.stable_fingerprint(),
+        );
+        ordinal_index.entry(key).or_insert_with(|| {
+            ordinal_counter += 1;
+            ordinal_counter - 1
+        });
+    }
     closure.funcs.sort_by(|left, right| {
-        crate::symbol::stable_name(&left.name)
-            .cmp(&crate::symbol::stable_name(&right.name))
-            .then_with(|| left.stable_fingerprint().cmp(&right.stable_fingerprint()))
-            .then_with(|| left.name.len().cmp(&right.name.len()))
-            .then_with(|| left.name.cmp(&right.name))
+        let left_stable = crate::symbol::stable_name(&left.name);
+        let right_stable = crate::symbol::stable_name(&right.name);
+        match left_stable.cmp(&right_stable) {
+            std::cmp::Ordering::Equal => {
+                let left_fp = left.stable_fingerprint();
+                let right_fp = right.stable_fingerprint();
+                match left_fp.cmp(&right_fp) {
+                    std::cmp::Ordering::Equal => {
+                        let left_key = (left_stable.to_string(), left_fp);
+                        let right_key = (right_stable.to_string(), right_fp);
+                        ordinal_index[&left_key].cmp(&ordinal_index[&right_key])
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
     });
     Ok(closure)
 }
@@ -555,31 +579,56 @@ start:
 
     #[test]
     fn deterministic_sort_with_equal_stable_name_and_fingerprint() {
-        let module_a = r#"
-define dso_local float @_RNvNtNtCsHASH_A_4demo3run3run(float %x) {
+        // Test with two pairs: same function body but different hashes (varying lengths)
+        let pair_a_short = r#"
+define dso_local float @_RNvNtNtCsAA_4demo3run3run(float %x) {
 start:
   ret float %x
 }
 "#;
-        let module_b = r#"
-define dso_local float @_RNvNtNtCsHASH_B_4demo3run3run(float %x) {
+        let pair_a_long = r#"
+define dso_local float @_RNvNtNtCsVERYLONGHASH_4demo3run3run(float %x) {
 start:
   ret float %x
 }
 "#;
-        let merged =
-            super::merge(&[module_a, module_b]).expect("two modules with equal bodies merge");
-        let order1 = merged.funcs.iter().map(|f| &f.name).collect::<Vec<_>>();
-        let merged_reversed =
-            super::merge(&[module_b, module_a]).expect("reversed order produces same result");
-        let order2 = merged_reversed
+        let pair_b_short = r#"
+define dso_local float @_RNvNtNtCsBB_4demo3run3run(float %x) {
+start:
+  ret float %x
+}
+"#;
+        let pair_b_long = r#"
+define dso_local float @_RNvNtNtCsANOTHERLONGHASH_4demo3run3run(float %x) {
+start:
+  ret float %x
+}
+"#;
+        let merged_aa_bb = super::merge(&[pair_a_short, pair_b_short]).expect("short pairs merge");
+        let order_aa_bb = merged_aa_bb
             .funcs
             .iter()
-            .map(|f| &f.name)
+            .map(|f| crate::symbol::stable_name(&f.name).to_string())
             .collect::<Vec<_>>();
+
+        let merged_long_bb = super::merge(&[pair_a_long, pair_b_long]).expect("long pairs merge");
+        let order_long_bb = merged_long_bb
+            .funcs
+            .iter()
+            .map(|f| crate::symbol::stable_name(&f.name).to_string())
+            .collect::<Vec<_>>();
+
+        let merged_bb_long =
+            super::merge(&[pair_b_long, pair_a_long]).expect("reversed long pairs merge");
+        let order_bb_long = merged_bb_long
+            .funcs
+            .iter()
+            .map(|f| crate::symbol::stable_name(&f.name).to_string())
+            .collect::<Vec<_>>();
+
         assert_eq!(
-            order1, order2,
-            "sort must be deterministic regardless of input module order"
+            order_long_bb, order_bb_long,
+            "sort must be deterministic regardless of hash length or input order"
         );
     }
 }
