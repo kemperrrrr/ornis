@@ -46,54 +46,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         &mut self,
         out: &mut naga::Block,
         base: &Operand,
-        exponent: &Operand,
+        exponent_operand: &Operand,
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
-        let exponent_operand = exponent;
         let base = self.operand(out, base)?;
-        let exponent = self.operand(out, exponent)?;
-        // A non-negative base has no negative-base domain for the branch to
-        // repair; `max(dot, 0)` is the common PBR shape.
+        let exponent = self.operand(out, exponent_operand)?;
         if self.known_non_negative(base) {
             return Ok(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
         }
-        // A constant exponent cannot change the sign of the result at runtime:
-        // the C branch is either always taken or never taken. Emitting it would
-        // expand every `powf(x, 2.0)` in a production shader. `x * x` is also
-        // cheaper than the builtin and exact for finite `x`.
-        if let Operand::F32(value) = exponent_operand {
-            let value = *value;
-            if value == SQUARE_EXPONENT {
-                return Ok(self.binary(out, naga::BinaryOperator::Multiply, base, base));
-            }
-            if value.fract() == 0.0 && value.is_finite() {
-                let abs_base = self.math_expr(out, naga::MathFunction::Abs, base, None);
-                let magnitude =
-                    self.math_expr(out, naga::MathFunction::Pow, abs_base, Some(exponent));
-                if value % SQUARE_EXPONENT == 0.0 {
-                    return Ok(magnitude);
-                }
-                let zero = self.expr(out, naga::Expression::Literal(naga::Literal::F32(0.0)));
-                let negative_base = self.binary(out, naga::BinaryOperator::Less, base, zero);
-                let negative = self.expr(
-                    out,
-                    naga::Expression::Unary {
-                        op: naga::UnaryOperator::Negate,
-                        expr: magnitude,
-                    },
-                );
-                return Ok(self.select_expr(out, negative_base, negative, magnitude));
-            }
-            return Ok(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
+        if let Some(result) = self.pow_const_exponent(out, base, exponent, exponent_operand) {
+            return Ok(result);
         }
-        let floor = self.math_expr(out, naga::MathFunction::Floor, exponent, None);
-        let is_integer = self.binary(out, naga::BinaryOperator::Equal, exponent, floor);
-        let half = self.expr(out, naga::Expression::Literal(naga::Literal::F32(HALF)));
-        let abs_exponent = self.math_expr(out, naga::MathFunction::Abs, exponent, None);
-        let scaled = self.binary(out, naga::BinaryOperator::Multiply, abs_exponent, half);
-        let fraction = self.math_expr(out, naga::MathFunction::Fract, scaled, None);
-        let is_odd = self.binary(out, naga::BinaryOperator::Equal, fraction, half);
+        let (is_integer, is_odd) = self.pow_classify_runtime_exp(out, exponent);
         let abs_base = self.math_expr(out, naga::MathFunction::Abs, base, None);
         let magnitude = self.math_expr(out, naga::MathFunction::Pow, abs_base, Some(exponent));
+        let zero = self.expr(out, naga::Expression::Literal(naga::Literal::F32(0.0)));
+        let negative_base = self.binary(out, naga::BinaryOperator::Less, base, zero);
         let negative = self.expr(
             out,
             naga::Expression::Unary {
@@ -102,8 +69,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             },
         );
         let signed = self.select_expr(out, is_odd, negative, magnitude);
-        let zero = self.expr(out, naga::Expression::Literal(naga::Literal::F32(0.0)));
-        let negative_base = self.binary(out, naga::BinaryOperator::Less, base, zero);
         let negative_integer = self.binary(
             out,
             naga::BinaryOperator::LogicalAnd,
@@ -130,6 +95,59 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         );
         let infinity = self.float_bits(out, POSITIVE_INFINITY_BITS);
         Ok(self.select_expr(out, zero_negative, infinity, with_nan))
+    }
+
+    fn pow_const_exponent(
+        &mut self,
+        out: &mut naga::Block,
+        base: naga::Handle<naga::Expression>,
+        exponent: naga::Handle<naga::Expression>,
+        exponent_operand: &Operand,
+    ) -> Option<naga::Handle<naga::Expression>> {
+        if let Operand::F32(value) = exponent_operand {
+            let value = *value;
+            if value == SQUARE_EXPONENT {
+                return Some(self.binary(out, naga::BinaryOperator::Multiply, base, base));
+            }
+            if value.fract() == 0.0 && value.is_finite() {
+                let abs_base = self.math_expr(out, naga::MathFunction::Abs, base, None);
+                let magnitude =
+                    self.math_expr(out, naga::MathFunction::Pow, abs_base, Some(exponent));
+                if value % SQUARE_EXPONENT == 0.0 {
+                    return Some(magnitude);
+                }
+                let zero = self.expr(out, naga::Expression::Literal(naga::Literal::F32(0.0)));
+                let negative_base = self.binary(out, naga::BinaryOperator::Less, base, zero);
+                let negative = self.expr(
+                    out,
+                    naga::Expression::Unary {
+                        op: naga::UnaryOperator::Negate,
+                        expr: magnitude,
+                    },
+                );
+                return Some(self.select_expr(out, negative_base, negative, magnitude));
+            }
+            return Some(self.math_expr(out, naga::MathFunction::Pow, base, Some(exponent)));
+        }
+        None
+    }
+
+    fn pow_classify_runtime_exp(
+        &mut self,
+        out: &mut naga::Block,
+        exponent: naga::Handle<naga::Expression>,
+    ) -> (
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    ) {
+        let floor = self.math_expr(out, naga::MathFunction::Floor, exponent, None);
+        let is_integer = self.binary(out, naga::BinaryOperator::Equal, exponent, floor);
+        let half = self.expr(out, naga::Expression::Literal(naga::Literal::F32(HALF)));
+        let abs_exponent = self.math_expr(out, naga::MathFunction::Abs, exponent, None);
+        let scaled = self.binary(out, naga::BinaryOperator::Multiply, abs_exponent, half);
+        let fraction = self.math_expr(out, naga::MathFunction::Fract, scaled, None);
+        let is_odd = self.binary(out, naga::BinaryOperator::Equal, fraction, half);
+        (is_integer, is_odd)
     }
 
     /// Whether the lowerer can prove `expr >= 0` without evaluating it.

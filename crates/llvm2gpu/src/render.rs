@@ -24,12 +24,6 @@ impl Instr {
     /// not renumber collision suffixes and move checked-in WGSL artifacts.
     pub(crate) fn render(&self, out: &mut String) {
         use std::fmt::Write;
-        let args = |out: &mut String, list: &[Operand]| {
-            for operand in list {
-                out.push(' ');
-                operand.render(out);
-            }
-        };
         match self {
             Self::FAdd { dst, a, b } => render_binary(out, "fadd", dst, a, b),
             Self::FMul { dst, a, b } => render_binary(out, "fmul", dst, a, b),
@@ -77,9 +71,9 @@ impl Instr {
             }
             Self::Phi { dst, ty, incoming } => {
                 let _ = write!(out, "{dst}=phi:{}", ty_tag(*ty));
-                for (operand, label) in incoming {
+                for (op, label) in incoming {
                     out.push(' ');
-                    operand.render(out);
+                    op.render(out);
                     let _ = write!(out, "@{label}");
                 }
             }
@@ -90,11 +84,17 @@ impl Instr {
                 args: list,
             } => {
                 let _ = write!(out, "{dst}=call:{callee}:{}", ty_tag(*ty));
-                args(out, list);
+                for op in list {
+                    out.push(' ');
+                    op.render(out);
+                }
             }
             Self::CallVoid { callee, args: list } => {
-                let _ = write!(out, "call:{callee}");
-                args(out, list);
+                let _ = write!(out, "call:{}", callee);
+                for op in list {
+                    out.push(' ');
+                    op.render(out);
+                }
             }
             Self::Ret { a } => {
                 out.push_str("ret ");

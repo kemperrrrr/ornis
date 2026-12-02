@@ -23,17 +23,107 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         let (x, y) = self.two_operands(out, args)?;
         let u32_ty = scalar(&mut self.builders.module, naga::ScalarKind::Uint);
+        let (x_sign, x_abs, y_abs) = self.fmod_classify(out, x, y);
+        let (x_mantissa, y_mantissa, x_shift, y_shift) = self.fmod_unpack(out, x_abs, y_abs);
+        let (invalid, keep_x) = self.fmod_checks(out, x_abs, y_abs);
+        let shift_var = self.local_variable("fmod.shift", u32_ty);
+        let remainder_var = self.local_variable("fmod.remainder", u32_ty);
+        let divisor_var = self.local_variable("fmod.divisor", u32_ty);
+        let first_remainder =
+            self.binary(out, naga::BinaryOperator::Modulo, x_mantissa, y_mantissa);
+        let first_shift = self.binary(out, naga::BinaryOperator::Subtract, x_shift, y_shift);
+        self.store_local(out, shift_var, first_shift);
+        self.store_local(out, remainder_var, first_remainder);
+        self.store_local(out, divisor_var, y_mantissa);
+        self.fmod_reduction_loop(out, shift_var, remainder_var, divisor_var);
+        let magnitude = self.fmod_scale_result(out, remainder_var, y_shift);
+        let reduced = {
+            let bits = self.as_word(out, magnitude);
+            let signed = self.binary(out, naga::BinaryOperator::InclusiveOr, bits, x_sign);
+            self.bitcast_float(out, signed)
+        };
+        let finite = self.select_expr(out, keep_x, x, reduced);
+        let nan = self.float_bits(out, crate::libm::CANONICAL_NAN_BITS);
+        Ok(self.select_expr(out, invalid, nan, finite))
+    }
+
+    fn fmod_classify(
+        &mut self,
+        out: &mut naga::Block,
+        x: naga::Handle<naga::Expression>,
+        y: naga::Handle<naga::Expression>,
+    ) -> (
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    ) {
         let sign_mask = self.u32_literal(out, SIGN_BIT);
         let magnitude_mask = self.u32_literal(out, !SIGN_BIT);
-        let zero_word = self.u32_literal(out, 0);
-        let one_word = self.u32_literal(out, 1);
-        let twenty_three = self.u32_literal(out, EXPONENT_SHIFT);
-        let infinity_bits = self.u32_literal(out, EXPONENT_BITS);
         let x_bits = self.as_word(out, x);
         let y_bits = self.as_word(out, y);
         let x_sign = self.binary(out, naga::BinaryOperator::And, x_bits, sign_mask);
         let x_abs = self.binary(out, naga::BinaryOperator::And, x_bits, magnitude_mask);
         let y_abs = self.binary(out, naga::BinaryOperator::And, y_bits, magnitude_mask);
+        (x_sign, x_abs, y_abs)
+    }
+
+    fn fmod_unpack(
+        &mut self,
+        out: &mut naga::Block,
+        x_abs: naga::Handle<naga::Expression>,
+        y_abs: naga::Handle<naga::Expression>,
+    ) -> (
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    ) {
+        let twenty_three = self.u32_literal(out, EXPONENT_SHIFT);
+        let one_word = self.u32_literal(out, 1);
+        let zero_word = self.u32_literal(out, 0);
+        let implicit = self.u32_literal(out, IMPLICIT_BIT);
+        let exp_mask = self.u32_literal(out, EXPONENT_BITS);
+        let mantissa_mask = self.u32_literal(out, MANTISSA_MASK);
+        let x_exp = self.binary(out, naga::BinaryOperator::And, x_abs, exp_mask);
+        let y_exp = self.binary(out, naga::BinaryOperator::And, y_abs, exp_mask);
+        let x_normal = self.binary(out, naga::BinaryOperator::GreaterEqual, x_exp, implicit);
+        let y_normal = self.binary(out, naga::BinaryOperator::GreaterEqual, y_exp, implicit);
+        let x_mantissa = {
+            let field = self.binary(out, naga::BinaryOperator::And, x_abs, mantissa_mask);
+            let with_implicit =
+                self.binary(out, naga::BinaryOperator::InclusiveOr, field, implicit);
+            self.select_expr(out, x_normal, with_implicit, x_abs)
+        };
+        let y_mantissa = {
+            let field = self.binary(out, naga::BinaryOperator::And, y_abs, mantissa_mask);
+            let with_implicit =
+                self.binary(out, naga::BinaryOperator::InclusiveOr, field, implicit);
+            self.select_expr(out, y_normal, with_implicit, y_abs)
+        };
+        let x_shift = {
+            let field = self.binary(out, naga::BinaryOperator::ShiftRight, x_exp, twenty_three);
+            let bias = self.select_expr(out, x_normal, one_word, zero_word);
+            self.binary(out, naga::BinaryOperator::Subtract, field, bias)
+        };
+        let y_shift = {
+            let field = self.binary(out, naga::BinaryOperator::ShiftRight, y_exp, twenty_three);
+            let bias = self.select_expr(out, y_normal, one_word, zero_word);
+            self.binary(out, naga::BinaryOperator::Subtract, field, bias)
+        };
+        (x_mantissa, y_mantissa, x_shift, y_shift)
+    }
+
+    fn fmod_checks(
+        &mut self,
+        out: &mut naga::Block,
+        x_abs: naga::Handle<naga::Expression>,
+        y_abs: naga::Handle<naga::Expression>,
+    ) -> (
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    ) {
+        let zero_word = self.u32_literal(out, 0);
+        let infinity_bits = self.u32_literal(out, EXPONENT_BITS);
         let x_not_finite = self.binary(
             out,
             naga::BinaryOperator::GreaterEqual,
@@ -63,42 +153,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         let smaller = self.binary(out, naga::BinaryOperator::Less, x_abs, y_abs);
         let keep_x = self.binary(out, naga::BinaryOperator::LogicalOr, y_is_infinity, smaller);
-        let implicit = self.u32_literal(out, IMPLICIT_BIT);
-        let exp_mask = self.u32_literal(out, EXPONENT_BITS);
-        let mantissa_mask = self.u32_literal(out, MANTISSA_MASK);
-        let x_exp = self.binary(out, naga::BinaryOperator::And, x_abs, exp_mask);
-        let y_exp = self.binary(out, naga::BinaryOperator::And, y_abs, exp_mask);
-        let x_normal = self.binary(out, naga::BinaryOperator::GreaterEqual, x_exp, implicit);
-        let y_normal = self.binary(out, naga::BinaryOperator::GreaterEqual, y_exp, implicit);
-        let x_mantissa = {
-            let field = self.binary(out, naga::BinaryOperator::And, x_abs, mantissa_mask);
-            let with_implicit =
-                self.binary(out, naga::BinaryOperator::InclusiveOr, field, implicit);
-            self.select_expr(out, x_normal, with_implicit, x_abs)
-        };
-        let y_mantissa = {
-            let field = self.binary(out, naga::BinaryOperator::And, y_abs, mantissa_mask);
-            let with_implicit =
-                self.binary(out, naga::BinaryOperator::InclusiveOr, field, implicit);
-            self.select_expr(out, y_normal, with_implicit, y_abs)
-        };
-        let exponent_of = |lowerer: &mut Self, out: &mut naga::Block, exp, normal| {
-            let field = lowerer.binary(out, naga::BinaryOperator::ShiftRight, exp, twenty_three);
-            let bias = lowerer.select_expr(out, normal, one_word, zero_word);
-            lowerer.binary(out, naga::BinaryOperator::Subtract, field, bias)
-        };
-        let x_shift = exponent_of(self, out, x_exp, x_normal);
-        let y_shift = exponent_of(self, out, y_exp, y_normal);
-        let shift_var = self.local_variable("fmod.shift", u32_ty);
-        let remainder_var = self.local_variable("fmod.remainder", u32_ty);
-        let divisor_var = self.local_variable("fmod.divisor", u32_ty);
-        let first_remainder =
-            self.binary(out, naga::BinaryOperator::Modulo, x_mantissa, y_mantissa);
-        let first_shift = self.binary(out, naga::BinaryOperator::Subtract, x_shift, y_shift);
-        self.store_local(out, shift_var, first_shift);
-        self.store_local(out, remainder_var, first_remainder);
-        self.store_local(out, divisor_var, y_mantissa);
-        self.fmod_reduction_loop(out, shift_var, remainder_var, divisor_var);
+        (invalid, keep_x)
+    }
+
+    fn fmod_scale_result(
+        &mut self,
+        out: &mut naga::Block,
+        remainder_var: naga::Handle<naga::LocalVariable>,
+        y_shift: naga::Handle<naga::Expression>,
+    ) -> naga::Handle<naga::Expression> {
+        let twenty_three = self.u32_literal(out, EXPONENT_SHIFT);
+        let one_word = self.u32_literal(out, 1);
         let remainder = self.load_local(out, remainder_var);
         let scale_bits = {
             let small = self.binary(out, naga::BinaryOperator::Less, y_shift, twenty_three);
@@ -110,20 +175,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         let remainder_float = self.word_to_float(out, remainder);
         let scale_float = self.bitcast_float(out, scale_bits);
-        let magnitude = self.binary(
+        self.binary(
             out,
             naga::BinaryOperator::Multiply,
             remainder_float,
             scale_float,
-        );
-        let reduced = {
-            let bits = self.as_word(out, magnitude);
-            let signed = self.binary(out, naga::BinaryOperator::InclusiveOr, bits, x_sign);
-            self.bitcast_float(out, signed)
-        };
-        let finite = self.select_expr(out, keep_x, x, reduced);
-        let nan = self.float_bits(out, crate::libm::CANONICAL_NAN_BITS);
-        Ok(self.select_expr(out, invalid, nan, finite))
+        )
     }
 
     fn fmod_reduction_loop(
