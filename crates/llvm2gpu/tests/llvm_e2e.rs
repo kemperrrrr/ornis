@@ -4395,82 +4395,65 @@ start:
         translated.wgsl.contains("select(") && translated.wgsl.contains("abs("),
         "constant pow(-2.0, 3.0) and pow(-2.0, -3.0) must emit sign repair"
     );
-    let Some((device, queue)) = device() else {
-        eprintln!("SKIPPED (no wgpu device)");
+    let Some(results) = gpu_outputs(&translated) else {
         return;
     };
-    // Use run_two_word_kernel pattern but with a modified IR that reads from storage
-    let ir_runtime = r#"
-declare i32 @storage_read_u32(i32, i32, i32)
-declare void @storage_write_f32(i32, i32, i32, float)
-define dso_local void @cs_main(i32 %id) {
-start:
-  %slot = mul i32 %id, 2
-  %x_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %slot)
-  %next = add i32 %slot, 1
-  %y_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 %next)
-  %x = bitcast i32 %x_bits to float
-  %y = bitcast i32 %y_bits to float
-  %r = call float @llvm.pow.f32(float %x, float %y)
-  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %r)
-  ret void
-}
-"#;
-    let ir_runtime_translated = translate(ir_runtime).expect("pow runtime lowers");
-    let cases = [
-        (
-            (-2.0_f32).to_bits(),
-            (3.0_f32).to_bits(),
-            (-8.0_f32).to_bits(),
-        ),
-        (
-            (-2.0_f32).to_bits(),
-            (-3.0_f32).to_bits(),
-            (-0.125_f32).to_bits(),
-        ),
-    ];
-    for (x_bits, p_bits, want_bits) in cases {
-        let words = [x_bits, p_bits];
-        let actual = run_two_word_kernel(&device, &queue, &ir_runtime_translated.wgsl, &words);
-        assert_eq!(
-            actual,
-            want_bits,
-            "powf({:e}, {:e}): got {:#010x}, want {:#010x}",
-            f32::from_bits(x_bits),
-            f32::from_bits(p_bits),
-            actual,
-            want_bits
-        );
-    }
+    // The IR writes two f32 results to storage_0_0 at lanes 0 and 1
+    assert!(
+        results.len() >= 2,
+        "expected at least 2 f32 results, got {}",
+        results.len()
+    );
+    let result1_bits = results[0].to_bits();
+    let result2_bits = results[1].to_bits();
+    assert_eq!(
+        result1_bits,
+        (-8.0_f32).to_bits(),
+        "pow(-2.0, 3.0): got {:#010x}, want {:#010x}",
+        result1_bits,
+        (-8.0_f32).to_bits()
+    );
+    // libm::powf(-2.0, -3.0) = -0.125
+    assert_eq!(
+        result2_bits,
+        (-0.125_f32).to_bits(),
+        "pow(-2.0, -3.0): got {:#010x}, want {:#010x}",
+        result2_bits,
+        (-0.125_f32).to_bits()
+    );
 }
 
 /// Constant `pow(0.0, -n)` emits plain `pow`, which is undefined in WGSL.
 /// The test verifies the constant form does NOT emit the runtime `+inf` select.
 #[test]
 fn pow_constant_zero_to_negative_exponent_emits_undefined_pow() {
-    // Use a dummy runtime path that is never taken; we only inspect the WGSL shape
-    // of the constant arm, which does NOT emit select(+inf, ...). The constant
-    // `pow(0, -2)` is emitted as-is, leaving WGSL to handle the undefined domain.
-    let ir = r#"
-declare i32 @storage_read_u32(i32, i32, i32)
+    // Verify that a constant negative integer exponent on a zero base does not
+    // emit the runtime `+inf` select. The lowering should recognize the const form
+    // and emit plain `pow`, which is left undefined in WGSL (the documented behavior).
+    // Use abs(0.0) to get a 0.0 known to be non-negative, with const exponent.
+    let ir_const = r#"
 declare void @storage_write_f32(i32, i32, i32, float)
 define dso_local void @cs_main(i32 %id) {
 start:
-  %y_bits = call i32 @storage_read_u32(i32 0, i32 1, i32 0)
-  %y = bitcast i32 %y_bits to float
-  %r = call float @llvm.pow.f32(float 0.0, float %y)
-  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %r)
+  %zero = call float @llvm.fabs.f32(float -0.0)
+  %p1 = call float @llvm.pow.f32(float %zero, float -2.0)
+  call void @storage_write_f32(i32 0, i32 0, i32 0, float %p1)
+  %p2 = call float @llvm.pow.f32(float %zero, float -3.0)
+  call void @storage_write_f32(i32 0, i32 0, i32 1, float %p2)
   ret void
 }
 "#;
-    let translated = translate(ir).expect("pow(0, y) lowers");
-    // The lowering produces either a select(+inf select, pow(0, y)) on zero base,
-    // or for compile-time constants like pow(0.0, -2.0), emits the constant arm.
-    // Verify no +inf select on that constant arm by checking the WGSL shape.
+    let translated_const = translate(ir_const).expect("const pow(abs(0), -n) lowers");
+    // The const form should emit plain pow, not the runtime +inf select (0x7f800000).
     assert!(
-        translated.wgsl.contains("pow("),
-        "constant pow(0, -n) must include pow in the shape; got:\n{}",
-        translated.wgsl
+        translated_const.wgsl.contains("pow("),
+        "const pow(abs(0), -n) must include plain pow; got:\n{}",
+        translated_const.wgsl
+    );
+    assert!(
+        !translated_const.wgsl.contains("7f800000u"),
+        "const pow(abs(0), -n) must NOT emit +inf select (0x7f800000); got:\n{}",
+        translated_const.wgsl
     );
 }
 
@@ -4926,13 +4909,17 @@ start:
 }
 "#;
     let translated = translate(IR).expect("fmodf edge cases lower");
-    // Check the shift guard is emitted: select assigns fmod shift to 0u on (invalid || keep_x)
-    // Pattern: contains "select(" with "0u" and "||" (guard assigns shift to 0 on invalid or keep_x)
+    // Check the shift guard is emitted: a line with shift assignment select(..., 0u, (... || ...))
+    let has_shift_guard = translated.wgsl.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.contains("shift")
+            && trimmed.contains("= select(")
+            && trimmed.contains("0u")
+            && trimmed.contains("||")
+    });
     assert!(
-        translated.wgsl.contains("select(")
-            && translated.wgsl.contains("0u")
-            && translated.wgsl.contains("||"),
-        "fmodf WGSL must emit shift guard: select(..., 0u, (... || ...)); got:\n{}",
+        has_shift_guard,
+        "fmodf WGSL must emit shift guard line: shift = select(..., 0u, (... || ...)); got:\n{}",
         translated.wgsl
     );
     let Some((device, queue)) = device() else {
