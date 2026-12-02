@@ -50,7 +50,14 @@ impl Instr {
             }
             Self::Select {
                 dst, ty, c, a, b, ..
-            } => render_select(out, dst, *ty, c, a, b),
+            } => {
+                let _ = write!(out, "{dst}=select:{} ", ty_tag(*ty));
+                c.render(out);
+                out.push(' ');
+                a.render(out);
+                out.push(' ');
+                b.render(out);
+            }
             Self::Phi { dst, ty, incoming } => render_phi(out, dst, *ty, incoming),
             Self::Call {
                 dst,
@@ -69,7 +76,7 @@ impl Instr {
                 base,
                 stride,
                 index,
-            } => render_gep(out, dst, base, *stride, index),
+            } => render_gep(out, dst, *stride, base, index),
             Self::Load { dst, ptr, ty } => {
                 let _ = write!(out, "{dst}=load:{}({ptr})", ty_tag(*ty));
             }
@@ -154,16 +161,6 @@ fn render_cmp(out: &mut String, dst: &str, pred: &str, a: &Operand, b: &Operand)
     b.render(out);
 }
 
-fn render_select(out: &mut String, dst: &str, ty: Ty, c: &Operand, a: &Operand, b: &Operand) {
-    use std::fmt::Write;
-    let _ = write!(out, "{dst}=select:{} ", ty_tag(ty));
-    c.render(out);
-    out.push(' ');
-    a.render(out);
-    out.push(' ');
-    b.render(out);
-}
-
 fn render_phi(out: &mut String, dst: &str, ty: Ty, incoming: &[(Operand, String)]) {
     use std::fmt::Write;
     let _ = write!(out, "{dst}=phi:{}", ty_tag(ty));
@@ -201,8 +198,8 @@ fn render_ret(out: &mut String, a: &Operand) {
 fn render_gep(
     out: &mut String,
     dst: &str,
-    base: &dyn std::fmt::Debug,
     stride: u32,
+    base: &crate::parse::PtrBase,
     index: &Operand,
 ) {
     use std::fmt::Write;

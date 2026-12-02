@@ -326,6 +326,7 @@ mod image;
 mod image_cache;
 mod instructions;
 mod io;
+mod libm_helpers;
 mod loop_spill;
 mod loops;
 mod lowerer;

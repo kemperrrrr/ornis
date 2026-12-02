@@ -4757,6 +4757,7 @@ const FMOD_CASES: &[(f32, f32)] = &[
     (1e-38, 1e-45),
 ];
 
+/// Create a bind group from storage buffers at bindings 1 and 2.
 /// Dispatch `cs_main` over one input pair and read the single `f32` result.
 ///
 /// The kernel writes one word per invocation, so the result is the first word

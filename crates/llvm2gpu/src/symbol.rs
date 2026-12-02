@@ -242,6 +242,9 @@ pub(crate) fn production(text: &str) -> Option<(&str, usize)> {
 
 /// End just past an already-normalised `Cs_` disambiguator at `at`.
 ///
+/// Length of the normalized disambiguator prefix "Cs_".
+const NORMALIZED_DISAMBIGUATOR_PREFIX_LEN: usize = 3;
+
 /// [`stable_name`] replaces every `Cs<hash>_` with `Cs_`, and normalisation has
 /// to stay idempotent: a second pass over `…Cs_4libm…` must read the same
 /// crate. [`v0_disambiguator_end`] requires at least one hash character, so the
@@ -250,7 +253,7 @@ pub(crate) fn normalized_disambiguator_end(bytes: &[u8], at: usize) -> Option<us
     (bytes.get(at) == Some(&b'C')
         && bytes.get(at + 1) == Some(&b's')
         && bytes.get(at + 2) == Some(&b'_'))
-    .then_some(at + 3)
+    .then_some(at + NORMALIZED_DISAMBIGUATOR_PREFIX_LEN)
 }
 
 /// Last `<length><identifier>` production of a mangled Rust symbol.
