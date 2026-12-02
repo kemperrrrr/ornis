@@ -17,11 +17,6 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 impl Instr {
     /// Write a stable, `Debug`-independent spelling of the instruction.
-    ///
-    /// This is the text [`LlvmFunc::stable_fingerprint`] hashes. Rendering the
-    /// operands explicitly rather than relying on `#[derive(Debug)]` keeps the
-    /// fingerprint a property of the IR: a `Debug` format change in `std` must
-    /// not renumber collision suffixes and move checked-in WGSL artifacts.
     pub(crate) fn render(&self, out: &mut String) {
         use std::fmt::Write;
         match self {
@@ -49,57 +44,22 @@ impl Instr {
             Self::Fptosi { dst, a } => render_unary(out, "fptosi", dst, a),
             Self::Bitcast {
                 dst, from, to, a, ..
-            } => {
-                let _ = write!(out, "{dst}=bitcast:{}>{} ", ty_tag(*from), ty_tag(*to));
-                a.render(out);
-            }
+            } => render_bitcast(out, dst, *from, *to, a),
             Self::Fcmp { dst, pred, a, b } | Self::Icmp { dst, pred, a, b } => {
-                let _ = write!(out, "{dst}=cmp:{pred} ");
-                a.render(out);
-                out.push(' ');
-                b.render(out);
+                render_cmp(out, dst, pred, a, b)
             }
             Self::Select {
                 dst, ty, c, a, b, ..
-            } => {
-                let _ = write!(out, "{dst}=select:{} ", ty_tag(*ty));
-                c.render(out);
-                out.push(' ');
-                a.render(out);
-                out.push(' ');
-                b.render(out);
-            }
-            Self::Phi { dst, ty, incoming } => {
-                let _ = write!(out, "{dst}=phi:{}", ty_tag(*ty));
-                for (op, label) in incoming {
-                    out.push(' ');
-                    op.render(out);
-                    let _ = write!(out, "@{label}");
-                }
-            }
+            } => render_select(out, dst, *ty, c, a, b),
+            Self::Phi { dst, ty, incoming } => render_phi(out, dst, *ty, incoming),
             Self::Call {
                 dst,
                 ty,
                 callee,
                 args: list,
-            } => {
-                let _ = write!(out, "{dst}=call:{callee}:{}", ty_tag(*ty));
-                for op in list {
-                    out.push(' ');
-                    op.render(out);
-                }
-            }
-            Self::CallVoid { callee, args: list } => {
-                let _ = write!(out, "call:{}", callee);
-                for op in list {
-                    out.push(' ');
-                    op.render(out);
-                }
-            }
-            Self::Ret { a } => {
-                out.push_str("ret ");
-                a.render(out);
-            }
+            } => render_call(out, dst, *ty, callee, list),
+            Self::CallVoid { callee, args: list } => render_call_void(out, callee, list),
+            Self::Ret { a } => render_ret(out, a),
             Self::RetVoid => out.push_str("ret:void"),
             Self::Alloca { dst, bytes } => {
                 let _ = write!(out, "{dst}=alloca:{bytes}");
@@ -109,17 +69,11 @@ impl Instr {
                 base,
                 stride,
                 index,
-            } => {
-                let _ = write!(out, "{dst}=gep:{stride}:{base:?} ");
-                index.render(out);
-            }
+            } => render_gep(out, dst, base, *stride, index),
             Self::Load { dst, ptr, ty } => {
                 let _ = write!(out, "{dst}=load:{}({ptr})", ty_tag(*ty));
             }
-            Self::Store { ptr, value, ty } => {
-                let _ = write!(out, "store:{}[{ptr}] ", ty_tag(*ty));
-                value.render(out);
-            }
+            Self::Store { ptr, value, ty } => render_store(out, ptr, value, *ty),
         }
     }
 }
@@ -184,6 +138,82 @@ fn render_unary(out: &mut String, op: &str, dst: &str, a: &Operand) {
     use std::fmt::Write;
     let _ = write!(out, "{dst}={op} ");
     a.render(out);
+}
+
+fn render_bitcast(out: &mut String, dst: &str, from: Ty, to: Ty, a: &Operand) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=bitcast:{}>{} ", ty_tag(from), ty_tag(to));
+    a.render(out);
+}
+
+fn render_cmp(out: &mut String, dst: &str, pred: &str, a: &Operand, b: &Operand) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=cmp:{pred} ");
+    a.render(out);
+    out.push(' ');
+    b.render(out);
+}
+
+fn render_select(out: &mut String, dst: &str, ty: Ty, c: &Operand, a: &Operand, b: &Operand) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=select:{} ", ty_tag(ty));
+    c.render(out);
+    out.push(' ');
+    a.render(out);
+    out.push(' ');
+    b.render(out);
+}
+
+fn render_phi(out: &mut String, dst: &str, ty: Ty, incoming: &[(Operand, String)]) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=phi:{}", ty_tag(ty));
+    for (op, label) in incoming {
+        out.push(' ');
+        op.render(out);
+        let _ = write!(out, "@{label}");
+    }
+}
+
+fn render_operands(out: &mut String, list: &[Operand]) {
+    for op in list {
+        out.push(' ');
+        op.render(out);
+    }
+}
+
+fn render_call(out: &mut String, dst: &str, ty: Ty, callee: &str, args: &[Operand]) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=call:{callee}:{}", ty_tag(ty));
+    render_operands(out, args);
+}
+
+fn render_call_void(out: &mut String, callee: &str, args: &[Operand]) {
+    out.push_str("call:");
+    out.push_str(callee);
+    render_operands(out, args);
+}
+
+fn render_ret(out: &mut String, a: &Operand) {
+    out.push_str("ret ");
+    a.render(out);
+}
+
+fn render_gep(
+    out: &mut String,
+    dst: &str,
+    base: &dyn std::fmt::Debug,
+    stride: u32,
+    index: &Operand,
+) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=gep:{stride}:{base:?} ");
+    index.render(out);
+}
+
+fn render_store(out: &mut String, ptr: &str, value: &Operand, ty: Ty) {
+    use std::fmt::Write;
+    let _ = write!(out, "store:{}[{ptr}] ", ty_tag(ty));
+    value.render(out);
 }
 
 impl Terminator {
