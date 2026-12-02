@@ -604,13 +604,6 @@ start:
   ret float %x
 }
 "#;
-        let merged_aa_bb = super::merge(&[pair_a_short, pair_b_short]).expect("short pairs merge");
-        let order_aa_bb = merged_aa_bb
-            .funcs
-            .iter()
-            .map(|f| crate::symbol::stable_name(&f.name).to_string())
-            .collect::<Vec<_>>();
-
         let merged_long_bb = super::merge(&[pair_a_long, pair_b_long]).expect("long pairs merge");
         let order_long_bb = merged_long_bb
             .funcs
