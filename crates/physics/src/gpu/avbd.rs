@@ -1,18 +1,28 @@
-//! GPU AVBD solver: rung-1 inertial diagonal kernel plus the rung-2
-//! contact-row + dense 6x6 LDL kernel with device execution.
+//! GPU AVBD solver: rung-1 inertial diagonal kernel, rung-2 contact-row
+//! kernel, and rung-3 multi-row + scalar-dual kernels with device execution.
 //!
-//! Both device entries are translated from Rust through LLVM IR
+//! All device entries are translated from Rust through LLVM IR
 //! (`crates/gpu-avbd`): `cs_main` is the rung-1 inertial Hessian diagonal plus
-//! its diagonal LDL, `cs_main_row` is the rung-2 one contact row stamped per
-//! body plus the dense 6x6 LDL with a breakdown flag. This module owns what the
-//! kernels read and what the host stages: [`GpuAvbdMass`] and the CPU references
-//! ([`avbd_inertial_hessian_diag`], [`avbd_diag_solve_cpu`],
-//! [`avbd_stamp_row_cpu`], [`avbd_ldl_6x6_cpu`]), the
-//! [`GpuAvbdStub`]/[`GpuAvbdDispatch`] seam and the rung-2 [`WgpuAvbdSolver`]
-//! that dispatches `cs_main_row` over the staged systems. Stepping an [`AvbdEngine`]
-//! still falls back to the CPU [`crate::avbd::AvbdEngine`] until rung 3
-//! (host discovery staging rows into the device solve). Moved verbatim from
-//! `gpu.rs` (phase 3); rung 2 added in place.
+//! its diagonal LDL; `cs_main_row` is the rung-2 one contact row stamped per
+//! body plus the dense 6x6 LDL with a breakdown flag; `cs_main_multi`
+//! (`crate::gpu::avbd_multi_wgsl`, artifact `avbd_multi_generated.wgsl`) is
+//! the rung-3 per-body solve over **any number** of stamped scalar rows
+//! ([`GpuAvbdMultiSystem`] + flattened [`GpuAvbdRow`], pure-angular rows
+//! included) with dense 6x6 LDL; `cs_main_dual`
+//! (`crate::gpu::avbd_dual_wgsl`, `avbd_dual_generated.wgsl`) is the scalar
+//! dual update (`crate::gpu::WgpuAvbdDualSolver`). This module owns what the
+//! kernels read and what the host stages: [`GpuAvbdMass`] and the CPU
+//! references ([`avbd_inertial_hessian_diag`], [`avbd_diag_solve_cpu`],
+//! [`avbd_stamp_row_cpu`], [`avbd_stamp_angular_row_cpu`],
+//! [`avbd_ldl_6x6_cpu`], [`avbd_stage_multi_solve`]), the
+//! [`GpuAvbdStub`]/[`GpuAvbdDispatch`] seam, the rung-2 [`WgpuAvbdSolver`],
+//! and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side rung-3 staging lives on
+//! `AvbdEngine` (`gpu_avbd_multi_systems`, `gpu_avbd_coloring`, …). Rung 3 is
+//! **not yet** a full GPU `AvbdEngine::step`: device-side primal/dual
+//! iteration, race-free color dispatch and CPU parity are still open, so
+//! stepping an [`AvbdEngine`] still runs the CPU [`crate::avbd::AvbdEngine`]
+//! (`set_gpu_avbd` remains a CPU-fallback opt-in). Moved verbatim from
+//! `gpu.rs` (phase 3); rung 2 added in place; rung-3 infrastructure added.
 
 use ornis_macros::WgslStruct;
 
@@ -60,7 +70,9 @@ pub struct GpuAvbdMass {
 }
 
 impl GpuAvbdMass {
-    fn from_body(b: &RigidBody) -> Self {
+    /// Build a mass roster entry from a rigid body. Statics and kinematics
+    /// zero out. Pure (no device).
+    pub fn from_body(b: &RigidBody) -> Self {
         if b.body_type == BodyType::Dynamic {
             Self {
                 inertia: b.inertia.to_array(),
@@ -293,6 +305,25 @@ impl GpuAvbdRow {
         }
     }
 
+    /// Build a pure angular row (no linear term), matching CPU
+    /// `stamp_angular_row`. `axis` should already include side sign. `sign` is
+    /// retained for layout compatibility and does not affect angular stamping.
+    pub fn angular(axis: glam::Vec3, pen: f32, force: f32) -> Self {
+        Self {
+            axis: axis.to_array(),
+            pen,
+            lever: [0.0; 3],
+            force,
+            sign: 1.0,
+            _pad: [1.0, 0.0, 0.0],
+        }
+    }
+
+    /// Whether this row is pure angular rather than the usual linear+angular stamp.
+    pub fn is_angular(&self) -> bool {
+        self._pad[0] > 0.5
+    }
+
     /// Inert row: zero penalty and force stamp nothing, so the kernel solves
     /// the bare inertial system (statics then report breakdown, see
     /// [`avbd_ldl_6x6_cpu`]).
@@ -333,6 +364,59 @@ impl GpuAvbdSystem {
             mass,
             state: GpuBodyState::from_residual(residual),
             row,
+        }
+    }
+}
+
+/// One rung-3 staged body for the multi-row device kernel: mass roster entry +
+/// base 6-residual + a `[row_start, row_count)` range into a flattened row
+/// buffer. Unlike rung-2 [`GpuAvbdSystem`], rows are not embedded per body.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, WgslStruct)]
+pub struct GpuAvbdMultiSystem {
+    /// Body-frame inertia diagonal + inverse mass.
+    pub mass: GpuAvbdMass,
+    /// Base 6-residual `(linear, angular)` the row-corrected solve starts from.
+    pub state: GpuBodyState,
+    /// First scalar row in the flattened row buffer (`f32` lane for WGSL).
+    pub row_start: f32,
+    /// Number of scalar rows for this body (`f32` lane for WGSL).
+    pub row_count: f32,
+    /// Explicit tail padding to keep the struct 16-byte aligned.
+    #[wgsl(skip)]
+    _pad: [f32; 2],
+}
+
+impl GpuAvbdMultiSystem {
+    /// Convert a rung-2 embedded-row system into multi-row form.
+    ///
+    /// `row_start` addresses `system.row` in the caller's flattened row buffer;
+    /// the embedded rung-2 row is not copied automatically. Use `row_count = 0`
+    /// for a bare inertial system or `1` when `system.row` is staged at
+    /// `row_start`.
+    pub fn from_system(system: GpuAvbdSystem, row_start: u32, row_count: u32) -> Self {
+        Self::new(
+            system.mass,
+            system.state.to_residual(),
+            row_start,
+            row_count,
+        )
+    }
+
+    /// Pack one rung-3 system. `row_start`/`row_count` address scalar
+    /// [`GpuAvbdRow`]s in a separate flattened row buffer.
+    pub fn new(
+        mass: GpuAvbdMass,
+        residual: [f32; SPATIAL_DOF],
+        row_start: u32,
+        row_count: u32,
+    ) -> Self {
+        Self {
+            mass,
+            state: GpuBodyState::from_residual(residual),
+            row_start: row_start as f32,
+            row_count: row_count as f32,
+            _pad: [0.0; 2],
         }
     }
 }
@@ -387,6 +471,23 @@ pub fn avbd_stamp_row_cpu(
     rhs[ANGULAR_OFFSET] += force * t[0];
     rhs[ANGULAR_OFFSET + 1] += force * t[1];
     rhs[ANGULAR_OFFSET + 2] += force * t[2];
+}
+
+/// Stamp a pure angular row, mirroring `AvbdEngine::stamp_angular_row`.
+pub fn avbd_stamp_angular_row_cpu(
+    lhs: &mut [[f32; SPATIAL_DOF]; SPATIAL_DOF],
+    rhs: &mut [f32; SPATIAL_DOF],
+    axis: [f32; ANGULAR_OFFSET],
+    pen: f32,
+    force: f32,
+) {
+    let o = outer3(axis, axis);
+    for x in 0..ANGULAR_OFFSET {
+        for y in 0..ANGULAR_OFFSET {
+            lhs[ANGULAR_OFFSET + x][ANGULAR_OFFSET + y] += pen * o[x][y];
+        }
+        rhs[ANGULAR_OFFSET + x] += force * axis[x];
+    }
 }
 
 /// Dense 6x6 LDL with breakdown signal.
@@ -445,6 +546,72 @@ pub fn avbd_stage_contact_solve(
             Some(avbd_ldl_6x6_cpu(lhs, full_rhs))
         })
         .collect()
+}
+
+/// Rung-3 entry point of the translated module.
+pub const AVBD_MULTI_ENTRY: &str = "cs_main_multi";
+
+/// Number of bytes per staged rung-3 GPU AVBD system.
+pub const GPU_AVBD_MULTI_SYSTEM_STRIDE: u64 = std::mem::size_of::<GpuAvbdMultiSystem>() as u64;
+/// Number of bytes per scalar [`GpuAvbdRow`].
+pub const GPU_AVBD_ROW_STRIDE: u64 = std::mem::size_of::<GpuAvbdRow>() as u64;
+
+/// Rung-3 kernel WGSL: inertial Hessian, any number of stamped scalar rows per
+/// body and dense 6x6 LDL, translated from Rust through our LLVM IR
+/// (`crates/gpu-avbd`, artifact `avbd_multi_generated.wgsl`). Pure (no device).
+pub fn avbd_multi_wgsl() -> String {
+    include_str!("avbd_multi_generated.wgsl").to_owned()
+}
+
+/// CPU reference staging for the rung-3 multi-row device dispatch. Mirrors
+/// `cs_main_multi`: per body, assemble the lumped inertial diagonal, stamp
+/// every scalar row in `[row_start, row_start + row_count)`, solve dense 6x6.
+/// Returns `None` if a row range escapes `rows`.
+pub fn avbd_stage_multi_solve(
+    systems: &[GpuAvbdMultiSystem],
+    rows: &[GpuAvbdRow],
+    dt: f32,
+) -> Option<Vec<([f32; SPATIAL_DOF], bool)>> {
+    systems
+        .iter()
+        .map(|system| avbd_stage_multi_solve_one(system, rows, dt))
+        .collect()
+}
+
+/// CPU reference for one rung-3 multi-row body.
+fn avbd_stage_multi_solve_one(
+    system: &GpuAvbdMultiSystem,
+    rows: &[GpuAvbdRow],
+    dt: f32,
+) -> Option<([f32; SPATIAL_DOF], bool)> {
+    let start = system.row_start as usize;
+    let count = system.row_count as usize;
+    let end = start.checked_add(count)?;
+    if end > rows.len() {
+        return None;
+    }
+    let diag = avbd_inertial_hessian_diag(system.mass.inv_mass, system.mass.inertia, dt);
+    let mut lhs = [[0.0f32; SPATIAL_DOF]; SPATIAL_DOF];
+    for (i, row_lhs) in lhs.iter_mut().enumerate() {
+        row_lhs[i] = diag[i];
+    }
+    let mut full_rhs = system.state.to_residual();
+    for row in &rows[start..end] {
+        if row.is_angular() {
+            avbd_stamp_angular_row_cpu(&mut lhs, &mut full_rhs, row.axis, row.pen, row.force);
+        } else {
+            avbd_stamp_row_cpu(
+                &mut lhs,
+                &mut full_rhs,
+                row.axis,
+                row.pen,
+                row.force,
+                row.lever,
+                row.sign,
+            );
+        }
+    }
+    Some(avbd_ldl_6x6_cpu(lhs, full_rhs))
 }
 
 /// Rung-2 entry point of the translated module.
@@ -767,5 +934,308 @@ impl WgpuAvbdSolver {
     pub fn download(&self) -> (Vec<GpuBodyState>, Vec<f32>) {
         self.try_download()
             .unwrap_or_else(|_| (Vec::new(), Vec::new()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rung-3 device solver: multi-row systems over `cs_main_multi`
+// ---------------------------------------------------------------------------
+
+/// Bind-group slot for the body-count uniform in `cs_main_multi`.
+const MULTI_BINDING_COUNT: u32 = 4;
+/// Bind-group slot for the dt uniform in `cs_main_multi`.
+const MULTI_BINDING_DT: u32 = 5;
+
+/// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
+/// [`GpuAvbdMultiSystem`] records plus a flattened [`GpuAvbdRow`] buffer.
+///
+/// This is still a linear-system device path, not an engine step: host
+/// discovery, graph coloring, iteration and dual-update remain outside this
+/// solver. Use [`avbd_stage_multi_solve`] as the CPU reference.
+pub struct WgpuAvbdMultiSolver {
+    device: std::sync::Arc<wgpu::Device>,
+    queue: std::sync::Arc<wgpu::Queue>,
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    sys_buf: wgpu::Buffer,
+    row_buf: wgpu::Buffer,
+    delta_buf: wgpu::Buffer,
+    ok_buf: wgpu::Buffer,
+    count_buf: wgpu::Buffer,
+    dt_buf: wgpu::Buffer,
+    readback_delta: wgpu::Buffer,
+    readback_ok: wgpu::Buffer,
+    /// Maximum bodies one dispatch covers.
+    pub max_bodies: usize,
+    /// Maximum scalar rows across all bodies one dispatch covers.
+    pub max_rows: usize,
+}
+
+impl WgpuAvbdMultiSolver {
+    /// Create a multi-row solver attached to the given wgpu context.
+    pub fn new(
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
+        max_bodies: usize,
+        max_rows: usize,
+    ) -> Self {
+        let source = avbd_multi_wgsl();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("physics_avbd_multi"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("physics_avbd_multi_bgl"),
+            entries: &[
+                storage(0, true),
+                storage(1, true),
+                storage(2, false),
+                storage(3, false),
+                uniform(MULTI_BINDING_COUNT),
+                uniform(MULTI_BINDING_DT),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("physics_avbd_multi_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("physics_avbd_multi_pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some(AVBD_MULTI_ENTRY),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cap = max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64;
+        let row_cap = max_rows.next_power_of_two().max(MIN_BUFFER_CAP) as u64;
+        let storage_buf = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let sys_buf = storage_buf(
+            "physics_avbd_multi_systems",
+            cap * GPU_AVBD_MULTI_SYSTEM_STRIDE,
+        );
+        let row_buf = storage_buf("physics_avbd_multi_rows", row_cap * GPU_AVBD_ROW_STRIDE);
+        let delta_buf = storage_buf("physics_avbd_multi_delta", cap * super::GPU_BODY_STRIDE);
+        let ok_buf = storage_buf("physics_avbd_multi_ok", cap * F32_BYTES);
+        let uniform_buf = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: UNIFORM_BLOCK_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let count_buf = uniform_buf("physics_avbd_multi_count");
+        let dt_buf = uniform_buf("physics_avbd_multi_dt");
+        let readback = |label: &str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let readback_delta = readback(
+            "physics_avbd_multi_delta_readback",
+            cap * super::GPU_BODY_STRIDE,
+        );
+        let readback_ok = readback("physics_avbd_multi_ok_readback", cap * F32_BYTES);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("physics_avbd_multi_bg"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: sys_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: row_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: delta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: ok_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: MULTI_BINDING_COUNT,
+                    resource: count_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: MULTI_BINDING_DT,
+                    resource: dt_buf.as_entire_binding(),
+                },
+            ],
+        });
+        Self {
+            device,
+            queue,
+            pipeline,
+            bind_group,
+            sys_buf,
+            row_buf,
+            delta_buf,
+            ok_buf,
+            count_buf,
+            dt_buf,
+            readback_delta,
+            readback_ok,
+            max_bodies,
+            max_rows,
+        }
+    }
+
+    /// Whether dispatch touches the device. Always `true` for this solver.
+    pub fn runs_on_device(&self) -> bool {
+        true
+    }
+
+    /// Upload staged systems and flattened scalar rows. Tails are zeroed.
+    pub fn upload(&self, systems: &[GpuAvbdMultiSystem], rows: &[GpuAvbdRow]) {
+        assert!(
+            systems.len() <= self.max_bodies,
+            "staged {} systems exceed max_bodies {}",
+            systems.len(),
+            self.max_bodies
+        );
+        assert!(
+            rows.len() <= self.max_rows,
+            "staged {} rows exceed max_rows {}",
+            rows.len(),
+            self.max_rows
+        );
+        let cap = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP);
+        let row_cap = self.max_rows.next_power_of_two().max(MIN_BUFFER_CAP);
+        let mut sys = vec![GpuAvbdMultiSystem::zeroed(); cap];
+        let mut row_data = vec![GpuAvbdRow::zeroed(); row_cap];
+        sys[..systems.len()].copy_from_slice(systems);
+        row_data[..rows.len()].copy_from_slice(rows);
+        self.queue
+            .write_buffer(&self.sys_buf, 0, bytemuck::cast_slice(&sys));
+        self.queue
+            .write_buffer(&self.row_buf, 0, bytemuck::cast_slice(&row_data));
+    }
+
+    /// Dispatch `cs_main_multi` over `count` systems with timestep `dt`.
+    pub fn solve(&self, count: u32, dt: f32) {
+        if count == 0 {
+            return;
+        }
+        assert!(
+            usize::try_from(count).unwrap_or(usize::MAX) <= self.max_bodies,
+            "solve count {count} exceeds max_bodies {}",
+            self.max_bodies
+        );
+        self.queue
+            .write_buffer(&self.count_buf, 0, bytemuck::cast_slice(&[count, 0, 0, 0]));
+        self.queue
+            .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_avbd_multi"),
+            });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physics_avbd_multi_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.pipeline);
+            cpass.set_bind_group(0, &self.bind_group, &[]);
+            cpass.dispatch_workgroups(count.div_ceil(MIN_BUFFER_CAP as u32), 1, 1);
+        }
+        self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+    }
+
+    /// Download per-body deltas + breakdown flags. See [`WgpuAvbdSolver::try_download`].
+    ///
+    /// # Errors
+    /// [`GpuDispatchError`] when either device mapping or either mapped-range view fails.
+    pub fn try_download(&self) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
+        let delta_size =
+            self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64 * super::GPU_BODY_STRIDE;
+        let ok_size = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64 * F32_BYTES;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_avbd_multi_dl"),
+            });
+        encoder.copy_buffer_to_buffer(&self.delta_buf, 0, &self.readback_delta, 0, delta_size);
+        encoder.copy_buffer_to_buffer(&self.ok_buf, 0, &self.readback_ok, 0, ok_size);
+        self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+        let delta_slice = self.readback_delta.slice(..);
+        let ok_slice = self.readback_ok.slice(..);
+        super::await_map(&self.device, &delta_slice)?;
+        if let Err(e) = super::await_map(&self.device, &ok_slice) {
+            self.readback_delta.unmap();
+            return Err(e);
+        }
+        match (delta_slice.get_mapped_range(), ok_slice.get_mapped_range()) {
+            (Ok(delta_mapped), Ok(ok_mapped)) => {
+                let deltas = bytemuck::cast_slice(&delta_mapped).to_vec();
+                drop(delta_mapped);
+                self.readback_delta.unmap();
+                let oks = bytemuck::cast_slice(&ok_mapped).to_vec();
+                drop(ok_mapped);
+                self.readback_ok.unmap();
+                Ok((deltas, oks))
+            }
+            (Ok(delta_mapped), Err(e)) => {
+                drop(delta_mapped);
+                self.readback_delta.unmap();
+                Err(e.into())
+            }
+            (Err(e), Ok(ok_mapped)) => {
+                drop(ok_mapped);
+                self.readback_ok.unmap();
+                Err(e.into())
+            }
+            (Err(e), Err(_)) => Err(e.into()),
+        }
     }
 }

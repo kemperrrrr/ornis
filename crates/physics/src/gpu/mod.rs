@@ -61,12 +61,22 @@
 //! `llvm2gpu/tests/llvm_e2e.rs` and by the device parity gates here.
 
 mod avbd;
+mod avbd_coloring;
+mod avbd_dual;
 mod si_batches;
 
+pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
+pub use avbd_dual::{
+    AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
+    avbd_dual_update_scalar, avbd_dual_wgsl,
+};
+
 pub use avbd::{
-    AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, GPU_AVBD_SYSTEM_STRIDE, GpuAvbdDispatch, GpuAvbdMass,
-    GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem, WgpuAvbdSolver, avbd_diag_solve_cpu,
-    avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_row_wgsl, avbd_stage_contact_solve,
+    AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, GPU_AVBD_MULTI_SYSTEM_STRIDE,
+    GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GpuAvbdDispatch, GpuAvbdMass, GpuAvbdMultiSystem,
+    GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem, WgpuAvbdMultiSolver, WgpuAvbdSolver,
+    avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
+    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_angular_row_cpu,
     avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
 pub use si_batches::{
