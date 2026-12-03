@@ -162,10 +162,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Instr::Call {
                 dst,
-                ty: _,
+                ty,
                 callee,
                 args,
             } => {
+                if *ty == Ty::Ptr {
+                    return Err(TranslateError::pointer_returning_call(callee));
+                }
                 let v = self.call_value(out, callee, args)?;
                 self.bind(dst, v, out);
             }

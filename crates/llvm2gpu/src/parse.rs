@@ -394,6 +394,46 @@ fn decode_byte_string(line: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Decode a `[N x float]` initializer into little-endian bytes.
+///
+/// LLVM prints a float constant either as a decimal literal or as a 16-digit
+/// hexadecimal double whose value is exactly representable as `f32`; the
+/// switch tables rustc emits use the hexadecimal form.
+fn decode_float_array(tail: &str) -> Option<Vec<u8>> {
+    let type_start = tail.find('[')?;
+    let type_end = tail[type_start..].find(']')? + type_start;
+    let (count, element) = tail[type_start + 1..type_end].trim().split_once(" x ")?;
+    if element.trim() != "float" {
+        return None;
+    }
+    let count: usize = count.trim().parse().ok()?;
+    let values_start = tail[type_end + 1..].find('[')? + type_end + 1;
+    let values_end = tail[values_start..].find(']')? + values_start;
+    let mut bytes = Vec::with_capacity(count * core::mem::size_of::<f32>());
+    let mut parsed = 0;
+    for value in tail[values_start + 1..values_end].split(',') {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let (ty, literal) = value.split_once(' ')?;
+        if ty != "float" {
+            return None;
+        }
+        bytes.extend_from_slice(&decode_float(literal.trim())?.to_le_bytes());
+        parsed += 1;
+    }
+    (parsed == count).then_some(bytes)
+}
+
+/// One LLVM float literal: decimal or a hexadecimal double bit pattern.
+fn decode_float(text: &str) -> Option<f32> {
+    match text.strip_prefix("0x") {
+        Some(bits) => Some(f64::from_bits(u64::from_str_radix(bits, HEX_RADIX).ok()?) as f32),
+        None => text.parse().ok(),
+    }
+}
+
 /// Module-level constants that hold a byte initializer.
 fn parse_globals(text: &str) -> Vec<GlobalConst> {
     let mut globals = Vec::new();
@@ -408,10 +448,11 @@ fn parse_globals(text: &str) -> Vec<GlobalConst> {
         if !tail.contains("constant ") {
             continue;
         }
-        let Some(start) = line.find("c\"") else {
-            continue;
+        let bytes = match line.find("c\"") {
+            Some(start) => decode_byte_string(&line[start..]),
+            None => decode_float_array(tail),
         };
-        let Some(bytes) = decode_byte_string(&line[start..]) else {
+        let Some(bytes) = bytes else {
             continue;
         };
         globals.push(GlobalConst {
@@ -532,7 +573,10 @@ fn parse_body(
             continue;
         }
         let term_line = collect_terminator(inner, &mut lines)?;
-        if let Some(term) = parse_term(&term_line)? {
+        // Normalize once for the whole body pass: both parsers below see the
+        // same text, and no instruction form gets a second scanner path.
+        let normalized = strip_default_address_spaces(&term_line)?;
+        if let Some(term) = parse_term(&normalized)? {
             cur_term = Some(term);
             // `unreachable` ends a path just like `ret`: the panic shim is a
             // function whose only terminator is `unreachable`.
@@ -540,7 +584,7 @@ fn parse_body(
             // Terminator closes the block; the next label begins a new one.
             continue;
         }
-        if let Some(instr) = parse_instr(inner)? {
+        if let Some(instr) = parse_instr(&normalized)? {
             cur_instrs.push(instr);
         }
     }
@@ -586,6 +630,8 @@ type Header = (String, Ty, Vec<(Ty, Name)>);
 
 #[allow(clippy::type_complexity)]
 fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
+    let normalized = strip_default_address_spaces(line)?;
+    let line = normalized.as_str();
     let at = line
         .find('@')
         .ok_or_else(|| TranslateError::Parse("define without @".to_string()))?;
@@ -692,6 +738,9 @@ fn parse_ret(rhs: &str) -> Result<Instr, TranslateError> {
 }
 
 /// Parse a terminator line: `ret ...`, `br label ...`, `br i1 ..., label ..., label ...`.
+///
+/// `line` has already been through [`strip_default_address_spaces`] by the
+/// body loop.
 fn parse_term(line: &str) -> Result<Option<Terminator>, TranslateError> {
     let trimmed = line.trim();
     if let Some(rhs) = trimmed.strip_prefix("ret ") {
@@ -915,7 +964,8 @@ fn split_gep(rhs: &str) -> Result<(String, String, Vec<String>), TranslateError>
     let tail = tail.trim();
     let tail = tail
         .strip_prefix("ptr ")
-        .ok_or_else(|| TranslateError::Parse("getelementptr base is not a pointer".to_string()))?;
+        .ok_or_else(|| TranslateError::Parse("getelementptr base is not a pointer".to_string()))?
+        .trim_start();
     let (base, indices) = tail
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("getelementptr without an index".to_string()))?;
@@ -946,16 +996,25 @@ fn pointer_base(base: &str) -> Result<PtrBase, TranslateError> {
     )))
 }
 
+/// Parse a call whose result is discarded: `call void @name(...)`.
+///
+/// A discarded `ptr` result is still outside the subset; reject it here rather
+/// than dropping the type and producing an untyped `CallVoid`.
+fn parse_call_void(line: &str) -> Result<Instr, TranslateError> {
+    let (ty, callee, args) = parse_call(line)?;
+    if ty == Some(Ty::Ptr) {
+        return Err(TranslateError::pointer_returning_call(&callee));
+    }
+    Ok(Instr::CallVoid { callee, args })
+}
+
 /// A line without a result: `store`, `call void`, or nothing this subset knows.
 fn parse_void_line(line: &str) -> Result<Option<Instr>, TranslateError> {
     if let Some(rest) = line.strip_prefix("store ") {
         return Ok(Some(parse_store(rest)?));
     }
     if line.starts_with("call ") {
-        // `call void @name(...)` — the type is `void`, so the result type the
-        // value form parses carries nothing here.
-        let (_, callee, args) = parse_call(line)?;
-        return Ok(Some(Instr::CallVoid { callee, args }));
+        return Ok(Some(parse_call_void(line)?));
     }
     if line.starts_with("load ") || line.contains("getelementptr") || line.contains("call") {
         return Err(TranslateError::unsupported());
@@ -963,26 +1022,112 @@ fn parse_void_line(line: &str) -> Result<Option<Instr>, TranslateError> {
     Ok(None)
 }
 
-/// `load float, ptr %p, align 4`.
-fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
-    let rest = rhs
-        .strip_prefix("load ")
-        .ok_or_else(|| TranslateError::Parse("load".to_string()))?;
-    let (ty, tail) = rest
-        .split_once(',')
-        .ok_or_else(|| TranslateError::Parse("load without a pointer".to_string()))?;
-    let ty = parse_ty(ty.trim())?;
+/// Drop the `volatile` access marker from a memory instruction.
+///
+/// The GPU has no volatile memory this subset could address, so a volatile
+/// access is lowered exactly like a plain one. Only the marker is erased; the
+/// pointer, the type and the value keep their meaning.
+fn strip_volatile(rest: &str) -> &str {
+    rest.strip_prefix("volatile ").unwrap_or(rest)
+}
+
+/// Reject an atomic access instead of letting the type parser call it an
+/// unknown type.
+///
+/// The subset has no ordering or atomicity guarantee to give a GPU access, so
+/// `atomic` is a boundary whether or not `volatile` follows it.
+fn reject_atomic(rest: &str) -> Result<(), TranslateError> {
+    if rest.starts_with("atomic ") {
+        return Err(TranslateError::Parse(
+            "atomic memory is outside the supported subset; only plain and volatile accesses are translated"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Prefix of an LLVM pointer address-space qualifier.
+const ADDRESS_SPACE_PREFIX: &str = "addrspace(";
+
+/// Whether `space` is LLVM's default address space.
+///
+/// The contents must be a decimal space number: a missing close would otherwise
+/// make the rest of the line look like a huge, non-default space.
+fn require_default_address_space(space: &str) -> Result<(), TranslateError> {
+    let Ok(space) = space.trim().parse::<u32>() else {
+        return Err(TranslateError::Parse(
+            "malformed pointer address space".to_string(),
+        ));
+    };
+    if space == 0 {
+        return Ok(());
+    }
+    Err(TranslateError::Parse(
+        "non-default pointer address spaces are outside the supported subset".to_string(),
+    ))
+}
+
+/// Remove every explicit `addrspace(0)` from one instruction or terminator
+/// line.
+///
+/// Every pointer-bearing form shares this normalization: `load` and `store`
+/// operands, `getelementptr` bases, `phi` and `select` pointer types, compares,
+/// call result types, call arguments, terminators, and `define` headers. A
+/// non-zero space keeps the named rejection; an unterminated qualifier is a
+/// parse error.
+fn strip_default_address_spaces(text: &str) -> Result<String, TranslateError> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(ADDRESS_SPACE_PREFIX) {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + ADDRESS_SPACE_PREFIX.len()..];
+        let close = after
+            .find(')')
+            .ok_or_else(|| TranslateError::Parse("malformed pointer address space".to_string()))?;
+        require_default_address_space(&after[..close])?;
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Strip the `ptr ` prefix and return the pointer name. `side` names the
+/// operand in the error, such as `load source`.
+fn parse_memory_pointer<'a>(tail: &'a str, side: &str) -> Result<&'a str, TranslateError> {
     let ptr = tail
         .trim()
         .strip_prefix("ptr ")
-        .ok_or_else(|| TranslateError::Parse("load source is not a pointer".to_string()))?;
-    let ptr = ptr
+        .ok_or_else(|| TranslateError::Parse(format!("{side} is not a pointer")))?;
+    Ok(ptr
         .split(',')
         .next()
         .unwrap_or(ptr)
         .trim()
-        .trim_start_matches('%')
-        .to_string();
+        .trim_start_matches('%'))
+}
+
+/// Parse one call argument.
+fn parse_call_argument(arg: &str) -> Result<Operand, TranslateError> {
+    let arg = arg.trim();
+    let value = arg
+        .split_whitespace()
+        .next_back()
+        .ok_or_else(|| TranslateError::Parse("empty call argument".to_string()))?;
+    parse_operand(value)
+}
+
+/// `load float, ptr %p, align 4` or `load volatile float, ptr %p, align 4`.
+fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
+    let rest = rhs
+        .strip_prefix("load ")
+        .ok_or_else(|| TranslateError::Parse("load".to_string()))?;
+    let rest = strip_volatile(rest);
+    reject_atomic(rest)?;
+    let (ty, tail) = rest
+        .split_once(',')
+        .ok_or_else(|| TranslateError::Parse("load without a pointer".to_string()))?;
+    let ty = parse_ty(ty.trim())?;
+    let ptr = parse_memory_pointer(tail, "load source")?.to_string();
     Ok(Instr::Load {
         dst: dst.to_string(),
         ptr,
@@ -990,8 +1135,10 @@ fn parse_load(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
     })
 }
 
-/// `store float %v, ptr %p, align 4`.
+/// `store float %v, ptr %p, align 4` or `store volatile float %v, ptr %p`.
 fn parse_store(rhs: &str) -> Result<Instr, TranslateError> {
+    let rhs = strip_volatile(rhs);
+    reject_atomic(rhs)?;
     let (ty, tail) = rhs
         .split_once(',')
         .ok_or_else(|| TranslateError::Parse("store without a pointer".to_string()))?;
@@ -1004,17 +1151,7 @@ fn parse_store(rhs: &str) -> Result<Instr, TranslateError> {
     let value = parts
         .next()
         .ok_or_else(|| TranslateError::Parse("store without a value".to_string()))?;
-    let ptr = tail
-        .trim()
-        .strip_prefix("ptr ")
-        .ok_or_else(|| TranslateError::Parse("store target is not a pointer".to_string()))?;
-    let ptr = ptr
-        .split(',')
-        .next()
-        .unwrap_or(ptr)
-        .trim()
-        .trim_start_matches('%')
-        .to_string();
+    let ptr = parse_memory_pointer(tail, "store target")?.to_string();
     Ok(Instr::Store {
         ptr,
         value: parse_operand(value)?,
@@ -1098,21 +1235,43 @@ fn parse_phi(rhs: &str, ty: Ty) -> Result<Vec<(Operand, String)>, TranslateError
     Ok(out)
 }
 
+/// Tail-position markers LLVM prints before `call`.
+///
+/// They qualify the call's position, not its meaning, and the subset has no
+/// tail calls to distinguish.
+const CALL_MARKERS: [&str; 3] = ["tail", "musttail", "notail"];
+
+/// Drop the tail-position markers LLVM prints before `call`.
+///
+/// The marker is erased so the call is judged by its own form. Without this,
+/// a marked spelling would fall through to the generic subset rejection and
+/// lose the named error for the call it holds.
+fn strip_call_markers(line: &str) -> &str {
+    let mut rest = line.trim();
+    while let Some((first, tail)) = rest.split_once(' ')
+        && CALL_MARKERS.contains(&first)
+    {
+        rest = tail.trim_start();
+    }
+    rest
+}
+
+/// Parse one instruction line.
+///
+/// `line` has already been through [`strip_default_address_spaces`] by the
+/// body loop.
 fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
     // `call void @name(...)` without assignment.
-    let stripped = line.strip_prefix("tail ").unwrap_or(line).trim();
+    let stripped = strip_call_markers(line);
     if stripped.starts_with("call ") {
-        let (_, callee, args) = parse_call(stripped)?;
-        return Ok(Some(Instr::CallVoid { callee, args }));
+        return Ok(Some(parse_call_void(stripped)?));
     }
     // `%dst = ...`
     let Some((lhs, rhs)) = line.split_once('=') else {
         return parse_void_line(stripped);
     };
     let dst = lhs.trim().trim_start_matches('%').to_string();
-    let rhs = rhs.trim();
-    // Strip `tail` marker.
-    let rhs = rhs.strip_prefix("tail ").unwrap_or(rhs).trim();
+    let rhs = strip_call_markers(rhs);
     if rhs.starts_with("call ") {
         let (ty, callee, args) = parse_call(rhs)?;
         let ty = ty.ok_or_else(|| TranslateError::Parse("void call with a result".to_string()))?;
@@ -1414,16 +1573,16 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
         return Ok((result, callee, args));
     }
     for arg in split_top(inner) {
-        // `i32 noundef %id` and `float 1.0`: the value is the last token.
-        if let Some(value) = arg.split_whitespace().next_back() {
-            // `metadata !159` is an annotation, not an argument: the
-            // noalias-scope intrinsics take nothing else, and the call is
-            // dropped at lowering.
-            if value.starts_with('!') {
-                continue;
-            }
-            args.push(parse_operand(value)?);
+        // `metadata !159` is an annotation, not an argument: the noalias-scope
+        // intrinsics take nothing else, and the call is dropped at lowering.
+        if arg
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|value| value.starts_with('!'))
+        {
+            continue;
         }
+        args.push(parse_call_argument(&arg)?);
     }
     Ok((result, callee, args))
 }
@@ -1431,7 +1590,6 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
 /// Whether `token` is a call attribute rather than the result type.
 fn is_call_attribute(token: &str) -> bool {
     token.starts_with("range(")
-        || token.starts_with("ptr")
         || matches!(
             token,
             "noundef"
@@ -1871,4 +2029,179 @@ fn split_top(text: &str) -> Vec<String> {
         out.push(current);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Instr, Operand, Terminator, Ty, parse_body};
+
+    /// Run one instruction through the body parser, which owns the single
+    /// address-space scan, and return the instruction it produced.
+    fn body_instr(line: &str) -> Instr {
+        let body = vec![
+            "start:".to_string(),
+            line.to_string(),
+            "ret void".to_string(),
+        ];
+        let func = parse_body("f", Ty::Void, &[], &body, &[]).expect(line);
+        assert_eq!(func.blocks.len(), 1, "{line}");
+        func.blocks[0].instrs[0].clone()
+    }
+
+    /// Every instruction form that can spell a pointer type accepts the
+    /// explicit default space exactly like a bare `ptr`.
+    #[test]
+    fn explicit_default_address_space_is_stripped_from_pointer_operands() {
+        let local = |name: &str| Operand::Local(name.to_string());
+        let cases = [
+            (
+                "%p = phi ptr addrspace(0) [ %a, %left ], [ %b, %right ]",
+                Instr::Phi {
+                    dst: "p".to_string(),
+                    ty: Ty::Ptr,
+                    incoming: vec![
+                        (local("a"), "left".to_string()),
+                        (local("b"), "right".to_string()),
+                    ],
+                },
+            ),
+            (
+                "%s = select i1 %c, ptr addrspace(0) %a, ptr addrspace(0) %b",
+                Instr::Select {
+                    dst: "s".to_string(),
+                    ty: Ty::Ptr,
+                    c: local("c"),
+                    a: local("a"),
+                    b: local("b"),
+                },
+            ),
+            (
+                "%c = icmp eq ptr addrspace(0) %a, %b",
+                Instr::Icmp {
+                    dst: "c".to_string(),
+                    pred: "eq".to_string(),
+                    a: local("a"),
+                    b: local("b"),
+                },
+            ),
+            (
+                "store ptr addrspace(0) %v, ptr %slot",
+                Instr::Store {
+                    ptr: "slot".to_string(),
+                    value: local("v"),
+                    ty: Ty::Ptr,
+                },
+            ),
+            (
+                "%r = call ptr addrspace(0) @f()",
+                Instr::Call {
+                    dst: "r".to_string(),
+                    ty: Ty::Ptr,
+                    callee: "f".to_string(),
+                    args: Vec::new(),
+                },
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(body_instr(line), expected, "{line}");
+        }
+    }
+
+    /// The body owns the single address-space scan and hands the normalized
+    /// terminator to `parse_term`.
+    #[test]
+    fn explicit_default_address_space_is_stripped_from_a_body_terminator() {
+        let body = vec!["start:".to_string(), "ret ptr addrspace(0) %p".to_string()];
+        let func = parse_body("f", Ty::Void, &[], &body, &[]).expect("ret");
+        assert_eq!(
+            func.blocks[0].term,
+            Terminator::Ret(Some(Operand::Local("p".to_string())))
+        );
+    }
+
+    /// A discarded `void` call keeps its arguments whatever marker precedes it,
+    /// because the marker qualifies the call's position and not its shape.
+    #[test]
+    fn a_tail_marker_is_dropped_before_a_discarded_call() {
+        for line in [
+            "call void @f()",
+            "tail call void @f()",
+            "musttail call void @f()",
+            "notail call void @f()",
+        ] {
+            assert_eq!(
+                body_instr(line),
+                Instr::CallVoid {
+                    callee: "f".to_string(),
+                    args: Vec::new(),
+                },
+                "{line}"
+            );
+        }
+    }
+
+    /// A discarded `ptr` result is rejected by name at the parse step, so it
+    /// never becomes an untyped `CallVoid` that lowering cannot check.
+    #[test]
+    fn a_discarded_pointer_call_is_rejected_at_the_parse_step() {
+        for line in [
+            "call ptr @f()",
+            "tail call ptr @f()",
+            "musttail call ptr @f()",
+            "notail call ptr @f()",
+        ] {
+            let body = vec![
+                "start:".to_string(),
+                line.to_string(),
+                "ret void".to_string(),
+            ];
+            let error = parse_body("f", Ty::Void, &[], &body, &[]).expect_err(line);
+            let message = error.to_string();
+            assert!(
+                message.contains("call to `f` returns a pointer"),
+                "{line}: {message}"
+            );
+        }
+    }
+
+    /// A tail marker drops but does not change the result type or arguments of
+    /// a call with a typed result, like a float-returning one.
+    #[test]
+    fn a_tail_marker_is_dropped_before_a_valued_call() {
+        let local = |name: &str| Operand::Local(name.to_string());
+        for line in [
+            "%v = call float @g()",
+            "%v = tail call float @g()",
+            "%v = musttail call float @g()",
+            "%v = notail call float @g()",
+        ] {
+            assert_eq!(
+                body_instr(line),
+                Instr::Call {
+                    dst: "v".to_string(),
+                    ty: Ty::Float,
+                    callee: "g".to_string(),
+                    args: Vec::new(),
+                },
+                "{line}"
+            );
+        }
+        for line in [
+            "%v = call float @g(float %x)",
+            "%v = tail call float @g(float %x)",
+            "%v = musttail call float @g(float %x)",
+            "%v = notail call float @g(float %x)",
+        ] {
+            assert_eq!(
+                body_instr(line),
+                Instr::Call {
+                    dst: "v".to_string(),
+                    ty: Ty::Float,
+                    callee: "g".to_string(),
+                    args: vec![local("x")],
+                },
+                "{line}"
+            );
+        }
+    }
 }

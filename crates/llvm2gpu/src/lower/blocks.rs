@@ -8,6 +8,24 @@ use super::texture::Elem;
 use crate::error::TranslateError;
 use crate::parse::{BasicBlock, Instr, Operand, Ty};
 
+/// The zero of a result type, or an unsupported error when Naga cannot spell
+/// that scalar.
+///
+/// `build_helper` validates a helper's result through `scalar_of` before its
+/// body is lowered, and the two accepted type sets are the same; the error is
+/// therefore unreachable through the public path. It stays as a guard so the
+/// two sets cannot diverge into a value-less return, and the unit test below
+/// covers that guard directly.
+pub(super) fn zero_of(ty: Ty) -> Result<naga::Expression, TranslateError> {
+    let literal = match ty {
+        Ty::Float => naga::Literal::F32(0.0),
+        Ty::I32 => naga::Literal::U32(0),
+        Ty::I1 => naga::Literal::Bool(false),
+        _ => return Err(TranslateError::unsupported()),
+    };
+    Ok(naga::Expression::Literal(literal))
+}
+
 impl<'a, 'b> Lowerer<'a, 'b> {
     pub(crate) fn emit_block(
         &mut self,
@@ -69,7 +87,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if self.returns_value {
             let value = match value {
                 Some(op) => Some(self.operand(out, op)?),
-                None => None,
+                None if self.ret_ty == Ty::Void => None,
+                // An `unreachable` arm still has to spell a value Naga
+                // accepts; the path itself is undefined behaviour.
+                None => {
+                    let zero = zero_of(self.ret_ty)?;
+                    Some(self.expr(out, zero))
+                }
             };
             out.push(naga::Statement::Return { value }, naga::Span::default());
             self.saw_return = true;

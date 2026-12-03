@@ -1486,6 +1486,435 @@ fn scalar_subset_lowesr_and_validates() {
     assert!(!translated.compute_spirv.is_empty());
 }
 
+/// A volatile access is a plain access: the marker changes nothing.
+///
+/// The GPU has no volatile memory for this subset, so the parser erases the
+/// marker and the lowerer sees the same instruction. Translating IR that
+/// differs only by `volatile` must therefore produce the same module, not a
+/// module that merely happens to validate.
+#[test]
+fn volatile_load_and_store_are_plain_memory_accesses() {
+    let plain = r#"
+define dso_local noundef float @cs_main(i32 noundef %id) {
+start:
+  %slot = alloca float, align 4
+  %x = uitofp i32 %id to float
+  store float %x, ptr %slot, align 4
+  %v = load float, ptr %slot, align 4
+  ret float %v
+}
+"#;
+    let volatile = r#"
+define dso_local noundef float @cs_main(i32 noundef %id) {
+start:
+  %slot = alloca float, align 4
+  %x = uitofp i32 %id to float
+  store volatile float %x, ptr %slot, align 4
+  %v = load volatile float, ptr %slot, align 4
+  ret float %v
+}
+"#;
+    let plain = translate(plain).expect("plain memory translates");
+    let volatile = translate(volatile).expect("volatile memory translates");
+    assert_eq!(
+        volatile.wgsl, plain.wgsl,
+        "erasing the volatile marker must not change the emitted WGSL"
+    );
+    assert_eq!(
+        volatile.compute_spirv, plain.compute_spirv,
+        "erasing the volatile marker must not change the emitted SPIR-V"
+    );
+    assert!(
+        !volatile.compute_spirv.is_empty(),
+        "the volatile kernel must still emit SPIR-V"
+    );
+    naga::front::wgsl::parse_str(&volatile.wgsl).expect("the volatile kernel's WGSL parses");
+}
+
+/// Atomic accesses are a different boundary from `volatile` and must stay
+/// rejected.
+///
+/// `strip_volatile` erases only the exact `volatile ` prefix, so an `atomic`
+/// marker remains and is rejected before the type parser sees it. The loop
+/// covers both access kinds, each with and without `volatile`, so a later
+/// widening of the strip cannot silently make an atomic access look plain.
+#[test]
+fn atomic_memory_is_rejected_not_stripped_as_volatile() {
+    let cases = [
+        (
+            "load atomic volatile",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store float 1.000000e+00, ptr %slot, align 4
+  %v = load atomic volatile float, ptr %slot unordered, align 4
+  ret void
+}
+"#,
+        ),
+        (
+            "load atomic",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store float 1.000000e+00, ptr %slot, align 4
+  %v = load atomic float, ptr %slot seq_cst, align 4
+  ret void
+}
+"#,
+        ),
+        (
+            "store atomic volatile",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store atomic volatile float 1.000000e+00, ptr %slot unordered, align 4
+  ret void
+}
+"#,
+        ),
+        (
+            "store atomic",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store atomic float 1.000000e+00, ptr %slot seq_cst, align 4
+  ret void
+}
+"#,
+        ),
+    ];
+    for (what, ir) in cases {
+        let error = translate(ir).expect_err(what);
+        let message = error.to_string();
+        assert!(
+            message.contains("atomic memory is outside the supported subset"),
+            "{what}: {message}"
+        );
+        assert!(
+            message.contains("plain and volatile"),
+            "{what}: the error must name the accepted alternatives: {message}"
+        );
+    }
+}
+
+/// A volatile marker does not widen the accepted value type or address space.
+///
+/// `i8` and vectors have no scalar lowering, and a non-default address space
+/// cannot name an alloca or a private constant. Each case must fail with its
+/// own message instead of being mistaken for a supported volatile access.
+#[test]
+fn volatile_accesses_outside_the_subset_are_rejected() {
+    let cases = [
+        (
+            "i8 load",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  %v = load volatile i8, ptr %slot, align 4
+  ret void
+}
+"#,
+            "unknown llvm type i8",
+        ),
+        (
+            "vector load",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  %v = load volatile <4 x float>, ptr %slot, align 4
+  ret void
+}
+"#,
+            "unknown llvm type <4 x float>",
+        ),
+        (
+            "address-space load",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  %v = load volatile float, ptr addrspace(3) %slot, align 4
+  ret void
+}
+"#,
+            "non-default pointer address spaces",
+        ),
+    ];
+    for (what, ir, expected) in cases {
+        let error = translate(ir).expect_err(what);
+        let message = error.to_string();
+        assert!(
+            message.contains(expected),
+            "{what}: expected `{expected}` in `{message}`"
+        );
+    }
+}
+
+/// `addrspace(0)` is LLVM's default address space spelled explicitly.
+///
+/// LLVM's printer normally omits it, but hand-written IR may keep it; the
+/// parser must treat it exactly like a bare `ptr`, for both loads and stores.
+#[test]
+fn addrspace_zero_is_the_default_pointer() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %slot = alloca float, align 4
+  store volatile float 1.000000e+00, ptr addrspace(0) %slot, align 4
+  %v = load volatile float, ptr addrspace(0) %slot, align 4
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is the default pointer");
+    assert!(
+        translated.wgsl.contains("var slot: array<u32, 1>;"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// `addrspace(0)` is also the default on a `getelementptr` base.
+#[test]
+fn addrspace_zero_is_stripped_from_a_gep_base() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  %at = getelementptr float, ptr addrspace(0) %buf, i32 0
+  %v = load float, ptr %at, align 4
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from the GEP base");
+    assert!(
+        translated.wgsl.contains("var buf: array<u32, 4>;"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A `define` header may spell the default address space on a pointer
+/// parameter, exactly like the instructions in its body.
+#[test]
+fn addrspace_zero_is_stripped_from_a_define_header() {
+    let ir = r#"
+define internal float @first(ptr addrspace(0) %p) {
+start:
+  %at = getelementptr float, ptr %p, i32 0
+  %value = load float, ptr %at, align 4
+  ret float %value
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  store float 1.000000e+00, ptr %buf, align 4
+  %v = call float @first(ptr %buf)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from a define header");
+    assert!(!translated.wgsl.contains("fn first"), "{}", translated.wgsl);
+    assert!(
+        translated.wgsl.contains("storage_0_0_"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A call argument may spell the default address space on its pointer type.
+#[test]
+fn addrspace_zero_is_stripped_from_a_call_argument() {
+    let ir = r#"
+define internal float @first(ptr %p) {
+start:
+  %at = getelementptr float, ptr %p, i32 0
+  %value = load float, ptr %at, align 4
+  ret float %value
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  store float 1.000000e+00, ptr %buf, align 4
+  %v = call float @first(ptr addrspace(0) %buf)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from a call argument");
+    assert!(!translated.wgsl.contains("fn first"), "{}", translated.wgsl);
+    assert!(
+        translated.wgsl.contains("storage_0_0_"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// `llvm.memset` takes its destination as a pointer argument.
+#[test]
+fn addrspace_zero_is_stripped_from_memset() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr addrspace(0) align 4 %a, i8 0, i64 16, i1 false)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from memset");
+    assert!(
+        translated.wgsl.contains("a[0u] = 0u;"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// `llvm.memcpy` takes both source and destination as pointer arguments.
+#[test]
+fn addrspace_zero_is_stripped_from_memcpy() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  %b = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr align 4 %a, i8 0, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr addrspace(0) align 4 %b, ptr addrspace(0) align 4 %a, i64 16, i1 false)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("addrspace(0) is stripped from memcpy");
+    let wgsl = &translated.wgsl;
+    assert_eq!(wgsl.matches(" = a[").count(), 4, "{wgsl}");
+    assert_eq!(wgsl.matches("b[").count(), 4, "{wgsl}");
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A non-default space is named, not left for a generic type error, on the
+/// pointer operands this branch added.
+#[test]
+fn non_default_address_space_is_rejected_on_pointer_operands() {
+    let cases = [
+        (
+            "getelementptr base",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  %at = getelementptr float, ptr addrspace(3) %buf, i32 0
+  ret void
+}
+"#,
+        ),
+        (
+            "call argument",
+            r#"
+define internal float @first(ptr %p) {
+start:
+  %at = getelementptr float, ptr %p, i32 0
+  %value = load float, ptr %at, align 4
+  ret float %value
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  %v = call float @first(ptr addrspace(3) %buf)
+  ret void
+}
+"#,
+        ),
+        (
+            "phi pointer",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = phi ptr addrspace(3) [ %a, %left ]
+  ret void
+}
+"#,
+        ),
+        (
+            "select pointer",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %s = select i1 true, ptr addrspace(3) %a, ptr %b
+  ret void
+}
+"#,
+        ),
+        (
+            "icmp pointer",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %c = icmp eq ptr addrspace(3) %a, %b
+  ret void
+}
+"#,
+        ),
+        (
+            "stored pointer value",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  store ptr addrspace(3) %v, ptr %slot
+  ret void
+}
+"#,
+        ),
+        (
+            "terminator",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  ret ptr addrspace(3) %p
+}
+"#,
+        ),
+    ];
+    for (what, ir) in cases {
+        let error = translate(ir).expect_err(what);
+        let message = error.to_string();
+        assert!(
+            message.contains("non-default pointer address spaces"),
+            "{what}: {message}"
+        );
+    }
+}
+
+/// A missing `)` after an address space is a parse error, not a pointer name.
+#[test]
+fn malformed_pointer_address_space_is_rejected() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr addrspace(0 align 4 %a, i8 0, i64 16, i1 false)
+  ret void
+}
+"#;
+    let error = translate(ir).expect_err("a missing address-space close is malformed");
+    let message = error.to_string();
+    assert!(
+        message.contains("malformed pointer address space"),
+        "{message}"
+    );
+}
+
 #[test]
 fn infinite_loop_is_rejected_not_mistranslated() {
     let ir = r#"
@@ -1918,6 +2347,79 @@ fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Pa
         .status()
         .unwrap_or_else(|error| panic!("spawn cargo rustc -p {package}: {error}"));
     assert!(status.success(), "cargo rustc -p {package} failed");
+}
+
+/// LLVM IR of the crates.io `libm` the workspace already depends on.
+///
+/// `cargo rustc -p libm` from the workspace root compiles the exact version in
+/// the workspace lock file. Compiling the registry source through
+/// `--manifest-path` instead would make cargo resolve that package as a
+/// separate root and could write a lock file into the cargo cache.
+///
+/// Returns `None` only when the `wasm32` target is missing; every other
+/// failure is a test failure, because the fixture cannot translate without the
+/// crate.
+fn compile_libm_ir() -> Option<String> {
+    if !ornis_gpu_abi::coverage::wasm32_installed() {
+        assert!(
+            !ornis_gpu_abi::coverage::wasm32_required(),
+            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
+             target is not installed, so libm cannot be compiled; \
+             run `rustup target add wasm32-unknown-unknown`"
+        );
+        eprintln!("SKIPPED (wasm32 target missing)");
+        return None;
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let scratch = ScratchDir::new("libm");
+    let ll = scratch.path().join("libm.ll");
+    let mut command = Command::new(&cargo);
+    without_coverage(&mut command);
+    let status = command
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", scratch.path().join("target"))
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
+        .args(["rustc", "-p", "libm"])
+        .args([
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "panic=abort",
+            "-C",
+            "target-cpu=mvp",
+            "-C",
+            "codegen-units=1",
+        ])
+        .arg(format!("--emit=llvm-ir={}", ll.display()))
+        .status()
+        .unwrap_or_else(|error| panic!("spawn cargo rustc -p libm: {error}"));
+    assert!(status.success(), "cargo rustc -p libm failed");
+    Some(
+        std::fs::read_to_string(&ll)
+            .unwrap_or_else(|error| panic!("read {}: {error}", ll.display())),
+    )
+}
+
+/// The mangled name `ir` defines for the libm function whose symbol ends with
+/// `suffix` (for example `4expf4expf`).
+fn defined_symbol(ir: &str, suffix: &str) -> String {
+    ir.lines()
+        .filter_map(|line| line.strip_prefix("define "))
+        .filter_map(|rest| rest.split_once('@'))
+        .filter_map(|(_, tail)| tail.split_once('('))
+        .map(|(name, _)| name)
+        .find(|name| name.contains(suffix))
+        .unwrap_or_else(|| panic!("the IR defines no symbol containing {suffix}"))
+        .to_string()
 }
 
 fn compile_ir_opt(source: &str, opt: &str) -> Option<String> {
@@ -3091,6 +3593,137 @@ fn constant_table_and_local_array_lower_through_memory() {
     assert!(wgsl.contains("bitcast<f32>"), "{wgsl}");
 }
 
+/// Every parsed function carries its module's globals, but the helper build
+/// used to leave the previous function's table in place (empty for the first
+/// helper). A helper that read a constant table then failed at its
+/// `getelementptr`, even though the instruction itself is supported.
+#[test]
+fn a_helper_indexes_a_module_constant_by_a_runtime_value() {
+    let ir = r#"
+@table = private unnamed_addr constant [8 x i8] c"\00\00\80?\00\00\00@", align 4
+
+define dso_local float @lookup(i32 %i) {
+start:
+  %p = getelementptr inbounds float, ptr @table, i32 %i
+  %v = load float, ptr %p, align 4
+  ret float %v
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %v = call float @lookup(i32 %id)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a helper reads a module constant");
+    assert!(
+        translated.wgsl.contains("var<private> const_table"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("bitcast<f32>"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A `[N x float]` table, the shape rustc emits for a switch lookup.
+///
+/// LLVM writes the elements as hexadecimal doubles or decimals, which have to
+/// keep their exact bits: the table is addressed as words and the load
+/// bitcasts to `f32`.
+#[test]
+fn a_float_constant_table_indexes_by_a_runtime_value() {
+    let ir = r#"
+@table = private unnamed_addr constant [2 x float] [float 0x3FE921FB60000000, float -0.000000e+00], align 4
+
+define dso_local float @lookup(i32 %i) {
+start:
+  %p = getelementptr inbounds float, ptr @table, i32 %i
+  %v = load float, ptr %p, align 4
+  ret float %v
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %i = and i32 %id, 1
+  %v = call float @lookup(i32 %i)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a helper reads a float table");
+    assert!(
+        translated.wgsl.contains("var<private> const_table"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("array<u32, 2>"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("1061752795u"),
+        "the hex double keeps the f32 bits of pi/4: {}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("2147483648u"),
+        "the decimal -0.0 keeps its sign bit: {}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("bitcast<f32>"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A `switch` whose default arm is `unreachable`, as rustc emits for an
+/// exhaustive match with no valid fallback.
+///
+/// The unreachable default makes the common post-dominator `EXIT`; every other
+/// arm still returns through the merge, so the switch itself has to return.
+/// The helper's default also needs a spelled return value because Naga rejects
+/// a value-less `return` in a function with a result type.
+#[test]
+fn a_switch_with_an_unreachable_default_lowers_its_returning_arms() {
+    let ir = r#"
+define dso_local float @choose(i32 %x) {
+start:
+  switch i32 %x, label %bad [
+    i32 0, label %zero
+    i32 1, label %one
+  ]
+bad:
+  unreachable
+zero:
+  br label %merge
+one:
+  br label %merge
+merge:
+  ret float 2.000000e+00
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %v = call float @choose(i32 %id)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a switch default may be unreachable");
+    assert!(translated.wgsl.contains("switch"), "{}", translated.wgsl);
+    assert!(
+        translated.wgsl.contains("return 0f"),
+        "the unreachable arm still returns a value of the result type: {}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
 /// The same kernel on the GPU: the constant table and the local array have to
 /// produce the value the CPU reference computes.
 #[test]
@@ -3210,6 +3843,42 @@ fn memset_zeroes_a_local_array_before_a_dynamic_loop() {
     assert!(wgsl.contains("acc[(0u + 3u)] = 0u;"), "{wgsl}");
 }
 
+/// The volatile flag of `llvm.memset`/`llvm.memcpy` is ignored, just like
+/// the load/store marker.
+///
+/// Both intrinsics address allocas or private constants through the same
+/// `MemoryBase`, so an `i1 true` argument cannot add cross-invocation ordering
+/// here. The calls stay word copies; the flag must not make them unsupported.
+#[test]
+fn volatile_memcpy_and_memset_lower_as_plain_word_copies() {
+    let ir = r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %a = alloca [4 x i32], align 4
+  %b = alloca [4 x i32], align 4
+  call void @llvm.memset.p0.i64(ptr align 4 %a, i8 0, i64 16, i1 true)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 4 %b, ptr align 4 %a, i64 16, i1 true)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("volatile memory intrinsics lower");
+    let wgsl = &translated.wgsl;
+    assert!(wgsl.contains("var a: array<u32, 4>;"), "{wgsl}");
+    assert!(wgsl.contains("var b: array<u32, 4>;"), "{wgsl}");
+    assert!(wgsl.contains("a[0u] = 0u;"), "{wgsl}");
+    assert_eq!(
+        wgsl.matches(" = a[").count(),
+        4,
+        "memcpy reads all four words: {wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches("b[").count(),
+        4,
+        "memcpy writes all four words: {wgsl}"
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
 #[test]
 fn memset_zeroed_array_matches_the_cpu_on_gpu() {
     let Some(ir) = compile_ir(DYNAMIC_ARRAY_RS) else {
@@ -3278,6 +3947,119 @@ fn helper_functions_lower_into_module_functions() {
     assert_eq!(wgsl.matches("lerp(").count(), 2, "{wgsl}");
     assert!(wgsl.contains("square("), "{wgsl}");
     assert!(wgsl.contains("fn cs_main"), "{wgsl}");
+}
+
+/// `unreachable` outside a `switch` is the same panic path as its default.
+///
+/// A helper with a result type has to return a value from every path Naga
+/// sees, so the panic block returns the result type's zero. The path itself is
+/// undefined behaviour in LLVM; the point is that the helper still lowers and
+/// validates instead of failing with a value-less return.
+#[test]
+fn a_helper_unreachable_outside_switch_returns_a_zero() {
+    let ir = r#"
+define dso_local float @guarded(i32 %x) {
+start:
+  %bad = icmp slt i32 %x, 0
+  br i1 %bad, label %panic, label %ok
+panic:
+  unreachable
+ok:
+  ret float 1.000000e+00
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %v = call float @guarded(i32 %id)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("a helper panic block returns its zero");
+    let wgsl = &translated.wgsl;
+    assert!(
+        wgsl.contains("return 0f"),
+        "the panic block returns the result type's zero: {wgsl}"
+    );
+    assert!(wgsl.contains("fn guarded("), "{wgsl}");
+    let main_start = wgsl.find("fn cs_main(").expect("cs_main is emitted");
+    let main_rest = &wgsl[main_start..];
+    let main_end = main_rest[1..]
+        .find("\nfn ")
+        .map_or(main_rest.len(), |offset| offset + 1);
+    let main = &main_rest[..main_end];
+    let call = main
+        .lines()
+        .find(|line| line.contains("= guarded("))
+        .expect("cs_main calls guarded");
+    let result = call
+        .split('=')
+        .next()
+        .and_then(|lhs| lhs.trim().strip_prefix("let "))
+        .expect("the call result is bound to a name");
+    let stored = format!("= {result};");
+    let returned = format!("return {result};");
+    assert!(
+        main.lines()
+            .any(|line| line.trim_end().ends_with(&stored) || line.trim() == returned),
+        "cs_main uses the helper result: {main}"
+    );
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A helper returning `i1` lowers as a WGSL `bool`.
+///
+/// `libm`'s `Float::biteq` is such a helper; without a bool result type the
+/// translator skipped it, and `atan2f` could not call the skipped helper.
+#[test]
+fn a_helper_returning_i1_lowers_as_a_wgsl_bool() {
+    let ir = r#"
+define dso_local i1 @same(float %a, float %b) {
+start:
+  %ai = bitcast float %a to i32
+  %bi = bitcast float %b to i32
+  %eq = icmp eq i32 %ai, %bi
+  ret i1 %eq
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %same = call i1 @same(float %x, float 1.000000e+00)
+  %v = select i1 %same, float 1.000000e+00, float 0.000000e+00
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("an i1 helper lowers");
+    assert!(translated.wgsl.contains("fn same("), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("-> bool"), "{}", translated.wgsl);
+    assert!(!translated.compute_spirv.is_empty());
+}
+
+/// A helper accepts `i1` as a parameter, the same bool mapping used for its
+/// result.
+#[test]
+fn a_helper_accepting_i1_lowers_as_a_wgsl_bool() {
+    let ir = r#"
+define dso_local float @pick(i1 %flag, float %a, float %b) {
+start:
+  %v = select i1 %flag, float %a, float %b
+  ret float %v
+}
+
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %v = call float @pick(i1 %is_zero, float 1.000000e+00, float 2.000000e+00)
+  ret float %v
+}
+"#;
+    let translated = translate(ir).expect("an i1 parameter lowers");
+    assert!(
+        translated.wgsl.contains("flag: bool"),
+        "the parameter keeps its bool type: {}",
+        translated.wgsl
+    );
+    assert!(!translated.compute_spirv.is_empty());
 }
 
 #[test]
@@ -3707,6 +4489,104 @@ start:
     let message = format!("{error}");
     assert!(message.contains("ptrtoint"), "{message}");
     assert!(message.contains("index the buffer"), "{message}");
+}
+
+/// A pointer result used to be swallowed by the call-attribute filter, which
+/// produced "call without a result type" before the lowerer saw the call.
+/// Both the value form and the discarded-result form now reject by name, and a
+/// declaration of the callee does not change the rejection.
+#[test]
+fn pointer_returning_call_is_rejected_at_its_call_site() {
+    let cases = [
+        (
+            "assigned result",
+            r#"
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, assigned result",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result behind a tail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  tail call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result behind a musttail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  musttail call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, discarded result behind a notail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  notail call ptr @f()
+  ret void
+}
+"#,
+        ),
+        (
+            "declared, assigned result behind a tail marker",
+            r#"
+declare ptr @f()
+define dso_local void @cs_main(i32 %id) {
+start:
+  %p = tail call ptr @f()
+  ret void
+}
+"#,
+        ),
+    ];
+    for (case, ir) in cases {
+        let error = translate(ir).expect_err(case);
+        let message = error.to_string();
+        assert!(
+            message.contains("outside the supported subset"),
+            "{case}: the rejection must be the named unsupported error: {message}"
+        );
+        assert!(
+            message.contains("call to `f` returns a pointer") && message.contains("cs_main"),
+            "{case}: the rejection must name the callee and the function: {message}"
+        );
+    }
 }
 
 /// A rejection has to point at the IR line it rejected, not just at the
@@ -5247,6 +6127,73 @@ start:
     );
 }
 
+/// The real `libm` crate still translates when its bodies contain `load volatile`.
+///
+/// These were the functions #291 named: their C sources force evaluation with
+/// `read_volatile`, and the translator used to reject the resulting
+/// `load volatile`. `expf` and `atan2f` are now WGSL builtins, so the call is
+/// substituted and the software body is not lowered. `atanf` is not in that
+/// mapping, so its real body — volatile loads and `switch` tables — is lowered
+/// and the mangled name, with the build hash normalised away, stays in the module.
+#[test]
+fn libm_expf_atanf_atan2f_translate_from_the_real_crate() {
+    let Some(libm) = compile_libm_ir() else {
+        return;
+    };
+    assert!(
+        libm.contains("load volatile"),
+        "the compiled libm IR no longer exercises the volatile path this test pins"
+    );
+    let expf = defined_symbol(&libm, "4expf4expf");
+    let atanf = defined_symbol(&libm, "5atanf5atanf");
+    let atan2f = defined_symbol(&libm, "6atan2f6atan2f");
+    let root = format!(
+        r#"
+declare float @{expf}(float)
+declare float @{atanf}(float)
+declare float @{atan2f}(float, float)
+define dso_local noundef float @cs_main(i32 noundef %id) {{
+start:
+  %x = uitofp i32 %id to float
+  %e = call float @{expf}(float %x)
+  %a = call float @{atanf}(float %x)
+  %t = call float @{atan2f}(float %x, float 2.000000e+00)
+  %ea = fadd float %e, %a
+  %out = fadd float %ea, %t
+  ret float %out
+}}
+"#
+    );
+    let translated = ornis_llvm2gpu::translate_types_modules_and_workgroup(
+        &[root.as_str(), libm.as_str()],
+        &[],
+        ornis_gpu_abi::symbols::CS_WORKGROUP,
+    )
+    .expect("the real libm volatile paths translate");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert!(
+        translated.wgsl.contains("exp(") && translated.wgsl.contains("atan2("),
+        "expf and atan2f must lower to WGSL builtins:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.wgsl.contains("4expf4expf") && !translated.wgsl.contains("6atan2f6atan2f"),
+        "builtin libm bodies must not be lowered:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("5atanf5atanf"),
+        "atanf is not a builtin and must be lowered from its real body:\n{}",
+        translated.wgsl
+    );
+    // `emit` already validated the module; parsing the text again keeps the
+    // requirement visible in the test and catches a writer/parser disagreement.
+    naga::front::wgsl::parse_str(&translated.wgsl).expect("the emitted WGSL parses");
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the volatile kernel must emit SPIR-V"
+    );
+}
 /// The closure survives a warm target and a global `RUSTFLAGS`, through the
 /// shipping `xtask` code path.
 ///

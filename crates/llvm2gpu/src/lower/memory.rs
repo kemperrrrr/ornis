@@ -83,6 +83,7 @@ pub(crate) fn scalar_of(module: &mut naga::Module, ty: Ty) -> Option<naga::Handl
     match ty {
         Ty::Float => Some(scalar(module, naga::ScalarKind::Float)),
         Ty::I32 => Some(scalar(module, naga::ScalarKind::Uint)),
+        Ty::I1 => Some(scalar(module, naga::ScalarKind::Bool)),
         _ => None,
     }
 }
