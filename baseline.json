@@ -3,7 +3,7 @@
   "quality_score": 0.755653665137197,
   "iosp_score": 0.9699098466221754,
   "violations": 257,
-  "total": 13198,
+  "total": 13302,
   "complexity_warnings": 73,
   "magic_number_warnings": 201,
   "nesting_depth_warnings": 19,
