@@ -1543,18 +1543,9 @@ impl PhysicsEngine for AvbdEngine {
         if self.gpu_avbd.as_ref().is_some_and(|s| !s.runs_on_device()) {
             self.gpu_fallback_steps += 1;
         }
-        // Fixed-step accumulator: catch up in exact `DT_STEP` increments so
-        // 120 Hz hosts alternate sim/skip and hitch frames replay whole
-        // steps; past the cap the debt clamps (slow motion, never spiral).
-        self.time_debt = (self.time_debt + dt).min(DT_STEP * MAX_SUBSTEPS as f32);
-        let mut n = 0;
-        while self.time_debt >= DT_STEP && n < MAX_SUBSTEPS {
-            self.time_debt -= DT_STEP;
-            n += 1;
-            let last = self.time_debt < DT_STEP || n == MAX_SUBSTEPS;
-            self.step_inner(last);
-        }
+        self.step_cpu(dt);
     }
+
     fn add_body(&mut self, body: RigidBody) -> BodyHandle {
         self.bodies.push(body);
         BodyHandle::from(self.bodies.len() - 1)
@@ -1924,6 +1915,26 @@ impl PhysicsEngine for AvbdEngine {
 }
 
 impl AvbdEngine {
+    /// CPU-only `step`, ignoring any attached GPU dispatch. Used as the
+    /// non-recursive core `step` runs today, and as the explicit reference
+    /// kernel; **not** a GPU fallback in GPU-only mode.
+    pub fn step_cpu(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        // Fixed-step accumulator: catch up in exact `DT_STEP` increments so
+        // 120 Hz hosts alternate sim/skip and hitch frames replay whole
+        // steps; past the cap the debt clamps (slow motion, never spiral).
+        self.time_debt = (self.time_debt + dt).min(DT_STEP * MAX_SUBSTEPS as f32);
+        let mut n = 0;
+        while self.time_debt >= DT_STEP && n < MAX_SUBSTEPS {
+            self.time_debt -= DT_STEP;
+            n += 1;
+            let last = self.time_debt < DT_STEP || n == MAX_SUBSTEPS;
+            self.step_inner(last);
+        }
+    }
+
     /// Reconcile trigger and solid-contact transitions after a step.
     fn emit_events(&mut self, trigger_now: BTreeSet<(usize, usize)>) {
         for (a, b) in trigger_now.symmetric_difference(&self.prev_trigger) {
