@@ -7,8 +7,8 @@
 //! `CUBICSPLINE` to [`LoadedKeyTrack::cubic`] (the output accessor holds
 //! `3N` entries per key — in-tangent, value, out-tangent — split into keys
 //! plus the two tangent lanes); malformed cubic channels skip honestly with
-//! a counter, morph-target channels are ignored (documented in the crate
-//! skip-rules table).
+//! a counter; morph-target `weights` channels assemble to object-track morph
+//! tracks (documented in the crate skip-rules table).
 //!
 //! Clip containers mirror `ornis-animation` field-for-field (plain arrays,
 //! no `glam` dependency — the same seam as [`LoadedSkin`](crate::LoadedSkin),
@@ -171,6 +171,13 @@ pub struct LoadedAnimTrack {
     pub rotation: LoadedKeyTrack<[f32; 4]>,
     /// Scale keys; empty means "leave scale untouched".
     pub scale: LoadedKeyTrack<[f32; 3]>,
+    /// Morph-target weight keys (`weights` channel; glTF `LINEAR`/`STEP`/
+    /// `CUBICSPLINE`); each key is a full per-target weight vector. Empty
+    /// means "leave morph weights untouched". Morphs apply before skinning.
+    pub morph_weights: LoadedKeyTrack<Vec<f32>>,
+    /// Rest morph weights (`mesh.weights`, default `0`; blending target
+    /// `rest + weight·(pose − rest)`); length == target count.
+    pub rest_morph_weights: Vec<f32>,
 }
 
 /// Shareable object-animation clip: name, duration, loop flag plus tracks.
@@ -238,7 +245,7 @@ pub fn node_to_joint_map(document: &Document) -> HashMap<usize, usize> {
 /// bumps [`ImportStats::skipped_clips`]. Well-formed `CUBICSPLINE` channels
 /// assemble to cubic tracks; malformed ones (unreadable or count-mismatched
 /// accessors, output count != `3`× input count) bump
-/// [`ImportStats::skipped_cubicspline`]; morph-target channels are ignored.
+/// [`ImportStats::skipped_cubicspline`]; `weights` morph channels assemble.
 /// Other malformed channels (unreadable or count-mismatched accessors) skip
 /// silently. Duplicate channels for the same node and path keep the first.
 pub fn assemble_clips(
@@ -249,6 +256,7 @@ pub fn assemble_clips(
     stats: &mut ImportStats,
 ) -> (Vec<LoadedSkelClip>, Vec<LoadedAnimClip>) {
     let rests = node_rests(document);
+    let rest_morph = node_rest_morph_weights(document);
     let mut skel_clips = Vec::new();
     let mut anim_clips = Vec::new();
     for (index, animation) in document.animations().enumerate() {
@@ -258,17 +266,15 @@ pub fn assemble_clips(
             .unwrap_or_else(|| format!("clip_{index}"));
         let mut assembly = ClipAssembly::default();
         for channel in animation.channels() {
-            if matches!(channel.target().property(), Property::MorphTargetWeights) {
-                continue;
-            }
             let node = channel.target().node().index();
-            let Some(keys) = read_channel(&channel, buffers, stats) else {
+            let num_targets = morph_target_count(document, node);
+            let Some(keys) = read_channel(&channel, buffers, stats, num_targets) else {
                 continue;
             };
             assembly.push(node, keys, node_to_joint.contains_key(&node));
         }
         let (joint_tracks, object_tracks) =
-            assembly.into_tracks(node_to_joint, node_to_model, &rests);
+            assembly.into_tracks(node_to_joint, node_to_model, &rests, &rest_morph);
         let duration = track_duration(&joint_tracks, &object_tracks);
         let mut emitted = false;
         if !joint_tracks.is_empty() {
@@ -302,6 +308,8 @@ struct ClipAssembly {
     joints: HashMap<usize, JointPart>,
     /// Node index → partial object channels (only for unskinned nodes).
     entities: HashMap<usize, ObjectPart>,
+    /// Node index → morph-weight track (`weights` path, object tracks).
+    morphs: HashMap<usize, LoadedKeyTrack<Vec<f32>>>,
 }
 
 /// Partial joint channels for one node (each path filled at most once).
@@ -335,6 +343,8 @@ enum ChannelKeys {
     Rotation(LoadedKeyTrack<[f32; 4]>),
     /// Scale keys.
     Scale(LoadedKeyTrack<[f32; 3]>),
+    /// Morph-target weight keys (`weights` path; routed to object tracks).
+    MorphWeights(LoadedKeyTrack<Vec<f32>>),
 }
 
 impl ClipAssembly {
@@ -388,6 +398,12 @@ impl ClipAssembly {
                         .get_or_insert(track);
                 }
             }
+            // Morph `weights` always targets the mesh node (object track),
+            // never a joint transform.
+            ChannelKeys::MorphWeights(track) => {
+                self.entities.entry(node).or_default();
+                self.morphs.entry(node).or_insert(track);
+            }
         }
     }
 
@@ -402,7 +418,9 @@ impl ClipAssembly {
         node_to_joint: &HashMap<usize, usize>,
         node_to_model: &HashMap<usize, NodeIdx>,
         rests: &HashMap<usize, LoadedJointRest>,
+        rest_morph: &HashMap<usize, Vec<f32>>,
     ) -> (Vec<LoadedJointTrack>, Vec<LoadedAnimTrack>) {
+        let mut morphs = self.morphs;
         let mut staged: Vec<(usize, JointPart)> = self.joints.into_iter().collect();
         staged.sort_by_key(|(node, _)| *node);
         let mut joints = Vec::with_capacity(staged.len());
@@ -450,6 +468,27 @@ impl ClipAssembly {
                 scale: part
                     .scale
                     .unwrap_or_else(|| LoadedKeyTrack::linear(Vec::new())),
+                morph_weights: morphs
+                    .remove(&node)
+                    .unwrap_or_else(|| LoadedKeyTrack::linear(Vec::new())),
+                rest_morph_weights: rest_morph.get(&node).cloned().unwrap_or_default(),
+            });
+        }
+        // Morph-only nodes (no transform channels) still emit an object track.
+        let mut morph_only: Vec<(usize, LoadedKeyTrack<Vec<f32>>)> = morphs.into_iter().collect();
+        morph_only.sort_by_key(|(node, _)| *node);
+        for (node, track) in morph_only {
+            let Some(&model_node) = node_to_model.get(&node) else {
+                continue;
+            };
+            entities.push(LoadedAnimTrack {
+                node: model_node,
+                rest: rests.get(&node).copied().unwrap_or_default(),
+                translation: LoadedKeyTrack::linear(Vec::new()),
+                rotation: LoadedKeyTrack::linear(Vec::new()),
+                scale: LoadedKeyTrack::linear(Vec::new()),
+                morph_weights: track,
+                rest_morph_weights: rest_morph.get(&node).cloned().unwrap_or_default(),
             });
         }
         (joints, entities)
@@ -468,6 +507,7 @@ fn track_duration(joints: &[LoadedJointTrack], objects: &[LoadedAnimTrack]) -> f
         max = max.max(track_max(&track.translation.keys));
         max = max.max(track_max(&track.rotation.keys));
         max = max.max(track_max(&track.scale.keys));
+        max = max.max(track_max(&track.morph_weights.keys));
     }
     max
 }
@@ -492,6 +532,7 @@ fn read_channel(
     channel: &gltf::animation::Channel<'_>,
     buffers: &[Vec<u8>],
     stats: &mut ImportStats,
+    num_targets: usize,
 ) -> Option<ChannelKeys> {
     // Accessor indices come from `Gltf::from_slice` validation, so the
     // `property()` / `interpolation()` / `node()` unwraps below only fire
@@ -616,8 +657,124 @@ fn read_channel(
                 Some(ChannelKeys::Rotation(make_quat_track(keys, stepped)))
             }
         }
-        Property::MorphTargetWeights => None,
+        Property::MorphTargetWeights => {
+            let outputs = match reader.read_outputs() {
+                Some(ReadOutputs::MorphTargetWeights(weights)) => {
+                    weights.into_f32().collect::<Vec<f32>>()
+                }
+                _ => {
+                    if cubic {
+                        stats.skipped_cubicspline += 1;
+                    }
+                    return None;
+                }
+            };
+            read_morph_weights(outputs, times, stats, cubic, stepped, num_targets)
+        }
     }
+}
+
+/// Decodes a `weights` (morph) channel.
+///
+/// Output accessor holds `num_targets` scalars per key (×3 for `CUBICSPLINE`
+/// in-tangent/value/out-tangent order). `LINEAR`/`STEP`/`CUBICSPLINE` mirror
+/// the transform policy; malformed `CUBICSPLINE` counts bump
+/// [`ImportStats::skipped_cubicspline`]; other malformed outputs skip.
+/// `num_targets == 0` skips. Each key is a full per-target weight vector.
+fn read_morph_weights(
+    outputs: Vec<f32>,
+    times: Vec<f32>,
+    stats: &mut ImportStats,
+    cubic: bool,
+    stepped: bool,
+    num_targets: usize,
+) -> Option<ChannelKeys> {
+    if num_targets == 0 {
+        return None;
+    }
+    let times_len = times.len();
+    if cubic {
+        // 3·num_targets scalars per key.
+        let stride = num_targets * CUBIC_STRIDE;
+        if outputs.len() != times_len * stride {
+            stats.skipped_cubicspline += 1;
+            return None;
+        }
+        let mut keys = Vec::with_capacity(times_len);
+        let mut in_tangents = Vec::with_capacity(times_len);
+        let mut out_tangents = Vec::with_capacity(times_len);
+        for (key_time, chunk) in times.into_iter().zip(outputs.chunks_exact(stride)) {
+            let mut in_t = vec![0.0f32; num_targets];
+            let mut val = vec![0.0f32; num_targets];
+            let mut out_t = vec![0.0f32; num_targets];
+            in_t.copy_from_slice(&chunk[0..num_targets]);
+            val.copy_from_slice(&chunk[num_targets..num_targets * 2]);
+            out_t.copy_from_slice(&chunk[num_targets * 2..num_targets * 3]);
+            in_tangents.push(in_t);
+            keys.push(LoadedKey {
+                time: key_time,
+                value: val,
+            });
+            out_tangents.push(out_t);
+        }
+        Some(ChannelKeys::MorphWeights(LoadedKeyTrack::cubic(
+            keys,
+            in_tangents,
+            out_tangents,
+        )))
+    } else {
+        if outputs.len() != times_len * num_targets {
+            return None;
+        }
+        let keys = times
+            .into_iter()
+            .zip(outputs.chunks_exact(num_targets))
+            .map(|(time, value)| LoadedKey {
+                time,
+                value: value.to_vec(),
+            })
+            .collect();
+        Some(ChannelKeys::MorphWeights(if stepped {
+            LoadedKeyTrack::stepped(keys)
+        } else {
+            LoadedKeyTrack::linear(keys)
+        }))
+    }
+}
+
+/// `num_targets` for a morph `weights` channel on `node`: total morph targets
+/// across the node's mesh primitives (glTF: same count on every primitive).
+fn morph_target_count(document: &Document, node_index: usize) -> usize {
+    let Some(node) = document.nodes().nth(node_index) else {
+        return 0;
+    };
+    let Some(mesh) = node.mesh() else {
+        return 0;
+    };
+    mesh.primitives()
+        .map(|primitive| primitive.morph_targets().len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Rest morph weights (`mesh.weights`, default `0`) per glTF node index.
+fn node_rest_morph_weights(document: &Document) -> HashMap<usize, Vec<f32>> {
+    let mut map = HashMap::new();
+    for node in document.nodes() {
+        let Some(mesh) = node.mesh() else {
+            continue;
+        };
+        let target_count = mesh
+            .primitives()
+            .map(|primitive| primitive.morph_targets().len())
+            .max()
+            .unwrap_or(0);
+        let mut weights = mesh.weights().map(<[f32]>::to_vec).unwrap_or_default();
+        weights.resize(target_count, 0.0);
+        weights.truncate(target_count);
+        map.insert(node.index(), weights);
+    }
+    map
 }
 
 /// Width guard before `read_outputs`: rotation storage outside the decodable

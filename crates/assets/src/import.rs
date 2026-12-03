@@ -142,6 +142,9 @@ mod tests {
             uvs: None,
             joints: None,
             weights: None,
+            morph_targets: vec![],
+            morph_weights: vec![],
+            target_names: vec![],
         }
     }
 

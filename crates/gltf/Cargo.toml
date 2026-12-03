@@ -9,7 +9,7 @@ description = "Geometry-only glTF 2.0 import into engine-shaped data"
 
 [dependencies]
 ornis-texture = { path = "../texture", version = "0.1.0" }
-gltf = { version = "1", default-features = false, features = ["utils", "names", "extensions"] }
+gltf = { version = "1", default-features = false, features = ["utils", "names", "extensions", "extras"] }
 # Minimal decoders for the core glTF image mimes (PNG/JPEG): sniffing plus
 # RGBA8 conversion. No default features — the full `image` tree (tiff, webp,
 # exr, …) stays out of a geometry-first loader.
@@ -21,9 +21,8 @@ glam = "0.34"
 # `NodeIdx`; skeletal joint indices stay plain `u32` (same seam as
 # `LoadedSkin`, never a stub dependency).
 ornis-core = { path = "../core", version = "0.1.0" }
+# `mesh.extras.targetNames` parsing for morph-target names.
+serde_json = "1"
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-serde_json = "1"

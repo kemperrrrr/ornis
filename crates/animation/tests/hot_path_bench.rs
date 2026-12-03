@@ -137,6 +137,8 @@ fn obj_clip(target: Entity) -> AnimClip {
             }]),
             rotation: KeyTrack::linear(Vec::new()),
             scale: KeyTrack::linear(Vec::new()),
+            morph_weights: KeyTrack::linear(Vec::new()),
+            rest_morph_weights: Vec::new(),
         }],
     }
 }

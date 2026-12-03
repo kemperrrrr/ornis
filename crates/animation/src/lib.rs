@@ -128,6 +128,13 @@ pub use skinning::{
     blend_vertex_reference, canonical_staged_weights, joint_normal_matrix,
 };
 
+mod morph;
+pub use morph::{
+    MAX_ACTIVE_MORPHS, MorphOutput, MorphSampleSystem, MorphTarget, MorphWeights, apply_morphs,
+    apply_morphs_full, blend_morph_weights, run_morph_sample, sample_morph_weights,
+    select_active_morphs,
+};
+
 /// One animation key: the channel value at `time` seconds from clip start.
 ///
 /// Keys inside a [`KeyTrack`] must be sorted by ascending `time`; the sampler
@@ -289,6 +296,71 @@ impl KeyTrack<Quat> {
     }
 }
 
+/// Morph-weight track (`KeyTrack<Vec<f32>>`): per-target scalar keys.
+///
+/// One key holds a full weight vector (one entry per morph target; missing
+/// entries read as `0`). Interpolation matches the scalar/`Vec3` policy:
+/// `Linear` blends per component, `Step` holds the earlier key, `Cubic`
+/// applies the per-component Hermite basis (glTF `CUBICSPLINE`; missing
+/// tangents read as `0`, degrading that segment to smoothstep); all clamp
+/// to the end keys. Empty track returns [`None`] (channel absent). See
+/// [`crate::sample_morph_weights`].
+impl KeyTrack<Vec<f32>> {
+    /// Samples the morph-weight channel at clip time `t` seconds.
+    pub fn sample(&self, t: f32) -> Option<Vec<f32>> {
+        let (before_idx, after_idx, s) = segment_index(&self.keys, t)?;
+        let (before, after) = (&self.keys[before_idx], &self.keys[after_idx]);
+        match &self.interpolation {
+            Interpolation::Linear => Some(lerp_weights(&before.value, &after.value, s)),
+            Interpolation::Step => Some(before.value.clone()),
+            Interpolation::Cubic {
+                in_tangents,
+                out_tangents,
+            } => {
+                if before_idx == after_idx {
+                    return Some(before.value.clone());
+                }
+                let dt = after.time - before.time;
+                if dt <= NEAR_ZERO {
+                    return Some(before.value.clone());
+                }
+                let len = before.value.len().max(after.value.len());
+                let empty: Vec<f32> = Vec::new();
+                let m0 = out_tangents.get(before_idx).unwrap_or(&empty);
+                let m1 = in_tangents.get(after_idx).unwrap_or(&empty);
+                let at = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(0.0);
+                Some(
+                    (0..len)
+                        .map(|i| {
+                            hermite_scalar(
+                                at(&before.value, i),
+                                at(m0, i),
+                                at(&after.value, i),
+                                at(m1, i),
+                                dt,
+                                s,
+                            )
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
+}
+
+/// Per-component linear blend of two weight vectors; missing entries read as `0`.
+fn lerp_weights(a: &[f32], b: &[f32], s: f32) -> Vec<f32> {
+    let len = a.len().max(b.len());
+    let at = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(0.0);
+    (0..len)
+        .map(|i| {
+            let a = at(a, i);
+            let b = at(b, i);
+            a + (b - a) * s
+        })
+        .collect()
+}
+
 /// Cubic Hermite basis over one segment (glTF 2.0 `CUBICSPLINE` model):
 /// `m0` is the out-tangent at `p0`, `m1` the in-tangent at `p1` (both
 /// per-second derivatives), `dt` the key span, `s` the clamped factor.
@@ -374,6 +446,14 @@ pub struct AnimTrack {
     pub rotation: KeyTrack<Quat>,
     /// Scale keys; empty means "leave scale untouched".
     pub scale: KeyTrack<Vec3>,
+    /// Morph-target weight keys (`weights` channel; `Linear`/`Step`/`Cubic`);
+    /// each key is a full per-target weight vector. Empty means "leave morph
+    /// weights untouched". Morphs apply **before** skinning. Sampled into
+    /// [`MorphWeights`]; player weight blends `rest + w·(pose − rest)`.
+    pub morph_weights: KeyTrack<Vec<f32>>,
+    /// Rest morph weights (glTF `mesh.weights`, default `0`; blending
+    /// target); length == target count. Empty = no morphs on this track.
+    pub rest_morph_weights: Vec<f32>,
 }
 
 /// Shareable object-animation clip: cold data, sampled often, changed rarely.
@@ -1821,6 +1901,10 @@ pub struct SkinnedMesh {
     pub skinned_positions: Vec<[f32; 3]>,
     /// Skinned world-space normals, refreshed whole by `skel_skin_cpu`.
     pub skinned_normals: Vec<[f32; 3]>,
+    /// Morph targets ("blend shapes"): per-vertex deltas over the bind pose.
+    /// Applied **before** skinning; per-entity weights live in
+    /// [`MorphWeights`]. Empty = no morphs.
+    pub morph_targets: Vec<MorphTarget>,
 }
 
 impl SkinnedMesh {
@@ -1846,6 +1930,7 @@ impl SkinnedMesh {
             normals: Arc::from(normals),
             uvs: Arc::from(uvs),
             indices: Arc::from(indices),
+            morph_targets: Vec::new(),
         }
     }
 
@@ -3528,7 +3613,7 @@ fn collect_skin_jobs(
         {
             continue;
         }
-        match skin_job(*entity, mesh, palette) {
+        match skin_job(*entity, mesh, palette, morph_weights_for(store, *entity)) {
             Some(job) => jobs.push(job),
             None => stats.skipped_bad_skin += 1,
         }
@@ -3549,6 +3634,7 @@ fn skin_job(
     entity: Entity,
     mesh: &SkinnedMesh,
     palette: &HashMap<Entity, Vec<Mat4>>,
+    morph_weights: Vec<f32>,
 ) -> Option<SkinJob> {
     let matrices = palette.get(&mesh.skeleton)?;
     if mesh.joints.len() != mesh.weights.len() {
@@ -3569,12 +3655,23 @@ fn skin_job(
     {
         return None;
     }
+    // Morphs apply **before** skinning: morph the bind pose, then blend.
+    let (morph_positions, morph_normals) = if mesh.morph_targets.is_empty() {
+        (mesh.positions.to_vec(), mesh.normals.to_vec())
+    } else {
+        apply_morphs(
+            &mesh.positions,
+            &mesh.normals,
+            &mesh.morph_targets,
+            &morph_weights,
+        )
+    };
     let (positions, normals) = skin_vertices(
         matrices,
         &mesh.joints,
         &mesh.weights,
-        &mesh.positions,
-        &mesh.normals,
+        &morph_positions,
+        &morph_normals,
     );
     Some(SkinJob {
         entity,
@@ -3582,6 +3679,15 @@ fn skin_job(
         positions,
         normals,
     })
+}
+
+/// Reads `MorphWeights` for `entity` (`empty` when absent / no morphs).
+fn morph_weights_for(store: &SmartStore, entity: Entity) -> Vec<f32> {
+    store
+        .read_lane::<MorphWeights>()
+        .and_then(|lane| lane.get(entity).cloned())
+        .map(|m| m.weights)
+        .unwrap_or_default()
 }
 
 // ── Import bridge: format-neutral skin input (design

@@ -17,10 +17,11 @@ use glam::{Mat4, Quat, Vec3};
 use ornis_animation::{
     AnimClip, AnimEvent, AnimFade, AnimPlayer, AnimTrack, Animator, AnimatorError, BasePull,
     ClipEvents, ClipId, ClipSyncMarks, ControlRig, Effector, FREEFORM_MAX_POINTS, IkStack, JointId,
-    JointMask, JointPose, JointTrack, JointTrs, Key, KeyTrack, MachineCursor, MaskId, RetargetMap,
-    SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree, SkelTreePlayer,
-    Skeleton, SkinnedMesh, SwitchCursor, SyncMark, TreeChild, TreeChild2d, TreeNodeDef, TreeParam,
-    TreeTransition, fade_in_flight, freeform_cache, switch_selection, try_animator,
+    JointMask, JointPose, JointTrack, JointTrs, Key, KeyTrack, MachineCursor, MaskId, MorphTarget,
+    RetargetMap, SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree,
+    SkelTreePlayer, Skeleton, SkinnedMesh, SwitchCursor, SyncMark, TreeChild, TreeChild2d,
+    TreeNodeDef, TreeParam, TreeTransition, fade_in_flight, freeform_cache, switch_selection,
+    try_animator,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::{ChildOf, Clamped01, Entity, GlobalTransform, Seconds, SmartStore};
@@ -82,6 +83,8 @@ pub fn anim_clip_from_loaded(
             translation: vec3_track_from_loaded(&track.translation),
             rotation: quat_track_from_loaded(&track.rotation),
             scale: vec3_track_from_loaded(&track.scale),
+            morph_weights: key_track_vec_f32_from_loaded(&track.morph_weights),
+            rest_morph_weights: track.rest_morph_weights.clone(),
         });
     }
     (
@@ -139,7 +142,7 @@ pub fn skinned_mesh_from_loaded(skeleton: Entity, mesh: &LoadedMesh) -> Option<S
     let (Some(joints), Some(weights)) = (mesh.joints.clone(), mesh.weights.clone()) else {
         return None;
     };
-    Some(SkinnedMesh::new(
+    let mut skinned = SkinnedMesh::new(
         skeleton,
         joints,
         weights,
@@ -147,7 +150,24 @@ pub fn skinned_mesh_from_loaded(skeleton: Entity, mesh: &LoadedMesh) -> Option<S
         mesh.resolved_normals(),
         mesh.resolved_uvs(),
         mesh.indices.clone(),
-    ))
+    );
+    // Morph targets (applied before skinning); per-entity weights in `MorphWeights`.
+    skinned.morph_targets = mesh
+        .morph_targets
+        .iter()
+        .map(morph_target_from_loaded)
+        .collect();
+    Some(skinned)
+}
+
+/// Maps a `LoadedMorphTarget` mirror to an animation [`MorphTarget`].
+fn morph_target_from_loaded(target: &ornis_gltf::LoadedMorphTarget) -> MorphTarget {
+    MorphTarget {
+        positions: target.positions.clone(),
+        normals: target.normals.clone(),
+        tangents: target.tangents.clone(),
+        name: None,
+    }
 }
 
 /// Maps one mirror joint track (joint index, hierarchy node, three channels).
@@ -194,7 +214,7 @@ fn quat_track_from_loaded(track: &LoadedKeyTrack<[f32; 4]>) -> KeyTrack<Quat> {
 
 /// Wraps converted keys with the mirror interpolation (linear/stepped/cubic),
 /// mapping cubic tangents with the same value conversion as the keys.
-fn with_interpolation<T, M: Copy>(
+fn with_interpolation<T, M: Clone>(
     keys: Vec<Key<T>>,
     interpolation: &LoadedInterpolation<M>,
     convert: impl Fn(M) -> T,
@@ -209,14 +229,27 @@ fn with_interpolation<T, M: Copy>(
             keys,
             in_tangents
                 .iter()
-                .map(|tangent| convert(*tangent))
+                .map(|tangent| convert(tangent.clone()))
                 .collect(),
             out_tangents
                 .iter()
-                .map(|tangent| convert(*tangent))
+                .map(|tangent| convert(tangent.clone()))
                 .collect(),
         ),
     }
+}
+
+/// Maps a `Vec<f32>` mirror channel (morph weights) to a `KeyTrack<Vec<f32>>`.
+fn key_track_vec_f32_from_loaded(track: &LoadedKeyTrack<Vec<f32>>) -> KeyTrack<Vec<f32>> {
+    let keys = track
+        .keys
+        .iter()
+        .map(|key| Key {
+            time: key.time,
+            value: key.value.clone(),
+        })
+        .collect();
+    with_interpolation(keys, &track.interpolation, |value| value.clone())
 }
 
 /// World entities spawned from one [`Model`]: mesh entities in primitive
@@ -1165,6 +1198,7 @@ pub fn wire_loaded_animation(
     store.register::<Skeleton>();
     store.register::<JointPose>();
     store.register::<SkinnedMesh>();
+    store.register::<ornis_animation::MorphWeights>();
     store.register::<SkelPlayer>();
     store.register::<SkelLayerStack>();
     store.register::<SkelTreePlayer>();
@@ -1236,6 +1270,14 @@ pub fn wire_loaded_animation(
         let Some(skinned) = skinned_mesh_from_loaded(root, &primitive.mesh) else {
             continue;
         };
+        // Default morph weights (`mesh.weights`, glTF default 0); the
+        // morph sampler / caller overwrites `MorphWeights`.
+        if !primitive.mesh.morph_targets.is_empty() {
+            store.insert(
+                *entity,
+                ornis_animation::MorphWeights::new(primitive.mesh.morph_weights.clone()),
+            );
+        }
         store.insert(*entity, skinned);
     }
     // Object playlists, one per clip; every mapped track entity gets a
@@ -1291,6 +1333,9 @@ mod tests {
             uvs: None,
             joints: None,
             weights: None,
+            morph_targets: vec![],
+            morph_weights: vec![],
+            target_names: vec![],
         }
     }
 
@@ -1560,6 +1605,8 @@ mod tests {
                 ),
                 rotation: MirrorTrack::cubic(Vec::new(), Vec::new(), Vec::new()),
                 scale: MirrorTrack::cubic(Vec::new(), Vec::new(), Vec::new()),
+                morph_weights: MirrorTrack::linear(Vec::new()),
+                rest_morph_weights: Vec::new(),
             }],
         };
         let map = HashMap::from([(loader, world)]);
@@ -1689,6 +1736,9 @@ mod tests {
             uvs: Some(vec![[0.0, 0.0]]),
             joints: None,
             weights: None,
+            morph_targets: vec![],
+            morph_weights: vec![],
+            target_names: vec![],
         };
         assert!(skinned_mesh_from_loaded(skeleton, &bare).is_none());
         let half = LoadedMesh {
@@ -1709,6 +1759,9 @@ mod tests {
             uvs: None,
             joints: Some(vec![[0, 0, 0, 0]; 3]),
             weights: Some(vec![[1.0, 0.0, 0.0, 0.0]; 3]),
+            morph_targets: vec![],
+            morph_weights: vec![],
+            target_names: vec![],
         };
         let live = skinned_mesh_from_loaded(skeleton, &mesh).expect("skinned mesh");
         assert_eq!(live.skeleton, skeleton);
@@ -1755,6 +1808,8 @@ mod tests {
             }]),
             rotation: LoadedKeyTrack::linear(Vec::new()),
             scale: LoadedKeyTrack::linear(Vec::new()),
+            morph_weights: LoadedKeyTrack::linear(Vec::new()),
+            rest_morph_weights: Vec::new(),
         }
     }
 
@@ -1899,6 +1954,8 @@ mod tests {
                     translation: KeyTrack::linear(Vec::new()),
                     rotation: KeyTrack::linear(Vec::new()),
                     scale: KeyTrack::linear(Vec::new()),
+                    morph_weights: KeyTrack::linear(Vec::new()),
+                    rest_morph_weights: Vec::new(),
                 }],
             },
         );

@@ -105,6 +105,8 @@ fn object_track_on_meshless_parent_moves_child_mesh() {
                     ]),
                     rotation: KeyTrack::linear(Vec::new()),
                     scale: KeyTrack::linear(Vec::new()),
+                    morph_weights: KeyTrack::linear(Vec::new()),
+                    rest_morph_weights: Vec::new(),
                 }],
             },
         );
