@@ -1416,11 +1416,6 @@ fn strip_call_markers(line: &str) -> &str {
     rest
 }
 
-/// Parse one instruction line.
-///
-/// `line` has already been through [`strip_default_address_spaces`] by the
-/// body loop.
-
 /// Reject a literal-aggregate `phi`/`select` by name.
 ///
 /// Without this, `phi { float, float } …` falls into `split_type_prefix` and
