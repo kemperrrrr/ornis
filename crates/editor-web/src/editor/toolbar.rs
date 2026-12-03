@@ -169,6 +169,10 @@ fn blur_palette() {
 
 /// The viewport panel: canvas plus the overlays `viewport.js` writes into,
 /// and the Dioxus-owned mode/gizmo/snap toolbars.
+///
+/// The WebGPU notice is not created here. It is a static node in
+/// `editor-v2/index.html` (the shell reads those ids from the file) and
+/// `viewport.js` reparents it into `#viewport` once this chrome has mounted.
 #[component]
 pub fn ViewportChrome() -> Element {
     let mut store = use_context::<Store>();
@@ -214,11 +218,6 @@ pub fn ViewportChrome() -> Element {
         div { class: "panel viewport-panel",
             div { class: "viewport", id: "viewport",
                 canvas { id: "canvas", class: "viewport-canvas" }
-                div { class: "viewport-notice", id: "viewport-notice", hidden: true,
-                    h2 { class: "viewport-notice-title", id: "viewport-notice-title" }
-                    p { class: "viewport-notice-body", id: "viewport-notice-body" }
-                    p { class: "viewport-notice-detail", id: "viewport-notice-detail" }
-                }
                 div { class: "plane-grid", id: "plane-grid", hidden: true }
                 p { class: "viewport-native-hint", id: "viewport-native-hint", hidden: true }
                 button {

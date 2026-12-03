@@ -12,6 +12,15 @@
     <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+    <!-- WebGPU fallback the shell paints into. These ids stay in this file so
+         `crates/shell` can read the contract without starting wasm. `viewport.js`
+         moves the node into `#viewport` after Dioxus mounts the canvas, which
+         is what makes the absolute overlay cover the canvas. -->
+    <div class="viewport-notice" id="viewport-notice" hidden>
+      <h2 class="viewport-notice-title" id="viewport-notice-title"></h2>
+      <p class="viewport-notice-body" id="viewport-notice-body"></p>
+      <p class="viewport-notice-detail" id="viewport-notice-detail"></p>
+    </div>
     <div id="main"></div>
     <script type="module">
         import init from './pkg-web/ornis_editor_web.js';

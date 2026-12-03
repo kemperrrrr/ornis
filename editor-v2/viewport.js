@@ -26,6 +26,22 @@ const noticeTitleEl = document.getElementById('viewport-notice-title');
 const noticeBodyEl = document.getElementById('viewport-notice-body');
 const noticeDetailEl = document.getElementById('viewport-notice-detail');
 
+// The notice is a static node in index.html so the shell can read its ids
+// before wasm starts. Dioxus mounts `#viewport` first (this module is
+// imported only after that); park the notice inside it so
+// `position: absolute; inset: 0` covers the canvas. A notice that is already
+// inside the viewport stays put. Host-test stubs have no `insertBefore`.
+if (
+    viewportEl &&
+    noticeEl &&
+    noticeEl.parentElement !== viewportEl &&
+    typeof viewportEl.insertBefore === 'function'
+) {
+    const afterCanvas =
+        canvasEl && canvasEl.parentElement === viewportEl ? canvasEl.nextSibling : null;
+    viewportEl.insertBefore(noticeEl, afterCanvas);
+}
+
 // Shell marker, installed before the page loads (`ornis_shell::init_script`).
 // Absent in a plain browser, which is what makes the Chrome path unchanged.
 const shell =
