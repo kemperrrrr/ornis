@@ -8,6 +8,7 @@
 //! and a call target is normalised so a rebuild's crate hash cannot leak in.
 
 use crate::parse::{CastOp, Instr, Operand, Terminator, Ty};
+use crate::render_spell::render_aggregate;
 
 /// FNV-1a's 64-bit offset basis, for the body fingerprint.
 pub(crate) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -89,17 +90,7 @@ impl Instr {
                 let _ = write!(out, "{dst}=load:{}({ptr})", ty_tag(*ty));
             }
             Self::Store { ptr, value, ty } => render_store(out, ptr, value, *ty),
-            Self::ExtractValue {
-                dst,
-                aggregate,
-                index,
-            } => crate::render_spell::render_extract(out, dst, aggregate, *index),
-            Self::InsertValue {
-                dst,
-                aggregate,
-                value,
-                index,
-            } => crate::render_spell::render_insert(out, dst, aggregate.as_ref(), value, *index),
+            Self::ExtractValue { .. } | Self::InsertValue { .. } => render_aggregate(self, out),
         }
     }
 }

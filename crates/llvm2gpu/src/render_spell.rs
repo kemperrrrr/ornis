@@ -4,7 +4,31 @@
 
 use std::fmt::Write;
 
-use crate::parse::Operand;
+use crate::parse::{Instr, Operand};
+
+/// Spell an `extractvalue` or `insertvalue`.
+///
+/// `Instr::render` forwards both variants here so its own match stays
+/// within the function-length cap. Any other instruction is not a field
+/// operation and is left unspelled.
+pub(crate) fn render_aggregate(instr: &Instr, out: &mut String) {
+    if let Instr::ExtractValue {
+        dst,
+        aggregate,
+        index,
+    } = instr
+    {
+        render_extract(out, dst, aggregate, *index);
+    } else if let Instr::InsertValue {
+        dst,
+        aggregate,
+        value,
+        index,
+    } = instr
+    {
+        render_insert(out, dst, aggregate.as_ref(), value, *index);
+    }
+}
 
 /// `dst=extract:index aggregate`
 pub(crate) fn render_extract(out: &mut String, dst: &str, aggregate: &Operand, index: u32) {
