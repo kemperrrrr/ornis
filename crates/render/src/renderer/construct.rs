@@ -244,6 +244,14 @@ impl Renderer3D {
             shadow_cube_vp_buffers,
             shadow_cube_pipeline,
             point_shadow_count: std::sync::atomic::AtomicU32::new(0),
+            atlas_enabled: std::sync::atomic::AtomicBool::new(false),
+            atlas_side: device
+                .limits()
+                .max_texture_dimension_2d
+                .clamp(shadow_atlas::ATLAS_MIN_TILE, 4096),
+            atlas_memory: std::sync::RwLock::new(shadow_atlas::AtlasMemory::default()),
+            atlas_stats: std::sync::RwLock::new(shadow_atlas::AtlasStats::default()),
+            shadow_caster_stamp: std::sync::atomic::AtomicU64::new(0),
             ibl,
             ibl_staging,
             ibl_uploaded: std::sync::atomic::AtomicBool::new(false),

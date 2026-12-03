@@ -42,6 +42,7 @@ mod mesh_cache;
 mod meshes;
 pub(crate) mod outline;
 mod post;
+mod shadow_atlas;
 mod shadows;
 #[cfg(test)]
 mod test_util;
@@ -568,6 +569,20 @@ pub struct Renderer3D {
     /// mirror NDC y — see [`point_cube_face_vp`] — so winding flips).
     shadow_cube_pipeline: wgpu::RenderPipeline,
     point_shadow_count: std::sync::atomic::AtomicU32,
+    /// Opt-in budgeted atlas for point and spot shadows (#161). Off
+    /// (the default) leaves the legacy layer array and cube pool in
+    /// charge, so frames stay bit-identical.
+    atlas_enabled: std::sync::atomic::AtomicBool,
+    /// Side of the atlas this device can hold, capped at 4096.
+    atlas_side: u32,
+    /// Sizes and stamps from the previous plan, for hysteresis and the
+    /// static-tile cache.
+    atlas_memory: std::sync::RwLock<shadow_atlas::AtlasMemory>,
+    /// Fill report of the last plan. Zero while the atlas is off.
+    atlas_stats: std::sync::RwLock<shadow_atlas::AtlasStats>,
+    /// Mixed into each light's static stamp. `0` still redraws when the
+    /// light itself moves, because the pose is part of the stamp.
+    shadow_caster_stamp: std::sync::atomic::AtomicU64,
     /// Split-sum IBL textures. Default is 1×1 black with weight 0.
     ibl: crate::ibl::IblTargets,
     /// LUT + black-face bytes copied into [`Self::ibl`] on the first pass

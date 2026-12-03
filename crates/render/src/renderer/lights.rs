@@ -816,8 +816,33 @@ impl Renderer3D {
             exposure,
         );
         self.publish_shadow_uniforms(queue, &built);
+        self.plan_shadow_atlas(lights);
         *write_lock(&self.last_light_stats) = built.stats;
         built.stats
+    }
+
+    /// Refresh the point/spot atlas plan (#161). Off leaves the stats at
+    /// zero and does not touch the legacy shadow pools.
+    fn plan_shadow_atlas(&self, lights: &[LightDesc]) {
+        if !self
+            .atlas_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            *write_lock(&self.atlas_stats) = shadow_atlas::AtlasStats::default();
+            return;
+        }
+        let camera = read_lock(&self.camera_cpu).camera_pos;
+        let requests = shadow_atlas::requests_from_lights(
+            lights,
+            [camera[0], camera[1], camera[2]],
+            self.height,
+            self.shadow_caster_stamp
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let mut memory = write_lock(&self.atlas_memory);
+        let (_tiles, stats) = shadow_atlas::plan_atlas(&requests, self.atlas_side, &mut memory);
+        drop(memory);
+        *write_lock(&self.atlas_stats) = stats;
     }
 
     /// Cluster-side upload (#130): the uniform-window records (`head`,
@@ -916,6 +941,35 @@ impl Renderer3D {
     pub fn clustered_lights_enabled(&self) -> bool {
         self.clustered_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Opt into the budgeted point/spot shadow atlas (#161).
+    ///
+    /// Takes effect at the next [`set_lights`](Self::set_lights). Off (the
+    /// default) keeps every shadow in the legacy layer array and cube pool.
+    pub fn set_shadow_atlas(&self, enabled: bool) {
+        self.atlas_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the budgeted shadow atlas is enabled.
+    pub fn shadow_atlas_enabled(&self) -> bool {
+        self.atlas_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Fill report of the last [`set_lights`](Self::set_lights) while the
+    /// atlas is on. Zero while it is off.
+    pub fn shadow_atlas_stats(&self) -> shadow_atlas::AtlasStats {
+        *read_lock(&self.atlas_stats)
+    }
+
+    /// Extra stamp mixed into the atlas static cache. Change it when a
+    /// caster inside a shadow volume moves; the light's own pose is
+    /// already part of the stamp.
+    pub fn set_shadow_caster_stamp(&self, stamp: u64) {
+        self.shadow_caster_stamp
+            .store(stamp, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Cluster-side report of the last [`set_lights`](Self::set_lights)
