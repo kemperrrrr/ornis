@@ -29,7 +29,7 @@ use ornis_macros::WgslStruct;
 use super::{GpuBodyState, GpuDispatchError};
 use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6};
 use crate::body::{BodyType, RigidBody};
-use crate::engine::PhysicsEngine;
+// `AvbdEngine::step_cpu` is inherent; no `PhysicsEngine` trait import needed.
 use bytemuck::Zeroable as _;
 
 /// Numerical zero for host-side guards: time steps, diagonal entries and
@@ -189,9 +189,10 @@ impl GpuAvbdStub {
         false
     }
 
-    /// Honest CPU fallback: steps the CPU AVBD engine in place.
+    /// Honest CPU reference: steps the CPU AVBD engine in place
+    /// (non-recursive; does not consult any attached GPU dispatch).
     pub fn step_cpu(&self, engine: &mut AvbdEngine, dt: f32) {
-        engine.step(dt);
+        engine.step_cpu(dt);
     }
 
     /// Build the device mass roster for `bodies`: one [`GpuAvbdMass`] per
