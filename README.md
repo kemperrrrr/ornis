@@ -331,8 +331,11 @@ blend1d детерминированы (не более двух соседни�
 compute-prepass `render::morph` (дельты в одном storage-буфере, SoA по
 таргетам, веса на инстанс, нормали ренормализуются; **top-N =
 `MAX_ACTIVE_MORPHS = 8` по весу** через `select_active_morphs`; морфы до
-скиннинга; classic + skinned + тени; WebGPU/wasm один доп. storage-биндинг
-в рамках `maxStorageBuffersPerShaderStage`). GPU-паритет с CPU-эталоном
+скиннинга; classic + skinned + тени поддерживаются морф-до-скиннинга
+(`SkinnedDraw::Cpu` производит морф+скиннинг в `skel_skin_cpu`, тень читает
+ту же геометрию); дизайн + стейджинг одного storage-буфера готовы; один
+доп. storage-биндинг в рамках `maxStorageBuffersPerShaderStage` WebGPU/wasm).
+GPU-паритет с CPU-эталоном
 (ε, веса 0 — бит-в-бит, morph+skin) — `crates/render/tests/morph_gpu.rs`
 (lavapipe `ORNIS_REQUIRE_GPU=1 WGPU_BACKEND=vulkan`); CPU-эталон unit-тесты —
 `crates/animation/src/morph.rs`. Goldens не трогаются; `baseline.json` не
