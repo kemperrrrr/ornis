@@ -573,6 +573,10 @@ pub struct Renderer3D {
     /// (the default) leaves the legacy layer array and cube pool in
     /// charge, so frames stay bit-identical.
     atlas_enabled: std::sync::atomic::AtomicBool,
+    /// Skip unchanged tiles. Off by default, so moving casters keep updating.
+    atlas_cache_enabled: std::sync::atomic::AtomicBool,
+    /// Whether the forward bind group currently samples the atlas.
+    atlas_bound: std::sync::atomic::AtomicBool,
     /// Side of the atlas this device can hold, capped at 4096.
     atlas_side: u32,
     /// Sizes and stamps from the previous plan, for hysteresis and the
@@ -580,12 +584,9 @@ pub struct Renderer3D {
     atlas_memory: std::sync::RwLock<shadow_atlas::AtlasMemory>,
     /// Fill report of the last plan. Zero while the atlas is off.
     atlas_stats: std::sync::RwLock<shadow_atlas::AtlasStats>,
-    /// Depth atlas (one layer) sampled in place of the legacy array when
-    /// the atlas path is on.
-    atlas_maps: wgpu::Texture,
-    atlas_view: wgpu::TextureView,
-    /// Single-layer view used to rasterize tiles. Sampling uses [`Self::atlas_view`].
-    atlas_render_view: wgpu::TextureView,
+    /// Depth atlas, created on the first [`set_shadow_atlas`](Self::set_shadow_atlas)
+    /// that turns it on. Absent while the feature stays off.
+    atlas_images: std::sync::OnceLock<shadows::AtlasImages>,
     /// Writes the clear depth into one tile. A pass clear would wipe the
     /// whole atlas, so a cached tile could not survive the next frame.
     atlas_clear_pipeline: wgpu::RenderPipeline,
@@ -594,8 +595,8 @@ pub struct Renderer3D {
     atlas_initialized: std::sync::atomic::AtomicBool,
     atlas_vp_buffers: Vec<wgpu::Buffer>,
     atlas_draws: std::sync::RwLock<Vec<shadow_atlas::AtlasGpuDraw>>,
-    /// Mixed into each light's static stamp. `0` still redraws when the
-    /// light itself moves, because the pose is part of the stamp.
+    /// Mixed into each cached view-projection hash. Ignored while the
+    /// atlas cache is off, which is the default.
     shadow_caster_stamp: std::sync::atomic::AtomicU64,
     /// Split-sum IBL textures. Default is 1×1 black with weight 0.
     ibl: crate::ibl::IblTargets,
@@ -879,17 +880,25 @@ impl Renderer3D {
             * csm_size.width as u64
             * csm_size.height as u64
             * csm_size.depth_or_array_layers as u64;
-        let atlas_size = self.atlas_maps.size();
-        let atlas = bpp(wgpu::TextureFormat::Depth32Float) as u64
-            * atlas_size.width as u64
-            * atlas_size.height as u64
-            * atlas_size.depth_or_array_layers as u64;
+        let atlas = self.atlas_image_bytes();
         let history = if self.aa_passes.has_history() {
             2 * bpp(crate::renderer::aa::HISTORY_FORMAT) as u64 * w * h
         } else {
             0
         };
         gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas
+    }
+
+    /// Bytes of the atlas depth image, or zero until the first enable.
+    fn atlas_image_bytes(&self) -> u64 {
+        let Some(images) = self.atlas_images.get() else {
+            return 0;
+        };
+        let size = images.maps.size();
+        crate::transient_pool::format_bytes_per_pixel(wgpu::TextureFormat::Depth32Float) as u64
+            * size.width as u64
+            * size.height as u64
+            * size.depth_or_array_layers as u64
     }
 
     /// Upload the camera uniform: view-projection, its inverse (computed here)

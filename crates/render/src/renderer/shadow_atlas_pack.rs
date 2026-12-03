@@ -7,8 +7,8 @@
 use ornis_assets::scene::LightDesc;
 
 use super::{
-    AtlasCaster, AtlasMemory, AtlasRect, AtlasRequest, AtlasStats, AtlasTile, DISTANCE_FLOOR_M,
-    Remembered, SizedRequest,
+    ATLAS_GUTTER, AtlasCaster, AtlasMemory, AtlasRect, AtlasRequest, AtlasStats, AtlasTile,
+    DISTANCE_FLOOR_M, Remembered, SizedRequest,
 };
 
 /// FNV-1a offset basis.
@@ -22,6 +22,7 @@ const DIRECTIONAL_SCREEN_PX: f32 = 40.0;
 /// Intensity paired with [`DIRECTIONAL_SCREEN_PX`] for the 1024-tile step.
 const DIRECTIONAL_INTENSITY: f32 = 50.0;
 
+#[derive(Clone, Copy)]
 struct Shelf {
     x: u32,
     y: u32,
@@ -37,6 +38,7 @@ struct Stamp {
 pub(super) fn pack_tiles(
     side: u32,
     sized: &[SizedRequest],
+    max_tiles: u32,
 ) -> Result<Vec<(u64, u8, AtlasRect)>, u64> {
     let mut shelf = Shelf {
         x: 0,
@@ -44,33 +46,61 @@ pub(super) fn pack_tiles(
         height: 0,
     };
     let mut out = Vec::new();
+    let mut used = 0u32;
     for light in sized {
-        let run = light.size.saturating_mul(u32::from(light.tiles));
-        if run > side {
+        let count = u32::from(light.tiles);
+        if used.saturating_add(count) > max_tiles {
             return Err(light.id);
         }
-        if shelf.x + run > side {
-            shelf.x = 0;
-            shelf.y = shelf.y.saturating_add(shelf.height);
-            shelf.height = 0;
-        }
-        if shelf.y.saturating_add(light.size) > side {
+        let gaps = count.saturating_sub(1);
+        let run = light
+            .size
+            .saturating_mul(count)
+            .saturating_add(gaps.saturating_mul(ATLAS_GUTTER));
+        if !try_place(&mut shelf, light, run, side, &mut out) {
             return Err(light.id);
         }
-        let mut placed = Vec::with_capacity(light.tiles as usize);
-        let mut cursor = shelf;
-        for face in 0..light.tiles {
-            let stamp = Stamp {
+        used = used.saturating_add(count);
+    }
+    Ok(out)
+}
+
+/// Put every face of one light on the current row, opening a new row when
+/// the run does not fit. `false` when the light does not fit at all.
+fn try_place(
+    shelf: &mut Shelf,
+    light: &SizedRequest,
+    run: u32,
+    side: u32,
+    out: &mut Vec<(u64, u8, AtlasRect)>,
+) -> bool {
+    if run > side {
+        return false;
+    }
+    if shelf.x.saturating_add(run) > side {
+        shelf.x = 0;
+        shelf.y = shelf.y.saturating_add(shelf.height);
+        shelf.height = 0;
+    }
+    if shelf.y.saturating_add(light.size) > side {
+        return false;
+    }
+    let mut placed = Vec::with_capacity(light.tiles as usize);
+    let mut cursor = *shelf;
+    for face in 0..light.tiles {
+        place_on_row(
+            Stamp {
                 id: light.id,
                 face,
                 size: light.size,
-            };
-            place_on_row(stamp, &mut cursor, &mut placed);
-        }
-        shelf = cursor;
-        out.extend(placed);
+            },
+            &mut cursor,
+            &mut placed,
+        );
     }
-    Ok(out)
+    *shelf = cursor;
+    out.extend(placed);
+    true
 }
 
 fn place_on_row(stamp: Stamp, shelf: &mut Shelf, placed: &mut Vec<(u64, u8, AtlasRect)>) {
@@ -83,8 +113,12 @@ fn place_on_row(stamp: Stamp, shelf: &mut Shelf, placed: &mut Vec<(u64, u8, Atla
             size: stamp.size,
         },
     ));
-    shelf.x += stamp.size;
-    shelf.height = shelf.height.max(stamp.size);
+    shelf.x = shelf
+        .x
+        .saturating_add(stamp.size)
+        .saturating_add(ATLAS_GUTTER);
+    let pitch = stamp.size.saturating_add(ATLAS_GUTTER);
+    shelf.height = shelf.height.max(pitch);
 }
 
 pub(super) fn finish(
@@ -167,13 +201,15 @@ pub(super) fn stats_of(tiles: &[AtlasTile], dropped: u32, side: u32) -> AtlasSta
     }
 }
 
-/// Build one request per shadowed point or spot. Directional lights stay
-/// on the cascade or the legacy layer array.
+/// Build one request per shadowed light the atlas owns.
+///
+/// A directional that owns the cascade stays on the cascade. A directional
+/// without CSM is packed here. Stamps stay zero: the cache is opt-in, and
+/// the caller writes the view-projection hash when it is on.
 pub(crate) fn requests_from_lights(
     lights: &[LightDesc],
     camera: [f32; 3],
     viewport_height: u32,
-    caster_stamp: u64,
     csm_owner: Option<usize>,
 ) -> Vec<AtlasRequest> {
     let mut requests = Vec::new();
@@ -181,15 +217,16 @@ pub(crate) fn requests_from_lights(
         if !light.shadow_cast().is_enabled() || csm_owner == Some(index) {
             continue;
         }
-        let Some((kind, position, range, pose)) = atlas_pose(light) else {
+        let Some((kind, position, range)) = atlas_pose(light) else {
             continue;
         };
         let (mut screen_radius_px, mut distance_m) =
             project_influence(camera, position, range, viewport_height);
         let mut intensity = light_intensity(light);
         if kind == AtlasCaster::Directional {
-            // A directional map covers the ortho box, not a sphere around
-            // the camera, so the score is fixed at the 1024-tile step.
+            // The map covers the ortho box, not a sphere. 40 * 50 / 1 is
+            // exactly the 1024-tile threshold, so a fresh directional lands
+            // on the same side as the legacy shadow map.
             screen_radius_px = DIRECTIONAL_SCREEN_PX;
             distance_m = 1.0;
             intensity = DIRECTIONAL_INTENSITY;
@@ -201,53 +238,21 @@ pub(crate) fn requests_from_lights(
             distance_m,
             intensity,
             hero: false,
-            static_stamp: pose_stamp(&pose, caster_stamp),
+            static_stamp: 0,
         });
     }
     requests
 }
 
-fn atlas_pose(light: &LightDesc) -> Option<(AtlasCaster, [f32; 3], f32, [f32; 6])> {
+fn atlas_pose(light: &LightDesc) -> Option<(AtlasCaster, [f32; 3], f32)> {
     match light {
         LightDesc::Point {
             position, range, ..
-        } => {
-            let position = position.to_array();
-            Some((
-                AtlasCaster::Point,
-                position,
-                range.get(),
-                [position[0], position[1], position[2], 0.0, 0.0, 0.0],
-            ))
-        }
+        } => Some((AtlasCaster::Point, position.to_array(), range.get())),
         LightDesc::Spot {
-            position,
-            direction,
-            range,
-            ..
-        } => {
-            let position = position.to_array();
-            let axis = direction.as_array();
-            Some((
-                AtlasCaster::Spot,
-                position,
-                range.get(),
-                [
-                    position[0],
-                    position[1],
-                    position[2],
-                    axis[0],
-                    axis[1],
-                    axis[2],
-                ],
-            ))
-        }
-        LightDesc::Directional { .. } => Some((
-            AtlasCaster::Directional,
-            [0.0, 0.0, 0.0],
-            1.0,
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        )),
+            position, range, ..
+        } => Some((AtlasCaster::Spot, position.to_array(), range.get())),
+        LightDesc::Directional { .. } => Some((AtlasCaster::Directional, [0.0, 0.0, 0.0], 1.0)),
     }
 }
 
@@ -273,12 +278,20 @@ fn project_influence(
     (radius, distance)
 }
 
-fn pose_stamp(pose: &[f32; 6], caster_stamp: u64) -> u64 {
-    let mut hash = FNV_OFFSET;
-    for value in pose {
-        hash ^= u64::from(value.to_bits());
-        hash = hash.wrapping_mul(FNV_PRIME);
+/// FNV-1a of every shadow view-projection, mixed with the caster stamp.
+///
+/// Hashing the matrix keeps the cache in step with range, cone angle,
+/// direction and the camera fit. A zero hash becomes 1 so the caller can
+/// still use 0 to mean "always redraw".
+pub(crate) fn stamp_vps(vps: &[[[f32; 4]; 4]], caster: u64) -> u64 {
+    let mut hash = FNV_OFFSET ^ caster;
+    for vp in vps {
+        for column in vp {
+            for value in column {
+                hash ^= u64::from(value.to_bits());
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
     }
-    hash ^= caster_stamp;
     if hash == 0 { 1 } else { hash }
 }

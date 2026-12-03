@@ -184,14 +184,34 @@ pub fn spot_shadow<const STB: u32, const SSB: u32, const LIGHTS_B: u32>(
     let mut layer = light.word(lights, LIGHT_SHADOW_LAYER_WORD) as u32;
     // A positive tile side means this light was packed into the budgeted
     // atlas (layer 0 of the bound depth array). Zero keeps the legacy layer.
+    // `params.w` is then the stride to the next tile, not a layer index.
     if tile > 0.0 {
         let origin_u = light.word(lights, LIGHT_ATLAS_U_WORD);
         let origin_v = light.word(lights, LIGHT_ATLAS_V_WORD);
+        let stride = light.word(lights, LIGHT_SHADOW_LAYER_WORD);
+        u = atlas_local(u, tile, stride);
+        v = atlas_local(v, tile, stride);
         u = origin_u + u * tile;
         v = origin_v + v * tile;
         layer = 0;
     }
     shadow_tex.sample_compare(shadow_sampler, u, v, layer, (z / w) - SHADOW_REF_BIAS)
+}
+
+/// Gutter width in texels. Matches `ATLAS_GUTTER` in the packer.
+const ATLAS_GUTTER_TEXELS: f32 = 2.0;
+
+/// Clamp a local tile coordinate onto the centre of the edge texel.
+///
+/// `stride - tile` is the gutter in UV. Half a texel is half that gutter
+/// divided by the gutter width, so the 2×2 comparison footprint stays
+/// inside this tile instead of reading the neighbour.
+#[inline(always)]
+fn atlas_local(local: f32, tile: f32, stride: f32) -> f32 {
+    let inset = (stride - tile) * (NDC_TO_UV_HALF / ATLAS_GUTTER_TEXELS) / tile;
+    let high = 1.0 - inset;
+    let raised = if local < inset { inset } else { local };
+    if raised > high { high } else { raised }
 }
 
 /// Lane `LANE` of `shadow_vp · (x, y, z, 1)` of the current light.
@@ -243,9 +263,12 @@ pub fn point_shadow<const SCB: u32, const STB: u32, const SSB: u32, const LIGHTS
         let (face, u, v) = crate::cube_faces::face_st(to_frag);
         let origin_u = light.word(lights, LIGHT_ATLAS_U_WORD);
         let origin_v = light.word(lights, LIGHT_ATLAS_V_WORD);
+        let stride = light.word(lights, LIGHT_SHADOW_LAYER_WORD);
+        let u = atlas_local(u, tile, stride);
+        let v = atlas_local(v, tile, stride);
         return shadow_tex.sample_compare(
             shadow_sampler,
-            origin_u + (face + u) * tile,
+            origin_u + face * stride + u * tile,
             origin_v + v * tile,
             0,
             reference,

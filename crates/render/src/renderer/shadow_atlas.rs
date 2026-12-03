@@ -5,7 +5,9 @@
 //! importance — screen size of the influence, distance, intensity and a
 //! hero flag — and kept across frames until the score leaves a band around
 //! the size boundary, so a light sitting on the boundary does not flicker.
-//! A tile whose light pose and caster stamp are unchanged is not redrawn.
+//! A tile is redrawn every frame unless the caller opts into the static
+//! cache. With the cache on, a tile whose shadow matrix and caster stamp
+//! are unchanged is left as it was.
 
 use super::shadows::CUBE_FACE_COUNT;
 
@@ -14,6 +16,13 @@ pub const ATLAS_TILE_SIZES: [u32; 5] = [2048, 1024, 512, 256, 128];
 
 /// Smallest tile. A light that cannot fit even this is dropped.
 pub const ATLAS_MIN_TILE: u32 = 128;
+
+/// Texels left empty between tiles, including the six faces of one point.
+///
+/// The comparison sampler's 2×2 footprint must not read the next tile.
+/// Faces of one point sit in one row but are not neighbours on the cube
+/// (`+X` is stored beside `−X`).
+pub const ATLAS_GUTTER: u32 = 2;
 
 /// Largest atlas side. Devices that allow more stay at this cap.
 pub const ATLAS_MAX_SIDE: u32 = 4096;
@@ -46,7 +55,10 @@ pub enum AtlasCaster {
 /// One shadowed local light asking for atlas space.
 #[derive(Clone, Copy, Debug)]
 pub struct AtlasRequest {
-    /// Stable identity. Hysteresis and the static cache key on it.
+    /// Light index in the upload slice.
+    ///
+    /// Inserting a light at the front of the slice shifts every later id,
+    /// and the hysteresis memory moves with it. `LightDesc` has no stabler key.
     pub id: u64,
     /// Spot or point.
     pub kind: AtlasCaster,
@@ -58,7 +70,7 @@ pub struct AtlasRequest {
     pub intensity: f32,
     /// Keeps a larger tile: the score is multiplied by [`HERO_WEIGHT`].
     pub hero: bool,
-    /// Light pose mixed with the casters in its volume.
+    /// View-projection hash mixed with the caster stamp.
     ///
     /// `0` always redraws. Any other stamp redraws only when it differs
     /// from the stamp stored for this id.
@@ -144,6 +156,7 @@ struct SizedRequest {
     tiles: u8,
     size: u32,
     stamp: u64,
+    importance: f32,
 }
 
 /// Place `requests` into a square atlas of side `side`.
@@ -151,10 +164,22 @@ struct SizedRequest {
 /// The same requests, memory and side always produce the same tiles.
 /// `memory` is updated to this frame's placement so the next call can
 /// hold sizes and skip static redraws.
+#[cfg(test)]
 pub fn plan_atlas(
     requests: &[AtlasRequest],
     side: u32,
     memory: &mut AtlasMemory,
+) -> (Vec<AtlasTile>, AtlasStats) {
+    plan_atlas_limited(requests, side, memory, u32::MAX)
+}
+
+/// [`plan_atlas`] that also refuses a light whose tiles would not all fit
+/// in `max_tiles`. A point is six draws: it is packed whole or dropped.
+pub(super) fn plan_atlas_limited(
+    requests: &[AtlasRequest],
+    side: u32,
+    memory: &mut AtlasMemory,
+    max_tiles: u32,
 ) -> (Vec<AtlasTile>, AtlasStats) {
     let mut sized: Vec<SizedRequest> = requests
         .iter()
@@ -163,12 +188,18 @@ pub fn plan_atlas(
             tiles: tile_count(request.kind),
             size: size_with_hysteresis(importance(request), request.id, memory),
             stamp: request.static_stamp,
+            importance: importance(request),
         })
         .collect();
     let mut dropped = 0u32;
     let placed = loop {
-        sized.sort_by(|a, b| b.size.cmp(&a.size).then(a.id.cmp(&b.id)));
-        match pack(side, &sized) {
+        sized.sort_by(|a, b| {
+            b.size
+                .cmp(&a.size)
+                .then_with(|| b.importance.total_cmp(&a.importance))
+                .then(a.id.cmp(&b.id))
+        });
+        match pack(side, &sized, max_tiles) {
             Ok(tiles) => break tiles,
             Err(id) => {
                 if !shrink(&mut sized, id) {
@@ -186,6 +217,10 @@ pub fn plan_atlas(
 
 /// Importance used to pick a tile side. Higher covers more of the screen,
 /// is closer, is brighter, or is marked hero.
+///
+/// `screen_radius_px` is already proportional to range over distance, and
+/// the score divides by distance again, so a nearer light wins by about
+/// `1/d²`. A light on the camera outranks a far one of the same intensity.
 pub fn importance(request: &AtlasRequest) -> f32 {
     let screen = request.screen_radius_px.max(0.0);
     let distance = request.distance_m.max(DISTANCE_FLOOR_M);
@@ -208,14 +243,41 @@ fn size_with_hysteresis(score: f32, id: u64, memory: &AtlasMemory) -> u32 {
     if fresh == previous.size {
         return previous.size;
     }
-    let boundary = boundary_between(previous.size, fresh);
-    let margin = boundary * HYSTERESIS;
-    let keep = if fresh > previous.size {
-        score < boundary + margin
+    if fresh > previous.size {
+        grown_size(score, previous.size, fresh)
     } else {
-        score > boundary - margin
-    };
-    if keep { previous.size } else { fresh }
+        shrunk_size(score, previous.size, fresh)
+    }
+}
+
+/// Largest size in `(previous, fresh]` whose threshold is cleared with the
+/// hysteresis margin. A jump from 256 to a 1024-score therefore lands on
+/// 512 when 1024's own margin is not yet cleared, instead of sticking at 256.
+fn grown_size(score: f32, previous: u32, fresh: u32) -> u32 {
+    let mut chosen = previous;
+    for size in ATLAS_TILE_SIZES {
+        if size <= previous || size > fresh {
+            continue;
+        }
+        let boundary = size_threshold(size);
+        let margin = boundary * HYSTERESIS;
+        if score >= boundary + margin && size > chosen {
+            chosen = size;
+        }
+    }
+    chosen
+}
+
+/// Keep `previous` until the score falls out of its own margin, then take
+/// the size the score selects.
+fn shrunk_size(score: f32, previous: u32, fresh: u32) -> u32 {
+    let boundary = size_threshold(previous);
+    let margin = boundary * HYSTERESIS;
+    if score > boundary - margin {
+        previous
+    } else {
+        fresh
+    }
 }
 
 fn size_for_score(score: f32) -> u32 {
@@ -245,10 +307,6 @@ fn size_threshold(size: u32) -> f32 {
     }
 }
 
-fn boundary_between(from: u32, to: u32) -> f32 {
-    size_threshold(from.max(to))
-}
-
 /// Shrink `id` by one tile step. `false` when it is already at the minimum
 /// (the caller drops it).
 fn shrink(sized: &mut [SizedRequest], id: u64) -> bool {
@@ -269,11 +327,15 @@ fn shrink(sized: &mut [SizedRequest], id: u64) -> bool {
 #[path = "shadow_atlas_pack.rs"]
 mod pack;
 
-fn pack(side: u32, sized: &[SizedRequest]) -> Result<Vec<(u64, u8, AtlasRect)>, u64> {
-    pack::pack_tiles(side, sized)
+fn pack(
+    side: u32,
+    sized: &[SizedRequest],
+    max_tiles: u32,
+) -> Result<Vec<(u64, u8, AtlasRect)>, u64> {
+    pack::pack_tiles(side, sized, max_tiles)
 }
 
-pub(super) use pack::requests_from_lights;
+pub(super) use pack::{requests_from_lights, stamp_vps};
 
 #[cfg(test)]
 mod tests {
@@ -361,6 +423,10 @@ mod tests {
         assert_eq!(tiles.len(), CUBE_FACE_COUNT);
         let faces: Vec<u8> = tiles.iter().map(|tile| tile.face).collect();
         assert_eq!(faces, (0..CUBE_FACE_COUNT as u8).collect::<Vec<_>>());
+        assert_eq!(
+            tiles[1].rect.x,
+            tiles[0].rect.x + tiles[0].rect.size + ATLAS_GUTTER
+        );
         let vps: Vec<_> = (0..CUBE_FACE_COUNT)
             .map(|face| super::super::shadows::point_cube_face_vp([1.0, 2.0, 3.0], 10.0, face))
             .collect();
@@ -380,6 +446,47 @@ mod tests {
         assert_eq!(again[0].rect.size, held);
         let (grown, _) = plan_atlas(&[spot(1, 3_000.0, 1.0, 1.0)], 4096, &mut memory);
         assert!(grown[0].rect.size > held);
+    }
+
+    #[test]
+    fn a_jump_across_several_sizes_clears_each_boundary() {
+        let mut memory = AtlasMemory::default();
+        let (first, _) = plan_atlas(&[spot(1, 200.0, 1.0, 1.0)], 4096, &mut memory);
+        assert_eq!(first[0].rect.size, 256);
+        // 2400 clears the 512 margin (625) and not the 1024 margin (2500).
+        let (mid, _) = plan_atlas(&[spot(1, 2_400.0, 1.0, 1.0)], 4096, &mut memory);
+        assert_eq!(mid[0].rect.size, 512);
+        let mut memory = AtlasMemory::default();
+        let (small, _) = plan_atlas(&[spot(3, 80.0, 1.0, 1.0)], 4096, &mut memory);
+        assert_eq!(small[0].rect.size, 128);
+        // 9000 clears 1024's margin and not 2048's (10000).
+        let (jumped, _) = plan_atlas(&[spot(3, 9_000.0, 1.0, 1.0)], 4096, &mut memory);
+        assert_eq!(jumped[0].rect.size, 1024);
+    }
+
+    #[test]
+    fn a_point_past_the_draw_budget_is_dropped_whole() {
+        let mut memory = AtlasMemory::default();
+        let point = AtlasRequest {
+            kind: AtlasCaster::Point,
+            ..spot(1, 40.0, 8.0, 20.0)
+        };
+        let (tiles, stats) =
+            plan_atlas_limited(&[point, spot(2, 40.0, 8.0, 20.0)], 4096, &mut memory, 4);
+        assert!(tiles.iter().all(|tile| tile.id != 1));
+        assert!(tiles.iter().any(|tile| tile.id == 2));
+        assert_eq!(stats.dropped_lights, 1);
+        assert_eq!(stats.assigned_lights, 1);
+    }
+
+    #[test]
+    fn equal_tiles_keep_the_more_important_light() {
+        let mut memory = AtlasMemory::default();
+        let dim = spot(1, 30.0, 12.0, 1.0);
+        let bright = spot(2, 30.0, 12.0, 8.0);
+        let (tiles, _) = plan_atlas(&[dim, bright], ATLAS_MIN_TILE, &mut memory);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].id, 2);
     }
 
     #[test]

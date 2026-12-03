@@ -544,17 +544,21 @@ struct TileViewport {
     width: f32,
     height: f32,
     clear: bool,
+    /// Draw the depth-1 triangle into this rect before the casters.
+    reset: bool,
 }
 
-pub(super) fn create_atlas_targets(
-    device: &wgpu::Device,
-    side: u32,
-) -> (
-    wgpu::Texture,
-    wgpu::TextureView,
-    wgpu::TextureView,
-    Vec<wgpu::Buffer>,
-) {
+/// The atlas depth image and the two views that sample and rasterize it.
+pub(super) struct AtlasImages {
+    /// Depth attachment. Allocated on the first frame that enables the atlas.
+    pub(super) maps: wgpu::Texture,
+    /// `D2Array` view the lighting pass samples.
+    pub(super) view: wgpu::TextureView,
+    /// `D2` view tiles are rasterized into.
+    pub(super) render_view: wgpu::TextureView,
+}
+
+pub(super) fn create_atlas_images(device: &wgpu::Device, side: u32) -> AtlasImages {
     let maps = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shadow atlas"),
         size: wgpu::Extent3d {
@@ -581,7 +585,15 @@ pub(super) fn create_atlas_targets(
         dimension: Some(wgpu::TextureViewDimension::D2),
         ..Default::default()
     });
-    let vp_buffers = (0..shadow_atlas::MAX_ATLAS_DRAWS)
+    AtlasImages {
+        maps,
+        view,
+        render_view,
+    }
+}
+
+pub(super) fn create_atlas_vp_buffers(device: &wgpu::Device) -> Vec<wgpu::Buffer> {
+    (0..shadow_atlas::MAX_ATLAS_DRAWS)
         .map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("shadow atlas VP"),
@@ -590,8 +602,7 @@ pub(super) fn create_atlas_targets(
                 mapped_at_creation: false,
             })
         })
-        .collect();
-    (maps, view, render_view, vp_buffers)
+        .collect()
 }
 
 impl Renderer3D {
@@ -891,7 +902,7 @@ impl Renderer3D {
         let atlas = self
             .atlas_enabled
             .load(std::sync::atomic::Ordering::Relaxed);
-        self.rebind_shadow_view(device);
+        self.sync_shadow_sample(device);
         if count == 0 && cubes == 0 && cascades == 0 && !atlas {
             return;
         }
@@ -925,7 +936,9 @@ impl Renderer3D {
                 None,
             );
         }
-        for cube in 0..cubes as usize {
+        // Cubes stay closed while the atlas is on. A point that did not
+        // fit is dropped whole; it does not fall back to a half-drawn cube.
+        for cube in 0..(usize::from(!atlas) * cubes as usize) {
             for face in 0..CUBE_FACE_COUNT {
                 let idx = cube * CUBE_FACE_COUNT + face;
                 self.render_shadow_view_batch(
@@ -1001,11 +1014,15 @@ impl Renderer3D {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(classic_pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
         if let Some(tile) = viewport {
             pass.set_viewport(tile.x, tile.y, tile.width, tile.height, 0.0, 1.0);
+            if tile.reset {
+                pass.set_pipeline(&self.atlas_clear_pipeline);
+                pass.draw(0..Self::ATLAS_CLEAR_VERTICES, 0..1);
+            }
         }
+        pass.set_pipeline(classic_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
         if instance_count > 0 {
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1152,8 +1169,9 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         let first = !self
             .atlas_initialized
             .swap(true, std::sync::atomic::Ordering::Relaxed);
+        let render_view = self.ensure_atlas_images(device).render_view.clone();
         if first {
-            self.clear_atlas_attachment(encoder);
+            self.clear_atlas_attachment(encoder, &render_view);
         }
         for (index, draw) in draws.iter().enumerate() {
             if index >= self.atlas_vp_buffers.len() {
@@ -1168,10 +1186,8 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
                 width: draw.rect.size as f32,
                 height: draw.rect.size as f32,
                 clear: false,
+                reset: !first,
             };
-            if !first {
-                self.reset_atlas_tile(encoder, viewport);
-            }
             let pipeline = if draw.mirrored {
                 &self.shadow_cube_pipeline
             } else {
@@ -1191,38 +1207,30 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
                 pipeline,
                 skinned,
                 &self.atlas_vp_buffers[index],
-                &self.atlas_render_view,
+                &render_view,
                 Some(viewport),
             );
         }
     }
 
     /// Clear the whole atlas. Used once, before any tile has been stored.
-    fn clear_atlas_attachment(&self, encoder: &mut wgpu::CommandEncoder) {
-        let pass = self.atlas_depth_pass("shadow atlas clear", true);
+    fn clear_atlas_attachment(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let pass = self.atlas_depth_pass("shadow atlas clear", true, view);
         let _clear = encoder.begin_render_pass(&pass);
         drop(_clear);
-    }
-
-    /// Paint one tile back to the clear depth without touching its neighbours.
-    fn reset_atlas_tile(&self, encoder: &mut wgpu::CommandEncoder, tile: TileViewport) {
-        let pass = self.atlas_depth_pass("shadow atlas tile reset", false);
-        let mut draw = encoder.begin_render_pass(&pass);
-        draw.set_pipeline(&self.atlas_clear_pipeline);
-        draw.set_viewport(tile.x, tile.y, tile.width, tile.height, 0.0, 1.0);
-        draw.draw(0..Self::ATLAS_CLEAR_VERTICES, 0..1);
     }
 
     fn atlas_depth_pass<'a>(
         &'a self,
         label: &'static str,
         clear: bool,
+        view: &'a wgpu::TextureView,
     ) -> wgpu::RenderPassDescriptor<'a> {
         wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: Self::NO_COLOR,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.atlas_render_view,
+                view,
                 depth_ops: Some(wgpu::Operations {
                     load: if clear {
                         wgpu::LoadOp::Clear(1.0)
@@ -1239,8 +1247,29 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         }
     }
 
+    /// Allocate the atlas on the first enable, and rebuild the forward
+    /// shadow binding only when that flag changes.
+    fn sync_shadow_sample(&self, device: &wgpu::Device) {
+        let atlas = self
+            .atlas_enabled
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if atlas {
+            self.ensure_atlas_images(device);
+        }
+        if self.atlas_bound.load(std::sync::atomic::Ordering::Relaxed) != atlas {
+            self.rebind_shadow_view(device);
+            self.atlas_bound
+                .store(atlas, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn ensure_atlas_images(&self, device: &wgpu::Device) -> &AtlasImages {
+        self.atlas_images
+            .get_or_init(|| create_atlas_images(device, self.atlas_side))
+    }
+
     /// The depth array the lighting pass samples: the legacy layers, or the
-    /// single-layer atlas when that path is on.
+    /// single-layer atlas when that path is on and its image exists.
     fn rebind_shadow_view(&self, device: &wgpu::Device) {
         let per_object = read_lock(&self.per_object_buffer);
         let material = read_lock(&self.material_buffer);
@@ -1268,8 +1297,9 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         if self
             .atlas_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(images) = self.atlas_images.get()
         {
-            &self.atlas_view
+            &images.view
         } else {
             &self.shadow_array_view
         }
@@ -1354,7 +1384,10 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         queue: &wgpu::Queue,
         rect: AtlasRectRead,
     ) -> Vec<f32> {
-        read_depth_rect(device, queue, &self.atlas_maps, self.atlas_side, rect)
+        let Some(images) = self.atlas_images.get() else {
+            return Vec::new();
+        };
+        read_depth_rect(device, queue, &images.maps, self.atlas_side, rect)
     }
 
     /// Test-only readback of one CSM cascade layer as row-major depths.

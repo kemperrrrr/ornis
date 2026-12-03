@@ -23,6 +23,7 @@ fn unchanged_spot_tile_keeps_its_depth() {
     let (_, _, surface) = probe_color_target(&device, "atlas cache", FRAME, FRAME);
     let renderer = crate::renderer::Renderer3D::new(&device, &surface, 1);
     renderer.set_shadow_atlas(true);
+    renderer.set_shadow_atlas_cache(true);
     let mesh = crate::mesh::create_sphere(&device, 1.0, 16, 12);
     renderer.upload_instances(
         &device,

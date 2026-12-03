@@ -592,9 +592,35 @@ pub(super) fn pack_cluster_light_records(
     (records, dropped)
 }
 
-/// One cluster-storage record (#130) from the packed fields plus the
-/// baked color; no shadow slot (`NO_SHADOW_VP`) — the tiny point/spot
-/// shadow pools stay with the uniform window.
+/// Write the view-projection hash onto each request. A zero stamp is the
+/// "always redraw" sentinel, so this runs only while the cache is on.
+fn stamp_cached_requests(
+    lights: &[LightDesc],
+    requests: &mut [shadow_atlas::AtlasRequest],
+    fit: Option<([f32; 3], f32)>,
+    caster: u64,
+) {
+    for request in requests {
+        request.static_stamp = cache_stamp(lights, request.id, fit, caster);
+    }
+}
+
+fn cache_stamp(lights: &[LightDesc], id: u64, fit: Option<([f32; 3], f32)>, caster: u64) -> u64 {
+    let Some(light) = lights.get(id as usize) else {
+        return 1;
+    };
+    let faces = match light {
+        LightDesc::Point { .. } => CUBE_FACE_COUNT,
+        _ => 1,
+    };
+    let mut vps = [NO_SHADOW_VP; CUBE_FACE_COUNT];
+    for (face, slot) in vps.iter_mut().enumerate().take(faces) {
+        *slot = atlas_tile_vp(light, face, fit).0;
+    }
+    shadow_atlas::stamp_vps(&vps[..faces], caster)
+}
+
+/// Shadow view-projection for one atlas face, and whether the draw is mirrored.
 fn atlas_tile_vp(
     light: &LightDesc,
     face: usize,
@@ -671,10 +697,15 @@ fn paint_atlas_rect(
     light.kind[1] = rect.x as f32 / side;
     light.kind[2] = rect.y as f32 / side;
     light.kind[3] = rect.size as f32 / side;
-    light.params[3] = 0.0;
+    // Face stride in UV, gutter included. The shader steps point faces by
+    // this and insets the sample by half a texel so PCF stays inside the tile.
+    light.params[3] = (rect.size + shadow_atlas::ATLAS_GUTTER) as f32 / side;
     light.shadow_vp = vp;
 }
 
+/// One cluster-storage record (#130) from the packed fields plus the
+/// baked color; no shadow slot (`NO_SHADOW_VP`) — the tiny point/spot
+/// shadow pools stay with the uniform window.
 fn cluster_record(
     kind: [f32; 4],
     position: [f32; 4],
@@ -920,23 +951,39 @@ impl Renderer3D {
         csm_owner: Option<usize>,
     ) {
         let camera = read_lock(&self.camera_cpu).camera_pos;
-        let requests = shadow_atlas::requests_from_lights(
+        let mut requests = shadow_atlas::requests_from_lights(
             lights,
             [camera[0], camera[1], camera[2]],
             self.height,
-            self.shadow_caster_stamp
-                .load(std::sync::atomic::Ordering::Relaxed),
             csm_owner,
         );
+        if self
+            .atlas_cache_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            stamp_cached_requests(
+                lights,
+                &mut requests,
+                fit,
+                self.shadow_caster_stamp
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
         let mut memory = write_lock(&self.atlas_memory);
-        let (tiles, stats) = shadow_atlas::plan_atlas(&requests, self.atlas_side, &mut memory);
+        let (tiles, stats) = shadow_atlas::plan_atlas_limited(
+            &requests,
+            self.atlas_side,
+            &mut memory,
+            shadow_atlas::MAX_ATLAS_DRAWS as u32,
+        );
         drop(memory);
         *write_lock(&self.atlas_stats) = stats;
         let side = self.atlas_side as f32;
         for (index, light) in lights.iter().take(MAX_LIGHTS).enumerate() {
             let directional = matches!(light, LightDesc::Directional { .. });
             let spot = matches!(light, LightDesc::Spot { .. });
-            if spot || (directional && csm_owner != Some(index)) {
+            let point = matches!(light, LightDesc::Point { .. });
+            if point || spot || (directional && csm_owner != Some(index)) {
                 built.uniform.lights[index].params[3] = -1.0;
                 built.uniform.lights[index].kind[1] = 0.0;
                 built.uniform.lights[index].kind[2] = 0.0;
@@ -944,7 +991,7 @@ impl Renderer3D {
             }
         }
         let mut draws = Vec::new();
-        for tile in tiles.iter().take(shadow_atlas::MAX_ATLAS_DRAWS) {
+        for tile in &tiles {
             let Some(light) = lights.get(tile.id as usize) else {
                 continue;
             };
@@ -1048,10 +1095,16 @@ impl Renderer3D {
                 bytemuck::bytes_of(&uniform),
             );
         }
-        self.point_shadow_count.store(
-            (built.cube_face_vps.len() / CUBE_FACE_COUNT) as u32,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let cubes = if self
+            .atlas_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0
+        } else {
+            built.cube_face_vps.len() / CUBE_FACE_COUNT
+        };
+        self.point_shadow_count
+            .store(cubes as u32, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Upload report of the last [`set_lights`](Self::set_lights) /
@@ -1088,12 +1141,39 @@ impl Renderer3D {
     /// Takes effect at the next [`set_lights`](Self::set_lights). Off (the
     /// default) keeps every shadow in the legacy layer array and cube pool.
     pub fn set_shadow_atlas(&self, enabled: bool) {
-        self.atlas_enabled
+        let was_on = self
+            .atlas_enabled
+            .swap(enabled, std::sync::atomic::Ordering::Relaxed);
+        if was_on && !enabled {
+            self.forget_atlas_plan();
+        }
+    }
+
+    /// Drop the plan so the next enable redraws every tile.
+    ///
+    /// The depth image stays allocated. Turning the atlas off, moving the
+    /// scene, and turning it back on must not reuse a stamp from the
+    /// previous session.
+    fn forget_atlas_plan(&self) {
+        *write_lock(&self.atlas_memory) = shadow_atlas::AtlasMemory::default();
+        self.atlas_initialized
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *write_lock(&self.atlas_draws) = Vec::new();
+        *write_lock(&self.atlas_stats) = shadow_atlas::AtlasStats::default();
+    }
+
+    /// Skip atlas tiles whose view-projection and caster stamp did not change.
+    ///
+    /// Off by default. Every tile is redrawn, including moving and skinned
+    /// casters the caller never stamps. Turn this on only when those stamps
+    /// are kept current.
+    pub fn set_shadow_atlas_cache(&self, enabled: bool) {
+        self.atlas_cache_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether the budgeted shadow atlas is enabled.
-    // qual:api — public render API; the depth pass that consumes the plan is the next slice of #161
+    // qual:api — public render API; in-tree callers are the atlas GPU tests.
     pub fn shadow_atlas_enabled(&self) -> bool {
         self.atlas_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1101,15 +1181,16 @@ impl Renderer3D {
 
     /// Fill report of the last [`set_lights`](Self::set_lights) while the
     /// atlas is on. Zero while it is off.
-    // qual:api — public render API; the depth pass that consumes the plan is the next slice of #161
+    // qual:api — public render API; in-tree callers are the atlas GPU tests.
     pub fn shadow_atlas_stats(&self) -> shadow_atlas::AtlasStats {
         *read_lock(&self.atlas_stats)
     }
 
-    /// Extra stamp mixed into the atlas static cache. Change it when a
-    /// caster inside a shadow volume moves; the light's own pose is
-    /// already part of the stamp.
-    // qual:api — public render API; the depth pass that consumes the plan is the next slice of #161
+    /// Extra stamp mixed into the atlas cache. Change it when a caster moves.
+    ///
+    /// The cache itself stays off until [`set_shadow_atlas_cache`](Self::set_shadow_atlas_cache),
+    /// so a stale stamp cannot freeze a tile.
+    // qual:api — public render API; in-tree callers are the atlas GPU tests.
     pub fn set_shadow_caster_stamp(&self, stamp: u64) {
         self.shadow_caster_stamp
             .store(stamp, std::sync::atomic::Ordering::Relaxed);
