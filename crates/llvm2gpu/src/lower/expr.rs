@@ -74,24 +74,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         )
     }
 
-    /// `condition ? accept : reject` as one Naga `select`.
-    pub(crate) fn select_expr(
-        &mut self,
-        out: &mut naga::Block,
-        condition: naga::Handle<naga::Expression>,
-        accept: naga::Handle<naga::Expression>,
-        reject: naga::Handle<naga::Expression>,
-    ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::Select {
-                condition,
-                accept,
-                reject,
-            },
-        )
-    }
-
     /// A `u32` literal expression.
     pub(crate) fn u32_literal(
         &mut self,

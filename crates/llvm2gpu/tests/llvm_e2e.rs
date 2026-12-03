@@ -2319,6 +2319,63 @@ fn without_coverage(command: &mut Command) -> &mut Command {
 }
 
 /// Runs `cargo rustc` and asks rustc to emit LLVM IR at `ll`.
+/// LLVM IR of the workspace `libm`, compiled on its own.
+///
+/// `cargo rustc -p libm` uses the lockfile version. The shader closure no
+/// longer contains `powf`'s software body: #297 replaces that call with a
+/// WGSL builtin, so a test of the body has to compile the crate directly.
+///
+/// Returns `None` only when the `wasm32` target is missing.
+fn compile_libm_ir() -> Option<String> {
+    if !ornis_gpu_abi::coverage::wasm32_installed() {
+        assert!(
+            !ornis_gpu_abi::coverage::wasm32_required(),
+            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
+             target is not installed, so libm cannot be compiled; \
+             run `rustup target add wasm32-unknown-unknown`"
+        );
+        eprintln!("SKIPPED (wasm32 target missing)");
+        return None;
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root");
+    let scratch = ScratchDir::new("libm");
+    let ll = scratch.path().join("libm.ll");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(&cargo);
+    without_coverage(&mut command);
+    let status = command
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", scratch.path().join("target"))
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
+        .args(["rustc", "-p", "libm"])
+        .args([
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "panic=abort",
+            "-C",
+            "target-cpu=mvp",
+            "-C",
+            "codegen-units=1",
+        ])
+        .arg(format!("--emit=llvm-ir={}", ll.display()))
+        .status()
+        .unwrap_or_else(|error| panic!("spawn cargo rustc -p libm: {error}"));
+    assert!(status.success(), "cargo rustc -p libm failed");
+    Some(
+        std::fs::read_to_string(&ll)
+            .unwrap_or_else(|error| panic!("read {}: {error}", ll.display())),
+    )
+}
+
 fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Path) {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
@@ -6994,21 +7051,21 @@ fn a_cross_crate_call_without_the_closure_names_the_missing_body() {
 
 /// `libm`'s `powf` and `fmodf` are the two functions #293 started from.
 ///
-/// `powf` lowers through its `llvm.scmp` call, its `switch i8` and the
-/// terminal `switch` after it, and stops only at `sqrtf`, which needs `i16`;
-/// `fmodf` still stops at its first `i64` value. Neither message may be about
-/// the constructs this change added.
+/// #297 lowers a mangled `libm` call to a WGSL builtin and never enters the
+/// software body, and the shader closure therefore no longer links that body.
+/// The crate name is rewritten in place (`4libm` → `4notm`, same length) so
+/// this test still walks the real IR. `powf` lowers through its `llvm.scmp`
+/// call, its `switch i8` and the terminal `switch` after it, and stops only
+/// at `sqrtf`, which needs `i16`; `fmodf` still stops at its first `i64`
+/// value. Neither message may be about the constructs this change added.
 #[test]
 fn libm_powf_and_fmodf_stop_at_their_integer_widths() {
-    let Some(modules) = compile_closure_modules("ornis-gpu-shaders-cross-crate") else {
+    let Some(libm_ir) = compile_libm_ir() else {
         return;
     };
-    let libm = modules
-        .iter()
-        .find(|module| module.contains("4powf4powf"))
-        .expect("xtask linked the module that defines libm's powf");
-    let powf = defined_symbol(libm, "4powf4powf");
-    let fmodf = defined_symbol(libm, "4fmod5fmodf");
+    let libm = libm_ir.replace("4libm", "4notm");
+    let powf = defined_symbol(&libm, "4powf4powf");
+    let fmodf = defined_symbol(&libm, "4fmod5fmodf");
     let error = |symbol: &str| {
         let wrapper = format!(
             "define dso_local float @cs_main(i32 %id) {{\nstart:\n  %value = call float \
