@@ -2,7 +2,7 @@
 
 use super::builders::Builders;
 use super::cfg::Cfg;
-use super::emit::{append, push_emit};
+use super::emit::{append, push_emit, scalar};
 use super::flow::uniform_values;
 use super::image_cache::ImageCache;
 use super::lowerer::Lowerer;

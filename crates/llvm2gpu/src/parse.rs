@@ -1766,7 +1766,7 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
         let arg_ty = arg
             .split_whitespace()
             .find_map(|token| parse_ty(token).ok());
-        let operand = parse_call_argument(arg)?;
+        let operand = parse_call_argument(&arg)?;
         args.push(match arg_ty {
             Some(ty) => canonical_i8(ty, operand),
             None => operand,
@@ -2403,15 +2403,6 @@ mod tests {
                 },
             ),
             (
-                "%c = icmp eq ptr addrspace(0) %a, %b",
-                Instr::Icmp {
-                    dst: "c".to_string(),
-                    pred: "eq".to_string(),
-                    a: local("a"),
-                    b: local("b"),
-                },
-            ),
-            (
                 "store ptr addrspace(0) %v, ptr %slot",
                 Instr::Store {
                     ptr: "slot".to_string(),
@@ -2432,6 +2423,21 @@ mod tests {
         for (line, expected) in cases {
             assert_eq!(body_instr(line), expected, "{line}");
         }
+        // `addrspace(0)` is stripped before the pointer rule, so `icmp` on a
+        // pointer names that rule instead of an unknown `addrspace` token.
+        let line = "%c = icmp eq ptr addrspace(0) %a, %b";
+        let body = vec![
+            "start:".to_string(),
+            line.to_string(),
+            "ret void".to_string(),
+        ];
+        let message = parse_body("f", Ty::Void, &[], &body, &[])
+            .expect_err(line)
+            .to_string();
+        assert!(
+            message.contains("ptr") && !message.contains("unknown llvm type"),
+            "{line}: {message}"
+        );
     }
 
     /// The body owns the single address-space scan and hands the normalized

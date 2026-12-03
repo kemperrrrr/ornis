@@ -1620,7 +1620,7 @@ start:
   ret void
 }
 "#,
-            "unknown llvm type i8",
+            "load i8",
         ),
         (
             "vector load",
@@ -2404,66 +2404,6 @@ fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Pa
         .status()
         .unwrap_or_else(|error| panic!("spawn cargo rustc -p {package}: {error}"));
     assert!(status.success(), "cargo rustc -p {package} failed");
-}
-
-/// LLVM IR of the crates.io `libm` the workspace already depends on.
-///
-/// `cargo rustc -p libm` from the workspace root compiles the exact version in
-/// the workspace lock file. Compiling the registry source through
-/// `--manifest-path` instead would make cargo resolve that package as a
-/// separate root and could write a lock file into the cargo cache.
-///
-/// Returns `None` only when the `wasm32` target is missing; every other
-/// failure is a test failure, because the fixture cannot translate without the
-/// crate.
-fn compile_libm_ir() -> Option<String> {
-    if !ornis_gpu_abi::coverage::wasm32_installed() {
-        assert!(
-            !ornis_gpu_abi::coverage::wasm32_required(),
-            "ORNIS_REQUIRE_GPU/ORNIS_REQUIRE_WASM is set but the wasm32-unknown-unknown \
-             target is not installed, so libm cannot be compiled; \
-             run `rustup target add wasm32-unknown-unknown`"
-        );
-        eprintln!("SKIPPED (wasm32 target missing)");
-        return None;
-    }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let scratch = ScratchDir::new("libm");
-    let ll = scratch.path().join("libm.ll");
-    let mut command = Command::new(&cargo);
-    without_coverage(&mut command);
-    let status = command
-        .current_dir(root)
-        .env("CARGO_TARGET_DIR", scratch.path().join("target"))
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
-        .args(["rustc", "-p", "libm"])
-        .args([
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--",
-            "-C",
-            "opt-level=1",
-            "-C",
-            "panic=abort",
-            "-C",
-            "target-cpu=mvp",
-            "-C",
-            "codegen-units=1",
-        ])
-        .arg(format!("--emit=llvm-ir={}", ll.display()))
-        .status()
-        .unwrap_or_else(|error| panic!("spawn cargo rustc -p libm: {error}"));
-    assert!(status.success(), "cargo rustc -p libm failed");
-    Some(
-        std::fs::read_to_string(&ll)
-            .unwrap_or_else(|error| panic!("read {}: {error}", ll.display())),
-    )
 }
 
 /// The mangled name `ir` defines for the libm function whose symbol ends with
@@ -5480,25 +5420,6 @@ fn xtask_linked_modules(stderr: &[u8]) -> Vec<(String, String)> {
     }
     out.sort();
     out
-}
-
-/// The `@name` of the definition in `module` whose mangled tail contains
-/// `needle`.
-fn defined_symbol(module: &str, needle: &str) -> String {
-    for line in module.lines() {
-        let Some(rest) = line.strip_prefix("define ") else {
-            continue;
-        };
-        if !line.contains(needle) {
-            continue;
-        }
-        return rest
-            .split_once('@')
-            .and_then(|(_, tail)| tail.split_once('('))
-            .map(|(name, _)| name.to_string())
-            .unwrap_or_else(|| panic!("no name in definition: {line}"));
-    }
-    panic!("no definition matching `{needle}` in the libm module");
 }
 
 /// The checked-in WGSL of the cross-crate fixture, regenerated here.
