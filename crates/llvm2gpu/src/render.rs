@@ -173,9 +173,11 @@ fn render_cast(out: &mut String, dst: &str, op: CastOp, ends: (Ty, Ty), a: &Oper
     } else {
         "trunc"
     };
-    use std::fmt::Write;
-    let _ = write!(out, "{dst}={name}:{}>{} ", ty_tag(from), ty_tag(to));
-    a.render(out);
+    {
+        use std::fmt::Write;
+        let _ = write!(out, "{dst}={name}:{}>{} ", ty_tag(from), ty_tag(to));
+        a.render(out);
+    }
 }
 
 fn render_bitcast(out: &mut String, dst: &str, from: Ty, to: Ty, a: &Operand) {
