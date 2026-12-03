@@ -1305,9 +1305,15 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         };
         let x = draw.rect.x + draw.rect.size / 2;
         let y = draw.rect.y + draw.rect.size / 2;
+        // Depth formats reject a partial copy on X and on Y, so the whole
+        // layer comes back and the centre texel is picked out of it.
+        const DEPTH_TEXEL_BYTES: usize = 4;
+        let side = self.atlas_side as usize;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let row_bytes = (side * DEPTH_TEXEL_BYTES).div_ceil(align) * align;
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atlas texel readback"),
-            size: wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64,
+            size: (row_bytes * side) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -1318,20 +1324,20 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas_maps,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
+                origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::DepthOnly,
             },
             wgpu::TexelCopyBufferInfo {
                 buffer: &buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
-                    rows_per_image: Some(1),
+                    bytes_per_row: Some(row_bytes as u32),
+                    rows_per_image: Some(side as u32),
                 },
             },
             wgpu::Extent3d {
-                width: 1,
-                height: 1,
+                width: side as u32,
+                height: side as u32,
                 depth_or_array_layers: 1,
             },
         );
@@ -1350,9 +1356,14 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         let Ok(data) = slice.get_mapped_range() else {
             return 1.0;
         };
-        let depth = bytemuck::cast_slice::<u8, f32>(&data)
-            .first()
-            .copied()
+        let offset = y as usize * row_bytes + x as usize * DEPTH_TEXEL_BYTES;
+        let depth = data
+            .get(offset..offset + DEPTH_TEXEL_BYTES)
+            .map(|bytes| {
+                let mut texel = [0u8; DEPTH_TEXEL_BYTES];
+                texel.copy_from_slice(bytes);
+                f32::from_ne_bytes(texel)
+            })
             .unwrap_or(1.0);
         drop(data);
         buf.unmap();
