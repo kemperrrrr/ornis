@@ -38,7 +38,7 @@ The task builds the viewport exactly like `cargo xtask editor`
 (`wasm-pack build crates/wasm --target web --out-dir editor-v2/pkg`), starts
 `cargo run --features editor-only` (fixed port 3420, `editor-v2/` frontend),
 polls `/api/scene`, captures `frame.png` of the `#canvas` canvas
-(`editor-v2/index.html?nowelcome`), and — when ImageMagick `compare` exists
+(`editor-v2/index.html` served at `/editor`), and — when ImageMagick `compare` exists
 and `editor-v2/e2e_golden.png` is present — reports the RMSE. Any missing
 capability is an honest `SKIP` (exit 0).
 

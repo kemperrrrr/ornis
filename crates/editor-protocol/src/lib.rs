@@ -1,0 +1,27 @@
+#![warn(missing_docs)]
+//! Shared serde wire types of the editor ↔ engine HTTP protocol.
+//!
+//! One definition for both sides of the transport: the native backend
+//! (`editor-backend`, `POST /api/command` acks, `/api/events` records,
+//! `/api/scene` / `/api/status` snapshots) and the wasm frontend
+//! (`editor-web`). The crate is transport-free — no sockets, no channels,
+//! no engine types — so it compiles unchanged on `wasm32-unknown-unknown`.
+//!
+//! The JSON shapes here are the contract pinned by
+//! `editor-backend/tests/scene_contract.rs` and the `ornis-wasm`
+//! `FULL_CONTRACT` golden; field names and tagging must not drift.
+
+mod command;
+mod event;
+mod ids;
+mod names;
+mod snapshot;
+
+pub use command::{
+    CommandAck, CommandEnvelope, EditorCommand, SelectError, SelectPayload, SetComponentError,
+    SetComponentPayload,
+};
+pub use event::{EventRecord, WireEvent};
+pub use ids::{EventSeq, RequestId};
+pub use names::{CommandName, ComponentName};
+pub use snapshot::{EditorMarks, EntitySnapshot, SceneSnapshot, StatusSnapshot};

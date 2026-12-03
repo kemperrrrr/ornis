@@ -1,0 +1,590 @@
+//! Editor state: snapshots, selection, tabs, console and the command queue.
+//!
+//! One [`EditorState`] behind a Dioxus signal is the single source of truth
+//! for the panels; async transport tasks write into it from
+//! `spawn_local` futures (no Dioxus runtime needed inside WS callbacks).
+//! Behaviour mirrors the legacy `live.js` bridge: sequence guards reject
+//! out-of-order replies, `editor.selected` is authoritative, and every
+//! mutation refreshes the snapshots.
+
+use dioxus::prelude::*;
+use editor_protocol::{
+    EditorCommand, EntitySnapshot, EventRecord, EventSeq, RequestId, SceneSnapshot, StatusSnapshot,
+    WireEvent,
+};
+use serde_json::{Value, json};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::transport;
+
+/// Poll interval of the snapshot/event fallback (legacy `POLL_MS`).
+pub const POLL_MS: u32 = 1500;
+/// WebSocket reconnect delay (legacy behaviour).
+pub const RECONNECT_MS: u32 = 2000;
+/// Console history cap (legacy behaviour).
+pub const CONSOLE_CAP: usize = 200;
+/// `HH:MM:SS` prefix length of the browser wall-clock stamp.
+const TIME_CHARS: usize = 8;
+/// Recent-projects list cap (legacy behaviour).
+const MAX_RECENTS: usize = 8;
+/// localStorage key of the recent-projects list, shared with the launcher.
+pub const RECENT_KEY: &str = "ornis.recentProjects";
+
+/// Authoritative play/edit mode (E4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorMode {
+    /// Editing: picking and gizmos active.
+    #[default]
+    Edit,
+    /// Running the game.
+    Play,
+    /// Running, suspended.
+    Paused,
+}
+
+impl EditorMode {
+    /// Wire tag (`edit`/`play`/`paused`); unknown tags fall back to edit.
+    pub fn from_wire(tag: &str) -> Self {
+        match tag {
+            "play" => Self::Play,
+            "paused" => Self::Paused,
+            _ => Self::Edit,
+        }
+    }
+
+    /// Wire tag.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Play => "play",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+/// One console line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogLine {
+    /// `HH:MM:SS` wall-clock stamp.
+    pub time: String,
+    /// Message text.
+    pub message: String,
+    /// Error lines render with the `[error]` tag.
+    pub error: bool,
+}
+
+/// An open scene/entity tab. The root tab is the project itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tab {
+    /// Entity key, or `"root"` for the project tab.
+    pub key: String,
+    /// Whether this is the project root tab.
+    pub root: bool,
+}
+
+/// A recent project entry persisted in localStorage.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RecentProject {
+    /// Stable id (the display name, as in the legacy bridge).
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Scene asset path, when known.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Human-readable last-opened stamp.
+    #[serde(default)]
+    pub date: String,
+}
+
+/// The whole editor state behind one signal.
+#[derive(Debug, Clone)]
+pub struct EditorState {
+    /// Last accepted scene snapshot.
+    pub scene: Option<SceneSnapshot>,
+    /// Last accepted status snapshot.
+    pub status: Option<StatusSnapshot>,
+    scene_seq: u64,
+    status_seq: u64,
+    /// Replay cursor of the event stream.
+    pub event_cursor: EventSeq,
+    /// Selected entity key; the snapshot's `editor.selected` confirms it.
+    pub selected: Option<String>,
+    /// Open tabs, root first.
+    pub tabs: Vec<Tab>,
+    /// Console history, oldest first.
+    pub console: Vec<LogLine>,
+    /// Mirrored play/edit mode.
+    pub mode: EditorMode,
+    /// Display name of the open project.
+    pub project_name: String,
+    /// Scene asset the world was last loaded from/saved to.
+    pub scene_path: Option<String>,
+    /// Collapsed hierarchy rows by entity key.
+    pub collapsed: Vec<String>,
+    /// Hierarchy filter text.
+    pub filter: String,
+    /// Left panel collapsed (the toggle docks in the top row).
+    pub hide_left: bool,
+    /// Right panel collapsed.
+    pub hide_right: bool,
+    next_request_id: u64,
+    last_entity_count: Option<usize>,
+    ws_connected: bool,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self {
+            scene: None,
+            status: None,
+            scene_seq: 0,
+            status_seq: 0,
+            event_cursor: EventSeq::new(0),
+            selected: None,
+            tabs: vec![Tab {
+                key: "root".into(),
+                root: true,
+            }],
+            console: Vec::new(),
+            mode: EditorMode::Edit,
+            project_name: "demo".into(),
+            scene_path: Some("editor/scene.ron".into()),
+            collapsed: Vec::new(),
+            filter: String::new(),
+            hide_left: false,
+            hide_right: false,
+            next_request_id: 1,
+            last_entity_count: None,
+            ws_connected: false,
+        }
+    }
+}
+
+/// The shared store handle (Copy, capturable by async tasks and closures).
+pub type Store = Signal<EditorState>;
+
+impl EditorState {
+    /// Appends a console line, capped at [`CONSOLE_CAP`].
+    pub fn log(&mut self, message: impl Into<String>, error: bool) {
+        // The wall clock only exists in the browser; native tests keep the
+        // pure state logic and leave the stamp empty.
+        #[cfg(target_arch = "wasm32")]
+        let time: String = String::from(js_sys::Date::new_0().to_time_string())
+            .chars()
+            .take(TIME_CHARS)
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let time = String::new();
+        self.console.push(LogLine {
+            time,
+            message: message.into(),
+            error,
+        });
+        if self.console.len() > CONSOLE_CAP {
+            self.console.remove(0);
+        }
+    }
+
+    /// Allocates the next client request id.
+    pub fn next_request_id(&mut self) -> RequestId {
+        let id = RequestId::new(self.next_request_id);
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        id
+    }
+
+    /// Applies a scene snapshot with the sequence guard; the authoritative
+    /// `editor.selected` mark wins over the local selection.
+    pub fn apply_scene(&mut self, scene: SceneSnapshot) {
+        if scene.sequence < self.scene_seq {
+            return;
+        }
+        self.scene_seq = scene.sequence;
+        self.selected = scene.selected_key();
+        self.scene = Some(scene);
+    }
+
+    /// Applies a status snapshot; logs entity-count changes and mirrors the
+    /// play/edit mode into the viewport replica.
+    pub fn apply_status(&mut self, status: StatusSnapshot) {
+        if status.sequence < self.status_seq {
+            return;
+        }
+        self.status_seq = status.sequence;
+        if self.last_entity_count != Some(status.entity_count) {
+            self.last_entity_count = Some(status.entity_count);
+            self.log(
+                format!("entities: {} (v{})", status.entity_count, status.version),
+                false,
+            );
+        }
+        if let Some(mode) = &status.mode {
+            self.set_mode(EditorMode::from_wire(mode));
+        }
+        self.status = Some(status);
+    }
+
+    /// Mirrors the mode and relays it to the viewport replica (E4 gate).
+    pub fn set_mode(&mut self, mode: EditorMode) {
+        self.mode = mode;
+        crate::viewport::set_editor_mode(mode.as_str());
+    }
+
+    /// Applies one batch of event records. Returns `true` when the caller
+    /// should refresh the snapshots (gap, scene/mode events).
+    pub fn apply_events(&mut self, events: Vec<EventRecord>) -> bool {
+        let mut refresh = false;
+        for record in events {
+            if record.sequence > self.event_cursor {
+                self.event_cursor = record.sequence;
+            }
+            match record.event {
+                WireEvent::EventGap { oldest, .. } => {
+                    self.event_cursor = EventSeq::new(oldest.get().saturating_sub(1));
+                    refresh = true;
+                }
+                WireEvent::CommandCompleted {
+                    command,
+                    success: false,
+                    error,
+                    ..
+                } => {
+                    self.log(
+                        format!("{command}: {}", error.unwrap_or_else(|| "failed".into())),
+                        true,
+                    );
+                }
+                WireEvent::CustomEvent {
+                    cmd_type,
+                    json_data,
+                } => {
+                    let tag = cmd_type.as_str();
+                    let data = &json_data;
+                    match tag {
+                        "scene_saved" => self.log(
+                            format!(
+                                "saved {} (v{})",
+                                data["path"].as_str().unwrap_or("scene"),
+                                data["version"]
+                            ),
+                            false,
+                        ),
+                        "scene_loaded" => {
+                            self.log(
+                                format!(
+                                    "loaded {} — {} entities (v{})",
+                                    data["path"].as_str().unwrap_or("scene"),
+                                    data["entity_count"],
+                                    data["version"]
+                                ),
+                                false,
+                            );
+                            refresh = true;
+                        }
+                        "scene" => refresh = true,
+                        "mode_changed" => {
+                            if let Some(mode) = data["mode"].as_str() {
+                                self.set_mode(EditorMode::from_wire(mode));
+                            }
+                            refresh = true;
+                        }
+                        "error" => self.log(
+                            format!(
+                                "{}: {}",
+                                data["command"].as_str().unwrap_or("command"),
+                                data["message"].as_str().unwrap_or("error")
+                            ),
+                            true,
+                        ),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        refresh
+    }
+
+    /// Marks the event stream connected/disconnected (console line once).
+    pub fn set_ws_connected(&mut self, connected: bool) {
+        if connected && !self.ws_connected {
+            self.log("event stream connected", false);
+        }
+        self.ws_connected = connected;
+    }
+
+    /// Whether the event WebSocket is live (polling falls back when not).
+    pub fn ws_connected(&self) -> bool {
+        self.ws_connected
+    }
+
+    /// The selected entity row, if the snapshot still contains it.
+    pub fn selected_entity(&self) -> Option<&EntitySnapshot> {
+        let key = self.selected.as_deref()?;
+        self.scene.as_ref()?.find(key)
+    }
+
+    /// Selects an entity locally and sends the authoritative `select`.
+    pub fn select(&mut self, key: Option<String>) {
+        self.selected = key.clone();
+        // The network half only exists in the browser; native builds run
+        // the pure state logic in tests.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let data = match (&key, &self.scene) {
+                (Some(key), Some(scene)) => scene
+                    .find(key)
+                    .map(|entity| json!({"id": entity.id, "generation": entity.generation}))
+                    .unwrap_or_else(|| json!({})),
+                _ => json!({}),
+            };
+            let id = self.next_request_id();
+            spawn_local(async move {
+                let _ = transport::send_command(EditorCommand::Select, id, data).await;
+            });
+        }
+    }
+
+    /// Opens (or focuses) an entity tab.
+    pub fn open_tab(&mut self, key: &str) {
+        if !self.tabs.iter().any(|tab| tab.key == key) {
+            self.tabs.push(Tab {
+                key: key.into(),
+                root: false,
+            });
+        }
+        self.select(Some(key.into()));
+    }
+
+    /// Closes a tab; selection belongs to the engine and stays.
+    pub fn close_tab(&mut self, key: &str) {
+        self.tabs.retain(|tab| tab.key != key);
+    }
+
+    /// Toggles a hierarchy row's collapsed state.
+    pub fn toggle_collapsed(&mut self, key: &str) {
+        if let Some(pos) = self.collapsed.iter().position(|k| k == key) {
+            self.collapsed.remove(pos);
+        } else {
+            self.collapsed.push(key.into());
+        }
+    }
+
+    /// Sets the project name and remembers it with the current scene path.
+    pub fn set_project(&mut self, name: &str, path: Option<String>) {
+        if name.is_empty() {
+            return;
+        }
+        if let Some(path) = path {
+            self.scene_path = Some(path);
+        }
+        self.project_name = name.into();
+        remember_project(name, self.scene_path.as_deref());
+    }
+}
+
+/// Icon name of an entity row (legacy `entityIcon`).
+pub fn entity_icon(entity: &EntitySnapshot) -> &'static str {
+    let c = &entity.components;
+    if c.contains_key("Light") {
+        "lightbulb"
+    } else if c.contains_key("Camera") {
+        "camera-wide"
+    } else if c.contains_key("Mesh") {
+        "cube-outline"
+    } else if c.contains_key("SkelPlayer") || c.contains_key("Animator") {
+        "sphere-toon"
+    } else {
+        "circle"
+    }
+}
+
+/// Icon name of a component row (legacy `componentIcon`).
+pub fn component_icon(name: &str) -> &'static str {
+    match name {
+        "Transform" => "transform-gizmo",
+        "Material" => "material-toon",
+        "Mesh" => "cube-outline",
+        "Collider" => "weight",
+        "Skeleton" | "SkinnedMesh" => "sphere-toon",
+        _ => "circle",
+    }
+}
+
+/// Reads the recent-projects list; corrupted storage reads as empty.
+pub fn load_recents() -> Vec<RecentProject> {
+    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+        return Vec::new();
+    };
+    let Ok(Some(raw)) = storage.get_item(RECENT_KEY) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Prepends a project to the recents list (max 8, best-effort).
+pub fn remember_project(name: &str, path: Option<&str>) {
+    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+        return;
+    };
+    let mut recents = load_recents();
+    recents.retain(|p| p.name != name);
+    recents.insert(
+        0,
+        RecentProject {
+            id: name.into(),
+            name: name.into(),
+            path: path.map(str::to_owned),
+            date: "just now".into(),
+        },
+    );
+    recents.truncate(MAX_RECENTS);
+    if let Ok(raw) = serde_json::to_string(&recents) {
+        let _ = storage.set_item(RECENT_KEY, &raw);
+    }
+}
+
+/// Fetches and applies the scene snapshot (errors keep the last state).
+pub fn refresh_scene(mut store: Store) {
+    spawn_local(async move {
+        if let Ok(scene) = transport::fetch_scene().await {
+            store.write().apply_scene(scene);
+        }
+    });
+}
+
+/// Fetches and applies the status snapshot.
+pub fn refresh_status(mut store: Store) {
+    spawn_local(async move {
+        if let Ok(status) = transport::fetch_status().await {
+            store.write().apply_status(status);
+        }
+    });
+}
+
+/// Refreshes both snapshots (after a mutation or an event gap).
+pub fn refresh_all(store: Store) {
+    refresh_scene(store);
+    refresh_status(store);
+}
+
+/// Queues one command; failures land in the console. `refresh` re-fetches
+/// the snapshots after a successful ack (the legacy `afterMutation`).
+pub fn send_command(mut store: Store, command: EditorCommand, data: Value, refresh: bool) {
+    spawn_local(async move {
+        let id = store.write().next_request_id();
+        let tag = command.as_str().to_owned();
+        match transport::send_command(command, id, data).await {
+            Ok(_) => {
+                if refresh {
+                    refresh_all(store);
+                }
+            }
+            Err(e) => store.write().log(format!("{tag} failed: {e}"), true),
+        }
+    });
+}
+
+/// `set_component` for one entity, then refresh (legacy `setComponent`).
+pub fn set_component(store: Store, id: u32, generation: u32, component: &str, value: Value) {
+    send_command(
+        store,
+        EditorCommand::SetComponent,
+        json!({
+            "id": id,
+            "generation": generation,
+            "component": component,
+            "value": value,
+        }),
+        true,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_scene() -> EditorState {
+        let mut state = EditorState::default();
+        state.apply_scene(
+            serde_json::from_value(json!({
+                "version": 1, "sequence": 5,
+                "entities": [
+                    {"id": 1, "generation": 0, "components": {"Name": "hero"},
+                     "editor": {"selected": true}},
+                    {"id": 2, "generation": 0, "components": {}}
+                ]
+            }))
+            .unwrap(),
+        );
+        state
+    }
+
+    #[test]
+    fn scene_sequence_guard_and_authoritative_selection() {
+        let mut state = state_with_scene();
+        assert_eq!(state.selected.as_deref(), Some("1:0"));
+        // An older reply never overwrites a newer snapshot.
+        let stale: SceneSnapshot =
+            serde_json::from_value(json!({"version": 0, "sequence": 3, "entities": []})).unwrap();
+        state.apply_scene(stale);
+        assert_eq!(state.scene.as_ref().unwrap().version, 1);
+        // A newer snapshot without marks clears the selection.
+        let clear: SceneSnapshot =
+            serde_json::from_value(json!({"version": 2, "sequence": 6, "entities": []})).unwrap();
+        state.apply_scene(clear);
+        assert_eq!(state.selected, None);
+    }
+
+    #[test]
+    fn events_advance_cursor_and_flag_refreshes() {
+        let mut state = EditorState::default();
+        let events: Vec<EventRecord> = serde_json::from_value(json!([
+            {"sequence": 4, "CustomEvent": {"cmd_type": "scene", "json_data": {}}},
+            {"sequence": 5, "CommandCompleted": {"request_id": 1, "command": "ping", "success": true}}
+        ]))
+        .unwrap();
+        assert!(state.apply_events(events));
+        assert_eq!(state.event_cursor, 5u64);
+        // A gap rewinds the cursor to just before the oldest retained event.
+        let gap: Vec<EventRecord> = serde_json::from_value(json!([
+            {"sequence": 9, "EventGap": {"after": 5, "oldest": 7}}
+        ]))
+        .unwrap();
+        assert!(state.apply_events(gap));
+        assert_eq!(state.event_cursor, 6u64);
+    }
+
+    #[test]
+    fn failed_completion_logs_the_error() {
+        let mut state = EditorState::default();
+        let events: Vec<EventRecord> = serde_json::from_value(json!([
+            {"sequence": 1, "CommandCompleted":
+                {"request_id": 2, "command": "set_component", "success": false, "error": "no entity"}}
+        ]))
+        .unwrap();
+        assert!(!state.apply_events(events));
+        assert_eq!(state.console.len(), 1);
+        assert!(state.console[0].error);
+        assert!(state.console[0].message.contains("no entity"));
+    }
+
+    #[test]
+    fn tabs_open_once_and_close_without_deselect() {
+        let mut state = state_with_scene();
+        state.open_tab("1:0");
+        state.open_tab("1:0");
+        assert_eq!(state.tabs.len(), 2);
+        state.close_tab("1:0");
+        assert_eq!(state.tabs.len(), 1);
+        assert!(state.tabs[0].root);
+    }
+
+    #[test]
+    fn mode_wire_tags_round_trip() {
+        assert_eq!(EditorMode::from_wire("play"), EditorMode::Play);
+        assert_eq!(EditorMode::from_wire("paused"), EditorMode::Paused);
+        assert_eq!(EditorMode::from_wire("bogus"), EditorMode::Edit);
+        assert_eq!(EditorMode::Play.as_str(), "play");
+    }
+}

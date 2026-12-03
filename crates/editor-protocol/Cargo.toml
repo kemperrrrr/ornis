@@ -1,0 +1,16 @@
+[package]
+name = "editor-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared serde wire types of the editor ↔ engine HTTP protocol (native + wasm32)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0"
+
+[lints]
+workspace = true

@@ -309,7 +309,7 @@ fn pixel_leg(port: u16, browser: &str, out_scene: &Path, out_frame: &Path) -> Re
     println!("capturing screenshot…");
     if !screenshot(
         browser,
-        &format!("http://127.0.0.1:{port}/?nowelcome"),
+        &format!("http://127.0.0.1:{port}/editor"),
         out_frame,
     ) {
         return Err("screenshot failed (likely no WebGPU adapter)".to_string());

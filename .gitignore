@@ -25,6 +25,8 @@ editor_test.html
 
 # wasm-pack output for the editor viewport (rebuilt by `cargo xtask editor`)
 /editor-v2/pkg/
+# wasm-pack output for the Dioxus frontend (rebuilt by `cargo xtask editor`)
+/editor-v2/pkg-web/
 
 # CodeGraph local knowledge-graph index (12 MB SQLite, rebuilt by `codegraph init`)
 .codegraph/

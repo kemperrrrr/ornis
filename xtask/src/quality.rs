@@ -2084,11 +2084,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages.run(
             "wasm-check",
             "wasm-check",
-            "cargo check -p ornis-wasm --target wasm32-unknown-unknown",
+            "cargo check -p ornis-wasm -p ornis-editor-web --target wasm32-unknown-unknown",
             stages.cargo(&[
                 "check",
                 "-p",
                 "ornis-wasm",
+                "-p",
+                "ornis-editor-web",
                 "--target",
                 "wasm32-unknown-unknown",
             ]),

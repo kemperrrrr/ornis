@@ -4,7 +4,8 @@
 а процедурные макросы на этапе компиляции раскладывают данные в
 SoA-хранилища (Sparse Sets) и направляют вычисления на CPU (rayon) или
 GPU (wgpu compute). Редактор — браузерный: сцена рендерится в `<canvas>`
-через WASM + WebGPU, UI — обычное веб-приложение.
+через WASM + WebGPU, UI — Dioxus-приложение на Rust (`crates/editor-web`),
+лаунчер и редактор как два корня одного wasm-модуля.
 
 > Основные документы проекта — этот README (что есть сейчас, статусы
 > верифицированы по коду), [`PLAN.md`](PLAN.md) (план реализации,
@@ -30,10 +31,14 @@ cargo xtask editor        # или: cargo editor
 - `wasm-pack` (сборка `crates/wasm`)
 - Chrome/Edge с WebGPU (на macOS работает из коробки)
 
-Что происходит при запуске: xtask собирает WASM-пакет в `editor-v2/pkg/`,
-запускает бинарь `ornis` в режиме `editor-only`, который поднимает
-HTTP-сервер на порту 3420 и раздаёт фронтенд из `editor-v2/`. Легаси-фронтенд
-`editor/` остаётся доступен явно: `cargo xtask editor --editor-dir editor`.
+Что происходит при запуске: xtask собирает WASM-вьюпорт в `editor-v2/pkg/`
+и Dioxus-фронтенд (`crates/editor-web`) в `editor-v2/pkg-web/`, запускает
+бинарь `ornis` в режиме `editor-only`, который поднимает HTTP-сервер на
+порту 3420 и раздаёт фронтенд из `editor-v2/`. Корень `/` открывает лаунчер
+(недавние проекты, шаблоны), `/editor` — редактор ровно одного проекта;
+из CLI: `ornis` без аргументов ведёт в лаунчер, `ornis edit <project>` —
+в редактор. Смена проекта = перезапуск через навигацию, без сброса
+состояния внутри процесса.
 
 Нативный режим (`cargo run` без фичи) сервер **не поднимает** — движку
 редактор не нужен; браузерный редактор рядом с нативным окном доступен
@@ -127,8 +132,10 @@ cargo xtask quality            # регресс-гейт: падает толь�
 | Путь | Назначение | Статус |
 |---|---|---|
 | `src/` | Бинарь `ornis`: нативный режим (winit + wgpu) и `editor-only` (HTTP-сервер) | Активен |
-| `editor-v2/` | Фронтенд редактора по умолчанию: welcome-поток, live ECS, WASM-canvas | Активен |
-| `editor/` | Легаси-фронтенд редактора (REST/WS + WASM-canvas) | Доступен по `--editor-dir editor` |
+| `editor-v2/` | Статика Dioxus-фронтенда: entry `index.html`, общие стили, иконки, обвязка вьюпорта `viewport.js`, wasm-пакеты `pkg/` и `pkg-web/` | Активен |
+| `editor/` | Сцена по умолчанию `scene.ron`; легаси-фронтенд удалён (#268) | Ассет |
+| `crates/editor-web` | Dioxus web-фронтенд: лаунчер (`/`) и редактор одного проекта (`/editor`), панели на Rust | Активен |
+| `crates/editor-protocol` | Общие serde-типы провода (`/api/scene`, `/api/status`, команды, события) для бэкенда и wasm | Активен |
 | `xtask/` | Команды `cargo xtask`: `editor`, `e2e`, `quality`, `fuzz`, `mutants` | Активен |
 | `crates/core` | Sparse Sets, Entity (генерационные индексы), диспетчер, Command Sync | Активен |
 | `crates/physics` | Физика: трейт `PhysicsEngine`, `BroadPhaseKind::Auto` (SAP/Grid/Tree + adaptive), GJK/EPA-формы (cylinder/cone/hull/TriMesh/heightfield/compound/round/halfspace), CCD, joints с limits/motors (rope/spring + обобщённый `JointMotor`: velocity/position/servo, force/acceleration), `RigidBody`, raycast/shapecast | Активен (вынесен из core в августе 2026) |
@@ -198,10 +205,10 @@ cargo xtask quality            # регресс-гейт: падает толь�
 |---|---|---|
 | Desktop: winit + wgpu (Vulkan/Metal/DX12) | ✅ | `src/main.rs`, нативный режим |
 | WASM + WebGPU в браузере | ✅ | `crates/wasm`; `/api/scene` (без fallback — без сервера ошибка) проходит через `GameWorld` (browser replica)/`Engine`/прямое чтение лейн, затем `RenderFrame3D`; orbit-камера остаётся client-side |
-| Браузерный редактор: фронтенд (панели, иконки, раскладка) | ✅ | `editor-v2/` отдаётся сервером по умолчанию (`editor/` — по `--editor-dir editor`); WASM-canvas рендерит живую сцену из `/api/scene` через единый runtime (без fallback), orbit-камера через InputState; выбор и transform-gizmo (move/rotate/scale, world/local, drag с commit через `set_component`, один шаг undo) |
+| Браузерный редактор: фронтенд (панели, иконки, раскладка) | ✅ | Dioxus-фронтенд (`crates/editor-web`) собирается в `editor-v2/pkg-web/` и отдаётся сервером; WASM-canvas рендерит живую сцену из `/api/scene` через единый runtime (без fallback), orbit-камера через InputState; выбор и transform-gizmo (move/rotate/scale, world/local, drag с commit через `set_component`, один шаг undo) |
 | Браузерный редактор: связь с живым движком | ✅ | Единый `Engine/World/Schedule` (композиция `install_gameplay` + bridges): native showcase и `editor-only` — authoritative `GameWorld`, WASM — browser-реплика того же типа через serialization boundary; browser шлёт `BrowserInput`→`UiCommand::Input` по WS `POST /api/input` → `InputState::apply_snapshot`; `GameWorld` — один тип, два инстанса (authoritative + browser view без второго World-типа); `editor/scene.ron` (5 сфер) загружается при старте, `version` инкремент, `POST /api/command` `create_entity/destroy_entity/set_component`, `save_scene/load_scene`; события `CommandCompleted/error/scene_saved` в `/api/events` |
-| Сохранение/загрузка сцены (save/load) | ✅ | `save_scene`/`load_scene` через `POST /api/command` (опциональный `{"path": …}`, по умолчанию `editor/scene.ron`): мир сериализуется в RON и пишется атомарно (sibling `*.tmp` + rename), загрузка заменяет мир из файла; результаты — события `scene_saved {path, version}` / `scene_loaded {path, version, entity_count}` / `error` в `GET /api/events`. В UI — меню File → Save/Reload, результат в футере. WASM-canvas рендерит живую сцену: polling `/api/scene` (~1/с), при недоступности сервера — ошибка (требуется `cargo run --features editor-only`) |
-| Remote API (HTTP + WebSocket, порт 3420) | ✅ | `GET /`, `GET /api/status`, `GET /api/scene`, `GET /api/events?after=<sequence>`, WebSocket upgrade на `/api/events`, `POST /api/command`, статика из `editor-v2/` (по умолчанию; `editor/` — по флагу). `POST /api/command` возвращает `request_id` + `accepted` ACK; engine-wrapped commands завершаются коррелированным `CommandCompleted`; snapshot endpoints получают transport `sequence`; `/api/events` хранит bounded replay window и сообщает `EventGap`; editor предпочитает WebSocket и откатывается к cursor polling; сервер отправляет heartbeat ping и normal close при shutdown. В режиме `editor-only` команды исполняются ECS-миром (`editor-world` поток); в нативном режиме сервер opt-in (`cargo run -- --remote-editor`), а команды там исполняет заглушка-счётчик в игровом цикле |
+| Сохранение/загрузка сцены (save/load) | ✅ | `save_scene`/`load_scene` через `POST /api/command` (опциональный `{"path": …}`, по умолчанию `editor/scene.ron`): мир сериализуется в RON и пишется атомарно (sibling `*.tmp` + rename), загрузка заменяет мир из файла; результаты — события `scene_saved {path, version}` / `scene_loaded {path, version, entity_count}` / `error` в `GET /api/events`. В UI — ⌘S / ⌘O и палитра команд, результат в консоли. WASM-canvas рендерит живую сцену: polling `/api/scene` (~1/с), при недоступности сервера — ошибка (требуется `cargo run --features editor-only`) |
+| Remote API (HTTP + WebSocket, порт 3420) | ✅ | `GET /`, `GET /api/status`, `GET /api/scene`, `GET /api/events?after=<sequence>`, WebSocket upgrade на `/api/events`, `POST /api/command`, статика из `editor-v2/` (`/` — лаунчер, `/editor` — редактор одного проекта). `POST /api/command` возвращает `request_id` + `accepted` ACK; engine-wrapped commands завершаются коррелированным `CommandCompleted`; snapshot endpoints получают transport `sequence`; `/api/events` хранит bounded replay window и сообщает `EventGap`; editor предпочитает WebSocket и откатывается к cursor polling; сервер отправляет heartbeat ping и normal close при shutdown. В режиме `editor-only` команды исполняются ECS-миром (`editor-world` поток); в нативном режиме сервер opt-in (`cargo run -- --remote-editor`), а команды там исполняет заглушка-счётчик в игровом цикле |
 | `GET /api/scene` (выгрузка сцены из живого ECS) | ✅ | полный снапшот: `version`, transport `sequence`, `entity_count`, сущности (id, генерация, имя, компоненты, transform/mesh/material), `lights`, `camera`, `ambient`; снапшот публикуется после каждой команды |
 | Нативный UI-крейт | 🗑️ | удалён (август 2026): `crates/ui*`, форки, vello/boa-стек; нативный режим рендерит 3D-сцену без UI-overlay |
 

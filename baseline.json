@@ -1,64 +1,64 @@
 {
   "version": 2,
-  "quality_score": 0.7591529390388996,
-  "iosp_score": 0.9694911214396377,
-  "violations": 256,
-  "total": 12810,
+  "quality_score": 0.755653665137197,
+  "iosp_score": 0.9699098466221754,
+  "violations": 257,
+  "total": 13302,
   "complexity_warnings": 73,
-  "magic_number_warnings": 132,
+  "magic_number_warnings": 201,
   "nesting_depth_warnings": 19,
-  "function_length_warnings": 124,
+  "function_length_warnings": 129,
   "unsafe_warnings": 12,
   "error_handling_warnings": 18,
   "duplicate_groups": 94,
   "dead_code_warnings": 391,
   "dead_type_warnings": 0,
-  "fragment_groups": 718,
+  "fragment_groups": 720,
   "boilerplate_warnings": 324,
-  "srp_struct_warnings": 24,
-  "srp_module_warnings": 103,
+  "srp_struct_warnings": 25,
+  "srp_module_warnings": 106,
   "wildcard_import_warnings": 45,
   "sdp_violations": 0,
   "coupling_warnings": 0,
   "coupling_cycles": 0,
   "tq_no_assertion_warnings": 0,
-  "tq_no_sut_warnings": 5,
-  "tq_untested_warnings": 146,
+  "tq_no_sut_warnings": 7,
+  "tq_untested_warnings": 145,
   "tq_uncovered_warnings": 0,
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2781,
+  "total_findings": 2866,
   "violation_details": [
     {
       "name": "EventLog::push",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 255
+      "line": 256
     },
     {
       "name": "EventLog::after",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 264
+      "line": 265
     },
     {
       "name": "serve",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 290
+      "line": 291
     },
     {
       "name": "serve_events_stream",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 642
+      "line": 643
     },
     {
       "name": "push_pending",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 777
+      "line": 778
     },
     {
       "name": "route_request",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 1274
+      "line": 1256
     },
     {
       "name": "setup",
@@ -289,6 +289,11 @@
       "name": "AutoProfiler::load_or_calibrate",
       "file": "crates/wgpu_backend/src/profiler.rs",
       "line": 59
+    },
+    {
+      "name": "EditorState::apply_events",
+      "file": "crates/editor-web/src/state.rs",
+      "line": 235
     },
     {
       "name": "build_avbd_scene",
@@ -1303,12 +1308,12 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2519
+      "line": 2536
     },
     {
       "name": "showcase_engine",
       "file": "src/main.rs",
-      "line": 96
+      "line": 146
     }
   ]
 }
