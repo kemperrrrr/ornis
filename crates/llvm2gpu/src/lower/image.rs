@@ -170,34 +170,35 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         kind: naga::ScalarKind,
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         let expr = self.operand(out, value)?;
-        Ok(self.expr(
-            out,
-            naga::Expression::As {
-                expr,
-                kind,
-                convert: Some(SCALAR_WIDTH),
-            },
-        ))
+        Ok(self.cast_expr(out, expr, kind))
     }
 
-    /// `sitofp`: reinterpret the stored `u32` as `i32`, then convert to
-    /// `kind`; a plain `As` from `u32` would convert the unsigned value.
-    pub(crate) fn cast_signed(
+    /// `As`-convert an expression that is already emitted.
+    pub(crate) fn cast_expr(
         &mut self,
         out: &mut naga::Block,
-        value: &Operand,
+        expr: naga::Handle<naga::Expression>,
         kind: naga::ScalarKind,
-    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
-        let expr = self.operand(out, value)?;
-        let expr = self.bitcast_sint(out, expr);
-        Ok(self.expr(
+    ) -> naga::Handle<naga::Expression> {
+        self.expr(
             out,
             naga::Expression::As {
                 expr,
                 kind,
                 convert: Some(SCALAR_WIDTH),
             },
-        ))
+        )
+    }
+
+    /// `As` of an expression whose bits are a two's-complement integer.
+    pub(crate) fn cast_signed_expr(
+        &mut self,
+        out: &mut naga::Block,
+        expr: naga::Handle<naga::Expression>,
+        kind: naga::ScalarKind,
+    ) -> naga::Handle<naga::Expression> {
+        let expr = self.bitcast_sint(out, expr);
+        self.cast_expr(out, expr, kind)
     }
 
     pub(crate) fn texel_coord(

@@ -78,11 +78,12 @@ pub(crate) struct Helper {
     pub(crate) ret: Ty,
 }
 
-/// Naga scalar type of a helper's `f32`/`i32` value.
+/// Naga scalar type of a helper's `f32`/`i32`/`i8` value.
 pub(crate) fn scalar_of(module: &mut naga::Module, ty: Ty) -> Option<naga::Handle<naga::Type>> {
     match ty {
         Ty::Float => Some(scalar(module, naga::ScalarKind::Float)),
-        Ty::I32 => Some(scalar(module, naga::ScalarKind::Uint)),
+        // `i8` keeps its byte in a zero-extended word.
+        Ty::I32 | Ty::I8 => Some(scalar(module, naga::ScalarKind::Uint)),
         Ty::I1 => Some(scalar(module, naga::ScalarKind::Bool)),
         _ => None,
     }

@@ -469,10 +469,12 @@ fn rewrite_term(
             false_label: prefixed_label(prefix, &false_label),
         },
         Terminator::Switch {
+            ty,
             selector,
             default,
             cases,
         } => Terminator::Switch {
+            ty,
             selector: rename_operand(selector, prefix, subst)?,
             default: prefixed_label(prefix, &default),
             cases: cases

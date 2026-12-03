@@ -7,7 +7,7 @@
 //! checked-in artifacts. Every operand is therefore spelled here explicitly,
 //! and a call target is normalised so a rebuild's crate hash cannot leak in.
 
-use crate::parse::{Instr, Operand, Terminator, Ty};
+use crate::parse::{CastOp, Instr, Operand, Terminator, Ty};
 
 /// FNV-1a's 64-bit offset basis, for the body fingerprint.
 pub(crate) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -38,13 +38,21 @@ impl Instr {
             Self::LShr { dst, a, b } => render_binary(out, "lshr", dst, a, b),
             Self::AShr { dst, a, b } => render_binary(out, "ashr", dst, a, b),
             Self::FNeg { dst, a } => render_unary(out, "fneg", dst, a),
-            Self::Uitofp { dst, a } => render_unary(out, "uitofp", dst, a),
-            Self::Sitofp { dst, a } => render_unary(out, "sitofp", dst, a),
-            Self::Fptoui { dst, a } => render_unary(out, "fptoui", dst, a),
-            Self::Fptosi { dst, a } => render_unary(out, "fptosi", dst, a),
+            Self::Uitofp { dst, from, a } => render_typed_unary(out, "uitofp", dst, *from, a),
+            Self::Sitofp { dst, from, a } => render_typed_unary(out, "sitofp", dst, *from, a),
+            Self::Fptoui { dst, to, a } => render_typed_unary(out, "fptoui", dst, *to, a),
+            Self::Fptosi { dst, to, a } => render_typed_unary(out, "fptosi", dst, *to, a),
             Self::Bitcast {
                 dst, from, to, a, ..
             } => render_bitcast(out, dst, *from, *to, a),
+            Self::Cast {
+                dst,
+                op,
+                from,
+                to,
+                a,
+            } => render_cast(out, dst, *op, (*from, *to), a),
+            Self::Freeze { dst, ty, a } => render_typed_unary(out, "freeze", dst, *ty, a),
             Self::Fcmp { dst, pred, a, b } | Self::Icmp { dst, pred, a, b } => {
                 render_cmp(out, dst, pred, a, b)
             }
@@ -106,6 +114,7 @@ pub(crate) fn ty_tag(ty: Ty) -> &'static str {
     match ty {
         Ty::Float => "f",
         Ty::I32 => "i",
+        Ty::I8 => "i8",
         Ty::I1 => "b",
         Ty::Void => "v",
         Ty::Ptr => "p",
@@ -145,6 +154,30 @@ fn render_unary(out: &mut String, op: &str, dst: &str, a: &Operand) {
     use std::fmt::Write;
     let _ = write!(out, "{dst}={op} ");
     a.render(out);
+}
+
+/// A unary op whose width is part of the IR (`sitofp i8` is not `sitofp i32`).
+fn render_typed_unary(out: &mut String, op: &str, dst: &str, ty: Ty, a: &Operand) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}={op}:{} ", ty_tag(ty));
+    a.render(out);
+}
+
+/// `zext` / `sext` / `trunc`, spelled with both widths.
+fn render_cast(out: &mut String, dst: &str, op: CastOp, ends: (Ty, Ty), a: &Operand) {
+    let (from, to) = ends;
+    let name = if matches!(op, CastOp::Zext) {
+        "zext"
+    } else if matches!(op, CastOp::Sext) {
+        "sext"
+    } else {
+        "trunc"
+    };
+    {
+        use std::fmt::Write;
+        let _ = write!(out, "{dst}={name}:{}>{} ", ty_tag(from), ty_tag(to));
+        a.render(out);
+    }
 }
 
 fn render_bitcast(out: &mut String, dst: &str, from: Ty, to: Ty, a: &Operand) {
@@ -244,11 +277,12 @@ impl Terminator {
             }
             Self::Unreachable => out.push_str("unreachable"),
             Self::Switch {
+                ty,
                 selector,
                 default,
                 cases,
             } => {
-                out.push_str("switch ");
+                let _ = write!(out, "switch:{} ", ty_tag(*ty));
                 selector.render(&mut out);
                 let _ = write!(out, " {default}");
                 for (value, label) in cases {

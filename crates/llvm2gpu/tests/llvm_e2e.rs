@@ -1620,7 +1620,7 @@ start:
   ret void
 }
 "#,
-            "unknown llvm type i8",
+            "load i8",
         ),
         (
             "vector load",
@@ -2319,46 +2319,13 @@ fn without_coverage(command: &mut Command) -> &mut Command {
 }
 
 /// Runs `cargo rustc` and asks rustc to emit LLVM IR at `ll`.
-fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Path) {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut command = Command::new(cargo);
-    without_coverage(&mut command);
-    let status = command
-        .current_dir(root)
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
-        .args([
-            "rustc",
-            "-p",
-            package,
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--",
-            "-C",
-            "opt-level=1",
-            "-C",
-            "panic=abort",
-            "-C",
-            "target-cpu=mvp",
-            "-C",
-            "codegen-units=1",
-        ])
-        .arg(format!("--emit=llvm-ir={}", ll.display()))
-        .status()
-        .unwrap_or_else(|error| panic!("spawn cargo rustc -p {package}: {error}"));
-    assert!(status.success(), "cargo rustc -p {package} failed");
-}
-
-/// LLVM IR of the crates.io `libm` the workspace already depends on.
+/// LLVM IR of the workspace `libm`, compiled on its own.
 ///
-/// `cargo rustc -p libm` from the workspace root compiles the exact version in
-/// the workspace lock file. Compiling the registry source through
-/// `--manifest-path` instead would make cargo resolve that package as a
-/// separate root and could write a lock file into the cargo cache.
+/// `cargo rustc -p libm` uses the lockfile version. The shader closure no
+/// longer contains `powf`'s software body: #297 replaces that call with a
+/// WGSL builtin, so a test of the body has to compile the crate directly.
 ///
-/// Returns `None` only when the `wasm32` target is missing; every other
-/// failure is a test failure, because the fixture cannot translate without the
-/// crate.
+/// Returns `None` only when the `wasm32` target is missing.
 fn compile_libm_ir() -> Option<String> {
     if !ornis_gpu_abi::coverage::wasm32_installed() {
         assert!(
@@ -2375,9 +2342,9 @@ fn compile_libm_ir() -> Option<String> {
         .parent()
         .and_then(|path| path.parent())
         .expect("workspace root");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let scratch = ScratchDir::new("libm");
     let ll = scratch.path().join("libm.ll");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(&cargo);
     without_coverage(&mut command);
     let status = command
@@ -2407,6 +2374,36 @@ fn compile_libm_ir() -> Option<String> {
         std::fs::read_to_string(&ll)
             .unwrap_or_else(|error| panic!("read {}: {error}", ll.display())),
     )
+}
+
+fn cargo_rustc_llvm_ir(root: &std::path::Path, package: &str, ll: &std::path::Path) {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    without_coverage(&mut command);
+    let status = command
+        .current_dir(root)
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
+        .args([
+            "rustc",
+            "-p",
+            package,
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+            "--",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "panic=abort",
+            "-C",
+            "target-cpu=mvp",
+            "-C",
+            "codegen-units=1",
+        ])
+        .arg(format!("--emit=llvm-ir={}", ll.display()))
+        .status()
+        .unwrap_or_else(|error| panic!("spawn cargo rustc -p {package}: {error}"));
+    assert!(status.success(), "cargo rustc -p {package} failed");
 }
 
 /// The mangled name `ir` defines for the libm function whose symbol ends with
@@ -2631,6 +2628,621 @@ pub extern "C" fn cs_main(id: u32) -> f32 {
     let translated = translate(&ir).expect("match lowers");
     assert!(translated.wgsl.contains("switch "), "{}", translated.wgsl);
     assert!(translated.wgsl.contains("20u, 30u"), "{}", translated.wgsl);
+}
+
+/// `nneg` on a `zext` is an attribute, not the operand's type.
+///
+/// `libm` emits `zext nneg i32 %x to i64`; reading the word after `zext` as the
+/// type used to fail with `unknown llvm type nneg`.
+const NNEG_WIDE_ZEXT_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %wide = zext nneg i32 %id to i64
+  %back = trunc i64 %wide to i32
+  %value = sitofp i32 %back to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn a_nneg_hint_on_zext_is_skipped_not_read_as_a_type() {
+    let error = translate(NNEG_WIDE_ZEXT_IR).expect_err("i64 is still outside the subset");
+    let message = error.to_string();
+    assert!(
+        message.contains("i64"),
+        "the message must name the width: {message}"
+    );
+    assert!(
+        !message.contains("unknown llvm type nneg"),
+        "`nneg` is a hint, not a type: {message}"
+    );
+}
+
+const NNEG_BOOL_ZEXT_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %zero = zext nneg i1 %is_zero to i32
+  %value = uitofp i32 %zero to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn a_nneg_hint_on_a_bool_zext_still_lowers() {
+    let translated = translate(NNEG_BOOL_ZEXT_IR).expect("nneg is only a hint");
+    assert!(translated.wgsl.contains("select("), "{}", translated.wgsl);
+}
+
+/// `icmp` on a pointer is not the byte arithmetic the integer path accepts.
+const PTR_COMPARE_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %same = icmp eq ptr %left, %right
+  %value = uitofp i1 %same to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn comparing_pointers_names_the_pointer_rule() {
+    let error = translate(PTR_COMPARE_IR).expect_err("pointer identity is outside the subset");
+    let message = error.to_string();
+    assert!(message.contains("`icmp` on `ptr`"), "{message}");
+    assert!(
+        !message.contains("unknown llvm type"),
+        "the pointer type is recognised: {message}"
+    );
+}
+
+/// A vector comparison is not scalar; the message must name the shape, not `<4`.
+const VECTOR_FCMP_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %less = fcmp olt <4 x float> %left, %right
+  %value = uitofp i1 %less to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn comparing_vectors_says_lane_by_lane() {
+    let error = translate(VECTOR_FCMP_IR).expect_err("vector comparison is outside the subset");
+    let message = error.to_string();
+    assert!(message.contains("`fcmp` on a vector"), "{message}");
+    assert!(
+        !message.contains("unknown llvm type"),
+        "the vector shape is named: {message}"
+    );
+}
+
+/// `freeze` only promises a stable value; every value here is already stable.
+const FREEZE_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %as_float = sitofp i32 %id to float
+  %stable_float = freeze float %as_float
+  %stable_id = freeze i32 %id
+  %next = add i32 %stable_id, 1
+  %next_float = sitofp i32 %next to float
+  %sum = fadd float %stable_float, %next_float
+  ret float %sum
+}
+"#;
+
+#[test]
+fn freeze_keeps_the_value_and_lowers_to_nothing() {
+    let translated = translate(FREEZE_IR).expect("freeze lowers");
+    assert!(!translated.wgsl.contains("freeze"), "{}", translated.wgsl);
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = id as f32 + (id as f32 + 1.0);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// An `i8` is carried as the low byte of a zero-extended word.
+///
+/// `trunc` drops the upper bytes, `zext` masks to the byte and `sext` copies
+/// the byte's sign bit; the arithmetic itself stays in `i32`. The four
+/// invocation ids are the boundaries: `-128`, `127`, `-1` and `0`.
+const I8_CASTS_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %tail = select i1 %is_two, i32 255, i32 0
+  %mid = select i1 %is_one, i32 127, i32 %tail
+  %raw = select i1 %is_zero, i32 128, i32 %mid
+  %byte = trunc i32 %raw to i8
+  %zero = zext i8 %byte to i32
+  %sign = sext i8 %byte to i32
+  %zero_float = uitofp i32 %zero to float
+  %sign_float = sitofp i32 %sign to float
+  %sum = fadd float %zero_float, %sign_float
+  ret float %sum
+}
+"#;
+
+#[test]
+fn i8_values_are_carried_as_masked_words() {
+    let translated = translate(I8_CASTS_IR).expect("the byte casts lower");
+    assert!(
+        !translated.wgsl.contains("i8"),
+        "WGSL has no byte type: {}",
+        translated.wgsl
+    );
+    assert!(
+        translated.wgsl.contains("255u"),
+        "the byte is kept by masking: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    let boundaries = [128u32, 127, 255, 0];
+    for (id, got) in outputs.iter().enumerate() {
+        let byte = boundaries[id] as u8;
+        let sign = (byte as i32) << 24 >> 24;
+        let want = byte as f32 + sign as f32;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// `i8 -1` is the byte `0xFF`, not the `i32` word `0xFFFFFFFF`.
+const I8_NEGATIVE_LITERAL_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %odd = and i32 %id, 1
+  %is_odd = icmp eq i32 %odd, 1
+  %byte = select i1 %is_odd, i8 -1, i8 1
+  %sign = sext i8 %byte to i32
+  %zero = zext i8 %byte to i32
+  %sign_float = sitofp i32 %sign to float
+  %zero_float = uitofp i32 %zero to float
+  %sum = fadd float %sign_float, %zero_float
+  ret float %sum
+}
+"#;
+
+#[test]
+fn a_negative_i8_literal_is_folded_into_the_byte() {
+    let translated = translate(I8_NEGATIVE_LITERAL_IR).expect("the byte select lowers");
+    assert!(
+        !translated.wgsl.contains("4294967295u"),
+        "`i8 -1` is the byte 255, not a full i32 word: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = if id % 2 == 1 { 254.0 } else { 2.0 };
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+const I8_ARITHMETIC_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %sum = add i8 %byte, 1
+  %word = zext i8 %sum to i32
+  %value = uitofp i32 %word to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn i8_arithmetic_names_the_widening_fix() {
+    let error = translate(I8_ARITHMETIC_IR).expect_err("i8 arithmetic is outside the subset");
+    let message = error.to_string();
+    assert!(message.contains("`add` on `i8`"), "{message}");
+    assert!(message.contains("zext"), "{message}");
+}
+
+/// The byte boundaries the float conversions have to read: `-128`, `-1`, `0`
+/// and `127` (as `0x80`, `0xFF`, `0x00`, `0x7F`).
+const I8_FLOAT_CONVERSION_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %tail = select i1 %is_two, i32 0, i32 127
+  %mid = select i1 %is_one, i32 255, i32 %tail
+  %raw = select i1 %is_zero, i32 128, i32 %mid
+  %byte = trunc i32 %raw to i8
+  %sign = sitofp i8 %byte to float
+  %zero = uitofp i8 %byte to float
+  %scaled = fmul float %zero, 1.000000e+03
+  %sum = fadd float %sign, %scaled
+  ret float %sum
+}
+"#;
+
+/// A negative byte literal converts as the byte, not as its carrier word.
+///
+/// The literal is folded to `0xFF`; `uitofp i8 -1` is `255.0`, so a conversion
+/// that reads the whole word (`4294967295.0`) fails the GPU comparison.
+const I8_LITERAL_CONVERSION_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %signed = sitofp i8 -1 to float
+  %unsigned = uitofp i8 -1 to float
+  %scaled = fmul float %unsigned, 1.000000e+03
+  %sum = fadd float %signed, %scaled
+  ret float %sum
+}
+"#;
+
+#[test]
+fn a_negative_byte_literal_converts_as_the_byte() {
+    let translated = translate(I8_LITERAL_CONVERSION_IR).expect("the literal conversions lower");
+    assert!(
+        !translated.wgsl.contains("4294967295u"),
+        "{}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    assert_gpu_floats(&outputs, &[254999.0; 4], "literal");
+}
+
+/// A negative byte literal reaches a word-wide consumer as the byte.
+///
+/// `llvm.memset` repeats its `i8` fill across a word, so the carrier is
+/// observable: `-2i8` must produce `0xFEFE_FEFE`, not `0xFFFF_FFFE`. If
+/// literal folding stops masking the byte, the GPU comparison fails.
+const I8_LITERAL_MEMSET_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %buf = alloca [1 x i32], align 4
+  call void @llvm.memset.p0.i32(ptr align 4 %buf, i8 -2, i32 4, i1 false)
+  %word = load i32, ptr %buf, align 4
+  %value = sitofp i32 %word to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn a_negative_byte_literal_fills_the_whole_word() {
+    let translated = translate(I8_LITERAL_MEMSET_IR).expect("the literal fill canonicalizes");
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    let want = 0xFEFE_FEFEu32 as i32 as f32;
+    assert_gpu_floats(&outputs, &[want; 4], "literal memset");
+}
+
+/// `fptosi`/`fptoui` to `i8` land in the canonical byte, not a full word.
+const I8_FLOAT_BACK_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %tail = select i1 %is_two, i32 0, i32 127
+  %mid = select i1 %is_one, i32 255, i32 %tail
+  %raw = select i1 %is_zero, i32 128, i32 %mid
+  %byte = trunc i32 %raw to i8
+  %sign = sitofp i8 %byte to float
+  %zero = uitofp i8 %byte to float
+  %back_signed = fptosi float %sign to i8
+  %back_unsigned = fptoui float %zero to i8
+  %signed_word = sext i8 %back_signed to i32
+  %unsigned_word = zext i8 %back_unsigned to i32
+  %signed_float = sitofp i32 %signed_word to float
+  %unsigned_float = uitofp i32 %unsigned_word to float
+  %scaled = fmul float %unsigned_float, 1.000000e+03
+  %sum = fadd float %signed_float, %scaled
+  ret float %sum
+}
+"#;
+
+/// The float conversions read and land in the byte, not in its carrier word.
+///
+/// `0xFF` is `-1i8`, so `sitofp i8` gives `-1.0` while `uitofp i8` gives
+/// `255.0`; `fptosi`/`fptoui` to `i8` return the same bytes. Reading or
+/// returning the whole word shows up in the GPU results below.
+#[test]
+fn byte_float_conversions_keep_the_byte_width() {
+    let cases = [
+        ("sitofp/uitofp", I8_FLOAT_CONVERSION_IR),
+        ("fptosi/fptoui", I8_FLOAT_BACK_IR),
+    ];
+    let mut translated = Vec::new();
+    for (case, ir) in cases {
+        let module = translate(ir).expect(case);
+        assert!(!module.wgsl.contains("i8"), "{case}: {}", module.wgsl);
+        translated.push((case, module));
+    }
+    for (case, module) in translated {
+        let Some(outputs) = gpu_outputs(&module) else {
+            continue;
+        };
+        let want = [127872.0, 254999.0, 0.0, 127127.0];
+        assert_gpu_floats(&outputs, &want, case);
+    }
+}
+
+/// Out-of-range float-to-byte conversions wrap into the canonical byte.
+///
+/// LLVM makes an out-of-range `fptosi`/`fptoui` poison, so wrapping is a
+/// valid lowering: `300.0` → `44`, `-200.0` → `56`, unsigned `300.0` →
+/// `44`, `-129.0` → `127`. Each result must still be a masked byte.
+const I8_FLOAT_OVERFLOW_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %is_one = icmp eq i32 %id, 1
+  %is_two = icmp eq i32 %id, 2
+  %signed_high = fptosi float 3.000000e+02 to i8
+  %signed_low = fptosi float -2.000000e+02 to i8
+  %unsigned_high = fptoui float 3.000000e+02 to i8
+  %signed_negative = fptosi float -1.290000e+02 to i8
+  %zero_or_negative = select i1 %is_zero, i8 %signed_high, i8 %signed_negative
+  %one_or_zero = select i1 %is_one, i8 %signed_low, i8 %zero_or_negative
+  %two_or_rest = select i1 %is_two, i8 %unsigned_high, i8 %one_or_zero
+  %word = zext i8 %two_or_rest to i32
+  %value = uitofp i32 %word to float
+  ret float %value
+}
+"#;
+
+#[test]
+fn byte_float_conversions_wrap_out_of_range_values() {
+    let translated = translate(I8_FLOAT_OVERFLOW_IR).expect("out-of-range conversions lower");
+    assert!(!translated.wgsl.contains("i8"), "{}", translated.wgsl);
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    let want = [44.0, 56.0, 44.0, 127.0];
+    for value in &outputs {
+        assert!((0.0..=255.0).contains(value), "not a byte: {value}");
+    }
+    assert_gpu_floats(&outputs, &want, "overflow");
+}
+
+/// The byte instructions the subset refuses, and the rule each error names.
+const I8_REJECTIONS: &[(&str, &str, &str)] = &[
+    (
+        "icmp",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %same = icmp eq i8 %byte, %byte
+  %value = uitofp i1 %same to float
+  ret float %value
+}
+"#,
+        "`icmp` on `i8`",
+    ),
+    (
+        "shl",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %shifted = shl i8 %byte, 1
+  %value = uitofp i8 %shifted to float
+  ret float %value
+}
+"#,
+        "`shl` on `i8`",
+    ),
+    (
+        "sdiv",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %byte = trunc i32 %id to i8
+  %quotient = sdiv i8 %byte, 2
+  %value = uitofp i8 %quotient to float
+  ret float %value
+}
+"#,
+        "`sdiv` on `i8`",
+    ),
+    (
+        "load",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = alloca i32
+  %value = load i8, ptr %p
+  %flat = uitofp i8 %value to float
+  ret float %flat
+}
+"#,
+        "`load i8`",
+    ),
+    (
+        "store",
+        r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = alloca i32
+  store i8 1, ptr %p
+  ret float 0.000000e+00
+}
+"#,
+        "`store i8`",
+    ),
+];
+
+#[test]
+fn byte_operations_name_the_widening_fix() {
+    for (case, ir, want) in I8_REJECTIONS {
+        let error = translate(ir).expect_err(case);
+        assert!(error.to_string().contains(want), "{case}: {error}");
+    }
+}
+
+#[test]
+fn float_conversions_reject_a_wide_integer_by_name() {
+    let cases = [
+        (
+            "sitofp",
+            r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %wide = sitofp i64 %id to float
+  ret float %wide
+}
+"#,
+        ),
+        (
+            "fptosi",
+            r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %float = sitofp i32 %id to float
+  %wide = fptosi float %float to i64
+  ret float %float
+}
+"#,
+        ),
+    ];
+    for (case, ir) in cases {
+        let error = translate(ir).expect_err(case);
+        let message = error.to_string();
+        assert!(message.contains("`i64`"), "{case}: {message}");
+        assert!(message.contains("32-bit word"), "{case}: {message}");
+    }
+}
+
+/// `llvm.scmp`/`llvm.ucmp` turn a comparison into `-1`, `0` or `1`.
+///
+/// `libm`'s `powf` starts with `call i8 @llvm.scmp.i8.i32` and switches on the
+/// result, so both the intrinsic and the `i8` result have to lower.
+const SCMP_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %a = add i32 %id, -1
+  %signed = call i8 @llvm.scmp.i8.i32(i32 %a, i32 0)
+  %unsigned = call i8 @llvm.ucmp.i8.i32(i32 %a, i32 0)
+  %signed_word = sext i8 %signed to i32
+  %unsigned_word = zext i8 %unsigned to i32
+  %signed_float = sitofp i32 %signed_word to float
+  %unsigned_float = uitofp i32 %unsigned_word to float
+  %scaled = fmul float %unsigned_float, 1.000000e+02
+  %sum = fadd float %signed_float, %scaled
+  ret float %sum
+}
+"#;
+
+#[test]
+fn scmp_and_ucmp_produce_minus_one_zero_or_one() {
+    let translated = translate(SCMP_IR).expect("the sign comparisons lower");
+    assert!(
+        translated.wgsl.contains("select("),
+        "the sign result is two selects: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let a = id as i32 - 1;
+        let signed = a.signum() as f32;
+        // `ucmp` reads the same bits unsigned: `-1` is the largest word.
+        let unsigned = if (a as u32) > 0 { 1.0 } else { 0.0 };
+        let want = signed + unsigned * 100.0;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// A `switch` on an `i8` selector, as `libm`'s `powf` emits for the sign.
+const SWITCH_I8_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %biased = add i32 %id, 255
+  %byte = trunc i32 %biased to i8
+  switch i8 %byte, label %other [ i8 -1, label %negative i8 0, label %zero i8 1, label %one ]
+negative:
+  br label %merge
+zero:
+  br label %merge
+one:
+  br label %merge
+other:
+  br label %merge
+merge:
+  %value = phi float [ 1.000000e+00, %negative ], [ 2.000000e+00, %zero ], [ 3.000000e+00, %one ], [ 4.000000e+00, %other ]
+  ret float %value
+}
+"#;
+
+#[test]
+fn switch_on_an_i8_selector_masks_the_case_values() {
+    let translated = translate(SWITCH_I8_IR).expect("the byte switch lowers");
+    assert!(
+        translated.wgsl.contains("case 255"),
+        "`i8 -1` is the byte 255: {}",
+        translated.wgsl
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = id as f32 + 1.0;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
+}
+
+/// A `switch` whose every arm returns has no merge block; the `switch`
+/// itself is terminal, which is how `libm`'s `powf` ends one of its own.
+const TERMINAL_SWITCH_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  switch i32 %id, label %other [ i32 0, label %zero i32 1, label %one ]
+zero:
+  ret float 1.000000e+00
+one:
+  ret float 2.000000e+00
+other:
+  ret float 3.000000e+00
+}
+"#;
+
+#[test]
+fn a_switch_whose_arms_all_return_is_terminal() {
+    let translated = translate(TERMINAL_SWITCH_IR).expect("the terminal switch lowers");
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    for (id, got) in outputs.iter().enumerate() {
+        let want = match id {
+            0 => 1.0,
+            1 => 2.0,
+            _ => 3.0,
+        };
+        assert!(
+            (got - want).abs() < 1e-6,
+            "id {id}: gpu {got} expected {want}"
+        );
+    }
 }
 
 const LOOP_KERNEL_RS: &str = r#"
@@ -3092,6 +3704,17 @@ fn gpu_run(source: &str) -> Option<(ornis_llvm2gpu::Translated, Vec<f32>)> {
     let translated = translate(&ir).expect("translate");
     let outputs = gpu_outputs(&translated)?;
     Some((translated, outputs))
+}
+
+/// Compare the four invocation results with their expected boundary values.
+fn assert_gpu_floats(outputs: &[f32], want: &[f32], case: &str) {
+    assert_eq!(outputs.len(), want.len(), "{case}: invocation count");
+    for (id, (got, want)) in outputs.iter().zip(want).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-3,
+            "{case} id {id}: gpu {got} expected {want}"
+        );
+    }
 }
 
 /// Run a translated compute entry and return the four `storage_0_0` lanes.
@@ -6344,6 +6967,64 @@ fn a_cross_crate_call_without_the_closure_names_the_missing_body() {
     assert!(
         message.contains("outside the supported subset") || message.contains("cannot be lowered"),
         "the message must say the call is unsupported: {message}"
+    );
+}
+
+/// `libm`'s `powf` and `fmodf` are the two functions #293 started from.
+///
+/// #297 lowers a mangled `libm` call to a WGSL builtin and never enters the
+/// software body, and the shader closure therefore no longer links that body.
+/// The crate name is rewritten in place (`4libm` → `4notm`, same length) so
+/// this test still walks the real IR. `powf` lowers through its `llvm.scmp`
+/// call, its `switch i8` and the terminal `switch` after it, and stops only
+/// at `sqrtf`, which needs `i16`; `fmodf` still stops at its first `i64`
+/// value. Neither message may be about the constructs this change added.
+#[test]
+fn libm_powf_and_fmodf_stop_at_their_integer_widths() {
+    let Some(libm_ir) = compile_libm_ir() else {
+        return;
+    };
+    let libm = libm_ir.replace("4libm", "4notm");
+    let powf = defined_symbol(&libm, "4powf4powf");
+    let fmodf = defined_symbol(&libm, "4fmod5fmodf");
+    let error = |symbol: &str| {
+        let wrapper = format!(
+            "define dso_local float @cs_main(i32 %id) {{\nstart:\n  %value = call float \
+             @{symbol}(float 2.000000e+00, float 3.000000e+00)\n  ret float %value\n}}\n"
+        );
+        ornis_llvm2gpu::translate_modules_with_meta_and_sampling(
+            &[wrapper.as_str(), libm.as_str()],
+            Default::default(),
+        )
+        .expect_err("neither function is fully supported yet")
+        .to_string()
+    };
+
+    let message = error(&powf);
+    assert!(
+        message.contains("5sqrtf"),
+        "powf lowers into its body and reaches sqrtf: {message}"
+    );
+    for stale in ["unknown llvm type", "nneg", "freeze", "scmp", "switch"] {
+        assert!(
+            !message.contains(stale),
+            "`{stale}` must not block powf: {message}"
+        );
+    }
+
+    let message = error(&fmodf);
+    assert!(
+        message.contains(&format!("`{fmodf}` cannot be lowered")),
+        "fmodf is still skipped as a whole: {message}"
+    );
+    assert!(message.contains("i64"), "the width is named: {message}");
+    assert!(
+        !message.contains("unknown llvm type"),
+        "the type is recognised, only its width is out of reach: {message}"
+    );
+    assert!(
+        !message.contains("freeze"),
+        "the parse stops at the i64 cast, not at the freeze: {message}"
     );
 }
 

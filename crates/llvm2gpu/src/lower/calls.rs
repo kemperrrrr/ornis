@@ -102,6 +102,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             return self.cast(out, &args[0], naga::ScalarKind::Uint);
         }
+        if let Some(signed) = scmp(callee) {
+            return self.scmp(out, signed, args);
+        }
         if let Some(fun) = min_max(callee) {
             if args.len() != 2 {
                 return Err(TranslateError::unsupported());
@@ -510,5 +513,52 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ));
         }
         Err(TranslateError::unsupported())
+    }
+}
+/// `-1i8` as the stored word: the canonical byte value of the sign.
+const MINUS_ONE_BYTE: u32 = 0xFF;
+
+/// Whether `callee` is an `llvm.scmp`/`llvm.ucmp` whose signedness is known.
+///
+/// Only the `i8` result of a 32-bit comparison is in the subset; `libm` uses
+/// it to turn a comparison into a value a `switch` can dispatch on.
+fn scmp(callee: &str) -> Option<bool> {
+    let name = symbol::imported(callee);
+    if name.starts_with("llvm.scmp.i8.i32") {
+        return Some(true);
+    }
+    if name.starts_with("llvm.ucmp.i8.i32") {
+        return Some(false);
+    }
+    None
+}
+
+impl<'a, 'b> Lowerer<'a, 'b> {
+    /// `llvm.scmp.i8.i32(a, b)` → `-1`, `0`, or `1` as an `i8` word.
+    ///
+    /// Two selects: `a > b` wins first, then `a < b` picks the minus one,
+    /// and equality falls through to zero.
+    fn scmp(
+        &mut self,
+        out: &mut naga::Block,
+        signed: bool,
+        args: &[Operand],
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        if args.len() != 2 {
+            return Err(TranslateError::unsupported());
+        }
+        let mut left = self.operand(out, &args[0])?;
+        let mut right = self.operand(out, &args[1])?;
+        if signed {
+            left = self.bitcast_sint(out, left);
+            right = self.bitcast_sint(out, right);
+        }
+        let greater = self.binary(out, naga::BinaryOperator::Greater, left, right);
+        let less = self.binary(out, naga::BinaryOperator::Less, left, right);
+        let one = self.u32_literal(out, 1);
+        let minus_one = self.u32_literal(out, MINUS_ONE_BYTE);
+        let zero = self.u32_literal(out, 0);
+        let negative = self.select_expr(out, less, minus_one, zero);
+        Ok(self.select_expr(out, greater, one, negative))
     }
 }

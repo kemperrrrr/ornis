@@ -101,15 +101,22 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         Ok(())
     }
 
+    /// The Naga type of a value.
+    ///
+    /// The match is exhaustive on `Ty` on purpose: a variant added by a
+    /// neighbouring change (`FloatPair`, say) has to choose its representation
+    /// here instead of falling into a catch-all.
     pub(crate) fn ty(&mut self, ty: Ty) -> Result<naga::Handle<naga::Type>, TranslateError> {
         let kind = match ty {
             Ty::Float => naga::ScalarKind::Float,
             Ty::I32 => naga::ScalarKind::Uint,
+            // A byte value is a zero-extended word, so it spills as one.
+            Ty::I8 => naga::ScalarKind::Uint,
             // A pointer phi carries the offset in words; the base is the same
             // for every incoming edge.
             Ty::Ptr => naga::ScalarKind::Uint,
             Ty::I1 => naga::ScalarKind::Bool,
-            _ => return Err(TranslateError::unsupported()),
+            Ty::Void => return Err(TranslateError::unsupported()),
         };
         Ok(scalar(&mut self.builders.module, kind))
     }
@@ -211,10 +218,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.emit_if(start, cond, true_label, false_label, stop, out, ctx)
             }
             Terminator::Switch {
+                ty,
                 selector,
                 default,
                 cases,
-            } => self.emit_switch(start, selector, default, cases, stop, out, ctx),
+            } => self.emit_switch(start, *ty, selector, default, cases, stop, out, ctx),
         }
     }
 }
