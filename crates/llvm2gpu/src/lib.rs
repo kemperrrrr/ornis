@@ -102,6 +102,7 @@ mod lower;
 pub mod meta;
 mod parse;
 mod render;
+mod render_spell;
 mod site;
 mod symbol;
 
