@@ -1305,33 +1305,56 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         };
         let x = draw.rect.x + draw.rect.size / 2;
         let y = draw.rect.y + draw.rect.size / 2;
-        let image = self.read_atlas_layer_for_tests(device, queue);
-        let side = self.atlas_side as usize;
-        image
-            .get(y as usize * side + x as usize)
-            .copied()
-            .unwrap_or(1.0)
+        self.read_atlas_rect_for_tests(
+            device,
+            queue,
+            AtlasRectRead {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            },
+        )
+        .first()
+        .copied()
+        .unwrap_or(1.0)
     }
 
-    /// Pixel rect of atlas draw `index`: left, top, side.
-    #[cfg(test)]
-    pub(crate) fn atlas_tile_rect_for_tests(&self, index: usize) -> Option<(u32, u32, u32)> {
-        read_lock(&self.atlas_draws)
-            .get(index)
-            .map(|draw| (draw.rect.x, draw.rect.y, draw.rect.size))
-    }
-
-    /// Whole atlas layer, row-major.
+    /// Depths of atlas draw `index`, row-major, or empty when it is missing.
     ///
-    /// `Depth32Float` rejects a partial copy on both axes, so a tile is
-    /// sliced out of this image rather than copied on its own.
+    /// The GPU copy is the whole layer (`Depth32Float` rejects a partial
+    /// one); only this tile is kept.
     #[cfg(test)]
-    pub(crate) fn read_atlas_layer_for_tests(
+    pub(crate) fn read_atlas_tile_for_tests(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        index: usize,
     ) -> Vec<f32> {
-        read_depth_image(device, queue, &self.atlas_maps, self.atlas_side)
+        let Some(draw) = read_lock(&self.atlas_draws).get(index).copied() else {
+            return Vec::new();
+        };
+        self.read_atlas_rect_for_tests(
+            device,
+            queue,
+            AtlasRectRead {
+                x: draw.rect.x,
+                y: draw.rect.y,
+                width: draw.rect.size,
+                height: draw.rect.size,
+            },
+        )
+    }
+
+    /// Row-major depths of one rectangle inside the atlas.
+    #[cfg(test)]
+    fn read_atlas_rect_for_tests(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rect: AtlasRectRead,
+    ) -> Vec<f32> {
+        read_depth_rect(device, queue, &self.atlas_maps, self.atlas_side, rect)
     }
 
     /// Test-only readback of one CSM cascade layer as row-major depths.
@@ -1397,17 +1420,26 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     }
 }
 
-/// Row-major Depth32Float readback of one square image.
-///
-/// The copy covers the whole image: a depth format rejects a partial
-/// rectangle. Padding at the end of a row is dropped. Empty when the
-/// map fails.
+/// Rectangle to lift out of a square depth image.
 #[cfg(test)]
-fn read_depth_image(
+struct AtlasRectRead {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Depths of one rectangle, row-major.
+///
+/// The GPU copy is the whole image: `Depth32Float` rejects a partial
+/// rectangle. Only the rectangle is kept. Empty when the map fails.
+#[cfg(test)]
+fn read_depth_rect(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
     side: u32,
+    rect: AtlasRectRead,
 ) -> Vec<f32> {
     const DEPTH_TEXEL_BYTES: usize = 4;
     let side = side as usize;
@@ -1458,19 +1490,24 @@ fn read_depth_image(
     let Ok(data) = slice.get_mapped_range() else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(side * side);
-    for row in 0..side {
-        let start = row * row_bytes;
-        for texel in 0..side {
+    let mut out = Vec::with_capacity(rect.width as usize * rect.height as usize);
+    let mut complete = true;
+    'rows: for row in 0..rect.height as usize {
+        let start = (rect.y as usize + row) * row_bytes + rect.x as usize * DEPTH_TEXEL_BYTES;
+        for texel in 0..rect.width as usize {
             let offset = start + texel * DEPTH_TEXEL_BYTES;
-            let mut bytes = [0u8; DEPTH_TEXEL_BYTES];
-            bytes.copy_from_slice(&data[offset..offset + DEPTH_TEXEL_BYTES]);
-            out.push(f32::from_ne_bytes(bytes));
+            let Some(bytes) = data.get(offset..offset + DEPTH_TEXEL_BYTES) else {
+                complete = false;
+                break 'rows;
+            };
+            let mut packed = [0u8; DEPTH_TEXEL_BYTES];
+            packed.copy_from_slice(bytes);
+            out.push(f32::from_ne_bytes(packed));
         }
     }
     drop(data);
     buf.unmap();
-    out
+    if complete { out } else { Vec::new() }
 }
 
 /// Row-major Depth32Float readback of one array layer. Empty when the map fails.

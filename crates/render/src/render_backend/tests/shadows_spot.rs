@@ -362,11 +362,9 @@ fn spot_shadow_layer_unmirrored_texel() {
     });
     renderer.render_shadows(&device, &mut encoder, &mesh, 2);
     queue.submit(std::iter::once(encoder.finish()));
-    let layer = renderer.read_atlas_layer_for_tests(&device, &queue);
-    let (x, y, tile) = renderer.atlas_tile_rect_for_tests(0).expect("spot tile");
-    let side = (layer.len() as f64).sqrt() as usize;
-    let tile_depths = crop_tile(&layer, side, x, y, tile);
-    let scale = tile as f64 / legacy;
+    let tile_depths = renderer.read_atlas_tile_for_tests(&device, &queue, 0);
+    let tile = (tile_depths.len() as f64).sqrt();
+    let scale = tile / legacy;
     assert_unmirrored_occluder(
         &tile_depths,
         tile as usize,
@@ -400,15 +398,6 @@ fn assert_unmirrored_occluder(depths: &[f32], size: usize, col: f64, row: f64, s
         (cx - col).abs() < slack && (cy - row).abs() < slack,
         "occluder at the mirrored texel: ({cx:.0},{cy:.0}) expected ({col:.0},{row:.0})"
     );
-}
-
-fn crop_tile(layer: &[f32], side: usize, x: u32, y: u32, tile: u32) -> Vec<f32> {
-    let mut out = Vec::with_capacity((tile * tile) as usize);
-    for row in 0..tile as usize {
-        let start = (y as usize + row) * side + x as usize;
-        out.extend_from_slice(&layer[start..start + tile as usize]);
-    }
-    out
 }
 
 fn down_spot() -> ornis_assets::scene::LightDesc {
