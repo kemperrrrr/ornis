@@ -947,12 +947,14 @@ impl Renderer3D {
     ///
     /// Takes effect at the next [`set_lights`](Self::set_lights). Off (the
     /// default) keeps every shadow in the legacy layer array and cube pool.
+    // qual:api — public render API; the depth pass that consumes the plan is the next slice of #161
     pub fn set_shadow_atlas(&self, enabled: bool) {
         self.atlas_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether the budgeted shadow atlas is enabled.
+    // qual:api — public render API; the depth pass that consumes the plan is the next slice of #161
     pub fn shadow_atlas_enabled(&self) -> bool {
         self.atlas_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -960,6 +962,7 @@ impl Renderer3D {
 
     /// Fill report of the last [`set_lights`](Self::set_lights) while the
     /// atlas is on. Zero while it is off.
+    // qual:api — public render API; the depth pass that consumes the plan is the next slice of #161
     pub fn shadow_atlas_stats(&self) -> shadow_atlas::AtlasStats {
         *read_lock(&self.atlas_stats)
     }
@@ -967,6 +970,7 @@ impl Renderer3D {
     /// Extra stamp mixed into the atlas static cache. Change it when a
     /// caster inside a shadow volume moves; the light's own pose is
     /// already part of the stamp.
+    // qual:api — public render API; the depth pass that consumes the plan is the next slice of #161
     pub fn set_shadow_caster_stamp(&self, stamp: u64) {
         self.shadow_caster_stamp
             .store(stamp, std::sync::atomic::Ordering::Relaxed);

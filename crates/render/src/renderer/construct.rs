@@ -248,7 +248,7 @@ impl Renderer3D {
             atlas_side: device
                 .limits()
                 .max_texture_dimension_2d
-                .clamp(shadow_atlas::ATLAS_MIN_TILE, 4096),
+                .clamp(shadow_atlas::ATLAS_MIN_TILE, shadow_atlas::ATLAS_MAX_SIDE),
             atlas_memory: std::sync::RwLock::new(shadow_atlas::AtlasMemory::default()),
             atlas_stats: std::sync::RwLock::new(shadow_atlas::AtlasStats::default()),
             shadow_caster_stamp: std::sync::atomic::AtomicU64::new(0),

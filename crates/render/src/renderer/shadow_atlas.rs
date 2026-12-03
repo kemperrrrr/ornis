@@ -7,8 +7,6 @@
 //! the size boundary, so a light sitting on the boundary does not flicker.
 //! A tile whose light pose and caster stamp are unchanged is not redrawn.
 
-use ornis_assets::scene::LightDesc;
-
 use super::shadows::CUBE_FACE_COUNT;
 
 /// Square tile sides the packer may assign, largest first.
@@ -16,6 +14,9 @@ pub const ATLAS_TILE_SIZES: [u32; 5] = [2048, 1024, 512, 256, 128];
 
 /// Smallest tile. A light that cannot fit even this is dropped.
 pub const ATLAS_MIN_TILE: u32 = 128;
+
+/// Largest atlas side. Devices that allow more stay at this cap.
+pub const ATLAS_MAX_SIDE: u32 = 4096;
 
 /// Score multiplier for a hero light.
 const HERO_WEIGHT: f32 = 4.0;
@@ -157,9 +158,9 @@ pub fn plan_atlas(
             }
         }
     };
-    let tiles = finish(placed, &sized, memory);
-    let stats = stats_of(&tiles, dropped, side);
-    memory.previous = remember(&tiles, &sized);
+    let tiles = pack::finish(placed, &sized, memory);
+    let stats = pack::stats_of(&tiles, dropped, side);
+    memory.previous = pack::remember(&tiles, &sized);
     (tiles, stats)
 }
 
@@ -204,13 +205,22 @@ fn size_for_score(score: f32) -> u32 {
         .unwrap_or(ATLAS_MIN_TILE)
 }
 
+/// Score at which a 2048 tile becomes available.
+const SCORE_2048: f32 = 8_000.0;
+/// Score at which a 1024 tile becomes available.
+const SCORE_1024: f32 = 2_000.0;
+/// Score at which a 512 tile becomes available.
+const SCORE_512: f32 = 500.0;
+/// Score at which a 256 tile becomes available.
+const SCORE_256: f32 = 120.0;
+
 /// Score at which `size` becomes available. The minimum tile has no floor.
 fn size_threshold(size: u32) -> f32 {
     match size {
-        2048 => 8_000.0,
-        1024 => 2_000.0,
-        512 => 500.0,
-        256 => 120.0,
+        2048 => SCORE_2048,
+        1024 => SCORE_1024,
+        512 => SCORE_512,
+        256 => SCORE_256,
         _ => 0.0,
     }
 }
@@ -236,247 +246,14 @@ fn shrink(sized: &mut [SizedRequest], id: u64) -> bool {
     true
 }
 
-struct Shelf {
-    x: u32,
-    y: u32,
-    height: u32,
-}
+#[path = "shadow_atlas_pack.rs"]
+mod pack;
 
 fn pack(side: u32, sized: &[SizedRequest]) -> Result<Vec<(u64, u8, AtlasRect)>, u64> {
-    let mut shelf = Shelf {
-        x: 0,
-        y: 0,
-        height: 0,
-    };
-    let mut out = Vec::new();
-    for light in sized {
-        let mut placed = Vec::with_capacity(light.tiles as usize);
-        let mut cursor = shelf;
-        for face in 0..light.tiles {
-            if !place_one(side, light.size, &mut cursor, &mut placed, light.id, face) {
-                return Err(light.id);
-            }
-        }
-        shelf = cursor;
-        out.extend(placed);
-    }
-    Ok(out)
+    pack::pack_tiles(side, sized)
 }
 
-fn place_one(
-    side: u32,
-    size: u32,
-    shelf: &mut Shelf,
-    placed: &mut Vec<(u64, u8, AtlasRect)>,
-    id: u64,
-    face: u8,
-) -> bool {
-    if size > side {
-        return false;
-    }
-    if shelf.x + size > side {
-        shelf.x = 0;
-        shelf.y += shelf.height;
-        shelf.height = 0;
-    }
-    if shelf.y + size > side {
-        return false;
-    }
-    placed.push((
-        id,
-        face,
-        AtlasRect {
-            x: shelf.x,
-            y: shelf.y,
-            size,
-        },
-    ));
-    shelf.x += size;
-    shelf.height = shelf.height.max(size);
-    true
-}
-
-fn finish(
-    placed: Vec<(u64, u8, AtlasRect)>,
-    sized: &[SizedRequest],
-    memory: &AtlasMemory,
-) -> Vec<AtlasTile> {
-    placed
-        .into_iter()
-        .map(|(id, face, rect)| {
-            let stamp = sized
-                .iter()
-                .find(|item| item.id == id)
-                .map(|item| item.stamp)
-                .unwrap_or(0);
-            let redraw = needs_redraw(memory, id, face, rect, stamp);
-            AtlasTile {
-                id,
-                face,
-                rect,
-                redraw,
-            }
-        })
-        .collect()
-}
-
-fn needs_redraw(memory: &AtlasMemory, id: u64, face: u8, rect: AtlasRect, stamp: u64) -> bool {
-    if stamp == 0 {
-        return true;
-    }
-    let Some(previous) = memory.previous.iter().find(|item| item.id == id) else {
-        return true;
-    };
-    if previous.stamp != stamp {
-        return true;
-    }
-    previous
-        .rects
-        .get(face as usize)
-        .is_none_or(|old| *old != rect)
-}
-
-fn remember(tiles: &[AtlasTile], sized: &[SizedRequest]) -> Vec<Remembered> {
-    let mut out = Vec::new();
-    for light in sized {
-        let rects: Vec<AtlasRect> = tiles
-            .iter()
-            .filter(|tile| tile.id == light.id)
-            .map(|tile| tile.rect)
-            .collect();
-        if rects.is_empty() {
-            continue;
-        }
-        out.push(Remembered {
-            id: light.id,
-            size: light.size,
-            stamp: light.stamp,
-            rects,
-        });
-    }
-    out
-}
-
-/// Build one request per shadowed point or spot. Directional lights stay
-/// on the cascade or the legacy layer array.
-pub(super) fn requests_from_lights(
-    lights: &[LightDesc],
-    camera: [f32; 3],
-    viewport_height: u32,
-    caster_stamp: u64,
-) -> Vec<AtlasRequest> {
-    let mut requests = Vec::new();
-    for (index, light) in lights.iter().enumerate() {
-        if !light.shadow_cast().is_enabled() {
-            continue;
-        }
-        let Some((kind, position, range, pose)) = atlas_pose(light) else {
-            continue;
-        };
-        let (screen_radius_px, distance_m) =
-            project_influence(camera, position, range, viewport_height);
-        requests.push(AtlasRequest {
-            id: index as u64,
-            kind,
-            screen_radius_px,
-            distance_m,
-            intensity: light_intensity(light),
-            hero: false,
-            static_stamp: pose_stamp(&pose, caster_stamp),
-        });
-    }
-    requests
-}
-
-fn atlas_pose(light: &LightDesc) -> Option<(AtlasCaster, [f32; 3], f32, [f32; 6])> {
-    match light {
-        LightDesc::Point {
-            position, range, ..
-        } => {
-            let position = position.to_array();
-            Some((
-                AtlasCaster::Point,
-                position,
-                range.get(),
-                [position[0], position[1], position[2], 0.0, 0.0, 0.0],
-            ))
-        }
-        LightDesc::Spot {
-            position,
-            direction,
-            range,
-            ..
-        } => {
-            let position = position.to_array();
-            let axis = direction.as_array();
-            Some((
-                AtlasCaster::Spot,
-                position,
-                range.get(),
-                [
-                    position[0],
-                    position[1],
-                    position[2],
-                    axis[0],
-                    axis[1],
-                    axis[2],
-                ],
-            ))
-        }
-        LightDesc::Directional { .. } => None,
-    }
-}
-
-fn light_intensity(light: &LightDesc) -> f32 {
-    match light {
-        LightDesc::Point { intensity, .. } | LightDesc::Spot { intensity, .. } => *intensity,
-        LightDesc::Directional { .. } => 0.0,
-    }
-}
-
-fn project_influence(
-    camera: [f32; 3],
-    position: [f32; 3],
-    range: f32,
-    viewport_height: u32,
-) -> (f32, f32) {
-    let dx = position[0] - camera[0];
-    let dy = position[1] - camera[1];
-    let dz = position[2] - camera[2];
-    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-    let radius = range.max(0.0) / distance.max(DISTANCE_FLOOR_M) * viewport_height as f32 * 0.5;
-    (radius, distance)
-}
-
-fn pose_stamp(pose: &[f32; 6], caster_stamp: u64) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for value in pose {
-        hash ^= u64::from(value.to_bits());
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash ^= caster_stamp;
-    if hash == 0 { 1 } else { hash }
-}
-
-fn stats_of(tiles: &[AtlasTile], dropped: u32, side: u32) -> AtlasStats {
-    let mut lights = Vec::new();
-    for tile in tiles {
-        if !lights.contains(&tile.id) {
-            lights.push(tile.id);
-        }
-    }
-    AtlasStats {
-        assigned_lights: lights.len() as u32,
-        dropped_lights: dropped,
-        tiles: tiles.len() as u32,
-        used_texels: tiles
-            .iter()
-            .map(|tile| tile.rect.size * tile.rect.size)
-            .sum(),
-        capacity_texels: side.saturating_mul(side),
-        redrawn: tiles.iter().filter(|tile| tile.redraw).count() as u32,
-    }
-}
+pub(super) use pack::requests_from_lights;
 
 #[cfg(test)]
 mod tests {
