@@ -101,6 +101,63 @@ fn diag_solve(h: f32, r: f32) -> f32 {
     x
 }
 
+/// Scalar AVBD dual params uniform: `beta`, `eps`, `pen_min`, `pen_max`.
+pub struct DualParams;
+
+impl GpuStruct for DualParams {
+    /// The dual-params uniform is struct 2.
+    const ID: u32 = 2;
+    /// Four `f32` lanes.
+    const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_F32; 4];
+}
+
+/// Scalar dual update kernel. `duals`/`out_duals` are `(lambda, pen)` pairs;
+/// `violations` carries C; `active` writes `1.0` if `|C| >= eps`.
+// qual:api — wasm export declared by `#[gpu_entry]`.
+#[gpu_entry(compute(threads(64)))]
+pub fn cs_main_dual(
+    #[gpu(storage_buffer, group = 0, binding = 0)] duals: Storage<f32>,
+    #[gpu(storage_buffer, group = 0, binding = 1)] violations: Storage<f32>,
+    #[gpu(storage_buffer, group = 0, binding = 2)] out_duals: Storage<f32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 3)] active: Storage<f32, ReadWrite>,
+    #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
+    #[gpu(uniform, group = 0, binding = 5)] params: Uniform<DualParams>,
+) {
+    let index = global_invocation_lane::<0>();
+    if index >= count.field_u32::<0>() {
+        return;
+    }
+    let beta = params.field_f32::<0>();
+    let eps = params.field_f32::<1>();
+    let pen_min = params.field_f32::<2>();
+    let pen_max = params.field_f32::<3>();
+    let base = index * 2;
+    let lambda = duals.load(base);
+    let pen = duals.load(base + 1);
+    let violation = violations.load(index);
+    let abs_c = if violation < 0.0 {
+        -violation
+    } else {
+        violation
+    };
+    if abs_c < eps {
+        out_duals.store(base, lambda);
+        out_duals.store(base + 1, pen);
+        active.store(index, 0.0);
+    } else {
+        let mut next_pen = pen + beta * abs_c;
+        if next_pen < pen_min {
+            next_pen = pen_min;
+        }
+        if next_pen > pen_max {
+            next_pen = pen_max;
+        }
+        out_duals.store(base, lambda + pen * violation);
+        out_duals.store(base + 1, next_pen);
+        active.store(index, 1.0);
+    }
+}
+
 /// Rung-1 kernel: inertial Hessian diagonal plus diagonal LDL, one body per
 /// invocation.
 ///
@@ -156,6 +213,24 @@ const ROW_SIGN_WORD: u32 = ROW_WORD + 8;
 const DOF: usize = 6;
 /// Entries in the dense `6×6` system.
 const MATRIX_ELEMS: usize = DOF * DOF;
+/// Words per scalar row in the rung-3 flattened row buffer.
+const ROW_WORDS: u32 = 12;
+/// Word of `row.pen` inside a scalar row.
+const ROW_PEN_OFFSET: u32 = 3;
+/// Word of `row.lever.x` inside a scalar row.
+const ROW_LEVER_OFFSET: u32 = 4;
+/// Word of `row.force` inside a scalar row.
+const ROW_FORCE_OFFSET: u32 = 7;
+/// Word of `row.sign` inside a scalar row.
+const ROW_SIGN_OFFSET: u32 = 8;
+/// Word carrying pure-angular kind in scalar-row padding.
+const ROW_KIND_OFFSET: u32 = 9;
+/// Words per rung-3 system record: mass (4) + body state (8) + row range (4).
+const MULTI_SYSTEM_WORDS: u32 = 16;
+/// Word of `row_start` inside a rung-3 system record.
+const ROW_START_WORD: u32 = 12;
+/// Word of `row_count` inside a rung-3 system record.
+const ROW_COUNT_WORD: u32 = 13;
 
 /// `h[row * DOF + col]`, the dense row-major accessor both sides spell.
 #[inline(always)]
@@ -197,6 +272,34 @@ fn stamp(
         }
         b[x as usize] += force * na[x as usize];
         b[(3 + x) as usize] += force * ta[x as usize];
+        x += 1;
+    }
+}
+
+/// Pure angular row: no linear term; `h = outer(axis, axis)`, rhs adds `f*axis`.
+#[inline(always)]
+fn stamp_angular(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    axis: [f32; 3],
+    pen: f32,
+    force: f32,
+) {
+    let mut x = 0u32;
+    while x < 3 {
+        let mut y = 0u32;
+        while y < 3 {
+            let i = 3 + x;
+            let j = 3 + y;
+            put(
+                h,
+                i,
+                j,
+                at(h, i, j) + pen * axis[x as usize] * axis[y as usize],
+            );
+            y += 1;
+        }
+        b[(3 + x) as usize] += force * axis[x as usize];
         x += 1;
     }
 }
@@ -276,6 +379,98 @@ fn solve(h: &[f32; MATRIX_ELEMS], b: &[f32; DOF], out: &mut [f32; DOF]) -> f32 {
         r += 1;
     }
     ok
+}
+
+/// Rung-3 kernel: inertial Hessian, any number of stamped rows per body and a
+/// dense `6×6` LDL per body, one invocation per staged system.
+///
+/// `systems` carries mass + base residual + `row_start`/`row_count`; `rows`
+/// carries all scalar constraint rows flattened in body order. The flag buffer
+/// mirrors `cs_main_row`: `1.0` solved, `0.0` breakdown with a zeroed delta.
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_multi")]`.
+#[gpu_entry(compute(threads(64)))]
+pub fn cs_main_multi(
+    #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
+    #[gpu(storage_buffer, group = 0, binding = 1)] rows: Storage<f32>,
+    #[gpu(storage_buffer, group = 0, binding = 2)] delta: Storage<f32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 3)] ok_flags: Storage<f32, ReadWrite>,
+    #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
+    #[gpu(uniform, group = 0, binding = 5)] dt_uniform: Uniform<Timestep>,
+) {
+    let index = global_invocation_lane::<0>();
+    if index >= count.field_u32::<0>() {
+        return;
+    }
+    let base = index * MULTI_SYSTEM_WORDS;
+    let dt = dt_uniform.field_f32::<0>();
+    let linear = hessian_lin(systems.load(base + INV_MASS_WORD), dt);
+    let mut h = [0.0f32; MATRIX_ELEMS];
+    put(&mut h, 0, 0, linear);
+    put(&mut h, 1, 1, linear);
+    put(&mut h, 2, 2, linear);
+    put(&mut h, 3, 3, hessian_ang(systems.load(base), dt));
+    put(&mut h, 4, 4, hessian_ang(systems.load(base + 1), dt));
+    put(&mut h, 5, 5, hessian_ang(systems.load(base + 2), dt));
+    let mut b = [0.0f32; DOF];
+    b[0] = systems.load(base + STATE_WORD);
+    b[1] = systems.load(base + STATE_WORD + 1);
+    b[2] = systems.load(base + STATE_WORD + 2);
+    b[3] = systems.load(base + STATE_WORD + ANGULAR_WORD);
+    b[4] = systems.load(base + STATE_WORD + ANGULAR_WORD + 1);
+    b[5] = systems.load(base + STATE_WORD + ANGULAR_WORD + 2);
+    let row_start = systems.load(base + ROW_START_WORD) as u32;
+    let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
+    let mut row_index = 0u32;
+    while row_index < row_count {
+        let row_base = (row_start + row_index) * ROW_WORDS;
+        let sign = rows.load(row_base + ROW_SIGN_OFFSET);
+        let na = [
+            rows.load(row_base) * sign,
+            rows.load(row_base + 1) * sign,
+            rows.load(row_base + 2) * sign,
+        ];
+        let lever = [
+            rows.load(row_base + ROW_LEVER_OFFSET),
+            rows.load(row_base + ROW_LEVER_OFFSET + 1),
+            rows.load(row_base + ROW_LEVER_OFFSET + 2),
+        ];
+        let ta = [
+            lever[1] * na[2] - lever[2] * na[1],
+            lever[2] * na[0] - lever[0] * na[2],
+            lever[0] * na[1] - lever[1] * na[0],
+        ];
+        let pen = rows.load(row_base + ROW_PEN_OFFSET);
+        let force = rows.load(row_base + ROW_FORCE_OFFSET);
+        let kind = rows.load(row_base + ROW_KIND_OFFSET);
+        if kind > 0.5 {
+            stamp_angular(&mut h, &mut b, na, pen, force);
+        } else {
+            stamp(&mut h, &mut b, na, ta, pen, force);
+        }
+        row_index += 1;
+    }
+    let mut x = [0.0f32; DOF];
+    let ok = solve(&h, &b, &mut x);
+    let state = index * STATE_WORDS;
+    if ok > 0.5 {
+        delta.store(state, x[0]);
+        delta.store(state + 1, x[1]);
+        delta.store(state + 2, x[2]);
+        delta.store(state + ANGULAR_WORD, x[3]);
+        delta.store(state + ANGULAR_WORD + 1, x[4]);
+        delta.store(state + ANGULAR_WORD + 2, x[5]);
+        ok_flags.store(index, 1.0);
+    }
+    if ok <= 0.5 {
+        delta.store(state, 0.0);
+        delta.store(state + 1, 0.0);
+        delta.store(state + 2, 0.0);
+        delta.store(state + ANGULAR_WORD, 0.0);
+        delta.store(state + ANGULAR_WORD + 1, 0.0);
+        delta.store(state + ANGULAR_WORD + 2, 0.0);
+        ok_flags.store(index, 0.0);
+    }
 }
 
 /// Rung-2 kernel: inertial Hessian, one stamped contact row and a dense

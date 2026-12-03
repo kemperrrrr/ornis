@@ -10,12 +10,14 @@ use ornis_physics::engine::{
     Manifold, ManifoldPoint, ManifoldState, PhysicsEngine, SequentialImpulseEngine,
 };
 use ornis_physics::gpu::{
-    AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
-    GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdMass, GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem,
-    GpuBatch, GpuBodyState, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, WgpuAvbdSolver,
-    avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_row_wgsl,
-    avbd_stage_contact_solve, avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl,
-    pack_single_point_batches, solve_params_bool,
+    AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport,
+    GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
+    GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdRow,
+    GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuSequentialImpulse, LaneInput,
+    SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
+    avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
+    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu,
+    avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
 };
 use std::sync::Arc;
 
@@ -1226,4 +1228,134 @@ fn avbd_diag_solve_device_round_trip() {
         &[0.0; 8],
         "the static body's record solves to zero"
     );
+}
+
+/// Rung-3 multi-row layout + CPU reference. The device record is 64 bytes:
+/// 16-byte mass + 32-byte state + two f32 row-range lanes + two pads.
+#[test]
+fn avbd_multi_row_layout_and_cpu_reference_match_kernel_inputs() {
+    let mass = GpuAvbdMass {
+        inertia: [1.0, 1.0, 1.0],
+        inv_mass: 1.0,
+    };
+    let rows = [
+        GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
+        GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
+    ];
+    let systems = [GpuAvbdMultiSystem::new(mass, [0.0; 6], 0, 2)];
+    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 64);
+    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 64);
+    assert_eq!(GPU_AVBD_ROW_STRIDE, 48);
+    assert_eq!(AVBD_MULTI_ENTRY, "cs_main_multi");
+    assert!(avbd_multi_wgsl().contains("@compute @workgroup_size(64, 1, 1)"));
+    let module = naga::front::wgsl::parse_str(&avbd_multi_wgsl())
+        .unwrap_or_else(|e| panic!("multi WGSL must parse: {e}"));
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("multi WGSL must validate: {e}"));
+    let out = avbd_stage_multi_solve(&systems, &rows, 1.0 / 60.0).expect("row range valid");
+    assert_eq!(out.len(), 1);
+    assert!(out[0].1, "two-row dynamic system solves");
+    assert!(out[0].0.iter().any(|v| *v != 0.0));
+    assert!(avbd_stage_multi_solve(&systems, &rows[..1], 1.0 / 60.0).is_none());
+}
+
+/// Rung-3 device round trip: `cs_main_multi` agrees with CPU multi-row staging.
+#[test]
+fn avbd_multi_solve_device_round_trip() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_solve_device_round_trip: no wgpu adapter — skipped");
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
+    let static_body = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0);
+    let masses = GpuAvbdStub::new(8).mass_roster(&[dynamic, static_body]);
+    let rows = vec![
+        GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
+        GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
+    ];
+    let systems = vec![
+        GpuAvbdMultiSystem::new(masses[0], [360.0, -720.0, 180.0, 90.0, -45.0, 720.0], 0, 2),
+        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 2, 0),
+    ];
+    let expected = avbd_stage_multi_solve(&systems, &rows, dt).expect("row ranges valid");
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    assert!(solver.runs_on_device());
+    solver.upload(&systems, &rows);
+    solver.solve(2, dt);
+    let (deltas, oks) = solver.try_download().expect("multi download must map");
+    assert!(oks[0] > 0.5, "dynamic two-row system must solve on device");
+    assert!(oks[1] < 0.5, "static system must break down on device");
+    let got = deltas[0].to_residual();
+    for (i, (&g, &e)) in got.iter().zip(expected[0].0.iter()).enumerate() {
+        let tol = 1e-3 + 1e-4 * e.abs().max(g.abs());
+        assert!(
+            (g - e).abs() <= tol,
+            "member {i}: device {g} vs CPU {e} (tol {tol})"
+        );
+    }
+    assert_eq!(deltas[1].to_residual(), [0.0; 6]);
+}
+
+/// Inertial-only host staging mirrors `solve_body` before row stamping.
+#[test]
+fn avbd_inertial_multi_systems_match_inertial_block() {
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0));
+    let systems = engine.gpu_avbd_inertial_systems(1.0 / 60.0);
+    assert_eq!(systems.len(), 1);
+    assert_eq!(systems[0].row_count, 0.0);
+    assert_eq!(systems[0].row_start, 0.0);
+    assert!((systems[0].mass.inv_mass - 0.5).abs() < 1e-6);
+    assert_eq!(
+        systems[0].mass.inertia,
+        engine
+            .get_body(BodyHandle::from_raw(0))
+            .unwrap()
+            .inertia
+            .to_array()
+    );
+    assert!(engine.gpu_avbd_inertial_systems(0.0).is_empty());
+}
+
+/// Scalar dual update runs on device and matches CPU reference.
+#[test]
+fn avbd_dual_device_round_trip() {
+    let Some((device, queue)) = create_test_device() else {
+        return;
+    };
+    let duals = [
+        GpuAvbdDual {
+            lambda: 1.0,
+            pen: 2.0,
+        },
+        GpuAvbdDual {
+            lambda: -1.0,
+            pen: 3.0,
+        },
+    ];
+    let violations = [0.5f32, 0.0];
+    let params = [100.0f32, 1e-7, 1.0, 1.0e10];
+    let expected0 = avbd_dual_update_scalar(
+        duals[0],
+        violations[0],
+        params[0],
+        params[1],
+        params[2],
+        params[3],
+    );
+    let solver = WgpuAvbdDualSolver::new(device, queue, 8);
+    solver.upload(&duals, &violations);
+    solver.solve(2, params);
+    let (out, active) = solver.try_download().expect("dual download");
+    assert!((out[0].lambda - expected0.dual.lambda).abs() < 1e-4);
+    assert!((out[0].pen - expected0.dual.pen).abs() < 1e-4);
+    assert!(active[0] > 0.5);
+    assert_eq!(out[1], duals[1]);
+    assert!(active[1] < 0.5);
 }
