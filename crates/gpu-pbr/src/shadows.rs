@@ -198,8 +198,9 @@ pub fn spot_shadow<const STB: u32, const SSB: u32, const LIGHTS_B: u32>(
     shadow_tex.sample_compare(shadow_sampler, u, v, layer, (z / w) - SHADOW_REF_BIAS)
 }
 
-/// Gutter width in texels. Matches `ATLAS_GUTTER` in the packer.
-const ATLAS_GUTTER_TEXELS: f32 = 2.0;
+/// Gutter width in texels. The packer's `ATLAS_GUTTER` must stay equal;
+/// `ornis-render` asserts that.
+pub const ATLAS_GUTTER_TEXELS: f32 = 2.0;
 
 /// Clamp a local tile coordinate onto the centre of the edge texel.
 ///
@@ -242,7 +243,12 @@ pub fn shadow_lane<const LANE: usize, const LIGHTS_B: u32>(
 /// A cube face stores a linear depth along the major axis, so the reference
 /// depth is reconstructed from the light range rather than from a projection.
 /// A positive atlas tile side samples layer 0 of the 2D atlas instead: the
-/// six faces sit in one row starting at `(kind.y, kind.z)`.
+/// six faces sit in one row starting at `(kind.y, kind.z)`, in the order
+/// +X −X +Y −Y +Z −Z. Those neighbours in the row are not neighbours on
+/// the cube, and the sample is clamped to the edge texel, so the shadow
+/// is not continuous across a cube edge. The seam is about one texel.
+/// That is short of the #161 acceptance line; the legacy cube sampler is
+/// the path that filters across the edge.
 // qual:allow(srp, max_parameters=6) reason: "the cube pool and the atlas are two bindings the same lookup chooses between"
 #[inline(always)]
 pub fn point_shadow<const SCB: u32, const STB: u32, const SSB: u32, const LIGHTS_B: u32>(

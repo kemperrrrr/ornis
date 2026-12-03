@@ -201,19 +201,36 @@ pub(super) fn stats_of(tiles: &[AtlasTile], dropped: u32, side: u32) -> AtlasSta
     }
 }
 
-/// Build one request per shadowed light the atlas owns.
+/// Build one request per shadowed light the atlas owns and a shader can sample.
 ///
-/// A directional that owns the cascade stays on the cascade. A directional
-/// without CSM is packed here. Stamps stay zero: the cache is opt-in, and
-/// the caller writes the view-projection hash when it is on.
+/// `window` is `(head, tail_slots)`: the uniform window, and how many
+/// point/spot lights past it have a cluster record. `None` means clustering
+/// is off and the tail is not sampled. A directional that owns the cascade stays
+/// on the cascade. A directional without CSM, inside the window, is packed
+/// here. Stamps stay zero: the cache is opt-in, and the caller writes the
+/// view-projection hash when it is on.
 pub(crate) fn requests_from_lights(
     lights: &[LightDesc],
     camera: [f32; 3],
     viewport_height: u32,
     csm_owner: Option<usize>,
+    window: (usize, Option<usize>),
 ) -> Vec<AtlasRequest> {
+    let (head, tail_slots) = window;
     let mut requests = Vec::new();
+    let mut tail_used = 0usize;
     for (index, light) in lights.iter().enumerate() {
+        let in_window = index < head;
+        let in_tail = !in_window
+            && tail_slots.is_some_and(|slots| {
+                !matches!(light, LightDesc::Directional { .. }) && tail_used < slots
+            });
+        if in_tail {
+            tail_used += 1;
+        }
+        if !in_window && !in_tail {
+            continue;
+        }
         if !light.shadow_cast().is_enabled() || csm_owner == Some(index) {
             continue;
         }

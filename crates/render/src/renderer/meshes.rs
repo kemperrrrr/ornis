@@ -386,7 +386,7 @@ impl Renderer3D {
             .min(POINT_SHADOW_CUBES as u32)
             * u32::from(
                 !self
-                    .atlas_enabled
+                    .atlas_latched
                     .load(std::sync::atomic::Ordering::Relaxed),
             );
         let cascades = self

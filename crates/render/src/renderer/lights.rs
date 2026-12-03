@@ -48,7 +48,8 @@ pub struct LightUploadStats {
     /// Shadow requests (`shadow: ShadowCast::Enabled`) that received no map slot: 2D
     /// layers ([`SHADOW_LAYERS`]) for directional/spot lights and cube
     /// slots ([`POINT_SHADOW_CUBES`]) for point lights, including requests
-    /// on dropped excess lights. These lights render unshadowed.
+    /// on dropped excess lights. While the atlas is on, lights that did
+    /// not fit the atlas are included too. These lights render unshadowed.
     pub dropped_shadows: u32,
 }
 
@@ -918,8 +919,9 @@ impl Renderer3D {
             self.csm_count
                 .store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        self.latch_shadow_atlas();
         if self
-            .atlas_enabled
+            .atlas_latched
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             self.install_atlas(queue, lights, &mut built, fit, csm_owner);
@@ -940,6 +942,41 @@ impl Renderer3D {
         built.stats
     }
 
+    /// Requests for lights a shader can sample, with the cache stamp filled in.
+    fn atlas_requests(
+        &self,
+        lights: &[LightDesc],
+        fit: Option<([f32; 3], f32)>,
+        csm_owner: Option<usize>,
+    ) -> Vec<shadow_atlas::AtlasRequest> {
+        let camera = read_lock(&self.camera_cpu).camera_pos;
+        let head = lights.len().min(MAX_LIGHTS);
+        let tail = self
+            .clustered_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some((MAX_CLUSTERED_LIGHTS as usize).saturating_sub(head));
+        let mut requests = shadow_atlas::requests_from_lights(
+            lights,
+            [camera[0], camera[1], camera[2]],
+            self.height,
+            csm_owner,
+            (head, tail),
+        );
+        let caster = self
+            .shadow_caster_stamp
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // A zero caster stamp means the caller is not tracking movers.
+        // Caching on the view-projection alone would freeze those casters.
+        if self
+            .atlas_cache_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && caster != 0
+        {
+            stamp_cached_requests(lights, &mut requests, fit, caster);
+        }
+        requests
+    }
+
     /// Pack point, spot and non-cascaded directional shadows into the atlas
     /// and stamp each light record with its tile so the shader can sample it.
     fn install_atlas(
@@ -950,33 +987,22 @@ impl Renderer3D {
         fit: Option<([f32; 3], f32)>,
         csm_owner: Option<usize>,
     ) {
-        let camera = read_lock(&self.camera_cpu).camera_pos;
-        let mut requests = shadow_atlas::requests_from_lights(
-            lights,
-            [camera[0], camera[1], camera[2]],
-            self.height,
-            csm_owner,
-        );
-        if self
-            .atlas_cache_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            stamp_cached_requests(
-                lights,
-                &mut requests,
-                fit,
-                self.shadow_caster_stamp
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            );
-        }
-        let mut memory = write_lock(&self.atlas_memory);
+        let requests = self.atlas_requests(lights, fit, csm_owner);
+        // Plan against the last pass that ran. The result waits in
+        // `atlas_pending` until that pass commits it, so a second
+        // `set_lights` before the draw still asks for a redraw.
+        let mut planned = read_lock(&self.atlas_memory).clone();
         let (tiles, stats) = shadow_atlas::plan_atlas_limited(
             &requests,
             self.atlas_side,
-            &mut memory,
+            &mut planned,
             shadow_atlas::MAX_ATLAS_DRAWS as u32,
         );
-        drop(memory);
+        *write_lock(&self.atlas_pending) = Some(planned);
+        built.stats.dropped_shadows = built
+            .stats
+            .dropped_shadows
+            .saturating_add(stats.dropped_lights);
         *write_lock(&self.atlas_stats) = stats;
         let side = self.atlas_side as f32;
         for (index, light) in lights.iter().take(MAX_LIGHTS).enumerate() {
@@ -1043,7 +1069,7 @@ impl Renderer3D {
             (Vec::new(), 0)
         };
         if self
-            .atlas_enabled
+            .atlas_latched
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             paint_cluster_records(
@@ -1096,7 +1122,7 @@ impl Renderer3D {
             );
         }
         let cubes = if self
-            .atlas_enabled
+            .atlas_latched
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             0
@@ -1138,13 +1164,28 @@ impl Renderer3D {
 
     /// Opt into the budgeted point/spot shadow atlas (#161).
     ///
-    /// Takes effect at the next [`set_lights`](Self::set_lights). Off (the
+    /// Takes effect at the next [`set_lights`](Self::set_lights), which
+    /// latches the flag for the shadow passes and the sample binding.
+    /// A render between this call and `set_lights` keeps the previous
+    /// mode, so light records and the texture stay paired. Off (the
     /// default) keeps every shadow in the legacy layer array and cube pool.
     pub fn set_shadow_atlas(&self, enabled: bool) {
-        let was_on = self
+        self.atlas_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Copy the requested atlas flag into the mode render uses.
+    ///
+    /// The falling edge drops the plan here, not in [`set_shadow_atlas`](Self::set_shadow_atlas),
+    /// so a frame that has not uploaded lights yet still matches its records.
+    fn latch_shadow_atlas(&self) {
+        let requested = self
             .atlas_enabled
-            .swap(enabled, std::sync::atomic::Ordering::Relaxed);
-        if was_on && !enabled {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let was_on = self
+            .atlas_latched
+            .swap(requested, std::sync::atomic::Ordering::Relaxed);
+        if was_on && !requested {
             self.forget_atlas_plan();
         }
     }
@@ -1156,6 +1197,7 @@ impl Renderer3D {
     /// previous session.
     fn forget_atlas_plan(&self) {
         *write_lock(&self.atlas_memory) = shadow_atlas::AtlasMemory::default();
+        *write_lock(&self.atlas_pending) = None;
         self.atlas_initialized
             .store(false, std::sync::atomic::Ordering::Relaxed);
         *write_lock(&self.atlas_draws) = Vec::new();
@@ -1164,9 +1206,11 @@ impl Renderer3D {
 
     /// Skip atlas tiles whose view-projection and caster stamp did not change.
     ///
-    /// Off by default. Every tile is redrawn, including moving and skinned
-    /// casters the caller never stamps. Turn this on only when those stamps
-    /// are kept current.
+    /// Off by default, so every tile is redrawn. On, a tile is skipped only
+    /// when [`set_shadow_caster_stamp`](Self::set_shadow_caster_stamp) is
+    /// non-zero and that stamp plus the view-projection still match the
+    /// last pass. A zero stamp keeps redrawing, including moving and
+    /// skinned casters.
     pub fn set_shadow_atlas_cache(&self, enabled: bool) {
         self.atlas_cache_enabled
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -1188,8 +1232,8 @@ impl Renderer3D {
 
     /// Extra stamp mixed into the atlas cache. Change it when a caster moves.
     ///
-    /// The cache itself stays off until [`set_shadow_atlas_cache`](Self::set_shadow_atlas_cache),
-    /// so a stale stamp cannot freeze a tile.
+    /// The cache ignores a zero stamp and redraws every tile, so moving
+    /// casters stay current until the caller publishes a real stamp.
     // qual:api — public render API; in-tree callers are the atlas GPU tests.
     pub fn set_shadow_caster_stamp(&self, stamp: u64) {
         self.shadow_caster_stamp

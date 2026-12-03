@@ -395,7 +395,9 @@ fn shadowed_point_darkens_occluded_receiver_in_all_techniques() {
 const FACE_CLEAR_DEPTH: f32 = 0.999;
 
 /// One point light writes all six cube faces into one atlas row, and
-/// each face records the sphere that sits on its axis.
+/// each face records the sphere that sits on its axis. The row order is
+/// not the cube's neighbourhood, so this does not claim the shadow is
+/// continuous across an edge; that seam is about one texel (#161).
 #[test]
 // qual:allow(dry, fragment) reason: "one scene: a point light, six spheres, one depth check per face"
 fn point_light_occludes_all_six_atlas_faces() {

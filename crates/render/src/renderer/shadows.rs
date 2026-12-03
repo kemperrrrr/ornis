@@ -900,7 +900,7 @@ impl Renderer3D {
             .load(std::sync::atomic::Ordering::Relaxed)
             .min(CSM_CASCADES as u32);
         let atlas = self
-            .atlas_enabled
+            .atlas_latched
             .load(std::sync::atomic::Ordering::Relaxed);
         self.sync_shadow_sample(device);
         if count == 0 && cubes == 0 && cascades == 0 && !atlas {
@@ -1161,7 +1161,10 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     /// The first frame clears the attachment, because it has never been
     /// stored. Later frames leave cached tiles alone and reset only the
     /// rects whose stamp changed: a pass clear would wipe those too, and
-    /// `Depth32Float` rejects a partial copy.
+    /// `Depth32Float` rejects a partial copy. Each tile is its own pass
+    /// with load and store of the whole 4096² image, up to
+    /// [`shadow_atlas::MAX_ATLAS_DRAWS`] passes. That cost on a tile-based
+    /// GPU is #162; the atlas stays off unless the caller opts in.
     fn render_atlas_draws(
         &self,
         device: &wgpu::Device,
@@ -1170,6 +1173,7 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
     ) {
+        self.commit_atlas_plan();
         let draws = read_lock(&self.atlas_draws);
         if draws.is_empty() {
             return;
@@ -1257,9 +1261,17 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
     /// Allocate the atlas on the first enable, and rebuild the forward
     /// shadow binding only when that flag changes.
+    /// Store the plan from the latest `set_lights` now that a pass is running.
+    fn commit_atlas_plan(&self) {
+        let planned = write_lock(&self.atlas_pending).take();
+        if let Some(plan) = planned {
+            *write_lock(&self.atlas_memory) = plan;
+        }
+    }
+
     fn sync_shadow_sample(&self, device: &wgpu::Device) {
         let atlas = self
-            .atlas_enabled
+            .atlas_latched
             .load(std::sync::atomic::Ordering::Relaxed);
         if atlas {
             self.ensure_atlas_images(device);
@@ -1303,7 +1315,7 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
 
     pub(super) fn shadow_sample_view(&self) -> &wgpu::TextureView {
         if self
-            .atlas_enabled
+            .atlas_latched
             .load(std::sync::atomic::Ordering::Relaxed)
             && let Some(images) = self.atlas_images.get()
         {

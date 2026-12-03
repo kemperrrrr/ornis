@@ -24,6 +24,7 @@ fn unchanged_spot_tile_keeps_its_depth() {
     let renderer = crate::renderer::Renderer3D::new(&device, &surface, 1);
     renderer.set_shadow_atlas(true);
     renderer.set_shadow_atlas_cache(true);
+    renderer.set_shadow_caster_stamp(1);
     let mesh = crate::mesh::create_sphere(&device, 1.0, 16, 12);
     renderer.upload_instances(
         &device,
@@ -45,6 +46,41 @@ fn unchanged_spot_tile_keeps_its_depth() {
     submit_shadows(&device, &queue, &renderer, &mesh);
     let second = renderer.atlas_tile_depth_for_tests(&device, &queue, 0);
     assert!(second < OCCLUDED_DEPTH, "cached tile was cleared: {second}");
+}
+
+/// Two uploads before any pass must both ask for a redraw. Committing the
+/// cache at `set_lights` would mark the tile done while it is still clear.
+#[test]
+fn two_uploads_before_the_pass_still_redraw() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("atlas cache skipped: no GPU adapter");
+        return;
+    };
+    let (_, _, surface) = probe_color_target(&device, "atlas cache twice", FRAME, FRAME);
+    let renderer = crate::renderer::Renderer3D::new(&device, &surface, 1);
+    renderer.set_shadow_atlas(true);
+    renderer.set_shadow_atlas_cache(true);
+    renderer.set_shadow_caster_stamp(1);
+    let mesh = crate::mesh::create_sphere(&device, 1.0, 16, 12);
+    renderer.upload_instances(
+        &device,
+        &queue,
+        &[crate::renderer::InstanceData {
+            model_matrix: glam::Mat4::IDENTITY,
+            normal_matrix: glam::Mat4::IDENTITY,
+            material_index: crate::renderer::MaterialIdx::from_raw(0),
+        }],
+    );
+    let lights = [downward_spot()];
+    renderer.set_lights(&queue, [0.0, 0.0, 0.0], &lights);
+    renderer.set_lights(&queue, [0.0, 0.0, 0.0], &lights);
+    assert!(renderer.shadow_atlas_stats().redrawn > 0);
+    submit_shadows(&device, &queue, &renderer, &mesh);
+    let depth = renderer.atlas_tile_depth_for_tests(&device, &queue, 0);
+    assert!(
+        depth < OCCLUDED_DEPTH,
+        "uncommitted tile stayed clear: {depth}"
+    );
 }
 
 /// The atlas sample of one point light darkens the receiver, and that

@@ -6,8 +6,11 @@
 //! hero flag — and kept across frames until the score leaves a band around
 //! the size boundary, so a light sitting on the boundary does not flicker.
 //! A tile is redrawn every frame unless the caller opts into the static
-//! cache. With the cache on, a tile whose shadow matrix and caster stamp
-//! are unchanged is left as it was.
+//! cache and supplies a non-zero caster stamp. With both, a tile whose
+//! shadow matrix and caster stamp are unchanged is left as it was.
+//! Point faces share a row but are not neighbours on the cube, so the
+//! atlas sample is not continuous across a cube edge (#161): the seam is
+//! about one texel, where the legacy cube sampler would filter across.
 
 use super::shadows::CUBE_FACE_COUNT;
 
@@ -525,5 +528,42 @@ mod tests {
         assert_eq!(tiles.len(), 1);
         assert_eq!(stats.assigned_lights, 1);
         assert_eq!(stats.dropped_lights, 1);
+    }
+
+    #[test]
+    fn gutters_match() {
+        let mut memory = AtlasMemory::default();
+        let _ = plan_atlas(&[], ATLAS_MIN_TILE, &mut memory);
+        assert_eq!(ATLAS_GUTTER as f32, ornis_gpu_pbr::ATLAS_GUTTER_TEXELS);
+    }
+
+    #[test]
+    fn a_light_outside_the_sampled_window_is_not_requested() {
+        use ornis_assets::scene::{LightDesc, ShadowCast};
+        use ornis_core::units::{Degrees, Meters, UnitVec3};
+        /// Uniform window the renderer publishes.
+        const WINDOW: usize = 8;
+        /// Spots past that window in this fixture.
+        const TAIL: usize = 2;
+        let spot = LightDesc::Spot {
+            position: glam::Vec3::new(0.0, 4.0, 0.0),
+            direction: UnitVec3::normalize(glam::Vec3::new(0.0, -1.0, 0.0)).expect("axis"),
+            intensity: 10.0,
+            color: [1.0, 1.0, 1.0],
+            range: Meters::new(20.0),
+            inner_angle: Degrees::new(20.0),
+            outer_angle: Degrees::new(30.0),
+            shadow: ShadowCast::Enabled,
+        };
+        let lights = vec![spot; WINDOW + TAIL];
+        let camera = [0.0, 0.0, 0.0];
+        /// Viewport height used only to build a screen radius.
+        const VIEW_PX: u32 = 720;
+        let closed = super::requests_from_lights(&lights, camera, VIEW_PX, None, (WINDOW, None));
+        assert_eq!(closed.len(), WINDOW);
+        assert!(closed.iter().all(|request| request.id < WINDOW as u64));
+        let one = super::requests_from_lights(&lights, camera, VIEW_PX, None, (WINDOW, Some(1)));
+        assert!(one.iter().any(|request| request.id == WINDOW as u64));
+        assert!(one.iter().all(|request| request.id <= WINDOW as u64));
     }
 }

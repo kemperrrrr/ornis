@@ -72,6 +72,7 @@ pub use crate::lights::SPOT_KIND_EDGE;
 pub use crate::lights::light_base;
 pub use crate::lights::shaded_radiance;
 pub use crate::material::Material;
+pub use crate::shadows::ATLAS_GUTTER_TEXELS;
 pub use crate::shadows::csm_visibility;
 pub use crate::shadows::point_shadow;
 pub use crate::shadows::spot_shadow;

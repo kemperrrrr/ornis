@@ -569,19 +569,27 @@ pub struct Renderer3D {
     /// mirror NDC y — see [`point_cube_face_vp`] — so winding flips).
     shadow_cube_pipeline: wgpu::RenderPipeline,
     point_shadow_count: std::sync::atomic::AtomicU32,
-    /// Opt-in budgeted atlas for point and spot shadows (#161). Off
-    /// (the default) leaves the legacy layer array and cube pool in
-    /// charge, so frames stay bit-identical.
+    /// Requested atlas mode. Applied by the next [`set_lights`](Self::set_lights),
+    /// which copies it into [`Self::atlas_latched`]. Off (the default)
+    /// leaves the legacy layer array and cube pool in charge.
     atlas_enabled: std::sync::atomic::AtomicBool,
+    /// Atlas mode published by the last `set_lights`. Render and the
+    /// shadow binding follow this, not [`Self::atlas_enabled`], so a flag
+    /// change cannot sample the previous light records from the other texture.
+    atlas_latched: std::sync::atomic::AtomicBool,
     /// Skip unchanged tiles. Off by default, so moving casters keep updating.
     atlas_cache_enabled: std::sync::atomic::AtomicBool,
     /// Whether the forward bind group currently samples the atlas.
     atlas_bound: std::sync::atomic::AtomicBool,
     /// Side of the atlas this device can hold, capped at 4096.
     atlas_side: u32,
-    /// Sizes and stamps from the previous plan, for hysteresis and the
-    /// static-tile cache.
+    /// Sizes and stamps from the last atlas pass that actually ran.
+    /// `set_lights` plans against this and stores the result in
+    /// [`Self::atlas_pending`]; the pass commits it.
     atlas_memory: std::sync::RwLock<shadow_atlas::AtlasMemory>,
+    /// Plan from the latest `set_lights`, waiting for the atlas pass.
+    /// Absent until that call, and taken when the pass commits it.
+    atlas_pending: std::sync::RwLock<Option<shadow_atlas::AtlasMemory>>,
     /// Fill report of the last plan. Zero while the atlas is off.
     atlas_stats: std::sync::RwLock<shadow_atlas::AtlasStats>,
     /// Depth atlas, created on the first [`set_shadow_atlas`](Self::set_shadow_atlas)
