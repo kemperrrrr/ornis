@@ -264,6 +264,50 @@ pub(super) struct LlvmFunc {
     pub(super) globals: Vec<GlobalConst>,
 }
 
+impl LlvmFunc {
+    /// A hash of the definition that survives a rebuild's crate hashes.
+    ///
+    /// Two symbols can normalize to one WGSL name when they differ only in a
+    /// disambiguator: two versions of a crate, or two monomorphizations of one
+    /// generic in the legacy scheme. The body, not the symbol, is the stable
+    /// difference. The hash walks the parsed definition itself: `Debug` output
+    /// is a formatting detail of `std`, and a toolchain that changed it would
+    /// silently renumber every collision suffix and with it the emitted
+    /// artifacts. Call targets are normalised before they are folded in, so a
+    /// callee's environment hash cannot leak back into the result. Name
+    /// collisions on top of equal bodies are resolved by the caller with an
+    /// ordinal.
+    pub(crate) fn stable_fingerprint(&self) -> u64 {
+        let mut hash = crate::render::FNV_OFFSET_BASIS;
+        hash = crate::render::fnv_hash_str(hash, crate::render::ty_tag(self.ret_ty));
+        for (ty, name) in &self.params {
+            hash = crate::render::fnv_hash_str(hash, crate::render::ty_tag(*ty));
+            hash = crate::render::fnv_hash_str(hash, name);
+        }
+        hash = crate::render::fnv_hash_u32(hash, self.blocks.len() as u32);
+        for block in &self.blocks {
+            hash = crate::render::fnv_hash_str(hash, &block.label);
+            hash = crate::render::fnv_hash_u32(hash, block.instrs.len() as u32);
+            for instr in &block.instrs {
+                // `Operand::Symbol` and `Call` callees carry the callee's
+                // environment hash; `normalized_render` replaces it so two
+                // builds of one crate fingerprint the same.
+                hash = crate::render::fnv_hash_str(hash, &crate::render::normalized_render(instr));
+            }
+            hash = crate::render::fnv_hash_str(hash, &block.term.label());
+        }
+        hash = crate::render::fnv_hash_u32(hash, self.globals.len() as u32);
+        for global in &self.globals {
+            hash = crate::render::fnv_hash_str(hash, &global.name);
+            hash = crate::render::fnv_hash_u32(hash, global.bytes.len() as u32);
+            for byte in &global.bytes {
+                hash = crate::render::fnv_hash_byte(hash, *byte);
+            }
+        }
+        hash
+    }
+}
+
 /// Everything one module's functions say about themselves.
 pub(super) struct Module {
     /// Functions that parsed, entries and helpers alike.

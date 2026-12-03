@@ -74,15 +74,18 @@ mod closure;
 mod emit;
 mod error;
 mod inline;
+mod libm;
 mod lower;
 pub mod meta;
 mod parse;
+mod render;
 mod site;
 mod symbol;
 
 pub use closure::needs_dependency_closure;
 pub use emit::Translated;
 pub use error::TranslateError;
+pub use libm::fmod_reference;
 pub use meta::{
     ShaderMeta, extract as extract_meta, extract_entry as extract_meta_for, parse as parse_meta,
 };

@@ -38,8 +38,222 @@ pub(crate) fn imported(callee: &str) -> &str {
 /// `_R` is the v0 scheme and `_ZN` the legacy one. The check is not cosmetic:
 /// a bare ABI name such as `texture_load_2d_f32x4` ends in `3` + `2x4`, which
 /// a length-prefixed scan would happily read as a segment.
-fn is_mangled(symbol: &str) -> bool {
+pub(crate) fn is_mangled(symbol: &str) -> bool {
     symbol.starts_with("_R") || symbol.starts_with("_ZN")
+}
+
+/// A build-environment-independent spelling of a mangled Rust symbol.
+///
+/// rustc's disambiguators (`Cs…_` in v0 and the trailing `17h…` in the
+/// legacy scheme) hash the build environment, so writing them into WGSL makes
+/// an artifact differ between machines even when the IR is identical. This
+/// replaces each hash with a fixed marker while keeping the symbol's path and
+/// function name; a bare name is returned unchanged. It is not a demangler:
+/// the rest of the symbol is left as rustc spelled it.
+pub(crate) fn stable_name(symbol: &str) -> String {
+    if symbol.starts_with("_R") {
+        stable_v0(symbol)
+    } else if symbol.starts_with("_ZN") {
+        stable_legacy(symbol)
+    } else {
+        symbol.to_string()
+    }
+}
+
+/// Replace every v0 crate disambiguator (`Cs` + base62 + `_`) with `Cs_`.
+///
+/// v0 spells every identifier as a decimal length followed by that many
+/// characters. The scan therefore copies a length-prefixed segment whole and
+/// only looks for a disambiguator between productions. That keeps an ordinary
+/// identifier starting with `Cs` untouched even when the preceding production
+/// ends in a digit (`…3f32Cs…_…`): `3f32` is skipped as a segment, while the
+/// `Cs…_` after it is seen as a production.
+fn stable_v0(symbol: &str) -> String {
+    let bytes = symbol.as_bytes();
+    let mut stable = String::with_capacity(symbol.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_digit() {
+            let mut digits_end = at;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            let length = symbol[at..digits_end].parse::<usize>().unwrap_or(0);
+            let end = digits_end.saturating_add(length);
+            if length > 0
+                && end <= bytes.len()
+                && bytes[digits_end..end]
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                stable.push_str(&symbol[at..end]);
+                at = end;
+                continue;
+            }
+        }
+        if let Some(end) = v0_disambiguator_end(bytes, at) {
+            stable.push_str("Cs_");
+            at = end;
+            continue;
+        }
+        stable.push(bytes[at] as char);
+        at += 1;
+    }
+    stable
+}
+
+/// The end just past a v0 `Cs` + base62 + `_` disambiguator starting at `at`.
+pub(crate) fn v0_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b'C') || bytes.get(at + 1) != Some(&b's') {
+        return None;
+    }
+    let mut end = at + 2;
+    while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        end += 1;
+    }
+    (end > at + 2 && bytes.get(end) == Some(&b'_')).then_some(end + 1)
+}
+
+/// Replace environment hashes inside arbitrary text, for stable fingerprints.
+///
+/// Unlike [`stable_name`], this does not need a symbol boundary: it is used on
+/// debug text of a function body, where call targets appear inside quotes and
+/// only the hash itself matters. Every `Cs` + base62 + `_` and every legacy
+/// `17h` + 16 hex digits is replaced by a fixed marker.
+pub(crate) fn normalize_environment_hashes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut stable = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(end) = v0_disambiguator_end(bytes, at) {
+            stable.push_str("Cs_");
+            at = end;
+            continue;
+        }
+        const HASH_LEN: usize = 19;
+        if at + HASH_LEN <= bytes.len()
+            && &bytes[at..at + 3] == b"17h"
+            && bytes[at + 3..at + HASH_LEN]
+                .iter()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            stable.push_str("17h");
+            at += HASH_LEN;
+            continue;
+        }
+        // `at` only stops between characters: every branch above either
+        // advances past an ASCII run or copies one whole `char`.
+        let ch = text[at..].chars().next().unwrap_or('\0');
+        stable.push(ch);
+        at += ch.len_utf8();
+    }
+    stable
+}
+
+/// Drop the legacy scheme's final `17h` + 16 hex-digit hash.
+fn stable_legacy(symbol: &str) -> String {
+    let Some(body) = symbol.strip_suffix('E') else {
+        return symbol.to_string();
+    };
+    const HASH_LEN: usize = 19;
+    if body.len() < HASH_LEN {
+        return symbol.to_string();
+    }
+    let hash_at = body.len() - HASH_LEN;
+    let hash = &body[hash_at..];
+    if hash.starts_with("17h") && hash[3..].bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("{}E", &body[..hash_at])
+    } else {
+        symbol.to_string()
+    }
+}
+
+/// Whether a mangled `symbol` belongs to the crate named `crate_`.
+///
+/// The test is not "does this text appear anywhere in the path" but "is this
+/// the crate the symbol was defined in". A path module can be spelled like a
+/// crate: `mycrate::libm::sinf` mangles to `_RNvNtCs…_7mycrate4libm4sinf`,
+/// which a segment-at-any-depth test reads as libm and lowers to a builtin —
+/// silently replacing the kernel's own `libm` module. [`crate_name`] answers
+/// from the one position that names the crate root, so only a real `libm`
+/// symbol matches.
+pub(crate) fn names_crate(symbol: &str, crate_: &str) -> bool {
+    crate_name(symbol) == Some(crate_)
+}
+
+/// The crate a mangled `symbol` was defined in, by its mangling path.
+///
+/// Both schemes spell a path as `<length><identifier>` productions, and both
+/// name the crate root in a fixed position:
+///
+/// * v0 puts it right after the crate disambiguator: `_RNvNtNtCs<hash>_4libm…`
+///   is crate `libm`, module `math`;
+/// * legacy puts it first: `_ZN4libm4math…E`.
+///
+/// Reading the root instead of scanning for the text keeps a module of the same
+/// name (`mycrate::libm`) and a longer crate that ends in the name
+/// (`26ornis_gpu_shader` is not `16ornis_gpu_shader`) from matching. A bare
+/// name is not a Rust symbol and has no crate.
+pub(crate) fn crate_name(symbol: &str) -> Option<&str> {
+    if let Some(inner) = symbol.strip_prefix("_ZN").and_then(|s| s.strip_suffix('E')) {
+        return production(inner).map(|(name, _)| name);
+    }
+    if !symbol.starts_with("_R") {
+        return None;
+    }
+    let bytes = symbol.as_bytes();
+    // Past the `_R` scheme prefix: the scheme tag is a bare letter.
+    let mut at = 2;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_digit() {
+            // An ordinary `<length><identifier>` production, which may itself
+            // begin with `Cs` (`9Cs123_foo` is one identifier, not a hash).
+            let Some((_, end)) = production(&symbol[at..]) else {
+                at += 1;
+                continue;
+            };
+            at += end;
+            continue;
+        }
+        if let Some(end) =
+            v0_disambiguator_end(bytes, at).or_else(|| normalized_disambiguator_end(bytes, at))
+        {
+            // The production right after the crate disambiguator is the crate.
+            return production(&symbol[end..]).map(|(name, _)| name);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// One `<length><identifier>` production: the identifier and the bytes it spans.
+pub(crate) fn production(text: &str) -> Option<(&str, usize)> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let length: usize = text.get(..digits)?.parse().ok()?;
+    let end = digits.checked_add(length)?;
+    let name = text.get(digits..end)?;
+    name.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        .then_some((name, end))
+}
+
+/// End just past an already-normalised `Cs_` disambiguator at `at`.
+///
+/// Length of the normalized disambiguator prefix "Cs_".
+const NORMALIZED_DISAMBIGUATOR_PREFIX_LEN: usize = 3;
+
+/// [`stable_name`] replaces every `Cs<hash>_` with `Cs_`, and normalisation has
+/// to stay idempotent: a second pass over `…Cs_4libm…` must read the same
+/// crate. [`v0_disambiguator_end`] requires at least one hash character, so the
+/// empty form needs its own check.
+pub(crate) fn normalized_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
+    (bytes.get(at) == Some(&b'C')
+        && bytes.get(at + 1) == Some(&b's')
+        && bytes.get(at + 2) == Some(&b'_'))
+    .then_some(at + NORMALIZED_DISAMBIGUATOR_PREFIX_LEN)
 }
 
 /// Last `<length><identifier>` production of a mangled Rust symbol.
@@ -78,7 +292,7 @@ fn segment(symbol: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::imported;
+    use super::{imported, stable_name};
 
     /// Both spellings of an import reduce to the bare symbol, and names that
     /// merely contain it do not.
@@ -98,6 +312,31 @@ mod tests {
             imported("_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi21texture_load_2d_f32x4"),
             "texture_load_2d_f32x4",
             "a segment without the `import_` prefix is not an import name"
+        );
+    }
+
+    /// A generated artifact must not depend on rustc's environment hash.
+    #[test]
+    fn stable_names_drop_build_environment_hashes() {
+        let a = stable_name("_RNvNtNtCsgbZAWc0afCF_4libm4math8copysign9copysignf");
+        let b = stable_name("_RNvNtNtCs2xIMOK3TZhz_4libm4math8copysign9copysignf");
+        assert_eq!(a, b);
+        assert_eq!(a, "_RNvNtNtCs_4libm4math8copysign9copysignf");
+        assert_eq!(
+            stable_name("_ZN4libm4math4sinf4sinf17h0123456789abcdefE"),
+            "_ZN4libm4math4sinf4sinfE"
+        );
+        assert_eq!(stable_name("cs_main"), "cs_main");
+        assert_eq!(stable_name("llvm.sin.f32"), "llvm.sin.f32");
+        assert_eq!(
+            stable_name("_RNvNt4demo9Cs123_foo"),
+            "_RNvNt4demo9Cs123_foo",
+            "an identifier that merely starts with `Cs` is not a disambiguator"
+        );
+        assert_eq!(
+            stable_name("_RNvNtNt3f32CsgbZAWc0afCF_4libm4math4sinf4sinf"),
+            "_RNvNtNt3f32Cs_4libm4math4sinf4sinf",
+            "a disambiguator after an identifier ending in a digit is still a hash"
         );
     }
 

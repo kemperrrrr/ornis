@@ -41,6 +41,8 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
 /// stage the module declares — compute, vertex and fragment alike. It used to
 /// be compute-only, back when the subset was one scalar kernel.
 pub(super) fn emit(module: &naga::Module) -> Result<Translated, TranslateError> {
+    // Helper names were already normalised (and collisions resolved) while the
+    // module was built; validating the module here must not need a copy.
     let info =
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(module))
             .validate(module)

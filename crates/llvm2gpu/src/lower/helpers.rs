@@ -68,9 +68,10 @@ pub(crate) fn binary_math(callee: &str, argc: usize) -> Option<naga::MathFunctio
     if argc != VEC2_LANES as usize {
         return None;
     }
-    if symbol::imported(callee) == ornis_gpu_abi::symbols::GPU_POW {
+    let symbol = symbol::imported(callee);
+    if symbol == ornis_gpu_abi::symbols::GPU_POW || symbol.starts_with("llvm.pow.") {
         Some(naga::MathFunction::Pow)
-    } else if symbol::imported(callee) == ornis_gpu_abi::symbols::GPU_ATAN2 {
+    } else if symbol == ornis_gpu_abi::symbols::GPU_ATAN2 || symbol.starts_with("llvm.atan2.") {
         Some(naga::MathFunction::Atan2)
     } else {
         None
@@ -124,26 +125,32 @@ pub(crate) fn unary_math(callee: &str) -> Option<naga::MathFunction> {
     }
     // The intrinsics: `abs_f32` as a branch is what a shader writes, and rustc
     // folds it into the intrinsic, so the intrinsic is what the translator sees.
+    // The trailing dot is part of every prefix: `llvm.sin` must not swallow
+    // `llvm.sincos`, whose result is a `{ float, float }` pair the subset
+    // cannot carry yet (#292).
     let intrinsic = [
-        ("llvm.sqrt", F::Sqrt),
-        ("llvm.fabs", F::Abs),
-        ("llvm.sin", F::Sin),
-        ("llvm.cos", F::Cos),
-        ("llvm.exp2", F::Exp2),
-        ("llvm.log2", F::Log2),
-        ("llvm.floor", F::Floor),
-        ("llvm.ceil", F::Ceil),
+        ("llvm.sqrt.", F::Sqrt),
+        ("llvm.fabs.", F::Abs),
+        ("llvm.sin.", F::Sin),
+        ("llvm.cos.", F::Cos),
+        ("llvm.tan.", F::Tan),
+        ("llvm.exp.", F::Exp),
+        ("llvm.exp2.", F::Exp2),
+        ("llvm.log.", F::Log),
+        ("llvm.log2.", F::Log2),
+        ("llvm.floor.", F::Floor),
+        ("llvm.ceil.", F::Ceil),
         // A `no_std` crate round-tripping an `f32` through its bit pattern
         // reaches these instead of the Rust method they came from: libm's
         // `floorf`/`truncf`.
-        ("llvm.trunc", F::Trunc),
+        ("llvm.trunc.", F::Trunc),
         // `rint`/`nearbyint` round to nearest with ties to even, which is what
         // WGSL `round` does, so they lower directly. `llvm.round` is a
         // different operation — it rounds ties away from zero — and is
         // deliberately absent: it is rejected by the translator rather than
         // silently replaced by the nearest-even rounding WGSL provides.
-        ("llvm.rint", F::Round),
-        ("llvm.nearbyint", F::Round),
+        ("llvm.rint.", F::Round),
+        ("llvm.nearbyint.", F::Round),
     ]
     .into_iter()
     .find(|(name, _)| symbol.starts_with(name));

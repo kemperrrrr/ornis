@@ -19,6 +19,7 @@ use crate::error::TranslateError;
 use crate::meta;
 use crate::parse;
 use crate::parse::LlvmFunc;
+use crate::symbol::{is_mangled, names_crate};
 use crate::{Tables, TextureSampling, Workgroup, inline, lower, merge_tables};
 
 /// Everything the parser and the metadata reader produced for a closure.
@@ -113,11 +114,46 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
     }
     // The order the modules arrive in is the order cargo finished building
     // them, which a parallel build does not keep stable between machines. The
-    // emitted WGSL follows the function order, so it is sorted by name here:
-    // one input set must translate to one text, whoever built it.
-    closure
-        .funcs
-        .sort_by(|left, right| left.name.cmp(&right.name));
+    // emitted WGSL follows the function order, so it is sorted by the stable
+    // spelling here: the raw symbols contain environment hashes, and sorting
+    // those would order two crates (or two versions of one) differently on
+    // every build. The body fingerprint breaks a tie between symbols that
+    // normalize to the same name without reintroducing the hash. When both the
+    // stable name and fingerprint are equal, the functions are identical and
+    // the order does not matter; use an insertion-order ordinal that does not
+    // depend on the hash.
+    let mut ordinal_index: std::collections::HashMap<(String, u64), usize> =
+        std::collections::HashMap::new();
+    let mut ordinal_counter = 0;
+    for func in &closure.funcs {
+        let key = (
+            crate::symbol::stable_name(&func.name).to_string(),
+            func.stable_fingerprint(),
+        );
+        ordinal_index.entry(key).or_insert_with(|| {
+            ordinal_counter += 1;
+            ordinal_counter - 1
+        });
+    }
+    closure.funcs.sort_by(|left, right| {
+        let left_stable = crate::symbol::stable_name(&left.name);
+        let right_stable = crate::symbol::stable_name(&right.name);
+        match left_stable.cmp(&right_stable) {
+            std::cmp::Ordering::Equal => {
+                let left_fp = left.stable_fingerprint();
+                let right_fp = right.stable_fingerprint();
+                match left_fp.cmp(&right_fp) {
+                    std::cmp::Ordering::Equal => {
+                        let left_key = (left_stable.to_string(), left_fp);
+                        let right_key = (right_stable.to_string(), right_fp);
+                        ordinal_index[&left_key].cmp(&ordinal_index[&right_key])
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    });
     Ok(closure)
 }
 
@@ -208,7 +244,7 @@ pub fn needs_dependency_closure(llvm_ir: &str) -> bool {
         parsed.funcs.iter().map(|func| func.name.as_str()).collect();
     declared_calls(llvm_ir)
         .into_iter()
-        .any(|callee| !defined.contains(callee) && !is_boundary_symbol(callee))
+        .any(|callee| !defined.contains(callee) && !is_boundary_symbol(callee, &defined))
 }
 
 /// Every `@callee` a `call` in `llvm_ir` names.
@@ -232,6 +268,8 @@ fn declared_calls(llvm_ir: &str) -> Vec<&str> {
 /// cross-crate call:
 ///
 /// * the `llvm.*` intrinsics, which the translator turns into WGSL builtins;
+/// * the libm math functions, which lower to the same builtins instead of to
+///   the crate's software body (see [`crate::libm`]);
 /// * the `ornis_gpu` ABI, which the SDK wrappers call. Those wrappers are
 ///   `#[inline(always)]` and vanish into the caller, and the declarations they
 ///   leave behind carry the SDK crate in their mangled name.
@@ -243,8 +281,17 @@ fn declared_calls(llvm_ir: &str) -> Vec<&str> {
 ///
 /// Everything else the module does not define is another crate's function: its
 /// body is in that crate's module.
-fn is_boundary_symbol(callee: &str) -> bool {
+fn is_boundary_symbol(callee: &str, defined: &std::collections::HashSet<&str>) -> bool {
     callee.starts_with("llvm.")
+        || crate::libm::replacement(
+            callee,
+            if defined.contains(callee) {
+                crate::libm::Owner::Defined
+            } else {
+                crate::libm::Owner::Imported
+            },
+        )
+        .is_some()
         || names_crate(callee, SDK_CRATE)
         || names_crate(callee, ABI_CRATE)
         // A bare name is not a Rust symbol: rustc always mangles its own
@@ -258,38 +305,6 @@ fn is_boundary_symbol(callee: &str) -> bool {
 const SDK_CRATE: &str = "ornis_gpu_shader";
 /// The raw ABI crate the SDK wraps; a kernel may call it directly in tests.
 const ABI_CRATE: &str = "ornis_gpu_abi";
-
-/// Whether `symbol` is a mangled Rust name rather than a bare IR name.
-///
-/// `_R` is the v0 scheme and `_ZN` the legacy one; the ABI is also reached
-/// through `extern "C"` declarations, which are never mangled.
-fn is_mangled(symbol: &str) -> bool {
-    symbol.starts_with("_R") || symbol.starts_with("_ZN")
-}
-
-/// Whether a mangled `symbol` names `crate_` as one whole segment.
-///
-/// Both Rust mangling schemes spell an identifier as its decimal length
-/// followed by that many characters — `ornis_gpu_shader` is
-/// `16ornis_gpu_shader` in v0 and in legacy `_ZN` symbols alike. The check is
-/// therefore not "does the text appear", but "does the decimal run immediately
-/// before it equal its length": that keeps
-/// `ornis_gpu_shaders_cross_crate` (`29ornis_gpu_shaders_cross_crate`, which
-/// merely *starts* with the name) and any longer segment ending in it
-/// (`26ornis_gpu_shader`) from matching, which a substring test would accept.
-fn names_crate(symbol: &str, crate_: &str) -> bool {
-    symbol.match_indices(crate_).any(|(at, _)| {
-        let digits: String = symbol[..at]
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        digits.parse::<usize>() == Ok(crate_.len())
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -331,6 +346,12 @@ start:
         assert!(
             !needs_dependency_closure(&sdk),
             "an SDK wrapper is not a cross-crate body"
+        );
+
+        let libm = caller_of("_RNvNtNtCsgbZAWc0afCF_4libm4math4sinf4sinf");
+        assert!(
+            !needs_dependency_closure(&libm),
+            "libm math is lowered to a WGSL builtin, not linked"
         );
 
         let defined = r#"
@@ -466,5 +487,138 @@ start:
     fn an_unparsable_module_does_not_request_the_closure() {
         assert!(!needs_dependency_closure("this is not llvm ir"));
         assert!(!needs_dependency_closure(""));
+    }
+
+    /// `names_crate` reads the crate root, not any path segment.
+    ///
+    /// A module of the kernel's own can be called `libm`: replacing
+    /// `mycrate::libm::sinf` with the `sin` builtin would translate a program
+    /// the crate never wrote.
+    #[test]
+    fn a_crate_name_is_read_from_the_crate_root() {
+        use super::names_crate;
+        // v0: the crate root follows the crate disambiguator.
+        assert!(names_crate("_RNvNtNtCs1_4libm4math4sinf4sinf", "libm"));
+        assert!(!names_crate("_RNvNtNtCs1_7mycrate4libm4sinf", "libm"));
+        // Legacy: the crate root is the first production.
+        assert!(names_crate(
+            "_ZN4libm4math4sinf4sinf17h0123456789abcdefE",
+            "libm"
+        ));
+        assert!(!names_crate("_ZN7mycrate4libm4sinfE", "libm"));
+        // A longer crate name is another crate, in both schemes.
+        assert!(!names_crate("_RNvNtCs1_9mylibm4sinf4sinf", "libm"));
+        assert!(!names_crate(
+            "_ZN26ornis_gpu_shader4callE",
+            "ornis_gpu_shader"
+        ));
+        // The disambiguator still separates the SDK from its longer sibling.
+        assert!(names_crate(
+            "_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi17import_vertex_index",
+            "ornis_gpu_shader"
+        ));
+        assert!(!names_crate(
+            "_RNvCs1234_29ornis_gpu_shaders_cross_crate10wave4wave",
+            "ornis_gpu_shader"
+        ));
+        // An already-normalised symbol still names its crate.
+        assert!(names_crate("_RNvNtNtCs_4libm4math4sinf4sinf", "libm"));
+        // A bare name has no crate at all.
+        assert!(!names_crate("sinf", "libm"));
+        assert!(!names_crate("llvm.sin.f32", "libm"));
+    }
+
+    /// The body fingerprint is a property of the IR, not of `Debug` output.
+    ///
+    /// It is what distinguishes two symbols that normalise to one name, so it
+    /// has to change when the body changes and stay the same across rebuilds —
+    /// including for a callee whose own symbol carries a crate hash.
+    #[test]
+    fn the_body_fingerprint_tracks_the_body_not_the_formatting() {
+        let one = crate::translate(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @_RNvNtNtCsFIRST_4demo3run3run(float %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @_RNvNtNtCsFIRST_4demo3run3run(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#,
+        )
+        .expect("a helper translates");
+        let rebuilt = crate::translate(
+            r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @_RNvNtNtCsOTHER_4demo3run3run(float %x) {
+start:
+  %r = fmul float %x, 2.000000e+00
+  ret float %r
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %v = call float @_RNvNtNtCsOTHER_4demo3run3run(float 1.000000e+00)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+"#,
+        )
+        .expect("the same helper under another hash translates");
+        assert_eq!(
+            one.wgsl, rebuilt.wgsl,
+            "the crate hash must not reach the fingerprint"
+        );
+    }
+
+    #[test]
+    fn deterministic_sort_with_equal_stable_name_and_fingerprint() {
+        // Test with two pairs: same function body but different hashes (varying lengths)
+        let pair_a_long = r#"
+define dso_local float @_RNvNtNtCsVERYLONGHASH_4demo3run3run(float %x) {
+start:
+  ret float %x
+}
+"#;
+        let pair_b_long = r#"
+define dso_local float @_RNvNtNtCsANOTHERLONGHASH_4demo3run3run(float %x) {
+start:
+  ret float %x
+}
+"#;
+        let merged_ab = super::merge(&[pair_a_long, pair_b_long]).expect("a then b merge");
+        let names_ab: Vec<String> = merged_ab.funcs.iter().map(|f| f.name.clone()).collect();
+
+        let merged_ba = super::merge(&[pair_b_long, pair_a_long]).expect("b then a merge");
+        let names_ba: Vec<String> = merged_ba.funcs.iter().map(|f| f.name.clone()).collect();
+
+        assert_eq!(names_ab.len(), 2, "should have 2 functions");
+        assert_eq!(names_ba.len(), 2, "should have 2 functions");
+
+        assert_eq!(
+            crate::symbol::stable_name(&names_ab[0]),
+            crate::symbol::stable_name(&names_ab[1]),
+            "both should have same stable_name"
+        );
+
+        assert!(
+            names_ab[0] != names_ab[1],
+            "raw names must differ (different hashes)"
+        );
+
+        assert_eq!(
+            names_ab[0], names_ba[1],
+            "order depends on input module order, not hash: a_long first in ab, second in ba"
+        );
+        assert_eq!(
+            names_ab[1], names_ba[0],
+            "order depends on input module order, not hash: b_long second in ab, first in ba"
+        );
     }
 }

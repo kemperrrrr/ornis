@@ -67,6 +67,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         callee: &str,
         args: &[Operand],
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        // A libm math call is the operation itself: its software body is not
+        // part of the shader, and it may well be outside the subset (f64,
+        // integer tables). Recognise it before the helper table, because a
+        // linked libm module defines the same name. A bare C spelling the
+        // module itself defines is that function, not the C library.
+        let owner = if self.builders.defined.contains(callee) {
+            crate::libm::Owner::Defined
+        } else {
+            crate::libm::Owner::Imported
+        };
+        if let Some(call) = crate::libm::replacement(callee, owner) {
+            return self.libm_call(out, call, args);
+        }
         if let Some(reason) = self.builders.skipped_helpers.get(callee) {
             return Err(TranslateError::UnsupportedType(format!(
                 "`{callee}` cannot be lowered ({reason}); mark it `#[inline(always)]` so its body \
@@ -449,6 +462,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ));
         }
         if let Some(fun) = binary_math(callee, args.len()) {
+            if fun == naga::MathFunction::Pow {
+                return self.pow_call(out, &args[0], &args[1]);
+            }
             let arg = self.operand(out, &args[0])?;
             let arg1 = self.operand(out, &args[1])?;
             return Ok(self.expr(

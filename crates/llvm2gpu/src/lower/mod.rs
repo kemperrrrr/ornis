@@ -167,6 +167,17 @@ impl Lowering {
             // fail on the very panic call the entry never makes — which is what
             // made linking a dependency's panic shim into the module an error.
             .filter(|func| !self.builders.diverging.contains(&func.name))
+            // A libm math call is lowered to a WGSL builtin at its call site;
+            // its software body is dead code and must not be translated (it
+            // computes in `f64`, which WGSL does not have).
+            .filter(|func| {
+                let owner = if self.builders.defined.contains(&func.name) {
+                    crate::libm::Owner::Defined
+                } else {
+                    crate::libm::Owner::Imported
+                };
+                crate::libm::replacement(&func.name, owner).is_none()
+            })
             .collect();
         let mut skipped: Vec<&str> = Vec::new();
         while !pending.is_empty() {
@@ -220,6 +231,10 @@ impl Lowering {
                         || self.builders.helpers.contains_key(callee)
                         || self.builders.diverging.contains(callee)
                         || skipped.contains(&callee.as_str())
+                        // The module may define the libm body, but a mangled
+                        // libm call is lowered to a builtin and never waits
+                        // for it.
+                        || crate::libm::replacement(callee, crate::libm::Owner::Defined).is_some()
                 }
                 _ => true,
             })
@@ -229,7 +244,11 @@ impl Lowering {
     /// Lower one helper into a Naga function.
     pub(crate) fn lower_helper(&mut self, func: &LlvmFunc) -> Result<(), TranslateError> {
         let cfg = Cfg::new(func)?;
-        let function = self.builders.build_helper(func, &cfg)?;
+        let mut function = self.builders.build_helper(func, &cfg)?;
+        function.name = Some(
+            self.builders
+                .stable_function_name(&func.name, func.stable_fingerprint()),
+        );
         let handle = self
             .builders
             .module
@@ -299,18 +318,22 @@ mod control;
 mod dominance;
 mod emit;
 mod expr;
+mod expr_helpers;
 mod flow;
+mod fmod;
 mod helper_calls;
 mod helpers;
 mod image;
 mod image_cache;
 mod instructions;
 mod io;
+mod libm_helpers;
 mod loop_spill;
 mod loops;
 mod lowerer;
 mod memory;
 mod memory_ops;
+mod pow;
 mod stage;
 mod stage_io;
 mod stage_out;
@@ -350,6 +373,9 @@ fn reachable_helpers(funcs: &[LlvmFunc], roots: &[&LlvmFunc]) -> HashSet<String>
             for instr in &block.instrs {
                 if let Instr::Call { callee, .. } | Instr::CallVoid { callee, .. } = instr
                     && by_name.contains_key(callee.as_str())
+                    // A linked libm body is present but replaced by a builtin;
+                    // following it would lower code the shader never runs.
+                    && crate::libm::replacement(callee, crate::libm::Owner::Defined).is_none()
                 {
                     stack.push(callee.as_str());
                 }
