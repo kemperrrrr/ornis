@@ -51,19 +51,8 @@ impl Instr {
                 from,
                 to,
                 a,
-            } => {
-                let name = match op {
-                    CastOp::Zext => "zext",
-                    CastOp::Sext => "sext",
-                    CastOp::Trunc => "trunc",
-                };
-                let _ = write!(out, "{dst}={name}:{}>{} ", ty_tag(*from), ty_tag(*to));
-                a.render(out);
-            }
-            Self::Freeze { dst, ty, a } => {
-                let _ = write!(out, "{dst}=freeze:{} ", ty_tag(*ty));
-                a.render(out);
-            }
+            } => render_cast(out, dst, *op, *from, *to, a),
+            Self::Freeze { dst, ty, a } => render_typed_unary(out, "freeze", dst, *ty, a),
             Self::Fcmp { dst, pred, a, b } | Self::Icmp { dst, pred, a, b } => {
                 render_cmp(out, dst, pred, a, b)
             }
@@ -171,6 +160,20 @@ fn render_unary(out: &mut String, op: &str, dst: &str, a: &Operand) {
 fn render_typed_unary(out: &mut String, op: &str, dst: &str, ty: Ty, a: &Operand) {
     use std::fmt::Write;
     let _ = write!(out, "{dst}={op}:{} ", ty_tag(ty));
+    a.render(out);
+}
+
+/// `zext` / `sext` / `trunc`, spelled with both widths.
+fn render_cast(out: &mut String, dst: &str, op: CastOp, from: Ty, to: Ty, a: &Operand) {
+    let name = if matches!(op, CastOp::Zext) {
+        "zext"
+    } else if matches!(op, CastOp::Sext) {
+        "sext"
+    } else {
+        "trunc"
+    };
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}={name}:{}>{} ", ty_tag(from), ty_tag(to));
     a.render(out);
 }
 
