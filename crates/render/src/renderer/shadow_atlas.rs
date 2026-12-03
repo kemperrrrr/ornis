@@ -37,6 +37,8 @@ const POINT_TILES: u8 = CUBE_FACE_COUNT as u8;
 pub enum AtlasCaster {
     /// One perspective tile down the spot axis.
     Spot,
+    /// One ortho tile for a non-cascaded directional light.
+    Directional,
     /// Six tiles, face order matching [`super::shadows::point_cube_face_vp`].
     Point,
 }
@@ -62,6 +64,24 @@ pub struct AtlasRequest {
     /// from the stamp stored for this id.
     pub static_stamp: u64,
 }
+
+/// One depth draw into the atlas.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AtlasGpuDraw {
+    /// Index into the scene light slice.
+    pub id: u64,
+    /// Light-space clip matrix for this tile.
+    pub vp: [[f32; 4]; 4],
+    /// Pixel rect in the atlas.
+    pub rect: AtlasRect,
+    /// Cube faces flip winding; spots and directionals do not.
+    pub mirrored: bool,
+    /// `false` when the static cache says the previous depth is still valid.
+    pub redraw: bool,
+}
+
+/// How many atlas draws the renderer keeps VP buffers for.
+pub(super) const MAX_ATLAS_DRAWS: usize = 128;
 
 /// A square already placed in the atlas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +195,7 @@ pub fn importance(request: &AtlasRequest) -> f32 {
 
 fn tile_count(kind: AtlasCaster) -> u8 {
     match kind {
-        AtlasCaster::Spot => SPOT_TILES,
+        AtlasCaster::Spot | AtlasCaster::Directional => SPOT_TILES,
         AtlasCaster::Point => POINT_TILES,
     }
 }

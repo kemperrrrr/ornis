@@ -95,6 +95,12 @@ pub const GEOMETRY_PARAMS_WORD: u32 = 72;
 pub const LIGHT_STRIDE: u32 = 36;
 /// Offset of `Light::kind`.
 pub const LIGHT_KIND_WORD: u32 = 0;
+/// `kind.y`: atlas tile origin u, or 0 when the light uses a legacy layer.
+pub const LIGHT_ATLAS_U_WORD: u32 = 1;
+/// `kind.z`: atlas tile origin v.
+pub const LIGHT_ATLAS_V_WORD: u32 = 2;
+/// `kind.w`: atlas tile side in UV. `0` keeps the legacy layer or cube.
+pub const LIGHT_ATLAS_SIZE_WORD: u32 = 3;
 /// Offset of `Light::direction`.
 pub const LIGHT_DIRECTION_WORD: u32 = 4;
 /// Offset of `Light::position`.

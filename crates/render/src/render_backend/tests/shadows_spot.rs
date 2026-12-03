@@ -198,6 +198,80 @@ fn spot_shadow_falls_on_occluder_side() {
     );
 }
 
+/// Thirty spotlights each get an atlas tile, and each tile records the
+/// shared occluder instead of staying at the clear depth.
+#[test]
+// qual:allow(dry, fragment) reason: "one scene: thirty spots, one sphere, one depth check per tile"
+fn thirty_two_spots_each_occlude_their_atlas_tile() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("thirty-two atlas spots skipped: no GPU adapter");
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let surface_config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: 64,
+        height: 64,
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    };
+    let renderer = crate::renderer::Renderer3D::new(&device, &surface_config, 1);
+    renderer.set_shadow_atlas(true);
+    renderer.set_clustered_lights(true);
+    let mesh = crate::mesh::create_sphere(&device, 1.0, 16, 12);
+    renderer.upload_instances(
+        &device,
+        &queue,
+        &[crate::renderer::InstanceData {
+            model_matrix: glam::Mat4::IDENTITY,
+            normal_matrix: glam::Mat4::IDENTITY,
+            material_index: crate::renderer::MaterialIdx::from_raw(0),
+        }],
+    );
+    let lights: Vec<ornis_assets::scene::LightDesc> = (0..32)
+        .map(|index| {
+            let angle = index as f32 / 32.0 * std::f32::consts::TAU;
+            ornis_assets::scene::LightDesc::Spot {
+                position: glam::Vec3::new(angle.cos() * 6.0, 6.0, angle.sin() * 6.0),
+                direction: ornis_core::units::UnitVec3::normalize(glam::Vec3::new(
+                    -angle.cos(),
+                    -1.0,
+                    -angle.sin(),
+                ))
+                .expect("spot axis"),
+                intensity: 100.0,
+                color: [1.0, 1.0, 1.0],
+                range: ornis_core::units::Meters::new(30.0),
+                inner_angle: ornis_core::units::Degrees::new(20.0),
+                outer_angle: ornis_core::units::Degrees::new(40.0),
+                shadow: ornis_assets::scene::ShadowCast::Enabled,
+            }
+        })
+        .collect();
+    renderer.set_lights(&queue, [0.0, 0.0, 0.0], &lights);
+    assert_eq!(renderer.shadow_atlas_stats().assigned_lights, 32);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("thirty two spots"),
+    });
+    renderer.render_shadows(&device, &mut encoder, &mesh, 1);
+    queue.submit([encoder.finish()]);
+    let mut occluded = 0;
+    for index in 0..32 {
+        let depth = renderer.atlas_tile_depth_for_tests(&device, &queue, index);
+        if depth < 0.999 {
+            occluded += 1;
+        }
+    }
+    assert_eq!(
+        occluded, 32,
+        "every spotlight tile should record the sphere"
+    );
+}
+
 /// Spot-layer texel contract: the off-axis occluder (light-space
 /// NDC y ≈ +0.25) must rasterize at row (1−ndc)/2·H, the row the
 /// sampler's mirrored `shadow_uv` reads — not at (ndc+1)/2·H.

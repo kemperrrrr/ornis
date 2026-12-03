@@ -580,6 +580,14 @@ pub struct Renderer3D {
     atlas_memory: std::sync::RwLock<shadow_atlas::AtlasMemory>,
     /// Fill report of the last plan. Zero while the atlas is off.
     atlas_stats: std::sync::RwLock<shadow_atlas::AtlasStats>,
+    /// Depth atlas (one layer) sampled in place of the legacy array when
+    /// the atlas path is on, plus the scratch tile it is copied from.
+    atlas_maps: wgpu::Texture,
+    atlas_view: wgpu::TextureView,
+    atlas_scratch: wgpu::Texture,
+    atlas_scratch_view: wgpu::TextureView,
+    atlas_vp_buffers: Vec<wgpu::Buffer>,
+    atlas_draws: std::sync::RwLock<Vec<shadow_atlas::AtlasGpuDraw>>,
     /// Mixed into each light's static stamp. `0` still redraws when the
     /// light itself moves, because the pose is part of the stamp.
     shadow_caster_stamp: std::sync::atomic::AtomicU64,
@@ -788,7 +796,7 @@ impl Renderer3D {
             &read_lock(&self.per_object_buffer),
             &read_lock(&self.material_buffer),
             &self.lighting_buffer,
-            &self.shadow_array_view,
+            self.shadow_sample_view(),
             &self.shadow_sampler,
             &self.shadow_cube_array_view,
             &self.csm_array_view,
@@ -865,12 +873,21 @@ impl Renderer3D {
             * csm_size.width as u64
             * csm_size.height as u64
             * csm_size.depth_or_array_layers as u64;
+        let atlas_size = self.atlas_maps.size();
+        let atlas = bpp(wgpu::TextureFormat::Depth32Float) as u64
+            * atlas_size.width as u64
+            * atlas_size.height as u64
+            * atlas_size.depth_or_array_layers as u64;
+        let scratch_size = self.atlas_scratch.size();
+        let scratch = bpp(wgpu::TextureFormat::Depth32Float) as u64
+            * scratch_size.width as u64
+            * scratch_size.height as u64;
         let history = if self.aa_passes.has_history() {
             2 * bpp(crate::renderer::aa::HISTORY_FORMAT) as u64 * w * h
         } else {
             0
         };
-        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm
+        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas + scratch
     }
 
     /// Upload the camera uniform: view-projection, its inverse (computed here)

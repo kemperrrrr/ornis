@@ -17,6 +17,10 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Half the viewport height turns an angular radius into pixels.
 const SCREEN_HALF: f32 = 0.5;
+/// Screen radius that, with [`DIRECTIONAL_INTENSITY`], lands on a 1024 tile.
+const DIRECTIONAL_SCREEN_PX: f32 = 40.0;
+/// Intensity paired with [`DIRECTIONAL_SCREEN_PX`] for the 1024-tile step.
+const DIRECTIONAL_INTENSITY: f32 = 50.0;
 
 struct Shelf {
     x: u32,
@@ -41,6 +45,18 @@ pub(super) fn pack_tiles(
     };
     let mut out = Vec::new();
     for light in sized {
+        let run = light.size.saturating_mul(u32::from(light.tiles));
+        if run > side {
+            return Err(light.id);
+        }
+        if shelf.x + run > side {
+            shelf.x = 0;
+            shelf.y = shelf.y.saturating_add(shelf.height);
+            shelf.height = 0;
+        }
+        if shelf.y.saturating_add(light.size) > side {
+            return Err(light.id);
+        }
         let mut placed = Vec::with_capacity(light.tiles as usize);
         let mut cursor = shelf;
         for face in 0..light.tiles {
@@ -49,9 +65,7 @@ pub(super) fn pack_tiles(
                 face,
                 size: light.size,
             };
-            if !place_one(side, stamp, &mut cursor, &mut placed) {
-                return Err(light.id);
-            }
+            place_on_row(stamp, &mut cursor, &mut placed);
         }
         shelf = cursor;
         out.extend(placed);
@@ -59,23 +73,7 @@ pub(super) fn pack_tiles(
     Ok(out)
 }
 
-fn place_one(
-    side: u32,
-    stamp: Stamp,
-    shelf: &mut Shelf,
-    placed: &mut Vec<(u64, u8, AtlasRect)>,
-) -> bool {
-    if stamp.size > side {
-        return false;
-    }
-    if shelf.x + stamp.size > side {
-        shelf.x = 0;
-        shelf.y += shelf.height;
-        shelf.height = 0;
-    }
-    if shelf.y + stamp.size > side {
-        return false;
-    }
+fn place_on_row(stamp: Stamp, shelf: &mut Shelf, placed: &mut Vec<(u64, u8, AtlasRect)>) {
     placed.push((
         stamp.id,
         stamp.face,
@@ -87,7 +85,6 @@ fn place_one(
     ));
     shelf.x += stamp.size;
     shelf.height = shelf.height.max(stamp.size);
-    true
 }
 
 pub(super) fn finish(
@@ -177,23 +174,32 @@ pub(crate) fn requests_from_lights(
     camera: [f32; 3],
     viewport_height: u32,
     caster_stamp: u64,
+    csm_owner: Option<usize>,
 ) -> Vec<AtlasRequest> {
     let mut requests = Vec::new();
     for (index, light) in lights.iter().enumerate() {
-        if !light.shadow_cast().is_enabled() {
+        if !light.shadow_cast().is_enabled() || csm_owner == Some(index) {
             continue;
         }
         let Some((kind, position, range, pose)) = atlas_pose(light) else {
             continue;
         };
-        let (screen_radius_px, distance_m) =
+        let (mut screen_radius_px, mut distance_m) =
             project_influence(camera, position, range, viewport_height);
+        let mut intensity = light_intensity(light);
+        if kind == AtlasCaster::Directional {
+            // A directional map covers the ortho box, not a sphere around
+            // the camera, so the score is fixed at the 1024-tile step.
+            screen_radius_px = DIRECTIONAL_SCREEN_PX;
+            distance_m = 1.0;
+            intensity = DIRECTIONAL_INTENSITY;
+        }
         requests.push(AtlasRequest {
             id: index as u64,
             kind,
             screen_radius_px,
             distance_m,
-            intensity: light_intensity(light),
+            intensity,
             hero: false,
             static_stamp: pose_stamp(&pose, caster_stamp),
         });
@@ -236,14 +242,19 @@ fn atlas_pose(light: &LightDesc) -> Option<(AtlasCaster, [f32; 3], f32, [f32; 6]
                 ],
             ))
         }
-        LightDesc::Directional { .. } => None,
+        LightDesc::Directional { .. } => Some((
+            AtlasCaster::Directional,
+            [0.0, 0.0, 0.0],
+            1.0,
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )),
     }
 }
 
 fn light_intensity(light: &LightDesc) -> f32 {
     match light {
         LightDesc::Point { intensity, .. } | LightDesc::Spot { intensity, .. } => *intensity,
-        LightDesc::Directional { .. } => 0.0,
+        LightDesc::Directional { intensity, .. } => *intensity,
     }
 }
 

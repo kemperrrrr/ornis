@@ -142,6 +142,10 @@ pub trait RenderBackend {
     /// `crate::renderer::Renderer3D::light_upload_stats`.
     fn set_lights(&mut self, queue: &wgpu::Queue, ambient: [f32; 3], lights: &[LightDesc]);
 
+    /// Opt into the budgeted point/spot shadow atlas (#161). The default
+    /// is a no-op, which keeps the legacy layer array and cube pool.
+    fn set_shadow_atlas(&mut self, _enabled: bool) {}
+
     /// Replace the material table; instance data references entries by index.
     /// `device` is needed because oversized frames regrow the buffer.
     fn upload_materials(
@@ -236,6 +240,10 @@ pub mod renderer3d_backend {
 
         fn set_lights(&mut self, queue: &wgpu::Queue, ambient: [f32; 3], lights: &[LightDesc]) {
             Renderer3D::set_lights(self, queue, ambient, lights);
+        }
+
+        fn set_shadow_atlas(&mut self, enabled: bool) {
+            Renderer3D::set_shadow_atlas(self, enabled);
         }
 
         fn upload_materials(

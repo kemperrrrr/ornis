@@ -51,6 +51,12 @@ impl Renderer3D {
             Self::create_shadow_targets(device);
         let (shadow_cube_maps, shadow_cube_views, shadow_cube_array_view, shadow_cube_vp_buffers) =
             Self::create_shadow_cube_targets(device);
+        let atlas_side = device
+            .limits()
+            .max_texture_dimension_2d
+            .clamp(shadow_atlas::ATLAS_MIN_TILE, shadow_atlas::ATLAS_MAX_SIDE);
+        let (atlas_maps, atlas_view, atlas_scratch, atlas_scratch_view, atlas_vp_buffers) =
+            super::shadows::create_atlas_targets(device, atlas_side);
         let (csm_maps, csm_views, csm_array_view, csm_vp_buffers) =
             Self::create_csm_targets(device);
         let ibl = crate::ibl::black_targets(device);
@@ -245,12 +251,15 @@ impl Renderer3D {
             shadow_cube_pipeline,
             point_shadow_count: std::sync::atomic::AtomicU32::new(0),
             atlas_enabled: std::sync::atomic::AtomicBool::new(false),
-            atlas_side: device
-                .limits()
-                .max_texture_dimension_2d
-                .clamp(shadow_atlas::ATLAS_MIN_TILE, shadow_atlas::ATLAS_MAX_SIDE),
+            atlas_side,
             atlas_memory: std::sync::RwLock::new(shadow_atlas::AtlasMemory::default()),
             atlas_stats: std::sync::RwLock::new(shadow_atlas::AtlasStats::default()),
+            atlas_maps,
+            atlas_view,
+            atlas_scratch,
+            atlas_scratch_view,
+            atlas_vp_buffers,
+            atlas_draws: std::sync::RwLock::new(Vec::new()),
             shadow_caster_stamp: std::sync::atomic::AtomicU64::new(0),
             ibl,
             ibl_staging,

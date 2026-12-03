@@ -29,6 +29,9 @@ use crate::layout::FIRST_COLUMN;
 use crate::layout::FOURTH_COLUMN_WORD;
 use crate::layout::GROUP;
 use crate::layout::LAST_COLUMN;
+use crate::layout::LIGHT_ATLAS_SIZE_WORD;
+use crate::layout::LIGHT_ATLAS_U_WORD;
+use crate::layout::LIGHT_ATLAS_V_WORD;
 use crate::layout::LIGHT_POSITION_WORD;
 use crate::layout::LIGHT_RANGE_WORD;
 use crate::layout::LIGHT_SHADOW_LAYER_WORD;
@@ -175,9 +178,19 @@ pub fn spot_shadow<const STB: u32, const SSB: u32, const LIGHTS_B: u32>(
     let y = shadow_lane::<Y_LANE_U, LIGHTS_B>(light, lights, world_pos);
     let z = shadow_lane::<Z_LANE_U, LIGHTS_B>(light, lights, world_pos);
     let w = shadow_lane::<W_LANE_U, LIGHTS_B>(light, lights, world_pos);
-    let u = (x / w) * NDC_TO_UV_HALF + NDC_TO_UV_HALF;
-    let v = NDC_TO_UV_HALF - (y / w) * NDC_TO_UV_HALF;
-    let layer = light.word(lights, LIGHT_SHADOW_LAYER_WORD) as u32;
+    let mut u = (x / w) * NDC_TO_UV_HALF + NDC_TO_UV_HALF;
+    let mut v = NDC_TO_UV_HALF - (y / w) * NDC_TO_UV_HALF;
+    let tile = light.word(lights, LIGHT_ATLAS_SIZE_WORD);
+    let mut layer = light.word(lights, LIGHT_SHADOW_LAYER_WORD) as u32;
+    // A positive tile side means this light was packed into the budgeted
+    // atlas (layer 0 of the bound depth array). Zero keeps the legacy layer.
+    if tile > 0.0 {
+        let origin_u = light.word(lights, LIGHT_ATLAS_U_WORD);
+        let origin_v = light.word(lights, LIGHT_ATLAS_V_WORD);
+        u = origin_u + u * tile;
+        v = origin_v + v * tile;
+        layer = 0;
+    }
     shadow_tex.sample_compare(shadow_sampler, u, v, layer, (z / w) - SHADOW_REF_BIAS)
 }
 
