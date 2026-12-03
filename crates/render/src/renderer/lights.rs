@@ -967,6 +967,7 @@ impl Renderer3D {
                 vp,
                 rect: tile.rect,
                 mirrored,
+                redraw: tile.redraw,
             });
         }
         *write_lock(&self.atlas_draws) = draws;

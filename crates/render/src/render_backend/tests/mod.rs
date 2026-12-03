@@ -8,6 +8,7 @@ mod custom_mesh;
 mod golden;
 mod lights;
 mod probe;
+mod shadows_atlas;
 mod shadows_csm;
 mod shadows_csm_fit;
 mod shadows_dir;

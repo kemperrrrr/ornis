@@ -581,11 +581,17 @@ pub struct Renderer3D {
     /// Fill report of the last plan. Zero while the atlas is off.
     atlas_stats: std::sync::RwLock<shadow_atlas::AtlasStats>,
     /// Depth atlas (one layer) sampled in place of the legacy array when
-    /// the atlas path is on, plus the scratch tile it is copied from.
+    /// the atlas path is on.
     atlas_maps: wgpu::Texture,
     atlas_view: wgpu::TextureView,
     /// Single-layer view used to rasterize tiles. Sampling uses [`Self::atlas_view`].
     atlas_render_view: wgpu::TextureView,
+    /// Writes the clear depth into one tile. A pass clear would wipe the
+    /// whole atlas, so a cached tile could not survive the next frame.
+    atlas_clear_pipeline: wgpu::RenderPipeline,
+    /// Set after the atlas attachment has been cleared once. Later frames
+    /// reset only the tiles whose stamp changed.
+    atlas_initialized: std::sync::atomic::AtomicBool,
     atlas_vp_buffers: Vec<wgpu::Buffer>,
     atlas_draws: std::sync::RwLock<Vec<shadow_atlas::AtlasGpuDraw>>,
     /// Mixed into each light's static stamp. `0` still redraws when the

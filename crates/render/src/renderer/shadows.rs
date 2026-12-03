@@ -1082,12 +1082,61 @@ impl Renderer3D {
         }
     }
 
+    /// Vertices of the two triangles that cover a tile's viewport.
+    const ATLAS_CLEAR_VERTICES: u32 = 6;
+    /// No color target: the atlas passes write depth only.
+    const NO_COLOR: &'static [Option<wgpu::RenderPassColorAttachment<'static>>] = &[];
+
+    /// Far-depth reset of one atlas rect.
+    ///
+    /// A render-pass clear covers the whole attachment, so a tile that has
+    /// to be redrawn is painted back to depth 1 with this triangle. The
+    /// coordinates are only −1 and 1: the quad fills clip space.
+    const ATLAS_TILE_CLEAR_WGSL: &str = r#"
+@vertex
+fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let x = select(-1.0, 1.0, index == 1u || index == 3u || index == 4u);
+    let y = select(-1.0, 1.0, index == 2u || index >= 4u);
+    return vec4<f32>(x, y, 1.0, 1.0);
+}
+"#;
+
+    /// Depth-only pipeline that writes the clear value into a viewport.
+    pub(super) fn create_atlas_clear_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow atlas tile reset"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(Self::ATLAS_TILE_CLEAR_WGSL)),
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow atlas tile reset"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_clear"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     /// Draw every atlas tile into its rect.
     ///
-    /// `Depth32Float` rejects a partial copy, so each tile is rasterized
-    /// straight into the atlas. The attachment is cleared once; a later tile
-    /// loads what the earlier ones wrote. The static-cache flag still says
-    /// which tiles were unchanged, but a cleared atlas has to be redrawn.
+    /// The first frame clears the attachment, because it has never been
+    /// stored. Later frames leave cached tiles alone and reset only the
+    /// rects whose stamp changed: a pass clear would wipe those too, and
+    /// `Depth32Float` rejects a partial copy.
     fn render_atlas_draws(
         &self,
         device: &wgpu::Device,
@@ -1100,25 +1149,28 @@ impl Renderer3D {
         if draws.is_empty() {
             return;
         }
-        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("shadow atlas clear"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.atlas_render_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        drop(_clear);
+        let first = !self
+            .atlas_initialized
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        if first {
+            self.clear_atlas_attachment(encoder);
+        }
         for (index, draw) in draws.iter().enumerate() {
             if index >= self.atlas_vp_buffers.len() {
                 break;
+            }
+            if !first && !draw.redraw {
+                continue;
+            }
+            let viewport = TileViewport {
+                x: draw.rect.x as f32,
+                y: draw.rect.y as f32,
+                width: draw.rect.size as f32,
+                height: draw.rect.size as f32,
+                clear: false,
+            };
+            if !first {
+                self.reset_atlas_tile(encoder, viewport);
             }
             let pipeline = if draw.mirrored {
                 &self.shadow_cube_pipeline
@@ -1140,14 +1192,50 @@ impl Renderer3D {
                 skinned,
                 &self.atlas_vp_buffers[index],
                 &self.atlas_render_view,
-                Some(TileViewport {
-                    x: draw.rect.x as f32,
-                    y: draw.rect.y as f32,
-                    width: draw.rect.size as f32,
-                    height: draw.rect.size as f32,
-                    clear: false,
-                }),
+                Some(viewport),
             );
+        }
+    }
+
+    /// Clear the whole atlas. Used once, before any tile has been stored.
+    fn clear_atlas_attachment(&self, encoder: &mut wgpu::CommandEncoder) {
+        let pass = self.atlas_depth_pass("shadow atlas clear", true);
+        let _clear = encoder.begin_render_pass(&pass);
+        drop(_clear);
+    }
+
+    /// Paint one tile back to the clear depth without touching its neighbours.
+    fn reset_atlas_tile(&self, encoder: &mut wgpu::CommandEncoder, tile: TileViewport) {
+        let pass = self.atlas_depth_pass("shadow atlas tile reset", false);
+        let mut draw = encoder.begin_render_pass(&pass);
+        draw.set_pipeline(&self.atlas_clear_pipeline);
+        draw.set_viewport(tile.x, tile.y, tile.width, tile.height, 0.0, 1.0);
+        draw.draw(0..Self::ATLAS_CLEAR_VERTICES, 0..1);
+    }
+
+    fn atlas_depth_pass<'a>(
+        &'a self,
+        label: &'static str,
+        clear: bool,
+    ) -> wgpu::RenderPassDescriptor<'a> {
+        wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: Self::NO_COLOR,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.atlas_render_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
         }
     }
 
