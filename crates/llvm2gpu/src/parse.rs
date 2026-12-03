@@ -1962,33 +1962,6 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
     Ok((result, callee, args))
 }
 
-/// Whether `token` is a call attribute rather than the result type.
-fn is_call_attribute(token: &str) -> bool {
-    token.starts_with("range(")
-        || matches!(
-            token,
-            "noundef"
-                | "zeroext"
-                | "signext"
-                | "nonnull"
-                | "noalias"
-                | "nosync"
-                | "inreg"
-                | "fastcc"
-                | "ccc"
-                | "coldcc"
-                | "mustprogress"
-                | "nofree"
-                | "nomerge"
-                | "nounwind"
-                | "willreturn"
-                | "speculatable"
-                | "noinline"
-                | "alwaysinline"
-                | "optnone"
-        )
-}
-
 /// Fold an `i8` integer literal into the low byte, the canonical carrier.
 ///
 /// LLVM prints `i8 -1` as a negative decimal. Keeping the `i32` bit pattern
