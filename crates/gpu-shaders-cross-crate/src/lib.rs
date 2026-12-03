@@ -8,13 +8,14 @@
 //!   linked into one module, translating this kernel failed on the first call
 //!   (`llvm ir is outside the supported subset … Call { callee: …
 //!   ornis_gpu_wave4wave }`).
-//! * `libm::floorf`/`copysignf`/`fabsf` and the math functions
+//! * `libm::floorf`/`copysignf`/`fabsf`/`modff` and the math functions
 //!   (`sinf`/`cosf`/`tanf`/`expf`/`logf`/`sqrtf`/`powf`/`atan2f`/`fmodf`) are a
 //!   third-party `no_std` crate from crates.io, used the way a real kernel
 //!   would. Their software bodies are exactly the kind of IR the translator
 //!   cannot lower (`f64`, integer tables, a `phi` forest); a call that survives
 //!   inlining must become a WGSL builtin instead. `copysignf` still proves the
-//!   ordinary linked-body path.
+//!   ordinary linked-body path. `modff` returns a literal `{ float, float }`,
+//!   kept at a call boundary by `split_pair`.
 //!
 //! `libm` is also what the host build runs, so [`evaluate`] is the parity
 //! oracle: the GPU result of the same expression has to match it.
@@ -122,6 +123,17 @@ pub fn cs_main(
     dst.store(id, evaluate(x, y, z, phase, weight, terms));
 }
 
+/// Split `z` into its fractional and integral parts through `libm::modff`.
+///
+/// `#[inline(never)]` keeps the `{ float, float }` return at a function boundary:
+/// once LLVM inlines the call, rustc scalarizes the pair and the IR no longer
+/// carries the aggregate `call`/`extractvalue` this fixture exists to exercise.
+#[inline(never)]
+#[must_use]
+fn split_pair(z: f32) -> (f32, f32) {
+    libm::modff(z)
+}
+
 /// The shader expression, callable from the host as the parity oracle.
 ///
 /// `cs_main` calls it, and the parity test calls it with the same arguments it
@@ -137,7 +149,11 @@ pub fn evaluate(x: f32, y: f32, z: f32, phase: f32, weight: f32, terms: u32) -> 
     // Third-party `no_std` crate: a bit-twiddling floor and a sign transfer.
     let floored = libm::floorf(waved * FLOOR_SCALE + FLOOR_BIAS);
     let signed = libm::copysignf(bump, z - SIGN_PIVOT);
-    let magnitude = libm::fabsf(z);
+    // `modff`'s pair crosses a real aggregate return, so the linked call carries
+    // `{ float, float }` across a function. Scale one member and subtract the
+    // other: swapping the fields changes the host oracle, not just the GPU.
+    let (fraction, integral) = split_pair(z);
+    let magnitude = integral * 2.0 - fraction;
     // A real loop in the workspace crate: `terms` is a uniform, so the trip
     // count is unknown at compile time and the loop survives into the WGSL.
     let sum = ornis_gpu_wave::weighted_sum(weight, terms);

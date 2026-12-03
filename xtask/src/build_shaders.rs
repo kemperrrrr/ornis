@@ -8,6 +8,7 @@
 //! translates the same kernel with multisampled texture bindings (sample-0
 //! loads), which is the 4x MSAA variant of an AO kernel.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
@@ -55,6 +56,10 @@ struct Args {
     /// `(group, binding)` pairs to declare multisampled when `--multisampled`
     /// would mark every texture.
     multisampled_textures: Vec<(u32, u32)>,
+    /// Accept a module where some entries were skipped. Without it a partial
+    /// module is an error: a green `quality` run must mean every entry
+    /// translated, not that the missing one only printed a warning.
+    allow_skipped_entries: bool,
 }
 
 pub fn build_shaders(raw: &[String]) {
@@ -96,6 +101,7 @@ fn parse(raw: &[String]) -> Result<Args, String> {
         types: DEFAULT_TYPES.to_vec(),
         multisampled: false,
         multisampled_textures: Vec::new(),
+        allow_skipped_entries: false,
     };
     let mut iter = raw.iter();
     while let Some(flag) = iter.next() {
@@ -105,6 +111,10 @@ fn parse(raw: &[String]) -> Result<Args, String> {
         }
         if flag == "--multisampled" {
             args.multisampled = true;
+            continue;
+        }
+        if flag == "--allow-skipped-entries" {
+            args.allow_skipped_entries = true;
             continue;
         }
         let value = iter.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -151,6 +161,13 @@ fn parse_workgroup(value: &str) -> Result<[u32; 3], String> {
 
 fn build(root: &Path, args: &Args) -> Result<(), String> {
     let translated = translate_package(root, args)?;
+    // A module can carry several entries; one outside the subset is reported
+    // here rather than hiding the ones beside it. By default that is an error:
+    // a partial module must be an explicit decision, never a silent success.
+    let summary = std::env::var_os("GITHUB_STEP_SUMMARY")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    report_skipped(args, &translated.failures, summary.as_deref())?;
 
     let out = resolve(root, &args.out);
     std::fs::create_dir_all(&out).map_err(|error| io_error("create", &out, &error))?;
@@ -158,26 +175,112 @@ fn build(root: &Path, args: &Args) -> Result<(), String> {
     let wgsl = out.join(format!("{stem}.wgsl"));
     std::fs::write(&wgsl, &translated.wgsl).map_err(|error| io_error("write", &wgsl, &error))?;
     // The translator emits SPIR-V for the compute entry only; a raster artifact
-    // is WGSL-only, so no empty `.spv` is left behind for it.
-    if !translated.compute_spirv.is_empty() {
+    // is WGSL-only. Remove a stale `.spv` from an earlier build of the same
+    // stem instead of leaving a word list that no longer matches the WGSL.
+    let spv = out.join(format!("{stem}.spv"));
+    if translated.compute_spirv.is_empty() {
+        remove_stale(&spv)?;
+    } else {
         let bytes: Vec<u8> = translated
             .compute_spirv
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
-        let spv = out.join(format!("{stem}.spv"));
         std::fs::write(&spv, bytes).map_err(|error| io_error("write", &spv, &error))?;
     }
 
     if let Some(artifact) = &args.artifact {
         check_or_write_artifact(root, args, artifact, &translated.wgsl)?;
     }
+    let skipped = skipped_names(&translated.failures);
+    let suffix = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!(" (skipped: {skipped})")
+    };
     eprintln!(
-        "xtask build-shaders: {} -> {}",
+        "xtask build-shaders: {} -> {}{suffix}",
         translated.entries.join("+"),
         wgsl.display()
     );
     Ok(())
+}
+
+/// Print every skipped entry, then fail unless the caller chose a partial
+/// module.
+///
+/// The final `::error` and the job-summary line are for CI: a warning buried
+/// in a long `quality` log used to leave the missing stage invisible while the
+/// command still exited zero.
+fn report_skipped(
+    args: &Args,
+    failures: &[ornis_llvm2gpu::EntryFailure],
+    summary: Option<&Path>,
+) -> Result<(), String> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    for failure in failures {
+        eprintln!(
+            "xtask build-shaders: warning: entry {} was skipped: {}",
+            failure.entry, failure.error
+        );
+    }
+    let names = skipped_names(failures);
+    if args.allow_skipped_entries {
+        eprintln!(
+            "xtask build-shaders: note: writing a partial module with \
+             --allow-skipped-entries (skipped: {names})"
+        );
+        return Ok(());
+    }
+    let message = format!(
+        "skipped entries: {names}; pass --allow-skipped-entries only for a \
+         deliberately partial module"
+    );
+    // A GitHub Actions annotation has to stay on one line; names and the flag
+    // are enough, while the per-entry reason was printed above.
+    eprintln!("::error title=build-shaders::{message}");
+    append_job_summary(summary, &format!("build-shaders: {message}"));
+    Err(message)
+}
+
+/// The names of skipped entries as one comma-separated line.
+fn skipped_names(failures: &[ornis_llvm2gpu::EntryFailure]) -> String {
+    failures
+        .iter()
+        .map(|failure| failure.entry.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Add `line` to the caller-supplied job-summary `path`, if there is one.
+///
+/// Resolving `GITHUB_STEP_SUMMARY` in [`build`] keeps this append out of unit
+/// tests, where the variable names the real CI job summary. Failing to write
+/// the summary must not mask the translation error, so an I/O error here is
+/// only a warning.
+fn append_job_summary(path: Option<&Path>, line: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(error) = result {
+        eprintln!("xtask build-shaders: warning: cannot append to GITHUB_STEP_SUMMARY: {error}");
+    }
+}
+
+/// Remove `path` if it exists; a missing file is already the desired state.
+fn remove_stale(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("remove", path, &error)),
+    }
 }
 
 /// Compile the package's closure and translate its entries.
@@ -822,6 +925,67 @@ mod tests {
     #[test]
     fn check_requires_artifact() {
         assert!(parse(&["--check".to_string()]).is_err());
+    }
+
+    fn skipped(entry: &str) -> ornis_llvm2gpu::EntryFailure {
+        ornis_llvm2gpu::EntryFailure {
+            entry: entry.to_string(),
+            error: ornis_llvm2gpu::TranslateError::Parse("bitcast".to_string()),
+        }
+    }
+
+    #[test]
+    fn skipped_entries_fail_by_default() {
+        let args = parse(&[]).expect("defaults");
+        let failures = [skipped("fs_main")];
+        let dir = std::env::temp_dir().join(format!(
+            "ornis-build-shaders-summary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let _guard = TempDir(dir.clone());
+        let summary = dir.join("summary.md");
+        let message = report_skipped(&args, &failures, Some(&summary))
+            .expect_err("partial module is an error");
+        assert!(message.contains("fs_main"), "{message}");
+        assert!(message.contains("--allow-skipped-entries"), "{message}");
+        assert_eq!(skipped_names(&failures), "fs_main");
+        let written = std::fs::read_to_string(&summary).expect("summary file");
+        assert!(
+            written.contains("build-shaders: skipped entries: fs_main"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn allow_flag_accepts_a_partial_module() {
+        let args = parse(&["--allow-skipped-entries".to_string()]).expect("flag");
+        assert!(args.allow_skipped_entries);
+        report_skipped(&args, &[skipped("fs_main")], None).expect("explicit partial module");
+        assert!(!parse(&[]).expect("defaults").allow_skipped_entries);
+    }
+
+    #[test]
+    fn a_stale_spirv_is_removed_but_a_missing_one_is_fine() {
+        let dir = std::env::temp_dir().join(format!(
+            "ornis-build-shaders-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let _guard = TempDir(dir.clone());
+        let spv = dir.join("cs_main.spv");
+        std::fs::write(&spv, [0u8; 4]).expect("stale spv");
+        remove_stale(&spv).expect("remove stale");
+        assert!(!spv.exists(), "the stale SPIR-V must be gone");
+        remove_stale(&spv).expect("missing is already clean");
     }
 
     #[test]

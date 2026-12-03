@@ -12,6 +12,9 @@
 //! [`imported`] reduces both forms to the symbol and the call sites compare it
 //! whole. Whether a callee is a *helper* is not a name question at all: it is
 //! decided by whether the module defines it.
+//!
+//! [`stable_module`] rewrites the emitted names once, before validation, so a
+//! build-host crate hash cannot reach WGSL or SPIR-V.
 
 /// The ABI symbol `callee` names — `vertex_index` for both mangled and bare
 /// forms of the import.
@@ -290,9 +293,46 @@ fn segment(symbol: &str) -> Option<&str> {
     None
 }
 
+/// Strip build-host hashes from every function, entry, constant and global name.
+///
+/// Rust v0 symbols carry the crate disambiguator as a `Cs<base62>_` production.
+/// Its hash changes with the build environment, so two machines translating the
+/// same closure would otherwise emit different WGSL and SPIR-V names. The
+/// rewrite uses [`stable_name`] and happens in place: the module can be
+/// hundreds of functions and cloning it just to rename them is wasted work.
+pub(crate) fn stable_module(module: &mut naga::Module) {
+    for (_, function) in module.functions.iter_mut() {
+        if let Some(name) = function.name.as_mut() {
+            *name = stable_module_name(name);
+        }
+    }
+    for entry in &mut module.entry_points {
+        entry.name = stable_module_name(&entry.name);
+    }
+    for (_, constant) in module.constants.iter_mut() {
+        if let Some(name) = constant.name.as_mut() {
+            *name = stable_module_name(name);
+        }
+    }
+    for (_, global) in module.global_variables.iter_mut() {
+        if let Some(name) = global.name.as_mut() {
+            *name = stable_module_name(name);
+        }
+    }
+}
+
+/// A Naga name, which may carry the translator's `const_` prefix before a
+/// Rust symbol (`const__RNv...`).
+fn stable_module_name(name: &str) -> String {
+    match name.strip_prefix("const_") {
+        Some(symbol) => format!("const_{}", stable_name(symbol)),
+        None => stable_name(name),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{imported, stable_name};
+    use super::{imported, stable_module, stable_module_name, stable_name};
 
     /// Both spellings of an import reduce to the bare symbol, and names that
     /// merely contain it do not.
@@ -370,6 +410,107 @@ mod tests {
         assert_eq!(
             imported("_RNvNtCs7qzl3DdH8fB_16ornis_gpu_shader3abi23import_fragment_uv_lane"),
             "fragment_uv_lane"
+        );
+    }
+
+    #[test]
+    fn crate_hashes_are_replaced_with_the_stable_marker() {
+        assert_eq!(
+            stable_name("_RNvNtCs1a2b_6kernel16load_checked"),
+            "_RNvNtCs_6kernel16load_checked"
+        );
+        assert_eq!(
+            stable_name("_RNvNtNtCsgbZAWc0afCF_4libm4math5floor6floorf"),
+            "_RNvNtNtCs_4libm4math5floor6floorf"
+        );
+        assert_eq!(
+            stable_name("_RNvCs1234_7mycrate5twice"),
+            "_RNvCs_7mycrate5twice"
+        );
+    }
+
+    /// Generic instantiations put `I` between the path and the crate root;
+    /// the old preceding-tag scan missed this real `libm::fmaximum` symbol.
+    #[test]
+    fn generic_instantiations_are_normalized() {
+        assert_eq!(
+            stable_name("_RINvNtNtNtCsgbZAWc0afCF_4libm4math7generic8fmaximum8fmaximumdEB8_"),
+            "_RINvNtNtNtCs_4libm4math7generic8fmaximum8fmaximumdEB8_"
+        );
+    }
+
+    /// Closures and trait impls spell their disambiguator after `NC` and `Y`,
+    /// neither of which is a path tag. Both must still be stripped.
+    #[test]
+    fn closures_and_impls_are_normalized() {
+        assert_eq!(
+            stable_name("_RNCNCs1234_7mycrate4main0"),
+            "_RNCNCs_7mycrate4main0"
+        );
+        assert_eq!(
+            stable_name("_RNvYCs1234_7mycrate5Trait4call"),
+            "_RNvYCs_7mycrate5Trait4call"
+        );
+    }
+
+    /// A translator global is `const_` + symbol; only the symbol is rewritten.
+    #[test]
+    fn constant_prefixes_are_preserved() {
+        assert_eq!(
+            stable_module_name("const__RNvCs1234_7mycrate5twice"),
+            "const__RNvCs_7mycrate5twice"
+        );
+        assert_eq!(stable_module_name("cs_main"), "cs_main");
+    }
+
+    /// The translator prefixes constant globals too, so the module pass must
+    /// route them through the same prefix-aware normalization.
+    #[test]
+    fn a_constant_global_is_normalized_behind_its_prefix() {
+        let mut module = naga::Module::default();
+        let ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Scalar(naga::Scalar {
+                    kind: naga::ScalarKind::Uint,
+                    width: 4,
+                }),
+            },
+            naga::Span::default(),
+        );
+        module.global_variables.append(
+            naga::GlobalVariable {
+                name: Some("const__RNvCs1234_7mycrate5twice".to_string()),
+                space: naga::AddressSpace::Private,
+                binding: None,
+                ty,
+                init: None,
+                memory_decorations: naga::MemoryDecorations::empty(),
+            },
+            naga::Span::default(),
+        );
+        stable_module(&mut module);
+        let name = module
+            .global_variables
+            .iter()
+            .next()
+            .and_then(|(_, global)| global.name.as_deref());
+        assert_eq!(name, Some("const__RNvCs_7mycrate5twice"));
+    }
+
+    #[test]
+    fn names_without_a_crate_disambiguator_are_unchanged() {
+        assert_eq!(stable_name("cs_main"), "cs_main");
+        // The identifier itself is length-prefixed, so its leading `Cs` is not
+        // a crate root and must survive.
+        assert_eq!(stable_name("_RNv6Csharp3new"), "_RNv6Csharp3new");
+    }
+
+    #[test]
+    fn legacy_hashes_are_removed() {
+        assert_eq!(
+            stable_name("_ZN6kernel5twice17h0123456789abcdefE"),
+            "_ZN6kernel5twiceE"
         );
     }
 }

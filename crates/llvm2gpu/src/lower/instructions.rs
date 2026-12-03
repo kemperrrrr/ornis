@@ -161,6 +161,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 if *ty == Ty::Ptr {
                     return Err(TranslateError::pointer_returning_call(callee));
                 }
+                // A helper's signature is the definition, not the call. A
+                // scalar `call` of a `{ float, float }` helper (the shape
+                // `sincosf` has when the caller has not caught up) must name
+                // the callee instead of failing inside naga validation.
+                if let Some(helper) = self.builders.helpers.get(callee).copied()
+                    && helper.ret != *ty
+                {
+                    return Err(TranslateError::UnsupportedType(format!(
+                        "call to {callee} returns {:?}, not the declared {:?}",
+                        helper.ret, ty
+                    )));
+                }
                 let v = self.call_value(out, callee, args)?;
                 self.bind(dst, v, out);
             }
@@ -177,6 +189,50 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.bind(dst, value, out);
             }
             Instr::Store { ptr, value, ty } => self.store(ptr, value, *ty, out)?,
+            Instr::ExtractValue {
+                dst,
+                aggregate,
+                index,
+            } => {
+                let base = self.operand(out, aggregate)?;
+                let value = self.expr(
+                    out,
+                    naga::Expression::AccessIndex {
+                        base,
+                        index: *index,
+                    },
+                );
+                self.bind(dst, value, out);
+            }
+            Instr::InsertValue {
+                dst,
+                aggregate,
+                value,
+                index,
+            } => {
+                let ty = self.builders.pair_type();
+                let inserted = self.operand(out, value)?;
+                let base = match aggregate {
+                    Some(aggregate) => Some(self.operand(out, aggregate)?),
+                    None => None,
+                };
+                let mut components = Vec::with_capacity(2);
+                for field in 0..2u32 {
+                    if field == *index {
+                        components.push(inserted);
+                    } else if let Some(base) = base {
+                        components.push(
+                            self.expr(out, naga::Expression::AccessIndex { base, index: field }),
+                        );
+                    } else {
+                        components.push(
+                            self.expr(out, naga::Expression::Literal(naga::Literal::F32(0.0))),
+                        );
+                    }
+                }
+                let value = self.expr(out, naga::Expression::Compose { ty, components });
+                self.bind(dst, value, out);
+            }
             Instr::Phi { .. } => return Err(TranslateError::unsupported()),
             Instr::Ret { .. } | Instr::RetVoid => return Err(TranslateError::unsupported()),
         }

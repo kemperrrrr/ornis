@@ -49,6 +49,7 @@ pub(crate) const WORD_3: u32 = WORD_2 + WORD_BYTES;
 /// a fragment entry of the same pass share one set of globals — which is what a
 /// pipeline needs: both stages read the same bind group. Each call to
 /// [`Self::push`] adds one entry point.
+#[derive(Clone)]
 pub(crate) struct Lowering {
     builders: Builders,
 }
@@ -277,7 +278,8 @@ impl Lowering {
     ///
     /// [`TranslateError::Unsupported`] for an entry shape outside the subset
     /// (an unknown name, a raster entry with parameters, a compute entry that
-    /// is neither `(i32)` nor `()`), and whatever the body lowers to.
+    /// is neither `(i32)` nor `()`, or a literal aggregate result), and whatever
+    /// the body lowers to.
     pub(crate) fn push(
         &mut self,
         func: &LlvmFunc,
@@ -289,6 +291,14 @@ impl Lowering {
         // the message: an entry name without a stage prefix is the mistake
         // that reaching for `ret void` sends the reader away from.
         crate::site::enter_function(&func.name);
+        if func.ret_ty == crate::parse::Ty::FloatPair {
+            return Err(TranslateError::UnsupportedType(format!(
+                "for {}: entry `{}` returns a literal aggregate `{{ float, float }}`; an entry result \
+                 must be `float` or `void` — return the two floats separately",
+                crate::site::describe(),
+                func.name
+            )));
+        }
         let stage = entry_stage(func)?;
         self.lower_entry(func, stage, workgroup)
     }
@@ -307,8 +317,14 @@ impl Lowering {
     }
 
     /// The finished module, with every entry point pushed so far.
+    ///
+    /// Helpers are lowered before entries because an entry's call sites need
+    /// them, so a helper reached only by an entry that later failed is still in
+    /// the module. Drop those before validation and printing.
     pub(crate) fn finish(self) -> naga::Module {
-        self.builders.module
+        let mut module = self.builders.module;
+        prune::prune_unreachable_functions(&mut module);
+        module
     }
 }
 
@@ -339,6 +355,7 @@ mod lowerer;
 mod memory;
 mod memory_ops;
 mod pow;
+mod prune;
 mod stage;
 mod stage_io;
 mod stage_out;

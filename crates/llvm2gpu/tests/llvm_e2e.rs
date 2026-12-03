@@ -5473,6 +5473,16 @@ fn a_shader_calling_another_crate_translates_to_the_artifact() {
         "libm software bodies must not be lowered:\n{}",
         translated.wgsl
     );
+    assert!(
+        translated.wgsl.contains("FloatPair") && translated.wgsl.contains("split_pair"),
+        "the libm pair must cross a helper boundary as a struct:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        translated.failures.is_empty(),
+        "the fixture must translate every entry: {:?}",
+        translated.failures
+    );
     // naga has already validated the module in `emit`; a second WGSL parse makes
     // the check explicit for a reader.
     naga::front::wgsl::parse_str(&translated.wgsl).expect("the WGSL artifact parses");
@@ -6131,10 +6141,18 @@ fn the_cross_crate_shader_matches_the_cpu_on_gpu() {
             let [x, y, z, phase] = *record;
             let expected =
                 ornis_gpu_shaders_cross_crate::evaluate(x, y, z, phase, CROSS_CRATE_WEIGHT, terms);
-            let difference = (got - expected).abs();
+            // `-inf - -inf` is NaN, so a shared non-finite result has to be
+            // compared by identity. Finite values keep the relative allowance.
+            let finite = got.is_finite() && expected.is_finite();
+            let difference = if finite { (got - expected).abs() } else { 0.0 };
             let allowance = CROSS_CRATE_RELATIVE_TOLERANCE * expected.abs().max(1.0);
+            let matches = if finite {
+                difference <= allowance
+            } else {
+                got.to_bits() == expected.to_bits()
+            };
             assert!(
-                difference <= allowance,
+                matches,
                 "terms {terms} record {index} ({record:?}): gpu {got}, cpu {expected}, \
                  difference {difference} over the {allowance} allowance"
             );
@@ -7062,5 +7080,770 @@ start:
     assert!(
         !ornis_llvm2gpu::needs_dependency_closure(resolved),
         "a module that defines what it calls and only uses the ABI needs no closure"
+    );
+}
+
+/// Asymmetric pair arithmetic: swapping the two struct fields changes the
+/// result, so a mis-ordered `insertvalue`/`extractvalue` cannot pass.
+const PAIR_GPU_RS: &str = r#"
+#![no_std]
+#![no_main]
+use core::panic::PanicInfo;
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! { core::arch::wasm32::unreachable() }
+#[inline(never)]
+fn pair(x: f32) -> (f32, f32) {
+    (x + 1.0, x + 2.0)
+}
+#[no_mangle]
+pub extern "C" fn cs_main(id: u32) -> f32 {
+    let (a, b) = pair(id as f32);
+    a - 2.0 * b
+}
+"#;
+
+/// Run the asymmetric pair on the GPU and compare every lane with the CPU.
+#[test]
+fn aggregate_pair_fields_keep_their_order_on_gpu() {
+    let Some((translated, outputs)) = gpu_run(PAIR_GPU_RS) else {
+        return;
+    };
+    assert!(
+        translated.wgsl.contains("FloatPair"),
+        "the pair struct is missing from:\n{}",
+        translated.wgsl
+    );
+    assert!(translated.failures.is_empty(), "{:?}", translated.failures);
+    for (id, actual) in outputs.iter().enumerate() {
+        let x = id as f32;
+        let expected = (x + 1.0) - 2.0 * (x + 2.0);
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "id {id}: gpu {actual}, cpu {expected}"
+        );
+    }
+}
+
+/// A helper may return a literal `{ float, float }` and the caller may read
+/// its members back: the shape `libm::sincosf`/`modff` produce.
+#[test]
+fn a_float_pair_round_trips_through_a_helper() {
+    let ir = r#"
+define dso_local { float, float } @pair(float %x) {
+start:
+  %a = fadd float %x, 1.000000e+00
+  %b = fadd float %x, 2.000000e+00
+  %first = insertvalue { float, float } undef, float %a, 0
+  %both = insertvalue { float, float } %first, float %b, 1
+  ret { float, float } %both
+}
+define dso_local float @cs_main(i32 noundef %id) {
+start:
+  %x = uitofp i32 %id to float
+  %p = call { float, float } @pair(float %x)
+  %a = extractvalue { float, float } %p, 0
+  %b = extractvalue { float, float } %p, 1
+  %scaled = fmul float %b, 2.000000e+00
+  %sum = fsub float %a, %scaled
+  ret float %sum
+}
+"#;
+    let translated = translate(ir).expect("a pair return and both inserts lower");
+    assert!(
+        translated.wgsl.contains("FloatPair"),
+        "the pair struct is missing from:\n{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the compute entry must emit SPIR-V"
+    );
+    assert!(translated.failures.is_empty());
+}
+
+/// Overwriting a member of an already complete pair must replace that member,
+/// not rebuild only the `undef` base. The GPU checks the resulting value.
+#[test]
+fn insertvalue_overwrites_a_field_of_a_complete_pair() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local { float, float } @pair(float %x) {
+start:
+  %a = fadd float %x, 1.000000e+00
+  %b = fadd float %x, 2.000000e+00
+  %first = insertvalue { float, float } undef, float %a, 0
+  %both = insertvalue { float, float } %first, float %b, 1
+  %c = fadd float %x, 1.000000e+01
+  %over = insertvalue { float, float } %both, float %c, 1
+  ret { float, float } %over
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %p = call { float, float } @pair(float %x)
+  %a = extractvalue { float, float } %p, 0
+  %b = extractvalue { float, float } %p, 1
+  %twob = fmul float %b, 2.000000e+00
+  %sum = fsub float %a, %twob
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %sum)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("the overwritten pair lowers");
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the compute entry must emit SPIR-V"
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    let expected: Vec<f32> = (0..4).map(|id| -19.0 - id as f32).collect();
+    assert_eq!(outputs, expected, "{}", translated.wgsl);
+}
+
+/// An aggregate `ret` on a branch, the other common spelling in libm.
+#[test]
+fn an_early_aggregate_return_lowers() {
+    let ir = r#"
+define dso_local { float, float } @split(float %x) {
+start:
+  %zero = fcmp oeq float %x, 0.000000e+00
+  br i1 %zero, label %at_zero, label %nonzero
+at_zero:
+  %z = insertvalue { float, float } undef, float %x, 0
+  %z1 = insertvalue { float, float } %z, float 0.000000e+00, 1
+  ret { float, float } %z1
+nonzero:
+  %one = insertvalue { float, float } undef, float %x, 0
+  %one1 = insertvalue { float, float } %one, float 1.000000e+00, 1
+  ret { float, float } %one1
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %p = call { float, float } @split(float %x)
+  %a = extractvalue { float, float } %p, 0
+  %b = extractvalue { float, float } %p, 1
+  %scaled = fmul float %b, 2.000000e+00
+  %sum = fsub float %a, %scaled
+  ret float %sum
+}
+"#;
+    let translated = translate(ir).expect("both aggregate returns lower");
+    assert!(translated.wgsl.contains(".x"), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains(".y"), "{}", translated.wgsl);
+}
+
+/// The same closure must print the same WGSL on machines whose rustc metadata
+/// hashes differ: the v0 crate disambiguator never reaches a function name.
+#[test]
+fn emitted_names_do_not_depend_on_the_crate_hash() {
+    let module = |hash: &str| {
+        format!(
+            r#"declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @_RNvCs{hash}_6kernel5twice(float %x) {{
+start:
+  %r = fmul float %x, %x
+  ret float %r
+}}
+define dso_local void @cs_main(i32 noundef %id) {{
+start:
+  %x = uitofp i32 %id to float
+  %v = call float @_RNvCs{hash}_6kernel5twice(float %x)
+  call void @storage_write_f32(i32 0, i32 2, i32 %id, float %v)
+  ret void
+}}
+"#,
+        )
+    };
+    let first = translate(&module("aaaaaaaa")).expect("the first hash translates");
+    let second = translate(&module("bbbbbbbb")).expect("the second hash translates");
+    assert_eq!(
+        first.wgsl, second.wgsl,
+        "a crate hash must not move the emitted WGSL"
+    );
+    assert!(
+        first.wgsl.contains("_RNvCs_6kernel5twice"),
+        "{}",
+        first.wgsl
+    );
+    assert!(!first.wgsl.contains("Csaaaaaaaa"), "{}", first.wgsl);
+    assert!(!second.wgsl.contains("Csbbbbbbbb"), "{}", second.wgsl);
+}
+
+/// One entry outside the subset must not hide the entry next to it.
+#[test]
+fn one_bad_entry_does_not_hide_another() {
+    let ir = r#"
+define dso_local float @cs_main(i32 noundef %id) {
+start:
+  %x = uitofp i32 %id to float
+  %y = fadd float %x, 1.000000e+00
+  ret float %y
+}
+define dso_local void @fs_main() {
+start:
+  %x = extractvalue { i32, i32 } undef, 0
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("the compute entry survives the raster entry");
+    assert_eq!(
+        translated.failures.len(),
+        1,
+        "exactly the bad entry is reported: {:?}",
+        translated.failures
+    );
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the surviving compute entry must emit SPIR-V"
+    );
+    let err = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "fs_main",
+        ornis_llvm2gpu::TextureSampling::SingleSample,
+    )
+    .expect_err("selecting the bad entry reports it");
+    let message = err.to_string();
+    assert!(message.contains("fs_main"), "{message}");
+    assert!(
+        message.contains("struct") || message.contains("literal struct"),
+        "{message}"
+    );
+}
+
+/// The `sincosf` shape: a pair-returning helper whose body is outside the
+/// subset must not fail the module, only the entry that calls it.
+#[test]
+fn a_sincosf_shaped_helper_fails_only_its_caller() {
+    let ir = r#"
+define dso_local { float, float } @sincosf(float %x) {
+start:
+  %d = bitcast double 1.000000e+00 to i64
+  %a = insertvalue { float, float } poison, float %x, 0
+  %b = insertvalue { float, float } %a, float %x, 1
+  ret { float, float } %b
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  ret float %x
+}
+define dso_local void @fs_main() {
+start:
+  %p = call { float, float } @sincosf(float 0.000000e+00)
+  %s = extractvalue { float, float } %p, 0
+  %c = extractvalue { float, float } %p, 1
+  %sum = fadd float %s, %c
+  call void @storage_write_f32(i32 0, i32 2, i32 0, float %sum)
+  call void @fragment_store_f32x4(float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00)
+  ret void
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+declare void @fragment_store_f32x4(float, float, float, float)
+"#;
+    let translated = translate(ir).expect("the compute entry survives a skipped helper");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert_eq!(translated.failures.len(), 1, "{:?}", translated.failures);
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    let message = translated.failures[0].error.to_string();
+    assert!(message.contains("sincosf"), "{message}");
+    assert!(
+        message.contains("double") || message.contains("f64"),
+        "{message}"
+    );
+
+    let err = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "fs_main",
+        ornis_llvm2gpu::TextureSampling::SingleSample,
+    )
+    .expect_err("selecting the lowering failure reports it");
+    let message = err.to_string();
+    assert!(message.contains("fs_main"), "{message}");
+    assert!(message.contains("sincosf"), "{message}");
+}
+
+/// The dead helper comes before the live one in the function arena, so every
+/// surviving call has to be remapped: a value call in the entry, a void call in
+/// the entry, and a void call inside an `if` in the live helper.
+///
+/// Runs the result on the GPU: a stale handle would either fail validation or
+/// call the wrong function, and the storage value would show it.
+#[test]
+fn pruning_a_dead_helper_keeps_live_calls_intact() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @dead(float %x) {
+start:
+  %r = fmul float %x, 3.000000e+00
+  ret float %r
+}
+define dso_local void @mark() {
+start:
+  ret void
+}
+define dso_local float @live(float %x) {
+start:
+  %r = fadd float %x, 1.000000e+00
+  %small = fcmp olt float %x, 1.000000e+01
+  br i1 %small, label %then, label %done
+then:
+  call void @mark()
+  br label %done
+done:
+  ret float %r
+}
+define dso_local void @sink(float %v, i32 %id) {
+start:
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %v)
+  ret void
+}
+define dso_local void @fs_main() {
+start:
+  %v = call float @dead(float 2.000000e+00)
+  %p = insertvalue { float, float } undef, float 1.000000e+00, 0
+  %q = insertvalue { float, float } %p, float 2.000000e+00, 1
+  %bad = extractvalue { float, float } %q, 2
+  ret void
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %v = call float @live(float %x)
+  call void @sink(float %v, i32 %id)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("a dead helper must not break the live entry");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert_eq!(translated.failures.len(), 1, "{:?}", translated.failures);
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    assert!(
+        !matches!(
+            translated.failures[0].error,
+            ornis_llvm2gpu::TranslateError::Parse(_)
+        ),
+        "fs_main must parse so its call adds `dead` before lowering fails: {:?}",
+        translated.failures[0].error
+    );
+    let error = translated.failures[0].error.to_string();
+    assert!(error.contains("no member 2"), "{error}");
+    assert!(!translated.wgsl.contains("dead"), "{}", translated.wgsl);
+    assert!(!translated.wgsl.contains("* 3f"), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("live"), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("mark"), "{}", translated.wgsl);
+    assert!(
+        !translated.compute_spirv.is_empty(),
+        "the surviving compute entry must emit SPIR-V"
+    );
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    assert_eq!(
+        outputs,
+        vec![1.0, 2.0, 3.0, 4.0],
+        "live(x) = x + 1, called for each lane: {}",
+        translated.wgsl
+    );
+}
+
+/// After pruning, a stale handle can point to the new occupant of its old
+/// arena slot. The remap corrects the target.
+///
+/// Helpers are lowered in rounds (`lower/mod.rs::add_helpers`): each round
+/// lowers functions whose callees are already in the module, in file order
+/// within the round. `dead`, `live`, `twin` call nothing, so round 1 makes the
+/// arena `dead`#0, `live`#1, `twin`#2.
+///
+/// `fs_main` has to *parse*: its call to `dead` makes the helper reachable.
+/// It then fails during entry lowering for returning an aggregate, so the
+/// rollback leaves `dead` for pruning to drop. After removing `dead`, the
+/// arena is `live`#0, `twin`#1, with mapping `dead#0→None`, `live#1→new_live#0`,
+/// `twin#2→new_twin#1`.
+///
+/// A stale `twin#2` without remap is out-of-bounds (new arena has 2 entries),
+/// so translation fails at Naga validation without ever reaching the GPU.
+/// The substitution-by-index case (old_live#1 → new_twin#1 without remap) is
+/// tested in the remap unit test. This e2e checks that remap succeeds and
+/// the WGSL is valid: `-99 = live(x) - twin(x)` verifies the targets are
+/// correct after remap.
+#[test]
+fn pruning_remaps_stale_same_signature_entry_calls() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @dead(float %x) {
+start:
+  %r = fmul float %x, 3.000000e+00
+  ret float %r
+}
+define dso_local float @live(float %x) {
+start:
+  %r = fadd float %x, 1.000000e+00
+  ret float %r
+}
+define dso_local float @twin(float %x) {
+start:
+  %r = fadd float %x, 1.000000e+02
+  ret float %r
+}
+define dso_local { float, float } @fs_main() {
+start:
+  %v = call float @dead(float 2.000000e+00)
+  %p = insertvalue { float, float } undef, float %v, 0
+  %q = insertvalue { float, float } %p, float %v, 1
+  ret { float, float } %q
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %a = call float @live(float %x)
+  %b = call float @twin(float %x)
+  %d = fsub float %a, %b
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %d)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("the live entry must survive pruning");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert_eq!(translated.failures.len(), 1, "{:?}", translated.failures);
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    assert!(
+        !matches!(
+            translated.failures[0].error,
+            ornis_llvm2gpu::TranslateError::Parse(_)
+        ),
+        "fs_main must parse so its call puts `dead` in the arena: {:?}",
+        translated.failures[0].error
+    );
+    assert!(
+        translated.failures[0]
+            .error
+            .to_string()
+            .contains("returns a literal aggregate"),
+        "{:?}",
+        translated.failures[0].error
+    );
+    assert!(!translated.wgsl.contains("dead"), "{}", translated.wgsl);
+    assert!(!translated.wgsl.contains("* 3f"), "{}", translated.wgsl);
+    // The remap must have succeeded and the WGSL must be valid. Both calls
+    // must name their targets: `live` and `twin`.
+    let entry = translated
+        .wgsl
+        .split("fn cs_main")
+        .nth(1)
+        .expect("cs_main in WGSL");
+    let entry = entry.split("\nfn ").next().expect("entry body");
+    assert!(entry.contains("live("), "{entry}");
+    assert!(entry.contains("twin("), "{entry}");
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    assert_eq!(
+        outputs,
+        vec![-99.0, -99.0, -99.0, -99.0],
+        "live(x) - twin(x) = -99; verifies targets are correct after remap: {}",
+        translated.wgsl
+    );
+}
+
+/// Nested-block Call statements inside switch cases and loop bodies are
+/// remapped after pruning.
+///
+/// The remap walk must recursively handle `switch` cases and loop bodies
+/// so a `Statement::Call` nested anywhere in the tree is corrected.
+#[test]
+fn pruning_remaps_nested_block_call_statements() {
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local float @dead(float %x) {
+start:
+  %r = fmul float %x, 3.000000e+00
+  ret float %r
+}
+define dso_local float @live(float %x) {
+start:
+  %r = fadd float %x, 1.000000e+00
+  ret float %r
+}
+define dso_local void @mark() {
+start:
+  ret void
+}
+define dso_local void @route(i32 %id) {
+start:
+  switch i32 %id, label %loop [ i32 0, label %zero ]
+zero:
+  call void @mark()
+  br label %done
+loop:
+  %i = phi i32 [ 0, %start ], [ %next, %latch ]
+  call void @mark()
+  %next = add i32 %i, 1
+  %again = icmp ult i32 %next, 2
+  br i1 %again, label %latch, label %done
+latch:
+  br label %loop
+done:
+  ret void
+}
+define dso_local { float, float } @fs_main() {
+start:
+  %v = call float @dead(float 2.000000e+00)
+  %p = insertvalue { float, float } undef, float %v, 0
+  %q = insertvalue { float, float } %p, float %v, 1
+  ret { float, float } %q
+}
+define dso_local void @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %a = call float @live(float %x)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %a)
+  call void @route(i32 1)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("the live entry must survive pruning");
+    assert_eq!(translated.entries, ["cs_main"]);
+    assert_eq!(translated.failures.len(), 1, "{:?}", translated.failures);
+    assert_eq!(translated.failures[0].entry, "fs_main");
+    assert!(!translated.wgsl.contains("dead"), "{}", translated.wgsl);
+    // `switch` and loop must be present and must have been remapped to still
+    // call `mark`, which would have been out of bounds if unreachable.
+    assert!(translated.wgsl.contains("switch "), "{}", translated.wgsl);
+    assert!(translated.wgsl.contains("loop "), "{}", translated.wgsl);
+    let entry = translated
+        .wgsl
+        .split("fn cs_main")
+        .nth(1)
+        .expect("cs_main in WGSL");
+    let entry = entry.split("\nfn ").next().expect("entry body");
+    assert!(entry.contains("live("), "{entry}");
+    assert!(entry.contains("route("), "{entry}");
+    let route_body = translated
+        .wgsl
+        .split("fn route")
+        .nth(1)
+        .expect("route in WGSL");
+    let route_body = route_body
+        .split("\nfn ")
+        .next()
+        .expect("route function body");
+    // `mark` must be called in both the switch case and the loop body, so two
+    // occurrences. This verifies that Statement::Call in nested blocks was
+    // remapped correctly.
+    let mark_count = route_body.matches("mark(").count();
+    assert!(
+        mark_count >= 2,
+        "mark must be called at least twice in route (switch case and loop), got {}",
+        mark_count
+    );
+}
+
+/// A literal aggregate in a helper signature fails before entry isolation can
+/// hide it, and the message says which parameter is outside the subset.
+#[test]
+fn an_aggregate_helper_parameter_names_the_parameter() {
+    let ir = r#"
+define dso_local { float, float } @pair(float %x) {
+start:
+  %a = insertvalue { float, float } undef, float %x, 0
+  %b = insertvalue { float, float } %a, float %x, 1
+  ret { float, float } %b
+}
+define dso_local float @take_pair({ float, float } %p) {
+start:
+  %a = extractvalue { float, float } %p, 0
+  ret float %a
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %x = uitofp i32 %id to float
+  %p = call { float, float } @pair(float %x)
+  %v = call float @take_pair({ float, float } %p)
+  ret float %v
+}
+"#;
+    let message = translate(ir)
+        .expect_err("an aggregate parameter is outside the subset")
+        .to_string();
+    assert!(message.contains("take_pair"), "{message}");
+    assert!(message.contains("parameter"), "{message}");
+    assert!(message.contains("aggregate"), "{message}");
+}
+
+/// Aggregate `phi` and `select` are rejected by name, not by the struct-type
+/// parser's unterminated-type error.
+#[test]
+fn aggregate_phi_and_select_are_named() {
+    let phi = r#"
+define dso_local float @cs_main(i32 %id) {
+entry:
+  br label %merge
+merge:
+  %p = phi { float, float } [ undef, %entry ]
+  ret float 0.000000e+00
+}
+"#;
+    let message = translate(phi)
+        .expect_err("aggregate phi is outside the subset")
+        .to_string();
+    assert!(message.contains("aggregate phi"), "{message}");
+
+    let select = r#"
+define dso_local float @cs_main(i32 %id) {
+entry:
+  %p = select i1 true, { float, float } undef, { float, float } undef
+  ret float 0.000000e+00
+}
+"#;
+    let message = translate(select)
+        .expect_err("aggregate select is outside the subset")
+        .to_string();
+    assert!(message.contains("aggregate select"), "{message}");
+}
+
+/// The edges of the one aggregate the subset carries: a bad member index, a
+/// composite index, a nested struct and an aggregate poison all fail with a
+/// message that names the rule.
+#[test]
+fn aggregate_edge_cases_are_rejected() {
+    let with_body = |body: &str| {
+        format!(
+            r#"define dso_local {{float, float}} @pair(float %x) {{
+start:
+  %a = insertvalue {{ float, float }} undef, float %x, 0
+  %b = insertvalue {{ float, float }} %a, float %x, 1
+  ret {{ float, float }} %b
+}}
+define dso_local float @cs_main(i32 %id) {{
+start:
+  %x = uitofp i32 %id to float
+  %p = call {{ float, float }} @pair(float %x)
+{body}
+  ret float 0.000000e+00
+}}
+"#
+        )
+    };
+    let index = with_body("  %x = extractvalue { float, float } %p, 2");
+    let message = translate(&index)
+        .expect_err("a two-field struct has no member 2")
+        .to_string();
+    assert!(message.contains("no member 2"), "{message}");
+
+    let composite = with_body("  %x = extractvalue { float, float } %p, 0, 1");
+    let message = translate(&composite)
+        .expect_err("a composite index is not one member")
+        .to_string();
+    assert!(message.contains("extractvalue takes"), "{message}");
+
+    let nested = with_body("  %x = extractvalue { { float, float }, float } %p, 0");
+    let message = translate(&nested)
+        .expect_err("a nested struct is outside the subset")
+        .to_string();
+    assert!(message.contains("only `{ float, float }`"), "{message}");
+
+    let poison = r#"
+define dso_local { float, float } @cs_main(i32 %id) {
+start:
+  ret { float, float } poison
+}
+"#;
+    let message = translate(poison)
+        .expect_err("an aggregate poison has no scalar zero")
+        .to_string();
+    assert!(message.contains("aggregate"), "{message}");
+    assert!(message.contains("poison"), "{message}");
+
+    // The entry check rejects a pair result before this body is lowered, so
+    // put the undef in a reachable helper: libm can return one from a helper.
+    let undef = r#"
+define dso_local { float, float } @undef_pair() {
+start:
+  ret { float, float } undef
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = call { float, float } @undef_pair()
+  %a = extractvalue { float, float } %p, 0
+  ret float %a
+}
+"#;
+    let message = translate(undef)
+        .expect_err("an aggregate undef in a helper has no scalar zero")
+        .to_string();
+    assert!(message.contains("aggregate"), "{message}");
+    assert!(message.contains("undef"), "{message}");
+    assert!(
+        !message.contains("returns a literal aggregate"),
+        "{message}"
+    );
+}
+
+/// Only `{ float, float }` is carried; a different member type is rejected in
+/// both positions where an aggregate can appear.
+#[test]
+fn non_pair_structs_are_rejected_in_ret_and_call() {
+    let cases = [
+        (
+            "ret",
+            r#"
+define dso_local { float, float } @pair(float %x) {
+start:
+  ret { float, i32 } undef
+}
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = call { float, float } @pair(float 1.000000e+00)
+  ret float 0.000000e+00
+}
+"#,
+        ),
+        (
+            "call",
+            r#"
+declare { float, float } @pair(float)
+define dso_local float @cs_main(i32 %id) {
+start:
+  %p = call { float, i32 } @pair(float 1.000000e+00)
+  ret float 0.000000e+00
+}
+"#,
+        ),
+    ];
+    for (position, ir) in cases {
+        let message = translate(ir)
+            .expect_err("a mixed struct is not the carried pair")
+            .to_string();
+        assert!(
+            message.contains("only `{ float, float }`"),
+            "{position}: {message}"
+        );
+    }
+}
+
+/// An entry cannot return the pair: the error names the entry and the required
+/// result shape instead of falling through to a lowering error.
+#[test]
+fn an_aggregate_entry_result_is_named() {
+    let ir = r#"
+define dso_local { float, float } @cs_main(i32 %id) {
+start:
+  %a = insertvalue { float, float } undef, float 1.000000e+00, 0
+  %b = insertvalue { float, float } %a, float 2.000000e+00, 1
+  ret { float, float } %b
+}
+"#;
+    let message = translate(ir)
+        .expect_err("an entry result cannot be a literal aggregate")
+        .to_string();
+    assert!(message.contains("cs_main"), "{message}");
+    assert!(message.contains("entry"), "{message}");
+    assert!(message.contains("literal aggregate"), "{message}");
+    assert!(
+        message.contains("float") && message.contains("void"),
+        "{message}"
     );
 }

@@ -66,6 +66,13 @@ pub(super) enum Ty {
     I8,
     /// `i1`.
     I1,
+    /// A literal `{ float, float }` aggregate.
+    ///
+    /// It is one SSA value in the IR — a helper's return type, or the result of
+    /// `insertvalue` — and lowers to a struct of two `f32` fields. Other
+    /// literal structs stay outside the subset: every member would need a type
+    /// of its own, and no kernel or `no_std` dependency has produced one yet.
+    FloatPair,
     /// `void`.
     Void,
     /// `ptr` (pointer, opaque).
@@ -237,6 +244,27 @@ pub(super) enum Instr {
     Load { dst: Name, ptr: Name, ty: Ty },
     /// `store float %v, ptr %p`
     Store { ptr: Name, value: Operand, ty: Ty },
+    /// `%x = extractvalue { float, float } %pair, 0`
+    ///
+    /// The aggregate is an SSA value; the lowerer reads the member out of it
+    /// with a naga `AccessIndex`, which is a value expression for a struct as
+    /// well as for a vector.
+    ExtractValue {
+        dst: Name,
+        aggregate: Operand,
+        index: u32,
+    },
+    /// `%x = insertvalue { float, float } %pair, float %v, 1`
+    ///
+    /// `aggregate` is `None` for the `undef`/`poison`/`zeroinitializer`
+    /// base rustc prints before the first field is inserted: those members are
+    /// zero, exactly what `parse_typed_operand` already picks for scalars.
+    InsertValue {
+        dst: Name,
+        aggregate: Option<Operand>,
+        value: Operand,
+        index: u32,
+    },
 }
 
 /// Block terminator.
@@ -352,6 +380,11 @@ pub(super) struct Module {
     pub(super) skipped: Vec<(String, String)>,
     /// Declared functions LLVM marks `noreturn` (the panic shims).
     pub(super) noreturn: Vec<String>,
+    /// Stage entries whose body did not parse, with the failure.
+    ///
+    /// One unreadable entry must not hide the entries next to it: the caller
+    /// tries every one and reports these per function.
+    pub(super) entry_errors: Vec<(String, TranslateError)>,
 }
 
 /// Parse every function the module defines, entries and helpers alike.
@@ -501,12 +534,14 @@ fn parse_globals(text: &str) -> Vec<GlobalConst> {
 
 /// Parse every `define ... { ... }` block.
 ///
-/// A function outside the subset is skipped unless it is an entry point: a
-/// helper the kernel never calls (`rust_begin_unwind`, a panic shim) must not
-/// fail the module, while an entry that does not parse is an error.
+/// A function outside the subset is skipped; the reason is kept so a call that
+/// reaches it can report it. An entry that does not parse is recorded in
+/// [`Module::entry_errors`] rather than failing the module: its siblings still
+/// translate, and the closure reports the failure against the entry's name.
 fn parse_header(text: &str, globals: &[GlobalConst]) -> Result<Module, TranslateError> {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
+    let mut entry_errors = Vec::new();
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
@@ -529,7 +564,13 @@ fn parse_header(text: &str, globals: &[GlobalConst]) -> Result<Module, Translate
             .and_then(|(name, ret_ty, params)| parse_body(&name, ret_ty, &params, &body, globals));
         match parsed {
             Ok(func) => out.push(func),
-            Err(error) if is_entry(&define_name(trimmed)) => return Err(error),
+            // An entry that does not parse is recorded, not returned: a module
+            // can carry several entries, and one unreadable body must not hide
+            // the ones before it. The closure translates the rest and reports
+            // this failure against the entry it belongs to.
+            Err(error) if is_entry(&define_name(trimmed)) => {
+                entry_errors.push((define_name(trimmed), error));
+            }
             Err(error) => skipped.push((define_name(trimmed), error.to_string())),
         }
     }
@@ -537,6 +578,7 @@ fn parse_header(text: &str, globals: &[GlobalConst]) -> Result<Module, Translate
         funcs: out,
         skipped,
         noreturn: Vec::new(),
+        entry_errors,
     })
 }
 
@@ -676,22 +718,13 @@ fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
         .find('(')
         .ok_or_else(|| TranslateError::Parse("define without (".to_string()))?;
     let name = after_at[..open].trim().trim_matches('"').to_string();
-    // Ret type is the last word before the `@`, stripping linkage/attrs.
+    // Ret type is the last type before the `@`, stripping linkage/attrs. A
+    // literal struct is several whitespace-separated words, so the suffix is
+    // taken as one token rather than word by word.
     let before_at = &line[..at];
-    let mut words = before_at.split_whitespace().rev();
-    let mut ret_ty = None;
-    for w in words.by_ref() {
-        // strip attributes that are not types (`hidden`, `dso_local`, …)
-        if w == "float" || w == "i32" || w == "i8" || w == "i1" || w == "void" {
-            ret_ty = Some(parse_ty(w)?);
-            break;
-        }
-        if w == "define" {
-            break;
-        }
-    }
-    let ret_ty =
-        ret_ty.ok_or_else(|| TranslateError::Parse("define without ret type".to_string()))?;
+    let ret_ty = last_type_suffix(before_at)
+        .ok_or_else(|| TranslateError::Parse("define without ret type".to_string()))?;
+    let ret_ty = parse_ty(ret_ty)?;
     // Params inside parentheses (handle nested `captures(none)` parens).
     let close = find_matching_paren(after_at, open)
         .ok_or_else(|| TranslateError::Parse("define without )".to_string()))?;
@@ -707,11 +740,7 @@ fn parse_define_header(line: &str) -> Result<Header, TranslateError> {
                     pct = Some(t.trim_start_matches('%').to_string());
                 }
             }
-            let first = param
-                .split_whitespace()
-                .next()
-                .ok_or_else(|| TranslateError::Parse("empty param".to_string()))?;
-            let ty = parse_ty(first)?;
+            let (ty, _) = split_type_prefix(param)?;
             let name =
                 pct.ok_or_else(|| TranslateError::Parse(format!("param without %: {param}")))?;
             params.push((ty, name));
@@ -742,6 +771,7 @@ fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
 }
 
 fn parse_ty(word: &str) -> Result<Ty, TranslateError> {
+    let word = word.trim();
     match word {
         "float" => Ok(Ty::Float),
         "i32" => Ok(Ty::I32),
@@ -752,6 +782,7 @@ fn parse_ty(word: &str) -> Result<Ty, TranslateError> {
         // A wide integer is not a malformed line: it is a value the subset
         // cannot carry, and the reader deserves the width named.
         "i16" | "i64" | "i128" => Err(wide_int_type(word)),
+        _ if word.starts_with('{') => parse_struct_ty(word),
         _ => Err(TranslateError::Parse(format!("unknown llvm type {word}"))),
     }
 }
@@ -764,6 +795,7 @@ impl Ty {
             Ty::I32 => "i32",
             Ty::I8 => "i8",
             Ty::I1 => "i1",
+            Ty::FloatPair => "{ float, float }",
             Ty::Void => "void",
             Ty::Ptr => "ptr",
         }
@@ -780,22 +812,63 @@ fn wide_int_type(ty: &str) -> TranslateError {
     ))
 }
 
+/// The one literal struct the subset carries: `{ float, float }`.
+fn parse_struct_ty(word: &str) -> Result<Ty, TranslateError> {
+    let inner = word
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .ok_or_else(|| TranslateError::Parse(format!("unterminated struct type {word}")))?;
+    let fields = split_top(inner);
+    if fields.len() == 2 && fields.iter().all(|field| field.trim() == "float") {
+        return Ok(Ty::FloatPair);
+    }
+    Err(TranslateError::UnsupportedType(format!(
+        "literal struct {word} is outside the subset: only `{{ float, float }}` is carried as \
+         one value; keep the members as separate scalars instead"
+    )))
+}
+
+/// Split one type off the front of `text`, returning it with the rest.
+///
+/// A struct type contains spaces, so splitting on whitespace would see `{`
+/// as a type of its own. Braces are balanced here and the whole literal struct
+/// reaches `parse_ty` as one token.
+fn split_type_prefix(text: &str) -> Result<(Ty, &str), TranslateError> {
+    let text = text.trim_start();
+    if text.starts_with('{') {
+        let end = text
+            .find('}')
+            .ok_or_else(|| TranslateError::Parse("unterminated struct type".to_string()))?;
+        let ty = parse_ty(&text[..=end])?;
+        return Ok((ty, text[end + 1..].trim_start()));
+    }
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let ty = parse_ty(&text[..end])?;
+    Ok((ty, text[end..].trim_start()))
+}
+
+/// The type token at the end of `text`, braces included.
+fn last_type_suffix(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    if text.ends_with('}') {
+        let start = text.rfind('{')?;
+        return Some(&text[start..]);
+    }
+    let start = text
+        .rfind(char::is_whitespace)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    (!text[start..].is_empty()).then_some(&text[start..])
+}
+
 fn parse_ret(rhs: &str) -> Result<Instr, TranslateError> {
-    let rhs = rhs.trim();
-    if rhs == "void" {
+    let (ty, rest) = split_type_prefix(rhs)?;
+    if ty == Ty::Void {
         return Ok(Instr::RetVoid);
     }
-    let mut parts = rhs.splitn(2, ' ');
-    let ty = parts
-        .next()
-        .ok_or(TranslateError::Parse("ret without type".to_string()))?;
-    if ty == "void" {
-        return Ok(Instr::RetVoid);
+    if rest.is_empty() {
+        return Err(TranslateError::Parse("ret without value".to_string()));
     }
-    let ty = parse_ty(ty)?;
-    let rest = parts
-        .next()
-        .ok_or(TranslateError::Parse("ret without value".to_string()))?;
     Ok(Instr::Ret {
         a: parse_typed_operand(rest.trim(), ty)?,
     })
@@ -1343,10 +1416,23 @@ fn strip_call_markers(line: &str) -> &str {
     rest
 }
 
-/// Parse one instruction line.
+/// Reject a literal-aggregate `phi`/`select` by name.
 ///
-/// `line` has already been through [`strip_default_address_spaces`] by the
-/// body loop.
+/// Without this, `phi { float, float } …` falls into `split_type_prefix` and
+/// reports an unterminated struct type, which names neither the instruction nor
+/// the aggregate rule. Aggregates travel through returns, calls,
+/// `extractvalue` and `insertvalue`; choosing between two aggregates would
+/// need a Naga struct select the lowerer does not have.
+fn reject_aggregate_type(tokens: &[String], opcode: &str) -> Result<(), TranslateError> {
+    if tokens.iter().any(|token| token.starts_with('{')) {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: literal aggregate `{{ float, float }}` is carried through returns, calls, extractvalue and insertvalue only; aggregate {opcode} is outside the subset",
+            crate::site::describe()
+        )));
+    }
+    Ok(())
+}
+
 fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
     // `call void @name(...)` without assignment.
     let stripped = strip_call_markers(line);
@@ -1378,6 +1464,7 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         "getelementptr" => Ok(Some(parse_gep(&dst, rhs)?)),
         "load" => Ok(Some(parse_load(&dst, rhs)?)),
         "phi" => {
+            reject_aggregate_type(&tokens, "phi")?;
             let ty = parse_ty(&tokens[1])?;
             // `parse_phi` expects the tail after `phi <type>`.
             let tail = rhs.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
@@ -1499,6 +1586,7 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         }
         "select" => {
             // `select i1 %c, float %a, float %b`
+            reject_aggregate_type(&tokens, "select")?;
             let value_ty = parse_ty(&tokens[3])?;
             let c = parse_operand(tokens[2].trim_end_matches(','))?;
             let a = parse_typed_operand(tokens[4].trim_end_matches(','), value_ty)?;
@@ -1557,6 +1645,8 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
             let to = parse_ty(&tokens[4])?;
             Ok(Some(Instr::Bitcast { dst, from, to, a }))
         }
+        "extractvalue" => Ok(Some(parse_extractvalue(&dst, rhs)?)),
+        "insertvalue" => Ok(Some(parse_insertvalue(&dst, rhs)?)),
         "br" | "switch" => Err(TranslateError::unsupported()),
         "ptrtoint" | "inttoptr" => Err(TranslateError::UnsupportedType(
             "a GPU buffer address is not a number: `ptrtoint`/`inttoptr` are outside the \
@@ -1566,6 +1656,105 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
         // Any other opcode is outside the translated subset.
         _ => Err(TranslateError::unsupported()),
     }
+}
+
+/// `extractvalue { float, float } %pair, 0`.
+fn parse_extractvalue(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
+    let rest = rhs
+        .strip_prefix("extractvalue ")
+        .ok_or_else(|| TranslateError::Parse("extractvalue without a type".to_string()))?;
+    let (ty, rest) = split_type_prefix(rest)?;
+    if ty != Ty::FloatPair {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: extractvalue is carried only for `{{ float, float }}`, not `{ty:?}`",
+            crate::site::describe()
+        )));
+    }
+    let parts = split_top(rest);
+    if parts.len() != 2 {
+        return Err(TranslateError::Parse(format!(
+            "extractvalue takes an aggregate and one index, got {} parts",
+            parts.len()
+        )));
+    }
+    let aggregate = parse_operand(parts[0].trim())?;
+    if !matches!(aggregate, Operand::Local(_)) {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: extractvalue's aggregate has to be an SSA value, not {aggregate:?}",
+            crate::site::describe()
+        )));
+    }
+    let index = parse_struct_index(parts[1].trim())?;
+    Ok(Instr::ExtractValue {
+        dst: dst.to_string(),
+        aggregate,
+        index,
+    })
+}
+
+/// The aggregate, one value and one index.
+const INSERTVALUE_PARTS: usize = 3;
+
+/// `insertvalue { float, float } %pair, float %v, 1`.
+fn parse_insertvalue(dst: &str, rhs: &str) -> Result<Instr, TranslateError> {
+    let rest = rhs
+        .strip_prefix("insertvalue ")
+        .ok_or_else(|| TranslateError::Parse("insertvalue without a type".to_string()))?;
+    let (ty, rest) = split_type_prefix(rest)?;
+    if ty != Ty::FloatPair {
+        return Err(TranslateError::UnsupportedType(format!(
+            "{}: insertvalue is carried only for `{{ float, float }}`, not `{ty:?}`",
+            crate::site::describe()
+        )));
+    }
+    let parts = split_top(rest);
+    if parts.len() != INSERTVALUE_PARTS {
+        return Err(TranslateError::Parse(format!(
+            "insertvalue takes an aggregate, one value and one index, got {} parts",
+            parts.len()
+        )));
+    }
+    let aggregate = match parts[0].trim().trim_matches(',') {
+        "undef" | "poison" | "zeroinitializer" => None,
+        other => {
+            let operand = parse_operand(other)?;
+            if !matches!(operand, Operand::Local(_)) {
+                return Err(TranslateError::UnsupportedType(format!(
+                    "{}: insertvalue's aggregate has to be an SSA value, not {operand:?}",
+                    crate::site::describe()
+                )));
+            }
+            Some(operand)
+        }
+    };
+    let value = parts[1]
+        .split_whitespace()
+        .next_back()
+        .ok_or_else(|| TranslateError::Parse("insertvalue without a value".to_string()))?;
+    let value = parse_typed_operand(value, Ty::Float)?;
+    let index = parse_struct_index(parts[2].trim())?;
+    Ok(Instr::InsertValue {
+        dst: dst.to_string(),
+        aggregate,
+        value,
+        index,
+    })
+}
+
+/// A literal `{ float, float }` member index: `0` or `1`.
+fn parse_struct_index(word: &str) -> Result<u32, TranslateError> {
+    let index: u32 = word
+        .trim()
+        .trim_end_matches(',')
+        .parse()
+        .map_err(|_| TranslateError::Parse(format!("struct member index `{word}`")))?;
+    if index < 2 {
+        return Ok(index);
+    }
+    Err(TranslateError::UnsupportedType(format!(
+        "{}: a two-field struct has no member {index}",
+        crate::site::describe()
+    )))
 }
 
 /// Instruction flags rustc/LLVM may print between an opcode and its type.
@@ -1728,13 +1917,11 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
     let at = rhs
         .find('@')
         .ok_or(TranslateError::Parse("call without @".to_string()))?;
-    let ty = rhs[..at]
-        .split_whitespace()
-        .filter(|token| !matches!(*token, "call" | "tail" | "musttail" | "notail"))
-        // Attributes rustc prints before the type: `noundef`, `zeroext`,
-        // `signext`, `range(...)`, calling conventions.
-        .rfind(|token| !is_call_attribute(token))
+    let ty = last_type_suffix(&rhs[..at])
         .ok_or_else(|| TranslateError::Parse("call without a result type".to_string()))?;
+    // A token between `call` and the type is an attribute, not the type; the
+    // suffix helper already answered with a type, so an attribute there would
+    // have to be the last word and is rejected by `parse_ty`.
     let ty = parse_ty(ty.trim())?;
     let after = &rhs[at + 1..];
     let open = after
@@ -1775,33 +1962,6 @@ fn parse_call(rhs: &str) -> Result<(Option<Ty>, String, Vec<Operand>), Translate
     Ok((result, callee, args))
 }
 
-/// Whether `token` is a call attribute rather than the result type.
-fn is_call_attribute(token: &str) -> bool {
-    token.starts_with("range(")
-        || matches!(
-            token,
-            "noundef"
-                | "zeroext"
-                | "signext"
-                | "nonnull"
-                | "noalias"
-                | "nosync"
-                | "inreg"
-                | "fastcc"
-                | "ccc"
-                | "coldcc"
-                | "mustprogress"
-                | "nofree"
-                | "nomerge"
-                | "nounwind"
-                | "willreturn"
-                | "speculatable"
-                | "noinline"
-                | "alwaysinline"
-                | "optnone"
-        )
-}
-
 /// Fold an `i8` integer literal into the low byte, the canonical carrier.
 ///
 /// LLVM prints `i8 -1` as a negative decimal. Keeping the `i32` bit pattern
@@ -1828,6 +1988,13 @@ fn parse_typed_operand(word: &str, ty: Ty) -> Result<Operand, TranslateError> {
         Ty::Float => Operand::F32(0.0),
         Ty::I1 => Operand::Bool(false),
         Ty::I8 | Ty::I32 | Ty::Ptr => Operand::U32(0),
+        Ty::FloatPair => {
+            return Err(TranslateError::UnsupportedType(format!(
+                "{}: an aggregate `poison`/`undef` has no scalar zero; insert both \
+                 `{{ float, float }}` members explicitly instead",
+                crate::site::describe()
+            )));
+        }
         // `void` has no value to fill; spelling it out keeps a new `Ty`
         // variant from silently becoming a zero word.
         Ty::Void => return Err(TranslateError::unsupported()),
@@ -2145,6 +2312,22 @@ impl Instr {
                 pointer(ptr)?;
                 apply(value)?;
             }
+            Self::ExtractValue { dst, aggregate, .. } => {
+                define(dst);
+                apply(aggregate)?;
+            }
+            Self::InsertValue {
+                dst,
+                aggregate,
+                value,
+                ..
+            } => {
+                define(dst);
+                if let Some(aggregate) = aggregate {
+                    apply(aggregate)?;
+                }
+                apply(value)?;
+            }
         }
         Ok(())
     }
@@ -2185,6 +2368,15 @@ impl Instr {
             Self::Select { c, a, b, .. } => visit_triple(c, a, b, &mut visit),
             Self::GetElementPtr { index, .. } => visit(index),
             Self::Store { value, .. } => visit(value),
+            Self::ExtractValue { aggregate, .. } => visit(aggregate),
+            Self::InsertValue {
+                aggregate, value, ..
+            } => {
+                if let Some(aggregate) = aggregate {
+                    visit(aggregate);
+                }
+                visit(value);
+            }
             Self::Alloca { .. } | Self::Load { .. } => {}
             Self::Call { args, .. } | Self::CallVoid { args, .. } => {
                 args.iter().for_each(&mut visit);
@@ -2232,6 +2424,8 @@ impl Instr {
             | Self::Phi { dst, .. }
             | Self::Alloca { dst, .. }
             | Self::GetElementPtr { dst, .. }
+            | Self::ExtractValue { dst, .. }
+            | Self::InsertValue { dst, .. }
             | Self::Load { dst, .. } => Some(dst),
         }
     }
@@ -2272,6 +2466,8 @@ impl Instr {
             | Self::Phi { dst, .. }
             | Self::Alloca { dst, .. }
             | Self::GetElementPtr { dst, .. }
+            | Self::ExtractValue { dst, .. }
+            | Self::InsertValue { dst, .. }
             | Self::Load { dst, .. } => dst == name,
         }
     }
@@ -2301,6 +2497,8 @@ impl Instr {
             | Self::AShr { .. } => Some(Ty::I32),
             Self::Fptoui { to, .. } | Self::Fptosi { to, .. } => Some(*to),
             Self::Fcmp { .. } | Self::Icmp { .. } => Some(Ty::I1),
+            Self::ExtractValue { .. } => Some(Ty::Float),
+            Self::InsertValue { .. } => Some(Ty::FloatPair),
             Self::Phi { ty, .. } => Some(*ty),
             Self::Bitcast { to, .. } => Some(*to),
             Self::Cast { to, .. } => Some(*to),
@@ -2330,18 +2528,22 @@ fn visit_triple<'a>(
     visit(c);
 }
 
-/// Split on `,` ignoring parentheses depth.
+/// Split on `,` ignoring nesting depth.
+///
+/// Braces matter as much as parentheses here: `{ float, float }` is one
+/// literal struct, and splitting inside it turns one parameter or instruction
+/// operand into two pieces of nonsense.
 fn split_top(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut current = String::new();
     for ch in text.chars() {
         match ch {
-            '(' | '<' | '[' => {
+            '(' | '<' | '[' | '{' => {
                 depth += 1;
                 current.push(ch);
             }
-            ')' | '>' | ']' => {
+            ')' | '>' | ']' | '}' => {
                 depth -= 1;
                 current.push(ch);
             }

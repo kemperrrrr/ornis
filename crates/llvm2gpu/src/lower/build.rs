@@ -74,7 +74,8 @@ impl Builders {
         Ok(function)
     }
 
-    /// Lower a helper function: scalar parameters, scalar or void result.
+    /// Lower a helper function: scalar parameters, scalar, literal-pair or void
+    /// result.
     ///
     /// A helper has no stage interface and no invocation id; its body is the
     /// same subset as an entry's, and `ret` returns the value instead of
@@ -92,14 +93,7 @@ impl Builders {
         };
         let mut args = Vec::new();
         for (index, (ty, name)) in func.params.iter().enumerate() {
-            let ty = match ty {
-                Ty::Float => scalar(&mut self.module, naga::ScalarKind::Float),
-                Ty::I32 | Ty::I8 => scalar(&mut self.module, naga::ScalarKind::Uint),
-                // `i1` is a helper parameter (#291). Anything else has to
-                // choose an ABI when a new `Ty` variant appears.
-                Ty::I1 => scalar(&mut self.module, naga::ScalarKind::Bool),
-                Ty::Ptr | Ty::Void => return Err(TranslateError::unsupported()),
-            };
+            let ty = helper_param_type(&mut self.module, &func.name, *ty, name)?;
             function.arguments.push(naga::FunctionArgument {
                 name: Some(name.clone()),
                 ty,
@@ -114,6 +108,10 @@ impl Builders {
         }
         function.result = match func.ret_ty {
             Ty::Void => None,
+            Ty::FloatPair => Some(naga::FunctionResult {
+                ty: self.pair_type(),
+                binding: None,
+            }),
             ret => Some(naga::FunctionResult {
                 ty: scalar_of(&mut self.module, ret).ok_or_else(TranslateError::unsupported)?,
                 binding: None,
@@ -178,4 +176,28 @@ impl Builders {
             .map(|global| (global.name.clone(), global.bytes.clone()))
             .collect();
     }
+}
+
+/// The named rejection of a literal-pair helper parameter.
+/// Naga type of one helper parameter. A pair is not an ABI value.
+fn helper_param_type(
+    module: &mut naga::Module,
+    func: &str,
+    ty: Ty,
+    name: &str,
+) -> Result<naga::Handle<naga::Type>, TranslateError> {
+    Ok(match ty {
+        Ty::Float => scalar(module, naga::ScalarKind::Float),
+        Ty::I32 | Ty::I8 => scalar(module, naga::ScalarKind::Uint),
+        Ty::I1 => scalar(module, naga::ScalarKind::Bool),
+        Ty::FloatPair => return Err(aggregate_parameter(func, name)),
+        Ty::Ptr | Ty::Void => return Err(TranslateError::unsupported()),
+    })
+}
+
+fn aggregate_parameter(func: &str, name: &str) -> TranslateError {
+    TranslateError::UnsupportedType(format!(
+        "{}: helper `{func}` parameter `{name}` is a literal aggregate `{{ float, float }}`; aggregate parameters are outside the subset, pass the two floats separately",
+        crate::site::describe()
+    ))
 }
