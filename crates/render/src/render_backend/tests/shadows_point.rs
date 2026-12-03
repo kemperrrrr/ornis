@@ -383,3 +383,76 @@ fn shadowed_point_darkens_occluded_receiver_in_all_techniques() {
         );
     }
 }
+
+/// Depth still at the clear value means the face missed its occluder.
+const FACE_CLEAR_DEPTH: f32 = 0.999;
+
+/// One point light writes all six cube faces into one atlas row, and
+/// each face records the sphere that sits on its axis.
+#[test]
+// qual:allow(dry, fragment) reason: "one scene: a point light, six spheres, one depth check per face"
+fn point_light_occludes_all_six_atlas_faces() {
+    let Some((device, queue)) = try_device() else {
+        eprintln!("point atlas faces skipped: no GPU adapter");
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let surface_config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: 64,
+        height: 64,
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    };
+    let renderer = crate::renderer::Renderer3D::new(&device, &surface_config, 1);
+    renderer.set_shadow_atlas(true);
+    let mesh = crate::mesh::create_sphere(&device, 1.0, 16, 12);
+    let place = |translation: [f32; 3]| {
+        let model = glam::Mat4::from_translation(glam::Vec3::from(translation));
+        crate::renderer::InstanceData {
+            model_matrix: model,
+            normal_matrix: model,
+            material_index: crate::renderer::MaterialIdx::from_raw(0),
+        }
+    };
+    const AXES: [[f32; 3]; 6] = [
+        [4.0, 0.0, 0.0],
+        [-4.0, 0.0, 0.0],
+        [0.0, 4.0, 0.0],
+        [0.0, -4.0, 0.0],
+        [0.0, 0.0, 4.0],
+        [0.0, 0.0, -4.0],
+    ];
+    let instances: Vec<_> = AXES.into_iter().map(place).collect();
+    renderer.upload_instances(&device, &queue, &instances);
+    renderer.set_lights(
+        &queue,
+        [0.0, 0.0, 0.0],
+        &[ornis_assets::scene::LightDesc::Point {
+            position: glam::Vec3::ZERO,
+            intensity: 100.0,
+            color: [1.0, 1.0, 1.0],
+            range: ornis_core::units::Meters::new(30.0),
+            shadow: ornis_assets::scene::ShadowCast::Enabled,
+        }],
+    );
+    let stats = renderer.shadow_atlas_stats();
+    assert_eq!(stats.assigned_lights, 1);
+    assert_eq!(stats.tiles, AXES.len() as u32);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("point atlas faces"),
+    });
+    renderer.render_shadows(&device, &mut encoder, &mesh, AXES.len() as u32);
+    queue.submit([encoder.finish()]);
+    for face in 0..AXES.len() {
+        let depth = renderer.atlas_tile_depth_for_tests(&device, &queue, face);
+        assert!(
+            depth < FACE_CLEAR_DEPTH,
+            "face {face} stayed at the clear depth {depth}"
+        );
+    }
+}

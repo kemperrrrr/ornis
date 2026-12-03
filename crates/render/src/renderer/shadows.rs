@@ -536,14 +536,22 @@ fn create_depth_array_pool<const LAYERS: usize>(
     (maps, views, array_view, vp_buffers)
 }
 
-// qual:allow(dry, boilerplate) reason: "the atlas and its scratch tile repeat the legacy depth-pool descriptor; the usages differ (copy instead of render-to-layer)"
+/// Where one shadow draw lands, and whether that pass clears first.
+#[derive(Clone, Copy)]
+struct TileViewport {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    clear: bool,
+}
+
 pub(super) fn create_atlas_targets(
     device: &wgpu::Device,
     side: u32,
 ) -> (
     wgpu::Texture,
     wgpu::TextureView,
-    wgpu::Texture,
     wgpu::TextureView,
     Vec<wgpu::Buffer>,
 ) {
@@ -558,8 +566,8 @@ pub(super) fn create_atlas_targets(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
@@ -568,22 +576,11 @@ pub(super) fn create_atlas_targets(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    let scratch_side = shadow_atlas::ATLAS_TILE_SIZES[0];
-    let scratch = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("shadow atlas scratch"),
-        size: wgpu::Extent3d {
-            width: scratch_side,
-            height: scratch_side,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
+    let render_view = maps.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("shadow atlas render"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        ..Default::default()
     });
-    let scratch_view = scratch.create_view(&wgpu::TextureViewDescriptor::default());
     let vp_buffers = (0..shadow_atlas::MAX_ATLAS_DRAWS)
         .map(|_| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -594,7 +591,7 @@ pub(super) fn create_atlas_targets(
             })
         })
         .collect();
-    (maps, view, scratch, scratch_view, vp_buffers)
+    (maps, view, render_view, vp_buffers)
 }
 
 impl Renderer3D {
@@ -967,7 +964,7 @@ impl Renderer3D {
         skinned_pipeline: &wgpu::RenderPipeline,
         vp_buffer: &wgpu::Buffer,
         view: &wgpu::TextureView,
-        viewport: Option<(f32, f32)>,
+        viewport: Option<TileViewport>,
     ) {
         let per_object = read_lock(&self.per_object_buffer);
         let material = read_lock(&self.material_buffer);
@@ -991,7 +988,11 @@ impl Renderer3D {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: if viewport.is_none_or(|tile| tile.clear) {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -1002,8 +1003,8 @@ impl Renderer3D {
         });
         pass.set_pipeline(classic_pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        if let Some((width, height)) = viewport {
-            pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+        if let Some(tile) = viewport {
+            pass.set_viewport(tile.x, tile.y, tile.width, tile.height, 0.0, 1.0);
         }
         if instance_count > 0 {
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -1081,11 +1082,12 @@ impl Renderer3D {
         }
     }
 
-    /// Draw each atlas tile into a scratch map and copy it into its rect.
+    /// Draw every atlas tile into its rect.
     ///
-    /// A full-atlas clear would wipe tiles the static cache kept, so a tile
-    /// with `redraw == false` is left untouched.
-    // qual:allow(dry, boilerplate) reason: "the scratch pass and the atlas copy are the two halves of one tile blit"
+    /// `Depth32Float` rejects a partial copy, so each tile is rasterized
+    /// straight into the atlas. The attachment is cleared once; a later tile
+    /// loads what the earlier ones wrote. The static-cache flag still says
+    /// which tiles were unchanged, but a cleared atlas has to be redrawn.
     fn render_atlas_draws(
         &self,
         device: &wgpu::Device,
@@ -1095,9 +1097,28 @@ impl Renderer3D {
         customs: &[CustomGbufferDraw<'_>],
     ) {
         let draws = read_lock(&self.atlas_draws);
+        if draws.is_empty() {
+            return;
+        }
+        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow atlas clear"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.atlas_render_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        drop(_clear);
         for (index, draw) in draws.iter().enumerate() {
-            if !draw.redraw || index >= self.atlas_vp_buffers.len() {
-                continue;
+            if index >= self.atlas_vp_buffers.len() {
+                break;
             }
             let pipeline = if draw.mirrored {
                 &self.shadow_cube_pipeline
@@ -1109,7 +1130,6 @@ impl Renderer3D {
             } else {
                 &self.skinned_shadow_pipeline
             };
-            let side = draw.rect.size as f32;
             self.render_shadow_view_batch(
                 device,
                 encoder,
@@ -1119,31 +1139,14 @@ impl Renderer3D {
                 pipeline,
                 skinned,
                 &self.atlas_vp_buffers[index],
-                &self.atlas_scratch_view,
-                Some((side, side)),
-            );
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_scratch,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::DepthOnly,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_maps,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: draw.rect.x,
-                        y: draw.rect.y,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::DepthOnly,
-                },
-                wgpu::Extent3d {
-                    width: draw.rect.size,
-                    height: draw.rect.size,
-                    depth_or_array_layers: 1,
-                },
+                &self.atlas_render_view,
+                Some(TileViewport {
+                    x: draw.rect.x as f32,
+                    y: draw.rect.y as f32,
+                    width: draw.rect.size as f32,
+                    height: draw.rect.size as f32,
+                    clear: false,
+                }),
             );
         }
     }

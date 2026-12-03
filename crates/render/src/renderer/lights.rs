@@ -526,10 +526,10 @@ pub(super) fn build_lighting_uniform(
 /// [`Renderer3D::set_lights_full`] byte-identical; these records ride
 /// after them and reach pixels only through the cluster lists.
 /// Directionals beyond the window stay dropped (only positioned lights
-/// cluster), and clustered lights carry no shadow slot — the tiny
-/// point/spot shadow pools stay with the uniform window; a shadow atlas
-/// is follow-up work. Returns the records plus how many point/spot
-/// lights did not fit the storage capacity.
+/// cluster). Records start without a shadow slot; when the atlas is on,
+/// [`paint_cluster_records`] stamps a packed tile onto each one. Returns
+/// the records plus how many point/spot lights did not fit the storage
+/// capacity.
 pub(super) fn pack_cluster_light_records(
     lights: &[LightDesc],
     head_count: usize,
@@ -648,9 +648,13 @@ fn paint_cluster_records(
         if slot >= records.len() {
             break;
         }
+        // Spots are the unmirrored draw. Points are six mirrored faces in
+        // face order, so the first draw of that light is face 0, the origin
+        // the shader steps along.
         if let Some(draw) = draws
             .iter()
             .find(|draw| draw.id == index as u64 && !draw.mirrored)
+            .or_else(|| draws.iter().find(|draw| draw.id == index as u64))
         {
             paint_atlas_rect(&mut records[slot], draw.rect, side, draw.vp);
         }
@@ -946,7 +950,6 @@ impl Renderer3D {
             };
             let (vp, mirrored) = atlas_tile_vp(light, tile.face as usize, fit);
             if tile.face == 0
-                && !mirrored
                 && let Some(gpu) = built.uniform.lights.get_mut(tile.id as usize)
             {
                 paint_atlas_rect(gpu, tile.rect, side, vp);
@@ -964,7 +967,6 @@ impl Renderer3D {
                 vp,
                 rect: tile.rect,
                 mirrored,
-                redraw: tile.redraw,
             });
         }
         *write_lock(&self.atlas_draws) = draws;

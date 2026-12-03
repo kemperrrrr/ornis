@@ -55,7 +55,7 @@ impl Renderer3D {
             .limits()
             .max_texture_dimension_2d
             .clamp(shadow_atlas::ATLAS_MIN_TILE, shadow_atlas::ATLAS_MAX_SIDE);
-        let (atlas_maps, atlas_view, atlas_scratch, atlas_scratch_view, atlas_vp_buffers) =
+        let (atlas_maps, atlas_view, atlas_render_view, atlas_vp_buffers) =
             super::shadows::create_atlas_targets(device, atlas_side);
         let (csm_maps, csm_views, csm_array_view, csm_vp_buffers) =
             Self::create_csm_targets(device);
@@ -256,8 +256,7 @@ impl Renderer3D {
             atlas_stats: std::sync::RwLock::new(shadow_atlas::AtlasStats::default()),
             atlas_maps,
             atlas_view,
-            atlas_scratch,
-            atlas_scratch_view,
+            atlas_render_view,
             atlas_vp_buffers,
             atlas_draws: std::sync::RwLock::new(Vec::new()),
             shadow_caster_stamp: std::sync::atomic::AtomicU64::new(0),

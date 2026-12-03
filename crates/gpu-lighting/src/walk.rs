@@ -213,8 +213,14 @@ fn light_visibility(
         return 1.0;
     }
     if is_point > LIGHT_SELECTOR_SPLIT {
-        return point_shadow::<SHADOW_CUBE_BINDING, SHADOW_SAMPLER_BINDING, CLUSTERED_LIGHTS_BINDING>(
+        return point_shadow::<
+            SHADOW_CUBE_BINDING,
+            SHADOW_TEX_BINDING,
+            SHADOW_SAMPLER_BINDING,
+            CLUSTERED_LIGHTS_BINDING,
+        >(
             shadow_cube_tex,
+            shadow_tex,
             shadow_sampler,
             light,
             lights,

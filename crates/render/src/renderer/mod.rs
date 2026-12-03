@@ -584,8 +584,8 @@ pub struct Renderer3D {
     /// the atlas path is on, plus the scratch tile it is copied from.
     atlas_maps: wgpu::Texture,
     atlas_view: wgpu::TextureView,
-    atlas_scratch: wgpu::Texture,
-    atlas_scratch_view: wgpu::TextureView,
+    /// Single-layer view used to rasterize tiles. Sampling uses [`Self::atlas_view`].
+    atlas_render_view: wgpu::TextureView,
     atlas_vp_buffers: Vec<wgpu::Buffer>,
     atlas_draws: std::sync::RwLock<Vec<shadow_atlas::AtlasGpuDraw>>,
     /// Mixed into each light's static stamp. `0` still redraws when the
@@ -878,16 +878,12 @@ impl Renderer3D {
             * atlas_size.width as u64
             * atlas_size.height as u64
             * atlas_size.depth_or_array_layers as u64;
-        let scratch_size = self.atlas_scratch.size();
-        let scratch = bpp(wgpu::TextureFormat::Depth32Float) as u64
-            * scratch_size.width as u64
-            * scratch_size.height as u64;
         let history = if self.aa_passes.has_history() {
             2 * bpp(crate::renderer::aa::HISTORY_FORMAT) as u64 * w * h
         } else {
             0
         };
-        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas + scratch
+        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas
     }
 
     /// Upload the camera uniform: view-projection, its inverse (computed here)

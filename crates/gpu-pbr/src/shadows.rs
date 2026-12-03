@@ -217,13 +217,17 @@ pub fn shadow_lane<const LANE: usize, const LIGHTS_B: u32>(
     c0 * world_pos.x + c1 * world_pos.y + c2 * world_pos.z + c3
 }
 
-/// Visibility in the point-light shadow cube.
+/// Visibility in the point-light shadow cube, or in its six atlas tiles.
 ///
 /// A cube face stores a linear depth along the major axis, so the reference
 /// depth is reconstructed from the light range rather than from a projection.
+/// A positive atlas tile side samples layer 0 of the 2D atlas instead: the
+/// six faces sit in one row starting at `(kind.y, kind.z)`.
+// qual:allow(srp, max_parameters=6) reason: "the cube pool and the atlas are two bindings the same lookup chooses between"
 #[inline(always)]
-pub fn point_shadow<const SCB: u32, const SSB: u32, const LIGHTS_B: u32>(
+pub fn point_shadow<const SCB: u32, const STB: u32, const SSB: u32, const LIGHTS_B: u32>(
     shadow_cube_tex: &DepthCubeArray<GROUP, SCB>,
+    shadow_tex: &DepthTexture2dArray<GROUP, STB>,
     shadow_sampler: ComparisonSampler<GROUP, SSB>,
     light: &LightRef,
     lights: &Storage<u32, GROUP, LIGHTS_B, ReadOnly>,
@@ -234,6 +238,19 @@ pub fn point_shadow<const SCB: u32, const SSB: u32, const LIGHTS_B: u32>(
     let far = max_f32(light.word(lights, LIGHT_RANGE_WORD), 1.0);
     let denom = far - SHADOW_CUBE_NEAR;
     let reference = (far / denom) - (SHADOW_CUBE_NEAR * far) / (denom * major) - SHADOW_REF_BIAS;
+    let tile = light.word(lights, LIGHT_ATLAS_SIZE_WORD);
+    if tile > 0.0 {
+        let (face, u, v) = crate::cube_faces::face_st(to_frag);
+        let origin_u = light.word(lights, LIGHT_ATLAS_U_WORD);
+        let origin_v = light.word(lights, LIGHT_ATLAS_V_WORD);
+        return shadow_tex.sample_compare(
+            shadow_sampler,
+            origin_u + (face + u) * tile,
+            origin_v + v * tile,
+            0,
+            reference,
+        );
+    }
     let layer = light.word(lights, LIGHT_SHADOW_LAYER_WORD) as u32;
     shadow_cube_tex.sample_compare(shadow_sampler, to_frag, layer, reference)
 }

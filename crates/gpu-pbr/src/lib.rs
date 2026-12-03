@@ -24,6 +24,7 @@
 #![warn(missing_docs)]
 
 mod clusters;
+mod cube_faces;
 mod direct;
 pub mod layout;
 mod lights;

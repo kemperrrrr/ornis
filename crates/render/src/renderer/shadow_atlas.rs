@@ -76,8 +76,6 @@ pub(super) struct AtlasGpuDraw {
     pub rect: AtlasRect,
     /// Cube faces flip winding; spots and directionals do not.
     pub mirrored: bool,
-    /// `false` when the static cache says the previous depth is still valid.
-    pub redraw: bool,
 }
 
 /// How many atlas draws the renderer keeps VP buffers for.
