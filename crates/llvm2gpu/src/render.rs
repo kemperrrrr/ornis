@@ -51,7 +51,7 @@ impl Instr {
                 from,
                 to,
                 a,
-            } => render_cast(out, dst, *op, *from, *to, a),
+            } => render_cast(out, dst, *op, (*from, *to), a),
             Self::Freeze { dst, ty, a } => render_typed_unary(out, "freeze", dst, *ty, a),
             Self::Fcmp { dst, pred, a, b } | Self::Icmp { dst, pred, a, b } => {
                 render_cmp(out, dst, pred, a, b)
@@ -164,7 +164,8 @@ fn render_typed_unary(out: &mut String, op: &str, dst: &str, ty: Ty, a: &Operand
 }
 
 /// `zext` / `sext` / `trunc`, spelled with both widths.
-fn render_cast(out: &mut String, dst: &str, op: CastOp, from: Ty, to: Ty, a: &Operand) {
+fn render_cast(out: &mut String, dst: &str, op: CastOp, ends: (Ty, Ty), a: &Operand) {
+    let (from, to) = ends;
     let name = if matches!(op, CastOp::Zext) {
         "zext"
     } else if matches!(op, CastOp::Sext) {
