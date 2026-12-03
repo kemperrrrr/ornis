@@ -6141,10 +6141,18 @@ fn the_cross_crate_shader_matches_the_cpu_on_gpu() {
             let [x, y, z, phase] = *record;
             let expected =
                 ornis_gpu_shaders_cross_crate::evaluate(x, y, z, phase, CROSS_CRATE_WEIGHT, terms);
-            let difference = (got - expected).abs();
+            // `-inf - -inf` is NaN, so a shared non-finite result has to be
+            // compared by identity. Finite values keep the relative allowance.
+            let finite = got.is_finite() && expected.is_finite();
+            let difference = if finite { (got - expected).abs() } else { 0.0 };
             let allowance = CROSS_CRATE_RELATIVE_TOLERANCE * expected.abs().max(1.0);
+            let matches = if finite {
+                difference <= allowance
+            } else {
+                got.to_bits() == expected.to_bits()
+            };
             assert!(
-                difference <= allowance,
+                matches,
                 "terms {terms} record {index} ({record:?}): gpu {got}, cpu {expected}, \
                  difference {difference} over the {allowance} allowance"
             );

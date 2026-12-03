@@ -93,26 +93,38 @@ impl Instr {
                 dst,
                 aggregate,
                 index,
-            } => {
-                let _ = write!(out, "{dst}=extract:{index} ");
-                aggregate.render(out);
-            }
+            } => render_extract(out, dst, aggregate, *index),
             Self::InsertValue {
                 dst,
                 aggregate,
                 value,
                 index,
-            } => {
-                let _ = write!(out, "{dst}=insert:{index}");
-                if let Some(aggregate) = aggregate {
-                    out.push(' ');
-                    aggregate.render(out);
-                }
-                out.push(' ');
-                value.render(out);
-            }
+            } => render_insert(out, dst, aggregate.as_ref(), value, *index),
         }
     }
+}
+
+fn render_extract(out: &mut String, dst: &str, aggregate: &Operand, index: u32) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=extract:{index} ");
+    aggregate.render(out);
+}
+
+fn render_insert(
+    out: &mut String,
+    dst: &str,
+    aggregate: Option<&Operand>,
+    value: &Operand,
+    index: u32,
+) {
+    use std::fmt::Write;
+    let _ = write!(out, "{dst}=insert:{index}");
+    if let Some(aggregate) = aggregate {
+        out.push(' ');
+        aggregate.render(out);
+    }
+    out.push(' ');
+    value.render(out);
 }
 
 impl Operand {

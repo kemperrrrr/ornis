@@ -15,7 +15,7 @@
 //!   cannot lower (`f64`, integer tables, a `phi` forest); a call that survives
 //!   inlining must become a WGSL builtin instead. `copysignf` still proves the
 //!   ordinary linked-body path. `modff` returns a literal `{ float, float }`,
-//!   kept at a call boundary by [`split_pair`].
+//!   kept at a call boundary by `split_pair`.
 //!
 //! `libm` is also what the host build runs, so [`evaluate`] is the parity
 //! oracle: the GPU result of the same expression has to match it.

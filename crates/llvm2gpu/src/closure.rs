@@ -117,20 +117,22 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
             }
         }
     }
-    // The order the modules arrive in is the order cargo finished building
-    // them, which a parallel build does not keep stable between machines. The
-    // emitted WGSL follows the function order, so it is sorted by the stable
-    // spelling here: the raw symbols contain environment hashes, and sorting
-    // those would order two crates (or two versions of one) differently on
-    // every build. The body fingerprint breaks a tie between symbols that
-    // normalize to the same name without reintroducing the hash. When both the
-    // stable name and fingerprint are equal, the functions are identical and
-    // the order does not matter; use an insertion-order ordinal that does not
-    // depend on the hash.
+    order_merged_functions(&mut closure.funcs);
+    Ok(closure)
+}
+
+/// Sort merged functions by stable name, then body fingerprint.
+///
+/// Cargo reports modules in build-completion order, which a parallel build
+/// does not keep stable, and the emitted WGSL follows this vector. Raw symbols
+/// contain environment hashes, so the sort uses the normalised spelling. When
+/// the stable name and the fingerprint both match, the functions are identical
+/// and an insertion-order ordinal keeps the result independent of the hash.
+fn order_merged_functions(funcs: &mut [LlvmFunc]) {
     let mut ordinal_index: std::collections::HashMap<(String, u64), usize> =
         std::collections::HashMap::new();
     let mut ordinal_counter = 0;
-    for func in &closure.funcs {
+    for func in funcs.iter() {
         let key = (
             crate::symbol::stable_name(&func.name).to_string(),
             func.stable_fingerprint(),
@@ -140,7 +142,7 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
             ordinal_counter - 1
         });
     }
-    closure.funcs.sort_by(|left, right| {
+    funcs.sort_by(|left, right| {
         let left_stable = crate::symbol::stable_name(&left.name);
         let right_stable = crate::symbol::stable_name(&right.name);
         match left_stable.cmp(&right_stable) {
@@ -159,7 +161,6 @@ pub(crate) fn merge(modules: &[&str]) -> Result<ClosedModule, TranslateError> {
             other => other,
         }
     });
-    Ok(closure)
 }
 
 /// The stage entries of one module, in declaration order.
