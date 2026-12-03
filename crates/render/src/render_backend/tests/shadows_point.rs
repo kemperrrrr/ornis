@@ -455,8 +455,11 @@ fn point_light_occludes_all_six_atlas_faces() {
     });
     renderer.render_shadows(&device, &mut encoder, &mesh, AXES.len() as u32);
     queue.submit([encoder.finish()]);
-    for face in 0..AXES.len() {
-        let depth = renderer.atlas_tile_depth_for_tests(&device, &queue, face);
+    for (face, depth) in renderer
+        .atlas_center_depths_for_tests(&device, &queue)
+        .into_iter()
+        .enumerate()
+    {
         assert!(
             depth < FACE_CLEAR_DEPTH,
             "face {face} stayed at the clear depth {depth}"

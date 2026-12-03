@@ -1016,6 +1016,14 @@ impl Renderer3D {
         });
         if let Some(tile) = viewport {
             pass.set_viewport(tile.x, tile.y, tile.width, tile.height, 0.0, 1.0);
+            // The viewport maps NDC into the tile. The scissor is what stops
+            // the triangle from writing the gutter or the next tile.
+            pass.set_scissor_rect(
+                tile.x as u32,
+                tile.y as u32,
+                tile.width as u32,
+                tile.height as u32,
+            );
             if tile.reset {
                 pass.set_pipeline(&self.atlas_clear_pipeline);
                 pass.draw(0..Self::ATLAS_CLEAR_VERTICES, 0..1);
@@ -1319,6 +1327,31 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         read_depth_layer(device, queue, &self.shadow_maps, layer)
     }
 
+    /// Centre depth of every atlas draw, in draw order.
+    ///
+    /// One full-image copy serves every centre. `Depth32Float` rejects a
+    /// partial copy, and a copy per tile is a 64 MiB staging buffer each.
+    #[cfg(test)]
+    pub(crate) fn atlas_center_depths_for_tests(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<f32> {
+        let centers: Vec<(u32, u32)> = read_lock(&self.atlas_draws)
+            .iter()
+            .map(|draw| {
+                (
+                    draw.rect.x + draw.rect.size / 2,
+                    draw.rect.y + draw.rect.size / 2,
+                )
+            })
+            .collect();
+        let Some(images) = self.atlas_images.get() else {
+            return vec![1.0; centers.len()];
+        };
+        sample_depth_points(device, queue, &images.maps, self.atlas_side, &centers)
+    }
+
     /// Depth at the centre of atlas draw `index` after the pre-pass.
     ///
     /// `1` is the clear value (nothing rasterized into that tile).
@@ -1541,6 +1574,82 @@ fn read_depth_rect(
     drop(data);
     buf.unmap();
     if complete { out } else { Vec::new() }
+}
+
+/// One depth per point, from a single full-image copy.
+///
+/// Missing or out-of-range points come back as the clear value `1`.
+#[cfg(test)]
+fn sample_depth_points(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    side: u32,
+    points: &[(u32, u32)],
+) -> Vec<f32> {
+    const DEPTH_TEXEL_BYTES: usize = 4;
+    let side_px = side as usize;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let row_bytes = (side_px * DEPTH_TEXEL_BYTES).div_ceil(align) * align;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("atlas point readback"),
+        size: (row_bytes * side_px) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("atlas point readback"),
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::DepthOnly,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: Some(side),
+            },
+        },
+        wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    if device.poll(wgpu::PollType::wait_indefinitely()).is_err()
+        || rx.recv().ok().and_then(Result::ok).is_none()
+    {
+        return vec![1.0; points.len()];
+    }
+    let Ok(data) = slice.get_mapped_range() else {
+        return vec![1.0; points.len()];
+    };
+    let depths = points
+        .iter()
+        .map(|(x, y)| {
+            let offset = *y as usize * row_bytes + *x as usize * DEPTH_TEXEL_BYTES;
+            let Some(bytes) = data.get(offset..offset + DEPTH_TEXEL_BYTES) else {
+                return 1.0;
+            };
+            let mut packed = [0u8; DEPTH_TEXEL_BYTES];
+            packed.copy_from_slice(bytes);
+            f32::from_ne_bytes(packed)
+        })
+        .collect();
+    drop(data);
+    buf.unmap();
+    depths
 }
 
 /// Row-major Depth32Float readback of one array layer. Empty when the map fails.

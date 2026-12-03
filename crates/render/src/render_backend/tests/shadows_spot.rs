@@ -262,8 +262,7 @@ fn thirty_two_spots_each_occlude_their_atlas_tile() {
     renderer.render_shadows(&device, &mut encoder, &mesh, 1);
     queue.submit([encoder.finish()]);
     let mut occluded = 0;
-    for index in 0..32 {
-        let depth = renderer.atlas_tile_depth_for_tests(&device, &queue, index);
+    for depth in renderer.atlas_center_depths_for_tests(&device, &queue) {
         if depth < 0.999 {
             occluded += 1;
         }
