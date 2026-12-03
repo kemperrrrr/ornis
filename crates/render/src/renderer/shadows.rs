@@ -1305,69 +1305,33 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         };
         let x = draw.rect.x + draw.rect.size / 2;
         let y = draw.rect.y + draw.rect.size / 2;
-        // Depth formats reject a partial copy on X and on Y, so the whole
-        // layer comes back and the centre texel is picked out of it.
-        const DEPTH_TEXEL_BYTES: usize = 4;
+        let image = self.read_atlas_layer_for_tests(device, queue);
         let side = self.atlas_side as usize;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-        let row_bytes = (side * DEPTH_TEXEL_BYTES).div_ceil(align) * align;
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("atlas texel readback"),
-            size: (row_bytes * side) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("atlas texel readback"),
-        });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas_maps,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::DepthOnly,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row_bytes as u32),
-                    rows_per_image: Some(side as u32),
-                },
-            },
-            wgpu::Extent3d {
-                width: side as u32,
-                height: side as u32,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(std::iter::once(enc.finish()));
-        let slice = buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
-            return 1.0;
-        }
-        if rx.recv().ok().and_then(Result::ok).is_none() {
-            return 1.0;
-        }
-        let Ok(data) = slice.get_mapped_range() else {
-            return 1.0;
-        };
-        let offset = y as usize * row_bytes + x as usize * DEPTH_TEXEL_BYTES;
-        let depth = data
-            .get(offset..offset + DEPTH_TEXEL_BYTES)
-            .map(|bytes| {
-                let mut texel = [0u8; DEPTH_TEXEL_BYTES];
-                texel.copy_from_slice(bytes);
-                f32::from_ne_bytes(texel)
-            })
-            .unwrap_or(1.0);
-        drop(data);
-        buf.unmap();
-        depth
+        image
+            .get(y as usize * side + x as usize)
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    /// Pixel rect of atlas draw `index`: left, top, side.
+    #[cfg(test)]
+    pub(crate) fn atlas_tile_rect_for_tests(&self, index: usize) -> Option<(u32, u32, u32)> {
+        read_lock(&self.atlas_draws)
+            .get(index)
+            .map(|draw| (draw.rect.x, draw.rect.y, draw.rect.size))
+    }
+
+    /// Whole atlas layer, row-major.
+    ///
+    /// `Depth32Float` rejects a partial copy on both axes, so a tile is
+    /// sliced out of this image rather than copied on its own.
+    #[cfg(test)]
+    pub(crate) fn read_atlas_layer_for_tests(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<f32> {
+        read_depth_image(device, queue, &self.atlas_maps, self.atlas_side)
     }
 
     /// Test-only readback of one CSM cascade layer as row-major depths.
@@ -1431,6 +1395,82 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     pub fn shadow_half_extent(&self) -> f32 {
         read_lock(&self.shadow_fit).map_or(SHADOW_ORTHO_HALF, |(_, half)| half)
     }
+}
+
+/// Row-major Depth32Float readback of one square image.
+///
+/// The copy covers the whole image: a depth format rejects a partial
+/// rectangle. Padding at the end of a row is dropped. Empty when the
+/// map fails.
+#[cfg(test)]
+fn read_depth_image(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    side: u32,
+) -> Vec<f32> {
+    const DEPTH_TEXEL_BYTES: usize = 4;
+    let side = side as usize;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let row_bytes = (side * DEPTH_TEXEL_BYTES).div_ceil(align) * align;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("atlas layer readback"),
+        size: (row_bytes * side) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("atlas layer readback"),
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::DepthOnly,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: Some(side as u32),
+            },
+        },
+        wgpu::Extent3d {
+            width: side as u32,
+            height: side as u32,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+        return Vec::new();
+    }
+    if rx.recv().ok().and_then(Result::ok).is_none() {
+        return Vec::new();
+    }
+    let Ok(data) = slice.get_mapped_range() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(side * side);
+    for row in 0..side {
+        let start = row * row_bytes;
+        for texel in 0..side {
+            let offset = start + texel * DEPTH_TEXEL_BYTES;
+            let mut bytes = [0u8; DEPTH_TEXEL_BYTES];
+            bytes.copy_from_slice(&data[offset..offset + DEPTH_TEXEL_BYTES]);
+            out.push(f32::from_ne_bytes(bytes));
+        }
+    }
+    drop(data);
+    buf.unmap();
+    out
 }
 
 /// Row-major Depth32Float readback of one array layer. Empty when the map fails.

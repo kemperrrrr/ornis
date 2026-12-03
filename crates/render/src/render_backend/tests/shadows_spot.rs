@@ -95,7 +95,8 @@ fn spot_shadow_falls_on_occluder_side() {
         100.0,
     );
     backend.set_camera(&queue, &(proj * view).to_cols_array_2d(), [0.0, 3.0, 10.0]);
-    let mut render = |shadow: ShadowCast| -> Vec<u8> {
+    let mut render = |shadow: ShadowCast, atlas: bool| -> Vec<u8> {
+        backend.set_shadow_atlas(atlas);
         backend.set_lights(
             &queue,
             [0.05, 0.05, 0.08],
@@ -170,32 +171,33 @@ fn spot_shadow_falls_on_occluder_side() {
         readback.unmap();
         pixels
     };
-    let on = render(ShadowCast::Enabled);
-    let off = render(ShadowCast::Disabled);
-    // Changed pixels (shadowed in `on`, lit in `off`): their
-    // centroid must sit on the +X half (true blob ≈ x178; the
-    // mirrored lookup would center it at ≈ x142 instead).
-    let mut sx = 0u64;
-    let mut sn = 0u64;
-    for (i, (a, b)) in on.chunks_exact(4).zip(off.chunks_exact(4)).enumerate() {
-        let d = (a[0] as i16 - b[0] as i16).abs()
-            + (a[1] as i16 - b[1] as i16).abs()
-            + (a[2] as i16 - b[2] as i16).abs();
-        if d > 12 {
-            sx += (i % W as usize) as u64;
-            sn += 1;
+    // Both paths: the legacy layer, then the atlas tile. The centroid is
+    // in the colour image, so a mirrored atlas lookup still fails it.
+    for atlas in [false, true] {
+        let on = render(ShadowCast::Enabled, atlas);
+        let off = render(ShadowCast::Disabled, atlas);
+        let mut sx = 0u64;
+        let mut sn = 0u64;
+        for (i, (a, b)) in on.chunks_exact(4).zip(off.chunks_exact(4)).enumerate() {
+            let d = (a[0] as i16 - b[0] as i16).abs()
+                + (a[1] as i16 - b[1] as i16).abs()
+                + (a[2] as i16 - b[2] as i16).abs();
+            if d > 12 {
+                sx += (i % W as usize) as u64;
+                sn += 1;
+            }
         }
+        assert!(
+            sn > 100,
+            "spot shadow had no visible effect (atlas={atlas}): {sn} pixels differ"
+        );
+        let cx = sx as f64 / sn as f64;
+        eprintln!("spot side atlas={atlas}: changed={sn} centroid_x={cx:.1}");
+        assert!(
+            cx > 168.0,
+            "spot shadow on the wrong half (atlas={atlas}): centroid_x={cx:.1}"
+        );
     }
-    assert!(
-        sn > 100,
-        "spot shadow had no visible effect: {sn} pixels differ"
-    );
-    let cx = sx as f64 / sn as f64;
-    eprintln!("spot side: changed={sn} centroid_x={cx:.1}");
-    assert!(
-        cx > 168.0,
-        "spot shadow on the wrong half (mirrored lookup?): centroid_x={cx:.1}"
-    );
 }
 
 /// Thirty spotlights each get an atlas tile, and each tile records the
@@ -317,21 +319,8 @@ fn spot_shadow_layer_unmirrored_texel() {
         &queue,
         &[place([0.0, 0.0, 0.0], 2.0), place([0.8, 3.5, 0.0], 0.7)],
     );
-    renderer.set_lights(
-        &queue,
-        [0.05, 0.05, 0.08],
-        &[ornis_assets::scene::LightDesc::Spot {
-            position: glam::Vec3::new(0.0, 8.0, 0.0),
-            direction: ornis_core::units::UnitVec3::normalize(glam::Vec3::new(0.0, -1.0, 0.0))
-                .expect("non-zero direction"),
-            intensity: 2000.0,
-            color: [1.0, 1.0, 1.0],
-            range: ornis_core::units::Meters::new(30.0),
-            inner_angle: ornis_core::units::Degrees::new(25.0),
-            outer_angle: ornis_core::units::Degrees::new(35.0),
-            shadow: ornis_assets::scene::ShadowCast::Enabled,
-        }],
-    );
+    let light = [down_spot()];
+    renderer.set_lights(&queue, [0.05, 0.05, 0.08], &light);
     // CPU prediction with the same glam calls as `spot_shadow_vp`.
     let eye = glam::Vec3::new(0.0, 8.0, 0.0);
     let axis = glam::Vec3::new(0.0, -1.0, 0.0);
@@ -354,27 +343,84 @@ fn spot_shadow_layer_unmirrored_texel() {
     renderer.render_shadows(&device, &mut encoder, &mesh, 2);
     queue.submit(std::iter::once(encoder.finish()));
     let depths = renderer.read_shadow_layer_for_tests(&device, &queue, 0);
-    let size = crate::renderer::SHADOW_SIZE as usize;
-    assert_eq!(depths.len(), size * size);
-    // Near depths isolate the occluder (its NDC z ≈ 0.88–0.90)
-    // from the farther receiver (≈ 0.93+).
+    let legacy = crate::renderer::SHADOW_SIZE as f64;
+    // NDC (0, +0.254) → col 512, row (1−0.254)/2·1024 ≈ 382 on the legacy map.
+    const LEGACY_COL: f64 = 512.0;
+    const LEGACY_ROW: f64 = 382.0;
+    const LEGACY_SLACK: f64 = 60.0;
+    assert_unmirrored_occluder(
+        &depths,
+        legacy as usize,
+        LEGACY_COL,
+        LEGACY_ROW,
+        LEGACY_SLACK,
+    );
+    renderer.set_shadow_atlas(true);
+    renderer.set_lights(&queue, [0.05, 0.05, 0.08], &light);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("spot atlas tile"),
+    });
+    renderer.render_shadows(&device, &mut encoder, &mesh, 2);
+    queue.submit(std::iter::once(encoder.finish()));
+    let layer = renderer.read_atlas_layer_for_tests(&device, &queue);
+    let (x, y, tile) = renderer.atlas_tile_rect_for_tests(0).expect("spot tile");
+    let side = (layer.len() as f64).sqrt() as usize;
+    let tile_depths = crop_tile(&layer, side, x, y, tile);
+    let scale = tile as f64 / legacy;
+    assert_unmirrored_occluder(
+        &tile_depths,
+        tile as usize,
+        LEGACY_COL * scale,
+        LEGACY_ROW * scale,
+        LEGACY_SLACK * scale,
+    );
+}
+
+/// Near depths of the occluder, and where they sit. The mirrored row is the
+/// one this rejects.
+fn assert_unmirrored_occluder(depths: &[f32], size: usize, col: f64, row: f64, slack: f64) {
+    /// Depth below which a texel belongs to the near occluder, not the receiver.
+    const OCCLUDER_DEPTH: f32 = 0.92;
+    /// A real blob covers thousands of texels even on the 1024 map.
+    const MIN_OCCLUDER_TEXELS: u64 = 5000;
     let mut sx = 0u64;
     let mut sy = 0u64;
     let mut n = 0u64;
-    for (i, d) in depths.iter().enumerate() {
-        if *d < 0.92 {
+    for (i, depth) in depths.iter().enumerate() {
+        if *depth < OCCLUDER_DEPTH {
             sx += (i % size) as u64;
             sy += (i / size) as u64;
             n += 1;
         }
     }
-    assert!(n > 5000, "occluder blob missing from the layer: {n} texels");
+    assert!(n > MIN_OCCLUDER_TEXELS, "occluder blob missing: {n} texels");
     let (cx, cy) = (sx as f64 / n as f64, sy as f64 / n as f64);
-    eprintln!("spot layer: occluder centroid=({cx:.0},{cy:.0}) n={n}");
-    // NDC (0, +0.254) → col 512, row (1−0.254)/2·1024 ≈ 382.
-    // The mirrored row would be ≈ 642.
+    eprintln!("spot layer: occluder centroid=({cx:.0},{cy:.0}) n={n} size={size}");
     assert!(
-        (cx - 512.0).abs() < 60.0 && (cy - 382.0).abs() < 60.0,
-        "occluder at the mirrored texel: ({cx:.0},{cy:.0})"
+        (cx - col).abs() < slack && (cy - row).abs() < slack,
+        "occluder at the mirrored texel: ({cx:.0},{cy:.0}) expected ({col:.0},{row:.0})"
     );
+}
+
+fn crop_tile(layer: &[f32], side: usize, x: u32, y: u32, tile: u32) -> Vec<f32> {
+    let mut out = Vec::with_capacity((tile * tile) as usize);
+    for row in 0..tile as usize {
+        let start = (y as usize + row) * side + x as usize;
+        out.extend_from_slice(&layer[start..start + tile as usize]);
+    }
+    out
+}
+
+fn down_spot() -> ornis_assets::scene::LightDesc {
+    ornis_assets::scene::LightDesc::Spot {
+        position: glam::Vec3::new(0.0, 8.0, 0.0),
+        direction: ornis_core::units::UnitVec3::normalize(glam::Vec3::new(0.0, -1.0, 0.0))
+            .expect("non-zero direction"),
+        intensity: 2000.0,
+        color: [1.0, 1.0, 1.0],
+        range: ornis_core::units::Meters::new(30.0),
+        inner_angle: ornis_core::units::Degrees::new(25.0),
+        outer_angle: ornis_core::units::Degrees::new(35.0),
+        shadow: ornis_assets::scene::ShadowCast::Enabled,
+    }
 }
