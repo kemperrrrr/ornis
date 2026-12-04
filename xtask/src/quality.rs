@@ -70,7 +70,13 @@ const LEVEL1_IDS: [&str; 16] = [
     "machete",
     "typos",
 ];
-const CI_IDS: [&str; 4] = ["doc", "wasm-check", "editor-viewport", "build-shaders"];
+const CI_IDS: [&str; 5] = [
+    "doc",
+    "wasm-check",
+    "clippy-wasm",
+    "editor-viewport",
+    "build-shaders",
+];
 const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// Stages the `build-shaders` id reports: the id itself plus one per
 /// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
@@ -2100,6 +2106,47 @@ fn ci_stages(stages: &mut StageList<'_>) {
         stages.skip(
             "wasm-check",
             "wasm-check",
+            "wasm32-unknown-unknown target not installed:  rustup target add wasm32-unknown-unknown",
+        );
+    }
+
+    // Clippy under the wasm32 target (#172): the host lint never sees the
+    // wasm-only code paths, so an item that only the native build uses
+    // looks "used" on the host and its wasm twin rots unnoticed (the dead
+    // constants of `editor-backend` were the first case).
+    //
+    // `--no-deps` keeps the lint on the named crates only: the wasm
+    // closure of `ornis-wasm` (the native renderer, the audio backend)
+    // has its own wasm-only lint debt and is tracked separately — linting
+    // it here would bury the editor crates under it.
+    if wasm_target_installed() {
+        stages.run(
+            "clippy-wasm",
+            "clippy-wasm",
+            "cargo clippy --no-deps -p ornis-wasm -p ornis-editor-web -p ornis-editor -p editor-backend --target wasm32-unknown-unknown -- -D warnings",
+            stages.cargo(&[
+                "clippy",
+                "--no-deps",
+                "-p",
+                "ornis-wasm",
+                "-p",
+                "ornis-editor-web",
+                "-p",
+                "ornis-editor",
+                "-p",
+                "editor-backend",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+            false,
+        );
+    } else {
+        stages.skip(
+            "clippy-wasm",
+            "clippy-wasm",
             "wasm32-unknown-unknown target not installed:  rustup target add wasm32-unknown-unknown",
         );
     }
