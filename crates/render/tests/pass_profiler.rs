@@ -137,6 +137,7 @@ fn profiled_frame_reports_one_interval_per_pass() {
         panic!("timestamp queries are enabled but no pass sample landed");
     };
     assert_intervals(&times);
+    assert_eq!(plan.skipped_profile_frames(), 0);
 }
 
 #[test]
@@ -195,9 +196,11 @@ fn pump_before_submit_leaves_the_encoder_submittable() {
     let _ = common::read_back(&scene.device, &scene.queue, &texture);
 }
 
-/// Two recordings share one encoder and one submit. The later frame wins.
+/// Two recordings share one encoder and one submit. Both frames draw the
+/// same picture, so this does not prove a newer slot wins. That choice is
+/// `keeps_sample`, covered by `wrapped_ring_keeps_the_newer_slot`.
 #[test]
-fn two_recordings_before_one_submit_keep_the_later_frame() {
+fn two_recordings_before_one_submit_stay_submittable() {
     let Some(scene) = HeadlessScene::with_features(timestamp_features()) else {
         return;
     };

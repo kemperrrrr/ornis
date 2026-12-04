@@ -5,7 +5,7 @@
 //! encoder is submitted. `poll` reads the callback flag; it never maps
 //! and never calls `device.poll`.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::{
     FrameGpuTimes, MAP_ABANDONED, MAP_ERR, MAP_OK, MAP_PENDING, MAX_PROFILED_PASSES,
@@ -31,6 +31,56 @@ struct Slot {
     /// Monotonic id assigned in [`PassProfiler::begin`].
     frame: u64,
     state: SlotState,
+}
+
+/// Stack guard for the gap between reserving a slot and arming its map.
+///
+/// Dropped on unwind before [`RecordingArm::commit`], it marks the flag
+/// abandoned so the next reap frees the slot. [`MapTicket`] takes over
+/// once the callback is registered.
+pub(crate) struct RecordingArm {
+    flag: Option<Arc<AtomicU8>>,
+}
+
+impl RecordingArm {
+    pub(crate) fn pending(flag: Arc<AtomicU8>) -> Self {
+        Self { flag: Some(flag) }
+    }
+
+    /// Hands the flag to the submit callback. Drop after this is a no-op.
+    pub(crate) fn take_flag(mut self) -> Option<Arc<AtomicU8>> {
+        self.flag.take()
+    }
+
+    pub(crate) fn commit(
+        self,
+        encoder: &mut wgpu::CommandEncoder,
+        buffer: &wgpu::Buffer,
+        bytes: u64,
+    ) {
+        if let Some(flag) = self.take_flag() {
+            schedule_readback(encoder, buffer, bytes, &flag);
+        }
+    }
+}
+
+impl Drop for RecordingArm {
+    fn drop(&mut self) {
+        if let Some(flag) = self.flag.take() {
+            let _ = flag.compare_exchange(
+                super::MAP_PENDING,
+                super::MAP_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
+/// A reserved ring slot plus the guard that abandons it if recording panics.
+pub(crate) struct ArmedProfile {
+    pub index: usize,
+    pub arm: RecordingArm,
 }
 
 /// Owns the flag until the submit callback runs or the encoder drops it.
@@ -65,6 +115,9 @@ pub(crate) struct PassProfiler {
     next_frame: u64,
     latest_frame: u64,
     latest: Option<FrameGpuTimes>,
+    /// Frames with profiling on that got no slot: over the node cap, or
+    /// every ring slot still in flight.
+    skipped: u64,
 }
 
 impl PassProfiler {
@@ -89,7 +142,13 @@ impl PassProfiler {
             next_frame: 0,
             latest_frame: 0,
             latest: None,
+            skipped: 0,
         }
+    }
+
+    /// How many enabled frames were not timed.
+    pub(crate) fn skipped_frames(&self) -> u64 {
+        self.skipped
     }
 
     pub(crate) fn is_supported(&self) -> bool {
@@ -104,37 +163,44 @@ impl PassProfiler {
     /// Query set for a slot [`Self::begin`] just reserved.
     pub(crate) fn view(&self, index: usize) -> StampView<'_> {
         let slot = &self.slots[index];
-        let SlotState::Mapping(flag) = &slot.state else {
+        if !matches!(slot.state, SlotState::Mapping(_)) {
             unreachable!("profiled slot is reserved before it is viewed");
-        };
+        }
         StampView {
             queries: &slot.queries,
             resolve: &slot.resolve,
             readback: &slot.readback,
             passes: slot.passes,
-            flag,
         }
     }
 
     /// Reserves a free ring slot for `names` (recorded order). `None` when
     /// timestamps are unavailable, `names` is empty or longer than the
-    /// pass cap, or every slot is still in flight.
-    pub(crate) fn begin(&mut self, names: Vec<String>) -> Option<usize> {
+    /// pass cap, or every slot is still in flight. The returned guard
+    /// abandons the slot if recording unwinds before the map is armed.
+    pub(crate) fn begin(&mut self, names: Vec<String>) -> Option<ArmedProfile> {
         if !self.supported || names.is_empty() {
             return None;
         }
         if names.len() > MAX_PROFILED_PASSES {
-            warn_cap_once(names.len());
+            self.skipped += 1;
             return None;
         }
-        let index = self.free_slot()?;
+        let Some(index) = self.free_slot() else {
+            self.skipped += 1;
+            return None;
+        };
         self.next_frame += 1;
+        let flag = Arc::new(AtomicU8::new(MAP_PENDING));
         let slot = &mut self.slots[index];
         slot.names = names;
         slot.passes = slot.names.len() as u32;
         slot.frame = self.next_frame;
-        slot.state = SlotState::Mapping(Arc::new(AtomicU8::new(MAP_PENDING)));
-        Some(index)
+        slot.state = SlotState::Mapping(Arc::clone(&flag));
+        Some(ArmedProfile {
+            index,
+            arm: RecordingArm::pending(flag),
+        })
     }
 
     /// Reads callbacks that have already run. Does not map and does not poll.
@@ -180,7 +246,7 @@ impl PassProfiler {
         let period_ns = self.period_ns;
         let stamps = read_mapped(&self.slots[index].readback, bytes);
         self.slots[index].readback.unmap();
-        if frame <= self.latest_frame {
+        if !super::keeps_sample(frame, self.latest_frame) {
             return;
         }
         self.latest_frame = frame;
@@ -225,14 +291,6 @@ pub(super) fn schedule_readback(
         let status = if result.is_ok() { MAP_OK } else { MAP_ERR };
         ticket.flag.store(status, Ordering::Release);
     });
-}
-
-fn warn_cap_once(nodes: usize) {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if WARNED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    log::warn!("pass profiler skipped a frame of {nodes} nodes; the cap is {MAX_PROFILED_PASSES}");
 }
 
 fn timestamp_features() -> wgpu::Features {

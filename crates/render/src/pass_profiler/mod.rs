@@ -14,10 +14,7 @@
 //! the callback, and the slot returns to the ring on the next reap.
 
 mod ring;
-pub(crate) use ring::PassProfiler;
-
-use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
+pub(crate) use ring::{ArmedProfile, PassProfiler, RecordingArm};
 
 /// Slots in the readback ring. One frame occupies a slot until its map
 /// completes, so a tight loop can keep profiling while two earlier frames
@@ -159,8 +156,6 @@ pub(crate) struct StampView<'a> {
     resolve: &'a wgpu::Buffer,
     readback: &'a wgpu::Buffer,
     passes: u32,
-    /// Set by the submit callback. `MAP_PENDING` until then.
-    flag: &'a Arc<AtomicU8>,
 }
 
 /// Writes the frame-begin stamp when `stamp` is `Some`.
@@ -189,7 +184,11 @@ pub(crate) fn stamp_pass(
 
 /// Writes the frame-end stamp, resolves the queries and copies them to the
 /// mapped readback buffer. No commands when `stamp` is `None`.
-pub(crate) fn stamp_frame_end(encoder: &mut wgpu::CommandEncoder, stamp: Option<&StampView<'_>>) {
+pub(crate) fn stamp_frame_end(
+    encoder: &mut wgpu::CommandEncoder,
+    stamp: Option<&StampView<'_>>,
+    arm: &mut Option<RecordingArm>,
+) {
     let Some(stamp) = stamp else {
         return;
     };
@@ -199,7 +198,9 @@ pub(crate) fn stamp_frame_end(encoder: &mut wgpu::CommandEncoder, stamp: Option<
     encoder.resolve_query_set(stamp.queries, 0..count, stamp.resolve, 0);
     let bytes = resolved_bytes(stamp.passes);
     encoder.copy_buffer_to_buffer(stamp.resolve, 0, stamp.readback, 0, bytes);
-    ring::schedule_readback(encoder, stamp.readback, bytes, stamp.flag);
+    if let Some(arm) = arm.take() {
+        arm.commit(encoder, stamp.readback, bytes);
+    }
 }
 
 /// Where a node sits in the frame, for per-encoder recording.
@@ -220,6 +221,7 @@ pub(crate) fn bracket_node(
     encoder: &mut wgpu::CommandEncoder,
     stamp: Option<&StampView<'_>>,
     place: NodePlace,
+    arm: &mut Option<RecordingArm>,
     body: impl FnOnce(&mut wgpu::CommandEncoder),
 ) {
     if place.first {
@@ -227,12 +229,24 @@ pub(crate) fn bracket_node(
     }
     stamp_pass(encoder, stamp, place.ordinal, body);
     if place.last {
-        stamp_frame_end(encoder, stamp);
+        stamp_frame_end(encoder, stamp, arm);
     }
+}
+
+/// Whether a finished slot should replace the published sample.
+///
+/// Reap walks slots by ring index. After the ring wraps, slot 0 can hold
+/// a newer frame than slot 2 and is published first; a later slot must
+/// not overwrite it.
+pub(crate) fn keeps_sample(frame: u64, latest_frame: u64) -> bool {
+    frame > latest_frame
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
     use super::*;
 
     /// One tick equals one nanosecond, so millisecond values are
@@ -283,5 +297,33 @@ mod tests {
         assert!(frame_gpu_times(&["gbuffer"], &[0, 1, 2, 3], 0.0).is_none());
         assert!(frame_gpu_times::<&str>(&[], &[], PERIOD_NS).is_none());
         assert!(frame_gpu_times(&["gbuffer"], &[0, 1, 2, 3], f32::NAN).is_none());
+    }
+
+    #[test]
+    fn wrapped_ring_keeps_the_newer_slot() {
+        // Reap order is the slot index. After the ring wraps, slot 0 holds
+        // frame 4 and slot 2 holds frame 3. Publishing 4 first must reject 3.
+        let mut latest = 0u64;
+        for frame in [4_u64, 3] {
+            if keeps_sample(frame, latest) {
+                latest = frame;
+            }
+        }
+        assert_eq!(latest, 4);
+    }
+
+    #[test]
+    fn dropped_arm_abandons_a_pending_flag() {
+        let flag = Arc::new(AtomicU8::new(MAP_PENDING));
+        drop(RecordingArm::pending(Arc::clone(&flag)));
+        assert_eq!(flag.load(Ordering::Acquire), MAP_ABANDONED);
+    }
+
+    #[test]
+    fn disarmed_arm_leaves_the_flag_pending() {
+        let flag = Arc::new(AtomicU8::new(MAP_PENDING));
+        let arm = RecordingArm::pending(Arc::clone(&flag));
+        assert!(arm.take_flag().is_some());
+        assert_eq!(flag.load(Ordering::Acquire), MAP_PENDING);
     }
 }

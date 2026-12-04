@@ -24,7 +24,7 @@ use crate::frame_passes::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::gpu_resources::FrameCommandBuffers;
 use crate::mesh::Mesh;
-use crate::pass_profiler::{self, FrameGpuTimes, PassProfiler};
+use crate::pass_profiler::{self, FrameGpuTimes, PassProfiler, RecordingArm};
 use crate::renderer::{CustomGbufferDraw, Renderer3D, SINGLE_SAMPLE_COUNT};
 use crate::schedule_bridge::ProjectionError;
 use crate::system::{Frame, SystemSet};
@@ -150,14 +150,15 @@ impl FrameExecutor {
     ) {
         self.ensure_pool(device, layout);
         let order: Vec<usize> = layout.levels().into_iter().flatten().collect();
-        let slot = self.open_named(layout, &order);
+        let opened = self.open_named(layout, &order);
+        let (index, mut arm) = split_opened(opened);
         let FrameExecutor {
             pool,
             external_views,
             profiler,
             ..
         } = self;
-        let stamp = stamp_of(profiler, slot);
+        let stamp = stamp_of(profiler, index);
         record_on_encoder(
             encoder,
             &EncoderRecord {
@@ -167,6 +168,7 @@ impl FrameExecutor {
                 stamp: stamp.as_ref(),
             },
             order,
+            &mut arm,
             run,
         );
     }
@@ -184,14 +186,15 @@ impl FrameExecutor {
         run: impl FnMut(&mut wgpu::CommandEncoder, PassViews<'a>),
     ) {
         self.ensure_pool(device, layout);
-        let slot = self.open_named(layout, order);
+        let opened = self.open_named(layout, order);
+        let (index, mut arm) = split_opened(opened);
         let FrameExecutor {
             pool,
             external_views,
             profiler,
             ..
         } = self;
-        let stamp = stamp_of(profiler, slot);
+        let stamp = stamp_of(profiler, index);
         record_on_encoder(
             encoder,
             &EncoderRecord {
@@ -201,6 +204,7 @@ impl FrameExecutor {
                 stamp: stamp.as_ref(),
             },
             order.iter().copied(),
+            &mut arm,
             run,
         );
     }
@@ -221,14 +225,15 @@ impl FrameExecutor {
         mut run: impl FnMut(usize, &PassViews<'a>, &mut wgpu::CommandEncoder),
     ) {
         self.ensure_pool(device, layout);
-        let slot = self.open_named(layout, order);
+        let opened = self.open_named(layout, order);
+        let (index, mut arm) = split_opened(opened);
         let FrameExecutor {
             pool,
             external_views,
             profiler,
             ..
         } = self;
-        let stamp = stamp_of(profiler, slot);
+        let stamp = stamp_of(profiler, index);
         let last = order.len().saturating_sub(1);
         for (ordinal, &index) in order.iter().enumerate() {
             let mut encoder =
@@ -247,6 +252,7 @@ impl FrameExecutor {
                     first: ordinal == 0,
                     last: ordinal == last,
                 },
+                &mut arm,
                 |encoder| run(index, &pass, encoder),
             );
             sink.lock()
@@ -353,10 +359,15 @@ impl FrameExecutor {
             .is_some_and(|profiler| profiler.is_supported())
     }
 
-    /// Reserves a ring slot for `order` when timestamps are on. No
-    /// allocation and no GPU work when they are off. This is the only
-    /// `has_timestamps` check on the recording paths.
-    fn open_named(&mut self, layout: &FrameLayout, order: &[usize]) -> Option<usize> {
+    /// Reserves a ring slot for `order` when timestamps are on. Returns
+    /// before building the name list when they are off. Callers still
+    /// allocate the pass-index vector first: [`FrameLayout::levels`](crate::transient_pool::FrameLayout::levels)
+    /// already allocates, and that vector is also the recording order.
+    fn open_named(
+        &mut self,
+        layout: &FrameLayout,
+        order: &[usize],
+    ) -> Option<pass_profiler::ArmedProfile> {
         if !self.has_timestamps() {
             return None;
         }
@@ -389,6 +400,13 @@ impl FrameExecutor {
         self.reap_pass_profiler();
     }
 
+    pub(crate) fn skipped_profile_frames(&self) -> u64 {
+        self.profiler
+            .as_ref()
+            .map(|profiler| profiler.skipped_frames())
+            .unwrap_or(0)
+    }
+
     fn ensure_pool(&mut self, device: &wgpu::Device, layout: &FrameLayout) {
         // Recreate all textures when the surface size changes.
         if self.surface_size != Some(layout.surface_size) {
@@ -402,6 +420,15 @@ impl FrameExecutor {
                 self.pool[i] = Some(create_pooled_texture(device, slot, layout.surface_size, i));
             }
         }
+    }
+}
+
+fn split_opened(
+    opened: Option<pass_profiler::ArmedProfile>,
+) -> (Option<usize>, Option<RecordingArm>) {
+    match opened {
+        Some(opened) => (Some(opened.index), Some(opened.arm)),
+        None => (None, None),
     }
 }
 
@@ -430,6 +457,7 @@ fn record_on_encoder<'a, 's>(
     encoder: &mut wgpu::CommandEncoder,
     record: &EncoderRecord<'a, 's>,
     order: impl IntoIterator<Item = usize>,
+    arm: &mut Option<RecordingArm>,
     mut run: impl FnMut(&mut wgpu::CommandEncoder, PassViews<'a>),
 ) {
     pass_profiler::stamp_frame_begin(encoder, record.stamp);
@@ -444,7 +472,7 @@ fn record_on_encoder<'a, 's>(
             run(encoder, pass);
         });
     }
-    pass_profiler::stamp_frame_end(encoder, record.stamp);
+    pass_profiler::stamp_frame_end(encoder, record.stamp, arm);
 }
 
 fn create_pooled_texture(
@@ -1314,6 +1342,12 @@ impl RenderFrame3D {
     /// Does not map buffers and does not call `device.poll`.
     pub fn pump_pass_profiler(&mut self) {
         self.executor.pump_pass_profiler();
+    }
+
+    /// Frames where profiling was on but no slot was reserved: the plan
+    /// had more nodes than the cap, or every ring slot was still in flight.
+    pub fn skipped_profile_frames(&self) -> u64 {
+        self.executor.skipped_profile_frames()
     }
 
     /// Renders one frame through the plan: builds the layout, feeds the

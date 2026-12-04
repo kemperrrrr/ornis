@@ -4257,7 +4257,6 @@ dependencies = [
  "bytemuck",
  "criterion",
  "glam",
- "log",
  "naga",
  "ornis-animation",
  "ornis-assets",
