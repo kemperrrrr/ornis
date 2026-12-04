@@ -58,7 +58,7 @@ pub fn Inspector() -> Element {
                             if name != "Transform" && name != "Material" && name != "Name" {
                                 details { class: "section",
                                     summary {
-                                        Icon { name: component_icon(name) }
+                                        Icon { name: component_icon(name), class: "section-icon" }
                                         "{name}"
                                     }
                                     div { class: "body",
@@ -206,7 +206,7 @@ fn TransformSection(entity: EntitySnapshot) -> Element {
     rsx! {
         details { class: "section", open: true,
             summary {
-                Icon { name: "transform-gizmo" }
+                Icon { name: "transform-gizmo", class: "section-icon" }
                 "Transform"
             }
             div { class: "body",
@@ -339,7 +339,7 @@ fn MaterialSection(entity: EntitySnapshot) -> Element {
     rsx! {
         details { class: "section", open: true,
             summary {
-                Icon { name: "material-toon" }
+                Icon { name: "material-toon", class: "section-icon" }
                 "Material ({variant_name})"
             }
             div { class: "body",
