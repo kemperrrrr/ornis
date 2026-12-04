@@ -296,7 +296,7 @@ pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBR
 /// Unified explicit-ordering edge error (Phase A, audit §4.2); the same type
 /// `ornis_core` re-exports for systems.
 pub use ornis_schedule::OrderError;
-pub use pass_profiler::{FrameGpuTimes, PassGpuTime, frame_gpu_times};
+pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
     NO_VSYNC_ENV, RenderBackend, RenderBackendConfig, RenderContext, create_render_backend,
     present_mode_for, surface_present_mode,

@@ -68,9 +68,9 @@ pub struct FrameExecutor {
     /// registry-owned instance serving `SystemSet::layout()` cold paths;
     /// both memoize against the same declaration generation.
     layout_pool: TransientPool,
-    /// Opt-in per-node GPU timestamps. `None` until
-    /// [`RenderFrame3D::enable_pass_profiler`] — the command stream then
-    /// matches a build without the profiler.
+    /// Opt-in per-node GPU timestamps. Stays `None` until
+    /// [`RenderFrame3D::enable_pass_profiler`]. While this is `None`,
+    /// recording writes no timestamp commands.
     profiler: Option<PassProfiler>,
 }
 
@@ -149,12 +149,8 @@ impl FrameExecutor {
         run: impl FnMut(&mut wgpu::CommandEncoder, PassViews<'a>),
     ) {
         self.ensure_pool(device, layout);
-        let slot = if self.has_timestamps() {
-            let order: Vec<usize> = layout.levels().into_iter().flatten().collect();
-            self.open_named(device, layout, &order)
-        } else {
-            None
-        };
+        let order: Vec<usize> = layout.levels().into_iter().flatten().collect();
+        let slot = self.open_named(layout, &order);
         let FrameExecutor {
             pool,
             external_views,
@@ -170,7 +166,7 @@ impl FrameExecutor {
                 externals: external_views,
                 stamp: stamp.as_ref(),
             },
-            layout.levels().into_iter().flatten(),
+            order,
             run,
         );
     }
@@ -188,7 +184,7 @@ impl FrameExecutor {
         run: impl FnMut(&mut wgpu::CommandEncoder, PassViews<'a>),
     ) {
         self.ensure_pool(device, layout);
-        let slot = self.open_named(device, layout, order);
+        let slot = self.open_named(layout, order);
         let FrameExecutor {
             pool,
             external_views,
@@ -225,11 +221,7 @@ impl FrameExecutor {
         mut run: impl FnMut(usize, &PassViews<'a>, &mut wgpu::CommandEncoder),
     ) {
         self.ensure_pool(device, layout);
-        let slot = if self.has_timestamps() {
-            self.open_named(device, layout, order)
-        } else {
-            None
-        };
+        let slot = self.open_named(layout, order);
         let FrameExecutor {
             pool,
             external_views,
@@ -291,7 +283,7 @@ impl FrameExecutor {
     ) {
         // Reap only. Concurrent encoders must not share one query set, so
         // parallel recording stays untimed; sequential frames still land.
-        self.reap_pass_profiler(device);
+        self.reap_pass_profiler();
         self.ensure_pool(device, layout);
         let pool = &self.pool;
         let externals = &self.external_views;
@@ -335,7 +327,7 @@ impl FrameExecutor {
         layout: &'a FrameLayout,
         run: impl Fn(usize, &PassViews<'a>, &mut wgpu::CommandEncoder),
     ) {
-        self.reap_pass_profiler(device);
+        self.reap_pass_profiler();
         self.ensure_pool(device, layout);
         let pool = &self.pool;
         let externals = &self.external_views;
@@ -362,28 +354,24 @@ impl FrameExecutor {
     }
 
     /// Reserves a ring slot for `order` when timestamps are on. No
-    /// allocation and no GPU work when they are off.
-    fn open_named(
-        &mut self,
-        device: &wgpu::Device,
-        layout: &FrameLayout,
-        order: &[usize],
-    ) -> Option<usize> {
+    /// allocation and no GPU work when they are off. This is the only
+    /// `has_timestamps` check on the recording paths.
+    fn open_named(&mut self, layout: &FrameLayout, order: &[usize]) -> Option<usize> {
         if !self.has_timestamps() {
             return None;
         }
         let names = names_for(layout, order.iter().copied());
         let profiler = self.profiler.as_mut()?;
-        profiler.poll(device);
-        profiler.begin(&names)
+        profiler.poll();
+        profiler.begin(names)
     }
 
     /// Non-blocking reap. Parallel recording calls this so a sequential
     /// frame's sample can still land; it does not timestamp the parallel
-    /// encoders.
-    fn reap_pass_profiler(&mut self, device: &wgpu::Device) {
+    /// encoders. Does not call `device.poll`.
+    fn reap_pass_profiler(&mut self) {
         if let Some(profiler) = self.profiler.as_mut() {
-            profiler.poll(device);
+            profiler.poll();
         }
     }
 
@@ -397,8 +385,8 @@ impl FrameExecutor {
             .and_then(|profiler| profiler.latest())
     }
 
-    pub(crate) fn pump_pass_profiler(&mut self, device: &wgpu::Device) {
-        self.reap_pass_profiler(device);
+    pub(crate) fn pump_pass_profiler(&mut self) {
+        self.reap_pass_profiler();
     }
 
     fn ensure_pool(&mut self, device: &wgpu::Device, layout: &FrameLayout) {
@@ -1306,10 +1294,12 @@ impl RenderFrame3D {
     /// finished samples but does not time its encoders — one query set
     /// cannot be written from concurrent encoders.
     ///
-    /// Samples arrive a frame or two later. The ring maps a copy only
-    /// after that frame's encoder has been submitted; [`pass_gpu_times`](Self::pass_gpu_times)
-    /// never waits on the GPU. Call [`pump_pass_profiler`](Self::pump_pass_profiler)
-    /// after `device.poll`, or just render the next frame.
+    /// Samples arrive after `queue.submit` and a later `device.poll`.
+    /// Recording arms the map with `map_buffer_on_submit`; nothing is
+    /// mapped before that submit. [`pump_pass_profiler`](Self::pump_pass_profiler)
+    /// only copies a callback that has already run — it does not poll
+    /// the device. [`pass_gpu_times`](Self::pass_gpu_times) never waits
+    /// on the GPU.
     pub fn enable_pass_profiler(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.executor.enable_pass_profiler(device, queue);
     }
@@ -1320,9 +1310,10 @@ impl RenderFrame3D {
         self.executor.pass_gpu_times()
     }
 
-    /// Non-blocking reap of in-flight timestamp readbacks.
-    pub fn pump_pass_profiler(&mut self, device: &wgpu::Device) {
-        self.executor.pump_pass_profiler(device);
+    /// Copies a timestamp sample whose submit callback has already run.
+    /// Does not map buffers and does not call `device.poll`.
+    pub fn pump_pass_profiler(&mut self) {
+        self.executor.pump_pass_profiler();
     }
 
     /// Renders one frame through the plan: builds the layout, feeds the

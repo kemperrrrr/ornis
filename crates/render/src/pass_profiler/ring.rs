@@ -1,19 +1,23 @@
 //! Query-set ring for [`super::PassProfiler`].
+//!
+//! A slot moves `Free → Mapping → Free`. The map is registered with
+//! `map_buffer_on_submit` while recording and starts only when that
+//! encoder is submitted. `poll` reads the callback flag; it never maps
+//! and never calls `device.poll`.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use super::{
-    FrameGpuTimes, MAP_ERR, MAP_OK, MAP_PENDING, MAX_PROFILED_PASSES, QUERIES_PER_FRAME,
-    RING_FRAMES, StampView, TIMESTAMP_WORD_BYTES, frame_gpu_times, resolve_buffer_size,
-    resolved_bytes,
+    FrameGpuTimes, MAP_ABANDONED, MAP_ERR, MAP_OK, MAP_PENDING, MAX_PROFILED_PASSES,
+    QUERIES_PER_FRAME, RING_FRAMES, StampView, TIMESTAMP_WORD_BYTES, frame_gpu_times,
+    resolve_buffer_size, resolved_bytes,
 };
 
 #[derive(Debug)]
 enum SlotState {
     Free,
-    /// Resolve copy is in some encoder. Mapped on a later [`PassProfiler::poll`],
-    /// after the caller has submitted that encoder.
-    PendingCopy,
+    /// Callback is armed. `MAP_OK` / `MAP_ERR` after a real submit,
+    /// `MAP_ABANDONED` if that encoder was dropped first.
     Mapping(Arc<AtomicU8>),
 }
 
@@ -24,13 +28,28 @@ struct Slot {
     readback: wgpu::Buffer,
     names: Vec<String>,
     passes: u32,
+    /// Monotonic id assigned in [`PassProfiler::begin`].
+    frame: u64,
     state: SlotState,
 }
 
-enum Phase {
-    Free,
-    Pending,
-    Mapping(u8),
+/// Owns the flag until the submit callback runs or the encoder drops it.
+struct MapTicket {
+    flag: Arc<AtomicU8>,
+}
+
+impl Drop for MapTicket {
+    fn drop(&mut self) {
+        // A callback that already stored a terminal status loses the race.
+        // A drop before the callback runs means the encoder never submitted,
+        // so the buffer was never mapped.
+        let _ = self.flag.compare_exchange(
+            MAP_PENDING,
+            MAP_ABANDONED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 /// Ring of timestamp queries for one device.
@@ -43,6 +62,8 @@ pub(crate) struct PassProfiler {
     period_ns: f32,
     slots: Vec<Slot>,
     cursor: usize,
+    next_frame: u64,
+    latest_frame: u64,
     latest: Option<FrameGpuTimes>,
 }
 
@@ -65,6 +86,8 @@ impl PassProfiler {
             period_ns,
             slots,
             cursor: 0,
+            next_frame: 0,
+            latest_frame: 0,
             latest: None,
         }
     }
@@ -81,36 +104,46 @@ impl PassProfiler {
     /// Query set for a slot [`Self::begin`] just reserved.
     pub(crate) fn view(&self, index: usize) -> StampView<'_> {
         let slot = &self.slots[index];
+        let SlotState::Mapping(flag) = &slot.state else {
+            unreachable!("profiled slot is reserved before it is viewed");
+        };
         StampView {
             queries: &slot.queries,
             resolve: &slot.resolve,
             readback: &slot.readback,
             passes: slot.passes,
+            flag,
         }
     }
 
     /// Reserves a free ring slot for `names` (recorded order). `None` when
-    /// timestamps are unavailable, `names` is empty or longer than
-    /// the pass cap, or every slot is still in flight.
-    pub(crate) fn begin(&mut self, names: &[String]) -> Option<usize> {
-        if !self.supported || names.is_empty() || names.len() > MAX_PROFILED_PASSES {
+    /// timestamps are unavailable, `names` is empty or longer than the
+    /// pass cap, or every slot is still in flight.
+    pub(crate) fn begin(&mut self, names: Vec<String>) -> Option<usize> {
+        if !self.supported || names.is_empty() {
+            return None;
+        }
+        if names.len() > MAX_PROFILED_PASSES {
+            warn_cap_once(names.len());
             return None;
         }
         let index = self.free_slot()?;
+        self.next_frame += 1;
         let slot = &mut self.slots[index];
-        slot.names = names.to_vec();
-        slot.passes = names.len() as u32;
-        slot.state = SlotState::PendingCopy;
+        slot.names = names;
+        slot.passes = slot.names.len() as u32;
+        slot.frame = self.next_frame;
+        slot.state = SlotState::Mapping(Arc::new(AtomicU8::new(MAP_PENDING)));
         Some(index)
     }
 
-    /// Maps finished copies and stores one sample. Never calls a waiting poll.
-    pub(crate) fn poll(&mut self, device: &wgpu::Device) {
+    /// Reads callbacks that have already run. Does not map and does not poll.
+    pub(crate) fn poll(&mut self) {
         if !self.supported {
             return;
         }
         for index in 0..self.slots.len() {
-            self.reap(device, index);
+            self.reap(index);
         }
     }
 
@@ -126,56 +159,43 @@ impl PassProfiler {
         None
     }
 
-    fn reap(&mut self, device: &wgpu::Device, index: usize) {
-        match phase(&self.slots[index]) {
-            Phase::Free => {}
-            Phase::Pending => self.start_map(device, index),
-            Phase::Mapping(status) if status == MAP_PENDING => {}
-            Phase::Mapping(status) => self.finish_map(index, status),
+    fn reap(&mut self, index: usize) {
+        let status = match &self.slots[index].state {
+            SlotState::Free => return,
+            SlotState::Mapping(flag) => flag.load(Ordering::Acquire),
+        };
+        if status == MAP_PENDING {
+            return;
         }
-    }
-
-    fn start_map(&mut self, device: &wgpu::Device, index: usize) {
-        let flag = Arc::new(AtomicU8::new(MAP_PENDING));
-        let notify = Arc::clone(&flag);
-        let bytes = resolved_bytes(self.slots[index].passes);
-        self.slots[index]
-            .readback
-            .slice(0..bytes)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let status = if result.is_ok() { MAP_OK } else { MAP_ERR };
-                notify.store(status, Ordering::Release);
-            });
-        self.slots[index].state = SlotState::Mapping(flag);
-        let _ = device.poll(wgpu::PollType::Poll);
-        if let Phase::Mapping(status) = phase(&self.slots[index])
-            && status != MAP_PENDING
-        {
-            self.finish_map(index, status);
-        }
-    }
-
-    fn finish_map(&mut self, index: usize, status: u8) {
         if status == MAP_OK {
             self.store_mapped(index);
         }
-        self.slots[index].state = SlotState::Free;
-        self.slots[index].names.clear();
-        self.slots[index].passes = 0;
+        self.release(index);
     }
 
     fn store_mapped(&mut self, index: usize) {
+        let frame = self.slots[index].frame;
         let names = self.slots[index].names.clone();
         let bytes = resolved_bytes(self.slots[index].passes);
         let period_ns = self.period_ns;
         let stamps = read_mapped(&self.slots[index].readback, bytes);
         self.slots[index].readback.unmap();
+        if frame <= self.latest_frame {
+            return;
+        }
+        self.latest_frame = frame;
         let Some(stamps) = stamps else {
             return;
         };
         if let Some(times) = frame_gpu_times(&names, &stamps, period_ns) {
             self.latest = Some(times);
         }
+    }
+
+    fn release(&mut self, index: usize) {
+        self.slots[index].state = SlotState::Free;
+        self.slots[index].names.clear();
+        self.slots[index].passes = 0;
     }
 }
 
@@ -191,12 +211,28 @@ impl Drop for PassProfiler {
     }
 }
 
-fn phase(slot: &Slot) -> Phase {
-    match &slot.state {
-        SlotState::Free => Phase::Free,
-        SlotState::PendingCopy => Phase::Pending,
-        SlotState::Mapping(flag) => Phase::Mapping(flag.load(Ordering::Acquire)),
+/// Arms a read of `buffer` for the moment `encoder` is submitted.
+pub(super) fn schedule_readback(
+    encoder: &mut wgpu::CommandEncoder,
+    buffer: &wgpu::Buffer,
+    bytes: u64,
+    flag: &Arc<AtomicU8>,
+) {
+    let ticket = MapTicket {
+        flag: Arc::clone(flag),
+    };
+    encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Read, 0..bytes, move |result| {
+        let status = if result.is_ok() { MAP_OK } else { MAP_ERR };
+        ticket.flag.store(status, Ordering::Release);
+    });
+}
+
+fn warn_cap_once(nodes: usize) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if WARNED.swap(true, Ordering::Relaxed) {
+        return;
     }
+    log::warn!("pass profiler skipped a frame of {nodes} nodes; the cap is {MAX_PROFILED_PASSES}");
 }
 
 fn timestamp_features() -> wgpu::Features {
@@ -222,6 +258,7 @@ fn make_slot(device: &wgpu::Device) -> Slot {
         ),
         names: Vec::new(),
         passes: 0,
+        frame: 0,
         state: SlotState::Free,
     }
 }

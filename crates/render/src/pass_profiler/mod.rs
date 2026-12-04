@@ -8,14 +8,16 @@
 //! `timestamp_writes` (`TIMESTAMP_QUERY_INSIDE_PASSES` only covers a
 //! single inner pass).
 //!
-//! Without those features nothing is recorded and [`frame_gpu_times`] is
-//! the only entry point that still runs: the command stream is unchanged.
-//! Readback is a three-slot ring. A slot is mapped on a later poll that
-//! never waits on the GPU — the sample shows up once a subsequent device
-//! poll has finished the copy.
+//! Without those features nothing is recorded and the command stream is
+//! unchanged. The readback map is armed with `map_buffer_on_submit` and
+//! starts only when that encoder is submitted. A discarded encoder drops
+//! the callback, and the slot returns to the ring on the next reap.
 
 mod ring;
 pub(crate) use ring::PassProfiler;
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
 
 /// Slots in the readback ring. One frame occupies a slot until its map
 /// completes, so a tight loop can keep profiling while two earlier frames
@@ -40,6 +42,9 @@ const MAP_PENDING: u8 = 0;
 const MAP_OK: u8 = 1;
 /// `map_async` failed; the buffer is not mapped.
 const MAP_ERR: u8 = 2;
+/// The encoder that owned the callback was dropped before submit, so the
+/// buffer was never mapped.
+const MAP_ABANDONED: u8 = 3;
 
 /// One graph node's GPU time.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,7 +52,7 @@ pub struct PassGpuTime {
     /// Pass name from the frame layout.
     pub name: String,
     /// `end - begin` of that node's timestamp pair, in milliseconds.
-    /// Never negative: a backwards pair contributes zero.
+    /// A backwards pair is zero and counted on [`FrameGpuTimes::reversed_pairs`].
     pub milliseconds: f64,
 }
 
@@ -59,6 +64,10 @@ pub struct FrameGpuTimes {
     /// Milliseconds from the stamp before the first node to the stamp
     /// after the last. Zero when that pair runs backwards.
     pub frame_ms: f64,
+    /// Stamp pairs whose end tick preceded the begin tick. Those
+    /// intervals are zero; a non-zero count means the sample is not
+    /// trustworthy.
+    pub reversed_pairs: u32,
 }
 
 /// Turns resolved timestamp words into per-node milliseconds.
@@ -66,8 +75,10 @@ pub struct FrameGpuTimes {
 /// `stamps` is `[frame_begin, pass0_begin, pass0_end, …, frame_end]` —
 /// `2 + 2 * names.len()` little-endian `u64` ticks. `period_ns` is
 /// [`wgpu::Queue::get_timestamp_period`]. Returns `None` when the slice
-/// length does not match `names` or `period_ns` is negative or non-finite.
-pub fn frame_gpu_times<S: AsRef<str>>(
+/// length does not match `names` or `period_ns` is not finite and
+/// strictly positive. Crate-private: callers read [`FrameGpuTimes`] from
+/// the profiler, they do not parse ticks themselves.
+pub(crate) fn frame_gpu_times<S: AsRef<str>>(
     names: &[S],
     stamps: &[u64],
     period_ns: f32,
@@ -75,33 +86,50 @@ pub fn frame_gpu_times<S: AsRef<str>>(
     if !period_usable(period_ns) || stamps.len() != stamp_len(names.len())? {
         return None;
     }
+    let mut reversed_pairs = 0u32;
     let passes = names
         .iter()
         .enumerate()
-        .map(|(index, name)| PassGpuTime {
-            name: name.as_ref().to_owned(),
-            milliseconds: interval_ms(stamps, index, period_ns),
+        .map(|(index, name)| {
+            let (milliseconds, reversed) = interval_ms(stamps, index, period_ns);
+            reversed_pairs += u32::from(reversed);
+            PassGpuTime {
+                name: name.as_ref().to_owned(),
+                milliseconds,
+            }
         })
         .collect();
-    let frame_ms = ticks_to_ms(
-        stamps[stamps.len() - 1].saturating_sub(stamps[0]),
-        period_ns,
-    );
-    Some(FrameGpuTimes { passes, frame_ms })
+    let (frame_ms, frame_reversed) = span_ms(stamps[stamps.len() - 1], stamps[0], period_ns);
+    reversed_pairs += u32::from(frame_reversed);
+    Some(FrameGpuTimes {
+        passes,
+        frame_ms,
+        reversed_pairs,
+    })
 }
 
 fn period_usable(period_ns: f32) -> bool {
-    period_ns.is_finite() && period_ns >= 0.0
+    period_ns.is_finite() && period_ns > 0.0
 }
 
 fn stamp_len(pass_count: usize) -> Option<usize> {
     pass_count.checked_mul(2)?.checked_add(2)
 }
 
-fn interval_ms(stamps: &[u64], index: usize, period_ns: f32) -> f64 {
+fn interval_ms(stamps: &[u64], index: usize, period_ns: f32) -> (f64, bool) {
     let begin = stamps[1 + index * 2];
     let end = stamps[2 + index * 2];
-    ticks_to_ms(end.saturating_sub(begin), period_ns)
+    span_ms(end, begin, period_ns)
+}
+
+/// `(milliseconds, reversed)`. A backwards pair is zero milliseconds and
+/// `reversed = true`, so a caller can count it instead of treating the
+/// zero as a real empty interval.
+fn span_ms(end: u64, begin: u64, period_ns: f32) -> (f64, bool) {
+    match end.checked_sub(begin) {
+        Some(ticks) => (ticks_to_ms(ticks, period_ns), false),
+        None => (0.0, true),
+    }
 }
 
 fn ticks_to_ms(ticks: u64, period_ns: f32) -> f64 {
@@ -131,6 +159,8 @@ pub(crate) struct StampView<'a> {
     resolve: &'a wgpu::Buffer,
     readback: &'a wgpu::Buffer,
     passes: u32,
+    /// Set by the submit callback. `MAP_PENDING` until then.
+    flag: &'a Arc<AtomicU8>,
 }
 
 /// Writes the frame-begin stamp when `stamp` is `Some`.
@@ -167,13 +197,9 @@ pub(crate) fn stamp_frame_end(encoder: &mut wgpu::CommandEncoder, stamp: Option<
     encoder.write_timestamp(stamp.queries, end);
     let count = end + 1;
     encoder.resolve_query_set(stamp.queries, 0..count, stamp.resolve, 0);
-    encoder.copy_buffer_to_buffer(
-        stamp.resolve,
-        0,
-        stamp.readback,
-        0,
-        resolved_bytes(stamp.passes),
-    );
+    let bytes = resolved_bytes(stamp.passes);
+    encoder.copy_buffer_to_buffer(stamp.resolve, 0, stamp.readback, 0, bytes);
+    ring::schedule_readback(encoder, stamp.readback, bytes, stamp.flag);
 }
 
 /// Where a node sits in the frame, for per-encoder recording.
@@ -236,22 +262,25 @@ mod tests {
         );
         assert_eq!(times.passes[1].milliseconds, 0.0);
         assert_eq!(times.frame_ms, ticks_to_ms(FRAME_END, PERIOD_NS));
+        assert_eq!(times.reversed_pairs, 0);
     }
 
     #[test]
-    fn backwards_pair_contributes_zero() {
+    fn backwards_pair_is_counted_and_not_a_silent_zero() {
         let stamps = [10, 50, 40, 80];
         let Some(times) = frame_gpu_times(&["forward"], &stamps, PERIOD_NS) else {
             panic!("a complete stamp pair must parse");
         };
         assert_eq!(times.passes[0].milliseconds, 0.0);
         assert_eq!(times.frame_ms, ticks_to_ms(80 - 10, PERIOD_NS));
+        assert_eq!(times.reversed_pairs, 1);
     }
 
     #[test]
     fn mismatched_or_unusable_period_is_none() {
         assert!(frame_gpu_times(&["gbuffer"], &[0, 1, 2], PERIOD_NS).is_none());
         assert!(frame_gpu_times(&["gbuffer"], &[0, 1, 2, 3], -PERIOD_NS).is_none());
+        assert!(frame_gpu_times(&["gbuffer"], &[0, 1, 2, 3], 0.0).is_none());
         assert!(frame_gpu_times::<&str>(&[], &[], PERIOD_NS).is_none());
         assert!(frame_gpu_times(&["gbuffer"], &[0, 1, 2, 3], f32::NAN).is_none());
     }

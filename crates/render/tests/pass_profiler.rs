@@ -74,7 +74,7 @@ fn render_once(scene: &HeadlessScene, plan: &mut RenderFrame3D) -> Vec<u8> {
 fn collect_times(scene: &HeadlessScene, plan: &mut RenderFrame3D) -> Option<FrameGpuTimes> {
     for _ in 0..READBACK_ATTEMPTS {
         let _ = render_once(scene, plan);
-        plan.pump_pass_profiler(&scene.device);
+        plan.pump_pass_profiler();
         if let Some(times) = plan.pass_gpu_times() {
             return Some(times.clone());
         }
@@ -89,6 +89,7 @@ fn assert_intervals(times: &FrameGpuTimes) {
         assert!(pass.milliseconds >= 0.0);
     }
     assert!(times.frame_ms >= 0.0);
+    assert_eq!(times.reversed_pairs, 0);
     let sum: f64 = times.passes.iter().map(|pass| pass.milliseconds).sum();
     let slop = times.frame_ms.abs() * f64::EPSILON * f64::from(times.passes.len() as u32);
     assert!(
@@ -157,4 +158,183 @@ fn profiler_without_the_feature_stays_none_and_pixels_match() {
     let on_pixels = render_once(&on, &mut on_plan);
     assert_eq!(off_pixels, on_pixels);
     assert!(collect_times(&on, &mut on_plan).is_none());
+}
+
+/// `pump` before `submit` must not map the readback the encoder still copies into.
+#[test]
+fn pump_before_submit_leaves_the_encoder_submittable() {
+    let Some(scene) = HeadlessScene::with_features(timestamp_features()) else {
+        return;
+    };
+    if !scene.device.features().contains(timestamp_features()) {
+        return;
+    }
+    let mut plan = hybrid_plan();
+    plan.enable_pass_profiler(&scene.device, &scene.queue);
+    let (texture, view) = common::target(&scene.device, "pass profiler early pump");
+    let mut encoder = scene
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pass profiler early pump"),
+        });
+    plan.render(
+        context_of(&scene, &mut encoder, &view),
+        &scene.renderer,
+        &scene.mesh,
+        1,
+    );
+    plan.pump_pass_profiler();
+    assert!(plan.pass_gpu_times().is_none());
+    scene.queue.submit(std::iter::once(encoder.finish()));
+    let _ = scene.device.poll(wgpu::PollType::wait_indefinitely());
+    plan.pump_pass_profiler();
+    let Some(times) = plan.pass_gpu_times() else {
+        panic!("submit then poll must land the sample pump could not see early");
+    };
+    assert_intervals(times);
+    let _ = common::read_back(&scene.device, &scene.queue, &texture);
+}
+
+/// Two recordings share one encoder and one submit. The later frame wins.
+#[test]
+fn two_recordings_before_one_submit_keep_the_later_frame() {
+    let Some(scene) = HeadlessScene::with_features(timestamp_features()) else {
+        return;
+    };
+    if !scene.device.features().contains(timestamp_features()) {
+        return;
+    }
+    let mut plan = hybrid_plan();
+    plan.enable_pass_profiler(&scene.device, &scene.queue);
+    let (_texture, view) = common::target(&scene.device, "pass profiler double record");
+    let mut encoder = scene
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pass profiler double record"),
+        });
+    plan.render(
+        context_of(&scene, &mut encoder, &view),
+        &scene.renderer,
+        &scene.mesh,
+        1,
+    );
+    plan.render(
+        context_of(&scene, &mut encoder, &view),
+        &scene.renderer,
+        &scene.mesh,
+        1,
+    );
+    plan.pump_pass_profiler();
+    assert!(plan.pass_gpu_times().is_none());
+    scene.queue.submit(std::iter::once(encoder.finish()));
+    let _ = scene.device.poll(wgpu::PollType::wait_indefinitely());
+    plan.pump_pass_profiler();
+    let Some(times) = plan.pass_gpu_times() else {
+        panic!("one submit of two recorded frames must land a sample");
+    };
+    assert_intervals(times);
+}
+
+/// Dropping the encoder without submit must free the ring, not pin every slot.
+#[test]
+fn discarded_encoder_returns_its_slot() {
+    let Some(scene) = HeadlessScene::with_features(timestamp_features()) else {
+        return;
+    };
+    if !scene.device.features().contains(timestamp_features()) {
+        return;
+    }
+    let mut plan = hybrid_plan();
+    plan.enable_pass_profiler(&scene.device, &scene.queue);
+    for _ in 0..READBACK_ATTEMPTS {
+        let (_texture, view) = common::target(&scene.device, "pass profiler discarded");
+        let mut encoder = scene
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pass profiler discarded"),
+            });
+        plan.render(
+            context_of(&scene, &mut encoder, &view),
+            &scene.renderer,
+            &scene.mesh,
+            1,
+        );
+        drop(encoder);
+    }
+    plan.pump_pass_profiler();
+    assert!(plan.pass_gpu_times().is_none());
+    let Some(times) = collect_times(&scene, &mut plan) else {
+        panic!("discarded frames must not exhaust the readback ring");
+    };
+    assert_intervals(&times);
+}
+
+#[test]
+fn schedule_and_buffer_paths_report_pass_times() {
+    let Some(scene) = HeadlessScene::with_features(timestamp_features()) else {
+        return;
+    };
+    if !scene.device.features().contains(timestamp_features()) {
+        return;
+    }
+    let mut scheduled = hybrid_plan();
+    scheduled.enable_pass_profiler(&scene.device, &scene.queue);
+    let (_texture, view) = common::target(&scene.device, "pass profiler schedule");
+    let mut encoder = scene
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pass profiler schedule"),
+        });
+    scheduled
+        .render_schedule(
+            context_of(&scene, &mut encoder, &view),
+            &scene.renderer,
+            &scene.mesh,
+            1,
+        )
+        .expect("E1 projection: production plans are typed");
+    scene.queue.submit(std::iter::once(encoder.finish()));
+    let _ = scene.device.poll(wgpu::PollType::wait_indefinitely());
+    scheduled.pump_pass_profiler();
+    let Some(times) = scheduled.pass_gpu_times() else {
+        panic!("E1 schedule path must land pass times");
+    };
+    assert_intervals(times);
+
+    let mut buffered = hybrid_plan();
+    buffered.enable_pass_profiler(&scene.device, &scene.queue);
+    let (_texture, view) = common::target(&scene.device, "pass profiler buffers");
+    let buffers = ornis_render::gpu_resources::FrameCommandBuffers::default();
+    buffered
+        .render_to_buffers(ornis_render::frame_exec::BufferRenderContext {
+            device: &scene.device,
+            queue: &scene.queue,
+            target: &view,
+            renderer: &scene.renderer,
+            mesh: &scene.mesh,
+            instance_count: 1,
+            buffers: &buffers,
+            customs: &[],
+        })
+        .expect("E2 projection: production plans are typed");
+    buffers.flush(&scene.queue);
+    let _ = scene.device.poll(wgpu::PollType::wait_indefinitely());
+    buffered.pump_pass_profiler();
+    let Some(times) = buffered.pass_gpu_times() else {
+        panic!("E2 buffer path must land pass times");
+    };
+    assert_intervals(times);
+}
+
+fn context_of<'a>(
+    scene: &'a HeadlessScene,
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &'a wgpu::TextureView,
+) -> RenderContext<'a> {
+    RenderContext {
+        device: &scene.device,
+        queue: &scene.queue,
+        encoder,
+        target: view,
+    }
 }

@@ -27,6 +27,8 @@ serde = { version = "1", features = ["derive"] }
 ron = "0.12"
 # Typed projection/upload errors (`thiserror::Error` derives).
 thiserror = "2.0"
+# One-shot warning when a frame has more nodes than the pass profiler can time.
+log = "0.4"
 # Block on the shared headless device bootstrap (`try_headless_device`).
 # Optional: the bootstrap is test-only, so the wasm/production graph does
 # not pull the poller in — the `test-util` feature turns it on (the GPU
