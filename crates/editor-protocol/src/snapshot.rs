@@ -122,6 +122,10 @@ pub struct StatusSnapshot {
     /// Play/edit mode (`edit`, `play`, `paused`); absent on old servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// File extensions the engine can import, without the leading dot and
+    /// sorted; absent on servers that do not publish the list.
+    #[serde(default)]
+    pub formats: Vec<String>,
     /// Transport sequence assigned by the backend cache.
     #[serde(default)]
     pub sequence: u64,
@@ -191,5 +195,15 @@ mod tests {
         )
         .expect("old status parses");
         assert_eq!(old.mode, None);
+        // A server without the import list still parses: the formats are optional.
+        assert!(old.formats.is_empty());
+        let with_formats: StatusSnapshot = serde_json::from_str(
+            r#"{"entity_count":1,"name":"Ornis Engine","version":1,"formats":["glb","ron"],"sequence":2}"#,
+        )
+        .expect("status with formats parses");
+        assert_eq!(
+            with_formats.formats,
+            vec!["glb".to_string(), "ron".to_string()]
+        );
     }
 }

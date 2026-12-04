@@ -6,8 +6,8 @@
 //! log it and keep the last good state (the engine may be offline).
 
 use editor_protocol::{
-    CommandAck, CommandEnvelope, EditorCommand, EventRecord, EventSeq, RequestId, SceneSnapshot,
-    SchemaSnapshot, StatusSnapshot,
+    CommandAck, CommandEnvelope, EditorCommand, EventRecord, EventSeq, FileListing, RequestId,
+    SceneSnapshot, SchemaSnapshot, StatusSnapshot, encode_component,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -77,6 +77,15 @@ pub async fn fetch_schema() -> Result<SchemaSnapshot, String> {
 /// `GET /api/events?after=cursor` — polling fallback of the event stream.
 pub async fn fetch_events(after: EventSeq) -> Result<Vec<EventRecord>, String> {
     parse_json(&fetch_text(&format!("/api/events?after={}", after.get()), None).await?)
+}
+
+/// `GET /api/files?path=…` — one directory of the editor sandbox.
+///
+/// `path` is workspace-relative (`assets`, `assets/scenes`); an empty path
+/// lists the sandbox root.
+pub async fn fetch_files(path: &str) -> Result<FileListing, String> {
+    let url = format!("/api/files?path={}", encode_component(path));
+    parse_json(&fetch_text(&url, None).await?)
 }
 
 /// `POST /api/command` — queue one command and read its synchronous ack.

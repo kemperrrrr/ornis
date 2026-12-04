@@ -1185,6 +1185,9 @@ fn status_json(world: &EditorSession) -> String {
         "name": "Ornis Engine",
         "version": world.version(),
         "mode": world.mode(),
+        // The extensions the engine can import: the frontend needs them to
+        // tell an openable asset from an unknown file.
+        "formats": world.world.assets().importers().extensions(),
     })
     .to_string()
 }

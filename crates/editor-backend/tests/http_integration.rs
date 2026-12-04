@@ -168,6 +168,49 @@ fn remote_editor_http_endpoints() {
     editor.stop();
 }
 
+/// The Project panel's file seam: `GET /api/files` lists one directory of
+/// the editor sandbox and refuses anything outside it.
+#[test]
+fn remote_editor_files_endpoint_lists_the_sandbox() {
+    let port = free_port();
+    let (cmd_tx, _cmd_rx) = unbounded::<UiCommand>();
+    let (_ev_tx, ev_rx) = unbounded::<GameEvent>();
+    let mut editor = RemoteEditor::start(port, cmd_tx, ev_rx);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The sandbox root lists the two roots the engine may read and write.
+    let (status, body) = http_get(port, "/api/files");
+    assert_eq!(status, 200);
+    let listing: serde_json::Value = serde_json::from_str(&body).expect("listing JSON");
+    assert_eq!(listing["path"], "");
+    assert!(listing["parent"].is_null(), "root has no parent: {body}");
+    let names: Vec<&str> = listing["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("entry name"))
+        .collect();
+    assert!(names.contains(&"assets"), "assets root: {body}");
+    assert!(names.contains(&"editor"), "editor root: {body}");
+
+    // A directory inside the sandbox lists its own entries.
+    let (status, body) = http_get(port, "/api/files?path=assets");
+    assert_eq!(status, 200);
+    let listing: serde_json::Value = serde_json::from_str(&body).expect("listing JSON");
+    assert_eq!(listing["path"], "assets");
+    assert!(listing["entries"].is_array(), "entries array: {body}");
+
+    // A path outside the sandbox is refused, not silently listed.
+    let (status, body) = http_get(port, "/api/files?path=..%2F..%2Fetc");
+    assert_eq!(status, 400, "escaping path must be refused: {body}");
+    assert!(
+        body.contains("escapes the sandbox"),
+        "error body names the sandbox: {body}"
+    );
+
+    editor.stop();
+}
+
 #[test]
 fn remote_editor_serves_the_published_component_schema() {
     let port = free_port();

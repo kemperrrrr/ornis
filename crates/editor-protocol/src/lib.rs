@@ -13,8 +13,10 @@
 
 mod command;
 mod event;
+mod files;
 mod ids;
 mod names;
+mod percent;
 mod schema;
 mod snapshot;
 
@@ -23,7 +25,9 @@ pub use command::{
     SetComponentPayload, SetFieldError, SetFieldPayload,
 };
 pub use event::{EventRecord, WireEvent};
+pub use files::{FileEntry, FileKind, FileListing};
 pub use ids::{EventSeq, RequestId};
 pub use names::{CommandName, ComponentName};
+pub use percent::{decode_component, encode_component};
 pub use schema::{ComponentSchema, EMPTY_SCHEMA, FieldSchema, SchemaSnapshot, VariantSchema};
 pub use snapshot::{EditorMarks, EntitySnapshot, SceneSnapshot, StatusSnapshot};

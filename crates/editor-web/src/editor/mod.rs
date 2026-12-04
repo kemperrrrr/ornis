@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use editor_protocol::decode_component;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -315,29 +316,6 @@ fn url_param(search: &str, key: &str) -> Option<String> {
         let (k, v) = pair.split_once('=')?;
         (k == key).then(|| decode_component(v))
     })
-}
-
-/// Percent-decodes a URI component in pure Rust so host tests can exercise
-/// it (the `js_sys` decoder panics off-wasm). Invalid escapes pass through.
-fn decode_component(value: &str) -> String {
-    const HEX_RADIX: u32 = 16;
-    const ESCAPE_LEN: usize = 3;
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[i + 1..i + ESCAPE_LEN], HEX_RADIX)
-        {
-            out.push(byte);
-            i += ESCAPE_LEN;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

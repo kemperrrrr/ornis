@@ -59,6 +59,8 @@ const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_PAYLOAD_TOO_LARGE: u16 = 413;
 /// HTTP 415 Unsupported Media Type.
 const HTTP_UNSUPPORTED_MEDIA: u16 = 415;
+/// HTTP 500 Internal Server Error.
+const HTTP_INTERNAL_ERROR: u16 = 500;
 
 /// Editor frontend root. Resolution order:
 ///   1. `--editor-dir <path>` CLI argument
@@ -1103,11 +1105,18 @@ fn guard_response(error: ApiGuardError) -> Response<Cursor<Vec<u8>>> {
 /// Validated scene-file roots: `<workspace>/assets` plus
 /// `<workspace>/editor`. The only directories `save_scene`/`load_scene`
 /// may read or write.
+///
+/// The fields are crate-visible: the sandbox is one value with three
+/// paths, and the listing layer reads them directly instead of through
+/// trivial accessors.
 #[derive(Debug, Clone)]
 pub struct SceneRoots {
-    root: PathBuf,
-    assets: PathBuf,
-    editor: PathBuf,
+    /// The workspace root the sandbox is anchored at.
+    pub(crate) root: PathBuf,
+    /// The `<workspace>/assets` directory.
+    pub(crate) assets: PathBuf,
+    /// The `<workspace>/editor` directory.
+    pub(crate) editor: PathBuf,
 }
 
 impl SceneRoots {
@@ -1287,6 +1296,9 @@ fn route_request(
         ("GET", "/api/status") => json_response(&snapshots.status),
         ("GET", "/api/scene") => json_response(&snapshots.scene),
         ("GET", "/api/schema") => json_response(&snapshots.schema),
+        // One directory of the editor sandbox (`<workspace>/assets`,
+        // `<workspace>/editor`): the Project panel's file seam.
+        ("GET", "/api/files") => files_response(&url),
         ("GET", "/api/events") => {
             let cursor = event_cursor(&url);
             let records = buffer
@@ -1344,6 +1356,38 @@ fn event_cursor(url: &str) -> EventSeq {
         })
         .map(EventSeq::new)
         .unwrap_or(EventSeq::new(0))
+}
+
+/// Answers `GET /api/files?path=…` with one directory of the editor sandbox.
+///
+/// The path is workspace-relative and empty means the sandbox root; a path
+/// outside the sandbox is refused. The answer never carries an absolute path.
+fn files_response(url: &str) -> Response<Cursor<Vec<u8>>> {
+    let roots = SceneRoots::workspace_defaults();
+    let requested = query_param(url, "path").unwrap_or_default();
+    match crate::files::list_directory(&roots, &requested) {
+        Ok(listing) => match serde_json::to_string(&listing) {
+            Ok(body) => json_response(&body),
+            Err(error) => error_response(HTTP_INTERNAL_ERROR, &error.to_string()),
+        },
+        Err(error) => error_response(HTTP_BAD_REQUEST, &error.to_string()),
+    }
+}
+
+/// One query parameter of the request URL, percent-decoded.
+fn query_param(url: &str, key: &str) -> Option<String> {
+    url.split_once('?').and_then(|(_, query)| {
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == key).then(|| editor_protocol::decode_component(value))
+        })
+    })
+}
+
+/// A JSON error body with the given status code.
+fn error_response(status: u16, message: &str) -> Response<Cursor<Vec<u8>>> {
+    let body = serde_json::json!({ "error": message }).to_string();
+    with_json_content_type(Response::from_string(body).with_status_code(status))
 }
 
 fn serve_static(root: &Path, url_path: &str) -> Response<Cursor<Vec<u8>>> {

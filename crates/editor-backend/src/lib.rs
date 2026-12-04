@@ -8,6 +8,7 @@
 //! The serde wire types shared with the wasm frontend live in
 //! `editor-protocol` and are re-exported through `ipc`.
 
+pub mod files;
 pub mod ipc;
 /// HTTP server bridging the browser editor and the engine world.
 pub mod remote;
