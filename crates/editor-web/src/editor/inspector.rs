@@ -102,15 +102,7 @@ pub fn Inspector() -> Element {
                     },
                 }
             }
-            button {
-                class: "add-component",
-                id: "add-component",
-                onclick: move |_| {
-                    store.write().log("component picker is not wired yet (follow-up after E2/E3)", false);
-                },
-                Icon { name: "plus" }
-                "Add Component"
-            }
+            AddComponent { entity: entity.clone() }
             div { class: "preview-panel",
                 div { class: "preview-box", id: "preview-box",
                     button {
@@ -162,6 +154,70 @@ fn NameInput(entity: Option<EntitySnapshot>) -> Element {
                 }
                 set_component(store, entity.id, entity.generation, "Name", json!(trimmed));
             },
+        }
+    }
+}
+
+/// The component picker: the components the schema describes with a
+/// default value and the entity does not have yet.
+///
+/// The default value comes from the engine (the schema carries it), so
+/// the added component is the engine's own answer to "what does a fresh
+/// component look like" — the frontend never invents one.
+#[component]
+fn AddComponent(entity: Option<EntitySnapshot>) -> Element {
+    let mut store = use_context::<Store>();
+    let state = store.read();
+    let schema = state.schema.clone();
+    drop(state);
+
+    let mut open = use_signal(|| false);
+    let addable: Vec<(String, Value)> = match (schema.as_ref(), entity.as_ref()) {
+        (Some(schema), Some(entity)) => schema
+            .components
+            .iter()
+            .filter(|component| !entity.components.contains_key(&component.name))
+            .filter_map(|component| {
+                component
+                    .default
+                    .clone()
+                    .map(|value| (component.name.clone(), value))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    rsx! {
+        div { class: "component-picker",
+            button {
+                class: "add-component",
+                id: "add-component",
+                disabled: entity.is_none(),
+                onclick: move |_| open.toggle(),
+                Icon { name: "plus" }
+                "Add Component"
+            }
+            if open() && !addable.is_empty() {
+                div { class: "picker-list",
+                    for (name, value) in addable {
+                        button {
+                            class: "picker-item",
+                            onclick: {
+                                let target = entity.as_ref().map(|entity| (entity.id, entity.generation));
+                                let name = name.clone();
+                                let value = value.clone();
+                                move |_| {
+                                    let Some((id, generation)) = target else { return; };
+                                    set_component(store, id, generation, &name, value.clone());
+                                    open.set(false);
+                                }
+                            },
+                            Icon { name: component_icon(&name) }
+                            "{name}"
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -636,6 +692,7 @@ mod tests {
                     writable: true,
                 }],
             }],
+            default: None,
         }
     }
 

@@ -134,10 +134,10 @@ pub use ornis_core::Name;
 static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     let mut registry = ComponentRegistry::new();
     registry.register::<Name>("Name");
-    registry.register_component::<TransformDesc>();
-    registry.register_component::<MeshDesc>();
-    registry.register_component::<MaterialDesc>();
-    registry.register_component::<ColliderDesc>();
+    registry.register_default_component::<TransformDesc>();
+    registry.register_default_component::<MeshDesc>();
+    registry.register_default_component::<MaterialDesc>();
+    registry.register_default_component::<ColliderDesc>();
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
     registry.register::<GizmoHandle>("GizmoHandle");
@@ -1214,6 +1214,7 @@ fn component_schema(meta: &ComponentMeta) -> ComponentSchema {
         type_name: short_type_name(meta.type_name()).to_string(),
         fields: meta.fields().iter().map(field_schema).collect(),
         variants: meta.variants().iter().map(variant_schema).collect(),
+        default: meta.default_json(),
     }
 }
 
@@ -3146,11 +3147,33 @@ mod tests {
                 "Dielectric.metallic",
             ]
         );
+        assert!(material.variant("Unlit").is_some());
+
+        // The editor adds a component with the default the engine
+        // publishes; components without a default carry none.
+        let transform = schema.component("Transform").expect("transform schema");
+        assert_eq!(
+            transform.default,
+            Some(serde_json::json!({
+                "translation": [0.0, 0.0, 0.0],
+                "rotation": [0.0, 0.0, 0.0, 1.0],
+                "scale": [1.0, 1.0, 1.0],
+            }))
+        );
+        let material = schema.component("Material").expect("material schema");
+        let default = material.default.as_ref().expect("material default");
+        assert_eq!(
+            default["Dielectric"]["base_color"],
+            serde_json::json!([1.0, 1.0, 1.0])
+        );
+        assert_eq!(default["Dielectric"]["roughness"], 0.5);
+        // The plain components have no default instance.
         assert!(
-            material
-                .variants
-                .iter()
-                .any(|variant| variant.name == "Unlit")
+            schema
+                .component("Velocity")
+                .expect("velocity")
+                .default
+                .is_none()
         );
     }
 
