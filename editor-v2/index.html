@@ -10,6 +10,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Ornis Editor</title>
     <link rel="stylesheet" href="styles.css">
+    <!-- The viewport wasm imports the `ornis_gpu` shader-guest ABI (see
+         `ornis_gpu.js`); the mapping keeps the module resolvable in the
+         browser. It must precede the module script below. -->
+    <script type="importmap">
+        { "imports": { "ornis_gpu": "./ornis_gpu.js" } }
+    </script>
 </head>
 <body>
     <!-- WebGPU fallback the shell paints into. These ids stay in this file so
