@@ -166,7 +166,7 @@ fn NameInput(entity: Option<EntitySnapshot>) -> Element {
 /// component look like" — the frontend never invents one.
 #[component]
 fn AddComponent(entity: Option<EntitySnapshot>) -> Element {
-    let mut store = use_context::<Store>();
+    let store = use_context::<Store>();
     let state = store.read();
     let schema = state.schema.clone();
     drop(state);
