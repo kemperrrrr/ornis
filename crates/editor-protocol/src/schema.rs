@@ -64,9 +64,20 @@ pub struct ComponentSchema {
 }
 
 impl ComponentSchema {
+    /// Whether the component is an enum (its variants are the addressable
+    /// top-level values).
+    pub fn is_enum(&self) -> bool {
+        !self.variants.is_empty()
+    }
+
     /// Field by its dotted path.
     pub fn field(&self, path: &str) -> Option<&FieldSchema> {
         self.fields.iter().find(|field| field.path == path)
+    }
+
+    /// Variant by its tag.
+    pub fn variant(&self, name: &str) -> Option<&VariantSchema> {
+        self.variants.iter().find(|variant| variant.name == name)
     }
 }
 
