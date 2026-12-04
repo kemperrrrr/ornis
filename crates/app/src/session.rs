@@ -2859,7 +2859,7 @@ mod tests {
         // A struct component lists its addressable fields.
         let transform = schema.component("Transform").expect("transform schema");
         assert_eq!(transform.type_name, "TransformDesc");
-        assert!(!transform.is_enum());
+        assert!(transform.variants.is_empty());
         let paths: Vec<&str> = transform.fields.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["translation", "rotation", "scale"]);
         assert!(transform.fields.iter().all(|field| field.writable));
@@ -2867,8 +2867,12 @@ mod tests {
         // An enum component lists its variants; their fields are addressed
         // from the component root.
         let material = schema.component("Material").expect("material schema");
-        assert!(material.is_enum());
-        let dielectric = material.variant("Dielectric").expect("dielectric variant");
+        assert!(!material.variants.is_empty());
+        let dielectric = material
+            .variants
+            .iter()
+            .find(|variant| variant.name == "Dielectric")
+            .expect("dielectric variant");
         let variant_paths: Vec<&str> = dielectric.fields.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
             variant_paths,
@@ -2879,7 +2883,12 @@ mod tests {
                 "Dielectric.metallic",
             ]
         );
-        assert!(material.variant("Unlit").is_some());
+        assert!(
+            material
+                .variants
+                .iter()
+                .any(|variant| variant.name == "Unlit")
+        );
     }
 
     #[test]

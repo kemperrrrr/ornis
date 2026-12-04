@@ -642,8 +642,8 @@ mod tests {
             .unwrap()
             .component("Transform")
             .expect("transform row");
-        assert!(!transform.is_enum());
-        assert!(transform.variant("Dielectric").is_none());
+        assert!(transform.variants.is_empty());
+        assert!(!transform.variants.iter().any(|v| v.name == "Dielectric"));
 
         // A new content version replaces the old schema.
         let mut newer = schema.clone();

@@ -703,6 +703,7 @@ impl ComponentMeta {
 
     /// Addressable variants of an enum component. Empty for structs and
     /// opaque types.
+    // qual:allow(dry, boilerplate) reason: "the variant slice is read exactly like the field slice; a second accessor style would split the record's read API"
     pub fn variants(&self) -> &[VariantMeta] {
         self.variants
     }
