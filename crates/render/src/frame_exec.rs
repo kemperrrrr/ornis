@@ -24,6 +24,7 @@ use crate::frame_passes::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::gpu_resources::FrameCommandBuffers;
 use crate::mesh::Mesh;
+use crate::pass_profiler::{self, FrameGpuTimes, PassProfiler};
 use crate::renderer::{CustomGbufferDraw, Renderer3D, SINGLE_SAMPLE_COUNT};
 use crate::schedule_bridge::ProjectionError;
 use crate::system::{Frame, SystemSet};
@@ -67,6 +68,10 @@ pub struct FrameExecutor {
     /// registry-owned instance serving `SystemSet::layout()` cold paths;
     /// both memoize against the same declaration generation.
     layout_pool: TransientPool,
+    /// Opt-in per-node GPU timestamps. `None` until
+    /// [`RenderFrame3D::enable_pass_profiler`] — the command stream then
+    /// matches a build without the profiler.
+    profiler: Option<PassProfiler>,
 }
 
 impl FrameExecutor {
@@ -144,22 +149,30 @@ impl FrameExecutor {
         run: impl FnMut(&mut wgpu::CommandEncoder, PassViews<'a>),
     ) {
         self.ensure_pool(device, layout);
-        let pool = &self.pool;
-        let externals = &self.external_views;
-        let mut run = run;
-        for level in layout.levels() {
-            for index in level {
-                run(
-                    encoder,
-                    PassViews {
-                        layout,
-                        pool,
-                        externals,
-                        index,
-                    },
-                );
-            }
-        }
+        let slot = if self.has_timestamps() {
+            let order: Vec<usize> = layout.levels().into_iter().flatten().collect();
+            self.open_named(device, layout, &order)
+        } else {
+            None
+        };
+        let FrameExecutor {
+            pool,
+            external_views,
+            profiler,
+            ..
+        } = self;
+        let stamp = stamp_of(profiler, slot);
+        record_on_encoder(
+            encoder,
+            &EncoderRecord {
+                layout,
+                pool,
+                externals: external_views,
+                stamp: stamp.as_ref(),
+            },
+            layout.levels().into_iter().flatten(),
+            run,
+        );
     }
 
     /// E1 (S5e): sequential execution in an explicitly given pass order —
@@ -175,20 +188,25 @@ impl FrameExecutor {
         run: impl FnMut(&mut wgpu::CommandEncoder, PassViews<'a>),
     ) {
         self.ensure_pool(device, layout);
-        let pool = &self.pool;
-        let externals = &self.external_views;
-        let mut run = run;
-        for &index in order {
-            run(
-                encoder,
-                PassViews {
-                    layout,
-                    pool,
-                    externals,
-                    index,
-                },
-            );
-        }
+        let slot = self.open_named(device, layout, order);
+        let FrameExecutor {
+            pool,
+            external_views,
+            profiler,
+            ..
+        } = self;
+        let stamp = stamp_of(profiler, slot);
+        record_on_encoder(
+            encoder,
+            &EncoderRecord {
+                layout,
+                pool,
+                externals: external_views,
+                stamp: stamp.as_ref(),
+            },
+            order.iter().copied(),
+            run,
+        );
     }
 
     /// E2 (S5e): per-pass encoders in an explicitly given pass order —
@@ -207,20 +225,37 @@ impl FrameExecutor {
         mut run: impl FnMut(usize, &PassViews<'a>, &mut wgpu::CommandEncoder),
     ) {
         self.ensure_pool(device, layout);
-        let pool = &self.pool;
-        let externals = &self.external_views;
-        for &index in order {
+        let slot = if self.has_timestamps() {
+            self.open_named(device, layout, order)
+        } else {
+            None
+        };
+        let FrameExecutor {
+            pool,
+            external_views,
+            profiler,
+            ..
+        } = self;
+        let stamp = stamp_of(profiler, slot);
+        let last = order.len().saturating_sub(1);
+        for (ordinal, &index) in order.iter().enumerate() {
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            run(
+            let pass = PassViews {
+                layout,
+                pool,
+                externals: external_views,
                 index,
-                &PassViews {
-                    layout,
-                    pool,
-                    externals,
-                    index,
-                },
+            };
+            pass_profiler::bracket_node(
                 &mut encoder,
+                stamp.as_ref(),
+                pass_profiler::NodePlace {
+                    ordinal: ordinal as u32,
+                    first: ordinal == 0,
+                    last: ordinal == last,
+                },
+                |encoder| run(index, &pass, encoder),
             );
             sink.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -254,6 +289,9 @@ impl FrameExecutor {
         layout: &'a FrameLayout,
         run: impl Fn(usize, &PassViews<'a>, &mut wgpu::CommandEncoder) + Sync,
     ) {
+        // Reap only. Concurrent encoders must not share one query set, so
+        // parallel recording stays untimed; sequential frames still land.
+        self.reap_pass_profiler(device);
         self.ensure_pool(device, layout);
         let pool = &self.pool;
         let externals = &self.external_views;
@@ -297,6 +335,7 @@ impl FrameExecutor {
         layout: &'a FrameLayout,
         run: impl Fn(usize, &PassViews<'a>, &mut wgpu::CommandEncoder),
     ) {
+        self.reap_pass_profiler(device);
         self.ensure_pool(device, layout);
         let pool = &self.pool;
         let externals = &self.external_views;
@@ -315,6 +354,53 @@ impl FrameExecutor {
         });
     }
 
+    /// `true` when a profiler was enabled and the device can timestamp.
+    fn has_timestamps(&self) -> bool {
+        self.profiler
+            .as_ref()
+            .is_some_and(|profiler| profiler.is_supported())
+    }
+
+    /// Reserves a ring slot for `order` when timestamps are on. No
+    /// allocation and no GPU work when they are off.
+    fn open_named(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &FrameLayout,
+        order: &[usize],
+    ) -> Option<usize> {
+        if !self.has_timestamps() {
+            return None;
+        }
+        let names = names_for(layout, order.iter().copied());
+        let profiler = self.profiler.as_mut()?;
+        profiler.poll(device);
+        profiler.begin(&names)
+    }
+
+    /// Non-blocking reap. Parallel recording calls this so a sequential
+    /// frame's sample can still land; it does not timestamp the parallel
+    /// encoders.
+    fn reap_pass_profiler(&mut self, device: &wgpu::Device) {
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.poll(device);
+        }
+    }
+
+    pub(crate) fn enable_pass_profiler(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.profiler = Some(PassProfiler::new(device, queue));
+    }
+
+    pub(crate) fn pass_gpu_times(&self) -> Option<&FrameGpuTimes> {
+        self.profiler
+            .as_ref()
+            .and_then(|profiler| profiler.latest())
+    }
+
+    pub(crate) fn pump_pass_profiler(&mut self, device: &wgpu::Device) {
+        self.reap_pass_profiler(device);
+    }
+
     fn ensure_pool(&mut self, device: &wgpu::Device, layout: &FrameLayout) {
         // Recreate all textures when the surface size changes.
         if self.surface_size != Some(layout.surface_size) {
@@ -329,6 +415,48 @@ impl FrameExecutor {
             }
         }
     }
+}
+
+fn stamp_of(
+    profiler: &Option<PassProfiler>,
+    slot: Option<usize>,
+) -> Option<pass_profiler::StampView<'_>> {
+    slot.and_then(|index| profiler.as_ref().map(|profiler| profiler.view(index)))
+}
+
+fn names_for(layout: &FrameLayout, indices: impl IntoIterator<Item = usize>) -> Vec<String> {
+    indices
+        .into_iter()
+        .map(|index| layout.passes[index].name.clone())
+        .collect()
+}
+
+struct EncoderRecord<'a, 's> {
+    layout: &'a FrameLayout,
+    pool: &'a [Option<PooledTexture>],
+    externals: &'a HashMap<ResourceId, wgpu::TextureView>,
+    stamp: Option<&'s pass_profiler::StampView<'s>>,
+}
+
+fn record_on_encoder<'a, 's>(
+    encoder: &mut wgpu::CommandEncoder,
+    record: &EncoderRecord<'a, 's>,
+    order: impl IntoIterator<Item = usize>,
+    mut run: impl FnMut(&mut wgpu::CommandEncoder, PassViews<'a>),
+) {
+    pass_profiler::stamp_frame_begin(encoder, record.stamp);
+    for (ordinal, index) in order.into_iter().enumerate() {
+        let pass = PassViews {
+            layout: record.layout,
+            pool: record.pool,
+            externals: record.externals,
+            index,
+        };
+        pass_profiler::stamp_pass(encoder, record.stamp, ordinal as u32, |encoder| {
+            run(encoder, pass);
+        });
+    }
+    pass_profiler::stamp_frame_end(encoder, record.stamp);
 }
 
 fn create_pooled_texture(
@@ -1169,6 +1297,34 @@ impl RenderFrame3D {
         self.executor.texture_budget()
     }
 
+    /// Starts per-node GPU timestamps for later [`render`](Self::render)
+    /// calls. Without `TIMESTAMP_QUERY` and
+    /// `TIMESTAMP_QUERY_INSIDE_ENCODERS` this stays inert:
+    /// [`pass_gpu_times`](Self::pass_gpu_times) remains `None` and the
+    /// command stream is unchanged. Parallel recording
+    /// ([`set_parallel_recording`](Self::set_parallel_recording)) reaps
+    /// finished samples but does not time its encoders — one query set
+    /// cannot be written from concurrent encoders.
+    ///
+    /// Samples arrive a frame or two later. The ring maps a copy only
+    /// after that frame's encoder has been submitted; [`pass_gpu_times`](Self::pass_gpu_times)
+    /// never waits on the GPU. Call [`pump_pass_profiler`](Self::pump_pass_profiler)
+    /// after `device.poll`, or just render the next frame.
+    pub fn enable_pass_profiler(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.executor.enable_pass_profiler(device, queue);
+    }
+
+    /// Latest completed frame's GPU times, or `None` when profiling is
+    /// off, the device cannot timestamp, or no readback has landed yet.
+    pub fn pass_gpu_times(&self) -> Option<&FrameGpuTimes> {
+        self.executor.pass_gpu_times()
+    }
+
+    /// Non-blocking reap of in-flight timestamp readbacks.
+    pub fn pump_pass_profiler(&mut self, device: &wgpu::Device) {
+        self.executor.pump_pass_profiler(device);
+    }
+
     /// Renders one frame through the plan: builds the layout, feeds the
     /// swapchain view, executes the passes against `renderer`. With bloom
     /// enabled, the composite pass mixes the bloom chain into the HDR
@@ -1447,6 +1603,12 @@ fn dispatch_pass(
 mod tests {
     use super::*;
     use crate::transient_pool::{SizePolicy, TextureSpec};
+
+    #[test]
+    fn pass_profiler_stays_off_until_enabled() {
+        let plan = RenderFrame3D::new(wgpu::TextureFormat::Rgba8Unorm, (32, 32));
+        assert!(plan.pass_gpu_times().is_none());
+    }
 
     #[test]
     fn bytes_per_pixel_table() {
