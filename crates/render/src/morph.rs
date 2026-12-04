@@ -8,17 +8,17 @@
 //!
 //! # GPU application: compute pre-pass (chosen over in-vertex-stage)
 //!
-//! Morph deltas are per *vertex-slot*; the classic and skinned vertex
-//! stages read vertices through an index buffer, and WGSL exposes
-//! `@builtin(vertex_index)` (the *indexed* value), not the raw vertex
-//! slot. A **compute pre-pass** over the raw arrays has no such ambiguity:
-//! one invocation per (instance, vertex) reads base + deltas + per-instance
-//! weights and writes morphed `Vertex`/`SkinnedVertex` rows; classic,
-//! skinned and shadow pipelines then read the output vertex buffer
-//! unchanged. A `weights == 0` instance produces output **bit-for-bit**
-//! identical to the base (no morph binding needed) — matching
-//! [`ornis_animation::apply_morphs`]. Normals are renormalized after
-//! morphing. This is the design; see [`morph_storage_bytes`] for layout.
+//! Morph deltas are per *vertex-slot*. A **compute pre-pass** over the raw
+//! arrays computes each slot's morph **once** per instance (not re-applied
+//! per triangle occurrence in an indexed draw): one invocation per
+//! (instance, vertex) reads base + deltas + per-instance weights and writes
+//! morphed `Vertex`/`SkinnedVertex` rows; classic, skinned and shadow
+//! pipelines then read the output vertex buffer unchanged, so a single
+//! morphed buffer is shared across color + depth. A `weights == 0` instance
+//! produces output **bit-for-bit** identical to the base (no morph binding
+//! needed) — matching [`ornis_animation::apply_morphs`]. Normals are
+//! renormalized after morphing. This is the design; see
+//! [`morph_storage_bytes`] for layout.
 //!
 //! # Wasm / WebGPU limits
 //!

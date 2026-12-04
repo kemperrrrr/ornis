@@ -8,12 +8,11 @@
 //! this runs on lavapipe (`ORNIS_REQUIRE_GPU=1 WGPU_BACKEND=vulkan`).
 //!
 //! ## GPU application: compute pre-pass (chosen)
-//! Morph deltas are per *vertex-slot*; classic/skinned vertex stages read
-//! vertices through an index buffer and WGSL `@builtin(vertex_index)`
-//! yields the *indexed* value, not the raw slot. A **compute pre-pass** over
-//! raw arrays (one invocation per vertex) has no such ambiguity; its output
-//! feeds classic, skinned and shadow pipelines unchanged. Normals are
-//! renormalized. See `render::morph` module docs.
+//! Morph deltas are per *vertex-slot*; a **compute pre-pass** over raw
+//! arrays computes each slot's morph once per instance (not re-applied per
+//! triangle occurrence in an indexed draw); its output feeds classic,
+//! skinned and shadow pipelines unchanged. Normals are renormalized.
+//! See `render::morph` module docs.
 
 #[allow(dead_code)]
 mod common;
