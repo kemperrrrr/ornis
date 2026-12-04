@@ -87,8 +87,8 @@ use ornis_core::mutation::{
 };
 use ornis_core::units::{Clamped01, PositiveF32};
 use ornis_core::{
-    ComponentMeta, ComponentRegistry, Entity, FieldMeta, FixedTime, InputState, SceneVersion,
-    Seconds, SmartStore, Time, VariantMeta, World,
+    ComponentMeta, ComponentRegistry, Entity, FieldMeta, FieldPath, FixedTime, InputState,
+    SceneVersion, Seconds, SmartStore, Time, VariantMeta, World,
 };
 use ornis_editor::{
     EditorMarks, EditorMode, EditorOnly, GizmoAxis, GizmoHandle, Selected, install_editor,
@@ -1388,6 +1388,23 @@ fn execute_command(
             type_name,
             json_data,
         } => handle_set_component(world, *entity_id, *generation, type_name, json_data, ev_tx),
+        UiCommand::SetField {
+            entity_id,
+            generation,
+            type_name,
+            path,
+            value,
+        } => handle_set_field(
+            world,
+            &FieldWrite {
+                entity_id: *entity_id,
+                generation: *generation,
+                component: type_name.as_str(),
+                path,
+                value,
+            },
+            ev_tx,
+        ),
         UiCommand::Select {
             entity_id,
             generation,
@@ -1407,6 +1424,7 @@ fn command_name(cmd: &UiCommand) -> EditorCommand {
         UiCommand::CreateEntity => EditorCommand::CreateEntity,
         UiCommand::DestroyEntity { .. } => EditorCommand::DestroyEntity,
         UiCommand::SetComponent { .. } => EditorCommand::SetComponent,
+        UiCommand::SetField { .. } => EditorCommand::SetField,
         UiCommand::Select { .. } => EditorCommand::Select,
         UiCommand::Custom { cmd_type, .. } => cmd_type.clone(),
         UiCommand::Input { .. } => EditorCommand::Input,
@@ -1457,6 +1475,54 @@ fn handle_set_component(
         }
         Err(e) => {
             emit_error(ev_tx, "set_component", &e);
+            CommandOutcome::failure(e)
+        }
+    }
+}
+
+/// One field write request: the target, the field and its new value.
+///
+/// The write travels as one value so the handler and the applier keep a
+/// single signature instead of a list of parallel parameters.
+struct FieldWrite<'a> {
+    /// Id of the entity to edit.
+    entity_id: u32,
+    /// `None` matches any alive generation.
+    generation: Option<u32>,
+    /// Registry name of the component.
+    component: &'a str,
+    /// Dotted path of the value inside the component's canonical JSON.
+    path: &'a str,
+    /// New value of the field.
+    value: &'a Value,
+}
+
+/// Typed `SetField` (remote maps the `set_field` POST here): writes one
+/// addressable value inside a component. The path is parsed and validated
+/// against the live registry, the write goes through
+/// [`Mutation::SetField`] like every other producer. Success emits the
+/// typed `ComponentUpdated` event with the component's new JSON and
+/// publishes fresh snapshots; any error (unknown entity/component, invalid
+/// path, missing component) is an `error` event with the world untouched.
+fn handle_set_field(
+    world: &mut EditorSession,
+    write: &FieldWrite<'_>,
+    ev_tx: &Sender<GameEvent>,
+) -> CommandOutcome {
+    match set_field(world, write) {
+        Ok(updated) => {
+            ev_tx
+                .send(GameEvent::ComponentUpdated {
+                    entity_id: write.entity_id,
+                    type_name: write.component.into(),
+                    json_data: updated.to_string(),
+                })
+                .ok();
+            publish_state(world, ev_tx);
+            CommandOutcome::success()
+        }
+        Err(e) => {
+            emit_error(ev_tx, "set_field", &e);
             CommandOutcome::failure(e)
         }
     }
@@ -1514,9 +1580,7 @@ fn set_component(
     json_data: &str,
 ) -> Result<Value, String> {
     let entity = resolve_alive(&world.alive, entity_id, generation)?;
-    if REGISTRY.by_name(type_name).is_none() {
-        return Err(format!("unknown component '{type_name}'"));
-    }
+    known_component(type_name)?;
     let value: Value = serde_json::from_str(json_data).map_err(|e| format!("invalid JSON: {e}"))?;
     let Some(store) = world.store_mut() else {
         return Err("SmartStore not registered".into());
@@ -1535,18 +1599,74 @@ fn set_component(
     {
         return Err(entry.error_messages().join("; "));
     }
-    if type_name == "Collider" {
-        // An explicit collider redefines collision: rebuild the lane body
-        // from the current lanes (velocity state is preserved).
-        if let Some(store) = world.store_mut() {
-            resync_collider_body(store, entity);
-        }
+    after_component_write(world, entity, type_name);
+    world.version.bump();
+    Ok(value)
+}
+
+/// Apply one field write through the shared [`Mutation`] path and return
+/// the component's new JSON.
+///
+/// The path grammar belongs to the engine ([`FieldPath`]), so the wire
+/// string is parsed here — one rule decides what a path means. Protocol
+/// errors (unknown entity/component, invalid path, missing component) keep
+/// the world untouched.
+fn set_field(world: &mut EditorSession, write: &FieldWrite<'_>) -> Result<Value, String> {
+    let entity = resolve_alive(&world.alive, write.entity_id, write.generation)?;
+    known_component(write.component)?;
+    let path = FieldPath::parse(write.path).map_err(|e| e.to_string())?;
+    let Some(store) = world.store_mut() else {
+        return Err("SmartStore not registered".into());
+    };
+    let report = apply_mutations(
+        store,
+        &REGISTRY,
+        &[Mutation::SetField {
+            entity,
+            component: ornis_core::ComponentName::from(write.component),
+            path,
+            value: write.value.clone(),
+        }],
+    );
+    if let Some(entry) = report.entries.first()
+        && !entry.errors.is_empty()
+    {
+        return Err(entry.error_messages().join("; "));
+    }
+    after_component_write(world, entity, write.component);
+    world.version.bump();
+    let updated = world
+        .store()
+        .and_then(|store| {
+            REGISTRY
+                .by_name(write.component)
+                .and_then(|meta| meta.get_json(store, entity).ok().flatten())
+        })
+        .unwrap_or(Value::Null);
+    Ok(updated)
+}
+
+/// Registry guard shared by the component writes: an unknown component
+/// name never reaches the world.
+fn known_component(type_name: &str) -> Result<(), String> {
+    if REGISTRY.by_name(type_name).is_none() {
+        return Err(format!("unknown component '{type_name}'"));
+    }
+    Ok(())
+}
+
+/// Side effects of a component write, shared by the whole-component and
+/// the field path: an edited collider redefines collision, an edited
+/// transform is a teleport.
+fn after_component_write(world: &mut EditorSession, entity: Entity, type_name: &str) {
+    if type_name == "Collider"
+        && let Some(store) = world.store_mut()
+    {
+        resync_collider_body(store, entity);
     }
     if type_name == "Transform" {
         teleport_edited_body(world, entity);
     }
-    world.version.bump();
-    Ok(value)
 }
 
 /// Carries an explicit transform edit into the solver (E4 review).
@@ -2285,6 +2405,23 @@ mod tests {
         }
     }
 
+    /// Typed granular field write (remote maps `set_field` POSTs here).
+    fn set_field(
+        entity_id: u32,
+        generation: Option<u32>,
+        type_name: &str,
+        path: &str,
+        value: Value,
+    ) -> UiCommand {
+        UiCommand::SetField {
+            entity_id,
+            generation,
+            type_name: type_name.into(),
+            path: path.into(),
+            value,
+        }
+    }
+
     /// Typed viewport selection (remote maps `select` POSTs here).
     fn select(entity_id: Option<u32>, generation: Option<u32>) -> UiCommand {
         UiCommand::Select {
@@ -2294,6 +2431,32 @@ mod tests {
     }
 
     /// Drain all pending events from the channel.
+    /// The scene snapshot of the world under test.
+    fn scene_of(world: &EditorSession) -> Value {
+        serde_json::from_str(&world.scene_json()).expect("scene JSON")
+    }
+
+    /// The `Transform` component of the first entity in the world's scene.
+    fn transform_of(world: &EditorSession) -> Value {
+        let scene = scene_of(world);
+        scene["entities"][0]["components"]["Transform"].clone()
+    }
+
+    /// Asserts the transform of the first entity: position, rotation, scale.
+    fn assert_transform(world: &EditorSession, translation: [f32; 3], scale: [f32; 3]) {
+        let transform = transform_of(world);
+        assert_f32_seq(&transform["translation"], &translation);
+        assert_f32_seq(&transform["rotation"], &[0.0, 0.0, 0.0, 1.0]);
+        assert_f32_seq(&transform["scale"], &scale);
+    }
+
+    /// A world with one spawned entity and the channels to talk to it.
+    fn world_with_entity() -> (EditorSession, Sender<GameEvent>, Receiver<GameEvent>) {
+        let (mut world, ev_tx, ev_rx) = world_and_events();
+        world.handle_command(&custom("create_entity", ""), &ev_tx);
+        (world, ev_tx, ev_rx)
+    }
+
     fn drain_all(rx: &Receiver<GameEvent>) -> Vec<GameEvent> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
@@ -3270,11 +3433,7 @@ mod tests {
             &ev_tx,
         );
 
-        let scene: Value = serde_json::from_str(&world.scene_json()).unwrap();
-        let transform = &scene["entities"][0]["components"]["Transform"];
-        assert_f32_seq(&transform["translation"], &[1.0, 2.0, 3.0]);
-        assert_f32_seq(&transform["rotation"], &[0.0, 0.0, 0.0, 1.0]);
-        assert_f32_seq(&transform["scale"], &[1.0, 1.0, 1.0]);
+        assert_transform(&world, [1.0, 2.0, 3.0], [1.0, 1.0, 1.0]);
 
         let events = drain_all(&ev_rx);
         let updated = component_updates(&events);
@@ -3337,6 +3496,90 @@ mod tests {
         assert_eq!(components["Name"], "Real");
         // The failed Transform write must not have landed.
         assert_f32_seq(&components["Transform"]["translation"], &[0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn set_field_writes_one_value_and_keeps_the_rest() {
+        let (mut world, ev_tx, ev_rx) = world_with_entity();
+        world.handle_command(
+            &set_field(
+                0,
+                Some(0),
+                "Transform",
+                "translation",
+                serde_json::json!([1.0, 2.0, 3.0]),
+            ),
+            &ev_tx,
+        );
+
+        // The rest of the component is untouched by a field write.
+        assert_transform(&world, [1.0, 2.0, 3.0], [1.0, 1.0, 1.0]);
+
+        let events = drain_all(&ev_rx);
+        let updated = component_updates(&events);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].1, "Transform");
+        // The event carries the component's new JSON, so the client can
+        // re-render without a round trip.
+        assert!(updated[0].2.contains("translation"));
+    }
+
+    #[test]
+    fn set_field_writes_inside_an_enum_variant() {
+        let (mut world, ev_tx, _ev_rx) = world_with_entity();
+        world.handle_command(
+            &set_field(
+                0,
+                Some(0),
+                "Material",
+                "Dielectric.roughness",
+                serde_json::json!(0.25),
+            ),
+            &ev_tx,
+        );
+
+        let scene = scene_of(&world);
+        let material = &scene["entities"][0]["components"]["Material"];
+        assert_f32(&material["Dielectric"]["roughness"], 0.25);
+        // The other fields of the variant keep their values.
+        assert_f32_seq(&material["Dielectric"]["base_color"], &[HALF, HALF, HALF]);
+    }
+
+    #[test]
+    fn set_field_errors_leave_world_untouched() {
+        let (mut world, ev_tx, ev_rx) = world_with_entity();
+        let version = world.version;
+
+        // Every rejected write leaves the world untouched: an unknown
+        // component, an unknown field path, invalid path syntax, a
+        // component the entity does not have (a field write never
+        // constructs it) and a stale generation.
+        let rejected = [
+            ("NoSuchComponent", "x", serde_json::json!(1), Some(0)),
+            ("Transform", "no_such_field", serde_json::json!(1), Some(0)),
+            ("Transform", "bad path!", serde_json::json!(1), Some(0)),
+            ("GizmoHandle", "mode", serde_json::json!("move"), Some(0)),
+            (
+                "Transform",
+                "translation",
+                serde_json::json!([9.0, 9.0, 9.0]),
+                Some(7),
+            ),
+        ];
+        for (component, path, value, generation) in rejected {
+            world.handle_command(&set_field(0, generation, component, path, value), &ev_tx);
+        }
+
+        let events = drain_all(&ev_rx);
+        assert_eq!(custom_events(&events, "error").len(), 5);
+        assert_eq!(component_updates(&events).len(), 0);
+        assert_eq!(world.version, version);
+
+        let scene = scene_of(&world);
+        assert_f32_seq(
+            &scene["entities"][0]["components"]["Transform"]["translation"],
+            &[0.0, 0.0, 0.0],
+        );
     }
 
     #[test]

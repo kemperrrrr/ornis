@@ -24,7 +24,7 @@ use ornis_input::{KeyCode, MouseButton};
 pub use editor_protocol::{
     CommandName, ComponentName, ComponentSchema, EditorCommand, EventSeq, FieldSchema, RequestId,
     SchemaSnapshot, SelectError, SelectPayload, SetComponentError, SetComponentPayload,
-    VariantSchema,
+    SetFieldError, SetFieldPayload, VariantSchema,
 };
 
 /// Browser input snapshot forwarded over WebSocket / `POST /api/input`.
@@ -110,6 +110,25 @@ pub enum UiCommand {
         /// serde-canonical JSON of the whole component (full replace).
         json_data: String,
     },
+    /// Write one field of a component by its dotted path (granular
+    /// inspector edits).
+    ///
+    /// `path` is the address of the value inside the component's canonical
+    /// JSON (`translation`, `Dielectric.base_color`); the engine parses and
+    /// validates it against the live registry. The component must already
+    /// exist — a field write never constructs it.
+    SetField {
+        /// Id of the entity to edit.
+        entity_id: u32,
+        /// `None` matches any alive generation.
+        generation: Option<u32>,
+        /// Registry name of the component.
+        type_name: ComponentName,
+        /// Dotted path of the value inside the component's canonical JSON.
+        path: String,
+        /// New value of the field.
+        value: serde_json::Value,
+    },
     /// Set or clear the authoritative viewport selection.
     ///
     /// `entity_id: None` clears the selection (exclusive): the session
@@ -147,6 +166,28 @@ pub enum UiCommand {
         /// Command to execute on the engine thread.
         command: Box<UiCommand>,
     },
+}
+
+impl TryFrom<SetFieldPayload> for UiCommand {
+    type Error = SetFieldError;
+
+    /// Builds the typed field write; an empty component or path never
+    /// reaches the engine.
+    fn try_from(payload: SetFieldPayload) -> Result<Self, Self::Error> {
+        if payload.component.as_str().is_empty() {
+            return Err(SetFieldError::EmptyComponent);
+        }
+        if payload.path.is_empty() {
+            return Err(SetFieldError::EmptyPath);
+        }
+        Ok(UiCommand::SetField {
+            entity_id: payload.id,
+            generation: payload.generation,
+            type_name: payload.component,
+            path: payload.path,
+            value: payload.value,
+        })
+    }
 }
 
 impl TryFrom<SelectPayload> for UiCommand {
