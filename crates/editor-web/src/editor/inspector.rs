@@ -1,23 +1,31 @@
-//! Right panel: entity name, Transform/Material editors and raw components.
+//! Right panel: the entity head and the schema-driven inspector.
 //!
-//! Transform vec fields and the Material color/roughness controls debounce
-//! their `set_component` posts (250 ms, legacy behaviour) and keep a local
-//! draft so snapshot refreshes never clobber an in-progress edit.
+//! The inspector is generated from the component schema the engine
+//! publishes (`GET /api/schema`): one section per component of the
+//! selected entity, one row per field the schema describes. The widget
+//! follows the JSON shape of the value (number, bool, string, vec3,
+//! color), and every write goes through the generic `set_field`
+//! mutation — a new field shows up without frontend code.
+//!
+//! What the flat schema cannot address (a component the engine does not
+//! describe, a nested object, a four-number quaternion) falls back to
+//! the read-only raw JSON view.
 
 use dioxus::prelude::*;
-use editor_protocol::{EditorCommand, EntitySnapshot};
+use editor_protocol::{ComponentSchema, EditorCommand, EntitySnapshot, FieldSchema};
 use serde_json::{Value, json};
-use wasm_bindgen_futures::spawn_local;
 
 use crate::editor::icon::Icon;
-use crate::state::{Store, component_icon, entity_icon, send_command, set_component};
+use crate::state::{Store, component_icon, entity_icon, send_command, set_component, set_field};
 
-/// Debounce window of the component editors (legacy `debounce(…, 250)`).
-const EDIT_DEBOUNCE_MS: u32 = 250;
-/// Roughness assumed when a material variant omits it.
-const DEFAULT_ROUGHNESS: f64 = 0.5;
 /// Linear-channel → byte scale of the `#rrggbb` picker value.
 const RGB_BYTE_SCALE: f64 = 255.0;
+/// Shortest number array the inspector edits cell by cell (a plane size).
+const MIN_NUMBER_ARRAY: usize = 2;
+/// Longest number array the inspector edits cell by cell (a quaternion).
+const MAX_NUMBER_ARRAY: usize = 4;
+/// Number of channels of a color value.
+const COLOR_CHANNELS: usize = 3;
 
 /// The right panel: entity head, inspector sections, component picker stub.
 #[component]
@@ -25,9 +33,27 @@ pub fn Inspector() -> Element {
     let mut store = use_context::<Store>();
     let state = store.read();
     let entity = state.selected_entity().cloned();
+    let schema = state.schema.clone();
     drop(state);
 
     let icon = entity.as_ref().map(entity_icon).unwrap_or("cube-outline");
+
+    // The sections are collected before the markup: the schema decides
+    // which components have rows and which fall back to raw JSON.
+    let sections: Vec<(String, Value, Option<ComponentSchema>)> = entity
+        .as_ref()
+        .map(|entity| {
+            entity
+                .components
+                .iter()
+                .filter(|(name, _)| name.as_str() != "Name")
+                .map(|(name, value)| {
+                    let schema = schema.as_ref().and_then(|schema| schema.component(name));
+                    (name.clone(), value.clone(), schema.cloned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     rsx! {
         aside { class: "panel right",
@@ -48,23 +74,12 @@ pub fn Inspector() -> Element {
                 match &entity {
                     None => rsx! { p { class: "muted", "Select an entity." } },
                     Some(entity) => rsx! {
-                        if entity.components.contains_key("Transform") {
-                            TransformSection { entity: entity.clone() }
-                        }
-                        if entity.components.contains_key("Material") {
-                            MaterialSection { entity: entity.clone() }
-                        }
-                        for (name, value) in entity.components.iter() {
-                            if name != "Transform" && name != "Material" && name != "Name" {
-                                details { class: "section",
-                                    summary {
-                                        Icon { name: component_icon(name), class: "section-icon" }
-                                        "{name}"
-                                    }
-                                    div { class: "body",
-                                        pre { class: "muted", "{serde_json::to_string_pretty(value).unwrap_or_default()}" }
-                                    }
-                                }
+                        for (name, value, schema) in sections {
+                            ComponentSection {
+                                entity: entity.clone(),
+                                name,
+                                value,
+                                schema,
                             }
                         }
                         button {
@@ -151,88 +166,39 @@ fn NameInput(entity: Option<EntitySnapshot>) -> Element {
     }
 }
 
-/// Position/scale vec rows plus the read-only rotation line.
+/// One component section: the schema rows of the component, or the raw
+/// JSON fallback when the schema cannot address its values.
 #[component]
-fn TransformSection(entity: EntitySnapshot) -> Element {
-    let store = use_context::<Store>();
-    let transform = entity
-        .components
-        .get("Transform")
-        .cloned()
-        .unwrap_or(json!({}));
-    let translation = vec3(&transform["translation"], [0.0, 0.0, 0.0]);
-    let scale = vec3(&transform["scale"], [1.0, 1.0, 1.0]);
-    let rotation = transform["rotation"].clone();
-    let signature = format!("{translation:?}{scale:?}{rotation}");
-
-    let mut draft = use_signal(|| None::<([f64; 3], [f64; 3], String)>);
-    let mut generation = use_signal(|| 0u64);
-    let stale = draft().as_ref().is_none_or(|(_, _, sig)| sig != &signature);
-    if stale && !inspector_has_focus() {
-        draft.set(Some((translation, scale, signature.clone())));
-    }
-    let (translation, scale, _) = draft().unwrap_or((translation, scale, String::new()));
-
-    let id = entity.id;
-    let entity_generation = entity.generation;
-    let send_rotation = if rotation.is_array() {
-        rotation.clone()
-    } else {
-        json!([0.0, 0.0, 0.0, 1.0])
-    };
-    let schedule = move |translation: [f64; 3], scale: [f64; 3]| {
-        generation += 1;
-        let mine = generation();
-        let rotation = send_rotation.clone();
-        spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(EDIT_DEBOUNCE_MS).await;
-            if generation() != mine {
-                return;
-            }
-            set_component(
-                store,
-                id,
-                entity_generation,
-                "Transform",
-                json!({"translation": translation, "rotation": rotation, "scale": scale}),
-            );
-        });
+fn ComponentSection(
+    entity: EntitySnapshot,
+    name: String,
+    value: Value,
+    schema: Option<ComponentSchema>,
+) -> Element {
+    let rows = schema_rows(&value, schema.as_ref());
+    let has_rows = !rows.is_empty();
+    let title = match variant_tag(&value, schema.as_ref()) {
+        Some(tag) => format!("{name} ({tag})"),
+        None => name.clone(),
     };
 
-    let position_signature = signature.clone();
-    let scale_signature = signature;
-    let mut schedule_position = schedule.clone();
-    let mut schedule_scale = schedule;
     rsx! {
-        details { class: "section", open: true,
+        details { class: "section", open: has_rows,
             summary {
-                Icon { name: "transform-gizmo", class: "section-icon" }
-                "Transform"
+                Icon { name: component_icon(&name) }
+                "{title}"
             }
             div { class: "body",
-                VecField {
-                    label: "Position",
-                    values: translation,
-                    on_change: move |(index, value)| {
-                        let mut next = translation;
-                        next[index] = value;
-                        draft.set(Some((next, scale, position_signature.clone())));
-                        schedule_position(next, scale);
-                    },
-                }
-                VecField {
-                    label: "Scale",
-                    values: scale,
-                    on_change: move |(index, value)| {
-                        let mut next = scale;
-                        next[index] = value;
-                        draft.set(Some((translation, next, scale_signature.clone())));
-                        schedule_scale(translation, next);
-                    },
-                }
-                if let Some(rotation) = rotation.as_array() {
-                    div { class: "muted",
-                        "Rotation (xyzw): {rotation.iter().map(Value::to_string).collect::<Vec<_>>().join(\", \")}"
+                if rows.is_empty() {
+                    pre { class: "muted", "{serde_json::to_string_pretty(&value).unwrap_or_default()}" }
+                } else {
+                    for (field, field_value) in rows {
+                        FieldRow {
+                            entity: entity.clone(),
+                            component: name.clone(),
+                            field,
+                            value: field_value,
+                        }
                     }
                 }
             }
@@ -240,14 +206,153 @@ fn TransformSection(entity: EntitySnapshot) -> Element {
     }
 }
 
-/// One labelled vec3 row of number inputs (commit on change). `step: "any"`
-/// keeps server-authored f32 values (e.g. -5.5999999) from failing the
+/// One field row: the widget the value gets and the write it performs.
+///
+/// The draft keeps an in-progress edit alive across snapshot refreshes:
+/// the engine answers a write with a new scene, and re-rendering the
+/// input from that scene would drop what the user is typing.
+#[component]
+fn FieldRow(
+    entity: EntitySnapshot,
+    component: String,
+    field: FieldSchema,
+    value: Value,
+) -> Element {
+    let store = use_context::<Store>();
+    let signature = value.to_string();
+    let mut draft = use_signal(|| None::<(Value, String)>);
+    let stale = draft().as_ref().is_none_or(|(_, sig)| sig != &signature);
+    if stale && !inspector_has_focus() {
+        draft.set(Some((value.clone(), signature.clone())));
+    }
+    let current = draft()
+        .map(|(value, _)| value)
+        .unwrap_or_else(|| value.clone());
+    let label = field.name.clone();
+    let path = field.path.clone();
+    let commit = move |new_value: Value| {
+        set_field(store, &entity, &component, &path, new_value);
+    };
+
+    if !field.writable {
+        return rsx! {
+            div { class: "field",
+                span { "{label}" }
+                span { class: "muted", "{current}" }
+            }
+        };
+    }
+
+    match widget_for(&current, &label) {
+        Widget::Number => rsx! {
+            NumberWidget {
+                label,
+                value: current.as_f64().unwrap_or_default(),
+                on_commit: move |value| commit(json!(value)),
+            }
+        },
+        Widget::Bool => rsx! {
+            BoolWidget {
+                label,
+                value: current.as_bool().unwrap_or(false),
+                on_commit: move |value| commit(json!(value)),
+            }
+        },
+        Widget::Text => rsx! {
+            TextWidget {
+                label,
+                value: current.as_str().unwrap_or_default().to_owned(),
+                on_commit: move |value| commit(json!(value)),
+            }
+        },
+        Widget::Numbers => rsx! {
+            NumberArrayWidget {
+                label,
+                values: numbers(&current),
+                on_commit: move |(index, value)| {
+                    let mut next = numbers(&current);
+                    next[index] = value;
+                    commit(json!(next));
+                },
+            }
+        },
+        Widget::Color => rsx! {
+            ColorWidget {
+                label,
+                values: vec3(&current, [1.0; 3]),
+                on_commit: move |values| commit(json!(values)),
+            }
+        },
+        Widget::Raw => rsx! {
+            div { class: "field",
+                span { "{label}" }
+                span { class: "muted", "{current}" }
+            }
+        },
+    }
+}
+
+/// A labelled number input (commit on change). `step: "any"` keeps
+/// server-authored f32 values (e.g. -5.5999999) from failing the
 /// browser's native step validation.
 #[component]
-fn VecField(
-    label: &'static str,
-    values: [f64; 3],
-    on_change: EventHandler<(usize, f64)>,
+fn NumberWidget(label: String, value: f64, on_commit: EventHandler<f64>) -> Element {
+    rsx! {
+        div { class: "field",
+            span { "{label}" }
+            input {
+                r#type: "number",
+                step: "any",
+                value: "{value}",
+                onchange: move |event: Event<FormData>| {
+                    let parsed = event.value().parse::<f64>().unwrap_or_default();
+                    on_commit.call(parsed);
+                },
+            }
+        }
+    }
+}
+
+/// A labelled text input (commit on change).
+#[component]
+fn TextWidget(label: String, value: String, on_commit: EventHandler<String>) -> Element {
+    rsx! {
+        div { class: "field",
+            span { "{label}" }
+            input {
+                r#type: "text",
+                value: "{value}",
+                onchange: move |event: Event<FormData>| on_commit.call(event.value()),
+            }
+        }
+    }
+}
+
+/// A labelled checkbox (commit on click).
+#[component]
+fn BoolWidget(label: String, value: bool, on_commit: EventHandler<bool>) -> Element {
+    rsx! {
+        div { class: "field",
+            span { "{label}" }
+            input {
+                r#type: "checkbox",
+                checked: value,
+                onclick: move |_| on_commit.call(!value),
+            }
+        }
+    }
+}
+
+/// One labelled row of number inputs (commit on change).
+///
+/// The row holds as many cells as the value has numbers: a vec3 is three
+/// cells, a quaternion four, a plane size two. The handler reports the
+/// changed cell; the caller rebuilds the whole array.
+#[component]
+fn NumberArrayWidget(
+    label: String,
+    values: Vec<f64>,
+    on_commit: EventHandler<(usize, f64)>,
 ) -> Element {
     rsx! {
         div { class: "field",
@@ -260,8 +365,8 @@ fn VecField(
                             step: "any",
                             value: "{value}",
                             onchange: move |event: Event<FormData>| {
-                                let parsed = event.value().parse::<f64>().unwrap_or(0.0);
-                                on_change.call((index, parsed));
+                                let parsed = event.value().parse::<f64>().unwrap_or_default();
+                                on_commit.call((index, parsed));
                             },
                         }
                     }
@@ -271,109 +376,125 @@ fn VecField(
     }
 }
 
-/// Base-color picker and roughness slider of the first material variant.
+/// A labelled color picker (linear RGB, commit on change).
 #[component]
-fn MaterialSection(entity: EntitySnapshot) -> Element {
-    let store = use_context::<Store>();
-    let material = entity
-        .components
-        .get("Material")
-        .cloned()
-        .unwrap_or(json!({}));
-    let Some(variant_name) = material
-        .as_object()
-        .and_then(|map| map.keys().next().cloned())
-    else {
-        return rsx! {};
-    };
-    let variant = material[&variant_name].clone();
-    if !variant.is_object() {
-        return rsx! {};
-    }
-    let base_color = vec3(&variant["base_color"], [1.0, 1.0, 1.0]);
-    let roughness = variant["roughness"].as_f64().unwrap_or(DEFAULT_ROUGHNESS);
-    let signature = format!("{base_color:?}{roughness}");
-
-    let mut draft = use_signal(|| None::<(String, f64, String)>);
-    let mut generation = use_signal(|| 0u64);
-    let stale = draft().as_ref().is_none_or(|(_, _, sig)| sig != &signature);
-    if stale && !inspector_has_focus() {
-        draft.set(Some((rgb_to_hex(base_color), roughness, signature.clone())));
-    }
-    let (hex, roughness, _) = draft().unwrap_or((rgb_to_hex(base_color), roughness, String::new()));
-
-    let id = entity.id;
-    let entity_generation = entity.generation;
-    let send_variant_name = variant_name.clone();
-    let schedule = move |hex: String, roughness: f64| {
-        generation += 1;
-        let mine = generation();
-        let variant_name = send_variant_name.clone();
-        let variant = variant.clone();
-        spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(EDIT_DEBOUNCE_MS).await;
-            if generation() != mine {
-                return;
-            }
-            let mut fields = variant.as_object().cloned().unwrap_or_default();
-            fields.insert("base_color".into(), json!(hex_to_rgb(&hex)));
-            if fields.contains_key("roughness") {
-                fields.insert("roughness".into(), json!(roughness));
-            }
-            set_component(
-                store,
-                id,
-                entity_generation,
-                "Material",
-                json!({ variant_name: Value::Object(fields) }),
-            );
-        });
-    };
-
-    let color_signature = signature.clone();
-    let slider_signature = signature;
-    let color_hex = hex.clone();
-    let slider_hex = hex;
-    let mut schedule_color = schedule.clone();
-    let mut schedule_slider = schedule;
+fn ColorWidget(label: String, values: [f64; 3], on_commit: EventHandler<[f64; 3]>) -> Element {
+    let hex = rgb_to_hex(values);
     rsx! {
-        details { class: "section", open: true,
-            summary {
-                Icon { name: "material-toon", class: "section-icon" }
-                "Material ({variant_name})"
-            }
-            div { class: "body",
-                div { class: "field",
-                    span { "Base color" }
-                    input {
-                        r#type: "color",
-                        value: "{color_hex}",
-                        oninput: move |event| {
-                            let hex = event.value();
-                            draft.set(Some((hex.clone(), roughness, color_signature.clone())));
-                            schedule_color(hex, roughness);
-                        },
-                    }
-                }
-                div { class: "slider-row",
-                    span { "Roughness" }
-                    input {
-                        r#type: "range",
-                        min: "0",
-                        max: "1",
-                        step: "0.01",
-                        value: "{roughness}",
-                        oninput: move |event| {
-                            let value = event.value().parse::<f64>().unwrap_or(0.5);
-                            draft.set(Some((slider_hex.clone(), value, slider_signature.clone())));
-                            schedule_slider(slider_hex.clone(), value);
-                        },
-                    }
-                    span { "{roughness:.2}" }
-                }
+        div { class: "field",
+            span { "{label}" }
+            input {
+                r#type: "color",
+                value: "{hex}",
+                onchange: move |event: Event<FormData>| on_commit.call(hex_to_rgb(&event.value())),
             }
         }
     }
+}
+
+/// The widget a value is edited with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Widget {
+    /// A single number.
+    Number,
+    /// A boolean flag.
+    Bool,
+    /// A text value.
+    Text,
+    /// Two to four numbers (a vector, a size, a quaternion).
+    Numbers,
+    /// Three numbers in linear RGB (a color).
+    Color,
+    /// Anything else: read-only.
+    Raw,
+}
+
+/// Picks the widget by the JSON shape of the value.
+///
+/// The schema names the fields and their paths, not their widgets, so the
+/// shape of the value decides. A color is the one exception: three
+/// numbers of a field named like a color (`base_color`, `color`).
+fn widget_for(value: &Value, field_name: &str) -> Widget {
+    match value {
+        Value::Bool(_) => Widget::Bool,
+        Value::Number(_) => Widget::Number,
+        Value::String(_) => Widget::Text,
+        Value::Array(items) => {
+            let is_numbers = (MIN_NUMBER_ARRAY..=MAX_NUMBER_ARRAY).contains(&items.len())
+                && items.iter().all(Value::is_number);
+            if !is_numbers {
+                return Widget::Raw;
+            }
+            let is_color =
+                items.len() == COLOR_CHANNELS && field_name.to_lowercase().contains("color");
+            if is_color {
+                Widget::Color
+            } else {
+                Widget::Numbers
+            }
+        }
+        _ => Widget::Raw,
+    }
+}
+
+/// The addressable rows of a component: its schema fields with the
+/// current values.
+///
+/// An enum component carries its variant tag in the JSON (`{ "Dielectric":
+/// { … } }`); the rows are the fields of that variant, addressed from
+/// the component root (`Dielectric.base_color`). An empty result means
+/// "no rows" — the section falls back to the raw JSON view.
+fn schema_rows(value: &Value, schema: Option<&ComponentSchema>) -> Vec<(FieldSchema, Value)> {
+    let Some(schema) = schema else {
+        return Vec::new();
+    };
+    let Some(object) = value.as_object() else {
+        return Vec::new();
+    };
+    if schema.is_enum() {
+        let Some((tag, variant_value)) = object.iter().next() else {
+            return Vec::new();
+        };
+        let Some(variant) = schema.variant(tag) else {
+            return Vec::new();
+        };
+        let Some(fields) = variant_value.as_object() else {
+            return Vec::new();
+        };
+        return variant
+            .fields
+            .iter()
+            .map(|field| {
+                let value = fields.get(&field.name).cloned().unwrap_or(Value::Null);
+                (field.clone(), value)
+            })
+            .collect();
+    }
+    schema
+        .fields
+        .iter()
+        .map(|field| {
+            let value = object.get(&field.name).cloned().unwrap_or(Value::Null);
+            (field.clone(), value)
+        })
+        .collect()
+}
+
+/// The active variant tag of an enum component (its JSON key).
+fn variant_tag(value: &Value, schema: Option<&ComponentSchema>) -> Option<String> {
+    let schema = schema?;
+    if !schema.is_enum() {
+        return None;
+    }
+    value.as_object()?.keys().next().cloned()
+}
+
+/// The numbers of a JSON array, or an empty list.
+fn numbers(value: &Value) -> Vec<f64> {
+    value
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_f64).collect())
+        .unwrap_or_default()
 }
 
 /// First three numbers of a JSON array, or the fallback.
@@ -450,5 +571,72 @@ mod tests {
         assert_eq!(vec3(&json!([1, 2]), [9.0; 3]), [1.0, 2.0, 9.0]);
         assert_eq!(vec3(&json!(null), [1.0; 3]), [1.0; 3]);
         assert_eq!(vec3(&json!([1, 2, 3, 4]), [0.0; 3]), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn widget_follows_the_shape_of_the_value() {
+        assert_eq!(widget_for(&json!(1.0), "radius"), Widget::Number);
+        assert_eq!(widget_for(&json!(true), "flag"), Widget::Bool);
+        assert_eq!(widget_for(&json!("hero"), "label"), Widget::Text);
+        assert_eq!(
+            widget_for(&json!([1, 2, 3]), "translation"),
+            Widget::Numbers
+        );
+        assert_eq!(widget_for(&json!([1, 2]), "size"), Widget::Numbers);
+        assert_eq!(
+            widget_for(&json!([1, 2, 3, 4]), "rotation"),
+            Widget::Numbers
+        );
+        assert_eq!(widget_for(&json!([[1, 2, 3]]), "positions"), Widget::Raw);
+        assert_eq!(widget_for(&json!({"a": 1}), "nested"), Widget::Raw);
+        // A color is a three-number array of a color-named field.
+        assert_eq!(widget_for(&json!([1, 1, 1]), "base_color"), Widget::Color);
+        assert_eq!(widget_for(&json!([1, 1, 1]), "emission"), Widget::Numbers);
+    }
+
+    #[test]
+    fn numbers_reads_the_array() {
+        assert_eq!(numbers(&json!([1, 2, 3])), vec![1.0, 2.0, 3.0]);
+        assert_eq!(numbers(&json!(null)), Vec::<f64>::new());
+    }
+
+    fn schema() -> ComponentSchema {
+        ComponentSchema {
+            name: "Material".into(),
+            type_name: "MaterialDesc".into(),
+            fields: Vec::new(),
+            variants: vec![editor_protocol::VariantSchema {
+                name: "Dielectric".into(),
+                path: "Dielectric".into(),
+                fields: vec![FieldSchema {
+                    name: "base_color".into(),
+                    path: "Dielectric.base_color".into(),
+                    type_name: "[f32; 3]".into(),
+                    writable: true,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn enum_rows_come_from_the_active_variant() {
+        let value = json!({"Dielectric": {"base_color": [1.0, 1.0, 1.0]}});
+        let rows = schema_rows(&value, Some(&schema()));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.path, "Dielectric.base_color");
+        assert_eq!(rows[0].1, json!([1.0, 1.0, 1.0]));
+        assert_eq!(
+            variant_tag(&value, Some(&schema())).as_deref(),
+            Some("Dielectric")
+        );
+    }
+
+    #[test]
+    fn unknown_components_fall_back_to_raw_json() {
+        // No schema at all.
+        assert!(schema_rows(&json!({"a": 1}), None).is_empty());
+        // A variant the schema does not describe.
+        let value = json!({"Unknown": {}});
+        assert!(schema_rows(&value, Some(&schema())).is_empty());
     }
 }

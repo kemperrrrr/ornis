@@ -579,6 +579,25 @@ pub fn set_component(store: Store, id: u32, generation: u32, component: &str, va
     );
 }
 
+/// `set_field` for one addressable value of a component, then refresh.
+///
+/// The granular write: `path` is the dotted address of the value inside
+/// the component's canonical JSON (`translation`, `Dielectric.base_color`).
+pub fn set_field(store: Store, entity: &EntitySnapshot, component: &str, path: &str, value: Value) {
+    send_command(
+        store,
+        EditorCommand::SetField,
+        json!({
+            "id": entity.id,
+            "generation": entity.generation,
+            "component": component,
+            "path": path,
+            "value": value,
+        }),
+        true,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
