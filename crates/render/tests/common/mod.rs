@@ -48,6 +48,16 @@ pub struct HeadlessScene {
 /// same acquisition as [`HeadlessScene`], with the adapter kept for
 /// sample-count negotiation.
 pub async fn request_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    request_device_with(wgpu::Features::empty()).await
+}
+
+/// Like [`request_device`], requesting `features` intersected with what the
+/// adapter actually offers. A host without those features still returns a
+/// device; the caller checks `device.features()`.
+#[allow(dead_code)]
+pub async fn request_device_with(
+    features: wgpu::Features,
+) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::all(),
         flags: wgpu::InstanceFlags::empty(),
@@ -60,7 +70,10 @@ pub async fn request_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queu
         .await
         .ok()?;
     let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor::default())
+        .request_device(&wgpu::DeviceDescriptor {
+            required_features: features & adapter.features(),
+            ..Default::default()
+        })
         .await
         .ok()?;
     Some((adapter, device, queue))
@@ -72,8 +85,25 @@ pub async fn request_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queu
 /// skipping: a missing adapter must not turn a GPU gate into a pass.
 /// An explicit `ORNIS_REQUIRE_GPU=0` keeps the skip.
 pub fn adapter_or_skip() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    finish_adapter(pollster::block_on(request_device()))
+}
+
+/// [`adapter_or_skip`] for a device that asks for `features` (intersected
+/// with the adapter). The skip contract is unchanged. Not every gate asks
+/// for extra features, so this entry point is intentionally unused in most
+/// binaries that share the harness.
+#[allow(dead_code)]
+pub fn adapter_or_skip_with(
+    features: wgpu::Features,
+) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    finish_adapter(pollster::block_on(request_device_with(features)))
+}
+
+fn finish_adapter(
+    found: Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)>,
+) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let require_gpu = matches!(std::env::var("ORNIS_REQUIRE_GPU").as_deref(), Ok("1"));
-    match pollster::block_on(request_device()) {
+    match found {
         Some(device) => Some(device),
         None if require_gpu => {
             panic!("ORNIS_REQUIRE_GPU is set but no wgpu adapter is available");
@@ -103,6 +133,20 @@ impl HeadlessScene {
     /// Creates the scene, or `None` when no adapter exists (skip).
     pub fn new() -> Option<Self> {
         let (_, device, queue) = adapter_or_skip()?;
+        Some(Self::from_parts(device, queue))
+    }
+
+    /// Like [`new`](Self::new), asking the device for `features` (intersected
+    /// with the adapter). Callers that need timestamps check
+    /// `device.features()` afterwards — a miss is still a usable scene.
+    /// Unused in gates that stay on the default device.
+    #[allow(dead_code)]
+    pub fn with_features(features: wgpu::Features) -> Option<Self> {
+        let (_, device, queue) = adapter_or_skip_with(features)?;
+        Some(Self::from_parts(device, queue))
+    }
+
+    fn from_parts(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let renderer = Renderer3D::new(&device, &surface_config(), 1);
         let mesh = ornis_render::create_sphere(&device, 1.0, 16, 12);
 
@@ -138,12 +182,12 @@ impl HeadlessScene {
         let view_proj = proj * view;
         renderer.set_camera(&queue, &view_proj.to_cols_array_2d(), [0.0, 0.0, 3.0]);
 
-        Some(Self {
+        Self {
             device,
             queue,
             renderer,
             mesh,
-        })
+        }
     }
 }
 
