@@ -193,3 +193,144 @@ mod tests {
         assert!((first_weight - 0.11).abs() < 1e-6);
     }
 }
+
+// ── Production compute pre-pass ──────────────────────────────────────
+
+/// `Vertex` scalar lanes per vertex (position3 + normal3 + uv2 + tangent3).
+pub const VERTEX_WORDS: u32 = 11;
+
+/// Production morph compute pre-pass.
+pub struct MorphCompute {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Uniform params for [`MorphCompute::record`] (`@group(0) @binding(3)`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MorphParams {
+    /// Vertex count.
+    pub vertex_count: u32,
+    /// `morph_offset` word index into `morph`, or [`MORPH_OFFSET_NONE`].
+    pub rec: u32,
+    /// Padding to 16-byte uniform alignment.
+    pub _pad: [u32; 2],
+}
+
+const MORPH_COMPUTE_WGSL: &str = include_str!("shaders/morph_generated.wgsl");
+
+impl MorphCompute {
+    /// Builds the compute pipeline + layout (one call per device).
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("morph_apply"),
+            source: wgpu::ShaderSource::Wgsl(MORPH_COMPUTE_WGSL.into()),
+        });
+        let ro = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let rw = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let vis = wgpu::ShaderStages::COMPUTE;
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: vis,
+            ty,
+            count: None,
+        };
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("morph compute layout"),
+            entries: &[
+                entry(0, ro),
+                entry(1, ro),
+                entry(2, rw),
+                entry(
+                    3,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("morph compute pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("morph compute"),
+            layout: Some(&layout),
+            module: &shader,
+            entry_point: Some("morph_apply"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+        }
+    }
+
+    /// Allocates a morphed `Vertex` output buffer (`VERTEX|STORAGE|COPY_SRC`).
+    pub fn output_buffer(device: &wgpu::Device, vertex_count: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("morph output vertices"),
+            size: (vertex_count as u64) * VERTEX_WORDS as u64 * 4,
+            usage: wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Records the compute pre-pass: `base` + `morph` → `out`, `params` uniform.
+    ///
+    /// `base` (`Vertex`, `VERTEX|STORAGE`) and `morph` (`STORAGE`) are read;
+    /// `out` (`VERTEX|STORAGE`) written; `params` ([`MorphParams`]) uniform.
+    /// Call before the render pass that reads `out`. `morph` must be non-empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        base: &wgpu::Buffer,
+        morph: &wgpu::Buffer,
+        params: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        vertex_count: u32,
+    ) {
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("morph compute bind"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: base.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: morph.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(vertex_count.div_ceil(64), 1, 1);
+    }
+}

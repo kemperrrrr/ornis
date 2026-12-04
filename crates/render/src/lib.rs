@@ -50,6 +50,7 @@ pub mod mesh;
 pub mod mesh_upload;
 /// Morph targets ("blend shapes"): staging + GPU layout (morphs before skinning).
 pub mod morph;
+pub mod morph_skinned;
 /// Deferred MSAA edge mask (covered samples only; clear normal is not +Z-shaded).
 pub mod msaa_edge;
 /// Opt-in per-node GPU timestamps for the frame plan (#162).
