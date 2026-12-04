@@ -894,12 +894,14 @@ mod tests {
         );
         assert_valid_wgsl("bloom", &bloom);
         // The translated forward pass carries its selectors as literals: the
-        // two shadow families are one comparison sample each.
+        // spot and cascade samples, the atlas point sample, and the cube.
         let pbr = crate::shaders::pbr_generated::wgsl_source();
+        /// Legacy spot/CSM/cube compares, plus the atlas point sample.
+        const PBR_SHADOW_COMPARES: usize = 5;
         assert_eq!(
             pbr.matches("textureSampleCompareLevel(").count(),
-            4,
-            "two spot/CSM compares and two cube compares, all at an explicit level"
+            PBR_SHADOW_COMPARES,
+            "spot, cascade, atlas point and cube compares, all at an explicit level"
         );
         assert_valid_wgsl("pbr", &pbr);
         // Fog replaces the composite on the swapchain and runs the same ACES

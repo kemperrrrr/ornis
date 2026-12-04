@@ -536,6 +536,75 @@ fn create_depth_array_pool<const LAYERS: usize>(
     (maps, views, array_view, vp_buffers)
 }
 
+/// Where one shadow draw lands, and whether that pass clears first.
+#[derive(Clone, Copy)]
+struct TileViewport {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    clear: bool,
+    /// Draw the depth-1 triangle into this rect before the casters.
+    reset: bool,
+}
+
+/// The atlas depth image and the two views that sample and rasterize it.
+pub(super) struct AtlasImages {
+    /// Depth attachment. Allocated on the first frame that enables the atlas.
+    pub(super) maps: wgpu::Texture,
+    /// `D2Array` view the lighting pass samples.
+    pub(super) view: wgpu::TextureView,
+    /// `D2` view tiles are rasterized into.
+    pub(super) render_view: wgpu::TextureView,
+}
+
+pub(super) fn create_atlas_images(device: &wgpu::Device, side: u32) -> AtlasImages {
+    let maps = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow atlas"),
+        size: wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = maps.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("shadow atlas sample"),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let render_view = maps.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("shadow atlas render"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        ..Default::default()
+    });
+    AtlasImages {
+        maps,
+        view,
+        render_view,
+    }
+}
+
+pub(super) fn create_atlas_vp_buffers(device: &wgpu::Device) -> Vec<wgpu::Buffer> {
+    (0..shadow_atlas::MAX_ATLAS_DRAWS)
+        .map(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("shadow atlas VP"),
+                size: std::mem::size_of::<CameraUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
+        .collect()
+}
+
 impl Renderer3D {
     /// Depth-only skinned pipeline for the shadow pre-pass: the same
     /// palette-blend vertex stage over the skinned bind-group layout, no
@@ -830,21 +899,28 @@ impl Renderer3D {
             .csm_count
             .load(std::sync::atomic::Ordering::Relaxed)
             .min(CSM_CASCADES as u32);
-        if count == 0 && cubes == 0 && cascades == 0 {
+        let atlas = self
+            .atlas_latched
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.sync_shadow_sample(device);
+        if count == 0 && cubes == 0 && cascades == 0 && !atlas {
             return;
         }
-        for layer in 0..count as usize {
-            self.render_shadow_view_batch(
-                device,
-                encoder,
-                mesh,
-                instance_count,
-                customs,
-                &self.shadow_pipeline,
-                &self.skinned_shadow_pipeline,
-                &self.shadow_vp_buffers[layer],
-                &self.shadow_views[layer],
-            );
+        if !atlas {
+            for layer in 0..count as usize {
+                self.render_shadow_view_batch(
+                    device,
+                    encoder,
+                    mesh,
+                    instance_count,
+                    customs,
+                    &self.shadow_pipeline,
+                    &self.skinned_shadow_pipeline,
+                    &self.shadow_vp_buffers[layer],
+                    &self.shadow_views[layer],
+                    None,
+                );
+            }
         }
         for layer in 0..cascades as usize {
             self.render_shadow_view_batch(
@@ -857,9 +933,12 @@ impl Renderer3D {
                 &self.skinned_shadow_pipeline,
                 &self.csm_vp_buffers[layer],
                 &self.csm_views[layer],
+                None,
             );
         }
-        for cube in 0..cubes as usize {
+        // Cubes stay closed while the atlas is on. A point that did not
+        // fit is dropped whole; it does not fall back to a half-drawn cube.
+        for cube in 0..(usize::from(!atlas) * cubes as usize) {
             for face in 0..CUBE_FACE_COUNT {
                 let idx = cube * CUBE_FACE_COUNT + face;
                 self.render_shadow_view_batch(
@@ -872,8 +951,12 @@ impl Renderer3D {
                     &self.skinned_shadow_cube_pipeline,
                     &self.shadow_cube_vp_buffers[idx],
                     &self.shadow_cube_views[idx],
+                    None,
                 );
             }
+        }
+        if atlas {
+            self.render_atlas_draws(device, encoder, mesh, instance_count, customs);
         }
     }
 
@@ -894,6 +977,7 @@ impl Renderer3D {
         skinned_pipeline: &wgpu::RenderPipeline,
         vp_buffer: &wgpu::Buffer,
         view: &wgpu::TextureView,
+        viewport: Option<TileViewport>,
     ) {
         let per_object = read_lock(&self.per_object_buffer);
         let material = read_lock(&self.material_buffer);
@@ -917,7 +1001,11 @@ impl Renderer3D {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: if viewport.is_none_or(|tile| tile.clear) {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -926,6 +1014,21 @@ impl Renderer3D {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(tile) = viewport {
+            pass.set_viewport(tile.x, tile.y, tile.width, tile.height, 0.0, 1.0);
+            // The viewport maps NDC into the tile. The scissor is what stops
+            // the triangle from writing the gutter or the next tile.
+            pass.set_scissor_rect(
+                tile.x as u32,
+                tile.y as u32,
+                tile.width as u32,
+                tile.height as u32,
+            );
+            if tile.reset {
+                pass.set_pipeline(&self.atlas_clear_pipeline);
+                pass.draw(0..Self::ATLAS_CLEAR_VERTICES, 0..1);
+            }
+        }
         pass.set_pipeline(classic_pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         if instance_count > 0 {
@@ -1004,6 +1107,224 @@ impl Renderer3D {
         }
     }
 
+    /// Vertices of the two triangles that cover a tile's viewport.
+    const ATLAS_CLEAR_VERTICES: u32 = 6;
+    /// No color target: the atlas passes write depth only.
+    const NO_COLOR: &'static [Option<wgpu::RenderPassColorAttachment<'static>>] = &[];
+
+    /// Far-depth reset of one atlas rect.
+    ///
+    /// A render-pass clear covers the whole attachment, so a tile that has
+    /// to be redrawn is painted back to depth 1 with this triangle. The
+    /// coordinates are only −1 and 1: the quad fills clip space.
+    const ATLAS_TILE_CLEAR_WGSL: &str = r#"
+@vertex
+fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let x = select(-1.0, 1.0, index == 1u || index == 3u || index == 4u);
+    let y = select(-1.0, 1.0, index == 2u || index >= 4u);
+    return vec4<f32>(x, y, 1.0, 1.0);
+}
+"#;
+
+    /// Depth-only pipeline that writes the clear value into a viewport.
+    pub(super) fn create_atlas_clear_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow atlas tile reset"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(Self::ATLAS_TILE_CLEAR_WGSL)),
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow atlas tile reset"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_clear"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// Draw every atlas tile into its rect.
+    ///
+    /// The first frame clears the attachment, because it has never been
+    /// stored. Later frames leave cached tiles alone and reset only the
+    /// rects whose stamp changed: a pass clear would wipe those too, and
+    /// `Depth32Float` rejects a partial copy. Each tile is its own pass
+    /// with load and store of the whole 4096² image, up to
+    /// [`shadow_atlas::MAX_ATLAS_DRAWS`] passes. That cost on a tile-based
+    /// GPU is #162; the atlas stays off unless the caller opts in.
+    fn render_atlas_draws(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        self.commit_atlas_plan();
+        let draws = read_lock(&self.atlas_draws);
+        if draws.is_empty() {
+            return;
+        }
+        let first = !self
+            .atlas_initialized
+            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        let render_view = self.ensure_atlas_images(device).render_view.clone();
+        if first {
+            self.clear_atlas_attachment(encoder, &render_view);
+        }
+        for (index, draw) in draws.iter().enumerate() {
+            if index >= self.atlas_vp_buffers.len() {
+                break;
+            }
+            if !first && !draw.redraw {
+                continue;
+            }
+            let viewport = TileViewport {
+                x: draw.rect.x as f32,
+                y: draw.rect.y as f32,
+                width: draw.rect.size as f32,
+                height: draw.rect.size as f32,
+                clear: false,
+                reset: !first,
+            };
+            let pipeline = if draw.mirrored {
+                &self.shadow_cube_pipeline
+            } else {
+                &self.shadow_pipeline
+            };
+            let skinned = if draw.mirrored {
+                &self.skinned_shadow_cube_pipeline
+            } else {
+                &self.skinned_shadow_pipeline
+            };
+            self.render_shadow_view_batch(
+                device,
+                encoder,
+                mesh,
+                instance_count,
+                customs,
+                pipeline,
+                skinned,
+                &self.atlas_vp_buffers[index],
+                &render_view,
+                Some(viewport),
+            );
+        }
+    }
+
+    /// Clear the whole atlas. Used once, before any tile has been stored.
+    fn clear_atlas_attachment(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        let pass = self.atlas_depth_pass("shadow atlas clear", true, view);
+        let _clear = encoder.begin_render_pass(&pass);
+        drop(_clear);
+    }
+
+    fn atlas_depth_pass<'a>(
+        &'a self,
+        label: &'static str,
+        clear: bool,
+        view: &'a wgpu::TextureView,
+    ) -> wgpu::RenderPassDescriptor<'a> {
+        wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: Self::NO_COLOR,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }
+    }
+
+    /// Allocate the atlas on the first enable, and rebuild the forward
+    /// shadow binding only when that flag changes.
+    /// Store the plan from the latest `set_lights` now that a pass is running.
+    fn commit_atlas_plan(&self) {
+        let planned = write_lock(&self.atlas_pending).take();
+        if let Some(plan) = planned {
+            *write_lock(&self.atlas_memory) = plan;
+        }
+    }
+
+    fn sync_shadow_sample(&self, device: &wgpu::Device) {
+        let atlas = self
+            .atlas_latched
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if atlas {
+            self.ensure_atlas_images(device);
+        }
+        if self.atlas_bound.load(std::sync::atomic::Ordering::Relaxed) != atlas {
+            self.rebind_shadow_view(device);
+            self.atlas_bound
+                .store(atlas, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn ensure_atlas_images(&self, device: &wgpu::Device) -> &AtlasImages {
+        self.atlas_images
+            .get_or_init(|| create_atlas_images(device, self.atlas_side))
+    }
+
+    /// The depth array the lighting pass samples: the legacy layers, or the
+    /// single-layer atlas when that path is on and its image exists.
+    fn rebind_shadow_view(&self, device: &wgpu::Device) {
+        let per_object = read_lock(&self.per_object_buffer);
+        let material = read_lock(&self.material_buffer);
+        let view = self.shadow_sample_view();
+        *write_lock(&self.forward_pass.bind_group) =
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("forward bind group (atlas)"),
+                layout: &self.forward_pass.bind_group_layout,
+                entries: &super::forward::forward_ibl_entries(
+                    &self.camera_buffer,
+                    &per_object,
+                    &material,
+                    &self.lighting_buffer,
+                    view,
+                    &self.shadow_sampler,
+                    &self.shadow_cube_array_view,
+                    &self.csm_array_view,
+                    &self.ibl,
+                    &self.clusters,
+                ),
+            });
+    }
+
+    pub(super) fn shadow_sample_view(&self) -> &wgpu::TextureView {
+        if self
+            .atlas_latched
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(images) = self.atlas_images.get()
+        {
+            &images.view
+        } else {
+            &self.shadow_array_view
+        }
+    }
+
     /// Upload the camera uniform: view-projection, its inverse (computed here)
     /// and eye position. Call once per frame before rendering.
     /// Test-only readback of one 2D shadow layer as row-major depths
@@ -1016,6 +1337,102 @@ impl Renderer3D {
         layer: u32,
     ) -> Vec<f32> {
         read_depth_layer(device, queue, &self.shadow_maps, layer)
+    }
+
+    /// Centre depth of every atlas draw, in draw order.
+    ///
+    /// One full-image copy serves every centre. `Depth32Float` rejects a
+    /// partial copy, and a copy per tile is a 64 MiB staging buffer each.
+    #[cfg(test)]
+    pub(crate) fn atlas_center_depths_for_tests(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<f32> {
+        let centers: Vec<(u32, u32)> = read_lock(&self.atlas_draws)
+            .iter()
+            .map(|draw| {
+                (
+                    draw.rect.x + draw.rect.size / 2,
+                    draw.rect.y + draw.rect.size / 2,
+                )
+            })
+            .collect();
+        let Some(images) = self.atlas_images.get() else {
+            return vec![1.0; centers.len()];
+        };
+        sample_depth_points(device, queue, &images.maps, self.atlas_side, &centers)
+    }
+
+    /// Depth at the centre of atlas draw `index` after the pre-pass.
+    ///
+    /// `1` is the clear value (nothing rasterized into that tile).
+    #[cfg(test)]
+    pub(crate) fn atlas_tile_depth_for_tests(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        index: usize,
+    ) -> f32 {
+        let draws = read_lock(&self.atlas_draws);
+        let Some(draw) = draws.get(index) else {
+            return 1.0;
+        };
+        let x = draw.rect.x + draw.rect.size / 2;
+        let y = draw.rect.y + draw.rect.size / 2;
+        self.read_atlas_rect_for_tests(
+            device,
+            queue,
+            AtlasRectRead {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            },
+        )
+        .first()
+        .copied()
+        .unwrap_or(1.0)
+    }
+
+    /// Depths of atlas draw `index`, row-major, or empty when it is missing.
+    ///
+    /// The GPU copy is the whole layer (`Depth32Float` rejects a partial
+    /// one); only this tile is kept.
+    #[cfg(test)]
+    pub(crate) fn read_atlas_tile_for_tests(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        index: usize,
+    ) -> Vec<f32> {
+        let Some(draw) = read_lock(&self.atlas_draws).get(index).copied() else {
+            return Vec::new();
+        };
+        self.read_atlas_rect_for_tests(
+            device,
+            queue,
+            AtlasRectRead {
+                x: draw.rect.x,
+                y: draw.rect.y,
+                width: draw.rect.size,
+                height: draw.rect.size,
+            },
+        )
+    }
+
+    /// Row-major depths of one rectangle inside the atlas.
+    #[cfg(test)]
+    fn read_atlas_rect_for_tests(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rect: AtlasRectRead,
+    ) -> Vec<f32> {
+        let Some(images) = self.atlas_images.get() else {
+            return Vec::new();
+        };
+        read_depth_rect(device, queue, &images.maps, self.atlas_side, rect)
     }
 
     /// Test-only readback of one CSM cascade layer as row-major depths.
@@ -1079,6 +1496,172 @@ impl Renderer3D {
     pub fn shadow_half_extent(&self) -> f32 {
         read_lock(&self.shadow_fit).map_or(SHADOW_ORTHO_HALF, |(_, half)| half)
     }
+}
+
+/// Rectangle to lift out of a square depth image.
+#[cfg(test)]
+struct AtlasRectRead {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Depths of one rectangle, row-major.
+///
+/// The GPU copy is the whole image: `Depth32Float` rejects a partial
+/// rectangle. Only the rectangle is kept. Empty when the map fails.
+#[cfg(test)]
+fn read_depth_rect(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    side: u32,
+    rect: AtlasRectRead,
+) -> Vec<f32> {
+    const DEPTH_TEXEL_BYTES: usize = 4;
+    let side = side as usize;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let row_bytes = (side * DEPTH_TEXEL_BYTES).div_ceil(align) * align;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("atlas layer readback"),
+        size: (row_bytes * side) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("atlas layer readback"),
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::DepthOnly,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: Some(side as u32),
+            },
+        },
+        wgpu::Extent3d {
+            width: side as u32,
+            height: side as u32,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+        return Vec::new();
+    }
+    if rx.recv().ok().and_then(Result::ok).is_none() {
+        return Vec::new();
+    }
+    let Ok(data) = slice.get_mapped_range() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(rect.width as usize * rect.height as usize);
+    let mut complete = true;
+    'rows: for row in 0..rect.height as usize {
+        let start = (rect.y as usize + row) * row_bytes + rect.x as usize * DEPTH_TEXEL_BYTES;
+        for texel in 0..rect.width as usize {
+            let offset = start + texel * DEPTH_TEXEL_BYTES;
+            let Some(bytes) = data.get(offset..offset + DEPTH_TEXEL_BYTES) else {
+                complete = false;
+                break 'rows;
+            };
+            let mut packed = [0u8; DEPTH_TEXEL_BYTES];
+            packed.copy_from_slice(bytes);
+            out.push(f32::from_ne_bytes(packed));
+        }
+    }
+    drop(data);
+    buf.unmap();
+    if complete { out } else { Vec::new() }
+}
+
+/// One depth per point, from a single full-image copy.
+///
+/// Missing or out-of-range points come back as the clear value `1`.
+#[cfg(test)]
+fn sample_depth_points(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    side: u32,
+    points: &[(u32, u32)],
+) -> Vec<f32> {
+    const DEPTH_TEXEL_BYTES: usize = 4;
+    let side_px = side as usize;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let row_bytes = (side_px * DEPTH_TEXEL_BYTES).div_ceil(align) * align;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("atlas point readback"),
+        size: (row_bytes * side_px) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("atlas point readback"),
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::DepthOnly,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: Some(side),
+            },
+        },
+        wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+    let slice = buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    if device.poll(wgpu::PollType::wait_indefinitely()).is_err()
+        || rx.recv().ok().and_then(Result::ok).is_none()
+    {
+        return vec![1.0; points.len()];
+    }
+    let Ok(data) = slice.get_mapped_range() else {
+        return vec![1.0; points.len()];
+    };
+    let depths = points
+        .iter()
+        .map(|(x, y)| {
+            let offset = *y as usize * row_bytes + *x as usize * DEPTH_TEXEL_BYTES;
+            let Some(bytes) = data.get(offset..offset + DEPTH_TEXEL_BYTES) else {
+                return 1.0;
+            };
+            let mut packed = [0u8; DEPTH_TEXEL_BYTES];
+            packed.copy_from_slice(bytes);
+            f32::from_ne_bytes(packed)
+        })
+        .collect();
+    drop(data);
+    buf.unmap();
+    depths
 }
 
 /// Row-major Depth32Float readback of one array layer. Empty when the map fails.

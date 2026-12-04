@@ -29,6 +29,9 @@ use crate::layout::FIRST_COLUMN;
 use crate::layout::FOURTH_COLUMN_WORD;
 use crate::layout::GROUP;
 use crate::layout::LAST_COLUMN;
+use crate::layout::LIGHT_ATLAS_SIZE_WORD;
+use crate::layout::LIGHT_ATLAS_U_WORD;
+use crate::layout::LIGHT_ATLAS_V_WORD;
 use crate::layout::LIGHT_POSITION_WORD;
 use crate::layout::LIGHT_RANGE_WORD;
 use crate::layout::LIGHT_SHADOW_LAYER_WORD;
@@ -175,10 +178,41 @@ pub fn spot_shadow<const STB: u32, const SSB: u32, const LIGHTS_B: u32>(
     let y = shadow_lane::<Y_LANE_U, LIGHTS_B>(light, lights, world_pos);
     let z = shadow_lane::<Z_LANE_U, LIGHTS_B>(light, lights, world_pos);
     let w = shadow_lane::<W_LANE_U, LIGHTS_B>(light, lights, world_pos);
-    let u = (x / w) * NDC_TO_UV_HALF + NDC_TO_UV_HALF;
-    let v = NDC_TO_UV_HALF - (y / w) * NDC_TO_UV_HALF;
-    let layer = light.word(lights, LIGHT_SHADOW_LAYER_WORD) as u32;
+    let mut u = (x / w) * NDC_TO_UV_HALF + NDC_TO_UV_HALF;
+    let mut v = NDC_TO_UV_HALF - (y / w) * NDC_TO_UV_HALF;
+    let tile = light.word(lights, LIGHT_ATLAS_SIZE_WORD);
+    let mut layer = light.word(lights, LIGHT_SHADOW_LAYER_WORD) as u32;
+    // A positive tile side means this light was packed into the budgeted
+    // atlas (layer 0 of the bound depth array). Zero keeps the legacy layer.
+    // `params.w` is then the stride to the next tile, not a layer index.
+    if tile > 0.0 {
+        let origin_u = light.word(lights, LIGHT_ATLAS_U_WORD);
+        let origin_v = light.word(lights, LIGHT_ATLAS_V_WORD);
+        let stride = light.word(lights, LIGHT_SHADOW_LAYER_WORD);
+        u = atlas_local(u, tile, stride);
+        v = atlas_local(v, tile, stride);
+        u = origin_u + u * tile;
+        v = origin_v + v * tile;
+        layer = 0;
+    }
     shadow_tex.sample_compare(shadow_sampler, u, v, layer, (z / w) - SHADOW_REF_BIAS)
+}
+
+/// Gutter width in texels. The packer's `ATLAS_GUTTER` must stay equal;
+/// `ornis-render` asserts that.
+pub const ATLAS_GUTTER_TEXELS: f32 = 2.0;
+
+/// Clamp a local tile coordinate onto the centre of the edge texel.
+///
+/// `stride - tile` is the gutter in UV. Half a texel is half that gutter
+/// divided by the gutter width, so the 2×2 comparison footprint stays
+/// inside this tile instead of reading the neighbour.
+#[inline(always)]
+fn atlas_local(local: f32, tile: f32, stride: f32) -> f32 {
+    let inset = (stride - tile) * (NDC_TO_UV_HALF / ATLAS_GUTTER_TEXELS) / tile;
+    let high = 1.0 - inset;
+    let raised = if local < inset { inset } else { local };
+    if raised > high { high } else { raised }
 }
 
 /// Lane `LANE` of `shadow_vp · (x, y, z, 1)` of the current light.
@@ -204,13 +238,22 @@ pub fn shadow_lane<const LANE: usize, const LIGHTS_B: u32>(
     c0 * world_pos.x + c1 * world_pos.y + c2 * world_pos.z + c3
 }
 
-/// Visibility in the point-light shadow cube.
+/// Visibility in the point-light shadow cube, or in its six atlas tiles.
 ///
 /// A cube face stores a linear depth along the major axis, so the reference
 /// depth is reconstructed from the light range rather than from a projection.
+/// A positive atlas tile side samples layer 0 of the 2D atlas instead: the
+/// six faces sit in one row starting at `(kind.y, kind.z)`, in the order
+/// +X −X +Y −Y +Z −Z. Those neighbours in the row are not neighbours on
+/// the cube, and the sample is clamped to the edge texel, so the shadow
+/// is not continuous across a cube edge. The seam is about one texel.
+/// That is short of the #161 acceptance line; the legacy cube sampler is
+/// the path that filters across the edge.
+// qual:allow(srp, max_parameters=6) reason: "the cube pool and the atlas are two bindings the same lookup chooses between"
 #[inline(always)]
-pub fn point_shadow<const SCB: u32, const SSB: u32, const LIGHTS_B: u32>(
+pub fn point_shadow<const SCB: u32, const STB: u32, const SSB: u32, const LIGHTS_B: u32>(
     shadow_cube_tex: &DepthCubeArray<GROUP, SCB>,
+    shadow_tex: &DepthTexture2dArray<GROUP, STB>,
     shadow_sampler: ComparisonSampler<GROUP, SSB>,
     light: &LightRef,
     lights: &Storage<u32, GROUP, LIGHTS_B, ReadOnly>,
@@ -221,6 +264,22 @@ pub fn point_shadow<const SCB: u32, const SSB: u32, const LIGHTS_B: u32>(
     let far = max_f32(light.word(lights, LIGHT_RANGE_WORD), 1.0);
     let denom = far - SHADOW_CUBE_NEAR;
     let reference = (far / denom) - (SHADOW_CUBE_NEAR * far) / (denom * major) - SHADOW_REF_BIAS;
+    let tile = light.word(lights, LIGHT_ATLAS_SIZE_WORD);
+    if tile > 0.0 {
+        let (face, u, v) = crate::cube_faces::face_st(to_frag);
+        let origin_u = light.word(lights, LIGHT_ATLAS_U_WORD);
+        let origin_v = light.word(lights, LIGHT_ATLAS_V_WORD);
+        let stride = light.word(lights, LIGHT_SHADOW_LAYER_WORD);
+        let u = atlas_local(u, tile, stride);
+        let v = atlas_local(v, tile, stride);
+        return shadow_tex.sample_compare(
+            shadow_sampler,
+            origin_u + face * stride + u * tile,
+            origin_v + v * tile,
+            0,
+            reference,
+        );
+    }
     let layer = light.word(lights, LIGHT_SHADOW_LAYER_WORD) as u32;
     shadow_cube_tex.sample_compare(shadow_sampler, to_frag, layer, reference)
 }

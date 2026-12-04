@@ -177,9 +177,9 @@ impl Renderer3D {
                     "lighting_sampler" => {
                         Some(wgpu::BindingResource::Sampler(&self.lighting_pass.sampler))
                     }
-                    "shadow_tex" => {
-                        Some(wgpu::BindingResource::TextureView(&self.shadow_array_view))
-                    }
+                    "shadow_tex" => Some(wgpu::BindingResource::TextureView(
+                        self.shadow_sample_view(),
+                    )),
                     "csm_tex" => Some(wgpu::BindingResource::TextureView(&self.csm_array_view)),
                     "shadow_sampler" => Some(wgpu::BindingResource::Sampler(&self.shadow_sampler)),
                     "shadow_cube_tex" => Some(wgpu::BindingResource::TextureView(

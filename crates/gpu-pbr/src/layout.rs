@@ -95,6 +95,12 @@ pub const GEOMETRY_PARAMS_WORD: u32 = 72;
 pub const LIGHT_STRIDE: u32 = 36;
 /// Offset of `Light::kind`.
 pub const LIGHT_KIND_WORD: u32 = 0;
+/// `kind.y`: atlas tile origin u, or 0 when the light uses a legacy layer.
+pub const LIGHT_ATLAS_U_WORD: u32 = 1;
+/// `kind.z`: atlas tile origin v.
+pub const LIGHT_ATLAS_V_WORD: u32 = 2;
+/// `kind.w`: atlas tile side in UV. `0` keeps the legacy layer or cube.
+pub const LIGHT_ATLAS_SIZE_WORD: u32 = 3;
 /// Offset of `Light::direction`.
 pub const LIGHT_DIRECTION_WORD: u32 = 4;
 /// Offset of `Light::position`.
@@ -107,7 +113,9 @@ pub const LIGHT_INTENSITY_WORD: u32 = LIGHT_COLOR_WORD + 3;
 pub const LIGHT_PARAMS_WORD: u32 = 16;
 /// Offset of `Light::params::x`, the light range.
 pub const LIGHT_RANGE_WORD: u32 = LIGHT_PARAMS_WORD;
-/// Offset of `Light::params::w`, the shadow atlas layer (`-1` for none).
+/// Offset of `Light::params::w`. Legacy layer or cube index, or, when
+/// `kind.w` is a packed tile, the face stride in atlas UV (gutter included).
+/// `-1` means the light has no shadow.
 pub const LIGHT_SHADOW_LAYER_WORD: u32 = LIGHT_PARAMS_WORD + 3;
 /// Offset of the shadow view-projection's first column.
 pub const LIGHT_SHADOW_VP_WORD: u32 = 20;

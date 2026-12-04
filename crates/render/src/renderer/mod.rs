@@ -42,6 +42,7 @@ mod mesh_cache;
 mod meshes;
 pub(crate) mod outline;
 mod post;
+mod shadow_atlas;
 mod shadows;
 #[cfg(test)]
 mod test_util;
@@ -568,6 +569,43 @@ pub struct Renderer3D {
     /// mirror NDC y — see [`point_cube_face_vp`] — so winding flips).
     shadow_cube_pipeline: wgpu::RenderPipeline,
     point_shadow_count: std::sync::atomic::AtomicU32,
+    /// Requested atlas mode. Applied by the next [`set_lights`](Self::set_lights),
+    /// which copies it into [`Self::atlas_latched`]. Off (the default)
+    /// leaves the legacy layer array and cube pool in charge.
+    atlas_enabled: std::sync::atomic::AtomicBool,
+    /// Atlas mode published by the last `set_lights`. Render and the
+    /// shadow binding follow this, not [`Self::atlas_enabled`], so a flag
+    /// change cannot sample the previous light records from the other texture.
+    atlas_latched: std::sync::atomic::AtomicBool,
+    /// Skip unchanged tiles. Off by default, so moving casters keep updating.
+    atlas_cache_enabled: std::sync::atomic::AtomicBool,
+    /// Whether the forward bind group currently samples the atlas.
+    atlas_bound: std::sync::atomic::AtomicBool,
+    /// Side of the atlas this device can hold, capped at 4096.
+    atlas_side: u32,
+    /// Sizes and stamps from the last atlas pass that actually ran.
+    /// `set_lights` plans against this and stores the result in
+    /// [`Self::atlas_pending`]; the pass commits it.
+    atlas_memory: std::sync::RwLock<shadow_atlas::AtlasMemory>,
+    /// Plan from the latest `set_lights`, waiting for the atlas pass.
+    /// Absent until that call, and taken when the pass commits it.
+    atlas_pending: std::sync::RwLock<Option<shadow_atlas::AtlasMemory>>,
+    /// Fill report of the last plan. Zero while the atlas is off.
+    atlas_stats: std::sync::RwLock<shadow_atlas::AtlasStats>,
+    /// Depth atlas, created on the first [`set_shadow_atlas`](Self::set_shadow_atlas)
+    /// that turns it on. Absent while the feature stays off.
+    atlas_images: std::sync::OnceLock<shadows::AtlasImages>,
+    /// Writes the clear depth into one tile. A pass clear would wipe the
+    /// whole atlas, so a cached tile could not survive the next frame.
+    atlas_clear_pipeline: wgpu::RenderPipeline,
+    /// Set after the atlas attachment has been cleared once. Later frames
+    /// reset only the tiles whose stamp changed.
+    atlas_initialized: std::sync::atomic::AtomicBool,
+    atlas_vp_buffers: Vec<wgpu::Buffer>,
+    atlas_draws: std::sync::RwLock<Vec<shadow_atlas::AtlasGpuDraw>>,
+    /// Mixed into each cached view-projection hash. Ignored while the
+    /// atlas cache is off, which is the default.
+    shadow_caster_stamp: std::sync::atomic::AtomicU64,
     /// Split-sum IBL textures. Default is 1×1 black with weight 0.
     ibl: crate::ibl::IblTargets,
     /// LUT + black-face bytes copied into [`Self::ibl`] on the first pass
@@ -773,7 +811,7 @@ impl Renderer3D {
             &read_lock(&self.per_object_buffer),
             &read_lock(&self.material_buffer),
             &self.lighting_buffer,
-            &self.shadow_array_view,
+            self.shadow_sample_view(),
             &self.shadow_sampler,
             &self.shadow_cube_array_view,
             &self.csm_array_view,
@@ -850,12 +888,25 @@ impl Renderer3D {
             * csm_size.width as u64
             * csm_size.height as u64
             * csm_size.depth_or_array_layers as u64;
+        let atlas = self.atlas_image_bytes();
         let history = if self.aa_passes.has_history() {
             2 * bpp(crate::renderer::aa::HISTORY_FORMAT) as u64 * w * h
         } else {
             0
         };
-        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm
+        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas
+    }
+
+    /// Bytes of the atlas depth image, or zero until the first enable.
+    fn atlas_image_bytes(&self) -> u64 {
+        let Some(images) = self.atlas_images.get() else {
+            return 0;
+        };
+        let size = images.maps.size();
+        crate::transient_pool::format_bytes_per_pixel(wgpu::TextureFormat::Depth32Float) as u64
+            * size.width as u64
+            * size.height as u64
+            * size.depth_or_array_layers as u64
     }
 
     /// Upload the camera uniform: view-projection, its inverse (computed here)

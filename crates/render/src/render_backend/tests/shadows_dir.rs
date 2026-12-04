@@ -96,7 +96,8 @@ fn shadowed_directional_darkens_occluded_receiver() {
     );
     backend.set_camera(&queue, &(proj * view).to_cols_array_2d(), [0.0, 3.0, 10.0]);
 
-    let mut render = |shadow: ShadowCast| -> Vec<u8> {
+    let mut render = |shadow: ShadowCast, atlas: bool| -> Vec<u8> {
+        backend.set_shadow_atlas(atlas);
         backend.set_lights(
             &queue,
             [0.05, 0.05, 0.08],
@@ -168,16 +169,34 @@ fn shadowed_directional_darkens_occluded_receiver() {
         pixels
     };
 
-    let on = render(ShadowCast::Enabled);
-    let off = render(ShadowCast::Disabled);
-    assert_eq!(on.len(), off.len());
-    let lum = |px: &[u8]| -> f64 {
+    for atlas in [false, true] {
+        let on = render(ShadowCast::Enabled, atlas);
+        let off = render(ShadowCast::Disabled, atlas);
+        assert_eq!(on.len(), off.len());
+        let shadowed = darker_than(&on, &off);
+        eprintln!("shadow probe atlas={atlas}: {shadowed:?}");
+        assert!(
+            shadowed.0 > 200,
+            "shadow had no visible effect (atlas={atlas}): {} pixels differ",
+            shadowed.0
+        );
+        assert!(
+            shadowed.1 + 0.5 < shadowed.2,
+            "shadowed frame is not darker (atlas={atlas}): on={:.2} off={:.2}",
+            shadowed.1,
+            shadowed.2
+        );
+    }
+}
+
+/// Changed-pixel count, mean luma with the shadow on, mean luma with it off.
+fn darker_than(on: &[u8], off: &[u8]) -> (usize, f64, f64) {
+    let mean = |px: &[u8]| {
         px.chunks_exact(4)
             .map(|c| (c[0] as f64 + c[1] as f64 + c[2] as f64) / 3.0)
             .sum::<f64>()
             / (px.len() / 4) as f64
     };
-    let (mean_on, mean_off) = (lum(&on), lum(&off));
     let mut diff_px = 0usize;
     for (a, b) in on.chunks_exact(4).zip(off.chunks_exact(4)) {
         let d = (a[0] as i16 - b[0] as i16).abs()
@@ -187,19 +206,7 @@ fn shadowed_directional_darkens_occluded_receiver() {
             diff_px += 1;
         }
     }
-    eprintln!("shadow probe: mean_on={mean_on:.2} mean_off={mean_off:.2} diff_px={diff_px}");
-    // The r=0.9 occluder covers a visible patch of the receiver:
-    // hundreds of pixels must change, and the frame must get darker.
-    assert!(
-        diff_px > 200,
-        "shadow had no visible effect: {diff_px} pixels differ"
-    );
-    // Mean margin calibrated on the true (small) blob: ~340 px
-    // swing against a 320×180 frame moves the mean by ≈ 0.9.
-    assert!(
-        mean_on + 0.5 < mean_off,
-        "shadowed frame is not darker: on={mean_on:.2} off={mean_off:.2}"
-    );
+    (diff_px, mean(on), mean(off))
 }
 
 /// Acne guard: a lone receiver (no occluder) must render (nearly)
@@ -286,7 +293,8 @@ fn shadowed_directional_without_occluder_has_no_acne() {
         100.0,
     );
     backend.set_camera(&queue, &(proj * view).to_cols_array_2d(), [0.0, 3.0, 10.0]);
-    let mut render = |shadow: ShadowCast| -> Vec<u8> {
+    let mut render = |shadow: ShadowCast, atlas: bool| -> Vec<u8> {
+        backend.set_shadow_atlas(atlas);
         backend.set_lights(
             &queue,
             [0.05, 0.05, 0.08],
@@ -357,20 +365,14 @@ fn shadowed_directional_without_occluder_has_no_acne() {
         readback.unmap();
         pixels
     };
-    let on = render(ShadowCast::Enabled);
-    let off = render(ShadowCast::Disabled);
-    let mut diff_px = 0usize;
-    for (a, b) in on.chunks_exact(4).zip(off.chunks_exact(4)) {
-        let d = (a[0] as i16 - b[0] as i16).abs()
-            + (a[1] as i16 - b[1] as i16).abs()
-            + (a[2] as i16 - b[2] as i16).abs();
-        if d > 12 {
-            diff_px += 1;
-        }
+    for atlas in [false, true] {
+        let on = render(ShadowCast::Enabled, atlas);
+        let off = render(ShadowCast::Disabled, atlas);
+        let diff_px = darker_than(&on, &off).0;
+        eprintln!("acne probe atlas={atlas}: diff_px={diff_px}");
+        assert!(
+            diff_px < 100,
+            "self-shadowing acne without occluder (atlas={atlas}): {diff_px} pixels differ"
+        );
     }
-    eprintln!("acne probe: diff_px={diff_px}");
-    assert!(
-        diff_px < 100,
-        "self-shadowing acne without occluder: {diff_px} pixels differ"
-    );
 }

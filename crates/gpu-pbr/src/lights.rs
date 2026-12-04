@@ -255,8 +255,9 @@ pub fn shaded_radiance<
         if is_point > LIGHT_SELECTOR_SPLIT {
             radiance = scale3(
                 radiance,
-                point_shadow::<SCB, SSB, LIGHTS_B>(
+                point_shadow::<SCB, STB, SSB, LIGHTS_B>(
                     shadow_cube_tex,
+                    shadow_tex,
                     shadow_sampler,
                     light,
                     lights,

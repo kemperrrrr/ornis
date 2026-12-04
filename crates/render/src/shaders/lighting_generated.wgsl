@@ -111,8 +111,21 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     var radiance_u002e_sroa_u002e_0_u002e_2_: f32;
     var radiance_u002e_sroa_u002e_12_u002e_2_: f32;
     var radiance_u002e_sroa_u002e_20_u002e_2_: f32;
-    var vis_u002e_sroa_u002e_0_u002e_0_: f32;
+    var layer_u002e_sroa_u002e_0_u002e_0_: u32;
+    var v_u002e_sroa_u002e_0_u002e_0_: f32;
+    var u_u002e_sroa_u002e_0_u002e_0_: f32;
+    var layer_u002e_sroa_u002e_0_u002e_0_1: u32;
+    var v_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var u_u002e_sroa_u002e_0_u002e_0_1: f32;
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;
+    var vis_u002e_sroa_u002e_0_u002e_0_: f32;
+    var tc_u002e_sroa_u002e_0_u002e_0_: f32;
+    var sc_u002e_sroa_u002e_0_u002e_0_: f32;
+    var face_u002e_sroa_u002e_0_u002e_0_: f32;
+    var tc_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var sc_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var face_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var _0_u002e_sroa_u002e_0_u002e_0_1: f32;
     var extinction_u002e_sroa_u002e_0_u002e_0_: f32;
     var extinction_u002e_sroa_u002e_5_u002e_0_: f32;
     var extinction_u002e_sroa_u002e_8_u002e_0_: f32;
@@ -611,254 +624,424 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
                     let _e1811 = storage_0_20_[(_e1104 + 31u)];
                     let _e1817 = storage_0_20_[(_e1104 + 35u)];
                     let _e1824 = ((((_e129 * bitcast<f32>(_e1799)) + (_e130 * bitcast<f32>(_e1805))) + (_e131 * bitcast<f32>(_e1811))) + bitcast<f32>(_e1817));
-                    let _e1837 = storage_0_20_[_e1688];
-                    let _e1846 = textureSampleCompareLevel(tex_0_10_, sampler_0_11_, vec2<f32>((((((((_e129 * bitcast<f32>(_e1709)) + (_e130 * bitcast<f32>(_e1715))) + (_e131 * bitcast<f32>(_e1721))) + bitcast<f32>(_e1727)) / _e1824) * 0.5f) + 0.5f), (0.5f - ((((((_e129 * bitcast<f32>(_e1739)) + (_e130 * bitcast<f32>(_e1745))) + (_e131 * bitcast<f32>(_e1751))) + bitcast<f32>(_e1757)) / _e1824) * 0.5f))), u32(bitcast<f32>(_e1837)), ((((((_e129 * bitcast<f32>(_e1769)) + (_e130 * bitcast<f32>(_e1775))) + (_e131 * bitcast<f32>(_e1781))) + bitcast<f32>(_e1787)) / _e1824) + -0.001f));
-                    radiance_u002e_sroa_u002e_0_u002e_1_ = (_e1682 * _e1846);
-                    radiance_u002e_sroa_u002e_12_u002e_1_ = (_e1684 * _e1846);
-                    radiance_u002e_sroa_u002e_20_u002e_1_ = (_e1686 * _e1846);
+                    let _e1829 = (((((((_e129 * bitcast<f32>(_e1709)) + (_e130 * bitcast<f32>(_e1715))) + (_e131 * bitcast<f32>(_e1721))) + bitcast<f32>(_e1727)) / _e1824) * 0.5f) + 0.5f);
+                    let _e1834 = (0.5f - ((((((_e129 * bitcast<f32>(_e1739)) + (_e130 * bitcast<f32>(_e1745))) + (_e131 * bitcast<f32>(_e1751))) + bitcast<f32>(_e1757)) / _e1824) * 0.5f));
+                    let _e1839 = storage_0_20_[(_e1104 | 3u)];
+                    let _e1840 = bitcast<f32>(_e1839);
+                    let _e1843 = storage_0_20_[_e1688];
+                    if (_e1840 > 0f) {
+                        let _e1852 = storage_0_20_[(_e1104 | 1u)];
+                        let _e1858 = storage_0_20_[(_e1104 | 2u)];
+                        let _e1862 = storage_0_20_[_e1688];
+                        let _e1867 = (((bitcast<f32>(_e1862) - _e1840) * 0.25f) / _e1840);
+                        let _e1869 = (1f - _e1867);
+                        let _e1871 = select(_e1829, _e1867, (_e1829 < _e1867));
+                        let _e1875 = select(_e1834, _e1867, (_e1834 < _e1867));
+                        layer_u002e_sroa_u002e_0_u002e_0_ = 0u;
+                        v_u002e_sroa_u002e_0_u002e_0_ = ((select(_e1875, _e1869, (_e1875 > _e1869)) * _e1840) + bitcast<f32>(_e1858));
+                        u_u002e_sroa_u002e_0_u002e_0_ = ((select(_e1871, _e1869, (_e1871 > _e1869)) * _e1840) + bitcast<f32>(_e1852));
+                    } else {
+                        layer_u002e_sroa_u002e_0_u002e_0_ = u32(bitcast<f32>(_e1843));
+                        v_u002e_sroa_u002e_0_u002e_0_ = _e1834;
+                        u_u002e_sroa_u002e_0_u002e_0_ = _e1829;
+                    }
+                    let _e1890 = layer_u002e_sroa_u002e_0_u002e_0_;
+                    let _e1892 = v_u002e_sroa_u002e_0_u002e_0_;
+                    let _e1894 = u_u002e_sroa_u002e_0_u002e_0_;
+                    let _e1901 = textureSampleCompareLevel(tex_0_10_, sampler_0_11_, vec2<f32>(_e1894, _e1892), _e1890, ((((((_e129 * bitcast<f32>(_e1769)) + (_e130 * bitcast<f32>(_e1775))) + (_e131 * bitcast<f32>(_e1781))) + bitcast<f32>(_e1787)) / _e1824) + -0.001f));
+                    radiance_u002e_sroa_u002e_0_u002e_1_ = (_e1682 * _e1901);
+                    radiance_u002e_sroa_u002e_12_u002e_1_ = (_e1684 * _e1901);
+                    radiance_u002e_sroa_u002e_20_u002e_1_ = (_e1686 * _e1901);
                 }
-                let _e1854 = radiance_u002e_sroa_u002e_0_u002e_1_;
-                let _e1856 = radiance_u002e_sroa_u002e_12_u002e_1_;
-                let _e1858 = radiance_u002e_sroa_u002e_20_u002e_1_;
+                let _e1909 = radiance_u002e_sroa_u002e_0_u002e_1_;
+                let _e1911 = radiance_u002e_sroa_u002e_12_u002e_1_;
+                let _e1913 = radiance_u002e_sroa_u002e_20_u002e_1_;
                 if (_e1266 > 0.5f) {
-                    let _e1863 = storage_0_20_[_e1110];
-                    let _e1866 = storage_0_20_[_e1115];
-                    let _e1869 = storage_0_20_[_e1120];
-                    let _e1871 = (_e129 - bitcast<f32>(_e1863));
-                    let _e1873 = (_e130 - bitcast<f32>(_e1866));
-                    let _e1875 = (_e131 - bitcast<f32>(_e1869));
-                    let _e1876 = abs(_e1871);
-                    let _e1877 = abs(_e1873);
-                    let _e1879 = select(_e1876, _e1877, (_e1877 > _e1876));
-                    let _e1880 = abs(_e1875);
-                    let _e1885 = storage_0_20_[_e1138];
-                    let _e1891 = select(bitcast<f32>(_e1885), 1f, (bitcast<f32>(_e1885) < 1f));
-                    let _e1893 = (_e1891 + -0.1f);
-                    let _e1904 = storage_0_20_[_e1688];
-                    let _e1910 = textureSampleCompareLevel(tex_0_12_, sampler_0_11_, vec3<f32>(_e1871, _e1873, _e1875), u32(bitcast<f32>(_e1904)), (((_e1891 / _e1893) - ((_e1891 * 0.1f) / (select(_e1879, _e1880, (_e1880 > _e1879)) * _e1893))) + -0.001f));
-                    radiance_u002e_sroa_u002e_0_u002e_2_ = (_e1854 * _e1910);
-                    radiance_u002e_sroa_u002e_12_u002e_2_ = (_e1856 * _e1910);
-                    radiance_u002e_sroa_u002e_20_u002e_2_ = (_e1858 * _e1910);
+                    let _e1918 = storage_0_20_[_e1110];
+                    let _e1921 = storage_0_20_[_e1115];
+                    let _e1924 = storage_0_20_[_e1120];
+                    let _e1926 = (_e129 - bitcast<f32>(_e1918));
+                    let _e1928 = (_e130 - bitcast<f32>(_e1921));
+                    let _e1930 = (_e131 - bitcast<f32>(_e1924));
+                    let _e1931 = abs(_e1926);
+                    let _e1932 = abs(_e1928);
+                    let _e1934 = select(_e1931, _e1932, (_e1932 > _e1931));
+                    let _e1935 = abs(_e1930);
+                    let _e1940 = storage_0_20_[_e1138];
+                    let _e1946 = select(bitcast<f32>(_e1940), 1f, (bitcast<f32>(_e1940) < 1f));
+                    let _e1948 = (_e1946 + -0.1f);
+                    let _e1956 = (((_e1946 / _e1948) - ((_e1946 * 0.1f) / (select(_e1934, _e1935, (_e1935 > _e1934)) * _e1948))) + -0.001f);
+                    let _e1961 = storage_0_20_[(_e1104 | 3u)];
+                    let _e1962 = bitcast<f32>(_e1961);
+                    if (_e1962 > 0f) {
+                        let _e1965 = abs(_e1926);
+                        let _e1966 = abs(_e1928);
+                        let _e1967 = abs(_e1930);
+                        let _e1969 = select(_e1966, _e1967, (_e1967 > _e1966));
+                        let _e1971 = select(_e1965, _e1969, (_e1969 > _e1965));
+                        let _e1972 = -(_e1930);
+                        let _e1973 = -(_e1928);
+                        if ((_e1965 >= _e1966) & (_e1965 >= _e1967)) {
+                            if (_e1926 < 0f) {
+                                tc_u002e_sroa_u002e_0_u002e_0_ = _e1973;
+                                sc_u002e_sroa_u002e_0_u002e_0_ = _e1930;
+                                face_u002e_sroa_u002e_0_u002e_0_ = 1f;
+                            } else {
+                                tc_u002e_sroa_u002e_0_u002e_0_ = _e1973;
+                                sc_u002e_sroa_u002e_0_u002e_0_ = _e1972;
+                                face_u002e_sroa_u002e_0_u002e_0_ = 0f;
+                            }
+                        } else {
+                            if !((_e1966 >= _e1967)) {
+                                if (_e1930 < 0f) {
+                                    tc_u002e_sroa_u002e_0_u002e_0_ = _e1973;
+                                    sc_u002e_sroa_u002e_0_u002e_0_ = -(_e1926);
+                                    face_u002e_sroa_u002e_0_u002e_0_ = 5f;
+                                } else {
+                                    tc_u002e_sroa_u002e_0_u002e_0_ = _e1973;
+                                    sc_u002e_sroa_u002e_0_u002e_0_ = _e1926;
+                                    face_u002e_sroa_u002e_0_u002e_0_ = 4f;
+                                }
+                            } else {
+                                if (_e1928 < 0f) {
+                                    tc_u002e_sroa_u002e_0_u002e_0_ = _e1972;
+                                    sc_u002e_sroa_u002e_0_u002e_0_ = _e1926;
+                                    face_u002e_sroa_u002e_0_u002e_0_ = 3f;
+                                } else {
+                                    tc_u002e_sroa_u002e_0_u002e_0_ = _e1930;
+                                    sc_u002e_sroa_u002e_0_u002e_0_ = _e1926;
+                                    face_u002e_sroa_u002e_0_u002e_0_ = 2f;
+                                }
+                            }
+                        }
+                        let _e2011 = tc_u002e_sroa_u002e_0_u002e_0_;
+                        let _e2013 = sc_u002e_sroa_u002e_0_u002e_0_;
+                        let _e2015 = face_u002e_sroa_u002e_0_u002e_0_;
+                        let _e2020 = (((_e2013 / _e1971) * 0.5f) + 0.5f);
+                        let _e2025 = (((_e2011 / _e1971) * 0.5f) + 0.5f);
+                        let _e2030 = storage_0_20_[(_e1104 | 1u)];
+                        let _e2036 = storage_0_20_[(_e1104 | 2u)];
+                        let _e2040 = storage_0_20_[_e1688];
+                        let _e2041 = bitcast<f32>(_e2040);
+                        let _e2045 = (((_e2041 - _e1962) * 0.25f) / _e1962);
+                        let _e2047 = (1f - _e2045);
+                        let _e2049 = select(_e2020, _e2045, (_e2020 < _e2045));
+                        let _e2053 = select(_e2025, _e2045, (_e2025 < _e2045));
+                        let _e2066 = textureSampleCompareLevel(tex_0_10_, sampler_0_11_, vec2<f32>((((_e2015 * _e2041) + bitcast<f32>(_e2030)) + (select(_e2049, _e2047, (_e2049 > _e2047)) * _e1962)), ((select(_e2053, _e2047, (_e2053 > _e2047)) * _e1962) + bitcast<f32>(_e2036))), 0u, _e1956);
+                        _0_u002e_sroa_u002e_0_u002e_0_ = _e2066;
+                    } else {
+                        let _e2070 = storage_0_20_[_e1688];
+                        let _e2076 = textureSampleCompareLevel(tex_0_12_, sampler_0_11_, vec3<f32>(_e1926, _e1928, _e1930), u32(bitcast<f32>(_e2070)), _e1956);
+                        _0_u002e_sroa_u002e_0_u002e_0_ = _e2076;
+                    }
+                    let _e2079 = _0_u002e_sroa_u002e_0_u002e_0_;
+                    radiance_u002e_sroa_u002e_0_u002e_2_ = (_e1909 * _e2079);
+                    radiance_u002e_sroa_u002e_12_u002e_2_ = (_e1911 * _e2079);
+                    radiance_u002e_sroa_u002e_20_u002e_2_ = (_e1913 * _e2079);
                 } else {
-                    radiance_u002e_sroa_u002e_0_u002e_2_ = _e1854;
-                    radiance_u002e_sroa_u002e_12_u002e_2_ = _e1856;
-                    radiance_u002e_sroa_u002e_20_u002e_2_ = _e1858;
+                    radiance_u002e_sroa_u002e_0_u002e_2_ = _e1909;
+                    radiance_u002e_sroa_u002e_12_u002e_2_ = _e1911;
+                    radiance_u002e_sroa_u002e_20_u002e_2_ = _e1913;
                 }
             }
-            let _e1921 = radiance_u002e_sroa_u002e_0_u002e_2_;
-            let _e1923 = radiance_u002e_sroa_u002e_12_u002e_2_;
-            let _e1925 = radiance_u002e_sroa_u002e_20_u002e_2_;
+            let _e2090 = radiance_u002e_sroa_u002e_0_u002e_2_;
+            let _e2092 = radiance_u002e_sroa_u002e_12_u002e_2_;
+            let _e2094 = radiance_u002e_sroa_u002e_20_u002e_2_;
             if (_e869 == 6u) {
-                let _e1928 = storage_0_20_[_e1104];
-                let _e1929 = bitcast<f32>(_e1928);
-                let _e1932 = storage_0_20_[_e1138];
-                let _e1936 = storage_0_20_[_e1688];
-                let _e1941 = select(1f, 0f, (_e1929 < 0.5f));
-                if (((1f - _e1941) * select(1f, 0f, (bitcast<f32>(_e1932) < 0.5f))) > 0.5f) {
-                    let _e1958 = uniform_struct_0_1_.f6_.f1_.x;
-                    let _e1963 = uniform_struct_0_1_.f6_.f1_.y;
-                    let _e1968 = uniform_struct_0_1_.f6_.f1_.z;
-                    let _e1971 = dot(vec3<f32>((_e129 - _e170), (_e130 - _e174), (_e131 - _e178)), vec3<f32>(_e1958, _e1963, _e1968));
-                    let _e1976 = uniform_struct_0_1_.f6_.f2_.x;
-                    let _e1981 = uniform_struct_0_1_.f6_.f2_.y;
-                    let _e1986 = uniform_struct_0_1_.f6_.f2_.z;
-                    let _e1991 = uniform_struct_0_1_.f6_.f2_.w;
-                    let _e1995 = uniform_struct_0_1_.f6_.f3_;
-                    let _e1999 = select(1f, 0f, (_e1971 < _e1981));
-                    let _e2003 = select(1f, 0f, (_e1971 < _e1986));
-                    let _e2007 = select(1f, 0f, (_e1971 < _e1991));
-                    let _e2010 = u32(((_e1999 + _e2003) + _e2007));
-                    let _e2013 = mix(mix(mix(_e1981, _e1986, _e1999), _e1991, _e2003), _e1995, _e2007);
-                    let _e2023 = uniform_struct_0_1_.f6_.f0_[_e2010].f0_.x;
-                    let _e2030 = uniform_struct_0_1_.f6_.f0_[_e2010].f1_.x;
-                    let _e2037 = uniform_struct_0_1_.f6_.f0_[_e2010].f2_.x;
-                    let _e2044 = uniform_struct_0_1_.f6_.f0_[_e2010].f3_.x;
-                    let _e2057 = uniform_struct_0_1_.f6_.f0_[_e2010].f0_.y;
-                    let _e2064 = uniform_struct_0_1_.f6_.f0_[_e2010].f1_.y;
-                    let _e2071 = uniform_struct_0_1_.f6_.f0_[_e2010].f2_.y;
-                    let _e2078 = uniform_struct_0_1_.f6_.f0_[_e2010].f3_.y;
-                    let _e2091 = uniform_struct_0_1_.f6_.f0_[_e2010].f0_.z;
-                    let _e2098 = uniform_struct_0_1_.f6_.f0_[_e2010].f1_.z;
-                    let _e2105 = uniform_struct_0_1_.f6_.f0_[_e2010].f2_.z;
-                    let _e2112 = uniform_struct_0_1_.f6_.f0_[_e2010].f3_.z;
-                    let _e2125 = uniform_struct_0_1_.f6_.f0_[_e2010].f0_.w;
-                    let _e2132 = uniform_struct_0_1_.f6_.f0_[_e2010].f1_.w;
-                    let _e2139 = uniform_struct_0_1_.f6_.f0_[_e2010].f2_.w;
-                    let _e2146 = uniform_struct_0_1_.f6_.f0_[_e2010].f3_.w;
-                    let _e2152 = (_e2146 + (((_e129 * _e2125) + (_e130 * _e2132)) + (_e131 * _e2139)));
-                    let _e2169 = textureSampleCompareLevel(tex_0_18_, sampler_0_11_, vec2<f32>(((((_e2044 + (((_e129 * _e2023) + (_e130 * _e2030)) + (_e131 * _e2037))) / _e2152) * 0.5f) + 0.5f), (0.5f - (((_e2078 + (((_e129 * _e2057) + (_e130 * _e2064)) + (_e131 * _e2071))) / _e2152) * 0.5f))), _e2010, (((_e2112 + (((_e129 * _e2091) + (_e130 * _e2098)) + (_e131 * _e2105))) / _e2152) + -0.001f));
-                    if (_e2010 < 3u) {
-                        let _e2174 = ((_e2013 - mix(mix(mix(_e1976, _e1981, _e1999), _e1986, _e2003), _e1991, _e2007)) * 0.08f);
-                        let _e2180 = ((_e2013 - _e1971) / select(_e2174, 0.000001f, (_e2174 < 0.000001f)));
-                        let _e2184 = select(_e2180, 0f, (_e2180 < 0f));
-                        let _e2190 = (_e2010 + 1u);
-                        let _e2197 = uniform_struct_0_1_.f6_.f0_[_e2190].f0_.x;
-                        let _e2204 = uniform_struct_0_1_.f6_.f0_[_e2190].f1_.x;
-                        let _e2211 = uniform_struct_0_1_.f6_.f0_[_e2190].f2_.x;
-                        let _e2218 = uniform_struct_0_1_.f6_.f0_[_e2190].f3_.x;
-                        let _e2231 = uniform_struct_0_1_.f6_.f0_[_e2190].f0_.y;
-                        let _e2238 = uniform_struct_0_1_.f6_.f0_[_e2190].f1_.y;
-                        let _e2245 = uniform_struct_0_1_.f6_.f0_[_e2190].f2_.y;
-                        let _e2252 = uniform_struct_0_1_.f6_.f0_[_e2190].f3_.y;
-                        let _e2265 = uniform_struct_0_1_.f6_.f0_[_e2190].f0_.z;
-                        let _e2272 = uniform_struct_0_1_.f6_.f0_[_e2190].f1_.z;
-                        let _e2279 = uniform_struct_0_1_.f6_.f0_[_e2190].f2_.z;
-                        let _e2286 = uniform_struct_0_1_.f6_.f0_[_e2190].f3_.z;
-                        let _e2299 = uniform_struct_0_1_.f6_.f0_[_e2190].f0_.w;
-                        let _e2306 = uniform_struct_0_1_.f6_.f0_[_e2190].f1_.w;
-                        let _e2313 = uniform_struct_0_1_.f6_.f0_[_e2190].f2_.w;
-                        let _e2320 = uniform_struct_0_1_.f6_.f0_[_e2190].f3_.w;
-                        let _e2326 = (_e2320 + (((_e129 * _e2299) + (_e130 * _e2306)) + (_e131 * _e2313)));
-                        let _e2343 = textureSampleCompareLevel(tex_0_18_, sampler_0_11_, vec2<f32>(((((_e2218 + (((_e129 * _e2197) + (_e130 * _e2204)) + (_e131 * _e2211))) / _e2326) * 0.5f) + 0.5f), (0.5f - (((_e2252 + (((_e129 * _e2231) + (_e130 * _e2238)) + (_e131 * _e2245))) / _e2326) * 0.5f))), _e2190, (((_e2286 + (((_e129 * _e2265) + (_e130 * _e2272)) + (_e131 * _e2279))) / _e2326) + -0.001f));
-                        _0_u002e_sroa_u002e_0_u002e_0_ = mix(_e2343, _e2169, select(_e2184, 1f, (_e2184 > 1f)));
+                let _e2097 = storage_0_20_[_e1104];
+                let _e2098 = bitcast<f32>(_e2097);
+                let _e2101 = storage_0_20_[_e1138];
+                let _e2105 = storage_0_20_[_e1688];
+                let _e2110 = select(1f, 0f, (_e2098 < 0.5f));
+                if (((1f - _e2110) * select(1f, 0f, (bitcast<f32>(_e2101) < 0.5f))) > 0.5f) {
+                    let _e2127 = uniform_struct_0_1_.f6_.f1_.x;
+                    let _e2132 = uniform_struct_0_1_.f6_.f1_.y;
+                    let _e2137 = uniform_struct_0_1_.f6_.f1_.z;
+                    let _e2140 = dot(vec3<f32>((_e129 - _e170), (_e130 - _e174), (_e131 - _e178)), vec3<f32>(_e2127, _e2132, _e2137));
+                    let _e2145 = uniform_struct_0_1_.f6_.f2_.x;
+                    let _e2150 = uniform_struct_0_1_.f6_.f2_.y;
+                    let _e2155 = uniform_struct_0_1_.f6_.f2_.z;
+                    let _e2160 = uniform_struct_0_1_.f6_.f2_.w;
+                    let _e2164 = uniform_struct_0_1_.f6_.f3_;
+                    let _e2168 = select(1f, 0f, (_e2140 < _e2150));
+                    let _e2172 = select(1f, 0f, (_e2140 < _e2155));
+                    let _e2176 = select(1f, 0f, (_e2140 < _e2160));
+                    let _e2179 = u32(((_e2168 + _e2172) + _e2176));
+                    let _e2182 = mix(mix(mix(_e2150, _e2155, _e2168), _e2160, _e2172), _e2164, _e2176);
+                    let _e2192 = uniform_struct_0_1_.f6_.f0_[_e2179].f0_.x;
+                    let _e2199 = uniform_struct_0_1_.f6_.f0_[_e2179].f1_.x;
+                    let _e2206 = uniform_struct_0_1_.f6_.f0_[_e2179].f2_.x;
+                    let _e2213 = uniform_struct_0_1_.f6_.f0_[_e2179].f3_.x;
+                    let _e2226 = uniform_struct_0_1_.f6_.f0_[_e2179].f0_.y;
+                    let _e2233 = uniform_struct_0_1_.f6_.f0_[_e2179].f1_.y;
+                    let _e2240 = uniform_struct_0_1_.f6_.f0_[_e2179].f2_.y;
+                    let _e2247 = uniform_struct_0_1_.f6_.f0_[_e2179].f3_.y;
+                    let _e2260 = uniform_struct_0_1_.f6_.f0_[_e2179].f0_.z;
+                    let _e2267 = uniform_struct_0_1_.f6_.f0_[_e2179].f1_.z;
+                    let _e2274 = uniform_struct_0_1_.f6_.f0_[_e2179].f2_.z;
+                    let _e2281 = uniform_struct_0_1_.f6_.f0_[_e2179].f3_.z;
+                    let _e2294 = uniform_struct_0_1_.f6_.f0_[_e2179].f0_.w;
+                    let _e2301 = uniform_struct_0_1_.f6_.f0_[_e2179].f1_.w;
+                    let _e2308 = uniform_struct_0_1_.f6_.f0_[_e2179].f2_.w;
+                    let _e2315 = uniform_struct_0_1_.f6_.f0_[_e2179].f3_.w;
+                    let _e2321 = (_e2315 + (((_e129 * _e2294) + (_e130 * _e2301)) + (_e131 * _e2308)));
+                    let _e2338 = textureSampleCompareLevel(tex_0_18_, sampler_0_11_, vec2<f32>(((((_e2213 + (((_e129 * _e2192) + (_e130 * _e2199)) + (_e131 * _e2206))) / _e2321) * 0.5f) + 0.5f), (0.5f - (((_e2247 + (((_e129 * _e2226) + (_e130 * _e2233)) + (_e131 * _e2240))) / _e2321) * 0.5f))), _e2179, (((_e2281 + (((_e129 * _e2260) + (_e130 * _e2267)) + (_e131 * _e2274))) / _e2321) + -0.001f));
+                    if (_e2179 < 3u) {
+                        let _e2343 = ((_e2182 - mix(mix(mix(_e2145, _e2150, _e2168), _e2155, _e2172), _e2160, _e2176)) * 0.08f);
+                        let _e2349 = ((_e2182 - _e2140) / select(_e2343, 0.000001f, (_e2343 < 0.000001f)));
+                        let _e2353 = select(_e2349, 0f, (_e2349 < 0f));
+                        let _e2359 = (_e2179 + 1u);
+                        let _e2366 = uniform_struct_0_1_.f6_.f0_[_e2359].f0_.x;
+                        let _e2373 = uniform_struct_0_1_.f6_.f0_[_e2359].f1_.x;
+                        let _e2380 = uniform_struct_0_1_.f6_.f0_[_e2359].f2_.x;
+                        let _e2387 = uniform_struct_0_1_.f6_.f0_[_e2359].f3_.x;
+                        let _e2400 = uniform_struct_0_1_.f6_.f0_[_e2359].f0_.y;
+                        let _e2407 = uniform_struct_0_1_.f6_.f0_[_e2359].f1_.y;
+                        let _e2414 = uniform_struct_0_1_.f6_.f0_[_e2359].f2_.y;
+                        let _e2421 = uniform_struct_0_1_.f6_.f0_[_e2359].f3_.y;
+                        let _e2434 = uniform_struct_0_1_.f6_.f0_[_e2359].f0_.z;
+                        let _e2441 = uniform_struct_0_1_.f6_.f0_[_e2359].f1_.z;
+                        let _e2448 = uniform_struct_0_1_.f6_.f0_[_e2359].f2_.z;
+                        let _e2455 = uniform_struct_0_1_.f6_.f0_[_e2359].f3_.z;
+                        let _e2468 = uniform_struct_0_1_.f6_.f0_[_e2359].f0_.w;
+                        let _e2475 = uniform_struct_0_1_.f6_.f0_[_e2359].f1_.w;
+                        let _e2482 = uniform_struct_0_1_.f6_.f0_[_e2359].f2_.w;
+                        let _e2489 = uniform_struct_0_1_.f6_.f0_[_e2359].f3_.w;
+                        let _e2495 = (_e2489 + (((_e129 * _e2468) + (_e130 * _e2475)) + (_e131 * _e2482)));
+                        let _e2512 = textureSampleCompareLevel(tex_0_18_, sampler_0_11_, vec2<f32>(((((_e2387 + (((_e129 * _e2366) + (_e130 * _e2373)) + (_e131 * _e2380))) / _e2495) * 0.5f) + 0.5f), (0.5f - (((_e2421 + (((_e129 * _e2400) + (_e130 * _e2407)) + (_e131 * _e2414))) / _e2495) * 0.5f))), _e2359, (((_e2455 + (((_e129 * _e2434) + (_e130 * _e2441)) + (_e131 * _e2448))) / _e2495) + -0.001f));
+                        _0_u002e_sroa_u002e_0_u002e_0_1 = mix(_e2512, _e2338, select(_e2353, 1f, (_e2353 > 1f)));
                     } else {
-                        _0_u002e_sroa_u002e_0_u002e_0_ = _e2169;
+                        _0_u002e_sroa_u002e_0_u002e_0_1 = _e2338;
                     }
                 } else {
-                    if (bitcast<f32>(_e1936) < 0f) {
-                        _0_u002e_sroa_u002e_0_u002e_0_ = 1f;
+                    if (bitcast<f32>(_e2105) < 0f) {
+                        _0_u002e_sroa_u002e_0_u002e_0_1 = 1f;
                     } else {
-                        if ((_e1929 < 1.5f) & (_e1941 > 0.5f)) {
-                            let _e2357 = storage_0_20_[_e1110];
-                            let _e2360 = storage_0_20_[_e1115];
-                            let _e2363 = storage_0_20_[_e1120];
-                            let _e2365 = (_e129 - bitcast<f32>(_e2357));
-                            let _e2367 = (_e130 - bitcast<f32>(_e2360));
-                            let _e2369 = (_e131 - bitcast<f32>(_e2363));
-                            let _e2370 = abs(_e2365);
-                            let _e2371 = abs(_e2367);
-                            let _e2373 = select(_e2370, _e2371, (_e2371 > _e2370));
-                            let _e2374 = abs(_e2369);
-                            let _e2379 = storage_0_20_[_e1138];
-                            let _e2385 = select(bitcast<f32>(_e2379), 1f, (bitcast<f32>(_e2379) < 1f));
-                            let _e2387 = (_e2385 + -0.1f);
-                            let _e2398 = storage_0_20_[_e1688];
-                            let _e2404 = textureSampleCompareLevel(tex_0_12_, sampler_0_11_, vec3<f32>(_e2365, _e2367, _e2369), u32(bitcast<f32>(_e2398)), (((_e2385 / _e2387) - ((_e2385 * 0.1f) / (select(_e2373, _e2374, (_e2374 > _e2373)) * _e2387))) + -0.001f));
-                            _0_u002e_sroa_u002e_0_u002e_0_ = _e2404;
+                        if ((_e2098 < 1.5f) & (_e2110 > 0.5f)) {
+                            let _e2526 = storage_0_20_[_e1110];
+                            let _e2529 = storage_0_20_[_e1115];
+                            let _e2532 = storage_0_20_[_e1120];
+                            let _e2534 = (_e129 - bitcast<f32>(_e2526));
+                            let _e2536 = (_e130 - bitcast<f32>(_e2529));
+                            let _e2538 = (_e131 - bitcast<f32>(_e2532));
+                            let _e2539 = abs(_e2534);
+                            let _e2540 = abs(_e2536);
+                            let _e2542 = select(_e2539, _e2540, (_e2540 > _e2539));
+                            let _e2543 = abs(_e2538);
+                            let _e2548 = storage_0_20_[_e1138];
+                            let _e2554 = select(bitcast<f32>(_e2548), 1f, (bitcast<f32>(_e2548) < 1f));
+                            let _e2556 = (_e2554 + -0.1f);
+                            let _e2564 = (((_e2554 / _e2556) - ((_e2554 * 0.1f) / (select(_e2542, _e2543, (_e2543 > _e2542)) * _e2556))) + -0.001f);
+                            let _e2569 = storage_0_20_[(_e1104 | 3u)];
+                            let _e2570 = bitcast<f32>(_e2569);
+                            if (_e2570 > 0f) {
+                                let _e2573 = abs(_e2534);
+                                let _e2574 = abs(_e2536);
+                                let _e2575 = abs(_e2538);
+                                let _e2577 = select(_e2574, _e2575, (_e2575 > _e2574));
+                                let _e2579 = select(_e2573, _e2577, (_e2577 > _e2573));
+                                let _e2580 = -(_e2538);
+                                let _e2581 = -(_e2536);
+                                if ((_e2573 >= _e2574) & (_e2573 >= _e2575)) {
+                                    if (_e2534 < 0f) {
+                                        tc_u002e_sroa_u002e_0_u002e_0_1 = _e2581;
+                                        sc_u002e_sroa_u002e_0_u002e_0_1 = _e2538;
+                                        face_u002e_sroa_u002e_0_u002e_0_1 = 1f;
+                                    } else {
+                                        tc_u002e_sroa_u002e_0_u002e_0_1 = _e2581;
+                                        sc_u002e_sroa_u002e_0_u002e_0_1 = _e2580;
+                                        face_u002e_sroa_u002e_0_u002e_0_1 = 0f;
+                                    }
+                                } else {
+                                    if !((_e2574 >= _e2575)) {
+                                        if (_e2538 < 0f) {
+                                            tc_u002e_sroa_u002e_0_u002e_0_1 = _e2581;
+                                            sc_u002e_sroa_u002e_0_u002e_0_1 = -(_e2534);
+                                            face_u002e_sroa_u002e_0_u002e_0_1 = 5f;
+                                        } else {
+                                            tc_u002e_sroa_u002e_0_u002e_0_1 = _e2581;
+                                            sc_u002e_sroa_u002e_0_u002e_0_1 = _e2534;
+                                            face_u002e_sroa_u002e_0_u002e_0_1 = 4f;
+                                        }
+                                    } else {
+                                        if (_e2536 < 0f) {
+                                            tc_u002e_sroa_u002e_0_u002e_0_1 = _e2580;
+                                            sc_u002e_sroa_u002e_0_u002e_0_1 = _e2534;
+                                            face_u002e_sroa_u002e_0_u002e_0_1 = 3f;
+                                        } else {
+                                            tc_u002e_sroa_u002e_0_u002e_0_1 = _e2538;
+                                            sc_u002e_sroa_u002e_0_u002e_0_1 = _e2534;
+                                            face_u002e_sroa_u002e_0_u002e_0_1 = 2f;
+                                        }
+                                    }
+                                }
+                                let _e2619 = tc_u002e_sroa_u002e_0_u002e_0_1;
+                                let _e2621 = sc_u002e_sroa_u002e_0_u002e_0_1;
+                                let _e2623 = face_u002e_sroa_u002e_0_u002e_0_1;
+                                let _e2628 = (((_e2621 / _e2579) * 0.5f) + 0.5f);
+                                let _e2633 = (((_e2619 / _e2579) * 0.5f) + 0.5f);
+                                let _e2638 = storage_0_20_[(_e1104 | 1u)];
+                                let _e2644 = storage_0_20_[(_e1104 | 2u)];
+                                let _e2648 = storage_0_20_[_e1688];
+                                let _e2649 = bitcast<f32>(_e2648);
+                                let _e2653 = (((_e2649 - _e2570) * 0.25f) / _e2570);
+                                let _e2655 = (1f - _e2653);
+                                let _e2657 = select(_e2628, _e2653, (_e2628 < _e2653));
+                                let _e2661 = select(_e2633, _e2653, (_e2633 < _e2653));
+                                let _e2674 = textureSampleCompareLevel(tex_0_10_, sampler_0_11_, vec2<f32>((((_e2623 * _e2649) + bitcast<f32>(_e2638)) + (select(_e2657, _e2655, (_e2657 > _e2655)) * _e2570)), ((select(_e2661, _e2655, (_e2661 > _e2655)) * _e2570) + bitcast<f32>(_e2644))), 0u, _e2564);
+                                _0_u002e_sroa_u002e_0_u002e_0_1 = _e2674;
+                            } else {
+                                let _e2678 = storage_0_20_[_e1688];
+                                let _e2684 = textureSampleCompareLevel(tex_0_12_, sampler_0_11_, vec3<f32>(_e2534, _e2536, _e2538), u32(bitcast<f32>(_e2678)), _e2564);
+                                _0_u002e_sroa_u002e_0_u002e_0_1 = _e2684;
+                            }
                         } else {
-                            let _e2410 = storage_0_20_[(_e1104 + 20u)];
-                            let _e2416 = storage_0_20_[(_e1104 + 24u)];
-                            let _e2422 = storage_0_20_[(_e1104 + 28u)];
-                            let _e2428 = storage_0_20_[(_e1104 + 32u)];
-                            let _e2440 = storage_0_20_[(_e1104 + 21u)];
-                            let _e2446 = storage_0_20_[(_e1104 + 25u)];
-                            let _e2452 = storage_0_20_[(_e1104 + 29u)];
-                            let _e2458 = storage_0_20_[(_e1104 + 33u)];
-                            let _e2470 = storage_0_20_[(_e1104 + 22u)];
-                            let _e2476 = storage_0_20_[(_e1104 + 26u)];
-                            let _e2482 = storage_0_20_[(_e1104 + 30u)];
-                            let _e2488 = storage_0_20_[(_e1104 + 34u)];
-                            let _e2500 = storage_0_20_[(_e1104 + 23u)];
-                            let _e2506 = storage_0_20_[(_e1104 + 27u)];
-                            let _e2512 = storage_0_20_[(_e1104 + 31u)];
-                            let _e2518 = storage_0_20_[(_e1104 + 35u)];
-                            let _e2525 = ((((_e129 * bitcast<f32>(_e2500)) + (_e130 * bitcast<f32>(_e2506))) + (_e131 * bitcast<f32>(_e2512))) + bitcast<f32>(_e2518));
-                            let _e2538 = storage_0_20_[_e1688];
-                            let _e2547 = textureSampleCompareLevel(tex_0_10_, sampler_0_11_, vec2<f32>((((((((_e129 * bitcast<f32>(_e2410)) + (_e130 * bitcast<f32>(_e2416))) + (_e131 * bitcast<f32>(_e2422))) + bitcast<f32>(_e2428)) / _e2525) * 0.5f) + 0.5f), (0.5f - ((((((_e129 * bitcast<f32>(_e2440)) + (_e130 * bitcast<f32>(_e2446))) + (_e131 * bitcast<f32>(_e2452))) + bitcast<f32>(_e2458)) / _e2525) * 0.5f))), u32(bitcast<f32>(_e2538)), ((((((_e129 * bitcast<f32>(_e2470)) + (_e130 * bitcast<f32>(_e2476))) + (_e131 * bitcast<f32>(_e2482))) + bitcast<f32>(_e2488)) / _e2525) + -0.001f));
-                            _0_u002e_sroa_u002e_0_u002e_0_ = _e2547;
+                            let _e2690 = storage_0_20_[(_e1104 + 20u)];
+                            let _e2696 = storage_0_20_[(_e1104 + 24u)];
+                            let _e2702 = storage_0_20_[(_e1104 + 28u)];
+                            let _e2708 = storage_0_20_[(_e1104 + 32u)];
+                            let _e2720 = storage_0_20_[(_e1104 + 21u)];
+                            let _e2726 = storage_0_20_[(_e1104 + 25u)];
+                            let _e2732 = storage_0_20_[(_e1104 + 29u)];
+                            let _e2738 = storage_0_20_[(_e1104 + 33u)];
+                            let _e2750 = storage_0_20_[(_e1104 + 22u)];
+                            let _e2756 = storage_0_20_[(_e1104 + 26u)];
+                            let _e2762 = storage_0_20_[(_e1104 + 30u)];
+                            let _e2768 = storage_0_20_[(_e1104 + 34u)];
+                            let _e2780 = storage_0_20_[(_e1104 + 23u)];
+                            let _e2786 = storage_0_20_[(_e1104 + 27u)];
+                            let _e2792 = storage_0_20_[(_e1104 + 31u)];
+                            let _e2798 = storage_0_20_[(_e1104 + 35u)];
+                            let _e2805 = ((((_e129 * bitcast<f32>(_e2780)) + (_e130 * bitcast<f32>(_e2786))) + (_e131 * bitcast<f32>(_e2792))) + bitcast<f32>(_e2798));
+                            let _e2810 = (((((((_e129 * bitcast<f32>(_e2690)) + (_e130 * bitcast<f32>(_e2696))) + (_e131 * bitcast<f32>(_e2702))) + bitcast<f32>(_e2708)) / _e2805) * 0.5f) + 0.5f);
+                            let _e2815 = (0.5f - ((((((_e129 * bitcast<f32>(_e2720)) + (_e130 * bitcast<f32>(_e2726))) + (_e131 * bitcast<f32>(_e2732))) + bitcast<f32>(_e2738)) / _e2805) * 0.5f));
+                            let _e2820 = storage_0_20_[(_e1104 | 3u)];
+                            let _e2821 = bitcast<f32>(_e2820);
+                            let _e2824 = storage_0_20_[_e1688];
+                            if (_e2821 > 0f) {
+                                let _e2833 = storage_0_20_[(_e1104 | 1u)];
+                                let _e2839 = storage_0_20_[(_e1104 | 2u)];
+                                let _e2843 = storage_0_20_[_e1688];
+                                let _e2848 = (((bitcast<f32>(_e2843) - _e2821) * 0.25f) / _e2821);
+                                let _e2850 = (1f - _e2848);
+                                let _e2852 = select(_e2810, _e2848, (_e2810 < _e2848));
+                                let _e2856 = select(_e2815, _e2848, (_e2815 < _e2848));
+                                layer_u002e_sroa_u002e_0_u002e_0_1 = 0u;
+                                v_u002e_sroa_u002e_0_u002e_0_1 = ((select(_e2856, _e2850, (_e2856 > _e2850)) * _e2821) + bitcast<f32>(_e2839));
+                                u_u002e_sroa_u002e_0_u002e_0_1 = ((select(_e2852, _e2850, (_e2852 > _e2850)) * _e2821) + bitcast<f32>(_e2833));
+                            } else {
+                                layer_u002e_sroa_u002e_0_u002e_0_1 = u32(bitcast<f32>(_e2824));
+                                v_u002e_sroa_u002e_0_u002e_0_1 = _e2815;
+                                u_u002e_sroa_u002e_0_u002e_0_1 = _e2810;
+                            }
+                            let _e2871 = layer_u002e_sroa_u002e_0_u002e_0_1;
+                            let _e2873 = v_u002e_sroa_u002e_0_u002e_0_1;
+                            let _e2875 = u_u002e_sroa_u002e_0_u002e_0_1;
+                            let _e2882 = textureSampleCompareLevel(tex_0_10_, sampler_0_11_, vec2<f32>(_e2875, _e2873), _e2871, ((((((_e129 * bitcast<f32>(_e2750)) + (_e130 * bitcast<f32>(_e2756))) + (_e131 * bitcast<f32>(_e2762))) + bitcast<f32>(_e2768)) / _e2805) + -0.001f));
+                            _0_u002e_sroa_u002e_0_u002e_0_1 = _e2882;
                         }
                     }
                 }
-                let _e2550 = _0_u002e_sroa_u002e_0_u002e_0_;
-                shadow_vis_u002e_sroa_u002e_0_u002e_1_ = select(_e2550, _e1073, (_e1073 < _e2550));
+                let _e2885 = _0_u002e_sroa_u002e_0_u002e_0_1;
+                shadow_vis_u002e_sroa_u002e_0_u002e_1_ = select(_e2885, _e1073, (_e1073 < _e2885));
             } else {
                 shadow_vis_u002e_sroa_u002e_0_u002e_1_ = _e1073;
             }
-            let _e2556 = shadow_vis_u002e_sroa_u002e_0_u002e_1_;
-            out_u002e_shadow_vis_u002e_sroa_u002e_0_u002e_1_ = _e2556;
-            let _e2560 = storage_0_20_[_e1110];
-            let _e2563 = storage_0_20_[_e1115];
-            let _e2566 = storage_0_20_[_e1120];
-            let _e2568 = (bitcast<f32>(_e2560) - _e129);
-            let _e2570 = (bitcast<f32>(_e2563) - _e130);
-            let _e2572 = (bitcast<f32>(_e2566) - _e131);
-            let _e2575 = storage_0_20_[_e1104];
-            let _e2581 = select(1f, 0f, (bitcast<f32>(_e2575) < 0.5f));
-            let _e2584 = storage_0_20_[_e1194];
-            let _e2587 = storage_0_20_[_e1199];
-            let _e2590 = storage_0_20_[_e1204];
-            let _e2591 = bitcast<f32>(_e2584);
-            let _e2592 = bitcast<f32>(_e2587);
-            let _e2593 = bitcast<f32>(_e2590);
-            let _e2597 = (1f / length(vec3<f32>(_e2591, _e2592, _e2593)));
-            let _e2604 = (1f / length(vec3<f32>(_e2568, _e2570, _e2572)));
-            let _e2608 = mix((_e2597 * _e2591), (_e2568 * _e2604), _e2581);
-            let _e2609 = mix((_e2597 * _e2592), (_e2570 * _e2604), _e2581);
-            let _e2610 = mix((_e2597 * _e2593), (_e2572 * _e2604), _e2581);
-            let _e2614 = (1f / length(vec3<f32>(_e2608, _e2609, _e2610)));
-            let _e2615 = (_e2608 * _e2614);
-            let _e2616 = (_e2609 * _e2614);
-            let _e2617 = (_e2610 * _e2614);
-            let _e2622 = ((_e186 + _e2615) + 0f);
-            let _e2624 = ((_e187 + _e2616) + 0f);
-            let _e2626 = ((_e188 + _e2617) + 0.000001f);
-            let _e2630 = (1f / length(vec3<f32>(_e2622, _e2624, _e2626)));
-            let _e2631 = (_e2630 * _e2622);
-            let _e2632 = (_e2630 * _e2624);
-            let _e2633 = (_e2630 * _e2626);
-            let _e2636 = dot(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e2615, _e2616, _e2617));
-            let _e2640 = select(_e2636, 0.000001f, (_e2636 < 0.000001f));
-            if (_e2640 > 0.000001f) {
-                let _e2645 = dot(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e2631, _e2632, _e2633));
-                let _e2649 = select(_e2645, 0.000001f, (_e2645 < 0.000001f));
-                let _e2652 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e2631, _e2632, _e2633));
-                let _e2656 = select(_e2652, 0.000001f, (_e2652 < 0.000001f));
-                let _e2657 = mix(_e925, _e779, _e765);
-                let _e2658 = mix(_e925, _e780, _e765);
-                let _e2659 = mix(_e925, _e781, _e765);
-                let _e2663 = pow(abs(0.85714287f), 5f);
-                let _e2667 = select(_e2663, -(_e2663), (0.85714287f < 0f));
-                let _e2669 = (1f - _e2657);
-                let _e2671 = (_e2657 + (_e2669 * _e2667));
-                let _e2673 = (1f - _e2658);
-                let _e2675 = (_e2658 + (_e2673 * _e2667));
-                let _e2677 = (1f - _e2659);
-                let _e2679 = (_e2659 + (_e2677 * _e2667));
-                let _e2684 = (1f - _e2656);
-                let _e2695 = ((_e2656 * pow(abs(_e2684), 6f)) / (pow(abs(0.85714287f), 6f) * 0.14285715f));
-                let _e2698 = pow(abs(_e2684), 5f);
-                let _e2702 = select(_e2698, -(_e2698), (_e2684 < 0f));
-                let _e2724 = mix(_e925, _e779, _e765);
-                let _e2725 = mix(_e925, _e780, _e765);
-                let _e2726 = mix(_e925, _e781, _e765);
-                let _e2730 = pow(abs(0.85714287f), 5f);
-                let _e2734 = select(_e2730, -(_e2730), (0.85714287f < 0f));
-                let _e2736 = (1f - _e2724);
-                let _e2738 = (_e2724 + (_e2736 * _e2734));
-                let _e2740 = (1f - _e2725);
-                let _e2742 = (_e2725 + (_e2740 * _e2734));
-                let _e2744 = (1f - _e2726);
-                let _e2746 = (_e2726 + (_e2744 * _e2734));
-                let _e2760 = ((_e2656 * pow(abs(_e2684), 6f)) / (pow(abs(0.85714287f), 6f) * 0.14285715f));
-                let _e2763 = pow(abs(_e2684), 5f);
-                let _e2767 = select(_e2763, -(_e2763), (_e2684 < 0f));
-                let _e2790 = (_e929 * sqrt(_e936));
-                let _e2793 = (_e931 * (_e929 * sqrt(_e936)));
-                let _e2796 = dot(vec3<f32>(_e2631, _e2632, _e2633), vec3<f32>(_e549, _e550, _e551));
-                let _e2799 = dot(vec3<f32>(_e2631, _e2632, _e2633), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                let _e2801 = (_e2790 * _e2790);
-                let _e2804 = (_e2793 * _e2793);
-                let _e2807 = (_e2649 * _e2649);
-                let _e2808 = (_e2807 + (((_e2796 * _e2796) / _e2801) + ((_e2799 * _e2799) / _e2804)));
-                let _e2815 = (1f / (_e2808 * (((_e2790 * 3.1415927f) * _e2793) * _e2808)));
-                let _e2818 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e549, _e550, _e551));
-                let _e2821 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                let _e2824 = dot(vec3<f32>(_e2615, _e2616, _e2617), vec3<f32>(_e549, _e550, _e551));
-                let _e2827 = dot(vec3<f32>(_e2615, _e2616, _e2617), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                let _e2833 = (_e2640 * _e2640);
-                let _e2853 = (0.5f / max(((_e195 * sqrt(max((_e2833 + ((_e2801 * (_e2824 * _e2824)) + (_e2804 * (_e2827 * _e2827)))), 0.000001f))) + (_e2640 * sqrt(max((_e695 + ((_e2801 * (_e2818 * _e2818)) + (_e2804 * (_e2821 * _e2821)))), 0.000001f)))), 0.000001f));
-                let _e2872 = (1f / length(vec3<f32>(_e942, _e943, _e944)));
-                let _e2879 = (_e2615 - (_e164 * _e2640));
-                let _e2880 = (_e2616 - (_e165 * _e2640));
-                let _e2881 = (_e2617 - (_e166 * _e2640));
-                let _e2885 = (1f / length(vec3<f32>(_e2879, _e2880, _e2881)));
-                let _e2891 = dot(vec3<f32>((_e942 * _e2872), (_e943 * _e2872), (_e944 * _e2872)), vec3<f32>((_e2879 * _e2885), (_e2880 * _e2885), (_e2881 * _e2885)));
-                let _e2896 = acos(max(_e195, 0f));
-                let _e2899 = acos(max(_e2640, 0f));
-                let _e2923 = (max((1f - dot(vec3<f32>((max(((_e2657 + (_e2669 * _e2702)) - ((_e2671 - (_e2671 * _e926)) * _e2695)), 0f) * _e767), (max(((_e2658 + (_e2673 * _e2702)) - ((_e2675 - (_e2675 * _e927)) * _e2695)), 0f) * _e767), (max(((_e2659 + (_e2677 * _e2702)) - ((_e2679 - (_e2679 * _e928)) * _e2695)), 0f) * _e767)), vec3<f32>(0.2126f, 0.7152f, 0.0722f))), 0f) * (((1f - ((_e953 * 0.5f) / (_e953 + 0.57f))) + (tan(min(_e2896, _e2899)) * ((((_e953 * 0.45f) / (_e953 + 0.09f)) * select(0f, _e2891, (_e2891 > 0f))) * sin(max(_e2896, _e2899))))) * 0.31830987f));
-                let _e2936 = (_e862 * ((_e752 * ((((max(((_e2724 + (_e2736 * _e2767)) - ((_e2738 - (_e2738 * _e926)) * _e2760)), 0f) * _e767) * _e2815) * _e2853) * _e766)) + (_e752 * (((_e947 * _e776) * _e2923) * _e766))));
-                let _e2937 = (_e864 * ((_e757 * ((((max(((_e2725 + (_e2740 * _e2767)) - ((_e2742 - (_e2742 * _e927)) * _e2760)), 0f) * _e767) * _e2815) * _e2853) * _e766)) + (_e757 * (((_e947 * _e777) * _e2923) * _e766))));
-                let _e2938 = (_e866 * ((_e762 * ((((max(((_e2726 + (_e2744 * _e2767)) - ((_e2746 - (_e2746 * _e928)) * _e2760)), 0f) * _e767) * _e2815) * _e2853) * _e766)) + (_e762 * (((_e947 * _e778) * _e2923) * _e766))));
+            let _e2891 = shadow_vis_u002e_sroa_u002e_0_u002e_1_;
+            out_u002e_shadow_vis_u002e_sroa_u002e_0_u002e_1_ = _e2891;
+            let _e2895 = storage_0_20_[_e1110];
+            let _e2898 = storage_0_20_[_e1115];
+            let _e2901 = storage_0_20_[_e1120];
+            let _e2903 = (bitcast<f32>(_e2895) - _e129);
+            let _e2905 = (bitcast<f32>(_e2898) - _e130);
+            let _e2907 = (bitcast<f32>(_e2901) - _e131);
+            let _e2910 = storage_0_20_[_e1104];
+            let _e2916 = select(1f, 0f, (bitcast<f32>(_e2910) < 0.5f));
+            let _e2919 = storage_0_20_[_e1194];
+            let _e2922 = storage_0_20_[_e1199];
+            let _e2925 = storage_0_20_[_e1204];
+            let _e2926 = bitcast<f32>(_e2919);
+            let _e2927 = bitcast<f32>(_e2922);
+            let _e2928 = bitcast<f32>(_e2925);
+            let _e2932 = (1f / length(vec3<f32>(_e2926, _e2927, _e2928)));
+            let _e2939 = (1f / length(vec3<f32>(_e2903, _e2905, _e2907)));
+            let _e2943 = mix((_e2932 * _e2926), (_e2903 * _e2939), _e2916);
+            let _e2944 = mix((_e2932 * _e2927), (_e2905 * _e2939), _e2916);
+            let _e2945 = mix((_e2932 * _e2928), (_e2907 * _e2939), _e2916);
+            let _e2949 = (1f / length(vec3<f32>(_e2943, _e2944, _e2945)));
+            let _e2950 = (_e2943 * _e2949);
+            let _e2951 = (_e2944 * _e2949);
+            let _e2952 = (_e2945 * _e2949);
+            let _e2957 = ((_e186 + _e2950) + 0f);
+            let _e2959 = ((_e187 + _e2951) + 0f);
+            let _e2961 = ((_e188 + _e2952) + 0.000001f);
+            let _e2965 = (1f / length(vec3<f32>(_e2957, _e2959, _e2961)));
+            let _e2966 = (_e2965 * _e2957);
+            let _e2967 = (_e2965 * _e2959);
+            let _e2968 = (_e2965 * _e2961);
+            let _e2971 = dot(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e2950, _e2951, _e2952));
+            let _e2975 = select(_e2971, 0.000001f, (_e2971 < 0.000001f));
+            if (_e2975 > 0.000001f) {
+                let _e2980 = dot(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e2966, _e2967, _e2968));
+                let _e2984 = select(_e2980, 0.000001f, (_e2980 < 0.000001f));
+                let _e2987 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e2966, _e2967, _e2968));
+                let _e2991 = select(_e2987, 0.000001f, (_e2987 < 0.000001f));
+                let _e2992 = mix(_e925, _e779, _e765);
+                let _e2993 = mix(_e925, _e780, _e765);
+                let _e2994 = mix(_e925, _e781, _e765);
+                let _e2998 = pow(abs(0.85714287f), 5f);
+                let _e3002 = select(_e2998, -(_e2998), (0.85714287f < 0f));
+                let _e3004 = (1f - _e2992);
+                let _e3006 = (_e2992 + (_e3004 * _e3002));
+                let _e3008 = (1f - _e2993);
+                let _e3010 = (_e2993 + (_e3008 * _e3002));
+                let _e3012 = (1f - _e2994);
+                let _e3014 = (_e2994 + (_e3012 * _e3002));
+                let _e3019 = (1f - _e2991);
+                let _e3030 = ((_e2991 * pow(abs(_e3019), 6f)) / (pow(abs(0.85714287f), 6f) * 0.14285715f));
+                let _e3033 = pow(abs(_e3019), 5f);
+                let _e3037 = select(_e3033, -(_e3033), (_e3019 < 0f));
+                let _e3059 = mix(_e925, _e779, _e765);
+                let _e3060 = mix(_e925, _e780, _e765);
+                let _e3061 = mix(_e925, _e781, _e765);
+                let _e3065 = pow(abs(0.85714287f), 5f);
+                let _e3069 = select(_e3065, -(_e3065), (0.85714287f < 0f));
+                let _e3071 = (1f - _e3059);
+                let _e3073 = (_e3059 + (_e3071 * _e3069));
+                let _e3075 = (1f - _e3060);
+                let _e3077 = (_e3060 + (_e3075 * _e3069));
+                let _e3079 = (1f - _e3061);
+                let _e3081 = (_e3061 + (_e3079 * _e3069));
+                let _e3095 = ((_e2991 * pow(abs(_e3019), 6f)) / (pow(abs(0.85714287f), 6f) * 0.14285715f));
+                let _e3098 = pow(abs(_e3019), 5f);
+                let _e3102 = select(_e3098, -(_e3098), (_e3019 < 0f));
+                let _e3125 = (_e929 * sqrt(_e936));
+                let _e3128 = (_e931 * (_e929 * sqrt(_e936)));
+                let _e3131 = dot(vec3<f32>(_e2966, _e2967, _e2968), vec3<f32>(_e549, _e550, _e551));
+                let _e3134 = dot(vec3<f32>(_e2966, _e2967, _e2968), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                let _e3136 = (_e3125 * _e3125);
+                let _e3139 = (_e3128 * _e3128);
+                let _e3142 = (_e2984 * _e2984);
+                let _e3143 = (_e3142 + (((_e3131 * _e3131) / _e3136) + ((_e3134 * _e3134) / _e3139)));
+                let _e3150 = (1f / (_e3143 * (((_e3125 * 3.1415927f) * _e3128) * _e3143)));
+                let _e3153 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e549, _e550, _e551));
+                let _e3156 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                let _e3159 = dot(vec3<f32>(_e2950, _e2951, _e2952), vec3<f32>(_e549, _e550, _e551));
+                let _e3162 = dot(vec3<f32>(_e2950, _e2951, _e2952), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                let _e3168 = (_e2975 * _e2975);
+                let _e3188 = (0.5f / max(((_e195 * sqrt(max((_e3168 + ((_e3136 * (_e3159 * _e3159)) + (_e3139 * (_e3162 * _e3162)))), 0.000001f))) + (_e2975 * sqrt(max((_e695 + ((_e3136 * (_e3153 * _e3153)) + (_e3139 * (_e3156 * _e3156)))), 0.000001f)))), 0.000001f));
+                let _e3207 = (1f / length(vec3<f32>(_e942, _e943, _e944)));
+                let _e3214 = (_e2950 - (_e164 * _e2975));
+                let _e3215 = (_e2951 - (_e165 * _e2975));
+                let _e3216 = (_e2952 - (_e166 * _e2975));
+                let _e3220 = (1f / length(vec3<f32>(_e3214, _e3215, _e3216)));
+                let _e3226 = dot(vec3<f32>((_e942 * _e3207), (_e943 * _e3207), (_e944 * _e3207)), vec3<f32>((_e3214 * _e3220), (_e3215 * _e3220), (_e3216 * _e3220)));
+                let _e3231 = acos(max(_e195, 0f));
+                let _e3234 = acos(max(_e2975, 0f));
+                let _e3258 = (max((1f - dot(vec3<f32>((max(((_e2992 + (_e3004 * _e3037)) - ((_e3006 - (_e3006 * _e926)) * _e3030)), 0f) * _e767), (max(((_e2993 + (_e3008 * _e3037)) - ((_e3010 - (_e3010 * _e927)) * _e3030)), 0f) * _e767), (max(((_e2994 + (_e3012 * _e3037)) - ((_e3014 - (_e3014 * _e928)) * _e3030)), 0f) * _e767)), vec3<f32>(0.2126f, 0.7152f, 0.0722f))), 0f) * (((1f - ((_e953 * 0.5f) / (_e953 + 0.57f))) + (tan(min(_e3231, _e3234)) * ((((_e953 * 0.45f) / (_e953 + 0.09f)) * select(0f, _e3226, (_e3226 > 0f))) * sin(max(_e3231, _e3234))))) * 0.31830987f));
+                let _e3271 = (_e862 * ((_e752 * ((((max(((_e3059 + (_e3071 * _e3102)) - ((_e3073 - (_e3073 * _e926)) * _e3095)), 0f) * _e767) * _e3150) * _e3188) * _e766)) + (_e752 * (((_e947 * _e776) * _e3258) * _e766))));
+                let _e3272 = (_e864 * ((_e757 * ((((max(((_e3060 + (_e3075 * _e3102)) - ((_e3077 - (_e3077 * _e927)) * _e3095)), 0f) * _e767) * _e3150) * _e3188) * _e766)) + (_e757 * (((_e947 * _e777) * _e3258) * _e766))));
+                let _e3273 = (_e866 * ((_e762 * ((((max(((_e3061 + (_e3079 * _e3102)) - ((_e3081 - (_e3081 * _e928)) * _e3095)), 0f) * _e767) * _e3150) * _e3188) * _e766)) + (_e762 * (((_e947 * _e778) * _e3258) * _e766))));
                 if (_e869 == 0u) {
                     spec_acc_u002e_sroa_u002e_0_u002e_2_ = _e1087;
                     spec_acc_u002e_sroa_u002e_6_u002e_2_ = _e1085;
@@ -867,90 +1050,90 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
                     diff_acc_u002e_sroa_u002e_6_u002e_2_ = _e1079;
                     diff_acc_u002e_sroa_u002e_9_u002e_2_ = _e1077;
                 } else {
-                    let _e2945 = mix(_e925, _e779, _e765);
-                    let _e2946 = mix(_e925, _e780, _e765);
-                    let _e2947 = mix(_e925, _e781, _e765);
-                    let _e2951 = pow(abs(0.85714287f), 5f);
-                    let _e2955 = select(_e2951, -(_e2951), (0.85714287f < 0f));
-                    let _e2957 = (1f - _e2945);
-                    let _e2959 = (_e2945 + (_e2957 * _e2955));
-                    let _e2961 = (1f - _e2946);
-                    let _e2963 = (_e2946 + (_e2961 * _e2955));
-                    let _e2965 = (1f - _e2947);
-                    let _e2967 = (_e2947 + (_e2965 * _e2955));
-                    let _e2981 = ((_e2656 * pow(abs(_e2684), 6f)) / (pow(abs(0.85714287f), 6f) * 0.14285715f));
-                    let _e2984 = pow(abs(_e2684), 5f);
-                    let _e2988 = select(_e2984, -(_e2984), (_e2684 < 0f));
-                    let _e3011 = (_e929 * sqrt(_e936));
-                    let _e3014 = (_e931 * (_e929 * sqrt(_e936)));
-                    let _e3017 = dot(vec3<f32>(_e2631, _e2632, _e2633), vec3<f32>(_e549, _e550, _e551));
-                    let _e3020 = dot(vec3<f32>(_e2631, _e2632, _e2633), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                    let _e3022 = (_e3011 * _e3011);
-                    let _e3025 = (_e3014 * _e3014);
-                    let _e3028 = (_e2807 + (((_e3017 * _e3017) / _e3022) + ((_e3020 * _e3020) / _e3025)));
-                    let _e3035 = (1f / (_e3028 * (((_e3011 * 3.1415927f) * _e3014) * _e3028)));
-                    let _e3038 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e549, _e550, _e551));
-                    let _e3041 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                    let _e3044 = dot(vec3<f32>(_e2615, _e2616, _e2617), vec3<f32>(_e549, _e550, _e551));
-                    let _e3047 = dot(vec3<f32>(_e2615, _e2616, _e2617), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                    let _e3072 = (0.5f / max(((_e195 * sqrt(max((_e2833 + ((_e3022 * (_e3044 * _e3044)) + (_e3025 * (_e3047 * _e3047)))), 0.000001f))) + (_e2640 * sqrt(max((_e695 + ((_e3022 * (_e3038 * _e3038)) + (_e3025 * (_e3041 * _e3041)))), 0.000001f)))), 0.000001f));
-                    let _e3088 = (_e862 * (_e752 * ((((max(((_e2945 + (_e2957 * _e2988)) - ((_e2959 - (_e2959 * _e926)) * _e2981)), 0f) * _e767) * _e3035) * _e3072) * _e766)));
-                    let _e3089 = (_e864 * (_e757 * ((((max(((_e2946 + (_e2961 * _e2988)) - ((_e2963 - (_e2963 * _e927)) * _e2981)), 0f) * _e767) * _e3035) * _e3072) * _e766)));
-                    let _e3090 = (_e866 * (_e762 * ((((max(((_e2947 + (_e2965 * _e2988)) - ((_e2967 - (_e2967 * _e928)) * _e2981)), 0f) * _e767) * _e3035) * _e3072) * _e766)));
-                    spec_acc_u002e_sroa_u002e_0_u002e_2_ = (_e1087 + (_e1921 * (_e2640 * _e3088)));
-                    spec_acc_u002e_sroa_u002e_6_u002e_2_ = (_e1085 + (_e1923 * (_e2640 * _e3089)));
-                    spec_acc_u002e_sroa_u002e_9_u002e_2_ = (_e1083 + (_e1925 * (_e2640 * _e3090)));
-                    diff_acc_u002e_sroa_u002e_0_u002e_2_ = (_e1081 + (_e1921 * (_e2640 * (_e2936 - _e3088))));
-                    diff_acc_u002e_sroa_u002e_6_u002e_2_ = (_e1079 + (_e1923 * (_e2640 * (_e2937 - _e3089))));
-                    diff_acc_u002e_sroa_u002e_9_u002e_2_ = (_e1077 + (_e1925 * (_e2640 * (_e2938 - _e3090))));
+                    let _e3280 = mix(_e925, _e779, _e765);
+                    let _e3281 = mix(_e925, _e780, _e765);
+                    let _e3282 = mix(_e925, _e781, _e765);
+                    let _e3286 = pow(abs(0.85714287f), 5f);
+                    let _e3290 = select(_e3286, -(_e3286), (0.85714287f < 0f));
+                    let _e3292 = (1f - _e3280);
+                    let _e3294 = (_e3280 + (_e3292 * _e3290));
+                    let _e3296 = (1f - _e3281);
+                    let _e3298 = (_e3281 + (_e3296 * _e3290));
+                    let _e3300 = (1f - _e3282);
+                    let _e3302 = (_e3282 + (_e3300 * _e3290));
+                    let _e3316 = ((_e2991 * pow(abs(_e3019), 6f)) / (pow(abs(0.85714287f), 6f) * 0.14285715f));
+                    let _e3319 = pow(abs(_e3019), 5f);
+                    let _e3323 = select(_e3319, -(_e3319), (_e3019 < 0f));
+                    let _e3346 = (_e929 * sqrt(_e936));
+                    let _e3349 = (_e931 * (_e929 * sqrt(_e936)));
+                    let _e3352 = dot(vec3<f32>(_e2966, _e2967, _e2968), vec3<f32>(_e549, _e550, _e551));
+                    let _e3355 = dot(vec3<f32>(_e2966, _e2967, _e2968), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                    let _e3357 = (_e3346 * _e3346);
+                    let _e3360 = (_e3349 * _e3349);
+                    let _e3363 = (_e3142 + (((_e3352 * _e3352) / _e3357) + ((_e3355 * _e3355) / _e3360)));
+                    let _e3370 = (1f / (_e3363 * (((_e3346 * 3.1415927f) * _e3349) * _e3363)));
+                    let _e3373 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e549, _e550, _e551));
+                    let _e3376 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                    let _e3379 = dot(vec3<f32>(_e2950, _e2951, _e2952), vec3<f32>(_e549, _e550, _e551));
+                    let _e3382 = dot(vec3<f32>(_e2950, _e2951, _e2952), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                    let _e3407 = (0.5f / max(((_e195 * sqrt(max((_e3168 + ((_e3357 * (_e3379 * _e3379)) + (_e3360 * (_e3382 * _e3382)))), 0.000001f))) + (_e2975 * sqrt(max((_e695 + ((_e3357 * (_e3373 * _e3373)) + (_e3360 * (_e3376 * _e3376)))), 0.000001f)))), 0.000001f));
+                    let _e3423 = (_e862 * (_e752 * ((((max(((_e3280 + (_e3292 * _e3323)) - ((_e3294 - (_e3294 * _e926)) * _e3316)), 0f) * _e767) * _e3370) * _e3407) * _e766)));
+                    let _e3424 = (_e864 * (_e757 * ((((max(((_e3281 + (_e3296 * _e3323)) - ((_e3298 - (_e3298 * _e927)) * _e3316)), 0f) * _e767) * _e3370) * _e3407) * _e766)));
+                    let _e3425 = (_e866 * (_e762 * ((((max(((_e3282 + (_e3300 * _e3323)) - ((_e3302 - (_e3302 * _e928)) * _e3316)), 0f) * _e767) * _e3370) * _e3407) * _e766)));
+                    spec_acc_u002e_sroa_u002e_0_u002e_2_ = (_e1087 + (_e2090 * (_e2975 * _e3423)));
+                    spec_acc_u002e_sroa_u002e_6_u002e_2_ = (_e1085 + (_e2092 * (_e2975 * _e3424)));
+                    spec_acc_u002e_sroa_u002e_9_u002e_2_ = (_e1083 + (_e2094 * (_e2975 * _e3425)));
+                    diff_acc_u002e_sroa_u002e_0_u002e_2_ = (_e1081 + (_e2090 * (_e2975 * (_e3271 - _e3423))));
+                    diff_acc_u002e_sroa_u002e_6_u002e_2_ = (_e1079 + (_e2092 * (_e2975 * (_e3272 - _e3424))));
+                    diff_acc_u002e_sroa_u002e_9_u002e_2_ = (_e1077 + (_e2094 * (_e2975 * (_e3273 - _e3425))));
                 }
-                let _e3119 = spec_acc_u002e_sroa_u002e_0_u002e_2_;
-                let _e3121 = spec_acc_u002e_sroa_u002e_6_u002e_2_;
-                let _e3123 = spec_acc_u002e_sroa_u002e_9_u002e_2_;
-                let _e3125 = diff_acc_u002e_sroa_u002e_0_u002e_2_;
-                let _e3127 = diff_acc_u002e_sroa_u002e_6_u002e_2_;
-                let _e3129 = diff_acc_u002e_sroa_u002e_9_u002e_2_;
+                let _e3454 = spec_acc_u002e_sroa_u002e_0_u002e_2_;
+                let _e3456 = spec_acc_u002e_sroa_u002e_6_u002e_2_;
+                let _e3458 = spec_acc_u002e_sroa_u002e_9_u002e_2_;
+                let _e3460 = diff_acc_u002e_sroa_u002e_0_u002e_2_;
+                let _e3462 = diff_acc_u002e_sroa_u002e_6_u002e_2_;
+                let _e3464 = diff_acc_u002e_sroa_u002e_9_u002e_2_;
                 if _e787 {
-                    let _e3132 = pow(abs(_e2684), 5f);
-                    let _e3140 = (_e975 * sqrt(_e982));
-                    let _e3143 = (_e977 * (_e975 * sqrt(_e982)));
-                    let _e3146 = dot(vec3<f32>(_e2631, _e2632, _e2633), vec3<f32>(_e549, _e550, _e551));
-                    let _e3149 = dot(vec3<f32>(_e2631, _e2632, _e2633), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                    let _e3151 = (_e3140 * _e3140);
-                    let _e3154 = (_e3143 * _e3143);
-                    let _e3157 = (_e2807 + (((_e3146 * _e3146) / _e3151) + ((_e3149 * _e3149) / _e3154)));
-                    let _e3167 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e549, _e550, _e551));
-                    let _e3170 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                    let _e3173 = dot(vec3<f32>(_e2615, _e2616, _e2617), vec3<f32>(_e549, _e550, _e551));
-                    let _e3176 = dot(vec3<f32>(_e2615, _e2616, _e2617), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
-                    let _e3203 = ((_e972 + ((1f - _e972) * select(_e3132, -(_e3132), (_e2684 < 0f)))) * ((1f / (_e3157 * (((_e3140 * 3.1415927f) * _e3143) * _e3157))) * (0.5f / max(((_e195 * sqrt(max((_e2833 + ((_e3151 * (_e3173 * _e3173)) + (_e3154 * (_e3176 * _e3176)))), 0.000001f))) + (_e2640 * sqrt(max((_e695 + ((_e3151 * (_e3167 * _e3167)) + (_e3154 * (_e3170 * _e3170)))), 0.000001f)))), 0.000001f))));
-                    coat_bsdf_u002e_sroa_u002e_0_u002e_0_ = ((_e3203 * bitcast<f32>(_e452)) * _e763);
-                    coat_bsdf_u002e_sroa_u002e_5_u002e_0_ = ((_e3203 * bitcast<f32>(_e457)) * _e763);
-                    coat_bsdf_u002e_sroa_u002e_8_u002e_0_ = ((_e3203 * bitcast<f32>(_e462)) * _e763);
+                    let _e3467 = pow(abs(_e3019), 5f);
+                    let _e3475 = (_e975 * sqrt(_e982));
+                    let _e3478 = (_e977 * (_e975 * sqrt(_e982)));
+                    let _e3481 = dot(vec3<f32>(_e2966, _e2967, _e2968), vec3<f32>(_e549, _e550, _e551));
+                    let _e3484 = dot(vec3<f32>(_e2966, _e2967, _e2968), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                    let _e3486 = (_e3475 * _e3475);
+                    let _e3489 = (_e3478 * _e3478);
+                    let _e3492 = (_e3142 + (((_e3481 * _e3481) / _e3486) + ((_e3484 * _e3484) / _e3489)));
+                    let _e3502 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(_e549, _e550, _e551));
+                    let _e3505 = dot(vec3<f32>(_e186, _e187, _e188), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                    let _e3508 = dot(vec3<f32>(_e2950, _e2951, _e2952), vec3<f32>(_e549, _e550, _e551));
+                    let _e3511 = dot(vec3<f32>(_e2950, _e2951, _e2952), vec3<f32>(cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).x, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).y, cross(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e549, _e550, _e551)).z));
+                    let _e3538 = ((_e972 + ((1f - _e972) * select(_e3467, -(_e3467), (_e3019 < 0f)))) * ((1f / (_e3492 * (((_e3475 * 3.1415927f) * _e3478) * _e3492))) * (0.5f / max(((_e195 * sqrt(max((_e3168 + ((_e3486 * (_e3508 * _e3508)) + (_e3489 * (_e3511 * _e3511)))), 0.000001f))) + (_e2975 * sqrt(max((_e695 + ((_e3486 * (_e3502 * _e3502)) + (_e3489 * (_e3505 * _e3505)))), 0.000001f)))), 0.000001f))));
+                    coat_bsdf_u002e_sroa_u002e_0_u002e_0_ = ((_e3538 * bitcast<f32>(_e452)) * _e763);
+                    coat_bsdf_u002e_sroa_u002e_5_u002e_0_ = ((_e3538 * bitcast<f32>(_e457)) * _e763);
+                    coat_bsdf_u002e_sroa_u002e_8_u002e_0_ = ((_e3538 * bitcast<f32>(_e462)) * _e763);
                 } else {
                     coat_bsdf_u002e_sroa_u002e_0_u002e_0_ = 0f;
                     coat_bsdf_u002e_sroa_u002e_5_u002e_0_ = 0f;
                     coat_bsdf_u002e_sroa_u002e_8_u002e_0_ = 0f;
                 }
-                let _e3220 = coat_bsdf_u002e_sroa_u002e_0_u002e_0_;
-                let _e3222 = coat_bsdf_u002e_sroa_u002e_5_u002e_0_;
-                let _e3224 = coat_bsdf_u002e_sroa_u002e_8_u002e_0_;
+                let _e3555 = coat_bsdf_u002e_sroa_u002e_0_u002e_0_;
+                let _e3557 = coat_bsdf_u002e_sroa_u002e_5_u002e_0_;
+                let _e3559 = coat_bsdf_u002e_sroa_u002e_8_u002e_0_;
                 if !((_e986 <= 0f)) {
-                    let _e3227 = (((_e991 + -1f) * _e2807) + 1f);
-                    let _e3248 = ((_e2656 * ((1f / ((_e991 * (((1f / _e195) + (1f / _e2640)) + -2f)) + 1f)) * (_e991 / ((_e3227 * _e3227) * 3.1415927f)))) / max(((_e195 * 4f) * _e2640), 0.000001f));
-                    fuzz_bsdf_u002e_sroa_u002e_0_u002e_0_ = ((_e3248 * bitcast<f32>(_e417)) * _e986);
-                    fuzz_bsdf_u002e_sroa_u002e_5_u002e_0_ = ((_e3248 * bitcast<f32>(_e422)) * _e986);
-                    fuzz_bsdf_u002e_sroa_u002e_8_u002e_0_ = ((_e3248 * bitcast<f32>(_e427)) * _e986);
+                    let _e3562 = (((_e991 + -1f) * _e3142) + 1f);
+                    let _e3583 = ((_e2991 * ((1f / ((_e991 * (((1f / _e195) + (1f / _e2975)) + -2f)) + 1f)) * (_e991 / ((_e3562 * _e3562) * 3.1415927f)))) / max(((_e195 * 4f) * _e2975), 0.000001f));
+                    fuzz_bsdf_u002e_sroa_u002e_0_u002e_0_ = ((_e3583 * bitcast<f32>(_e417)) * _e986);
+                    fuzz_bsdf_u002e_sroa_u002e_5_u002e_0_ = ((_e3583 * bitcast<f32>(_e422)) * _e986);
+                    fuzz_bsdf_u002e_sroa_u002e_8_u002e_0_ = ((_e3583 * bitcast<f32>(_e427)) * _e986);
                 } else {
                     fuzz_bsdf_u002e_sroa_u002e_0_u002e_0_ = 0f;
                     fuzz_bsdf_u002e_sroa_u002e_5_u002e_0_ = 0f;
                     fuzz_bsdf_u002e_sroa_u002e_8_u002e_0_ = 0f;
                 }
-                let _e3265 = fuzz_bsdf_u002e_sroa_u002e_0_u002e_0_;
-                let _e3267 = fuzz_bsdf_u002e_sroa_u002e_5_u002e_0_;
-                let _e3269 = fuzz_bsdf_u002e_sroa_u002e_8_u002e_0_;
+                let _e3600 = fuzz_bsdf_u002e_sroa_u002e_0_u002e_0_;
+                let _e3602 = fuzz_bsdf_u002e_sroa_u002e_5_u002e_0_;
+                let _e3604 = fuzz_bsdf_u002e_sroa_u002e_8_u002e_0_;
                 if !((_e1001 <= 0f)) {
-                    let _e3271 = (_e929 * sqrt(_e936));
+                    let _e3606 = (_e929 * sqrt(_e936));
                     if !((_e1002 <= 0f)) {
                         extinction_u002e_sroa_u002e_0_u002e_0_ = (-(log(max(bitcast<f32>(_e327), 0.000001f))) / _e1002);
                         extinction_u002e_sroa_u002e_5_u002e_0_ = (-(log(max(bitcast<f32>(_e332), 0.000001f))) / _e1002);
@@ -960,50 +1143,50 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
                         extinction_u002e_sroa_u002e_5_u002e_0_ = 0f;
                         extinction_u002e_sroa_u002e_8_u002e_0_ = 0f;
                     }
-                    let _e3291 = extinction_u002e_sroa_u002e_0_u002e_0_;
-                    let _e3293 = extinction_u002e_sroa_u002e_5_u002e_0_;
-                    let _e3295 = extinction_u002e_sroa_u002e_8_u002e_0_;
-                    let _e3298 = pow(abs(_e1023), 5f);
-                    let _e3307 = (_e3271 * _e3271);
-                    let _e3312 = ((_e2807 * (_e3307 + -1f)) + 1f);
-                    let _e3318 = (1f - _e3307);
-                    let _e3337 = ((1f - (_e925 + ((1f - _e925) * select(_e3298, -(_e3298), (_e1023 < 0f))))) * ((_e3307 / (_e3312 * (_e3312 * 3.1415927f))) * (0.5f / max(((_e195 * sqrt(max((_e3307 + (_e2833 * _e3318)), 0.000001f))) + (_e2640 * sqrt(max((_e3307 + (_e695 * _e3318)), 0.000001f)))), 0.000001f))));
-                    trans_bsdf_u002e_sroa_u002e_0_u002e_0_ = (((exp((_e1002 * -(_e3291))) * _e3337) * bitcast<f32>(_e327)) * _e1001);
-                    trans_bsdf_u002e_sroa_u002e_5_u002e_0_ = (((exp((_e1002 * -(_e3293))) * _e3337) * bitcast<f32>(_e332)) * _e1001);
-                    trans_bsdf_u002e_sroa_u002e_8_u002e_0_ = (((exp((_e1002 * -(_e3295))) * _e3337) * bitcast<f32>(_e337)) * _e1001);
+                    let _e3626 = extinction_u002e_sroa_u002e_0_u002e_0_;
+                    let _e3628 = extinction_u002e_sroa_u002e_5_u002e_0_;
+                    let _e3630 = extinction_u002e_sroa_u002e_8_u002e_0_;
+                    let _e3633 = pow(abs(_e1023), 5f);
+                    let _e3642 = (_e3606 * _e3606);
+                    let _e3647 = ((_e3142 * (_e3642 + -1f)) + 1f);
+                    let _e3653 = (1f - _e3642);
+                    let _e3672 = ((1f - (_e925 + ((1f - _e925) * select(_e3633, -(_e3633), (_e1023 < 0f))))) * ((_e3642 / (_e3647 * (_e3647 * 3.1415927f))) * (0.5f / max(((_e195 * sqrt(max((_e3642 + (_e3168 * _e3653)), 0.000001f))) + (_e2975 * sqrt(max((_e3642 + (_e695 * _e3653)), 0.000001f)))), 0.000001f))));
+                    trans_bsdf_u002e_sroa_u002e_0_u002e_0_ = (((exp((_e1002 * -(_e3626))) * _e3672) * bitcast<f32>(_e327)) * _e1001);
+                    trans_bsdf_u002e_sroa_u002e_5_u002e_0_ = (((exp((_e1002 * -(_e3628))) * _e3672) * bitcast<f32>(_e332)) * _e1001);
+                    trans_bsdf_u002e_sroa_u002e_8_u002e_0_ = (((exp((_e1002 * -(_e3630))) * _e3672) * bitcast<f32>(_e337)) * _e1001);
                 } else {
                     trans_bsdf_u002e_sroa_u002e_0_u002e_0_ = 0f;
                     trans_bsdf_u002e_sroa_u002e_5_u002e_0_ = 0f;
                     trans_bsdf_u002e_sroa_u002e_8_u002e_0_ = 0f;
                 }
-                let _e3366 = trans_bsdf_u002e_sroa_u002e_0_u002e_0_;
-                let _e3368 = trans_bsdf_u002e_sroa_u002e_5_u002e_0_;
-                let _e3370 = trans_bsdf_u002e_sroa_u002e_8_u002e_0_;
+                let _e3701 = trans_bsdf_u002e_sroa_u002e_0_u002e_0_;
+                let _e3703 = trans_bsdf_u002e_sroa_u002e_5_u002e_0_;
+                let _e3705 = trans_bsdf_u002e_sroa_u002e_8_u002e_0_;
                 if !((_e768 <= 0f)) {
-                    let _e3375 = length(vec3<f32>((_e942 - _e2879), (_e943 - _e2880), (_e944 - _e2881)));
-                    let _e3377 = sqrt(3f);
-                    let _e3400 = -(_e3375);
-                    let _e3408 = (max(((clamp(((_e195 * _e2640) + (((_e699 + max((1f - _e2833), 0f)) - (_e3375 * _e3375)) * 0.5f)), -1f, 1f) * bitcast<f32>(_e377)) + 1f), 0f) * 0.31830987f);
-                    ss_bsdf_u002e_sroa_u002e_0_u002e_0_ = (((exp((((1f / max((_e1034 * bitcast<f32>(_e372)), 0.000001f)) * _e3377) * _e3400)) * _e3408) * _e782) * _e768);
-                    ss_bsdf_u002e_sroa_u002e_5_u002e_0_ = (((exp((((1f / max((_e1034 * bitcast<f32>(_e397)), 0.000001f)) * _e3377) * _e3400)) * _e3408) * _e783) * _e768);
-                    ss_bsdf_u002e_sroa_u002e_8_u002e_0_ = (((exp((((1f / max((_e1034 * bitcast<f32>(_e402)), 0.000001f)) * _e3377) * _e3400)) * _e3408) * _e784) * _e768);
+                    let _e3710 = length(vec3<f32>((_e942 - _e3214), (_e943 - _e3215), (_e944 - _e3216)));
+                    let _e3712 = sqrt(3f);
+                    let _e3735 = -(_e3710);
+                    let _e3743 = (max(((clamp(((_e195 * _e2975) + (((_e699 + max((1f - _e3168), 0f)) - (_e3710 * _e3710)) * 0.5f)), -1f, 1f) * bitcast<f32>(_e377)) + 1f), 0f) * 0.31830987f);
+                    ss_bsdf_u002e_sroa_u002e_0_u002e_0_ = (((exp((((1f / max((_e1034 * bitcast<f32>(_e372)), 0.000001f)) * _e3712) * _e3735)) * _e3743) * _e782) * _e768);
+                    ss_bsdf_u002e_sroa_u002e_5_u002e_0_ = (((exp((((1f / max((_e1034 * bitcast<f32>(_e397)), 0.000001f)) * _e3712) * _e3735)) * _e3743) * _e783) * _e768);
+                    ss_bsdf_u002e_sroa_u002e_8_u002e_0_ = (((exp((((1f / max((_e1034 * bitcast<f32>(_e402)), 0.000001f)) * _e3712) * _e3735)) * _e3743) * _e784) * _e768);
                 } else {
                     ss_bsdf_u002e_sroa_u002e_0_u002e_0_ = 0f;
                     ss_bsdf_u002e_sroa_u002e_5_u002e_0_ = 0f;
                     ss_bsdf_u002e_sroa_u002e_8_u002e_0_ = 0f;
                 }
-                let _e3428 = ss_bsdf_u002e_sroa_u002e_0_u002e_0_;
-                let _e3430 = ss_bsdf_u002e_sroa_u002e_5_u002e_0_;
-                let _e3432 = ss_bsdf_u002e_sroa_u002e_8_u002e_0_;
-                lo_u002e_sroa_u002e_0_u002e_1_ = (_e1093 + (_e1921 * (_e2640 * (((_e2936 + _e3220) + (_e3265 + _e3366)) + _e3428))));
-                lo_u002e_sroa_u002e_6_u002e_1_ = (_e1091 + (_e1923 * (_e2640 * (((_e2937 + _e3222) + (_e3267 + _e3368)) + _e3430))));
-                lo_u002e_sroa_u002e_9_u002e_1_ = (_e1089 + (_e1925 * (_e2640 * (((_e2938 + _e3224) + (_e3269 + _e3370)) + _e3432))));
-                spec_acc_u002e_sroa_u002e_0_u002e_1_ = _e3119;
-                spec_acc_u002e_sroa_u002e_6_u002e_1_ = _e3121;
-                spec_acc_u002e_sroa_u002e_9_u002e_1_ = _e3123;
-                diff_acc_u002e_sroa_u002e_0_u002e_1_ = _e3125;
-                diff_acc_u002e_sroa_u002e_6_u002e_1_ = _e3127;
-                diff_acc_u002e_sroa_u002e_9_u002e_1_ = _e3129;
+                let _e3763 = ss_bsdf_u002e_sroa_u002e_0_u002e_0_;
+                let _e3765 = ss_bsdf_u002e_sroa_u002e_5_u002e_0_;
+                let _e3767 = ss_bsdf_u002e_sroa_u002e_8_u002e_0_;
+                lo_u002e_sroa_u002e_0_u002e_1_ = (_e1093 + (_e2090 * (_e2975 * (((_e3271 + _e3555) + (_e3600 + _e3701)) + _e3763))));
+                lo_u002e_sroa_u002e_6_u002e_1_ = (_e1091 + (_e2092 * (_e2975 * (((_e3272 + _e3557) + (_e3602 + _e3703)) + _e3765))));
+                lo_u002e_sroa_u002e_9_u002e_1_ = (_e1089 + (_e2094 * (_e2975 * (((_e3273 + _e3559) + (_e3604 + _e3705)) + _e3767))));
+                spec_acc_u002e_sroa_u002e_0_u002e_1_ = _e3454;
+                spec_acc_u002e_sroa_u002e_6_u002e_1_ = _e3456;
+                spec_acc_u002e_sroa_u002e_9_u002e_1_ = _e3458;
+                diff_acc_u002e_sroa_u002e_0_u002e_1_ = _e3460;
+                diff_acc_u002e_sroa_u002e_6_u002e_1_ = _e3462;
+                diff_acc_u002e_sroa_u002e_9_u002e_1_ = _e3464;
             } else {
                 lo_u002e_sroa_u002e_0_u002e_1_ = _e1093;
                 lo_u002e_sroa_u002e_6_u002e_1_ = _e1091;
@@ -1015,144 +1198,144 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
                 diff_acc_u002e_sroa_u002e_6_u002e_1_ = _e1079;
                 diff_acc_u002e_sroa_u002e_9_u002e_1_ = _e1077;
             }
-            let _e3473 = lo_u002e_sroa_u002e_0_u002e_1_;
-            out_u002e_lo_u002e_sroa_u002e_0_u002e_1_ = _e3473;
-            let _e3476 = lo_u002e_sroa_u002e_6_u002e_1_;
-            out_u002e_lo_u002e_sroa_u002e_6_u002e_1_ = _e3476;
-            let _e3479 = lo_u002e_sroa_u002e_9_u002e_1_;
-            out_u002e_lo_u002e_sroa_u002e_9_u002e_1_ = _e3479;
-            let _e3482 = spec_acc_u002e_sroa_u002e_0_u002e_1_;
-            out_u002e_spec_acc_u002e_sroa_u002e_0_u002e_1_ = _e3482;
-            let _e3485 = spec_acc_u002e_sroa_u002e_6_u002e_1_;
-            out_u002e_spec_acc_u002e_sroa_u002e_6_u002e_1_ = _e3485;
-            let _e3488 = spec_acc_u002e_sroa_u002e_9_u002e_1_;
-            out_u002e_spec_acc_u002e_sroa_u002e_9_u002e_1_ = _e3488;
-            let _e3491 = diff_acc_u002e_sroa_u002e_0_u002e_1_;
-            out_u002e_diff_acc_u002e_sroa_u002e_0_u002e_1_ = _e3491;
-            let _e3494 = diff_acc_u002e_sroa_u002e_6_u002e_1_;
-            out_u002e_diff_acc_u002e_sroa_u002e_6_u002e_1_ = _e3494;
-            let _e3497 = diff_acc_u002e_sroa_u002e_9_u002e_1_;
-            out_u002e_diff_acc_u002e_sroa_u002e_9_u002e_1_ = _e3497;
-            let _e3500 = (_e1075 + 1u);
-            if (_e3500 == _e885) {
-                lo_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e3473;
-                lo_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = _e3476;
-                lo_u002e_sroa_u002e_9_u002e_0_u002e_lcssa = _e3479;
-                spec_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e3482;
-                spec_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = _e3485;
-                spec_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa = _e3488;
-                diff_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e3491;
-                diff_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = _e3494;
-                diff_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa = _e3497;
-                shadow_vis_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e2556;
+            let _e3808 = lo_u002e_sroa_u002e_0_u002e_1_;
+            out_u002e_lo_u002e_sroa_u002e_0_u002e_1_ = _e3808;
+            let _e3811 = lo_u002e_sroa_u002e_6_u002e_1_;
+            out_u002e_lo_u002e_sroa_u002e_6_u002e_1_ = _e3811;
+            let _e3814 = lo_u002e_sroa_u002e_9_u002e_1_;
+            out_u002e_lo_u002e_sroa_u002e_9_u002e_1_ = _e3814;
+            let _e3817 = spec_acc_u002e_sroa_u002e_0_u002e_1_;
+            out_u002e_spec_acc_u002e_sroa_u002e_0_u002e_1_ = _e3817;
+            let _e3820 = spec_acc_u002e_sroa_u002e_6_u002e_1_;
+            out_u002e_spec_acc_u002e_sroa_u002e_6_u002e_1_ = _e3820;
+            let _e3823 = spec_acc_u002e_sroa_u002e_9_u002e_1_;
+            out_u002e_spec_acc_u002e_sroa_u002e_9_u002e_1_ = _e3823;
+            let _e3826 = diff_acc_u002e_sroa_u002e_0_u002e_1_;
+            out_u002e_diff_acc_u002e_sroa_u002e_0_u002e_1_ = _e3826;
+            let _e3829 = diff_acc_u002e_sroa_u002e_6_u002e_1_;
+            out_u002e_diff_acc_u002e_sroa_u002e_6_u002e_1_ = _e3829;
+            let _e3832 = diff_acc_u002e_sroa_u002e_9_u002e_1_;
+            out_u002e_diff_acc_u002e_sroa_u002e_9_u002e_1_ = _e3832;
+            let _e3835 = (_e1075 + 1u);
+            if (_e3835 == _e885) {
+                lo_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e3808;
+                lo_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = _e3811;
+                lo_u002e_sroa_u002e_9_u002e_0_u002e_lcssa = _e3814;
+                spec_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e3817;
+                spec_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = _e3820;
+                spec_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa = _e3823;
+                diff_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e3826;
+                diff_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = _e3829;
+                diff_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa = _e3832;
+                shadow_vis_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e2891;
                 break;
             } else {
-                shadow_vis_u002e_sroa_u002e_0_u002e_0_ = _e2556;
-                k_u002e_sroa_u002e_0_u002e_0_ = _e3500;
-                diff_acc_u002e_sroa_u002e_9_ = _e3497;
-                diff_acc_u002e_sroa_u002e_6_ = _e3494;
-                diff_acc_u002e_sroa_u002e_0_ = _e3491;
-                spec_acc_u002e_sroa_u002e_9_ = _e3488;
-                spec_acc_u002e_sroa_u002e_6_ = _e3485;
-                spec_acc_u002e_sroa_u002e_0_ = _e3482;
-                lo_u002e_sroa_u002e_9_ = _e3479;
-                lo_u002e_sroa_u002e_6_ = _e3476;
-                lo_u002e_sroa_u002e_0_ = _e3473;
+                shadow_vis_u002e_sroa_u002e_0_u002e_0_ = _e2891;
+                k_u002e_sroa_u002e_0_u002e_0_ = _e3835;
+                diff_acc_u002e_sroa_u002e_9_ = _e3832;
+                diff_acc_u002e_sroa_u002e_6_ = _e3829;
+                diff_acc_u002e_sroa_u002e_0_ = _e3826;
+                spec_acc_u002e_sroa_u002e_9_ = _e3823;
+                spec_acc_u002e_sroa_u002e_6_ = _e3820;
+                spec_acc_u002e_sroa_u002e_0_ = _e3817;
+                lo_u002e_sroa_u002e_9_ = _e3814;
+                lo_u002e_sroa_u002e_6_ = _e3811;
+                lo_u002e_sroa_u002e_0_ = _e3808;
                 continue;
             }
         }
     }
-    let _e3544 = lo_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
-    let _e3546 = lo_u002e_sroa_u002e_6_u002e_0_u002e_lcssa;
-    let _e3548 = lo_u002e_sroa_u002e_9_u002e_0_u002e_lcssa;
-    let _e3550 = spec_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
-    let _e3552 = spec_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa;
-    let _e3554 = spec_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa;
-    let _e3556 = diff_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
-    let _e3558 = diff_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa;
-    let _e3560 = diff_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa;
-    let _e3562 = shadow_vis_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
-    let _e3572 = uniform_struct_0_1_.f0_.x;
-    let _e3576 = uniform_struct_0_1_.f0_.y;
-    let _e3580 = uniform_struct_0_1_.f0_.z;
-    let _e3584 = (_e680.x * (mix(_e776, (_e776 * _e767), _e765) * _e3572));
-    let _e3585 = (_e680.x * (mix(_e777, (_e777 * _e767), _e765) * _e3576));
-    let _e3586 = (_e680.x * (mix(_e778, (_e778 * _e767), _e765) * _e3580));
-    let _e3587 = bitcast<f32>(_e487);
-    if !((_e3587 <= 0f)) {
-        let _e3594 = (_e3587 * bitcast<f32>(_e492));
-        let _e3595 = (_e3587 * bitcast<f32>(_e497));
-        let _e3596 = (_e3587 * bitcast<f32>(_e502));
-        let _e3598 = (1f - _e195);
-        let _e3601 = pow(abs(_e3598), 5f);
-        let _e3611 = ((1f - _e763) + ((1f - select(_e3601, -(_e3601), (_e3598 < 0f))) * _e763));
-        emission_u002e_sroa_u002e_0_u002e_1_ = (_e3594 + ((((_e3594 * bitcast<f32>(_e452)) * _e3611) - _e3594) * _e763));
-        emission_u002e_sroa_u002e_8_u002e_1_ = (_e3595 + ((((_e3595 * bitcast<f32>(_e457)) * _e3611) - _e3595) * _e763));
-        emission_u002e_sroa_u002e_11_u002e_1_ = (_e3596 + ((((_e3596 * bitcast<f32>(_e462)) * _e3611) - _e3596) * _e763));
+    let _e3879 = lo_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
+    let _e3881 = lo_u002e_sroa_u002e_6_u002e_0_u002e_lcssa;
+    let _e3883 = lo_u002e_sroa_u002e_9_u002e_0_u002e_lcssa;
+    let _e3885 = spec_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
+    let _e3887 = spec_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa;
+    let _e3889 = spec_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa;
+    let _e3891 = diff_acc_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
+    let _e3893 = diff_acc_u002e_sroa_u002e_6_u002e_0_u002e_lcssa;
+    let _e3895 = diff_acc_u002e_sroa_u002e_9_u002e_0_u002e_lcssa;
+    let _e3897 = shadow_vis_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
+    let _e3907 = uniform_struct_0_1_.f0_.x;
+    let _e3911 = uniform_struct_0_1_.f0_.y;
+    let _e3915 = uniform_struct_0_1_.f0_.z;
+    let _e3919 = (_e680.x * (mix(_e776, (_e776 * _e767), _e765) * _e3907));
+    let _e3920 = (_e680.x * (mix(_e777, (_e777 * _e767), _e765) * _e3911));
+    let _e3921 = (_e680.x * (mix(_e778, (_e778 * _e767), _e765) * _e3915));
+    let _e3922 = bitcast<f32>(_e487);
+    if !((_e3922 <= 0f)) {
+        let _e3929 = (_e3922 * bitcast<f32>(_e492));
+        let _e3930 = (_e3922 * bitcast<f32>(_e497));
+        let _e3931 = (_e3922 * bitcast<f32>(_e502));
+        let _e3933 = (1f - _e195);
+        let _e3936 = pow(abs(_e3933), 5f);
+        let _e3946 = ((1f - _e763) + ((1f - select(_e3936, -(_e3936), (_e3933 < 0f))) * _e763));
+        emission_u002e_sroa_u002e_0_u002e_1_ = (_e3929 + ((((_e3929 * bitcast<f32>(_e452)) * _e3946) - _e3929) * _e763));
+        emission_u002e_sroa_u002e_8_u002e_1_ = (_e3930 + ((((_e3930 * bitcast<f32>(_e457)) * _e3946) - _e3930) * _e763));
+        emission_u002e_sroa_u002e_11_u002e_1_ = (_e3931 + ((((_e3931 * bitcast<f32>(_e462)) * _e3946) - _e3931) * _e763));
     } else {
         emission_u002e_sroa_u002e_0_u002e_1_ = 0f;
         emission_u002e_sroa_u002e_8_u002e_1_ = 0f;
         emission_u002e_sroa_u002e_11_u002e_1_ = 0f;
     }
-    let _e3640 = emission_u002e_sroa_u002e_0_u002e_1_;
-    let _e3642 = emission_u002e_sroa_u002e_8_u002e_1_;
-    let _e3644 = emission_u002e_sroa_u002e_11_u002e_1_;
-    let _e3645 = bitcast<f32>(_e282);
-    let _e3650 = ((_e3645 + -1f) / (_e3645 + 1f));
-    let _e3651 = (_e3650 * _e3650);
-    let _e3659 = (dot(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e186, _e187, _e188)) * 2f);
-    let _e3668 = uniform_struct_0_1_.f4_;
-    let _e3673 = textureSampleLevel(tex_0_13_, sampler_0_16_, vec3<f32>(((_e164 * _e3659) - _e186), ((_e165 * _e3659) - _e187), ((_e166 * _e3659) - _e188)), (_e274 * _e3668));
-    let _e3679 = textureSample(tex_0_14_, sampler_0_16_, vec3<f32>(_e164, _e165, _e166));
-    let _e3685 = textureSample(tex_0_15_, sampler_0_16_, vec2<f32>(_e195, _e274));
-    let _e3690 = uniform_struct_0_1_.f3_;
-    let _e3692 = (1f - _e765);
-    let _e3702 = (_e3673.x * ((mix(_e3651, _e779, _e765) * _e3685.x) + _e3685.y));
-    let _e3703 = (_e3673.y * ((mix(_e3651, _e780, _e765) * _e3685.x) + _e3685.y));
-    let _e3704 = (_e3673.z * ((mix(_e3651, _e781, _e765) * _e3685.x) + _e3685.y));
-    let _e3708 = max((1f - _e3685.y), 0f);
-    let _e3721 = (_e680.x * (_e3690 * (_e3702 + (((_e3692 * _e776) * _e3679.x) * _e3708))));
-    let _e3722 = (_e680.x * (_e3690 * (_e3703 + (((_e3692 * _e777) * _e3679.y) * _e3708))));
-    let _e3723 = (_e680.x * (_e3690 * (_e3704 + (((_e3692 * _e778) * _e3679.z) * _e3708))));
-    let _e3736 = !((bitcast<f32>(_e517) >= 0.5f));
-    let _e3737 = select(_e3640, (((_e3544 + _e3584) + _e3640) + _e3721), _e3736);
-    let _e3738 = select(_e3642, (((_e3546 + _e3585) + _e3642) + _e3722), _e3736);
-    let _e3739 = select(_e3644, (((_e3548 + _e3586) + _e3644) + _e3723), _e3736);
-    let _e3743 = ((_e3737 <= _e3737) && (0f <= 0f));
-    if _e3743 {
-        if (abs(_e3737) < 100000000000000000000f) {
-            _2_u002e_sroa_u002e_0_u002e_0_ = _e3737;
+    let _e3975 = emission_u002e_sroa_u002e_0_u002e_1_;
+    let _e3977 = emission_u002e_sroa_u002e_8_u002e_1_;
+    let _e3979 = emission_u002e_sroa_u002e_11_u002e_1_;
+    let _e3980 = bitcast<f32>(_e282);
+    let _e3985 = ((_e3980 + -1f) / (_e3980 + 1f));
+    let _e3986 = (_e3985 * _e3985);
+    let _e3994 = (dot(vec3<f32>(_e164, _e165, _e166), vec3<f32>(_e186, _e187, _e188)) * 2f);
+    let _e4003 = uniform_struct_0_1_.f4_;
+    let _e4008 = textureSampleLevel(tex_0_13_, sampler_0_16_, vec3<f32>(((_e164 * _e3994) - _e186), ((_e165 * _e3994) - _e187), ((_e166 * _e3994) - _e188)), (_e274 * _e4003));
+    let _e4014 = textureSample(tex_0_14_, sampler_0_16_, vec3<f32>(_e164, _e165, _e166));
+    let _e4020 = textureSample(tex_0_15_, sampler_0_16_, vec2<f32>(_e195, _e274));
+    let _e4025 = uniform_struct_0_1_.f3_;
+    let _e4027 = (1f - _e765);
+    let _e4037 = (_e4008.x * ((mix(_e3986, _e779, _e765) * _e4020.x) + _e4020.y));
+    let _e4038 = (_e4008.y * ((mix(_e3986, _e780, _e765) * _e4020.x) + _e4020.y));
+    let _e4039 = (_e4008.z * ((mix(_e3986, _e781, _e765) * _e4020.x) + _e4020.y));
+    let _e4043 = max((1f - _e4020.y), 0f);
+    let _e4056 = (_e680.x * (_e4025 * (_e4037 + (((_e4027 * _e776) * _e4014.x) * _e4043))));
+    let _e4057 = (_e680.x * (_e4025 * (_e4038 + (((_e4027 * _e777) * _e4014.y) * _e4043))));
+    let _e4058 = (_e680.x * (_e4025 * (_e4039 + (((_e4027 * _e778) * _e4014.z) * _e4043))));
+    let _e4071 = !((bitcast<f32>(_e517) >= 0.5f));
+    let _e4072 = select(_e3975, (((_e3879 + _e3919) + _e3975) + _e4056), _e4071);
+    let _e4073 = select(_e3977, (((_e3881 + _e3920) + _e3977) + _e4057), _e4071);
+    let _e4074 = select(_e3979, (((_e3883 + _e3921) + _e3979) + _e4058), _e4071);
+    let _e4078 = ((_e4072 <= _e4072) && (0f <= 0f));
+    if _e4078 {
+        if (abs(_e4072) < 100000000000000000000f) {
+            _2_u002e_sroa_u002e_0_u002e_0_ = _e4072;
         } else {
             _2_u002e_sroa_u002e_0_u002e_0_ = 0f;
         }
     } else {
         _2_u002e_sroa_u002e_0_u002e_0_ = 0f;
     }
-    let _e3753 = _2_u002e_sroa_u002e_0_u002e_0_;
-    let _e3757 = ((_e3738 <= _e3738) && (0f <= 0f));
-    if _e3757 {
-        if (abs(_e3738) < 100000000000000000000f) {
-            _3_u002e_sroa_u002e_0_u002e_0_ = _e3738;
+    let _e4088 = _2_u002e_sroa_u002e_0_u002e_0_;
+    let _e4092 = ((_e4073 <= _e4073) && (0f <= 0f));
+    if _e4092 {
+        if (abs(_e4073) < 100000000000000000000f) {
+            _3_u002e_sroa_u002e_0_u002e_0_ = _e4073;
         } else {
             _3_u002e_sroa_u002e_0_u002e_0_ = 0f;
         }
     } else {
         _3_u002e_sroa_u002e_0_u002e_0_ = 0f;
     }
-    let _e3767 = _3_u002e_sroa_u002e_0_u002e_0_;
-    let _e3771 = ((_e3739 <= _e3739) && (0f <= 0f));
-    if _e3771 {
-        if (abs(_e3739) < 100000000000000000000f) {
-            _4_u002e_sroa_u002e_0_u002e_0_ = _e3739;
+    let _e4102 = _3_u002e_sroa_u002e_0_u002e_0_;
+    let _e4106 = ((_e4074 <= _e4074) && (0f <= 0f));
+    if _e4106 {
+        if (abs(_e4074) < 100000000000000000000f) {
+            _4_u002e_sroa_u002e_0_u002e_0_ = _e4074;
         } else {
             _4_u002e_sroa_u002e_0_u002e_0_ = 0f;
         }
     } else {
         _4_u002e_sroa_u002e_0_u002e_0_ = 0f;
     }
-    let _e3781 = _4_u002e_sroa_u002e_0_u002e_0_;
-    if _e3743 {
-        if !((abs(_e3737) < 100000000000000000000f)) {
+    let _e4116 = _4_u002e_sroa_u002e_0_u002e_0_;
+    if _e4078 {
+        if !((abs(_e4072) < 100000000000000000000f)) {
             x_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         } else {
             x_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1160,9 +1343,9 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     } else {
         x_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
     }
-    let _e3793 = x_bad_u002e_sroa_u002e_0_u002e_0_;
-    if _e3757 {
-        if !((abs(_e3738) < 100000000000000000000f)) {
+    let _e4128 = x_bad_u002e_sroa_u002e_0_u002e_0_;
+    if _e4092 {
+        if !((abs(_e4073) < 100000000000000000000f)) {
             y_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         } else {
             y_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1170,67 +1353,67 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     } else {
         y_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
     }
-    let _e3805 = y_bad_u002e_sroa_u002e_0_u002e_0_;
-    if _e3771 {
+    let _e4140 = y_bad_u002e_sroa_u002e_0_u002e_0_;
+    if _e4106 {
     } else {
         z_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
-        let _e3809 = z_bad_u002e_sroa_u002e_0_u002e_0_;
-        let _e3814 = select(0f, 1f, (_e869 == 7u));
-        let _e3834 = select(0f, 1f, (_e869 == 3u));
-        let _e3839 = select(0f, 1f, (_e869 == 2u));
-        let _e3844 = select(0f, 1f, (_e869 == 1u));
-        let _e3849 = select(0f, 1f, (_e869 == 0u));
-        let _e3851 = (_e3690 * _e3704);
-        let _e3855 = (_e3690 * _e3703);
-        let _e3859 = (_e3690 * _e3702);
-        let _e3864 = select(_e3809, _e3805, (_e3805 > _e3809));
-        let _e3866 = select(_e3864, _e3793, (_e3793 > _e3864));
-        let _e3877 = select(0f, 1f, (dot(vec3<f32>(_e3753, _e3767, _e3781), vec3<f32>(0.2126f, 0.7152f, 0.0722f)) > 1f));
-        let _e3911 = (_e274 * select(0f, 1f, (_e869 == 4u)));
-        let _e3915 = (select(0f, 1f, (_e869 == 5u)) * _e765);
-        let _e3919 = (select(0f, 1f, (_e869 == 6u)) * _e3562);
-        fragment_out = vec4<f32>(((_e3919 + (_e3915 + (_e3911 + ((_e3834 * ((_e3556 + _e3584) + (_e3721 - _e3859))) + ((_e3839 * _e3859) + ((_e3844 * _e3550) + (_e3849 * _e3753))))))) + (_e3814 * mix(mix(_e3753, 1f, _e3877), 1f, _e3866))), ((_e3919 + (_e3915 + (_e3911 + ((_e3834 * ((_e3558 + _e3585) + (_e3722 - _e3855))) + ((_e3839 * _e3855) + ((_e3844 * _e3552) + (_e3849 * _e3767))))))) + (_e3814 * mix(mix(_e3767, 0f, _e3877), 0f, _e3866))), ((_e3919 + (_e3915 + (_e3911 + ((_e3834 * ((_e3560 + _e3586) + (_e3723 - _e3851))) + ((_e3839 * _e3851) + ((_e3844 * _e3554) + (_e3849 * _e3781))))))) + (_e3814 * mix(mix(_e3781, 0f, _e3877), 1f, _e3866))), bitcast<f32>(_e507));
-        let _e3932 = fragment_out;
-        return _e3932;
+        let _e4144 = z_bad_u002e_sroa_u002e_0_u002e_0_;
+        let _e4149 = select(0f, 1f, (_e869 == 7u));
+        let _e4169 = select(0f, 1f, (_e869 == 3u));
+        let _e4174 = select(0f, 1f, (_e869 == 2u));
+        let _e4179 = select(0f, 1f, (_e869 == 1u));
+        let _e4184 = select(0f, 1f, (_e869 == 0u));
+        let _e4186 = (_e4025 * _e4039);
+        let _e4190 = (_e4025 * _e4038);
+        let _e4194 = (_e4025 * _e4037);
+        let _e4199 = select(_e4144, _e4140, (_e4140 > _e4144));
+        let _e4201 = select(_e4199, _e4128, (_e4128 > _e4199));
+        let _e4212 = select(0f, 1f, (dot(vec3<f32>(_e4088, _e4102, _e4116), vec3<f32>(0.2126f, 0.7152f, 0.0722f)) > 1f));
+        let _e4246 = (_e274 * select(0f, 1f, (_e869 == 4u)));
+        let _e4250 = (select(0f, 1f, (_e869 == 5u)) * _e765);
+        let _e4254 = (select(0f, 1f, (_e869 == 6u)) * _e3897);
+        fragment_out = vec4<f32>(((_e4254 + (_e4250 + (_e4246 + ((_e4169 * ((_e3891 + _e3919) + (_e4056 - _e4194))) + ((_e4174 * _e4194) + ((_e4179 * _e3885) + (_e4184 * _e4088))))))) + (_e4149 * mix(mix(_e4088, 1f, _e4212), 1f, _e4201))), ((_e4254 + (_e4250 + (_e4246 + ((_e4169 * ((_e3893 + _e3920) + (_e4057 - _e4190))) + ((_e4174 * _e4190) + ((_e4179 * _e3887) + (_e4184 * _e4102))))))) + (_e4149 * mix(mix(_e4102, 0f, _e4212), 0f, _e4201))), ((_e4254 + (_e4250 + (_e4246 + ((_e4169 * ((_e3895 + _e3921) + (_e4058 - _e4186))) + ((_e4174 * _e4186) + ((_e4179 * _e3889) + (_e4184 * _e4116))))))) + (_e4149 * mix(mix(_e4116, 0f, _e4212), 1f, _e4201))), bitcast<f32>(_e507));
+        let _e4267 = fragment_out;
+        return _e4267;
     }
-    if !((abs(_e3739) < 100000000000000000000f)) {
+    if !((abs(_e4074) < 100000000000000000000f)) {
         z_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
-        let _e3940 = z_bad_u002e_sroa_u002e_0_u002e_0_;
-        let _e3945 = select(0f, 1f, (_e869 == 7u));
-        let _e3965 = select(0f, 1f, (_e869 == 3u));
-        let _e3970 = select(0f, 1f, (_e869 == 2u));
-        let _e3975 = select(0f, 1f, (_e869 == 1u));
-        let _e3980 = select(0f, 1f, (_e869 == 0u));
-        let _e3982 = (_e3690 * _e3704);
-        let _e3986 = (_e3690 * _e3703);
-        let _e3990 = (_e3690 * _e3702);
-        let _e3995 = select(_e3940, _e3805, (_e3805 > _e3940));
-        let _e3997 = select(_e3995, _e3793, (_e3793 > _e3995));
-        let _e4008 = select(0f, 1f, (dot(vec3<f32>(_e3753, _e3767, _e3781), vec3<f32>(0.2126f, 0.7152f, 0.0722f)) > 1f));
-        let _e4042 = (_e274 * select(0f, 1f, (_e869 == 4u)));
-        let _e4046 = (select(0f, 1f, (_e869 == 5u)) * _e765);
-        let _e4050 = (select(0f, 1f, (_e869 == 6u)) * _e3562);
-        fragment_out = vec4<f32>(((_e4050 + (_e4046 + (_e4042 + ((_e3965 * ((_e3556 + _e3584) + (_e3721 - _e3990))) + ((_e3970 * _e3990) + ((_e3975 * _e3550) + (_e3980 * _e3753))))))) + (_e3945 * mix(mix(_e3753, 1f, _e4008), 1f, _e3997))), ((_e4050 + (_e4046 + (_e4042 + ((_e3965 * ((_e3558 + _e3585) + (_e3722 - _e3986))) + ((_e3970 * _e3986) + ((_e3975 * _e3552) + (_e3980 * _e3767))))))) + (_e3945 * mix(mix(_e3767, 0f, _e4008), 0f, _e3997))), ((_e4050 + (_e4046 + (_e4042 + ((_e3965 * ((_e3560 + _e3586) + (_e3723 - _e3982))) + ((_e3970 * _e3982) + ((_e3975 * _e3554) + (_e3980 * _e3781))))))) + (_e3945 * mix(mix(_e3781, 0f, _e4008), 1f, _e3997))), bitcast<f32>(_e507));
-        let _e4063 = fragment_out;
-        return _e4063;
+        let _e4275 = z_bad_u002e_sroa_u002e_0_u002e_0_;
+        let _e4280 = select(0f, 1f, (_e869 == 7u));
+        let _e4300 = select(0f, 1f, (_e869 == 3u));
+        let _e4305 = select(0f, 1f, (_e869 == 2u));
+        let _e4310 = select(0f, 1f, (_e869 == 1u));
+        let _e4315 = select(0f, 1f, (_e869 == 0u));
+        let _e4317 = (_e4025 * _e4039);
+        let _e4321 = (_e4025 * _e4038);
+        let _e4325 = (_e4025 * _e4037);
+        let _e4330 = select(_e4275, _e4140, (_e4140 > _e4275));
+        let _e4332 = select(_e4330, _e4128, (_e4128 > _e4330));
+        let _e4343 = select(0f, 1f, (dot(vec3<f32>(_e4088, _e4102, _e4116), vec3<f32>(0.2126f, 0.7152f, 0.0722f)) > 1f));
+        let _e4377 = (_e274 * select(0f, 1f, (_e869 == 4u)));
+        let _e4381 = (select(0f, 1f, (_e869 == 5u)) * _e765);
+        let _e4385 = (select(0f, 1f, (_e869 == 6u)) * _e3897);
+        fragment_out = vec4<f32>(((_e4385 + (_e4381 + (_e4377 + ((_e4300 * ((_e3891 + _e3919) + (_e4056 - _e4325))) + ((_e4305 * _e4325) + ((_e4310 * _e3885) + (_e4315 * _e4088))))))) + (_e4280 * mix(mix(_e4088, 1f, _e4343), 1f, _e4332))), ((_e4385 + (_e4381 + (_e4377 + ((_e4300 * ((_e3893 + _e3920) + (_e4057 - _e4321))) + ((_e4305 * _e4321) + ((_e4310 * _e3887) + (_e4315 * _e4102))))))) + (_e4280 * mix(mix(_e4102, 0f, _e4343), 0f, _e4332))), ((_e4385 + (_e4381 + (_e4377 + ((_e4300 * ((_e3895 + _e3921) + (_e4058 - _e4317))) + ((_e4305 * _e4317) + ((_e4310 * _e3889) + (_e4315 * _e4116))))))) + (_e4280 * mix(mix(_e4116, 0f, _e4343), 1f, _e4332))), bitcast<f32>(_e507));
+        let _e4398 = fragment_out;
+        return _e4398;
     }
     z_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
-    let _e4067 = z_bad_u002e_sroa_u002e_0_u002e_0_;
-    let _e4072 = select(0f, 1f, (_e869 == 7u));
-    let _e4092 = select(0f, 1f, (_e869 == 3u));
-    let _e4097 = select(0f, 1f, (_e869 == 2u));
-    let _e4102 = select(0f, 1f, (_e869 == 1u));
-    let _e4107 = select(0f, 1f, (_e869 == 0u));
-    let _e4109 = (_e3690 * _e3704);
-    let _e4113 = (_e3690 * _e3703);
-    let _e4117 = (_e3690 * _e3702);
-    let _e4122 = select(_e4067, _e3805, (_e3805 > _e4067));
-    let _e4124 = select(_e4122, _e3793, (_e3793 > _e4122));
-    let _e4135 = select(0f, 1f, (dot(vec3<f32>(_e3753, _e3767, _e3781), vec3<f32>(0.2126f, 0.7152f, 0.0722f)) > 1f));
-    let _e4169 = (_e274 * select(0f, 1f, (_e869 == 4u)));
-    let _e4173 = (select(0f, 1f, (_e869 == 5u)) * _e765);
-    let _e4177 = (select(0f, 1f, (_e869 == 6u)) * _e3562);
-    fragment_out = vec4<f32>(((_e4177 + (_e4173 + (_e4169 + ((_e4092 * ((_e3556 + _e3584) + (_e3721 - _e4117))) + ((_e4097 * _e4117) + ((_e4102 * _e3550) + (_e4107 * _e3753))))))) + (_e4072 * mix(mix(_e3753, 1f, _e4135), 1f, _e4124))), ((_e4177 + (_e4173 + (_e4169 + ((_e4092 * ((_e3558 + _e3585) + (_e3722 - _e4113))) + ((_e4097 * _e4113) + ((_e4102 * _e3552) + (_e4107 * _e3767))))))) + (_e4072 * mix(mix(_e3767, 0f, _e4135), 0f, _e4124))), ((_e4177 + (_e4173 + (_e4169 + ((_e4092 * ((_e3560 + _e3586) + (_e3723 - _e4109))) + ((_e4097 * _e4109) + ((_e4102 * _e3554) + (_e4107 * _e3781))))))) + (_e4072 * mix(mix(_e3781, 0f, _e4135), 1f, _e4124))), bitcast<f32>(_e507));
-    let _e4190 = fragment_out;
-    return _e4190;
+    let _e4402 = z_bad_u002e_sroa_u002e_0_u002e_0_;
+    let _e4407 = select(0f, 1f, (_e869 == 7u));
+    let _e4427 = select(0f, 1f, (_e869 == 3u));
+    let _e4432 = select(0f, 1f, (_e869 == 2u));
+    let _e4437 = select(0f, 1f, (_e869 == 1u));
+    let _e4442 = select(0f, 1f, (_e869 == 0u));
+    let _e4444 = (_e4025 * _e4039);
+    let _e4448 = (_e4025 * _e4038);
+    let _e4452 = (_e4025 * _e4037);
+    let _e4457 = select(_e4402, _e4140, (_e4140 > _e4402));
+    let _e4459 = select(_e4457, _e4128, (_e4128 > _e4457));
+    let _e4470 = select(0f, 1f, (dot(vec3<f32>(_e4088, _e4102, _e4116), vec3<f32>(0.2126f, 0.7152f, 0.0722f)) > 1f));
+    let _e4504 = (_e274 * select(0f, 1f, (_e869 == 4u)));
+    let _e4508 = (select(0f, 1f, (_e869 == 5u)) * _e765);
+    let _e4512 = (select(0f, 1f, (_e869 == 6u)) * _e3897);
+    fragment_out = vec4<f32>(((_e4512 + (_e4508 + (_e4504 + ((_e4427 * ((_e3891 + _e3919) + (_e4056 - _e4452))) + ((_e4432 * _e4452) + ((_e4437 * _e3885) + (_e4442 * _e4088))))))) + (_e4407 * mix(mix(_e4088, 1f, _e4470), 1f, _e4459))), ((_e4512 + (_e4508 + (_e4504 + ((_e4427 * ((_e3893 + _e3920) + (_e4057 - _e4448))) + ((_e4432 * _e4448) + ((_e4437 * _e3887) + (_e4442 * _e4102))))))) + (_e4407 * mix(mix(_e4102, 0f, _e4470), 0f, _e4459))), ((_e4512 + (_e4508 + (_e4504 + ((_e4427 * ((_e3895 + _e3921) + (_e4058 - _e4444))) + ((_e4432 * _e4444) + ((_e4437 * _e3889) + (_e4442 * _e4116))))))) + (_e4407 * mix(mix(_e4116, 0f, _e4470), 1f, _e4459))), bitcast<f32>(_e507));
+    let _e4525 = fragment_out;
+    return _e4525;
 }

@@ -766,9 +766,9 @@ impl Renderer3D {
                     "per_objects" => Some(per_object.as_entire_binding()),
                     "materials" => Some(material.as_entire_binding()),
                     "lighting" => Some(self.lighting_buffer.as_entire_binding()),
-                    "shadow_tex" => {
-                        Some(wgpu::BindingResource::TextureView(&self.shadow_array_view))
-                    }
+                    "shadow_tex" => Some(wgpu::BindingResource::TextureView(
+                        self.shadow_sample_view(),
+                    )),
                     "csm_tex" => Some(wgpu::BindingResource::TextureView(&self.csm_array_view)),
                     "shadow_sampler" => Some(wgpu::BindingResource::Sampler(&self.shadow_sampler)),
                     "shadow_cube_tex" => Some(wgpu::BindingResource::TextureView(

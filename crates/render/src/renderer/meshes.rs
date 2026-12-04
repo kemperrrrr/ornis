@@ -383,7 +383,12 @@ impl Renderer3D {
         let cubes = self
             .point_shadow_count
             .load(std::sync::atomic::Ordering::Relaxed)
-            .min(POINT_SHADOW_CUBES as u32);
+            .min(POINT_SHADOW_CUBES as u32)
+            * u32::from(
+                !self
+                    .atlas_latched
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            );
         let cascades = self
             .csm_count
             .load(std::sync::atomic::Ordering::Relaxed)

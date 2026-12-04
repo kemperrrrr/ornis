@@ -48,7 +48,8 @@ pub struct LightUploadStats {
     /// Shadow requests (`shadow: ShadowCast::Enabled`) that received no map slot: 2D
     /// layers ([`SHADOW_LAYERS`]) for directional/spot lights and cube
     /// slots ([`POINT_SHADOW_CUBES`]) for point lights, including requests
-    /// on dropped excess lights. These lights render unshadowed.
+    /// on dropped excess lights. While the atlas is on, lights that did
+    /// not fit the atlas are included too. These lights render unshadowed.
     pub dropped_shadows: u32,
 }
 
@@ -526,10 +527,10 @@ pub(super) fn build_lighting_uniform(
 /// [`Renderer3D::set_lights_full`] byte-identical; these records ride
 /// after them and reach pixels only through the cluster lists.
 /// Directionals beyond the window stay dropped (only positioned lights
-/// cluster), and clustered lights carry no shadow slot — the tiny
-/// point/spot shadow pools stay with the uniform window; a shadow atlas
-/// is follow-up work. Returns the records plus how many point/spot
-/// lights did not fit the storage capacity.
+/// cluster). Records start without a shadow slot; when the atlas is on,
+/// [`paint_cluster_records`] stamps a packed tile onto each one. Returns
+/// the records plus how many point/spot lights did not fit the storage
+/// capacity.
 pub(super) fn pack_cluster_light_records(
     lights: &[LightDesc],
     head_count: usize,
@@ -590,6 +591,117 @@ pub(super) fn pack_cluster_light_records(
         }
     }
     (records, dropped)
+}
+
+/// Write the view-projection hash onto each request. A zero stamp is the
+/// "always redraw" sentinel, so this runs only while the cache is on.
+fn stamp_cached_requests(
+    lights: &[LightDesc],
+    requests: &mut [shadow_atlas::AtlasRequest],
+    fit: Option<([f32; 3], f32)>,
+    caster: u64,
+) {
+    for request in requests {
+        request.static_stamp = cache_stamp(lights, request.id, fit, caster);
+    }
+}
+
+fn cache_stamp(lights: &[LightDesc], id: u64, fit: Option<([f32; 3], f32)>, caster: u64) -> u64 {
+    let Some(light) = lights.get(id as usize) else {
+        return 1;
+    };
+    let faces = match light {
+        LightDesc::Point { .. } => CUBE_FACE_COUNT,
+        _ => 1,
+    };
+    let mut vps = [NO_SHADOW_VP; CUBE_FACE_COUNT];
+    for (face, slot) in vps.iter_mut().enumerate().take(faces) {
+        *slot = atlas_tile_vp(light, face, fit).0;
+    }
+    shadow_atlas::stamp_vps(&vps[..faces], caster)
+}
+
+/// Shadow view-projection for one atlas face, and whether the draw is mirrored.
+fn atlas_tile_vp(
+    light: &LightDesc,
+    face: usize,
+    fit: Option<([f32; 3], f32)>,
+) -> ([[f32; 4]; 4], bool) {
+    match light {
+        LightDesc::Point {
+            position, range, ..
+        } => (
+            point_cube_face_vp(position.to_array(), range.get(), face),
+            true,
+        ),
+        LightDesc::Spot {
+            position,
+            direction,
+            range,
+            outer_angle,
+            ..
+        } => (
+            spot_shadow_vp(
+                position.to_array(),
+                direction.get(),
+                outer_angle.get(),
+                range.get(),
+            ),
+            false,
+        ),
+        LightDesc::Directional { direction, .. } => {
+            let to_light = direction.get();
+            let vp = match fit {
+                None => dir_shadow_vp(to_light),
+                Some((center, half)) => dir_shadow_vp_fitted(to_light, center, half),
+            };
+            (vp, false)
+        }
+    }
+}
+
+fn paint_cluster_records(
+    records: &mut [GpuLight],
+    lights: &[LightDesc],
+    head: usize,
+    draws: &[shadow_atlas::AtlasGpuDraw],
+    side: f32,
+) {
+    let mut slot = 0;
+    for (index, light) in lights.iter().enumerate().skip(head) {
+        if matches!(light, LightDesc::Directional { .. }) {
+            continue;
+        }
+        if slot >= records.len() {
+            break;
+        }
+        // Spots are the unmirrored draw. Points are six mirrored faces in
+        // face order, so the first draw of that light is face 0, the origin
+        // the shader steps along.
+        if let Some(draw) = draws
+            .iter()
+            .find(|draw| draw.id == index as u64 && !draw.mirrored)
+            .or_else(|| draws.iter().find(|draw| draw.id == index as u64))
+        {
+            paint_atlas_rect(&mut records[slot], draw.rect, side, draw.vp);
+        }
+        slot += 1;
+    }
+}
+
+fn paint_atlas_rect(
+    light: &mut GpuLight,
+    rect: shadow_atlas::AtlasRect,
+    side: f32,
+    vp: [[f32; 4]; 4],
+) {
+    light.kind[1] = rect.x as f32 / side;
+    light.kind[2] = rect.y as f32 / side;
+    light.kind[3] = rect.size as f32 / side;
+    // Face stride in UV, gutter included. The shader steps point faces by
+    // this and insets the sample by half a texel so PCF stays inside the tile.
+    light.params[3] = (rect.size + shadow_atlas::ATLAS_GUTTER) as f32 / side;
+    light.shadow_vp = vp;
 }
 
 /// One cluster-storage record (#130) from the packed fields plus the
@@ -807,6 +919,16 @@ impl Renderer3D {
             self.csm_count
                 .store(0, std::sync::atomic::Ordering::Relaxed);
         }
+        self.latch_shadow_atlas();
+        if self
+            .atlas_latched
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.install_atlas(queue, lights, &mut built, fit, csm_owner);
+        } else {
+            *write_lock(&self.atlas_stats) = shadow_atlas::AtlasStats::default();
+            *write_lock(&self.atlas_draws) = Vec::new();
+        }
         queue.write_buffer(&self.lighting_buffer, 0, bytemuck::bytes_of(&built.uniform));
         let head_count = built.uniform.light_count as usize;
         *write_lock(&self.last_cluster_stats) = self.upload_cluster_lights(
@@ -818,6 +940,110 @@ impl Renderer3D {
         self.publish_shadow_uniforms(queue, &built);
         *write_lock(&self.last_light_stats) = built.stats;
         built.stats
+    }
+
+    /// Requests for lights a shader can sample, with the cache stamp filled in.
+    fn atlas_requests(
+        &self,
+        lights: &[LightDesc],
+        fit: Option<([f32; 3], f32)>,
+        csm_owner: Option<usize>,
+    ) -> Vec<shadow_atlas::AtlasRequest> {
+        let camera = read_lock(&self.camera_cpu).camera_pos;
+        let head = lights.len().min(MAX_LIGHTS);
+        let tail = self
+            .clustered_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some((MAX_CLUSTERED_LIGHTS as usize).saturating_sub(head));
+        let mut requests = shadow_atlas::requests_from_lights(
+            lights,
+            [camera[0], camera[1], camera[2]],
+            self.height,
+            csm_owner,
+            (head, tail),
+        );
+        let caster = self
+            .shadow_caster_stamp
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // A zero caster stamp means the caller is not tracking movers.
+        // Caching on the view-projection alone would freeze those casters.
+        if self
+            .atlas_cache_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && caster != 0
+        {
+            stamp_cached_requests(lights, &mut requests, fit, caster);
+        }
+        requests
+    }
+
+    /// Pack point, spot and non-cascaded directional shadows into the atlas
+    /// and stamp each light record with its tile so the shader can sample it.
+    fn install_atlas(
+        &self,
+        queue: &wgpu::Queue,
+        lights: &[LightDesc],
+        built: &mut BuiltLighting,
+        fit: Option<([f32; 3], f32)>,
+        csm_owner: Option<usize>,
+    ) {
+        let requests = self.atlas_requests(lights, fit, csm_owner);
+        // Plan against the last pass that ran. The result waits in
+        // `atlas_pending` until that pass commits it, so a second
+        // `set_lights` before the draw still asks for a redraw.
+        let mut planned = read_lock(&self.atlas_memory).clone();
+        let (tiles, stats) = shadow_atlas::plan_atlas_limited(
+            &requests,
+            self.atlas_side,
+            &mut planned,
+            shadow_atlas::MAX_ATLAS_DRAWS as u32,
+        );
+        *write_lock(&self.atlas_pending) = Some(planned);
+        built.stats.dropped_shadows = built
+            .stats
+            .dropped_shadows
+            .saturating_add(stats.dropped_lights);
+        *write_lock(&self.atlas_stats) = stats;
+        let side = self.atlas_side as f32;
+        for (index, light) in lights.iter().take(MAX_LIGHTS).enumerate() {
+            let directional = matches!(light, LightDesc::Directional { .. });
+            let spot = matches!(light, LightDesc::Spot { .. });
+            let point = matches!(light, LightDesc::Point { .. });
+            if point || spot || (directional && csm_owner != Some(index)) {
+                built.uniform.lights[index].params[3] = -1.0;
+                built.uniform.lights[index].kind[1] = 0.0;
+                built.uniform.lights[index].kind[2] = 0.0;
+                built.uniform.lights[index].kind[3] = 0.0;
+            }
+        }
+        let mut draws = Vec::new();
+        for tile in &tiles {
+            let Some(light) = lights.get(tile.id as usize) else {
+                continue;
+            };
+            let (vp, mirrored) = atlas_tile_vp(light, tile.face as usize, fit);
+            if tile.face == 0
+                && let Some(gpu) = built.uniform.lights.get_mut(tile.id as usize)
+            {
+                paint_atlas_rect(gpu, tile.rect, side, vp);
+            }
+            let slot = draws.len();
+            if slot < self.atlas_vp_buffers.len() {
+                queue.write_buffer(
+                    &self.atlas_vp_buffers[slot],
+                    0,
+                    bytemuck::bytes_of(&shadow_camera_uniform(&vp)),
+                );
+            }
+            draws.push(shadow_atlas::AtlasGpuDraw {
+                id: tile.id,
+                vp,
+                rect: tile.rect,
+                mirrored,
+                redraw: tile.redraw,
+            });
+        }
+        *write_lock(&self.atlas_draws) = draws;
     }
 
     /// Cluster-side upload (#130): the uniform-window records (`head`,
@@ -837,11 +1063,23 @@ impl Renderer3D {
             .clustered_enabled
             .load(std::sync::atomic::Ordering::Relaxed);
         let capacity = (MAX_CLUSTERED_LIGHTS as usize).saturating_sub(head.len());
-        let (cluster_records, dropped) = if clustered_on {
+        let (mut cluster_records, dropped) = if clustered_on {
             pack_cluster_light_records(lights, head.len(), exposure, capacity)
         } else {
             (Vec::new(), 0)
         };
+        if self
+            .atlas_latched
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            paint_cluster_records(
+                &mut cluster_records,
+                lights,
+                head.len(),
+                &read_lock(&self.atlas_draws),
+                self.atlas_side as f32,
+            );
+        }
         let params = ClusterParams {
             light_count: head.len() as u32 + cluster_records.len() as u32,
             head_count: head.len() as u32,
@@ -883,10 +1121,16 @@ impl Renderer3D {
                 bytemuck::bytes_of(&uniform),
             );
         }
-        self.point_shadow_count.store(
-            (built.cube_face_vps.len() / CUBE_FACE_COUNT) as u32,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let cubes = if self
+            .atlas_latched
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0
+        } else {
+            built.cube_face_vps.len() / CUBE_FACE_COUNT
+        };
+        self.point_shadow_count
+            .store(cubes as u32, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Upload report of the last [`set_lights`](Self::set_lights) /
@@ -916,6 +1160,84 @@ impl Renderer3D {
     pub fn clustered_lights_enabled(&self) -> bool {
         self.clustered_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Opt into the budgeted point/spot shadow atlas (#161).
+    ///
+    /// Takes effect at the next [`set_lights`](Self::set_lights), which
+    /// latches the flag for the shadow passes and the sample binding.
+    /// A render between this call and `set_lights` keeps the previous
+    /// mode, so light records and the texture stay paired. Off (the
+    /// default) keeps every shadow in the legacy layer array and cube pool.
+    pub fn set_shadow_atlas(&self, enabled: bool) {
+        self.atlas_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Copy the requested atlas flag into the mode render uses.
+    ///
+    /// The falling edge drops the plan here, not in [`set_shadow_atlas`](Self::set_shadow_atlas),
+    /// so a frame that has not uploaded lights yet still matches its records.
+    fn latch_shadow_atlas(&self) {
+        let requested = self
+            .atlas_enabled
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let was_on = self
+            .atlas_latched
+            .swap(requested, std::sync::atomic::Ordering::Relaxed);
+        if was_on && !requested {
+            self.forget_atlas_plan();
+        }
+    }
+
+    /// Drop the plan so the next enable redraws every tile.
+    ///
+    /// The depth image stays allocated. Turning the atlas off, moving the
+    /// scene, and turning it back on must not reuse a stamp from the
+    /// previous session.
+    fn forget_atlas_plan(&self) {
+        *write_lock(&self.atlas_memory) = shadow_atlas::AtlasMemory::default();
+        *write_lock(&self.atlas_pending) = None;
+        self.atlas_initialized
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        *write_lock(&self.atlas_draws) = Vec::new();
+        *write_lock(&self.atlas_stats) = shadow_atlas::AtlasStats::default();
+    }
+
+    /// Skip atlas tiles whose view-projection and caster stamp did not change.
+    ///
+    /// Off by default, so every tile is redrawn. On, a tile is skipped only
+    /// when [`set_shadow_caster_stamp`](Self::set_shadow_caster_stamp) is
+    /// non-zero and that stamp plus the view-projection still match the
+    /// last pass. A zero stamp keeps redrawing, including moving and
+    /// skinned casters.
+    pub fn set_shadow_atlas_cache(&self, enabled: bool) {
+        self.atlas_cache_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the budgeted shadow atlas is enabled.
+    // qual:api — public render API; in-tree callers are the atlas GPU tests.
+    pub fn shadow_atlas_enabled(&self) -> bool {
+        self.atlas_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Fill report of the last [`set_lights`](Self::set_lights) while the
+    /// atlas is on. Zero while it is off.
+    // qual:api — public render API; in-tree callers are the atlas GPU tests.
+    pub fn shadow_atlas_stats(&self) -> shadow_atlas::AtlasStats {
+        *read_lock(&self.atlas_stats)
+    }
+
+    /// Extra stamp mixed into the atlas cache. Change it when a caster moves.
+    ///
+    /// The cache ignores a zero stamp and redraws every tile, so moving
+    /// casters stay current until the caller publishes a real stamp.
+    // qual:api — public render API; in-tree callers are the atlas GPU tests.
+    pub fn set_shadow_caster_stamp(&self, stamp: u64) {
+        self.shadow_caster_stamp
+            .store(stamp, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Cluster-side report of the last [`set_lights`](Self::set_lights)
