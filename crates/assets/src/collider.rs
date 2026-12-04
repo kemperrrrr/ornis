@@ -12,13 +12,16 @@
 
 use serde::{Deserialize, Serialize};
 
+use ornis_macros::RegisterComponent;
+
 use crate::scene::MeshDesc;
 
 /// Collision recipe for one entity, stored as an ECS component.
 ///
 /// Register under `"Collider"` to make it editor-addressable. Entities
 /// without this lane fall back to [`collider_for`] over their mesh.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Collider")]
 pub enum ColliderDesc {
     /// Exact sphere (also the [`collider_for`] recipe for sphere meshes).
     Sphere {

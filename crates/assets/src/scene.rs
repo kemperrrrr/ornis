@@ -13,6 +13,7 @@
 //! error (see `crate::wire`).
 
 use glam::{Quat, Vec3};
+use ornis_macros::RegisterComponent;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use ornis_core::units::{
@@ -73,7 +74,8 @@ pub struct EntityDesc {
 ///
 /// Wire form (RON/JSON) is unchanged: `translation`/`scale` as `[f32; 3]`,
 /// `rotation` as `[x, y, z, w]`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Transform")]
 pub struct TransformDesc {
     /// Translation in world units.
     #[serde(with = "crate::wire::vec3")]
@@ -129,7 +131,8 @@ impl TransformDesc {
 }
 
 /// Geometry description (procedurally generated at load time).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Mesh")]
 pub enum MeshDesc {
     /// UV sphere centered at the transform origin.
     Sphere {
@@ -338,7 +341,8 @@ impl MeshDesc {
 /// field: [`MaterialDesc::Metal`] defaults to `1`, every other preset to
 /// `0`. The GPU blends that number; the variant name is the authored
 /// recipe, not a threshold on the factor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Material")]
 pub enum MaterialDesc {
     /// Non-metal with specular reflection.
     Dielectric {

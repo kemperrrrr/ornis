@@ -22,8 +22,9 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use ornis_input::{KeyCode, MouseButton};
 
 pub use editor_protocol::{
-    CommandName, ComponentName, EditorCommand, EventSeq, RequestId, SelectError, SelectPayload,
-    SetComponentError, SetComponentPayload,
+    CommandName, ComponentName, ComponentSchema, EditorCommand, EventSeq, FieldSchema, RequestId,
+    SchemaSnapshot, SelectError, SelectPayload, SetComponentError, SetComponentPayload,
+    VariantSchema,
 };
 
 /// Browser input snapshot forwarded over WebSocket / `POST /api/input`.

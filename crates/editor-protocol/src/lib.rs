@@ -15,6 +15,7 @@ mod command;
 mod event;
 mod ids;
 mod names;
+mod schema;
 mod snapshot;
 
 pub use command::{
@@ -24,4 +25,5 @@ pub use command::{
 pub use event::{EventRecord, WireEvent};
 pub use ids::{EventSeq, RequestId};
 pub use names::{CommandName, ComponentName};
+pub use schema::{ComponentSchema, FieldSchema, SchemaSnapshot, VariantSchema};
 pub use snapshot::{EditorMarks, EntitySnapshot, SceneSnapshot, StatusSnapshot};

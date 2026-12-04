@@ -87,8 +87,8 @@ use ornis_core::mutation::{
 };
 use ornis_core::units::{Clamped01, PositiveF32};
 use ornis_core::{
-    ComponentMeta, ComponentRegistry, Entity, FixedTime, InputState, SceneVersion, Seconds,
-    SmartStore, Time, World,
+    ComponentMeta, ComponentRegistry, Entity, FieldMeta, FixedTime, InputState, SceneVersion,
+    Seconds, SmartStore, Time, VariantMeta, World,
 };
 use ornis_editor::{
     EditorMarks, EditorMode, EditorOnly, GizmoAxis, GizmoHandle, Selected, install_editor,
@@ -110,8 +110,12 @@ use ornis_assets::scene::{
 };
 use ornis_audio::{AudioPlugin, bridge::install_gameplay_audio_bridge};
 
-use editor_backend::ipc::{EditorCommand, GameEvent, RequestId, UiCommand};
+use editor_backend::ipc::{GameEvent, UiCommand};
 use editor_backend::remote::{ScenePath, ScenePathError, SceneRoots};
+use editor_protocol::{
+    ComponentName, ComponentSchema, EditorCommand, FieldSchema, RequestId, SchemaSnapshot,
+    VariantSchema,
+};
 
 /// Editor-side name. The component is [`ornis_core::Name`] so glTF and
 /// asset nodes share one type; its JSON form is still a plain string.
@@ -121,13 +125,19 @@ pub use ornis_core::Name;
 /// Built once: registry ops cover `set_component`, scene snapshots and
 /// `create_entity` overrides — no per-type command code in the engine.
 /// Registration order is the snapshot order; treat it as protocol.
+///
+/// The scene descriptors carry a generated field schema
+/// (`#[derive(RegisterComponent)]`), so the editor can render and edit
+/// them without frontend code; the plain tuple components (`Velocity`,
+/// `Position`) and the editor chrome (`GizmoHandle`) have no addressable
+/// fields of their own.
 static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     let mut registry = ComponentRegistry::new();
     registry.register::<Name>("Name");
-    registry.register::<TransformDesc>("Transform");
-    registry.register::<MeshDesc>("Mesh");
-    registry.register::<MaterialDesc>("Material");
-    registry.register::<ColliderDesc>("Collider");
+    registry.register_component::<TransformDesc>();
+    registry.register_component::<MeshDesc>();
+    registry.register_component::<MaterialDesc>();
+    registry.register_component::<ColliderDesc>();
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
     registry.register::<GizmoHandle>("GizmoHandle");
@@ -1186,6 +1196,55 @@ fn publish_state(world: &EditorSession, ev_tx: &Sender<GameEvent>) {
     emit(ev_tx, "scene", world.scene_json());
 }
 
+/// JSON payload for `GET /api/schema`: the component schema of the live
+/// registry.
+///
+/// The schema is static (the registry is built once), so it is published
+/// once at startup and cached by the HTTP server like the other snapshots.
+fn schema_json() -> String {
+    let components: Vec<ComponentSchema> = REGISTRY.iter().map(component_schema).collect();
+    let snapshot = SchemaSnapshot::new(components);
+    serde_json::to_string(&snapshot).unwrap_or_else(|_| EMPTY_SCHEMA.to_string())
+}
+
+/// Wire schema of one registered component.
+fn component_schema(meta: &ComponentMeta) -> ComponentSchema {
+    ComponentSchema {
+        name: meta.name().to_string(),
+        type_name: short_type_name(meta.type_name()).to_string(),
+        fields: meta.fields().iter().map(field_schema).collect(),
+        variants: meta.variants().iter().map(variant_schema).collect(),
+    }
+}
+
+/// Wire schema of one addressable field.
+fn field_schema(field: &FieldMeta) -> FieldSchema {
+    FieldSchema {
+        name: field.name.to_string(),
+        path: field.path.to_string(),
+        type_name: field.type_name.to_string(),
+        writable: field.writable,
+    }
+}
+
+/// Wire schema of one enum variant.
+fn variant_schema(variant: &VariantMeta) -> VariantSchema {
+    VariantSchema {
+        name: variant.name.to_string(),
+        path: variant.path.to_string(),
+        fields: variant.fields.iter().map(field_schema).collect(),
+    }
+}
+
+/// Last path segment of a Rust type path (`ornis_assets::scene::MeshDesc`
+/// → `MeshDesc`): the schema shows type names, not module paths.
+fn short_type_name(type_name: &str) -> &str {
+    type_name.rsplit("::").next().unwrap_or(type_name)
+}
+
+/// Placeholder schema served before the engine published one.
+const EMPTY_SCHEMA: &str = r#"{"version":0,"components":[],"sequence":0}"#;
+
 /// Announces a play/edit mode transition (E4): a dedicated `mode_changed`
 /// event for instant UI feedback plus fresh `status`/`scene` snapshots.
 fn publish_mode(world: &EditorSession, ev_tx: &Sender<GameEvent>) {
@@ -1383,7 +1442,7 @@ fn handle_set_component(
     world: &mut EditorSession,
     entity_id: u32,
     generation: Option<u32>,
-    type_name: &editor_backend::ipc::ComponentName,
+    type_name: &ComponentName,
     json_data: &str,
     ev_tx: &Sender<GameEvent>,
 ) -> CommandOutcome {
@@ -2143,6 +2202,9 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
     // Publish the initial state so the HTTP caches are live
     // before the first command arrives.
     publish_state(&world, &ev_tx);
+    // The component schema is static (the registry is built once), so it
+    // is published once instead of on every snapshot.
+    emit(&ev_tx, "schema", schema_json());
     let mut scene_watch = watched_scene_path().map(FileWatch::new);
     // Wall clock for the measured tick delta (see [`clamp_frame_dt`]).
     let mut last_tick = Instant::now();
@@ -2254,9 +2316,7 @@ mod tests {
     }
 
     /// Typed `ComponentUpdated` events as (entity_id, type_name, json_data).
-    fn component_updates(
-        events: &[GameEvent],
-    ) -> Vec<(u32, editor_backend::ipc::ComponentName, String)> {
+    fn component_updates(events: &[GameEvent]) -> Vec<(u32, ComponentName, String)> {
         events
             .iter()
             .filter_map(|ev| match ev {
@@ -2788,6 +2848,38 @@ mod tests {
         assert_eq!(scene["lights"], serde_json::json!([]));
         assert!(scene["camera"].is_object());
         assert!(scene["ambient"].is_array());
+    }
+
+    #[test]
+    fn published_schema_describes_the_editor_components() {
+        let schema: SchemaSnapshot =
+            serde_json::from_str(&schema_json()).expect("published schema parses");
+        assert!(schema.version > 0, "the schema carries a content version");
+
+        // A struct component lists its addressable fields.
+        let transform = schema.component("Transform").expect("transform schema");
+        assert_eq!(transform.type_name, "TransformDesc");
+        assert!(!transform.is_enum());
+        let paths: Vec<&str> = transform.fields.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["translation", "rotation", "scale"]);
+        assert!(transform.fields.iter().all(|field| field.writable));
+
+        // An enum component lists its variants; their fields are addressed
+        // from the component root.
+        let material = schema.component("Material").expect("material schema");
+        assert!(material.is_enum());
+        let dielectric = material.variant("Dielectric").expect("dielectric variant");
+        let variant_paths: Vec<&str> = dielectric.fields.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            variant_paths,
+            [
+                "Dielectric.base_color",
+                "Dielectric.roughness",
+                "Dielectric.emission",
+                "Dielectric.metallic",
+            ]
+        );
+        assert!(material.variant("Unlit").is_some());
     }
 
     #[test]

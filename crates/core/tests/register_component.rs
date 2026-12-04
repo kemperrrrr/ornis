@@ -15,6 +15,13 @@ struct CustomNamed {
     hp: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "preset")]
+enum Preset {
+    Flat,
+    Detailed { depth: u32 },
+}
+
 #[test]
 fn register_component_derive_uses_canonical_name() {
     assert_eq!(AutoNamed::COMPONENT_NAME, "AutoNamed");
@@ -75,4 +82,39 @@ fn register_component_derive_emits_field_schema() {
         registry.by_name("custom_health").unwrap().fields(),
         CustomNamed::FIELDS
     );
+}
+
+#[test]
+fn register_component_derive_emits_variant_schema_for_enums() {
+    use ornis_core::{FieldMeta, VariantMeta};
+
+    // An enum exposes its variants, not top-level fields.
+    assert!(Preset::FIELDS.is_empty());
+    assert_eq!(
+        Preset::VARIANTS,
+        &[
+            VariantMeta {
+                name: "Flat",
+                path: "Flat",
+                fields: &[],
+            },
+            VariantMeta {
+                name: "Detailed",
+                path: "Detailed",
+                fields: &[FieldMeta {
+                    name: "depth",
+                    path: "Detailed.depth",
+                    type_name: "u32",
+                    writable: true,
+                }],
+            },
+        ]
+    );
+
+    // The variant schema travels into the registry.
+    let mut registry = ComponentRegistry::new();
+    registry.register_component::<Preset>();
+    let meta = registry.by_name("preset").expect("preset row");
+    assert_eq!(meta.variants(), Preset::VARIANTS);
+    assert!(meta.fields().is_empty());
 }

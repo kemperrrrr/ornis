@@ -205,14 +205,16 @@ impl Drop for RemoteEditor {
 
 const EMPTY_STATUS: &str = r#"{"entity_count":0,"name":"Ornis Engine","version":0,"sequence":0}"#;
 const EMPTY_SCENE: &str = r#"{"version":0,"entity_count":0,"entities":[],"lights":[],"camera":null,"ambient":null,"sequence":0}"#;
+const EMPTY_SCHEMA: &str = r#"{"version":0,"components":[],"sequence":0}"#;
 
 /// Snapshot payloads refreshed out of the game-event stream; served by the
-/// `/api/status` and `/api/scene` endpoints until the next snapshot arrives.
-/// `sequence` is transport metadata and is independent of the scene's
-/// authoritative `version`.
+/// `/api/status`, `/api/scene` and `/api/schema` endpoints until the next
+/// snapshot arrives. `sequence` is transport metadata and is independent of
+/// the scene's authoritative `version`.
 struct Snapshots {
     status: String,
     scene: String,
+    schema: String,
     sequence: EventSeq,
 }
 
@@ -221,6 +223,7 @@ impl Default for Snapshots {
         Self {
             status: EMPTY_STATUS.to_string(),
             scene: EMPTY_SCENE.to_string(),
+            schema: EMPTY_SCHEMA.to_string(),
             sequence: EventSeq::new(0),
         }
     }
@@ -857,9 +860,9 @@ fn pump_one(mut from: TcpStream, mut to: TcpStream) {
     }
 }
 
-/// Drain incoming game events into `buffer`. "status"/"scene" snapshots only
-/// refresh the endpoint caches — they are not user-facing events, so they
-/// skip the buffer.
+/// Drain incoming game events into `buffer`. "status"/"scene"/"schema"
+/// snapshots only refresh the endpoint caches — they are not user-facing
+/// events, so they skip the buffer.
 fn drain_game_events(game_rx: &Receiver<GameEvent>, buffer: &mut EventLog, snaps: &mut Snapshots) {
     while let Ok(ev) = game_rx.try_recv() {
         match &ev {
@@ -877,6 +880,14 @@ fn drain_game_events(game_rx: &Receiver<GameEvent>, buffer: &mut EventLog, snaps
             } if cmd_type.as_str() == "scene" => {
                 snaps.sequence = snaps.sequence.next();
                 snaps.scene = add_sequence(json_data, snaps.sequence);
+                continue;
+            }
+            GameEvent::CustomEvent {
+                cmd_type,
+                json_data,
+            } if cmd_type.as_str() == "schema" => {
+                snaps.sequence = snaps.sequence.next();
+                snaps.schema = add_sequence(json_data, snaps.sequence);
                 continue;
             }
             _ => {}
@@ -1275,6 +1286,7 @@ fn route_request(
         ("GET", "/editor") => serve_static(root, "index.html"),
         ("GET", "/api/status") => json_response(&snapshots.status),
         ("GET", "/api/scene") => json_response(&snapshots.scene),
+        ("GET", "/api/schema") => json_response(&snapshots.schema),
         ("GET", "/api/events") => {
             let cursor = event_cursor(&url);
             let records = buffer

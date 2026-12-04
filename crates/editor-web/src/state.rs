@@ -9,8 +9,8 @@
 
 use dioxus::prelude::*;
 use editor_protocol::{
-    EditorCommand, EntitySnapshot, EventRecord, EventSeq, RequestId, SceneSnapshot, StatusSnapshot,
-    WireEvent,
+    EditorCommand, EntitySnapshot, EventRecord, EventSeq, RequestId, SceneSnapshot, SchemaSnapshot,
+    StatusSnapshot, WireEvent,
 };
 use serde_json::{Value, json};
 use wasm_bindgen_futures::spawn_local;
@@ -104,6 +104,8 @@ pub struct EditorState {
     pub scene: Option<SceneSnapshot>,
     /// Last accepted status snapshot.
     pub status: Option<StatusSnapshot>,
+    /// Last accepted component schema (the editor's field vocabulary).
+    pub schema: Option<SchemaSnapshot>,
     scene_seq: u64,
     status_seq: u64,
     /// Replay cursor of the event stream.
@@ -138,6 +140,7 @@ impl Default for EditorState {
         Self {
             scene: None,
             status: None,
+            schema: None,
             scene_seq: 0,
             status_seq: 0,
             event_cursor: EventSeq::new(0),
@@ -228,6 +231,24 @@ impl EditorState {
     pub fn set_mode(&mut self, mode: EditorMode) {
         self.mode = mode;
         crate::viewport::set_editor_mode(mode.as_str());
+    }
+
+    /// Applies a component schema; a newer content version wins.
+    ///
+    /// The schema version is a content hash: it changes exactly when the
+    /// engine's registered components or their fields change. The empty
+    /// placeholder (the backend before the engine published one) is
+    /// ignored — it carries no vocabulary to render.
+    pub fn apply_schema(&mut self, schema: SchemaSnapshot) {
+        if schema.is_empty() {
+            return;
+        }
+        if let Some(current) = &self.schema
+            && current.version == schema.version
+        {
+            return;
+        }
+        self.schema = Some(schema);
     }
 
     /// Applies one batch of event records. Returns `true` when the caller
@@ -462,6 +483,15 @@ pub fn refresh_status(mut store: Store) {
     });
 }
 
+/// Fetches and applies the component schema.
+pub fn refresh_schema(mut store: Store) {
+    spawn_local(async move {
+        if let Ok(schema) = transport::fetch_schema().await {
+            store.write().apply_schema(schema);
+        }
+    });
+}
+
 /// Refreshes both snapshots (after a mutation or an event gap).
 pub fn refresh_all(store: Store) {
     refresh_scene(store);
@@ -586,5 +616,39 @@ mod tests {
         assert_eq!(EditorMode::from_wire("paused"), EditorMode::Paused);
         assert_eq!(EditorMode::from_wire("bogus"), EditorMode::Edit);
         assert_eq!(EditorMode::Play.as_str(), "play");
+    }
+
+    #[test]
+    fn schema_is_kept_per_content_version() {
+        let mut state = EditorState::default();
+        // The backend placeholder carries no vocabulary to render.
+        let placeholder: SchemaSnapshot =
+            serde_json::from_value(json!({"version": 0, "components": [], "sequence": 0})).unwrap();
+        state.apply_schema(placeholder);
+        assert!(state.schema.is_none());
+
+        let schema: SchemaSnapshot = serde_json::from_value(json!({
+            "version": 7,
+            "components": [{"name": "Transform", "type_name": "TransformDesc",
+                            "fields": [], "variants": []}],
+            "sequence": 1
+        }))
+        .unwrap();
+        state.apply_schema(schema.clone());
+        assert_eq!(state.schema.as_ref().map(|s| s.version), Some(7));
+        let transform = state
+            .schema
+            .as_ref()
+            .unwrap()
+            .component("Transform")
+            .expect("transform row");
+        assert!(!transform.is_enum());
+        assert!(transform.variant("Dielectric").is_none());
+
+        // A new content version replaces the old schema.
+        let mut newer = schema.clone();
+        newer.version = 8;
+        state.apply_schema(newer);
+        assert_eq!(state.schema.as_ref().map(|s| s.version), Some(8));
     }
 }
