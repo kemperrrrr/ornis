@@ -18,6 +18,7 @@
 #[must_use]
 pub fn decode_component(value: &str) -> String {
     const ESCAPE_LEN: usize = 3;
+    const HEX_BASE: u32 = 16;
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -27,7 +28,7 @@ pub fn decode_component(value: &str) -> String {
             && let (Some(high), Some(low)) =
                 (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
         {
-            out.push((high * 16 + low) as u8);
+            out.push((high * HEX_BASE + low) as u8);
             index += ESCAPE_LEN;
             continue;
         }

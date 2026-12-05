@@ -80,10 +80,14 @@ fn BrowserTabs(page: Signal<Page>, assets_active: bool, console_active: bool) ->
 fn ProjectPage(active: bool) -> Element {
     let store = use_context::<Store>();
     let listing = use_signal(Listing::default);
+    // Number of the newest listing request: only the newest request may
+    // publish its answer, so a slow earlier response cannot overwrite the
+    // directory the user actually opened.
+    let request = use_signal(|| 0u64);
 
     // The listing is fetched once when the page mounts; it stays until the
     // user walks into another directory.
-    use_hook(move || refresh_listing(listing, String::new()));
+    use_hook(move || refresh_listing(listing, request, String::new()));
 
     let (entries, error, path) = listing_parts(&listing());
     let trail = breadcrumbs(&path);
@@ -101,7 +105,7 @@ fn ProjectPage(active: bool) -> Element {
                 for (index, (label, target)) in trail.into_iter().enumerate() {
                     button {
                         class: "crumb-item",
-                        onclick: move |_| refresh_listing(listing, target.clone()),
+                        onclick: move |_| refresh_listing(listing, request, target.clone()),
                         "{label}"
                     }
                     if index + 1 < trail_len {
@@ -121,6 +125,7 @@ fn ProjectPage(active: bool) -> Element {
                             entry: entry,
                             formats: formats.clone(),
                             listing: listing,
+                            request: request,
                         }
                     }
                 }
@@ -139,15 +144,34 @@ fn listing_parts(listing: &Listing) -> (Vec<FileEntry>, Option<String>, String) 
     }
 }
 
+/// Claims the number of a listing request.
+///
+/// The returned number is newer than every earlier claim, so the answer of
+/// the newest request is the one the panel shows.
+fn claim_request(newest: &mut u64) -> u64 {
+    *newest += 1;
+    *newest
+}
+
 /// Lists one directory of the editor sandbox and stores the answer.
 ///
 /// `path` is workspace-relative; an empty path lists the sandbox root.
-fn refresh_listing(mut listing: Signal<Listing>, path: String) {
+/// Every call takes a request number; only the newest request may publish
+/// its answer, so two quick clicks end with the directory the user opened
+/// last — not with whichever answer happens to arrive last.
+fn refresh_listing(mut listing: Signal<Listing>, mut request: Signal<u64>, path: String) {
+    let mine = {
+        let mut newest = request.write();
+        claim_request(&mut newest)
+    };
     spawn_local(async move {
         let answer = match transport::fetch_files(&path).await {
             Ok(loaded) => Listing::Loaded(loaded),
             Err(reason) => Listing::Failed(reason),
         };
+        if *request.read() != mine {
+            return;
+        }
         listing.set(answer);
     });
 }
@@ -199,7 +223,12 @@ fn ConsoleLine(line: LogLine) -> Element {
 
 /// One file or directory tile of the Project panel.
 #[component]
-fn FileTile(entry: FileEntry, formats: Vec<String>, listing: Signal<Listing>) -> Element {
+fn FileTile(
+    entry: FileEntry,
+    formats: Vec<String>,
+    listing: Signal<Listing>,
+    request: Signal<u64>,
+) -> Element {
     let store = use_context::<Store>();
     let icon = match entry.kind {
         FileKind::Directory => "folder",
@@ -215,7 +244,7 @@ fn FileTile(entry: FileEntry, formats: Vec<String>, listing: Signal<Listing>) ->
             onclick: {
                 let entry = entry.clone();
                 let formats = formats.clone();
-                move |_| open_entry(store, listing, entry.clone(), &formats)
+                move |_| open_entry(store, listing, request, entry.clone(), &formats)
             },
             Icon { name: icon }
             span { "{name}" }
@@ -225,9 +254,15 @@ fn FileTile(entry: FileEntry, formats: Vec<String>, listing: Signal<Listing>) ->
 
 /// Opens one listed entry: a directory is listed, a file is loaded when the
 /// engine knows its format.
-fn open_entry(store: Store, listing: Signal<Listing>, entry: FileEntry, formats: &[String]) {
+fn open_entry(
+    store: Store,
+    listing: Signal<Listing>,
+    request: Signal<u64>,
+    entry: FileEntry,
+    formats: &[String],
+) {
     match entry.kind {
-        FileKind::Directory => refresh_listing(listing, entry.path),
+        FileKind::Directory => refresh_listing(listing, request, entry.path),
         FileKind::File => open_file(store, entry, formats),
     }
 }
@@ -271,6 +306,14 @@ fn breadcrumbs(path: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_listing_request_claims_a_newer_number() {
+        let mut newest = 0u64;
+        assert_eq!(claim_request(&mut newest), 1);
+        assert_eq!(claim_request(&mut newest), 2);
+        assert_eq!(newest, 2);
+    }
 
     #[test]
     fn breadcrumbs_walk_from_the_root_to_the_listed_directory() {

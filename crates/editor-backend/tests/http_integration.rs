@@ -22,22 +22,19 @@ fn free_port() -> u16 {
     port
 }
 
-fn http_get(port: u16, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    stream
-        .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .expect("write");
+/// Reads the whole answer of `stream` as text.
+fn read_answer(stream: &mut TcpStream) -> String {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("timeout");
-
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw).to_string();
+    String::from_utf8_lossy(&raw).to_string()
+}
 
-    // Parse status code and body (after the blank line).
+/// Splits an HTTP answer into its status code and its body (after the blank
+/// line).
+fn split_answer(text: &str) -> (u16, String) {
     let status = text
         .lines()
         .next()
@@ -49,6 +46,17 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
         None => String::new(),
     };
     (status, body)
+}
+
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .expect("write");
+    let text = read_answer(&mut stream);
+    split_answer(&text)
 }
 
 fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
@@ -85,23 +93,8 @@ fn http_post_with_headers(
     ));
     stream.write_all(req.as_bytes()).expect("write headers");
     stream.write_all(body).expect("write body");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("timeout");
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = match text.find("\r\n\r\n") {
-        Some(idx) => text[idx + 4..].to_string(),
-        None => String::new(),
-    };
-    (status, body)
+    let text = read_answer(&mut stream);
+    split_answer(&text)
 }
 
 #[test]
@@ -217,18 +210,8 @@ fn remote_editor_files_endpoint_lists_the_sandbox() {
 fn http_raw(port: u16, request: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream.write_all(request.as_bytes()).expect("write");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("timeout");
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
+    let text = read_answer(&mut stream);
+    let (status, _body) = split_answer(&text);
     (status, text)
 }
 

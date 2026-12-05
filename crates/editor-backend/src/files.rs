@@ -5,7 +5,6 @@
 //! show what the engine is allowed to read. Paths are exchanged relative to
 //! the workspace root; the absolute location never leaves this module.
 
-use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -126,10 +125,15 @@ fn read_entries(directory: &Path, listed: &str) -> std::io::Result<Vec<FileEntry
             size,
         });
     }
-    entries.sort_by(|left, right| match (left.kind, right.kind) {
-        (FileKind::Directory, FileKind::File) => Ordering::Less,
-        (FileKind::File, FileKind::Directory) => Ordering::Greater,
-        _ => left.name.to_lowercase().cmp(&right.name.to_lowercase()),
+    // Directories first, then files, each group by name (case-insensitive).
+    // The key is cached: the lowercase form is computed once per entry, not
+    // on every comparison.
+    entries.sort_by_cached_key(|entry| {
+        (
+            // Directories first: `false` sorts before `true`.
+            matches!(entry.kind, FileKind::File),
+            entry.name.to_lowercase(),
+        )
     });
     Ok(entries)
 }
