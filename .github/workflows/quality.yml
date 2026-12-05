@@ -105,6 +105,9 @@ jobs:
   #   fast   — fmt, audit, deny, outdated, upgrade-check, rustqual, machete, typos,
   #            editor-viewport (no compilation; editor-viewport needs `node`)
   #   clippy — clippy-physics, clippy
+  #   clippy-wasm — clippy-wasm: the same lint under the wasm32 target, so
+  #            the wasm-only code paths cannot rot unnoticed (#172). Needs
+  #            the wasm32 target and no linker (the clippy does not link).
   #   test   — test, test-lockfree (workspace + ornis-core lock-free lanes)
   #   gpu    — test-physics, test-wasm2gpu, test-render-gpu, smoke (all need
   #            lavapipe; the default-suite determinism gates run inside
@@ -281,6 +284,61 @@ jobs:
         with:
           name: quality-log-clippy
           path: target/quality-clippy.log
+          retention-days: 7
+          if-no-files-found: warn
+
+  # The wasm32 target has its own lint: the host clippy never compiles the
+  # wasm-only code paths, so items that only the native build uses look
+  # "used" on the host and their wasm twin rots unnoticed (#172). The
+  # shard lints the wasm-facing crates of the editor; the wider wasm
+  # closure of `ornis-wasm` (the native renderer, the audio backend) has
+  # its own wasm-only lint debt and is tracked separately.
+  clippy-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # C: sccache requires non-incremental compilation for cache hits.
+      CARGO_INCREMENTAL: 0
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+        with:
+          components: clippy
+
+      # The shard lints the wasm32 target, so the target must be there.
+      # No system packages and no linker flag: clippy does not link, and a
+      # host linker flag must never leak into the wasm target (same rule
+      # as the docs shard).
+      # The stage skips itself when the target is missing — in CI such a
+      # skip is a failure (this job passes no `--allow-skip`), so a lost
+      # install step cannot pass the gate silently.
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: quality
+
+      - name: Quality gate (wasm clippy shard)
+        id: gate
+        shell: bash
+        run: |
+          mkdir -p target
+          cargo xtask quality --ci --only clippy-wasm 2>&1 | tee target/quality-clippy-wasm.log
+
+      - name: Upload shard log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-log-clippy-wasm
+          path: target/quality-clippy-wasm.log
           retention-days: 7
           if-no-files-found: warn
 
@@ -557,7 +615,7 @@ jobs:
   report:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [fast, clippy, test, gpu, docs, macos]
+    needs: [fast, clippy, clippy-wasm, test, gpu, docs, macos]
     # Posts failure-digest PR comments — the only gate job that needs
     # `pull-requests: write`. Explicit `contents: read` because a
     # job-level block replaces the workflow default.

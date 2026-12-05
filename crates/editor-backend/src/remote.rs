@@ -45,8 +45,10 @@ use editor_protocol::CommandAck;
 /// HTTP accept poll interval (ms).
 const HTTP_ACCEPT_POLL_MS: u64 = 100;
 /// TCP accept backoff on `WouldBlock` (ms).
+#[cfg(not(target_arch = "wasm32"))]
 const TCP_ACCEPT_BACKOFF_MS: u64 = 50;
 /// WebSocket sniff poll interval while the head is incomplete (ms).
+#[cfg(not(target_arch = "wasm32"))]
 const SNIFF_POLL_MS: u64 = 10;
 /// HTTP 400 Bad Request.
 const HTTP_BAD_REQUEST: u16 = 400;
