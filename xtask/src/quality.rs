@@ -82,6 +82,7 @@ const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
 /// of the stage counter has to match the `check_shader_artifact` calls below.
 const SHADER_CHECKS: usize = 35;
+const BENCH_IDS: [&str; 1] = ["criterion"];
 const DEEP_IDS: [&str; 3] = ["mutants", "fuzz-scene", "fuzz-editor"];
 /// Depth flags for the quality gate.
 #[derive(Default)]

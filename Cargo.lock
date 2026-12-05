@@ -4279,6 +4279,7 @@ dependencies = [
  "ornis-schedule",
  "ornis-texture",
  "ornis-wasm2gpu-testkit",
+ "ornis-wgpu-backend",
  "png",
  "pollster",
  "proptest",
