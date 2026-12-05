@@ -82,8 +82,8 @@ use serde_json::Value;
 
 use ornis_animation::{Animator, JointPose, SkelClip, SkelPlayer, Skeleton, SkinnedMesh};
 use ornis_core::mutation::{
-    FixedStructuralQueue, FrameStructuralQueue, Mutation, MutationBus, MutationPlugin,
-    apply_mutations,
+    AppliedMutation, FixedStructuralQueue, FrameStructuralQueue, Mutation, MutationBus,
+    MutationPlugin, apply_mutations,
 };
 use ornis_core::units::{Clamped01, PositiveF32};
 use ornis_core::{
@@ -1628,13 +1628,14 @@ fn set_field(world: &mut EditorSession, write: &FieldWrite<'_>) -> Result<Value,
             value: write.value.clone(),
         }],
     );
-    if let Some(entry) = report.entries.first()
-        && !entry.errors.is_empty()
-    {
-        return Err(entry.error_messages().join("; "));
+    if let Some(entry) = report.entries.first() {
+        field_write_verdict(entry, write.component, write.path)?;
     }
     after_component_write(world, entity, write.component);
     world.version.bump();
+    // The value the event reports: the component's new JSON. A component
+    // without a JSON form (a custom field surface) has none to report —
+    // the write itself happened, so the event carries `null`.
     let updated = world
         .store()
         .and_then(|store| {
@@ -1644,6 +1645,29 @@ fn set_field(world: &mut EditorSession, write: &FieldWrite<'_>) -> Result<Value,
         })
         .unwrap_or(Value::Null);
     Ok(updated)
+}
+
+/// The verdict of one field write.
+///
+/// A surface may refuse the write: `set_field` then reports `Ok(false)` —
+/// a read-only field, a static body. The mutation report says "nothing
+/// applied" without an error, and reporting that as a success would bump
+/// the version and announce a value that was never written.
+///
+/// # Errors
+///
+/// The rejection messages of the write, or a refusal message when the
+/// component declined the write without giving a reason.
+fn field_write_verdict(entry: &AppliedMutation, component: &str, path: &str) -> Result<(), String> {
+    if !entry.errors.is_empty() {
+        return Err(entry.error_messages().join("; "));
+    }
+    if entry.applied == 0 {
+        return Err(format!(
+            "field '{path}' of '{component}' was not written: the component refused the write"
+        ));
+    }
+    Ok(())
 }
 
 /// Registry guard shared by the component writes: an unknown component
@@ -3522,6 +3546,28 @@ mod tests {
         // The event carries the component's new JSON, so the client can
         // re-render without a round trip.
         assert!(updated[0].2.contains("translation"));
+    }
+
+    #[test]
+    fn a_refused_field_write_is_not_a_success() {
+        // A surface may refuse the write (a read-only field, a static
+        // body): the report then says "nothing applied" without an
+        // error, and that must not pass as a success.
+        let refused = AppliedMutation {
+            index: 0,
+            applied: 0,
+            errors: Vec::new(),
+        };
+        let error = field_write_verdict(&refused, "RigidBody", "velocity.x")
+            .expect_err("a refused write is an error");
+        assert!(error.contains("was not written"), "{error}");
+
+        let written = AppliedMutation {
+            index: 0,
+            applied: 1,
+            errors: Vec::new(),
+        };
+        assert!(field_write_verdict(&written, "Transform", "translation").is_ok());
     }
 
     #[test]
