@@ -63,15 +63,16 @@ fn plane(device: &wgpu::Device) -> Mesh {
 }
 
 fn camera() -> ([[f32; 4]; 4], [f32; 3]) {
-    let eye = [0.5, 0.5, 2.0];
+    // The eye sits on the plane's near corner and looks along −Z, so the
+    // unit square occupies view-space x/y of 0..1. That is the ortho box:
+    // a camera on the centre with this same box clips the negative half.
+    let eye = [0.0, 0.0, 2.0];
     let view = glam::camera::rh::view::look_at_mat4(
         glam::Vec3::from_array(eye),
-        glam::Vec3::new(0.5, 0.5, 0.0),
+        glam::Vec3::ZERO,
         glam::Vec3::Y,
     );
-    // The eye sits on the plane's centre, and this box is in view space,
-    // so it has to span the plane (−0.5..0.5), not the world unit square.
-    let proj = glam::camera::rh::proj::directx::orthographic(-0.5, 0.5, -0.5, 0.5, 0.1, 10.0);
+    let proj = glam::camera::rh::proj::directx::orthographic(0.0, 1.0, 0.0, 1.0, 0.1, 10.0);
     ((proj * view).to_cols_array_2d(), eye)
 }
 
