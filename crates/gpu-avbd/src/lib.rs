@@ -131,7 +131,7 @@ pub fn cs_main_dual(
     let eps = params.field_f32::<1>();
     let pen_min = params.field_f32::<2>();
     let pen_max = params.field_f32::<3>();
-    let base = index * 2;
+    let base = index * DUAL_WORDS;
     let lambda = duals.load(base);
     let pen = duals.load(base + 1);
     let violation = violations.load(index);
@@ -211,6 +211,14 @@ const ROW_FORCE_WORD: u32 = ROW_WORD + 7;
 const ROW_SIGN_WORD: u32 = ROW_WORD + 8;
 /// Spatial degrees of freedom the system solves for.
 const DOF: usize = 6;
+/// Linear degrees of freedom: the first half of the 6-vector.
+const LINEAR_DOFS: u32 = 3;
+/// Offset of the angular block inside the 6-vector.
+const ANGULAR_START: u32 = LINEAR_DOFS;
+/// Words per `(lambda, pen)` dual pair.
+const DUAL_WORDS: u32 = 2;
+/// Boundary between an encoded `false` (`0.0`) and `true` (`1.0`).
+const FLAG_BIAS: f32 = 0.5;
 /// Entries in the dense `6×6` system.
 const MATRIX_ELEMS: usize = DOF * DOF;
 /// Words per scalar row in the rung-3 flattened row buffer.
@@ -244,6 +252,19 @@ fn put(matrix: &mut [f32; MATRIX_ELEMS], row: u32, col: u32, value: f32) {
     matrix[(row * DOF as u32 + col) as usize] = value;
 }
 
+/// Negate a 6-vector: `solve_body` solves `h · dx = -rhs`, so the residual
+/// enters the LDL with the opposite sign.
+#[inline(always)]
+fn negate6(v: &[f32; DOF]) -> [f32; DOF] {
+    let mut out = [0.0f32; DOF];
+    let mut i = 0u32;
+    while i < DOF as u32 {
+        out[i as usize] = -v[i as usize];
+        i += 1;
+    }
+    out
+}
+
 /// One contact row stamped into the dense 6×6 system, exactly as
 /// `avbd_stamp_row_cpu` does: `nn = sign·axis`, `t = lever × nn`, and the
 /// penalty couples each (linear, angular) pair both ways.
@@ -257,21 +278,36 @@ fn stamp(
     force: f32,
 ) {
     let mut x = 0u32;
-    while x < 3 {
+    while x < LINEAR_DOFS {
         let mut y = 0u32;
-        while y < 3 {
+        while y < LINEAR_DOFS {
             let nx = na[x as usize];
             let ny = na[y as usize];
             let tx = ta[x as usize];
             let ty = ta[y as usize];
             put(h, x, y, at(h, x, y) + pen * nx * ny);
-            put(h, 3 + x, 3 + y, at(h, 3 + x, 3 + y) + pen * tx * ty);
-            put(h, x, 3 + y, at(h, x, 3 + y) + pen * nx * ty);
-            put(h, 3 + x, y, at(h, 3 + x, y) + pen * tx * ny);
+            put(
+                h,
+                ANGULAR_START + x,
+                ANGULAR_START + y,
+                at(h, ANGULAR_START + x, ANGULAR_START + y) + pen * tx * ty,
+            );
+            put(
+                h,
+                x,
+                ANGULAR_START + y,
+                at(h, x, ANGULAR_START + y) + pen * nx * ty,
+            );
+            put(
+                h,
+                ANGULAR_START + x,
+                y,
+                at(h, ANGULAR_START + x, y) + pen * tx * ny,
+            );
             y += 1;
         }
         b[x as usize] += force * na[x as usize];
-        b[(3 + x) as usize] += force * ta[x as usize];
+        b[(ANGULAR_START + x) as usize] += force * ta[x as usize];
         x += 1;
     }
 }
@@ -286,11 +322,11 @@ fn stamp_angular(
     force: f32,
 ) {
     let mut x = 0u32;
-    while x < 3 {
+    while x < LINEAR_DOFS {
         let mut y = 0u32;
-        while y < 3 {
-            let i = 3 + x;
-            let j = 3 + y;
+        while y < LINEAR_DOFS {
+            let i = ANGULAR_START + x;
+            let j = ANGULAR_START + y;
             put(
                 h,
                 i,
@@ -299,7 +335,7 @@ fn stamp_angular(
             );
             y += 1;
         }
-        b[(3 + x) as usize] += force * axis[x as usize];
+        b[(ANGULAR_START + x) as usize] += force * axis[x as usize];
         x += 1;
     }
 }
@@ -443,7 +479,7 @@ pub fn cs_main_multi(
         let pen = rows.load(row_base + ROW_PEN_OFFSET);
         let force = rows.load(row_base + ROW_FORCE_OFFSET);
         let kind = rows.load(row_base + ROW_KIND_OFFSET);
-        if kind > 0.5 {
+        if kind > FLAG_BIAS {
             stamp_angular(&mut h, &mut b, na, pen, force);
         } else {
             stamp(&mut h, &mut b, na, ta, pen, force);
@@ -451,9 +487,13 @@ pub fn cs_main_multi(
         row_index += 1;
     }
     let mut x = [0.0f32; DOF];
-    let ok = solve(&h, &b, &mut x);
+    // The CPU `solve_body` solves `h · dx = -rhs` (the Newton step against the
+    // assembled residual), so the negated residual is what has to go in.
+    // Solving `h · dx = +rhs` moves the body the wrong way and diverges.
+    let neg = negate6(&b);
+    let ok = solve(&h, &neg, &mut x);
     let state = index * STATE_WORDS;
-    if ok > 0.5 {
+    if ok > FLAG_BIAS {
         delta.store(state, x[0]);
         delta.store(state + 1, x[1]);
         delta.store(state + 2, x[2]);
@@ -462,7 +502,7 @@ pub fn cs_main_multi(
         delta.store(state + ANGULAR_WORD + 2, x[5]);
         ok_flags.store(index, 1.0);
     }
-    if ok <= 0.5 {
+    if ok <= FLAG_BIAS {
         delta.store(state, 0.0);
         delta.store(state + 1, 0.0);
         delta.store(state + 2, 0.0);
@@ -537,9 +577,13 @@ pub fn cs_main_row(
         systems.load(base + ROW_FORCE_WORD),
     );
     let mut x = [0.0f32; DOF];
-    let ok = solve(&h, &b, &mut x);
+    // The CPU `solve_body` solves `h · dx = -rhs` (the Newton step against the
+    // assembled residual), so the negated residual is what has to go in.
+    // Solving `h · dx = +rhs` moves the body the wrong way and diverges.
+    let neg = negate6(&b);
+    let ok = solve(&h, &neg, &mut x);
     let state = index * STATE_WORDS;
-    if ok > 0.5 {
+    if ok > FLAG_BIAS {
         delta.store(state, x[0]);
         delta.store(state + 1, x[1]);
         delta.store(state + 2, x[2]);
@@ -548,7 +592,7 @@ pub fn cs_main_row(
         delta.store(state + ANGULAR_WORD + 2, x[5]);
         ok_flags.store(index, 1.0);
     }
-    if ok <= 0.5 {
+    if ok <= FLAG_BIAS {
         delta.store(state, 0.0);
         delta.store(state + 1, 0.0);
         delta.store(state + 2, 0.0);

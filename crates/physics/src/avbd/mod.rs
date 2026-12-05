@@ -459,6 +459,17 @@ pub struct AvbdEngine {
     /// path), so an attached stub transparently takes the CPU fallback.
     #[cfg(feature = "gpu")]
     gpu_avbd: Option<crate::gpu::GpuAvbdStub>,
+    /// Opt-in rung-3 device solver for the primal sweep
+    /// ([`AvbdEngine::set_gpu_multi_solver`]); default off. Shared behind
+    /// `Arc` because the engine is `Clone` and a device is one object, not a
+    /// per-engine copy.
+    #[cfg(feature = "gpu")]
+    gpu_multi_solver: Option<std::sync::Arc<crate::gpu::WgpuAvbdMultiSolver>>,
+    /// Whether the step loop should attempt the device sweep. Cleared for the
+    /// rest of a step when the device path fails, so one failure costs one
+    /// CPU fallback, not one per iteration.
+    #[cfg(feature = "gpu")]
+    gpu_sweep_attached: bool,
     /// Completed steps that fell back to CPU while a GPU dispatch was
     /// attached (observability for the opt-in flag; never a physics input).
     #[cfg(feature = "gpu")]
@@ -811,6 +822,53 @@ impl AvbdEngine {
         self.gpu_avbd.is_some()
     }
 
+    /// Attach (`Some`) or detach (`None`) the opt-in rung-3 device solver.
+    ///
+    /// Runs the primal sweep of every iteration on the device
+    /// (`WgpuAvbdMultiSolver::sweep_body_deltas`) with the host dual update
+    /// interleaved exactly as in the CPU loop. Unsupported scenes and dispatch
+    /// failures fall back to the CPU sweep and bump
+    /// [`AvbdEngine::gpu_fallback_steps`], so attaching never silently changes
+    /// physics.
+    ///
+    /// **Default stays off.** The per-iteration round trip currently makes this
+    /// path slower than the CPU sweep; it is the honest device pipeline, not a
+    /// speedup yet (see `AvbdEngine::gpu_primal_sweep`).
+    #[cfg(feature = "gpu")]
+    pub fn set_gpu_multi_solver(
+        &mut self,
+        solver: Option<std::sync::Arc<crate::gpu::WgpuAvbdMultiSolver>>,
+    ) {
+        self.gpu_sweep_attached = solver.is_some();
+        self.gpu_multi_solver = solver;
+    }
+
+    /// One primal sweep on the device over the freshly staged scene.
+    ///
+    /// Returns `false` when no solver is attached or the dispatch/readback
+    /// failed, so the caller falls back to the CPU sweep.
+    ///
+    /// Honest cost note: this round-trips the device **once per iteration**
+    /// (upload → dispatch → readback → pose), so a full `ITERS` step pays
+    /// `ITERS` submissions. Measured on M1 that makes the attached path slower
+    /// than the CPU sweep (13–22 ms/step against 0.2–3.4 ms) even though the
+    /// sweep itself is flat in body count. It is wired so the pipeline is real
+    /// and tested; making it win needs the device-resident iteration loop
+    /// (`solve_iterations` shape, duals on device), which is the next step.
+    #[cfg(feature = "gpu")]
+    fn gpu_primal_sweep(&mut self) -> bool {
+        let Some(solver) = self.gpu_multi_solver.as_ref() else {
+            return false;
+        };
+        let (systems, rows) = self.gpu_avbd_multi_systems(DT_STEP);
+        if systems.is_empty() {
+            return false;
+        }
+        solver
+            .sweep_body_deltas(&mut self.bodies, &systems, &rows, DT_STEP)
+            .is_ok()
+    }
+
     /// Completed steps that fell back to CPU while a GPU dispatch was
     /// attached. Zero when detached; observability only, never an input.
     #[cfg(feature = "gpu")]
@@ -1051,13 +1109,36 @@ impl AvbdEngine {
         }
         // Main loop: primal sweep in reverse handle order (official sweeps
         // its body list head-first, i.e. reverse creation order), then duals.
+        //
+        // An attached device solver runs each primal sweep as one
+        // `cs_main_multi` dispatch over per-body CSR row ranges
+        // (`WgpuAvbdMultiSolver::sweep_body_deltas`), with the same host
+        // `dual_update` between sweeps. The staged rows are rebuilt every
+        // iteration because the duals they read are mutated in between. A
+        // scene the device cannot take falls back to the CPU sweep and bumps
+        // `gpu_fallback_steps`, so attaching never silently changes physics.
+        #[cfg(feature = "gpu")]
+        let mut gpu_sweep = self.gpu_sweep_attached;
         for _ in 0..ITERS {
+            #[cfg(feature = "gpu")]
+            if gpu_sweep && self.gpu_primal_sweep() {
+                self.dual_update();
+                continue;
+            }
             for h in (0..n).rev() {
                 if self.solvable(h) && !self.asleep[h] {
                     self.solve_body(h);
                 }
             }
             self.dual_update();
+            #[cfg(feature = "gpu")]
+            {
+                gpu_sweep = false;
+            }
+        }
+        #[cfg(feature = "gpu")]
+        if self.gpu_sweep_attached && !gpu_sweep {
+            self.gpu_fallback_steps += 1;
         }
         // BDF1 velocities + orientation renormalization (deviation from the
         // demo, which never renormalizes: prevents long-term quat drift).
@@ -1168,6 +1249,10 @@ impl AvbdEngine {
             time_debt: 0.0,
             #[cfg(feature = "gpu")]
             gpu_avbd: None,
+            #[cfg(feature = "gpu")]
+            gpu_multi_solver: None,
+            #[cfg(feature = "gpu")]
+            gpu_sweep_attached: false,
             #[cfg(feature = "gpu")]
             gpu_fallback_steps: 0,
         }

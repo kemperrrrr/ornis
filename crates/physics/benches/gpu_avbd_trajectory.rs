@@ -26,11 +26,23 @@ mod work {
     use std::sync::Arc;
     use std::time::Instant;
 
+    /// Box half-extent.
+    /// Smallest power-of-two buffer capacity the solver allocates.
+    const MIN_CAP: usize = 64;
     const HALF: f32 = 0.4;
-    const GROUND: Vec3 = Vec3::new(8.0, 0.5, 8.0);
+    /// Half of a unit floor thickness: the ground box top sits at y = -0.5.
+    const GROUND_HALF: f32 = 0.5;
+    /// Stack pitch along x: wider than a box so neighbours do not touch.
+    const STACK_PITCH: f32 = 1.2;
+    /// Ground box extent.
+    const GROUND: Vec3 = Vec3::new(8.0, GROUND_HALF, 8.0);
     const GRAVITY_Y: f32 = -9.81;
     const DT: f32 = 1.0 / 60.0;
     const STEPS: usize = 120;
+    /// Steps to run before timing: the first ones touch cold caches.
+    const WARMUP_STEPS: usize = 5;
+    /// AVBD iterations per step, same count as the CPU `ITERS`.
+    const ITERS: u32 = 10;
     const MS_PER_SEC: f64 = 1e3;
     const DEFAULT_STACKS: usize = 4;
     const DEFAULT_PER_STACK: usize = 8;
@@ -44,9 +56,13 @@ mod work {
 
     fn build(stacks: usize, per_stack: usize) -> AvbdEngine {
         let mut e = AvbdEngine::new(Vec3::new(0.0, GRAVITY_Y, 0.0));
-        e.add_body(RigidBody::new_box(Vec3::new(0.0, -0.5, 0.0), GROUND, 0.0));
+        e.add_body(RigidBody::new_box(
+            Vec3::new(0.0, -GROUND_HALF, 0.0),
+            GROUND,
+            0.0,
+        ));
         for s in 0..stacks {
-            let x = (s as f32) * 1.2 - (stacks as f32 * 0.6);
+            let x = (s as f32) * STACK_PITCH - (stacks as f32 * (STACK_PITCH / 2.0));
             for i in 0..per_stack {
                 e.add_body(RigidBody::new_box(
                     Vec3::new(x, HALF + i as f32 * (2.0 * HALF), 0.0),
@@ -103,7 +119,7 @@ mod work {
         // CPU reference: the whole step, which is what the engine runs.
         let mut cpu = build(stacks, per_stack);
         // Warm up (first steps hit cold caches).
-        for _ in 0..5 {
+        for _ in 0..WARMUP_STEPS {
             cpu.step(DT);
         }
         let t = Instant::now();
@@ -117,8 +133,10 @@ mod work {
         // CPU state, so both sides solve the same system.
         let (systems, rows) = cpu.gpu_avbd_multi_systems(DT);
         assert_eq!(systems.len(), n_bodies, "one system per body");
-        let max_bodies = n_bodies.next_power_of_two().max(64);
-        let max_rows = rows.len().next_power_of_two().max(64);
+        let max_bodies = n_bodies.next_power_of_two().max(MIN_CAP);
+        let max_rows = rows.len().next_power_of_two().max(MIN_CAP);
+        let device2 = device.clone();
+        let queue2 = queue.clone();
         let solver = WgpuAvbdMultiSolver::new(device, queue, max_bodies, max_rows);
         assert!(solver.runs_on_device(), "multi solver must dispatch");
         solver.upload(&systems, &rows);
@@ -134,7 +152,7 @@ mod work {
 
         // Batched: the same number of sweeps in ONE submission per step, which
         // is the shape a device-resident loop has (no per-iteration round trip).
-        let iters = 10u32;
+        let iters = ITERS;
         solver.solve_iterations(systems.len() as u32, DT, iters);
         let t = Instant::now();
         for _ in 0..STEPS {
@@ -153,5 +171,27 @@ mod work {
             gpu_batch_ms / f64::from(iters)
         );
         println!("ratio (gpu/cpu): {:.2}x", gpu_ms / cpu_ms.max(1e-9));
+
+        // End-to-end: the same scene stepped through the engine with the rung-3
+        // solver attached, so the number includes staging, dispatch, readback
+        // and the host dual update — what a user actually pays per step.
+        let mut engine_gpu = build(stacks, per_stack);
+        let n = engine_gpu.body_count();
+        engine_gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(WgpuAvbdMultiSolver::new(
+            device2,
+            queue2,
+            n.next_power_of_two().max(MIN_CAP),
+            (rows.len().max(64)).next_power_of_two(),
+        ))));
+        for _ in 0..WARMUP_STEPS {
+            engine_gpu.step(DT);
+        }
+        let t = Instant::now();
+        for _ in 0..STEPS {
+            engine_gpu.step(DT);
+        }
+        let engine_gpu_ms = t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64;
+        println!("GPU engine step (attached solver): {engine_gpu_ms:.3} ms/step");
+        println!("fallbacks: {} of {STEPS}", engine_gpu.gpu_fallback_steps());
     }
 }

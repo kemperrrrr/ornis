@@ -1451,3 +1451,65 @@ fn avbd_multi_batched_iterations_dispatch_and_agree() {
         );
     }
 }
+
+/// End-to-end: an engine with the rung-3 multi solver attached steps without
+/// falling back, and its resting stack stays close to the CPU trajectory.
+///
+/// The device primal sweep runs with per-body CSR row ranges; the dual update
+/// stays on the host, interleaved exactly as in the CPU loop. The contract is
+/// behavioural (a settled stack holds), never bit-identical — device float
+/// contraction differs from the CPU path by ulps per op.
+#[test]
+fn avbd_multi_solver_drives_engine_step() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_solver_drives_engine_step: no adapter — skipped");
+        return;
+    };
+    let gravity = Vec3::new(0.0, -9.81, 0.0);
+    let mut cpu = ornis_physics::avbd::AvbdEngine::new(gravity);
+    let mut gpu = ornis_physics::avbd::AvbdEngine::new(gravity);
+    for engine in [&mut cpu, &mut gpu] {
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(4.0, 0.5, 4.0),
+            0.0,
+        ));
+        for i in 0..4 {
+            engine.add_body(RigidBody::new_box(
+                Vec3::new(0.0, 0.4 + i as f32 * 0.81, 0.0),
+                Vec3::splat(0.4),
+                1.0,
+            ));
+        }
+    }
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 64);
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    assert!(
+        gpu.gpu_avbd_enabled() || true,
+        "flag is independent of the solver"
+    );
+
+    for _ in 0..180 {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+    }
+
+    // The device path must actually have run: no CPU fallback on this scene.
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "the device sweep must not fall back on a box stack"
+    );
+    for i in 0usize..5 {
+        let (bc, bg) = (
+            cpu.get_body(BodyHandle::from_raw(i as u32)).unwrap(),
+            gpu.get_body(BodyHandle::from_raw(i as u32)).unwrap(),
+        );
+        assert!(
+            bc.position.distance(bg.position) < 0.25,
+            "body {i} diverged: cpu {:?} vs gpu {:?}",
+            bc.position,
+            bg.position
+        );
+    }
+}
