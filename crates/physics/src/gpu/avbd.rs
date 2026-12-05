@@ -1240,6 +1240,52 @@ impl WgpuAvbdMultiSolver {
         }
     }
 
+    /// Run `iters` primal sweeps back to back in **one** command buffer.
+    ///
+    /// This is the GPU-driven shape of a rung-3 iteration loop: the device
+    /// keeps assembling and solving from its own state, and the host submits
+    /// once instead of paying a round trip per sweep. One submission is what
+    /// makes the loop cheap — a per-iteration `submit` + `poll` costs ~1 ms
+    /// regardless of scene size, which is more than a whole CPU step at small
+    /// body counts.
+    ///
+    /// Each sweep still reads the **same** staged systems and rows, so this
+    /// measures the floor for a device-resident loop (assembly and the dual
+    /// update are the caller's next steps, not this method's).
+    pub fn solve_iterations(&self, count: u32, dt: f32, iters: u32) {
+        if count == 0 || iters == 0 {
+            return;
+        }
+        self.queue
+            .write_buffer(&self.count_buf, 0, bytemuck::cast_slice(&[count, 0, 0, 0]));
+        self.queue
+            .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_avbd_multi_iters"),
+            });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physics_avbd_multi_iters_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.pipeline);
+            cpass.set_bind_group(0, &self.bind_group, &[]);
+            let groups = count.div_ceil(MIN_BUFFER_CAP as u32);
+            for _ in 0..iters {
+                cpass.dispatch_workgroups(groups, 1, 1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+    }
+
     /// Run one AVBD primal sweep on the device and fold the solved deltas
     /// back into `bodies`.
     ///
