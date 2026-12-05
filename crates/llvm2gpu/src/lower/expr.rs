@@ -1,7 +1,7 @@
 //! Value expressions: operands, literals, casts and arithmetic.
 
 use super::emit::push_emit;
-use super::emit::scalar_ty;
+use super::emit::scalar;
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
 use crate::parse::Operand;
@@ -49,7 +49,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        let ty = scalar_ty(&mut self.builders.module, naga::ScalarKind::Sint);
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Sint);
         self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
@@ -59,7 +59,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        let ty = scalar_ty(&mut self.builders.module, naga::ScalarKind::Uint);
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Uint);
         self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
@@ -85,7 +85,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         bits: u32,
     ) -> naga::Handle<naga::Expression> {
         let word = self.u32_literal(out, bits);
-        let ty = scalar_ty(&mut self.builders.module, naga::ScalarKind::Float);
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Float);
         self.expr(out, naga::Expression::Bitcast { expr: word, ty })
     }
 
@@ -95,7 +95,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        let ty = scalar_ty(&mut self.builders.module, naga::ScalarKind::Float);
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Float);
         self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 

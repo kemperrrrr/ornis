@@ -1,6 +1,6 @@
 //! The per-instruction dispatcher that routes one LLVM instruction.
 
-use super::emit::scalar_ty;
+use super::emit::scalar;
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
 use crate::parse::{Instr, Ty};
@@ -132,10 +132,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 } else {
                     let ty = match (from, to) {
                         (Ty::I32, Ty::Float) => {
-                            scalar_ty(&mut self.builders.module, naga::ScalarKind::Float)
+                            scalar(&mut self.builders.module, naga::ScalarKind::Float)
                         }
                         (Ty::Float, Ty::I32) => {
-                            scalar_ty(&mut self.builders.module, naga::ScalarKind::Uint)
+                            scalar(&mut self.builders.module, naga::ScalarKind::Uint)
                         }
                         _ => return Err(TranslateError::unsupported()),
                     };

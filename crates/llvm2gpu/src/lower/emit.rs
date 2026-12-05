@@ -16,28 +16,6 @@ pub(crate) fn const_u32(op: &Operand) -> Result<u32, TranslateError> {
     }
 }
 
-/// The word-sized scalar type of `kind`, reusing the module's own type.
-///
-/// A bitcast names its target type, so the module needs one `u32`, one `i32`
-/// and one `f32`. Reusing the first match keeps the type arena small instead
-/// of adding a copy per bitcast.
-pub(crate) fn scalar_ty(
-    module: &mut naga::Module,
-    kind: naga::ScalarKind,
-) -> naga::Handle<naga::Type> {
-    for (handle, ty) in module.types.iter() {
-        if ty.inner
-            == naga::TypeInner::Scalar(naga::Scalar {
-                kind,
-                width: SCALAR_WIDTH,
-            })
-        {
-            return handle;
-        }
-    }
-    scalar(module, kind)
-}
-
 pub(crate) fn scalar(
     module: &mut naga::Module,
     kind: naga::ScalarKind,
