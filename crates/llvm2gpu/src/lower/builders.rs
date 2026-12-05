@@ -33,10 +33,6 @@ pub(crate) struct Builders {
     pub(crate) samplers: HashMap<(u32, u32, bool), naga::Handle<naga::GlobalVariable>>,
     /// `vec2<i32>` used as a `textureLoad` coordinate.
     pub(crate) ivec2: Option<naga::Handle<naga::Type>>,
-    /// The word-sized scalar types a bitcast names, created on first use.
-    pub(crate) u32_ty: Option<naga::Handle<naga::Type>>,
-    pub(crate) i32_ty: Option<naga::Handle<naga::Type>>,
-    pub(crate) f32_ty: Option<naga::Handle<naga::Type>>,
     /// Plain `array<u32, WORKGROUP_WORDS>` in workgroup memory.
     pub(crate) workgroup: Option<naga::Handle<naga::GlobalVariable>>,
     /// `array<atomic<u32>, WORKGROUP_WORDS>` in workgroup memory.
@@ -83,9 +79,6 @@ impl Builders {
             textures: HashMap::new(),
             samplers: HashMap::new(),
             ivec2: None,
-            u32_ty: None,
-            i32_ty: None,
-            f32_ty: None,
             workgroup: None,
             workgroup_atomic: None,
             module_constants: HashMap::new(),
@@ -98,39 +91,6 @@ impl Builders {
             structs: structs.iter().map(|tags| tags.to_vec()).collect(),
             sampling,
         }
-    }
-
-    /// The `u32` scalar type a bitcast names, created on first use.
-    ///
-    /// A bitcast reinterprets the bits of a word, so the target is the other
-    /// kind of the same width, never a numeric conversion.
-    pub(crate) fn u32_type(&mut self) -> naga::Handle<naga::Type> {
-        if let Some(ty) = self.u32_ty {
-            return ty;
-        }
-        let ty = scalar(&mut self.module, naga::ScalarKind::Uint);
-        self.u32_ty = Some(ty);
-        ty
-    }
-
-    /// The `i32` scalar type a bitcast names, created on first use.
-    pub(crate) fn i32_type(&mut self) -> naga::Handle<naga::Type> {
-        if let Some(ty) = self.i32_ty {
-            return ty;
-        }
-        let ty = scalar(&mut self.module, naga::ScalarKind::Sint);
-        self.i32_ty = Some(ty);
-        ty
-    }
-
-    /// The `f32` scalar type a bitcast names, created on first use.
-    pub(crate) fn f32_type(&mut self) -> naga::Handle<naga::Type> {
-        if let Some(ty) = self.f32_ty {
-            return ty;
-        }
-        let ty = scalar(&mut self.module, naga::ScalarKind::Float);
-        self.f32_ty = Some(ty);
-        ty
     }
 
     /// A WGSL name for a helper whose symbol may collide after normalisation.

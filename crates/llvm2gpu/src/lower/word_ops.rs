@@ -2,6 +2,7 @@
 
 use super::WORD_BYTES;
 use super::emit::scalar;
+use super::emit::scalar_ty;
 use super::lowerer::Lowerer;
 use super::memory::{MEMORY_INTRINSIC_ARGS, MemoryBase, MemoryPointer, repeated_byte, word_count};
 use crate::error::TranslateError;
@@ -166,7 +167,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        let ty = self.builders.u32_type();
+        let ty = scalar_ty(&mut self.builders.module, naga::ScalarKind::Uint);
         self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
