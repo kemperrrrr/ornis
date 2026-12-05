@@ -37,6 +37,28 @@
   помечать в отчёте.
 - При расхождении документации с кодом верить коду и чинить документацию.
 
+## Шейдеры
+
+- **Не писать WGSL вручную.** Исходник шейдера — Rust в крейтах
+  `crates/gpu-*` (типизированный SDK `ornis-gpu-shader`), перевод в
+  WGSL/SPIR-V делает наш крейт `ornis-llvm2gpu` (`crates/llvm2gpu`)
+  командой `cargo xtask build-shaders` (stable rustc → LLVM IR → naga
+  → WGSL). Пример пересборки артефакта: `cargo xtask build-shaders
+  --package <крейт> --entry <vs_main|fs_main|cs_main|…> --artifact
+  <путь/к/*_generated.wgsl>`. Актуальность checked-in файлов
+  проверяет `cargo xtask build-shaders --check` (стадия
+  `build-shaders` в `cargo xtask quality --ci`); при совпадении пишет
+  «is current».
+- Если `ornis-llvm2gpu` чего-то не умеет (неподдерживаемая инструкция,
+  интринсик, конструкция) — не обходить это рукописным WGSL, а
+  расширять функционал `crates/llvm2gpu` (с тестами).
+- Сгенерированный WGSL (`*_generated.wgsl` и прочие выходные
+  артефакты `xtask build-shaders`) руками не редактировать. Изменения
+  только в Rust-исходнике шейдера или в `ornis-llvm2gpu`, после чего
+  артефакты перегенерируются. Новые рукописные production-шейдеры не
+  добавлять; правки ещё не переведённого legacy WGSL по возможности
+  идут через перенос на llvm2gpu, а не правкой выходного кода.
+
 ## Git
 
 - **Одна задача — одна ветка** от свежего `origin/master`, с префиксом трека:
