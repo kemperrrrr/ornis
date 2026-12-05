@@ -374,7 +374,10 @@ impl<T: bytemuck::Pod> SmartBuffer<T> {
         });
         encoder.copy_buffer_to_buffer(&buffer, 0, &staging, 0, size as u64);
         queue.submit([encoder.finish()]);
-        let buffer_slice = staging.slice(..);
+        // Map exactly `size`, not the staging buffer's padded capacity: the
+        // resident staging grows geometrically, and a whole-buffer slice would
+        // read past `_size` and fail the length check below.
+        let buffer_slice = staging.slice(0..size as u64);
         if await_map_async(device, &buffer_slice).await.is_err() {
             staging.unmap();
             return Err(CpuSyncError::MapFailed);
@@ -667,8 +670,7 @@ mod tests {
             });
         buf.enqueue_readback(&mut encoder);
         ctx.queue.submit([encoder.finish()]);
-        pollster::block_on(buf.map_staging_async(&ctx.device))
-            .expect("async staging map succeeds");
+        pollster::block_on(buf.map_staging_async(&ctx.device)).expect("async staging map succeeds");
         assert_eq!(buf.cpu_data(), &[5, 6, 7, 8]);
         assert_eq!(buf.flags(), ResidencyFlags::empty());
     }
@@ -693,8 +695,8 @@ mod tests {
         ctx.queue.submit([encoder.finish()]);
         let slice = staging.slice(..);
         assert!(pollster::block_on(await_map_async(&ctx.device, &slice)).is_ok());
-        let view = slice.get_mapped_range();
-        assert_eq!(&view[..], bytemuck::cast_slice(&[9u32, 8, 7, 6]));
+        let view = slice.get_mapped_range().expect("mapped range");
+        assert_eq!(&view[..], bytemuck::cast_slice::<u32, u8>(&[9u32, 8, 7, 6]));
         drop(view);
         staging.unmap();
     }
