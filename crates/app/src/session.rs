@@ -2103,6 +2103,7 @@ fn ensure_anim_lanes(store: &mut SmartStore) {
     store.register::<Skeleton>();
     store.register::<JointPose>();
     store.register::<SkinnedMesh>();
+    store.register::<ornis_animation::MorphWeights>();
     store.register::<SkelPlayer>();
     store.register::<Animator>();
     store.register_cold::<SkelClip>();
@@ -5088,6 +5089,9 @@ mod tests {
                 uvs: None,
                 joints: skinned.then(|| vec![[0, 0, 0, 0]; 3]),
                 weights: skinned.then(|| vec![[1.0, 0.0, 0.0, 0.0]; 3]),
+                morph_targets: vec![],
+                morph_weights: vec![],
+                target_names: vec![],
             }
         }
         fn material() -> LoadedMaterial {
@@ -5172,6 +5176,8 @@ mod tests {
                         }]),
                         rotation: LoadedKeyTrack::linear(Vec::new()),
                         scale: LoadedKeyTrack::linear(Vec::new()),
+                        morph_weights: LoadedKeyTrack::linear(Vec::new()),
+                        rest_morph_weights: Vec::new(),
                     },
                     LoadedAnimTrack {
                         node: NodeIdx(99),
@@ -5182,6 +5188,8 @@ mod tests {
                         }]),
                         rotation: LoadedKeyTrack::linear(Vec::new()),
                         scale: LoadedKeyTrack::linear(Vec::new()),
+                        morph_weights: LoadedKeyTrack::linear(Vec::new()),
+                        rest_morph_weights: Vec::new(),
                     },
                 ],
             }],

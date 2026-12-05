@@ -315,7 +315,35 @@ blend1d детерминированы (не более двух соседни�
 времени, лист без пары не трогается), и дерево целиком
 вытесняет `SkelPlayer` на этом корне: playback-входы отвечают
 `PlaybackError::TreeDriven`, пока корень не снят с дерева
-`clear_skel_tree(root)`. События по ключам на клипе —
+`clear_skel_tree(root)`.
+
+**Морфы (blend shapes, #153).** glTF `primitive.targets[]`
+(`POSITION`/`NORMAL`/`TANGENT`-дельты), `mesh.weights`, `extras.targetNames`
+и канал анимации `weights` (`LINEAR`/`STEP`/`CUBICSPLINE`) импортируются
+(`ornis-gltf` → `MorphTarget`/`MorphWeights`, `LoadedAnimTrack::morph_weights`,
+без учёта в `ImportStats.skipped_*`). Компонент `MorphWeights` (вектор весов
+на сущность) сэмплируется `MorphSampleSystem` (`morph_sample`,
+`rest + w·(pose − rest)`, `mesh.weights` — rest); `AnimTrack::morph_weights` —
+трек весов в клипе. Применение **до скиннинга**. CPU-эталон —
+`apply_morphs`/`apply_morphs_full` (чистая функция; вес 0 — бит-в-бит база,
+вес 1 — база+дельта, линейность, ренормализация нормалей, fallback для
+`SkinnedDraw::Cpu`, `skel_skin_cpu` морфит bind-pose до скина). GPU —
+compute-prepass `render::morph` (дельты в одном storage-буфере, SoA по
+таргетам, веса на инстанс, нормали ренормализуются; **top-N =
+`MAX_ACTIVE_MORPHS = 8` по весу** через `select_active_morphs`; морфы до
+скиннинга; **classic + skinned + тени**: production-шейдеры `vs_main` /
+`vs_main_skinned` / тени **не меняются**, морфятся отдельным compute-pass в
+vertex-буфер, который они читают; `render::morph::MorphCompute` (classic +
+тень) и `render::morph_skinned::MorphComputeSkinned` (`SkinnedDraw::Gpu`,
+`SkinnedVertex` + joints/influences verbatim); `SkinnedDraw::Cpu` морфит+
+скиннит в `skel_skin_cpu`, тень читает ту же геометрию; base-буферы
+`VERTEX|STORAGE`; один доп. storage-биндинг в рамках
+`maxStorageBuffersPerShaderStage` WebGPU/wasm).
+GPU-паритет с CPU-эталоном
+(ε, веса 0 — бит-в-бит, morph+skin) — `crates/render/tests/morph_gpu.rs` + production `morph_production_gpu.rs` + `morph_skinned_production_gpu.rs` + тень следует за деформацией
+(lavapipe `ORNIS_REQUIRE_GPU=1 WGPU_BACKEND=vulkan`); CPU-эталон unit-тесты —
+`crates/animation/src/morph.rs`. Goldens не трогаются; `baseline.json` не
+ослаблен. События по ключам на клипе —
 `set_clip_events(clip, события)`: именованные метки `at` 0..1 цикла
 клипа (типа синк-марок), пересечения курсором вперёд/назад (с петлёй;
 одно событие — одно пересечение) копятся в очередь `AnimEventQueue` на

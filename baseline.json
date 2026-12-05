@@ -1,20 +1,20 @@
 {
   "version": 2,
-  "quality_score": 0.755653665137197,
-  "iosp_score": 0.9699098466221754,
-  "violations": 257,
-  "total": 13302,
+  "quality_score": 0.7636092869049853,
+  "iosp_score": 0.9710485133020345,
+  "violations": 259,
+  "total": 13681,
   "complexity_warnings": 73,
-  "magic_number_warnings": 201,
+  "magic_number_warnings": 208,
   "nesting_depth_warnings": 19,
-  "function_length_warnings": 129,
+  "function_length_warnings": 132,
   "unsafe_warnings": 12,
   "error_handling_warnings": 18,
-  "duplicate_groups": 94,
-  "dead_code_warnings": 391,
-  "dead_type_warnings": 0,
-  "fragment_groups": 720,
-  "boilerplate_warnings": 324,
+  "duplicate_groups": 92,
+  "dead_code_warnings": 397,
+  "dead_type_warnings": 2,
+  "fragment_groups": 726,
+  "boilerplate_warnings": 333,
   "srp_struct_warnings": 25,
   "srp_module_warnings": 106,
   "wildcard_import_warnings": 45,
@@ -28,37 +28,37 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2866,
+  "total_findings": 2902,
   "violation_details": [
     {
       "name": "EventLog::push",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 256
+      "line": 270
     },
     {
       "name": "EventLog::after",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 265
+      "line": 279
     },
     {
       "name": "serve",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 291
+      "line": 305
     },
     {
       "name": "serve_events_stream",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 643
+      "line": 678
     },
     {
       "name": "push_pending",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 778
+      "line": 813
     },
     {
       "name": "route_request",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 1256
+      "line": 1306
     },
     {
       "name": "setup",
@@ -78,7 +78,7 @@
     {
       "name": "EditorSession::default",
       "file": "crates/app/src/session.rs",
-      "line": 355
+      "line": 365
     },
     {
       "name": "PhysicsRuntime::sync_soft_in",
@@ -133,12 +133,12 @@
     {
       "name": "GameApp::window_event",
       "file": "crates/runner/src/lib.rs",
-      "line": 610
+      "line": 611
     },
     {
       "name": "GameApp::about_to_wait",
       "file": "crates/runner/src/lib.rs",
-      "line": 753
+      "line": 754
     },
     {
       "name": "RenderSubmit::run",
@@ -148,7 +148,7 @@
     {
       "name": "Renderer3D::stage_custom_meshes",
       "file": "crates/render/src/renderer/meshes.rs",
-      "line": 536
+      "line": 546
     },
     {
       "name": "Renderer3D::ensure_instance_capacity",
@@ -168,12 +168,12 @@
     {
       "name": "build_lighting_uniform",
       "file": "crates/render/src/renderer/lights.rs",
-      "line": 324
+      "line": 325
     },
     {
       "name": "Renderer3D::set_lights_full",
       "file": "crates/render/src/renderer/lights.rs",
-      "line": 767
+      "line": 879
     },
     {
       "name": "Renderer3D::create_forward_pass",
@@ -188,7 +188,7 @@
     {
       "name": "RenderFrame3D::build",
       "file": "crates/render/src/frame_exec.rs",
-      "line": 999
+      "line": 1143
     },
     {
       "name": "skinned_tangent",
@@ -208,47 +208,57 @@
     {
       "name": "KeyTrack<Quat>::sample",
       "file": "crates/animation/src/lib.rs",
-      "line": 263
+      "line": 270
     },
     {
       "name": "hermite_quat",
       "file": "crates/animation/src/lib.rs",
-      "line": 317
+      "line": 389
     },
     {
       "name": "blend_position",
       "file": "crates/animation/src/lib.rs",
-      "line": 2070
+      "line": 2155
     },
     {
       "name": "blend_normal",
       "file": "crates/animation/src/lib.rs",
-      "line": 2090
+      "line": 2175
     },
     {
       "name": "bake_bind_transform",
       "file": "crates/animation/src/lib.rs",
-      "line": 3796
+      "line": 3903
     },
     {
       "name": "assemble_clips",
       "file": "crates/gltf/src/anim.rs",
-      "line": 244
+      "line": 251
+    },
+    {
+      "name": "ClipAssembly::into_tracks",
+      "file": "crates/gltf/src/anim.rs",
+      "line": 416
     },
     {
       "name": "read_channel",
       "file": "crates/gltf/src/anim.rs",
-      "line": 491
+      "line": 531
+    },
+    {
+      "name": "read_morph_weights",
+      "file": "crates/gltf/src/anim.rs",
+      "line": 684
     },
     {
       "name": "make_vec_track",
       "file": "crates/gltf/src/anim.rs",
-      "line": 697
+      "line": 854
     },
     {
       "name": "make_quat_track",
       "file": "crates/gltf/src/anim.rs",
-      "line": 706
+      "line": 863
     },
     {
       "name": "import_gltf",
@@ -293,7 +303,7 @@
     {
       "name": "EditorState::apply_events",
       "file": "crates/editor-web/src/state.rs",
-      "line": 235
+      "line": 321
     },
     {
       "name": "build_avbd_scene",
@@ -1273,17 +1283,17 @@
     {
       "name": "LightDesc::point_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 711
+      "line": 745
     },
     {
       "name": "LightDesc::spot_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 738
+      "line": 772
     },
     {
       "name": "CameraDesc::validated_framing",
       "file": "crates/assets/src/scene.rs",
-      "line": 882
+      "line": 916
     },
     {
       "name": "AssetError::from",
@@ -1308,7 +1318,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2536
+      "line": 2628
     },
     {
       "name": "showcase_engine",

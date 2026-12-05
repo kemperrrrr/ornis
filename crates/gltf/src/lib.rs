@@ -41,13 +41,15 @@
 //! | `mode != TRIANGLES` (points/lines/strips/fans) | primitive skipped, no triangulation in v1 | [`ImportStats::skipped_non_triangle`] |
 //! | `JOINTS_0`/`WEIGHTS_0` malformed (missing set, count or width mismatch) | primitive skipped, no stub skin | [`ImportStats::skipped_skinned`] |
 //! | more than 4 nonzero influences across sets | top-4 kept, renormalized, one stderr warn per load | — (no counter: shape stays importable) |
-//! | `animations[]` with only malformed `CUBICSPLINE`/morph/malformed channels | clip skipped (no tracks assembled) | [`ImportStats::skipped_clips`] |
+//! | `animations[]` with only malformed `CUBICSPLINE`/malformed channels | clip skipped (no tracks assembled) | [`ImportStats::skipped_clips`] |
 //! | malformed `CUBICSPLINE` sampler channel (unreadable accessor, output count != `3`× input count) | channel skipped, other channels of the clip still assemble | [`ImportStats::skipped_cubicspline`] |
 //! | no `POSITION` attribute | primitive skipped | [`ImportStats::skipped_no_position`] |
 //! | empty positions or indices | primitive skipped | [`ImportStats::skipped_empty`] |
 //! | index out of range, or unindexed count not a multiple of 3 | primitive skipped | [`ImportStats::skipped_bad_index`] |
-//! | morph targets, cameras, lights, extensions other than `KHR_texture_basisu`, samplers | ignored | — (documented here) |
-//! | animations, skeletons (beyond the topology above) | morph-target channels ignored (clip track lands later) | — (documented here) |
+//! | `mesh.weights`, `mesh.extras.targetNames` | [`LoadedMesh::morph_weights`], [`LoadedMesh::target_names`] | `MorphWeights`, render `morph` staging |
+//! | `primitive.targets[]` (`POSITION`/`NORMAL`/`TANGENT` deltas) | [`LoadedMesh::morph_targets`] ([`LoadedMorphTarget`]) | `MorphTarget`, applied **before** skinning |
+//! | `animations[]` `weights` channel (`LINEAR`/`STEP`/`CUBICSPLINE`) | [`LoadedAnimTrack::morph_weights`] on object tracks; [`LoadedAnimTrack::rest_morph_weights`] | `AnimTrack::morph_weights` + `MorphSampleSystem` → `MorphWeights` |
+//! | cameras, lights, extensions other than `KHR_texture_basisu`, samplers | ignored | — (documented here) |
 //! | node without a mesh | kept in [`Model::nodes`] with an empty primitive list | — |
 //! | external buffer URI under [`load_slice`] | `Err(ExternalBuffer)` — use [`load_path`] | — |
 //!
@@ -60,9 +62,9 @@
 //! 2. `SkelClip`/`AnimClip` assembly from `animations[]` per `docs/animation-design.md`
 //!    §4 lands here ([`Model::skel_clips`], [`Model::anim_clips`];
 //!    `LINEAR`/`STEP`/`CUBICSPLINE` assemble, malformed `CUBICSPLINE`
-//!    channels skip with [`ImportStats::skipped_cubicspline`], morph targets
-//!    stay ignored). Tracks address [`NodeIdx`], so a mesh-less parent keeps
-//!    its channel.
+//!    channels skip with [`ImportStats::skipped_cubicspline`]; `weights`
+//!    morph channels assemble to [`LoadedAnimTrack::morph_weights`]).
+//!    Tracks address [`NodeIdx`], so a mesh-less parent keeps its channel.
 //! 3. Wiring: [`Model`] → editor `Scene` via `scene_from_model` (host keeps
 //!    its own camera/lights/ambient; [`LoadedMesh::into_custom`] feeds
 //!    `MeshDesc::Custom`; `metallicFactor` is stored as
@@ -194,6 +196,31 @@ pub struct LoadedMesh {
     /// (`sum == 1`; zero/non-finite sums fall back to `(1,0,0,0)` on the
     /// first slot, mirroring the animation canonical rule).
     pub weights: Option<Vec<[f32; 4]>>,
+    /// Morph targets ("blend shapes"): per-target per-vertex **deltas**
+    /// relative to `positions` (glTF `primitive.targets[]`). `POSITION`
+    /// deltas always present; `NORMAL` / `TANGENT` optional. Empty when
+    /// the primitive has no morph targets. Morphs apply **before**
+    /// skinning. Ordering/length match `morph_weights`.
+    pub morph_targets: Vec<LoadedMorphTarget>,
+    /// Default per-target weights (`mesh.weights`, glTF default `0`;
+    /// length == `morph_targets.len()`; missing entries read as `0`).
+    pub morph_weights: Vec<f32>,
+    /// Morph target names (`mesh.extras.targetNames`, diagnostics only;
+    /// length may differ from `morph_targets`).
+    pub target_names: Vec<String>,
+}
+
+/// One morph target ("blend shape"): per-vertex deltas relative to the base
+/// primitive geometry (glTF `targets[]`; `POSITION` always, `NORMAL` /
+/// `TANGENT` optional).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadedMorphTarget {
+    /// Per-vertex position delta (length == base vertex count).
+    pub positions: Vec<[f32; 3]>,
+    /// Optional per-vertex normal delta.
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// Optional per-vertex tangent delta (XYZ; handedness `w` unaffected).
+    pub tangents: Option<Vec<[f32; 3]>>,
 }
 
 /// Authored local transform of one skin joint: its node transform, the
@@ -390,7 +417,7 @@ pub struct ImportStats {
     /// set, vertex-count or component-width mismatch) — skipped, never stubbed.
     pub skipped_skinned: u32,
     /// Document `animations[]` with no assemblable tracks (only
-    /// `CUBICSPLINE`/morph/malformed channels) — skipped, never a stub clip.
+    /// `CUBICSPLINE`/malformed channels) — skipped, never a stub clip.
     pub skipped_clips: u32,
     /// `CUBICSPLINE` sampler channels skipped (`LINEAR`/`STEP` channels of
     /// the same clip still assemble).

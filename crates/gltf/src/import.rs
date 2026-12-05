@@ -318,9 +318,14 @@ impl<'a> Import<'a> {
             skin,
         });
         if let Some(mesh) = node.mesh() {
+            // Per-mesh morph defaults + target names shared by all primitives.
+            let mesh_weights = mesh.weights().unwrap_or(&[]);
+            let target_names = read_target_names(&mesh);
             for primitive in mesh.primitives() {
                 self.stats.primitives_total += 1;
-                if let Some((loaded_mesh, material)) = self.import_primitive(&primitive) {
+                if let Some((loaded_mesh, material)) =
+                    self.import_primitive(&primitive, mesh_weights, &target_names)
+                {
                     self.stats.entities += 1;
                     let primitive_index = self.primitives.len();
                     self.primitives.push(ModelPrimitive {
@@ -345,6 +350,8 @@ impl<'a> Import<'a> {
     fn import_primitive(
         &mut self,
         primitive: &Primitive<'_>,
+        mesh_weights: &[f32],
+        target_names: &[String],
     ) -> Option<(LoadedMesh, LoadedMaterial)> {
         if primitive.mode() != gltf::mesh::Mode::Triangles {
             self.stats.skipped_non_triangle += 1;
@@ -425,6 +432,35 @@ impl<'a> Import<'a> {
             .map(collect_tex_coords)
             .filter(|uvs: &Vec<[f32; 2]>| uvs.len() == vertex_count);
         let (joints, weights) = influences.unzip();
+        // Morph targets ("blend shapes"): per-vertex deltas relative to the
+        // base soup; read verbatim, missing lanes read as no contribution.
+        // `mesh.weights` are per-mesh defaults; `mesh.extras.targetNames`.
+        let morph_targets: Vec<crate::LoadedMorphTarget> =
+            reader
+                .read_morph_targets()
+                .map(|(positions, normals, tangents)| {
+                    let positions = positions.map(Iterator::collect).unwrap_or_default();
+                    let normals =
+                        normals
+                            .map(Iterator::collect)
+                            .filter(|n: &Vec<[f32; VEC3_COMPONENTS]>| {
+                                !n.is_empty() && n.len() == vertex_count
+                            });
+                    let tangents = tangents.map(Iterator::collect).filter(
+                        |t: &Vec<[f32; VEC3_COMPONENTS]>| !t.is_empty() && t.len() == vertex_count,
+                    );
+                    crate::LoadedMorphTarget {
+                        positions,
+                        normals,
+                        tangents,
+                    }
+                })
+                .collect();
+        let target_count = morph_targets.len();
+        let mut morph_weights = mesh_weights.to_vec();
+        morph_weights.resize(target_count, 0.0);
+        morph_weights.truncate(target_count);
+        let target_names = target_names.to_vec();
         Some((
             LoadedMesh {
                 positions,
@@ -433,6 +469,9 @@ impl<'a> Import<'a> {
                 uvs,
                 joints,
                 weights,
+                morph_targets,
+                morph_weights,
+                target_names,
             },
             read_material(primitive, self.images),
         ))
@@ -743,6 +782,23 @@ fn collect_indices(indices: ReadIndices<'_>) -> Vec<u32> {
 /// Normalizes `TEXCOORD_0` (`u8`/`u16`/`f32`) to `f32` pairs.
 fn collect_tex_coords(tex: ReadTexCoords<'_>) -> Vec<[f32; 2]> {
     tex.into_f32().collect()
+}
+
+/// Reads `mesh.extras.targetNames` (Khronos morph-target names; `[]` when
+/// absent or malformed). Non-string entries are dropped.
+fn read_target_names(mesh: &gltf::mesh::Mesh<'_>) -> Vec<String> {
+    mesh.extras()
+        .as_ref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+        .and_then(|extras| extras.get("targetNames").cloned())
+        .and_then(|value| value.as_array().cloned())
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

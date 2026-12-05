@@ -174,12 +174,19 @@ pub fn install_skeletal_animation(engine: &mut Engine) {
         .try_order_before("physics_sync_out", "ragdoll_sync");
     engine.schedule_mut().add_system(SkelSampleSystem::new());
     engine.schedule_mut().add_system(SkelSkinGpuFallbackSystem);
+    engine
+        .schedule_mut()
+        .add_system(ornis_animation::MorphSampleSystem::new());
     let _ = engine
         .schedule_mut()
         .try_order_before("anim_sample", "skel_sample");
     let _ = engine
         .schedule_mut()
         .try_order_before("skel_sample", "skel_skin_cpu");
+    // Morph weights before skinning (morph-before-skin ordering, #153).
+    let _ = engine
+        .schedule_mut()
+        .try_order_before("morph_sample", "skel_skin_cpu");
 }
 
 /// Installs the single unified runtime on `engine`: core gameplay systems

@@ -31,7 +31,10 @@ pub fn upload_custom_mesh(
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("custom mesh vertex buffer"),
         contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
+        // `STORAGE` too, so the morph compute pre-pass can read the base
+        // vertex buffer (render::morph::MorphCompute); classic draws still
+        // read it as `VERTEX`. No behavior change for non-morph draws.
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("custom mesh index buffer"),
@@ -100,7 +103,8 @@ pub fn upload_skinned_mesh(
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("skinned mesh vertex buffer"),
         contents: bytemuck::cast_slice(vertices),
-        usage: wgpu::BufferUsages::VERTEX,
+        // `STORAGE` too for the morph compute pre-pass (see `upload_custom_mesh`).
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("skinned mesh index buffer"),
@@ -139,7 +143,8 @@ pub fn upload_vertex_rows(
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("custom mesh vertex buffer"),
         contents: bytemuck::cast_slice(vertices),
-        usage: wgpu::BufferUsages::VERTEX,
+        // `STORAGE` too for the morph compute pre-pass (see `upload_custom_mesh`).
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("custom mesh index buffer"),

@@ -127,6 +127,8 @@ fn track(
         translation: held(translation),
         rotation: held(rotation),
         scale: KeyTrack::linear(Vec::new()),
+        morph_weights: KeyTrack::linear(Vec::new()),
+        rest_morph_weights: Vec::new(),
     }
 }
 
