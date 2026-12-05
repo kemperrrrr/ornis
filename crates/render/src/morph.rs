@@ -107,7 +107,11 @@ pub const VERTEX_WORDS: u32 = 13;
 pub const SKINNED_VERTEX_WORDS: u32 = 21;
 
 const _: () = {
+    // The pre-pass copies a row word by word, so both widths must track the
+    // vertex structs: a new attribute on either would otherwise silently
+    // truncate the morphed tail.
     assert!(std::mem::size_of::<Vertex>() == VERTEX_WORDS as usize * 4);
+    assert!(std::mem::size_of::<crate::mesh::SkinnedVertex>() == SKINNED_VERTEX_WORDS as usize * 4);
 };
 
 /// The translated morph pre-pass module (checked in, `--check`ed in CI).
@@ -390,21 +394,6 @@ mod tests {
 
     fn target(position: [f32; 3]) -> MorphTarget {
         MorphTarget::positions(vec![position])
-    }
-
-    #[test]
-    fn row_widths_match_the_vertex_layouts() {
-        // The pre-pass copies the row word by word, so the widths must track
-        // the vertex structs: the classic row carries tangent and handedness,
-        // the skinned one adds joints and weights.
-        assert_eq!(
-            VERTEX_WORDS as usize,
-            std::mem::size_of::<crate::mesh::Vertex>() / std::mem::size_of::<f32>()
-        );
-        assert_eq!(
-            SKINNED_VERTEX_WORDS as usize,
-            std::mem::size_of::<crate::mesh::SkinnedVertex>() / std::mem::size_of::<f32>()
-        );
     }
 
     #[test]
