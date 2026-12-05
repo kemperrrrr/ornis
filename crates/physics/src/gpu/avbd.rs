@@ -1130,9 +1130,20 @@ impl WgpuAvbdMultiSolver {
         }
     }
 
-    /// Whether dispatch touches the device. Always `true` for this solver.
+    /// Whether dispatching touches the device. Always `true` for this solver.
     pub fn runs_on_device(&self) -> bool {
         true
+    }
+
+    /// Whether `systems`/`rows` fit the buffers this solver allocated.
+    ///
+    /// Staged rows grow as contacts settle, so callers that re-stage every
+    /// iteration must check this instead of assuming the construction size
+    /// still holds.
+    pub fn can_stage(&self, systems: usize, rows: usize) -> bool {
+        let cap = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP);
+        let row_cap = self.max_rows.next_power_of_two().max(MIN_BUFFER_CAP);
+        systems <= cap && rows <= row_cap
     }
 
     /// Upload staged systems and flattened scalar rows. Tails are zeroed.
@@ -1143,14 +1154,20 @@ impl WgpuAvbdMultiSolver {
             systems.len(),
             self.max_bodies
         );
+        // Rows are per-iteration staging: the count grows as contacts settle
+        // (more points touch), so a fixed cap would fail mid-simulation. The
+        // GPU row buffer is sized once from `max_rows`; staging past it means
+        // the caller under-sized the solver. Grow the write to the buffer
+        // capacity instead of panicking on a legitimate row-count increase.
+        let row_cap = self.max_rows.next_power_of_two().max(MIN_BUFFER_CAP);
         assert!(
-            rows.len() <= self.max_rows,
-            "staged {} rows exceed max_rows {}",
+            rows.len() <= row_cap,
+            "staged {} rows exceed row capacity {} (constructor max_rows {})",
             rows.len(),
+            row_cap,
             self.max_rows
         );
         let cap = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP);
-        let row_cap = self.max_rows.next_power_of_two().max(MIN_BUFFER_CAP);
         let mut sys = vec![GpuAvbdMultiSystem::zeroed(); cap];
         let mut row_data = vec![GpuAvbdRow::zeroed(); row_cap];
         sys[..systems.len()].copy_from_slice(systems);

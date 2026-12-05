@@ -470,6 +470,11 @@ pub struct AvbdEngine {
     /// CPU fallback, not one per iteration.
     #[cfg(feature = "gpu")]
     gpu_sweep_attached: bool,
+    /// Set by `step_inner` when any iteration of the current step ran on the
+    /// CPU because the device path was unavailable; consumed (and reset) by
+    /// `step_cpu` so the fallback counter is per completed step.
+    #[cfg(feature = "gpu")]
+    gpu_step_fell_back: bool,
     /// Completed steps that fell back to CPU while a GPU dispatch was
     /// attached (observability for the opt-in flag; never a physics input).
     #[cfg(feature = "gpu")]
@@ -864,6 +869,12 @@ impl AvbdEngine {
         if systems.is_empty() {
             return false;
         }
+        // Staged rows grow as contacts settle, so a scene can outgrow the
+        // solver's capacity after construction. That is an unsupported scene,
+        // not a panic: fall back to the CPU sweep and let the counter show it.
+        if !solver.can_stage(systems.len(), rows.len()) {
+            return false;
+        }
         solver
             .sweep_body_deltas(&mut self.bodies, &systems, &rows, DT_STEP)
             .is_ok()
@@ -1115,8 +1126,9 @@ impl AvbdEngine {
         // (`WgpuAvbdMultiSolver::sweep_body_deltas`), with the same host
         // `dual_update` between sweeps. The staged rows are rebuilt every
         // iteration because the duals they read are mutated in between. A
-        // scene the device cannot take falls back to the CPU sweep and bumps
-        // `gpu_fallback_steps`, so attaching never silently changes physics.
+        // scene the device cannot take falls back to the CPU sweep; the
+        // step-level counter is bumped once by `gpu_primal_sweep`'s caller,
+        // never per iteration or per substep.
         #[cfg(feature = "gpu")]
         let mut gpu_sweep = self.gpu_sweep_attached;
         for _ in 0..ITERS {
@@ -1133,12 +1145,14 @@ impl AvbdEngine {
             self.dual_update();
             #[cfg(feature = "gpu")]
             {
+                // One failure demotes the rest of this step to CPU; a step
+                // with no device solver attached is not a fallback at all.
+                // The step-level count happens in `step_cpu`.
+                if self.gpu_sweep_attached {
+                    self.gpu_step_fell_back = true;
+                }
                 gpu_sweep = false;
             }
-        }
-        #[cfg(feature = "gpu")]
-        if self.gpu_sweep_attached && !gpu_sweep {
-            self.gpu_fallback_steps += 1;
         }
         // BDF1 velocities + orientation renormalization (deviation from the
         // demo, which never renormalizes: prevents long-term quat drift).
@@ -1253,6 +1267,8 @@ impl AvbdEngine {
             gpu_multi_solver: None,
             #[cfg(feature = "gpu")]
             gpu_sweep_attached: false,
+            #[cfg(feature = "gpu")]
+            gpu_step_fell_back: false,
             #[cfg(feature = "gpu")]
             gpu_fallback_steps: 0,
         }
@@ -1621,14 +1637,6 @@ impl PhysicsEngine for AvbdEngine {
     fn step(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
-        }
-        // Opt-in GPU dispatch (rung 2): device execution stays gated on the
-        // stub's `runs_on_device` (false on the CPU fallback path), so an
-        // attached stub records the CPU fallback and the accumulator below
-        // runs unchanged — attaching never changes the trajectory.
-        #[cfg(feature = "gpu")]
-        if self.gpu_avbd.as_ref().is_some_and(|s| !s.runs_on_device()) {
-            self.gpu_fallback_steps += 1;
         }
         self.step_cpu(dt);
     }
@@ -2014,11 +2022,34 @@ impl AvbdEngine {
         // steps; past the cap the debt clamps (slow motion, never spiral).
         self.time_debt = (self.time_debt + dt).min(DT_STEP * MAX_SUBSTEPS as f32);
         let mut n = 0;
+        // A step counts as a fallback if any of its substeps ran on the CPU
+        // while a device solver was attached. Counting here (not inside
+        // `step_inner`) keeps the number aligned with completed steps.
+        #[cfg(feature = "gpu")]
+        let mut fell_back = false;
+        // The rung-2 stub never dispatches (its `runs_on_device` is `false` by
+        // construction), so an attached stub means every step is a CPU one.
+        #[cfg(feature = "gpu")]
+        if self.gpu_avbd.as_ref().is_some_and(|s| !s.runs_on_device()) {
+            fell_back = true;
+        }
         while self.time_debt >= DT_STEP && n < MAX_SUBSTEPS {
             self.time_debt -= DT_STEP;
             n += 1;
             let last = self.time_debt < DT_STEP || n == MAX_SUBSTEPS;
+            #[cfg(feature = "gpu")]
+            {
+                self.gpu_step_fell_back = false;
+            }
             self.step_inner(last);
+            #[cfg(feature = "gpu")]
+            {
+                fell_back |= self.gpu_step_fell_back;
+            }
+        }
+        #[cfg(feature = "gpu")]
+        if fell_back {
+            self.gpu_fallback_steps += 1;
         }
     }
 

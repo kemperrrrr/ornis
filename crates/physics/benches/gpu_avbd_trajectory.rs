@@ -43,6 +43,9 @@ mod work {
     const WARMUP_STEPS: usize = 5;
     /// AVBD iterations per step, same count as the CPU `ITERS`.
     const ITERS: u32 = 10;
+    /// Steps to settle a fresh scene before staging it: a falling stack has no
+    /// contacts yet, so staging it immediately would measure an empty scene.
+    const SETTLE_STEPS: usize = 90;
     const MS_PER_SEC: f64 = 1e3;
     const DEFAULT_STACKS: usize = 4;
     const DEFAULT_PER_STACK: usize = 8;
@@ -101,6 +104,63 @@ mod work {
         Some((Arc::new(device), Arc::new(queue)))
     }
 
+    /// Time `f` over [`STEPS`] calls after [`WARMUP_STEPS`] untimed ones.
+    fn timed(mut f: impl FnMut()) -> f64 {
+        for _ in 0..WARMUP_STEPS {
+            f();
+        }
+        let t = Instant::now();
+        for _ in 0..STEPS {
+            f();
+        }
+        t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64
+    }
+
+    /// CPU reference: the whole step, which is what the engine runs.
+    fn measure_cpu(stacks: usize, per_stack: usize) -> f64 {
+        let mut cpu = build(stacks, per_stack);
+        timed(|| cpu.step(DT))
+    }
+
+    /// One staged primal sweep per iteration: the unit the device repeats.
+    fn measure_sweep(
+        cpu: &AvbdEngine,
+        solver: &WgpuAvbdMultiSolver,
+        n_bodies: usize,
+    ) -> (f64, f64) {
+        let (systems, all_rows) = cpu.gpu_avbd_multi_systems(DT);
+        assert_eq!(systems.len(), n_bodies, "one system per body");
+        let count = systems.len() as u32;
+        solver.upload(&systems, &all_rows);
+        let sweep_ms = timed(|| {
+            solver.solve(count, DT);
+            let _ = solver.try_download().expect("download must map");
+        });
+        let batch_ms = timed(|| {
+            solver.solve_iterations(count, DT, ITERS);
+            let _ = solver.try_download().expect("download must map");
+        });
+        (sweep_ms, batch_ms)
+    }
+
+    /// End-to-end: the engine with the rung-3 solver attached, so the number
+    /// includes staging, dispatch, readback and the host dual update.
+    fn measure_engine(
+        stacks: usize,
+        per_stack: usize,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        max_rows: usize,
+    ) -> (f64, u64) {
+        let mut engine = build(stacks, per_stack);
+        let n = engine.body_count();
+        let solver =
+            WgpuAvbdMultiSolver::new(device, queue, n.next_power_of_two().max(MIN_CAP), max_rows);
+        engine.set_gpu_multi_solver(Some(Arc::new(solver)));
+        let ms = timed(|| engine.step(DT));
+        (ms, engine.gpu_fallback_steps())
+    }
+
     pub fn entry() {
         let stacks = env_usize("ORNIS_AVBD_STACKS", DEFAULT_STACKS);
         let per_stack = env_usize("ORNIS_AVBD_PER_STACK", DEFAULT_PER_STACK);
@@ -115,83 +175,65 @@ mod work {
         };
 
         let n_bodies = 1 + stacks * per_stack;
+        let cpu_ms = measure_cpu(stacks, per_stack);
 
-        // CPU reference: the whole step, which is what the engine runs.
-        let mut cpu = build(stacks, per_stack);
-        // Warm up (first steps hit cold caches).
-        for _ in 0..WARMUP_STEPS {
-            cpu.step(DT);
+        // Stage from a *settled* engine: a fresh one has no contacts yet, so
+        // it would stage zero rows and the sweep would measure nothing.
+        let mut layout = build(stacks, per_stack);
+        for _ in 0..SETTLE_STEPS {
+            layout.step(DT);
         }
-        let t = Instant::now();
-        for _ in 0..STEPS {
-            cpu.step(DT);
-        }
-        let cpu_ms = t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64;
-
-        // GPU: one staged primal sweep per "iteration" of the same scene, which
-        // is the unit the device solver repeats. Staged once from the current
-        // CPU state, so both sides solve the same system.
-        let (systems, rows) = cpu.gpu_avbd_multi_systems(DT);
-        assert_eq!(systems.len(), n_bodies, "one system per body");
-        let max_bodies = n_bodies.next_power_of_two().max(MIN_CAP);
-        let max_rows = rows.len().next_power_of_two().max(MIN_CAP);
-        let device2 = device.clone();
-        let queue2 = queue.clone();
-        let solver = WgpuAvbdMultiSolver::new(device, queue, max_bodies, max_rows);
-        assert!(solver.runs_on_device(), "multi solver must dispatch");
-        solver.upload(&systems, &rows);
-        solver.solve(systems.len() as u32, DT);
-        let _ = solver.try_download().expect("warmup download");
-
-        let t = Instant::now();
-        for _ in 0..STEPS {
-            solver.solve(systems.len() as u32, DT);
-            let _ = solver.try_download().expect("download must map");
-        }
-        let gpu_ms = t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64;
-
-        // Batched: the same number of sweeps in ONE submission per step, which
-        // is the shape a device-resident loop has (no per-iteration round trip).
-        let iters = ITERS;
-        solver.solve_iterations(systems.len() as u32, DT, iters);
-        let t = Instant::now();
-        for _ in 0..STEPS {
-            solver.solve_iterations(systems.len() as u32, DT, iters);
-            let _ = solver.try_download().expect("download must map");
-        }
-        let gpu_batch_ms = t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64;
-
-        println!("scene: {stacks}x{per_stack} boxes, {n_bodies} bodies, {STEPS} steps");
-        println!("rows staged: {}", rows.len());
-        println!("CPU AVBD step: {cpu_ms:.3} ms/step");
-        println!("GPU CSR sweep (dispatch+readback): {gpu_ms:.3} ms/sweep");
-        println!(
-            "GPU {iters}-iteration batch (1 submit/iter-set): {gpu_batch_ms:.3} ms, \
-             {:.3} ms/sweep",
-            gpu_batch_ms / f64::from(iters)
+        let (systems, rows) = layout.gpu_avbd_multi_systems(DT);
+        // Row staging is per-iteration state and grows as the stack settles
+        // (more points touch), so leave real headroom above the first count.
+        let max_rows = (rows.len() * 4).max(MIN_CAP);
+        let solver = WgpuAvbdMultiSolver::new(
+            device.clone(),
+            queue.clone(),
+            n_bodies.next_power_of_two().max(MIN_CAP),
+            max_rows,
         );
-        println!("ratio (gpu/cpu): {:.2}x", gpu_ms / cpu_ms.max(1e-9));
+        assert!(solver.runs_on_device(), "multi solver must dispatch");
+        assert_eq!(systems.len(), n_bodies, "one system per body");
+        let (sweep_ms, batch_ms) = measure_sweep(&layout, &solver, n_bodies);
+        let (engine_ms, fallbacks) = measure_engine(stacks, per_stack, device, queue, max_rows);
 
-        // End-to-end: the same scene stepped through the engine with the rung-3
-        // solver attached, so the number includes staging, dispatch, readback
-        // and the host dual update — what a user actually pays per step.
-        let mut engine_gpu = build(stacks, per_stack);
-        let n = engine_gpu.body_count();
-        engine_gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(WgpuAvbdMultiSolver::new(
-            device2,
-            queue2,
-            n.next_power_of_two().max(MIN_CAP),
-            (rows.len().max(64)).next_power_of_two(),
-        ))));
-        for _ in 0..WARMUP_STEPS {
-            engine_gpu.step(DT);
-        }
-        let t = Instant::now();
-        for _ in 0..STEPS {
-            engine_gpu.step(DT);
-        }
-        let engine_gpu_ms = t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64;
-        println!("GPU engine step (attached solver): {engine_gpu_ms:.3} ms/step");
-        println!("fallbacks: {} of {STEPS}", engine_gpu.gpu_fallback_steps());
+        report(
+            stacks,
+            per_stack,
+            n_bodies,
+            rows.len(),
+            cpu_ms,
+            sweep_ms,
+            batch_ms,
+            engine_ms,
+            fallbacks,
+        );
+    }
+
+    /// Print the measured shapes side by side.
+    #[allow(clippy::too_many_arguments)]
+    fn report(
+        stacks: usize,
+        per_stack: usize,
+        n_bodies: usize,
+        rows: usize,
+        cpu_ms: f64,
+        sweep_ms: f64,
+        batch_ms: f64,
+        engine_ms: f64,
+        fallbacks: u64,
+    ) {
+        println!("scene: {stacks}x{per_stack} boxes, {n_bodies} bodies, {STEPS} steps");
+        println!("rows staged: {rows}");
+        println!("CPU AVBD step: {cpu_ms:.3} ms/step");
+        println!("GPU CSR sweep (dispatch+readback): {sweep_ms:.3} ms/sweep");
+        println!(
+            "GPU {ITERS}-iteration batch (1 submit/iter-set): {batch_ms:.3} ms, {:.3} ms/sweep",
+            batch_ms / f64::from(ITERS)
+        );
+        println!("ratio (gpu/cpu): {:.2}x", sweep_ms / cpu_ms.max(1e-9));
+        println!("GPU engine step (attached solver): {engine_ms:.3} ms/step");
+        println!("fallbacks: {fallbacks} of {STEPS}");
     }
 }
