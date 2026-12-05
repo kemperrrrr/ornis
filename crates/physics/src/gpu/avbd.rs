@@ -544,7 +544,8 @@ pub fn avbd_stage_contact_solve(
                 row.lever,
                 row.sign,
             );
-            Some(avbd_ldl_6x6_cpu(lhs, full_rhs))
+            // `solve_body` solves `h · dx = -rhs`; mirror the sign exactly.
+            Some(avbd_ldl_6x6_cpu(lhs, full_rhs.map(|v| -v)))
         })
         .collect()
 }
@@ -612,7 +613,8 @@ fn avbd_stage_multi_solve_one(
             );
         }
     }
-    Some(avbd_ldl_6x6_cpu(lhs, full_rhs))
+    // `solve_body` solves `h · dx = -rhs`; mirror the sign exactly.
+    Some(avbd_ldl_6x6_cpu(lhs, full_rhs.map(|v| -v)))
 }
 
 /// Rung-2 entry point of the translated module.
@@ -970,6 +972,15 @@ pub struct WgpuAvbdMultiSolver {
     pub max_bodies: usize,
     /// Maximum scalar rows across all bodies one dispatch covers.
     pub max_rows: usize,
+}
+
+impl std::fmt::Debug for WgpuAvbdMultiSolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgpuAvbdMultiSolver")
+            .field("max_bodies", &self.max_bodies)
+            .field("max_rows", &self.max_rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WgpuAvbdMultiSolver {
