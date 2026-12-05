@@ -69,7 +69,9 @@ fn camera() -> ([[f32; 4]; 4], [f32; 3]) {
         glam::Vec3::new(0.5, 0.5, 0.0),
         glam::Vec3::Y,
     );
-    let proj = glam::camera::rh::proj::directx::orthographic(0.0, 1.0, 0.0, 1.0, 0.1, 10.0);
+    // The eye sits on the plane's centre, and this box is in view space,
+    // so it has to span the plane (−0.5..0.5), not the world unit square.
+    let proj = glam::camera::rh::proj::directx::orthographic(-0.5, 0.5, -0.5, 0.5, 0.1, 10.0);
     ((proj * view).to_cols_array_2d(), eye)
 }
 
@@ -366,11 +368,11 @@ fn relief_tracks_the_cpu_normal_and_matches_deferred() {
     let forward = forward_luma(&device, &queue, &renderer, &mesh, &textures, &cache);
     let deferred = deferred_luma(&device, &queue, &renderer, &mesh, &textures, &cache);
     assert!(
-        forward[0] > forward[1],
+        forward[1] > 0.05 && forward[0] > forward[1] + 0.05,
         "forward left (tilted) {forward:?} should be brighter than the flat texel"
     );
     assert!(
-        deferred[0] > deferred[1],
+        deferred[1] > 0.05 && deferred[0] > deferred[1] + 0.05,
         "deferred left (tilted) {deferred:?} should be brighter than the flat texel"
     );
     for side in 0..2 {
@@ -398,7 +400,7 @@ fn occlusion_darkens_ambient_and_spares_direct_light() {
     let ambient = prepare(&device, &queue, [0.4, 0.4, 0.4], false);
     let shaded = forward_luma(&device, &queue, &ambient, &mesh, &textures, &cache);
     assert!(
-        shaded[0] < shaded[1] * 0.5,
+        shaded[1] > 0.2 && shaded[0] < shaded[1] * 0.5,
         "occlusion 0 must darken ambient, got {shaded:?}"
     );
     let direct = prepare(&device, &queue, [0.0, 0.0, 0.0], true);
@@ -409,7 +411,7 @@ fn occlusion_darkens_ambient_and_spares_direct_light() {
     );
     let deferred = deferred_luma(&device, &queue, &ambient, &mesh, &textures, &cache);
     assert!(
-        deferred[0] < deferred[1] * 0.5,
+        deferred[1] > 0.2 && deferred[0] < deferred[1] * 0.5,
         "deferred occlusion must darken ambient, got {deferred:?}"
     );
 }
