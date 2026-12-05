@@ -18,7 +18,7 @@
 //! produces output **bit-for-bit** identical to the base (no morph binding
 //! needed) — matching [`ornis_animation::apply_morphs`]. Normals are
 //! renormalized after morphing. This is the design; see
-//! [`morph_storage_bytes`] for layout.
+//! `morph_storage_bytes` for layout.
 //!
 //! # Wasm / WebGPU limits
 //!
@@ -27,14 +27,14 @@
 //! already uses three (`objects`, `palette`, `previous_palette`) + one
 //! fragment `materials`. We therefore keep the whole morph payload in a
 //! **single** storage buffer, cap active targets at
-//! [`MAX_ACTIVE_MORPHS`], and stage dense f32. On WebGPU/wasm no new
+//! `MAX_ACTIVE_MORPHS`, and stage dense f32. On WebGPU/wasm no new
 //! limit is required.
 //!
 //! # Layout (single `morph` storage buffer, f32/u32 words)
 //!
 //! Per-instance record, selected **top-N by weight** via
-//! [`select_active_morphs`], `N ≤ [`MAX_ACTIVE_MORPHS`]`. Deltas are
-//! stored **SoA per target**, dense. See [`morph_storage_bytes`].
+//! `select_active_morphs`, `N ≤ MAX_ACTIVE_MORPHS`. Deltas are
+//! stored **SoA per target**, dense. See `morph_storage_bytes`.
 
 pub use ornis_animation::MAX_ACTIVE_MORPHS;
 pub use ornis_animation::MorphTarget;

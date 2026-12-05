@@ -3470,6 +3470,7 @@ fn skel_skin_access() -> SystemAccess {
         .reads::<SmartStore>()
         .reads_lane::<Skeleton>()
         .reads_lane::<JointPose>()
+        .reads_lane::<MorphWeights>()
         .writes_lane::<SkinnedMesh>()
 }
 
