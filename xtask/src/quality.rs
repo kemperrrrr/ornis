@@ -181,7 +181,13 @@ impl QualityFlags {
         // vertex-only), the stats blit and the cross-crate fixture.
         let shader_checks =
             (SHADER_CHECKS - 1) * usize::from(self.ci && self.enabled("build-shaders"));
-        stages + usize::from(self.enabled("clippy")) + shader_checks
+        // The `clippy` and `wasm-check` stages run two commands each (the
+        // workspace lint plus the bench lint, the wasm build plus the
+        // `ornis_gpu` stub drift check).
+        stages
+            + usize::from(self.enabled("clippy"))
+            + usize::from(self.enabled("wasm-check"))
+            + shader_checks
     }
 }
 
@@ -2081,12 +2087,14 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
 
     if wasm_target_installed() {
+        // `build`, not `check`: the drift check below reads the wasm
+        // module's import section, so the artifact has to exist.
         stages.run(
             "wasm-check",
             "wasm-check",
-            "cargo check -p ornis-wasm -p ornis-editor-web --target wasm32-unknown-unknown",
+            "cargo build -p ornis-wasm -p ornis-editor-web --target wasm32-unknown-unknown",
             stages.cargo(&[
-                "check",
+                "build",
                 "-p",
                 "ornis-wasm",
                 "-p",
@@ -2096,6 +2104,32 @@ fn ci_stages(stages: &mut StageList<'_>) {
             ]),
             false,
         );
+        // The `ornis_gpu` stub must cover the imports of the wasm module the
+        // browser loads. A new ABI import without a matching stub export
+        // fails at instantiation with a cryptic "Failed to resolve module
+        // specifier" — the browser never names the missing symbol. The
+        // check compares the stub's exports with the module's import
+        // section. The second command runs under the same stage id, so the
+        // stage counter grows with it (see `QualityFlags::total_stages`).
+        if binary_exists("node") {
+            stages.run(
+                "wasm-check",
+                "wasm-check (ornis_gpu stub)",
+                "node --test editor-v2/tests/ornis_gpu_stub.test.js (the stub covers the wasm imports)",
+                cmd(
+                    stages.root,
+                    "node",
+                    &["--test", "editor-v2/tests/ornis_gpu_stub.test.js"],
+                ),
+                false,
+            );
+        } else {
+            stages.skip(
+                "wasm-check",
+                "wasm-check (ornis_gpu stub)",
+                "node not installed — Install:  https://nodejs.org (>= 20, for `node --test`)",
+            );
+        }
     } else {
         stages.skip(
             "wasm-check",
