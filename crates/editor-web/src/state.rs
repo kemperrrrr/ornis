@@ -114,6 +114,11 @@ pub struct EditorState {
     pub status: Option<StatusSnapshot>,
     /// Last accepted component schema (the editor's field vocabulary).
     pub schema: Option<SchemaSnapshot>,
+    /// How many commands the engine refused.
+    ///
+    /// The counter grows with every failed `CommandCompleted`: the
+    /// inspector watches it to drop a draft the engine did not take.
+    pub command_failures: u64,
     scene_seq: u64,
     status_seq: u64,
     /// Replay cursor of the event stream.
@@ -153,6 +158,7 @@ impl Default for EditorState {
             scene: None,
             status: None,
             schema: None,
+            command_failures: 0,
             scene_seq: 0,
             status_seq: 0,
             event_cursor: EventSeq::new(0),
@@ -312,6 +318,7 @@ impl EditorState {
                     error,
                     ..
                 } => {
+                    self.command_failures += 1;
                     self.log(
                         format!("{command}: {}", error.unwrap_or_else(|| "failed".into())),
                         true,
@@ -579,6 +586,25 @@ pub fn set_component(store: Store, id: u32, generation: u32, component: &str, va
     );
 }
 
+/// `set_field` for one addressable value of a component, then refresh.
+///
+/// The granular write: `path` is the dotted address of the value inside
+/// the component's canonical JSON (`translation`, `Dielectric.base_color`).
+pub fn set_field(store: Store, entity: &EntitySnapshot, component: &str, path: &str, value: Value) {
+    send_command(
+        store,
+        EditorCommand::SetField,
+        json!({
+            "id": entity.id,
+            "generation": entity.generation,
+            "component": component,
+            "path": path,
+            "value": value,
+        }),
+        true,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +672,8 @@ mod tests {
         assert_eq!(state.console.len(), 1);
         assert!(state.console[0].error);
         assert!(state.console[0].message.contains("no entity"));
+        // The counter tells the inspector that a draft was not confirmed.
+        assert_eq!(state.command_failures, 1);
     }
 
     #[test]
