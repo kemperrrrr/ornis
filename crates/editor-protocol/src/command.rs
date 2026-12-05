@@ -20,6 +20,8 @@ pub enum EditorCommand {
     ListEntities,
     /// Generic component upsert by registry name.
     SetComponent,
+    /// Write one field of a component by its dotted path.
+    SetField,
     /// Set or clear the authoritative viewport selection.
     Select,
     /// Persist the scene to disk.
@@ -42,6 +44,7 @@ impl EditorCommand {
             EditorCommand::DestroyEntity => "destroy_entity",
             EditorCommand::ListEntities => "list_entities",
             EditorCommand::SetComponent => "set_component",
+            EditorCommand::SetField => "set_field",
             EditorCommand::Select => "select",
             EditorCommand::SaveScene => "save_scene",
             EditorCommand::LoadScene => "load_scene",
@@ -67,6 +70,7 @@ impl From<&str> for EditorCommand {
             "destroy_entity" => EditorCommand::DestroyEntity,
             "list_entities" => EditorCommand::ListEntities,
             "set_component" => EditorCommand::SetComponent,
+            "set_field" => EditorCommand::SetField,
             "select" => EditorCommand::Select,
             "save_scene" => EditorCommand::SaveScene,
             "load_scene" => EditorCommand::LoadScene,
@@ -139,6 +143,46 @@ pub enum SetComponentError {
     /// The component name is empty (no registry entry can match it).
     #[error("component name is empty")]
     EmptyComponent,
+}
+
+/// Typed `set_field` wire payload
+/// (`{"id": u32, "generation"?: u32, "component": name, "path": "…", "value": …}`).
+///
+/// The granular counterpart of [`SetComponentPayload`]: it writes one
+/// addressable value inside a component instead of replacing the whole
+/// component. `path` is the dotted address of the value in the
+/// serde-canonical JSON form (`translation`, `Dielectric.base_color`); the
+/// engine validates it against the live registry.
+///
+/// Deserializes `id`/`generation` directly as `u32` (serde rejects
+/// out-of-range numbers instead of truncating them).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct SetFieldPayload {
+    /// Id of the entity to edit.
+    #[serde(alias = "entity_id")]
+    pub id: u32,
+    /// `None` matches any alive generation.
+    #[serde(default)]
+    pub generation: Option<u32>,
+    /// Registry name of the component.
+    #[serde(alias = "type_name")]
+    pub component: ComponentName,
+    /// Dotted path of the value inside the component's canonical JSON.
+    pub path: String,
+    /// New value of the field.
+    pub value: serde_json::Value,
+}
+
+/// Rejection of a [`SetFieldPayload`] validation.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetFieldError {
+    /// The component name is empty (no registry entry can match it).
+    #[error("component name is empty")]
+    EmptyComponent,
+    /// The field path is empty (it addresses the component root, not a
+    /// field).
+    #[error("field path is empty")]
+    EmptyPath,
 }
 
 /// Typed `select` wire payload (`{"id"?: u32, "generation"?: u32}`).
@@ -292,6 +336,33 @@ mod tests {
                 .unwrap()
                 .contains("request_id")
         );
+    }
+
+    #[test]
+    fn set_field_payload_parses_without_truncation() {
+        let payload: SetFieldPayload = serde_json::from_value(serde_json::json!({
+            "id": 7u64,
+            "generation": 3u64,
+            "component": "Transform",
+            "path": "translation",
+            "value": [1.0, 2.0, 3.0]
+        }))
+        .expect("valid payload parses");
+        assert_eq!(payload.id, 7);
+        assert_eq!(payload.generation, Some(3));
+        assert_eq!(payload.component.as_str(), "Transform");
+        assert_eq!(payload.path, "translation");
+        assert_eq!(payload.value, serde_json::json!([1.0, 2.0, 3.0]));
+
+        // Out-of-range integers are rejected at parse time, never wrapped.
+        let overflow = serde_json::from_value::<SetFieldPayload>(serde_json::json!({
+            "id": 4_294_967_296u64, "component": "T", "path": "x", "value": 1
+        }));
+        assert!(overflow.is_err(), "u32 overflow must not truncate");
+
+        // The tag round-trips as a plain string.
+        assert_eq!(EditorCommand::SetField.as_str(), "set_field");
+        assert_eq!(EditorCommand::from("set_field"), EditorCommand::SetField);
     }
 
     #[test]

@@ -38,7 +38,8 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Bytes, Message, Utf8Bytes, WebSocket, accept_hdr_with_config};
 
 use crate::ipc::{
-    EditorCommand, EventSeq, GameEvent, RequestId, SelectPayload, SetComponentPayload, UiCommand,
+    EditorCommand, EventSeq, GameEvent, RequestId, SelectPayload, SetComponentPayload,
+    SetFieldPayload, UiCommand,
 };
 use editor_protocol::{CommandAck, EMPTY_SCHEMA};
 
@@ -1447,6 +1448,9 @@ fn build_command(cmd_type: &str, data: Option<&serde_json::Value>) -> Option<UiC
     if cmd_type == EditorCommand::SetComponent.as_str() {
         return parse_set_component(data);
     }
+    if cmd_type == EditorCommand::SetField.as_str() {
+        return parse_set_field(data);
+    }
     if cmd_type == EditorCommand::Select.as_str() {
         return parse_select(data);
     }
@@ -1476,6 +1480,19 @@ fn build_command(cmd_type: &str, data: Option<&serde_json::Value>) -> Option<UiC
 fn parse_set_component(data: Option<&serde_json::Value>) -> Option<UiCommand> {
     let data = data?;
     let payload: SetComponentPayload = serde_json::from_value(data.clone()).ok()?;
+    UiCommand::try_from(payload).ok()
+}
+
+/// Build the typed field write from `data` of a `set_field` post:
+/// `{"id": u32, "generation"?: u32, "component": "Transform",
+/// "path": "translation", "value": [1, 2, 3]}`.
+///
+/// The path is forwarded as written: the engine owns the path grammar and
+/// validates it against the live registry, so one rule decides what a path
+/// means. `None` on any schema violation, like `set_component`.
+fn parse_set_field(data: Option<&serde_json::Value>) -> Option<UiCommand> {
+    let data = data?;
+    let payload: SetFieldPayload = serde_json::from_value(data.clone()).ok()?;
     UiCommand::try_from(payload).ok()
 }
 
@@ -1810,6 +1827,60 @@ mod tests {
     fn parse_set_component_missing_id() {
         let data = serde_json::json!({"component": "Mesh", "value": {}});
         assert!(parse_set_component(Some(&data)).is_none());
+    }
+
+    // ── parse_set_field ───────────────────────────────────────────────────
+
+    #[test]
+    fn parse_set_field_valid() {
+        let data = serde_json::json!({
+            "id": 42u64,
+            "generation": 3u64,
+            "component": "Transform",
+            "path": "translation",
+            "value": [1.0, 2.0, 3.0]
+        });
+        let cmd = parse_set_field(Some(&data)).expect("valid");
+        match cmd {
+            UiCommand::SetField {
+                entity_id,
+                generation,
+                type_name,
+                path,
+                value,
+            } => {
+                assert_eq!(entity_id, 42);
+                assert_eq!(generation, Some(3));
+                assert_eq!(type_name, "Transform");
+                assert_eq!(path, "translation");
+                assert_eq!(value, serde_json::json!([1.0, 2.0, 3.0]));
+            }
+            _ => panic!("expected SetField"),
+        }
+    }
+
+    #[test]
+    fn parse_set_field_rejects_empty_component_and_path() {
+        let empty_path = serde_json::json!({
+            "id": 1u64, "component": "Transform", "path": "", "value": 1
+        });
+        assert!(parse_set_field(Some(&empty_path)).is_none());
+        let empty_component = serde_json::json!({
+            "id": 1u64, "component": "", "path": "x", "value": 1
+        });
+        assert!(parse_set_field(Some(&empty_component)).is_none());
+        // A missing path is not a field write either.
+        let no_path = serde_json::json!({"id": 1u64, "component": "T", "value": 1});
+        assert!(parse_set_field(Some(&no_path)).is_none());
+    }
+
+    #[test]
+    fn set_field_post_reaches_the_typed_lane() {
+        let cmd = parse_command_payload(
+            r#"{"type":"set_field","data":{"id":1,"generation":0,"component":"Transform","path":"translation","value":[0,0,0]}}"#,
+        )
+        .expect("set_field post parses");
+        assert!(matches!(cmd, UiCommand::SetField { .. }));
     }
 
     #[test]

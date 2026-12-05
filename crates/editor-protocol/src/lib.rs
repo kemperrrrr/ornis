@@ -20,7 +20,7 @@ mod snapshot;
 
 pub use command::{
     CommandAck, CommandEnvelope, EditorCommand, SelectError, SelectPayload, SetComponentError,
-    SetComponentPayload,
+    SetComponentPayload, SetFieldError, SetFieldPayload,
 };
 pub use event::{EventRecord, WireEvent};
 pub use ids::{EventSeq, RequestId};
