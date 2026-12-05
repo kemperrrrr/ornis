@@ -393,7 +393,7 @@ impl Renderer3D {
     /// `textures`, or the neutral fallback (color roles share
     /// `fallback_color`, the data role uses `fallback_data`) when the slot
     /// is unbound or the handle is stale.
-    fn material_view<'a>(
+    pub(super) fn material_view<'a>(
         textures: &MaterialTextureSet,
         cache: &'a TextureCache,
         fallback_color: &'a wgpu::TextureView,
@@ -405,7 +405,9 @@ impl Renderer3D {
             .and_then(|handle| cache.get(handle))
             .map_or(
                 match role {
-                    TextureRole::MetallicRoughness | TextureRole::Normal => fallback_data,
+                    TextureRole::MetallicRoughness
+                    | TextureRole::Normal
+                    | TextureRole::Occlusion => fallback_data,
                     TextureRole::BaseColor | TextureRole::Emissive => fallback_color,
                 },
                 |texture| &texture.view,
@@ -756,6 +758,38 @@ impl Renderer3D {
             &pass.fallback_data.view,
             TextureRole::Emissive,
         );
+        let normal_view = Self::material_view(
+            textures,
+            cache,
+            &pass.fallback_color.view,
+            &pass.fallback_data.view,
+            TextureRole::Normal,
+        );
+        let occlusion_view = Self::material_view(
+            textures,
+            cache,
+            &pass.fallback_color.view,
+            &pass.fallback_data.view,
+            TextureRole::Occlusion,
+        );
+        // Unbound normal scale is 0: a white fallback decodes to tangent +Z.
+        // Unbound occlusion strength is 0: the factor stays exactly 1.
+        // qual:allow(dry, fragment) reason: "the unbound-scale fold is the same rule as the textured g-buffer"
+        let scale = if textures.normal.is_some() {
+            textures.normal_scale
+        } else {
+            0.0
+        };
+        let strength = if textures.occlusion.is_some() {
+            textures.occlusion_strength
+        } else {
+            0.0
+        };
+        let map_factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("material map factors"),
+            contents: bytemuck::bytes_of(&[scale, strength, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("textured forward bind group (frame)"),
             layout: &pass.bind_group_layout,
@@ -780,6 +814,9 @@ impl Renderer3D {
                     "base_color_tex" => Some(wgpu::BindingResource::TextureView(base_color_view)),
                     "metallic_roughness_tex" => Some(wgpu::BindingResource::TextureView(data_view)),
                     "emissive_tex" => Some(wgpu::BindingResource::TextureView(emissive_view)),
+                    "normal_tex" => Some(wgpu::BindingResource::TextureView(normal_view)),
+                    "occlusion_tex" => Some(wgpu::BindingResource::TextureView(occlusion_view)),
+                    "map_factors" => Some(map_factors.as_entire_binding()),
                     "material_sampler" => Some(wgpu::BindingResource::Sampler(&pass.sampler)),
                     _ => self.clusters.entry(r.name),
                 },

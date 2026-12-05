@@ -203,6 +203,7 @@ impl Renderer3D {
             lighting_pass,
             forward_pass,
             textured_forward: None,
+            textured_gbuffer: None,
             composite_pass,
             composite_sampler,
             bloom_pass,

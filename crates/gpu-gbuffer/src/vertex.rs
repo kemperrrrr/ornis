@@ -6,7 +6,7 @@
 //! visibility list the culling pass wrote.
 
 use crate::layout::{
-    Camera, DIRECTION, HOMOGENEOUS, MATERIAL_INDEX, MATERIAL_INDEX_WORD, MODEL_WORD,
+    Camera, DIRECTION, HANDEDNESS, HOMOGENEOUS, MATERIAL_INDEX, MATERIAL_INDEX_WORD, MODEL_WORD,
     MOTION_VALID_WORD, NORMAL_MATRIX_WORD, OBJECT_STRIDE, PREVIOUS_MODEL_WORD,
     PREVIOUS_WORLD_POSITION, UV_LOCATION, VEC2_LANES, VEC3_LANES, W_LANE, WORLD_NORMAL,
     WORLD_POSITION, WORLD_TANGENT, X_LANE, Y_LANE, Z_LANE, ZERO_BITS, row_lane, view_lane,
@@ -32,6 +32,8 @@ const NORMAL_LOCATION: u32 = 1;
 const UV_OUT_LOCATION: u32 = 2;
 /// Vertex input location of the object-space tangent.
 const TANGENT_LOCATION: u32 = 3;
+/// Vertex input location of the bitangent sign.
+const HANDEDNESS_LOCATION: u32 = 6;
 
 /// World-space position of the shaded vertex, lane `LANE`.
 #[inline(always)]
@@ -120,6 +122,11 @@ fn emit_varyings(index: u32, source: &Storage<u32, 0, 1>) {
         normalize_lane::<{ X_LANE as u32 }>(tangent_x, tangent_y, tangent_z),
         normalize_lane::<{ Y_LANE as u32 }>(tangent_x, tangent_y, tangent_z),
         normalize_lane::<{ Z_LANE as u32 }>(tangent_x, tangent_y, tangent_z),
+    );
+    // The sign is a scalar, not a direction: the model matrix must not scale it.
+    vertex_store_2::<HANDEDNESS>(
+        vertex_input_lane::<{ HANDEDNESS_LOCATION }, { VEC2_LANES }, 0>(),
+        vertex_input_lane::<{ HANDEDNESS_LOCATION }, { VEC2_LANES }, 1>(),
     );
     vertex_store_u32::<MATERIAL_INDEX>(source.load(base + MATERIAL_INDEX_WORD));
     // The motion-valid flag is per object: when it is zero the previous

@@ -23,5 +23,6 @@ pub mod layout;
 pub mod vertex;
 
 pub use fragment::fs_main;
+pub use fragment::fs_main_textured;
 pub use layout::Camera;
 pub use vertex::{vs_main, vs_main_indirect};

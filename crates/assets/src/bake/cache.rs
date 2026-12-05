@@ -99,6 +99,7 @@ fn role_tag(role: TextureRole) -> &'static [u8] {
         TextureRole::MetallicRoughness => b"metallic-roughness",
         TextureRole::Emissive => b"emissive",
         TextureRole::Normal => b"normal",
+        TextureRole::Occlusion => b"occlusion",
     }
 }
 

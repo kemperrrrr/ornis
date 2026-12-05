@@ -29,6 +29,8 @@ const ATTR_LOC_UV: u32 = 2;
 const ATTR_LOC_TANGENT: u32 = 3;
 const ATTR_LOC_JOINTS: u32 = 4;
 const ATTR_LOC_WEIGHTS: u32 = 5;
+/// Bitangent sign. Not a joint attribute: skinned shaders may ignore it.
+const ATTR_LOC_HANDEDNESS: u32 = 6;
 
 /// Box corner indices (unit box centered at origin).
 const C_LDB: usize = 0; // −x −y −z
@@ -64,6 +66,11 @@ pub struct Vertex {
     pub uv: [f32; 2],
     /// Surface tangent for normal mapping / anisotropy.
     pub tangent: [f32; 3],
+    /// Bitangent sign in `x` (`+1` right-handed, `-1` mirrored UVs). `y` is unused.
+    ///
+    /// A separate attribute (location 6) so the untextured shaders keep reading
+    /// the `vec3` tangent. The sign is not transformed: `b = cross(n, t) * w`.
+    pub handedness: [f32; 2],
 }
 
 impl Vertex {
@@ -96,14 +103,23 @@ impl Vertex {
                     shader_location: ATTR_LOC_TANGENT,
                     format: wgpu::VertexFormat::Float32x3,
                 },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_HANDEDNESS,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
             ],
         }
     }
 }
 
 /// GPU skinned-vertex layout: bind-pose [`Vertex`] attributes (locations
-/// 0–3, same offsets) plus joint influences — joints as `vec4<u32>` at
-/// location 4, canonicalized weights as `vec4<f32>` at location 5.
+/// 0–3 and the location-6 handedness, same offsets) plus joint influences —
+/// joints as `vec4<u32>` at location 4, canonicalized weights as `vec4<f32>`
+/// at location 5.
 ///
 /// Matches the skinned vertex stage input (`SkinnedVertexInput` in
 /// [`crate::skinning`]: locations 0–3 mirror the classic attributes, 4–5
@@ -121,6 +137,8 @@ pub struct SkinnedVertex {
     pub uv: [f32; 2],
     /// Bind-pose surface tangent.
     pub tangent: [f32; 3],
+    /// Bitangent sign, same layout as [`Vertex::handedness`].
+    pub handedness: [f32; 2],
     /// Influencing joints (top-4, `< joint count` — validated at staging).
     pub joints: [u32; 4],
     /// Influence weights (canonicalized at staging, see
@@ -159,7 +177,19 @@ impl SkinnedVertex {
                     format: wgpu::VertexFormat::Float32x3,
                 },
                 wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_HANDEDNESS,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>())
+                        as wgpu::BufferAddress,
                     shader_location: ATTR_LOC_JOINTS,
                     format: wgpu::VertexFormat::Uint32x4,
                 },
@@ -213,6 +243,7 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
                 normal: [nx, ny, nz],
                 uv: [u, v],
                 tangent: [tx, ty, tz],
+                handedness: [1.0, 0.0],
             });
         }
     }
@@ -233,6 +264,7 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
             }
         }
     }
+    assign_mikktspace(&mut vertices, &indices);
 
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("sphere vertex buffer"),
@@ -299,6 +331,7 @@ pub fn box_data(size: [f32; 3]) -> (Vec<Vertex>, Vec<u32>) {
                 normal,
                 uv: [f32::from(k == 1 || k == 2), f32::from(k >= 2)],
                 tangent,
+                handedness: [1.0, 0.0],
             });
         }
         // The corner lists run clockwise seen from outside; the engine
@@ -311,6 +344,7 @@ pub fn box_data(size: [f32; 3]) -> (Vec<Vertex>, Vec<u32>) {
         const V3: u32 = 3;
         indices.extend([base, base + V2, base + V1, base, base + V3, base + V2]);
     }
+    assign_mikktspace(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -318,6 +352,7 @@ pub fn box_data(size: [f32; 3]) -> (Vec<Vertex>, Vec<u32>) {
 /// normal): 4 vertices and 6 indices, UVs spanning [0, 1] and the `+X`
 /// tangent (unit, orthogonal to the normal — same contract as
 /// [`create_sphere` on the equator).
+// qual:allow(dry, duplicate) reason: "the XZ plane and the XY quad share a four-corner layout; the axes are the difference"
 pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
     let (hx, hz) = (size[0] * HALF, size[1] * HALF);
     let vertices = vec![
@@ -326,28 +361,35 @@ pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
             normal: [0.0, 1.0, 0.0],
             uv: [0.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, 0.0, -hz],
             normal: [0.0, 1.0, 0.0],
             uv: [1.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, 0.0, hz],
             normal: [0.0, 1.0, 0.0],
             uv: [1.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [-hx, 0.0, hz],
             normal: [0.0, 1.0, 0.0],
             uv: [0.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
     ];
     // CCW seen from +Y (verified by the winding test below).
-    (vertices, vec![0, 2, 1, 0, 3, 2])
+    let mut vertices = vertices;
+    let indices = vec![0, 2, 1, 0, 3, 2];
+    assign_mikktspace(&mut vertices, &indices);
+    (vertices, indices)
 }
 
 /// CPU-side geometry of a flat sprite quad in the local XY plane (`+Z`
@@ -356,6 +398,7 @@ pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
 /// with the `+X` tangent (unit, orthogonal to the normal — same contract
 /// as [`plane_data`]). Unlike [`plane_data`] (XZ, `+Y`) it faces a
 /// camera looking down `-Z` without rotation.
+// qual:allow(dry, duplicate) reason: "the XY quad and the XZ plane share a four-corner layout; the axes are the difference"
 pub fn quad_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
     let (hx, hy) = (size[0] * HALF, size[1] * HALF);
     let vertices = vec![
@@ -364,28 +407,35 @@ pub fn quad_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, hy, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [1.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, -hy, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [1.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [-hx, -hy, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
     ];
     // CCW seen from +Z (verified by the winding test below).
-    (vertices, vec![0, 3, 2, 0, 2, 1])
+    let mut vertices = vertices;
+    let indices = vec![0, 3, 2, 0, 2, 1];
+    assign_mikktspace(&mut vertices, &indices);
+    (vertices, indices)
 }
 
 /// CPU-side geometry of a right circular cylinder around `+Y`:
@@ -418,12 +468,14 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
             normal,
             uv: [u, 0.0],
             tangent,
+            handedness: [1.0, 0.0],
         });
         vertices.push(Vertex {
             position: [radius * ca, half, radius * sa],
             normal,
             uv: [u, 1.0],
             tangent,
+            handedness: [1.0, 0.0],
         });
     }
     /// Side-quad index offsets within a cylinder ring pair.
@@ -441,6 +493,7 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
             normal,
             uv: [HALF, HALF],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         });
         for j in 0..=n {
             let a = j as f32 * step;
@@ -450,6 +503,7 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
                 normal,
                 uv: [ca * HALF + HALF, sa * HALF + HALF],
                 tangent: [1.0, 0.0, 0.0],
+                handedness: [1.0, 0.0],
             });
         }
         // Bottom fan is (center, ring_j, ring_j+1) for `-Y`; the top fan
@@ -462,6 +516,7 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
             }
         }
     }
+    assign_mikktspace(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -492,27 +547,34 @@ pub(crate) fn create_facing_quad(device: &wgpu::Device, size: [f32; 2], normal: 
             normal,
             uv: [0.0, 1.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, -hy, 0.0],
             normal,
             uv: [1.0, 1.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, hy, 0.0],
             normal,
             uv: [1.0, 0.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [-hx, hy, 0.0],
             normal,
             uv: [0.0, 0.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
     ];
-    let indices = [0, 1, 2, 0, 2, 3];
+    let mut vertices = vertices;
+    let last = vertices.len() as u32 - 1;
+    let indices = [0, 1, 2, 0, 2, last];
+    assign_mikktspace(&mut vertices, &indices);
     upload_vertices(
         device,
         "facing quad vertex buffer",
@@ -589,6 +651,21 @@ fn upload_vertices(
         index_buffer,
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
+    }
+}
+
+/// Replace placeholder tangents with a MikkTSpace frame for these UVs.
+///
+/// Analytic tangents ignore the UV orientation, so a face whose U runs
+/// backwards gets a mirrored relief when `w` stays `+1`.
+fn assign_mikktspace(vertices: &mut [Vertex], indices: &[u32]) {
+    let positions: Vec<_> = vertices.iter().map(|vertex| vertex.position).collect();
+    let normals: Vec<_> = vertices.iter().map(|vertex| vertex.normal).collect();
+    let uvs: Vec<_> = vertices.iter().map(|vertex| vertex.uv).collect();
+    let tangents = crate::normal_map::mikktspace_tangents(&positions, &normals, &uvs, indices);
+    for (vertex, tangent) in vertices.iter_mut().zip(tangents) {
+        vertex.tangent = [tangent[0], tangent[1], tangent[2]];
+        vertex.handedness = [tangent[3], 0.0];
     }
 }
 
@@ -761,28 +838,31 @@ mod tests {
 
     #[test]
     fn skinned_vertex_shares_the_classic_prefix() {
-        // 44-byte classic prefix + 16-byte joints + 16-byte weights, no
-        // padding: the skinned stage reads locations 0–3 exactly like the
-        // classic input, then the influences at 4–5.
-        assert_eq!(std::mem::size_of::<Vertex>(), 44);
-        assert_eq!(std::mem::size_of::<SkinnedVertex>(), 76);
+        // 52-byte classic prefix (handedness included) + 16-byte joints +
+        // 16-byte weights, no padding. The skinned stage reads locations 0–3
+        // exactly like the classic input; location 6 is the bitangent sign
+        // and the influences stay at 4–5.
+        assert_eq!(std::mem::size_of::<Vertex>(), 52);
+        assert_eq!(std::mem::size_of::<SkinnedVertex>(), 84);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, position), 0);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, normal), 12);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, uv), 24);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, tangent), 32);
-        assert_eq!(std::mem::offset_of!(SkinnedVertex, joints), 44);
-        assert_eq!(std::mem::offset_of!(SkinnedVertex, weights), 60);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, handedness), 44);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, joints), 52);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, weights), 68);
         let desc = SkinnedVertex::desc();
-        assert_eq!(desc.array_stride, 76);
+        assert_eq!(desc.array_stride, 84);
         let attrs = desc.attributes;
-        assert_eq!(attrs.len(), 6);
+        assert_eq!(attrs.len(), 7);
         let expected = [
             (0u64, 0u32, wgpu::VertexFormat::Float32x3),
             (12, 1, wgpu::VertexFormat::Float32x3),
             (24, 2, wgpu::VertexFormat::Float32x2),
             (32, 3, wgpu::VertexFormat::Float32x3),
-            (44, 4, wgpu::VertexFormat::Uint32x4),
-            (60, 5, wgpu::VertexFormat::Float32x4),
+            (44, 6, wgpu::VertexFormat::Float32x2),
+            (52, 4, wgpu::VertexFormat::Uint32x4),
+            (68, 5, wgpu::VertexFormat::Float32x4),
         ];
         for (attr, (offset, location, format)) in attrs.iter().zip(expected) {
             assert_eq!(attr.offset, offset, "location {location} offset");

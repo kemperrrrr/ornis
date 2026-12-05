@@ -13,12 +13,10 @@ pub(super) const DOWNGRADE_REASON: &str =
     "no basisu on PATH; wrote RGBA8 KTX2, which does not meet the compressed-size goal";
 
 /// Material slots [`bake_model`] bakes, in upload order.
-pub(super) const BAKED_ROLES: [TextureRole; 4] = [
-    TextureRole::BaseColor,
-    TextureRole::MetallicRoughness,
-    TextureRole::Emissive,
-    TextureRole::Normal,
-];
+///
+/// This is [`TextureRole::ALL`]: a new role is baked only when it is added
+/// there, and the bake test matches every variant.
+pub(super) const BAKED_ROLES: [TextureRole; 5] = TextureRole::ALL;
 
 /// Bakes every decoded material image of an imported model in place.
 ///
@@ -58,6 +56,7 @@ fn slot_mut(textures: &mut LoadedTextures, role: TextureRole) -> &mut Option<Tex
         TextureRole::MetallicRoughness => &mut textures.metallic_roughness_texture,
         TextureRole::Emissive => &mut textures.emissive_texture,
         TextureRole::Normal => &mut textures.normal_texture,
+        TextureRole::Occlusion => &mut textures.occlusion_texture,
     }
 }
 
@@ -102,5 +101,31 @@ fn count_downgrade(stats: &mut BakeStats) {
     stats.downgraded += 1;
     if stats.last_failure.is_none() {
         stats.last_failure = Some(DOWNGRADE_REASON.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Adding a `TextureRole` variant without an arm fails to compile.
+    fn role_index(role: TextureRole) -> usize {
+        match role {
+            TextureRole::BaseColor => 0,
+            TextureRole::MetallicRoughness => 1,
+            TextureRole::Emissive => 2,
+            TextureRole::Normal => 3,
+            TextureRole::Occlusion => 4,
+        }
+    }
+
+    #[test]
+    fn baked_roles_cover_every_variant() {
+        assert_eq!(BAKED_ROLES.len(), TextureRole::ALL.len());
+        let mut seen = [false; TextureRole::ALL.len()];
+        for role in BAKED_ROLES {
+            seen[role_index(role)] = true;
+        }
+        assert_eq!(seen, [true; TextureRole::ALL.len()]);
     }
 }

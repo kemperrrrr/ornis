@@ -54,6 +54,8 @@ pub mod morph_renderer;
 pub mod morph_skinned;
 /// Deferred MSAA edge mask (covered samples only; clear normal is not +Z-shaded).
 pub mod msaa_edge;
+/// Tangent-space normals: MikkTSpace tangents, normal-map decode, occlusion.
+pub mod normal_map;
 /// Opt-in per-node GPU timestamps for the frame plan (#162).
 pub mod pass_profiler;
 /// Backend-neutral rendering trait plus its factory.

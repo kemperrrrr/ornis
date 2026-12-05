@@ -9,7 +9,7 @@ const MORPH_NONE: u32 = 0xFFFFFFFFu;
 const HEADER_WORDS: u32 = 4u;
 const TARGET_HEADER_WORDS: u32 = 1u;
 const DELTA_WORDS_PER_VERTEX: u32 = 9u;
-const VERTEX_WORDS: u32 = 11u;
+const VERTEX_WORDS: u32 = 13u;
 
 fn renorm_or(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let l2 = dot(v, v);
@@ -26,6 +26,8 @@ fn morph_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nrm = vec3<f32>(base_vtx[base + 3u], base_vtx[base + 4u], base_vtx[base + 5u]);
     let uv  = vec2<f32>(base_vtx[base + 6u], base_vtx[base + 7u]);
     let tan = vec3<f32>(base_vtx[base + 8u], base_vtx[base + 9u], base_vtx[base + 10u]);
+    let hand_x = base_vtx[base + 11u];
+    let hand_y = base_vtx[base + 12u];
 
     var p = pos; var n = nrm; var t = tan;
     if (params.rec != MORPH_NONE) {
@@ -54,4 +56,5 @@ fn morph_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_vtx[base + 3u] = n.x; out_vtx[base + 4u] = n.y; out_vtx[base + 5u] = n.z;
     out_vtx[base + 6u] = uv.x; out_vtx[base + 7u] = uv.y;
     out_vtx[base + 8u] = t.x; out_vtx[base + 9u] = t.y; out_vtx[base + 10u] = t.z;
+    out_vtx[base + 11u] = hand_x; out_vtx[base + 12u] = hand_y;
 }

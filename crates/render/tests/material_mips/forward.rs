@@ -133,6 +133,7 @@ fn band_plane_mesh(device: &wgpu::Device) -> ornis_render::Mesh {
         normal: [0.0, 0.0, 1.0],
         uv,
         tangent: [1.0, 0.0, 0.0],
+        handedness: [1.0, 0.0],
     };
     upload_vertex_rows(
         device,

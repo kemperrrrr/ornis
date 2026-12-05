@@ -54,6 +54,12 @@ pub(crate) const BASE_COLOR_WORD: u32 = 4;
 pub(crate) const SPECULAR_PARAMS_WORD: u32 = 8;
 /// Word of `OpenPBRMaterial::coat_params`.
 pub(crate) const COAT_PARAMS_WORD: u32 = 48;
+/// Word of `OpenPBRMaterial::emission_color`.
+///
+/// Textured deferred does not sample the emissive map; the word stays so the
+/// record layout documented here still names the slot lighting reads.
+#[allow(dead_code)]
+pub(crate) const EMISSION_COLOR_WORD: u32 = 68;
 /// `base_params` lane of the metalness.
 pub(crate) const METALNESS_LANE: u32 = 2;
 /// `specular_params` lane of the roughness.
@@ -77,6 +83,8 @@ pub(crate) const WORLD_TANGENT: u32 = 3;
 pub(crate) const MATERIAL_INDEX: u32 = 4;
 /// Vertex varying location of the previous-frame world position.
 pub(crate) const PREVIOUS_WORLD_POSITION: u32 = 5;
+/// Vertex attribute and varying of the bitangent sign (`x`) .
+pub(crate) const HANDEDNESS: u32 = 6;
 
 /// G-buffer target of the albedo + opacity.
 pub(crate) const ALBEDO_TARGET: u32 = 0;
@@ -115,6 +123,19 @@ pub(crate) const PREVIOUS_DEPTH_INVALID: u32 = 65535;
 pub(crate) const ZERO_BITS: u32 = 0;
 /// One, as a homogeneous coordinate.
 pub(crate) const HOMOGENEOUS: f32 = 1.0;
+/// Fragment output of the occlusion factor, in both lanes of an `Rg8Unorm`.
+///
+/// The shared g-buffer already costs 26 of WebGPU's 32 bytes per sample
+/// (`Rgba8Unorm` is 8 in the
+/// [pixel-byte-cost table](https://gpuweb.github.io/gpuweb/#render-target-pixel-byte-cost),
+/// the same number `TextureFormat::target_pixel_byte_cost` reports). An extra
+/// `Rgba16Float` is another 8 and was rejected at 34. Lighting reads lane 0.
+/// Emissive maps are not stored: deferred emission stays the material record.
+pub(crate) const OCCLUSION_TARGET: u32 = 7;
+/// Binding of the sampler shared by the five role textures.
+pub(crate) const SAMPLER: u32 = 8;
+/// `MapFactors` slot: one `vec4`, `x` = normal scale, `y` = occlusion strength.
+pub(crate) const MAP_FACTORS_FIELD: usize = 0;
 /// Zero, as a direction's homogeneous coordinate.
 pub(crate) const DIRECTION: f32 = 0.0;
 
@@ -125,6 +146,14 @@ pub(crate) const DIRECTION: f32 = 0.0;
 /// describe the whole host struct so the layout matches byte for byte
 /// (thirteen `vec4` slots).
 pub struct Camera;
+
+/// Textured g-buffer factors. `x` is `normalScale`, `y` is occlusion strength.
+pub struct MapFactors;
+
+impl GpuStruct for MapFactors {
+    const ID: u32 = 1;
+    const FIELD_TAGS: &'static [u8] = &[ornis_gpu_shader::TYPE_TAG_VEC4];
+}
 
 impl GpuStruct for Camera {
     const ID: u32 = 0;

@@ -172,6 +172,8 @@ struct Vertex {
     uv: [f32; 2],
     /// Object-space tangent.
     tangent: [f32; 3],
+    /// Bitangent sign in `x` (`+1` right-handed). `y` is unused.
+    handedness: [f32; 2],
 }
 
 /// A vertex with the surface facing the camera.
@@ -181,6 +183,7 @@ const fn vertex(position: [f32; 3], uv: [f32; 2]) -> Vertex {
         normal: [0.0, 0.0, 1.0],
         uv,
         tangent: [1.0, 0.0, 0.0],
+        handedness: [1.0, 0.0],
     }
 }
 
@@ -199,6 +202,7 @@ fn vertex_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
         bytes.extend_from_slice(bytemuck::bytes_of(&vertex.normal));
         bytes.extend_from_slice(bytemuck::bytes_of(&vertex.uv));
         bytes.extend_from_slice(bytemuck::bytes_of(&vertex.tangent));
+        bytes.extend_from_slice(bytemuck::bytes_of(&vertex.handedness));
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("gbuffer vertices"),
@@ -237,16 +241,17 @@ const fn attribute(
     }
 }
 
-/// Vertex layout of the interleaved mesh: 12, 12, 8 and 12 bytes per stride.
+/// Vertex layout of the interleaved mesh: 12, 12, 8, 12 and 8 bytes per stride.
 fn vertex_layout() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+    const ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
         attribute(wgpu::VertexFormat::Float32x3, 0, 0),
         attribute(wgpu::VertexFormat::Float32x3, 12, 1),
         attribute(wgpu::VertexFormat::Float32x2, 24, 2),
         attribute(wgpu::VertexFormat::Float32x3, 32, 3),
+        attribute(wgpu::VertexFormat::Float32x2, 44, 6),
     ];
     [Some(wgpu::VertexBufferLayout {
-        array_stride: 44,
+        array_stride: 52,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRIBUTES,
     })]

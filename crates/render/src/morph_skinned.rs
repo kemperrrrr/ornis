@@ -3,7 +3,8 @@
 //! `vs_main_skinned` + skinned shadow unchanged. See [`crate::morph`].
 
 /// `SkinnedVertex` scalar lanes per vertex (pos3 + norm3 + uv2 + tan3 + joints4 + weights4).
-pub const SKINNED_VERTEX_WORDS: u32 = 19;
+/// `SkinnedVertex` words: the 13-word classic prefix plus joints4 and weights4.
+pub const SKINNED_VERTEX_WORDS: u32 = 21;
 
 /// Skinned morph compute pre-pass (one `morph` storage binding; `MORPH_OFFSET_NONE` = passthrough).
 pub struct MorphComputeSkinned {

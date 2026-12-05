@@ -1336,6 +1336,7 @@ mod tests {
             morph_targets: vec![],
             morph_weights: vec![],
             target_names: vec![],
+            tangents: None,
         }
     }
 
@@ -1345,6 +1346,8 @@ mod tests {
             metallic: 0.0,
             roughness: 0.5,
             emission: [0.0, 0.0, 0.0],
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
             textures: Default::default(),
         }
     }
@@ -1739,6 +1742,7 @@ mod tests {
             morph_targets: vec![],
             morph_weights: vec![],
             target_names: vec![],
+            tangents: None,
         };
         assert!(skinned_mesh_from_loaded(skeleton, &bare).is_none());
         let half = LoadedMesh {
@@ -1762,6 +1766,7 @@ mod tests {
             morph_targets: vec![],
             morph_weights: vec![],
             target_names: vec![],
+            tangents: None,
         };
         let live = skinned_mesh_from_loaded(skeleton, &mesh).expect("skinned mesh");
         assert_eq!(live.skeleton, skeleton);

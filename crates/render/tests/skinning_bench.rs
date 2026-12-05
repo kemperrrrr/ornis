@@ -391,6 +391,7 @@ fn skinned_mesh() -> Vec<u8> {
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
             joints,
             weights,
         });

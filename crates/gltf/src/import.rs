@@ -431,6 +431,31 @@ impl<'a> Import<'a> {
             .read_tex_coords(0)
             .map(collect_tex_coords)
             .filter(|uvs: &Vec<[f32; 2]>| uvs.len() == vertex_count);
+        let authored_tangents = reader
+            .read_tangents()
+            .map(Iterator::collect)
+            .filter(|tangents: &Vec<[f32; 4]>| tangents.len() == vertex_count);
+        // Authored tangents are kept. A missing `TANGENT` is baked only when
+        // the primitive has a normal map; otherwise the 16 bytes per vertex
+        // are wasted, and `resolved_tangents` still bakes on demand.
+        let tangents = if let Some(authored) = authored_tangents {
+            Some(authored)
+        } else if primitive.material().normal_texture().is_some() {
+            let normal_src = normals
+                .clone()
+                .unwrap_or_else(|| geom::area_weighted_normals(&positions, &indices));
+            let uv_src = uvs
+                .clone()
+                .unwrap_or_else(|| geom::box_project_uvs(&positions, &normal_src));
+            Some(ornis_texture::mikktspace_tangents(
+                &positions,
+                &normal_src,
+                &uv_src,
+                &indices,
+            ))
+        } else {
+            None
+        };
         let (joints, weights) = influences.unzip();
         // Morph targets ("blend shapes"): per-vertex deltas relative to the
         // base soup; read verbatim, missing lanes read as no contribution.
@@ -472,6 +497,7 @@ impl<'a> Import<'a> {
                 morph_targets,
                 morph_weights,
                 target_names,
+                tangents,
             },
             read_material(primitive, self.images),
         ))
@@ -731,11 +757,18 @@ fn read_material(primitive: &Primitive<'_>, images: &[LoadedImage]) -> LoadedMat
     let material = primitive.material();
     let pbr = material.pbr_metallic_roughness();
     let base = pbr.base_color_factor();
+    let normal = material.normal_texture();
+    let occlusion = material.occlusion_texture();
     LoadedMaterial {
         base_color: [base[0], base[1], base[2]],
         metallic: pbr.metallic_factor(),
         roughness: pbr.roughness_factor(),
         emission: material.emissive_factor(),
+        normal_scale: normal.as_ref().map(|info| info.scale()).unwrap_or(1.0),
+        occlusion_strength: occlusion
+            .as_ref()
+            .map(|info| info.strength())
+            .unwrap_or(1.0),
         textures: crate::LoadedTextures {
             base_color_texture: texture_image(
                 images,
@@ -749,10 +782,8 @@ fn read_material(primitive: &Primitive<'_>, images: &[LoadedImage]) -> LoadedMat
                 images,
                 material.emissive_texture().map(|info| info.texture()),
             ),
-            normal_texture: texture_image(
-                images,
-                material.normal_texture().map(|info| info.texture()),
-            ),
+            normal_texture: texture_image(images, normal.as_ref().map(|info| info.texture())),
+            occlusion_texture: texture_image(images, occlusion.as_ref().map(|info| info.texture())),
         },
     }
 }
@@ -851,6 +882,14 @@ mod tests {
             scene.primitives[0].mesh.resolved_uvs(),
             vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
         );
+        let tangents = scene.primitives[0].mesh.resolved_tangents();
+        assert_eq!(tangents.len(), 3);
+        for tangent in tangents {
+            assert!((tangent[0] - 1.0).abs() < 1e-5, "{tangent:?}");
+            assert_eq!(tangent[3], 1.0);
+        }
+        assert_eq!(scene.primitives[0].material.normal_scale, 1.0);
+        assert_eq!(scene.primitives[0].material.occlusion_strength, 1.0);
         assert_eq!(scene.stats.nodes_visited, 1);
         assert_eq!(scene.stats.primitives_total, 1);
         assert_eq!(scene.stats.entities, 1);

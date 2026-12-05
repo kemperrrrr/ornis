@@ -322,6 +322,14 @@ impl GpuStruct for ClusterParams {
     const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32, TYPE_TAG_U32, TYPE_TAG_U32, TYPE_TAG_U32];
 }
 
+/// Textured-entry factors: `x` is `normalScale`, `y` is occlusion strength.
+pub struct MapFactors;
+
+impl GpuStruct for MapFactors {
+    const ID: u32 = 6;
+    const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_VEC4];
+}
+
 /// One float word of the material record.
 ///
 /// The record mixes `vec4` fields with counters, so it is bound as words and

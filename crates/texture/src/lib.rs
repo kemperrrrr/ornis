@@ -9,12 +9,16 @@ mod encode;
 mod encoding;
 mod image;
 mod mipmaps;
+mod normal_map;
 
 pub use container::Ktx2Image;
 pub use encode::{encode_rgba8_ktx2, ktx2_container};
 pub use encoding::TextureEncoding;
 pub use image::{TextureImage, TextureLevels};
 pub use mipmaps::generate_mipmaps;
+pub use normal_map::{
+    apply_tbn, combine_occlusion, decode_normal_map, mikktspace_tangents, occlusion_factor,
+};
 
 /// Maximum texture edge in pixels accepted by [`CpuImage::validate`].
 ///
@@ -38,6 +42,22 @@ pub enum TextureRole {
     Emissive,
     /// Tangent-space normal map (linear, renormalized when downsampling).
     Normal,
+    /// `occlusionTexture`: red channel is the occlusion factor (linear).
+    Occlusion,
+}
+
+impl TextureRole {
+    /// Every role, in declaration order.
+    ///
+    /// Bake and upload tables are this list. Adding a variant without
+    /// extending it fails the exhaustive match in the bake test.
+    pub const ALL: [Self; 5] = [
+        Self::BaseColor,
+        Self::MetallicRoughness,
+        Self::Emissive,
+        Self::Normal,
+        Self::Occlusion,
+    ];
 }
 
 /// CPU-side texture image: always RGBA8, row-major, top row first.

@@ -80,14 +80,30 @@ deferred GPU transcoding still return an upload error.
 must agree with the image signature, and KTX2 is rejected in a core-only
 texture. PNG/JPEG imports retain dimensions above 8192 (CPU asset users may
 need them); the render upload API, not the importer, enforces GPU size limits.
-The four imported material slots use the same texture-indexed source resolver.
+The imported material slots use the same texture-indexed source resolver.
+`occlusionTexture` is the fifth slot (`TextureRole::Occlusion`, linear, red
+channel). `normalTexture.scale` and `occlusionTexture.strength` travel with
+the material (`LoadedMaterial::normal_scale` / `occlusion_strength`).
 
-The normal image is retained and can be uploaded under `TextureRole::Normal`.
-This work does not add tangent-space normal shading to the renderer, change
-UV-set/sampler import, or change the editor's existing scalar-only
-`scene_from_model` conversion. Callers using the material-texture API receive
-the new mip/compression behavior; the editor scene conversion still discards
-texture bindings and mesh UVs as before.
+Tangent-space shading is on the textured forward pass and the textured
+g-buffer (`ensure_textured_forward` / `ensure_textured_gbuffer`). An unbound
+normal is shaded at scale `0`, so a white fallback stays the geometric
+normal and untextured frames stay on the previous pipeline. Occlusion is
+`mix(1, texel.r, strength)` and multiplies ambient and IBL only. Screen-space
+AO is a different scale. `normal_map::combine_occlusion` is the CPU product
+a caller can use before writing `ao_tex`; the frame does not multiply the
+two itself. One draw binds one material's role textures, under WebGPU's
+floor of 16 sampled textures per stage. Several materials share one g-buffer
+pass: it clears once, then each draw loads. The textured g-buffer writes the
+occlusion factor into both lanes of an `Rg8Unorm` target and does not apply
+emissive maps (deferred emission stays the material record). The five shared
+targets already cost 26 of WebGPU's 32 bytes per sample
+(`Rgba8Unorm` is 8 in the
+[pixel-byte-cost table](https://gpuweb.github.io/gpuweb/#render-target-pixel-byte-cost)),
+so an extra `Rgba16Float` attachment is rejected. The pass is single-sample
+and does not write motion.
+The editor's scalar `scene_from_model` conversion still discards texture
+bindings and mesh UVs.
 
 ## Tests and memory accounting
 

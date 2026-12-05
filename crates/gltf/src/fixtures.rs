@@ -232,6 +232,12 @@ pub(crate) struct Fixture {
     pub(crate) metallic_roughness_texture: Option<usize>,
     /// `emissiveTexture` source image (`None` = slot unbound).
     pub(crate) emissive_texture: Option<usize>,
+    /// `normalTexture` source image (`None` = slot unbound).
+    pub(crate) normal_texture: Option<usize>,
+    /// `occlusionTexture` source image (`None` = slot unbound).
+    pub(crate) occlusion_texture: Option<usize>,
+    /// Authored `TANGENT` (`None` = attribute absent, importer bakes MikkTSpace).
+    pub(crate) tangents: Option<Vec<[f32; 4]>>,
 }
 
 /// Default single triangle in the XY plane (`+Z` face normal).
@@ -266,6 +272,9 @@ pub(crate) fn triangle() -> Fixture {
         base_color_texture: None,
         metallic_roughness_texture: None,
         emissive_texture: None,
+        normal_texture: None,
+        occlusion_texture: None,
+        tangents: None,
     }
 }
 
@@ -599,6 +608,18 @@ fn build_document(fixture: &Fixture, buffer_uri: Option<String>) -> DocumentPart
         normal_accessor = Some((views.len() - 1, normals.len()));
     }
 
+    let mut tangent_accessor = None;
+    if let Some(tangents) = &fixture.tangents {
+        let mut raw = Vec::new();
+        for tangent in tangents {
+            for component in tangent {
+                raw.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        push(&raw, &mut bin, &mut views);
+        tangent_accessor = Some((views.len() - 1, tangents.len()));
+    }
+
     let mut uv_accessor = None;
     if let Some(uvs) = &fixture.uvs {
         let mut raw = Vec::new();
@@ -747,6 +768,11 @@ fn build_document(fixture: &Fixture, buffer_uri: Option<String>) -> DocumentPart
         accessors.push(accessor_json(view, 5126, count, "VEC2"));
         attributes += &format!(",\"TEXCOORD_0\":{index}");
     }
+    if let Some((view, count)) = tangent_accessor {
+        let index = accessors.len();
+        accessors.push(accessor_json(view, 5126, count, "VEC4"));
+        attributes += &format!(",\"TANGENT\":{index}");
+    }
     if let Some((view, count, component)) = joint_accessor {
         let index = accessors.len();
         accessors.push(accessor_json(view, component, count, "VEC4"));
@@ -789,6 +815,8 @@ fn build_document(fixture: &Fixture, buffer_uri: Option<String>) -> DocumentPart
     let base_texture = slot_texture(fixture.base_color_texture, &mut texture_images);
     let mr_texture = slot_texture(fixture.metallic_roughness_texture, &mut texture_images);
     let emissive_texture = slot_texture(fixture.emissive_texture, &mut texture_images);
+    let normal_texture = slot_texture(fixture.normal_texture, &mut texture_images);
+    let occlusion_texture = slot_texture(fixture.occlusion_texture, &mut texture_images);
     // A textured primitive needs a material even when the fixture sets none.
     let material = fixture.material.clone().or(if texture_images.is_empty() {
         None
@@ -829,10 +857,17 @@ fn build_document(fixture: &Fixture, buffer_uri: Option<String>) -> DocumentPart
             let emissive_texture_json = emissive_texture.map_or(String::new(), |index| {
                 format!(",\"emissiveTexture\":{{\"index\":{index}}}")
             });
+            let normal_texture_json = normal_texture.map_or(String::new(), |index| {
+                format!(",\"normalTexture\":{{\"index\":{index},\"scale\":2.0}}")
+            });
+            let occlusion_texture_json = occlusion_texture.map_or(String::new(), |index| {
+                format!(",\"occlusionTexture\":{{\"index\":{index},\"strength\":0.5}}")
+            });
             format!(
                 "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{base}],\
                 \"metallicFactor\":{:?},\"roughnessFactor\":{:?}{base_texture_json}\
-                {mr_texture_json}}},\"emissiveFactor\":[{emission}]{emissive_texture_json}}}],",
+                {mr_texture_json}}},\"emissiveFactor\":[{emission}]{emissive_texture_json}\
+                {normal_texture_json}{occlusion_texture_json}}}],",
                 material.metallic, material.roughness
             )
         }

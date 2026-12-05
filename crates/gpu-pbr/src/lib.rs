@@ -109,10 +109,12 @@ use ornis_gpu_shader::fragment_input_u32;
 use ornis_gpu_shader::fragment_store;
 use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::mix;
+use ornis_gpu_shader::sqrt;
 
 use crate::direct::direct;
 use crate::layout::AMBIENT_FIELD;
 use crate::layout::MATERIAL_SAMPLER_BINDING;
+use crate::layout::MapFactors;
 use crate::layout::X_LANE;
 use crate::layout::X_LANE_U;
 use crate::layout::Y_LANE;
@@ -130,6 +132,10 @@ const WORLD_TANGENT_LOC: u32 = 3;
 const MATERIAL_LOC: u32 = 4;
 /// Fragment input location of the material texture coordinates.
 const UV_LOC: u32 = 2;
+/// Fragment input location of the bitangent sign.
+const HANDEDNESS_LOC: u32 = 6;
+/// `vec4` slot of [`MapFactors`].
+const MAP_FACTORS_FIELD: usize = 0;
 /// Lanes of the UV interface value.
 const VEC2_LANES: u32 = 2;
 
@@ -213,6 +219,7 @@ pub fn fs_main(
         t,
         b,
         nov,
+        1.0,
         lighting.field_u32::<LIGHT_COUNT_FIELD>(),
         cluster_grid.load(span_base) * clustered,
         cluster_grid.load(span_base + 1) * clustered,
@@ -239,8 +246,8 @@ pub fn fs_main(
 /// which is the exact no-op, so an untextured material renders identically to
 /// [`fs_main`].
 #[gpu_entry(fragment)]
-// qual:allow(complexity, max_function_lines=85) reason: "one fragment entry: the interface decode, the map fold and the shading call"
-// qual:allow(srp, max_parameters=19) reason: "one parameter per binding the pass declares; the attributes above are the table"
+// qual:allow(complexity, max_function_lines=115) reason: "one fragment entry: the interface decode, the map fold and the shading call"
+// qual:allow(srp, max_parameters=22) reason: "one parameter per binding the pass declares; the attributes above are the table"
 #[allow(clippy::too_many_arguments)]
 pub fn fs_main_textured(
     #[gpu(uniform, group = 0, binding = 0)] camera: Uniform<Camera>,
@@ -262,15 +269,17 @@ pub fn fs_main_textured(
     #[gpu(texture_2d, group = 0, binding = 17)] metallic_roughness_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 18)] emissive_tex: Texture2d,
     #[gpu(sampler, group = 0, binding = 19)] material_sampler: Sampler,
+    #[gpu(texture_2d, group = 0, binding = 20)] normal_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 21)] occlusion_tex: Texture2d,
+    #[gpu(uniform, group = 0, binding = 22)] map_factors: Uniform<MapFactors>,
 ) {
-    // qual:allow(dry, fragment) reason: "the entry decodes its own interface; the decode returns five values, which the translator cannot pass back from a helper"
     let world_pos = input_xyz::<WORLD_POS_LOC>();
     let n = normalize3(input_xyz::<WORLD_NORMAL_LOC>());
     let cam_pos = camera_position(&camera);
     let v = normalize3(sub3(cam_pos, world_pos));
-    let nov = max_f32(dot3(n.x, n.y, n.z, v.x, v.y, v.z), EPS);
     let t = normalize3(input_xyz::<WORLD_TANGENT_LOC>());
-    let b = tangent_bitangent(n, t);
+    let handed = fragment_input_lane::<HANDEDNESS_LOC, VEC2_LANES, X_LANE>();
+    let b = scale3(tangent_bitangent(n, t), handed);
     let mut mat = Material::load(&materials, fragment_input_u32::<MATERIAL_LOC>(), n);
     let u = fragment_input_lane::<UV_LOC, VEC2_LANES, X_LANE>();
     let w = fragment_input_lane::<UV_LOC, VEC2_LANES, Y_LANE>();
@@ -314,9 +323,34 @@ pub fn fs_main_textured(
     );
     mat.base_color = mul3(mat.base_color, base_map);
     mat.metalness *= metallic_map;
-    mat.specular_roughness = specular_aa_roughness(mat.specular_roughness_raw * roughness_map, n);
     mat.emission_color = mul3(mat.emission_color, emissive_map);
-    // qual:allow(dry, fragment) reason: "the entry hands its frame to the shared shading; the call is the seam, not copyable logic"
+    let normal_scale = map_factors.vec4_lane::<MAP_FACTORS_FIELD, X_LANE_U>();
+    let nx = normal_tex.sample_auto_lane::<GROUP, MATERIAL_SAMPLER_BINDING, X_LANE>(
+        material_sampler,
+        u,
+        w,
+    );
+    let ny = normal_tex.sample_auto_lane::<GROUP, MATERIAL_SAMPLER_BINDING, Y_LANE>(
+        material_sampler,
+        u,
+        w,
+    );
+    let nz = normal_tex.sample_auto_lane::<GROUP, MATERIAL_SAMPLER_BINDING, Z_LANE>(
+        material_sampler,
+        u,
+        w,
+    );
+    let ts = decode_tangent_normal(nx, ny, nz, normal_scale);
+    let n = apply_normal(n, t, b, ts);
+    let nov = max_f32(dot3(n.x, n.y, n.z, v.x, v.y, v.z), EPS);
+    mat.specular_roughness = specular_aa_roughness(mat.specular_roughness_raw * roughness_map, n);
+    let occlusion_r = occlusion_tex.sample_auto_lane::<GROUP, MATERIAL_SAMPLER_BINDING, X_LANE>(
+        material_sampler,
+        u,
+        w,
+    );
+    let strength = map_factors.vec4_lane::<MAP_FACTORS_FIELD, Y_LANE_U>();
+    let occlusion = 1.0 + strength * (occlusion_r - 1.0);
     let span_base = clusters::cluster_index(&camera, world_pos) * CLUSTER_SPAN_WORDS;
     let clustered = cluster_params.field_u32::<CLUSTERED_FIELD>();
     shade(
@@ -328,6 +362,7 @@ pub fn fs_main_textured(
         t,
         b,
         nov,
+        occlusion,
         lighting.field_u32::<LIGHT_COUNT_FIELD>(),
         cluster_grid.load(span_base) * clustered,
         cluster_grid.load(span_base + 1) * clustered,
@@ -353,7 +388,7 @@ pub fn fs_main_textured(
 /// come from. The geometry is passed as scalars rather than a struct because
 /// the translator keeps them in registers.
 // qual:allow(complexity, max_function_lines=120) reason: "the pass's document: one light walk plus the three additive terms it is summed with"
-// qual:allow(srp, max_parameters=22) reason: "the binding table and the frame scalars; a bundle struct would be a second copy of the same list"
+// qual:allow(srp, max_parameters=23) reason: "the binding table and the frame scalars; a bundle struct would be a second copy of the same list"
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn shade(
@@ -365,6 +400,7 @@ fn shade(
     t: Vec3,
     b: Vec3,
     nov: f32,
+    occlusion: f32,
     light_count: u32,
     span_offset: u32,
     span_count: u32,
@@ -430,7 +466,7 @@ fn shade(
         mul3(mat.base_color, splat3(mat.specular_weight)),
         mat.metalness,
     );
-    let ambient = mul3(ambient_color(lighting), ambient_tint);
+    let ambient = scale3(mul3(ambient_color(lighting), ambient_tint), occlusion);
     let emission = evaluate_emission(
         mat.emission_luminance,
         mat.emission_color,
@@ -473,14 +509,17 @@ fn shade(
         nov,
         mat.specular_roughness,
     );
-    let ibl = evaluate_ibl(
-        prefiltered,
-        irradiance,
-        lut_scale,
-        lut_bias,
-        f0,
-        scale3(mat.base_color, 1.0 - mat.metalness),
-        lighting.field_f32::<IBL_WEIGHT_FIELD>(),
+    let ibl = scale3(
+        evaluate_ibl(
+            prefiltered,
+            irradiance,
+            lut_scale,
+            lut_bias,
+            f0,
+            scale3(mat.base_color, 1.0 - mat.metalness),
+            lighting.field_f32::<IBL_WEIGHT_FIELD>(),
+        ),
+        occlusion,
     );
     let full = add3(add3(add3(ambient, lo), emission), ibl);
     let color = sanitize_hdr(if mat.unlit >= UNLIT_THRESHOLD {
@@ -514,6 +553,32 @@ pub fn reflect_dir(n: Vec3, v: Vec3) -> Vec3 {
         scale3(n, REFLECT_SCALE * dot3(n.x, n.y, n.z, v.x, v.y, v.z)),
         v,
     )
+}
+
+/// glTF normal-map decode: `2c - 1`, `normalScale` on XY, Z reconstructed
+/// when the blue channel is zero (BC5 / two-channel).
+// qual:allow(test_quality, untested) reason: "shader helper; the CPU decode in ornis-texture is the reference, and the textured GPU gate covers this entry"
+#[inline(always)]
+fn decode_tangent_normal(x: f32, y: f32, z: f32, normal_scale: f32) -> Vec3 {
+    let sx = (x * REFLECT_SCALE - 1.0) * normal_scale;
+    let sy = (y * REFLECT_SCALE - 1.0) * normal_scale;
+    let rest = 1.0 - sx * sx - sy * sy;
+    let sz = if z <= 0.0 {
+        sqrt(if rest > 0.0 { rest } else { 0.0 })
+    } else {
+        z * REFLECT_SCALE - 1.0
+    };
+    normalize3(v3(sx, sy, sz))
+}
+
+/// `t * x + b * y + n * z`, normalized. A tangent-space `+Z` returns `n`.
+// qual:allow(test_quality, untested) reason: "shader helper; the CPU TBN in ornis-texture is the reference, and the textured GPU gate covers this entry"
+#[inline(always)]
+fn apply_normal(n: Vec3, t: Vec3, b: Vec3, tangent_space: Vec3) -> Vec3 {
+    normalize3(add3(
+        add3(scale3(t, tangent_space.x), scale3(b, tangent_space.y)),
+        scale3(n, tangent_space.z),
+    ))
 }
 
 /// `cross(n, t)`: the bitangent of the surface frame.
