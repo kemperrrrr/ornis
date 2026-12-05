@@ -397,6 +397,15 @@ type RemoveFn = fn(&mut SmartStore, Entity) -> Option<Box<dyn Any>>;
 type GetJsonFn = fn(&SmartStore, Entity) -> Result<Option<serde_json::Value>, RegistryError>;
 type SetJsonFn = fn(&mut SmartStore, Entity, &serde_json::Value) -> Result<(), RegistryError>;
 type ParseJsonFn = fn(&serde_json::Value) -> Result<Box<dyn Any>, RegistryError>;
+type DefaultJsonFn = fn() -> Option<serde_json::Value>;
+
+/// JSON of a default instance of the registered component type.
+///
+/// `None` — the type has no default (only types that implement
+/// [`Default`] can produce one).
+fn default_json_thunk<T: Default + Serialize>() -> Option<serde_json::Value> {
+    serde_json::to_value(T::default()).ok()
+}
 
 fn register_lane_thunk<T>(store: &mut SmartStore)
 where
@@ -655,6 +664,7 @@ pub struct ComponentMeta {
     lane_id: LaneId,
     fields: &'static [FieldMeta],
     variants: &'static [VariantMeta],
+    default_json: Option<DefaultJsonFn>,
     visit: VisitFn,
     register_lane: RegisterLaneFn,
     insert_any: InsertAnyFn,
@@ -706,6 +716,16 @@ impl ComponentMeta {
     // qual:allow(dry, boilerplate) reason: "the variant slice is read exactly like the field slice; a second accessor style would split the record's read API"
     pub fn variants(&self) -> &[VariantMeta] {
         self.variants
+    }
+
+    /// JSON of a default instance of the component, when the type has
+    /// one (`None` — the type does not implement [`Default`]).
+    ///
+    /// The editor adds a component to an entity with this value: it is
+    /// the engine's own answer to "what does a fresh component look
+    /// like", not a guess made by the frontend.
+    pub fn default_json(&self) -> Option<serde_json::Value> {
+        (self.default_json?)()
     }
 
     /// Calls `visit` for every entity carrying the component, in dense
@@ -854,6 +874,7 @@ impl ComponentRegistry {
             lane_id,
             fields: &[],
             variants: &[],
+            default_json: None,
             visit: visit_thunk::<T>,
             register_lane: register_lane_thunk::<T>,
             insert_any: insert_any_thunk::<T>,
@@ -953,6 +974,7 @@ impl ComponentRegistry {
             lane_id,
             fields: surface.fields,
             variants: &[],
+            default_json: None,
             visit: visit_thunk::<T>,
             register_lane: register_lane_thunk::<T>,
             insert_any: insert_any_thunk::<T>,
@@ -978,6 +1000,23 @@ impl ComponentRegistry {
     /// and the variant schema from `T::VARIANTS`.
     pub fn register_component<T: RegisterComponent>(&mut self) -> &mut Self {
         self.register_with_schema::<T>(T::COMPONENT_NAME, T::FIELDS, T::VARIANTS)
+    }
+
+    /// Registers a [`RegisterComponent`] that has a default instance.
+    ///
+    /// Same as [`ComponentRegistry::register_component`], plus the JSON of
+    /// `T::default()`: the editor adds the component to an entity with
+    /// that value instead of inventing one. Components without a default
+    /// keep [`ComponentMeta::default_json`] empty.
+    ///
+    /// # Panics
+    /// Same duplicate-registration panics as [`ComponentRegistry::register`].
+    pub fn register_default_component<T: RegisterComponent + Default>(&mut self) -> &mut Self {
+        self.register_component::<T>();
+        if let Some(meta) = self.entries.last_mut() {
+            meta.default_json = Some(default_json_thunk::<T>);
+        }
+        self
     }
 
     /// Entry by type.
@@ -1039,11 +1078,35 @@ mod tests {
         hp: u32,
     }
 
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Mana {
+        points: u32,
+    }
+
+    impl RegisterComponent for Mana {
+        const COMPONENT_NAME: &'static str = "mana";
+    }
+
     fn registry_with_two() -> ComponentRegistry {
         let mut registry = ComponentRegistry::new();
         registry.register::<Position>("position");
         registry.register::<Health>("health");
         registry
+    }
+
+    #[test]
+    fn default_json_is_present_only_for_types_with_a_default() {
+        let mut registry = ComponentRegistry::new();
+        registry.register_default_component::<Mana>();
+        registry.register::<Health>("health");
+
+        let mana = registry.by_name("mana").expect("mana");
+        assert_eq!(mana.default_json(), Some(json!({"points": 0})));
+
+        // A component without a default has none: the editor cannot add
+        // it on its own.
+        let health = registry.by_name("health").expect("health");
+        assert_eq!(health.default_json(), None);
     }
 
     #[test]

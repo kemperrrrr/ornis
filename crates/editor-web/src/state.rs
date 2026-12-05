@@ -135,6 +135,12 @@ pub struct EditorState {
     pub project_name: String,
     /// Scene asset the world was last loaded from/saved to.
     pub scene_path: Option<String>,
+    /// Whether the component picker is open.
+    ///
+    /// The state lives here, not in the picker widget: Escape is a
+    /// document-level shortcut, and the shortcut handler only has the
+    /// store.
+    pub picker_open: bool,
     /// Collapsed hierarchy rows by entity key.
     pub collapsed: Vec<String>,
     /// Hierarchy filter text.
@@ -171,6 +177,7 @@ impl Default for EditorState {
             mode: EditorMode::Edit,
             project_name: "demo".into(),
             scene_path: Some("editor/scene.ron".into()),
+            picker_open: false,
             collapsed: Vec::new(),
             filter: String::new(),
             hide_left: false,
@@ -188,6 +195,16 @@ impl Default for EditorState {
 pub type Store = Signal<EditorState>;
 
 impl EditorState {
+    /// Opens or closes the component picker.
+    pub fn toggle_picker(&mut self) {
+        self.picker_open = !self.picker_open;
+    }
+
+    /// Closes the component picker (Escape, a click outside, a choice).
+    pub fn close_picker(&mut self) {
+        self.picker_open = false;
+    }
+
     /// Appends a console line, capped at [`CONSOLE_CAP`].
     pub fn log(&mut self, message: impl Into<String>, error: bool) {
         // The wall clock only exists in the browser; native tests keep the

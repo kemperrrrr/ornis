@@ -76,6 +76,13 @@ pub enum ColliderDesc {
     None,
 }
 
+impl Default for ColliderDesc {
+    /// Unit sphere: the recipe that matches the default unit-sphere mesh.
+    fn default() -> Self {
+        Self::Sphere { radius: 1.0 }
+    }
+}
+
 /// One compound child: a collider recipe with its compound-local placement
 /// (translation plus unit quaternion `[x, y, z, w]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

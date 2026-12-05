@@ -359,6 +359,24 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 }
 .add-component svg { width: 16px; height: 16px; fill: var(--muted); }
 .add-component:hover { border-color: var(--accent); }
+.add-component:disabled { opacity: .5; cursor: default; }
+
+/* Component picker under the inspector */
+.component-picker { position: relative; }
+/* Click-outside backdrop: covers the page, closes the picker on click. */
+.picker-backdrop { position: fixed; inset: 0; z-index: 20; }
+.picker-list {
+  margin: -4px 10px 10px; padding: 4px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel-2); display: flex; flex-direction: column; gap: 2px;
+  position: relative; z-index: 21;
+}
+.picker-list .muted { margin: 4px 6px; font-size: 12px; }
+.picker-item {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px; border: none; border-radius: 6px;
+  background: transparent; color: var(--text); cursor: pointer; text-align: left; font-size: 12px;
+}
+.picker-item:hover { background: var(--field); }
+.picker-item svg { width: 14px; height: 14px; fill: var(--muted); flex-shrink: 0; }
 
 /* Square preview under the inspector */
 .preview-panel { flex-shrink: 0; border-top: 1px solid var(--line); padding: 8px 10px 10px; }

@@ -61,6 +61,13 @@ pub struct ComponentSchema {
     /// Variants (enum components); empty for structs.
     #[serde(default)]
     pub variants: Vec<VariantSchema>,
+    /// JSON of a default instance of the component (the editor adds the
+    /// component with this value).
+    ///
+    /// `None` — the component type has no default instance, so the editor
+    /// cannot add it on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
 }
 
 impl ComponentSchema {
@@ -179,6 +186,7 @@ mod tests {
                     },
                 ],
                 variants: Vec::new(),
+                default: Some(serde_json::json!({"translation": [0.0, 0.0, 0.0]})),
             },
             ComponentSchema {
                 name: "Material".into(),
@@ -194,6 +202,7 @@ mod tests {
                         writable: true,
                     }],
                 }],
+                default: None,
             },
         ])
     }

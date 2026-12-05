@@ -184,6 +184,24 @@ pub enum MeshDesc {
     },
 }
 
+/// Longitude divisions of the default sphere.
+const DEFAULT_SPHERE_SEGMENTS: u32 = 32;
+/// Latitude divisions of the default sphere.
+const DEFAULT_SPHERE_RINGS: u32 = 24;
+/// Roughness of the default material.
+const DEFAULT_ROUGHNESS: f32 = 0.5;
+
+impl Default for MeshDesc {
+    /// Unit sphere: the geometry the editor adds to a fresh entity.
+    fn default() -> Self {
+        Self::Sphere {
+            radius: PositiveF32::expect_valid(1.0),
+            segments: DEFAULT_SPHERE_SEGMENTS,
+            rings: DEFAULT_SPHERE_RINGS,
+        }
+    }
+}
+
 impl MeshDesc {
     /// Borrows the inline soup of a [`MeshDesc::Custom`].
     ///
@@ -434,6 +452,18 @@ fn default_metal_metallic() -> Metallic {
 /// Default [`MaterialDesc::Glass`] index of refraction (crown glass).
 fn default_glass_ior() -> Ior {
     Ior::default()
+}
+
+impl Default for MaterialDesc {
+    /// White dielectric: the surface the editor adds to a fresh entity.
+    fn default() -> Self {
+        Self::Dielectric {
+            base_color: [1.0, 1.0, 1.0],
+            roughness: Clamped01::new(DEFAULT_ROUGHNESS),
+            emission: [0.0, 0.0, 0.0],
+            metallic: Metallic::new(0.0),
+        }
+    }
 }
 
 impl MaterialDesc {
