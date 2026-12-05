@@ -1359,3 +1359,55 @@ fn avbd_dual_device_round_trip() {
     assert_eq!(out[1], duals[1]);
     assert!(active[1] < 0.5);
 }
+
+/// Rung-3 sweep on device: one `cs_main_multi` dispatch per body over its own
+/// CSR row range moves the pose exactly like the CPU delta application does.
+///
+/// The parity contract is the same as the round-trip test above (tolerance,
+/// never bit-identical), but it goes through [`WgpuAvbdMultiSolver::sweep_body_deltas`],
+/// i.e. the path an engine step will take: stage → dispatch → read back →
+/// `position += dx`, `orientation = exp(dx_ang/2) * q`.
+#[test]
+fn avbd_multi_sweep_updates_poses_from_device_deltas() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_sweep_updates_poses_from_device_deltas: no adapter — skipped");
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    let mut bodies = vec![
+        RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0),
+        RigidBody::new_box(Vec3::new(0.0, -1.0, 0.0), Vec3::splat(0.5), 0.0),
+    ];
+    let before = bodies[0].position;
+    let masses = GpuAvbdStub::new(8).mass_roster(&bodies);
+    // A downward normal row on the dynamic box: the solve must push it up.
+    let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
+    let systems = vec![
+        GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1),
+        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 1, 0),
+    ];
+    let expected = avbd_stage_multi_solve(&systems, &rows, dt).expect("row range valid")[0].0;
+
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    let updated = solver
+        .sweep_body_deltas(&mut bodies, &systems, &rows, dt)
+        .expect("device sweep must map back");
+    assert_eq!(updated, 1, "only the solvable dynamic body is updated");
+
+    let moved = bodies[0].position - before;
+    // Same delta the CPU staging computed, applied as `position += dx`.
+    for (i, (&g, &e)) in [moved.x, moved.y, moved.z]
+        .iter()
+        .zip(expected.iter())
+        .enumerate()
+    {
+        let tol = 1e-3 + 1e-4 * e.abs().max(g.abs());
+        assert!((g - e).abs() <= tol, "axis {i}: device {g} vs CPU {e}");
+    }
+    assert!(
+        !moved.is_nan() && moved.length() > 0.0,
+        "the row must move the box, got {moved:?}"
+    );
+    // The static body broke down on device and keeps its pose untouched.
+    assert_eq!(bodies[1].position, Vec3::new(0.0, -1.0, 0.0));
+}
