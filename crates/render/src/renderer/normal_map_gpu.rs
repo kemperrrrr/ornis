@@ -81,7 +81,12 @@ fn dielectric() -> OpenPBRMaterial {
     material
 }
 
-fn hdr_target(device: &wgpu::Device, label: &str) -> (wgpu::Texture, wgpu::TextureView) {
+fn color_target(
+    device: &wgpu::Device,
+    label: &str,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -92,12 +97,21 @@ fn hdr_target(device: &wgpu::Device, label: &str) -> (wgpu::Texture, wgpu::Textu
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: DEFERRED_HDR_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        format,
+        usage,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+fn hdr_target(device: &wgpu::Device, label: &str) -> (wgpu::Texture, wgpu::TextureView) {
+    color_target(
+        device,
+        label,
+        DEFERRED_HDR_FORMAT,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    )
 }
 
 fn depth_target(device: &wgpu::Device) -> wgpu::TextureView {
@@ -133,7 +147,9 @@ fn half_to_f32(bits: u16) -> f32 {
     }
 }
 
+// qual:allow(dry, fragment) reason: "the readback buffer matches the other headless gates; this one sums two texels"
 fn read_luma(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> [f32; 2] {
+    // qual:allow(dry, fragment) reason: "row padding to 256 bytes is the WebGPU copy alignment every readback repeats"
     let unpadded = WIDTH * 8;
     let padded = unpadded.div_ceil(256) * 256;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -243,6 +259,7 @@ fn prepare(
     renderer
 }
 
+// qual:allow(srp, max_parameters=6) reason: "the gate threads the device, the queue, the renderer, the mesh and its textures"
 fn forward_luma(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -271,6 +288,7 @@ fn forward_luma(
     read_luma(device, queue, &target)
 }
 
+// qual:allow(srp, max_parameters=6) reason: "the gate threads the device, the queue, the renderer, the mesh and its textures"
 fn deferred_luma(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -279,7 +297,12 @@ fn deferred_luma(
     textures: &MaterialTextureSet,
     cache: &TextureCache,
 ) -> [f32; 2] {
-    let (occlusion, occlusion_view) = hdr_target(device, "material occlusion");
+    let (occlusion, occlusion_view) = color_target(
+        device,
+        "material occlusion",
+        wgpu::TextureFormat::Rg8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
     let (color, color_view) = hdr_target(device, "deferred normal map");
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("deferred normal map"),

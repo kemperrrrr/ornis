@@ -14,7 +14,7 @@ use crate::layout::{
     MAP_FACTORS_FIELD, MAT_PARAMS_TARGET, MATERIAL_ID_TARGET, MATERIAL_INDEX, MATERIAL_STRIDE,
     METALNESS_LANE, MOTION_TARGET, MOTION_VALID_THRESHOLD, MapFactors, NDC_TO_UV_HALF,
     NORMAL_TARGET, OCCLUSION_TARGET, OPACITY_LANE, PREVIOUS_DEPTH_INVALID, PREVIOUS_DEPTH_MAX,
-    PREVIOUS_DEPTH_TARGET, PREVIOUS_WORLD_POSITION, ROUGHNESS_LANE, SPECULAR_IOR_LANE,
+    PREVIOUS_DEPTH_TARGET, PREVIOUS_WORLD_POSITION, ROUGHNESS_LANE, SAMPLER, SPECULAR_IOR_LANE,
     SPECULAR_PARAMS_WORD, UV_LOCATION, VEC2_LANES, VEC3_LANES, VEC4_LANES, W_LANE, WORLD_NORMAL,
     WORLD_POS_TARGET, WORLD_POSITION, WORLD_TANGENT, X_LANE, Y_LANE, Z_LANE, previous_view_lane,
     view_lane,
@@ -144,11 +144,11 @@ pub fn fs_main(
 /// glTF images do not. An unbound normal uses scale `0`, which decodes a white
 /// fallback to tangent-space `+Z` and leaves the geometric normal exact.
 ///
-/// Location 7 is `(occlusion, emissive.rgb)`. The untextured entry does not
-/// write it, so the default pipeline stays the previous one. This entry does
-/// not write motion: temporal resolve keeps the untextured g-buffer.
-// qual:allow(complexity, max_function_lines=160) reason: "one fragment entry: five samples, the TBN fold and the g-buffer stores"
-// qual:allow(srp, max_parameters=9) reason: "one parameter per binding this entry declares"
+/// Location 7 is `(occlusion, emissive sum)` as `vec2`, which is an `Rg8Unorm`
+/// target. The untextured entry does not write it, so the default pipeline
+/// stays the previous one. This entry does not write motion: temporal resolve
+/// keeps the untextured g-buffer.
+// qual:allow(srp, max_parameters=8) reason: "one parameter per binding this entry declares"
 #[gpu_entry(fragment)]
 #[allow(clippy::too_many_arguments)]
 pub fn fs_main_textured(
@@ -165,18 +165,20 @@ pub fn fs_main_textured(
     let base = material * MATERIAL_STRIDE;
     let u = fragment_input_lane::<{ UV_LOCATION }, { VEC2_LANES }, 0>();
     let v = fragment_input_lane::<{ UV_LOCATION }, { VEC2_LANES }, 1>();
-    let base_r = base_color_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
-    let base_g = base_color_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
-    let base_b = base_color_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
-    let roughness_map = metallic_roughness_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
-    let metallic_map = metallic_roughness_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
-    let emissive_r = emissive_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
-    let emissive_g = emissive_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
-    let emissive_b = emissive_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
-    let normal_x = normal_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
-    let normal_y = normal_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
-    let normal_z = normal_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
-    let occlusion_r = occlusion_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
+    let base_r = base_color_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
+    let base_g = base_color_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
+    let base_b = base_color_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
+    let roughness_map =
+        metallic_roughness_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
+    let metallic_map =
+        metallic_roughness_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
+    let emissive_r = emissive_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
+    let emissive_g = emissive_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
+    let emissive_b = emissive_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
+    let normal_x = normal_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
+    let normal_y = normal_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
+    let normal_z = normal_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
+    let occlusion_r = occlusion_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
     let scale = map_factors.vec4_lane::<MAP_FACTORS_FIELD, { X_LANE }>();
     let strength = map_factors.vec4_lane::<MAP_FACTORS_FIELD, { Y_LANE }>();
     let sx = (normal_x * 2.0 - 1.0) * scale;
@@ -200,6 +202,7 @@ pub fn fs_main_textured(
     let b_x = cross_lane::<0>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
     let b_y = cross_lane::<1>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
     let b_z = cross_lane::<2>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
+    // qual:allow(dry, fragment) reason: "the TBN multiply is the same three lanes as the forward entry; the two shaders cannot share a function"
     let world_nx = t_x * ts_x + b_x * ts_y + n_x * ts_z;
     let world_ny = t_y * ts_x + b_y * ts_y + n_y * ts_z;
     let world_nz = t_z * ts_x + b_z * ts_y + n_z * ts_z;
@@ -209,6 +212,7 @@ pub fn fs_main_textured(
     let normal_scale = HOMOGENEOUS / (abs(shade_x) + abs(shade_y) + abs(shade_z));
     let octa_x = shade_x * normal_scale;
     let octa_y = shade_y * normal_scale;
+    // qual:allow(dry, fragment) reason: "the octahedral fold matches the untextured entry; extracting it would change that entry's WGSL"
     let mut encoded_x = octa_x;
     let mut encoded_y = octa_y;
     if shade_z < DIRECTION {
@@ -234,5 +238,5 @@ pub fn fs_main_textured(
     fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(material);
     fragment_store_2_at::<{ WORLD_POS_TARGET }>(world_x, world_y);
     fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, specular_ior, coat_weight);
-    fragment_store_at::<{ OCCLUSION_TARGET }>(occlusion, emission_r, emission_g, emission_b);
+    fragment_store_2_at::<{ OCCLUSION_TARGET }>(occlusion, emission_r + emission_g + emission_b);
 }

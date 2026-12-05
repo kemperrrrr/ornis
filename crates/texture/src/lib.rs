@@ -9,12 +9,16 @@ mod encode;
 mod encoding;
 mod image;
 mod mipmaps;
+mod normal_map;
 
 pub use container::Ktx2Image;
 pub use encode::{encode_rgba8_ktx2, ktx2_container};
 pub use encoding::TextureEncoding;
 pub use image::{TextureImage, TextureLevels};
 pub use mipmaps::generate_mipmaps;
+pub use normal_map::{
+    apply_tbn, combine_occlusion, decode_normal_map, mikktspace_tangents, occlusion_factor,
+};
 
 /// Maximum texture edge in pixels accepted by [`CpuImage::validate`].
 ///

@@ -774,6 +774,7 @@ impl Renderer3D {
         );
         // Unbound normal scale is 0: a white fallback decodes to tangent +Z.
         // Unbound occlusion strength is 0: the factor stays exactly 1.
+        // qual:allow(dry, fragment) reason: "the unbound-scale fold is the same rule as the textured g-buffer"
         let scale = if textures.normal.is_some() {
             textures.normal_scale
         } else {

@@ -94,6 +94,10 @@ AO (SSAO/GTAO) is a different scale; the two combine by a product
 (`normal_map::combine_occlusion`), not `min`, so authored creases survive
 where the screen-space term is already dark. One draw binds one material's
 five role textures, under WebGPU's floor of 16 sampled textures per stage.
+The textured g-buffer writes occlusion into an `Rg8Unorm` target (red
+channel, green holds the sampled emissive sum): the five shared targets
+already cost 26 of WebGPU's 32 bytes per sample, so an extra `Rgba16Float`
+attachment is rejected.
 The editor's scalar `scene_from_model` conversion still discards texture
 bindings and mesh UVs.
 

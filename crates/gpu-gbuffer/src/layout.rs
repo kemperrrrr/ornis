@@ -119,8 +119,13 @@ pub(crate) const PREVIOUS_DEPTH_INVALID: u32 = 65535;
 pub(crate) const ZERO_BITS: u32 = 0;
 /// One, as a homogeneous coordinate.
 pub(crate) const HOMOGENEOUS: f32 = 1.0;
-/// Fragment output of the occlusion factor (red) and emissive RGB.
+/// Fragment output of the occlusion factor (red) and the emissive sum (green).
+///
+/// `Rg8Unorm`, not a `vec4`: the shared g-buffer already costs 26 of WebGPU's
+/// 32 bytes per sample, and an `Rgba16Float` target would exceed it.
 pub(crate) const OCCLUSION_TARGET: u32 = 7;
+/// Binding of the sampler shared by the five role textures.
+pub(crate) const SAMPLER: u32 = 8;
 /// `MapFactors` slot: one `vec4`, `x` = normal scale, `y` = occlusion strength.
 pub(crate) const MAP_FACTORS_FIELD: usize = 0;
 /// Zero, as a direction's homogeneous coordinate.

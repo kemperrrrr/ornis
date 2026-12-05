@@ -442,7 +442,7 @@ impl<'a> Import<'a> {
             .clone()
             .unwrap_or_else(|| geom::box_project_uvs(&positions, &normal_src));
         let tangents = Some(authored_tangents.unwrap_or_else(|| {
-            crate::tangents::mikktspace_tangents(&positions, &normal_src, &uv_src, &indices)
+            ornis_texture::mikktspace_tangents(&positions, &normal_src, &uv_src, &indices)
         }));
         let (joints, weights) = influences.unzip();
         // Morph targets ("blend shapes"): per-vertex deltas relative to the

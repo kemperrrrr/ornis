@@ -21,4 +21,5 @@ thiserror = "2.0"
 workspace = true
 
 [dev-dependencies]
+ornis-mesh-editor = { path = "../mesh-editor", version = "0.1.0" }
 proptest = "1"

@@ -899,6 +899,8 @@ impl Renderer3D {
     ///
     /// A second call is a no-op. Unbound roles sample the white fallback;
     /// an unbound normal is shaded at scale `0` (exact geometric normal).
+    // qual:api — opt-in pipeline; in-tree the normal-map gate is the caller.
+    // qual:allow(complexity, max_function_lines=115) reason: "one pipeline: layouts, targets and the two shader modules"
     pub fn ensure_textured_gbuffer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.textured_gbuffer.is_some() {
             return;
@@ -934,6 +936,7 @@ impl Renderer3D {
             label: Some("textured gbuffer layout"),
             entries: &bgl_entries,
         });
+        // qual:allow(dry, fragment) reason: "the two shader modules mirror the untextured pipeline's module pair"
         let vs_module = gbuffer_shader_module(
             device,
             "textured gbuffer vertex",
@@ -957,7 +960,10 @@ impl Renderer3D {
             gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
             None,
             None,
-            gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
+            // Rg8 stays inside WebGPU's 32-byte color-attachment budget
+            // (the five shared targets already cost 26). Red is occlusion,
+            // green is the sampled emissive sum.
+            gbuffer_float_target(wgpu::TextureFormat::Rg8Unorm),
         ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("textured gbuffer pipeline"),
@@ -1009,11 +1015,16 @@ impl Renderer3D {
 
     /// Draw `mesh` into the g-buffer, sampling `textures`.
     ///
-    /// `occlusion` receives `(factor, emissive.rgb)`. Pass its view as the
-    /// lighting pass's AO texture to darken ambient and IBL only; multiply
-    /// it with screen-space AO ([`crate::normal_map::combine_occlusion`])
-    /// when both are active. Requires
-    /// [`ensure_textured_gbuffer`](Self::ensure_textured_gbuffer).
+    /// `occlusion` is `Rg8Unorm`: red is the occlusion factor, green is the
+    /// sampled emissive sum. Pass its view as the lighting pass's AO texture
+    /// to darken ambient and IBL only; multiply it with screen-space AO
+    /// ([`crate::normal_map::combine_occlusion`]) when both are active.
+    /// Requires [`ensure_textured_gbuffer`](Self::ensure_textured_gbuffer).
+    /// An `Rgba16Float` target does not fit: the shared g-buffer already
+    /// spends 26 of WebGPU's 32 bytes per sample.
+    // qual:api — opt-in draw; in-tree the normal-map gate is the caller.
+    // qual:allow(complexity, max_function_lines=105) reason: "one draw: the bind group, the eight attachments and the pass"
+    // qual:allow(srp, max_parameters=8) reason: "device, encoder, g-buffer, occlusion target, mesh, instances, textures and cache"
     #[allow(clippy::too_many_arguments)]
     pub fn render_gbuffer_textured(
         &self,
@@ -1045,6 +1056,7 @@ impl Renderer3D {
         let emissive_view = view(crate::TextureRole::Emissive);
         let normal_view = view(crate::TextureRole::Normal);
         let occlusion_view = view(crate::TextureRole::Occlusion);
+        // qual:allow(dry, fragment) reason: "the unbound-scale fold is the same rule as the textured forward pass"
         let scale = if textures.normal.is_some() {
             textures.normal_scale
         } else {

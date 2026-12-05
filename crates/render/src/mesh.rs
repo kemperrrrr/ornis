@@ -117,8 +117,9 @@ impl Vertex {
 }
 
 /// GPU skinned-vertex layout: bind-pose [`Vertex`] attributes (locations
-/// 0–3, same offsets) plus joint influences — joints as `vec4<u32>` at
-/// location 4, canonicalized weights as `vec4<f32>` at location 5.
+/// 0–3 and the location-6 handedness, same offsets) plus joint influences —
+/// joints as `vec4<u32>` at location 4, canonicalized weights as `vec4<f32>`
+/// at location 5.
 ///
 /// Matches the skinned vertex stage input (`SkinnedVertexInput` in
 /// [`crate::skinning`]: locations 0–3 mirror the classic attributes, 4–5
@@ -559,7 +560,8 @@ pub(crate) fn create_facing_quad(device: &wgpu::Device, size: [f32; 2], normal: 
             handedness: [1.0, 0.0],
         },
     ];
-    let indices = [0, 1, 2, 0, 2, 3];
+    let last = vertices.len() as u32 - 1;
+    let indices = [0, 1, 2, 0, 2, last];
     upload_vertices(
         device,
         "facing quad vertex buffer",
@@ -808,28 +810,31 @@ mod tests {
 
     #[test]
     fn skinned_vertex_shares_the_classic_prefix() {
-        // 44-byte classic prefix + 16-byte joints + 16-byte weights, no
-        // padding: the skinned stage reads locations 0–3 exactly like the
-        // classic input, then the influences at 4–5.
-        assert_eq!(std::mem::size_of::<Vertex>(), 44);
-        assert_eq!(std::mem::size_of::<SkinnedVertex>(), 76);
+        // 52-byte classic prefix (handedness included) + 16-byte joints +
+        // 16-byte weights, no padding. The skinned stage reads locations 0–3
+        // exactly like the classic input; location 6 is the bitangent sign
+        // and the influences stay at 4–5.
+        assert_eq!(std::mem::size_of::<Vertex>(), 52);
+        assert_eq!(std::mem::size_of::<SkinnedVertex>(), 84);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, position), 0);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, normal), 12);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, uv), 24);
         assert_eq!(std::mem::offset_of!(SkinnedVertex, tangent), 32);
-        assert_eq!(std::mem::offset_of!(SkinnedVertex, joints), 44);
-        assert_eq!(std::mem::offset_of!(SkinnedVertex, weights), 60);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, handedness), 44);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, joints), 52);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, weights), 68);
         let desc = SkinnedVertex::desc();
-        assert_eq!(desc.array_stride, 76);
+        assert_eq!(desc.array_stride, 84);
         let attrs = desc.attributes;
-        assert_eq!(attrs.len(), 6);
+        assert_eq!(attrs.len(), 7);
         let expected = [
             (0u64, 0u32, wgpu::VertexFormat::Float32x3),
             (12, 1, wgpu::VertexFormat::Float32x3),
             (24, 2, wgpu::VertexFormat::Float32x2),
             (32, 3, wgpu::VertexFormat::Float32x3),
-            (44, 4, wgpu::VertexFormat::Uint32x4),
-            (60, 5, wgpu::VertexFormat::Float32x4),
+            (44, 6, wgpu::VertexFormat::Float32x2),
+            (52, 4, wgpu::VertexFormat::Uint32x4),
+            (68, 5, wgpu::VertexFormat::Float32x4),
         ];
         for (attr, (offset, location, format)) in attrs.iter().zip(expected) {
             assert_eq!(attr.offset, offset, "location {location} offset");

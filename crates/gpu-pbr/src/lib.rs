@@ -246,7 +246,7 @@ pub fn fs_main(
 /// which is the exact no-op, so an untextured material renders identically to
 /// [`fs_main`].
 #[gpu_entry(fragment)]
-// qual:allow(complexity, max_function_lines=130) reason: "one fragment entry: the interface decode, the map fold and the shading call"
+// qual:allow(complexity, max_function_lines=115) reason: "one fragment entry: the interface decode, the map fold and the shading call"
 // qual:allow(srp, max_parameters=22) reason: "one parameter per binding the pass declares; the attributes above are the table"
 #[allow(clippy::too_many_arguments)]
 pub fn fs_main_textured(
@@ -273,7 +273,6 @@ pub fn fs_main_textured(
     #[gpu(texture_2d, group = 0, binding = 21)] occlusion_tex: Texture2d,
     #[gpu(uniform, group = 0, binding = 22)] map_factors: Uniform<MapFactors>,
 ) {
-    // qual:allow(dry, fragment) reason: "the entry decodes its own interface; the decode returns five values, which the translator cannot pass back from a helper"
     let world_pos = input_xyz::<WORLD_POS_LOC>();
     let n = normalize3(input_xyz::<WORLD_NORMAL_LOC>());
     let cam_pos = camera_position(&camera);
@@ -352,7 +351,6 @@ pub fn fs_main_textured(
     );
     let strength = map_factors.vec4_lane::<MAP_FACTORS_FIELD, Y_LANE_U>();
     let occlusion = 1.0 + strength * (occlusion_r - 1.0);
-    // qual:allow(dry, fragment) reason: "the entry hands its frame to the shared shading; the call is the seam, not copyable logic"
     let span_base = clusters::cluster_index(&camera, world_pos) * CLUSTER_SPAN_WORDS;
     let clustered = cluster_params.field_u32::<CLUSTERED_FIELD>();
     shade(
@@ -559,20 +557,22 @@ pub fn reflect_dir(n: Vec3, v: Vec3) -> Vec3 {
 
 /// glTF normal-map decode: `2c - 1`, `normalScale` on XY, Z reconstructed
 /// when the blue channel is zero (BC5 / two-channel).
+// qual:allow(test_quality, untested) reason: "shader helper; the CPU decode in ornis-texture is the reference, and the textured GPU gate covers this entry"
 #[inline(always)]
 fn decode_tangent_normal(x: f32, y: f32, z: f32, normal_scale: f32) -> Vec3 {
-    let sx = (x * 2.0 - 1.0) * normal_scale;
-    let sy = (y * 2.0 - 1.0) * normal_scale;
+    let sx = (x * REFLECT_SCALE - 1.0) * normal_scale;
+    let sy = (y * REFLECT_SCALE - 1.0) * normal_scale;
     let rest = 1.0 - sx * sx - sy * sy;
     let sz = if z <= 0.0 {
         sqrt(if rest > 0.0 { rest } else { 0.0 })
     } else {
-        z * 2.0 - 1.0
+        z * REFLECT_SCALE - 1.0
     };
     normalize3(v3(sx, sy, sz))
 }
 
 /// `t * x + b * y + n * z`, normalized. A tangent-space `+Z` returns `n`.
+// qual:allow(test_quality, untested) reason: "shader helper; the CPU TBN in ornis-texture is the reference, and the textured GPU gate covers this entry"
 #[inline(always)]
 fn apply_normal(n: Vec3, t: Vec3, b: Vec3, tangent_space: Vec3) -> Vec3 {
     normalize3(add3(

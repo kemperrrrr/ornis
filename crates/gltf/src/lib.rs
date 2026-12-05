@@ -88,7 +88,6 @@ mod basis_extension;
 mod geom;
 mod import;
 mod model;
-mod tangents;
 mod texture_sources;
 mod textures;
 
@@ -344,13 +343,14 @@ impl LoadedMesh {
     ///
     /// `w` is the bitangent sign. A mirrored UV island is `-1`. The same
     /// generator runs at mesh upload when the soup carries no authored tangent.
+    // qual:api — hosts ask for tangents after import; in-tree the import test is the gate.
     pub fn resolved_tangents(&self) -> Vec<[f32; 4]> {
         if let Some(tangents) = &self.tangents
             && tangents.len() == self.positions.len()
         {
             return tangents.clone();
         }
-        crate::tangents::mikktspace_tangents(
+        ornis_texture::mikktspace_tangents(
             &self.positions,
             &self.resolved_normals(),
             &self.resolved_uvs(),

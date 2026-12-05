@@ -4337,6 +4337,7 @@ version = "0.1.0"
 dependencies = [
  "basisu",
  "ktx2",
+ "ornis-mesh-editor",
  "proptest",
  "ruzstd",
  "texture2ddecoder",

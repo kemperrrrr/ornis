@@ -30,7 +30,7 @@ struct FragmentOut_1 {
     @location(2) o2_: u32,
     @location(3) o3_: vec2<f32>,
     @location(4) o4_: vec4<f32>,
-    @location(7) o7_: vec4<f32>,
+    @location(7) o7_: vec2<f32>,
 }
 
 struct UniformStruct1_ {
@@ -239,36 +239,36 @@ fn fs_main_textured(@builtin(position) position_1: vec4<f32>, @location(0) in0_1
         fragment_out_1.o2_ = in4_1;
         fragment_out_1.o3_ = vec2<f32>(in0_1.x, in0_1.y);
         fragment_out_1.o4_ = vec4<f32>((_e17.y * _e173), (_e17.z * _e179), _e185, _e190);
-        fragment_out_1.o7_ = vec4<f32>((((_e31.x + -1f) * _e40) + 1f), (_e21.x * _e195), (_e21.y * _e201), (_e21.z * _e207));
-        let _e234 = fragment_out_1;
-        return _e234;
+        fragment_out_1.o7_ = vec2<f32>((((_e31.x + -1f) * _e40) + 1f), (((_e21.x * _e195) + (_e21.y * _e201)) + (_e21.z * _e207)));
+        let _e236 = fragment_out_1;
+        return _e236;
     }
-    let _e238 = sign(_e134);
-    let _e247 = sign(_e135);
-    encoded_y_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e134)) * select(_e247, 1f, (_e247 == 0f)));
-    encoded_x_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e135)) * select(_e238, 1f, (_e238 == 0f)));
-    let _e256 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
-    let _e258 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
-    let _e260 = (in4_1 * 80u);
-    let _e265 = storage_0_2_[(_e260 | 4u)];
-    let _e271 = storage_0_2_[(_e260 | 5u)];
-    let _e277 = storage_0_2_[(_e260 | 6u)];
-    let _e283 = storage_0_2_[(_e260 | 7u)];
-    let _e288 = storage_0_2_[(_e260 | 9u)];
-    let _e294 = storage_0_2_[(_e260 | 2u)];
-    let _e300 = storage_0_2_[(_e260 | 10u)];
-    let _e305 = storage_0_2_[(_e260 + 48u)];
-    let _e310 = storage_0_2_[(_e260 + 68u)];
-    let _e316 = storage_0_2_[(_e260 + 69u)];
-    let _e322 = storage_0_2_[(_e260 + 70u)];
-    fragment_out_1.o0_ = vec4<f32>((_e12.x * _e265), (_e12.y * _e271), (_e12.z * _e277), _e283);
-    fragment_out_1.o1_ = vec2<f32>(_e258, _e256);
+    let _e240 = sign(_e134);
+    let _e249 = sign(_e135);
+    encoded_y_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e134)) * select(_e249, 1f, (_e249 == 0f)));
+    encoded_x_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e135)) * select(_e240, 1f, (_e240 == 0f)));
+    let _e258 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
+    let _e260 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
+    let _e262 = (in4_1 * 80u);
+    let _e267 = storage_0_2_[(_e262 | 4u)];
+    let _e273 = storage_0_2_[(_e262 | 5u)];
+    let _e279 = storage_0_2_[(_e262 | 6u)];
+    let _e285 = storage_0_2_[(_e262 | 7u)];
+    let _e290 = storage_0_2_[(_e262 | 9u)];
+    let _e296 = storage_0_2_[(_e262 | 2u)];
+    let _e302 = storage_0_2_[(_e262 | 10u)];
+    let _e307 = storage_0_2_[(_e262 + 48u)];
+    let _e312 = storage_0_2_[(_e262 + 68u)];
+    let _e318 = storage_0_2_[(_e262 + 69u)];
+    let _e324 = storage_0_2_[(_e262 + 70u)];
+    fragment_out_1.o0_ = vec4<f32>((_e12.x * _e267), (_e12.y * _e273), (_e12.z * _e279), _e285);
+    fragment_out_1.o1_ = vec2<f32>(_e260, _e258);
     fragment_out_1.o2_ = in4_1;
     fragment_out_1.o3_ = vec2<f32>(in0_1.x, in0_1.y);
-    fragment_out_1.o4_ = vec4<f32>((_e17.y * _e288), (_e17.z * _e294), _e300, _e305);
-    fragment_out_1.o7_ = vec4<f32>((((_e31.x + -1f) * _e40) + 1f), (_e21.x * _e310), (_e21.y * _e316), (_e21.z * _e322));
-    let _e349 = fragment_out_1;
-    return _e349;
+    fragment_out_1.o4_ = vec4<f32>((_e17.y * _e290), (_e17.z * _e296), _e302, _e307);
+    fragment_out_1.o7_ = vec2<f32>((((_e31.x + -1f) * _e40) + 1f), (((_e21.x * _e312) + (_e21.y * _e318)) + (_e21.z * _e324)));
+    let _e353 = fragment_out_1;
+    return _e353;
 }
 
 @vertex 
