@@ -264,7 +264,7 @@ pub fn avbd_stub_wgsl() -> String {
 // ---------------------------------------------------------------------------
 
 /// One contact-row input for the rung-2 device kernel: the exact arguments
-/// [`AvbdEngine::solve_body`] stamps per body side (constraint direction,
+/// `AvbdEngine::solve_body` stamps per body side (constraint direction,
 /// world lever arm, penalty, row force, side sign).
 ///
 /// Layout-driven: `axis` (`vec3<f32>`, 16-aligned) + `pen` fill 16 bytes,
@@ -435,7 +435,7 @@ fn outer3(a: [f32; 3], b: [f32; 3]) -> [[f32; 3]; 3] {
 /// Stamp one AVBD constraint row into a 6x6 system: `nn = sign*axis`,
 /// `t = r×nn`, outer-product Hessian plus force right-hand side.
 ///
-/// Exact CPU mirror of the row math in [`AvbdEngine::solve_body`]'s
+/// Exact CPU mirror of the row math in `AvbdEngine::solve_body`'s
 /// `stamp_row` (same ops in the same order — bit-identical on CPU); the
 /// rung-2 kernel stamps the same row in the shader, pinned against this in
 /// tolerance (never bit-identical by promise: device contraction may differ

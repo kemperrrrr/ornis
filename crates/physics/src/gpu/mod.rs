@@ -52,7 +52,8 @@
 //! `avbd_stub_kernel` (helpers stitched via `helpers(...)`); rung 2
 //! (`avbd_row_kernel` in `avbd.rs`) stamps one contact row per body and
 //! solves the dense 6x6 LDL with a breakdown flag on the device through
-//! [`WgpuAvbdSolver`]. Engine-step integration (host discovery staging rows
+//! `WgpuAvbdSolver`. Engine-step integration (host discovery staging rows
+//! discovery staging rows
 //! into the device solve) stays rung-3 work: stepping a
 //! [`crate::avbd::AvbdEngine`] still falls back to the CPU. Both kernels are
 //! translated from Rust (`crates/gpu-avbd`, `crates/gpu-si`) through LLVM IR,
@@ -449,7 +450,7 @@ impl GpuSequentialImpulse {
     ///
     /// Writes back the first `max_bodies` entries and reports kept vs
     /// dropped counts in [`DispatchReport`]. The `map_async` outcome is
-    /// awaited through a channel ([`await_map`]) instead of a
+    /// awaited through a channel (`await_map`) instead of a
     /// fire-and-forget closure.
     ///
     /// # Errors
@@ -517,7 +518,7 @@ impl GpuSequentialImpulse {
     /// Download accumulated impulses back from the GPU batch buffer.
     ///
     /// Fallible path behind [`download_acc`](Self::download_acc): the
-    /// `map_async` outcome is awaited through a channel ([`await_map`])
+    /// `map_async` outcome is awaited through a channel (`await_map`)
     /// instead of a fire-and-forget closure.
     ///
     /// # Errors

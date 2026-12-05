@@ -75,7 +75,7 @@ impl PsoCache {
     }
 
     /// Get or create a pipeline with an explicit pipeline `layout` and
-    /// `entry_point` (shared rung-3/AVBD-style kernels; [`get_or_create`]
+    /// `entry_point` (shared rung-3/AVBD-style kernels; `get_or_create`
     /// uses `layout: None` + `entry_point: "main"`).
     pub fn get_or_create_with_layout(
         &mut self,
