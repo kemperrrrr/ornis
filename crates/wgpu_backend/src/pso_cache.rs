@@ -19,7 +19,7 @@ struct CachedPipeline {
 /// pair, and mirrors the WGSL sources to a cache directory so later runs can
 /// be inspected or warmed up.
 pub struct PsoCache {
-    device: wgpu::Device,
+    device: std::sync::Arc<wgpu::Device>,
     pipelines: HashMap<(TypeId, TypeId), CachedPipeline>,
     disk_path: PathBuf,
 }
@@ -27,7 +27,7 @@ pub struct PsoCache {
 impl PsoCache {
     /// Creates an empty cache rooted at `$CACHE_DIR/ornis/pso_cache`,
     /// creating the directory if needed.
-    pub fn new(device: wgpu::Device) -> Self {
+    pub fn new(device: std::sync::Arc<wgpu::Device>) -> Self {
         let mut path = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("ornis");
         path.push("pso_cache");
@@ -74,6 +74,57 @@ impl PsoCache {
         &self.pipelines[&key].pipeline
     }
 
+    /// Get or create a pipeline with an explicit pipeline `layout` and
+    /// `entry_point` (shared rung-3/AVBD-style kernels; [`get_or_create`]
+    /// uses `layout: None` + `entry_point: "main"`).
+    pub fn get_or_create_with_layout(
+        &mut self,
+        key: (TypeId, TypeId),
+        wgsl_source: &str,
+        label: &str,
+        layout: &wgpu::PipelineLayout,
+        entry_point: &str,
+    ) -> &wgpu::ComputePipeline {
+        if !self.pipelines.contains_key(&key) {
+            let path = self.shader_path(key.0, key.1);
+            let pipeline =
+                self.compile_pipeline_with_layout(wgsl_source, label, Some(layout), entry_point);
+            let _ = std::fs::write(path, wgsl_source);
+            self.pipelines.insert(
+                key,
+                CachedPipeline {
+                    pipeline,
+                    label: label.to_string(),
+                },
+            );
+        }
+        &self.pipelines[&key].pipeline
+    }
+
+    fn compile_pipeline_with_layout(
+        &self,
+        wgsl_source: &str,
+        label: &str,
+        layout: Option<&wgpu::PipelineLayout>,
+        entry_point: &str,
+    ) -> wgpu::ComputePipeline {
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+            });
+        self.device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout,
+                module: &shader,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+    }
+
     fn compile_pipeline(&self, wgsl_source: &str, label: &str) -> wgpu::ComputePipeline {
         let shader = self
             .device
@@ -112,7 +163,7 @@ mod tests {
     #[test]
     fn cache_creates_and_reuses() {
         let ctx = WgpuContext::new_blocking();
-        let mut cache = PsoCache::new(ctx.device);
+        let mut cache = PsoCache::new(std::sync::Arc::new(ctx.device));
 
         let kernel_id = TypeId::of::<fn(f32) -> f32>();
         let component_id = TypeId::of::<f32>();
