@@ -166,12 +166,10 @@ fn NameInput(entity: Option<EntitySnapshot>) -> Element {
 /// component look like" — the frontend never invents one.
 #[component]
 fn AddComponent(entity: Option<EntitySnapshot>) -> Element {
-    let store = use_context::<Store>();
-    let state = store.read();
-    let schema = state.schema.clone();
-    drop(state);
+    let mut store = use_context::<Store>();
+    let schema = store.read().schema.clone();
+    let open = store.read().picker_open;
 
-    let mut open = use_signal(|| false);
     let addable: Vec<(String, Value)> = match (schema.as_ref(), entity.as_ref()) {
         (Some(schema), Some(entity)) => schema
             .components
@@ -193,27 +191,37 @@ fn AddComponent(entity: Option<EntitySnapshot>) -> Element {
                 class: "add-component",
                 id: "add-component",
                 disabled: entity.is_none(),
-                onclick: move |_| open.toggle(),
+                onclick: move |_| store.write().toggle_picker(),
                 Icon { name: "plus" }
                 "Add Component"
             }
-            if open() && !addable.is_empty() {
+            if open {
+                // A click outside the picker closes it: the backdrop covers
+                // the page and takes the click.
+                div { class: "picker-backdrop", onclick: move |_| store.write().close_picker() }
                 div { class: "picker-list",
-                    for (name, value) in addable {
-                        button {
-                            class: "picker-item",
-                            onclick: {
-                                let target = entity.as_ref().map(|entity| (entity.id, entity.generation));
-                                let name = name.clone();
-                                let value = value.clone();
-                                move |_| {
-                                    let Some((id, generation)) = target else { return; };
-                                    set_component(store, id, generation, &name, value.clone());
-                                    open.set(false);
-                                }
-                            },
-                            Icon { name: component_icon(&name) }
-                            "{name}"
+                    if addable.is_empty() {
+                        // The entity already has every component the schema
+                        // describes — the picker says so instead of opening
+                        // an empty list.
+                        p { class: "muted", "No components to add" }
+                    } else {
+                        for (name, value) in addable {
+                            button {
+                                class: "picker-item",
+                                onclick: {
+                                    let target = entity.as_ref().map(|entity| (entity.id, entity.generation));
+                                    let name = name.clone();
+                                    let value = value.clone();
+                                    move |_| {
+                                        let Some((id, generation)) = target else { return; };
+                                        set_component(store, id, generation, &name, value.clone());
+                                        store.write().close_picker();
+                                    }
+                                },
+                                Icon { name: component_icon(&name) }
+                                "{name}"
+                            }
                         }
                     }
                 }

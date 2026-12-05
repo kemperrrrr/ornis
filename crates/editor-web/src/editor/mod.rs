@@ -202,7 +202,7 @@ fn connect_ws(
 
 /// Document-level shortcuts (legacy `live.js` keydown handler). The closure
 /// is leaked into a hook-owned box so the listener stays for the page life.
-fn install_shortcuts(store: Store) {
+fn install_shortcuts(mut store: Store) {
     let Some(document) = web_sys::window().and_then(|window| window.document()) else {
         return;
     };
@@ -223,6 +223,11 @@ fn install_shortcuts(store: Store) {
             } else {
                 toggle_play(store);
             }
+            return;
+        }
+        if key == "Escape" {
+            // Escape closes the component picker (the only open overlay).
+            store.write().close_picker();
             return;
         }
         if !(event.meta_key() || event.ctrl_key()) {
