@@ -1239,4 +1239,56 @@ impl WgpuAvbdMultiSolver {
             (Err(e), Err(_)) => Err(e.into()),
         }
     }
+
+    /// Run one AVBD primal sweep on the device and fold the solved deltas
+    /// back into `bodies`.
+    ///
+    /// This is the device half of a rung-3 iteration: the caller stages the
+    /// per-body systems (inertial block + residual, see
+    /// `AvbdEngine::gpu_avbd_multi_systems`) plus their scalar rows, and this
+    /// method dispatches `cs_main_multi`, reads the deltas back and applies
+    /// them exactly as the CPU `solve_body` does — `position += dx` and
+    /// `orientation = exp(dx_ang/2) * q`, skipping bodies whose dense LDL
+    /// reported breakdown.
+    ///
+    /// The host still owns the iterations and the dual update; the point of
+    /// the slice is that one sweep runs with **per-body CSR row ranges**
+    /// (`row_start`/`row_count`), so a body touches only its own rows instead
+    /// of scanning every constraint in the scene.
+    ///
+    /// Returns the number of bodies the device actually updated.
+    ///
+    /// # Errors
+    /// [`GpuDispatchError`] on a readback mapping failure.
+    pub fn sweep_body_deltas(
+        &self,
+        bodies: &mut [RigidBody],
+        systems: &[GpuAvbdMultiSystem],
+        rows: &[GpuAvbdRow],
+        dt: f32,
+    ) -> Result<usize, GpuDispatchError> {
+        if systems.is_empty() {
+            return Ok(0);
+        }
+        self.upload(systems, rows);
+        self.solve(systems.len() as u32, dt);
+        let (deltas, oks) = self.try_download()?;
+        let mut updated = 0usize;
+        for (h, ok) in oks.iter().take(systems.len()).enumerate() {
+            if *ok <= 0.5 {
+                // Device breakdown: the CPU sweep leaves the pose untouched.
+                continue;
+            }
+            let Some(delta) = deltas.get(h) else { continue };
+            let Some(body) = bodies.get_mut(h) else {
+                continue;
+            };
+            let dx = delta.to_residual();
+            body.position += glam::Vec3::new(dx[0], dx[1], dx[2]);
+            body.orientation =
+                crate::avbd::quat_integrate(body.orientation, glam::Vec3::new(dx[3], dx[4], dx[5]));
+            updated += 1;
+        }
+        Ok(updated)
+    }
 }

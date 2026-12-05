@@ -130,9 +130,11 @@ pub(crate) const SPATIAL_DOF: usize = 6;
 pub(crate) const ANGULAR_OFFSET: usize = 3;
 
 use self::rows::{
-    inverse_symmetric, mat3_vec, pair_allowed, quat_diff_vec, quat_integrate, shape_min_dimension,
-    world_inertia,
+    inverse_symmetric, mat3_vec, pair_allowed, quat_diff_vec, shape_min_dimension, world_inertia,
 };
+// The GPU sweep applies a solved 6-vector exactly like `solve_body`, so the
+// pose integrator is shared rather than re-derived on the device path.
+pub(crate) use self::rows::quat_integrate;
 
 use glam::{Quat, Vec3};
 use std::collections::BTreeSet;
