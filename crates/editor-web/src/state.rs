@@ -9,8 +9,8 @@
 
 use dioxus::prelude::*;
 use editor_protocol::{
-    EditorCommand, EntitySnapshot, EventRecord, EventSeq, RequestId, SceneSnapshot, StatusSnapshot,
-    WireEvent,
+    EditorCommand, EntitySnapshot, EventRecord, EventSeq, RequestId, SceneSnapshot, SchemaSnapshot,
+    StatusSnapshot, WireEvent,
 };
 use serde_json::{Value, json};
 use wasm_bindgen_futures::spawn_local;
@@ -23,6 +23,14 @@ pub const POLL_MS: u32 = 1500;
 pub const RECONNECT_MS: u32 = 2000;
 /// Console history cap (legacy behaviour).
 pub const CONSOLE_CAP: usize = 200;
+/// How many times the editor fetches the component schema before it gives
+/// up.
+///
+/// The schema is published once per engine build, so one fetch after the
+/// page load usually suffices; the budget covers an engine that publishes
+/// it later, and stops the poll loop from asking an engine without the
+/// endpoint once a second forever.
+pub const SCHEMA_FETCH_ATTEMPTS: u32 = 10;
 /// `HH:MM:SS` prefix length of the browser wall-clock stamp.
 const TIME_CHARS: usize = 8;
 /// Recent-projects list cap (legacy behaviour).
@@ -104,6 +112,8 @@ pub struct EditorState {
     pub scene: Option<SceneSnapshot>,
     /// Last accepted status snapshot.
     pub status: Option<StatusSnapshot>,
+    /// Last accepted component schema (the editor's field vocabulary).
+    pub schema: Option<SchemaSnapshot>,
     scene_seq: u64,
     status_seq: u64,
     /// Replay cursor of the event stream.
@@ -131,6 +141,10 @@ pub struct EditorState {
     next_request_id: u64,
     last_entity_count: Option<usize>,
     ws_connected: bool,
+    /// How many schema fetches were started (the retry budget).
+    schema_attempts: u32,
+    /// Whether the editor already complained about the missing schema.
+    schema_gave_up: bool,
 }
 
 impl Default for EditorState {
@@ -138,6 +152,7 @@ impl Default for EditorState {
         Self {
             scene: None,
             status: None,
+            schema: None,
             scene_seq: 0,
             status_seq: 0,
             event_cursor: EventSeq::new(0),
@@ -157,6 +172,8 @@ impl Default for EditorState {
             next_request_id: 1,
             last_entity_count: None,
             ws_connected: false,
+            schema_attempts: 0,
+            schema_gave_up: false,
         }
     }
 }
@@ -228,6 +245,52 @@ impl EditorState {
     pub fn set_mode(&mut self, mode: EditorMode) {
         self.mode = mode;
         crate::viewport::set_editor_mode(mode.as_str());
+    }
+
+    /// Applies a component schema: the snapshot received last wins.
+    ///
+    /// The schema version is a content hash, not a counter: it changes
+    /// exactly when the engine's registered components or their fields
+    /// change, but it carries no order — "newer" and "older" are the same
+    /// thing for a hash. So any snapshot whose version differs from the
+    /// accepted one replaces it, and an equal version is a no-op. The
+    /// empty placeholder (the backend before the engine published one) is
+    /// ignored: it carries no vocabulary to render.
+    pub fn apply_schema(&mut self, schema: SchemaSnapshot) {
+        if schema.is_empty() {
+            return;
+        }
+        if let Some(current) = &self.schema
+            && current.version == schema.version
+        {
+            return;
+        }
+        self.schema = Some(schema);
+    }
+
+    /// Whether another schema fetch may be started.
+    ///
+    /// The engine publishes the schema once (the registry is built at
+    /// startup), so the editor fetches it until it arrives and never
+    /// again. The retry budget stops the poll loop from asking an older
+    /// engine — one without the endpoint — once a second forever; when
+    /// the budget is spent, the editor says so in the console once.
+    pub fn should_fetch_schema(&mut self) -> bool {
+        if self.schema.is_some() {
+            return false;
+        }
+        if self.schema_attempts < SCHEMA_FETCH_ATTEMPTS {
+            self.schema_attempts += 1;
+            return true;
+        }
+        if !self.schema_gave_up {
+            self.schema_gave_up = true;
+            self.log(
+                "the engine published no component schema — the inspector stays empty",
+                true,
+            );
+        }
+        false
     }
 
     /// Applies one batch of event records. Returns `true` when the caller
@@ -462,6 +525,22 @@ pub fn refresh_status(mut store: Store) {
     });
 }
 
+/// Fetches and applies the component schema.
+///
+/// The fetch only starts while the retry budget lasts
+/// ([`SCHEMA_FETCH_ATTEMPTS`]): the schema is published once per engine
+/// build, so a server that never answers must not be polled forever.
+pub fn refresh_schema(mut store: Store) {
+    if !store.write().should_fetch_schema() {
+        return;
+    }
+    spawn_local(async move {
+        if let Ok(schema) = transport::fetch_schema().await {
+            store.write().apply_schema(schema);
+        }
+    });
+}
+
 /// Refreshes both snapshots (after a mutation or an event gap).
 pub fn refresh_all(store: Store) {
     refresh_scene(store);
@@ -586,5 +665,72 @@ mod tests {
         assert_eq!(EditorMode::from_wire("paused"), EditorMode::Paused);
         assert_eq!(EditorMode::from_wire("bogus"), EditorMode::Edit);
         assert_eq!(EditorMode::Play.as_str(), "play");
+    }
+
+    /// The schema fetch is bounded: an engine without the endpoint must not
+    /// be polled once a second forever, and the complaint is logged once.
+    #[test]
+    fn schema_retries_are_bounded() {
+        let mut state = EditorState::default();
+        for _ in 0..SCHEMA_FETCH_ATTEMPTS {
+            assert!(state.should_fetch_schema());
+        }
+        assert!(!state.should_fetch_schema());
+        assert_eq!(state.console.len(), 1);
+        assert!(state.console[0].error);
+        // The complaint is not repeated on every poll.
+        assert!(!state.should_fetch_schema());
+        assert_eq!(state.console.len(), 1);
+    }
+
+    /// A schema that arrived stops the retries for good.
+    #[test]
+    fn a_received_schema_stops_the_retries() {
+        let mut state = EditorState::default();
+        assert!(state.should_fetch_schema());
+        let schema: SchemaSnapshot = serde_json::from_value(json!({
+            "version": 7,
+            "components": [{"name": "Transform", "type_name": "TransformDesc",
+                            "fields": [], "variants": []}],
+            "sequence": 1
+        }))
+        .unwrap();
+        state.apply_schema(schema);
+        assert!(!state.should_fetch_schema());
+        assert!(state.console.is_empty());
+    }
+
+    #[test]
+    fn schema_is_kept_per_content_version() {
+        let mut state = EditorState::default();
+        // The backend placeholder carries no vocabulary to render.
+        let placeholder: SchemaSnapshot =
+            serde_json::from_value(json!({"version": 0, "components": [], "sequence": 0})).unwrap();
+        state.apply_schema(placeholder);
+        assert!(state.schema.is_none());
+
+        let schema: SchemaSnapshot = serde_json::from_value(json!({
+            "version": 7,
+            "components": [{"name": "Transform", "type_name": "TransformDesc",
+                            "fields": [], "variants": []}],
+            "sequence": 1
+        }))
+        .unwrap();
+        state.apply_schema(schema.clone());
+        assert_eq!(state.schema.as_ref().map(|s| s.version), Some(7));
+        let transform = state
+            .schema
+            .as_ref()
+            .unwrap()
+            .component("Transform")
+            .expect("transform row");
+        assert!(transform.variants.is_empty());
+        assert!(!transform.variants.iter().any(|v| v.name == "Dielectric"));
+
+        // A new content version replaces the old schema.
+        let mut newer = schema.clone();
+        newer.version = 8;
+        state.apply_schema(newer);
+        assert_eq!(state.schema.as_ref().map(|s| s.version), Some(8));
     }
 }

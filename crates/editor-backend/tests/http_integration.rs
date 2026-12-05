@@ -169,6 +169,48 @@ fn remote_editor_http_endpoints() {
 }
 
 #[test]
+fn remote_editor_serves_the_published_component_schema() {
+    let port = free_port();
+    let (cmd_tx, _cmd_rx) = unbounded::<UiCommand>();
+    let (ev_tx, ev_rx) = unbounded::<GameEvent>();
+    let mut editor = RemoteEditor::start(port, cmd_tx, ev_rx);
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Before the engine publishes one, the endpoint serves the placeholder.
+    let (status, body) = http_get(port, "/api/schema");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"components\":[]"), "schema body: {body}");
+
+    ev_tx
+        .send(GameEvent::CustomEvent {
+            cmd_type: "schema".into(),
+            json_data: r#"{"version":42,"components":[{"name":"Transform","type_name":"TransformDesc","fields":[{"name":"translation","path":"translation","type_name":"Vec3","writable":true}],"variants":[]}]}"#.into(),
+        })
+        .expect("send schema event");
+    std::thread::sleep(Duration::from_millis(200));
+
+    let (status, body) = http_get(port, "/api/schema");
+    assert_eq!(status, 200);
+    let schema: serde_json::Value = serde_json::from_str(&body).expect("schema JSON");
+    assert_eq!(schema["version"], 42);
+    assert_eq!(schema["components"][0]["name"], "Transform");
+    assert_eq!(
+        schema["components"][0]["fields"][0]["path"], "translation",
+        "schema body: {body}"
+    );
+    assert!(
+        schema["sequence"].as_u64().is_some_and(|seq| seq > 0),
+        "the cached schema carries transport metadata: {body}"
+    );
+
+    // The schema snapshot refreshes a cache — it is not a user-facing event.
+    let (_, events) = http_get(port, "/api/events?after=0");
+    assert_eq!(events, "[]");
+
+    editor.stop();
+}
+
+#[test]
 fn remote_editor_post_guards_reject_untrusted_requests() {
     let port = free_port();
     let (cmd_tx, _cmd_rx) = unbounded::<UiCommand>();

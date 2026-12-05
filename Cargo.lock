@@ -3831,6 +3831,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "editor-backend",
+ "editor-protocol",
  "glam",
  "ornis-animation",
  "ornis-assets",
@@ -3854,6 +3855,7 @@ dependencies = [
  "image",
  "ornis-core",
  "ornis-gltf",
+ "ornis-macros",
  "ornis-texture",
  "ron",
  "rustix 1.1.6",

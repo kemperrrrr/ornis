@@ -7,7 +7,7 @@
 
 use editor_protocol::{
     CommandAck, CommandEnvelope, EditorCommand, EventRecord, EventSeq, RequestId, SceneSnapshot,
-    StatusSnapshot,
+    SchemaSnapshot, StatusSnapshot,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -63,6 +63,15 @@ pub async fn fetch_scene() -> Result<SceneSnapshot, String> {
 /// `GET /api/status` — engine name/version/mode and entity count.
 pub async fn fetch_status() -> Result<StatusSnapshot, String> {
     parse_json(&fetch_text("/api/status", None).await?)
+}
+
+/// `GET /api/schema` — the component schema of the live engine.
+///
+/// The schema lists the registered components with their addressable
+/// fields (and, for enum components, their variants): the inspector builds
+/// its sections from it instead of hard-coding one per component.
+pub async fn fetch_schema() -> Result<SchemaSnapshot, String> {
+    parse_json(&fetch_text("/api/schema", None).await?)
 }
 
 /// `GET /api/events?after=cursor` — polling fallback of the event stream.

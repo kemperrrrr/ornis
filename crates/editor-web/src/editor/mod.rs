@@ -22,7 +22,8 @@ use crate::editor::inspector::Inspector;
 use crate::editor::tabs::SceneTabs;
 use crate::editor::toolbar::{TopRow, ViewportChrome};
 use crate::state::{
-    EditorState, POLL_MS, RECONNECT_MS, Store, refresh_all, refresh_scene, refresh_status,
+    EditorState, POLL_MS, RECONNECT_MS, Store, refresh_all, refresh_scene, refresh_schema,
+    refresh_status,
 };
 use crate::{transport, viewport};
 
@@ -103,11 +104,17 @@ fn boot(mut store: Store) {
     apply_url_params(store);
     store.write().log("connecting to the engine…", false);
     refresh_all(store);
+    // The component schema is static per engine build: one fetch is enough.
+    refresh_schema(store);
     spawn_local(async move {
         loop {
             gloo_timers::future::TimeoutFuture::new(POLL_MS).await;
             refresh_scene(store);
             refresh_status(store);
+            // The schema is static per engine build, but the engine may
+            // publish it after the page loaded: keep retrying until it
+            // arrives — bounded by the retry budget in the state.
+            refresh_schema(store);
             if !store.read().ws_connected() {
                 let cursor = store.read().event_cursor;
                 if let Ok(events) = transport::fetch_events(cursor).await

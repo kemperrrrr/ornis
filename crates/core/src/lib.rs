@@ -80,7 +80,7 @@ pub use prefetch::prefetch_read;
 pub use bytemuck;
 pub use registry::{
     ComponentMeta, ComponentName, ComponentRegistry, FieldMeta, FieldPath, FieldPathError,
-    FieldSegment, FieldSurface, LaneId, RegisterComponent, RegistryError,
+    FieldSegment, FieldSurface, LaneId, RegisterComponent, RegistryError, VariantMeta,
 };
 pub use schedule::{
     OrderError, PlanRole, Resources, RunCondition, Schedule, ScheduleGates, ScheduleTimings,

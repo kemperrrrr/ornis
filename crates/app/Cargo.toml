@@ -9,6 +9,9 @@ description = "Unified gameplay runtime hosting a single World/Engine/Schedule"
 
 [dependencies]
 editor-backend = { path = "../editor-backend", version = "0.1.0" }
+# The wire contract itself (foundation layer): the engine speaks the
+# protocol types directly, the backend only carries them.
+editor-protocol = { path = "../editor-protocol", version = "0.1.0" }
 ornis-animation = { path = "../animation", version = "0.1.0" }
 ornis-assets = { path = "../assets", version = "0.1.0" }
 ornis-audio = { path = "../audio", version = "0.1.0" }
