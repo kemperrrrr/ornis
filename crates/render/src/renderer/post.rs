@@ -896,6 +896,7 @@ mod tests {
                 format: FMT,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let mut hdr_data = vec![0u8; (ROW * H) as usize];
             for px in hdr_data.chunks_exact_mut(4) {
@@ -927,6 +928,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let target_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -938,6 +940,7 @@ mod tests {
                 format: FMT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let target = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let hdr = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1124,6 +1127,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     }
@@ -1149,6 +1153,7 @@ mod tests {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let count = extent.width * extent.height;
         let mut texels = Vec::with_capacity(count as usize * 4);
@@ -1316,6 +1321,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
         // Uniform mid-grey layer: the tone-mapper input is `grey * exposure`.

@@ -8,16 +8,16 @@ struct UniformStruct0_ {
     f6_: u32,
 }
 
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage> storage_0_1_: array<f32>;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage, read_write> storage_0_2_: array<u32>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<storage, read_write> atomic_storage_0_3_: array<atomic<u32>>;
 
-@compute @workgroup_size(64, 1, 1) 
+@compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let _e7 = arrayLength((&storage_0_2_));
     let _e10 = uniform_struct_0_0_.f6_;

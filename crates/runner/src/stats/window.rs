@@ -74,7 +74,7 @@ impl StatsWindow {
             .formats
             .iter()
             .copied()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .or_else(|| caps.formats.first().copied())
             .ok_or("no surface format")?;
         let size = window.inner_size();
@@ -248,7 +248,7 @@ fn panel_target(
     size: wgpu::Extent3d,
     surface_format: wgpu::TextureFormat,
 ) -> (wgpu::Texture, wgpu::BindGroup) {
-    let format = if surface_format.is_srgb() {
+    let format = if surface_format.has_srgb_suffix() {
         wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
         wgpu::TextureFormat::Rgba8Unorm
@@ -262,6 +262,7 @@ fn panel_target(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

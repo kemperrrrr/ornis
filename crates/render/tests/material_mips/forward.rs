@@ -216,6 +216,7 @@ fn draw_forward_bands(scene: &BandScene<'_>, backend: &mut dyn RenderBackend) ->
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     let hdr = render_and_readback(scene.device, scene.queue, &spec, |encoder, target| {

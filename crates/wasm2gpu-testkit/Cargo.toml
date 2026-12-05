@@ -13,7 +13,7 @@ ornis-wasm2gpu = { path = "../wasm2gpu", version = "0.1.0" }
 pollster = "1.0"
 wasmparser = "0.264"
 wat = "1"
-wgpu = { version = "30" }
+wgpu = { version = "31" }
 
 [lints]
 workspace = true

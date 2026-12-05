@@ -130,6 +130,9 @@ fn note_statement<'a>(
         | naga::Statement::SubgroupBallot { .. }
         | naga::Statement::SubgroupGather { .. }
         | naga::Statement::SubgroupCollectiveOperation { .. }
+        | naga::Statement::SubgroupBallotFindBit { .. }
+        | naga::Statement::HitObject { .. }
+        | naga::Statement::DebugPrintf { .. }
         | naga::Statement::CooperativeStore { .. } => {}
         naga::Statement::Block(body) => stack.push(body),
         naga::Statement::If { accept, reject, .. } => {

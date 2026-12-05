@@ -166,14 +166,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: value,
-                kind: naga::ScalarKind::Uint,
-                convert: None,
-            },
-        )
+        let ty = self.builders.u32_type();
+        self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
     /// `llvm.ctlz`/`cttz`/`ctpop` over the module's 32-bit word.

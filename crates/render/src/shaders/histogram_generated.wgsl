@@ -6,16 +6,16 @@ struct UniformStruct0_ {
 }
 
 var<workgroup> workgroup_atomics: array<atomic<u32>, 256>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var tex_0_0_: texture_2d<f32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var tex_0_1_: texture_2d<f32>;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<uniform> uniform_struct_0_3_: UniformStruct0_;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage, read_write> atomic_storage_0_2_: array<atomic<u32>>;
 
-@compute @workgroup_size(8, 8, 1) 
+@compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>, @builtin(local_invocation_index) local_invocation_index: u32) {
     var _0_u002e_sroa_u002e_0_u002e_0_: u32;
     var safe_u002e_sroa_u002e_0_u002e_0_: f32;

@@ -224,6 +224,7 @@ mod tests {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let mut data = vec![0u8; (ROW * HEIGHT) as usize];
         for px in data.chunks_exact_mut(4) {
@@ -278,6 +279,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 

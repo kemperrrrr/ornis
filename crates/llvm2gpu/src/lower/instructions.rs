@@ -129,20 +129,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let value = self.operand(out, a)?;
                     self.bind(dst, value, out);
                 } else {
-                    let kind = match (from, to) {
-                        (Ty::I32, Ty::Float) => naga::ScalarKind::Float,
-                        (Ty::Float, Ty::I32) => naga::ScalarKind::Uint,
+                    let ty = match (from, to) {
+                        (Ty::I32, Ty::Float) => self.builders.f32_type(),
+                        (Ty::Float, Ty::I32) => self.builders.u32_type(),
                         _ => return Err(TranslateError::unsupported()),
                     };
                     let expr = self.operand(out, a)?;
-                    let value = self.expr(
-                        out,
-                        naga::Expression::As {
-                            expr,
-                            kind,
-                            convert: None,
-                        },
-                    );
+                    let value = self.expr(out, naga::Expression::Bitcast { expr, ty });
                     self.bind(dst, value, out);
                 }
             }

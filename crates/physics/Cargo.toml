@@ -23,10 +23,10 @@ ornis-schedule = { path = "../schedule", version = "0.1.0" }
 thiserror = "2.0"
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
-wgpu = { version = "30" }
-naga = { version = "30", optional = true }
+wgpu = { version = "31" }
+naga = { version = "31", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
-rustc-hash = "2.1.3"
+rustc-hash = "2.1.4"
 
 [features]
 default = []
@@ -41,7 +41,7 @@ box3d = []
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["rayon"] }
-naga = "30"
+naga = "31"
 pollster = "1.0"
 
 [[bench]]

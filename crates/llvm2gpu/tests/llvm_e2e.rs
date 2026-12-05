@@ -3568,6 +3568,7 @@ fn render_quad(device: &wgpu::Device, queue: &wgpu::Queue, wgsl: &str, size: u32
         format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder =
@@ -3758,6 +3759,7 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()?;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("llvm2gpu"),
+        default_queue: wgpu::QueueDescriptor { label: None },
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         memory_hints: Default::default(),

@@ -61,52 +61,52 @@ struct UniformStruct4_ {
     f6_: UniformStruct3_,
 }
 
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage> storage_0_2_: array<u32>;
-@group(0) @binding(16) 
+@group(0) @binding(16)
 var tex_0_16_: texture_2d<f32>;
-@group(0) @binding(19) 
+@group(0) @binding(19)
 var sampler_0_19_: sampler;
-@group(0) @binding(17) 
+@group(0) @binding(17)
 var tex_0_17_: texture_2d<f32>;
-@group(0) @binding(18) 
+@group(0) @binding(18)
 var tex_0_18_: texture_2d<f32>;
-@group(0) @binding(22) 
+@group(0) @binding(22)
 var<uniform> uniform_struct_0_22_: UniformStruct6_;
-@group(0) @binding(20) 
+@group(0) @binding(20)
 var tex_0_20_: texture_2d<f32>;
-@group(0) @binding(21) 
+@group(0) @binding(21)
 var tex_0_21_: texture_2d<f32>;
-@group(0) @binding(12) 
+@group(0) @binding(12)
 var<uniform> uniform_struct_0_12_: UniformStruct5_;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<uniform> uniform_struct_0_3_: UniformStruct4_;
-@group(0) @binding(15) 
+@group(0) @binding(15)
 var<storage> storage_0_15_: array<u32>;
-@group(0) @binding(14) 
+@group(0) @binding(14)
 var<storage> storage_0_14_: array<u32>;
-@group(0) @binding(13) 
+@group(0) @binding(13)
 var<storage> storage_0_13_: array<u32>;
-@group(0) @binding(11) 
+@group(0) @binding(11)
 var tex_0_11_: texture_depth_2d_array;
-@group(0) @binding(5) 
+@group(0) @binding(5)
 var sampler_0_5_: sampler_comparison;
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var tex_0_4_: texture_depth_2d_array;
-@group(0) @binding(6) 
+@group(0) @binding(6)
 var tex_0_6_: texture_depth_cube_array;
-@group(0) @binding(7) 
+@group(0) @binding(7)
 var tex_0_7_: texture_cube<f32>;
-@group(0) @binding(10) 
+@group(0) @binding(10)
 var sampler_0_10_: sampler;
-@group(0) @binding(8) 
+@group(0) @binding(8)
 var tex_0_8_: texture_cube<f32>;
-@group(0) @binding(9) 
+@group(0) @binding(9)
 var tex_0_9_: texture_2d<f32>;
 
-@fragment 
+@fragment
 fn fs_main_textured(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_: u32, @location(6) in6_: vec2<f32>) -> @location(0) vec4<f32> {
     var fragment_out: vec4<f32>;
     var _0_u002e_sroa_u002e_0_u002e_0_u002e_in: u32;

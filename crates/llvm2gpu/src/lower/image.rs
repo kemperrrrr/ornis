@@ -184,8 +184,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             out,
             naga::Expression::As {
                 expr,
-                kind,
-                convert: Some(SCALAR_WIDTH),
+                target: naga::Scalar {
+                    kind,
+                    width: SCALAR_WIDTH,
+                },
             },
         )
     }
@@ -209,22 +211,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         let x = self.operand(out, x)?;
         let y = self.operand(out, y)?;
-        let x = self.expr(
-            out,
-            naga::Expression::As {
-                expr: x,
-                kind: naga::ScalarKind::Sint,
-                convert: None,
-            },
-        );
-        let y = self.expr(
-            out,
-            naga::Expression::As {
-                expr: y,
-                kind: naga::ScalarKind::Sint,
-                convert: None,
-            },
-        );
+        let ty = self.builders.i32_type();
+        let x = self.expr(out, naga::Expression::Bitcast { expr: x, ty });
+        let y = self.expr(out, naga::Expression::Bitcast { expr: y, ty });
         let ty = self.builders.ivec2();
         Ok(self.expr(
             out,

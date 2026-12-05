@@ -2,10 +2,10 @@ struct VertexOut {
     @builtin(position) position: vec4<f32>,
 }
 
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var tex_0_0_: texture_2d<f32>;
 
-@fragment 
+@fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     var fragment_out: vec4<f32>;
 
@@ -21,7 +21,7 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return _e60;
 }
 
-@vertex 
+@vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     var vertex_out: VertexOut;
 

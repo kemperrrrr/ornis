@@ -19,16 +19,16 @@ struct UniformStruct0_ {
     f12_: vec4<f32>,
 }
 
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage> storage_0_2_: array<u32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage> storage_0_1_: array<u32>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<storage> storage_0_3_: array<u32>;
 
-@vertex 
+@vertex
 fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>) -> VertexOut {
     var vertex_out: VertexOut;
 

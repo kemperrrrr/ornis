@@ -23,18 +23,18 @@ struct VertexOut {
     @location(0) o0_: vec2<f32>,
 }
 
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var tex_0_2_: texture_depth_2d;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<uniform> uniform_struct_0_3_: UniformStruct0_;
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var<uniform> uniform_struct_0_4_: UniformStruct1_;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var tex_0_0_: texture_2d<f32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var sampler_0_1_: sampler;
 
-@fragment 
+@fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     var fragment_out: vec4<f32>;
 
@@ -76,7 +76,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -
     return _e221;
 }
 
-@vertex 
+@vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     var vertex_out: VertexOut;
     var _11_u002e_sroa_u002e_0_u002e_0_: f32;

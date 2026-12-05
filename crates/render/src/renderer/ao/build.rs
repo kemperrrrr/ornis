@@ -191,6 +191,7 @@ impl Renderer3D {
             format: crate::ao::AO_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let white_view = white.create_view(&wgpu::TextureViewDescriptor::default());
         (params_buffer, sampler, white, white_view)

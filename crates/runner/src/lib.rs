@@ -254,6 +254,7 @@ impl GameApp {
         limits.max_storage_buffers_per_shader_stage = MAX_STORAGE_BUFFERS_PER_STAGE;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ornis device"),
+            default_queue: wgpu::QueueDescriptor { label: None },
             required_features: ornis_render::texture_upload::texture_compression_features(
                 adapter.features(),
             ),

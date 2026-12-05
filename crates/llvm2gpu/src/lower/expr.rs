@@ -48,14 +48,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: value,
-                kind: naga::ScalarKind::Sint,
-                convert: None,
-            },
-        )
+        let ty = self.builders.i32_type();
+        self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
     /// Bitcast an `i32`-typed result back to the stored `u32` type.
@@ -64,14 +58,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: value,
-                kind: naga::ScalarKind::Uint,
-                convert: None,
-            },
-        )
+        let ty = self.builders.u32_type();
+        self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
     /// A `u32` literal expression.
@@ -96,14 +84,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         bits: u32,
     ) -> naga::Handle<naga::Expression> {
         let word = self.u32_literal(out, bits);
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: word,
-                kind: naga::ScalarKind::Float,
-                convert: None,
-            },
-        )
+        let ty = self.builders.f32_type();
+        self.expr(out, naga::Expression::Bitcast { expr: word, ty })
     }
 
     /// Bitcast a stored `u32` word to `f32`.
@@ -112,14 +94,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: value,
-                kind: naga::ScalarKind::Float,
-                convert: None,
-            },
-        )
+        let ty = self.builders.f32_type();
+        self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
     pub(crate) fn binary(

@@ -14,8 +14,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             out,
             naga::Expression::As {
                 expr: value,
-                kind: naga::ScalarKind::Float,
-                convert: Some(crate::lower::SCALAR_WIDTH),
+                target: naga::Scalar {
+                    kind: naga::ScalarKind::Float,
+                    width: crate::lower::SCALAR_WIDTH,
+                },
             },
         )
     }
