@@ -435,6 +435,10 @@ pub struct Renderer3D {
     /// Cross-frame per-entity GPU buffers for staged custom / skinned
     /// meshes (see `mesh_cache`).
     custom_mesh_cache: std::sync::RwLock<mesh_cache::CustomMeshCache>,
+    /// Morph compute pre-pass (see [`crate::morph`]): morph deltas are applied
+    /// once per vertex slot into the staged output buffer, before any pass
+    /// reads custom geometry.
+    morph_compute: crate::morph::MorphCompute,
     /// Capacity of [`Renderer3D::palette_buffer`] in palette slots; grows
     /// on demand like the per-object buffer.
     max_palettes: std::sync::atomic::AtomicU32,

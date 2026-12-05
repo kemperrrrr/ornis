@@ -239,6 +239,8 @@ mod tests {
                 skinning: SkinningMode::Cpu,
                 joint_palette: None,
                 pose: MeshPose::Skinned,
+                morph_targets: Vec::new(),
+                morph_stage: None,
             });
         }
         let view = perspective_view();

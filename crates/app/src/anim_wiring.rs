@@ -18,10 +18,10 @@ use ornis_animation::{
     AnimClip, AnimEvent, AnimFade, AnimPlayer, AnimTrack, Animator, AnimatorError, BasePull,
     ClipEvents, ClipId, ClipSyncMarks, ControlRig, Effector, FREEFORM_MAX_POINTS, IkStack, JointId,
     JointMask, JointPose, JointTrack, JointTrs, Key, KeyTrack, MachineCursor, MaskId, MorphTarget,
-    RetargetMap, SkelClip, SkelFade, SkelInertia, SkelLayerStack, SkelPlayer, SkelTree,
-    SkelTreePlayer, Skeleton, SkinnedMesh, SwitchCursor, SyncMark, TreeChild, TreeChild2d,
-    TreeNodeDef, TreeParam, TreeTransition, fade_in_flight, freeform_cache, switch_selection,
-    try_animator,
+    MorphTargets, MorphWeights, RetargetMap, SkelClip, SkelFade, SkelInertia, SkelLayerStack,
+    SkelPlayer, SkelTree, SkelTreePlayer, Skeleton, SkinnedMesh, SwitchCursor, SyncMark, TreeChild,
+    TreeChild2d, TreeNodeDef, TreeParam, TreeTransition, fade_in_flight, freeform_cache,
+    switch_selection, try_animator,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::{ChildOf, Clamped01, Entity, GlobalTransform, Seconds, SmartStore};
@@ -336,6 +336,8 @@ pub fn spawn_gltf_world(store: &mut SmartStore, model: &Model) -> GltfSpawn {
     store.register::<TransformDesc>();
     store.register::<MeshDesc>();
     store.register::<MaterialDesc>();
+    store.register::<MorphWeights>();
+    store.register_cold::<MorphTargets>();
     let scene = ornis_assets::scene_from_model(model);
     let mut entities = Vec::with_capacity(scene.entities.len());
     let mut node_to_entity = HashMap::new();
@@ -345,6 +347,7 @@ pub fn spawn_gltf_world(store: &mut SmartStore, model: &Model) -> GltfSpawn {
         crate::insert_flat_pose(store, entity, &desc.transform);
         store.insert(entity, desc.mesh.clone());
         store.insert(entity, desc.material.clone());
+        insert_morph_lanes(store, entity, &primitive.mesh);
         node_to_entity.entry(primitive.node).or_insert(entity);
         entities.push(entity);
     }
@@ -353,6 +356,30 @@ pub fn spawn_gltf_world(store: &mut SmartStore, model: &Model) -> GltfSpawn {
         node_to_entity,
         scene_root: None,
     }
+}
+
+/// Publishes an imported primitive's morph targets and default weights.
+///
+/// The targets are the same per-vertex deltas a skinned mesh keeps on its
+/// `SkinnedMesh` lane; the cold [`MorphTargets`] component makes them available
+/// to the render extraction for an **unskinned** mesh too, so a static
+/// `AnimatedMorphCube` morphs through the same compute pre-pass. Weights start
+/// at glTF `mesh.weights` (default `0`) and are overwritten each frame by the
+/// morph sampler.
+///
+/// Registered lanes are created on first insert; calling this for a model
+/// without morph targets inserts nothing.
+fn insert_morph_lanes(store: &mut SmartStore, entity: Entity, mesh: &LoadedMesh) {
+    if mesh.morph_targets.is_empty() {
+        return;
+    }
+    let targets: Vec<MorphTarget> = mesh
+        .morph_targets
+        .iter()
+        .map(morph_target_from_loaded)
+        .collect();
+    store.insert_cold(entity, MorphTargets::new(targets));
+    store.insert(entity, MorphWeights::new(mesh.morph_weights.clone()));
 }
 
 /// Sets `playing` on the entity's player (skeletal first, then
@@ -1270,8 +1297,9 @@ pub fn wire_loaded_animation(
         let Some(skinned) = skinned_mesh_from_loaded(root, &primitive.mesh) else {
             continue;
         };
-        // Default morph weights (`mesh.weights`, glTF default 0); the
-        // morph sampler / caller overwrites `MorphWeights`.
+        // Default morph weights (`mesh.weights`, glTF default 0); the morph
+        // sampler / caller overwrites `MorphWeights`. The targets also ride
+        // the skinned lane, so the render pre-pass reads them from there.
         if !primitive.mesh.morph_targets.is_empty() {
             store.insert(
                 *entity,

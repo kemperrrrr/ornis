@@ -60,6 +60,9 @@ use self::materials::deduped_material_index;
 use self::skinning::bind_pose_entry;
 use self::skinning::gpu_joint_palette;
 use self::skinning::skinned_entry;
+use self::skinning::skinned_morph_stage;
+use self::skinning::stage_morphs;
+use self::skinning::static_morph_targets;
 
 /// Indices per triangle (flat soup alignment).
 const TRIANGLE_VERTS: usize = 3;
@@ -465,6 +468,14 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                     (vertices, indices, MeshPose::Skinned)
                 }
             };
+            // Morphs run as a compute pre-pass over the **bind pose**, so only
+            // an entry whose rows are still un-morphed carries a record. The
+            // CPU-blended skin path already had the morphs applied by
+            // `skel_skin_cpu` (the skin system reads the same lane), and
+            // morphing those world-space rows again would double the delta.
+            let morph_targets = skin.morph_targets.clone();
+            let morph_stage =
+                skinned_morph_stage(store, entity, &morph_targets, skinning, vertices.len());
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices,
@@ -478,6 +489,8 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                 skinning,
                 joint_palette,
                 pose,
+                morph_targets,
+                morph_stage,
             });
             continue;
         }
@@ -527,6 +540,11 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                 normal_matrix: model.inverse().transpose(),
                 material_index,
             };
+            let (morph_targets, morph_stage) = {
+                let targets = static_morph_targets(store, entity);
+                let stage = stage_morphs(store, entity, &targets, vertices.len());
+                (targets, stage)
+            };
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices,
@@ -538,6 +556,8 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                 skinning: SkinningMode::Cpu,
                 joint_palette: None,
                 pose: MeshPose::Skinned,
+                morph_targets,
+                morph_stage,
             });
             continue;
         }

@@ -130,8 +130,8 @@ pub use skinning::{
 
 mod morph;
 pub use morph::{
-    MAX_ACTIVE_MORPHS, MorphOutput, MorphSampleSystem, MorphTarget, MorphWeights, apply_morphs,
-    apply_morphs_full, blend_morph_weights, run_morph_sample, sample_morph_weights,
+    MAX_ACTIVE_MORPHS, MorphOutput, MorphSampleSystem, MorphTarget, MorphTargets, MorphWeights,
+    apply_morphs, apply_morphs_full, blend_morph_weights, run_morph_sample, sample_morph_weights,
     select_active_morphs,
 };
 

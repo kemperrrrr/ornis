@@ -26,6 +26,7 @@ members = [
     "crates/gpu-aa-taa",
     "crates/gpu-gbuffer",
     "crates/gpu-skinning",
+    "crates/gpu-morph",
     "crates/gpu-openpbr",
     "crates/gpu-cluster",
     "crates/gpu-gtao",

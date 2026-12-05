@@ -322,9 +322,11 @@ writes_lane: JointPose`. Уровни: после `anim_sample` (разные л
      сделаны (п. 7); размороженный остаток идёт по §8 (порядок: события →
      IK → ретаргет → root motion, гейт B закрыт). Ретаргет играет деревья;
      root motion собирает кроссфейд, листья и слои (§8.3–§8.4). **Морфы (#153)
-     реализованы** (`MorphWeights`, `MorphTarget`, `apply_morphs`,
-     `weights`-канал, `MorphSampleSystem`, GPU compute-prepass, морфы до
-     скиннинга, top-N=8) — отдельным issue, в кампанию не входят.
+     реализованы** (`MorphWeights`, `MorphTarget`, `MorphTargets` (cold),
+     `apply_morphs`, `weights`-канал, `MorphSampleSystem`, GPU
+     compute-prepass `ornis-gpu-morph` — без рукописного WGSL, морфы до
+     скиннинга, top-N=8, один морф-буфер на цвет и тень) — отдельным issue,
+     в кампанию не входят.
   5. **Перф-бэклог горячего пути. ✅ Сделано (2026-10-21) + перф-аудит
      (2026-10-28).** Битовая маска `FrozenBits` (O(1) skip-тест) вместо
      линейного `frozen.contains`; пер-кадровые буферы путей переиспользуются

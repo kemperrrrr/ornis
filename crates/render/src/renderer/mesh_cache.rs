@@ -16,6 +16,7 @@
 //! rewrites the same buffers (the once-per-frame contract of the caller).
 
 use crate::mesh::Mesh;
+use crate::morph::MorphDraw;
 use ornis_core::Entity;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -32,11 +33,16 @@ pub(crate) struct CustomMeshBufferStats {
     pub(crate) cached_entities: usize,
 }
 
-/// Which buffer of the pair a [`Slot`] is (label + usage).
+/// Which buffer of a [`Slot`] is (label + usage).
 #[derive(Clone, Copy)]
 enum SlotKind {
     Vertex,
     Index,
+    /// The staged morph record words (`STORAGE`).
+    MorphRecord,
+    /// Morphed rows written by the morph compute pre-pass: `VERTEX` for the
+    /// draw, `STORAGE` for the compute write.
+    MorphedVertex,
 }
 
 impl SlotKind {
@@ -44,13 +50,19 @@ impl SlotKind {
         match self {
             Self::Vertex => "custom_mesh_vb",
             Self::Index => "custom_mesh_ib",
+            Self::MorphRecord => "custom_mesh_morph_record",
+            Self::MorphedVertex => "custom_mesh_morphed_vb",
         }
     }
 
     fn usage(self) -> wgpu::BufferUsages {
         match self {
-            Self::Vertex => wgpu::BufferUsages::VERTEX,
+            // `STORAGE` on the base rows too: the morph pre-pass reads them
+            // (see `crate::morph`). Classic draws still bind them as `VERTEX`.
+            Self::Vertex => wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
             Self::Index => wgpu::BufferUsages::INDEX,
+            Self::MorphRecord => wgpu::BufferUsages::STORAGE,
+            Self::MorphedVertex => wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         }
     }
 }
@@ -82,6 +94,27 @@ impl Slot {
             }),
             capacity: data.len() as u64,
             bytes: data.to_vec(),
+        }
+    }
+
+    /// Creates an empty buffer of `size` bytes (contents are GPU-written).
+    fn create_with_size(
+        device: &wgpu::Device,
+        kind: SlotKind,
+        size: u64,
+        counters: &mut Counters,
+    ) -> Self {
+        counters.allocations += 1;
+        Self {
+            kind,
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(kind.label()),
+                size: size.max(4),
+                usage: kind.usage() | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            capacity: size.max(4),
+            bytes: Vec::new(),
         }
     }
 
@@ -143,7 +176,46 @@ impl SlotAction {
 struct CachedMesh {
     vertex: Slot,
     index: Slot,
+    /// Morph pre-pass buffers, present only for entries with active morphs.
+    morph: Option<MorphSlot>,
     seen_frame: u64,
+}
+
+/// One entry's staged buffers: the mesh to draw plus the optional pre-pass.
+pub(crate) struct StagedEntry {
+    /// Buffers the draw binds (the morphed slot when `morph` is set).
+    pub(crate) mesh: Mesh,
+    /// Morph pre-pass of this entry, recorded once per frame before any pass
+    /// reads [`StagedEntry::mesh`].
+    pub(crate) morph: Option<MorphDraw>,
+}
+
+/// Row geometry of one pre-pass dispatch: how many rows, how wide.
+///
+/// Grouped so the staging call keeps its argument count: the vertex count comes
+/// from the rows being staged, the width from the row layout they were built
+/// with.
+#[derive(Clone, Copy)]
+struct MorphLayout {
+    /// Rows to morph (the dispatch size).
+    vertex_count: u32,
+    /// Row width in words ([`crate::morph::VERTEX_WORDS`] or
+    /// [`crate::morph::SKINNED_VERTEX_WORDS`]).
+    words: u32,
+}
+
+/// Buffers of one entity's morph pre-pass, cached across frames.
+struct MorphSlot {
+    /// The staged `morph` record words (`STORAGE`).
+    record: Slot,
+    /// The morphed output rows (`VERTEX|STORAGE`).
+    out: Slot,
+    /// The dispatch params (`UNIFORM`), rewritten every frame.
+    params: wgpu::Buffer,
+    /// Row count the output buffer was allocated for.
+    vertex_count: u32,
+    /// Row width in words.
+    words: u32,
 }
 
 /// Per-entity buffer cache; lives behind a lock on the renderer.
@@ -180,31 +252,62 @@ impl CustomMeshCache {
     /// classic rows otherwise. `None` when a GPU entry has no interleaved
     /// rows; `Some(Err)` when the rows fail the `upload_*` validation
     /// (nothing is cached then).
+    ///
+    /// The returned mesh is what the draw binds. For an entry with active
+    /// morphs the bind-pose rows are kept in the cache as the pre-pass input
+    /// and the mesh's `vertex_buffer` is the morphed output slot, which
+    /// [`Renderer3D::render_morph_prepass`] fills at record time (one pass per
+    /// frame, before the colour and depth passes read it). Entries without
+    /// active morphs keep the ordinary path untouched.
     pub(crate) fn stage_entry(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         entry: &crate::extraction::CustomMeshEntry,
         gpu_draw: bool,
-    ) -> Option<Result<Mesh, crate::mesh_upload::UploadError>> {
+        morph: Option<&crate::morph::StagedMorph>,
+    ) -> Option<Result<StagedEntry, crate::mesh_upload::UploadError>> {
         let indices = &entry.indices;
         if !gpu_draw {
             return Some(
-                super::meshes::validate_rows(entry.vertices.len(), indices)
-                    .map(|()| self.stage(device, queue, entry.entity, &entry.vertices, indices)),
+                super::meshes::validate_rows(entry.vertices.len(), indices).map(|()| {
+                    self.stage(
+                        device,
+                        queue,
+                        entry.entity,
+                        &entry.vertices,
+                        indices,
+                        morph,
+                        crate::morph::VERTEX_WORDS,
+                    )
+                }),
             );
         }
         let rows = entry.skinned_gpu_vertices()?;
-        Some(
-            super::meshes::validate_rows(rows.len(), indices)
-                .map(|()| self.stage(device, queue, entry.entity, &rows, indices)),
-        )
+        Some(super::meshes::validate_rows(rows.len(), indices).map(|()| {
+            self.stage(
+                device,
+                queue,
+                entry.entity,
+                &rows,
+                indices,
+                morph,
+                crate::morph::SKINNED_VERTEX_WORDS,
+            )
+        }))
     }
 
-    /// Returns a [`Mesh`] over `entity`'s cached buffers holding `rows` /
-    /// `indices` (already validated by the caller). A second request for
-    /// the same entity within one frame gets fresh, uncached buffers so it
-    /// cannot overwrite the first one before submit.
+    /// Returns an entry's cached buffers holding `rows` / `indices` (already
+    /// validated by the caller). A second request for the same entity within
+    /// one frame gets fresh, uncached buffers so it cannot overwrite the first
+    /// one before submit.
+    ///
+    /// `morph` is the entry's staged record and `words` its row width. With a
+    /// record, the returned [`StagedEntry::morph`] carries the pre-pass
+    /// buffers and [`StagedEntry::mesh`] binds the morphed output slot, which
+    /// the pre-pass fills at record time; without one the mesh binds the base
+    /// rows and nothing extra is allocated.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage<T: bytemuck::Pod>(
         &mut self,
         device: &wgpu::Device,
@@ -212,9 +315,12 @@ impl CustomMeshCache {
         entity: Entity,
         rows: &[T],
         indices: &[u32],
-    ) -> Mesh {
+        morph: Option<&crate::morph::StagedMorph>,
+        words: u32,
+    ) -> StagedEntry {
         let vertices: &[u8] = bytemuck::cast_slice(rows);
         let index_bytes: &[u8] = bytemuck::cast_slice(indices);
+        let vertex_count = rows.len() as u32;
         let frame = self.frame;
         let counters = &mut self.counters;
         let cached = match self.meshes.get_mut(&entity) {
@@ -223,29 +329,138 @@ impl CustomMeshCache {
                 m.seen_frame = frame;
                 m.vertex.update(device, queue, vertices, counters);
                 m.index.update(device, queue, index_bytes, counters);
-                Some(&*m)
+                Some(&mut *m)
             }
             None => {
                 let m = CachedMesh {
                     vertex: Slot::create(device, SlotKind::Vertex, vertices, counters),
                     index: Slot::create(device, SlotKind::Index, index_bytes, counters),
+                    morph: None,
                     seen_frame: frame,
                 };
-                Some(&*self.meshes.entry(entity).or_insert(m))
+                Some(self.meshes.entry(entity).or_insert(m))
             }
         };
-        let (vertex_buffer, index_buffer) = match cached {
-            Some(m) => (m.vertex.buffer.clone(), m.index.buffer.clone()),
+        let (base_buffer, index_buffer, mesh_slot) = match cached {
+            Some(m) => (m.vertex.buffer.clone(), m.index.buffer.clone(), Some(m)),
             None => (
                 Slot::create(device, SlotKind::Vertex, vertices, counters).buffer,
                 Slot::create(device, SlotKind::Index, index_bytes, counters).buffer,
+                None,
             ),
         };
-        Mesh {
-            vertex_buffer,
-            index_buffer,
-            num_indices: indices.len() as u32,
-            vertex_count: rows.len() as u32,
+        let morph_draw = match (morph, mesh_slot) {
+            (Some(record), Some(mesh)) => {
+                if mesh.morph.is_none() {
+                    mesh.morph = Some(MorphSlot::create(
+                        device,
+                        bytemuck::cast_slice(&record.words),
+                        MorphLayout {
+                            vertex_count,
+                            words,
+                        },
+                        counters,
+                    ));
+                }
+                mesh.morph.as_mut().map(|slot| {
+                    slot.prepare(
+                        device,
+                        queue,
+                        record,
+                        MorphLayout {
+                            vertex_count,
+                            words,
+                        },
+                        &base_buffer,
+                        counters,
+                    )
+                })
+            }
+            _ => None,
+        };
+        let vertex_buffer = match &morph_draw {
+            Some(draw) => draw.out.clone(),
+            None => base_buffer,
+        };
+        StagedEntry {
+            mesh: Mesh {
+                vertex_buffer,
+                index_buffer,
+                num_indices: indices.len() as u32,
+                vertex_count,
+            },
+            morph: morph_draw,
+        }
+    }
+}
+
+impl MorphSlot {
+    /// Creates the record, params and output buffers of one morphing entry.
+    fn create(
+        device: &wgpu::Device,
+        record_bytes: &[u8],
+        layout: MorphLayout,
+        counters: &mut Counters,
+    ) -> Self {
+        Self {
+            record: Slot::create(device, SlotKind::MorphRecord, record_bytes, counters),
+            out: Slot::create_with_size(
+                device,
+                SlotKind::MorphedVertex,
+                (layout.vertex_count as u64) * (layout.words as u64) * 4,
+                counters,
+            ),
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("custom_mesh_morph_params"),
+                size: std::mem::size_of::<crate::morph::MorphParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            vertex_count: layout.vertex_count,
+            words: layout.words,
+        }
+    }
+
+    /// Uploads the record and params, resizing the output rows when needed.
+    ///
+    /// Every morphing entry owns its output slot, so the pre-pass needs no
+    /// per-instance offsets and one entity's weights can never land on
+    /// another's rows.
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        record: &crate::morph::StagedMorph,
+        layout: MorphLayout,
+        base: &wgpu::Buffer,
+        counters: &mut Counters,
+    ) -> MorphDraw {
+        let record_bytes: &[u8] = bytemuck::cast_slice(&record.words);
+        self.record.update(device, queue, record_bytes, counters);
+        let output_bytes = (layout.vertex_count as u64) * (layout.words as u64) * 4;
+        if self.vertex_count != layout.vertex_count || self.words != layout.words {
+            self.out = Slot::create_with_size(
+                device,
+                SlotKind::MorphedVertex,
+                output_bytes.max(4),
+                counters,
+            );
+            self.vertex_count = layout.vertex_count;
+            self.words = layout.words;
+        }
+        let params = crate::morph::MorphParams {
+            vertex_count: layout.vertex_count,
+            rec: record.offset,
+            words_per_vertex: layout.words,
+            _pad: 0,
+        };
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        MorphDraw {
+            base: base.clone(),
+            record: self.record.buffer.clone(),
+            params: self.params.clone(),
+            out: self.out.buffer.clone(),
+            vertex_count: layout.vertex_count,
         }
     }
 }
@@ -269,7 +484,19 @@ mod tests {
         cache.begin_frame();
         let staged = meshes
             .iter()
-            .map(|(entity, bytes)| cache.stage(device, queue, *entity, bytes, &TRI))
+            .map(|(entity, bytes)| {
+                cache
+                    .stage(
+                        device,
+                        queue,
+                        *entity,
+                        bytes,
+                        &TRI,
+                        None,
+                        crate::morph::VERTEX_WORDS,
+                    )
+                    .mesh
+            })
             .collect();
         cache.end_frame();
         queue.submit([]);

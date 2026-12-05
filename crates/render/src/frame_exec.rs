@@ -1397,6 +1397,20 @@ impl RenderFrame3D {
         // declaration generation), so frames share it without cloning.
         let layout = executor.ensure_layout(systems);
         executor.set_external_view(ids.target, target.clone());
+        // Morph targets: the compute pre-pass must land before every pass that
+        // reads custom geometry (shadow, g-buffer, forward), so it is recorded
+        // ahead of the pass encoders — on their own command buffer in the
+        // parallel path, which submits per-pass buffers itself.
+        if *parallel_recording {
+            let mut morph_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("morph pre-pass"),
+                });
+            renderer.render_morph_prepass(device, &mut morph_encoder, customs);
+            queue.submit(Some(morph_encoder.finish()));
+        } else {
+            renderer.render_morph_prepass(device, encoder, customs);
+        }
         let dispatch = PassDispatch {
             systems,
             device,
@@ -1520,6 +1534,24 @@ impl RenderFrame3D {
         } = self;
         let (layout, order) = Self::projected_order(executor, systems)?;
         executor.set_external_view(ids.target, context.target.clone());
+        // Morph targets: the compute pre-pass is recorded ahead of the per-pass
+        // encoders (they land in `FrameCommandBuffers`, drained in push order),
+        // so shadow, g-buffer and forward all read the morphed rows.
+        let mut morph_encoder =
+            context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("morph pre-pass"),
+                });
+        context
+            .renderer
+            .render_morph_prepass(context.device, &mut morph_encoder, context.customs);
+        context
+            .buffers
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(morph_encoder.finish());
         let dispatch = PassDispatch {
             systems,
             device: context.device,
