@@ -35,12 +35,13 @@ fn base_vertices() -> Vec<Vertex> {
         normal: [0.0, 0.0, 1.0],
         uv: [0.25, 0.75],
         tangent: [1.0, 0.0, 0.0],
+        handedness: [1.0, 0.0],
     })
     .collect()
 }
 
-/// `SkinnedVertex` rows as `u32` words (pos, normal, uv, tangent, joints,
-/// weights), the layout `vs_main_skinned` reads.
+/// `SkinnedVertex` rows as `u32` words (pos, normal, uv, tangent, handedness,
+/// joints, weights), the layout `vs_main_skinned` reads.
 fn base_skinned_words() -> Vec<u32> {
     let mut words = Vec::new();
     for (index, vertex) in base_vertices().iter().enumerate() {
@@ -48,6 +49,7 @@ fn base_skinned_words() -> Vec<u32> {
         words.extend(vertex.normal.map(f32::to_bits));
         words.extend(vertex.uv.map(f32::to_bits));
         words.extend(vertex.tangent.map(f32::to_bits));
+        words.extend(vertex.handedness.map(f32::to_bits));
         words.extend([index as u32, 0, 0, 0]);
         words.extend([1.0f32, 0.0, 0.0, 0.0].map(f32::to_bits));
     }
@@ -253,10 +255,13 @@ fn gpu_skinned_rows_keep_joints_and_influence_weights() {
         let row = index * stride;
         let word = |offset: usize| f32::from_bits(out[row + offset]);
         // Position takes the delta; joints and influence weights are copied.
+        // The skinned row is position3 + normal3 + uv2 + tangent3 + handedness2
+        // + joints4 + weights4, so the joints start at word 13 and the
+        // influence weights at word 17.
         assert!((word(2) - 0.5).abs() < 1e-5, "morphed z");
-        assert_eq!(out[row + 11] as usize, index, "joint index preserved");
-        assert_eq!(word(15), 1.0, "influence weight preserved");
-        assert_eq!(word(16), 0.0, "influence weight preserved");
+        assert_eq!(out[row + 13] as usize, index, "joint index preserved");
+        assert_eq!(word(17), 1.0, "influence weight preserved");
+        assert_eq!(word(18), 0.0, "influence weight preserved");
         assert_eq!(
             &out[row + 11..row + stride],
             &base_words[row + 11..row + stride],
