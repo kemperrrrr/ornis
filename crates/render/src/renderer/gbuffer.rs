@@ -880,3 +880,247 @@ impl Renderer3D {
         }
     }
 }
+
+/// On-demand g-buffer that samples one material's textures.
+///
+/// Five role textures per draw, under the WebGPU floor of 16 sampled
+/// textures per stage. The untextured pipeline is a different object and
+/// is not rebuilt.
+pub struct TexturedGbufferPass {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    fallback_color: crate::textures::GpuTexture,
+    fallback_data: crate::textures::GpuTexture,
+    sampler: wgpu::Sampler,
+}
+
+impl Renderer3D {
+    /// Build the textured g-buffer pipeline and its white fallbacks.
+    ///
+    /// A second call is a no-op. Unbound roles sample the white fallback;
+    /// an unbound normal is shaded at scale `0` (exact geometric normal).
+    pub fn ensure_textured_gbuffer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.textured_gbuffer.is_some() {
+            return;
+        }
+        let Ok(white) = crate::textures::CpuImage::from_rgba8(1, 1, vec![255; 4]) else {
+            return;
+        };
+        let Ok(fallback_color) =
+            crate::textures::upload_texture(device, queue, &white, crate::TextureRole::BaseColor)
+        else {
+            return;
+        };
+        let Ok(fallback_data) = crate::textures::upload_texture(
+            device,
+            queue,
+            &white,
+            crate::TextureRole::MetallicRoughness,
+        ) else {
+            return;
+        };
+        let sampler = device.create_sampler(&crate::textures::sampler_descriptor_for_role(
+            crate::TextureRole::BaseColor,
+            self.material_anisotropy,
+        ));
+        let mut resources = Vec::new();
+        resources.extend_from_slice(&shaders::gbuffer_generated::GBUFFER_RESOURCES[..2]);
+        resources.extend_from_slice(&shaders::gbuffer_generated::TEXTURED_GBUFFER_RESOURCES);
+        let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = resources
+            .iter()
+            .map(|resource| shaders::bgl_entry(resource, false))
+            .collect();
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("textured gbuffer layout"),
+            entries: &bgl_entries,
+        });
+        let vs_module = gbuffer_shader_module(
+            device,
+            "textured gbuffer vertex",
+            shaders::gbuffer_generated::wgsl_vertex_source(),
+        );
+        let fs_module = gbuffer_shader_module(
+            device,
+            "textured gbuffer fragment",
+            shaders::gbuffer_generated::wgsl_source(),
+        );
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("textured gbuffer pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let targets = [
+            gbuffer_float_target(wgpu::TextureFormat::Rgba8Unorm),
+            gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+            gbuffer_integer_target(wgpu::TextureFormat::R16Uint),
+            gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+            gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
+            None,
+            None,
+            gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("textured gbuffer pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &vs_module,
+                entry_point: Some(shaders::gbuffer_generated::VS_ENTRY),
+                buffers: &[Some(crate::mesh::Vertex::desc())],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &fs_module,
+                entry_point: Some(shaders::gbuffer_generated::TEXTURED_FS_ENTRY),
+                targets: &targets,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: self.sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+        self.textured_gbuffer = Some(TexturedGbufferPass {
+            pipeline,
+            bind_group_layout,
+            fallback_color,
+            fallback_data,
+            sampler,
+        });
+    }
+
+    /// Draw `mesh` into the g-buffer, sampling `textures`.
+    ///
+    /// `occlusion` receives `(factor, emissive.rgb)`. Pass its view as the
+    /// lighting pass's AO texture to darken ambient and IBL only; multiply
+    /// it with screen-space AO ([`crate::normal_map::combine_occlusion`])
+    /// when both are active. Requires
+    /// [`ensure_textured_gbuffer`](Self::ensure_textured_gbuffer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_gbuffer_textured(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        g: &GbufferTargets<'_>,
+        occlusion: &wgpu::TextureView,
+        mesh: &Mesh,
+        instance_count: u32,
+        textures: &crate::textures::MaterialTextureSet,
+        cache: &crate::textures::TextureCache,
+    ) {
+        let Some(pass) = self.textured_gbuffer.as_ref() else {
+            return;
+        };
+        let material = read_lock(&self.material_buffer);
+        let per_object = read_lock(&self.per_object_buffer);
+        let view = |role| {
+            Self::material_view(
+                textures,
+                cache,
+                &pass.fallback_color.view,
+                &pass.fallback_data.view,
+                role,
+            )
+        };
+        let base_view = view(crate::TextureRole::BaseColor);
+        let mr_view = view(crate::TextureRole::MetallicRoughness);
+        let emissive_view = view(crate::TextureRole::Emissive);
+        let normal_view = view(crate::TextureRole::Normal);
+        let occlusion_view = view(crate::TextureRole::Occlusion);
+        let scale = if textures.normal.is_some() {
+            textures.normal_scale
+        } else {
+            0.0
+        };
+        let strength = if textures.occlusion.is_some() {
+            textures.occlusion_strength
+        } else {
+            0.0
+        };
+        let map_factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gbuffer map factors"),
+            contents: bytemuck::bytes_of(&[scale, strength, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut resources = Vec::new();
+        resources.extend_from_slice(&shaders::gbuffer_generated::GBUFFER_RESOURCES[..2]);
+        resources.extend_from_slice(&shaders::gbuffer_generated::TEXTURED_GBUFFER_RESOURCES);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("textured gbuffer bind group"),
+            layout: &pass.bind_group_layout,
+            entries: &shaders::bind_group_entries(&resources, |resource| match resource.name {
+                "camera" => Some(self.camera_buffer.as_entire_binding()),
+                "per_objects" => Some(per_object.as_entire_binding()),
+                "materials" => Some(material.as_entire_binding()),
+                "base_color_tex" => Some(wgpu::BindingResource::TextureView(base_view)),
+                "metallic_roughness_tex" => Some(wgpu::BindingResource::TextureView(mr_view)),
+                "emissive_tex" => Some(wgpu::BindingResource::TextureView(emissive_view)),
+                "normal_tex" => Some(wgpu::BindingResource::TextureView(normal_view)),
+                "occlusion_tex" => Some(wgpu::BindingResource::TextureView(occlusion_view)),
+                "material_sampler" => Some(wgpu::BindingResource::Sampler(&pass.sampler)),
+                "map_factors" => Some(map_factors.as_entire_binding()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        });
+        let attachment = |view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+        let color_attachments = [
+            attachment(g.albedo),
+            attachment(g.normal),
+            attachment(g.material_id),
+            attachment(g.world_position),
+            attachment(g.material_params),
+            None,
+            None,
+            attachment(occlusion),
+        ];
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("textured gbuffer pass"),
+            color_attachments: &color_attachments,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: g.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(&pass.pipeline);
+        rpass.set_bind_group(0, &bind_group, &[]);
+        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
+    }
+}

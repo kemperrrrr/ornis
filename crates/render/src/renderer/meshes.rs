@@ -885,6 +885,7 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
             joints: [0, 0, 0, 0],
             weights: [1.0, 0.0, 0.0, 0.0],
         };
@@ -977,6 +978,7 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
             joints: [0, 0, 0, 0],
             weights: [1.0, 0.0, 0.0, 0.0],
         };

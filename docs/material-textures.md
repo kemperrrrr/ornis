@@ -80,14 +80,22 @@ deferred GPU transcoding still return an upload error.
 must agree with the image signature, and KTX2 is rejected in a core-only
 texture. PNG/JPEG imports retain dimensions above 8192 (CPU asset users may
 need them); the render upload API, not the importer, enforces GPU size limits.
-The four imported material slots use the same texture-indexed source resolver.
+The imported material slots use the same texture-indexed source resolver.
+`occlusionTexture` is the fifth slot (`TextureRole::Occlusion`, linear, red
+channel). `normalTexture.scale` and `occlusionTexture.strength` travel with
+the material (`LoadedMaterial::normal_scale` / `occlusion_strength`).
 
-The normal image is retained and can be uploaded under `TextureRole::Normal`.
-This work does not add tangent-space normal shading to the renderer, change
-UV-set/sampler import, or change the editor's existing scalar-only
-`scene_from_model` conversion. Callers using the material-texture API receive
-the new mip/compression behavior; the editor scene conversion still discards
-texture bindings and mesh UVs as before.
+Tangent-space shading is on the textured forward pass and the textured
+g-buffer (`ensure_textured_forward` / `ensure_textured_gbuffer`). An unbound
+normal is shaded at scale `0`, so a white fallback stays the geometric
+normal and untextured frames stay on the previous pipeline. Occlusion is
+`mix(1, texel.r, strength)` and multiplies ambient and IBL only. Screen-space
+AO (SSAO/GTAO) is a different scale; the two combine by a product
+(`normal_map::combine_occlusion`), not `min`, so authored creases survive
+where the screen-space term is already dark. One draw binds one material's
+five role textures, under WebGPU's floor of 16 sampled textures per stage.
+The editor's scalar `scene_from_model` conversion still discards texture
+bindings and mesh UVs.
 
 ## Tests and memory accounting
 

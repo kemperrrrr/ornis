@@ -38,6 +38,8 @@ pub enum TextureRole {
     Emissive,
     /// Tangent-space normal map (linear, renormalized when downsampling).
     Normal,
+    /// `occlusionTexture`: red channel is the occlusion factor (linear).
+    Occlusion,
 }
 
 /// CPU-side texture image: always RGBA8, row-major, top row first.

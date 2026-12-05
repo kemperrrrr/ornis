@@ -41,6 +41,12 @@ pub const IRRADIANCE_BINDING: u32 = 8;
 pub const BRDF_LUT_BINDING: u32 = 9;
 /// Binding of the sampler every material texture shares (textured entry).
 pub const MATERIAL_SAMPLER_BINDING: u32 = 19;
+/// Binding of the tangent-space normal map (textured entry).
+pub const NORMAL_TEX_BINDING: u32 = 20;
+/// Binding of the occlusion map (textured entry).
+pub const OCCLUSION_TEX_BINDING: u32 = 21;
+/// Binding of `normalScale` / occlusion strength (textured entry).
+pub const MAP_FACTORS_BINDING: u32 = 22;
 /// Binding of the IBL sampler.
 pub const IBL_SAMPLER_BINDING: u32 = 10;
 /// Binding of the cascaded-shadow-map atlas.
@@ -320,6 +326,14 @@ pub struct ClusterParams;
 impl GpuStruct for ClusterParams {
     const ID: u32 = 5;
     const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32, TYPE_TAG_U32, TYPE_TAG_U32, TYPE_TAG_U32];
+}
+
+/// Textured-entry factors: `x` is `normalScale`, `y` is occlusion strength.
+pub struct MapFactors;
+
+impl GpuStruct for MapFactors {
+    const ID: u32 = 6;
+    const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_VEC4];
 }
 
 /// One float word of the material record.

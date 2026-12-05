@@ -190,6 +190,12 @@ struct Inputs {
     emissive_tex: wgpu::TextureView,
     /// Group 0 binding 19: the one sampler all three roles share.
     material_sampler: wgpu::Sampler,
+    /// Group 0 binding 20: normal map. White plus scale 0 is a flat normal.
+    normal_tex: wgpu::TextureView,
+    /// Group 0 binding 21: occlusion map.
+    occlusion_tex: wgpu::TextureView,
+    /// Group 0 binding 22: `normalScale` and occlusion strength, both zero.
+    map_factors: wgpu::Buffer,
     /// Positions, normals, uvs and tangents of one triangle.
     vertices: wgpu::Buffer,
 }
@@ -254,11 +260,14 @@ impl Inputs {
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             }),
+            normal_tex: solid_rgba16(device, queue, "pbr normal", [1.0, 1.0, 1.0, 1.0], 4),
+            occlusion_tex: solid_rgba16(device, queue, "pbr occlusion", [1.0, 1.0, 1.0, 1.0], 4),
+            map_factors: storage(device, queue, "pbr map factors", &[0u8; 16]),
         }
     }
 
     /// The bind group entries, in binding order.
-    fn entries(&self, textured: bool) -> Vec<wgpu::BindGroupEntry<'_>> {
+    fn entries(&self, textured: bool, normal_maps: bool) -> Vec<wgpu::BindGroupEntry<'_>> {
         let mut entries = vec![
             self.camera.as_entire_binding_entry(0),
             self.objects.as_entire_binding_entry(1),
@@ -319,6 +328,19 @@ impl Inputs {
                     binding: 19,
                     resource: wgpu::BindingResource::Sampler(&self.material_sampler),
                 },
+            ]);
+        }
+        if normal_maps {
+            entries.extend([
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: wgpu::BindingResource::TextureView(&self.normal_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 21,
+                    resource: wgpu::BindingResource::TextureView(&self.occlusion_tex),
+                },
+                self.map_factors.as_entire_binding_entry(22),
             ]);
         }
         entries
@@ -472,6 +494,8 @@ struct Vertex {
     uv: [f32; 2],
     /// Object-space tangent.
     tangent: [f32; 3],
+    /// Bitangent sign in `x`.
+    handedness: [f32; 2],
 }
 
 /// A vertex of the front-facing triangle.
@@ -481,6 +505,7 @@ const fn vertex(position: [f32; 3], uv: [f32; 2]) -> Vertex {
         normal: [0.0, 0.0, 1.0],
         uv,
         tangent: [1.0, 0.0, 0.0],
+        handedness: [1.0, 0.0],
     }
 }
 
@@ -499,6 +524,7 @@ fn vertex_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
         bytes.extend_from_slice(bytemuck::bytes_of(&vertex.normal));
         bytes.extend_from_slice(bytemuck::bytes_of(&vertex.uv));
         bytes.extend_from_slice(bytemuck::bytes_of(&vertex.tangent));
+        bytes.extend_from_slice(bytemuck::bytes_of(&vertex.handedness));
     }
     storage(device, queue, "pbr vertices", &bytes)
 }
@@ -625,7 +651,7 @@ fn clear_depth(device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureV
 }
 
 /// Vertex attributes of the interleaved mesh.
-const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
+const ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x3,
         offset: 0,
@@ -645,6 +671,11 @@ const ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
         format: wgpu::VertexFormat::Float32x3,
         offset: 32,
         shader_location: 3,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 44,
+        shader_location: 6,
     },
 ];
 
@@ -673,7 +704,7 @@ fn render(
             module: &vs_module,
             entry_point: Some("vs_main"),
             buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: 44,
+                array_stride: 52,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &ATTRIBUTES,
             })],
@@ -703,7 +734,7 @@ fn render(
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pbr parity"),
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &inputs.entries(textured),
+        entries: &inputs.entries(textured, fragment.contains("binding(20)")),
     });
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("pbr parity target"),

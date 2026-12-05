@@ -54,6 +54,8 @@ pub(crate) const BASE_COLOR_WORD: u32 = 4;
 pub(crate) const SPECULAR_PARAMS_WORD: u32 = 8;
 /// Word of `OpenPBRMaterial::coat_params`.
 pub(crate) const COAT_PARAMS_WORD: u32 = 48;
+/// Word of `OpenPBRMaterial::emission_color`.
+pub(crate) const EMISSION_COLOR_WORD: u32 = 68;
 /// `base_params` lane of the metalness.
 pub(crate) const METALNESS_LANE: u32 = 2;
 /// `specular_params` lane of the roughness.
@@ -77,6 +79,8 @@ pub(crate) const WORLD_TANGENT: u32 = 3;
 pub(crate) const MATERIAL_INDEX: u32 = 4;
 /// Vertex varying location of the previous-frame world position.
 pub(crate) const PREVIOUS_WORLD_POSITION: u32 = 5;
+/// Vertex attribute and varying of the bitangent sign (`x`) .
+pub(crate) const HANDEDNESS: u32 = 6;
 
 /// G-buffer target of the albedo + opacity.
 pub(crate) const ALBEDO_TARGET: u32 = 0;
@@ -115,6 +119,10 @@ pub(crate) const PREVIOUS_DEPTH_INVALID: u32 = 65535;
 pub(crate) const ZERO_BITS: u32 = 0;
 /// One, as a homogeneous coordinate.
 pub(crate) const HOMOGENEOUS: f32 = 1.0;
+/// Fragment output of the occlusion factor (red) and emissive RGB.
+pub(crate) const OCCLUSION_TARGET: u32 = 7;
+/// `MapFactors` slot: one `vec4`, `x` = normal scale, `y` = occlusion strength.
+pub(crate) const MAP_FACTORS_FIELD: usize = 0;
 /// Zero, as a direction's homogeneous coordinate.
 pub(crate) const DIRECTION: f32 = 0.0;
 
@@ -125,6 +133,14 @@ pub(crate) const DIRECTION: f32 = 0.0;
 /// describe the whole host struct so the layout matches byte for byte
 /// (thirteen `vec4` slots).
 pub struct Camera;
+
+/// Textured g-buffer factors. `x` is `normalScale`, `y` is occlusion strength.
+pub struct MapFactors;
+
+impl GpuStruct for MapFactors {
+    const ID: u32 = 1;
+    const FIELD_TAGS: &'static [u8] = &[ornis_gpu_shader::TYPE_TAG_VEC4];
+}
 
 impl GpuStruct for Camera {
     const ID: u32 = 0;

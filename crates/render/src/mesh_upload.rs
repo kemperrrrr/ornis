@@ -95,12 +95,9 @@ pub type ConvertedSoup = (Vec<Vertex>, Vec<u32>);
 
 /// Convert [`ornis_mesh_editor::MeshData`] into GPU-ready vertices + indices.
 ///
-/// Positions, normals and uvs are copied verbatim; the tangent is an
-/// orthogonal fallback derived from the normal
-/// (`glam::Vec3::any_orthonormal_vector`): this is NOT a MikkTSpace tangent,
-/// so normal mapping on uploaded meshes is approximate (correct silhouette
-/// and lighting, slightly skewed tangent-space detail). Meshes needing
-/// exact normal-mapped detail should carry precomputed tangents instead.
+/// Positions, normals and uvs are copied verbatim. The tangent is the
+/// MikkTSpace bake ([`crate::normal_map::mikktspace_tangents`]): `xyz` is
+/// orthogonal to the normal and `handedness.x` is the bitangent sign.
 ///
 /// # Errors
 ///
@@ -109,16 +106,24 @@ pub fn to_vertices(
     data: &ornis_mesh_editor::MeshData,
 ) -> Result<(Vec<Vertex>, Vec<u32>), UploadError> {
     data.validate().map_err(UploadError::InvalidMesh)?;
+    let tangents = crate::normal_map::mikktspace_tangents(
+        &data.positions,
+        &data.normals,
+        &data.uvs,
+        &data.indices,
+    );
     let vertices = data
         .positions
         .iter()
         .zip(&data.normals)
         .zip(&data.uvs)
-        .map(|((&position, &normal), &uv)| Vertex {
+        .zip(&tangents)
+        .map(|(((&position, &normal), &uv), tangent)| Vertex {
             position,
             normal,
             uv,
-            tangent: fallback_tangent(normal),
+            tangent: [tangent[0], tangent[1], tangent[2]],
+            handedness: [tangent[3], 0.0],
         })
         .collect();
     Ok((vertices, data.indices.clone()))
@@ -193,8 +198,8 @@ pub fn custom_mesh_data(
 ///
 /// Per-soup budget: time is `O(V + T)` over `V` vertices and `T`
 /// triangles (one area-weighted normal pass, one box-projection UV pass,
-/// one tangent pass — no kernel, no allocation beyond the outputs);
-/// memory is 44 bytes per output [`Vertex`] plus 4 bytes per index, with
+/// one MikkTSpace tangent pass with two temporary accumulators);
+/// memory is 52 bytes per output [`Vertex`] plus 4 bytes per index, with
 /// ~32 bytes per vertex of transient [`ornis_mesh_editor::MeshData`]
 /// scratch (positions + normals + uvs) freed on return. Guidance: keep
 /// single soups well under the `u32` index space (validation rejects
@@ -398,13 +403,11 @@ fn apply_box_project_uvs(mesh: &mut ornis_mesh_editor::MeshData) {
     }
 }
 
-/// Any unit vector orthogonal to `normal` (tangent fallback, see [`to_vertices`]).
+/// Any unit vector orthogonal to `normal`.
 ///
-/// NOTE: this stays an orthogonal fallback, not MikkTSpace. A proper
-/// tangent-space bake (MikkTSpace) is future work — it needs a new
-/// dependency plus index-split vertices, far beyond this bridge — so
-/// normal mapping on uploaded meshes remains approximate (correct
-/// silhouette and lighting, slightly skewed tangent-space detail).
+/// Kept for the degenerate-normal unit test. Uploaded meshes take their
+/// tangents from [`crate::normal_map::mikktspace_tangents`].
+#[cfg(test)]
 fn fallback_tangent(normal: [f32; 3]) -> [f32; 3] {
     let n = glam::Vec3::from_array(normal);
     // Degenerate (zero-length) normals have no orthogonal direction;

@@ -10,25 +10,32 @@
 
 use crate::layout::{
     ALBEDO_TARGET, BASE_COLOR_WORD, BASE_PARAMS_WORD, BLUE_LANE, COAT_PARAMS_WORD, Camera,
-    DEPTH_ROUNDING_BIAS, DIRECTION, HOMOGENEOUS, MAT_PARAMS_TARGET, MATERIAL_ID_TARGET,
-    MATERIAL_INDEX, MATERIAL_STRIDE, METALNESS_LANE, MOTION_TARGET, MOTION_VALID_THRESHOLD,
-    NDC_TO_UV_HALF, NORMAL_TARGET, OPACITY_LANE, PREVIOUS_DEPTH_INVALID, PREVIOUS_DEPTH_MAX,
+    DEPTH_ROUNDING_BIAS, DIRECTION, EMISSION_COLOR_WORD, HANDEDNESS, HOMOGENEOUS,
+    MAP_FACTORS_FIELD, MAT_PARAMS_TARGET, MATERIAL_ID_TARGET, MATERIAL_INDEX, MATERIAL_STRIDE,
+    METALNESS_LANE, MOTION_TARGET, MOTION_VALID_THRESHOLD, MapFactors, NDC_TO_UV_HALF,
+    NORMAL_TARGET, OCCLUSION_TARGET, OPACITY_LANE, PREVIOUS_DEPTH_INVALID, PREVIOUS_DEPTH_MAX,
     PREVIOUS_DEPTH_TARGET, PREVIOUS_WORLD_POSITION, ROUGHNESS_LANE, SPECULAR_IOR_LANE,
-    SPECULAR_PARAMS_WORD, VEC3_LANES, VEC4_LANES, W_LANE, WORLD_NORMAL, WORLD_POS_TARGET,
-    WORLD_POSITION, X_LANE, Y_LANE, Z_LANE, previous_view_lane, view_lane,
+    SPECULAR_PARAMS_WORD, UV_LOCATION, VEC2_LANES, VEC3_LANES, VEC4_LANES, W_LANE, WORLD_NORMAL,
+    WORLD_POS_TARGET, WORLD_POSITION, WORLD_TANGENT, X_LANE, Y_LANE, Z_LANE, previous_view_lane,
+    view_lane,
 };
 use ornis_gpu_shader::ReadOnly;
+use ornis_gpu_shader::Sampler;
 use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::Texture2d;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::abs;
 use ornis_gpu_shader::clamp;
+use ornis_gpu_shader::cross_lane;
 use ornis_gpu_shader::fragment_input_lane;
 use ornis_gpu_shader::fragment_input_u32;
 use ornis_gpu_shader::fragment_store_2_at;
 use ornis_gpu_shader::fragment_store_at;
 use ornis_gpu_shader::fragment_store_u32_at;
 use ornis_gpu_shader::gpu_entry;
+use ornis_gpu_shader::normalize_lane;
 use ornis_gpu_shader::sign;
+use ornis_gpu_shader::sqrt;
 
 /// Lane `LANE` of the world-space position the vertex stage interpolated.
 #[inline(always)]
@@ -126,4 +133,106 @@ pub fn fs_main(
     fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, specular_ior, coat_weight);
     fragment_store_2_at::<{ MOTION_TARGET }>(motion_x, motion_y);
     fragment_store_u32_at::<{ PREVIOUS_DEPTH_TARGET }>(previous_depth);
+}
+
+/// Textured g-buffer: the same targets, with material maps folded in.
+///
+/// One draw binds one material's five role textures (base, metallic-roughness,
+/// emissive, normal, occlusion) plus one sampler. That stays under WebGPU's
+/// floor of 16 sampled textures per stage; further materials are further draws
+/// rather than a texture array, because array layers must share a size and
+/// glTF images do not. An unbound normal uses scale `0`, which decodes a white
+/// fallback to tangent-space `+Z` and leaves the geometric normal exact.
+///
+/// Location 7 is `(occlusion, emissive.rgb)`. The untextured entry does not
+/// write it, so the default pipeline stays the previous one. This entry does
+/// not write motion: temporal resolve keeps the untextured g-buffer.
+// qual:allow(complexity, max_function_lines=160) reason: "one fragment entry: five samples, the TBN fold and the g-buffer stores"
+// qual:allow(srp, max_parameters=9) reason: "one parameter per binding this entry declares"
+#[gpu_entry(fragment)]
+#[allow(clippy::too_many_arguments)]
+pub fn fs_main_textured(
+    #[gpu(storage_buffer, group = 0, binding = 2, read_only)] materials: Storage<f32>,
+    #[gpu(texture_2d, group = 0, binding = 3)] base_color_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 4)] metallic_roughness_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 5)] emissive_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 6)] normal_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 7)] occlusion_tex: Texture2d,
+    #[gpu(sampler, group = 0, binding = 8)] material_sampler: Sampler,
+    #[gpu(uniform, group = 0, binding = 9)] map_factors: Uniform<MapFactors>,
+) {
+    let material = fragment_input_u32::<{ MATERIAL_INDEX }>();
+    let base = material * MATERIAL_STRIDE;
+    let u = fragment_input_lane::<{ UV_LOCATION }, { VEC2_LANES }, 0>();
+    let v = fragment_input_lane::<{ UV_LOCATION }, { VEC2_LANES }, 1>();
+    let base_r = base_color_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
+    let base_g = base_color_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
+    let base_b = base_color_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
+    let roughness_map = metallic_roughness_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
+    let metallic_map = metallic_roughness_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
+    let emissive_r = emissive_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
+    let emissive_g = emissive_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
+    let emissive_b = emissive_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
+    let normal_x = normal_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
+    let normal_y = normal_tex.sample_auto_lane::<0, 8, 1>(material_sampler, u, v);
+    let normal_z = normal_tex.sample_auto_lane::<0, 8, 2>(material_sampler, u, v);
+    let occlusion_r = occlusion_tex.sample_auto_lane::<0, 8, 0>(material_sampler, u, v);
+    let scale = map_factors.vec4_lane::<MAP_FACTORS_FIELD, { X_LANE }>();
+    let strength = map_factors.vec4_lane::<MAP_FACTORS_FIELD, { Y_LANE }>();
+    let sx = (normal_x * 2.0 - 1.0) * scale;
+    let sy = (normal_y * 2.0 - 1.0) * scale;
+    let rest = 1.0 - sx * sx - sy * sy;
+    let sz = if normal_z <= DIRECTION {
+        sqrt(if rest > DIRECTION { rest } else { DIRECTION })
+    } else {
+        normal_z * 2.0 - 1.0
+    };
+    let ts_x = normalize_lane::<0>(sx, sy, sz);
+    let ts_y = normalize_lane::<1>(sx, sy, sz);
+    let ts_z = normalize_lane::<2>(sx, sy, sz);
+    let n_x = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 0>();
+    let n_y = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 1>();
+    let n_z = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 2>();
+    let t_x = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 0>();
+    let t_y = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 1>();
+    let t_z = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 2>();
+    let handed = fragment_input_lane::<{ HANDEDNESS }, { VEC2_LANES }, 0>();
+    let b_x = cross_lane::<0>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
+    let b_y = cross_lane::<1>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
+    let b_z = cross_lane::<2>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
+    let world_nx = t_x * ts_x + b_x * ts_y + n_x * ts_z;
+    let world_ny = t_y * ts_x + b_y * ts_y + n_y * ts_z;
+    let world_nz = t_z * ts_x + b_z * ts_y + n_z * ts_z;
+    let shade_x = normalize_lane::<0>(world_nx, world_ny, world_nz);
+    let shade_y = normalize_lane::<1>(world_nx, world_ny, world_nz);
+    let shade_z = normalize_lane::<2>(world_nx, world_ny, world_nz);
+    let normal_scale = HOMOGENEOUS / (abs(shade_x) + abs(shade_y) + abs(shade_z));
+    let octa_x = shade_x * normal_scale;
+    let octa_y = shade_y * normal_scale;
+    let mut encoded_x = octa_x;
+    let mut encoded_y = octa_y;
+    if shade_z < DIRECTION {
+        encoded_x = (HOMOGENEOUS - abs(octa_y)) * fold(octa_x);
+        encoded_y = (HOMOGENEOUS - abs(octa_x)) * fold(octa_y);
+    }
+    let albedo_r = materials.load(base + BASE_COLOR_WORD + X_LANE as u32) * base_r;
+    let albedo_g = materials.load(base + BASE_COLOR_WORD + Y_LANE as u32) * base_g;
+    let albedo_b = materials.load(base + BASE_COLOR_WORD + BLUE_LANE) * base_b;
+    let opacity = materials.load(base + BASE_COLOR_WORD + OPACITY_LANE);
+    let roughness = materials.load(base + SPECULAR_PARAMS_WORD + ROUGHNESS_LANE) * roughness_map;
+    let metalness = materials.load(base + BASE_PARAMS_WORD + METALNESS_LANE) * metallic_map;
+    let specular_ior = materials.load(base + SPECULAR_PARAMS_WORD + SPECULAR_IOR_LANE);
+    let coat_weight = materials.load(base + COAT_PARAMS_WORD + X_LANE as u32);
+    let emission_r = materials.load(base + EMISSION_COLOR_WORD) * emissive_r;
+    let emission_g = materials.load(base + EMISSION_COLOR_WORD + Y_LANE as u32) * emissive_g;
+    let emission_b = materials.load(base + EMISSION_COLOR_WORD + BLUE_LANE) * emissive_b;
+    let occlusion = HOMOGENEOUS + strength * (occlusion_r - HOMOGENEOUS);
+    let world_x = world_lane::<{ X_LANE as u32 }>();
+    let world_y = world_lane::<{ Y_LANE as u32 }>();
+    fragment_store_at::<{ ALBEDO_TARGET }>(albedo_r, albedo_g, albedo_b, opacity);
+    fragment_store_2_at::<{ NORMAL_TARGET }>(encoded_x, encoded_y);
+    fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(material);
+    fragment_store_2_at::<{ WORLD_POS_TARGET }>(world_x, world_y);
+    fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, specular_ior, coat_weight);
+    fragment_store_at::<{ OCCLUSION_TARGET }>(occlusion, emission_r, emission_g, emission_b);
 }

@@ -517,4 +517,33 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn occlusion_and_authored_tangent_round_trip() {
+        let rgba = vec![32, 0, 0, 255, 255, 0, 0, 255];
+        let mut fixture = triangle();
+        fixture.images.push(fixture_image(
+            2,
+            1,
+            rgba.clone(),
+            FixtureEncoding::Png,
+            FixtureImageStorage::DataUri,
+        ));
+        fixture.occlusion_texture = Some(0);
+        fixture.tangents = Some(vec![[0.0, 1.0, 0.0, -1.0]; 3]);
+        let scene = load_slice(&build_glb(&fixture)).expect("occlusion parses");
+        let material = &scene.primitives[0].material;
+        assert!((material.occlusion_strength - 0.5).abs() < 1e-6);
+        assert_eq!(
+            material
+                .texture(TextureRole::Occlusion)
+                .and_then(|image| image.rgba8())
+                .map(|image| image.pixels.clone()),
+            Some(rgba)
+        );
+        assert_eq!(
+            scene.primitives[0].mesh.tangents.as_deref(),
+            Some([[0.0, 1.0, 0.0, -1.0]; 3].as_slice())
+        );
+    }
 }

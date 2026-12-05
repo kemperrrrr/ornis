@@ -33,6 +33,9 @@
 //! | `baseColorTexture` | [`LoadedTextures::base_color_texture`] (RGBA8 or KTX2) | albedo bind at upload |
 //! | `metallicRoughnessTexture` | [`LoadedTextures::metallic_roughness_texture`] (RGBA8 or KTX2; G = roughness, B = metallic) | roughness/metallic bind at upload |
 //! | `emissiveTexture` | [`LoadedTextures::emissive_texture`] (RGBA8 or KTX2) | emission bind at upload |
+//! | `normalTexture` (+ `scale`) | [`LoadedTextures::normal_texture`], [`LoadedMaterial::normal_scale`] | tangent-space normal in the textured passes |
+//! | `occlusionTexture` (+ `strength`) | [`LoadedTextures::occlusion_texture`], [`LoadedMaterial::occlusion_strength`] | ambient/IBL only |
+//! | `TANGENT`, or a MikkTSpace bake when absent | [`LoadedMesh::tangents`] (`w` = bitangent sign) | vertex attribute, location 6 |
 //!
 //! # Skip rules (honest: skip + counter, never a stub mesh)
 //!
@@ -85,6 +88,7 @@ mod basis_extension;
 mod geom;
 mod import;
 mod model;
+mod tangents;
 mod texture_sources;
 mod textures;
 
@@ -208,6 +212,10 @@ pub struct LoadedMesh {
     /// Morph target names (`mesh.extras.targetNames`, diagnostics only;
     /// length may differ from `morph_targets`).
     pub target_names: Vec<String>,
+    /// Verbatim `TANGENT` (`xyz` plus the bitangent sign in `w`) when the
+    /// accessor matches the vertex count, else the MikkTSpace bake from
+    /// [`Self::resolved_tangents`] stored at import.
+    pub tangents: Option<Vec<[f32; 4]>>,
 }
 
 /// One morph target ("blend shape"): per-vertex deltas relative to the base
@@ -331,6 +339,24 @@ impl LoadedMesh {
         }
         geom::box_project_uvs(&self.positions, &self.resolved_normals())
     }
+
+    /// Stored `TANGENT`, or a MikkTSpace bake from the resolved normal and uv.
+    ///
+    /// `w` is the bitangent sign. A mirrored UV island is `-1`. The same
+    /// generator runs at mesh upload when the soup carries no authored tangent.
+    pub fn resolved_tangents(&self) -> Vec<[f32; 4]> {
+        if let Some(tangents) = &self.tangents
+            && tangents.len() == self.positions.len()
+        {
+            return tangents.clone();
+        }
+        crate::tangents::mikktspace_tangents(
+            &self.positions,
+            &self.resolved_normals(),
+            &self.resolved_uvs(),
+            &self.indices,
+        )
+    }
 }
 
 /// Scalar PBR factors of one primitive plus its decoded texture slots.
@@ -352,6 +378,10 @@ pub struct LoadedMaterial {
     pub roughness: f32,
     /// `emissiveFactor` RGB in linear space (default off).
     pub emission: [f32; 3],
+    /// `normalTexture.scale` (glTF default `1`). `0` keeps the geometric normal.
+    pub normal_scale: f32,
+    /// `occlusionTexture.strength` (glTF default `1`).
+    pub occlusion_strength: f32,
     /// Images grouped by material role, retained independently of scalar factors.
     pub textures: LoadedTextures,
 }
@@ -366,8 +396,10 @@ pub struct LoadedTextures {
     pub metallic_roughness_texture: Option<LoadedImage>,
     /// Decoded `emissiveTexture` (RGBA8 emission multiplier), if present.
     pub emissive_texture: Option<LoadedImage>,
-    /// Tangent-space normal image; renderer normal shading is separate.
+    /// Tangent-space normal image (`normalTexture`).
     pub normal_texture: Option<LoadedImage>,
+    /// `occlusionTexture` (linear; the red channel is the occlusion factor).
+    pub occlusion_texture: Option<LoadedImage>,
 }
 
 impl LoadedMaterial {
@@ -388,6 +420,7 @@ impl LoadedMaterial {
             TextureRole::MetallicRoughness => self.textures.metallic_roughness_texture.as_ref(),
             TextureRole::Emissive => self.textures.emissive_texture.as_ref(),
             TextureRole::Normal => self.textures.normal_texture.as_ref(),
+            TextureRole::Occlusion => self.textures.occlusion_texture.as_ref(),
         }
     }
 }

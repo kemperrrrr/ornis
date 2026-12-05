@@ -145,6 +145,7 @@ mod tests {
             morph_targets: vec![],
             morph_weights: vec![],
             target_names: vec![],
+            tangents: None,
         }
     }
 
@@ -154,6 +155,8 @@ mod tests {
             metallic: 1.0,
             roughness: 0.2,
             emission: [0.0, 0.0, 0.0],
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
             textures: Default::default(),
         }
     }

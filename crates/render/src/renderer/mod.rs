@@ -40,6 +40,8 @@ mod ibl_bind;
 mod lights;
 mod mesh_cache;
 mod meshes;
+#[cfg(test)]
+mod normal_map_gpu;
 pub(crate) mod outline;
 mod post;
 mod shadow_atlas;
@@ -72,7 +74,7 @@ pub use forward::{
     BlendMode, ForwardPass, TexturedForwardPass, TransparencyError, TransparencyOptions,
     forward_blend_state, sort_by_depth,
 };
-pub use gbuffer::{GBufferTextures, GbufferTargets};
+pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferPass};
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
 pub use lights::{LightUploadStats, MAX_LIGHTS, ShadingDebug, count_light_drops};
@@ -463,6 +465,9 @@ pub struct Renderer3D {
     /// [`ensure_textured_forward`](Renderer3D::ensure_textured_forward);
     /// `None` until then (legacy flows never build it).
     textured_forward: Option<TexturedForwardPass>,
+    /// Textured g-buffer, built on demand. `None` until the first textured
+    /// deferred draw, so the untextured pipeline is untouched.
+    textured_gbuffer: Option<TexturedGbufferPass>,
     composite_pass: CompositePass,
     /// Linear sampler shared by composite/bloom full-screen passes.
     composite_sampler: wgpu::Sampler,

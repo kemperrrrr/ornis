@@ -92,7 +92,7 @@ fn decode(byte: u8, channel: usize, role: TextureRole) -> f32 {
             }
         }
         TextureRole::Normal => value * 2.0 - 1.0,
-        TextureRole::MetallicRoughness => value,
+        TextureRole::MetallicRoughness | TextureRole::Occlusion => value,
     }
 }
 
@@ -122,7 +122,7 @@ fn encode(mut value: [f32; 4], role: TextureRole) -> [u8; 4] {
                 *c = n * SIGNED_TO_UNIT + SIGNED_TO_UNIT;
             }
         }
-        TextureRole::MetallicRoughness => {}
+        TextureRole::MetallicRoughness | TextureRole::Occlusion => {}
     }
     value.map(|c| (c.clamp(0.0, 1.0) * CHANNEL_SCALE).round() as u8)
 }

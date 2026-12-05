@@ -5092,6 +5092,7 @@ mod tests {
                 morph_targets: vec![],
                 morph_weights: vec![],
                 target_names: vec![],
+                tangents: None,
             }
         }
         fn material() -> LoadedMaterial {
@@ -5100,6 +5101,8 @@ mod tests {
                 metallic: 0.0,
                 roughness: 0.5,
                 emission: [0.0, 0.0, 0.0],
+                normal_scale: 1.0,
+                occlusion_strength: 1.0,
                 textures: Default::default(),
             }
         }

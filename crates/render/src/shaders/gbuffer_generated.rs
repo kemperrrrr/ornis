@@ -72,6 +72,81 @@ pub const GBUFFER_RESOURCES: [Resource; 3] = [
     },
 ];
 
+/// Textured g-buffer resources: the untextured rows plus one material's five
+/// role textures, the shared sampler and the scale/strength uniform.
+///
+/// Five sampled textures, not one per scene material. WebGPU guarantees only
+/// 16 sampled textures per stage; further materials are further draws.
+pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 8] = [
+    Resource {
+        group: 0,
+        binding: 2,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "materials",
+        kind: ResourceKind::StorageReadArray(OPENPBR_WGSL_NAME),
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 3,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "base_color_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 4,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "metallic_roughness_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 5,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "emissive_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 6,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "normal_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 7,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "occlusion_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 8,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "material_sampler",
+        kind: ResourceKind::Sampler,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 9,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "map_factors",
+        kind: ResourceKind::Uniform("vec4<f32>"),
+        min_size: None,
+    },
+];
+
+/// Fragment entry of the textured g-buffer.
+pub const TEXTURED_FS_ENTRY: &str = "fs_main_textured";
+
 /// Group-1 compacted source indices for the indirect vertex entry.
 pub(crate) const GBUFFER_INDICES_RESOURCES: &[Resource] = &[Resource {
     group: 1,
@@ -120,6 +195,10 @@ mod tests {
         );
         assert_eq!(
             entry_stage(&module, FS_ENTRY),
+            Some(naga::ShaderStage::Fragment)
+        );
+        assert_eq!(
+            entry_stage(&module, TEXTURED_FS_ENTRY),
             Some(naga::ShaderStage::Fragment)
         );
         let fragment = module

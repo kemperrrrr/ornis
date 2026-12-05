@@ -79,7 +79,9 @@ pub use ornis_texture::{CpuImage, MAX_TEXTURE_EDGE, TextureRole, TextureUploadEr
 pub fn texture_format_for_role(role: TextureRole) -> wgpu::TextureFormat {
     match role {
         TextureRole::BaseColor | TextureRole::Emissive => wgpu::TextureFormat::Rgba8UnormSrgb,
-        TextureRole::MetallicRoughness | TextureRole::Normal => wgpu::TextureFormat::Rgba8Unorm,
+        TextureRole::MetallicRoughness | TextureRole::Normal | TextureRole::Occlusion => {
+            wgpu::TextureFormat::Rgba8Unorm
+        }
     }
 }
 
@@ -359,7 +361,7 @@ impl TextureCache {
 /// — textured materials are new paths only). The metallic-roughness handle,
 /// when set, is sampled by the shader at runtime; it never moves the scalar
 /// `is_metallic` switch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaterialTextureSet {
     /// Handle of the albedo image ([`TextureRole::BaseColor`]), if bound.
     pub base_color: Option<TextureHandle>,
@@ -368,8 +370,16 @@ pub struct MaterialTextureSet {
     pub metallic_roughness: Option<TextureHandle>,
     /// Handle of the emission image ([`TextureRole::Emissive`]), if bound.
     pub emissive: Option<TextureHandle>,
-    /// Normal-map upload handle; normal shading is a separate renderer concern.
+    /// Tangent-space normal map ([`TextureRole::Normal`]), if bound.
     pub normal: Option<TextureHandle>,
+    /// Occlusion map ([`TextureRole::Occlusion`]), if bound. Red channel.
+    pub occlusion: Option<TextureHandle>,
+    /// glTF `normalScale`. Ignored when [`Self::normal`] is unbound (the
+    /// pass then uses scale `0`, which is an exact geometric normal).
+    pub normal_scale: f32,
+    /// glTF `occlusionTexture.strength`. A white fallback or strength `0`
+    /// leaves ambient and IBL unchanged.
+    pub occlusion_strength: f32,
 }
 
 impl MaterialTextureSet {
@@ -380,6 +390,7 @@ impl MaterialTextureSet {
             TextureRole::MetallicRoughness => self.metallic_roughness = Some(handle),
             TextureRole::Emissive => self.emissive = Some(handle),
             TextureRole::Normal => self.normal = Some(handle),
+            TextureRole::Occlusion => self.occlusion = Some(handle),
         }
     }
 
@@ -390,6 +401,7 @@ impl MaterialTextureSet {
             TextureRole::MetallicRoughness => self.metallic_roughness,
             TextureRole::Emissive => self.emissive,
             TextureRole::Normal => self.normal,
+            TextureRole::Occlusion => self.occlusion,
         }
     }
 
@@ -399,6 +411,23 @@ impl MaterialTextureSet {
             && self.metallic_roughness.is_none()
             && self.emissive.is_none()
             && self.normal.is_none()
+            && self.occlusion.is_none()
+    }
+}
+
+impl Default for MaterialTextureSet {
+    /// No images. Scale and strength are the glTF defaults (`1`); an unbound
+    /// normal slot still shades with scale `0` so the geometric normal is exact.
+    fn default() -> Self {
+        Self {
+            base_color: None,
+            metallic_roughness: None,
+            emissive: None,
+            normal: None,
+            occlusion: None,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+        }
     }
 }
 

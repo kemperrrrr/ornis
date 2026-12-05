@@ -58,6 +58,7 @@ fn slot_mut(textures: &mut LoadedTextures, role: TextureRole) -> &mut Option<Tex
         TextureRole::MetallicRoughness => &mut textures.metallic_roughness_texture,
         TextureRole::Emissive => &mut textures.emissive_texture,
         TextureRole::Normal => &mut textures.normal_texture,
+        TextureRole::Occlusion => &mut textures.occlusion_texture,
     }
 }
 

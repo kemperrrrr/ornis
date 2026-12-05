@@ -29,6 +29,8 @@ const ATTR_LOC_UV: u32 = 2;
 const ATTR_LOC_TANGENT: u32 = 3;
 const ATTR_LOC_JOINTS: u32 = 4;
 const ATTR_LOC_WEIGHTS: u32 = 5;
+/// Bitangent sign. Not a joint attribute: skinned shaders may ignore it.
+const ATTR_LOC_HANDEDNESS: u32 = 6;
 
 /// Box corner indices (unit box centered at origin).
 const C_LDB: usize = 0; // −x −y −z
@@ -64,6 +66,11 @@ pub struct Vertex {
     pub uv: [f32; 2],
     /// Surface tangent for normal mapping / anisotropy.
     pub tangent: [f32; 3],
+    /// Bitangent sign in `x` (`+1` right-handed, `-1` mirrored UVs). `y` is unused.
+    ///
+    /// A separate attribute (location 6) so the untextured shaders keep reading
+    /// the `vec3` tangent. The sign is not transformed: `b = cross(n, t) * w`.
+    pub handedness: [f32; 2],
 }
 
 impl Vertex {
@@ -96,6 +103,14 @@ impl Vertex {
                     shader_location: ATTR_LOC_TANGENT,
                     format: wgpu::VertexFormat::Float32x3,
                 },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_HANDEDNESS,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
             ],
         }
     }
@@ -121,6 +136,8 @@ pub struct SkinnedVertex {
     pub uv: [f32; 2],
     /// Bind-pose surface tangent.
     pub tangent: [f32; 3],
+    /// Bitangent sign, same layout as [`Vertex::handedness`].
+    pub handedness: [f32; 2],
     /// Influencing joints (top-4, `< joint count` — validated at staging).
     pub joints: [u32; 4],
     /// Influence weights (canonicalized at staging, see
@@ -159,7 +176,19 @@ impl SkinnedVertex {
                     format: wgpu::VertexFormat::Float32x3,
                 },
                 wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>())
+                        as wgpu::BufferAddress,
+                    shader_location: ATTR_LOC_HANDEDNESS,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: (std::mem::size_of::<[f32; VEC3_COMPONENTS]>() * 2
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC3_COMPONENTS]>()
+                        + std::mem::size_of::<[f32; VEC2_COMPONENTS]>())
+                        as wgpu::BufferAddress,
                     shader_location: ATTR_LOC_JOINTS,
                     format: wgpu::VertexFormat::Uint32x4,
                 },
@@ -213,6 +242,7 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
                 normal: [nx, ny, nz],
                 uv: [u, v],
                 tangent: [tx, ty, tz],
+                handedness: [1.0, 0.0],
             });
         }
     }
@@ -299,6 +329,7 @@ pub fn box_data(size: [f32; 3]) -> (Vec<Vertex>, Vec<u32>) {
                 normal,
                 uv: [f32::from(k == 1 || k == 2), f32::from(k >= 2)],
                 tangent,
+                handedness: [1.0, 0.0],
             });
         }
         // The corner lists run clockwise seen from outside; the engine
@@ -326,24 +357,28 @@ pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
             normal: [0.0, 1.0, 0.0],
             uv: [0.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, 0.0, -hz],
             normal: [0.0, 1.0, 0.0],
             uv: [1.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, 0.0, hz],
             normal: [0.0, 1.0, 0.0],
             uv: [1.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [-hx, 0.0, hz],
             normal: [0.0, 1.0, 0.0],
             uv: [0.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
     ];
     // CCW seen from +Y (verified by the winding test below).
@@ -364,24 +399,28 @@ pub fn quad_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, hy, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [1.0, 0.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, -hy, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [1.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [-hx, -hy, 0.0],
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         },
     ];
     // CCW seen from +Z (verified by the winding test below).
@@ -418,12 +457,14 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
             normal,
             uv: [u, 0.0],
             tangent,
+            handedness: [1.0, 0.0],
         });
         vertices.push(Vertex {
             position: [radius * ca, half, radius * sa],
             normal,
             uv: [u, 1.0],
             tangent,
+            handedness: [1.0, 0.0],
         });
     }
     /// Side-quad index offsets within a cylinder ring pair.
@@ -441,6 +482,7 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
             normal,
             uv: [HALF, HALF],
             tangent: [1.0, 0.0, 0.0],
+            handedness: [1.0, 0.0],
         });
         for j in 0..=n {
             let a = j as f32 * step;
@@ -450,6 +492,7 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
                 normal,
                 uv: [ca * HALF + HALF, sa * HALF + HALF],
                 tangent: [1.0, 0.0, 0.0],
+                handedness: [1.0, 0.0],
             });
         }
         // Bottom fan is (center, ring_j, ring_j+1) for `-Y`; the top fan
@@ -492,24 +535,28 @@ pub(crate) fn create_facing_quad(device: &wgpu::Device, size: [f32; 2], normal: 
             normal,
             uv: [0.0, 1.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, -hy, 0.0],
             normal,
             uv: [1.0, 1.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [hx, hy, 0.0],
             normal,
             uv: [1.0, 0.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
         Vertex {
             position: [-hx, hy, 0.0],
             normal,
             uv: [0.0, 0.0],
             tangent,
+            handedness: [1.0, 0.0],
         },
     ];
     let indices = [0, 1, 2, 0, 2, 3];

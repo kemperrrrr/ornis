@@ -326,7 +326,7 @@ fn mode_flag_strs(mode: BasisMode) -> &'static [&'static str] {
 fn role_flags(role: TextureRole) -> &'static [&'static str] {
     match role {
         TextureRole::BaseColor | TextureRole::Emissive => &SRGB_FLAGS,
-        TextureRole::MetallicRoughness => &LINEAR_FLAGS,
+        TextureRole::MetallicRoughness | TextureRole::Occlusion => &LINEAR_FLAGS,
         TextureRole::Normal => &NORMAL_FLAGS,
     }
 }

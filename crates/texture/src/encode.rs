@@ -106,7 +106,9 @@ fn dfd_basic(format: ktx2::Format) -> Result<(ktx2::dfd::Basic, u32), TextureUpl
 fn format_for(role: TextureRole) -> ktx2::Format {
     match role {
         TextureRole::BaseColor | TextureRole::Emissive => ktx2::Format::R8G8B8A8_SRGB,
-        TextureRole::MetallicRoughness | TextureRole::Normal => ktx2::Format::R8G8B8A8_UNORM,
+        TextureRole::MetallicRoughness | TextureRole::Normal | TextureRole::Occlusion => {
+            ktx2::Format::R8G8B8A8_UNORM
+        }
     }
 }
 
@@ -156,6 +158,7 @@ mod tests {
             TextureRole::MetallicRoughness,
             TextureRole::Emissive,
             TextureRole::Normal,
+            TextureRole::Occlusion,
         ] {
             let bytes = encode_rgba8_ktx2(&source, role).expect("encodes");
             let image = Ktx2Image::from_bytes(bytes).expect("reader accepts the container");

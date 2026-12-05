@@ -86,9 +86,10 @@ impl BasisMode {
     pub const fn for_role(role: TextureRole) -> Self {
         match role {
             TextureRole::Normal => Self::Uastc,
-            TextureRole::BaseColor | TextureRole::MetallicRoughness | TextureRole::Emissive => {
-                Self::Etc1s
-            }
+            TextureRole::BaseColor
+            | TextureRole::MetallicRoughness
+            | TextureRole::Emissive
+            | TextureRole::Occlusion => Self::Etc1s,
         }
     }
 }
@@ -618,7 +619,9 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
         }
         match role {
             TextureRole::BaseColor | TextureRole::Emissive => flags.extend(["-srgb", "-mip_srgb"]),
-            TextureRole::MetallicRoughness => flags.extend(["-linear", "-mip_linear"]),
+            TextureRole::MetallicRoughness | TextureRole::Occlusion => {
+                flags.extend(["-linear", "-mip_linear"]);
+            }
             TextureRole::Normal => {
                 flags.extend(["-normal_map", "-linear", "-mip_linear", "-mip_renorm"]);
             }
@@ -644,17 +647,21 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
                 morph_targets: vec![],
                 morph_weights: vec![],
                 target_names: vec![],
+                tangents: None,
             },
             material: LoadedMaterial {
                 base_color: [1.0, 1.0, 1.0],
                 metallic: 0.0,
                 roughness: 1.0,
                 emission: [0.0, 0.0, 0.0],
+                normal_scale: 1.0,
+                occlusion_strength: 1.0,
                 textures: LoadedTextures {
                     base_color_texture: slot.clone(),
                     metallic_roughness_texture: slot.clone(),
                     emissive_texture: slot.clone(),
-                    normal_texture: slot,
+                    normal_texture: slot.clone(),
+                    occlusion_texture: slot,
                 },
             },
         }

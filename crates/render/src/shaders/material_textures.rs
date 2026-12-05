@@ -73,7 +73,7 @@ pub fn apply_emissive_map_cpu(emission_color: [f32; 3], map_rgb: [f32; 3]) -> [f
 /// (same numbers, same types) plus one texture row per sampled role, the
 /// shared sampler and the clustered-lighting set (#130). Type names come
 /// from the Rust side, so shader and bind-group layout cannot drift.
-pub const TEXTURED_PBR_RESOURCES: [Resource; 20] = [
+pub const TEXTURED_PBR_RESOURCES: [Resource; 23] = [
     Resource {
         group: 0,
         binding: 0,
@@ -234,6 +234,30 @@ pub const TEXTURED_PBR_RESOURCES: [Resource; 20] = [
         kind: ResourceKind::Sampler,
         min_size: None,
     },
+    Resource {
+        group: 0,
+        binding: 20,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "normal_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 21,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "occlusion_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 22,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "map_factors",
+        kind: ResourceKind::Uniform("vec4<f32>"),
+        min_size: None,
+    },
 ];
 
 /// Textured forward-PBR fragment shader, translated from `ornis-gpu-pbr`.
@@ -370,7 +394,7 @@ mod tests {
         let fragment = naga::front::wgsl::parse_str(&wgsl_source_textured()).expect("fragment");
         let mut bindings = declared_bindings(&vertex);
         bindings.extend(declared_bindings(&fragment));
-        assert_eq!(TEXTURED_PBR_RESOURCES.len(), 20);
+        assert_eq!(TEXTURED_PBR_RESOURCES.len(), 23);
         for (i, r) in TEXTURED_PBR_RESOURCES.iter().enumerate() {
             assert!(
                 bindings.contains(&(r.group, r.binding)),

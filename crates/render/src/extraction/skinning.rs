@@ -138,6 +138,7 @@ impl CustomMeshEntry {
                     normal: vertex.normal,
                     uv: vertex.uv,
                     tangent: vertex.tangent,
+                    handedness: [1.0, 0.0],
                     joints,
                     weights,
                 })
@@ -230,6 +231,7 @@ pub(super) fn skinned_entry(mesh: &SkinnedMesh) -> Option<(Vec<Vertex>, Vec<u32>
             normal,
             uv,
             tangent: skinned_tangent(normal),
+            handedness: [1.0, 0.0],
         })
         .collect();
     Some((vertices, mesh.indices.to_vec()))
@@ -258,6 +260,7 @@ pub(super) fn bind_pose_entry(
             normal,
             uv,
             tangent: skinned_tangent(normal),
+            handedness: [1.0, 0.0],
         })
         .collect();
     let joints = mesh
