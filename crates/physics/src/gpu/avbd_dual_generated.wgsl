@@ -12,20 +12,20 @@ struct UniformStruct2_ {
     f3_: f32,
 }
 
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var<uniform> uniform_struct_0_4_: UniformStruct0_;
-@group(0) @binding(5) 
+@group(0) @binding(5)
 var<uniform> uniform_struct_0_5_: UniformStruct2_;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<storage> storage_0_0_: array<f32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage> storage_0_1_: array<f32>;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage, read_write> storage_0_2_: array<f32>;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<storage, read_write> storage_0_3_: array<f32>;
 
-@compute @workgroup_size(64, 1, 1) 
+@compute @workgroup_size(64, 1, 1)
 fn cs_main_dual(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     var _45_u002e_sink: f32;
     var next_pen_u002e_sroa_u002e_0_u002e_1_u002e_sink: f32;
