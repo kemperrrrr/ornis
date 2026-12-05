@@ -17,7 +17,7 @@ use ornis_render::renderer::{CameraUniform, MaterialIdx, PerObjectGpu};
 use ornis_render::shaders::{gbuffer_generated, gbuffer_vertex};
 
 const N: usize = 4;
-const N_WORDS: usize = N * 11;
+const N_WORDS: usize = N * 13;
 
 fn base_vertices() -> Vec<Vertex> {
     let pos = [
@@ -300,6 +300,8 @@ fn morph_compute_then_production_vs_main_and_shadow() {
                 v.tangent[0],
                 v.tangent[1],
                 v.tangent[2],
+                v.handedness[0],
+                v.handedness[1],
             ]
         })
         .collect();

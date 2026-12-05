@@ -10,7 +10,7 @@ const MORPH_NONE: u32 = 0xFFFFFFFFu;
 const HEADER_WORDS: u32 = 4u;
 const TARGET_HEADER_WORDS: u32 = 1u;
 const DELTA_WORDS_PER_VERTEX: u32 = 9u;
-const SV_STRIDE: u32 = 19u; // SkinnedVertex: pos3 + norm3 + uv2 + tan3 + joints4 + weights4
+const SV_STRIDE: u32 = 21u; // SkinnedVertex: pos3 + norm3 + uv2 + tan3 + handedness2 + joints4 + weights4
 
 fn f(base: u32, idx: u32) -> f32 { return bitcast<f32>(base_vtx[base + idx]); }
 fn renorm_or(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
@@ -62,7 +62,7 @@ fn morph_apply_skinned(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_vtx[base + 6u] = bitcast<u32>(uvx);
     out_vtx[base + 7u] = bitcast<u32>(uvy);
     store3(base, 8u, t);
-    // copy joints (u32) + influence weights (f32 bit patterns) verbatim
+    // handedness, then joints (u32) and influence weights (f32 bit patterns)
     out_vtx[base + 11u] = base_vtx[base + 11u];
     out_vtx[base + 12u] = base_vtx[base + 12u];
     out_vtx[base + 13u] = base_vtx[base + 13u];
@@ -71,4 +71,6 @@ fn morph_apply_skinned(@builtin(global_invocation_id) gid: vec3<u32>) {
     out_vtx[base + 16u] = base_vtx[base + 16u];
     out_vtx[base + 17u] = base_vtx[base + 17u];
     out_vtx[base + 18u] = base_vtx[base + 18u];
+    out_vtx[base + 19u] = base_vtx[base + 19u];
+    out_vtx[base + 20u] = base_vtx[base + 20u];
 }

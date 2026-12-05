@@ -31,10 +31,11 @@ fn skinned_morph_compute_preserves_joints_and_matches_cpu() {
         base_words.extend(nrm[v].map(f32::to_bits));
         base_words.extend([0.0f32.to_bits(), 0.0f32.to_bits()]);
         base_words.extend(tan[v].map(f32::to_bits));
+        base_words.extend([1.0f32.to_bits(), 0.0f32.to_bits()]);
         base_words.extend(joints[v]);
         base_words.extend(infl[v].map(f32::to_bits));
     }
-    assert_eq!(base_words.len(), N * 19);
+    assert_eq!(base_words.len(), N * 21);
 
     let targets = vec![MorphTarget {
         positions: vec![[0.0, 0.0, 0.5]; N],
@@ -90,12 +91,12 @@ fn skinned_morph_compute_preserves_joints_and_matches_cpu() {
     // readback out SkinnedVertex
     let read = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
-        size: (N * 19 * 4) as u64,
+        size: (N * 21 * 4) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&Default::default());
-    enc.copy_buffer_to_buffer(&out, 0, &read, 0, (N * 19 * 4) as u64);
+    enc.copy_buffer_to_buffer(&out, 0, &read, 0, (N * 21 * 4) as u64);
     queue.submit(Some(enc.finish()));
     let slice = read.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -123,7 +124,7 @@ fn skinned_morph_compute_preserves_joints_and_matches_cpu() {
 
     let eps = 1e-4f32;
     for v in 0..N {
-        let b = v * 19;
+        let b = v * 21;
         // morphed+skinned position == CPU (morph then skin)
         for k in 0..3 {
             let gpu = f32::from_bits(words[b + k]);
@@ -144,11 +145,11 @@ fn skinned_morph_compute_preserves_joints_and_matches_cpu() {
         }
         // joints + influences preserved verbatim
         for j in 0..4 {
-            assert_eq!(words[b + 11 + j], joints[v][j], "joint preserved");
+            assert_eq!(words[b + 13 + j], joints[v][j], "joint preserved");
         }
         for j in 0..4 {
             assert_eq!(
-                f32::from_bits(words[b + 15 + j]),
+                f32::from_bits(words[b + 17 + j]),
                 infl[v][j],
                 "influence preserved"
             );

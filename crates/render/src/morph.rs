@@ -172,6 +172,14 @@ mod tests {
 
     #[test]
     fn no_active_yields_none_offset() {
+        assert_eq!(
+            VERTEX_WORDS as usize,
+            std::mem::size_of::<crate::mesh::Vertex>() / std::mem::size_of::<f32>()
+        );
+        assert_eq!(
+            crate::morph_skinned::SKINNED_VERTEX_WORDS as usize,
+            std::mem::size_of::<crate::mesh::SkinnedVertex>() / std::mem::size_of::<f32>()
+        );
         let s = stage_morph(0, 1, &[target([1.0, 0.0, 0.0])], &[0.0]);
         assert_eq!(s.offset, MORPH_OFFSET_NONE);
         assert!(s.words.is_empty());
@@ -196,8 +204,8 @@ mod tests {
 
 // ── Production compute pre-pass ──────────────────────────────────────
 
-/// `Vertex` scalar lanes per vertex (position3 + normal3 + uv2 + tangent3).
-pub const VERTEX_WORDS: u32 = 11;
+/// `Vertex` scalar lanes per vertex (position3 + normal3 + uv2 + tangent3 + handedness2).
+pub const VERTEX_WORDS: u32 = 13;
 
 /// Production morph compute pre-pass.
 pub struct MorphCompute {
