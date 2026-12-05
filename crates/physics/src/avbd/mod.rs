@@ -109,6 +109,8 @@
 //!   renormalizes).
 
 mod assembly;
+#[cfg(feature = "gpu")]
+mod gpu3;
 mod joints_ext;
 mod rows;
 mod sleep;
@@ -451,12 +453,12 @@ pub struct AvbdEngine {
     /// hosts alternate sim/skip and hitch frames catch up — wall speed is
     /// exact on average without touching the tuned single-step dynamics.
     time_debt: f32,
-    /// Opt-in GPU AVBD dispatch (rung 2, `gpu` feature): attached via
-    /// [`AvbdEngine::set_gpu_avbd`], default off. Device execution stays
-    /// gated on the stub's `runs_on_device` (false on the CPU fallback
-    /// path), so an attached stub transparently takes the CPU fallback.
+    /// Opt-in GPU AVBD dispatch (rung 3, `gpu` feature): attached via
+    /// [`AvbdEngine::set_gpu_avbd`], default off. A real device solver runs
+    /// the full colored primal/dual sweep; unsupported scenes and readback
+    /// failures fall back to the CPU sweep and bump `gpu_fallback_steps`.
     #[cfg(feature = "gpu")]
-    gpu_avbd: Option<crate::gpu::GpuAvbdStub>,
+    gpu_avbd: Option<crate::gpu::WgpuAvbdSolver>,
     /// Completed steps that fell back to CPU while a GPU dispatch was
     /// attached (observability for the opt-in flag; never a physics input).
     #[cfg(feature = "gpu")]
@@ -790,16 +792,14 @@ impl AvbdEngine {
     }
 
     /// Attach (`Some`) or detach (`None`) the opt-in GPU AVBD dispatch
-    /// (rung 2, `gpu` feature). Default off. An attached stub still runs
-    /// the CPU fallback until its `runs_on_device` turns true (no adapter
-    /// path yet), so attaching never changes the trajectory — only the
-    /// [`AvbdEngine::gpu_fallback_steps`] counter moves. The rung-2 device
-    /// solver ([`crate::gpu::WgpuAvbdSolver`]) is not attachable here yet:
-    /// it solves staged linear systems on the device, while engine stepping
-    /// needs host discovery staging rows into that solve (rung 3).
+    /// (rung 3, `gpu` feature). Default off. Attaching a real
+    /// [`crate::gpu::WgpuAvbdSolver`] makes `step` run the full `ITERS`
+    /// primal/dual loop on the device when the scene is supported;
+    /// otherwise the CPU sweep runs and [`AvbdEngine::gpu_fallback_steps`]
+    /// records the fallback.
     #[cfg(feature = "gpu")]
-    pub fn set_gpu_avbd(&mut self, stub: Option<crate::gpu::GpuAvbdStub>) {
-        self.gpu_avbd = stub;
+    pub fn set_gpu_avbd(&mut self, solver: Option<crate::gpu::WgpuAvbdSolver>) {
+        self.gpu_avbd = solver;
     }
 
     /// Whether a GPU AVBD dispatch is attached (opt-in flag state, not
@@ -843,7 +843,42 @@ impl AvbdEngine {
 
     /// One fixed `DT_STEP` advance. Hit/contact events emit only on the
     /// host step's last substep (earlier ones only advance state).
-    fn step_inner(&mut self, emit: bool) {
+    /// Full rung-3 GPU sweep: returns `true` when the device ran the whole
+    /// `ITERS` primal/dual loop and wrote poses + duals back. `false` keeps
+    /// the CPU sweep (unsupported scene, no adapter, readback failure).
+    #[cfg(feature = "gpu")]
+    async fn try_gpu_sweep(&mut self) -> bool {
+        let Some(solver) = self.gpu_avbd.clone() else {
+            return false;
+        };
+        if !gpu3::gpu_scene_supported(self) {
+            return false;
+        }
+        let Some(scene) = gpu3::capture_scene(self, DT_STEP) else {
+            // Nothing solvable-awake: the device had no work, no fallback.
+            return true;
+        };
+        match solver
+            .solve_scene_async(&scene, DT_STEP, crate::gpu::GPU3_ITERS)
+            .await
+        {
+            Ok(out) => {
+                gpu3::apply_scene(
+                    self,
+                    &out.words,
+                    scene.bodies,
+                    scene.contacts_off,
+                    scene.points_off,
+                    scene.joints_off,
+                );
+                gpu3::apply_bdf1(self, &out.bdf1);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    async fn step_inner(&mut self, emit: bool) {
         self.ensure_scratch();
         self.wake_joint_motion();
         self.update_gear_mem();
@@ -1047,34 +1082,61 @@ impl AvbdEngine {
             self.bodies[h].position = self.inertial[h];
             self.bodies[h].orientation = self.inertial_rot[h];
         }
-        // Main loop: primal sweep in reverse handle order (official sweeps
-        // its body list head-first, i.e. reverse creation order), then duals.
-        for _ in 0..ITERS {
-            for h in (0..n).rev() {
-                if self.solvable(h) && !self.asleep[h] {
-                    self.solve_body(h);
+        // Main loop: GPU colored parallel sweep when a real device solver is
+        // attached and the scene is supported; otherwise CPU primal sweep in
+        // reverse handle order (official sweeps head-first, i.e. reverse
+        // creation order), then duals. A failed/unsupported GPU sweep falls
+        // back to the CPU path and the no-solution flag records that.
+        #[cfg(feature = "gpu")]
+        let gpu_did_sweep = if self.gpu_avbd.is_some() {
+            self.try_gpu_sweep().await
+        } else {
+            false
+        };
+        #[cfg(feature = "gpu")]
+        if self.gpu_avbd.is_some() && !gpu_did_sweep {
+            self.gpu_fallback_steps += 1;
+        }
+        #[cfg(feature = "gpu")]
+        let run_cpu_sweep = !gpu_did_sweep;
+        #[cfg(not(feature = "gpu"))]
+        let run_cpu_sweep = true;
+        if run_cpu_sweep {
+            for _ in 0..ITERS {
+                for h in (0..n).rev() {
+                    if self.solvable(h) && !self.asleep[h] {
+                        self.solve_body(h);
+                    }
                 }
+                self.dual_update();
             }
-            self.dual_update();
         }
         // BDF1 velocities + orientation renormalization (deviation from the
         // demo, which never renormalizes: prevents long-term quat drift).
-        for h in 0..n {
-            if !self.solvable(h) || self.asleep[h] {
-                // Sleepers keep their zeroed velocity fields.
-                continue;
+        // On a GPU sweep the device already recovered velocities/renormed the
+        // quaternion (pt4a), so this host pass is the CPU fallback only.
+        #[cfg(feature = "gpu")]
+        let bdf1_gpu_done = gpu_did_sweep;
+        #[cfg(not(feature = "gpu"))]
+        let bdf1_gpu_done = false;
+        if !bdf1_gpu_done {
+            for h in 0..n {
+                if !self.solvable(h) || self.asleep[h] {
+                    // Sleepers keep their zeroed velocity fields.
+                    continue;
+                }
+                let b = &mut self.bodies[h];
+                b.velocity = (b.position - self.pos0[h]) / DT_STEP;
+                // Official relative-rotation velocity `2*(q*q0^-1).xyz`, with a
+                // rest deadband (positions are O(1) f32: sub-epsilon spin is dust).
+                let spin = quat_diff_vec(b.orientation, self.rot0[h]);
+                b.angular_velocity = if spin.length() < SPIN_REST_EPS {
+                    Vec3::ZERO
+                } else {
+                    spin / DT_STEP
+                };
+                b.orientation = b.orientation.normalize();
             }
-            let b = &mut self.bodies[h];
-            b.velocity = (b.position - self.pos0[h]) / DT_STEP;
-            // Official relative-rotation velocity `2*(q*q0^-1).xyz`, with a
-            // rest deadband (positions are O(1) f32: sub-epsilon spin is dust).
-            let spin = quat_diff_vec(b.orientation, self.rot0[h]);
-            b.angular_velocity = if spin.length() < SPIN_REST_EPS {
-                Vec3::ZERO
-            } else {
-                spin / DT_STEP
-            };
-            b.orientation = b.orientation.normalize();
         }
         // Sleep bookkeeping (builtin parity, per body instead of per island):
         // slow dynamics accumulate quiet time and freeze; motion resets.
@@ -1535,15 +1597,7 @@ impl PhysicsEngine for AvbdEngine {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        // Opt-in GPU dispatch (rung 2): device execution stays gated on the
-        // stub's `runs_on_device` (false on the CPU fallback path), so an
-        // attached stub records the CPU fallback and the accumulator below
-        // runs unchanged — attaching never changes the trajectory.
-        #[cfg(feature = "gpu")]
-        if self.gpu_avbd.as_ref().is_some_and(|s| !s.runs_on_device()) {
-            self.gpu_fallback_steps += 1;
-        }
-        self.step_cpu(dt);
+        pollster::block_on(self.step_async(dt));
     }
 
     fn add_body(&mut self, body: RigidBody) -> BodyHandle {
@@ -1931,7 +1985,24 @@ impl AvbdEngine {
             self.time_debt -= DT_STEP;
             n += 1;
             let last = self.time_debt < DT_STEP || n == MAX_SUBSTEPS;
-            self.step_inner(last);
+            pollster::block_on(self.step_inner(last));
+        }
+    }
+
+    /// Async variant of [`PhysicsEngine::step`]: identical fixed-step
+    /// accumulator, but `step_inner` awaits the on-device `solve_scene_async`.
+    /// `PhysicsEngine::step` wraps this with `pollster::block_on` (rung 3 pt2).
+    pub async fn step_async(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.time_debt = (self.time_debt + dt).min(DT_STEP * MAX_SUBSTEPS as f32);
+        let mut n = 0;
+        while self.time_debt >= DT_STEP && n < MAX_SUBSTEPS {
+            self.time_debt -= DT_STEP;
+            n += 1;
+            let last = self.time_debt < DT_STEP || n == MAX_SUBSTEPS;
+            self.step_inner(last).await;
         }
     }
 

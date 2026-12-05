@@ -4412,6 +4412,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "dirs",
+ "futures",
  "ornis-core",
  "pollster",
  "serde",

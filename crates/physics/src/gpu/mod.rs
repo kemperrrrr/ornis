@@ -61,11 +61,13 @@
 //! `llvm2gpu/tests/llvm_e2e.rs` and by the device parity gates here.
 
 mod avbd;
+mod avbd3;
 mod avbd_coloring;
 mod avbd_dual;
 mod si_batches;
 
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
+pub use avbd3::*;
 pub use avbd_dual::{
     AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
     avbd_dual_update_scalar, avbd_dual_wgsl,
