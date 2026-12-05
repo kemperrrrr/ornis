@@ -96,9 +96,9 @@ mod work {
             label: Some("ornis-physics gpu avbd bench"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
+            // `..Default` keeps this building when wgpu grows a descriptor
+            // field (31 added `default_queue`), instead of breaking the bench.
+            ..Default::default()
         }))
         .ok()?;
         Some((Arc::new(device), Arc::new(queue)))
