@@ -60,6 +60,7 @@ use self::materials::deduped_material_index;
 use self::skinning::bind_pose_entry;
 use self::skinning::gpu_joint_palette;
 use self::skinning::skinned_entry;
+use self::skinning::skinned_morph_stage;
 use self::skinning::stage_morphs;
 use self::skinning::static_morph_targets;
 
@@ -473,10 +474,8 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
             // `skel_skin_cpu` (the skin system reads the same lane), and
             // morphing those world-space rows again would double the delta.
             let morph_targets = skin.morph_targets.clone();
-            let morph_stage = match skinning {
-                SkinningMode::Gpu => stage_morphs(store, entity, &morph_targets, vertices.len()),
-                SkinningMode::Cpu => None,
-            };
+            let morph_stage =
+                skinned_morph_stage(store, entity, &morph_targets, skinning, vertices.len());
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices,

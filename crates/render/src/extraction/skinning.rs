@@ -388,6 +388,27 @@ pub(super) fn static_morph_targets(
         .unwrap_or_default()
 }
 
+/// Morph stage of one skinned entry: [`None`] unless the entry blends on the
+/// GPU.
+///
+/// The CPU-blended skin path is deliberately excluded: `skel_skin_cpu` already
+/// applied the same targets to the bind pose before skinning it, so staging a
+/// pre-pass over those world-space rows would count the delta twice. The rule
+/// lives here, next to the two call sites that depend on it, so the extraction
+/// loop stays readable.
+pub(super) fn skinned_morph_stage(
+    store: &SmartStore,
+    entity: ornis_core::Entity,
+    targets: &[MorphTarget],
+    skinning: SkinningMode,
+    vertex_count: usize,
+) -> Option<StagedMorph> {
+    match skinning {
+        SkinningMode::Gpu => stage_morphs(store, entity, targets, vertex_count),
+        SkinningMode::Cpu => None,
+    }
+}
+
 /// Any unit vector orthogonal to a skinned normal (tangent fallback).
 ///
 /// Same contract as `mesh_upload::fallback_tangent` (duplicated here: that

@@ -1,10 +1,10 @@
 {
   "version": 2,
-  "quality_score": 0.7660194548251462,
-  "iosp_score": 0.9711066488174922,
+  "quality_score": 0.7661301890272507,
+  "iosp_score": 0.9711098717233686,
   "violations": 259,
-  "total": 13703,
-  "complexity_warnings": 74,
+  "total": 13704,
+  "complexity_warnings": 73,
   "magic_number_warnings": 204,
   "nesting_depth_warnings": 19,
   "function_length_warnings": 130,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2874,
+  "total_findings": 2873,
   "violation_details": [
     {
       "name": "showcase_engine",
@@ -198,12 +198,12 @@
     {
       "name": "extract_render_data_with_stats",
       "file": "crates/render/src/extraction/mod.rs",
-      "line": 386
+      "line": 387
     },
     {
       "name": "skinned_tangent",
       "file": "crates/render/src/extraction/skinning.rs",
-      "line": 394
+      "line": 415
     },
     {
       "name": "RenderSubmit::run",
