@@ -1,292 +1,145 @@
-//! GPU morph parity gate (issue #153): the morph compute pre-pass applied
-//! on the GPU matches the CPU reference [`apply_morphs`] within ε; weights
-//! `0` reproduce the base mesh **bit-for-bit**; ordering is morph-before-
-//! skinning; the layout matches `render::morph::stage_morph`.
+//! GPU morph parity gate (issue #153): the production compute pre-pass
+//! ([`ornis_render::morph::MorphCompute`], translated from `ornis-gpu-morph`)
+//! matches the CPU reference [`apply_morphs`] within ε; weights `0` reproduce
+//! the base rows **bit-for-bit**; a skinned row keeps its joints and influence
+//! weights; the row width is a dispatch parameter, not a shader constant.
 //!
 //! Skips when the host has no GPU adapter; `ORNIS_REQUIRE_GPU=1` turns a
-//! missing adapter into a failure (see `common::adapter_or_skip`). On CI
-//! this runs on lavapipe (`ORNIS_REQUIRE_GPU=1 WGPU_BACKEND=vulkan`).
-//!
-//! ## GPU application: compute pre-pass (chosen)
-//! Morph deltas are per *vertex-slot*; a **compute pre-pass** over raw
-//! arrays computes each slot's morph once per instance (not re-applied per
-//! triangle occurrence in an indexed draw); its output feeds classic,
-//! skinned and shadow pipelines unchanged. Normals are renormalized.
-//! See `render::morph` module docs.
+//! missing adapter into a failure (see `common::adapter_or_skip`). On CI this
+//! runs on lavapipe (`ORNIS_REQUIRE_GPU=1 WGPU_BACKEND=vulkan`).
 
 #[allow(dead_code)]
 mod common;
 
 use bytemuck::cast_slice;
 use ornis_animation::{MAX_ACTIVE_MORPHS, MorphTarget, apply_morphs};
-use ornis_render::morph::{MORPH_OFFSET_NONE, MorphTarget as RenderMorphTarget, stage_morph};
+use ornis_render::mesh::Vertex;
+use ornis_render::morph::{
+    MORPH_ACTIVE_COUNT_WORD, MORPH_HEADER_WORDS, MORPH_OFFSET_NONE, MORPH_TARGET_HEADER_WORDS,
+    MORPH_VERTEX_COUNT_WORD, MorphCompute, MorphParams, SKINNED_VERTEX_WORDS, VERTEX_WORDS,
+    stage_morph,
+};
 
-/// Hand-written WGSL for the test compute pre-pass (test data, not production).
-const MORPH_COMPUTE_WGSL: &str = r#"
-struct Params { vertex_count: u32, rec: u32, _pad0: u32, _pad1: u32 };
-@group(0) @binding(0) var<storage, read> base_pos: array<f32>;
-@group(0) @binding(1) var<storage, read> base_norm: array<f32>;
-@group(0) @binding(2) var<storage, read> base_tan: array<f32>;
-@group(0) @binding(3) var<storage, read> morph: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out_pos: array<f32>;
-@group(0) @binding(5) var<storage, read_write> out_norm: array<f32>;
-@group(0) @binding(6) var<storage, read_write> out_tan: array<f32>;
-@group(0) @binding(7) var<uniform> params: Params;
+const N: usize = 4;
 
-const MORPH_NONE: u32 = 0xFFFFFFFFu;
-const HEADER_WORDS: u32 = 4u;
-const TARGET_HEADER_WORDS: u32 = 1u;
-const DELTA_WORDS_PER_VERTEX: u32 = 9u;
-
-fn renorm_or(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
-    let l2 = dot(v, v);
-    if (l2 > 1e-12) { return v * inverseSqrt(l2); }
-    return fallback;
+fn base_vertices() -> Vec<Vertex> {
+    [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ]
+    .iter()
+    .map(|&position| Vertex {
+        position,
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.25, 0.75],
+        tangent: [1.0, 0.0, 0.0],
+    })
+    .collect()
 }
 
-@compute @workgroup_size(64)
-fn morph_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let v = gid.x;
-    if (v >= params.vertex_count) { return; }
-    let i = v * 3u;
-    var p = vec3<f32>(base_pos[i], base_pos[i+1u], base_pos[i+2u]);
-    var n = vec3<f32>(base_norm[i], base_norm[i+1u], base_norm[i+2u]);
-    var t = vec3<f32>(base_tan[i], base_tan[i+1u], base_tan[i+2u]);
-    let p_base = p; let n_base = n; let t_base = t;
-    if (params.rec != MORPH_NONE) {
-        let rec = params.rec;
-        let active_count = u32(morph[rec + 0u]);
-        let vertex_count = params.vertex_count;
-        let stride = TARGET_HEADER_WORDS + DELTA_WORDS_PER_VERTEX * vertex_count;
-        var k: u32 = 0u;
-        while (k < active_count) {
-            let b = rec + HEADER_WORDS + k * stride;
-            let w = morph[b];
-            let pd = b + 1u + v * 3u;
-            let nd = b + 1u + vertex_count * 3u + v * 3u;
-            let td = b + 1u + vertex_count * 6u + v * 3u;
-            p += w * vec3<f32>(morph[pd], morph[pd+1u], morph[pd+2u]);
-            n += w * vec3<f32>(morph[nd], morph[nd+1u], morph[nd+2u]);
-            t += w * vec3<f32>(morph[td], morph[td+1u], morph[td+2u]);
-            k += 1u;
-        }
-        n = renorm_or(n, n_base);
-        t = renorm_or(t, t_base);
+/// `SkinnedVertex` rows as `u32` words (pos, normal, uv, tangent, joints,
+/// weights), the layout `vs_main_skinned` reads.
+fn base_skinned_words() -> Vec<u32> {
+    let mut words = Vec::new();
+    for (index, vertex) in base_vertices().iter().enumerate() {
+        words.extend(vertex.position.map(f32::to_bits));
+        words.extend(vertex.normal.map(f32::to_bits));
+        words.extend(vertex.uv.map(f32::to_bits));
+        words.extend(vertex.tangent.map(f32::to_bits));
+        words.extend([index as u32, 0, 0, 0]);
+        words.extend([1.0f32, 0.0, 0.0, 0.0].map(f32::to_bits));
     }
-    _ = p_base;
-    out_pos[i] = p.x; out_pos[i+1u] = p.y; out_pos[i+2u] = p.z;
-    out_norm[i] = n.x; out_norm[i+1u] = n.y; out_norm[i+2u] = n.z;
-    out_tan[i] = t.x; out_tan[i+1u] = t.y; out_tan[i+2u] = t.z;
-}
-"#;
-
-const VERTEX_COUNT: usize = 4;
-
-type Vec3 = [f32; 3];
-type BaseMesh = (Vec<Vec3>, Vec<Vec3>, Vec<Vec3>);
-type BaseMeshRef<'a> = (&'a [Vec3], &'a [Vec3], &'a [Vec3]);
-type MorphResult = (Vec<Vec3>, Vec<Vec3>, Vec<Vec3>);
-
-fn base_mesh() -> BaseMesh {
-    (
-        vec![
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0],
-        ],
-        vec![[0.0, 0.0, 1.0]; VERTEX_COUNT],
-        vec![[1.0, 0.0, 0.0]; VERTEX_COUNT],
-    )
+    words
 }
 
-fn morph_targets() -> Vec<MorphTarget> {
+fn targets() -> Vec<MorphTarget> {
     vec![
         MorphTarget {
-            positions: vec![[0.0, 0.0, 0.5]; VERTEX_COUNT],
-            normals: Some(vec![[0.1, 0.0, 0.0]; VERTEX_COUNT]),
+            positions: vec![[0.0, 0.0, 0.5]; N],
+            normals: Some(vec![[0.1, 0.0, 0.0]; N]),
             tangents: None,
             name: Some("bulge".into()),
         },
-        MorphTarget::positions(vec![[0.0, 0.25, 0.0]; VERTEX_COUNT]),
+        MorphTarget::positions(vec![[0.0, 0.25, 0.0]; N]),
     ]
 }
 
-/// Runs the compute pre-pass, returns (out_pos, out_norm, out_tan).
-fn run_gpu_morph(
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (bytes.len() as u64).max(4),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytes);
+    buffer
+}
+
+/// Runs the production pre-pass over `base_bytes` and returns the output words.
+fn run_prepass(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    base: BaseMeshRef<'_>,
-    morph_words: &[f32],
-    rec: u32,
-) -> MorphResult {
-    let (base_pos, base_norm, base_tan) = base;
-    let n = base_pos.len();
-    let flat_pos: Vec<f32> = base_pos.iter().flat_map(|v| *v).collect();
-    let flat_norm: Vec<f32> = base_norm.iter().flat_map(|v| *v).collect();
-    let flat_tan: Vec<f32> = base_tan.iter().flat_map(|v| *v).collect();
-    let bytes3 = (n * 3 * 4) as u64;
-
-    let storage = |label, data: &[f32], readonly: bool| {
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: (data.len() * 4).max(4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&buf, 0, cast_slice(data));
-        let _ = readonly;
-        buf
+    base_bytes: &[u8],
+    targets: &[MorphTarget],
+    weights: &[f32],
+    words: u32,
+) -> Vec<u32> {
+    let base = upload(device, queue, "base rows", base_bytes);
+    let staged = stage_morph(0, N, targets, weights);
+    let record_bytes = if staged.words.is_empty() {
+        vec![0u8; 4]
+    } else {
+        bytemuck::cast_slice(&staged.words).to_vec()
     };
-    let base_pos_buf = storage("base_pos", &flat_pos, true);
-    let base_norm_buf = storage("base_norm", &flat_norm, true);
-    let base_tan_buf = storage("base_tan", &flat_tan, true);
-    let morph_buf = storage("morph", morph_words, true);
-
-    let out_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-    let out_pos = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("out_pos"),
-        size: bytes3,
-        usage: out_usage,
-        mapped_at_creation: false,
-    });
-    let out_norm = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("out_norm"),
-        size: bytes3,
-        usage: out_usage,
-        mapped_at_creation: false,
-    });
-    let out_tan = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("out_tan"),
-        size: bytes3,
-        usage: out_usage,
-        mapped_at_creation: false,
-    });
-
-    let params = [n as u32, rec, 0, 0];
-    let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("params"),
-        size: 16,
+    let record = upload(device, queue, "morph record", &record_bytes);
+    let params = MorphParams {
+        vertex_count: N as u32,
+        rec: staged.offset,
+        words_per_vertex: words,
+        _pad: 0,
+    };
+    let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("morph params"),
+        size: std::mem::size_of::<MorphParams>() as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(&params_buf, 0, cast_slice(&params));
-
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("morph"),
-        source: wgpu::ShaderSource::Wgsl(MORPH_COMPUTE_WGSL.into()),
-    });
-
-    let storage_ro = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only: true },
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    };
-    let storage_rw = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only: false },
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    };
-    let vis = wgpu::ShaderStages::COMPUTE;
-    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: vis,
-        ty,
-        count: None,
-    };
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
-        entries: &[
-            entry(0, storage_ro),
-            entry(1, storage_ro),
-            entry(2, storage_ro),
-            entry(3, storage_ro),
-            entry(4, storage_rw),
-            entry(5, storage_rw),
-            entry(6, storage_rw),
-            entry(
-                7,
-                wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-            ),
-        ],
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&bgl)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: None,
-        layout: Some(&layout),
-        module: &shader,
-        entry_point: Some("morph_apply"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &bgl,
-        entries: &[
-            bg_entry(0, &base_pos_buf),
-            bg_entry(1, &base_norm_buf),
-            bg_entry(2, &base_tan_buf),
-            bg_entry(3, &morph_buf),
-            bg_entry(4, &out_pos),
-            bg_entry(5, &out_norm),
-            bg_entry(6, &out_tan),
-            bg_entry(7, &params_buf),
-        ],
-    });
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
-    }
+    queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(&params));
+    let out = MorphCompute::output_buffer(device, N as u32, words);
+    let pass = MorphCompute::new(device);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    pass.record(
+        device,
+        &mut encoder,
+        ornis_render::morph::MorphBuffers {
+            base: &base,
+            record: &record,
+            params: &params_buffer,
+            out: &out,
+        },
+        N as u32,
+    );
     queue.submit(Some(encoder.finish()));
 
-    read_vec3s(device, queue, &out_pos, n);
-    let p = read_vec3s(device, queue, &out_pos, n);
-    let nn = read_vec3s(device, queue, &out_norm, n);
-    let tt = read_vec3s(device, queue, &out_tan, n);
-    let _ = p;
-    (read_vec3s(device, queue, &out_pos, n), nn, tt)
-}
-
-fn bg_entry(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: buf.as_entire_binding(),
-    }
-}
-
-fn read_vec3s(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    buf: &wgpu::Buffer,
-    n: usize,
-) -> Vec<[f32; 3]> {
-    let size = (n * 3 * 4) as u64;
-    let read = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("read"),
+    let size = (N as u64) * (words as u64) * 4;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("morph readback"),
         size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    encoder.copy_buffer_to_buffer(buf, 0, &read, 0, size);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, size);
     queue.submit(Some(encoder.finish()));
-    let slice = read.slice(..);
+    let slice = readback.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
     });
     device
         .poll(wgpu::PollType::Wait {
@@ -296,29 +149,21 @@ fn read_vec3s(
         .expect("poll");
     rx.recv().expect("map").expect("mapped");
     let data = slice.get_mapped_range().expect("mapped range");
-    let floats: Vec<f32> = cast_slice(&data).to_vec();
+    let words: Vec<u32> = cast_slice(&data).to_vec();
     drop(data);
-    read.unmap();
-    floats.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    readback.unmap();
+    words
 }
 
-fn staged(targets: &[MorphTarget], weights: &[f32]) -> (Vec<f32>, u32) {
-    // reuse render staging (same fn CPU reference parity is built on)
-    let render_targets: Vec<RenderMorphTarget> = targets
-        .iter()
-        .map(|t| RenderMorphTarget {
-            positions: t.positions.clone(),
-            normals: t.normals.clone(),
-            tangents: t.tangents.clone(),
-            name: t.name.clone(),
-        })
-        .collect();
-    let s = stage_morph(0, VERTEX_COUNT, &render_targets, weights);
-    if s.offset == MORPH_OFFSET_NONE {
-        (vec![0.0; 1], MORPH_OFFSET_NONE)
-    } else {
-        (s.words.clone(), 0)
-    }
+/// `(position, normal, tangent)` of row `index` in a classic (11-word) output.
+fn classic_row(words: &[u32], index: usize) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let base = index * VERTEX_WORDS as usize;
+    let lane = |offset: usize| f32::from_bits(words[base + offset]);
+    (
+        [lane(0), lane(1), lane(2)],
+        [lane(3), lane(4), lane(5)],
+        [lane(8), lane(9), lane(10)],
+    )
 }
 
 #[test]
@@ -326,43 +171,42 @@ fn gpu_morph_matches_cpu_reference() {
     let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
         return;
     };
-    let (base_pos, base_norm, base_tan) = base_mesh();
-    let targets = morph_targets();
-    let weights = vec![0.7f32, 0.3f32];
-
-    let (morph_words, rec) = staged(&targets, &weights);
-    let (gpu_p, gpu_n, _gpu_t) = run_gpu_morph(
+    let base = base_vertices();
+    let weights = [0.7f32, 0.3f32];
+    let words = run_prepass(
         &device,
         &queue,
-        (&base_pos, &base_norm, &base_tan),
-        &morph_words,
-        rec,
+        bytemuck::cast_slice(&base),
+        &targets(),
+        &weights,
+        VERTEX_WORDS,
     );
-
-    let (cpu_p, cpu_n) = apply_morphs(&base_pos, &base_norm, &targets, &weights);
-
-    let eps = 1e-4f32;
-    for v in 0..VERTEX_COUNT {
-        for k in 0..3 {
+    let positions: Vec<[f32; 3]> = base.iter().map(|vertex| vertex.position).collect();
+    let normals: Vec<[f32; 3]> = base.iter().map(|vertex| vertex.normal).collect();
+    let (cpu_positions, cpu_normals) = apply_morphs(&positions, &normals, &targets(), &weights);
+    for index in 0..N {
+        let (position, normal, _tangent) = classic_row(&words, index);
+        for lane in 0..3 {
             assert!(
-                (gpu_p[v][k] - cpu_p[v][k]).abs() < eps,
-                "pos v{v} k{k}: gpu={} cpu={}",
-                gpu_p[v][k],
-                cpu_p[v][k]
+                (position[lane] - cpu_positions[index][lane]).abs() < 1e-5,
+                "position v{index} lane {lane}: gpu {} cpu {}",
+                position[lane],
+                cpu_positions[index][lane]
             );
             assert!(
-                (gpu_n[v][k] - cpu_n[v][k]).abs() < eps,
-                "norm v{v} k{k}: gpu={} cpu={}",
-                gpu_n[v][k],
-                cpu_n[v][k]
+                (normal[lane] - cpu_normals[index][lane]).abs() < 1e-5,
+                "normal v{index} lane {lane}: gpu {} cpu {}",
+                normal[lane],
+                cpu_normals[index][lane]
             );
         }
+        // Normals come back renormalized; the CPU reference does the same.
+        let length = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+        assert!((length - 1.0).abs() < 1e-4, "normal not unit: {normal:?}");
     }
-    // normals renormalized
-    for normal in &gpu_n {
-        let len = (normal[0].powi(2) + normal[1].powi(2) + normal[2].powi(2)).sqrt();
-        assert!((len - 1.0).abs() < 1e-3, "normal unit: {normal:?}");
-    }
+    // UVs are not morph targets: they ride through unchanged.
+    let first_uv = (f32::from_bits(words[6]), f32::from_bits(words[7]));
+    assert_eq!(first_uv, (0.25, 0.75));
 }
 
 #[test]
@@ -370,55 +214,91 @@ fn gpu_weights_zero_is_base_bit_for_bit() {
     let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
         return;
     };
-    let (base_pos, base_norm, base_tan) = base_mesh();
-    let targets = morph_targets();
-    // weights all zero -> nothing active -> rec == MORPH_NONE
-    let (morph_words, rec) = staged(&targets, &[0.0, 0.0]);
-    assert_eq!(rec, MORPH_OFFSET_NONE);
-    let (gpu_p, gpu_n, _t) = run_gpu_morph(
+    let base = base_vertices();
+    let base_words: Vec<u32> = bytemuck::cast_slice::<Vertex, u8>(&base)
+        .chunks_exact(4)
+        .map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
+        .collect();
+    // All weights zero: nothing active, so the record is the sentinel.
+    let staged = stage_morph(0, N, &targets(), &[0.0, 0.0]);
+    assert_eq!(staged.offset, MORPH_OFFSET_NONE);
+    let words = run_prepass(
         &device,
         &queue,
-        (&base_pos, &base_norm, &base_tan),
-        &morph_words,
-        rec,
+        bytemuck::cast_slice(&base),
+        &targets(),
+        &[0.0, 0.0],
+        VERTEX_WORDS,
     );
-    // bit-for-bit
-    for v in 0..VERTEX_COUNT {
-        assert_eq!(
-            gpu_p[v].map(f32::to_bits),
-            base_pos[v].map(f32::to_bits),
-            "pos bits v{v}"
-        );
-        assert_eq!(
-            gpu_n[v].map(f32::to_bits),
-            base_norm[v].map(f32::to_bits),
-            "norm bits v{v}"
-        );
-    }
-    // and CPU reference agrees
-    let (cpu_p, cpu_n) = apply_morphs(&base_pos, &base_norm, &targets, &[0.0, 0.0]);
-    assert_eq!(cpu_p, base_pos);
-    assert_eq!(cpu_n, base_norm);
+    assert_eq!(words, base_words, "weights 0 must copy rows bit for bit");
 }
 
 #[test]
-fn gpu_morph_ordering_before_skinning_and_target_cap() {
-    // CPU contract checks (no GPU needed): order + cap.
-    let (base_pos, base_norm, _t) = base_mesh();
-    let targets = morph_targets();
-    // morph then identity-skin == morph
-    let (mp, mn) = apply_morphs(&base_pos, &base_norm, &targets, &[1.0, 1.0]);
-    let identity = [glam::Mat4::IDENTITY];
-    let joints = vec![[0u16, 0, 0, 0]; VERTEX_COUNT];
-    let weights = vec![[1.0f32, 0.0, 0.0, 0.0]; VERTEX_COUNT];
-    let (skinned, _) = ornis_animation::skin_vertices(&identity, &joints, &weights, &mp, &mn);
-    assert_eq!(skinned, mp, "morph before skinning");
-    // cap
-    assert_eq!(MAX_ACTIVE_MORPHS, 8);
+fn gpu_skinned_rows_keep_joints_and_influence_weights() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let base_words = base_skinned_words();
+    let weights = [1.0f32, 0.0];
+    let out = run_prepass(
+        &device,
+        &queue,
+        bytemuck::cast_slice(&base_words),
+        &targets(),
+        &weights,
+        SKINNED_VERTEX_WORDS,
+    );
+    let stride = SKINNED_VERTEX_WORDS as usize;
+    for index in 0..N {
+        let row = index * stride;
+        let word = |offset: usize| f32::from_bits(out[row + offset]);
+        // Position takes the delta; joints and influence weights are copied.
+        assert!((word(2) - 0.5).abs() < 1e-5, "morphed z");
+        assert_eq!(out[row + 11] as usize, index, "joint index preserved");
+        assert_eq!(word(15), 1.0, "influence weight preserved");
+        assert_eq!(word(16), 0.0, "influence weight preserved");
+        assert_eq!(
+            &out[row + 11..row + stride],
+            &base_words[row + 11..row + stride],
+            "the tail after the morphed prefix is a verbatim copy"
+        );
+    }
+}
+
+#[test]
+fn gpu_does_not_apply_more_than_the_cap() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let base = base_vertices();
+    // One more target than the cap, all weight 1, all the same +X delta.
     let many: Vec<MorphTarget> = (0..(MAX_ACTIVE_MORPHS + 4))
-        .map(|_| MorphTarget::positions(vec![[1.0, 0.0, 0.0]; VERTEX_COUNT]))
+        .map(|_| MorphTarget::positions(vec![[1.0, 0.0, 0.0]; N]))
         .collect();
-    let w = vec![1.0f32; MAX_ACTIVE_MORPHS + 4];
-    let (mp, _) = apply_morphs(&base_pos, &base_norm, &many, &w);
-    assert!((mp[0][0] - (base_pos[0][0] + MAX_ACTIVE_MORPHS as f32)).abs() < 1e-3);
+    let weights = vec![1.0f32; many.len()];
+    let staged = stage_morph(0, N, &many, &weights);
+    assert_eq!(
+        staged.words[MORPH_ACTIVE_COUNT_WORD as usize] as usize, MAX_ACTIVE_MORPHS,
+        "record header names the clamped count"
+    );
+    assert_eq!(staged.words[MORPH_VERTEX_COUNT_WORD as usize], N as u32);
+    assert_eq!(
+        staged.words.len(),
+        MORPH_HEADER_WORDS as usize
+            + MAX_ACTIVE_MORPHS * (MORPH_TARGET_HEADER_WORDS as usize + 9 * N)
+    );
+    let out = run_prepass(
+        &device,
+        &queue,
+        bytemuck::cast_slice(&base),
+        &many,
+        &weights,
+        VERTEX_WORDS,
+    );
+    let (position, _, _) = classic_row(&out, 0);
+    assert!(
+        (position[0] - MAX_ACTIVE_MORPHS as f32).abs() < 1e-4,
+        "capped sum, got {}",
+        position[0]
+    );
 }

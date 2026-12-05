@@ -328,22 +328,24 @@ blend1d детерминированы (не более двух соседни�
 `apply_morphs`/`apply_morphs_full` (чистая функция; вес 0 — бит-в-бит база,
 вес 1 — база+дельта, линейность, ренормализация нормалей, fallback для
 `SkinnedDraw::Cpu`, `skel_skin_cpu` морфит bind-pose до скина). GPU —
-compute-prepass `render::morph` (дельты в одном storage-буфере, SoA по
-таргетам, веса на инстанс, нормали ренормализуются; **top-N =
-`MAX_ACTIVE_MORPHS = 8` по весу** через `select_active_morphs`; морфы до
-скиннинга; **classic + skinned + тени**: production-шейдеры `vs_main` /
-`vs_main_skinned` / тени **не меняются**, морфятся отдельным compute-pass в
-vertex-буфер, который они читают; `render::morph::MorphCompute` (classic +
-тень) и `render::morph_skinned::MorphComputeSkinned` (`SkinnedDraw::Gpu`,
-`SkinnedVertex` + joints/influences verbatim); `SkinnedDraw::Cpu` морфит+
-скиннит в `skel_skin_cpu`, тень читает ту же геометрию; base-буферы
-`VERTEX|STORAGE`; один доп. storage-биндинг в рамках
-`maxStorageBuffersPerShaderStage` WebGPU/wasm).
-GPU-паритет с CPU-эталоном
-(ε, веса 0 — бит-в-бит, morph+skin) — `crates/render/tests/morph_gpu.rs` + production `morph_production_gpu.rs` + `morph_skinned_production_gpu.rs` + тень следует за деформацией
-(lavapipe `ORNIS_REQUIRE_GPU=1 WGPU_BACKEND=vulkan`); CPU-эталон unit-тесты —
-`crates/animation/src/morph.rs`. Goldens не трогаются; `baseline.json` не
-ослаблен. События по ключам на клипе —
+compute-prepass `render::morph`: `ornis-gpu-morph` (stable Rust → LLVM IR →
+WGSL, без рукописного WGSL) считает **один** морф на vertex-slot в отдельный
+vertex-буфер, который читают и цвет, и тень — поэтому production-шейдеры
+`vs_main` / `vs_main_skinned` / теней **не меняются**, а `@builtin(vertex_index)`
+в indexed-draw (это индекс, не слот) не нужен. Дельты — в одном storage-буфере,
+SoA по таргетам, веса на инстанс, нормали/касательные ренормализуются;
+**top-N = `MAX_ACTIVE_MORPHS = 8` по весу** через `select_active_morphs`.
+Ширина строки — параметр диспатча (`11` слов classic, `19` skinned: хвост
+joints/influences копируется verbatim), так что один пайплайн обслуживает
+оба. Веса 0 — copy-path без арифметики, кадр бит-в-бит как без морфов.
+`SkinnedDraw::Cpu` морфит+скиннит в `skel_skin_cpu` (та же геометрия в тени);
+base-буферы `VERTEX|STORAGE`.
+GPU-паритет с CPU-эталоном (ε, веса 0 — бит-в-бит, skinned-хвост, cap,
+кадр через production staging, тень следует за деформацией) —
+`crates/render/tests/morph_gpu.rs`, `morph_production_gpu.rs`,
+`morph_frame_pixel.rs` (lavapipe `ORNIS_REQUIRE_GPU=1 WGPU_BACKEND=vulkan`);
+CPU-эталон unit-тесты — `crates/animation/src/morph.rs`. Goldens не
+перегенерированы; `baseline.json` ужат (Score 76.6 % против 75.6 % на master). События по ключам на клипе —
 `set_clip_events(clip, события)`: именованные метки `at` 0..1 цикла
 клипа (типа синк-марок), пересечения курсором вперёд/назад (с петлёй;
 одно событие — одно пересечение) копятся в очередь `AnimEventQueue` на

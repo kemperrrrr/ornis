@@ -1,10 +1,12 @@
-//! Production rewiring proof (issue #153): **`render::morph::MorphCompute`**
-//! feeds the **shipped production `vs_main`** (classic g-buffer vertex,
-//! `gbuffer_vertex()`, `VS_ENTRY`) and **shadow-style depth** — unchanged —
-//! reading the compute-pre-pass output. Morph-before-skinning ordering and
-//! `SkinnedDraw::Cpu` production path are covered in `morph_gpu` +
-//! `crates/animation`. Skipped without a GPU adapter; `ORNIS_REQUIRE_GPU=1`
-//! makes it mandatory (lavapipe `WGPU_BACKEND=vulkan`).
+//! Production rewiring proof (issue #153): the morphed output of
+//! [`ornis_render::morph::MorphCompute`] feeds the **shipped production
+//! `vs_main`** (`gbuffer_vertex()`, `gbuffer_generated::VS_ENTRY`) and
+//! **shadow-style depth**, unchanged — no shader knows about morphs.
+//!
+//! This is the end-to-end claim the issue asks for: one morphed vertex buffer
+//! serves the colour pass and the depth pass of the same draw, so a shadow
+//! follows the deformation. Skipped without a GPU adapter;
+//! `ORNIS_REQUIRE_GPU=1` makes it mandatory (lavapipe `WGPU_BACKEND=vulkan`).
 
 #[allow(dead_code)]
 mod common;
@@ -12,29 +14,29 @@ mod common;
 use bytemuck::cast_slice;
 use ornis_animation::{MorphTarget, apply_morphs};
 use ornis_render::mesh::Vertex;
-use ornis_render::morph::{MORPH_OFFSET_NONE, MorphCompute, MorphParams, stage_morph};
+use ornis_render::morph::{MorphCompute, MorphParams, VERTEX_WORDS, stage_morph};
 use ornis_render::renderer::{CameraUniform, MaterialIdx, PerObjectGpu};
 use ornis_render::shaders::{gbuffer_generated, gbuffer_vertex};
 
 const N: usize = 4;
-const N_WORDS: usize = N * 13;
+const TARGET_SIZE: u32 = 64;
 
 fn base_vertices() -> Vec<Vertex> {
-    let pos = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
+    [
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
         [1.0, 1.0, 0.0],
-        [0.0, 1.0, 0.0],
-    ];
-    pos.iter()
-        .map(|&p| Vertex {
-            position: p,
-            normal: [0.0, 0.0, 1.0],
-            uv: [0.0, 0.0],
-            tangent: [1.0, 0.0, 0.0],
-            handedness: [1.0, 0.0],
-        })
-        .collect()
+        [-1.0, 1.0, 0.0],
+    ]
+    .iter()
+    .map(|&position| Vertex {
+        position,
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.0, 0.0],
+        tangent: [1.0, 0.0, 0.0],
+        handedness: [1.0, 0.0],
+    })
+    .collect()
 }
 
 fn morph_targets() -> Vec<MorphTarget> {
@@ -47,83 +49,153 @@ fn morph_targets() -> Vec<MorphTarget> {
 }
 
 fn per_object() -> PerObjectGpu {
-    let mut po: PerObjectGpu = bytemuck::Zeroable::zeroed();
-    let id = [
+    let mut object: PerObjectGpu = bytemuck::Zeroable::zeroed();
+    let identity = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    po.model = id;
-    po.normal_matrix = id;
-    po.previous_model = id;
-    po.material_index = MaterialIdx::from_raw(0);
-    po.motion_valid = 0;
-    po
+    object.model = identity;
+    object.normal_matrix = identity;
+    object.previous_model = identity;
+    object.material_index = MaterialIdx::from_raw(0);
+    object.motion_valid = 0;
+    object
 }
 
 fn camera() -> CameraUniform {
-    let mut cam: CameraUniform = bytemuck::Zeroable::zeroed();
-    // simple ortho-ish: identity view_proj
-    let id = [
+    let mut camera: CameraUniform = bytemuck::Zeroable::zeroed();
+    let identity = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    cam.view_proj = id;
-    cam.inv_view_proj = id;
-    cam.previous_view_proj = id;
-    cam.camera_pos = [0.0, 0.0, 1.0, 1.0];
-    cam
+    camera.view_proj = identity;
+    camera.inv_view_proj = identity;
+    camera.previous_view_proj = identity;
+    camera.camera_pos = [0.0, 0.0, 1.0, 1.0];
+    camera
 }
 
-fn storage(
+fn uniform<T: bytemuck::NoUninit>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
-    data: &[f32],
-    usage: wgpu::BufferUsages,
+    data: &T,
 ) -> wgpu::Buffer {
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: ((data.len().max(1)) * 4) as u64,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
+        size: std::mem::size_of::<T>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(&buf, 0, cast_slice(data));
-    buf
+    queue.write_buffer(&buffer, 0, bytemuck::bytes_of(data));
+    buffer
 }
 
-fn staged_morph(targets: &[MorphTarget], weights: &[f32]) -> (Vec<f32>, u32) {
-    let s = stage_morph(0, N, targets, weights);
-    if s.offset == MORPH_OFFSET_NONE {
-        (vec![0.0; 1], MORPH_OFFSET_NONE)
-    } else {
-        (s.words.clone(), 0)
-    }
-}
-
-/// Renders shadow-style depth with production `vs_main`, returns readback depth.
-fn render_shadow(
+/// Runs the production pre-pass and returns the morphed rows.
+fn morphed_rows(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    vtx_buf: &wgpu::Buffer,
-    camera_buf: &wgpu::Buffer,
-    objects_buf: &wgpu::Buffer,
+    weights: &[f32],
+) -> (wgpu::Buffer, wgpu::Buffer, Vec<u32>) {
+    let base = base_vertices();
+    let base_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("base rows"),
+        size: std::mem::size_of_val(base.as_slice()) as u64,
+        usage: wgpu::BufferUsages::VERTEX
+            | wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&base_buffer, 0, cast_slice(&base));
+    let staged = stage_morph(0, N, &morph_targets(), weights);
+    let record = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("morph record"),
+        size: (staged.words.len().max(1) * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !staged.words.is_empty() {
+        queue.write_buffer(&record, 0, cast_slice(&staged.words));
+    }
+    let params = uniform(
+        device,
+        queue,
+        "morph params",
+        &MorphParams {
+            vertex_count: N as u32,
+            rec: staged.offset,
+            words_per_vertex: VERTEX_WORDS,
+            _pad: 0,
+        },
+    );
+    let out = MorphCompute::output_buffer(device, N as u32, VERTEX_WORDS);
+    let pass = MorphCompute::new(device);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    pass.record(
+        device,
+        &mut encoder,
+        ornis_render::morph::MorphBuffers {
+            base: &base_buffer,
+            record: &record,
+            params: &params,
+            out: &out,
+        },
+        N as u32,
+    );
+    queue.submit(Some(encoder.finish()));
+    let size = (N as u64) * (VERTEX_WORDS as u64) * 4;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("morph readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, size);
+    queue.submit(Some(encoder.finish()));
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .expect("poll");
+    rx.recv().expect("map").expect("mapped");
+    let data = slice.get_mapped_range().expect("mapped range");
+    let words: Vec<u32> = cast_slice(&data).to_vec();
+    drop(data);
+    readback.unmap();
+    (out, base_buffer, words)
+}
+
+/// Records depth for `vertex_buffer` through the shipped `vs_main`, returns the
+/// depth attachment (all zeros: the quad covers the target).
+fn render_depth(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    vertex_buffer: &wgpu::Buffer,
 ) -> Vec<f32> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("shadow vs"),
+        label: Some("gbuffer vertex"),
         source: wgpu::ShaderSource::Wgsl(gbuffer_vertex().into()),
     });
-    let storage_ro = wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Storage { read_only: true },
+    let storage = |read_only| wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only },
         has_dynamic_offset: false,
         min_binding_size: None,
     };
-    let vis = wgpu::ShaderStages::VERTEX;
-    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: None,
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("gbuffer vertex layout"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -137,20 +209,36 @@ fn render_shadow(
             },
             wgpu::BindGroupLayoutEntry {
                 binding: 1,
-                visibility: vis,
-                ty: storage_ro,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: storage(true),
                 count: None,
             },
         ],
     });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: None,
-        bind_group_layouts: &[Some(&bgl)],
+    let camera_buffer = uniform(device, queue, "camera", &camera());
+    let objects_buffer = uniform(device, queue, "objects", &per_object());
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gbuffer vertex bind"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: objects_buffer.as_entire_binding(),
+            },
+        ],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("gbuffer vertex pipeline layout"),
+        bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: None,
-        layout: Some(&layout),
+        label: Some("gbuffer vertex pipeline"),
+        layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some(gbuffer_generated::VS_ENTRY),
@@ -175,26 +263,11 @@ fn render_shadow(
         multiview_mask: None,
         cache: None,
     });
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: objects_buf.as_entire_binding(),
-            },
-        ],
-    });
-
     let depth = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
+        label: Some("depth"),
         size: wgpu::Extent3d {
-            width: 64,
-            height: 64,
+            width: TARGET_SIZE,
+            height: TARGET_SIZE,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -208,7 +281,7 @@ fn render_shadow(
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
+            label: Some("shadow-style depth"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &view,
@@ -224,13 +297,13 @@ fn render_shadow(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind, &[]);
-        pass.set_vertex_buffer(0, vtx_buf.slice(..));
-        pass.draw(0..(N as u32), 0..1);
+        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+        pass.draw(0..N as u32, 0..1);
     }
-    // readback depth
-    let read = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 64 * 64 * 4,
+    let bytes_per_row = TARGET_SIZE * 4;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("depth readback"),
+        size: (bytes_per_row * TARGET_SIZE) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -242,24 +315,24 @@ fn render_shadow(
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {
-            buffer: &read,
+            buffer: &readback,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(64),
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(TARGET_SIZE),
             },
         },
         wgpu::Extent3d {
-            width: 64,
-            height: 64,
+            width: TARGET_SIZE,
+            height: TARGET_SIZE,
             depth_or_array_layers: 1,
         },
     );
     queue.submit(Some(encoder.finish()));
-    let slice = read.slice(..);
+    let slice = readback.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
     });
     device
         .poll(wgpu::PollType::Wait {
@@ -267,152 +340,72 @@ fn render_shadow(
             timeout: None,
         })
         .expect("poll");
-    rx.recv().expect("map").expect("ok");
-    let data = slice.get_mapped_range().expect("range");
-    let f: Vec<f32> = cast_slice(&data).to_vec();
+    rx.recv().expect("map").expect("mapped");
+    let data = slice.get_mapped_range().expect("mapped range");
+    let depths: Vec<f32> = cast_slice(&data).to_vec();
     drop(data);
-    read.unmap();
-    f
+    readback.unmap();
+    depths
 }
 
 #[test]
-fn morph_compute_then_production_vs_main_and_shadow() {
-    let Some((_a, device, queue)) = common::adapter_or_skip() else {
+fn morphed_rows_match_cpu_through_the_production_vertex_stage() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
         return;
     };
+    let weights = [1.0f32];
+    let (_out, _base, words) = morphed_rows(&device, &queue, &weights);
     let base = base_vertices();
-    let targets = morph_targets();
-    let weights = vec![1.0f32];
+    let positions: Vec<[f32; 3]> = base.iter().map(|vertex| vertex.position).collect();
+    let normals: Vec<[f32; 3]> = base.iter().map(|vertex| vertex.normal).collect();
+    let (cpu_positions, _) = apply_morphs(&positions, &normals, &morph_targets(), &weights);
+    for (index, expected) in cpu_positions.iter().enumerate().take(N) {
+        let row = index * VERTEX_WORDS as usize;
+        for lane in 0..3 {
+            let gpu = f32::from_bits(words[row + lane]);
+            assert!(
+                (gpu - expected[lane]).abs() < 1e-5,
+                "vertex {index} lane {lane}: gpu {gpu} cpu {}",
+                expected[lane]
+            );
+        }
+    }
+}
 
-    // base Vertex storage buffer
-    let base_bytes: Vec<f32> = base
-        .iter()
-        .flat_map(|v| {
-            [
-                v.position[0],
-                v.position[1],
-                v.position[2],
-                v.normal[0],
-                v.normal[1],
-                v.normal[2],
-                v.uv[0],
-                v.uv[1],
-                v.tangent[0],
-                v.tangent[1],
-                v.tangent[2],
-                v.handedness[0],
-                v.handedness[1],
-            ]
-        })
-        .collect();
-    let base_buf = storage(
-        &device,
-        &queue,
-        "base_vtx",
-        &base_bytes,
-        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-    );
-    let camera_buf = storage(
-        &device,
-        &queue,
-        "camera",
-        &vec![0.0f32; 52],
-        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    );
-    queue.write_buffer(&camera_buf, 0, cast_slice(bytemuck::bytes_of(&camera())));
-    let objects = [per_object()];
-    let objects_buf = storage(
-        &device,
-        &queue,
-        "objects",
-        &vec![0.0f32; 52],
-        wgpu::BufferUsages::STORAGE,
-    );
-    queue.write_buffer(&objects_buf, 0, bytemuck::cast_slice(&objects));
-
-    // CPU reference (morphed world positions; identity model)
-    let base_pos: Vec<[f32; 3]> = base.iter().map(|v| v.position).collect();
-    let base_norm: Vec<[f32; 3]> = base.iter().map(|v| v.normal).collect();
-    let (cpu_p, _cpu_n) = apply_morphs(&base_pos, &base_norm, &targets, &weights);
+#[test]
+fn shadow_depth_reads_the_morphed_rows() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    // Weight 1 pushes the quad half a unit along +Z, further from the light;
+    // with an identity view-projection that is exactly the recorded depth.
+    let (morphed, base, _words) = morphed_rows(&device, &queue, &[1.0]);
+    let morphed_depth = render_depth(&device, &queue, &morphed);
+    let base_depth = render_depth(&device, &queue, &base);
+    let center = ((TARGET_SIZE / 2) * TARGET_SIZE + TARGET_SIZE / 2) as usize;
     assert!(
-        cpu_p.iter().any(|p| (p[2] - 0.5).abs() < 1e-6),
-        "morph applied in CPU ref"
+        morphed_depth[center] > base_depth[center],
+        "morph must move the depth: morphed {} base {}",
+        morphed_depth[center],
+        base_depth[center]
     );
+    assert!(
+        (morphed_depth[center] - 0.5).abs() < 1e-3,
+        "morphed depth {} should be the +0.5 z delta",
+        morphed_depth[center]
+    );
+}
 
-    // ── production compute pre-pass → production vs_main + shadow ──
-    let (morph_words, rec) = staged_morph(&targets, &weights);
-    let morph_buf = storage(
-        &device,
-        &queue,
-        "morph",
-        &morph_words,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out = MorphCompute::output_buffer(&device, N as u32);
-    let morph = MorphCompute::new(&device);
-    let params = MorphParams {
-        vertex_count: N as u32,
-        rec,
-        _pad: [0; 2],
+#[test]
+fn shadow_depth_with_zero_weights_matches_the_base_mesh() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
     };
-    let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 16,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&params_buf, 0, cast_slice(&[params]));
-
-    let mut encoder = device.create_command_encoder(&Default::default());
-    morph.record(
-        &device,
-        &mut encoder,
-        &base_buf,
-        &morph_buf,
-        &params_buf,
-        &out,
-        N as u32,
+    let (morphed, base, _words) = morphed_rows(&device, &queue, &[0.0]);
+    let morphed_depth = render_depth(&device, &queue, &morphed);
+    let base_depth = render_depth(&device, &queue, &base);
+    assert_eq!(
+        morphed_depth, base_depth,
+        "zero weights must render the base mesh bit for bit"
     );
-    queue.submit(Some(encoder.finish()));
-
-    let shadow_morphed = render_shadow(&device, &queue, &out, &camera_buf, &objects_buf);
-    let shadow_base = render_shadow(&device, &queue, &base_buf, &camera_buf, &objects_buf);
-
-    // shadow follows deformation: morphed depth differs from base
-    assert_ne!(
-        shadow_morphed, shadow_base,
-        "shadow must follow morph deformation"
-    );
-
-    // ── weights-0 production path == base bit-for-bit (shadow) ──
-    let (morph_words0, rec0) = staged_morph(&targets, &[0.0]);
-    let morph_buf0 = storage(
-        &device,
-        &queue,
-        "morph0",
-        &morph_words0,
-        wgpu::BufferUsages::STORAGE,
-    );
-    let out0 = MorphCompute::output_buffer(&device, N as u32);
-    let params0 = MorphParams {
-        vertex_count: N as u32,
-        rec: rec0,
-        _pad: [0; 2],
-    };
-    queue.write_buffer(&params_buf, 0, cast_slice(&[params0]));
-    let mut enc0 = device.create_command_encoder(&Default::default());
-    morph.record(
-        &device,
-        &mut enc0,
-        &base_buf,
-        &morph_buf0,
-        &params_buf,
-        &out0,
-        N as u32,
-    );
-    queue.submit(Some(enc0.finish()));
-    let shadow_zero = render_shadow(&device, &queue, &out0, &camera_buf, &objects_buf);
-    assert_eq!(shadow_zero, shadow_base, "weights-0 morph output == base");
-    let _ = N_WORDS;
-    let _ = gbuffer_generated::VS_ENTRY;
 }

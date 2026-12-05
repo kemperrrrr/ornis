@@ -4,6 +4,7 @@ use super::TRIANGLE_VERTS;
 use crate::antialias::MotionValidity;
 use crate::mesh::SkinnedVertex;
 use crate::mesh::Vertex;
+use crate::morph::StagedMorph;
 use crate::renderer::InstanceData;
 use crate::skinning::PaletteHandle;
 use crate::skinning::SkinBindError;
@@ -11,6 +12,9 @@ use crate::skinning::SkinnedDraw;
 use glam::Mat4;
 use glam::Vec3;
 use ornis_animation::JointPose;
+use ornis_animation::MorphTarget;
+use ornis_animation::MorphTargets;
+use ornis_animation::MorphWeights;
 use ornis_animation::Skeleton;
 use ornis_animation::SkinnedMesh;
 use ornis_animation::SkinningMode;
@@ -70,6 +74,21 @@ pub struct CustomMeshEntry {
     /// `Cpu` ⟺ `Skinned`); the draw decision reads both through
     /// [`CustomMeshEntry::draw`].
     pub pose: MeshPose,
+    /// Morph targets of this entry (empty = no morphs). Applied as a compute
+    /// pre-pass **before** skinning (see [`crate::morph`]).
+    ///
+    /// The per-entity weights live in the ECS `MorphWeights` lane; extraction
+    /// resolves them into [`CustomMeshEntry::morph_stage`] so the renderer
+    /// never reads the world.
+    pub morph_targets: Vec<MorphTarget>,
+    /// Staged morph record for [`CustomMeshEntry::morph_targets`]: the
+    /// pre-pass input, already reduced to the top-`MAX_ACTIVE_MORPHS`
+    /// targets by weight.
+    ///
+    /// [`None`] when the entry has no morph targets or every weight is zero —
+    /// the draw then binds the base rows and records no pre-pass at all, which
+    /// is the bit-for-bit "no morph" path.
+    pub morph_stage: Option<StagedMorph>,
 }
 
 impl CustomMeshEntry {
@@ -327,6 +346,46 @@ pub(super) fn gpu_joint_palette(
             .map(Mat4::to_cols_array_2d)
             .collect(),
     )
+}
+
+/// Morph payload of one entity: the target list plus its staged record.
+///
+/// `targets` are the entity's morph targets (the `SkinnedMesh` lane for a
+/// skinned mesh, the cold `MorphTargets` lane for a static one);
+/// `vertex_count` is the row count of the buffer the pre-pass will read. The
+/// weights come from the entity's [`MorphWeights`] lane (absent lane = rest
+/// weights of `0`), and [`crate::morph::stage_morph`] reduces them to the
+/// top-`MAX_ACTIVE_MORPHS` — so an entity whose weights are all zero gets
+/// `stage == None` and the draw path records no pre-pass at all.
+pub(super) fn stage_morphs(
+    store: &SmartStore,
+    entity: ornis_core::Entity,
+    targets: &[MorphTarget],
+    vertex_count: usize,
+) -> Option<StagedMorph> {
+    if targets.is_empty() {
+        return None;
+    }
+    let weights = store
+        .read_lane::<MorphWeights>()
+        .and_then(|lane| lane.get(entity).cloned())
+        .map(|component| component.weights)
+        .unwrap_or_default();
+    let staged = crate::morph::stage_morph(0, vertex_count, targets, &weights);
+    (staged.offset != crate::morph::MORPH_OFFSET_NONE).then_some(staged)
+}
+
+/// Morph targets of a static (unskinned) custom mesh, from the cold
+/// [`MorphTargets`] lane. Empty for every mesh without the component.
+pub(super) fn static_morph_targets(
+    store: &SmartStore,
+    entity: ornis_core::Entity,
+) -> Vec<MorphTarget> {
+    store
+        .read_cold_lane::<MorphTargets>()
+        .and_then(|lane| lane.get(entity).cloned())
+        .map(|component| component.targets)
+        .unwrap_or_default()
 }
 
 /// Any unit vector orthogonal to a skinned normal (tangent fallback).

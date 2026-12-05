@@ -57,6 +57,36 @@ impl MorphTarget {
     }
 }
 
+/// Per-entity morph targets (one entry per target, in glTF order).
+///
+/// Cold-lane component: targets are per-vertex delta arrays, read once per
+/// frame by render extraction and never written after import. Weights live
+/// separately in [`MorphWeights`], so animation writes a small hot vector while
+/// the deltas stay put. Absent means "this mesh has no morph targets" — the
+/// renderer then binds the base rows and records no pre-pass.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MorphTargets {
+    /// Per-vertex deltas, in target order; weights index this list.
+    pub targets: Vec<MorphTarget>,
+}
+
+impl MorphTargets {
+    /// Builds the component from the imported target list.
+    pub fn new(targets: Vec<MorphTarget>) -> Self {
+        Self { targets }
+    }
+
+    /// Number of targets.
+    pub fn len(&self) -> usize {
+        self.targets.len()
+    }
+
+    /// Whether the mesh carries no targets.
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+}
+
 /// Per-entity morph weights (one per target; missing entries read as `0`).
 ///
 /// Hot-lane component. Morphs are applied before skinning. Values are not

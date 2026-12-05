@@ -45,6 +45,8 @@ fn bind_entry(vertices: Vec<Vertex>, influences: SkinInfluences) -> CustomMeshEn
             Mat4::from_translation(Vec3::X).to_cols_array_2d(),
         ]),
         pose: MeshPose::Bind(influences),
+        morph_targets: Vec::new(),
+        morph_stage: None,
     }
 }
 

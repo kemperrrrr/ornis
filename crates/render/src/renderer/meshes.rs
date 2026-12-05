@@ -171,8 +171,14 @@ pub fn upload_vertex_rows(
 pub struct StagedCustomMesh {
     /// Stable owner identity for previous-transform and palette lookup.
     pub entity: Entity,
-    /// Per-entity GPU buffers (classic or interleaved skinned rows).
+    /// Per-entity GPU buffers (classic or interleaved skinned rows). For an
+    /// entry with active morphs this is the **morphed** output buffer.
     pub mesh: Mesh,
+    /// Morph compute pre-pass of this entry, recorded once per frame before
+    /// the colour and depth passes read [`StagedCustomMesh::mesh`]. [`None`]
+    /// for entries without active morphs (and for CPU-blended ones, whose
+    /// morph `skel_skin_cpu` already applied).
+    pub morph: Option<crate::morph::MorphDraw>,
     /// Model/normal matrices plus the merged-material-table index.
     pub instance: InstanceData,
     /// Reliability of the previous vertex position for TAA reprojection.
@@ -202,6 +208,12 @@ pub struct CustomGbufferDraw<'a> {
     pub draw: SkinnedDraw,
     /// Depth-pre-pass decision for this entry.
     pub shadow: SkinnedDraw,
+    /// Morph compute pre-pass of this entry, when it has active weights.
+    ///
+    /// The frame records it before any pass draws `mesh` (see
+    /// [`Renderer3D::render_morph_prepass`]), so every pass of the frame —
+    /// shadow, g-buffer, forward — reads the same morphed rows.
+    pub morph: Option<&'a crate::morph::MorphDraw>,
 }
 
 /// Draw items for `staged` entries whose instances were uploaded at
@@ -219,6 +231,7 @@ pub fn custom_draw_items(
             instance_slot: base_slot + index as u32,
             draw: entry.draw,
             shadow: entry.shadow,
+            morph: entry.morph.as_ref(),
         })
         .collect()
 }
@@ -604,11 +617,16 @@ impl Renderer3D {
                 palette_motion_valid,
             );
             let gpu_draw = matches!(draw, SkinnedDraw::Gpu(_));
-            let Some(mesh) = cache.stage_entry(device, queue, entry, gpu_draw) else {
+            let morph = entry
+                .morph_stage
+                .as_ref()
+                .filter(|_| gpu_draw || !entry.skinning.is_gpu());
+            let Some(staged_entry) = cache.stage_entry(device, queue, entry, gpu_draw, morph)
+            else {
                 self.invalidate_skin_palette_history(entry.entity);
                 continue;
             };
-            let Ok(mesh) = mesh else {
+            let Ok(staged_entry) = staged_entry else {
                 if entry.skinning.is_gpu() {
                     self.invalidate_skin_palette_history(entry.entity);
                 }
@@ -616,7 +634,8 @@ impl Renderer3D {
             };
             staged.push(StagedCustomMesh {
                 entity: entry.entity,
-                mesh,
+                mesh: staged_entry.mesh,
+                morph: staged_entry.morph,
                 instance: entry.instance,
                 motion_valid,
                 draw,
@@ -625,6 +644,42 @@ impl Renderer3D {
         }
         cache.end_frame();
         staged
+    }
+
+    /// Records every entry's morph compute pre-pass into `encoder`.
+    ///
+    /// Call **once per frame, before any pass that draws custom geometry** —
+    /// the shadow, g-buffer and forward passes all bind the morphed output
+    /// buffer, so the compute write must be ordered ahead of them. Because one
+    /// morphed buffer serves the colour and the depth pass of the same draw,
+    /// the shadow follows the deformation with no extra work: it reads the same
+    /// rows.
+    ///
+    /// Entries without active morphs record nothing (their draws bind the base
+    /// rows), and the pass runs before skinning: it morphs the bind pose and
+    /// `vs_main_skinned` blends the result.
+    pub fn render_morph_prepass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        for custom in customs {
+            let Some(morph) = custom.morph else {
+                continue;
+            };
+            self.morph_compute.record(
+                device,
+                encoder,
+                crate::morph::MorphBuffers {
+                    base: &morph.base,
+                    record: &morph.record,
+                    params: &morph.params,
+                    out: &morph.out,
+                },
+                morph.vertex_count,
+            );
+        }
     }
 
     /// Draw one per-entity custom mesh with its own instance.

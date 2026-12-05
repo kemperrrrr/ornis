@@ -100,6 +100,7 @@ paths = [
     "crates/gpu-lighting/**",
     "crates/gpu-pbr/**",
     "crates/gpu-skinning/**",
+    "crates/gpu-morph/**",
     "crates/gpu-openpbr/**",
     "crates/gpu-cluster/**",
     "crates/gpu-gtao/**",
