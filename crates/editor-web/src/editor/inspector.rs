@@ -185,7 +185,7 @@ fn ComponentSection(
     rsx! {
         details { class: "section", open: has_rows,
             summary {
-                Icon { name: component_icon(&name) }
+                Icon { name: component_icon(&name), class: "section-icon" }
                 "{title}"
             }
             div { class: "body",
@@ -305,8 +305,11 @@ fn NumberWidget(label: String, value: f64, on_commit: EventHandler<f64>) -> Elem
                 step: "any",
                 value: "{value}",
                 onchange: move |event: Event<FormData>| {
-                    let parsed = event.value().parse::<f64>().unwrap_or_default();
-                    on_commit.call(parsed);
+                    // A value the browser cannot read is not a write:
+                    // committing `0.0` instead would wipe the field.
+                    if let Ok(parsed) = event.value().parse::<f64>() {
+                        on_commit.call(parsed);
+                    }
                 },
             }
         }
@@ -329,6 +332,11 @@ fn TextWidget(label: String, value: String, on_commit: EventHandler<String>) -> 
 }
 
 /// A labelled checkbox (commit on click).
+///
+/// The new state is the inverse of the rendered value. Two fast clicks
+/// before the re-render therefore send the same toggle twice; the DOM
+/// keeps the truth and the snapshot catches up. Reading the element's
+/// `checked` would fix it, but Dioxus 0.7 hands the handler no element.
 #[component]
 fn BoolWidget(label: String, value: bool, on_commit: EventHandler<bool>) -> Element {
     rsx! {
@@ -365,8 +373,11 @@ fn NumberArrayWidget(
                             step: "any",
                             value: "{value}",
                             onchange: move |event: Event<FormData>| {
-                                let parsed = event.value().parse::<f64>().unwrap_or_default();
-                                on_commit.call((index, parsed));
+                                // An unparsable cell is not a write:
+                                // committing `0.0` instead would wipe it.
+                                if let Ok(parsed) = event.value().parse::<f64>() {
+                                    on_commit.call((index, parsed));
+                                }
                             },
                         }
                     }
