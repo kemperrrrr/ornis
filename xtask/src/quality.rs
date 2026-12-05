@@ -2119,11 +2119,16 @@ fn ci_stages(stages: &mut StageList<'_>) {
     // closure of `ornis-wasm` (the native renderer, the audio backend)
     // has its own wasm-only lint debt and is tracked separately — linting
     // it here would bury the editor crates under it.
+    //
+    // The foundation crates are named explicitly: `--no-deps` would leave
+    // them out, but `editor-protocol`, `ornis-core` and `ornis-assets` are
+    // wasm-facing too (the editor and the wasm bundle pull them in), so
+    // their wasm-only lint rot would stay invisible.
     if wasm_target_installed() {
         stages.run(
             "clippy-wasm",
             "clippy-wasm",
-            "cargo clippy --no-deps -p ornis-wasm -p ornis-editor-web -p ornis-editor -p editor-backend --target wasm32-unknown-unknown -- -D warnings",
+            "cargo clippy --no-deps -p ornis-wasm -p ornis-editor-web -p ornis-editor -p editor-backend -p editor-protocol -p ornis-core -p ornis-assets --target wasm32-unknown-unknown -- -D warnings",
             stages.cargo(&[
                 "clippy",
                 "--no-deps",
@@ -2135,6 +2140,12 @@ fn ci_stages(stages: &mut StageList<'_>) {
                 "ornis-editor",
                 "-p",
                 "editor-backend",
+                "-p",
+                "editor-protocol",
+                "-p",
+                "ornis-core",
+                "-p",
+                "ornis-assets",
                 "--target",
                 "wasm32-unknown-unknown",
                 "--",

@@ -314,6 +314,9 @@ jobs:
       # No system packages and no linker flag: clippy does not link, and a
       # host linker flag must never leak into the wasm target (same rule
       # as the docs shard).
+      # The stage skips itself when the target is missing — in CI such a
+      # skip is a failure (this job passes no `--allow-skip`), so a lost
+      # install step cannot pass the gate silently.
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
 
