@@ -221,6 +221,16 @@ fn FieldRow(
     let store = use_context::<Store>();
     let signature = value.to_string();
     let mut draft = use_signal(|| None::<(Value, String)>);
+    // A refused write leaves the draft unconfirmed: the input would show a
+    // value the engine never took. The failure counter is global (any
+    // refusal means the engine and the editor disagree), so the row drops
+    // its draft and the snapshot value takes its place.
+    let mut seen_failures = use_signal(|| 0u64);
+    let failures = store.read().command_failures;
+    if failures != seen_failures() {
+        seen_failures.set(failures);
+        draft.set(None);
+    }
     let stale = draft().as_ref().is_none_or(|(_, sig)| sig != &signature);
     if stale && !inspector_has_focus() {
         draft.set(Some((value.clone(), signature.clone())));
