@@ -57,54 +57,54 @@ struct UniformStruct4_ {
     f6_: UniformStruct3_,
 }
 
-@group(0) @binding(8) 
+@group(0) @binding(8)
 var tex_0_8_: texture_depth_multisampled_2d;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var tex_0_3_: texture_2d<f32>;
-@group(0) @binding(9) 
+@group(0) @binding(9)
 var sampler_0_9_: sampler;
-@group(0) @binding(17) 
+@group(0) @binding(17)
 var tex_0_17_: texture_2d<f32>;
-@group(0) @binding(6) 
+@group(0) @binding(6)
 var tex_0_6_: texture_2d<f32>;
-@group(0) @binding(7) 
+@group(0) @binding(7)
 var tex_0_7_: texture_2d<f32>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
-@group(0) @binding(19) 
+@group(0) @binding(19)
 var<uniform> uniform_struct_0_19_: UniformStruct5_;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<uniform> uniform_struct_0_1_: UniformStruct4_;
-@group(0) @binding(5) 
+@group(0) @binding(5)
 var tex_0_5_: texture_multisampled_2d<u32>;
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var tex_0_4_: texture_multisampled_2d<f32>;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage> storage_0_2_: array<u32>;
-@group(0) @binding(22) 
+@group(0) @binding(22)
 var<storage> storage_0_22_: array<u32>;
-@group(0) @binding(21) 
+@group(0) @binding(21)
 var<storage> storage_0_21_: array<u32>;
-@group(0) @binding(20) 
+@group(0) @binding(20)
 var<storage> storage_0_20_: array<u32>;
-@group(0) @binding(18) 
+@group(0) @binding(18)
 var tex_0_18_: texture_depth_2d_array;
-@group(0) @binding(11) 
+@group(0) @binding(11)
 var sampler_0_11_: sampler_comparison;
-@group(0) @binding(10) 
+@group(0) @binding(10)
 var tex_0_10_: texture_depth_2d_array;
-@group(0) @binding(12) 
+@group(0) @binding(12)
 var tex_0_12_: texture_depth_cube_array;
-@group(0) @binding(13) 
+@group(0) @binding(13)
 var tex_0_13_: texture_cube<f32>;
-@group(0) @binding(16) 
+@group(0) @binding(16)
 var sampler_0_16_: sampler;
-@group(0) @binding(14) 
+@group(0) @binding(14)
 var tex_0_14_: texture_cube<f32>;
-@group(0) @binding(15) 
+@group(0) @binding(15)
 var tex_0_15_: texture_2d<f32>;
 
-@fragment 
+@fragment
 fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     var fragment_out: vec4<f32>;
     var _0_u002e_sroa_u002e_0_u002e_0_u002e_in: u32;

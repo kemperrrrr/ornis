@@ -125,9 +125,9 @@ fn layout_stride_matches_struct_size() {
 fn contact_kernel_is_the_translated_artifact() {
     let source = contact_solver_wgsl();
     for binding in [
-        "@group(0) @binding(0) \nvar<storage, read_write> storage_0_0_: array<f32>;",
-        "@group(0) @binding(1) \nvar<storage, read_write> storage_0_1_: array<f32>;",
-        "@group(0) @binding(2) \nvar<uniform> uniform_struct_0_2_",
+        "@group(0) @binding(0)\nvar<storage, read_write> storage_0_0_: array<f32>;",
+        "@group(0) @binding(1)\nvar<storage, read_write> storage_0_1_: array<f32>;",
+        "@group(0) @binding(2)\nvar<uniform> uniform_struct_0_2_",
     ] {
         assert!(source.contains(binding), "contact artifact lost {binding}");
     }
@@ -178,6 +178,7 @@ fn create_test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
     .ok()?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("ornis-physics gpu test"),
+        default_queue: wgpu::QueueDescriptor { label: None },
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::downlevel_defaults(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),

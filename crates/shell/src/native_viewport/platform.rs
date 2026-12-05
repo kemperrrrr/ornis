@@ -114,6 +114,7 @@ impl Gpu {
         limits.max_storage_buffers_per_shader_stage = MAX_STORAGE_BUFFERS_PER_STAGE;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("shell viewport device"),
+            default_queue: wgpu::QueueDescriptor { label: None },
             required_features: ornis_render::texture_upload::texture_compression_features(
                 adapter.features(),
             ),
@@ -153,7 +154,7 @@ fn choose_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
     formats
         .iter()
         .copied()
-        .find(wgpu::TextureFormat::is_srgb)
+        .find(wgpu::TextureFormat::has_srgb_suffix)
         .or_else(|| formats.first().copied())
         .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb)
 }

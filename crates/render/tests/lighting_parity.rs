@@ -734,6 +734,7 @@ fn target(device: &wgpu::Device, label: &str, samples: u32) -> (wgpu::Texture, w
         format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
@@ -1278,6 +1279,7 @@ fn material_id_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Texture
         format: wgpu::TextureFormat::R32Uint,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -1462,6 +1464,7 @@ fn msaa_gbuffer(device: &wgpu::Device, queue: &wgpu::Queue) -> MsaaGbuffer {
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
     let pipeline = gbuffer_pipeline(device, &shader);
@@ -1510,6 +1513,7 @@ fn multisampled_target(
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
@@ -1535,6 +1539,7 @@ fn depth_texture(
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

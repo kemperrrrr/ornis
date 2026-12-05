@@ -1,6 +1,7 @@
 //! Value expressions: operands, literals, casts and arithmetic.
 
 use super::emit::push_emit;
+use super::emit::scalar;
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
 use crate::parse::Operand;
@@ -48,14 +49,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: value,
-                kind: naga::ScalarKind::Sint,
-                convert: None,
-            },
-        )
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Sint);
+        self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
     /// Bitcast an `i32`-typed result back to the stored `u32` type.
@@ -64,14 +59,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: value,
-                kind: naga::ScalarKind::Uint,
-                convert: None,
-            },
-        )
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Uint);
+        self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
     /// A `u32` literal expression.
@@ -96,14 +85,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         bits: u32,
     ) -> naga::Handle<naga::Expression> {
         let word = self.u32_literal(out, bits);
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: word,
-                kind: naga::ScalarKind::Float,
-                convert: None,
-            },
-        )
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Float);
+        self.expr(out, naga::Expression::Bitcast { expr: word, ty })
     }
 
     /// Bitcast a stored `u32` word to `f32`.
@@ -112,14 +95,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         out: &mut naga::Block,
         value: naga::Handle<naga::Expression>,
     ) -> naga::Handle<naga::Expression> {
-        self.expr(
-            out,
-            naga::Expression::As {
-                expr: value,
-                kind: naga::ScalarKind::Float,
-                convert: None,
-            },
-        )
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Float);
+        self.expr(out, naga::Expression::Bitcast { expr: value, ty })
     }
 
     pub(crate) fn binary(

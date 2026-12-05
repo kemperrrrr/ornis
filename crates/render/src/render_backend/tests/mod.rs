@@ -207,6 +207,7 @@ fn default_transparency_flag_leaves_frame_unchanged() {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -306,6 +307,7 @@ fn oversized_frame_grows_buffers_without_truncation() {
         format: config.surface_config.format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
     let mesh = crate::mesh::create_sphere(&device, 1.0, 8, 4);
@@ -395,6 +397,7 @@ fn trait_object_renders_one_instance() {
         format: config.surface_config.format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 

@@ -5,14 +5,14 @@ struct UniformStruct0_ {
     f3_: u32,
 }
 
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage, read_write> storage_0_1_: array<f32>;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<uniform> uniform_struct_0_2_: UniformStruct0_;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<storage, read_write> storage_0_0_: array<f32>;
 
-@compute @workgroup_size(4, 1, 1) 
+@compute @workgroup_size(4, 1, 1)
 fn cs_main_contact(@builtin(global_invocation_id) global_invocation_id: vec3<u32>, @builtin(local_invocation_index) local_invocation_index: u32) {
     var clamped_u002e_sroa_u002e_0_u002e_0_: f32;
     var clamped_u002e_sroa_u002e_0_u002e_0_1: f32;

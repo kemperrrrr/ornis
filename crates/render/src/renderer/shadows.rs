@@ -510,6 +510,7 @@ fn create_depth_array_pool<const LAYERS: usize>(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let views = std::array::from_fn(|layer| {
         maps.create_view(&wgpu::TextureViewDescriptor {
@@ -574,6 +575,7 @@ pub(super) fn create_atlas_images(device: &wgpu::Device, side: u32) -> AtlasImag
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = maps.create_view(&wgpu::TextureViewDescriptor {
         label: Some("shadow atlas sample"),

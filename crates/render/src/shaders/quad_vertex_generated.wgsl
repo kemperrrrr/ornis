@@ -3,7 +3,7 @@ struct VertexOut {
     @location(0) o0_: vec2<f32>,
 }
 
-@vertex 
+@vertex
 fn vs_main_quad(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     var vertex_out: VertexOut;
     var _13_u002e_sroa_u002e_0_u002e_0_: f32;

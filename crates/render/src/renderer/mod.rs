@@ -781,6 +781,7 @@ impl Renderer3D {
             format: DEFERRED_HDR_FORMAT,
             usage: RENDER_TARGET_USAGE,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.pbr_texture_view = self
             .pbr_texture

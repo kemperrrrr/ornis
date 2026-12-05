@@ -24,16 +24,16 @@ struct UniformStruct0_ {
     f12_: vec4<f32>,
 }
 
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<storage> storage_0_3_: array<u32>;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage> storage_0_1_: array<u32>;
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var<storage> storage_0_4_: array<u32>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
 
-@vertex 
+@vertex
 fn vs_main_skinned(@builtin(instance_index) instance_index: u32, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_: vec4<u32>, @location(5) in5_: vec4<f32>) -> VertexOut {
     var vertex_out: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_: f32;

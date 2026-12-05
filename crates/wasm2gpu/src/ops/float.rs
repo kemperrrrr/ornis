@@ -79,8 +79,7 @@ pub(super) fn f32_from_u32(em: &mut Emit<'_, '_>) -> Result<(), TranslateError> 
     let value = em.as_uint(raw)?;
     let converted = em.ex(Expression::As {
         expr: value,
-        kind: naga::ScalarKind::Float,
-        convert: Some(crate::cx::F32_WIDTH),
+        target: naga::Scalar::F32,
     });
     em.push(Val::Scalar(converted))
 }

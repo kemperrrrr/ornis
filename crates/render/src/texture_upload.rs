@@ -131,6 +131,7 @@ pub(crate) fn upload_levels(
         format: gpu_texture_format(levels.encoding(), role),
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let block = levels.encoding().block_extent();
     for (mip, bytes) in levels.levels().iter().enumerate() {
@@ -197,8 +198,8 @@ mod tests {
         for (features, expected) in cases {
             assert_eq!(preferred_texture_encoding(features), expected);
             assert_eq!(texture_compression_features(features), features);
-            assert!(gpu_texture_format(expected, TextureRole::BaseColor).is_srgb());
-            assert!(!gpu_texture_format(expected, TextureRole::Normal).is_srgb());
+            assert!(gpu_texture_format(expected, TextureRole::BaseColor).has_srgb_suffix());
+            assert!(!gpu_texture_format(expected, TextureRole::Normal).has_srgb_suffix());
         }
     }
 }

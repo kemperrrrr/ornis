@@ -15,8 +15,9 @@ pub(super) fn texture_load(em: &mut Emit<'_, '_>) -> Result<(), TranslateError> 
     let x = em.as_uint(x_value)?;
     let binding = em.pop_imm()?;
     let group = em.pop_imm()?;
-    let x = em.ex(as_signed(x));
-    let y = em.ex(as_signed(y));
+    let sint_ty = em.cx.sint;
+    let x = em.ex(as_signed(sint_ty, x));
+    let y = em.ex(as_signed(sint_ty, y));
     let coordinate_ty = em.cx.ivec2;
     let coordinate = em.ex(Expression::Compose {
         ty: coordinate_ty,
@@ -38,12 +39,8 @@ pub(super) fn texture_load(em: &mut Emit<'_, '_>) -> Result<(), TranslateError> 
     Ok(())
 }
 
-fn as_signed(expr: naga::Handle<Expression>) -> Expression {
-    Expression::As {
-        expr,
-        kind: naga::ScalarKind::Sint,
-        convert: None,
-    }
+fn as_signed(ty: naga::Handle<naga::Type>, expr: naga::Handle<Expression>) -> Expression {
+    Expression::Bitcast { expr, ty }
 }
 
 pub(super) fn dimension(em: &mut Emit<'_, '_>, axis: u32) -> Result<(), TranslateError> {

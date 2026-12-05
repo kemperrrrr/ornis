@@ -257,6 +257,7 @@ async fn run(scene: &Scene, technique: Technique, out_path: &str) {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view_tex = texture.create_view(&wgpu::TextureViewDescriptor::default());
 

@@ -9,11 +9,11 @@ struct UniformStruct0_ {
     f2_: u32,
 }
 
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage> storage_0_1_: array<f32>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage, read_write> storage_0_2_: array<f32>;
 
 fn _RNvCs_14ornis_gpu_wave10smoothstep(edge0_: f32, edge1_: f32, x: f32) -> f32 {
@@ -72,7 +72,7 @@ fn _RNvNtNtCs_4libm4math8copysign9copysignf(x_2: f32, y: f32) -> f32 {
     return bitcast<f32>(((bitcast<u32>(x_2) & ~(2147483648u)) | (bitcast<u32>(y) & 2147483648u)));
 }
 
-@compute @workgroup_size(64, 1, 1) 
+@compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     var total_u002e_sroa_u002e_0_u002e_0_u002e_lcssa: f32;
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;

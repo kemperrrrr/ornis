@@ -142,6 +142,7 @@ pub fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()?;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("wasm2gpu e2e"),
+        default_queue: wgpu::QueueDescriptor { label: None },
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::downlevel_defaults(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
