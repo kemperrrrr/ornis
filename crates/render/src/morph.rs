@@ -23,8 +23,8 @@
 //!   have to bind the index buffer as storage to find each vertex's delta.
 //!
 //! The pass itself is `ornis-gpu-morph` (stable Rust → LLVM IR → WGSL, see
-//! AGENTS.md); [`MORPH_ENTRY`] is its entry point and the checked-in
-//! `shaders/morph_generated.wgsl` its artifact. A `weights == 0` instance
+//! AGENTS.md); `MORPH_ENTRY` names its entry point and the checked-in
+//! `shaders/morph_generated.wgsl` is its artifact. A `weights == 0` instance
 //! produces output **bit-for-bit** identical to the base: the shader takes a
 //! pure copy path with no arithmetic, matching
 //! [`ornis_animation::apply_morphs`]. Normals and tangents are renormalized
@@ -37,14 +37,14 @@
 //! own plus one uniform — base rows, the morph record, output rows — which is
 //! well inside that budget, and the whole morph payload lives in a **single**
 //! storage buffer so a draw never binds more than one of it. Active targets are
-//! capped at [`MAX_ACTIVE_MORPHS`] and staged dense, so no new device limit is
+//! capped at `MAX_ACTIVE_MORPHS` and staged dense, so no new device limit is
 //! required on WebGPU/wasm.
 //!
 //! # Layout (single `morph` storage buffer, `u32` words)
 //!
 //! Per-instance record, active targets selected **top-N by weight** via
-//! [`select_active_morphs`], `N ≤ MAX_ACTIVE_MORPHS`. Deltas are stored **SoA
-//! per target**, dense:
+//! `select_active_morphs`, `N ≤ MAX_ACTIVE_MORPHS`. Deltas are stored **SoA per
+//! target**, dense:
 //!
 //! ```text
 //! record:  [active_count, vertex_count, 0, 0,
@@ -58,11 +58,10 @@
 
 use crate::mesh::Vertex;
 use ornis_animation::MorphTarget;
-use ornis_animation::select_active_morphs;
 
 pub use ornis_animation::MAX_ACTIVE_MORPHS;
 pub use ornis_animation::apply_morphs;
-pub use ornis_animation::select_active_morphs as select_active;
+pub use ornis_animation::select_active_morphs;
 
 /// Entry point of the translated morph pre-pass (`ornis-gpu-morph`).
 pub const MORPH_ENTRY: &str = "cs_main";
