@@ -70,6 +70,13 @@ impl ComponentSchema {
     }
 }
 
+/// Placeholder schema served before the engine published one.
+///
+/// The backend serves it until the first real snapshot arrives, so the
+/// frontend can render before the engine boots. One definition for both
+/// sides of the wire.
+pub const EMPTY_SCHEMA: &str = r#"{"version":0,"components":[],"sequence":0}"#;
+
 /// Root object of `GET /api/schema`.
 ///
 /// `version` is the content version of the schema (a hash of the component

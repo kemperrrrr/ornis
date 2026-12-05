@@ -25,5 +25,5 @@ pub use command::{
 pub use event::{EventRecord, WireEvent};
 pub use ids::{EventSeq, RequestId};
 pub use names::{CommandName, ComponentName};
-pub use schema::{ComponentSchema, FieldSchema, SchemaSnapshot, VariantSchema};
+pub use schema::{ComponentSchema, EMPTY_SCHEMA, FieldSchema, SchemaSnapshot, VariantSchema};
 pub use snapshot::{EditorMarks, EntitySnapshot, SceneSnapshot, StatusSnapshot};

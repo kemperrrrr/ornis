@@ -40,7 +40,7 @@ use tungstenite::{Bytes, Message, Utf8Bytes, WebSocket, accept_hdr_with_config};
 use crate::ipc::{
     EditorCommand, EventSeq, GameEvent, RequestId, SelectPayload, SetComponentPayload, UiCommand,
 };
-use editor_protocol::CommandAck;
+use editor_protocol::{CommandAck, EMPTY_SCHEMA};
 
 /// HTTP accept poll interval (ms).
 const HTTP_ACCEPT_POLL_MS: u64 = 100;
@@ -205,7 +205,6 @@ impl Drop for RemoteEditor {
 
 const EMPTY_STATUS: &str = r#"{"entity_count":0,"name":"Ornis Engine","version":0,"sequence":0}"#;
 const EMPTY_SCENE: &str = r#"{"version":0,"entity_count":0,"entities":[],"lights":[],"camera":null,"ambient":null,"sequence":0}"#;
-const EMPTY_SCHEMA: &str = r#"{"version":0,"components":[],"sequence":0}"#;
 
 /// Snapshot payloads refreshed out of the game-event stream; served by the
 /// `/api/status`, `/api/scene` and `/api/schema` endpoints until the next

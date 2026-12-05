@@ -113,8 +113,8 @@ use ornis_audio::{AudioPlugin, bridge::install_gameplay_audio_bridge};
 use editor_backend::ipc::{GameEvent, UiCommand};
 use editor_backend::remote::{ScenePath, ScenePathError, SceneRoots};
 use editor_protocol::{
-    ComponentName, ComponentSchema, EditorCommand, FieldSchema, RequestId, SchemaSnapshot,
-    VariantSchema,
+    ComponentName, ComponentSchema, EMPTY_SCHEMA, EditorCommand, FieldSchema, RequestId,
+    SchemaSnapshot, VariantSchema,
 };
 
 /// Editor-side name. The component is [`ornis_core::Name`] so glTF and
@@ -1241,9 +1241,6 @@ fn variant_schema(variant: &VariantMeta) -> VariantSchema {
 fn short_type_name(type_name: &str) -> &str {
     type_name.rsplit("::").next().unwrap_or(type_name)
 }
-
-/// Placeholder schema served before the engine published one.
-const EMPTY_SCHEMA: &str = r#"{"version":0,"components":[],"sequence":0}"#;
 
 /// Announces a play/edit mode transition (E4): a dedicated `mode_changed`
 /// event for instant UI feedback plus fresh `status`/`scene` snapshots.
@@ -2662,6 +2659,85 @@ mod tests {
             .expect_err("malformed RON fails");
         assert!(!error.message().is_empty());
         assert_eq!(world.entity_count(), 0);
+    }
+
+    /// The published schema must describe the JSON the engine sends.
+    ///
+    /// The schema paths follow the Rust field names, the wire JSON comes
+    /// from serde. `#[derive(RegisterComponent)]` rejects serde options
+    /// that would change the JSON shape, so the two agree by construction;
+    /// this test pins that agreement on the wire: every path the schema
+    /// promises must resolve in the JSON of a live scene snapshot.
+    ///
+    /// The check is generic — it walks whatever components the snapshot
+    /// carries and looks their schema up in the registry, so a new
+    /// component is covered without touching the test.
+    #[test]
+    fn schema_paths_resolve_in_the_published_scene_json() {
+        let mut world = EditorSession::new();
+        world.spawn(None);
+        let scene: Value =
+            serde_json::from_str(&world.scene_json()).expect("the scene snapshot parses");
+        let entities = scene["entities"].as_array().expect("entities");
+        let mut checked = 0usize;
+        for entity in entities {
+            let Some(components) = entity["components"].as_object() else {
+                continue;
+            };
+            for (name, value) in components {
+                let Some(meta) = REGISTRY.by_name(name) else {
+                    continue;
+                };
+                let schema = component_schema(meta);
+                assert_schema_matches_json(name, &schema, value);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 3, "the scene must carry components to check");
+    }
+
+    /// Checks that one component's schema describes its wire JSON.
+    fn assert_schema_matches_json(name: &str, schema: &ComponentSchema, value: &Value) {
+        if schema.variants.is_empty() {
+            for field in &schema.fields {
+                assert!(
+                    path_resolves(value, &field.path),
+                    "{name}: the schema path `{}` is not in the JSON",
+                    field.path
+                );
+            }
+            return;
+        }
+        // An enum component carries exactly one variant tag on the wire.
+        let Some(tag) = value
+            .as_object()
+            .and_then(|map| map.keys().next())
+            .map(String::as_str)
+        else {
+            return;
+        };
+        let Some(variant) = schema.variants.iter().find(|variant| variant.name == tag) else {
+            panic!("{name}: the wire variant `{tag}` is missing from the schema");
+        };
+        for field in &variant.fields {
+            assert!(
+                path_resolves(value, &field.path),
+                "{name}: the schema path `{}` is not in the JSON",
+                field.path
+            );
+        }
+    }
+
+    /// Whether the dotted `path` addresses a value inside `value`.
+    fn path_resolves(value: &Value, path: &str) -> bool {
+        let mut current = value;
+        for segment in path.split('.') {
+            match current.get(segment) {
+                Some(next) => current = next,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// The session installs object animation into the frame schedule

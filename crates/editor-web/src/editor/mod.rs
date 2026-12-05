@@ -111,12 +111,10 @@ fn boot(mut store: Store) {
             gloo_timers::future::TimeoutFuture::new(POLL_MS).await;
             refresh_scene(store);
             refresh_status(store);
-            // The schema is static, but the engine may publish it after the
-            // page loaded: keep retrying until it arrives.
-            let has_schema = store.read().schema.is_some();
-            if !has_schema {
-                refresh_schema(store);
-            }
+            // The schema is static per engine build, but the engine may
+            // publish it after the page loaded: keep retrying until it
+            // arrives — bounded by the retry budget in the state.
+            refresh_schema(store);
             if !store.read().ws_connected() {
                 let cursor = store.read().event_cursor;
                 if let Ok(events) = transport::fetch_events(cursor).await

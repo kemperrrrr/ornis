@@ -11,14 +11,35 @@
 //!
 //! - `#[component(name = "Custom")]` overrides the default (type ident).
 //! - Without the attribute the name defaults to `stringify!(Type)`.
-//! - Field schema always follows the Rust field idents (serde renames are
-//!   not tracked — keep `serde(rename)` off registered components or
-//!   register the schema manually via `register_with_schema`). Variant
-//!   tags follow the Rust variant idents for the same reason.
+//! - Field schema follows the Rust field idents and variant tags follow the
+//!   Rust variant idents, so the derive *rejects* any serde option that
+//!   would change the JSON shape (`rename`, `rename_all`, `skip`,
+//!   `skip_serializing`, `flatten`, `tag`, `content`, `untagged`): the
+//!   schema paths must address the values that are actually on the wire.
+//!   A component that needs such an option is registered with an explicit
+//!   schema via `register_with_schema` instead of this derive.
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{Data, DeriveInput, Fields, parse_macro_input};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{Data, DeriveInput, Fields, Meta, Token, parse_macro_input};
+
+/// Serde options that change the JSON shape of a component.
+///
+/// The generated schema paths follow the Rust field and variant names, so
+/// any of these options would make the schema address values that are not
+/// on the wire (or hide values the schema promises).
+const SHAPE_CHANGING_SERDE_OPTIONS: &[&str] = &[
+    "rename",
+    "rename_all",
+    "skip",
+    "skip_serializing",
+    "flatten",
+    "tag",
+    "content",
+    "untagged",
+];
 
 fn component_name_from_attrs(input: &DeriveInput) -> syn::Result<Option<String>> {
     for attr in &input.attrs {
@@ -114,9 +135,84 @@ fn variant_entries(data: &syn::DataEnum) -> Vec<proc_macro2::TokenStream> {
         .collect()
 }
 
+/// The first shape-changing serde option on `attrs`, with the span of the
+/// attribute that carries it.
+fn shape_changing_serde_option(attrs: &[syn::Attribute]) -> Option<(String, proc_macro2::Span)> {
+    for attr in attrs {
+        if !attr.path().is_ident("serde") {
+            continue;
+        }
+        let Ok(options) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        else {
+            continue;
+        };
+        for option in options {
+            let Some(ident) = option.path().get_ident() else {
+                continue;
+            };
+            let name = ident.to_string();
+            if SHAPE_CHANGING_SERDE_OPTIONS.contains(&name.as_str()) {
+                return Some((name, attr.span()));
+            }
+        }
+    }
+    None
+}
+
+/// Rejects components whose serde options would break the schema contract.
+///
+/// The schema paths are the Rust names, so a renamed, hidden or re-nested
+/// value would be addressed by a path that does not exist on the wire (or
+/// promised for a value that is not sent). The error names the option and
+/// points at the manual registration that replaces the derive.
+fn check_json_shape(input: &DeriveInput) -> syn::Result<()> {
+    let reject = |(option, span): (String, proc_macro2::Span)| {
+        syn::Error::new(
+            span,
+            format!(
+                "`serde({option})` changes the JSON shape of a registered component: the \
+                 generated schema paths follow the Rust names, so the editor would address \
+                 values that are not on the wire — register the schema manually with \
+                 `register_with_schema` instead of deriving it"
+            ),
+        )
+    };
+    if let Some(found) = shape_changing_serde_option(&input.attrs) {
+        return Err(reject(found));
+    }
+    let fields = match &input.data {
+        Data::Struct(data) => data.fields.iter().collect::<Vec<_>>(),
+        Data::Enum(data) => data
+            .variants
+            .iter()
+            .flat_map(|variant| match &variant.fields {
+                Fields::Named(named) => named.named.iter().collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>(),
+        Data::Union(_) => Vec::new(),
+    };
+    for field in fields {
+        if let Some(found) = shape_changing_serde_option(&field.attrs) {
+            return Err(reject(found));
+        }
+    }
+    if let Data::Enum(data) = &input.data {
+        for variant in data.variants.iter() {
+            if let Some(found) = shape_changing_serde_option(&variant.attrs) {
+                return Err(reject(found));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn derive(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let ident = &input.ident;
+    if let Err(error) = check_json_shape(&input) {
+        return error.to_compile_error().into();
+    }
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let name_literal = match component_name_from_attrs(&input) {
@@ -142,4 +238,43 @@ pub fn derive(input: TokenStream) -> TokenStream {
         }
     };
     expanded.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first shape-changing option among `attrs`, if any.
+    fn detected(attrs: Vec<syn::Attribute>) -> Option<String> {
+        shape_changing_serde_option(&attrs).map(|(option, _span)| option)
+    }
+
+    #[test]
+    fn shape_changing_serde_options_are_detected() {
+        let renamed: syn::Attribute = syn::parse_quote!(#[serde(rename = "other")]);
+        assert_eq!(detected(vec![renamed]), Some("rename".to_string()));
+        let renamed_all: syn::Attribute = syn::parse_quote!(#[serde(rename_all = "camelCase")]);
+        assert_eq!(detected(vec![renamed_all]), Some("rename_all".to_string()));
+        let hidden: syn::Attribute = syn::parse_quote!(#[serde(skip)]);
+        assert_eq!(detected(vec![hidden]), Some("skip".to_string()));
+        let flattened: syn::Attribute = syn::parse_quote!(#[serde(flatten)]);
+        assert_eq!(detected(vec![flattened]), Some("flatten".to_string()));
+        let tagged: syn::Attribute = syn::parse_quote!(#[serde(tag = "kind")]);
+        assert_eq!(detected(vec![tagged]), Some("tag".to_string()));
+    }
+
+    #[test]
+    fn value_only_serde_options_stay_allowed() {
+        // `with`/`default`/`skip_serializing_if` change the value, not the
+        // key: the schema paths still address the wire JSON.
+        let with: syn::Attribute = syn::parse_quote!(#[serde(with = "crate::wire::vec3")]);
+        assert_eq!(detected(vec![with]), None);
+        let default: syn::Attribute = syn::parse_quote!(#[serde(default)]);
+        assert_eq!(detected(vec![default]), None);
+        let skip_if: syn::Attribute =
+            syn::parse_quote!(#[serde(skip_serializing_if = "Option::is_none")]);
+        assert_eq!(detected(vec![skip_if]), None);
+        let unrelated: syn::Attribute = syn::parse_quote!(#[component(name = "Custom")]);
+        assert_eq!(detected(vec![unrelated]), None);
+    }
 }
