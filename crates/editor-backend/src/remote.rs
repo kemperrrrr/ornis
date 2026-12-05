@@ -51,6 +51,13 @@ const TCP_ACCEPT_BACKOFF_MS: u64 = 50;
 /// WebSocket sniff poll interval while the head is incomplete (ms).
 #[cfg(not(target_arch = "wasm32"))]
 const SNIFF_POLL_MS: u64 = 10;
+/// How many consecutive unreadable requests end the HTTP loop.
+///
+/// A malformed request (an unparsable request line, raw bytes in the URL)
+/// or an aborted connection closes that one connection — it must not take
+/// the server down. The counter only stops a permanently broken listener
+/// from spinning the loop forever.
+const MAX_REQUEST_ERRORS: u32 = 8;
 /// HTTP 400 Bad Request.
 const HTTP_BAD_REQUEST: u16 = 400;
 /// HTTP 403 Forbidden.
@@ -59,6 +66,8 @@ const HTTP_FORBIDDEN: u16 = 403;
 const HTTP_PAYLOAD_TOO_LARGE: u16 = 413;
 /// HTTP 415 Unsupported Media Type.
 const HTTP_UNSUPPORTED_MEDIA: u16 = 415;
+/// HTTP 500 Internal Server Error.
+const HTTP_INTERNAL_ERROR: u16 = 500;
 
 /// Editor frontend root. Resolution order:
 ///   1. `--editor-dir <path>` CLI argument
@@ -304,6 +313,7 @@ fn serve(
     let mut snapshots = Snapshots::default();
     let mut next_request_id = RequestId::new(1);
     let root = assets_root();
+    let mut request_errors: u32 = 0;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -321,18 +331,38 @@ fn serve(
             match server.recv_timeout(std::time::Duration::from_millis(HTTP_ACCEPT_POLL_MS)) {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
-                Err(_) => break,
+                Err(_) => {
+                    // The request could not be read: a malformed request
+                    // line, raw bytes in the URL, or a client that hung
+                    // up. That closes one connection, not the server — the
+                    // other endpoints keep answering. Only a permanently
+                    // broken listener stops the loop.
+                    request_errors += 1;
+                    if request_errors > MAX_REQUEST_ERRORS {
+                        break;
+                    }
+                    continue;
+                }
             };
+        request_errors = 0;
 
-        let response = route_request(
-            &root,
-            &mut request,
-            &event_log,
-            &snapshots,
-            &game_tx,
-            &mut next_request_id,
-            server_port,
-        );
+        // A panic in one handler must not take the whole editor server
+        // down: the client gets an error, the loop keeps serving the other
+        // endpoints. The request path is untrusted input, so the handler
+        // is a place where a panic is a denial of service, not a crash
+        // report.
+        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            route_request(
+                &root,
+                &mut request,
+                &event_log,
+                &snapshots,
+                &game_tx,
+                &mut next_request_id,
+                server_port,
+            )
+        }))
+        .unwrap_or_else(|_| error_response(HTTP_INTERNAL_ERROR, "internal error"));
         let _ = request.respond(response);
     }
 }
@@ -1103,11 +1133,18 @@ fn guard_response(error: ApiGuardError) -> Response<Cursor<Vec<u8>>> {
 /// Validated scene-file roots: `<workspace>/assets` plus
 /// `<workspace>/editor`. The only directories `save_scene`/`load_scene`
 /// may read or write.
+///
+/// The fields are crate-visible: the sandbox is one value with three
+/// paths, and the listing layer reads them directly instead of through
+/// trivial accessors.
 #[derive(Debug, Clone)]
 pub struct SceneRoots {
-    root: PathBuf,
-    assets: PathBuf,
-    editor: PathBuf,
+    /// The workspace root the sandbox is anchored at.
+    pub(crate) root: PathBuf,
+    /// The `<workspace>/assets` directory.
+    pub(crate) assets: PathBuf,
+    /// The `<workspace>/editor` directory.
+    pub(crate) editor: PathBuf,
 }
 
 impl SceneRoots {
@@ -1287,6 +1324,9 @@ fn route_request(
         ("GET", "/api/status") => json_response(&snapshots.status),
         ("GET", "/api/scene") => json_response(&snapshots.scene),
         ("GET", "/api/schema") => json_response(&snapshots.schema),
+        // One directory of the editor sandbox (`<workspace>/assets`,
+        // `<workspace>/editor`): the Project panel's file seam.
+        ("GET", "/api/files") => files_response(&url),
         ("GET", "/api/events") => {
             let cursor = event_cursor(&url);
             let records = buffer
@@ -1344,6 +1384,38 @@ fn event_cursor(url: &str) -> EventSeq {
         })
         .map(EventSeq::new)
         .unwrap_or(EventSeq::new(0))
+}
+
+/// Answers `GET /api/files?path=…` with one directory of the editor sandbox.
+///
+/// The path is workspace-relative and empty means the sandbox root; a path
+/// outside the sandbox is refused. The answer never carries an absolute path.
+fn files_response(url: &str) -> Response<Cursor<Vec<u8>>> {
+    let roots = SceneRoots::workspace_defaults();
+    let requested = query_param(url, "path").unwrap_or_default();
+    match crate::files::list_directory(&roots, &requested) {
+        Ok(listing) => match serde_json::to_string(&listing) {
+            Ok(body) => json_response(&body),
+            Err(error) => error_response(HTTP_INTERNAL_ERROR, &error.to_string()),
+        },
+        Err(error) => error_response(HTTP_BAD_REQUEST, &error.to_string()),
+    }
+}
+
+/// One query parameter of the request URL, percent-decoded.
+fn query_param(url: &str, key: &str) -> Option<String> {
+    url.split_once('?').and_then(|(_, query)| {
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == key).then(|| editor_protocol::decode_component(value))
+        })
+    })
+}
+
+/// A JSON error body with the given status code.
+fn error_response(status: u16, message: &str) -> Response<Cursor<Vec<u8>>> {
+    let body = serde_json::json!({ "error": message }).to_string();
+    with_json_content_type(Response::from_string(body).with_status_code(status))
 }
 
 fn serve_static(root: &Path, url_path: &str) -> Response<Cursor<Vec<u8>>> {

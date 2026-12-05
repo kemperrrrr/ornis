@@ -22,22 +22,19 @@ fn free_port() -> u16 {
     port
 }
 
-fn http_get(port: u16, path: &str) -> (u16, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    stream
-        .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .expect("write");
+/// Reads the whole answer of `stream` as text.
+fn read_answer(stream: &mut TcpStream) -> String {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("timeout");
-
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw).to_string();
+    String::from_utf8_lossy(&raw).to_string()
+}
 
-    // Parse status code and body (after the blank line).
+/// Splits an HTTP answer into its status code and its body (after the blank
+/// line).
+fn split_answer(text: &str) -> (u16, String) {
     let status = text
         .lines()
         .next()
@@ -49,6 +46,17 @@ fn http_get(port: u16, path: &str) -> (u16, String) {
         None => String::new(),
     };
     (status, body)
+}
+
+fn http_get(port: u16, path: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .expect("write");
+    let text = read_answer(&mut stream);
+    split_answer(&text)
 }
 
 fn http_post(port: u16, path: &str, body: &str) -> (u16, String) {
@@ -85,23 +93,8 @@ fn http_post_with_headers(
     ));
     stream.write_all(req.as_bytes()).expect("write headers");
     stream.write_all(body).expect("write body");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("timeout");
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let status = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = match text.find("\r\n\r\n") {
-        Some(idx) => text[idx + 4..].to_string(),
-        None => String::new(),
-    };
-    (status, body)
+    let text = read_answer(&mut stream);
+    split_answer(&text)
 }
 
 #[test]
@@ -164,6 +157,96 @@ fn remote_editor_http_endpoints() {
     // Unknown path → 404.
     let (status, _) = http_get(port, "/no-such-thing");
     assert_eq!(status, 404);
+
+    editor.stop();
+}
+
+/// The Project panel's file seam: `GET /api/files` lists one directory of
+/// the editor sandbox and refuses anything outside it.
+#[test]
+fn remote_editor_files_endpoint_lists_the_sandbox() {
+    let port = free_port();
+    let (cmd_tx, _cmd_rx) = unbounded::<UiCommand>();
+    let (_ev_tx, ev_rx) = unbounded::<GameEvent>();
+    let mut editor = RemoteEditor::start(port, cmd_tx, ev_rx);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The sandbox root lists the two roots the engine may read and write.
+    let (status, body) = http_get(port, "/api/files");
+    assert_eq!(status, 200);
+    let listing: serde_json::Value = serde_json::from_str(&body).expect("listing JSON");
+    assert_eq!(listing["path"], "");
+    assert!(listing["parent"].is_null(), "root has no parent: {body}");
+    let names: Vec<&str> = listing["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .map(|entry| entry["name"].as_str().expect("entry name"))
+        .collect();
+    assert!(names.contains(&"assets"), "assets root: {body}");
+    assert!(names.contains(&"editor"), "editor root: {body}");
+
+    // A directory inside the sandbox lists its own entries.
+    let (status, body) = http_get(port, "/api/files?path=assets");
+    assert_eq!(status, 200);
+    let listing: serde_json::Value = serde_json::from_str(&body).expect("listing JSON");
+    assert_eq!(listing["path"], "assets");
+    assert!(listing["entries"].is_array(), "entries array: {body}");
+
+    // A path outside the sandbox is refused, not silently listed.
+    let (status, body) = http_get(port, "/api/files?path=..%2F..%2Fetc");
+    assert_eq!(status, 400, "escaping path must be refused: {body}");
+    assert!(
+        body.contains("escapes the sandbox"),
+        "error body names the sandbox: {body}"
+    );
+
+    editor.stop();
+}
+
+/// Sends a raw request head (no request line of our own) and reads the
+/// answer: the malformed-request probes need bytes the HTTP parser will
+/// refuse.
+fn http_raw(port: u16, request: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream.write_all(request.as_bytes()).expect("write");
+    let text = read_answer(&mut stream);
+    let (status, _body) = split_answer(&text);
+    (status, text)
+}
+
+/// A malformed request must not take the editor server down: the request
+/// target is untrusted input, and a request the HTTP parser refuses (raw
+/// multi-byte bytes in the URL, a garbage request line) used to end the
+/// server thread — every HTTP endpoint died with it.
+#[test]
+fn remote_editor_files_endpoint_survives_a_malformed_path() {
+    let port = free_port();
+    let (cmd_tx, _cmd_rx) = unbounded::<UiCommand>();
+    let (_ev_tx, ev_rx) = unbounded::<GameEvent>();
+    let mut editor = RemoteEditor::start(port, cmd_tx, ev_rx);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The raw UTF-8 bytes of the euro sign right after the percent sign:
+    // the parser refuses the request line, so the connection is closed
+    // without an answer. The percent-decoder behind it must never see such
+    // a path (a byte-wise scan cannot cut a character in half).
+    let (status, _body) = http_get(port, "/api/files?path=%\u{20ac}");
+    assert!(
+        status == 0 || status == 400 || status == 500,
+        "the malformed path is refused, not fatal: {status}"
+    );
+
+    // A request line the parser cannot read at all.
+    let (status, _body) = http_raw(port, "NOT-A-REQUEST\r\n\r\n");
+    assert!(
+        status == 0 || status == 400,
+        "the garbage request is refused, not fatal: {status}"
+    );
+
+    // The server is still there.
+    let (status, body) = http_get(port, "/api/files");
+    assert_eq!(status, 200, "the server survived: {body}");
 
     editor.stop();
 }
