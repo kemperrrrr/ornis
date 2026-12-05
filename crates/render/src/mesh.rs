@@ -264,6 +264,7 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
             }
         }
     }
+    assign_mikktspace(&mut vertices, &indices);
 
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("sphere vertex buffer"),
@@ -343,6 +344,7 @@ pub fn box_data(size: [f32; 3]) -> (Vec<Vertex>, Vec<u32>) {
         const V3: u32 = 3;
         indices.extend([base, base + V2, base + V1, base, base + V3, base + V2]);
     }
+    assign_mikktspace(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -350,6 +352,7 @@ pub fn box_data(size: [f32; 3]) -> (Vec<Vertex>, Vec<u32>) {
 /// normal): 4 vertices and 6 indices, UVs spanning [0, 1] and the `+X`
 /// tangent (unit, orthogonal to the normal — same contract as
 /// [`create_sphere` on the equator).
+// qual:allow(dry, duplicate) reason: "the XZ plane and the XY quad share a four-corner layout; the axes are the difference"
 pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
     let (hx, hz) = (size[0] * HALF, size[1] * HALF);
     let vertices = vec![
@@ -383,7 +386,10 @@ pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
         },
     ];
     // CCW seen from +Y (verified by the winding test below).
-    (vertices, vec![0, 2, 1, 0, 3, 2])
+    let mut vertices = vertices;
+    let indices = vec![0, 2, 1, 0, 3, 2];
+    assign_mikktspace(&mut vertices, &indices);
+    (vertices, indices)
 }
 
 /// CPU-side geometry of a flat sprite quad in the local XY plane (`+Z`
@@ -392,6 +398,7 @@ pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
 /// with the `+X` tangent (unit, orthogonal to the normal — same contract
 /// as [`plane_data`]). Unlike [`plane_data`] (XZ, `+Y`) it faces a
 /// camera looking down `-Z` without rotation.
+// qual:allow(dry, duplicate) reason: "the XY quad and the XZ plane share a four-corner layout; the axes are the difference"
 pub fn quad_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
     let (hx, hy) = (size[0] * HALF, size[1] * HALF);
     let vertices = vec![
@@ -425,7 +432,10 @@ pub fn quad_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
         },
     ];
     // CCW seen from +Z (verified by the winding test below).
-    (vertices, vec![0, 3, 2, 0, 2, 1])
+    let mut vertices = vertices;
+    let indices = vec![0, 3, 2, 0, 2, 1];
+    assign_mikktspace(&mut vertices, &indices);
+    (vertices, indices)
 }
 
 /// CPU-side geometry of a right circular cylinder around `+Y`:
@@ -506,6 +516,7 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
             }
         }
     }
+    assign_mikktspace(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -560,8 +571,10 @@ pub(crate) fn create_facing_quad(device: &wgpu::Device, size: [f32; 2], normal: 
             handedness: [1.0, 0.0],
         },
     ];
+    let mut vertices = vertices;
     let last = vertices.len() as u32 - 1;
     let indices = [0, 1, 2, 0, 2, last];
+    assign_mikktspace(&mut vertices, &indices);
     upload_vertices(
         device,
         "facing quad vertex buffer",
@@ -638,6 +651,21 @@ fn upload_vertices(
         index_buffer,
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
+    }
+}
+
+/// Replace placeholder tangents with a MikkTSpace frame for these UVs.
+///
+/// Analytic tangents ignore the UV orientation, so a face whose U runs
+/// backwards gets a mirrored relief when `w` stays `+1`.
+fn assign_mikktspace(vertices: &mut [Vertex], indices: &[u32]) {
+    let positions: Vec<_> = vertices.iter().map(|vertex| vertex.position).collect();
+    let normals: Vec<_> = vertices.iter().map(|vertex| vertex.normal).collect();
+    let uvs: Vec<_> = vertices.iter().map(|vertex| vertex.uv).collect();
+    let tangents = crate::normal_map::mikktspace_tangents(&positions, &normals, &uvs, indices);
+    for (vertex, tangent) in vertices.iter_mut().zip(tangents) {
+        vertex.tangent = [tangent[0], tangent[1], tangent[2]];
+        vertex.handedness = [tangent[3], 0.0];
     }
 }
 

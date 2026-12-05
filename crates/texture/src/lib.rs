@@ -46,6 +46,20 @@ pub enum TextureRole {
     Occlusion,
 }
 
+impl TextureRole {
+    /// Every role, in declaration order.
+    ///
+    /// Bake and upload tables are this list. Adding a variant without
+    /// extending it fails the exhaustive match in the bake test.
+    pub const ALL: [Self; 5] = [
+        Self::BaseColor,
+        Self::MetallicRoughness,
+        Self::Emissive,
+        Self::Normal,
+        Self::Occlusion,
+    ];
+}
+
 /// CPU-side texture image: always RGBA8, row-major, top row first.
 ///
 /// PNG and JPEG decode to this representation. `pixels` holds exactly

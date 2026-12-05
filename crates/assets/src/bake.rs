@@ -1427,7 +1427,7 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
             let settings = BakeSettings::new(cache_dir("empty-path-model"));
             let mut model = textured_model();
             let stats = bake_model(&settings, &mut model);
-            assert_eq!(stats.downgraded, 4);
+            assert_eq!(stats.downgraded, 5);
             assert_eq!(stats.authored, 0);
             assert_eq!(stats.encoded, 0);
             assert_eq!(stats.cached, 0);
@@ -1440,7 +1440,7 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
             // is still the plan, so the counters stay visible.
             let mut reloaded = textured_model();
             let again = bake_model(&settings, &mut reloaded);
-            assert_eq!(again.downgraded, 4, "the second pass is still a downgrade");
+            assert_eq!(again.downgraded, 5, "the second pass is still a downgrade");
             assert_eq!(again.cached, 0);
             assert_eq!(again.authored, 0);
             assert_eq!(
@@ -1794,8 +1794,8 @@ exit 0
         let mut model = textured_model();
         model.primitives.push(textured_primitive());
         let stats = bake_model(&settings, &mut model);
-        assert_eq!(stats.authored, 4, "four slots bake once each");
-        assert_eq!(stats.cached, 4, "the second primitive reuses them");
+        assert_eq!(stats.authored, 5, "five slots bake once each");
+        assert_eq!(stats.cached, 5, "the second primitive reuses them");
         assert_eq!(stats.downgraded, 0);
         assert_eq!(stats.fallback, 0);
         assert_eq!(stats.last_failure, None);
@@ -1817,7 +1817,7 @@ exit 0
         };
         let mut failing = textured_model();
         let stats = bake_model(&broken, &mut failing);
-        assert_eq!(stats.fallback, 4);
+        assert_eq!(stats.fallback, 5);
         assert_eq!(stats.authored, 0);
         assert_eq!(stats.downgraded, 0);
         assert!(stats.last_failure.is_some());

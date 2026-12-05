@@ -435,15 +435,27 @@ impl<'a> Import<'a> {
             .read_tangents()
             .map(Iterator::collect)
             .filter(|tangents: &Vec<[f32; 4]>| tangents.len() == vertex_count);
-        let normal_src = normals
-            .clone()
-            .unwrap_or_else(|| geom::area_weighted_normals(&positions, &indices));
-        let uv_src = uvs
-            .clone()
-            .unwrap_or_else(|| geom::box_project_uvs(&positions, &normal_src));
-        let tangents = Some(authored_tangents.unwrap_or_else(|| {
-            ornis_texture::mikktspace_tangents(&positions, &normal_src, &uv_src, &indices)
-        }));
+        // Authored tangents are kept. A missing `TANGENT` is baked only when
+        // the primitive has a normal map; otherwise the 16 bytes per vertex
+        // are wasted, and `resolved_tangents` still bakes on demand.
+        let tangents = if let Some(authored) = authored_tangents {
+            Some(authored)
+        } else if primitive.material().normal_texture().is_some() {
+            let normal_src = normals
+                .clone()
+                .unwrap_or_else(|| geom::area_weighted_normals(&positions, &indices));
+            let uv_src = uvs
+                .clone()
+                .unwrap_or_else(|| geom::box_project_uvs(&positions, &normal_src));
+            Some(ornis_texture::mikktspace_tangents(
+                &positions,
+                &normal_src,
+                &uv_src,
+                &indices,
+            ))
+        } else {
+            None
+        };
         let (joints, weights) = influences.unzip();
         // Morph targets ("blend shapes"): per-vertex deltas relative to the
         // base soup; read verbatim, missing lanes read as no contribution.

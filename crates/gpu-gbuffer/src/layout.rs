@@ -55,6 +55,10 @@ pub(crate) const SPECULAR_PARAMS_WORD: u32 = 8;
 /// Word of `OpenPBRMaterial::coat_params`.
 pub(crate) const COAT_PARAMS_WORD: u32 = 48;
 /// Word of `OpenPBRMaterial::emission_color`.
+///
+/// Textured deferred does not sample the emissive map; the word stays so the
+/// record layout documented here still names the slot lighting reads.
+#[allow(dead_code)]
 pub(crate) const EMISSION_COLOR_WORD: u32 = 68;
 /// `base_params` lane of the metalness.
 pub(crate) const METALNESS_LANE: u32 = 2;
@@ -119,10 +123,14 @@ pub(crate) const PREVIOUS_DEPTH_INVALID: u32 = 65535;
 pub(crate) const ZERO_BITS: u32 = 0;
 /// One, as a homogeneous coordinate.
 pub(crate) const HOMOGENEOUS: f32 = 1.0;
-/// Fragment output of the occlusion factor (red) and the emissive sum (green).
+/// Fragment output of the occlusion factor, in both lanes of an `Rg8Unorm`.
 ///
-/// `Rg8Unorm`, not a `vec4`: the shared g-buffer already costs 26 of WebGPU's
-/// 32 bytes per sample, and an `Rgba16Float` target would exceed it.
+/// The shared g-buffer already costs 26 of WebGPU's 32 bytes per sample
+/// (`Rgba8Unorm` is 8 in the
+/// [pixel-byte-cost table](https://gpuweb.github.io/gpuweb/#render-target-pixel-byte-cost),
+/// the same number `TextureFormat::target_pixel_byte_cost` reports). An extra
+/// `Rgba16Float` is another 8 and was rejected at 34. Lighting reads lane 0.
+/// Emissive maps are not stored: deferred emission stays the material record.
 pub(crate) const OCCLUSION_TARGET: u32 = 7;
 /// Binding of the sampler shared by the five role textures.
 pub(crate) const SAMPLER: u32 = 8;

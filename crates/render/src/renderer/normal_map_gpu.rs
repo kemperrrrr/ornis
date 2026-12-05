@@ -325,15 +325,19 @@ fn deferred_luma(
         &mut encoder,
         &g,
         &occlusion_view,
-        mesh,
-        1,
-        textures,
-        cache,
+        &[super::gbuffer::TexturedGbufferDraw {
+            mesh,
+            instance_offset: 0,
+            instance_count: 1,
+            textures,
+            cache,
+        }],
     );
     renderer.render_lighting(device, &mut encoder, &g, &color_view, Some(&occlusion_view));
     queue.submit([encoder.finish()]);
-    let _keep = occlusion;
-    read_luma(device, queue, &color)
+    let luma = read_luma(device, queue, &color);
+    drop(occlusion);
+    luma
 }
 
 fn cpu_ndl(texel: [u8; 4]) -> f32 {
@@ -414,5 +418,109 @@ fn occlusion_darkens_ambient_and_spares_direct_light() {
     assert!(
         deferred[1] > 0.2 && deferred[0] < deferred[1] * 0.5,
         "deferred occlusion must darken ambient, got {deferred:?}"
+    );
+}
+
+#[test]
+// qual:allow(dry, boilerplate) reason: "two instance records are the whole scene; a builder would hide which matrix is which"
+// qual:allow(dry, fragment) reason: "the headless skip and the second texture upload match the occlusion gate"
+fn two_occlusion_materials_survive_one_gbuffer_pass() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    let mesh = plane(&device);
+    let (dark_cache, dark) = upload_pair(
+        &device,
+        &queue,
+        [0, 0, 0, 255],
+        [0, 0, 0, 255],
+        TextureRole::Occlusion,
+    );
+    let (lit_cache, lit) = upload_pair(
+        &device,
+        &queue,
+        [255, 255, 255, 255],
+        [255, 255, 255, 255],
+        TextureRole::Occlusion,
+    );
+    let mut renderer = Renderer3D::new(&device, &surface(), 1);
+    renderer.ensure_textured_gbuffer(&device, &queue);
+    renderer.upload_materials(&device, &queue, &[dielectric()]);
+    let left = glam::Mat4::from_scale(glam::Vec3::new(0.5, 1.0, 1.0));
+    let right = glam::Mat4::from_translation(glam::Vec3::new(0.5, 0.0, 0.0)) * left;
+    renderer.upload_instances(
+        &device,
+        &queue,
+        &[
+            InstanceData {
+                model_matrix: left,
+                normal_matrix: left,
+                material_index: MaterialIdx::from_raw(0),
+            },
+            InstanceData {
+                model_matrix: right,
+                normal_matrix: right,
+                material_index: MaterialIdx::from_raw(0),
+            },
+        ],
+    );
+    let (view_proj, eye) = camera();
+    renderer.set_camera(&queue, &view_proj, eye);
+    renderer.set_lights(&queue, [0.4, 0.4, 0.4], &[]);
+    let (occlusion, occlusion_view) = color_target(
+        &device,
+        "shared occlusion",
+        wgpu::TextureFormat::Rg8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let (color, color_view) = hdr_target(&device, "two materials");
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("two materials"),
+    });
+    let g = GbufferTargets {
+        albedo: &renderer.gbuffer.albedo_view,
+        normal: &renderer.gbuffer.normal_view,
+        material_id: &renderer.gbuffer.material_id_view,
+        world_position: &renderer.gbuffer.world_position_view,
+        material_params: &renderer.gbuffer.material_params_view,
+        depth: &renderer.gbuffer.depth_view,
+        motion: None,
+        previous_depth: None,
+    };
+    renderer.render_gbuffer_textured(
+        &device,
+        &mut encoder,
+        &g,
+        &occlusion_view,
+        &[
+            super::gbuffer::TexturedGbufferDraw {
+                mesh: &mesh,
+                instance_offset: 0,
+                instance_count: 1,
+                textures: &dark,
+                cache: &dark_cache,
+            },
+            super::gbuffer::TexturedGbufferDraw {
+                mesh: &mesh,
+                instance_offset: 1,
+                instance_count: 1,
+                textures: &lit,
+                cache: &lit_cache,
+            },
+        ],
+    );
+    renderer.render_lighting(
+        &device,
+        &mut encoder,
+        &g,
+        &color_view,
+        Some(&occlusion_view),
+    );
+    queue.submit([encoder.finish()]);
+    let shaded = read_luma(&device, &queue, &color);
+    drop(occlusion);
+    assert!(
+        shaded[1] > 0.2 && shaded[0] < shaded[1] * 0.5,
+        "the first material must survive the second draw, got {shaded:?}"
     );
 }

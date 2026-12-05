@@ -10,14 +10,13 @@
 
 use crate::layout::{
     ALBEDO_TARGET, BASE_COLOR_WORD, BASE_PARAMS_WORD, BLUE_LANE, COAT_PARAMS_WORD, Camera,
-    DEPTH_ROUNDING_BIAS, DIRECTION, EMISSION_COLOR_WORD, HANDEDNESS, HOMOGENEOUS,
-    MAP_FACTORS_FIELD, MAT_PARAMS_TARGET, MATERIAL_ID_TARGET, MATERIAL_INDEX, MATERIAL_STRIDE,
-    METALNESS_LANE, MOTION_TARGET, MOTION_VALID_THRESHOLD, MapFactors, NDC_TO_UV_HALF,
-    NORMAL_TARGET, OCCLUSION_TARGET, OPACITY_LANE, PREVIOUS_DEPTH_INVALID, PREVIOUS_DEPTH_MAX,
-    PREVIOUS_DEPTH_TARGET, PREVIOUS_WORLD_POSITION, ROUGHNESS_LANE, SAMPLER, SPECULAR_IOR_LANE,
-    SPECULAR_PARAMS_WORD, UV_LOCATION, VEC2_LANES, VEC3_LANES, VEC4_LANES, W_LANE, WORLD_NORMAL,
-    WORLD_POS_TARGET, WORLD_POSITION, WORLD_TANGENT, X_LANE, Y_LANE, Z_LANE, previous_view_lane,
-    view_lane,
+    DEPTH_ROUNDING_BIAS, DIRECTION, HANDEDNESS, HOMOGENEOUS, MAP_FACTORS_FIELD, MAT_PARAMS_TARGET,
+    MATERIAL_ID_TARGET, MATERIAL_INDEX, MATERIAL_STRIDE, METALNESS_LANE, MOTION_TARGET,
+    MOTION_VALID_THRESHOLD, MapFactors, NDC_TO_UV_HALF, NORMAL_TARGET, OCCLUSION_TARGET,
+    OPACITY_LANE, PREVIOUS_DEPTH_INVALID, PREVIOUS_DEPTH_MAX, PREVIOUS_DEPTH_TARGET,
+    PREVIOUS_WORLD_POSITION, ROUGHNESS_LANE, SAMPLER, SPECULAR_IOR_LANE, SPECULAR_PARAMS_WORD,
+    UV_LOCATION, VEC2_LANES, VEC3_LANES, VEC4_LANES, W_LANE, WORLD_NORMAL, WORLD_POS_TARGET,
+    WORLD_POSITION, WORLD_TANGENT, X_LANE, Y_LANE, Z_LANE, previous_view_lane, view_lane,
 };
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::Sampler;
@@ -137,25 +136,26 @@ pub fn fs_main(
 
 /// Textured g-buffer: the same targets, with material maps folded in.
 ///
-/// One draw binds one material's five role textures (base, metallic-roughness,
-/// emissive, normal, occlusion) plus one sampler. That stays under WebGPU's
-/// floor of 16 sampled textures per stage; further materials are further draws
-/// rather than a texture array, because array layers must share a size and
-/// glTF images do not. An unbound normal uses scale `0`, which decodes a white
+/// One draw binds one material's base, metallic-roughness, normal and
+/// occlusion textures plus one sampler. That stays under WebGPU's floor of
+/// 16 sampled textures per stage; further materials are further draws rather
+/// than a texture array, because array layers must share a size and glTF
+/// images do not. An unbound normal uses scale `0`, which decodes a white
 /// fallback to tangent-space `+Z` and leaves the geometric normal exact.
 ///
-/// Location 7 is `(occlusion, emissive sum)` as `vec2`, which is an `Rg8Unorm`
-/// target. The untextured entry does not write it, so the default pipeline
-/// stays the previous one. This entry does not write motion: temporal resolve
-/// keeps the untextured g-buffer.
-// qual:allow(srp, max_parameters=8) reason: "one parameter per binding this entry declares"
+/// Location 7 is the occlusion factor in both lanes of an `Rg8Unorm` target.
+/// Emissive maps are not applied here: deferred lighting still reads emission
+/// from the material record, and a summed channel would clamp HDR values and
+/// then go unread. The untextured entry does not write location 7, so the
+/// default pipeline stays the previous one. This entry does not write motion.
+// qual:allow(complexity, max_function_lines=90) reason: "one fragment entry: four samples, the normalized TBN and the g-buffer stores"
+// qual:allow(srp, max_parameters=7) reason: "one parameter per binding this entry declares"
 #[gpu_entry(fragment)]
 #[allow(clippy::too_many_arguments)]
 pub fn fs_main_textured(
     #[gpu(storage_buffer, group = 0, binding = 2, read_only)] materials: Storage<f32>,
     #[gpu(texture_2d, group = 0, binding = 3)] base_color_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 4)] metallic_roughness_tex: Texture2d,
-    #[gpu(texture_2d, group = 0, binding = 5)] emissive_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 6)] normal_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 7)] occlusion_tex: Texture2d,
     #[gpu(sampler, group = 0, binding = 8)] material_sampler: Sampler,
@@ -172,9 +172,6 @@ pub fn fs_main_textured(
         metallic_roughness_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
     let metallic_map =
         metallic_roughness_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
-    let emissive_r = emissive_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
-    let emissive_g = emissive_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
-    let emissive_b = emissive_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
     let normal_x = normal_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
     let normal_y = normal_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
     let normal_z = normal_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
@@ -192,12 +189,20 @@ pub fn fs_main_textured(
     let ts_x = normalize_lane::<0>(sx, sy, sz);
     let ts_y = normalize_lane::<1>(sx, sy, sz);
     let ts_z = normalize_lane::<2>(sx, sy, sz);
-    let n_x = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 0>();
-    let n_y = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 1>();
-    let n_z = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 2>();
-    let t_x = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 0>();
-    let t_y = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 1>();
-    let t_z = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 2>();
+    let in_nx = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 0>();
+    let in_ny = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 1>();
+    let in_nz = fragment_input_lane::<{ WORLD_NORMAL }, { VEC3_LANES }, 2>();
+    let in_tx = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 0>();
+    let in_ty = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 1>();
+    let in_tz = fragment_input_lane::<{ WORLD_TANGENT }, { VEC3_LANES }, 2>();
+    // Interpolation does not keep n and t unit, and an unnormalized cross
+    // tilts the bitangent. Forward normalizes both before the same cross.
+    let n_x = normalize_lane::<0>(in_nx, in_ny, in_nz);
+    let n_y = normalize_lane::<1>(in_nx, in_ny, in_nz);
+    let n_z = normalize_lane::<2>(in_nx, in_ny, in_nz);
+    let t_x = normalize_lane::<0>(in_tx, in_ty, in_tz);
+    let t_y = normalize_lane::<1>(in_tx, in_ty, in_tz);
+    let t_z = normalize_lane::<2>(in_tx, in_ty, in_tz);
     let handed = fragment_input_lane::<{ HANDEDNESS }, { VEC2_LANES }, 0>();
     let b_x = cross_lane::<0>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
     let b_y = cross_lane::<1>(n_x, n_y, n_z, t_x, t_y, t_z) * handed;
@@ -227,9 +232,6 @@ pub fn fs_main_textured(
     let metalness = materials.load(base + BASE_PARAMS_WORD + METALNESS_LANE) * metallic_map;
     let specular_ior = materials.load(base + SPECULAR_PARAMS_WORD + SPECULAR_IOR_LANE);
     let coat_weight = materials.load(base + COAT_PARAMS_WORD + X_LANE as u32);
-    let emission_r = materials.load(base + EMISSION_COLOR_WORD) * emissive_r;
-    let emission_g = materials.load(base + EMISSION_COLOR_WORD + Y_LANE as u32) * emissive_g;
-    let emission_b = materials.load(base + EMISSION_COLOR_WORD + BLUE_LANE) * emissive_b;
     let occlusion = HOMOGENEOUS + strength * (occlusion_r - HOMOGENEOUS);
     let world_x = world_lane::<{ X_LANE as u32 }>();
     let world_y = world_lane::<{ Y_LANE as u32 }>();
@@ -238,5 +240,5 @@ pub fn fs_main_textured(
     fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(material);
     fragment_store_2_at::<{ WORLD_POS_TARGET }>(world_x, world_y);
     fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, specular_ior, coat_weight);
-    fragment_store_2_at::<{ OCCLUSION_TARGET }>(occlusion, emission_r + emission_g + emission_b);
+    fragment_store_2_at::<{ OCCLUSION_TARGET }>(occlusion, occlusion);
 }

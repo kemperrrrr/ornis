@@ -881,6 +881,24 @@ impl Renderer3D {
     }
 }
 
+/// One textured g-buffer draw: a mesh slice of the uploaded instance buffer
+/// and the material textures that draw samples.
+///
+/// Several draws share one render pass. The pass clears color and depth on
+/// entry and then loads, so a later material does not erase an earlier one.
+pub struct TexturedGbufferDraw<'a> {
+    /// Mesh to rasterize.
+    pub mesh: &'a Mesh,
+    /// First instance in the buffer uploaded with [`Renderer3D::upload_instances`].
+    pub instance_offset: u32,
+    /// How many instances to draw from [`Self::instance_offset`].
+    pub instance_count: u32,
+    /// Role textures for this draw.
+    pub textures: &'a crate::textures::MaterialTextureSet,
+    /// Cache that owns [`Self::textures`].
+    pub cache: &'a crate::textures::TextureCache,
+}
+
 /// On-demand g-buffer that samples one material's textures.
 ///
 /// Five role textures per draw, under the WebGPU floor of 16 sampled
@@ -926,7 +944,11 @@ impl Renderer3D {
             self.material_anisotropy,
         ));
         let mut resources = Vec::new();
-        resources.extend_from_slice(&shaders::gbuffer_generated::GBUFFER_RESOURCES[..2]);
+        for resource in shaders::gbuffer_generated::GBUFFER_RESOURCES {
+            if resource.name == "camera" || resource.name == "per_objects" {
+                resources.push(resource);
+            }
+        }
         resources.extend_from_slice(&shaders::gbuffer_generated::TEXTURED_GBUFFER_RESOURCES);
         let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = resources
             .iter()
@@ -1013,86 +1035,108 @@ impl Renderer3D {
         });
     }
 
-    /// Draw `mesh` into the g-buffer, sampling `textures`.
+    /// Draw every entry of `draws` into the g-buffer in one pass.
     ///
-    /// `occlusion` is `Rg8Unorm`: red is the occlusion factor, green is the
-    /// sampled emissive sum. Pass its view as the lighting pass's AO texture
-    /// to darken ambient and IBL only; multiply it with screen-space AO
-    /// ([`crate::normal_map::combine_occlusion`]) when both are active.
-    /// Requires [`ensure_textured_gbuffer`](Self::ensure_textured_gbuffer).
-    /// An `Rgba16Float` target does not fit: the shared g-buffer already
-    /// spends 26 of WebGPU's 32 bytes per sample.
+    /// The pass clears color and depth once, then each draw loads what the
+    /// previous one stored. `occlusion` is `Rg8Unorm`; both lanes are the
+    /// occlusion factor. Pass its view as the lighting pass's AO texture to
+    /// darken ambient and IBL only. Combining that factor with screen-space
+    /// AO is the caller's job ([`crate::normal_map::combine_occlusion`] is the
+    /// CPU reference, not a frame pass). Emissive maps are not applied:
+    /// deferred emission stays the material record.
+    ///
+    /// Requires [`ensure_textured_gbuffer`](Self::ensure_textured_gbuffer),
+    /// `sample_count == 1`, and `g.motion` / `g.previous_depth` of `None`.
+    /// The entry does not write motion, and the occlusion attachment is not
+    /// multisampled, so a 4× target or a TAA history would be a validation
+    /// error or a stale vector. An `Rgba16Float` occlusion target does not
+    /// fit: the five shared targets already cost 26 of the 32 bytes per
+    /// sample in the WebGPU pixel-byte-cost table (`Rgba8Unorm` counts as 8).
     // qual:api — opt-in draw; in-tree the normal-map gate is the caller.
-    // qual:allow(complexity, max_function_lines=105) reason: "one draw: the bind group, the eight attachments and the pass"
-    // qual:allow(srp, max_parameters=8) reason: "device, encoder, g-buffer, occlusion target, mesh, instances, textures and cache"
-    #[allow(clippy::too_many_arguments)]
+    // qual:allow(complexity, max_function_lines=133) reason: "one pass: a bind group per material, then the cleared attachments"
     pub fn render_gbuffer_textured(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         g: &GbufferTargets<'_>,
         occlusion: &wgpu::TextureView,
-        mesh: &Mesh,
-        instance_count: u32,
-        textures: &crate::textures::MaterialTextureSet,
-        cache: &crate::textures::TextureCache,
+        draws: &[TexturedGbufferDraw<'_>],
     ) {
+        debug_assert_eq!(
+            self.sample_count, 1,
+            "textured g-buffer occlusion is single-sample"
+        );
+        debug_assert!(
+            g.motion.is_none() && g.previous_depth.is_none(),
+            "textured g-buffer does not write motion"
+        );
         let Some(pass) = self.textured_gbuffer.as_ref() else {
             return;
         };
         let material = read_lock(&self.material_buffer);
         let per_object = read_lock(&self.per_object_buffer);
-        let view = |role| {
-            Self::material_view(
-                textures,
-                cache,
-                &pass.fallback_color.view,
-                &pass.fallback_data.view,
-                role,
-            )
-        };
-        let base_view = view(crate::TextureRole::BaseColor);
-        let mr_view = view(crate::TextureRole::MetallicRoughness);
-        let emissive_view = view(crate::TextureRole::Emissive);
-        let normal_view = view(crate::TextureRole::Normal);
-        let occlusion_view = view(crate::TextureRole::Occlusion);
-        // qual:allow(dry, fragment) reason: "the unbound-scale fold is the same rule as the textured forward pass"
-        let scale = if textures.normal.is_some() {
-            textures.normal_scale
-        } else {
-            0.0
-        };
-        let strength = if textures.occlusion.is_some() {
-            textures.occlusion_strength
-        } else {
-            0.0
-        };
-        let map_factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gbuffer map factors"),
-            contents: bytemuck::bytes_of(&[scale, strength, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
         let mut resources = Vec::new();
-        resources.extend_from_slice(&shaders::gbuffer_generated::GBUFFER_RESOURCES[..2]);
+        for resource in shaders::gbuffer_generated::GBUFFER_RESOURCES {
+            if resource.name == "camera" || resource.name == "per_objects" {
+                resources.push(resource);
+            }
+        }
         resources.extend_from_slice(&shaders::gbuffer_generated::TEXTURED_GBUFFER_RESOURCES);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("textured gbuffer bind group"),
-            layout: &pass.bind_group_layout,
-            entries: &shaders::bind_group_entries(&resources, |resource| match resource.name {
-                "camera" => Some(self.camera_buffer.as_entire_binding()),
-                "per_objects" => Some(per_object.as_entire_binding()),
-                "materials" => Some(material.as_entire_binding()),
-                "base_color_tex" => Some(wgpu::BindingResource::TextureView(base_view)),
-                "metallic_roughness_tex" => Some(wgpu::BindingResource::TextureView(mr_view)),
-                "emissive_tex" => Some(wgpu::BindingResource::TextureView(emissive_view)),
-                "normal_tex" => Some(wgpu::BindingResource::TextureView(normal_view)),
-                "occlusion_tex" => Some(wgpu::BindingResource::TextureView(occlusion_view)),
-                "material_sampler" => Some(wgpu::BindingResource::Sampler(&pass.sampler)),
-                "map_factors" => Some(map_factors.as_entire_binding()),
-                _ => None,
-            })
-            .unwrap_or_default(),
-        });
+        let mut bind_groups = Vec::with_capacity(draws.len());
+        for draw in draws {
+            let view = |role| {
+                Self::material_view(
+                    draw.textures,
+                    draw.cache,
+                    &pass.fallback_color.view,
+                    &pass.fallback_data.view,
+                    role,
+                )
+            };
+            let base_view = view(crate::TextureRole::BaseColor);
+            let mr_view = view(crate::TextureRole::MetallicRoughness);
+            let normal_view = view(crate::TextureRole::Normal);
+            let occlusion_view = view(crate::TextureRole::Occlusion);
+            let scale = if draw.textures.normal.is_some() {
+                draw.textures.normal_scale
+            } else {
+                0.0
+            };
+            let strength = if draw.textures.occlusion.is_some() {
+                draw.textures.occlusion_strength
+            } else {
+                0.0
+            };
+            let map_factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("gbuffer map factors"),
+                contents: bytemuck::bytes_of(&[scale, strength, 0.0, 0.0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("textured gbuffer bind group"),
+                layout: &pass.bind_group_layout,
+                entries: &shaders::bind_group_entries(&resources, |resource| match resource.name {
+                    "camera" => Some(self.camera_buffer.as_entire_binding()),
+                    "per_objects" => Some(per_object.as_entire_binding()),
+                    "materials" => Some(material.as_entire_binding()),
+                    "base_color_tex" => Some(wgpu::BindingResource::TextureView(base_view)),
+                    "metallic_roughness_tex" => Some(wgpu::BindingResource::TextureView(mr_view)),
+                    "normal_tex" => Some(wgpu::BindingResource::TextureView(normal_view)),
+                    "occlusion_tex" => Some(wgpu::BindingResource::TextureView(occlusion_view)),
+                    "material_sampler" => Some(wgpu::BindingResource::Sampler(&pass.sampler)),
+                    "map_factors" => Some(map_factors.as_entire_binding()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            });
+            bind_groups.push((
+                bind_group,
+                map_factors,
+                draw.mesh,
+                draw.instance_offset,
+                draw.instance_count,
+            ));
+        }
         let attachment = |view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -1130,9 +1174,12 @@ impl Renderer3D {
             multiview_mask: None,
         });
         rpass.set_pipeline(&pass.pipeline);
-        rpass.set_bind_group(0, &bind_group, &[]);
-        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
+        for (bind_group, _factors, mesh, offset, count) in &bind_groups {
+            rpass.set_bind_group(0, bind_group, &[]);
+            rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            let end = offset + count;
+            rpass.draw_indexed(0..mesh.num_indices, 0, *offset..end);
+        }
     }
 }

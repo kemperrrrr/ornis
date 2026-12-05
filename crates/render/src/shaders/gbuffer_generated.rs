@@ -72,12 +72,13 @@ pub const GBUFFER_RESOURCES: [Resource; 3] = [
     },
 ];
 
-/// Textured g-buffer resources: the untextured rows plus one material's five
-/// role textures, the shared sampler and the scale/strength uniform.
+/// Textured g-buffer resources after the camera and per-object rows.
 ///
-/// Five sampled textures, not one per scene material. WebGPU guarantees only
-/// 16 sampled textures per stage; further materials are further draws.
-pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 8] = [
+/// Four sampled textures (base, metallic-roughness, normal, occlusion), not
+/// one per scene material, and no emissive map: deferred lighting reads
+/// emission from the material record. WebGPU guarantees only 16 sampled
+/// textures per stage; further materials are further draws.
+pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 7] = [
     Resource {
         group: 0,
         binding: 2,
@@ -99,14 +100,6 @@ pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 8] = [
         binding: 4,
         visibility: wgpu::ShaderStages::FRAGMENT,
         name: "metallic_roughness_tex",
-        kind: ResourceKind::TextureFloat,
-        min_size: None,
-    },
-    Resource {
-        group: 0,
-        binding: 5,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        name: "emissive_tex",
         kind: ResourceKind::TextureFloat,
         min_size: None,
     },
@@ -247,6 +240,13 @@ mod tests {
             );
         }
         assert_eq!(GBUFFER_RESOURCES.len(), 3);
+        for resource in TEXTURED_GBUFFER_RESOURCES {
+            assert!(
+                bindings.contains(&(resource.group, resource.binding)),
+                "textured g-buffer missing {}",
+                resource.name
+            );
+        }
         for resource in GBUFFER_RESOURCES {
             assert!(
                 bindings.contains(&(resource.group, resource.binding)),

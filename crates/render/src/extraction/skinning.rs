@@ -138,7 +138,7 @@ impl CustomMeshEntry {
                     normal: vertex.normal,
                     uv: vertex.uv,
                     tangent: vertex.tangent,
-                    handedness: [1.0, 0.0],
+                    handedness: vertex.handedness,
                     joints,
                     weights,
                 })

@@ -90,14 +90,18 @@ g-buffer (`ensure_textured_forward` / `ensure_textured_gbuffer`). An unbound
 normal is shaded at scale `0`, so a white fallback stays the geometric
 normal and untextured frames stay on the previous pipeline. Occlusion is
 `mix(1, texel.r, strength)` and multiplies ambient and IBL only. Screen-space
-AO (SSAO/GTAO) is a different scale; the two combine by a product
-(`normal_map::combine_occlusion`), not `min`, so authored creases survive
-where the screen-space term is already dark. One draw binds one material's
-five role textures, under WebGPU's floor of 16 sampled textures per stage.
-The textured g-buffer writes occlusion into an `Rg8Unorm` target (red
-channel, green holds the sampled emissive sum): the five shared targets
-already cost 26 of WebGPU's 32 bytes per sample, so an extra `Rgba16Float`
-attachment is rejected.
+AO is a different scale. `normal_map::combine_occlusion` is the CPU product
+a caller can use before writing `ao_tex`; the frame does not multiply the
+two itself. One draw binds one material's role textures, under WebGPU's
+floor of 16 sampled textures per stage. Several materials share one g-buffer
+pass: it clears once, then each draw loads. The textured g-buffer writes the
+occlusion factor into both lanes of an `Rg8Unorm` target and does not apply
+emissive maps (deferred emission stays the material record). The five shared
+targets already cost 26 of WebGPU's 32 bytes per sample
+(`Rgba8Unorm` is 8 in the
+[pixel-byte-cost table](https://gpuweb.github.io/gpuweb/#render-target-pixel-byte-cost)),
+so an extra `Rgba16Float` attachment is rejected. The pass is single-sample
+and does not write motion.
 The editor's scalar `scene_from_model` conversion still discards texture
 bindings and mesh UVs.
 
