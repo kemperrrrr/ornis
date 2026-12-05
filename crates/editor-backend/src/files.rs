@@ -198,7 +198,7 @@ mod tests {
 
     /// A sandbox in a temporary directory: `assets/` and `editor/` inside it.
     fn temp_sandbox(tag: &str) -> (SceneRoots, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("ornis-listing-{tag}"));
+        let dir = std::env::temp_dir().join(format!("ornis-listing-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("assets/scenes")).expect("create sandbox");
         fs::create_dir_all(dir.join("editor")).expect("create sandbox");
@@ -279,5 +279,55 @@ mod tests {
         let (roots, _dir) = temp_sandbox("file");
         let error = list_directory(&roots, "assets/scene.ron").expect_err("file is refused");
         assert!(matches!(error, ListingError::NotADirectory { .. }));
+    }
+
+    /// A link that points out of the sandbox must not become a window into
+    /// the filesystem: the listing resolves the path and refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_sandbox_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let (roots, dir) = temp_sandbox("symlink");
+        let outside = dir
+            .parent()
+            .expect("temp root")
+            .join("ornis-listing-outside");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::write(outside.join("secret.ron"), "()").expect("write outside file");
+
+        // A directory link out of the sandbox.
+        symlink(&outside, dir.join("assets/escape")).expect("create directory symlink");
+        let error = list_directory(&roots, "assets/escape").expect_err("symlink is refused");
+        assert!(
+            matches!(error, ListingError::OutsideSandbox { .. }),
+            "directory symlink out of the sandbox is refused: {error}"
+        );
+
+        // A file link out of the sandbox.
+        symlink(outside.join("secret.ron"), dir.join("assets/leak.ron"))
+            .expect("create file symlink");
+        let error = list_directory(&roots, "assets/leak.ron").expect_err("symlink is refused");
+        assert!(
+            matches!(error, ListingError::OutsideSandbox { .. }),
+            "file symlink out of the sandbox is refused: {error}"
+        );
+
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    /// A link that stays inside the sandbox is ordinary content: it lists.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_sandbox_lists() {
+        use std::os::unix::fs::symlink;
+
+        let (roots, dir) = temp_sandbox("symlink-inside");
+        symlink(dir.join("assets/scenes"), dir.join("assets/alias")).expect("create symlink");
+        let listing = list_directory(&roots, "assets/alias").expect("symlink lists");
+        assert_eq!(listing.path, "assets/alias");
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["level.ron"], "the link lists its target");
     }
 }

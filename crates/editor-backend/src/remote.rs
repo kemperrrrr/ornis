@@ -51,6 +51,13 @@ const TCP_ACCEPT_BACKOFF_MS: u64 = 50;
 /// WebSocket sniff poll interval while the head is incomplete (ms).
 #[cfg(not(target_arch = "wasm32"))]
 const SNIFF_POLL_MS: u64 = 10;
+/// How many consecutive unreadable requests end the HTTP loop.
+///
+/// A malformed request (an unparsable request line, raw bytes in the URL)
+/// or an aborted connection closes that one connection — it must not take
+/// the server down. The counter only stops a permanently broken listener
+/// from spinning the loop forever.
+const MAX_REQUEST_ERRORS: u32 = 8;
 /// HTTP 400 Bad Request.
 const HTTP_BAD_REQUEST: u16 = 400;
 /// HTTP 403 Forbidden.
@@ -306,6 +313,7 @@ fn serve(
     let mut snapshots = Snapshots::default();
     let mut next_request_id = RequestId::new(1);
     let root = assets_root();
+    let mut request_errors: u32 = 0;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -323,18 +331,38 @@ fn serve(
             match server.recv_timeout(std::time::Duration::from_millis(HTTP_ACCEPT_POLL_MS)) {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
-                Err(_) => break,
+                Err(_) => {
+                    // The request could not be read: a malformed request
+                    // line, raw bytes in the URL, or a client that hung
+                    // up. That closes one connection, not the server — the
+                    // other endpoints keep answering. Only a permanently
+                    // broken listener stops the loop.
+                    request_errors += 1;
+                    if request_errors > MAX_REQUEST_ERRORS {
+                        break;
+                    }
+                    continue;
+                }
             };
+        request_errors = 0;
 
-        let response = route_request(
-            &root,
-            &mut request,
-            &event_log,
-            &snapshots,
-            &game_tx,
-            &mut next_request_id,
-            server_port,
-        );
+        // A panic in one handler must not take the whole editor server
+        // down: the client gets an error, the loop keeps serving the other
+        // endpoints. The request path is untrusted input, so the handler
+        // is a place where a panic is a denial of service, not a crash
+        // report.
+        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            route_request(
+                &root,
+                &mut request,
+                &event_log,
+                &snapshots,
+                &game_tx,
+                &mut next_request_id,
+                server_port,
+            )
+        }))
+        .unwrap_or_else(|_| error_response(HTTP_INTERNAL_ERROR, "internal error"));
         let _ = request.respond(response);
     }
 }

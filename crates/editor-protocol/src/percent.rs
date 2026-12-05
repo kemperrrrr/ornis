@@ -9,9 +9,14 @@
 ///
 /// Invalid escapes pass through unchanged: a malformed path must not take
 /// the whole request down, it must simply not resolve.
+///
+/// The scan is byte-wise on purpose: the input comes straight from a
+/// request target, so a `%` may be followed by a multi-byte character.
+/// Slicing the string at the escape's byte offsets would then cut a UTF-8
+/// character in half and panic — a malformed path must never take the
+/// server down.
 #[must_use]
 pub fn decode_component(value: &str) -> String {
-    const HEX_RADIX: u32 = 16;
     const ESCAPE_LEN: usize = 3;
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -19,9 +24,10 @@ pub fn decode_component(value: &str) -> String {
     while index < bytes.len() {
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + ESCAPE_LEN], HEX_RADIX)
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
         {
-            out.push(byte);
+            out.push((high * 16 + low) as u8);
             index += ESCAPE_LEN;
             continue;
         }
@@ -29,6 +35,11 @@ pub fn decode_component(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One hexadecimal digit of an escape; `None` for any other byte.
+fn hex_digit(byte: u8) -> Option<u32> {
+    (byte as char).to_digit(16)
 }
 
 /// Percent-encodes one URI component in pure Rust.
@@ -67,6 +78,26 @@ mod tests {
         assert_eq!(decode_component("100%"), "100%");
         assert_eq!(decode_component("%zz"), "%zz");
         assert_eq!(decode_component("%2"), "%2");
+    }
+
+    #[test]
+    fn a_multi_byte_character_after_the_percent_sign_does_not_panic() {
+        // The decoder used to slice the string at the escape's byte offsets:
+        // a multi-byte character right after `%` was cut in half and the
+        // panic killed the whole server (a malformed path must not).
+        assert_eq!(decode_component("%€"), "%€");
+        assert_eq!(decode_component("%🙂"), "%🙂");
+        assert_eq!(decode_component("a%€b"), "a%€b");
+        assert_eq!(decode_component("%ф"), "%ф");
+        assert_eq!(decode_component("100%"), "100%");
+    }
+
+    #[test]
+    fn an_escape_next_to_a_multi_byte_character_still_decodes() {
+        // The byte-wise scan must not lose the escape that follows the
+        // multi-byte character.
+        assert_eq!(decode_component("%€%41"), "%€A");
+        assert_eq!(decode_component("%41%€"), "A%€");
     }
 
     #[test]

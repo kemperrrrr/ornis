@@ -211,6 +211,63 @@ fn remote_editor_files_endpoint_lists_the_sandbox() {
     editor.stop();
 }
 
+/// Sends a raw request head (no request line of our own) and reads the
+/// answer: the malformed-request probes need bytes the HTTP parser will
+/// refuse.
+fn http_raw(port: u16, request: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream.write_all(request.as_bytes()).expect("write");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+/// A malformed request must not take the editor server down: the request
+/// target is untrusted input, and a request the HTTP parser refuses (raw
+/// multi-byte bytes in the URL, a garbage request line) used to end the
+/// server thread — every HTTP endpoint died with it.
+#[test]
+fn remote_editor_files_endpoint_survives_a_malformed_path() {
+    let port = free_port();
+    let (cmd_tx, _cmd_rx) = unbounded::<UiCommand>();
+    let (_ev_tx, ev_rx) = unbounded::<GameEvent>();
+    let mut editor = RemoteEditor::start(port, cmd_tx, ev_rx);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The raw UTF-8 bytes of the euro sign right after the percent sign:
+    // the parser refuses the request line, so the connection is closed
+    // without an answer. The percent-decoder behind it must never see such
+    // a path (a byte-wise scan cannot cut a character in half).
+    let (status, _body) = http_get(port, "/api/files?path=%\u{20ac}");
+    assert!(
+        status == 0 || status == 400 || status == 500,
+        "the malformed path is refused, not fatal: {status}"
+    );
+
+    // A request line the parser cannot read at all.
+    let (status, _body) = http_raw(port, "NOT-A-REQUEST\r\n\r\n");
+    assert!(
+        status == 0 || status == 400,
+        "the garbage request is refused, not fatal: {status}"
+    );
+
+    // The server is still there.
+    let (status, body) = http_get(port, "/api/files");
+    assert_eq!(status, 200, "the server survived: {body}");
+
+    editor.stop();
+}
+
 #[test]
 fn remote_editor_serves_the_published_component_schema() {
     let port = free_port();
