@@ -1410,3 +1410,43 @@ fn avbd_multi_sweep_updates_poses_from_device_deltas() {
     // The static body broke down on device and keeps its pose untouched.
     assert_eq!(bodies[1].position, Vec3::new(0.0, -1.0, 0.0));
 }
+
+/// Batched iterations: ten sweeps in one submission must dispatch and keep the
+/// device answer consistent with the single-sweep path (same staged system,
+/// same deltas — the batch only removes the per-iteration round trip).
+#[test]
+fn avbd_multi_batched_iterations_dispatch_and_agree() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_batched_iterations_dispatch_and_agree: no adapter — skipped");
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
+    let masses = GpuAvbdStub::new(8).mass_roster(&[dynamic]);
+    let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
+    let systems = vec![GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1)];
+
+    let single = WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 8, 8);
+    single.upload(&systems, &rows);
+    single.solve(1, dt);
+    let (one, oks) = single.try_download().expect("single download");
+    assert!(oks[0] > 0.5, "the staged system must solve");
+
+    let batch = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    batch.upload(&systems, &rows);
+    batch.solve_iterations(1, dt, 10);
+    let (after, oks) = batch.try_download().expect("batched download");
+    assert!(oks[0] > 0.5, "the batched system must solve");
+
+    // The kernel reads the staged state every sweep, so repeating it ten times
+    // over one unchanged system reproduces the single result (no in-place
+    // accumulate on the staged record).
+    let one = one[0].to_residual();
+    let rep = after[0].to_residual();
+    for (i, (&a, &b)) in one.iter().zip(rep.iter()).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-6,
+            "member {i}: single {a} vs batched {b}"
+        );
+    }
+}
