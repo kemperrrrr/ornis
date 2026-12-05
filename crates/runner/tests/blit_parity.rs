@@ -184,6 +184,7 @@ fn texture(
         format: FORMAT,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
 }
 

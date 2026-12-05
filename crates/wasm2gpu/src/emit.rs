@@ -92,6 +92,7 @@ fn binding_map(module: &naga::Module) -> naga::back::spv::BindingMap {
                 descriptor_set: binding.group,
                 binding: binding.binding,
                 binding_array_size: None,
+                external_texture: false,
             },
         );
     }

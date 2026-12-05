@@ -21,16 +21,16 @@ struct UniformStruct1_ {
     f3_: f32,
 }
 
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var tex_0_0_: texture_depth_2d;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var tex_0_1_: texture_2d<f32>;
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<uniform> uniform_struct_0_2_: UniformStruct0_;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var<uniform> uniform_struct_0_3_: UniformStruct1_;
 
-@fragment 
+@fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     var fragment_out: vec4<f32>;
     var cos_h_u002e_sroa_u002e_0_u002e_0_: f32;

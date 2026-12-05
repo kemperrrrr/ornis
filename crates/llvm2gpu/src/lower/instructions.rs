@@ -1,5 +1,6 @@
 //! The per-instruction dispatcher that routes one LLVM instruction.
 
+use super::emit::scalar;
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
 use crate::parse::{Instr, Ty};
@@ -129,20 +130,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let value = self.operand(out, a)?;
                     self.bind(dst, value, out);
                 } else {
-                    let kind = match (from, to) {
-                        (Ty::I32, Ty::Float) => naga::ScalarKind::Float,
-                        (Ty::Float, Ty::I32) => naga::ScalarKind::Uint,
+                    let ty = match (from, to) {
+                        (Ty::I32, Ty::Float) => {
+                            scalar(&mut self.builders.module, naga::ScalarKind::Float)
+                        }
+                        (Ty::Float, Ty::I32) => {
+                            scalar(&mut self.builders.module, naga::ScalarKind::Uint)
+                        }
                         _ => return Err(TranslateError::unsupported()),
                     };
                     let expr = self.operand(out, a)?;
-                    let value = self.expr(
-                        out,
-                        naga::Expression::As {
-                            expr,
-                            kind,
-                            convert: None,
-                        },
-                    );
+                    let value = self.expr(out, naga::Expression::Bitcast { expr, ty });
                     self.bind(dst, value, out);
                 }
             }

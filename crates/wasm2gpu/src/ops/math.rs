@@ -154,10 +154,10 @@ fn canonical_nan_min_max(
     let canonical_nan_bits = em.ex(Expression::Literal(naga::Literal::U32(
         F32_CANONICAL_NAN_BITS,
     )));
-    let canonical_nan = em.ex(Expression::As {
+    let scalar_ty = em.cx.scalar;
+    let canonical_nan = em.ex(Expression::Bitcast {
         expr: canonical_nan_bits,
-        kind: naga::ScalarKind::Float,
-        convert: None,
+        ty: scalar_ty,
     });
     select(em, either_nan, canonical_nan, numeric)
 }
@@ -185,10 +185,10 @@ fn binary(
 }
 
 fn is_nan(em: &mut Emit<'_, '_>, value: naga::Handle<Expression>) -> naga::Handle<Expression> {
-    let bits = em.ex(Expression::As {
+    let uint_ty = em.cx.uint;
+    let bits = em.ex(Expression::Bitcast {
         expr: value,
-        kind: naga::ScalarKind::Uint,
-        convert: None,
+        ty: uint_ty,
     });
     let exponent_mask = em.ex(Expression::Literal(naga::Literal::U32(F32_EXPONENT_MASK)));
     let exponent = binary(em, naga::BinaryOperator::And, bits, exponent_mask);
@@ -209,10 +209,10 @@ fn sign_bit_set(
     em: &mut Emit<'_, '_>,
     value: naga::Handle<Expression>,
 ) -> naga::Handle<Expression> {
-    let bits = em.ex(Expression::As {
+    let uint_ty = em.cx.uint;
+    let bits = em.ex(Expression::Bitcast {
         expr: value,
-        kind: naga::ScalarKind::Uint,
-        convert: None,
+        ty: uint_ty,
     });
     let mask = em.ex(Expression::Literal(naga::Literal::U32(F32_SIGN_BIT)));
     let sign = binary(em, naga::BinaryOperator::And, bits, mask);

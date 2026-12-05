@@ -495,6 +495,7 @@ fn create_pooled_texture(
         format: slot.spec.format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bytes = format_bytes_per_pixel(slot.spec.format) as u64

@@ -35,6 +35,7 @@ pub(crate) fn create_test_device(label: &'static str) -> Option<(wgpu::Device, w
     let Some((device, queue)) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some(label),
+            default_queue: wgpu::QueueDescriptor { label: None },
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),

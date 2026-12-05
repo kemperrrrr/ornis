@@ -31,6 +31,7 @@ fn shadowed_point_without_occluder_has_no_acne() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let surface_config = wgpu::SurfaceConfiguration {
@@ -210,6 +211,7 @@ fn shadowed_point_darkens_occluded_receiver_in_all_techniques() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let surface_config = wgpu::SurfaceConfiguration {

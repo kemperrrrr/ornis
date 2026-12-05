@@ -147,6 +147,7 @@ mod tests {
         adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
+                default_queue: wgpu::QueueDescriptor { label: None },
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::downlevel_defaults(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),

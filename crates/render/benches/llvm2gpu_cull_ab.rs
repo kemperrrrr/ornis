@@ -133,6 +133,7 @@ fn device() -> Option<Device> {
     let features = wgpu::Features::TIMESTAMP_QUERY & adapter.features();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("llvm2gpu cull ab"),
+        default_queue: wgpu::QueueDescriptor { label: None },
         required_features: features,
         required_limits: wgpu::Limits::default(),
         memory_hints: Default::default(),

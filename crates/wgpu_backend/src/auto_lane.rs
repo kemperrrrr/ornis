@@ -193,6 +193,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
+                default_queue: wgpu::QueueDescriptor { label: None },
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::downlevel_defaults(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),

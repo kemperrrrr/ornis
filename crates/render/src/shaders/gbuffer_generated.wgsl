@@ -48,28 +48,28 @@ struct VertexOut {
     @location(6) o6_: vec2<f32>,
 }
 
-@group(0) @binding(2) 
+@group(0) @binding(2)
 var<storage> storage_0_2_: array<f32>;
-@group(0) @binding(0) 
+@group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
-@group(0) @binding(3) 
+@group(0) @binding(3)
 var tex_0_3_: texture_2d<f32>;
-@group(0) @binding(8) 
+@group(0) @binding(8)
 var sampler_0_8_: sampler;
-@group(0) @binding(4) 
+@group(0) @binding(4)
 var tex_0_4_: texture_2d<f32>;
-@group(0) @binding(6) 
+@group(0) @binding(6)
 var tex_0_6_: texture_2d<f32>;
-@group(0) @binding(7) 
+@group(0) @binding(7)
 var tex_0_7_: texture_2d<f32>;
-@group(0) @binding(9) 
+@group(0) @binding(9)
 var<uniform> uniform_struct_0_9_: UniformStruct1_;
-@group(0) @binding(1) 
+@group(0) @binding(1)
 var<storage> storage_0_1_: array<u32>;
-@group(1) @binding(0) 
+@group(1) @binding(0)
 var<storage> storage_1_0_: array<u32>;
 
-@fragment 
+@fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>, @location(4) @interpolate(flat) in4_: u32, @location(5) in5_: vec4<f32>) -> FragmentOut {
     var fragment_out: FragmentOut;
     var encoded_y_u002e_sroa_u002e_0_u002e_0_: f32;
@@ -184,7 +184,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
     return _e381;
 }
 
-@fragment 
+@fragment
 fn fs_main_textured(@builtin(position) position_1: vec4<f32>, @location(0) in0_1: vec3<f32>, @location(1) in1_1: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_1: u32, @location(6) in6_: vec2<f32>) -> FragmentOut_1 {
     var fragment_out_1: FragmentOut_1;
     var sz_u002e_sroa_u002e_0_u002e_0_: f32;
@@ -264,7 +264,7 @@ fn fs_main_textured(@builtin(position) position_1: vec4<f32>, @location(0) in0_1
     return _e326;
 }
 
-@vertex 
+@vertex
 fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec3<f32>, @location(1) in1_2: vec3<f32>, @location(2) in2_1: vec2<f32>, @location(3) in3_1: vec3<f32>, @location(6) in6_1: vec2<f32>) -> VertexOut {
     var vertex_out: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_: f32;
@@ -437,7 +437,7 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec
     return _e921;
 }
 
-@vertex 
+@vertex
 fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0) in0_3: vec3<f32>, @location(1) in1_3: vec3<f32>, @location(2) in2_2: vec2<f32>, @location(3) in3_2: vec3<f32>, @location(6) in6_2: vec2<f32>) -> VertexOut {
     var vertex_out_1: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_1: f32;

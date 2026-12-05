@@ -1201,6 +1201,7 @@ fn cube_descriptor(label: &'static str, size: u32, mips: u32) -> wgpu::TextureDe
         format: wgpu::TextureFormat::Rgba16Float,
         usage: cube_usage(),
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }
 }
 
@@ -1218,6 +1219,7 @@ fn lut_descriptor() -> wgpu::TextureDescriptor<'static> {
         format: wgpu::TextureFormat::Rgba16Float,
         usage: cube_usage(),
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }
 }
 

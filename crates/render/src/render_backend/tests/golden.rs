@@ -59,6 +59,7 @@ fn golden_full_scene_probe_matches_snapshot() {
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let surface_config = wgpu::SurfaceConfiguration {

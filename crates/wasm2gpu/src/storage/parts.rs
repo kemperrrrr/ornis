@@ -160,10 +160,10 @@ pub(super) fn sint(
     em: &mut Emit<'_, '_>,
     bits: naga::Handle<Expression>,
 ) -> naga::Handle<Expression> {
-    em.ex(Expression::As {
+    let sint_ty = em.cx.sint;
+    em.ex(Expression::Bitcast {
         expr: bits,
-        kind: naga::ScalarKind::Sint,
-        convert: None,
+        ty: sint_ty,
     })
 }
 
@@ -171,9 +171,9 @@ pub(super) fn uint_bits(
     em: &mut Emit<'_, '_>,
     bits: naga::Handle<Expression>,
 ) -> naga::Handle<Expression> {
-    em.ex(Expression::As {
+    let uint_ty = em.cx.uint;
+    em.ex(Expression::Bitcast {
         expr: bits,
-        kind: naga::ScalarKind::Uint,
-        convert: None,
+        ty: uint_ty,
     })
 }

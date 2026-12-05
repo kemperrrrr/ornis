@@ -12,10 +12,10 @@ ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
 # The shader-metadata record format is defined next to the attribute that
 # writes it; the reader below only parses what `gpu-shader` produces.
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
-naga = { version = "30", features = ["wgsl-in", "wgsl-out", "spv-in", "spv-out"] }
+naga = { version = "31", features = ["wgsl-in", "wgsl-out", "spv-in", "spv-out"] }
 
 [dev-dependencies]
-wgpu = "30"
+wgpu = "31"
 pollster = "1.0"
 # The cross-crate parity gate evaluates the same expression on the CPU through
 # this fixture crate, so a cross-crate call that lowered to something else fails

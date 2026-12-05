@@ -300,6 +300,7 @@ impl Renderer3D {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
 

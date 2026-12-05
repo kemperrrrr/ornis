@@ -329,6 +329,7 @@ fn render_target(device: &wgpu::Device) -> wgpu::TextureView {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     target.create_view(&wgpu::TextureViewDescriptor::default())
 }

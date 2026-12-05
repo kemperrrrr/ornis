@@ -150,6 +150,7 @@ impl Renderer3D {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let albedo_view = albedo.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -166,6 +167,7 @@ impl Renderer3D {
             format: wgpu::TextureFormat::Rg16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let normal_view = normal.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -185,6 +187,7 @@ impl Renderer3D {
             format: wgpu::TextureFormat::R16Uint,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let material_id_view = material_id.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -201,6 +204,7 @@ impl Renderer3D {
             format: wgpu::TextureFormat::Rg16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let world_position_view =
             world_position.create_view(&wgpu::TextureViewDescriptor::default());
@@ -218,6 +222,7 @@ impl Renderer3D {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let material_params_view =
             material_params.create_view(&wgpu::TextureViewDescriptor::default());
@@ -235,6 +240,7 @@ impl Renderer3D {
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -323,6 +329,7 @@ impl Renderer3D {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         (texture, view)
