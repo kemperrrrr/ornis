@@ -13,12 +13,12 @@ use ornis_physics::gpu::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport,
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
     GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
-    GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuSequentialImpulse,
-    LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver,
-    avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu,
-    avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
-    avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches,
-    solve_params_bool,
+    GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuContactScene,
+    GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver,
+    WgpuAvbdSolver, avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_inertial_hessian_diag,
+    avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve,
+    avbd_stage_multi_solve, avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl,
+    pack_single_point_batches, solve_params_bool,
 };
 use std::sync::Arc;
 
@@ -1262,8 +1262,8 @@ fn avbd_multi_row_layout_and_cpu_reference_match_kernel_inputs() {
         GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
         GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
     ];
-    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 128);
-    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 128);
+    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 144);
+    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 144);
     assert_eq!(GPU_AVBD_ROW_STRIDE, 48);
     assert_eq!(AVBD_MULTI_ENTRY, "cs_main_multi");
     assert!(avbd_multi_wgsl().contains("@compute @workgroup_size(64, 1, 1)"));
@@ -1452,7 +1452,15 @@ fn avbd_multi_sweep_updates_poses_from_device_deltas() {
     // even though its zero system would break down anyway.
     let active = [true, false];
     let updated = solver
-        .sweep_body_deltas(&mut bodies, &systems, &rows, &poses_bodies, &active, dt)
+        .sweep_body_deltas(
+            &mut bodies,
+            &systems,
+            &rows,
+            &poses_bodies,
+            &GpuContactScene::default(),
+            &active,
+            dt,
+        )
         .expect("device sweep must map back");
     assert_eq!(updated, 1, "only the solvable dynamic body is updated");
 
@@ -1759,7 +1767,15 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
     let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
     let poses_bodies = poses_from(&bodies);
     solver
-        .sweep_body_deltas(&mut bodies, &systems, &rows, &poses_bodies, &active, dt)
+        .sweep_body_deltas(
+            &mut bodies,
+            &systems,
+            &rows,
+            &poses_bodies,
+            &GpuContactScene::default(),
+            &active,
+            dt,
+        )
         .expect("device sweep");
     let gpu_delta = bodies[usize::from(b)].position - before_b;
 
@@ -1840,6 +1856,7 @@ fn avbd_staged_rows_track_solve_body_across_scenarios() {
                 &systems,
                 &rows,
                 &poses_device,
+                &GpuContactScene::default(),
                 &active,
                 dt,
             )

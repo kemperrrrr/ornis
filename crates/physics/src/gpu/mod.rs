@@ -64,6 +64,7 @@
 mod avbd;
 mod avbd_coloring;
 mod avbd_dual;
+mod avbd_scene;
 mod si_batches;
 
 pub use avbd::{
@@ -78,6 +79,11 @@ pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
 pub use avbd_dual::{
     AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
     avbd_dual_update_scalar, avbd_dual_wgsl,
+};
+pub use avbd_scene::{
+    GpuContactPair, GpuContactPoint, GpuContactScene, PAIR_A, PAIR_B, PAIR_GAP, PAIR_MU, PAIR_N,
+    PAIR_POINT_COUNT, PAIR_POINT_START, PAIR_WORDS, POINT_LAM, POINT_PEN, POINT_RA, POINT_RB,
+    POINT_ROLL_LAM, POINT_STUCK, POINT_WORDS,
 };
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
