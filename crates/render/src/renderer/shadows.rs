@@ -751,13 +751,42 @@ impl Renderer3D {
         gbuffer_bind_group_layout: &wgpu::BindGroupLayout,
         mirror_y: bool,
     ) -> wgpu::RenderPipeline {
+        let layouts = [Some(gbuffer_bind_group_layout)];
+        let entry = shaders::gbuffer_generated::VS_ENTRY;
+        Self::build_shadow_pipeline(device, &layouts, entry, mirror_y)
+    }
+
+    /// [`Self::create_shadow_pipeline`] on the indirect vertex entry, which
+    /// reads each drawn slot from a group-1 list (#337 caster culling): the
+    /// same shader module, matrices, and raster state.
+    pub(super) fn create_listed_shadow_pipeline(
+        device: &wgpu::Device,
+        gbuffer_bind_group_layout: &wgpu::BindGroupLayout,
+        indices_bind_group_layout: &wgpu::BindGroupLayout,
+        mirror_y: bool,
+    ) -> wgpu::RenderPipeline {
+        let layouts = [
+            Some(gbuffer_bind_group_layout),
+            Some(indices_bind_group_layout),
+        ];
+        let entry = shaders::gbuffer_generated::VS_INDIRECT_ENTRY;
+        Self::build_shadow_pipeline(device, &layouts, entry, mirror_y)
+    }
+
+    /// Depth-only shadow pipeline over `layouts` with vertex `entry`.
+    fn build_shadow_pipeline(
+        device: &wgpu::Device,
+        layouts: &[Option<&wgpu::BindGroupLayout>],
+        entry: &str,
+        mirror_y: bool,
+    ) -> wgpu::RenderPipeline {
         let vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow vertex"),
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(shaders::gbuffer_vertex())),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow pipeline layout"),
-            bind_group_layouts: &[Some(gbuffer_bind_group_layout)],
+            bind_group_layouts: layouts,
             immediate_size: 0,
         });
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -765,7 +794,7 @@ impl Renderer3D {
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &vs_module,
-                entry_point: Some(shaders::gbuffer_generated::VS_ENTRY),
+                entry_point: Some(entry),
                 buffers: &[Some(Vertex::desc())],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
@@ -873,11 +902,11 @@ impl Renderer3D {
 
     /// Layer/cube loop of the depth pre-pass over the staged range.
     ///
-    /// Shadows always draw directly: the pre-pass must cover every
-    /// caster whose shadow can reach the frame, including casters
-    /// outside the camera frustum, so the camera-compacted batch is
-    /// never reused here (a per-light-frustum compaction is future
-    /// work, not this entry point).
+    /// Shadows never reuse the camera-compacted batch: the pre-pass must
+    /// cover every caster whose shadow can reach the frame, including
+    /// casters outside the camera frustum. With frame culling on (#337),
+    /// each layer, cascade, cube face, and atlas tile instead draws its own
+    /// caster list, culled against that view's own light-space matrix.
     fn render_shadows_batch(
         &self,
         device: &wgpu::Device,
@@ -889,98 +918,101 @@ impl Renderer3D {
         if instance_count == 0 && customs.is_empty() {
             return;
         }
-        let count = self
-            .shadow_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .min(SHADOW_LAYERS as u32);
-        let cubes = self
-            .point_shadow_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .min(POINT_SHADOW_CUBES as u32);
-        let cascades = self
-            .csm_count
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .min(CSM_CASCADES as u32);
-        let atlas = self
-            .atlas_latched
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let views = self.shadow_view_set();
         self.sync_shadow_sample(device);
-        if count == 0 && cubes == 0 && cascades == 0 && !atlas {
+        if views.is_empty() {
             return;
         }
-        if !atlas {
-            for layer in 0..count as usize {
-                self.render_shadow_view_batch(
-                    device,
-                    encoder,
-                    mesh,
-                    instance_count,
-                    customs,
-                    &self.shadow_pipeline,
-                    &self.skinned_shadow_pipeline,
-                    &self.shadow_vp_buffers[layer],
-                    &self.shadow_views[layer],
-                    None,
-                );
-            }
-        }
-        for layer in 0..cascades as usize {
+        let lists = self.shadow_caster_lists(device, mesh, instance_count, views);
+        let draw = ShadowDraw {
+            mesh,
+            customs,
+            lists: lists.as_ref(),
+            instance_count,
+        };
+        for layer in 0..views.layers {
             self.render_shadow_view_batch(
                 device,
                 encoder,
-                mesh,
-                instance_count,
-                customs,
-                &self.shadow_pipeline,
-                &self.skinned_shadow_pipeline,
+                &draw,
+                ShadowView::Layer(layer),
+                &self.shadow_vp_buffers[layer],
+                &self.shadow_views[layer],
+                None,
+            );
+        }
+        for layer in 0..views.cascades {
+            self.render_shadow_view_batch(
+                device,
+                encoder,
+                &draw,
+                ShadowView::Cascade(layer),
                 &self.csm_vp_buffers[layer],
                 &self.csm_views[layer],
                 None,
             );
         }
-        // Cubes stay closed while the atlas is on. A point that did not
-        // fit is dropped whole; it does not fall back to a half-drawn cube.
-        for cube in 0..(usize::from(!atlas) * cubes as usize) {
-            for face in 0..CUBE_FACE_COUNT {
-                let idx = cube * CUBE_FACE_COUNT + face;
-                self.render_shadow_view_batch(
-                    device,
-                    encoder,
-                    mesh,
-                    instance_count,
-                    customs,
-                    &self.shadow_cube_pipeline,
-                    &self.skinned_shadow_cube_pipeline,
-                    &self.shadow_cube_vp_buffers[idx],
-                    &self.shadow_cube_views[idx],
-                    None,
-                );
-            }
+        // Cubes stay closed while the atlas is on (`cube_faces` is `0`). A
+        // point that did not fit is dropped whole, never half-drawn.
+        for face in 0..views.cube_faces {
+            self.render_shadow_view_batch(
+                device,
+                encoder,
+                &draw,
+                ShadowView::CubeFace(face),
+                &self.shadow_cube_vp_buffers[face],
+                &self.shadow_cube_views[face],
+                None,
+            );
         }
-        if atlas {
-            self.render_atlas_draws(device, encoder, mesh, instance_count, customs);
+        if views.atlas {
+            self.render_atlas_draws(device, encoder, &draw);
         }
     }
 
-    /// One depth-only draw set into a shadow view: the shared batch plus
-    /// the custom entries through the classic pipeline, then the
-    /// GPU-skinned entries through `skinned_pipeline` — a single pass with
-    /// one clear. Shared by 2D layers and cube faces (same layouts,
-    /// mirrored pipeline for faces).
+    /// Shadow views of this frame's depth pre-pass, from the published
+    /// layer, cube, and cascade counts and the latched atlas mode.
+    fn shadow_view_set(&self) -> ShadowViewSet {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let atlas = self.atlas_latched.load(relaxed);
+        let legacy = usize::from(!atlas);
+        let layers = self.shadow_count.load(relaxed).min(SHADOW_LAYERS as u32);
+        let cubes = self.point_shadow_count.load(relaxed);
+        let cubes = cubes.min(POINT_SHADOW_CUBES as u32) as usize;
+        let cascades = self.csm_count.load(relaxed).min(CSM_CASCADES as u32);
+        ShadowViewSet {
+            layers: legacy * layers as usize,
+            cascades: cascades as usize,
+            cube_faces: legacy * cubes * CUBE_FACE_COUNT,
+            atlas,
+        }
+    }
+
+    /// One depth-only draw set into a shadow view: the shared batch (all
+    /// slots, or the view's caster list) plus the custom entries through
+    /// the classic pipeline, then the GPU-skinned entries through the
+    /// skinned pipeline — a single pass with one clear. Shared by 2D
+    /// layers, cascades, cube faces, and atlas tiles (same layouts,
+    /// mirrored pipelines for faces).
     #[allow(clippy::too_many_arguments)]
     fn render_shadow_view_batch(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        mesh: &Mesh,
-        instance_count: u32,
-        customs: &[CustomGbufferDraw<'_>],
-        classic_pipeline: &wgpu::RenderPipeline,
-        skinned_pipeline: &wgpu::RenderPipeline,
+        draw: &ShadowDraw<'_>,
+        view_kind: ShadowView,
         vp_buffer: &wgpu::Buffer,
         view: &wgpu::TextureView,
         viewport: Option<TileViewport>,
     ) {
+        let (classic_pipeline, skinned_pipeline) = match view_kind.mirrored() {
+            true => (
+                &self.shadow_cube_pipeline,
+                &self.skinned_shadow_cube_pipeline,
+            ),
+            false => (&self.shadow_pipeline, &self.skinned_shadow_pipeline),
+        };
+        let ShadowDraw { mesh, customs, .. } = *draw;
         let per_object = read_lock(&self.per_object_buffer);
         let material = read_lock(&self.material_buffer);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1031,13 +1063,10 @@ impl Renderer3D {
                 pass.draw(0..Self::ATLAS_CLEAR_VERTICES, 0..1);
             }
         }
+        draw.batch(view_kind)
+            .record(&mut pass, mesh, classic_pipeline, &bind_group);
         pass.set_pipeline(classic_pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        if instance_count > 0 {
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
-        }
         for custom in customs {
             match custom.shadow {
                 SkinnedDraw::Cpu => {
@@ -1171,9 +1200,7 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        mesh: &Mesh,
-        instance_count: u32,
-        customs: &[CustomGbufferDraw<'_>],
+        draw: &ShadowDraw<'_>,
     ) {
         self.commit_atlas_plan();
         let draws = read_lock(&self.atlas_draws);
@@ -1187,39 +1214,26 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
         if first {
             self.clear_atlas_attachment(encoder, &render_view);
         }
-        for (index, draw) in draws.iter().enumerate() {
+        for (index, tile) in draws.iter().enumerate() {
             if index >= self.atlas_vp_buffers.len() {
                 break;
             }
-            if !first && !draw.redraw {
+            if !first && !tile.redraw {
                 continue;
             }
             let viewport = TileViewport {
-                x: draw.rect.x as f32,
-                y: draw.rect.y as f32,
-                width: draw.rect.size as f32,
-                height: draw.rect.size as f32,
+                x: tile.rect.x as f32,
+                y: tile.rect.y as f32,
+                width: tile.rect.size as f32,
+                height: tile.rect.size as f32,
                 clear: false,
                 reset: !first,
-            };
-            let pipeline = if draw.mirrored {
-                &self.shadow_cube_pipeline
-            } else {
-                &self.shadow_pipeline
-            };
-            let skinned = if draw.mirrored {
-                &self.skinned_shadow_cube_pipeline
-            } else {
-                &self.skinned_shadow_pipeline
             };
             self.render_shadow_view_batch(
                 device,
                 encoder,
-                mesh,
-                instance_count,
-                customs,
-                pipeline,
-                skinned,
+                draw,
+                ShadowView::Atlas(index, tile.mirrored),
                 &self.atlas_vp_buffers[index],
                 &render_view,
                 Some(viewport),

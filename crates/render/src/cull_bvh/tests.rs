@@ -1,6 +1,6 @@
 //! Unit tests for [`super::CullBvh`] and [`super::CullAabb`]: builds,
-//! in-place updates, fail-open slots, sync paths, the churn rebalance, and
-//! structural validation (#239).
+//! in-place updates, fail-open slots, sync paths, and structural
+//! validation (#239).
 
 use glam::{Mat4, Vec3, Vec4};
 
@@ -33,7 +33,8 @@ pub(super) fn linear_frustum_visible(spheres: &[(Vec3, f32)], frustum: &Frustum)
 }
 
 /// Asserts the tree validates and answers `frustum` like the linear scan.
-fn assert_frustum_parity(
+// qual:test_helper
+pub(super) fn assert_frustum_parity(
     bvh: &CullBvh,
     spheres: &[(Vec3, f32)],
     frustum: &Frustum,
@@ -48,7 +49,8 @@ fn assert_frustum_parity(
 }
 
 /// 80 spheres on a 10×8 grid at `y = 0`.
-fn grid80() -> Vec<(Vec3, f32)> {
+// qual:test_helper
+pub(super) fn grid80() -> Vec<(Vec3, f32)> {
     (0..80)
         .map(|i| {
             let x = (i % 10) as f32 * 4.0 - 18.0;
@@ -246,45 +248,6 @@ fn dense_and_dirty_syncs_report_exact_stats() {
         (CullSyncMode::BulkRebuild, 70)
     );
     assert!(bvh.is_empty());
-}
-
-#[test]
-fn churn_policy_rebuilds_after_about_n_reinsertions_on_every_path() {
-    let frustum = perspective_frustum(Vec3::new(0.0, 4.0, 18.0), Vec3::ZERO, 800.0);
-    let mut spheres = grid80();
-    let mut bvh = CullBvh::from_spheres(&spheres);
-    let balanced_depth = bvh.validate().map(|shape| shape.depth);
-    assert_eq!(balanced_depth, Ok(8));
-
-    // One teleport per dirty sync costs 2 tree edits; the budget is
-    // 2 × 80 = 160, so the 81st reinsertion (frame 80) rebuilds.
-    let mut rebalanced = Vec::new();
-    for frame in 0..120_usize {
-        let slot = frame % spheres.len();
-        spheres[slot].0 += Vec3::new(250.0, 0.0, (frame % 7) as f32);
-        let stats = bvh.sync_spheres_changed(&spheres, &[slot as u32]);
-        assert_eq!(
-            (stats.mode, stats.reinserted),
-            (CullSyncMode::Incremental, 1)
-        );
-        if stats.rebalanced {
-            rebalanced.push(frame);
-        }
-    }
-    assert_eq!(rebalanced, vec![80]);
-    assert_frustum_parity(&bvh, &spheres, &frustum);
-
-    // Single-slot upserts share the budget: 39 edits × 2 = 78 so far, and
-    // the 42nd reinsertion crosses 160 and leaves a freshly balanced tree.
-    for (round, sphere) in spheres.iter_mut().enumerate().take(42) {
-        sphere.0.x = if round % 2 == 0 { -300.0 } else { 300.0 };
-        assert_eq!(
-            bvh.upsert(round as u32, sphere.0, 0.9),
-            CullUpdateOutcome::Reinserted
-        );
-    }
-    assert_eq!(bvh.validate().map(|shape| shape.depth), balanced_depth);
-    assert_frustum_parity(&bvh, &spheres, &frustum);
 }
 
 #[test]

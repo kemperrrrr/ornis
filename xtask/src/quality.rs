@@ -1455,11 +1455,15 @@ fn level1(stages: &mut StageList<'_>) {
     // panics). The filter keeps the pass whose generated WGSL this branch
     // migrated and whose bin-0/exposure contract used to be asserted on
     // generated identifiers: the parity test compares production
-    // histogram + adapt against the wasm guest and the CPU reference.
+    // histogram + adapt against the wasm guest and the CPU reference. The
+    // BVH and frame-culling pixel-parity gates (#239, #337) ride along: the
+    // filters after `--` select them in their integration-test binaries.
     stages.run(
         "test-render-gpu",
         "test (render gpu)",
-        "cargo test -p ornis-render --features test-util --lib auto_exposure:: -- --test-threads=1",
+        "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
+         --test frame_cull_parity -- --test-threads=1 auto_exposure:: bit_identical_pixels \
+         culling_drops_casters",
         stages.cargo(&[
             "test",
             "-p",
@@ -1467,9 +1471,15 @@ fn level1(stages: &mut StageList<'_>) {
             "--features",
             "test-util",
             "--lib",
-            "auto_exposure::",
+            "--test",
+            "cull_bvh_parity",
+            "--test",
+            "frame_cull_parity",
             "--",
             "--test-threads=1",
+            "auto_exposure::",
+            "bit_identical_pixels",
+            "culling_drops_casters",
         ]),
         false,
     );

@@ -695,6 +695,11 @@ impl Renderer3D {
             // args/visible buffers directly, with no CPU readback.
             culler.record_compact(encoder);
         }
+        // CPU frame culling (#337) lists the direct batch's camera slots.
+        let listed = match batch {
+            BatchDraw::Direct { instance_count } => self.camera_list(device, mesh, instance_count),
+            BatchDraw::Indirect { .. } => None,
+        };
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gbuffer pass"),
             color_attachments: &color_attachments,
@@ -711,7 +716,10 @@ impl Renderer3D {
             multiview_mask: None,
         });
 
-        self.draw_shared_batch(device, &mut rpass, mesh, batch, motion);
+        match listed.as_ref() {
+            Some(listed) => self.draw_listed_batch(&mut rpass, mesh, listed, motion),
+            None => self.draw_shared_batch(device, &mut rpass, mesh, batch, motion),
+        }
         for custom in customs {
             match custom.draw {
                 SkinnedDraw::Cpu => {
@@ -813,6 +821,30 @@ impl Renderer3D {
                 resource: indices.as_entire_binding(),
             }],
         })
+    }
+
+    /// Records the camera-listed direct batch (#337): the indirect vertex
+    /// entry over the staged per-object buffer, drawing the listed slots
+    /// `0..count` (nothing when the camera sees none).
+    fn draw_listed_batch(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        mesh: &Mesh,
+        listed: &ListedBatch,
+        motion: bool,
+    ) {
+        let Some(indices) = listed.indices.as_ref() else {
+            return;
+        };
+        rpass.set_pipeline(match motion {
+            true => &self.gbuffer_motion_indirect_pipeline,
+            false => &self.gbuffer_indirect_pipeline,
+        });
+        rpass.set_bind_group(0, &*read_lock(&self.gbuffer_bind_group), &[]);
+        rpass.set_bind_group(1, indices, &[]);
+        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        rpass.draw_indexed(0..mesh.num_indices, 0, 0..listed.count);
     }
 
     fn draw_shared_batch(

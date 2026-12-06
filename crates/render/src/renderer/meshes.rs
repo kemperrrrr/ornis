@@ -46,6 +46,8 @@ pub fn upload_custom_mesh(
         index_buffer,
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
+        // Never in the culled shared batch (#337): unbounded.
+        bounding_radius: f32::INFINITY,
     })
 }
 
@@ -116,6 +118,8 @@ pub fn upload_skinned_mesh(
         index_buffer,
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
+        // Never in the culled shared batch (#337): unbounded.
+        bounding_radius: f32::INFINITY,
     })
 }
 
@@ -156,6 +160,8 @@ pub fn upload_vertex_rows(
         index_buffer,
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
+        // Never in the culled shared batch (#337): unbounded.
+        bounding_radius: f32::INFINITY,
     })
 }
 

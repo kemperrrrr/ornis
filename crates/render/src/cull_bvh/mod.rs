@@ -13,9 +13,13 @@
 //!   expanded *fat* AABBs (`max(0.25 m, 0.25 * radius)`). Transforms that stay
 //!   inside their fat AABB update their exact sphere in `O(1)` without touching
 //!   tree topology; larger moves reinsert via a greedy surface-area heuristic.
-//! - **Rebalancing**: one churn budget (tree edits since the last build versus
-//!   the leaf count) triggers a median-split rebuild for every mutation path,
-//!   so incremental edits stay `O(log N)` amortized (see `sync.rs`).
+//! - **Tree quality without rebuild spikes** (#337 F2): every insertion
+//!   repairs its path with `O(1)` SAH rotations (Box2D v3), and a budgeted
+//!   incremental optimizer reinserts one leaf round-robin per few tree
+//!   edits, so the cost of keeping the tree good is bounded by the frame's
+//!   own edits. A full rebuild happens only on a cold start, a 2× scene
+//!   growth, or when more than half the slots change in one sync (see
+//!   `sync.rs`). [`CullBvhShape::sah_cost`] measures the quality.
 //! - **Exact parity with linear culling**: frustum walks use 6-bit plane
 //!   masking to accept whole interior subtrees without per-leaf dot products
 //!   and evaluate [`crate::camera::Frustum::sphere_visible`] at boundary
@@ -44,6 +48,7 @@ mod arena;
 mod bounds;
 pub mod probe_views;
 mod query;
+mod rotate;
 pub mod shadow_views;
 mod slots;
 mod sync;
@@ -112,8 +117,13 @@ pub struct CullSyncStats {
     pub unchanged: usize,
     /// Existing slots a dirty sync did not examine (not in `dirty_slots`).
     pub skipped: usize,
-    /// Whether an incremental sync ended with a churn-policy tree rebuild.
-    pub rebalanced: bool,
+    /// Leaves the incremental optimizer reinserted at the end of this sync.
+    pub optimized: usize,
+    /// Dense resyncs forced by a host freshness check (#337 F3): `1` when a
+    /// sampled or periodic verification found a tree sphere that no longer
+    /// matched the host input, so the host re-synced densely. [`CullBvh`]
+    /// itself always reports `0`.
+    pub stale_fallbacks: usize,
     /// [`CullBvh::epoch`] right after this sync.
     pub epoch: u64,
 }
@@ -130,7 +140,8 @@ impl CullSyncStats {
             removed: before,
             unchanged: 0,
             skipped: 0,
-            rebalanced: false,
+            optimized: 0,
+            stale_fallbacks: 0,
             epoch,
         }
     }
@@ -146,7 +157,8 @@ impl CullSyncStats {
             removed,
             unchanged: 0,
             skipped: 0,
-            rebalanced: false,
+            optimized: 0,
+            stale_fallbacks: 0,
             epoch,
         }
     }
@@ -163,7 +175,7 @@ pub enum CullBvhError {
 }
 
 /// Shape summary returned by a successful [`CullBvh::validate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CullBvhShape {
     /// Slots indexed by the tree.
     pub indexed: usize,
@@ -171,6 +183,9 @@ pub struct CullBvhShape {
     pub unindexed: usize,
     /// Maximum leaf depth (`0` when the tree is empty).
     pub depth: usize,
+    /// SAH cost: summed internal-node half-areas over the root half-area
+    /// (`0` for fewer than two indexed slots, lower is better).
+    pub sah_cost: f32,
 }
 
 /// Dynamic CPU visibility acceleration structure over `u32`-indexed bounding
@@ -181,8 +196,10 @@ pub struct CullBvh {
     arena: BvhArena,
     /// Per-slot residency, exact spheres, and the unindexed list.
     slots: SlotTable,
-    /// Tree edits since the last bulk build (rebalance policy input).
-    churn: usize,
+    /// Tree edits not yet paid for by the incremental optimizer.
+    optimize_credit: usize,
+    /// Next slot the incremental optimizer examines.
+    optimize_cursor: usize,
     /// Mutation counter (see [`CullBvh::epoch`]).
     epoch: u64,
 }
@@ -218,7 +235,8 @@ impl CullBvh {
         Self {
             arena: BvhArena::new(),
             slots: SlotTable::new(),
-            churn: 0,
+            optimize_credit: 0,
+            optimize_cursor: 0,
             epoch: 0,
         }
     }
@@ -239,7 +257,7 @@ impl CullBvh {
     pub fn clear(&mut self) {
         self.arena.clear();
         self.slots.clear();
-        self.churn = 0;
+        self.optimize_credit = 0;
         self.bump_epoch();
     }
 
@@ -298,7 +316,7 @@ impl CullBvh {
         assert_slot_index(slot);
         self.bump_epoch();
         let outcome = sync::upsert(self, slot, center, radius);
-        sync::rebalance_if_degraded(self);
+        sync::optimize_incremental(self);
         outcome
     }
 
@@ -306,7 +324,7 @@ impl CullBvh {
     pub fn remove(&mut self, slot: u32) -> bool {
         self.bump_epoch();
         let removed = sync::remove(self, slot);
-        sync::rebalance_if_degraded(self);
+        sync::optimize_incremental(self);
         removed
     }
 
@@ -316,7 +334,6 @@ impl CullBvh {
     /// # Panics
     ///
     /// When `spheres` holds more than [`Self::MAX_SLOTS`] entries.
-    // qual:api — #239 dense-slice sync for hosts; in-tree callers are tests and the bench.
     pub fn sync_spheres(&mut self, spheres: &[(Vec3, f32)]) -> CullSyncStats {
         self.sync_dense_with(spheres.len(), |slot| spheres[slot])
     }
@@ -409,7 +426,6 @@ impl CullBvh {
 
     /// Allocating convenience form of [`Self::query_volume_into`].
     #[must_use]
-    // qual:api — #239 one-off query helper; in-tree callers are tests.
     pub fn query_volume(&self, volume: &VisibilityVolume) -> Vec<u32> {
         let mut out = Vec::new();
         self.query_volume_into(volume, &mut CullScratch::new(), &mut out);
@@ -417,9 +433,8 @@ impl CullBvh {
     }
 
     /// Whether the active slots are exactly `spheres` (`0..N`) bit-for-bit;
-    /// `O(N)`, meant for debug assertions that a sync happened.
+    /// `O(N)`, meant for debug assertions and periodic freshness checks.
     #[must_use]
-    // qual:api — #239 sync-contract check for hosts; in-tree callers are tests.
     pub fn matches_spheres(&self, spheres: &[(Vec3, f32)]) -> bool {
         self.matches_with(spheres.len(), |slot| spheres[slot])
     }
@@ -434,6 +449,16 @@ impl CullBvh {
     ) -> bool {
         let sized = self.slots.states.len() == len && self.active_len() == len;
         sized && (0..len).all(|slot| same_sphere_bits(self.slots.spheres[slot], sphere_at(slot)))
+    }
+
+    /// Whether `slot` (below the synced length) holds exactly `sphere`,
+    /// bit-for-bit: the `O(1)` probe behind the hosts' sampled freshness
+    /// checks (#337 F3).
+    pub(crate) fn slot_matches(&self, slot: usize, sphere: (Vec3, f32)) -> bool {
+        self.slots
+            .spheres
+            .get(slot)
+            .is_some_and(|&held| same_sphere_bits(held, sphere))
     }
 
     /// Whether the sync token `epoch` still describes this tree for a scene
@@ -463,12 +488,15 @@ impl CullBvh {
             indexed: self.arena.leaf_count,
             unindexed: self.slots.unindexed.len(),
             depth: self.arena.depth(),
+            sah_cost: self.arena.sah_cost(),
         })
     }
 }
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod quality_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

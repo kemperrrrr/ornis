@@ -427,3 +427,25 @@ fn present_mode_defaults_to_vsync_and_env_opts_out() {
         assert_eq!(present_mode_for(Some(on)), wgpu::PresentMode::AutoNoVsync);
     }
 }
+
+#[test]
+fn frame_culling_defaults_off_and_env_names_every_mode() {
+    use crate::FrameCulling;
+    use crate::render_backend::{FRAME_CULLING_ENV, frame_culling_for, frame_culling_from_env};
+    assert_eq!(frame_culling_for(None), FrameCulling::Off);
+    assert_eq!(frame_culling_for(Some("fast")), FrameCulling::Off);
+    for (name, mode) in [
+        ("off", FrameCulling::Off),
+        ("linear", FrameCulling::Linear),
+        (" BVH ", FrameCulling::Bvh),
+        ("Auto", FrameCulling::Auto),
+    ] {
+        assert_eq!(frame_culling_for(Some(name)), mode, "{name}");
+    }
+    assert_eq!(
+        RenderBackendConfig::default().frame_culling,
+        FrameCulling::Off
+    );
+    let env = std::env::var(FRAME_CULLING_ENV).ok();
+    assert_eq!(frame_culling_from_env(), frame_culling_for(env.as_deref()));
+}
