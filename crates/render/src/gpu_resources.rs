@@ -302,11 +302,11 @@ fn report_frame_cull(renderer: &Renderer3D) {
         return;
     }
     let stats = renderer.frame_cull_stats();
-    if stats.stale_fallbacks() > 0 {
+    let fallbacks = stats.sync.map_or(0, |sync| sync.stale_fallbacks);
+    if fallbacks > 0 {
         eprintln!(
             "[ornis-render] frame culling: stale state resynced densely \
-             ({} fallback(s) over {} slots)",
-            stats.stale_fallbacks(),
+             ({fallbacks} fallback(s) over {} slots)",
             stats.slots
         );
     }

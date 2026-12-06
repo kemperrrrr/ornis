@@ -6,7 +6,7 @@
 //! ([`shadow_views::for_lights`]: directional maps or CSM cascades, spot
 //! cones or ranges, point ranges and cube faces) and every published shadow
 //! view-projection. Any difference forces the same dense resync as a stale
-//! mirror and shows up in [`super::FrameCullStats::stale_fallbacks`].
+//! mirror and shows up in [`crate::CullSyncStats::stale_fallbacks`].
 
 use glam::Vec3;
 use ornis_assets::scene::LightDesc;

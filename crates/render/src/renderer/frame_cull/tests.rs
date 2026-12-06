@@ -237,7 +237,7 @@ fn periodic_audit_queries_light_and_published_volumes() {
     let stats = cull.stats();
     // Point range plus six faces, then one layer and two cascades.
     assert_eq!(stats.audited_volumes, 7 + 3);
-    assert_eq!(stats.stale_fallbacks(), 0);
+    assert_eq!(stats.sync.map(|sync| sync.stale_fallbacks), Some(0));
 }
 
 #[test]

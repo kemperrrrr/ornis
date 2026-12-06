@@ -110,7 +110,8 @@ pub struct FrameCullStats {
     pub sync: Option<CullSyncStats>,
     /// Query volumes the upload's periodic audit compared against a linear
     /// scan (#337 F3); `0` on every other upload and when the audit failed
-    /// (then [`Self::stale_fallbacks`] reports the resync).
+    /// (then [`CullSyncStats::stale_fallbacks`] of [`Self::sync`]
+    /// reports the resync).
     pub audited_volumes: usize,
 }
 
@@ -118,13 +119,6 @@ impl FrameCullStats {
     /// Candidate slots the views tested (listed plus dropped).
     const fn queried(&self) -> usize {
         self.listed + self.culled
-    }
-
-    /// Dense resyncs the upload's audit forced after finding stale state
-    /// (`0` on every healthy frame and while the BVH sits idle).
-    #[must_use]
-    pub fn stale_fallbacks(&self) -> usize {
-        self.sync.map_or(0, |sync| sync.stale_fallbacks)
     }
 }
 
