@@ -62,8 +62,7 @@ use crate::extraction::{
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
 use crate::renderer::{
-    CustomGbufferDraw, FrameCulling, InstanceFrame, Renderer3D, StagedCustomMesh,
-    custom_draw_items,
+    CustomGbufferDraw, FrameCulling, InstanceFrame, Renderer3D, StagedCustomMesh, custom_draw_items,
 };
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};

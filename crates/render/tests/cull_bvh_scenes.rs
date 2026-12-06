@@ -398,8 +398,15 @@ fn f8_cells_list_what_the_linear_passes_list() {
             let mut cell = Cell::new(name, 2_000, percent);
             let linear = cell.linear();
             assert_eq!(cell.bvh_query(), linear, "{name}/{percent}pct query");
-            assert!(linear * PERCENT >= 2_000 * percent, "{name}/{percent}pct share");
-            assert_eq!(cell.bvh_frame(), cell.linear_moved(), "{name}/{percent}pct frame");
+            assert!(
+                linear * PERCENT >= 2_000 * percent,
+                "{name}/{percent}pct share"
+            );
+            assert_eq!(
+                cell.bvh_frame(),
+                cell.linear_moved(),
+                "{name}/{percent}pct frame"
+            );
         }
     }
 }

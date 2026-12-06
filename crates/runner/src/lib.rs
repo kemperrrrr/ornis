@@ -80,17 +80,19 @@ impl NativeOptions {
         let mut anti_alias = AntiAliasMode::Msaa;
         let mut frame_culling = None;
         while let Some(arg) = args.next() {
-            if arg == "--remote-editor" {
-                remote_editor = true;
-            } else if arg == "--frames" {
-                frames = args.next().and_then(|n| n.parse().ok());
-            } else if arg == "--aa" {
-                anti_alias = args
-                    .next()
-                    .and_then(|mode| anti_alias_by_name(&mode))
-                    .unwrap_or(AntiAliasMode::Msaa);
-            } else if arg == "--frame-culling" {
-                frame_culling = args.next().and_then(|mode| FrameCulling::from_name(&mode));
+            match arg.as_str() {
+                "--remote-editor" => remote_editor = true,
+                "--frames" => frames = args.next().and_then(|n| n.parse().ok()),
+                "--aa" => {
+                    anti_alias = args
+                        .next()
+                        .and_then(|mode| anti_alias_by_name(&mode))
+                        .unwrap_or(AntiAliasMode::Msaa);
+                }
+                "--frame-culling" => {
+                    frame_culling = args.next().and_then(|mode| FrameCulling::from_name(&mode));
+                }
+                _ => {}
             }
         }
         Self {
@@ -102,19 +104,6 @@ impl NativeOptions {
             frame_culling: frame_culling.unwrap_or_else(ornis_render::frame_culling_from_env),
         }
     }
-}
-
-/// Applies `mode` to the renderer the world's GPU resources hold (the
-/// frame-state resource [`run_native`] installs); a world without one is
-/// left alone.
-fn apply_frame_culling(runtime: &GameWorld, mode: FrameCulling) {
-    type FrameState = std::sync::Mutex<ornis_render::gpu_resources::GpuFrameState>;
-    let resources = runtime.engine().world().resources();
-    let Some(frame_state) = resources.get::<FrameState>() else {
-        return;
-    };
-    let state = frame_state.lock().unwrap_or_else(|e| e.into_inner());
-    state.renderer.set_frame_culling(mode);
 }
 
 /// The anti-aliasing mode named on the command line (`None` for an
@@ -232,7 +221,7 @@ impl GameApp {
         build: BuildWorld,
         title: String,
         frames: Option<u64>,
-        anti_alias: AntiAliasMode,
+        (anti_alias, frame_culling): (AntiAliasMode, FrameCulling),
     ) -> Result<GameContext, String> {
         let window_attrs = WindowAttributes::default()
             .with_title(title)
@@ -338,6 +327,7 @@ impl GameApp {
         };
         let renderer3d = ornis_render::Renderer3D::new(&device, &surface_config, sample_count);
         renderer3d.set_anti_alias(anti_alias);
+        renderer3d.set_frame_culling(frame_culling);
         let frame3d = if anti_alias.is_enabled() {
             ornis_render::RenderFrame3D::new_with_aa(
                 surface_format,
@@ -584,7 +574,7 @@ impl ApplicationHandler for GameApp {
             let build = self.build.take();
             let options_title = self.options.title.clone();
             let options_frames = self.options.frames;
-            let options_anti_alias = self.options.anti_alias;
+            let options_render = (self.options.anti_alias, self.options.frame_culling);
             match build {
                 Some(build) => match Self::initialize(
                     event_loop,
@@ -593,10 +583,9 @@ impl ApplicationHandler for GameApp {
                     build,
                     options_title,
                     options_frames,
-                    options_anti_alias,
+                    options_render,
                 ) {
                     Ok(mut ctx) => {
-                        apply_frame_culling(&ctx.runtime, self.options.frame_culling);
                         // Opt-in stats window; a failure only logs (the
                         // game keeps running without stats).
                         match self

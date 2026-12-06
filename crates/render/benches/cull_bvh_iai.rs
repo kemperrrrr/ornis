@@ -40,7 +40,7 @@ fn cell(name: &str, percent: usize) -> Cell {
     Cell::new(name, COUNT, percent)
 }
 
-// qual:allow(test_quality, untested) reason: "Callgrind cell; the body is f8::Cell::linear, pinned by tests/cull_bvh_scenes.rs"
+// qual:allow(test_quality, untested) reason: "Callgrind cell; its f8::Cell body is pinned in tests"
 #[library_benchmark]
 #[bench::clustered_1(args = ("clustered", 1), setup = cell)]
 #[bench::clustered_10(args = ("clustered", 10), setup = cell)]
@@ -50,7 +50,7 @@ fn linear(cell: Cell) -> usize {
     black_box(cell.linear())
 }
 
-// qual:allow(test_quality, untested) reason: "Callgrind cell; the body is f8::Cell::bvh_query, pinned by tests/cull_bvh_scenes.rs"
+// qual:allow(test_quality, untested) reason: "Callgrind cell; its f8::Cell body is pinned in tests"
 #[library_benchmark]
 #[bench::clustered_1(args = ("clustered", 1), setup = cell)]
 #[bench::clustered_10(args = ("clustered", 10), setup = cell)]
@@ -60,7 +60,7 @@ fn bvh_query(mut cell: Cell) -> usize {
     black_box(cell.bvh_query())
 }
 
-// qual:allow(test_quality, untested) reason: "Callgrind cell; the body is f8::Cell::bvh_frame, pinned by tests/cull_bvh_scenes.rs"
+// qual:allow(test_quality, untested) reason: "Callgrind cell; its f8::Cell body is pinned in tests"
 #[library_benchmark]
 #[bench::clustered_1(args = ("clustered", 1), setup = cell)]
 #[bench::clustered_10(args = ("clustered", 10), setup = cell)]
