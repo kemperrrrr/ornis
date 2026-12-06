@@ -1614,3 +1614,71 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
         "the unsupported scene must be counted as one CPU fallback"
     );
 }
+
+/// Direct parity against the real CPU sweep: one `solve_body` step and one
+/// `cs_main_multi` dispatch from the same state must produce the same delta.
+///
+/// The other device tests compare the kernel with `avbd_stage_multi_solve`,
+/// which is the kernel's own CPU mirror — a self-consistent pair that stayed
+/// green while both had the residual sign inverted. This test uses the
+/// engine's untouched `solve_body` as the reference instead, so the pair
+/// cannot agree on a wrong answer.
+#[test]
+fn avbd_multi_sweep_matches_solve_body_delta() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_sweep_matches_solve_body_delta: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::JointKind;
+    use ornis_physics::avbd::AvbdEngine;
+
+    let dt = 1.0 / 60.0;
+    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let a = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::splat(0.2),
+        0.0,
+    ));
+    let b = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    engine
+        .add_joint(
+            a,
+            b,
+            JointKind::Ball {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+            },
+        )
+        .expect("ball joint");
+    // Let the scene settle so rows exist and poses are non-trivial.
+    for _ in 0..30 {
+        engine.step(dt);
+    }
+
+    // CPU reference: one body's sweep on its own.
+    let before_b = engine.get_body(b).unwrap().position;
+    let mut cpu = engine.clone();
+    cpu.solve_body_for_test(usize::from(b));
+    let cpu_delta = cpu.get_body(b).unwrap().position - before_b;
+
+    // Device: the same staged system, one dispatch, applied to the same body.
+    let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
+    let active = engine.gpu_active_bodies();
+    let mut bodies = engine.bodies_for_test();
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    solver
+        .sweep_body_deltas(&mut bodies, &systems, &rows, &active, dt)
+        .expect("device sweep");
+    let gpu_delta = bodies[usize::from(b)].position - before_b;
+
+    let err = (cpu_delta - gpu_delta).length();
+    let scale = cpu_delta.length().max(1e-6);
+    assert!(
+        err <= 1e-3 * scale + 1e-4,
+        "device delta {gpu_delta:?} vs solve_body {cpu_delta:?} (err {err})"
+    );
+}

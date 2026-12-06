@@ -1685,6 +1685,20 @@ impl AvbdEngine {
         self.bodies[h].body_type == BodyType::Dynamic && self.bodies[h].inv_mass > 0.0
     }
 
+    /// Test hook: snapshot the bodies so a caller can run the device sweep on
+    /// a copy of the same state. `#[doc(hidden)]`, not a stable API.
+    #[doc(hidden)]
+    pub fn bodies_for_test(&self) -> Vec<RigidBody> {
+        self.bodies.clone()
+    }
+
+    /// Test hook: run one CPU primal sweep for `h`, for parity checks against
+    /// the device kernel. `#[doc(hidden)]`, not a stable API.
+    #[doc(hidden)]
+    pub fn solve_body_for_test(&mut self, h: usize) {
+        self.solve_body(h);
+    }
+
     /// Stage one colour's worth of the scene for a colour-ordered sweep.
     ///
     /// The body list keeps the scene's indices (so `sweep_body_deltas` writes
