@@ -5,10 +5,11 @@ use glam::Vec3;
 
 use crate::camera::Frustum;
 
+use super::CullBvhError;
 use super::bounds::CullAabb;
 use super::traverse::{
-    alloc_node_in, build_bulk_nodes, pick_best_sibling_in, refit_ancestors_in, replace_child_in,
-    walk_frustum_nodes, walk_sphere_nodes,
+    BuildItem, WalkEntry, alloc_node_in, build_bulk_nodes, pick_best_sibling_in,
+    refit_ancestors_in, replace_child_in, tree_depth, walk_frustum_nodes, walk_sphere_nodes,
 };
 
 /// Sentinel node index representing "no node" (`u32::MAX`).
@@ -95,135 +96,152 @@ impl BvhArena {
     }
 
     /// Rebuilds the entire tree top-down in `O(N log N)` using median splits
-    /// along each range's longest centroid axis.
-    pub(crate) fn rebuild_bulk(
-        &mut self,
-        items: &mut [(u32, CullAabb, Vec3)],
-        slot_leaves: &mut [u32],
-    ) {
-        let count_all = items.len();
-        self.leaf_count = count_all;
-        let reset_vecs = |nodes: &mut Vec<BvhNode>, free: &mut Vec<u32>| {
-            nodes.clear();
-            free.clear();
-        };
-        reset_vecs(&mut self.nodes, &mut self.free_nodes);
-        if count_all == 0 {
-            self.root = NULL_NODE;
-            return;
-        }
-        self.root = 0;
-        let run_build =
-            |nodes: &mut Vec<BvhNode>, work: &mut [(u32, CullAabb, Vec3)], leaves: &mut [u32]| {
-                build_bulk_nodes(nodes, work, leaves);
-            };
-        run_build(&mut self.nodes, items, slot_leaves);
+    /// along each range's longest centroid axis; `slot_leaves[slot]` receives
+    /// each slot's leaf index.
+    pub(crate) fn rebuild_bulk(&mut self, items: &mut [BuildItem], slot_leaves: &mut [u32]) {
+        self.clear();
+        build_bulk_nodes(&mut self.nodes, items, slot_leaves);
+        self.leaf_count = items.len();
+        self.root = if items.is_empty() { NULL_NODE } else { 0 };
     }
 
     /// Inserts a single `(slot, fat_aabb)` leaf in `O(log N)` using a greedy
     /// surface-area heuristic (SAH) descent and refits ancestor bounds.
     pub(crate) fn insert_leaf(&mut self, slot: u32, fat_aabb: CullAabb) -> u32 {
+        let leaf = BvhNode::leaf(fat_aabb, NULL_NODE, slot);
+        let leaf_idx = alloc_node_in(&mut self.nodes, &mut self.free_nodes, leaf);
         self.leaf_count += 1;
-        let alloc = |nodes: &mut Vec<BvhNode>, free: &mut Vec<u32>, node: BvhNode| {
-            alloc_node_in(nodes, free, node)
-        };
-        let alloc_leaf = |nodes: &mut Vec<BvhNode>, free: &mut Vec<u32>| {
-            alloc_node_in(nodes, free, BvhNode::leaf(fat_aabb, NULL_NODE, slot))
-        };
-        let leaf_idx = alloc_leaf(&mut self.nodes, &mut self.free_nodes);
         if self.root == NULL_NODE {
             self.root = leaf_idx;
             return leaf_idx;
         }
-        let pick = |nodes: &[BvhNode], root: u32| pick_best_sibling_in(nodes, root, fat_aabb);
-        let sibling_idx = pick(&self.nodes, self.root);
-        let old_parent = self.nodes[sibling_idx as usize].parent;
-        let union_boxes = |a: CullAabb, b: CullAabb| a.union(b);
-        let combined = union_boxes(self.nodes[sibling_idx as usize].aabb, fat_aabb);
-        let new_parent_idx = alloc(
-            &mut self.nodes,
-            &mut self.free_nodes,
-            BvhNode {
-                aabb: combined,
-                parent: old_parent,
-                kind: NodeKind::Internal {
-                    left: sibling_idx,
-                    right: leaf_idx,
-                },
+        let sibling_idx = pick_best_sibling_in(&self.nodes, self.root, fat_aabb);
+        let sibling = self.nodes[sibling_idx as usize];
+        let parent = BvhNode {
+            aabb: sibling.aabb.union(fat_aabb),
+            parent: sibling.parent,
+            kind: NodeKind::Internal {
+                left: sibling_idx,
+                right: leaf_idx,
             },
-        );
-        self.nodes[sibling_idx as usize].parent = new_parent_idx;
-        self.nodes[leaf_idx as usize].parent = new_parent_idx;
-
-        if old_parent == NULL_NODE {
-            self.root = new_parent_idx;
-        } else {
-            let link_and_refit = |nodes: &mut [BvhNode]| {
-                replace_child_in(nodes, old_parent, sibling_idx, new_parent_idx);
-                refit_ancestors_in(nodes, old_parent);
-            };
-            link_and_refit(&mut self.nodes);
-        }
+        };
+        let parent_idx = alloc_node_in(&mut self.nodes, &mut self.free_nodes, parent);
+        self.nodes[sibling_idx as usize].parent = parent_idx;
+        self.nodes[leaf_idx as usize].parent = parent_idx;
+        self.link_to_parent(sibling.parent, sibling_idx, parent_idx);
         leaf_idx
     }
 
     /// Removes `leaf_idx` in `O(log N)` by promoting its sibling into its
-    /// parent's slot and refitting ancestor AABBs up to the root.
-    pub(crate) fn remove_leaf(&mut self, leaf_idx: u32) {
-        self.leaf_count = self.leaf_count.saturating_sub(1);
+    /// parent's place and refitting ancestor AABBs up to the root.
+    ///
+    /// Returns `false` (and changes nothing, including `leaf_count`) when
+    /// `leaf_idx` is not a linked leaf.
+    pub(crate) fn remove_leaf(&mut self, leaf_idx: u32) -> bool {
+        let Some(&BvhNode {
+            kind: NodeKind::Leaf { .. },
+            parent: parent_idx,
+            ..
+        }) = self.nodes.get(leaf_idx as usize)
+        else {
+            return false;
+        };
         if leaf_idx == self.root {
-            let reset_vecs = |nodes: &mut Vec<BvhNode>, free: &mut Vec<u32>| {
-                nodes.clear();
-                free.clear();
-            };
-            reset_vecs(&mut self.nodes, &mut self.free_nodes);
-            self.root = NULL_NODE;
-            return;
+            self.clear();
+            return true;
         }
-        let parent_idx = self.nodes[leaf_idx as usize].parent;
-        let NodeKind::Internal { left, right } = self.nodes[parent_idx as usize].kind else {
-            return;
+        let Some(&BvhNode {
+            kind: NodeKind::Internal { left, right },
+            parent: grandparent_idx,
+            ..
+        }) = self.nodes.get(parent_idx as usize)
+        else {
+            return false;
         };
         let sibling_idx = if left == leaf_idx { right } else { left };
-        let grandparent_idx = self.nodes[parent_idx as usize].parent;
-
-        if grandparent_idx == NULL_NODE {
-            self.root = sibling_idx;
-            self.nodes[sibling_idx as usize].parent = NULL_NODE;
-        } else {
-            self.nodes[sibling_idx as usize].parent = grandparent_idx;
-            let link_and_refit = |nodes: &mut [BvhNode]| {
-                replace_child_in(nodes, grandparent_idx, parent_idx, sibling_idx);
-                refit_ancestors_in(nodes, grandparent_idx);
-            };
-            link_and_refit(&mut self.nodes);
-        }
-
-        let recycle = |free: &mut Vec<u32>| {
-            free.push(leaf_idx);
-            free.push(parent_idx);
-        };
-        recycle(&mut self.free_nodes);
+        self.nodes[sibling_idx as usize].parent = grandparent_idx;
+        self.link_to_parent(grandparent_idx, parent_idx, sibling_idx);
+        self.free_nodes.extend([leaf_idx, parent_idx]);
+        self.leaf_count -= 1;
+        true
     }
 
-    /// Appends every bounded slot visible in `frustum` to `out` using plane masking.
+    /// Hangs `new_child` where `old_child` was below `parent_idx` (or makes
+    /// it the root) and refits the ancestors.
+    fn link_to_parent(&mut self, parent_idx: u32, old_child: u32, new_child: u32) {
+        if parent_idx == NULL_NODE {
+            self.root = new_child;
+            return;
+        }
+        replace_child_in(&mut self.nodes, parent_idx, old_child, new_child);
+        refit_ancestors_in(&mut self.nodes, parent_idx);
+    }
+
+    /// Appends every indexed slot visible in `frustum` to `out` (DFS order).
     pub(crate) fn query_frustum(
         &self,
         frustum: &Frustum,
         spheres: &[(Vec3, f32)],
-        out: &mut Vec<u32>,
+        buffers: (&mut Vec<WalkEntry>, &mut Vec<u32>),
     ) {
-        walk_frustum_nodes(&self.nodes, self.root, frustum, spheres, out);
+        walk_frustum_nodes(&self.nodes, self.root, frustum, spheres, buffers);
     }
 
-    /// Appends every bounded slot overlapping `(center, radius)` to `out`.
+    /// Appends every indexed slot overlapping `query` to `out` (DFS order).
     pub(crate) fn query_sphere(
         &self,
-        center: Vec3,
-        radius: f32,
+        query: (Vec3, f32),
         spheres: &[(Vec3, f32)],
-        out: &mut Vec<u32>,
+        buffers: (&mut Vec<WalkEntry>, &mut Vec<u32>),
     ) {
-        walk_sphere_nodes(&self.nodes, self.root, (center, radius), spheres, out);
+        walk_sphere_nodes(&self.nodes, self.root, query, spheres, buffers);
+    }
+
+    /// Maximum leaf depth of the current tree (`0` when empty).
+    #[must_use]
+    pub(crate) fn depth(&self) -> usize {
+        tree_depth(&self.nodes, self.root)
+    }
+
+    /// Slot owned by leaf `leaf_idx`, or `None` when it is not a leaf.
+    #[must_use]
+    pub(crate) fn leaf_slot(&self, leaf_idx: u32) -> Option<u32> {
+        match self.nodes.get(leaf_idx as usize)?.kind {
+            NodeKind::Leaf { slot } => Some(slot),
+            NodeKind::Internal { .. } => None,
+        }
+    }
+
+    /// Checks parent links, child containment, and the leaf count, walking
+    /// every node reachable from the root.
+    pub(crate) fn validate(&self) -> Result<(), CullBvhError> {
+        let mut leaves = 0;
+        let mut stack = Vec::new();
+        if self.root != NULL_NODE {
+            stack.push((self.root, NULL_NODE));
+        }
+        while let Some((idx, expected_parent)) = stack.pop() {
+            let node = self.nodes.get(idx as usize).ok_or(CullBvhError::Tree)?;
+            if node.parent != expected_parent {
+                return Err(CullBvhError::Tree);
+            }
+            let NodeKind::Internal { left, right } = node.kind else {
+                leaves += 1;
+                continue;
+            };
+            let children = [left, right].map(|child| self.nodes.get(child as usize));
+            let contained = children
+                .iter()
+                .all(|child| child.is_some_and(|c| node.aabb.contains(&c.aabb)));
+            if !contained {
+                return Err(CullBvhError::Tree);
+            }
+            stack.extend([(left, idx), (right, idx)]);
+        }
+        if leaves == self.leaf_count {
+            Ok(())
+        } else {
+            Err(CullBvhError::Tree)
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Property-based dynamic parity (`proptest`) and headless GPU pixel-parity
-//! gates for [`ornis_render::CullBvh`], [`ornis_render::ShadowQuery`], and
-//! [`ornis_render::ProbeQuery`] (#239).
+//! gates for [`ornis_render::CullBvh`], [`ornis_render::shadow_views`], and
+//! [`ornis_render::probe_views`] (#239).
 
 #[allow(dead_code)]
 mod common;
@@ -12,8 +12,9 @@ use ornis_core::units::{Degrees, Meters, UnitVec3};
 use ornis_render::camera::Frustum;
 use ornis_render::extraction::{FrameUpload, cull_frame_upload_with_bvh, sync_bvh_with_upload};
 use ornis_render::{
-    CullBvh, InstanceData, LightShadowViews, MaterialIdx, OpenPBRMaterial, ProbeQuery, Renderer3D,
-    ShadowQuery, create_sphere, sync_bvh_with_instances,
+    CullBvh, CullScratch, InstanceData, LightShadowViews, MaterialIdx, OpenPBRMaterial, Renderer3D,
+    ShadowRig, VisibilityVolume, create_sphere, probe_views, shadow_views,
+    sync_bvh_with_instances,
 };
 use proptest::prelude::*;
 
@@ -105,45 +106,69 @@ fn key_light(shadow: ShadowCast) -> [LightDesc; 1] {
     }]
 }
 
-/// One random edit: `(slot, delta)` jitter, `(slot, pos, radius)` teleport, or removal.
+/// One random edit of the dynamic proptest.
 #[derive(Debug, Clone)]
 enum DynamicOp {
+    /// Small move of `slot` (usually inside its fat box).
     Jitter(usize, [f32; 3]),
+    /// Arbitrary new `(center, radius)` for `slot`.
     Teleport(usize, [f32; 3], f32),
+    /// Unindexable sphere for `slot`: `0` NaN, `1` `f32::MAX`, `2` negative radius.
+    Poison(usize, u8),
+    /// Removes `slot`.
     Remove(usize),
+    /// Dense sync after resizing the scene to `len` slots.
+    DenseSync(usize),
+    /// Dirty-slot sync after moving the listed slots by `delta`.
+    DirtySync(Vec<usize>, [f32; 3]),
 }
 
+/// Strategy over [`DynamicOp`] for scenes of up to `max_slots` slots.
 fn op_strategy(max_slots: usize) -> impl Strategy<Value = DynamicOp> {
     prop_oneof![
-        (0..max_slots, prop::array::uniform3(-0.18_f32..0.18_f32))
+        4 => (0..max_slots, prop::array::uniform3(-0.18_f32..0.18_f32))
             .prop_map(|(slot, delta)| DynamicOp::Jitter(slot, delta)),
-        (
+        3 => (
             0..max_slots,
             prop::array::uniform3(-60.0_f32..60.0_f32),
             0.1_f32..4.0_f32
         )
             .prop_map(|(slot, pos, r)| DynamicOp::Teleport(slot, pos, r)),
-        (0..max_slots).prop_map(DynamicOp::Remove),
+        1 => (0..max_slots, 0_u8..3).prop_map(|(slot, kind)| DynamicOp::Poison(slot, kind)),
+        2 => (0..max_slots).prop_map(DynamicOp::Remove),
+        1 => (1..max_slots + 16).prop_map(DynamicOp::DenseSync),
+        2 => (
+            prop::collection::vec(0..max_slots, 0..8),
+            prop::array::uniform3(-3.0_f32..3.0_f32)
+        )
+            .prop_map(|(slots, delta)| DynamicOp::DirtySync(slots, delta)),
     ]
 }
 
-/// Applies `op` to both the linear `reference` table and `bvh`.
-fn apply_op(reference: &mut [Option<(Vec3, f32)>], bvh: &mut CullBvh, op: DynamicOp) {
-    let len = reference.len();
-    let (slot, next) = match op {
-        DynamicOp::Jitter(slot, delta) => {
-            let d = Vec3::from_array(delta);
-            let moved = match reference[slot % len] {
-                Some((c, r)) => (c + d, r),
-                None => (d, 1.0),
-            };
-            (slot % len, Some(moved))
-        }
-        DynamicOp::Teleport(slot, pos, radius) => {
-            (slot % len, Some((Vec3::from_array(pos), radius)))
-        }
-        DynamicOp::Remove(slot) => (slot % len, None),
-    };
+/// Sphere placed in a vacant slot when a sync makes the scene dense.
+const REFILL: (Vec3, f32) = (Vec3::new(0.0, 0.5, 0.0), 1.0);
+
+/// Unindexable sphere for [`DynamicOp::Poison`].
+fn poisoned(kind: u8) -> (Vec3, f32) {
+    match kind {
+        0 => (Vec3::new(f32::NAN, 0.0, 0.0), 1.0),
+        1 => (Vec3::new(f32::MAX, 0.0, -f32::MAX), 1.0),
+        _ => (Vec3::new(1.0, 0.0, 1.0), -0.5),
+    }
+}
+
+/// Dense copy of `reference` (vacant slots refilled).
+fn densify(reference: &[Option<(Vec3, f32)>]) -> Vec<(Vec3, f32)> {
+    reference.iter().map(|entry| entry.unwrap_or(REFILL)).collect()
+}
+
+/// Applies a single-slot edit to `reference` and `bvh` through `upsert`/`remove`.
+fn apply_slot_op(
+    reference: &mut [Option<(Vec3, f32)>],
+    bvh: &mut CullBvh,
+    slot: usize,
+    next: Option<(Vec3, f32)>,
+) {
     reference[slot] = next;
     match next {
         Some((center, radius)) => {
@@ -151,6 +176,61 @@ fn apply_op(reference: &mut [Option<(Vec3, f32)>], bvh: &mut CullBvh, op: Dynami
         }
         None => {
             bvh.remove(slot as u32);
+        }
+    }
+}
+
+/// Moves the `slots` by `delta` and syncs through the dirty path (the dense
+/// path when vacancies make the dirty contract inapplicable).
+fn apply_dirty_sync(
+    reference: &mut Vec<Option<(Vec3, f32)>>,
+    bvh: &mut CullBvh,
+    slots: &[usize],
+    delta: Vec3,
+) {
+    let has_vacancy = reference.iter().any(Option::is_none);
+    let mut dense = densify(reference);
+    let len = dense.len();
+    let mut dirty: Vec<u32> = slots.iter().map(|&slot| (slot % len) as u32).collect();
+    dirty.sort_unstable();
+    dirty.dedup();
+    for &slot in &dirty {
+        dense[slot as usize].0 += delta;
+    }
+    let stats = if has_vacancy {
+        bvh.sync_spheres(&dense)
+    } else {
+        bvh.sync_spheres_changed(&dense, &dirty)
+    };
+    assert_eq!(stats.epoch, bvh.epoch());
+    *reference = dense.into_iter().map(Some).collect();
+}
+
+/// Applies `op` to both the linear `reference` table and `bvh`.
+fn apply_op(reference: &mut Vec<Option<(Vec3, f32)>>, bvh: &mut CullBvh, op: DynamicOp) {
+    let len = reference.len();
+    match op {
+        DynamicOp::Jitter(slot, delta) => {
+            let (center, radius) = reference[slot % len].unwrap_or(REFILL);
+            let moved = Some((center + Vec3::from_array(delta), radius));
+            apply_slot_op(reference, bvh, slot % len, moved);
+        }
+        DynamicOp::Teleport(slot, pos, radius) => {
+            let teleported = Some((Vec3::from_array(pos), radius));
+            apply_slot_op(reference, bvh, slot % len, teleported);
+        }
+        DynamicOp::Poison(slot, kind) => {
+            apply_slot_op(reference, bvh, slot % len, Some(poisoned(kind)));
+        }
+        DynamicOp::Remove(slot) => apply_slot_op(reference, bvh, slot % len, None),
+        DynamicOp::DenseSync(new_len) => {
+            let mut dense = densify(reference);
+            dense.resize(new_len, REFILL);
+            bvh.sync_spheres(&dense);
+            *reference = dense.into_iter().map(Some).collect();
+        }
+        DynamicOp::DirtySync(slots, delta) => {
+            apply_dirty_sync(reference, bvh, &slots, Vec3::from_array(delta));
         }
     }
 }
@@ -170,19 +250,34 @@ fn linear_visible(
         .collect()
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+/// Linear reference for any volume, with the documented fail-open rules.
+fn linear_volume(reference: &[Option<(Vec3, f32)>], volume: &VisibilityVolume) -> Vec<u32> {
+    match volume {
+        VisibilityVolume::Frustum(frustum) => {
+            linear_visible(reference, |c, r| frustum.sphere_visible(c, r))
+        }
+        VisibilityVolume::Sphere { center, radius } => linear_visible(reference, |c, r| {
+            let valid = c.is_finite() && r.is_finite() && r >= 0.0;
+            let sum = r + radius;
+            !valid || (c - *center).length_squared() <= sum * sum
+        }),
+    }
+}
 
-    /// Random dynamic sequences of fat-AABB jitters, teleports, and removals
-    /// must keep `CullBvh` visibility bit-identical to linear reference scans
-    /// across camera frustums, spotlight shadow cones, and spherical probes.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Random sequences of jitters, teleports, unindexable spheres, removals,
+    /// dense syncs, and dirty syncs keep the tree structurally valid and its
+    /// answers bit-identical to linear scans for camera, spot, point-face,
+    /// and probe queries.
     #[test]
     fn dynamic_bvh_matches_linear_across_camera_shadow_and_probe_queries(
         initial in prop::collection::vec(
             (prop::array::uniform3(-50.0_f32..50.0_f32), 0.05_f32..3.5_f32),
-            16..64
+            16..96
         ),
-        ops in prop::collection::vec(op_strategy(64), 12..40),
+        ops in prop::collection::vec(op_strategy(96), 12..60),
         cam_yaw in -std::f32::consts::PI..std::f32::consts::PI,
         probe_radius in 4.0_f32..35.0_f32,
     ) {
@@ -202,28 +297,27 @@ proptest! {
             120.0,
         );
         let cam_frustum = Frustum::from_view_proj(&(cam_proj * cam_view));
+        let mut volumes = vec![VisibilityVolume::Frustum(cam_frustum)];
         let spot_dir = UnitVec3::normalize(Vec3::new(-0.3, -0.9, -0.2)).expect("unit spot axis");
-        let spot_frustum = ShadowQuery::spot(
-            Vec3::new(4.0, 18.0, 4.0),
-            spot_dir,
-            Degrees::new(38.0),
-            Meters::new(45.0),
-        );
-        let probe_center = Vec3::new(-3.0, 1.0, 2.0);
-        let probe_vol = ProbeQuery::influence_sphere(probe_center, Meters::new(probe_radius));
+        let (apex, probe) = (Vec3::new(4.0, 18.0, 4.0), Vec3::new(-3.0, 1.0, 2.0));
+        volumes.push(shadow_views::spot(apex, spot_dir, Degrees::new(38.0), Meters::new(45.0)));
+        volumes.push(probe_views::influence_sphere(probe, Meters::new(probe_radius)));
+        let faces = shadow_views::point_all_faces(Vec3::new(2.0, 3.0, -1.0), Meters::new(25.0));
+        let mut scratch = CullScratch::new();
+        let (mut out, mut face_outs) = (Vec::new(), Vec::new());
 
         for op in ops {
             apply_op(&mut reference, &mut bvh, op);
-            let expected_cam = linear_visible(&reference, |c, r| cam_frustum.sphere_visible(c, r));
-            prop_assert_eq!(bvh.query_frustum(&cam_frustum), expected_cam);
-            let expected_spot =
-                linear_visible(&reference, |c, r| spot_frustum.sphere_visible(c, r));
-            prop_assert_eq!(bvh.query_frustum(&spot_frustum), expected_spot);
-            let expected_probe = linear_visible(&reference, |c, r| {
-                let sum = r + probe_radius;
-                (c - probe_center).length_squared() <= sum * sum
-            });
-            prop_assert_eq!(bvh.query_volume(&probe_vol), expected_probe);
+            let shape = bvh.validate();
+            prop_assert!(shape.is_ok(), "{:?}", shape);
+            for volume in &volumes {
+                bvh.query_volume_into(volume, &mut scratch, &mut out);
+                prop_assert_eq!(&out, &linear_volume(&reference, volume));
+            }
+            bvh.query_frustums_into(&faces, &mut scratch, &mut face_outs);
+            for (face, got) in faces.iter().zip(&face_outs) {
+                prop_assert_eq!(got, &linear_visible(&reference, |c, r| face.sphere_visible(c, r)));
+            }
         }
     }
 }
@@ -257,8 +351,8 @@ fn bvh_camera_culling_renders_bit_identical_pixels() {
         &unshadowed,
     );
     let mut cam_bvh = CullBvh::new();
-    sync_bvh_with_upload(&mut cam_bvh, &cam_upload);
-    let cull_stats = cull_frame_upload_with_bvh(&mut cam_upload, &cam_bvh, &view_proj);
+    let synced = sync_bvh_with_upload(&mut cam_bvh, &cam_upload);
+    let cull_stats = cull_frame_upload_with_bvh(&mut cam_upload, &cam_bvh, &synced, &view_proj);
     assert_eq!(cull_stats.kept, 2);
     assert_eq!(cull_stats.culled, 60);
     let bvh_cam_pixels = render_instances(
@@ -313,7 +407,9 @@ fn bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
     let mut shared_bvh = CullBvh::new();
     sync_bvh_with_instances(&mut shared_bvh, &all_instances);
     let cam_frustum = Frustum::from_view_proj(&view_proj);
-    let Some(LightShadowViews::Directional(shadow_frustum)) = ShadowQuery::for_light(&shadowed[0])
+    let rig = ShadowRig::default();
+    let Some(LightShadowViews::Directional(shadow_frustum)) =
+        shadow_views::for_light(&shadowed[0], &rig)
     else {
         panic!("expected directional shadow view");
     };
@@ -327,7 +423,7 @@ fn bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
     assert_eq!(
         shadow_vis,
         vec![0, 1, 2],
-        "shared ShadowQuery keeps off-frame caster and culls all 60 far instances"
+        "the shared shadow volume keeps the off-frame caster and culls all 60 far instances"
     );
 
     let mut union_slots = cam_vis;

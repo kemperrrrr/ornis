@@ -799,6 +799,18 @@ pub(super) fn build_csm(
     })
 }
 
+/// Cascade view-projections exactly as [`build_csm`] uploads them, for CPU
+/// caster queries (`cull_bvh::shadow_views::cascades`, #239).
+pub(crate) fn csm_cascade_vps(
+    inv_view_proj: [[f32; 4]; 4],
+    camera: CsmCamera,
+    to_light: glam::Vec3,
+    casters: Option<([f32; 3], [f32; 3])>,
+) -> Option<[[[f32; 4]; 4]; CSM_CASCADES]> {
+    let block = build_csm(inv_view_proj, camera, to_light, casters)?;
+    Some(block.vps.map(|vp| vp.cols))
+}
+
 /// Pure preview of what [`Renderer3D::set_lights`] would drop for
 /// `lights`: excess beyond [`MAX_LIGHTS`] plus shadow requests without a
 /// free layer/cube slot. No GPU access — safe to call per frame; log on
@@ -1361,6 +1373,29 @@ mod tests {
         assert_eq!(csm.uniform.lights[0].params[3], -1.0);
         assert_eq!(csm.uniform.lights[0].params[0], CSM_CASCADES as f32);
         assert_eq!(csm.stats.dropped_shadows, 0);
+    }
+
+    #[test]
+    fn csm_cascade_vps_match_build_csm() {
+        let view = glam::Mat4::look_at_rh(
+            glam::Vec3::new(0.0, 3.0, 8.0),
+            glam::Vec3::ZERO,
+            glam::Vec3::Y,
+        );
+        let proj = glam::Mat4::perspective_rh(1.0, 1.5, 0.1, 120.0);
+        let inv = (proj * view).inverse().to_cols_array_2d();
+        let camera = CsmCamera {
+            near: 0.1,
+            far: 120.0,
+            forward: [0.0, -0.35, -0.94],
+        };
+        let to_light = glam::Vec3::new(0.3, 0.9, 0.3).normalize();
+        let casters = Some(([-40.0, -1.0, -40.0], [40.0, 6.0, 40.0]));
+        let block = build_csm(inv, camera, to_light, casters).map(|b| b.vps.map(|vp| vp.cols));
+        assert!(block.is_some());
+        assert_eq!(csm_cascade_vps(inv, camera, to_light, casters), block);
+        let degenerate = CsmCamera { far: 0.0, ..camera };
+        assert_eq!(csm_cascade_vps(inv, degenerate, to_light, None), None);
     }
 
     #[test]

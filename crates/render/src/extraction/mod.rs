@@ -36,6 +36,7 @@ use crate::mesh_upload::SoupCache;
 use crate::mesh_upload::UploadCache;
 use crate::renderer::InstanceData;
 
+mod bvh_cull;
 mod cull;
 mod lights;
 mod materials;
@@ -43,17 +44,17 @@ mod skinning;
 #[cfg(test)]
 mod test_util;
 
+pub use bvh_cull::BvhFrameCuller;
+pub use bvh_cull::cull_frame_upload_with_bvh;
+pub use bvh_cull::sync_bvh_with_upload;
+pub use bvh_cull::sync_bvh_with_upload_changes;
 pub use cull::CullStats;
 pub use cull::cull_frame_upload;
 pub use cull::cull_frame_upload_timed;
-pub use cull::cull_frame_upload_with_bvh;
-pub use cull::cull_frame_upload_with_bvh_timed;
 pub use cull::instance_sphere;
 pub use cull::instance_view_depth;
 pub use cull::sort_by_depth;
 pub use cull::sort_by_depth_timed;
-pub use cull::sync_bvh_with_upload;
-pub use cull::sync_bvh_with_upload_changes;
 pub use lights::RenderLights;
 pub use materials::unlit_material;
 pub use skinning::CustomMeshEntry;

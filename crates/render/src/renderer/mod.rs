@@ -93,6 +93,9 @@ pub use shadows::{
     SHADOW_LAYERS, SHADOW_ORTHO_HALF, SHADOW_SIZE, shadow_fit_for_bounds,
 };
 
+pub(crate) use lights::csm_cascade_vps;
+pub(crate) use shadows::{dir_shadow_vp, dir_shadow_vp_fitted, point_cube_face_vp, spot_shadow_vp};
+
 use shadows::CUBE_FACE_COUNT;
 
 /// Shared read guard that recovers from a poisoned [`std::sync::RwLock`].

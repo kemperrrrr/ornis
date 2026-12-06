@@ -1,24 +1,47 @@
 //! Dynamic CPU bounding-volume hierarchy ([`CullBvh`]) and shared visibility
-//! queries ([`VisibilityVolume`], [`ShadowQuery`], [`ProbeQuery`]) for camera,
-//! shadow-caster, and probe culling (#239).
+//! volumes ([`VisibilityVolume`]) for camera, shadow-caster, and probe
+//! culling (#239). [`shadow_views`] builds caster volumes from the
+//! renderer's own shadow view-projections (legacy, fitted, CSM cascades,
+//! spot, point cube faces); [`probe_views`] covers probe captures.
 //!
 //! # Design
 //!
 //! - **Bulk build (`O(N log N)`)**: iterative top-down median split along each
 //!   centroid range's longest axis (`select_nth_unstable_by`), producing a
 //!   balanced `ceil(log2 N)` tree even on degenerate or coincident inputs.
-//! - **Dynamic updates (`O(1)` typical, `O(log N)` worst-case)**: leaves store
+//! - **Dynamic updates (`O(1)` typical, `O(log N)` worst case)**: leaves store
 //!   expanded *fat* AABBs (`max(0.25 m, 0.25 * radius)`). Transforms that stay
 //!   inside their fat AABB update their exact sphere in `O(1)` without touching
 //!   tree topology; larger moves reinsert via a greedy surface-area heuristic.
+//! - **Rebalancing**: one churn budget (tree edits since the last build versus
+//!   the leaf count) triggers a median-split rebuild for every mutation path,
+//!   so incremental edits stay `O(log N)` amortized (see `sync.rs`).
 //! - **Exact parity with linear culling**: frustum walks use 6-bit plane
-//!   masking to accept whole interior subtrees without per-leaf dot products,
-//!   evaluate [`crate::camera::Frustum::sphere_visible`] at boundary leaves,
-//!   keep non-finite or negative-radius spheres in a fail-open side list, and
-//!   emit sorted ascending slot indices identical to linear scans.
+//!   masking to accept whole interior subtrees without per-leaf dot products
+//!   and evaluate [`crate::camera::Frustum::sphere_visible`] at boundary
+//!   leaves. Spheres the tree cannot bound (non-finite, negative radius, or
+//!   coordinates beyond `±1e18 m`) stay unindexed and are tested with the same
+//!   exact predicate on every query. Results are ascending slot indices,
+//!   identical to a linear scan.
+//!
+//! # Call order
+//!
+//! A query reflects the spheres of the last mutation. When the BVH mirrors
+//! a per-frame array (instances, casters), sync it **after** extraction and
+//! **before** any query of that frame. A slot index stays meaningful only
+//! while the array keeps its order, so a reordered or swap-removed array
+//! must go through [`CullBvh::sync_spheres`] (dense), not the dirty-slot
+//! path. [`CullBvh::epoch`] increments on every mutation. Callers that
+//! cache "synced for frame X" compare it before trusting a query (see
+//! [`crate::extraction::BvhFrameCuller`]), and
+//! [`CullBvh::matches_spheres`] verifies the content in `O(N)`.
 
 mod arena;
 mod bounds;
+pub mod probe_views;
+mod query;
+pub mod shadow_views;
+mod slots;
 mod sync;
 mod traverse;
 mod views;
@@ -28,66 +51,135 @@ use glam::Vec3;
 use crate::camera::Frustum;
 
 use arena::BvhArena;
-use sync::{
-    BvhTables, SlotState, rebuild_storage, remove_slot, sync_dense_tables, sync_dirty_tables,
-    upsert_slot,
-};
+use slots::SlotTable;
 
 pub use bounds::CullAabb;
-pub use views::{LightShadowViews, ProbeQuery, ShadowQuery, VisibilityVolume};
+pub use query::CullScratch;
+pub(crate) use sync::{matches_with, sync_dense_with, sync_dirty_with, synced_with};
+pub use views::{CsmFrame, LightShadowViews, ShadowRig, VisibilityVolume};
 
 /// Outcome of updating a single slot inside [`CullBvh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CullUpdateOutcome {
-    /// Previously vacant slot was inserted into the acceleration structure.
+    /// Previously vacant slot became active.
     Inserted,
     /// Slot already held bit-identical `(center, radius)` coordinates.
     Unchanged,
-    /// Sphere moved inside its existing fat AABB (`O(1)`, zero tree edits).
+    /// Sphere moved inside its existing fat AABB (`O(1)`, zero tree edits),
+    /// or an unindexed sphere changed but stayed unindexable.
     UpdatedInPlace,
-    /// Sphere escaped its fat AABB and was reinserted (`O(log N)`).
+    /// Sphere escaped its fat AABB, or switched between indexed and
+    /// unindexed, and was relinked (`O(log N)`).
     Reinserted,
 }
 
 /// Strategy chosen by [`CullBvh::sync_spheres`] or [`CullBvh::sync_spheres_changed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CullSyncMode {
-    /// Full `O(N log N)` top-down median-split rebuild.
+    /// Full `O(N log N)` top-down median-split rebuild from the input.
     BulkRebuild,
-    /// Incremental per-slot update preserving existing fat-AABB leaves.
+    /// Per-slot updates preserving existing fat-AABB leaves.
     Incremental,
 }
 
 /// Per-frame telemetry returned by [`CullBvh::sync_spheres`] and
 /// [`CullBvh::sync_spheres_changed`].
+///
+/// [`CullSyncMode::BulkRebuild`]: `inserted` is the active slot count after
+/// the rebuild and `removed` the count before it; the other counters are 0.
+/// [`CullSyncMode::Incremental`]: every examined slot lands in exactly one
+/// of `inserted`/`unchanged`/`updated_in_place`/`reinserted`, slots a dirty
+/// sync did not examine count as `skipped`, so the five sum to the new
+/// length; `removed` counts active tail slots dropped by a shrink.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CullSyncStats {
-    /// Whether the sync ran incrementally or triggered a bulk rebuild.
+    /// Whether the sync rebuilt from the input or ran per slot.
     pub mode: CullSyncMode,
-    /// Newly populated slots added during the sync.
+    /// Slots that became active.
     pub inserted: usize,
-    /// Active slots updated in `O(1)` inside their fat AABB.
+    /// Slots updated in `O(1)` inside their fat AABB.
     pub updated_in_place: usize,
-    /// Active slots that escaped their fat AABB and were reinserted.
+    /// Slots relinked after escaping their fat AABB.
     pub reinserted: usize,
-    /// Trailing active slots removed when the input slice shrank.
+    /// Active slots removed (shrink, or everything before a bulk rebuild).
     pub removed: usize,
-    /// Active slots whose `(center, radius)` bits did not change.
+    /// Examined slots whose `(center, radius)` bits did not change.
     pub unchanged: usize,
+    /// Existing slots a dirty sync did not examine (not in `dirty_slots`).
+    pub skipped: usize,
+    /// Whether an incremental sync ended with a churn-policy tree rebuild.
+    pub rebalanced: bool,
+    /// [`CullBvh::epoch`] right after this sync.
+    pub epoch: u64,
+}
+
+impl CullSyncStats {
+    /// Report for a bulk rebuild from `before` to `after` active slots.
+    #[must_use]
+    const fn bulk(before: usize, after: usize, epoch: u64) -> Self {
+        Self {
+            mode: CullSyncMode::BulkRebuild,
+            inserted: after,
+            updated_in_place: 0,
+            reinserted: 0,
+            removed: before,
+            unchanged: 0,
+            skipped: 0,
+            rebalanced: false,
+            epoch,
+        }
+    }
+
+    /// Empty incremental report that already counts `removed` tail slots.
+    #[must_use]
+    const fn incremental(removed: usize, epoch: u64) -> Self {
+        Self {
+            mode: CullSyncMode::Incremental,
+            inserted: 0,
+            updated_in_place: 0,
+            reinserted: 0,
+            removed,
+            unchanged: 0,
+            skipped: 0,
+            rebalanced: false,
+            epoch,
+        }
+    }
+}
+
+/// Structural defect reported by [`CullBvh::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CullBvhError {
+    /// Broken parent link, child outside its parent box, or a leaf count
+    /// that disagrees with the reachable leaves.
+    Tree,
+    /// The slot's state disagrees with the tree or the unindexed list.
+    Slot(u32),
+}
+
+/// Shape summary returned by a successful [`CullBvh::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CullBvhShape {
+    /// Slots indexed by the tree.
+    pub indexed: usize,
+    /// Slots tested linearly on every query.
+    pub unindexed: usize,
+    /// Maximum leaf depth (`0` when the tree is empty).
+    pub depth: usize,
 }
 
 /// Dynamic CPU visibility acceleration structure over `u32`-indexed bounding
 /// spheres, shared across camera frustums, shadow passes, and probes.
 #[derive(Debug, Clone, Default)]
 pub struct CullBvh {
-    /// Iterative fat-AABB hierarchy storing all finite non-negative spheres.
+    /// Fat-AABB hierarchy over the indexed slots.
     arena: BvhArena,
-    /// Per-slot state indexed by `slot as usize`.
-    slots: Vec<SlotState>,
-    /// Exact `(center, radius)` sphere per slot for boundary-leaf tests.
-    spheres: Vec<(Vec3, f32)>,
-    /// Sorted unique slots with non-finite or negative-radius spheres (fail-open).
-    fail_open_slots: Vec<u32>,
+    /// Per-slot residency, exact spheres, and the unindexed list.
+    slots: SlotTable,
+    /// Tree edits since the last bulk build (rebalance policy input).
+    churn: usize,
+    /// Mutation counter (see [`CullBvh::epoch`]).
+    epoch: u64,
 }
 
 impl CullBvh {
@@ -96,161 +188,162 @@ impl CullBvh {
     pub const fn new() -> Self {
         Self {
             arena: BvhArena::new(),
-            slots: Vec::new(),
-            spheres: Vec::new(),
-            fail_open_slots: Vec::new(),
+            slots: SlotTable::new(),
+            churn: 0,
+            epoch: 0,
         }
     }
 
     /// Builds a balanced [`CullBvh`] in `O(N log N)` from `spheres` (`0..N`).
     #[must_use]
-    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
+    // qual:api — #239 constructor for hosts and benches; in-tree callers are tests.
     pub fn from_spheres(spheres: &[(Vec3, f32)]) -> Self {
         let mut bvh = Self::new();
         bvh.rebuild(spheres);
         bvh
     }
 
-    /// Clears all indexed spheres and tree nodes while keeping `Vec` capacity.
+    /// Clears all slots and tree nodes while keeping `Vec` capacity.
     pub fn clear(&mut self) {
         self.arena.clear();
         self.slots.clear();
-        self.spheres.clear();
-        self.fail_open_slots.clear();
+        self.churn = 0;
+        sync::bump_epoch(self);
     }
 
-    /// Total number of active slots currently tracked by the BVH.
+    /// Number of active slots (indexed plus unindexed).
     #[must_use]
     pub fn active_len(&self) -> usize {
-        let count = |leaves: usize, fail_open: &[u32]| leaves + fail_open.len();
-        count(self.arena.leaf_count, &self.fail_open_slots)
+        self.arena.leaf_count + self.slots.unindexed.len()
     }
 
-    /// Returns `true` when no active slots are stored in the BVH.
+    /// Returns `true` when no slot is active.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        let check = |leaves: usize, fail_open: &[u32]| leaves == 0 && fail_open.is_empty();
-        check(self.arena.leaf_count, &self.fail_open_slots)
+        self.active_len() == 0
     }
 
-    /// Rebuilds the entire BVH top-down in `O(N log N)` from `spheres`.
+    /// Mutation counter: advances on every call that can change a query
+    /// result (`rebuild`, `upsert`, `remove`, `sync_*`, `clear`), so a cached
+    /// [`CullSyncStats::epoch`] proves nothing changed since that sync.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Replaces every slot with `spheres` (`0..N`) and rebuilds in `O(N log N)`.
     pub fn rebuild(&mut self, spheres: &[(Vec3, f32)]) {
-        let mut tables = BvhTables {
-            arena: &mut self.arena,
-            slots: &mut self.slots,
-            spheres: &mut self.spheres,
-            fail_open: &mut self.fail_open_slots,
-        };
-        rebuild_storage(&mut tables, spheres);
+        sync::bump_epoch(self);
+        sync::rebuild_from(self, spheres.len(), |slot| spheres[slot]);
     }
 
     /// Inserts or updates `slot` with `(center, radius)`, using an `O(1)`
     /// in-place fast path whenever the sphere stays inside its fat AABB.
     pub fn upsert(&mut self, slot: u32, center: Vec3, radius: f32) -> CullUpdateOutcome {
-        let mut tables = BvhTables {
-            arena: &mut self.arena,
-            slots: &mut self.slots,
-            spheres: &mut self.spheres,
-            fail_open: &mut self.fail_open_slots,
-        };
-        upsert_slot(&mut tables, slot, center, radius)
+        sync::bump_epoch(self);
+        let outcome = sync::upsert(self, slot, center, radius);
+        sync::rebalance_if_degraded(self);
+        outcome
     }
 
     /// Removes `slot` if active, returning `true` when an entry was present.
     pub fn remove(&mut self, slot: u32) -> bool {
-        let mut tables = BvhTables {
-            arena: &mut self.arena,
-            slots: &mut self.slots,
-            spheres: &mut self.spheres,
-            fail_open: &mut self.fail_open_slots,
-        };
-        remove_slot(&mut tables, slot)
+        sync::bump_epoch(self);
+        let removed = sync::remove(self, slot);
+        sync::rebalance_if_degraded(self);
+        removed
     }
 
-    /// Synchronizes the BVH with a dense `0..spheres.len()` slice, choosing
-    /// bulk rebuild on cold start / major growth and incremental fat-AABB
-    /// updates from frame to frame.
+    /// Synchronizes with a dense `0..spheres.len()` slice: bulk rebuild on
+    /// cold start or 2× growth, otherwise per-slot fat-AABB updates.
     pub fn sync_spheres(&mut self, spheres: &[(Vec3, f32)]) -> CullSyncStats {
-        let mut tables = BvhTables {
-            arena: &mut self.arena,
-            slots: &mut self.slots,
-            spheres: &mut self.spheres,
-            fail_open: &mut self.fail_open_slots,
-        };
-        sync_dense_tables(&mut tables, spheres)
+        sync_dense_with(self, spheres.len(), |slot| spheres[slot])
     }
 
-    /// Synchronizes the BVH in `O(|dirty_slots| log N)` using explicit dirty
-    /// slot indices, handling length growth/shrinkage at the tail automatically.
+    /// Synchronizes in `O(|dirty_slots| log N)` when only `dirty_slots`
+    /// (unique indices) changed since the previous dense-compatible sync;
+    /// appended tail slots are inserted and a shrunk tail is removed.
+    /// Falls back to a bulk rebuild when more than half the slots are dirty.
     pub fn sync_spheres_changed(
         &mut self,
         spheres: &[(Vec3, f32)],
         dirty_slots: &[u32],
     ) -> CullSyncStats {
-        let mut tables = BvhTables {
-            arena: &mut self.arena,
-            slots: &mut self.slots,
-            spheres: &mut self.spheres,
-            fail_open: &mut self.fail_open_slots,
-        };
-        sync_dirty_tables(&mut tables, spheres, dirty_slots)
+        sync_dirty_with(self, spheres.len(), dirty_slots, |slot| spheres[slot])
     }
 
-    /// Writes sorted ascending slot indices visible inside `frustum` into `out`,
-    /// reusing `out`'s allocation across frames.
-    pub fn query_frustum_into(&self, frustum: &Frustum, out: &mut Vec<u32>) {
-        out.clear();
-        self.arena.query_frustum(frustum, &self.spheres, out);
-        out.extend_from_slice(&self.fail_open_slots);
-        out.sort_unstable();
+    /// Writes the ascending slots visible inside `frustum` into `out`,
+    /// reusing `scratch` and `out` allocations across queries.
+    pub fn query_frustum_into(
+        &self,
+        frustum: &Frustum,
+        scratch: &mut CullScratch,
+        out: &mut Vec<u32>,
+    ) {
+        query::frustum_into(self, frustum, scratch, out);
     }
 
-    /// Returns sorted ascending slot indices visible inside `frustum`.
+    /// Writes the ascending slots overlapping `volume` into `out`.
+    pub fn query_volume_into(
+        &self,
+        volume: &VisibilityVolume,
+        scratch: &mut CullScratch,
+        out: &mut Vec<u32>,
+    ) {
+        query::volume_into(self, volume, scratch, out);
+    }
+
+    /// Evaluates several frustums (CSM cascades, point-shadow or probe cube
+    /// faces) against the shared tree, one ascending result per frustum,
+    /// reusing the inner vectors of `outs`.
+    pub fn query_frustums_into(
+        &self,
+        frustums: &[Frustum],
+        scratch: &mut CullScratch,
+        outs: &mut Vec<Vec<u32>>,
+    ) {
+        query::frustums_into(self, frustums, scratch, outs);
+    }
+
+    /// Allocating convenience form of [`Self::query_frustum_into`].
     #[must_use]
     pub fn query_frustum(&self, frustum: &Frustum) -> Vec<u32> {
         let mut out = Vec::new();
-        self.query_frustum_into(frustum, &mut out);
+        self.query_frustum_into(frustum, &mut CullScratch::new(), &mut out);
         out
     }
 
-    /// Writes sorted ascending slot indices overlapping `volume` into `out`.
-    pub fn query_volume_into(&self, volume: &VisibilityVolume, out: &mut Vec<u32>) {
-        let run = |arena: &BvhArena,
-                   spheres: &[(Vec3, f32)],
-                   fail_open: &[u32],
-                   dst: &mut Vec<u32>| {
-            dst.clear();
-            match volume {
-                VisibilityVolume::Frustum(frustum) => arena.query_frustum(frustum, spheres, dst),
-                VisibilityVolume::Sphere { center, radius } => {
-                    arena.query_sphere(*center, *radius, spheres, dst);
-                }
-            }
-            dst.extend_from_slice(fail_open);
-            dst.sort_unstable();
-        };
-        run(&self.arena, &self.spheres, &self.fail_open_slots, out);
-    }
-
-    /// Returns sorted ascending slot indices overlapping `volume`.
+    /// Allocating convenience form of [`Self::query_volume_into`].
     #[must_use]
-    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
+    // qual:api — #239 one-off query helper; in-tree callers are tests.
     pub fn query_volume(&self, volume: &VisibilityVolume) -> Vec<u32> {
         let mut out = Vec::new();
-        self.query_volume_into(volume, &mut out);
+        self.query_volume_into(volume, &mut CullScratch::new(), &mut out);
         out
     }
 
-    /// Evaluates multiple frustums (e.g. CSM cascades, six point-shadow faces,
-    /// or six cubemap probe faces) against the shared BVH in one batch.
+    /// Whether the active slots are exactly `spheres` (`0..N`) bit-for-bit;
+    /// `O(N)`, meant for debug assertions that a sync happened.
     #[must_use]
-    pub fn query_many_frustums(&self, frustums: &[Frustum]) -> Vec<Vec<u32>> {
-        frustums
-            .iter()
-            .map(|frustum| self.query_frustum(frustum))
-            .collect()
+    // qual:api — #239 sync-contract check for hosts; in-tree callers are tests.
+    pub fn matches_spheres(&self, spheres: &[(Vec3, f32)]) -> bool {
+        matches_with(self, spheres.len(), |slot| spheres[slot])
+    }
+
+    /// Checks tree links, box containment, slot/leaf cross-references, and
+    /// counts; returns the shape on success. `O(N)`.
+    pub fn validate(&self) -> Result<CullBvhShape, CullBvhError> {
+        self.arena.validate()?;
+        self.slots.validate(&self.arena)?;
+        Ok(CullBvhShape {
+            indexed: self.arena.leaf_count,
+            unindexed: self.slots.unindexed.len(),
+            depth: self.arena.depth(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_tests;

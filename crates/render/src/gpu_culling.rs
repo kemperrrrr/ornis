@@ -41,12 +41,11 @@
 //! a deterministic GPU prefix-sum pass exists.
 
 use glam::Mat4;
-use glam::Vec3;
 use glam::Vec4;
 
 use crate::antialias::MotionValidity;
 use crate::camera::Frustum;
-use crate::cull_bvh::{CullBvh, CullSyncStats};
+use crate::cull_bvh::{CullBvh, CullSyncStats, sync_dense_with, synced_with};
 use crate::extraction::instance_sphere;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
@@ -178,36 +177,30 @@ pub fn indirect_args_for_visible(index_count: u32, visible: &[u32]) -> DrawIndex
     DrawIndexedIndirectArgs::compacted(index_count, visible.len() as u32)
 }
 
-/// Synchronizes `bvh` with `instances` by extracting bounding spheres via
-/// [`instance_sphere`] and applying [`CullBvh::sync_spheres`].
+/// Synchronizes `bvh` with the bounding spheres ([`instance_sphere`]) of
+/// `instances` through [`CullBvh::sync_spheres`]'s dense path.
 pub fn sync_bvh_with_instances(bvh: &mut CullBvh, instances: &[InstanceData]) -> CullSyncStats {
-    let run = |tree: &mut CullBvh, slice: &[InstanceData]| {
-        let spheres: Vec<(Vec3, f32)> = slice.iter().map(instance_sphere).collect();
-        tree.sync_spheres(&spheres)
-    };
-    run(bvh, instances)
+    sync_dense_with(bvh, instances.len(), |slot| instance_sphere(&instances[slot]))
 }
 
-/// BVH-accelerated counterpart to [`compact_visible_indices`], returning
-/// strictly ascending visible indices identical to the `O(n)` linear scan in
-/// `O(log n + k)` when `bvh` is synchronized with `instances`.
+/// BVH-accelerated counterpart to [`compact_visible_indices`]: the same
+/// strictly ascending visible indices in `O(log n + k)`.
 ///
-/// Falls back to [`compact_visible_indices`] when `bvh.active_len()` does not
-/// match `instances.len()`.
+/// `synced` is the token [`sync_bvh_with_instances`] returned for these
+/// `instances`. A stale token (the tree changed since then) or a length
+/// mismatch falls back to [`compact_visible_indices`].
 #[must_use]
 pub fn compact_visible_indices_with_bvh(
     instances: &[InstanceData],
     bvh: &CullBvh,
+    synced: &CullSyncStats,
     view_proj: &Mat4,
 ) -> Vec<u32> {
-    let run = |slice: &[InstanceData], tree: &CullBvh, vp: &Mat4| {
-        if tree.active_len() != slice.len() {
-            return compact_visible_indices(slice, vp);
-        }
-        let frustum = Frustum::from_view_proj(vp);
-        tree.query_frustum(&frustum)
-    };
-    run(instances, bvh, view_proj)
+    let len = instances.len();
+    if !synced_with(bvh, synced.epoch, len, |slot| instance_sphere(&instances[slot])) {
+        return compact_visible_indices(instances, view_proj);
+    }
+    bvh.query_frustum(&Frustum::from_view_proj(view_proj))
 }
 
 /// One dirty run of the resident staging buffer: `count` records
@@ -1629,15 +1622,16 @@ mod tests {
             "test scene must keep visible instances"
         );
         let mut bvh = CullBvh::new();
-        // Unsynced fallback matches linear reference.
-        assert_eq!(
-            compact_visible_indices_with_bvh(&instances, &bvh, &view_proj),
-            expected
-        );
+        let stale = sync_bvh_with_instances(&mut bvh, &[]);
         let stats = sync_bvh_with_instances(&mut bvh, &instances);
         assert_eq!(stats.inserted, instances.len());
+        // Token from an older sync: falls back to the linear reference.
         assert_eq!(
-            compact_visible_indices_with_bvh(&instances, &bvh, &view_proj),
+            compact_visible_indices_with_bvh(&instances, &bvh, &stale, &view_proj),
+            expected
+        );
+        assert_eq!(
+            compact_visible_indices_with_bvh(&instances, &bvh, &stats, &view_proj),
             expected
         );
     }
