@@ -14,12 +14,12 @@
 //! - `build_bvh`: cold bulk build. `shadow6_linear` / `shadow6_bvh`: six
 //!   point-shadow faces.
 //!
-//! After the Criterion groups, [`frames`] prints p50 / p99 / max frame
-//! times of a long teleport series (#337 F2), which a median would hide.
+//! The p50 / p99 / max frame times of a long teleport series (#337 F2),
+//! which a Criterion median would hide, live in `tests/cull_bvh_frames.rs`
+//! and share [`scene`] with these cells.
 //!
 //! Manual run: `cargo bench -p ornis-render --bench cull_bvh_bench`.
 
-mod frames;
 mod scene;
 
 use criterion::measurement::WallTime;
@@ -208,7 +208,6 @@ fn bench_cull_bvh(c: &mut Criterion) {
         bench_size(&mut group, size, &mut rng);
     }
     group.finish();
-    frames::report_frame_series(&mut rng);
 }
 
 criterion_group! {

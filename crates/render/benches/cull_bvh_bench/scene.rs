@@ -1,5 +1,6 @@
-//! Deterministic scene shared by the `cull_bvh` bench cells: a cubic cloud
-//! of instances, a seeded generator, and a camera bisected to a visible share.
+//! Deterministic scene shared by the `cull_bvh` bench cells and the
+//! frame-time series in `tests/cull_bvh_frames.rs`: a cubic cloud of
+//! instances, a seeded generator, and a camera bisected to a visible share.
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_render::extraction::instance_sphere;
@@ -47,11 +48,6 @@ impl Rng {
         self.0 ^= self.0 >> XORSHIFT.2;
         let word = self.0.wrapping_mul(XORSHIFT_MUL) >> UNIT_SHIFT;
         word as f32 / (1_u64 << (u64::BITS - UNIT_SHIFT)) as f32
-    }
-
-    /// Index uniformly drawn from `0..len`.
-    pub(crate) fn below(&mut self, len: usize) -> usize {
-        (self.unit() * len as f32) as usize
     }
 
     /// Point uniformly inside the cloud cube.
