@@ -53,6 +53,12 @@ ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
 criterion = { version = "0.8", features = ["rayon"] }
+# #337 F8: Callgrind instruction counts of the culling paths
+# (`benches/cull_bvh_iai.rs`); the runner binary is pinned to the same
+# version in `.github/workflows/cull-bvh-iai.yml`.
+gungraun = "0.20.1"
+# #337 F8: the work-stealing parallel scan of `tests/cull_bvh_scenes.rs`.
+rayon = "1.12"
 # The in-crate GPU gates block on the headless bootstrap; the poller is
 # optional in the normal graph (see the `test-util` feature) and plain
 # in the dev graph.
@@ -73,6 +79,10 @@ required-features = ["test-util"]
 
 [[bench]]
 name = "cull_bvh_bench"
+harness = false
+
+[[bench]]
+name = "cull_bvh_iai"
 harness = false
 
 [[bench]]

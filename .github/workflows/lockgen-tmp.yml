@@ -1,0 +1,25 @@
+# TEMPORARY (#337): refreshes Cargo.lock after manifest edits made without a
+# local toolchain, then commits it back. Removed in the next commit.
+name: Lockfile refresh (temporary)
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths: [".github/workflows/lockgen-tmp.yml"]
+permissions:
+  contents: write
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - name: Resolve the new dev-dependencies into Cargo.lock
+        run: cargo metadata --format-version 1 > /dev/null
+      - name: Commit Cargo.lock
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock
+          git diff --cached --stat
+          git commit -m "chore(lock): resolve gungraun 0.20.1 and rayon for ornis-render (#337)" || exit 0
+          git push

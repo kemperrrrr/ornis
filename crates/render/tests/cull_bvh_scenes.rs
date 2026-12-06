@@ -5,7 +5,7 @@
 //! radii spread over two orders of magnitude. Each frame jitters 1 % of the
 //! instances, then culls with one camera through four paths: the reference
 //! linear scan ([`compact_visible_indices`]), a structure-of-arrays scan
-//! the compiler vectorizes, the same scan split across all cores, and the
+//! the compiler vectorizes, the same scan split over the rayon pool, and the
 //! BVH (dirty sync plus query). p50 / p99 / max per path are printed.
 //!
 //! F1: the end-to-end host frame — ECS extract, change-log sync through the
@@ -21,6 +21,8 @@
 //! The short checks at the end run in CI: every path agrees on every scene,
 //! and the host frame stays on the dirty path.
 
+#[path = "../benches/cull_bvh_bench/f8.rs"]
+mod f8;
 #[allow(dead_code)]
 #[path = "../benches/cull_bvh_bench/scene.rs"]
 mod scene;
@@ -29,18 +31,18 @@ use std::hint::black_box;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::{Engine, Entity};
 use ornis_render::camera::Frustum;
 use ornis_render::extraction::{
     BvhFrameCuller, cull_frame_upload, extract_render_data_with_changes, instance_sphere,
 };
-use ornis_render::{
-    CullBvh, CullScratch, CullSyncMode, InstanceData, MaterialIdx, compact_visible_indices,
-};
+use ornis_render::{CullBvh, CullScratch, CullSyncMode, InstanceData, compact_visible_indices};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-use scene::{MOVER_STRIDE, PERCENT, Rng, SEED, camera_for_share, cloud, spheres_of};
+use f8::{CLOUD_HALF, Cell, JITTER, instance_at, scenes};
+use scene::{MOVER_STRIDE, PERCENT, Rng, SEED, camera_for_share, spheres_of};
 
 /// Instances per manual scene.
 const SIZE: usize = 100_000;
@@ -52,72 +54,10 @@ const WARMUP: usize = 50;
 const SHARES: [usize; 3] = [1, 10, 100];
 /// Percentile reported besides the median and the maximum.
 const PERCENTILE: usize = 99;
-/// Cluster centres of the clustered scene.
-const CLUSTERS: usize = 24;
-/// Half extent (m) of one cluster.
-const CLUSTER_HALF: f32 = 12.0;
-/// Radius range (m) of the spread scene: two orders of magnitude.
-const SPREAD_RADII: (f32, f32) = (0.05, 5.0);
-/// Radius range (m) of the clustered scene.
-const CLUSTER_RADII: (f32, f32) = (0.3, 2.8);
-/// Half extent (m) of the per-frame jitter.
-const JITTER: f32 = 0.5;
-/// Half extent (m) of the cloud the shared scene module fills.
-const CLOUD_HALF: f32 = 200.0;
 /// Entities of the manual end-to-end host series.
 const ECS_SIZE: usize = 20_000;
 /// Lanes of one vectorized plane test.
 const LANES: usize = 8;
-
-/// Uniform value in `[0, 1)` from the shared generator.
-fn unit(rng: &mut Rng) -> f32 {
-    (rng.point().x / CLOUD_HALF + 1.0) / 2.0
-}
-
-/// Instance whose [`instance_sphere`] is `(center, radius)`.
-fn instance_at(center: Vec3, radius: f32) -> InstanceData {
-    InstanceData {
-        model_matrix: Mat4::from_scale_rotation_translation(
-            Vec3::splat(radius),
-            Quat::IDENTITY,
-            center,
-        ),
-        normal_matrix: Mat4::IDENTITY,
-        material_index: MaterialIdx::from_raw(0),
-    }
-}
-
-/// `count` instances in [`CLUSTERS`] dense clusters.
-fn clustered(count: usize, rng: &mut Rng) -> Vec<InstanceData> {
-    let centres: Vec<Vec3> = (0..CLUSTERS).map(|_| rng.point()).collect();
-    (0..count)
-        .map(|index| {
-            let offset = rng.point() / CLOUD_HALF * CLUSTER_HALF;
-            let (low, high) = CLUSTER_RADII;
-            let radius = low + (high - low) * unit(rng);
-            instance_at(centres[index % CLUSTERS] + offset, radius)
-        })
-        .collect()
-}
-
-/// `count` uniformly placed instances with log-uniform radii over
-/// [`SPREAD_RADII`].
-fn spread(count: usize, rng: &mut Rng) -> Vec<InstanceData> {
-    let (low, high) = SPREAD_RADII;
-    (0..count)
-        .map(|_| instance_at(rng.point(), low * (high / low).powf(unit(rng))))
-        .collect()
-}
-
-/// The three F8 scenes, labelled.
-fn scenes(count: usize) -> [(&'static str, Vec<InstanceData>); 3] {
-    let mut rng = Rng(SEED);
-    [
-        ("uniform", cloud(count, &mut rng)),
-        ("clustered", clustered(count, &mut rng)),
-        ("spread", spread(count, &mut rng)),
-    ]
-}
 
 /// Structure-of-arrays copy of the instance spheres.
 #[derive(Default)]
@@ -183,25 +123,22 @@ impl Soa {
         out.extend(tail.map(|slot| slot as u32));
     }
 
-    /// [`Self::scan`] over every slot, split across `threads` workers.
+    /// [`Self::scan`] over every slot on the rayon pool: `threads`
+    /// [`LANES`]-aligned chunks, each scanned into its own list, then
+    /// concatenated in chunk order so the result stays ascending.
     fn scan_parallel(&self, planes: &[Vec4; 6], threads: usize, out: &mut Vec<u32>) {
         let len = self.r.len();
         let per_thread = len.div_ceil(threads.max(1));
         let chunk = per_thread.next_multiple_of(LANES).max(LANES);
-        let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..len)
-                .step_by(chunk)
-                .map(|start| {
-                    scope.spawn(move || {
-                        let mut part = Vec::new();
-                        self.scan(planes, start..(start + chunk).min(len), &mut part);
-                        part
-                    })
-                })
-                .collect();
-            let joined = workers.into_iter().map(|worker| worker.join());
-            joined.map(|part| part.expect("scan worker")).collect()
-        });
+        let parts: Vec<Vec<u32>> = (0..len.div_ceil(chunk))
+            .into_par_iter()
+            .map(|index| {
+                let start = index * chunk;
+                let mut part = Vec::new();
+                self.scan(planes, start..(start + chunk).min(len), &mut part);
+                part
+            })
+            .collect();
         out.clear();
         parts.iter().for_each(|part| out.extend_from_slice(part));
     }
@@ -235,7 +172,7 @@ impl Series {
             visible: Vec::new(),
             planes: Frustum::from_view_proj(&view_proj).planes(),
             view_proj,
-            threads: std::thread::available_parallelism().map_or(1, usize::from),
+            threads: rayon::current_num_threads(),
         }
     }
 
@@ -451,5 +388,18 @@ fn host_frames_stay_on_the_dirty_path_and_match_the_linear_cull() {
         let kept = culler.cull(&mut accel, &view_proj);
         assert_eq!(kept, cull_frame_upload(&mut linear, &view_proj));
         assert_eq!(accel.instance_entities, linear.instance_entities);
+    }
+}
+
+#[test]
+fn f8_cells_list_what_the_linear_passes_list() {
+    for name in ["clustered", "spread"] {
+        for percent in [1, 10] {
+            let mut cell = Cell::new(name, 2_000, percent);
+            let linear = cell.linear();
+            assert_eq!(cell.bvh_query(), linear, "{name}/{percent}pct query");
+            assert!(linear * PERCENT >= 2_000 * percent, "{name}/{percent}pct share");
+            assert_eq!(cell.bvh_frame(), cell.linear_moved(), "{name}/{percent}pct frame");
+        }
     }
 }
