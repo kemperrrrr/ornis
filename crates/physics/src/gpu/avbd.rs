@@ -1303,9 +1303,7 @@ impl WgpuAvbdMultiSolver {
         let delta_span = live * super::GPU_BODY_STRIDE;
         let delta_slice = self.readback_delta.slice(0..delta_span);
         let ok_slice = self.readback_ok.slice(0..live * F32_BYTES);
-        if let Err(e) = super::await_map(&self.device, &delta_slice) {
-            return Err(e);
-        }
+        super::await_map(&self.device, &delta_slice)?;
         if let Err(e) = super::await_map(&self.device, &ok_slice) {
             self.readback_delta.unmap();
             return Err(e);

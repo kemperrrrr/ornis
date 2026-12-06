@@ -113,7 +113,7 @@ mod work {
     /// A single run was not trustworthy: the same code measured 0.77, 1.38 and
     /// 5.3 ms per sweep back to back on an idle machine. The spread is as much
     /// a result as the median, so it is printed instead of hidden.
-    fn timed(mut f: impl FnMut()) -> (f64, f64, f64) {
+    fn timed(mut f: impl FnMut()) -> Sample {
         for _ in 0..WARMUP_STEPS {
             f();
         }
@@ -131,8 +131,11 @@ mod work {
         (median, min, max)
     }
 
+    /// One measurement: `(median, min, max)` over the timed repetitions.
+    type Sample = (f64, f64, f64);
+
     /// `median [min..max]` for printing.
-    fn fmt_ms(sample: (f64, f64, f64)) -> String {
+    fn fmt_ms(sample: Sample) -> String {
         let (median, min, max) = sample;
         format!("{median:.3} [{min:.3}..{max:.3}]")
     }
@@ -140,7 +143,7 @@ mod work {
     /// CPU reference: the whole step, on the **same settled scene** the device
     /// side stages. Measuring a falling scene against a settled one compares a
     /// transient with a steady state.
-    fn measure_cpu(stacks: usize, per_stack: usize, settle: usize) -> (f64, f64, f64) {
+    fn measure_cpu(stacks: usize, per_stack: usize, settle: usize) -> Sample {
         let mut cpu = build(stacks, per_stack);
         for _ in 0..settle {
             cpu.step(DT);
@@ -153,7 +156,7 @@ mod work {
         cpu: &AvbdEngine,
         solver: &WgpuAvbdMultiSolver,
         n_bodies: usize,
-    ) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) {
+    ) -> (Sample, Sample, Sample) {
         let (systems, all_rows) = cpu.gpu_avbd_multi_systems(DT);
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let count = systems.len() as u32;
@@ -191,7 +194,7 @@ mod work {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         max_rows: usize,
-    ) -> ((f64, f64, f64), u64) {
+    ) -> (Sample, u64) {
         let mut engine = build(stacks, per_stack);
         let n = engine.body_count();
         let solver =
@@ -259,11 +262,11 @@ mod work {
         per_stack: usize,
         n_bodies: usize,
         rows: usize,
-        cpu_ms: (f64, f64, f64),
-        sweep_ms: (f64, f64, f64),
-        two_submit_ms: (f64, f64, f64),
-        batch_ms: (f64, f64, f64),
-        engine_ms: (f64, f64, f64),
+        cpu_ms: Sample,
+        sweep_ms: Sample,
+        two_submit_ms: Sample,
+        batch_ms: Sample,
+        engine_ms: Sample,
         fallbacks: u64,
     ) {
         println!("scene: {stacks}x{per_stack} boxes, {n_bodies} bodies, {STEPS} steps");
