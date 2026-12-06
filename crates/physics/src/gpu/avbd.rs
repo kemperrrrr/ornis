@@ -683,8 +683,8 @@ fn device_residual(system: &GpuAvbdMultiSystem, pose: &GpuAvbdPose, dt: f32) -> 
         0.0
     };
     let mut out = [0.0f32; SPATIAL_DOF];
-    for k in 0..ANGULAR_OFFSET {
-        out[k] = m_dt2 * (pose.position[k] - system.inertial[k]);
+    for (lane, slot) in out.iter_mut().take(ANGULAR_OFFSET).enumerate() {
+        *slot = m_dt2 * (pose.position[lane] - system.inertial[lane]);
     }
     let q = glam::Quat::from_xyzw(
         pose.orientation[0],
@@ -708,8 +708,9 @@ fn device_residual(system: &GpuAvbdMultiSystem, pose: &GpuAvbdPose, dt: f32) -> 
     );
     let angular = q * scaled;
     let inv_dt2 = if dt2 > 0.0 { 1.0 / dt2 } else { 0.0 };
-    for k in 0..ANGULAR_OFFSET {
-        out[ANGULAR_OFFSET + k] = angular.to_array()[k] * inv_dt2;
+    let angular = angular.to_array();
+    for (lane, value) in angular.iter().enumerate() {
+        out[ANGULAR_OFFSET + lane] = value * inv_dt2;
     }
     out
 }

@@ -1505,7 +1505,7 @@ fn avbd_multi_batched_iterations_dispatch_and_agree() {
     single.upload(&systems, &rows);
     single.upload_poses(&poses);
     single.solve(1, dt);
-    let (one, oks) = single.try_download().expect("single download");
+    let (one_sweep, oks) = single.try_download().expect("single download");
     assert!(oks[0] > 0.5, "the staged system must solve");
 
     let batch = WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 8, 8);
@@ -1537,7 +1537,7 @@ fn avbd_multi_batched_iterations_dispatch_and_agree() {
     }
     // And the batch must differ from a single sweep, otherwise the residual is
     // not being rebuilt (that is the bug this test guards).
-    let one_sweep = single.try_download().expect("single").0[0].to_residual();
+    let one_sweep = one_sweep[0].to_residual();
     let differs = one_sweep
         .iter()
         .zip(rep.iter())
