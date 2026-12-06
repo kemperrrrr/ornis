@@ -244,11 +244,16 @@ pub fn read_bytes_back(
     encoder.copy_buffer_to_buffer(src, 0, &readback, 0, bytes);
     queue.submit(std::iter::once(encoder.finish()));
     let slice = readback.slice(0..span);
-    // Shared `wgpu_backend::await_map_async` (PollType::Poll + poll_fn, no
-    // blocking recv / PollType::Wait); `#[cfg(test)]` callers may block on it.
-    if pollster::block_on(ornis_wgpu_backend::await_map_async(device, &slice)).is_err() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = tx.send(result);
+    });
+    if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
         return None;
     }
+    let Ok(Ok(())) = rx.recv() else {
+        return None;
+    };
     let Ok(view) = slice.get_mapped_range() else {
         return None;
     };
