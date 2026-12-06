@@ -11,7 +11,7 @@
 use glam::Vec3;
 use ornis_assets::scene::LightDesc;
 
-use super::{FrameCulling, ShadowVps};
+use super::{FrameCulling, ShadowVps, VERIFY_PERIOD_UPLOADS};
 use crate::cull_bvh::{
     CsmFrame, CullBvh, LightShadowViews, ShadowRig, VisibilityVolume, shadow_views,
 };
@@ -38,6 +38,52 @@ impl AuditLights {
     }
 }
 
+/// State of the periodic audit: the BVH upload counter and the lights the
+/// light volumes come from.
+#[derive(Debug, Default)]
+pub(crate) struct Audit {
+    /// BVH uploads since the culler was created.
+    uploads: u64,
+    /// Lights of the latest light upload.
+    pub(super) lights: AuditLights,
+}
+
+/// Outcome of [`Audit::check`] for one BVH upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// Not an audit upload.
+    Skipped,
+    /// The tree mirrors the spheres and answered this many volumes exactly.
+    Passed(usize),
+    /// The tree differs from the mirror or answered a volume differently.
+    Failed,
+}
+
+impl Audit {
+    /// Counts one BVH upload and audits `bvh` on every
+    /// [`VERIFY_PERIOD_UPLOADS`]-th: it must hold exactly `spheres` and
+    /// answer every audit volume like a linear scan.
+    pub(super) fn check(
+        &mut self,
+        bvh: &CullBvh,
+        spheres: &[(Vec3, f32)],
+        vps: &ShadowVps,
+    ) -> Verdict {
+        self.uploads += 1;
+        if !self.uploads.is_multiple_of(VERIFY_PERIOD_UPLOADS) {
+            return Verdict::Skipped;
+        }
+        if !bvh.matches_spheres(spheres) {
+            return Verdict::Failed;
+        }
+        let volumes = audit_volumes(&self.lights, vps);
+        match queries_match(bvh, spheres, &volumes) {
+            true => Verdict::Passed(volumes.len()),
+            false => Verdict::Failed,
+        }
+    }
+}
+
 /// Appends every query volume of `views`.
 fn push_light_volumes(views: LightShadowViews, out: &mut Vec<VisibilityVolume>) {
     match views {
@@ -55,7 +101,7 @@ fn push_light_volumes(views: LightShadowViews, out: &mut Vec<VisibilityVolume>) 
 
 /// Audit volumes: the shadow volumes of `lights`, then every published
 /// view-projection of `vps`.
-pub(super) fn audit_volumes(lights: &AuditLights, vps: &ShadowVps) -> Vec<VisibilityVolume> {
+fn audit_volumes(lights: &AuditLights, vps: &ShadowVps) -> Vec<VisibilityVolume> {
     let mut volumes = Vec::new();
     let views = shadow_views::for_lights(&lights.lights, &lights.rig);
     for light in views.into_iter().flatten() {
@@ -117,6 +163,6 @@ impl Renderer3D {
             return;
         }
         let rig = self.cull_shadow_rig();
-        self.frame_cull_state().lights.record(lights, rig);
+        self.frame_cull_state().audit.lights.record(lights, rig);
     }
 }

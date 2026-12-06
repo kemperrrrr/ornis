@@ -224,7 +224,7 @@ fn periodic_audit_queries_light_and_published_volumes() {
     let records = grid(5);
     let mut cull = culler(FrameCulling::Bvh, &records);
     let light = point_light(Vec3::new(2.0, 1.0, 0.0), 6.0);
-    cull.lights.record(&[light], ShadowRig::default());
+    cull.audit.lights.record(&[light], ShadowRig::default());
     let vp = views()[0].to_cols_array_2d();
     cull.shadow.publish_layer_vps(&[vp], &[]);
     cull.shadow.publish_cascade_vps(&[vp, vp]);

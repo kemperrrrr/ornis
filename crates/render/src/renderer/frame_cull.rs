@@ -109,7 +109,8 @@ pub struct FrameCullStats {
     /// BVH sync of the upload; `None` while the BVH sits idle.
     pub sync: Option<CullSyncStats>,
     /// Query volumes the upload's periodic audit compared against a linear
-    /// scan (#337 F3); `0` on every other upload.
+    /// scan (#337 F3); `0` on every other upload and when the audit failed
+    /// (then [`Self::stale_fallbacks`] reports the resync).
     pub audited_volumes: usize,
 }
 
@@ -209,14 +210,12 @@ pub(crate) struct FrameCull {
     scratch: CullScratch,
     /// Auto-mode hysteresis.
     policy: AutoPolicy,
-    /// Uploads since construction, for the periodic full check.
-    uploads: u64,
     /// Report of the current frame.
     stats: FrameCullStats,
     /// Published shadow views and the pipelines drawing their lists.
     shadow: ShadowCull,
-    /// Lights of the latest upload, for the query audit.
-    lights: audit::AuditLights,
+    /// Upload counter and lights of the periodic audit.
+    audit: audit::Audit,
 }
 
 /// Shadow side of the frame culler: the published view-projections and
@@ -405,27 +404,18 @@ impl FrameCull {
             true => self.bvh.sync_spheres_changed(&self.spheres, &self.changed),
             false => self.bvh.sync_spheres(&self.spheres),
         };
-        self.uploads += 1;
-        let audit = self.uploads.is_multiple_of(VERIFY_PERIOD_UPLOADS);
-        if audit && !self.audit_passes() {
-            stats = CullSyncStats {
-                stale_fallbacks: 1,
-                ..self.bvh.sync_spheres(&self.spheres)
-            };
+        match self.audit.check(&self.bvh, &self.spheres, &self.shadow.vps) {
+            audit::Verdict::Skipped => {}
+            audit::Verdict::Passed(volumes) => self.stats.audited_volumes = volumes,
+            audit::Verdict::Failed => {
+                stats = CullSyncStats {
+                    stale_fallbacks: 1,
+                    ..self.bvh.sync_spheres(&self.spheres)
+                };
+            }
         }
         self.bvh_epoch = Some(stats.epoch);
         Some(stats)
-    }
-
-    /// The periodic audit: the tree mirrors [`Self::spheres`] and answers
-    /// every audit volume like a linear scan (see `audit.rs`).
-    fn audit_passes(&mut self) -> bool {
-        if !self.bvh.matches_spheres(&self.spheres) {
-            return false;
-        }
-        let volumes = audit::audit_volumes(&self.lights, &self.shadow.vps);
-        self.stats.audited_volumes = volumes.len();
-        audit::queries_match(&self.bvh, &self.spheres, &volumes)
     }
 
     /// Whether a draw of `instance_count` shared-batch slots can be culled:
