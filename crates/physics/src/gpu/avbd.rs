@@ -422,6 +422,42 @@ impl GpuAvbdMultiSystem {
     }
 }
 
+/// `f32` words a pose occupies on the device: three position lanes, one pad
+/// (16-byte alignment), four orientation lanes.
+pub const POSE_LANES: u64 = 8;
+
+/// Live pose of one body, staged into the multi solver's pose buffer.
+///
+/// The kernel integrates the solved delta into this pose, so a device loop can
+/// run several sweeps from one submission — the next sweep reads what this one
+/// wrote. It is a separate binding rather than a field of
+/// [`GpuAvbdMultiSystem`] because a `WgslStruct` field must be a 2..4-lane
+/// array, and the extra words would break that record's 16-byte size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuAvbdPose {
+    /// World position.
+    pub position: [f32; 3],
+    /// Orientation quaternion `(x, y, z, w)`.
+    pub orientation: [f32; 4],
+}
+
+impl GpuAvbdPose {
+    /// Pack a body's live pose.
+    #[must_use]
+    pub fn new(position: [f32; 3], orientation: [f32; 4]) -> Self {
+        Self {
+            position,
+            orientation,
+        }
+    }
+
+    /// Words this record occupies in the pose buffer.
+    pub const WORDS: u64 = POSE_LANES;
+
+    /// Bytes per record.
+    pub const STRIDE: u64 = Self::WORDS * 4;
+}
+
 /// Outer product of two 3-arrays (row-major): the same op
 /// [`AvbdEngine::solve_body`] builds via `outer` before stamping.
 fn outer3(a: [f32; 3], b: [f32; 3]) -> [[f32; 3]; 3] {
@@ -959,6 +995,8 @@ impl WgpuAvbdSolver {
 const MULTI_BINDING_COUNT: u32 = 4;
 /// Bind-group slot for the dt uniform in `cs_main_multi`.
 const MULTI_BINDING_DT: u32 = 5;
+/// Bind-group slot for the pose buffer the kernel integrates.
+const MULTI_BINDING_POSES: u32 = 6;
 
 /// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
 /// [`GpuAvbdMultiSystem`] records plus a flattened [`GpuAvbdRow`] buffer.
@@ -989,10 +1027,12 @@ pub struct WgpuAvbdMultiSolver {
     row_buf: wgpu::Buffer,
     delta_buf: wgpu::Buffer,
     ok_buf: wgpu::Buffer,
+    pose_buf: wgpu::Buffer,
     count_buf: wgpu::Buffer,
     dt_buf: wgpu::Buffer,
     readback_delta: wgpu::Buffer,
     readback_ok: wgpu::Buffer,
+    readback_poses: wgpu::Buffer,
     /// Maximum bodies one dispatch covers.
     pub max_bodies: usize,
     /// Maximum scalar rows across all bodies one dispatch covers.
@@ -1048,6 +1088,7 @@ impl WgpuAvbdMultiSolver {
                 storage(1, true),
                 storage(2, false),
                 storage(3, false),
+                storage(MULTI_BINDING_POSES, false),
                 uniform(MULTI_BINDING_COUNT),
                 uniform(MULTI_BINDING_DT),
             ],
@@ -1090,6 +1131,9 @@ impl WgpuAvbdMultiSolver {
         let row_buf = storage_buf("physics_avbd_multi_rows", row_cap * GPU_AVBD_ROW_STRIDE);
         let delta_buf = storage_buf("physics_avbd_multi_delta", cap * super::GPU_BODY_STRIDE);
         let ok_buf = storage_buf("physics_avbd_multi_ok", cap * F32_BYTES);
+        // The kernel integrates into the pose buffer, so it needs COPY_SRC for
+        // the once-per-step readback and COPY_DST for the staged poses.
+        let pose_buf = storage_buf("physics_avbd_multi_poses", cap * GpuAvbdPose::STRIDE);
         let uniform_buf = |label: &str| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1113,6 +1157,10 @@ impl WgpuAvbdMultiSolver {
             cap * super::GPU_BODY_STRIDE,
         );
         let readback_ok = readback("physics_avbd_multi_ok_readback", cap * F32_BYTES);
+        let readback_poses = readback(
+            "physics_avbd_multi_poses_readback",
+            cap * GpuAvbdPose::STRIDE,
+        );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("physics_avbd_multi_bg"),
             layout: &bind_group_layout,
@@ -1138,6 +1186,10 @@ impl WgpuAvbdMultiSolver {
                     resource: count_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: MULTI_BINDING_POSES,
+                    resource: pose_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
                     binding: MULTI_BINDING_DT,
                     resource: dt_buf.as_entire_binding(),
                 },
@@ -1152,10 +1204,12 @@ impl WgpuAvbdMultiSolver {
             row_buf,
             delta_buf,
             ok_buf,
+            pose_buf,
             count_buf,
             dt_buf,
             readback_delta,
             readback_ok,
+            readback_poses,
             max_bodies,
             max_rows,
             _staging_note: std::marker::PhantomData,
@@ -1236,6 +1290,67 @@ impl WgpuAvbdMultiSolver {
             .ok();
     }
 
+    /// Upload each body's live pose into the pose buffer.
+    fn upload_poses(&self, poses: &[GpuAvbdPose]) {
+        if poses.is_empty() {
+            return;
+        }
+        let mut words = [0.0f32; POSE_LANES as usize];
+        for (index, pose) in poses.iter().enumerate() {
+            words[0] = pose.position[0];
+            words[1] = pose.position[1];
+            words[2] = pose.position[2];
+            words[4] = pose.orientation[0];
+            words[5] = pose.orientation[1];
+            words[6] = pose.orientation[2];
+            words[7] = pose.orientation[3];
+            self.queue.write_buffer(
+                &self.pose_buf,
+                index as u64 * GpuAvbdPose::STRIDE,
+                bytemuck::cast_slice(&words),
+            );
+        }
+    }
+
+    /// Read back the poses the kernel integrated for the first `count` bodies.
+    ///
+    /// # Errors
+    /// [`GpuDispatchError`] when the readback cannot be mapped.
+    pub fn read_poses(&self, count: usize) -> Result<Vec<GpuAvbdPose>, GpuDispatchError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let span = count as u64 * GpuAvbdPose::STRIDE;
+        let slice = self.readback_poses.slice(0..span);
+        super::await_map(&self.device, &slice)?;
+        let out = match slice.get_mapped_range() {
+            Ok(view) => {
+                let words: &[f32] = bytemuck::cast_slice(&view);
+                let mut acc = Vec::with_capacity(count);
+                for body in 0..count {
+                    let base = body * POSE_LANES as usize;
+                    acc.push(GpuAvbdPose {
+                        position: [words[base], words[base + 1], words[base + 2]],
+                        orientation: [
+                            words[base + 4],
+                            words[base + 5],
+                            words[base + 6],
+                            words[base + 7],
+                        ],
+                    });
+                }
+                drop(view);
+                acc
+            }
+            Err(_) => {
+                self.readback_poses.unmap();
+                return Err(GpuDispatchError::CallbackLost);
+            }
+        };
+        self.readback_poses.unmap();
+        Ok(out)
+    }
+
     /// Write the two uniforms the kernel reads.
     fn write_params(&self, count: u32, dt: f32) {
         self.queue
@@ -1269,6 +1384,7 @@ impl WgpuAvbdMultiSolver {
         &self,
         systems: &[GpuAvbdMultiSystem],
         rows: &[GpuAvbdRow],
+        poses: &[GpuAvbdPose],
         dt: f32,
     ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
         let count = systems.len();
@@ -1276,6 +1392,7 @@ impl WgpuAvbdMultiSolver {
             return Ok((Vec::new(), Vec::new()));
         }
         self.upload(systems, rows);
+        self.upload_poses(poses);
         self.write_params(count as u32, dt);
         let live = count as u64;
         let mut encoder = self
@@ -1293,6 +1410,15 @@ impl WgpuAvbdMultiSolver {
             live * super::GPU_BODY_STRIDE,
         );
         encoder.copy_buffer_to_buffer(&self.ok_buf, 0, &self.readback_ok, 0, live * F32_BYTES);
+        // The kernel integrated the pose; this copy is the once-per-step
+        // readback the device loop is built around.
+        encoder.copy_buffer_to_buffer(
+            &self.pose_buf,
+            0,
+            &self.readback_poses,
+            0,
+            live * GpuAvbdPose::STRIDE,
+        );
         self.queue.submit([encoder.finish()]);
         self.device
             .poll(wgpu::PollType::Wait {
@@ -1451,6 +1577,7 @@ impl WgpuAvbdMultiSolver {
         bodies: &mut [RigidBody],
         systems: &[GpuAvbdMultiSystem],
         rows: &[GpuAvbdRow],
+        poses: &[GpuAvbdPose],
         active: &[bool],
         dt: f32,
     ) -> Result<usize, GpuDispatchError> {
@@ -1460,7 +1587,11 @@ impl WgpuAvbdMultiSolver {
         // One submission for upload + dispatch + readback (see
         // `sweep_round_trip`): the colour loop pays this per colour, so a
         // second submission here doubles the fixed latency per sweep.
-        let (deltas, oks) = self.sweep_round_trip(systems, rows, dt)?;
+        let (_deltas, oks) = self.sweep_round_trip(systems, rows, poses, dt)?;
+        // The kernel already integrated the pose; adopt it instead of
+        // re-applying the delta on the host. That is what lets a device loop
+        // run several sweeps without returning in between.
+        let device_poses = self.read_poses(systems.len())?;
         let mut updated = 0usize;
         for (h, ok) in oks.iter().take(systems.len()).enumerate() {
             if *ok <= 0.5 {
@@ -1473,14 +1604,14 @@ impl WgpuAvbdMultiSolver {
             if !active.get(h).copied().unwrap_or(false) {
                 continue;
             }
-            let Some(delta) = deltas.get(h) else { continue };
+            let Some(pose) = device_poses.get(h) else {
+                continue;
+            };
             let Some(body) = bodies.get_mut(h) else {
                 continue;
             };
-            let dx = delta.to_residual();
-            body.position += glam::Vec3::new(dx[0], dx[1], dx[2]);
-            body.orientation =
-                crate::avbd::quat_integrate(body.orientation, glam::Vec3::new(dx[3], dx[4], dx[5]));
+            body.position = glam::Vec3::from_array(pose.position);
+            body.orientation = glam::Quat::from_array(pose.orientation);
             updated += 1;
         }
         Ok(updated)

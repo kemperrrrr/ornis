@@ -21,7 +21,7 @@ fn main() {
 mod work {
     use glam::Vec3;
     use ornis_physics::avbd::AvbdEngine;
-    use ornis_physics::gpu::WgpuAvbdMultiSolver;
+    use ornis_physics::gpu::{GpuAvbdPose, WgpuAvbdMultiSolver};
     use ornis_physics::{PhysicsEngine, RigidBody};
     use std::sync::Arc;
     use std::time::Instant;
@@ -97,7 +97,13 @@ mod work {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ornis-physics gpu avbd bench"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: {
+                // The multi-row kernel binds five storage buffers (systems, rows,
+                // delta, flags, poses); `downlevel_defaults` allows four.
+                let mut limits = wgpu::Limits::downlevel_defaults();
+                limits.max_storage_buffers_per_shader_stage = 8;
+                limits
+            },
             // `..Default` keeps this building when wgpu grows a descriptor
             // field (31 added `default_queue`), instead of breaking the bench.
             ..Default::default()
@@ -170,9 +176,17 @@ mod work {
             solver.solve(count, DT);
             let _ = solver.try_download().expect("download must map");
         });
+        // Live poses for the sweep; the kernel integrates into them.
+        let poses: Vec<GpuAvbdPose> = (0..n_bodies)
+            .map(|h| {
+                cpu.get_body(ornis_physics::BodyHandle::from_raw(h as u32))
+                    .map(|b| GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array()))
+                    .unwrap_or_else(|| GpuAvbdPose::new([0.0; 3], [0.0, 0.0, 0.0, 1.0]))
+            })
+            .collect();
         let sweep_ms = timed(|| {
             let _ = solver
-                .sweep_round_trip(&systems, &all_rows, DT)
+                .sweep_round_trip(&systems, &all_rows, &poses, DT)
                 .expect("round trip");
         });
         // Batch: the same staged state, `ITERS` dispatches in one submission.

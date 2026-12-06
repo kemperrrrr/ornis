@@ -12,14 +12,23 @@ use ornis_physics::engine::{
 use ornis_physics::gpu::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport,
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
-    GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdRow,
-    GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuSequentialImpulse, LaneInput,
-    SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
-    avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
-    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu,
-    avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
+    GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
+    GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuSequentialImpulse,
+    LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver,
+    avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu,
+    avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
+    avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches,
+    solve_params_bool,
 };
 use std::sync::Arc;
+
+/// Live poses for the device sweep, one per body.
+fn poses_from(bodies: &[RigidBody]) -> Vec<GpuAvbdPose> {
+    bodies
+        .iter()
+        .map(|b| GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array()))
+        .collect()
+}
 
 /// Bulk params layout (no device): pass `k` carries `(k, total, rest)`
 /// — the exact values the old per-iteration loop uploaded one by one.
@@ -182,7 +191,15 @@ fn create_test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         label: Some("ornis-physics gpu test"),
         default_queue: wgpu::QueueDescriptor { label: None },
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::downlevel_defaults(),
+        // The multi-row kernel binds five storage buffers (systems, rows,
+        // delta, flags, poses). `downlevel_defaults` allows only four, so ask
+        // for the extra one explicitly: the adapter has 29 on Metal, and the
+        // limit is ours to raise, not a platform wall.
+        required_limits: {
+            let mut limits = wgpu::Limits::downlevel_defaults();
+            limits.max_storage_buffers_per_shader_stage = 8;
+            limits
+        },
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
@@ -1395,8 +1412,9 @@ fn avbd_multi_sweep_updates_poses_from_device_deltas() {
     // Body 1 is the static anchor: inactive, so the sweep must leave it alone
     // even though its zero system would break down anyway.
     let active = [true, false];
+    let poses_bodies = poses_from(&bodies);
     let updated = solver
-        .sweep_body_deltas(&mut bodies, &systems, &rows, &active, dt)
+        .sweep_body_deltas(&mut bodies, &systems, &rows, &poses_bodies, &active, dt)
         .expect("device sweep must map back");
     assert_eq!(updated, 1, "only the solvable dynamic body is updated");
 
@@ -1670,8 +1688,9 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
     let active = engine.gpu_active_bodies();
     let mut bodies = engine.bodies_for_test();
     let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    let poses_bodies = poses_from(&bodies);
     solver
-        .sweep_body_deltas(&mut bodies, &systems, &rows, &active, dt)
+        .sweep_body_deltas(&mut bodies, &systems, &rows, &poses_bodies, &active, dt)
         .expect("device sweep");
     let gpu_delta = bodies[usize::from(b)].position - before_b;
 
@@ -1745,8 +1764,16 @@ fn avbd_staged_rows_track_solve_body_across_scenarios() {
         let active = engine.gpu_active_bodies();
 
         let mut device_bodies = before.clone();
+        let poses_device = poses_from(&device_bodies);
         solver
-            .sweep_body_deltas(&mut device_bodies, &systems, &rows, &active, dt)
+            .sweep_body_deltas(
+                &mut device_bodies,
+                &systems,
+                &rows,
+                &poses_device,
+                &active,
+                dt,
+            )
             .expect("device sweep");
 
         for h in 0..before.len() {
