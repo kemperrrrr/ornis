@@ -358,8 +358,11 @@ fn bvh_camera_culling_renders_bit_identical_pixels() {
         .iter()
         .map(|&slot| cam_instances[slot as usize])
         .collect();
-    let bvh_cam_pixels = render_instances(&device, &queue, &culled, (&view_proj, eye), &unshadowed);
-    assert_eq!(bvh_cam_pixels, unculled_cam_pixels);
+    assert_eq!(
+        render_instances(&device, &queue, &culled, (&view_proj, eye), &unshadowed),
+        unculled_cam_pixels,
+        "BVH camera culling changed pixels"
+    );
 }
 
 #[test]
