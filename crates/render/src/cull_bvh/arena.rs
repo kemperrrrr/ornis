@@ -15,6 +15,13 @@ use super::traverse::{
 /// Sentinel node index representing "no node" (`u32::MAX`).
 pub(crate) const NULL_NODE: u32 = u32::MAX;
 
+/// `parent` value of a node on the free list, so a stale index can never
+/// pass for a linked leaf (see [`BvhArena::remove_leaf`]).
+const FREE_NODE: u32 = u32::MAX - 1;
+
+// Every node index stays below `2 * MAX_SLOTS`, clear of both sentinels.
+const _: () = assert!(2 * (super::CullBvh::MAX_SLOTS as u64) < FREE_NODE as u64);
+
 /// Payload distinguishing internal split nodes from slot-owning leaves.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum NodeKind {
@@ -138,12 +145,7 @@ impl BvhArena {
     /// Returns `false` (and changes nothing, including `leaf_count`) when
     /// `leaf_idx` is not a linked leaf.
     pub(crate) fn remove_leaf(&mut self, leaf_idx: u32) -> bool {
-        let Some(&BvhNode {
-            kind: NodeKind::Leaf { .. },
-            parent: parent_idx,
-            ..
-        }) = self.nodes.get(leaf_idx as usize)
-        else {
+        let Some(parent_idx) = self.linked_leaf_parent(leaf_idx) else {
             return false;
         };
         if leaf_idx == self.root {
@@ -161,9 +163,39 @@ impl BvhArena {
         let sibling_idx = if left == leaf_idx { right } else { left };
         self.nodes[sibling_idx as usize].parent = grandparent_idx;
         self.link_to_parent(grandparent_idx, parent_idx, sibling_idx);
-        self.free_nodes.extend([leaf_idx, parent_idx]);
+        self.release_pair(leaf_idx, parent_idx);
         self.leaf_count -= 1;
         true
+    }
+
+    /// Parent of `leaf_idx` when it is a leaf that is not on the free list.
+    fn linked_leaf_parent(&self, leaf_idx: u32) -> Option<u32> {
+        match self.nodes.get(leaf_idx as usize) {
+            Some(&BvhNode {
+                kind: NodeKind::Leaf { .. },
+                parent,
+                ..
+            }) if parent != FREE_NODE => Some(parent),
+            _ => None,
+        }
+    }
+
+    /// Marks a removed leaf and its old parent as freed and recycles both.
+    fn release_pair(&mut self, leaf_idx: u32, parent_idx: u32) {
+        self.nodes[leaf_idx as usize].parent = FREE_NODE;
+        self.nodes[parent_idx as usize].parent = FREE_NODE;
+        self.free_nodes.extend([leaf_idx, parent_idx]);
+    }
+
+    /// Whether every node is either reachable (`reachable` of them) or on
+    /// the free list exactly once, and every free entry carries [`FREE_NODE`].
+    fn free_list_consistent(&self, reachable: usize) -> bool {
+        let marked = self.free_nodes.iter().all(|&idx| {
+            self.nodes
+                .get(idx as usize)
+                .is_some_and(|node| node.parent == FREE_NODE)
+        });
+        marked && reachable + self.free_nodes.len() == self.nodes.len()
     }
 
     /// Hangs `new_child` where `old_child` was below `parent_idx` (or makes
@@ -212,16 +244,18 @@ impl BvhArena {
         }
     }
 
-    /// Checks parent links, child containment, and the leaf count, walking
-    /// every node reachable from the root.
+    /// Checks parent links, exact child unions (the invariant that lets
+    /// refits stop early), the leaf count, and that every unreachable node
+    /// sits on the free list, walking every node reachable from the root.
     pub(crate) fn validate(&self) -> Result<(), CullBvhError> {
-        let mut leaves = 0;
+        let (mut leaves, mut reachable) = (0, 0);
         let mut stack = Vec::new();
         if self.root != NULL_NODE {
             stack.push((self.root, NULL_NODE));
         }
         while let Some((idx, expected_parent)) = stack.pop() {
             let node = self.nodes.get(idx as usize).ok_or(CullBvhError::Tree)?;
+            reachable += 1;
             if node.parent != expected_parent {
                 return Err(CullBvhError::Tree);
             }
@@ -229,16 +263,14 @@ impl BvhArena {
                 leaves += 1;
                 continue;
             };
-            let children = [left, right].map(|child| self.nodes.get(child as usize));
-            let contained = children
-                .iter()
-                .all(|child| child.is_some_and(|c| node.aabb.contains(&c.aabb)));
-            if !contained {
+            let [first, second] = [left, right].map(|child| self.nodes.get(child as usize));
+            let merged = first.zip(second).map(|(l, r)| l.aabb.union(r.aabb));
+            if merged != Some(node.aabb) {
                 return Err(CullBvhError::Tree);
             }
             stack.extend([(left, idx), (right, idx)]);
         }
-        if leaves == self.leaf_count {
+        if leaves == self.leaf_count && self.free_list_consistent(reachable) {
             Ok(())
         } else {
             Err(CullBvhError::Tree)

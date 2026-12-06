@@ -26,6 +26,9 @@ pub struct CullScratch {
     pub(super) stack: Vec<WalkEntry>,
     /// One bit per slot, used to emit dense results in ascending order.
     pub(super) words: Vec<u64>,
+    /// Result vectors parked when a batch query got fewer frustums than
+    /// the previous one, so their allocations come back on regrowth.
+    pub(super) spare: Vec<Vec<u32>>,
 }
 
 impl CullScratch {
@@ -35,6 +38,7 @@ impl CullScratch {
         Self {
             stack: Vec::new(),
             words: Vec::new(),
+            spare: Vec::new(),
         }
     }
 }
@@ -127,14 +131,23 @@ pub(super) fn volume_into(
     }
 }
 
-/// One ascending result per frustum, reusing the inner vectors of `outs`.
+/// Resizes `outs` to `len` without dropping inner allocations: surplus
+/// vectors move to `spare`, and new entries are drawn from it first.
+fn fit_len(outs: &mut Vec<Vec<u32>>, len: usize, spare: &mut Vec<Vec<u32>>) {
+    spare.extend(outs.drain(len.min(outs.len())..));
+    let missing = len.saturating_sub(outs.len());
+    outs.extend((0..missing).map(|_| spare.pop().unwrap_or_default()));
+}
+
+/// One ascending result per frustum, reusing the inner vectors of `outs`
+/// (and those parked in `scratch` by an earlier, larger batch).
 pub(super) fn frustums_into(
     tree: TreeView<'_>,
     frustums: &[Frustum],
     scratch: &mut CullScratch,
     outs: &mut Vec<Vec<u32>>,
 ) {
-    outs.resize_with(frustums.len(), Vec::new);
+    fit_len(outs, frustums.len(), &mut scratch.spare);
     for (frustum, out) in frustums.iter().zip(outs.iter_mut()) {
         frustum_into(tree, frustum, scratch, out);
     }

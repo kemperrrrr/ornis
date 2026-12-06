@@ -23,6 +23,10 @@
 //!   coordinates beyond `±1e18 m`) stay unindexed and are tested with the same
 //!   exact predicate on every query. Results are ascending slot indices,
 //!   identical to a linear scan.
+//! - **Memory**: about 100 B per slot: `2N - 1` nodes of 40 B (fat AABB,
+//!   parent, leaf slot or child pair), a 16 B sphere copy, and an 8 B
+//!   slot state. That is about 10 MB at 100k slots and 100 MB at 1M.
+//!   Slot indices are bounded by [`CullBvh::MAX_SLOTS`].
 //!
 //! # Call order
 //!
@@ -183,7 +187,31 @@ pub struct CullBvh {
     epoch: u64,
 }
 
+/// Panics unless `slot` is below [`CullBvh::MAX_SLOTS`].
+fn assert_slot_index(slot: u32) {
+    assert!(
+        slot < CullBvh::MAX_SLOTS,
+        "CullBvh slot {slot} out of range (MAX_SLOTS = {})",
+        CullBvh::MAX_SLOTS
+    );
+}
+
+/// Panics when `len` slots would exceed [`CullBvh::MAX_SLOTS`].
+fn assert_slot_count(len: usize) {
+    assert!(
+        len <= CullBvh::MAX_SLOTS as usize,
+        "CullBvh slot count {len} out of range (MAX_SLOTS = {})",
+        CullBvh::MAX_SLOTS
+    );
+}
+
 impl CullBvh {
+    /// Exclusive upper bound on slot indices (`2^26`, about 67 million).
+    /// It caps the per-slot tables (see the module docs on memory) and keeps
+    /// every node index below `2 * MAX_SLOTS`, clear of the `u32` sentinels,
+    /// so the internal `as u32` index casts never truncate.
+    pub const MAX_SLOTS: u32 = 1 << 26;
+
     /// Creates an empty [`CullBvh`] with no allocated storage.
     #[must_use]
     pub const fn new() -> Self {
@@ -196,6 +224,10 @@ impl CullBvh {
     }
 
     /// Builds a balanced [`CullBvh`] in `O(N log N)` from `spheres` (`0..N`).
+    ///
+    /// # Panics
+    ///
+    /// When `spheres` holds more than [`Self::MAX_SLOTS`] entries.
     #[must_use]
     pub fn from_spheres(spheres: &[(Vec3, f32)]) -> Self {
         let mut bvh = Self::new();
@@ -245,14 +277,25 @@ impl CullBvh {
     }
 
     /// Replaces every slot with `spheres` (`0..N`) and rebuilds in `O(N log N)`.
+    ///
+    /// # Panics
+    ///
+    /// When `spheres` holds more than [`Self::MAX_SLOTS`] entries.
     pub fn rebuild(&mut self, spheres: &[(Vec3, f32)]) {
+        assert_slot_count(spheres.len());
         self.bump_epoch();
         sync::rebuild_from(self, spheres.len(), |slot| spheres[slot]);
     }
 
     /// Inserts or updates `slot` with `(center, radius)`, using an `O(1)`
     /// in-place fast path whenever the sphere stays inside its fat AABB.
+    ///
+    /// # Panics
+    ///
+    /// When `slot >= Self::MAX_SLOTS`: the slot tables grow to `slot + 1`
+    /// entries, so an unbounded index would be an out-of-memory abort.
     pub fn upsert(&mut self, slot: u32, center: Vec3, radius: f32) -> CullUpdateOutcome {
+        assert_slot_index(slot);
         self.bump_epoch();
         let outcome = sync::upsert(self, slot, center, radius);
         sync::rebalance_if_degraded(self);
@@ -269,6 +312,10 @@ impl CullBvh {
 
     /// Synchronizes with a dense `0..spheres.len()` slice: bulk rebuild on
     /// cold start or 2× growth, otherwise per-slot fat-AABB updates.
+    ///
+    /// # Panics
+    ///
+    /// When `spheres` holds more than [`Self::MAX_SLOTS`] entries.
     // qual:api — #239 dense-slice sync for hosts; in-tree callers are tests and the bench.
     pub fn sync_spheres(&mut self, spheres: &[(Vec3, f32)]) -> CullSyncStats {
         self.sync_dense_with(spheres.len(), |slot| spheres[slot])
@@ -278,6 +325,14 @@ impl CullBvh {
     /// (unique indices) changed since the previous dense-compatible sync;
     /// appended tail slots are inserted and a shrunk tail is removed.
     /// Falls back to a bulk rebuild when more than half the slots are dirty.
+    ///
+    /// A repeated index is harmless for the tree (its second visit is
+    /// `Unchanged`) but counts twice in the stats and in the half-dirty
+    /// test, so `skipped` comes out low.
+    ///
+    /// # Panics
+    ///
+    /// When `spheres` holds more than [`Self::MAX_SLOTS`] entries.
     pub fn sync_spheres_changed(
         &mut self,
         spheres: &[(Vec3, f32)],
@@ -293,6 +348,7 @@ impl CullBvh {
         len: usize,
         sphere_at: impl Fn(usize) -> (Vec3, f32),
     ) -> CullSyncStats {
+        assert_slot_count(len);
         self.bump_epoch();
         sync::dense(self, len, sphere_at)
     }
@@ -304,6 +360,7 @@ impl CullBvh {
         dirty_slots: &[u32],
         sphere_at: impl Fn(usize) -> (Vec3, f32),
     ) -> CullSyncStats {
+        assert_slot_count(len);
         self.bump_epoch();
         sync::dirty(self, len, dirty_slots, sphere_at)
     }
@@ -330,8 +387,9 @@ impl CullBvh {
     }
 
     /// Evaluates several frustums (CSM cascades, point-shadow or probe cube
-    /// faces) against the shared tree, one ascending result per frustum,
-    /// reusing the inner vectors of `outs`.
+    /// faces) against the shared tree, one ascending result per frustum.
+    /// `outs` ends with exactly `frustums.len()` entries; inner vectors are
+    /// reused, and a shrinking batch parks its surplus in `scratch`.
     pub fn query_frustums_into(
         &self,
         frustums: &[Frustum],
@@ -409,6 +467,8 @@ impl CullBvh {
     }
 }
 
+#[cfg(test)]
+mod contract_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

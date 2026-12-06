@@ -109,6 +109,11 @@ pub(super) fn pick_best_sibling_in(nodes: &[BvhNode], root: u32, fat_aabb: CullA
     let mut cur = root;
     while let NodeKind::Internal { left, right } = nodes[cur as usize].kind {
         let cur_aabb = nodes[cur as usize].aabb;
+        // Box2D v2.4 `b2DynamicTree::InsertLeaf` costs, with half-area in
+        // place of its 2-D perimeter in every term (one unit throughout):
+        // `direct_cost` creates a parent for `cur` and the new leaf, and
+        // `inherit_cost` is the minimum cost of descending further. The
+        // factor 2 is Box2D's weighting, not a unit conversion.
         let combined_area = cur_aabb.union(fat_aabb).half_area();
         let direct_cost = 2.0 * combined_area;
         let inherit_cost = 2.0 * (combined_area - cur_aabb.half_area());
@@ -138,16 +143,22 @@ pub(super) fn replace_child_in(
     }
 }
 
-/// Walks upward from `start_idx` to the root recomputing union AABBs.
+/// Walks upward from `start_idx` recomputing union AABBs, stopping at the
+/// first unchanged box: every internal box is exactly the union of its
+/// children (min/max is exact), so nothing above it can change either.
 pub(super) fn refit_ancestors_in(nodes: &mut [BvhNode], start_idx: u32) {
     let mut walk = start_idx;
     while let Some(&BvhNode {
+        aabb,
         kind: NodeKind::Internal { left, right },
         parent,
-        ..
     }) = nodes.get(walk as usize)
     {
-        nodes[walk as usize].aabb = nodes[left as usize].aabb.union(nodes[right as usize].aabb);
+        let merged = nodes[left as usize].aabb.union(nodes[right as usize].aabb);
+        if merged == aabb {
+            break;
+        }
+        nodes[walk as usize].aabb = merged;
         walk = parent;
     }
 }

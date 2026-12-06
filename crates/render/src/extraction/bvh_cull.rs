@@ -129,9 +129,13 @@ pub fn cull_frame_upload_with_bvh(
     compact_upload(upload, &frustum, &visible)
 }
 
-/// Owns a [`CullBvh`] plus reusable query buffers for one frame host:
-/// steady-state frames sync and cull without heap allocation, and the
+/// Owns a [`CullBvh`] plus reusable query buffers for one frame host; the
 /// tree stays available for shadow and probe queries of the same frame.
+///
+/// Steady-state frames on the dense path (`changes: None`, no rebuild)
+/// sync and cull without heap allocation. The dirty path still builds an
+/// id set and a slot list per frame (`O(N)` lookups), and every rebuild
+/// allocates its build items. Making that `O(K)` is tracked in #337.
 #[derive(Debug, Clone, Default)]
 pub struct BvhFrameCuller {
     /// Tree mirroring the latest synced upload.
