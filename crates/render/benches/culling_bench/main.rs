@@ -33,6 +33,7 @@ use ornis_render::{
     MaterialIdx, compact_visible_indices,
 };
 
+mod bvh;
 mod probe;
 mod profile;
 
@@ -278,6 +279,7 @@ fn bench_culling(c: &mut Criterion) {
     // for the whole bench): it opens its own criterion group after the
     // `culling` group above is finished and dropped.
     profile::bench_culling_profile(c);
+    bvh::bench_cpu_bvh(c);
 }
 
 criterion_group!(benches, bench_culling);

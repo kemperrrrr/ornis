@@ -2,10 +2,13 @@
 
 use super::FrameUpload;
 use crate::camera::Frustum;
+use crate::cull_bvh::{CullBvh, CullSyncMode, CullSyncStats, CullUpdateOutcome};
 use crate::renderer::InstanceData;
 use glam::Mat4;
 use glam::Vec3;
+use ornis_core::ComponentChanges;
 use ornis_core::Entity;
+use std::collections::HashSet;
 
 /// Per-frame cull report for [`cull_frame_upload`]: kept versus dropped
 /// entries across both instance lanes.
@@ -154,6 +157,145 @@ pub fn sort_by_depth_timed(upload: &mut FrameUpload, view: &Mat4) -> std::time::
     let started = std::time::Instant::now();
     sort_by_depth(upload, view);
     started.elapsed()
+}
+
+/// Synchronizes `bvh` with `upload.instances` by extracting bounding spheres
+/// and updating [`CullBvh`] incrementally (or bulk-rebuilding on cold start).
+pub fn sync_bvh_with_upload(bvh: &mut CullBvh, upload: &FrameUpload) -> CullSyncStats {
+    let run = |tree: &mut CullBvh, instances: &[InstanceData]| {
+        let spheres: Vec<(Vec3, f32)> = instances.iter().map(instance_sphere).collect();
+        tree.sync_spheres(&spheres)
+    };
+    run(bvh, &upload.instances)
+}
+
+/// Applies in-place / reinsert updates for `dirty_slots` into `bvh`.
+#[must_use]
+pub(super) fn apply_dirty_slot_upserts(
+    bvh: &mut CullBvh,
+    instances: &[InstanceData],
+    dirty_slots: &[u32],
+) -> CullSyncStats {
+    let run = |tree: &mut CullBvh| {
+        let mut updated_in_place = 0;
+        let mut reinserted = 0;
+        for &slot in dirty_slots {
+            let (center, radius) = instance_sphere(&instances[slot as usize]);
+            match tree.upsert(slot, center, radius) {
+                CullUpdateOutcome::UpdatedInPlace => updated_in_place += 1,
+                CullUpdateOutcome::Reinserted | CullUpdateOutcome::Inserted => reinserted += 1,
+                CullUpdateOutcome::Unchanged => {}
+            }
+        }
+        CullSyncStats {
+            mode: CullSyncMode::Incremental,
+            inserted: 0,
+            updated_in_place,
+            reinserted,
+            removed: 0,
+            unchanged: instances.len().saturating_sub(updated_in_place + reinserted),
+        }
+    };
+    run(bvh)
+}
+
+/// Synchronizes `bvh` with `upload` using ECS [`ComponentChanges`] from
+/// [`super::extract_render_data_with_changes`].
+///
+/// Static frames (`!changes.exhaustive && changes.ids.is_empty()`) return in
+/// `O(1)` without extracting spheres; pose-only mutations update only dirty
+/// slots when dense order is intact, and structural / exhaustive changes fall
+/// back to [`sync_bvh_with_upload`].
+pub fn sync_bvh_with_upload_changes(
+    bvh: &mut CullBvh,
+    upload: &FrameUpload,
+    changes: &ComponentChanges,
+) -> CullSyncStats {
+    let run = |tree: &mut CullBvh, frame: &FrameUpload, log: &ComponentChanges| {
+        let count = frame.instances.len();
+        let aligned = !log.exhaustive
+            && (count == 0 || !tree.is_empty())
+            && tree.active_len() == count
+            && frame.instance_entities.len() == count;
+        if !aligned {
+            return sync_bvh_with_upload(tree, frame);
+        }
+        if log.ids.is_empty() {
+            return apply_dirty_slot_upserts(tree, &frame.instances, &[]);
+        }
+        let dirty_set: HashSet<Entity> = log.ids.iter().copied().collect();
+        let mut dirty_slots: Vec<u32> = Vec::with_capacity(dirty_set.len());
+        for (slot, entity) in frame.instance_entities.iter().enumerate() {
+            if dirty_set.contains(entity) {
+                dirty_slots.push(slot as u32);
+            }
+        }
+        if dirty_slots.len() != dirty_set.len() {
+            return sync_bvh_with_upload(tree, frame);
+        }
+        apply_dirty_slot_upserts(tree, &frame.instances, &dirty_slots)
+    };
+    run(bvh, upload, changes)
+}
+
+/// Accelerated frustum culling of `upload` using a pre-synchronized [`CullBvh`].
+///
+/// Produces bit-identical surviving `instances`, `instance_entities`,
+/// `custom_meshes`, and [`CullStats`] as [`cull_frame_upload`], while reducing
+/// procedural-instance query + compaction cost to `O(log N + K)` (`K` = kept).
+/// Automatically falls back to [`cull_frame_upload`] if `bvh` is out of sync
+/// with `upload.instances.len()`.
+pub fn cull_frame_upload_with_bvh(
+    upload: &mut FrameUpload,
+    bvh: &CullBvh,
+    view_proj: &Mat4,
+) -> CullStats {
+    let run = |frame: &mut FrameUpload, tree: &CullBvh, vp: &Mat4| {
+        if tree.active_len() != frame.instances.len() {
+            return cull_frame_upload(frame, vp);
+        }
+        let before = frame.instances.len() + frame.custom_meshes.len();
+        let frustum = Frustum::from_view_proj(vp);
+        let visible = tree.query_frustum(&frustum);
+        let entities_aligned = frame.instance_entities.len() == frame.instances.len();
+        for (write_idx, &slot) in visible.iter().enumerate() {
+            let src = slot as usize;
+            frame.instances[write_idx] = frame.instances[src];
+            if entities_aligned {
+                frame.instance_entities[write_idx] = frame.instance_entities[src];
+            }
+        }
+        frame.instances.truncate(visible.len());
+        if entities_aligned {
+            frame.instance_entities.truncate(visible.len());
+        } else {
+            frame.instance_entities.clear();
+        }
+        frame.custom_meshes.retain(|entry| {
+            let (center, radius) = instance_sphere(&entry.instance);
+            frustum.sphere_visible(center, radius)
+        });
+        let kept = frame.instances.len() + frame.custom_meshes.len();
+        CullStats {
+            kept,
+            culled: before - kept,
+        }
+    };
+    run(upload, bvh, view_proj)
+}
+
+/// [`cull_frame_upload_with_bvh`] plus its elapsed wall time.
+pub fn cull_frame_upload_with_bvh_timed(
+    upload: &mut FrameUpload,
+    bvh: &CullBvh,
+    view_proj: &Mat4,
+) -> (CullStats, std::time::Duration) {
+    let run = |frame: &mut FrameUpload, tree: &CullBvh, vp: &Mat4| {
+        let started = std::time::Instant::now();
+        let stats = cull_frame_upload_with_bvh(frame, tree, vp);
+        (stats, started.elapsed())
+    };
+    run(upload, bvh, view_proj)
 }
 #[cfg(test)]
 mod tests {
@@ -328,5 +470,83 @@ mod tests {
             .map(|instance| instance.model_matrix.w_axis.z)
             .collect();
         assert_eq!(zs, vec![-10.0, -5.0, -1.0], "{zs:?}");
+    }
+
+    #[test]
+    fn bvh_upload_sync_and_cull_match_linear_cull_and_track_ecs_changes() {
+        let mut engine = Engine::new();
+        let mut spawned = Vec::new();
+        for idx in 0..16 {
+            let x = (idx % 4) as f32 * 8.0 - 12.0;
+            let z = (idx / 4) as f32 * -8.0;
+            let store = engine.world_mut().store_mut().expect("store");
+            let entity = store.create_entity();
+            store.insert(entity, TransformDesc::from_translation(Vec3::new(x, 0.0, z)));
+            store.insert(entity, test_sphere());
+            store.insert(entity, test_material());
+            spawned.push(entity);
+        }
+        let view = perspective_view();
+        let (vp, _) = crate::camera::camera_view_projection(&view, (160, 90));
+
+        let (upload0, changes0) = super::super::extract_render_data_with_changes(
+            engine.world().store().expect("store"),
+        );
+        let mut bvh = CullBvh::new();
+        let stats0 = sync_bvh_with_upload_changes(&mut bvh, &upload0, &changes0);
+        assert_eq!(stats0.mode, CullSyncMode::BulkRebuild);
+
+        let mut linear = upload0.clone();
+        let mut accel = upload0.clone();
+        let (accel_stats, elapsed) = cull_frame_upload_with_bvh_timed(&mut accel, &bvh, &vp);
+        let _ = elapsed;
+        let linear_stats = cull_frame_upload(&mut linear, &vp);
+        assert_eq!(accel_stats, linear_stats);
+        assert_eq!(accel.instance_entities, linear.instance_entities);
+
+        // Static frame -> O(1) Incremental with all 16 unchanged.
+        let (upload1, changes1) = super::super::extract_render_data_with_changes(
+            engine.world().store().expect("store"),
+        );
+        let stats1 = sync_bvh_with_upload_changes(&mut bvh, &upload1, &changes1);
+        assert_eq!(stats1.mode, CullSyncMode::Incremental);
+        assert_eq!(stats1.unchanged, 16);
+
+        // Mutate one entity inside its fat AABB and one outside its fat AABB.
+        {
+            let store = engine.world_mut().store_mut().expect("store");
+            store.insert(
+                spawned[0],
+                TransformDesc::from_translation(Vec3::new(-11.95, 0.0, 0.0)),
+            );
+            store.insert(
+                spawned[1],
+                TransformDesc::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            );
+        }
+        let (upload2, changes2) = super::super::extract_render_data_with_changes(
+            engine.world().store().expect("store"),
+        );
+        let stats2 = sync_bvh_with_upload_changes(&mut bvh, &upload2, &changes2);
+        assert_eq!(stats2.mode, CullSyncMode::Incremental);
+        assert_eq!(stats2.updated_in_place, 1);
+        assert_eq!(stats2.reinserted, 1);
+
+        let mut linear2 = upload2.clone();
+        let mut accel2 = upload2;
+        assert_eq!(
+            cull_frame_upload_with_bvh(&mut accel2, &bvh, &vp),
+            cull_frame_upload(&mut linear2, &vp)
+        );
+        assert_eq!(accel2.instance_entities, linear2.instance_entities);
+
+        // Unsynced empty BVH falls back safely to linear culling.
+        let empty_bvh = CullBvh::new();
+        let mut fallback = upload1.clone();
+        let mut expected = upload1;
+        assert_eq!(
+            cull_frame_upload_with_bvh(&mut fallback, &empty_bvh, &vp),
+            cull_frame_upload(&mut expected, &vp)
+        );
     }
 }
