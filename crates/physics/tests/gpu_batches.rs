@@ -1682,3 +1682,96 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
         "device delta {gpu_delta:?} vs solve_body {cpu_delta:?} (err {err})"
     );
 }
+
+/// Drift detector for the duplicated row staging (review M8).
+///
+/// `gpu_avbd_contact_rows_by_body` re-derives the per-body row sequence that
+/// `solve_body` stamps inline. The arithmetic helpers are shared
+/// (`contact_force`, `friction_levers`, `row_c_levers`, `row_live`), but the
+/// *order and gating* are written twice, so a change to `solve_body` can leave
+/// the device path behind.
+///
+/// This walks a set of scenarios that between them hit the branches that can
+/// drift — resting contact, friction, rolling, a separated pair inside the
+/// imminence window, one outside it — and asserts the device delta matches a
+/// full `solve_body` sweep for every body. It does not make divergence
+/// impossible; it makes it fail CI instead of drifting silently.
+#[test]
+fn avbd_staged_rows_track_solve_body_across_scenarios() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_staged_rows_track_solve_body_across_scenarios: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::avbd::AvbdEngine;
+
+    let dt = 1.0 / 60.0;
+
+    /// One scenario: a box on the ground plus `extra` boxes on top.
+    fn build(extra: usize, gap: f32) -> AvbdEngine {
+        let mut e = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        e.add_body(RigidBody::new_box(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(4.0, 0.5, 4.0),
+            0.0,
+        ));
+        for i in 0..=extra {
+            // `gap` > 0 leaves the bottom box floating: exercises the
+            // separated-pair path and its imminence gate.
+            let y = 0.4 + gap + i as f32 * 0.81;
+            e.add_body(RigidBody::new_box(
+                Vec3::new(0.0, y, 0.0),
+                Vec3::splat(0.4),
+                1.0,
+            ));
+        }
+        e
+    }
+
+    let scenarios: [(usize, f32, usize); 4] = [
+        (0, 0.0, 20),   // single resting box
+        (2, 0.0, 30),   // three-box stack, friction + resting
+        (0, 0.002, 12), // separated but imminent
+        (0, 0.30, 8),   // separated and out of the imminence window
+    ];
+
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 4096);
+    for (extra, gap, settle) in scenarios {
+        let mut engine = build(extra, gap);
+        for _ in 0..settle {
+            engine.step(dt);
+        }
+        let before = engine.bodies_for_test();
+        let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
+        let active = engine.gpu_active_bodies();
+
+        let mut device_bodies = before.clone();
+        solver
+            .sweep_body_deltas(&mut device_bodies, &systems, &rows, &active, dt)
+            .expect("device sweep");
+
+        for h in 0..before.len() {
+            if !active[h] {
+                assert_eq!(
+                    device_bodies[h].position.to_array(),
+                    before[h].position.to_array(),
+                    "scenario {extra}/{gap}: inactive body {h} moved"
+                );
+                continue;
+            }
+            let mut cpu = engine.clone();
+            cpu.solve_body_for_test(h);
+            let cpu_delta = cpu
+                .get_body(BodyHandle::from_raw(h as u32))
+                .unwrap()
+                .position
+                - before[h].position;
+            let gpu_delta = device_bodies[h].position - before[h].position;
+            let err = (cpu_delta - gpu_delta).length();
+            let scale = cpu_delta.length().max(1e-6);
+            assert!(
+                err <= 1e-3 * scale + 1e-4,
+                "scenario {extra}/{gap} body {h}: device {gpu_delta:?} vs solve_body {cpu_delta:?} (err {err})"
+            );
+        }
+    }
+}

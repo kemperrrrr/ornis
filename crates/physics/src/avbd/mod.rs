@@ -470,6 +470,11 @@ pub struct AvbdEngine {
     /// CPU fallback, not one per iteration.
     #[cfg(feature = "gpu")]
     gpu_sweep_attached: bool,
+    /// Cached graph colouring for the current contact/joint graph, keyed by
+    /// `(bodies, pairs, joints)` counts. Recomputed when the graph changes;
+    /// reused across the `ITERS` sweeps of one step.
+    #[cfg(feature = "gpu")]
+    gpu_color_cache: Option<((usize, usize, usize), crate::gpu::GpuAvbdColoring)>,
     /// Set by `step_inner` when any iteration of the current step ran on the
     /// CPU because the device path was unavailable; consumed (and reset) by
     /// `step_cpu` so the fallback counter is per completed step.
@@ -893,7 +898,18 @@ impl AvbdEngine {
         if !self.gpu_scene_supported() {
             return false;
         }
-        let coloring = self.gpu_avbd_coloring();
+        // The colouring depends only on the contact/joint graph, which every
+        // iteration of one step shares: compute it once per step instead of
+        // `ITERS` times. Keyed on (body, pair, joint) counts so a scene change
+        // (contact appearing, joint added) recomputes.
+        let graph_key = (self.bodies.len(), self.pairs.len(), self.joints.len());
+        if self.gpu_color_cache.as_ref().map(|(k, _)| *k) != Some(graph_key) {
+            let coloring = self.gpu_avbd_coloring();
+            self.gpu_color_cache = Some((graph_key, coloring));
+        }
+        let Some((_, coloring)) = self.gpu_color_cache.clone() else {
+            return false;
+        };
         let active = self.gpu_active_bodies();
         let colors = coloring.color_count();
         // Nothing awake and no constraint to stamp: the sweep has no work, which
@@ -1310,6 +1326,8 @@ impl AvbdEngine {
             #[cfg(feature = "gpu")]
             gpu_sweep_attached: false,
             #[cfg(feature = "gpu")]
+            gpu_color_cache: None,
+            #[cfg(feature = "gpu")]
             gpu_step_fell_back: false,
             #[cfg(feature = "gpu")]
             gpu_fallback_steps: 0,
@@ -1427,6 +1445,12 @@ impl AvbdEngine {
     /// with imminence gate, contact force projection, `pen`, live levers, side
     /// signs, rolling/torsion pure-angular rows. Still narrower than CPU parity:
     /// joints, geometric stiffness and duals are not emitted yet.
+    ///
+    /// **Keep in sync with `AvbdEngine::solve_body`** (`avbd/assembly.rs`). The
+    /// arithmetic helpers are shared, but the row order and the gating
+    /// conditions are written out again here, so a change to the CPU sweep has
+    /// to be repeated in this function. `avbd_staged_rows_track_solve_body_across_scenarios`
+    /// fails when the two drift.
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_contact_rows_by_body(&self) -> Vec<Vec<crate::gpu::GpuAvbdRow>> {
         let mut per_body = vec![Vec::new(); self.bodies.len()];
@@ -1535,7 +1559,11 @@ impl AvbdEngine {
     ///
     /// Currently emits `Ball` and `Fixed` linear + angular equality rows with
     /// ALPHA regularization, duals, per-axis penalties and ball-socket
-    /// geometric stiffness. Other joint kinds remain CPU-only.
+    /// geometric stiffness. Every other joint kind is declined by
+    /// [`AvbdEngine::gpu_scene_supported`], so the scene keeps the CPU sweep
+    /// rather than losing the constraint.
+    ///
+    /// **Keep in sync with `AvbdEngine::solve_body`** (`avbd/assembly.rs`).
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_joint_rows_by_body(&self) -> Vec<Vec<crate::gpu::GpuAvbdRow>> {
         let mut per_body = vec![Vec::new(); self.bodies.len()];
@@ -1657,6 +1685,11 @@ impl AvbdEngine {
     /// Stage inertial + contact + basic joint rows as rung-3 multi-row systems.
     ///
     /// Returns `(systems, flattened_rows)` matching `WgpuAvbdMultiSolver`.
+    ///
+    /// Row indices ride in the system record as `f32` (`row_start`/
+    /// `row_count`), which the kernel reads back with `as u32`. Integers are
+    /// exact only up to 2^24; past that the index would be silently rounded,
+    /// so the bound is asserted here rather than trusted.
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_multi_systems(
         &self,
@@ -1678,6 +1711,11 @@ impl AvbdEngine {
             system.row_start = start as f32;
             system.row_count = count as f32;
         }
+        assert!(
+            flat_rows.len() < (1 << 24),
+            "row staging has {} rows; indices ride in f32 and are exact only below 2^24",
+            flat_rows.len()
+        );
         (systems, flat_rows)
     }
 

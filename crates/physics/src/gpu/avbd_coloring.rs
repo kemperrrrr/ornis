@@ -35,23 +35,46 @@ impl GpuAvbdColoring {
     /// Color `body_count` bodies so no edge connects equal colors.
     ///
     /// Self-edges are ignored; duplicate edges do not affect the result.
+    ///
+    /// Colours are assigned in body order with the smallest free colour
+    /// (greedy). The neighbour scan considers only bodies that already have a
+    /// colour: an uncoloured body has no colour to conflict with, and treating
+    /// its default `0` as "takes colour 0" charged a chain `0-1-2-3` three
+    /// colours instead of two. Lower colour counts mean fewer dispatches per
+    /// iteration in the colour-ordered sweep, so the adjacency is built once
+    /// instead of scanning every edge per body.
     pub fn color(body_count: usize, edges: &[GpuAvbdEdge]) -> Self {
-        let mut edges = edges.to_vec();
-        edges.sort_unstable();
-        edges.dedup();
-        let mut colors = vec![0usize; body_count];
+        const UNCOLORED: usize = usize::MAX;
+        let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); body_count];
+        for edge in edges {
+            if edge.a == edge.b || edge.a >= body_count || edge.b >= body_count {
+                continue;
+            }
+            adjacency[edge.a].push(edge.b);
+            adjacency[edge.b].push(edge.a);
+        }
+        for neighbours in &mut adjacency {
+            neighbours.sort_unstable();
+            neighbours.dedup();
+        }
+        let mut colors = vec![UNCOLORED; body_count];
+        // One reused scratch buffer: `used[c]` marks a colour taken by an
+        // already-coloured neighbour. Grown on demand, never per body.
+        let mut used: Vec<bool> = Vec::new();
         for body in 0..body_count {
-            let mut used = vec![false; body_count];
-            for edge in edges.iter().filter(|e| e.a == body || e.b == body) {
-                let other = if edge.a == body { edge.b } else { edge.a };
-                if other >= body_count || other == body {
+            for &neighbour in &adjacency[body] {
+                let colour = colors[neighbour];
+                if colour == UNCOLORED {
                     continue;
                 }
-                if let Some(slot) = used.get_mut(colors[other]) {
-                    *slot = true;
+                if used.len() <= colour {
+                    used.resize(colour + 1, false);
                 }
+                used[colour] = true;
             }
-            colors[body] = used.iter().position(|used| !used).unwrap_or(body_count);
+            let free = used.iter().position(|taken| !taken).unwrap_or(used.len());
+            colors[body] = free;
+            used.clear();
         }
         let mut order: Vec<usize> = (0..body_count).collect();
         order.sort_by_key(|&body| (colors[body], body));
@@ -112,5 +135,70 @@ mod tests {
     #[test]
     fn reverse_endpoint_order_is_same_edge() {
         assert_eq!(GpuAvbdEdge::new(2, 1), GpuAvbdEdge::new(1, 2));
+    }
+
+    /// A chain is 2-colourable; the greedy pass must not spend a third colour
+    /// on it. Fewer colours means fewer dispatches per sweep, and the sweep is
+    /// one round trip per colour.
+    #[test]
+    fn chain_uses_two_colors() {
+        for n in [2usize, 4, 10, 40] {
+            let edges: Vec<_> = (0..n - 1).map(|i| GpuAvbdEdge::new(i, i + 1)).collect();
+            let c = GpuAvbdColoring::color(n, &edges);
+            assert_eq!(
+                c.color_count(),
+                2,
+                "chain of {n} used {} colors",
+                c.color_count()
+            );
+            for e in &edges {
+                assert_ne!(c.colors()[e.a], c.colors()[e.b], "chain {n} edge {e:?}");
+            }
+        }
+    }
+
+    /// A grid is bipartite, so two colours suffice.
+    #[test]
+    fn grid_uses_two_colors() {
+        let side = 4usize;
+        let n = side * side;
+        let mut edges = Vec::new();
+        for row in 0..side {
+            for col in 0..side {
+                let i = row * side + col;
+                if col + 1 < side {
+                    edges.push(GpuAvbdEdge::new(i, i + 1));
+                }
+                if row + 1 < side {
+                    edges.push(GpuAvbdEdge::new(i, i + side));
+                }
+            }
+        }
+        let c = GpuAvbdColoring::color(n, &edges);
+        assert_eq!(c.color_count(), 2, "grid used {} colors", c.color_count());
+        for e in &edges {
+            assert_ne!(c.colors()[e.a], c.colors()[e.b]);
+        }
+    }
+
+    /// A triangle needs three colours; the count must not exceed the
+    /// chromatic number.
+    #[test]
+    fn triangle_uses_three_colors() {
+        let edges = [
+            GpuAvbdEdge::new(0, 1),
+            GpuAvbdEdge::new(1, 2),
+            GpuAvbdEdge::new(0, 2),
+        ];
+        let c = GpuAvbdColoring::color(3, &edges);
+        assert_eq!(c.color_count(), 3);
+    }
+
+    /// Out-of-range endpoints must not panic or corrupt the colouring.
+    #[test]
+    fn out_of_range_endpoints_are_ignored() {
+        let edges = [GpuAvbdEdge::new(0, 99), GpuAvbdEdge::new(5, 5)];
+        let c = GpuAvbdColoring::color(3, &edges);
+        assert_eq!(c.color_count(), 1);
     }
 }

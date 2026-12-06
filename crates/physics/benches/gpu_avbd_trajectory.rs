@@ -116,9 +116,14 @@ mod work {
         t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64
     }
 
-    /// CPU reference: the whole step, which is what the engine runs.
-    fn measure_cpu(stacks: usize, per_stack: usize) -> f64 {
+    /// CPU reference: the whole step, on the **same settled scene** the device
+    /// side stages. Measuring a falling scene against a settled one compares a
+    /// transient with a steady state.
+    fn measure_cpu(stacks: usize, per_stack: usize, settle: usize) -> f64 {
         let mut cpu = build(stacks, per_stack);
+        for _ in 0..settle {
+            cpu.step(DT);
+        }
         timed(|| cpu.step(DT))
     }
 
@@ -131,12 +136,18 @@ mod work {
         let (systems, all_rows) = cpu.gpu_avbd_multi_systems(DT);
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let count = systems.len() as u32;
-        solver.upload(&systems, &all_rows);
+        // Staging is part of what a real iteration pays, so it is inside the
+        // timed region (the solver's own `sweep_body_deltas` does the same).
         let sweep_ms = timed(|| {
+            solver.upload(&systems, &all_rows);
             solver.solve(count, DT);
             let _ = solver.try_download().expect("download must map");
         });
+        // Batch: the same staged state, `ITERS` dispatches in one submission.
+        // This bounds submission cost only — it does not re-stage rows or write
+        // poses, so it is NOT the cost of an iteration loop.
         let batch_ms = timed(|| {
+            solver.upload(&systems, &all_rows);
             solver.solve_iterations(count, DT, ITERS);
             let _ = solver.try_download().expect("download must map");
         });
@@ -175,7 +186,7 @@ mod work {
         };
 
         let n_bodies = 1 + stacks * per_stack;
-        let cpu_ms = measure_cpu(stacks, per_stack);
+        let cpu_ms = measure_cpu(stacks, per_stack, SETTLE_STEPS);
 
         // Stage from a *settled* engine: a fresh one has no contacts yet, so
         // it would stage zero rows and the sweep would measure nothing.
@@ -211,7 +222,7 @@ mod work {
         );
     }
 
-    /// Print the measured shapes side by side.
+    /// Print the measured shapes, each labelled with what it actually measures.
     #[allow(clippy::too_many_arguments)]
     fn report(
         stacks: usize,
@@ -226,14 +237,24 @@ mod work {
     ) {
         println!("scene: {stacks}x{per_stack} boxes, {n_bodies} bodies, {STEPS} steps");
         println!("rows staged: {rows}");
-        println!("CPU AVBD step: {cpu_ms:.3} ms/step");
-        println!("GPU CSR sweep (dispatch+readback): {sweep_ms:.3} ms/sweep");
         println!(
-            "GPU {ITERS}-iteration batch (1 submit/iter-set): {batch_ms:.3} ms, {:.3} ms/sweep",
+            "workgroups: {} of {MIN_CAP} threads — below ~{} bodies this measures \
+             fixed submit latency, not scaling",
+            n_bodies.div_ceil(MIN_CAP),
+            MIN_CAP * 32
+        );
+        println!("CPU AVBD step (settled scene): {cpu_ms:.3} ms/step");
+        println!("  device single sweep (upload+dispatch+readback): {sweep_ms:.3} ms");
+        println!(
+            "  device {ITERS}-iteration batch, one submit: {batch_ms:.3} ms \
+             ({:.3} ms/sweep — submission cost only, no re-staging, no pose write)",
             batch_ms / f64::from(ITERS)
         );
-        println!("ratio (gpu/cpu): {:.2}x", sweep_ms / cpu_ms.max(1e-9));
-        println!("GPU engine step (attached solver): {engine_ms:.3} ms/step");
+        println!(
+            "comparable ratio (device engine step / CPU step): {:.2}x",
+            engine_ms / cpu_ms.max(1e-9)
+        );
+        println!("device engine step (attached solver): {engine_ms:.3} ms/step");
         println!("fallbacks: {fallbacks} of {STEPS}");
     }
 }
