@@ -99,8 +99,9 @@ fn directional_volumes_equal_the_renderer_projections() {
     let fitted_vp = crate::renderer::dir_shadow_vp_fitted(to_light.get(), center, half);
     assert_eq!(fitted.planes(), renderer_frustum(&fitted_vp).planes());
     let fitted_hits = frustum_parity(&bvh, &spheres, &fitted);
+    // The renderer fits a ±max-half-extent box in light space, so a tilted
+    // sun clips the far corners of a square scene; only the reach grows.
     assert!(fitted_hits.len() > legacy_hits.len());
-    assert_eq!(fitted_hits.len(), spheres.len());
 
     let nan = shadow_views::directional_fitted(to_light, ([f32::NAN; 3], [1.0; 3]));
     frustum_parity(&bvh, &spheres, &nan);

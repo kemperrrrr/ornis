@@ -16,9 +16,7 @@ use ornis_core::{ComponentChanges, Entity};
 
 use super::{CullStats, FrameUpload, cull_frame_upload, instance_sphere};
 use crate::camera::Frustum;
-use crate::cull_bvh::{
-    CullBvh, CullScratch, CullSyncStats, sync_dense_with, sync_dirty_with, synced_with,
-};
+use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats};
 
 /// Bounding sphere of instance `slot` in `upload`.
 fn slot_sphere(upload: &FrameUpload, slot: usize) -> (Vec3, f32) {
@@ -28,7 +26,7 @@ fn slot_sphere(upload: &FrameUpload, slot: usize) -> (Vec3, f32) {
 /// Synchronizes `bvh` with every instance sphere of `upload` (dense path:
 /// bulk rebuild on cold start or 2× growth, otherwise per-slot updates).
 pub fn sync_bvh_with_upload(bvh: &mut CullBvh, upload: &FrameUpload) -> CullSyncStats {
-    sync_dense_with(bvh, upload.instances.len(), |slot| slot_sphere(upload, slot))
+    bvh.sync_dense_with(upload.instances.len(), |slot| slot_sphere(upload, slot))
 }
 
 /// Slots of the changed entities, or `None` when an id is missing from
@@ -57,7 +55,6 @@ fn dirty_path_allowed(bvh: &CullBvh, upload: &FrameUpload, changes: &ComponentCh
 /// entity, a spawn, or an exhaustive change log goes through the dense
 /// path, which also covers reordered uploads. `bvh` must have been synced
 /// with the previous frame of the same extraction sequence.
-// qual:api — host ECS-change BVH sync entry; in-tree callers are tests.
 pub fn sync_bvh_with_upload_changes(
     bvh: &mut CullBvh,
     upload: &FrameUpload,
@@ -70,24 +67,30 @@ pub fn sync_bvh_with_upload_changes(
     };
     let len = upload.instances.len();
     match dirty.filter(|_| dirty_path_allowed(bvh, upload, changes)) {
-        Some(slots) => sync_dirty_with(bvh, len, &slots, |slot| slot_sphere(upload, slot)),
+        Some(slots) => bvh.sync_dirty_with(len, &slots, |slot| slot_sphere(upload, slot)),
         None => sync_bvh_with_upload(bvh, upload),
     }
 }
 
 /// Whether `bvh` is still the tree synced at `epoch` for `upload`.
 fn synced_with_upload(bvh: &CullBvh, epoch: u64, upload: &FrameUpload) -> bool {
-    synced_with(bvh, epoch, upload.instances.len(), |slot| slot_sphere(upload, slot))
+    bvh.synced_with(epoch, upload.instances.len(), |slot| {
+        slot_sphere(upload, slot)
+    })
 }
 
-/// Keeps the instances at the ascending `visible` slots, then filters the
-/// custom lane linearly against `frustum`.
+/// Filters the custom lane linearly against `frustum`, then keeps the
+/// instances at the ascending `visible` slots.
 fn compact_upload(upload: &mut FrameUpload, frustum: &Frustum, visible: &[u32]) -> CullStats {
     debug_assert!(
         visible.windows(2).all(|pair| pair[0] < pair[1]),
         "visible slots must ascend"
     );
     let before = upload.instances.len() + upload.custom_meshes.len();
+    upload.custom_meshes.retain(|entry| {
+        let (center, radius) = instance_sphere(&entry.instance);
+        frustum.sphere_visible(center, radius)
+    });
     let entities_aligned = upload.instance_entities.len() == upload.instances.len();
     for (write_idx, &slot) in visible.iter().enumerate() {
         upload.instances[write_idx] = upload.instances[slot as usize];
@@ -100,11 +103,7 @@ fn compact_upload(upload: &mut FrameUpload, frustum: &Frustum, visible: &[u32]) 
     }
     let kept_entities = if entities_aligned { visible.len() } else { 0 };
     upload.instance_entities.truncate(kept_entities);
-    upload.custom_meshes.retain(|entry| {
-        let (center, radius) = instance_sphere(&entry.instance);
-        frustum.sphere_visible(center, radius)
-    });
-    let kept = upload.instances.len() + upload.custom_meshes.len();
+    let kept = visible.len() + upload.custom_meshes.len();
     CullStats {
         kept,
         culled: before - kept,
@@ -115,7 +114,6 @@ fn compact_upload(upload: &mut FrameUpload, frustum: &Frustum, visible: &[u32]) 
 /// [`cull_frame_upload`]. `synced` is the token returned by the sync of
 /// this frame; a stale token or a length mismatch falls back to the
 /// linear cull. Allocates per call; [`BvhFrameCuller`] reuses its buffers.
-// qual:api — one-shot host entry; frame hosts wire it in the #239 follow-up.
 pub fn cull_frame_upload_with_bvh(
     upload: &mut FrameUpload,
     bvh: &CullBvh,
@@ -160,14 +158,12 @@ impl BvhFrameCuller {
 
     /// The synced tree, for shadow-caster and probe queries.
     #[must_use]
-    // qual:api — #239 host accessor; frame hosts wire it in the follow-up.
     pub const fn bvh(&self) -> &CullBvh {
         &self.bvh
     }
 
     /// Syncs with `upload`, through the dirty-slot path when `changes` is
     /// given (see [`sync_bvh_with_upload_changes`]).
-    // qual:api — #239 host entry; frame hosts wire it in the follow-up.
     pub fn sync(
         &mut self,
         upload: &FrameUpload,

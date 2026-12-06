@@ -114,14 +114,28 @@ jobs:
         shell: bash
         run: |
           rq="$PWD/third_party/rustqual/target/release/rustqual"
+          git fetch --no-tags origin master
+          base_sha=$(git rev-parse origin/master)
+          echo "head $(git rev-parse HEAD) base $base_sha" > shas.txt
           "$rq" --findings --no-fail . > head.txt 2>/dev/null || true
-          git worktree add ../base "${{ github.event.pull_request.base.sha }}"
+          "$rq" --no-fail --save-baseline "$PWD/head-summary.json" . > /dev/null 2>&1 || true
+          git worktree add ../base "$base_sha"
           (cd ../base && "$rq" --findings --no-fail . > "$GITHUB_WORKSPACE/base.txt" 2>/dev/null || true)
+          (cd ../base && "$rq" --no-fail --save-baseline "$GITHUB_WORKSPACE/base-summary.json" . > /dev/null 2>&1 || true)
+          python3 - <<'PY' > summary.txt
+          import json
+          h = json.load(open("head-summary.json"))
+          b = json.load(open("base-summary.json"))
+          for k in sorted(h):
+              if isinstance(h[k], (int, float)) and h[k] != b.get(k):
+                  print(f"{k}: base {b.get(k)} -> head {h[k]}")
+          PY
           norm() { grep -E '^  ' "$1" | sed -E 's/:[0-9]+//g' | sort; }
           norm head.txt > head.norm
           norm base.txt > base.norm
           comm -13 base.norm head.norm > new.txt
           comm -23 base.norm head.norm > gone.txt
+          grep -HE "renderer/lights.rs|cull_bvh_bench|UNSAFE" head.txt base.txt > raw.txt || true
           wc -l head.txt base.txt new.txt gone.txt
 
       - name: Comment
@@ -131,10 +145,19 @@ jobs:
         run: |
           {
             echo "### rustqual head-vs-base findings (${{ github.sha }})"
+            cat shas.txt
             echo "head $(grep -c '^  ' head.txt) / base $(grep -c '^  ' base.txt)"
+            echo '#### summary deltas (head vs origin/master)'
+            echo '```'
+            cat summary.txt
+            echo '```'
             echo '#### new on head'
             echo '```'
             head -c 40000 new.txt
+            echo '```'
+            echo '#### raw lights / bench / UNSAFE rows'
+            echo '```'
+            head -c 15000 raw.txt
             echo '```'
             echo '#### gone on head'
             echo '```'

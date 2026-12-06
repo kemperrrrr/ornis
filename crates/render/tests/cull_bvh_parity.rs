@@ -13,8 +13,7 @@ use ornis_render::camera::Frustum;
 use ornis_render::extraction::{FrameUpload, cull_frame_upload_with_bvh, sync_bvh_with_upload};
 use ornis_render::{
     CullBvh, CullScratch, InstanceData, LightShadowViews, MaterialIdx, OpenPBRMaterial, Renderer3D,
-    ShadowRig, VisibilityVolume, create_sphere, probe_views, shadow_views,
-    sync_bvh_with_instances,
+    ShadowRig, VisibilityVolume, create_sphere, probe_views, shadow_views, sync_bvh_with_instances,
 };
 use proptest::prelude::*;
 
@@ -63,10 +62,10 @@ fn render_instances(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     instances: &[InstanceData],
-    view_proj: &Mat4,
-    eye: [f32; 3],
+    camera: (&Mat4, [f32; 3]),
     lights: &[LightDesc],
 ) -> Vec<u8> {
+    let (view_proj, eye) = camera;
     let renderer = Renderer3D::new(device, &frame_spec().surface_config(), 1);
     let mesh = create_sphere(device, 1.0, 24, 16);
     let mut gray = OpenPBRMaterial::dielectric();
@@ -349,8 +348,7 @@ fn bvh_camera_culling_renders_bit_identical_pixels() {
         &device,
         &queue,
         &cam_upload.instances,
-        &view_proj,
-        eye,
+        (&view_proj, eye),
         &unshadowed,
     );
     let mut cam_bvh = CullBvh::new();
@@ -362,8 +360,7 @@ fn bvh_camera_culling_renders_bit_identical_pixels() {
         &device,
         &queue,
         &cam_upload.instances,
-        &view_proj,
-        eye,
+        (&view_proj, eye),
         &unshadowed,
     );
     assert_eq!(bvh_cam_pixels, unculled_cam_pixels);
@@ -391,14 +388,18 @@ fn bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
         all_instances.push(make_instance(Vec3::new(x, 0.0, 30.0), 0.9));
     }
 
-    let full_shadowed_pixels =
-        render_instances(&device, &queue, &all_instances, &view_proj, eye, &shadowed);
+    let full_shadowed_pixels = render_instances(
+        &device,
+        &queue,
+        &all_instances,
+        (&view_proj, eye),
+        &shadowed,
+    );
     let full_unshadowed_pixels = render_instances(
         &device,
         &queue,
         &all_instances,
-        &view_proj,
-        eye,
+        (&view_proj, eye),
         &unshadowed,
     );
     assert!(
@@ -437,8 +438,13 @@ fn bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
         .iter()
         .map(|&slot| all_instances[slot as usize])
         .collect();
-    let bvh_shadowed_pixels =
-        render_instances(&device, &queue, &kept_instances, &view_proj, eye, &shadowed);
+    let bvh_shadowed_pixels = render_instances(
+        &device,
+        &queue,
+        &kept_instances,
+        (&view_proj, eye),
+        &shadowed,
+    );
     assert_eq!(
         bvh_shadowed_pixels, full_shadowed_pixels,
         "shared BVH camera+shadow culling must be pixel-identical to unculled rendering"

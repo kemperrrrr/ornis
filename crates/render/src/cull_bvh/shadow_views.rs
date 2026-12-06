@@ -124,9 +124,7 @@ fn light_views(light: &LightDesc, rig: &ShadowRig) -> LightShadowViews {
             ..
         } => LightShadowViews::Spot(spot(position, direction, outer_angle, range)),
         LightDesc::Point {
-            position,
-            range,
-            ..
+            position, range, ..
         } => LightShadowViews::Point {
             range: point_range(position, range),
             faces: Box::new(point_all_faces(position, range)),

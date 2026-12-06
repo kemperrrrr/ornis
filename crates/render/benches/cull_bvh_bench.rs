@@ -72,7 +72,6 @@ const PERCENT: usize = 100;
 struct Rng(u64);
 
 impl Rng {
-    // qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
     /// Next value in `[0, 1)`.
     fn unit(&mut self) -> f32 {
         self.0 ^= self.0 >> XORSHIFT.0;
@@ -82,7 +81,6 @@ impl Rng {
         word as f32 / (1_u64 << (u64::BITS - UNIT_SHIFT)) as f32
     }
 
-    // qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
     /// Point uniformly inside the cloud cube.
     fn point(&mut self) -> Vec3 {
         let unit = Vec3::new(self.unit(), self.unit(), self.unit());
@@ -90,7 +88,6 @@ impl Rng {
     }
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Instance whose [`instance_sphere`] is `(center, radius)`.
 fn instance(center: Vec3, radius: f32) -> InstanceData {
     let scale = Vec3::ONE * radius;
@@ -101,7 +98,6 @@ fn instance(center: Vec3, radius: f32) -> InstanceData {
     }
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// `count` instances scattered through the cloud.
 fn cloud(count: usize, rng: &mut Rng) -> Vec<InstanceData> {
     (0..count)
@@ -112,7 +108,6 @@ fn cloud(count: usize, rng: &mut Rng) -> Vec<InstanceData> {
         .collect()
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Camera view-projection looking at the cloud centre with `fov` radians.
 fn camera(fov: f32) -> Mat4 {
     let eye = Vec3::new(0.0, 0.0, CLOUD_HALF * EYE_DISTANCE_HALVES);
@@ -122,7 +117,6 @@ fn camera(fov: f32) -> Mat4 {
     proj * view
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Smallest field of view whose frustum keeps at least `percent` % of
 /// `instances` (bisection over [`FOV_RANGE`]).
 fn camera_for_share(instances: &[InstanceData], percent: usize) -> Mat4 {
@@ -139,19 +133,16 @@ fn camera_for_share(instances: &[InstanceData], percent: usize) -> Mat4 {
     camera(hi)
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Bounding spheres of `instances`.
 fn spheres_of(instances: &[InstanceData]) -> Vec<(Vec3, f32)> {
     instances.iter().map(instance_sphere).collect()
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Every [`MOVER_STRIDE`]th slot.
 fn movers(count: usize) -> Vec<u32> {
     (0..count as u32).step_by(MOVER_STRIDE).collect()
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Copy of `spheres` with each `dirty` center replaced by `place(center)`.
 fn moved(
     spheres: &[(Vec3, f32)],
@@ -176,7 +167,6 @@ struct Cell<'a> {
     view_proj: Mat4,
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Linear and BVH single-query cells.
 fn bench_queries(group: &mut BenchmarkGroup<'_, WallTime>, cell: &Cell<'_>, bvh: &CullBvh) {
     let mut scratch = CullScratch::new();
@@ -193,7 +183,6 @@ fn bench_queries(group: &mut BenchmarkGroup<'_, WallTime>, cell: &Cell<'_>, bvh:
     });
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Dirty-sync-plus-query frame alternating between two sphere sets.
 fn bench_dirty_frame(
     group: &mut BenchmarkGroup<'_, WallTime>,
@@ -216,7 +205,6 @@ fn bench_dirty_frame(
     });
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Dense-sync-plus-query frame alternating between two instance sets.
 fn bench_dense_frame(group: &mut BenchmarkGroup<'_, WallTime>, cell: &Cell<'_>) {
     let dirty = movers(cell.instances.len());
@@ -239,7 +227,6 @@ fn bench_dense_frame(group: &mut BenchmarkGroup<'_, WallTime>, cell: &Cell<'_>) 
     });
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// All cells for one size and visible share.
 fn bench_cell(group: &mut BenchmarkGroup<'_, WallTime>, cell: &Cell<'_>, rng: &mut Rng) {
     let spheres = spheres_of(cell.instances);
@@ -266,7 +253,6 @@ fn bench_cell(group: &mut BenchmarkGroup<'_, WallTime>, cell: &Cell<'_>, rng: &m
     bench_dense_frame(group, cell);
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Cold build and six-face point-shadow cells for one size.
 fn bench_size_extras(group: &mut BenchmarkGroup<'_, WallTime>, instances: &[InstanceData]) {
     let size = instances.len();
@@ -292,7 +278,6 @@ fn bench_size_extras(group: &mut BenchmarkGroup<'_, WallTime>, instances: &[Inst
     });
 }
 
-// qual:allow(test_quality, untested) reason: "criterion helper runs only under cargo bench"
 /// Registers every cell for one scene size.
 fn bench_size(group: &mut BenchmarkGroup<'_, WallTime>, size: usize, rng: &mut Rng) {
     let instances = cloud(size, rng);
@@ -312,12 +297,15 @@ fn bench_size(group: &mut BenchmarkGroup<'_, WallTime>, size: usize, rng: &mut R
 fn bench_cull_bvh(c: &mut Criterion) {
     let mut rng = Rng(SEED);
     let mut group = c.benchmark_group("cull_bvh");
-    group.sample_size(SAMPLES);
     for size in SIZES {
         bench_size(&mut group, size, &mut rng);
     }
     group.finish();
 }
 
-criterion_group!(benches, bench_cull_bvh);
+criterion_group! {
+    name = benches;
+    config = Criterion::default().sample_size(SAMPLES);
+    targets = bench_cull_bvh
+}
 criterion_main!(benches);

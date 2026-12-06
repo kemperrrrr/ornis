@@ -51,11 +51,12 @@ use glam::Vec3;
 use crate::camera::Frustum;
 
 use arena::BvhArena;
+use bounds::same_sphere_bits;
+use query::TreeView;
 use slots::SlotTable;
 
 pub use bounds::CullAabb;
 pub use query::CullScratch;
-pub(crate) use sync::{matches_with, sync_dense_with, sync_dirty_with, synced_with};
 pub use views::{CsmFrame, LightShadowViews, ShadowRig, VisibilityVolume};
 
 /// Outcome of updating a single slot inside [`CullBvh`].
@@ -196,7 +197,6 @@ impl CullBvh {
 
     /// Builds a balanced [`CullBvh`] in `O(N log N)` from `spheres` (`0..N`).
     #[must_use]
-    // qual:api — #239 constructor for hosts and benches; in-tree callers are tests.
     pub fn from_spheres(spheres: &[(Vec3, f32)]) -> Self {
         let mut bvh = Self::new();
         bvh.rebuild(spheres);
@@ -208,7 +208,7 @@ impl CullBvh {
         self.arena.clear();
         self.slots.clear();
         self.churn = 0;
-        sync::bump_epoch(self);
+        self.bump_epoch();
     }
 
     /// Number of active slots (indexed plus unindexed).
@@ -231,16 +231,29 @@ impl CullBvh {
         self.epoch
     }
 
+    /// Advances the mutation epoch (see [`Self::epoch`]).
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Borrowed tree and slot table for the query walkers.
+    fn tree(&self) -> TreeView<'_> {
+        TreeView {
+            arena: &self.arena,
+            slots: &self.slots,
+        }
+    }
+
     /// Replaces every slot with `spheres` (`0..N`) and rebuilds in `O(N log N)`.
     pub fn rebuild(&mut self, spheres: &[(Vec3, f32)]) {
-        sync::bump_epoch(self);
+        self.bump_epoch();
         sync::rebuild_from(self, spheres.len(), |slot| spheres[slot]);
     }
 
     /// Inserts or updates `slot` with `(center, radius)`, using an `O(1)`
     /// in-place fast path whenever the sphere stays inside its fat AABB.
     pub fn upsert(&mut self, slot: u32, center: Vec3, radius: f32) -> CullUpdateOutcome {
-        sync::bump_epoch(self);
+        self.bump_epoch();
         let outcome = sync::upsert(self, slot, center, radius);
         sync::rebalance_if_degraded(self);
         outcome
@@ -248,7 +261,7 @@ impl CullBvh {
 
     /// Removes `slot` if active, returning `true` when an entry was present.
     pub fn remove(&mut self, slot: u32) -> bool {
-        sync::bump_epoch(self);
+        self.bump_epoch();
         let removed = sync::remove(self, slot);
         sync::rebalance_if_degraded(self);
         removed
@@ -256,8 +269,9 @@ impl CullBvh {
 
     /// Synchronizes with a dense `0..spheres.len()` slice: bulk rebuild on
     /// cold start or 2× growth, otherwise per-slot fat-AABB updates.
+    // qual:api — #239 dense-slice sync for hosts; in-tree callers are tests and the bench.
     pub fn sync_spheres(&mut self, spheres: &[(Vec3, f32)]) -> CullSyncStats {
-        sync_dense_with(self, spheres.len(), |slot| spheres[slot])
+        self.sync_dense_with(spheres.len(), |slot| spheres[slot])
     }
 
     /// Synchronizes in `O(|dirty_slots| log N)` when only `dirty_slots`
@@ -269,7 +283,29 @@ impl CullBvh {
         spheres: &[(Vec3, f32)],
         dirty_slots: &[u32],
     ) -> CullSyncStats {
-        sync_dirty_with(self, spheres.len(), dirty_slots, |slot| spheres[slot])
+        self.sync_dirty_with(spheres.len(), dirty_slots, |slot| spheres[slot])
+    }
+
+    /// [`Self::sync_spheres`] reading slot `i` through `sphere_at(i)`, so
+    /// frame hosts sync straight from their instance arrays.
+    pub(crate) fn sync_dense_with(
+        &mut self,
+        len: usize,
+        sphere_at: impl Fn(usize) -> (Vec3, f32),
+    ) -> CullSyncStats {
+        self.bump_epoch();
+        sync::dense(self, len, sphere_at)
+    }
+
+    /// [`Self::sync_spheres_changed`] reading slot `i` through `sphere_at(i)`.
+    pub(crate) fn sync_dirty_with(
+        &mut self,
+        len: usize,
+        dirty_slots: &[u32],
+        sphere_at: impl Fn(usize) -> (Vec3, f32),
+    ) -> CullSyncStats {
+        self.bump_epoch();
+        sync::dirty(self, len, dirty_slots, sphere_at)
     }
 
     /// Writes the ascending slots visible inside `frustum` into `out`,
@@ -280,7 +316,7 @@ impl CullBvh {
         scratch: &mut CullScratch,
         out: &mut Vec<u32>,
     ) {
-        query::frustum_into(self, frustum, scratch, out);
+        query::frustum_into(self.tree(), frustum, scratch, out);
     }
 
     /// Writes the ascending slots overlapping `volume` into `out`.
@@ -290,7 +326,7 @@ impl CullBvh {
         scratch: &mut CullScratch,
         out: &mut Vec<u32>,
     ) {
-        query::volume_into(self, volume, scratch, out);
+        query::volume_into(self.tree(), volume, scratch, out);
     }
 
     /// Evaluates several frustums (CSM cascades, point-shadow or probe cube
@@ -302,7 +338,7 @@ impl CullBvh {
         scratch: &mut CullScratch,
         outs: &mut Vec<Vec<u32>>,
     ) {
-        query::frustums_into(self, frustums, scratch, outs);
+        query::frustums_into(self.tree(), frustums, scratch, outs);
     }
 
     /// Allocating convenience form of [`Self::query_frustum_into`].
@@ -327,7 +363,37 @@ impl CullBvh {
     #[must_use]
     // qual:api — #239 sync-contract check for hosts; in-tree callers are tests.
     pub fn matches_spheres(&self, spheres: &[(Vec3, f32)]) -> bool {
-        matches_with(self, spheres.len(), |slot| spheres[slot])
+        self.matches_with(spheres.len(), |slot| spheres[slot])
+    }
+
+    /// Whether the active slots are exactly `sphere_at(0..len)` bit-for-bit:
+    /// every slot below `len` is active with identical sphere bits and
+    /// nothing else is active. `O(N)`.
+    pub(crate) fn matches_with(
+        &self,
+        len: usize,
+        sphere_at: impl Fn(usize) -> (Vec3, f32),
+    ) -> bool {
+        let sized = self.slots.states.len() == len && self.active_len() == len;
+        sized && (0..len).all(|slot| same_sphere_bits(self.slots.spheres[slot], sphere_at(slot)))
+    }
+
+    /// Whether the sync token `epoch` still describes this tree for a scene
+    /// of `len` slots: no mutation since that sync and the same slot count.
+    /// Debug builds also verify the contents bit-for-bit against `sphere_at`.
+    pub(crate) fn synced_with(
+        &self,
+        epoch: u64,
+        len: usize,
+        sphere_at: impl Fn(usize) -> (Vec3, f32),
+    ) -> bool {
+        let fresh =
+            self.epoch == epoch && self.slots.states.len() == len && self.active_len() == len;
+        debug_assert!(
+            !fresh || self.matches_with(len, sphere_at),
+            "fresh sync token, but the spheres differ from the synced input; sync again"
+        );
+        fresh
     }
 
     /// Checks tree links, box containment, slot/leaf cross-references, and

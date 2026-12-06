@@ -24,11 +24,6 @@ pub(super) const BULK_REBUILD_MIN_LEN: usize = 64;
 /// Minimum baseline slot count used when detecting 2× scene-load growth.
 const GROWTH_BASELINE_MIN: usize = 16;
 
-/// Advances the mutation epoch (see [`super::CullBvh::epoch`]).
-pub(super) fn bump_epoch(bvh: &mut CullBvh) {
-    bvh.epoch = bvh.epoch.wrapping_add(1);
-}
-
 /// Indexes `slot` (currently vacant) under `fat`, or lists it unindexed.
 fn place(bvh: &mut CullBvh, slot: u32, fat: Option<CullAabb>) {
     let Some(fat) = fat else {
@@ -186,12 +181,11 @@ fn bulk_sync(
 }
 
 /// Dense synchronization with `sphere_at(0..len)` (see [`CullBvh::sync_spheres`]).
-pub(crate) fn sync_dense_with(
+pub(super) fn dense(
     bvh: &mut CullBvh,
     len: usize,
     sphere_at: impl Fn(usize) -> (Vec3, f32),
 ) -> CullSyncStats {
-    bump_epoch(bvh);
     let growth = len >= bvh.slots.states.len().max(GROWTH_BASELINE_MIN) * 2;
     if bvh.is_empty() || len == 0 || growth {
         return bulk_sync(bvh, len, sphere_at);
@@ -206,13 +200,12 @@ pub(crate) fn sync_dense_with(
 }
 
 /// Dirty-slot synchronization (see [`CullBvh::sync_spheres_changed`]).
-pub(crate) fn sync_dirty_with(
+pub(super) fn dirty(
     bvh: &mut CullBvh,
     len: usize,
     dirty_slots: &[u32],
     sphere_at: impl Fn(usize) -> (Vec3, f32),
 ) -> CullSyncStats {
-    bump_epoch(bvh);
     let high_dirty = dirty_slots.len() * 2 > len && len >= BULK_REBUILD_MIN_LEN;
     if bvh.is_empty() || len == 0 || high_dirty {
         return bulk_sync(bvh, len, sphere_at);
@@ -235,33 +228,4 @@ pub(crate) fn sync_dirty_with(
     stats.skipped = overlap - examined.min(overlap);
     stats.rebalanced = rebalance_if_degraded(bvh);
     stats
-}
-
-/// Whether `bvh` holds exactly `sphere_at(0..len)` bit-for-bit: every slot
-/// below `len` is active with identical sphere bits and nothing else is
-/// active. `O(N)`.
-pub(crate) fn matches_with(
-    bvh: &CullBvh,
-    len: usize,
-    sphere_at: impl Fn(usize) -> (Vec3, f32),
-) -> bool {
-    let sized = bvh.slots.states.len() == len && bvh.active_len() == len;
-    sized && (0..len).all(|slot| same_sphere_bits(bvh.slots.spheres[slot], sphere_at(slot)))
-}
-
-/// Whether the sync token `epoch` still describes `bvh` for a scene of `len`
-/// slots: no mutation since that sync and the same slot count. Debug builds
-/// also verify the contents bit-for-bit against `sphere_at`.
-pub(crate) fn synced_with(
-    bvh: &CullBvh,
-    epoch: u64,
-    len: usize,
-    sphere_at: impl Fn(usize) -> (Vec3, f32),
-) -> bool {
-    let fresh = bvh.epoch == epoch && bvh.slots.states.len() == len && bvh.active_len() == len;
-    debug_assert!(
-        !fresh || matches_with(bvh, len, sphere_at),
-        "sync token is fresh but the spheres differ from the synced input; resync after mutating it"
-    );
-    fresh
 }

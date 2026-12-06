@@ -45,7 +45,7 @@ use glam::Vec4;
 
 use crate::antialias::MotionValidity;
 use crate::camera::Frustum;
-use crate::cull_bvh::{CullBvh, CullSyncStats, sync_dense_with, synced_with};
+use crate::cull_bvh::{CullBvh, CullSyncStats};
 use crate::extraction::instance_sphere;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
@@ -180,7 +180,7 @@ pub fn indirect_args_for_visible(index_count: u32, visible: &[u32]) -> DrawIndex
 /// Synchronizes `bvh` with the bounding spheres ([`instance_sphere`]) of
 /// `instances` through [`CullBvh::sync_spheres`]'s dense path.
 pub fn sync_bvh_with_instances(bvh: &mut CullBvh, instances: &[InstanceData]) -> CullSyncStats {
-    sync_dense_with(bvh, instances.len(), |slot| instance_sphere(&instances[slot]))
+    bvh.sync_dense_with(instances.len(), |slot| instance_sphere(&instances[slot]))
 }
 
 /// BVH-accelerated counterpart to [`compact_visible_indices`]: the same
@@ -197,7 +197,7 @@ pub fn compact_visible_indices_with_bvh(
     view_proj: &Mat4,
 ) -> Vec<u32> {
     let len = instances.len();
-    if !synced_with(bvh, synced.epoch, len, |slot| instance_sphere(&instances[slot])) {
+    if !bvh.synced_with(synced.epoch, len, |slot| instance_sphere(&instances[slot])) {
         return compact_visible_indices(instances, view_proj);
     }
     bvh.query_frustum(&Frustum::from_view_proj(view_proj))

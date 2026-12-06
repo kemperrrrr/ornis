@@ -276,11 +276,10 @@ fn churn_policy_rebuilds_after_about_n_reinsertions_on_every_path() {
 
     // Single-slot upserts share the budget: 39 edits × 2 = 78 so far, and
     // the 42nd reinsertion crosses 160 and leaves a freshly balanced tree.
-    for round in 0..42_usize {
-        let x = if round % 2 == 0 { -300.0 } else { 300.0 };
-        spheres[round].0.x = x;
+    for (round, sphere) in spheres.iter_mut().enumerate().take(42) {
+        sphere.0.x = if round % 2 == 0 { -300.0 } else { 300.0 };
         assert_eq!(
-            bvh.upsert(round as u32, spheres[round].0, 0.9),
+            bvh.upsert(round as u32, sphere.0, 0.9),
             CullUpdateOutcome::Reinserted
         );
     }

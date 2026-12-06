@@ -5,17 +5,18 @@ use glam::Vec3;
 
 use crate::camera::Frustum;
 
+use super::VisibilityVolume;
+use super::arena::BvhArena;
 use super::bounds::sphere_overlaps_query;
 use super::slots::SlotTable;
 use super::traverse::WalkEntry;
-use super::{CullBvh, VisibilityVolume};
 
 /// Output density (`slots / visible`) at or below which ascending order is
 /// produced through a slot bitset (`O(N / 64 + K)`) instead of a
 /// comparison sort (`O(K log K)`).
 const BITSET_MAX_SPARSITY: usize = 32;
 
-/// Reusable traversal stack and ordering bitset for [`CullBvh`] queries.
+/// Reusable traversal stack and ordering bitset for [`super::CullBvh`] queries.
 ///
 /// Keep one per thread (or per pass) and pass it to every `*_into` query
 /// so steady-state frames allocate nothing.
@@ -36,6 +37,15 @@ impl CullScratch {
             words: Vec::new(),
         }
     }
+}
+
+/// Everything a query reads: the fat-AABB tree and the slot table.
+#[derive(Clone, Copy)]
+pub(super) struct TreeView<'a> {
+    /// Fat-AABB hierarchy over the indexed slots.
+    pub(super) arena: &'a BvhArena,
+    /// Exact spheres and the unindexed list.
+    pub(super) slots: &'a SlotTable,
 }
 
 /// Appends the unindexed slots that pass the exact `visible` test.
@@ -68,34 +78,35 @@ pub(super) fn sort_slots(out: &mut Vec<u32>, slot_count: usize, words: &mut Vec<
     }
 }
 
-/// Visible slots of `frustum`, ascending, into `out` (see [`CullBvh::query_frustum_into`]).
+/// Visible slots of `frustum`, ascending, into `out` (see
+/// [`super::CullBvh::query_frustum_into`]).
 pub(super) fn frustum_into(
-    bvh: &CullBvh,
+    tree: TreeView<'_>,
     frustum: &Frustum,
     scratch: &mut CullScratch,
     out: &mut Vec<u32>,
 ) {
     out.clear();
-    let spheres = &bvh.slots.spheres;
-    bvh.arena
+    let spheres = &tree.slots.spheres;
+    tree.arena
         .query_frustum(frustum, spheres, (&mut scratch.stack, out));
     let visible = |center, radius| frustum.sphere_visible(center, radius);
-    append_unindexed(&bvh.slots, out, visible);
+    append_unindexed(&tree.slots, out, visible);
     sort_slots(out, spheres.len(), &mut scratch.words);
 }
 
 /// Slots overlapping the sphere `query`, ascending, into `out`.
 pub(super) fn sphere_into(
-    bvh: &CullBvh,
+    tree: TreeView<'_>,
     query: (Vec3, f32),
     scratch: &mut CullScratch,
     out: &mut Vec<u32>,
 ) {
     out.clear();
-    let spheres = &bvh.slots.spheres;
-    bvh.arena
+    let spheres = &tree.slots.spheres;
+    tree.arena
         .query_sphere(query, spheres, (&mut scratch.stack, out));
-    append_unindexed(&bvh.slots, out, |center, radius| {
+    append_unindexed(&tree.slots, out, |center, radius| {
         sphere_overlaps_query(center, radius, query.0, query.1)
     });
     sort_slots(out, spheres.len(), &mut scratch.words);
@@ -103,28 +114,28 @@ pub(super) fn sphere_into(
 
 /// Dispatches `volume` to the frustum or sphere query.
 pub(super) fn volume_into(
-    bvh: &CullBvh,
+    tree: TreeView<'_>,
     volume: &VisibilityVolume,
     scratch: &mut CullScratch,
     out: &mut Vec<u32>,
 ) {
     match volume {
-        VisibilityVolume::Frustum(frustum) => frustum_into(bvh, frustum, scratch, out),
+        VisibilityVolume::Frustum(frustum) => frustum_into(tree, frustum, scratch, out),
         VisibilityVolume::Sphere { center, radius } => {
-            sphere_into(bvh, (*center, *radius), scratch, out);
+            sphere_into(tree, (*center, *radius), scratch, out);
         }
     }
 }
 
 /// One ascending result per frustum, reusing the inner vectors of `outs`.
 pub(super) fn frustums_into(
-    bvh: &CullBvh,
+    tree: TreeView<'_>,
     frustums: &[Frustum],
     scratch: &mut CullScratch,
     outs: &mut Vec<Vec<u32>>,
 ) {
     outs.resize_with(frustums.len(), Vec::new);
     for (frustum, out) in frustums.iter().zip(outs.iter_mut()) {
-        frustum_into(bvh, frustum, scratch, out);
+        frustum_into(tree, frustum, scratch, out);
     }
 }
