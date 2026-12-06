@@ -29,7 +29,9 @@ use ornis_render::{
     CullBvh, CullScratch, CullSyncMode, CullSyncStats, InstanceData, compact_visible_indices,
 };
 
-use scene::{MOVER_STRIDE, PERCENT, Rng, SEED, camera_for_share, cloud, random_instance, spheres_of};
+use scene::{
+    MOVER_STRIDE, PERCENT, Rng, SEED, camera_for_share, cloud, random_instance, spheres_of,
+};
 
 /// Scene sizes of the manual series.
 const SIZES: [usize; 2] = [10_000, 100_000];
