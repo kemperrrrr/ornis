@@ -46,6 +46,8 @@ mod work {
     /// Steps to settle a fresh scene before staging it: a falling stack has no
     /// contacts yet, so staging it immediately would measure an empty scene.
     const SETTLE_STEPS: usize = 90;
+    /// Independent timed repetitions per measurement (median + spread).
+    const RUNS: usize = 5;
     const MS_PER_SEC: f64 = 1e3;
     const DEFAULT_STACKS: usize = 4;
     const DEFAULT_PER_STACK: usize = 8;
@@ -105,21 +107,40 @@ mod work {
     }
 
     /// Time `f` over [`STEPS`] calls after [`WARMUP_STEPS`] untimed ones.
-    fn timed(mut f: impl FnMut()) -> f64 {
+    /// Time `f` over [`STEPS`] calls, repeated [`RUNS`] times, and report the
+    /// **median** with the min/max spread.
+    ///
+    /// A single run was not trustworthy: the same code measured 0.77, 1.38 and
+    /// 5.3 ms per sweep back to back on an idle machine. The spread is as much
+    /// a result as the median, so it is printed instead of hidden.
+    fn timed(mut f: impl FnMut()) -> (f64, f64, f64) {
         for _ in 0..WARMUP_STEPS {
             f();
         }
-        let t = Instant::now();
-        for _ in 0..STEPS {
-            f();
+        let mut runs = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let t = Instant::now();
+            for _ in 0..STEPS {
+                f();
+            }
+            runs.push(t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64);
         }
-        t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64
+        runs.sort_by(|a, b| a.partial_cmp(b).expect("finite timings"));
+        let median = runs[runs.len() / 2];
+        let (min, max) = (runs[0], runs[runs.len() - 1]);
+        (median, min, max)
+    }
+
+    /// `median [min..max]` for printing.
+    fn fmt_ms(sample: (f64, f64, f64)) -> String {
+        let (median, min, max) = sample;
+        format!("{median:.3} [{min:.3}..{max:.3}]")
     }
 
     /// CPU reference: the whole step, on the **same settled scene** the device
     /// side stages. Measuring a falling scene against a settled one compares a
     /// transient with a steady state.
-    fn measure_cpu(stacks: usize, per_stack: usize, settle: usize) -> f64 {
+    fn measure_cpu(stacks: usize, per_stack: usize, settle: usize) -> (f64, f64, f64) {
         let mut cpu = build(stacks, per_stack);
         for _ in 0..settle {
             cpu.step(DT);
@@ -132,16 +153,24 @@ mod work {
         cpu: &AvbdEngine,
         solver: &WgpuAvbdMultiSolver,
         n_bodies: usize,
-    ) -> (f64, f64) {
+    ) -> ((f64, f64, f64), (f64, f64, f64), (f64, f64, f64)) {
         let (systems, all_rows) = cpu.gpu_avbd_multi_systems(DT);
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let count = systems.len() as u32;
         // Staging is part of what a real iteration pays, so it is inside the
         // timed region (the solver's own `sweep_body_deltas` does the same).
-        let sweep_ms = timed(|| {
+        // A/B in one run: two-submission shape vs the single-submission
+        // `sweep_round_trip`. Both see the same machine noise, so the
+        // comparison does not depend on how loaded the host happens to be.
+        let two_submit = timed(|| {
             solver.upload(&systems, &all_rows);
             solver.solve(count, DT);
             let _ = solver.try_download().expect("download must map");
+        });
+        let sweep_ms = timed(|| {
+            let _ = solver
+                .sweep_round_trip(&systems, &all_rows, DT)
+                .expect("round trip");
         });
         // Batch: the same staged state, `ITERS` dispatches in one submission.
         // This bounds submission cost only — it does not re-stage rows or write
@@ -151,7 +180,7 @@ mod work {
             solver.solve_iterations(count, DT, ITERS);
             let _ = solver.try_download().expect("download must map");
         });
-        (sweep_ms, batch_ms)
+        (sweep_ms, two_submit, batch_ms)
     }
 
     /// End-to-end: the engine with the rung-3 solver attached, so the number
@@ -162,7 +191,7 @@ mod work {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         max_rows: usize,
-    ) -> (f64, u64) {
+    ) -> ((f64, f64, f64), u64) {
         let mut engine = build(stacks, per_stack);
         let n = engine.body_count();
         let solver =
@@ -206,7 +235,7 @@ mod work {
         );
         assert!(solver.runs_on_device(), "multi solver must dispatch");
         assert_eq!(systems.len(), n_bodies, "one system per body");
-        let (sweep_ms, batch_ms) = measure_sweep(&layout, &solver, n_bodies);
+        let (sweep_ms, two_submit_ms, batch_ms) = measure_sweep(&layout, &solver, n_bodies);
         let (engine_ms, fallbacks) = measure_engine(stacks, per_stack, device, queue, max_rows);
 
         report(
@@ -216,6 +245,7 @@ mod work {
             rows.len(),
             cpu_ms,
             sweep_ms,
+            two_submit_ms,
             batch_ms,
             engine_ms,
             fallbacks,
@@ -229,10 +259,11 @@ mod work {
         per_stack: usize,
         n_bodies: usize,
         rows: usize,
-        cpu_ms: f64,
-        sweep_ms: f64,
-        batch_ms: f64,
-        engine_ms: f64,
+        cpu_ms: (f64, f64, f64),
+        sweep_ms: (f64, f64, f64),
+        two_submit_ms: (f64, f64, f64),
+        batch_ms: (f64, f64, f64),
+        engine_ms: (f64, f64, f64),
         fallbacks: u64,
     ) {
         println!("scene: {stacks}x{per_stack} boxes, {n_bodies} bodies, {STEPS} steps");
@@ -243,18 +274,31 @@ mod work {
             n_bodies.div_ceil(MIN_CAP),
             MIN_CAP * 32
         );
-        println!("CPU AVBD step (settled scene): {cpu_ms:.3} ms/step");
-        println!("  device single sweep (upload+dispatch+readback): {sweep_ms:.3} ms");
+        let ratio = engine_ms.0 / cpu_ms.0.max(1e-9);
         println!(
-            "  device {ITERS}-iteration batch, one submit: {batch_ms:.3} ms \
-             ({:.3} ms/sweep — submission cost only, no re-staging, no pose write)",
-            batch_ms / f64::from(ITERS)
+            "CPU AVBD step (settled scene):   {} ms/step",
+            fmt_ms(cpu_ms)
         );
         println!(
-            "comparable ratio (device engine step / CPU step): {:.2}x",
-            engine_ms / cpu_ms.max(1e-9)
+            "device sweep, TWO submissions    {} ms",
+            fmt_ms(two_submit_ms)
         );
-        println!("device engine step (attached solver): {engine_ms:.3} ms/step");
+        println!(
+            "device sweep, ONE submission     {} ms  <- upload+dispatch+readback, 1 poll",
+            fmt_ms(sweep_ms)
+        );
+        println!(
+            "device {ITERS}-iteration batch         {} ms  ({:.3} ms/sweep, \
+             submission cost only)",
+            fmt_ms(batch_ms),
+            batch_ms.0 / f64::from(ITERS)
+        );
+        println!(
+            "device engine step (attached):   {} ms/step",
+            fmt_ms(engine_ms)
+        );
+        println!("comparable ratio (device / CPU): {ratio:.2}x");
         println!("fallbacks: {fallbacks} of {STEPS}");
+        println!("(each line: median [min..max] over {RUNS} runs of {STEPS} steps)");
     }
 }

@@ -1176,7 +1176,12 @@ impl WgpuAvbdMultiSolver {
         systems <= self.max_bodies && rows <= self.max_rows
     }
 
-    /// Upload staged systems and flattened scalar rows. Tails are zeroed.
+    /// Upload staged systems and flattened scalar rows.
+    ///
+    /// Writes exactly the live prefix, not the padded capacity: the kernel is
+    /// bounded by `count` and by each body's `row_start`/`row_count`, so the
+    /// tail is never read. Padding cost O(capacity) per sweep, and the sweep
+    /// runs once per colour per iteration.
     pub fn upload(&self, systems: &[GpuAvbdMultiSystem], rows: &[GpuAvbdRow]) {
         assert!(
             systems.len() <= self.max_bodies,
@@ -1184,29 +1189,28 @@ impl WgpuAvbdMultiSolver {
             systems.len(),
             self.max_bodies
         );
-        // Rows are per-iteration staging: the count grows as contacts settle
-        // (more points touch). `can_stage` is the caller-facing check for
-        // that; here the caps are already normalised, so a panic means the
-        // caller skipped it.
         assert!(
             rows.len() <= self.max_rows,
             "staged {} rows exceed max_rows {}",
             rows.len(),
             self.max_rows
         );
-        let cap = self.max_bodies;
-        let row_cap = self.max_rows;
-        let mut sys = vec![GpuAvbdMultiSystem::zeroed(); cap];
-        let mut row_data = vec![GpuAvbdRow::zeroed(); row_cap];
-        sys[..systems.len()].copy_from_slice(systems);
-        row_data[..rows.len()].copy_from_slice(rows);
-        self.queue
-            .write_buffer(&self.sys_buf, 0, bytemuck::cast_slice(&sys));
-        self.queue
-            .write_buffer(&self.row_buf, 0, bytemuck::cast_slice(&row_data));
+        if !systems.is_empty() {
+            self.queue
+                .write_buffer(&self.sys_buf, 0, bytemuck::cast_slice(systems));
+        }
+        if !rows.is_empty() {
+            self.queue
+                .write_buffer(&self.row_buf, 0, bytemuck::cast_slice(rows));
+        }
     }
 
     /// Dispatch `cs_main_multi` over `count` systems with timestep `dt`.
+    ///
+    /// Blocks until the pass completes. Used by tests and by callers that need
+    /// the deltas before returning; the engine step uses
+    /// [`Self::sweep_round_trip`], which folds the readback into the same
+    /// submission.
     pub fn solve(&self, count: u32, dt: f32) {
         if count == 0 {
             return;
@@ -1216,24 +1220,13 @@ impl WgpuAvbdMultiSolver {
             "solve count {count} exceeds max_bodies {}",
             self.max_bodies
         );
-        self.queue
-            .write_buffer(&self.count_buf, 0, bytemuck::cast_slice(&[count, 0, 0, 0]));
-        self.queue
-            .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
+        self.write_params(count, dt);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_multi"),
             });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("physics_avbd_multi_pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.pipeline);
-            cpass.set_bind_group(0, &self.bind_group, &[]);
-            cpass.dispatch_workgroups(count.div_ceil(MIN_BUFFER_CAP as u32), 1, 1);
-        }
+        self.encode_dispatch(&mut encoder, count);
         self.queue.submit([encoder.finish()]);
         self.device
             .poll(wgpu::PollType::Wait {
@@ -1241,6 +1234,99 @@ impl WgpuAvbdMultiSolver {
                 timeout: None,
             })
             .ok();
+    }
+
+    /// Write the two uniforms the kernel reads.
+    fn write_params(&self, count: u32, dt: f32) {
+        self.queue
+            .write_buffer(&self.count_buf, 0, bytemuck::cast_slice(&[count, 0, 0, 0]));
+        self.queue
+            .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
+    }
+
+    /// Record the dispatch pass into `encoder`.
+    fn encode_dispatch(&self, encoder: &mut wgpu::CommandEncoder, count: u32) {
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("physics_avbd_multi_pass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.pipeline);
+        cpass.set_bind_group(0, &self.bind_group, &[]);
+        cpass.dispatch_workgroups(count.div_ceil(MIN_BUFFER_CAP as u32), 1, 1);
+    }
+
+    /// One full sweep round trip in a **single submission**: upload, dispatch
+    /// and copy-to-readback, then one `poll` and one map.
+    ///
+    /// The previous shape submitted twice (`solve`, then `try_download`) and
+    /// polled twice, which cost two fixed latencies per sweep — and the
+    /// colour-ordered loop pays that per colour. Returns the raw
+    /// `(deltas, ok_flags)` for the first `count` bodies.
+    ///
+    /// # Errors
+    /// [`GpuDispatchError`] when the readback cannot be mapped.
+    pub fn sweep_round_trip(
+        &self,
+        systems: &[GpuAvbdMultiSystem],
+        rows: &[GpuAvbdRow],
+        dt: f32,
+    ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
+        let count = systems.len();
+        if count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.upload(systems, rows);
+        self.write_params(count as u32, dt);
+        let live = count as u64;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("physics_avbd_multi_round_trip"),
+            });
+        self.encode_dispatch(&mut encoder, count as u32);
+        // Copy only the live prefix: the deltas the kernel wrote and their flags.
+        encoder.copy_buffer_to_buffer(
+            &self.delta_buf,
+            0,
+            &self.readback_delta,
+            0,
+            live * super::GPU_BODY_STRIDE,
+        );
+        encoder.copy_buffer_to_buffer(&self.ok_buf, 0, &self.readback_ok, 0, live * F32_BYTES);
+        self.queue.submit([encoder.finish()]);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .ok();
+        let delta_span = live * super::GPU_BODY_STRIDE;
+        let delta_slice = self.readback_delta.slice(0..delta_span);
+        let ok_slice = self.readback_ok.slice(0..live * F32_BYTES);
+        if let Err(e) = super::await_map(&self.device, &delta_slice) {
+            return Err(e);
+        }
+        if let Err(e) = super::await_map(&self.device, &ok_slice) {
+            self.readback_delta.unmap();
+            return Err(e);
+        }
+        let (deltas, oks) = match (delta_slice.get_mapped_range(), ok_slice.get_mapped_range()) {
+            (Ok(delta_view), Ok(ok_view)) => {
+                let d = bytemuck::cast_slice(&delta_view).to_vec();
+                let o = bytemuck::cast_slice(&ok_view).to_vec();
+                drop(delta_view);
+                drop(ok_view);
+                (d, o)
+            }
+            _ => {
+                self.readback_delta.unmap();
+                self.readback_ok.unmap();
+                return Err(GpuDispatchError::CallbackLost);
+            }
+        };
+        self.readback_delta.unmap();
+        self.readback_ok.unmap();
+        Ok((deltas, oks))
     }
 
     /// Download per-body deltas + breakdown flags. See [`WgpuAvbdSolver::try_download`].
@@ -1373,9 +1459,10 @@ impl WgpuAvbdMultiSolver {
         if systems.is_empty() {
             return Ok(0);
         }
-        self.upload(systems, rows);
-        self.solve(systems.len() as u32, dt);
-        let (deltas, oks) = self.try_download()?;
+        // One submission for upload + dispatch + readback (see
+        // `sweep_round_trip`): the colour loop pays this per colour, so a
+        // second submission here doubles the fixed latency per sweep.
+        let (deltas, oks) = self.sweep_round_trip(systems, rows, dt)?;
         let mut updated = 0usize;
         for (h, ok) in oks.iter().take(systems.len()).enumerate() {
             if *ok <= 0.5 {
