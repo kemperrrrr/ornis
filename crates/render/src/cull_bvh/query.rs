@@ -91,7 +91,7 @@ pub(super) fn frustum_into(
     tree.arena
         .query_frustum(frustum, spheres, (&mut scratch.stack, out));
     let visible = |center, radius| frustum.sphere_visible(center, radius);
-    append_unindexed(&tree.slots, out, visible);
+    append_unindexed(tree.slots, out, visible);
     sort_slots(out, spheres.len(), &mut scratch.words);
 }
 
@@ -106,7 +106,7 @@ pub(super) fn sphere_into(
     let spheres = &tree.slots.spheres;
     tree.arena
         .query_sphere(query, spheres, (&mut scratch.stack, out));
-    append_unindexed(&tree.slots, out, |center, radius| {
+    append_unindexed(tree.slots, out, |center, radius| {
         sphere_overlaps_query(center, radius, query.0, query.1)
     });
     sort_slots(out, spheres.len(), &mut scratch.words);

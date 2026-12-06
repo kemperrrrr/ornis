@@ -160,7 +160,7 @@ pub(super) fn rebalance_if_degraded(bvh: &mut CullBvh) -> bool {
 }
 
 /// Adds one per-slot `outcome` to `stats`.
-fn record(stats: &mut CullSyncStats, outcome: CullUpdateOutcome) {
+fn tally_outcome(stats: &mut CullSyncStats, outcome: CullUpdateOutcome) {
     match outcome {
         CullUpdateOutcome::Inserted => stats.inserted += 1,
         CullUpdateOutcome::Unchanged => stats.unchanged += 1,
@@ -193,7 +193,7 @@ pub(super) fn dense(
     let mut stats = CullSyncStats::incremental(truncate_tail(bvh, len), bvh.epoch);
     for slot in 0..len {
         let (center, radius) = sphere_at(slot);
-        record(&mut stats, upsert(bvh, slot as u32, center, radius));
+        tally_outcome(&mut stats, upsert(bvh, slot as u32, center, radius));
     }
     stats.rebalanced = rebalance_if_degraded(bvh);
     stats
@@ -218,12 +218,12 @@ pub(super) fn dirty(
         .filter(|&&slot| (slot as usize) < overlap)
     {
         let (center, radius) = sphere_at(slot as usize);
-        record(&mut stats, upsert(bvh, slot, center, radius));
+        tally_outcome(&mut stats, upsert(bvh, slot, center, radius));
         examined += 1;
     }
     for slot in overlap..len {
         let (center, radius) = sphere_at(slot);
-        record(&mut stats, upsert(bvh, slot as u32, center, radius));
+        tally_outcome(&mut stats, upsert(bvh, slot as u32, center, radius));
     }
     stats.skipped = overlap - examined.min(overlap);
     stats.rebalanced = rebalance_if_degraded(bvh);
