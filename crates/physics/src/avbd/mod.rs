@@ -928,11 +928,25 @@ impl AvbdEngine {
             if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
                 return false;
             }
-            if solver
-                .sweep_body_deltas(&mut self.bodies, &systems, &rows, &active, DT_STEP)
-                .is_err()
-            {
-                return false;
+            // Stage each body's live pose; the kernel integrates the solved
+            // delta into it and the sweep adopts the result.
+            let poses: Vec<crate::gpu::GpuAvbdPose> = self
+                .bodies
+                .iter()
+                .map(|b| {
+                    crate::gpu::GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array())
+                })
+                .collect();
+            match solver.sweep_body_deltas(
+                &mut self.bodies,
+                &systems,
+                &rows,
+                &poses,
+                &active,
+                DT_STEP,
+            ) {
+                Ok(_) => {}
+                Err(_) => return false,
             }
         }
         true

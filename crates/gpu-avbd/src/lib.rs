@@ -33,8 +33,13 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_F32;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
+use ornis_gpu_shader::cos;
+use ornis_gpu_shader::dot2;
 use ornis_gpu_shader::global_invocation_lane;
 use ornis_gpu_shader::gpu_entry;
+use ornis_gpu_shader::length3;
+use ornis_gpu_shader::sin;
+use ornis_gpu_shader::sqrt;
 
 /// Body count uniform: the count and three pad words.
 pub struct BodyCount;
@@ -219,6 +224,14 @@ const ANGULAR_START: u32 = LINEAR_DOFS;
 const DUAL_WORDS: u32 = 2;
 /// Boundary between an encoded `false` (`0.0`) and `true` (`1.0`).
 const FLAG_BIAS: f32 = 0.5;
+/// Words per pose record: `position.xyz`, pad, `orientation.xyzw`.
+const POSE_STRIDE: u32 = 8;
+/// Word of `orientation.x` inside a pose record.
+const POSE_ROT_OFFSET: u32 = 4;
+/// One half, for the half-angle exponential.
+const HALF: f32 = 0.5;
+/// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
+const VEC_EPS: f32 = 1e-9;
 /// Entries in the dense `6×6` system.
 const MATRIX_ELEMS: usize = DOF * DOF;
 /// Words per scalar row in the rung-3 flattened row buffer.
@@ -263,6 +276,39 @@ fn negate6(v: &[f32; DOF]) -> [f32; DOF] {
         i += 1;
     }
     out
+}
+
+/// Apply the rotation increment `exp(v/2) * q` to `q` and renormalize.
+///
+/// Mirrors the CPU `quat_integrate` (exact exponential, not the first-order
+/// chord, which loses ~|w·dt|²/2 of angle per step).
+#[inline(always)]
+fn quat_integrate(vx: f32, vy: f32, vz: f32, q: [f32; 4]) -> [f32; 4] {
+    let theta = length3(vx, vy, vz);
+    if theta < VEC_EPS {
+        return q;
+    }
+    let half = HALF * theta;
+    let s = sin(half) / theta;
+    let c = cos(half);
+    let d = [vx * s, vy * s, vz * s, c];
+    let out = [
+        d[3] * q[0] + d[0] * q[3] + d[1] * q[2] - d[2] * q[1],
+        d[3] * q[1] - d[0] * q[2] + d[1] * q[3] + d[2] * q[0],
+        d[3] * q[2] + d[0] * q[1] - d[1] * q[0] + d[2] * q[3],
+        d[3] * q[3] - d[0] * q[0] - d[1] * q[1] - d[2] * q[2],
+    ];
+    let total = sqrt(dot2(out[0], out[0], out[1], out[1]) + dot2(out[2], out[2], out[3], out[3]));
+    let mut norm = [0.0f32; 4];
+    if total > VEC_EPS {
+        norm[0] = out[0] / total;
+        norm[1] = out[1] / total;
+        norm[2] = out[2] / total;
+        norm[3] = out[3] / total;
+    } else {
+        norm[3] = 1.0;
+    }
+    norm
 }
 
 /// One contact row stamped into the dense 6×6 system, exactly as
@@ -433,6 +479,7 @@ pub fn cs_main_multi(
     #[gpu(storage_buffer, group = 0, binding = 3)] ok_flags: Storage<f32, ReadWrite>,
     #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
     #[gpu(uniform, group = 0, binding = 5)] dt_uniform: Uniform<Timestep>,
+    #[gpu(storage_buffer, group = 0, binding = 6)] poses: Storage<f32, ReadWrite>,
 ) {
     let index = global_invocation_lane::<0>();
     if index >= count.field_u32::<0>() {
@@ -501,6 +548,27 @@ pub fn cs_main_multi(
         delta.store(state + ANGULAR_WORD + 1, x[4]);
         delta.store(state + ANGULAR_WORD + 2, x[5]);
         ok_flags.store(index, 1.0);
+        // Integrate the pose in place: the next sweep reads it, so a device
+        // loop runs ITERS sweeps from one submission.
+        let p = index * POSE_STRIDE;
+        poses.store(p, poses.load(p) + x[0]);
+        poses.store(p + 1, poses.load(p + 1) + x[1]);
+        poses.store(p + 2, poses.load(p + 2) + x[2]);
+        let q = quat_integrate(
+            x[3],
+            x[4],
+            x[5],
+            [
+                poses.load(p + POSE_ROT_OFFSET),
+                poses.load(p + POSE_ROT_OFFSET + 1),
+                poses.load(p + POSE_ROT_OFFSET + 2),
+                poses.load(p + POSE_ROT_OFFSET + 3),
+            ],
+        );
+        poses.store(p + POSE_ROT_OFFSET, q[0]);
+        poses.store(p + POSE_ROT_OFFSET + 1, q[1]);
+        poses.store(p + POSE_ROT_OFFSET + 2, q[2]);
+        poses.store(p + POSE_ROT_OFFSET + 3, q[3]);
     }
     if ok <= FLAG_BIAS {
         delta.store(state, 0.0);
