@@ -315,12 +315,13 @@ pub use render_backend::{
     present_mode_for, surface_present_mode,
 };
 pub use renderer::{
-    AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,
-    CustomGbufferDraw, EdgeInputs, FogInputs, ForwardPass, GBufferTextures, GbufferTargets,
+    AUTO_BVH_MIN_SLOTS, AUTO_MAX_MOVED_SHARE_DEN, AUTO_SWITCH_FRAMES, AoBlurInputs, AoRawInputs,
+    BlendMode, CameraUniform, CompositeInputs, CompositePass, CustomGbufferDraw, EdgeInputs,
+    FogInputs, ForwardPass, FrameCullStats, FrameCulling, GBufferTextures, GbufferTargets,
     InstanceData, LightingPass, MSAA_SAMPLE_COUNT, MaterialIdx, PerObjectGpu, Renderer3D,
     SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh, TaaInputs, TransparencyError,
     TransparencyOptions, custom_draw_items, forward_blend_state, negotiate_sample_count,
-    normalize_sample_count, sort_by_depth, upload_vertex_rows,
+    normalize_sample_count, prefers_bvh, sort_by_depth, upload_vertex_rows,
 };
 pub use schedule_bridge::{ProjectionError, try_project_schedule};
 pub use skinning::{

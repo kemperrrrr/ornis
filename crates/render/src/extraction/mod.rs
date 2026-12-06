@@ -45,6 +45,7 @@ mod skinning;
 mod test_util;
 
 pub use bvh_cull::BvhFrameCuller;
+pub use bvh_cull::UploadSlots;
 pub use bvh_cull::cull_frame_upload_with_bvh;
 pub use bvh_cull::sync_bvh_with_upload;
 pub use bvh_cull::sync_bvh_with_upload_changes;

@@ -866,6 +866,8 @@ impl Renderer3D {
         }
         self.csm_count
             .store(CSM_CASCADES as u32, std::sync::atomic::Ordering::Relaxed);
+        let cascades: Vec<_> = block.vps.iter().map(|vp| vp.cols).collect();
+        self.publish_cull_cascade_vps(&cascades);
     }
 
     /// CSM upload for the first shadowed directional light, or `None`
@@ -1143,6 +1145,7 @@ impl Renderer3D {
         };
         self.point_shadow_count
             .store(cubes as u32, std::sync::atomic::Ordering::Relaxed);
+        self.publish_cull_layer_vps(&built.shadow_layer_vps, &built.cube_face_vps);
     }
 
     /// Upload report of the last [`set_lights`](Self::set_lights) /

@@ -119,6 +119,11 @@ pub struct CullSyncStats {
     pub skipped: usize,
     /// Leaves the incremental optimizer reinserted at the end of this sync.
     pub optimized: usize,
+    /// Dense resyncs forced by a host freshness check (#337 F3): `1` when a
+    /// sampled or periodic verification found a tree sphere that no longer
+    /// matched the host input, so the host re-synced densely. [`CullBvh`]
+    /// itself always reports `0`.
+    pub stale_fallbacks: usize,
     /// [`CullBvh::epoch`] right after this sync.
     pub epoch: u64,
 }
@@ -136,6 +141,7 @@ impl CullSyncStats {
             unchanged: 0,
             skipped: 0,
             optimized: 0,
+            stale_fallbacks: 0,
             epoch,
         }
     }
@@ -152,6 +158,7 @@ impl CullSyncStats {
             unchanged: 0,
             skipped: 0,
             optimized: 0,
+            stale_fallbacks: 0,
             epoch,
         }
     }
@@ -327,7 +334,6 @@ impl CullBvh {
     /// # Panics
     ///
     /// When `spheres` holds more than [`Self::MAX_SLOTS`] entries.
-    // qual:api — #239 dense-slice sync for hosts; in-tree callers are tests and the bench.
     pub fn sync_spheres(&mut self, spheres: &[(Vec3, f32)]) -> CullSyncStats {
         self.sync_dense_with(spheres.len(), |slot| spheres[slot])
     }
@@ -428,9 +434,8 @@ impl CullBvh {
     }
 
     /// Whether the active slots are exactly `spheres` (`0..N`) bit-for-bit;
-    /// `O(N)`, meant for debug assertions that a sync happened.
+    /// `O(N)`, meant for debug assertions and periodic freshness checks.
     #[must_use]
-    // qual:api — #239 sync-contract check for hosts; in-tree callers are tests.
     pub fn matches_spheres(&self, spheres: &[(Vec3, f32)]) -> bool {
         self.matches_with(spheres.len(), |slot| spheres[slot])
     }
@@ -445,6 +450,16 @@ impl CullBvh {
     ) -> bool {
         let sized = self.slots.states.len() == len && self.active_len() == len;
         sized && (0..len).all(|slot| same_sphere_bits(self.slots.spheres[slot], sphere_at(slot)))
+    }
+
+    /// Whether `slot` (below the synced length) holds exactly `sphere`,
+    /// bit-for-bit: the `O(1)` probe behind the hosts' sampled freshness
+    /// checks (#337 F3).
+    pub(crate) fn slot_matches(&self, slot: usize, sphere: (Vec3, f32)) -> bool {
+        self.slots
+            .spheres
+            .get(slot)
+            .is_some_and(|&held| same_sphere_bits(held, sphere))
     }
 
     /// Whether the sync token `epoch` still describes this tree for a scene

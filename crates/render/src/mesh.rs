@@ -52,6 +52,17 @@ pub struct Mesh {
     pub num_indices: u32,
     /// Number of vertices in `vertex_buffer`.
     pub vertex_count: u32,
+    /// Largest distance of a vertex from the object origin: CPU frame
+    /// culling (#337) lists only shared batches of unit-bounded meshes.
+    pub bounding_radius: f32,
+}
+
+/// Largest distance of any vertex from the object origin (`0` when empty).
+pub fn vertex_radius(vertices: &[Vertex]) -> f32 {
+    vertices
+        .iter()
+        .map(|vertex| glam::Vec3::from_array(vertex.position).length())
+        .fold(0.0, f32::max)
 }
 
 /// GPU vertex layout shared by every mesh (must match the WGSL inputs).
@@ -283,6 +294,7 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
         index_buffer,
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
+        bounding_radius: vertex_radius(&vertices),
     }
 }
 
@@ -651,6 +663,7 @@ fn upload_vertices(
         index_buffer,
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
+        bounding_radius: vertex_radius(vertices),
     }
 }
 
@@ -683,6 +696,13 @@ fn ortho_tangent(normal: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_radius_is_the_farthest_corner() {
+        let (vertices, _) = box_data([2.0, 2.0, 2.0]);
+        assert!((vertex_radius(&vertices) - 3.0_f32.sqrt()).abs() < 1e-5);
+        assert_eq!(vertex_radius(&[]), 0.0);
+    }
 
     fn assert_orthogonal_unit_tangents(vertices: &[Vertex]) {
         for vertex in vertices {
