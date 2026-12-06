@@ -509,11 +509,22 @@ pub fn avbd_ldl_6x6_cpu(
 
 /// CPU reference staging for the rung-2 device dispatch: per body, assemble
 /// the lumped inertial Hessian diagonal ([`avbd_inertial_hessian_diag`],
-/// same approximation as rung 1), stamp that body's [`GpuAvbdRow`] and solve
-/// the dense system ([`avbd_ldl_6x6_cpu`]) — exactly what `cs_main_row`
+/// same approximation as rung 1), stamp that body's [`GpuAvbdRow`] and solve the dense system ([`avbd_ldl_6x6_cpu`]) — exactly what `cs_main_row`
 /// computes per invocation. The device path validates against this in
 /// tolerance, per member plus the breakdown flag, never bit-identical.
 /// Returns `None` only on a bodies/rhs/rows length mismatch.
+///
+/// # Residual sign (behaviour change, rung 2)
+///
+/// The system is solved with the **negated** residual, because that is what
+/// `AvbdEngine::solve_body` does (`solve_6x6(lhs, -rhs)`): the primal step is
+/// the Newton correction against the assembled residual, not a solve of
+/// `lhs · dx = rhs`. The first rung-2 release solved the un-negated form in
+/// both the kernel and this reference, so they agreed on a delta with the
+/// wrong sign; the error only showed up once an engine-level test compared a
+/// trajectory against the CPU path. Both sides are corrected here, and
+/// `avbd_multi_sweep_matches_solve_body_delta` pins the result against
+/// `solve_body` itself rather than against the kernel's own mirror.
 pub fn avbd_stage_contact_solve(
     bodies: &[RigidBody],
     rhs: &[[f32; SPATIAL_DOF]],
