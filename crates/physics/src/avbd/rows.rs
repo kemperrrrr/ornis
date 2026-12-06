@@ -107,7 +107,7 @@ fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 /// angle). The closed-form `exp(v/2)*q` has only fp error (~1e-7, unbiased),
 /// so no systematic decay; the trailing `normalize` is a pure drift guard.
 /// One sincos per body per step is negligible next to the 6x6 solves.
-pub(super) fn quat_integrate(q: Quat, v: Vec3) -> Quat {
+pub(crate) fn quat_integrate(q: Quat, v: Vec3) -> Quat {
     let theta = v.length();
     if theta < NEAR_ZERO {
         return q;

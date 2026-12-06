@@ -130,9 +130,11 @@ pub(crate) const SPATIAL_DOF: usize = 6;
 pub(crate) const ANGULAR_OFFSET: usize = 3;
 
 use self::rows::{
-    inverse_symmetric, mat3_vec, pair_allowed, quat_diff_vec, quat_integrate, shape_min_dimension,
-    world_inertia,
+    inverse_symmetric, mat3_vec, pair_allowed, quat_diff_vec, shape_min_dimension, world_inertia,
 };
+// The GPU sweep applies a solved 6-vector exactly like `solve_body`, so the
+// pose integrator is shared rather than re-derived on the device path.
+pub(crate) use self::rows::quat_integrate;
 
 use glam::{Quat, Vec3};
 use std::collections::BTreeSet;
@@ -457,6 +459,27 @@ pub struct AvbdEngine {
     /// path), so an attached stub transparently takes the CPU fallback.
     #[cfg(feature = "gpu")]
     gpu_avbd: Option<crate::gpu::GpuAvbdStub>,
+    /// Opt-in rung-3 device solver for the primal sweep
+    /// ([`AvbdEngine::set_gpu_multi_solver`]); default off. Shared behind
+    /// `Arc` because the engine is `Clone` and a device is one object, not a
+    /// per-engine copy.
+    #[cfg(feature = "gpu")]
+    gpu_multi_solver: Option<std::sync::Arc<crate::gpu::WgpuAvbdMultiSolver>>,
+    /// Whether the step loop should attempt the device sweep. Cleared for the
+    /// rest of a step when the device path fails, so one failure costs one
+    /// CPU fallback, not one per iteration.
+    #[cfg(feature = "gpu")]
+    gpu_sweep_attached: bool,
+    /// Cached graph colouring for the current contact/joint graph, keyed by
+    /// `(bodies, pairs, joints)` counts. Recomputed when the graph changes;
+    /// reused across the `ITERS` sweeps of one step.
+    #[cfg(feature = "gpu")]
+    gpu_color_cache: Option<((usize, usize, usize), crate::gpu::GpuAvbdColoring)>,
+    /// Set by `step_inner` when any iteration of the current step ran on the
+    /// CPU because the device path was unavailable; consumed (and reset) by
+    /// `step_cpu` so the fallback counter is per completed step.
+    #[cfg(feature = "gpu")]
+    gpu_step_fell_back: bool,
     /// Completed steps that fell back to CPU while a GPU dispatch was
     /// attached (observability for the opt-in flag; never a physics input).
     #[cfg(feature = "gpu")]
@@ -809,6 +832,112 @@ impl AvbdEngine {
         self.gpu_avbd.is_some()
     }
 
+    /// Attach (`Some`) or detach (`None`) the opt-in rung-3 device solver.
+    ///
+    /// Runs the primal sweep of every iteration on the device, ordered by graph
+    /// colour (`AvbdEngine::gpu_colored_sweep`) so it reproduces the CPU sweep's
+    /// Gauss–Seidel coupling rather than a Jacobi approximation, with the host
+    /// dual update interleaved exactly as in the CPU loop.
+    ///
+    /// Scenes the staging cannot express are declined, not silently degraded:
+    /// a joint kind other than `Ball`/`Fixed` (see
+    /// [`AvbdEngine::gpu_scene_supported`]), a dispatch failure, or a scene that
+    /// outgrows the solver's buffers all keep the CPU sweep and bump
+    /// [`AvbdEngine::gpu_fallback_steps`]. Bodies the CPU sweep would skip
+    /// (static, kinematic, sleeping) are masked out and never written back.
+    ///
+    /// **Default stays off.** Correctness costs round trips: one dispatch per
+    /// colour per iteration, so a three-colour stack pays 30 submissions a step
+    /// and measures ~58 ms against ~0.3 ms on the CPU. The device-resident loop
+    /// (one submission per step) is the step that makes this approach viable;
+    /// until then this path exists to prove the math, not to run scenes.
+    #[cfg(feature = "gpu")]
+    pub fn set_gpu_multi_solver(
+        &mut self,
+        solver: Option<std::sync::Arc<crate::gpu::WgpuAvbdMultiSolver>>,
+    ) {
+        self.gpu_sweep_attached = solver.is_some();
+        self.gpu_multi_solver = solver;
+    }
+
+    /// One primal sweep on the device over the freshly staged scene.
+    ///
+    /// Returns `false` when no solver is attached or the dispatch/readback
+    /// failed, so the caller falls back to the CPU sweep.
+    ///
+    /// Honest cost note: this round-trips the device **once per iteration**
+    /// (upload → dispatch → readback → pose), so a full `ITERS` step pays
+    /// `ITERS` submissions. Measured on M1 that makes the attached path slower
+    /// than the CPU sweep (13–22 ms/step against 0.2–3.4 ms) even though the
+    /// sweep itself is flat in body count. It is wired so the pipeline is real
+    /// and tested; making it win needs the device-resident iteration loop
+    /// (`solve_iterations` shape, duals on device), which is the next step.
+    #[cfg(feature = "gpu")]
+    /// One primal sweep on the device, ordered by graph colour.
+    ///
+    /// The CPU sweep is Gauss–Seidel: each body reads the poses its
+    /// predecessors just wrote. A single all-bodies dispatch is Jacobi instead
+    /// — every body solves from the same snapshot, so a contact's two ends
+    /// correct independently within one iteration. That is a different
+    /// dynamics, not a different implementation of the same one.
+    ///
+    /// Sweeping one colour at a time restores the coupling: bodies in a colour
+    /// share no edge, so they can solve in parallel, and each colour is staged
+    /// from the poses the previous colour wrote. The result matches the CPU
+    /// sweep's sequencing (its body order within an iteration differs, which is
+    /// a convergence detail, not a different method).
+    ///
+    /// Costs one dispatch + readback per colour instead of one per iteration,
+    /// so a scene with many colours pays more round trips — which is exactly
+    /// what the device-resident loop would remove.
+    #[cfg(feature = "gpu")]
+    fn gpu_colored_sweep(&mut self) -> bool {
+        let Some(solver) = self.gpu_multi_solver.as_ref() else {
+            return false;
+        };
+        if !self.gpu_scene_supported() {
+            return false;
+        }
+        // The colouring depends only on the contact/joint graph, which every
+        // iteration of one step shares: compute it once per step instead of
+        // `ITERS` times. Keyed on (body, pair, joint) counts so a scene change
+        // (contact appearing, joint added) recomputes.
+        let graph_key = (self.bodies.len(), self.pairs.len(), self.joints.len());
+        if self.gpu_color_cache.as_ref().map(|(k, _)| *k) != Some(graph_key) {
+            let coloring = self.gpu_avbd_coloring();
+            self.gpu_color_cache = Some((graph_key, coloring));
+        }
+        let Some((_, coloring)) = self.gpu_color_cache.clone() else {
+            return false;
+        };
+        let active = self.gpu_active_bodies();
+        let colors = coloring.color_count();
+        // Nothing awake and no constraint to stamp: the sweep has no work, which
+        // is a successful no-op (the CPU sweep would skip every body too), not a
+        // fallback. Reporting it as one made a settled stack count 180 fallbacks.
+        if colors == 0 || !active.iter().any(|a| *a) {
+            return true;
+        }
+        let color_of = coloring.colors().to_vec();
+        for color in 0..colors {
+            let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
+            if !in_color.iter().any(|c| *c) {
+                continue;
+            }
+            let (systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
+            if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
+                return false;
+            }
+            if solver
+                .sweep_body_deltas(&mut self.bodies, &systems, &rows, &active, DT_STEP)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Completed steps that fell back to CPU while a GPU dispatch was
     /// attached. Zero when detached; observability only, never an input.
     #[cfg(feature = "gpu")]
@@ -1049,13 +1178,39 @@ impl AvbdEngine {
         }
         // Main loop: primal sweep in reverse handle order (official sweeps
         // its body list head-first, i.e. reverse creation order), then duals.
+        //
+        // An attached device solver runs each primal sweep as one
+        // `cs_main_multi` dispatch over per-body CSR row ranges
+        // (`WgpuAvbdMultiSolver::sweep_body_deltas`), with the same host
+        // `dual_update` between sweeps. The staged rows are rebuilt every
+        // iteration because the duals they read are mutated in between. A
+        // scene the device cannot take falls back to the CPU sweep; the
+        // step-level counter is bumped once by `gpu_primal_sweep`'s caller,
+        // never per iteration or per substep.
+        #[cfg(feature = "gpu")]
+        let mut gpu_sweep = self.gpu_sweep_attached;
         for _ in 0..ITERS {
+            #[cfg(feature = "gpu")]
+            if gpu_sweep && self.gpu_colored_sweep() {
+                self.dual_update();
+                continue;
+            }
             for h in (0..n).rev() {
                 if self.solvable(h) && !self.asleep[h] {
                     self.solve_body(h);
                 }
             }
             self.dual_update();
+            #[cfg(feature = "gpu")]
+            {
+                // One failure demotes the rest of this step to CPU; a step
+                // with no device solver attached is not a fallback at all.
+                // The step-level count happens in `step_cpu`.
+                if self.gpu_sweep_attached {
+                    self.gpu_step_fell_back = true;
+                }
+                gpu_sweep = false;
+            }
         }
         // BDF1 velocities + orientation renormalization (deviation from the
         // demo, which never renormalizes: prevents long-term quat drift).
@@ -1167,6 +1322,14 @@ impl AvbdEngine {
             #[cfg(feature = "gpu")]
             gpu_avbd: None,
             #[cfg(feature = "gpu")]
+            gpu_multi_solver: None,
+            #[cfg(feature = "gpu")]
+            gpu_sweep_attached: false,
+            #[cfg(feature = "gpu")]
+            gpu_color_cache: None,
+            #[cfg(feature = "gpu")]
+            gpu_step_fell_back: false,
+            #[cfg(feature = "gpu")]
             gpu_fallback_steps: 0,
         }
     }
@@ -1176,8 +1339,455 @@ impl AvbdEngine {
         self.bodies.len()
     }
 
+    /// Contact + joint graph edges for race-free GPU primal sweeps.
+    ///
+    /// This is host discovery only; it does not stage solver rows or dispatch
+    /// GPU work. Self-edges are harmless and ignored by graph coloring.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_edges(&self) -> Vec<crate::gpu::GpuAvbdEdge> {
+        let mut edges = Vec::with_capacity(self.pairs.len() + self.joints.len());
+        edges.extend(
+            self.pairs
+                .iter()
+                .map(|p| crate::gpu::GpuAvbdEdge::new(p.a, p.b)),
+        );
+        edges.extend(
+            self.joints
+                .iter()
+                .map(|j| crate::gpu::GpuAvbdEdge::new(j.a, j.b)),
+        );
+        edges
+    }
+
+    /// Current contact + joint graph colored for parallel GPU primal sweeps.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_coloring(&self) -> crate::gpu::GpuAvbdColoring {
+        crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &self.gpu_avbd_edges())
+    }
+
+    /// Whether every joint in the scene is one the GPU staging can emit.
+    ///
+    /// `gpu_avbd_joint_rows_by_body` ports `Ball` and `Fixed`. Any other kind
+    /// would silently contribute no rows, which loses the constraint instead
+    /// of falling back: a hinge or spring scene would come apart. Callers gate
+    /// the device sweep on this so such a scene keeps the CPU sweep.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_scene_supported(&self) -> bool {
+        self.joints
+            .iter()
+            .all(|j| matches!(j.kind, AvbdJointKind::Ball | AvbdJointKind::Fixed))
+    }
+
+    /// Per-body flag: whether the device sweep may solve and write back this
+    /// body. Mirrors the CPU gate `solvable(h) && !asleep[h]`.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_active_bodies(&self) -> Vec<bool> {
+        (0..self.bodies.len())
+            .map(|h| self.solvable(h) && !self.asleep.get(h).copied().unwrap_or(false))
+            .collect()
+    }
+
+    /// Stage bare inertial rung-3 systems (`row_count = 0`) for every body.
+    ///
+    /// This mirrors the inertial block and residual of `solve_body` before
+    /// contact/joint stamping; it emits no scalar contact/joint rows here
+    /// (see [`AvbdEngine::gpu_avbd_multi_systems`] for the full staged form).
+    /// Call after `step_inner` has populated inertial scratch for full CPU
+    /// parity; standalone calls fall back to current poses for missing scratch.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_inertial_systems(&self, dt: f32) -> Vec<crate::gpu::GpuAvbdMultiSystem> {
+        let dt2 = dt * dt;
+        if !dt.is_finite()
+            || dt <= 0.0
+            || !dt2.is_finite()
+            || dt2 <= crate::constants::DEGENERATE_LEN2
+        {
+            return Vec::new();
+        }
+        self.bodies
+            .iter()
+            .enumerate()
+            .map(|(h, b)| {
+                let mass = crate::gpu::GpuAvbdMass::from_body(b);
+                if !self.solvable(h) || self.asleep.get(h).copied().unwrap_or(false) {
+                    // Non-active bodies (static, kinematic, sleeping) stage a
+                    // zero system so the dense LDL breaks down and the sweep
+                    // leaves them alone. This is a hard gate, not luck: a
+                    // Fixed joint to a static body stamps six rows, giving full
+                    // rank and a *successful* solve — without this the anchor
+                    // would drift.
+                    return crate::gpu::GpuAvbdMultiSystem::new(
+                        crate::gpu::GpuAvbdMass {
+                            inertia: [0.0; ANGULAR_OFFSET],
+                            inv_mass: 0.0,
+                        },
+                        [0.0; SPATIAL_DOF],
+                        0,
+                        0,
+                    );
+                }
+                let iw = rows::world_inertia(b.inertia, b.orientation);
+                let eff = rows::eff_inv_mass(b);
+                let m_dt2 = if eff > 0.0 { 1.0 / eff / dt2 } else { 0.0 };
+                let inertial = self.inertial.get(h).copied().unwrap_or(b.position);
+                let inertial_rot = self.inertial_rot.get(h).copied().unwrap_or(b.orientation);
+                let rl = m_dt2 * (b.position - inertial);
+                let ra = rows::mat3_vec(iw, rows::quat_diff_vec(b.orientation, inertial_rot)) / dt2;
+                let residual = [rl.x, rl.y, rl.z, ra.x, ra.y, ra.z];
+                crate::gpu::GpuAvbdMultiSystem::new(mass, residual, 0, 0)
+            })
+            .collect()
+    }
+
+    /// Contact scalar rows per body for GPU multi-row staging.
+    ///
+    /// Mirrors `solve_body`: touching normal + two tangents, separated damper
+    /// with imminence gate, contact force projection, `pen`, live levers, side
+    /// signs, rolling/torsion pure-angular rows. Still narrower than CPU parity:
+    /// joints, geometric stiffness and duals are not emitted yet.
+    ///
+    /// **Keep in sync with `AvbdEngine::solve_body`** (`avbd/assembly.rs`). The
+    /// arithmetic helpers are shared, but the row order and the gating
+    /// conditions are written out again here, so a change to the CPU sweep has
+    /// to be repeated in this function. `avbd_staged_rows_track_solve_body_across_scenarios`
+    /// fails when the two drift.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_contact_rows_by_body(&self) -> Vec<Vec<crate::gpu::GpuAvbdRow>> {
+        let mut per_body = vec![Vec::new(); self.bodies.len()];
+        for (pi, pair) in self.pairs.iter().enumerate() {
+            let (n, mu) = (pair.n, pair.mu);
+            let (t1, _, _) = rows::friction_frame(&self.bodies[pair.a], &self.bodies[pair.b], n);
+            let t2 = t1.cross(n);
+            for (qi, pt) in pair.points.iter().enumerate() {
+                let touching = pair.gap <= 0.0;
+                let c0 = if touching { self.gap_c0(pi, qi) } else { 0.0 };
+                let (cn, r_up, r_lo) = self.row_c(pair, pt, n, c0);
+                if !touching {
+                    // Separated damper, same gate as CPU `solve_body`.
+                    let a_vel = self.bodies[pair.a].velocity;
+                    let b_vel = self.bodies[pair.b].velocity;
+                    let approach = (b_vel - a_vel).dot(n).max(0.0);
+                    if pair.gap - approach * DT_STEP > 0.0 {
+                        continue;
+                    }
+                    if cn.abs() >= C_EPS {
+                        let npts = pair.points.len().max(1) as f32;
+                        let ka = rows::eff_inv_mass(&self.bodies[pair.a]);
+                        let kb = rows::eff_inv_mass(&self.bodies[pair.b]);
+                        let m_red = if ka + kb > crate::constants::NEAR_ZERO {
+                            1.0 / (ka + kb)
+                        } else {
+                            0.0
+                        };
+                        if m_red > 0.0 {
+                            let pen_d = (2.0 * m_red / (DT_STEP * DT_STEP) / npts).min(PENALTY_MAX);
+                            let f_d = (pen_d * cn).min(0.0);
+                            for side in [pair.a, pair.b] {
+                                let sign = if side == pair.a { 1.0 } else { -1.0 };
+                                let r_side = if side == pair.a { r_up } else { r_lo };
+                                if let Some(rows_for_side) = per_body.get_mut(side) {
+                                    rows_for_side.push(crate::gpu::GpuAvbdRow::new(
+                                        n, pen_d, r_side, f_d, sign,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let (ra_f, rb_f) =
+                    Self::friction_levers(&self.bodies[pair.a], &self.bodies[pair.b], n, pt);
+                let (ct1, _, _) = self.row_c_levers(pair, t1, 0.0, ra_f, rb_f);
+                let (ct2, _, _) = self.row_c_levers(pair, t2, 0.0, ra_f, rb_f);
+                let f = Self::contact_force(cn, pt.pen, pt.lam, [ct1, ct2], mu);
+                let mu_roll = self.bodies[pair.a]
+                    .rolling_friction
+                    .max(self.bodies[pair.b].rolling_friction);
+                let mu_spin = self.bodies[pair.a]
+                    .torsion_friction
+                    .max(self.bodies[pair.b].torsion_friction);
+                let drot_a = rows::quat_diff_vec(
+                    self.bodies[pair.a].orientation,
+                    self.rot0
+                        .get(pair.a)
+                        .copied()
+                        .unwrap_or(self.bodies[pair.a].orientation),
+                );
+                let drot_b = rows::quat_diff_vec(
+                    self.bodies[pair.b].orientation,
+                    self.rot0
+                        .get(pair.b)
+                        .copied()
+                        .unwrap_or(self.bodies[pair.b].orientation),
+                );
+                let wrel = drot_a - drot_b;
+                for side in [pair.a, pair.b] {
+                    let is_a = side == pair.a;
+                    let sign = if is_a { 1.0 } else { -1.0 };
+                    let r_side = if is_a { r_up } else { r_lo };
+                    let r_side_f = if is_a { ra_f } else { rb_f };
+                    if let Some(rows_for_side) = per_body.get_mut(side) {
+                        for (axis, cv, fv, r, pen) in [
+                            (n, cn, f[0], r_side, pt.pen[0]),
+                            (t1, ct1, f[1], r_side_f, pt.pen[1]),
+                            (t2, ct2, f[2], r_side_f, pt.pen[2]),
+                        ] {
+                            if rows::row_live(cv, fv) {
+                                rows_for_side
+                                    .push(crate::gpu::GpuAvbdRow::new(axis, pen, r, fv, sign));
+                            }
+                        }
+                        for (ax, li, mur) in [(t1, 0, mu_roll), (t2, 1, mu_roll), (n, 2, mu_spin)] {
+                            if mur <= 0.0 {
+                                continue;
+                            }
+                            let c = wrel.dot(ax);
+                            let cap = mur * f[0].abs();
+                            let roll_lam = pt.roll_lam.get(li).copied().unwrap_or(0.0);
+                            let fr = (ROLL_PEN * c + roll_lam).clamp(-cap, cap);
+                            let g = if is_a { ax } else { -ax };
+                            rows_for_side.push(crate::gpu::GpuAvbdRow::angular(g, ROLL_PEN, fr));
+                        }
+                    }
+                }
+            }
+        }
+        per_body
+    }
+
+    /// Basic joint scalar rows per body for GPU multi-row staging.
+    ///
+    /// Currently emits `Ball` and `Fixed` linear + angular equality rows with
+    /// ALPHA regularization, duals, per-axis penalties and ball-socket
+    /// geometric stiffness. Every other joint kind is declined by
+    /// [`AvbdEngine::gpu_scene_supported`], so the scene keeps the CPU sweep
+    /// rather than losing the constraint.
+    ///
+    /// **Keep in sync with `AvbdEngine::solve_body`** (`avbd/assembly.rs`).
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_joint_rows_by_body(&self) -> Vec<Vec<crate::gpu::GpuAvbdRow>> {
+        let mut per_body = vec![Vec::new(); self.bodies.len()];
+        for joint in &self.joints {
+            if !matches!(joint.kind, AvbdJointKind::Ball | AvbdJointKind::Fixed) {
+                continue;
+            }
+            let a = &self.bodies[joint.a];
+            let b = &self.bodies[joint.b];
+            let pa = a.position + a.orientation * joint.la;
+            let pb = b.position + b.orientation * joint.lb;
+            let pa0 = self.pos0.get(joint.a).copied().unwrap_or(a.position)
+                + self.rot0.get(joint.a).copied().unwrap_or(a.orientation) * joint.la;
+            let pb0 = self.pos0.get(joint.b).copied().unwrap_or(b.position)
+                + self.rot0.get(joint.b).copied().unwrap_or(b.orientation) * joint.lb;
+            let live = pa - pb;
+            let c0v = pa0 - pb0;
+            let mut fl = Vec3::ZERO;
+            for k in 0..ANGULAR_OFFSET {
+                let mut axis = [0.0f32; ANGULAR_OFFSET];
+                axis[k] = 1.0;
+                let axis = Vec3::from_array(axis);
+                let (live, initial) = if joint.kind == AvbdJointKind::Fixed {
+                    (
+                        live + a.orientation * joint.dref,
+                        c0v + self.rot0.get(joint.a).copied().unwrap_or(a.orientation) * joint.dref,
+                    )
+                } else {
+                    (live, c0v)
+                };
+                let c = live[k] - ALPHA * initial[k];
+                let f = joint.pen_l[k] * c + joint.lam_l[k];
+                if !rows::row_live(c, f) {
+                    continue;
+                }
+                let r_side_a = a.orientation
+                    * (joint.la
+                        + if joint.kind == AvbdJointKind::Fixed {
+                            joint.dref
+                        } else {
+                            Vec3::ZERO
+                        });
+                let r_side_b = b.orientation * joint.lb;
+                fl[k] = f;
+                for side in [joint.a, joint.b] {
+                    let is_a = side == joint.a;
+                    let sign = if is_a { 1.0 } else { -1.0 };
+                    let r_side = if is_a { r_side_a } else { r_side_b };
+                    if let Some(rows_for_side) = per_body.get_mut(side) {
+                        rows_for_side.push(crate::gpu::GpuAvbdRow::new(
+                            axis,
+                            joint.pen_l[k],
+                            r_side,
+                            f,
+                            sign,
+                        ));
+                    }
+                }
+            }
+            // Geometric stiffness diagonalized, same as CPU `solve_body`.
+            let r_a = a.orientation
+                * (joint.la
+                    + if joint.kind == AvbdJointKind::Fixed {
+                        joint.dref
+                    } else {
+                        Vec3::ZERO
+                    });
+            let r_b = -(b.orientation * joint.lb);
+            let fa = fl.to_array();
+            for (r, sign_owner) in [(r_a, joint.a), (r_b, joint.b)] {
+                let mut h_mat = [[0.0f32; ANGULAR_OFFSET]; ANGULAR_OFFSET];
+                for (k, fk) in fa.iter().enumerate() {
+                    let g = rows::geometric_stiffness_ball_socket(k, r);
+                    for x in 0..ANGULAR_OFFSET {
+                        for y in 0..ANGULAR_OFFSET {
+                            h_mat[x][y] += g[x][y] * fk;
+                        }
+                    }
+                }
+                let hd = rows::diagonalize(h_mat);
+                for (axis, pen) in [(Vec3::X, hd.x), (Vec3::Y, hd.y), (Vec3::Z, hd.z)] {
+                    if pen == 0.0 {
+                        continue;
+                    }
+                    if let Some(rows_for_side) = per_body.get_mut(sign_owner) {
+                        rows_for_side.push(crate::gpu::GpuAvbdRow::angular(axis, pen, 0.0));
+                    }
+                }
+            }
+            if joint.kind == AvbdJointKind::Fixed {
+                let qrel = a.orientation.conjugate() * b.orientation;
+                let diff = rows::quat_diff_vec(qrel, joint.q_ref);
+                let rot0_a = self.rot0.get(joint.a).copied().unwrap_or(a.orientation);
+                let rot0_b = self.rot0.get(joint.b).copied().unwrap_or(b.orientation);
+                let diff0 = rows::quat_diff_vec(rot0_a.conjugate() * rot0_b, joint.q_ref);
+                for k in 0..ANGULAR_OFFSET {
+                    let c = diff[k] - ALPHA * diff0[k];
+                    let f = joint.pen_a[k] * c + joint.lam_a[k];
+                    if !rows::row_live(c, f) {
+                        continue;
+                    }
+                    let dir = a.orientation * SIXDOF_FRAME[k];
+                    for side in [joint.a, joint.b] {
+                        let g = if side == joint.a { -dir } else { dir };
+                        if let Some(rows_for_side) = per_body.get_mut(side) {
+                            rows_for_side.push(crate::gpu::GpuAvbdRow::angular(
+                                g,
+                                joint.pen_a[k],
+                                f,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        per_body
+    }
+
+    /// Stage inertial + contact + basic joint rows as rung-3 multi-row systems.
+    ///
+    /// Returns `(systems, flattened_rows)` matching `WgpuAvbdMultiSolver`.
+    ///
+    /// Row indices ride in the system record as `f32` (`row_start`/
+    /// `row_count`), which the kernel reads back with `as u32`. Integers are
+    /// exact only up to 2^24; past that the index would be silently rounded,
+    /// so the bound is asserted here rather than trusted.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_multi_systems(
+        &self,
+        dt: f32,
+    ) -> (
+        Vec<crate::gpu::GpuAvbdMultiSystem>,
+        Vec<crate::gpu::GpuAvbdRow>,
+    ) {
+        let mut systems = self.gpu_avbd_inertial_systems(dt);
+        let contact_rows = self.gpu_avbd_contact_rows_by_body();
+        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        let mut flat_rows = Vec::new();
+        for (h, system) in systems.iter_mut().enumerate() {
+            let start = flat_rows.len() as u32;
+            let mut body_rows = contact_rows.get(h).cloned().unwrap_or_default();
+            body_rows.extend(joint_rows.get(h).cloned().unwrap_or_default());
+            let count = body_rows.len() as u32;
+            flat_rows.extend(body_rows);
+            system.row_start = start as f32;
+            system.row_count = count as f32;
+        }
+        assert!(
+            flat_rows.len() < (1 << 24),
+            "row staging has {} rows; indices ride in f32 and are exact only below 2^24",
+            flat_rows.len()
+        );
+        (systems, flat_rows)
+    }
+
     fn solvable(&self, h: usize) -> bool {
         self.bodies[h].body_type == BodyType::Dynamic && self.bodies[h].inv_mass > 0.0
+    }
+
+    /// Test hook: snapshot the bodies so a caller can run the device sweep on
+    /// a copy of the same state. `#[doc(hidden)]`, not a stable API.
+    #[doc(hidden)]
+    pub fn bodies_for_test(&self) -> Vec<RigidBody> {
+        self.bodies.clone()
+    }
+
+    /// Test hook: run one CPU primal sweep for `h`, for parity checks against
+    /// the device kernel. `#[doc(hidden)]`, not a stable API.
+    #[doc(hidden)]
+    pub fn solve_body_for_test(&mut self, h: usize) {
+        self.solve_body(h);
+    }
+
+    /// Stage one colour's worth of the scene for a colour-ordered sweep.
+    ///
+    /// The body list keeps the scene's indices (so `sweep_body_deltas` writes
+    /// back to the right body), but only bodies the colour selects receive
+    /// rows. Rows are emitted for **both** endpoints of an edge, exactly like
+    /// `gpu_avbd_multi_systems`, so a body's system carries its half of every
+    /// constraint — the difference is that the caller stamps and solves one
+    /// colour at a time, from poses the previous colour already updated.
+    ///
+    /// Bodies outside the colour stage a zero system (see
+    /// [`AvbdEngine::gpu_avbd_inertial_systems`]) and the sweep skips them.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_colored_systems(
+        &self,
+        dt: f32,
+        in_color: &[bool],
+    ) -> (
+        Vec<crate::gpu::GpuAvbdMultiSystem>,
+        Vec<crate::gpu::GpuAvbdRow>,
+    ) {
+        let mut systems = self.gpu_avbd_inertial_systems(dt);
+        let contact_rows = self.gpu_avbd_contact_rows_by_body();
+        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        let mut flat_rows = Vec::new();
+        for (h, system) in systems.iter_mut().enumerate() {
+            if !in_color.get(h).copied().unwrap_or(false) {
+                // Out-of-colour bodies must not solve at all. Zeroing only the
+                // row range is not enough: a live inertial block would still
+                // solve to a bare-gravity delta and drift the body, because the
+                // sweep's `active` mask is about static/sleeping, not colour.
+                // A zero system makes the dense LDL break down instead.
+                *system = crate::gpu::GpuAvbdMultiSystem::new(
+                    crate::gpu::GpuAvbdMass {
+                        inertia: [0.0; ANGULAR_OFFSET],
+                        inv_mass: 0.0,
+                    },
+                    [0.0; SPATIAL_DOF],
+                    0,
+                    0,
+                );
+                continue;
+            }
+            let start = flat_rows.len() as u32;
+            let mut body_rows = contact_rows.get(h).cloned().unwrap_or_default();
+            body_rows.extend(joint_rows.get(h).cloned().unwrap_or_default());
+            let count = body_rows.len() as u32;
+            flat_rows.extend(body_rows);
+            system.row_start = start as f32;
+            system.row_count = count as f32;
+        }
+        (systems, flat_rows)
     }
 
     fn ensure_scratch(&mut self) {
@@ -1213,26 +1823,9 @@ impl PhysicsEngine for AvbdEngine {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        // Opt-in GPU dispatch (rung 2): device execution stays gated on the
-        // stub's `runs_on_device` (false on the CPU fallback path), so an
-        // attached stub records the CPU fallback and the accumulator below
-        // runs unchanged — attaching never changes the trajectory.
-        #[cfg(feature = "gpu")]
-        if self.gpu_avbd.as_ref().is_some_and(|s| !s.runs_on_device()) {
-            self.gpu_fallback_steps += 1;
-        }
-        // Fixed-step accumulator: catch up in exact `DT_STEP` increments so
-        // 120 Hz hosts alternate sim/skip and hitch frames replay whole
-        // steps; past the cap the debt clamps (slow motion, never spiral).
-        self.time_debt = (self.time_debt + dt).min(DT_STEP * MAX_SUBSTEPS as f32);
-        let mut n = 0;
-        while self.time_debt >= DT_STEP && n < MAX_SUBSTEPS {
-            self.time_debt -= DT_STEP;
-            n += 1;
-            let last = self.time_debt < DT_STEP || n == MAX_SUBSTEPS;
-            self.step_inner(last);
-        }
+        self.step_cpu(dt);
     }
+
     fn add_body(&mut self, body: RigidBody) -> BodyHandle {
         self.bodies.push(body);
         BodyHandle::from(self.bodies.len() - 1)
@@ -1602,6 +2195,49 @@ impl PhysicsEngine for AvbdEngine {
 }
 
 impl AvbdEngine {
+    /// CPU-only `step`, ignoring any attached GPU dispatch. Used as the
+    /// non-recursive core `step` runs today, and as the explicit reference
+    /// kernel; **not** a GPU fallback in GPU-only mode.
+    pub fn step_cpu(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        // Fixed-step accumulator: catch up in exact `DT_STEP` increments so
+        // 120 Hz hosts alternate sim/skip and hitch frames replay whole
+        // steps; past the cap the debt clamps (slow motion, never spiral).
+        self.time_debt = (self.time_debt + dt).min(DT_STEP * MAX_SUBSTEPS as f32);
+        let mut n = 0;
+        // A step counts as a fallback if any of its substeps ran on the CPU
+        // while a device solver was attached. Counting here (not inside
+        // `step_inner`) keeps the number aligned with completed steps.
+        #[cfg(feature = "gpu")]
+        let mut fell_back = false;
+        // The rung-2 stub never dispatches (its `runs_on_device` is `false` by
+        // construction), so an attached stub means every step is a CPU one.
+        #[cfg(feature = "gpu")]
+        if self.gpu_avbd.as_ref().is_some_and(|s| !s.runs_on_device()) {
+            fell_back = true;
+        }
+        while self.time_debt >= DT_STEP && n < MAX_SUBSTEPS {
+            self.time_debt -= DT_STEP;
+            n += 1;
+            let last = self.time_debt < DT_STEP || n == MAX_SUBSTEPS;
+            #[cfg(feature = "gpu")]
+            {
+                self.gpu_step_fell_back = false;
+            }
+            self.step_inner(last);
+            #[cfg(feature = "gpu")]
+            {
+                fell_back |= self.gpu_step_fell_back;
+            }
+        }
+        #[cfg(feature = "gpu")]
+        if fell_back {
+            self.gpu_fallback_steps += 1;
+        }
+    }
+
     /// Reconcile trigger and solid-contact transitions after a step.
     fn emit_events(&mut self, trigger_now: BTreeSet<(usize, usize)>) {
         for (a, b) in trigger_now.symmetric_difference(&self.prev_trigger) {

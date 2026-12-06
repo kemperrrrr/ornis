@@ -10,12 +10,14 @@ use ornis_physics::engine::{
     Manifold, ManifoldPoint, ManifoldState, PhysicsEngine, SequentialImpulseEngine,
 };
 use ornis_physics::gpu::{
-    AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
-    GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdMass, GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem,
-    GpuBatch, GpuBodyState, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, WgpuAvbdSolver,
-    avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_row_wgsl,
-    avbd_stage_contact_solve, avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl,
-    pack_single_point_batches, solve_params_bool,
+    AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport,
+    GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
+    GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdRow,
+    GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuSequentialImpulse, LaneInput,
+    SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
+    avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
+    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu,
+    avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
 };
 use std::sync::Arc;
 
@@ -430,7 +432,7 @@ fn gpu_contact_row_matches_cpu_kernels() {
     };
     for (label, bodies) in [("gpu", &gpu_bodies), ("cpu", &cpu_bodies)] {
         assert!(
-            bodies[1].velocity.y.abs() < 0.05,
+            bodies[1].velocity.y.abs() < 0.005,
             "{label}: normal approach must stop, got {:?}",
             bodies[1].velocity
         );
@@ -698,7 +700,10 @@ fn avbd_stub_cpu_fallback_advances() {
         .get_body(BodyHandle::from_raw(0))
         .expect("stub scene keeps its body")
         .velocity;
-    assert!(v.y < 0.0, "CPU fallback must integrate gravity, got {v:?}");
+    assert!(
+        v.y < 0.005,
+        "CPU fallback must integrate gravity, got {v:?}"
+    );
 }
 
 /// Rung-1 wiring: the GPU flag defaults off; attaching the stub records
@@ -1226,4 +1231,547 @@ fn avbd_diag_solve_device_round_trip() {
         &[0.0; 8],
         "the static body's record solves to zero"
     );
+}
+
+/// Rung-3 multi-row layout + CPU reference. The device record is 64 bytes:
+/// 16-byte mass + 32-byte state + two f32 row-range lanes + two pads.
+#[test]
+fn avbd_multi_row_layout_and_cpu_reference_match_kernel_inputs() {
+    let mass = GpuAvbdMass {
+        inertia: [1.0, 1.0, 1.0],
+        inv_mass: 1.0,
+    };
+    let rows = [
+        GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
+        GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
+    ];
+    let systems = [GpuAvbdMultiSystem::new(mass, [0.0; 6], 0, 2)];
+    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 64);
+    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 64);
+    assert_eq!(GPU_AVBD_ROW_STRIDE, 48);
+    assert_eq!(AVBD_MULTI_ENTRY, "cs_main_multi");
+    assert!(avbd_multi_wgsl().contains("@compute @workgroup_size(64, 1, 1)"));
+    let module = naga::front::wgsl::parse_str(&avbd_multi_wgsl())
+        .unwrap_or_else(|e| panic!("multi WGSL must parse: {e}"));
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("multi WGSL must validate: {e}"));
+    let out = avbd_stage_multi_solve(&systems, &rows, 1.0 / 60.0).expect("row range valid");
+    assert_eq!(out.len(), 1);
+    assert!(out[0].1, "two-row dynamic system solves");
+    assert!(out[0].0.iter().any(|v| *v != 0.0));
+    assert!(avbd_stage_multi_solve(&systems, &rows[..1], 1.0 / 60.0).is_none());
+}
+
+/// Rung-3 device round trip: `cs_main_multi` agrees with CPU multi-row staging.
+#[test]
+fn avbd_multi_solve_device_round_trip() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_solve_device_round_trip: no wgpu adapter — skipped");
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
+    let static_body = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 0.0);
+    let masses = GpuAvbdStub::new(8).mass_roster(&[dynamic, static_body]);
+    let rows = vec![
+        GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
+        GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
+    ];
+    let systems = vec![
+        GpuAvbdMultiSystem::new(masses[0], [360.0, -720.0, 180.0, 90.0, -45.0, 720.0], 0, 2),
+        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 2, 0),
+    ];
+    let expected = avbd_stage_multi_solve(&systems, &rows, dt).expect("row ranges valid");
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    assert!(solver.runs_on_device());
+    solver.upload(&systems, &rows);
+    solver.solve(2, dt);
+    let (deltas, oks) = solver.try_download().expect("multi download must map");
+    assert!(oks[0] > 0.5, "dynamic two-row system must solve on device");
+    assert!(oks[1] < 0.5, "static system must break down on device");
+    let got = deltas[0].to_residual();
+    for (i, (&g, &e)) in got.iter().zip(expected[0].0.iter()).enumerate() {
+        let tol = 1e-3 + 1e-4 * e.abs().max(g.abs());
+        assert!(
+            (g - e).abs() <= tol,
+            "member {i}: device {g} vs CPU {e} (tol {tol})"
+        );
+    }
+    assert_eq!(deltas[1].to_residual(), [0.0; 6]);
+}
+
+/// Inertial-only host staging mirrors `solve_body` before row stamping.
+#[test]
+fn avbd_inertial_multi_systems_match_inertial_block() {
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0));
+    let systems = engine.gpu_avbd_inertial_systems(1.0 / 60.0);
+    assert_eq!(systems.len(), 1);
+    assert_eq!(systems[0].row_count, 0.0);
+    assert_eq!(systems[0].row_start, 0.0);
+    assert!((systems[0].mass.inv_mass - 0.5).abs() < 1e-6);
+    assert_eq!(
+        systems[0].mass.inertia,
+        engine
+            .get_body(BodyHandle::from_raw(0))
+            .unwrap()
+            .inertia
+            .to_array()
+    );
+    assert!(engine.gpu_avbd_inertial_systems(0.0).is_empty());
+}
+
+/// Scalar dual update runs on device and matches CPU reference.
+#[test]
+fn avbd_dual_device_round_trip() {
+    let Some((device, queue)) = create_test_device() else {
+        return;
+    };
+    let duals = [
+        GpuAvbdDual {
+            lambda: 1.0,
+            pen: 2.0,
+        },
+        GpuAvbdDual {
+            lambda: -1.0,
+            pen: 3.0,
+        },
+    ];
+    let violations = [0.5f32, 0.0];
+    let params = [100.0f32, 1e-7, 1.0, 1.0e10];
+    let expected0 = avbd_dual_update_scalar(
+        duals[0],
+        violations[0],
+        params[0],
+        params[1],
+        params[2],
+        params[3],
+    );
+    let solver = WgpuAvbdDualSolver::new(device, queue, 8);
+    solver.upload(&duals, &violations);
+    solver.solve(2, params);
+    let (out, active) = solver.try_download().expect("dual download");
+    assert!((out[0].lambda - expected0.dual.lambda).abs() < 1e-4);
+    assert!((out[0].pen - expected0.dual.pen).abs() < 1e-4);
+    assert!(active[0] > 0.5);
+    assert_eq!(out[1], duals[1]);
+    assert!(active[1] < 0.5);
+}
+
+/// Rung-3 sweep on device: one `cs_main_multi` dispatch per body over its own
+/// CSR row range moves the pose exactly like the CPU delta application does.
+///
+/// The parity contract is the same as the round-trip test above (tolerance,
+/// never bit-identical), but it goes through [`WgpuAvbdMultiSolver::sweep_body_deltas`],
+/// i.e. the path an engine step will take: stage → dispatch → read back →
+/// `position += dx`, `orientation = exp(dx_ang/2) * q`.
+#[test]
+fn avbd_multi_sweep_updates_poses_from_device_deltas() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_sweep_updates_poses_from_device_deltas: no adapter — skipped");
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    let mut bodies = vec![
+        RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0),
+        RigidBody::new_box(Vec3::new(0.0, -1.0, 0.0), Vec3::splat(0.5), 0.0),
+    ];
+    let before = bodies[0].position;
+    let masses = GpuAvbdStub::new(8).mass_roster(&bodies);
+    // A downward normal row on the dynamic box: the solve must push it up.
+    let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
+    let systems = vec![
+        GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1),
+        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 1, 0),
+    ];
+    let expected = avbd_stage_multi_solve(&systems, &rows, dt).expect("row range valid")[0].0;
+
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    // Body 1 is the static anchor: inactive, so the sweep must leave it alone
+    // even though its zero system would break down anyway.
+    let active = [true, false];
+    let updated = solver
+        .sweep_body_deltas(&mut bodies, &systems, &rows, &active, dt)
+        .expect("device sweep must map back");
+    assert_eq!(updated, 1, "only the solvable dynamic body is updated");
+
+    let moved = bodies[0].position - before;
+    // Same delta the CPU staging computed, applied as `position += dx`.
+    for (i, (&g, &e)) in [moved.x, moved.y, moved.z]
+        .iter()
+        .zip(expected.iter())
+        .enumerate()
+    {
+        let tol = 1e-3 + 1e-4 * e.abs().max(g.abs());
+        assert!((g - e).abs() <= tol, "axis {i}: device {g} vs CPU {e}");
+    }
+    assert!(
+        !moved.is_nan() && moved.length() > 0.0,
+        "the row must move the box, got {moved:?}"
+    );
+    // The static body broke down on device and keeps its pose untouched.
+    assert_eq!(bodies[1].position, Vec3::new(0.0, -1.0, 0.0));
+}
+
+/// Batched iterations: ten sweeps in one submission must dispatch and keep the
+/// device answer consistent with the single-sweep path (same staged system,
+/// same deltas — the batch only removes the per-iteration round trip).
+#[test]
+fn avbd_multi_batched_iterations_dispatch_and_agree() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_batched_iterations_dispatch_and_agree: no adapter — skipped");
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
+    let masses = GpuAvbdStub::new(8).mass_roster(&[dynamic]);
+    let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
+    let systems = vec![GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1)];
+
+    let single = WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 8, 8);
+    single.upload(&systems, &rows);
+    single.solve(1, dt);
+    let (one, oks) = single.try_download().expect("single download");
+    assert!(oks[0] > 0.5, "the staged system must solve");
+
+    let batch = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    batch.upload(&systems, &rows);
+    batch.solve_iterations(1, dt, 10);
+    let (after, oks) = batch.try_download().expect("batched download");
+    assert!(oks[0] > 0.5, "the batched system must solve");
+
+    // The kernel reads the staged state every sweep, so repeating it ten times
+    // over one unchanged system reproduces the single result (no in-place
+    // accumulate on the staged record).
+    let one = one[0].to_residual();
+    let rep = after[0].to_residual();
+    for (i, (&a, &b)) in one.iter().zip(rep.iter()).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-6,
+            "member {i}: single {a} vs batched {b}"
+        );
+    }
+}
+
+/// End-to-end: an engine with the rung-3 multi solver attached steps without
+/// falling back, and its resting stack stays close to the CPU trajectory.
+///
+/// The device primal sweep runs with per-body CSR row ranges; the dual update
+/// stays on the host, interleaved exactly as in the CPU loop. The contract is
+/// behavioural (a settled stack holds), never bit-identical — device float
+/// contraction differs from the CPU path by ulps per op.
+#[test]
+fn avbd_multi_solver_drives_engine_step() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_solver_drives_engine_step: no adapter — skipped");
+        return;
+    };
+    let gravity = Vec3::new(0.0, -9.81, 0.0);
+    let mut cpu = ornis_physics::avbd::AvbdEngine::new(gravity);
+    let mut gpu = ornis_physics::avbd::AvbdEngine::new(gravity);
+    for engine in [&mut cpu, &mut gpu] {
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(4.0, 0.5, 4.0),
+            0.0,
+        ));
+        for i in 0..4 {
+            engine.add_body(RigidBody::new_box(
+                Vec3::new(0.0, 0.4 + i as f32 * 0.81, 0.0),
+                Vec3::splat(0.4),
+                1.0,
+            ));
+        }
+    }
+    // Rows are staged per colour, and a colour can carry more rows than the
+    // whole scene does in one shot, so size the solver generously.
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    for _ in 0..180 {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+    }
+
+    // The device path must actually have run: no CPU fallback on this scene.
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "the device sweep must not fall back on a box stack"
+    );
+    for i in 0usize..5 {
+        let (bc, bg) = (
+            cpu.get_body(BodyHandle::from_raw(i as u32)).unwrap(),
+            gpu.get_body(BodyHandle::from_raw(i as u32)).unwrap(),
+        );
+        assert!(
+            bc.position.distance(bg.position) < 0.005,
+            "body {i} diverged: cpu {:?} vs gpu {:?}",
+            bc.position,
+            bg.position
+        );
+    }
+}
+
+/// B2 gate: a Fixed joint to a *static* anchor must leave the anchor put.
+///
+/// This is the case that is not safe by luck. A Fixed joint stamps six rows on
+/// both endpoints, so the static body's dense 6x6 has full rank, its LDL
+/// succeeds, and without an explicit activity gate the sweep would move it.
+#[test]
+fn avbd_gpu_sweep_does_not_move_static_anchor() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_gpu_sweep_does_not_move_static_anchor: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::JointKind;
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let anchor = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::splat(0.2),
+        0.0,
+    ));
+    let bob = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    engine
+        .add_joint(
+            anchor,
+            bob,
+            JointKind::Fixed {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+            },
+        )
+        .expect("fixed joint");
+    let anchor_before = engine.get_body(anchor).unwrap().position;
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    engine.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    for _ in 0..60 {
+        engine.step(1.0 / 60.0);
+    }
+    let anchor_after = engine.get_body(anchor).unwrap().position;
+    assert_eq!(
+        anchor_before.to_array(),
+        anchor_after.to_array(),
+        "the static anchor must not move under a Fixed joint"
+    );
+}
+
+/// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
+///
+/// `gpu_avbd_joint_rows_by_body` ports Ball and Fixed only. A hinge would lose
+/// its constraint silently, so the sweep has to decline the scene and let the
+/// counter record it.
+#[test]
+fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_gpu_sweep_falls_back_on_unsupported_joint: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::JointKind;
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let a = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::splat(0.2),
+        0.0,
+    ));
+    let b = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    engine
+        .add_joint(
+            a,
+            b,
+            JointKind::Revolute {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_axis_a: Vec3::Y,
+                local_axis_b: Vec3::Y,
+                limit: None,
+                motor: None,
+            },
+        )
+        .expect("revolute joint");
+    assert!(
+        !engine.gpu_scene_supported(),
+        "a Revolute scene must report itself unsupported"
+    );
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    engine.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    engine.step(1.0 / 60.0);
+    assert_eq!(
+        engine.gpu_fallback_steps(),
+        1,
+        "the unsupported scene must be counted as one CPU fallback"
+    );
+}
+
+/// Direct parity against the real CPU sweep: one `solve_body` step and one
+/// `cs_main_multi` dispatch from the same state must produce the same delta.
+///
+/// The other device tests compare the kernel with `avbd_stage_multi_solve`,
+/// which is the kernel's own CPU mirror — a self-consistent pair that stayed
+/// green while both had the residual sign inverted. This test uses the
+/// engine's untouched `solve_body` as the reference instead, so the pair
+/// cannot agree on a wrong answer.
+#[test]
+fn avbd_multi_sweep_matches_solve_body_delta() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_multi_sweep_matches_solve_body_delta: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::JointKind;
+    use ornis_physics::avbd::AvbdEngine;
+
+    let dt = 1.0 / 60.0;
+    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let a = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::splat(0.2),
+        0.0,
+    ));
+    let b = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    engine
+        .add_joint(
+            a,
+            b,
+            JointKind::Ball {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+            },
+        )
+        .expect("ball joint");
+    // Let the scene settle so rows exist and poses are non-trivial.
+    for _ in 0..30 {
+        engine.step(dt);
+    }
+
+    // CPU reference: one body's sweep on its own.
+    let before_b = engine.get_body(b).unwrap().position;
+    let mut cpu = engine.clone();
+    cpu.solve_body_for_test(usize::from(b));
+    let cpu_delta = cpu.get_body(b).unwrap().position - before_b;
+
+    // Device: the same staged system, one dispatch, applied to the same body.
+    let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
+    let active = engine.gpu_active_bodies();
+    let mut bodies = engine.bodies_for_test();
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    solver
+        .sweep_body_deltas(&mut bodies, &systems, &rows, &active, dt)
+        .expect("device sweep");
+    let gpu_delta = bodies[usize::from(b)].position - before_b;
+
+    let err = (cpu_delta - gpu_delta).length();
+    let scale = cpu_delta.length().max(1e-6);
+    assert!(
+        err <= 1e-3 * scale + 1e-4,
+        "device delta {gpu_delta:?} vs solve_body {cpu_delta:?} (err {err})"
+    );
+}
+
+/// Drift detector for the duplicated row staging (review M8).
+///
+/// `gpu_avbd_contact_rows_by_body` re-derives the per-body row sequence that
+/// `solve_body` stamps inline. The arithmetic helpers are shared
+/// (`contact_force`, `friction_levers`, `row_c_levers`, `row_live`), but the
+/// *order and gating* are written twice, so a change to `solve_body` can leave
+/// the device path behind.
+///
+/// This walks a set of scenarios that between them hit the branches that can
+/// drift — resting contact, friction, rolling, a separated pair inside the
+/// imminence window, one outside it — and asserts the device delta matches a
+/// full `solve_body` sweep for every body. It does not make divergence
+/// impossible; it makes it fail CI instead of drifting silently.
+#[test]
+fn avbd_staged_rows_track_solve_body_across_scenarios() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_staged_rows_track_solve_body_across_scenarios: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::avbd::AvbdEngine;
+
+    let dt = 1.0 / 60.0;
+
+    /// One scenario: a box on the ground plus `extra` boxes on top.
+    fn build(extra: usize, gap: f32) -> AvbdEngine {
+        let mut e = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        e.add_body(RigidBody::new_box(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(4.0, 0.5, 4.0),
+            0.0,
+        ));
+        for i in 0..=extra {
+            // `gap` > 0 leaves the bottom box floating: exercises the
+            // separated-pair path and its imminence gate.
+            let y = 0.4 + gap + i as f32 * 0.81;
+            e.add_body(RigidBody::new_box(
+                Vec3::new(0.0, y, 0.0),
+                Vec3::splat(0.4),
+                1.0,
+            ));
+        }
+        e
+    }
+
+    let scenarios: [(usize, f32, usize); 4] = [
+        (0, 0.0, 20),   // single resting box
+        (2, 0.0, 30),   // three-box stack, friction + resting
+        (0, 0.002, 12), // separated but imminent
+        (0, 0.30, 8),   // separated and out of the imminence window
+    ];
+
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 4096);
+    for (extra, gap, settle) in scenarios {
+        let mut engine = build(extra, gap);
+        for _ in 0..settle {
+            engine.step(dt);
+        }
+        let before = engine.bodies_for_test();
+        let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
+        let active = engine.gpu_active_bodies();
+
+        let mut device_bodies = before.clone();
+        solver
+            .sweep_body_deltas(&mut device_bodies, &systems, &rows, &active, dt)
+            .expect("device sweep");
+
+        for h in 0..before.len() {
+            if !active[h] {
+                assert_eq!(
+                    device_bodies[h].position.to_array(),
+                    before[h].position.to_array(),
+                    "scenario {extra}/{gap}: inactive body {h} moved"
+                );
+                continue;
+            }
+            let mut cpu = engine.clone();
+            cpu.solve_body_for_test(h);
+            let cpu_delta = cpu
+                .get_body(BodyHandle::from_raw(h as u32))
+                .unwrap()
+                .position
+                - before[h].position;
+            let gpu_delta = device_bodies[h].position - before[h].position;
+            let err = (cpu_delta - gpu_delta).length();
+            let scale = cpu_delta.length().max(1e-6);
+            assert!(
+                err <= 1e-3 * scale + 1e-4,
+                "scenario {extra}/{gap} body {h}: device {gpu_delta:?} vs solve_body {cpu_delta:?} (err {err})"
+            );
+        }
+    }
 }

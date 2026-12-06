@@ -64,5 +64,10 @@ name = "gpu_si_trajectory"
 harness = false
 required-features = ["gpu"]
 
+[[bench]]
+name = "gpu_avbd_trajectory"
+harness = false
+required-features = ["gpu"]
+
 [lints]
 workspace = true
