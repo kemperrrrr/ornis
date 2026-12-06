@@ -1262,9 +1262,8 @@ fn avbd_multi_row_layout_and_cpu_reference_match_kernel_inputs() {
         GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
         GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
     ];
-    let systems = [GpuAvbdMultiSystem::new(mass, [0.0; 6], 0, 2)];
-    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 64);
-    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 64);
+    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 128);
+    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 128);
     assert_eq!(GPU_AVBD_ROW_STRIDE, 48);
     assert_eq!(AVBD_MULTI_ENTRY, "cs_main_multi");
     assert!(avbd_multi_wgsl().contains("@compute @workgroup_size(64, 1, 1)"));
@@ -1277,11 +1276,20 @@ fn avbd_multi_row_layout_and_cpu_reference_match_kernel_inputs() {
     validator
         .validate(&module)
         .unwrap_or_else(|e| panic!("multi WGSL must validate: {e}"));
-    let out = avbd_stage_multi_solve(&systems, &rows, 1.0 / 60.0).expect("row range valid");
+    // The reference now rebuilds the residual from the pose, so a body sitting
+    // off its inertial target is what gives the two rows something to solve.
+    let poses = [GpuAvbdPose::new([0.0, 0.6, 0.0], [0.0, 0.0, 0.0, 1.0])];
+    let systems = [GpuAvbdMultiSystem::new(mass, [0.0; 6], 0, 2).with_targets(
+        [0.0, 0.5, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.55, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    )];
+    let out = avbd_stage_multi_solve(&systems, &rows, &poses, 1.0 / 60.0).expect("row range valid");
     assert_eq!(out.len(), 1);
     assert!(out[0].1, "two-row dynamic system solves");
     assert!(out[0].0.iter().any(|v| *v != 0.0));
-    assert!(avbd_stage_multi_solve(&systems, &rows[..1], 1.0 / 60.0).is_none());
+    assert!(avbd_stage_multi_solve(&systems, &rows[..1], &poses, 1.0 / 60.0).is_none());
 }
 
 /// Rung-3 device round trip: `cs_main_multi` agrees with CPU multi-row staging.
@@ -1300,13 +1308,31 @@ fn avbd_multi_solve_device_round_trip() {
         GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
     ];
     let systems = vec![
-        GpuAvbdMultiSystem::new(masses[0], [360.0, -720.0, 180.0, 90.0, -45.0, 720.0], 0, 2),
-        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 2, 0),
+        GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 2).with_targets(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ),
+        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 2, 0).with_targets(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ),
     ];
-    let expected = avbd_stage_multi_solve(&systems, &rows, dt).expect("row ranges valid");
+    // Body 0 sits 0.3 m above its inertial target: that displacement is the
+    // residual the kernel rebuilds, and the reference computes the same thing
+    // from the same pose.
+    let poses = [
+        GpuAvbdPose::new([0.0, 0.3, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        GpuAvbdPose::new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+    ];
+    let expected = avbd_stage_multi_solve(&systems, &rows, &poses, dt).expect("row ranges valid");
     let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
     assert!(solver.runs_on_device());
     solver.upload(&systems, &rows);
+    solver.upload_poses(&poses);
     solver.solve(2, dt);
     let (deltas, oks) = solver.try_download().expect("multi download must map");
     assert!(oks[0] > 0.5, "dynamic two-row system must solve on device");
@@ -1402,17 +1428,29 @@ fn avbd_multi_sweep_updates_poses_from_device_deltas() {
     let masses = GpuAvbdStub::new(8).mass_roster(&bodies);
     // A downward normal row on the dynamic box: the solve must push it up.
     let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
+    // Off-target pose so the rebuilt residual is non-zero.
     let systems = vec![
-        GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1),
-        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 1, 0),
+        GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1).with_targets(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ),
+        GpuAvbdMultiSystem::new(masses[1], [0.0; 6], 1, 0).with_targets(
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ),
     ];
-    let expected = avbd_stage_multi_solve(&systems, &rows, dt).expect("row range valid")[0].0;
+    let poses_bodies = poses_from(&bodies);
+    let expected =
+        avbd_stage_multi_solve(&systems, &rows, &poses_bodies, dt).expect("row range valid")[0].0;
 
     let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
     // Body 1 is the static anchor: inactive, so the sweep must leave it alone
     // even though its zero system would break down anyway.
     let active = [true, false];
-    let poses_bodies = poses_from(&bodies);
     let updated = solver
         .sweep_body_deltas(&mut bodies, &systems, &rows, &poses_bodies, &active, dt)
         .expect("device sweep must map back");
@@ -1449,31 +1487,62 @@ fn avbd_multi_batched_iterations_dispatch_and_agree() {
     let dynamic = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 2.0);
     let masses = GpuAvbdStub::new(8).mass_roster(&[dynamic]);
     let rows = vec![GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::ZERO, -50.0, 1.0)];
-    let systems = vec![GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1)];
+    // The kernel rebuilds its residual from the live pose, so a staged system
+    // without targets would have `pos - inertial = 0` and every iteration
+    // would be a no-op. Give the body a pose above its inertial target so the
+    // sweep has something to integrate.
+    let poses = vec![GpuAvbdPose::new([0.0, 0.6, 0.0], [0.0, 0.0, 0.0, 1.0])];
+    let systems = vec![
+        GpuAvbdMultiSystem::new(masses[0], [0.0; 6], 0, 1).with_targets(
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.55, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ),
+    ];
 
     let single = WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 8, 8);
     single.upload(&systems, &rows);
+    single.upload_poses(&poses);
     single.solve(1, dt);
-    let (one, oks) = single.try_download().expect("single download");
+    let (one_sweep, oks) = single.try_download().expect("single download");
     assert!(oks[0] > 0.5, "the staged system must solve");
 
-    let batch = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    let batch = WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 8, 8);
     batch.upload(&systems, &rows);
+    batch.upload_poses(&poses);
     batch.solve_iterations(1, dt, 10);
     let (after, oks) = batch.try_download().expect("batched download");
     assert!(oks[0] > 0.5, "the batched system must solve");
 
-    // The kernel reads the staged state every sweep, so repeating it ten times
-    // over one unchanged system reproduces the single result (no in-place
-    // accumulate on the staged record).
-    let one = one[0].to_residual();
+    // Ten batched dispatches must equal ten separate submissions: the kernel
+    // rebuilds its residual from the pose each iteration, so the batch
+    // accumulates instead of replaying the first answer.
+    let sequential = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    sequential.upload(&systems, &rows);
+    sequential.upload_poses(&poses);
+    for _ in 0..10 {
+        sequential.solve(1, dt);
+    }
+    let (seq, seq_oks) = sequential.try_download().expect("sequential download");
+    assert!(seq_oks[0] > 0.5);
+
+    let one = seq[0].to_residual();
     let rep = after[0].to_residual();
     for (i, (&a, &b)) in one.iter().zip(rep.iter()).enumerate() {
         assert!(
             (a - b).abs() <= 1e-6,
-            "member {i}: single {a} vs batched {b}"
+            "member {i}: sequential {a} vs batched {b}"
         );
     }
+    // And the batch must differ from a single sweep, otherwise the residual is
+    // not being rebuilt (that is the bug this test guards).
+    let one_sweep = one_sweep[0].to_residual();
+    let differs = one_sweep
+        .iter()
+        .zip(rep.iter())
+        .any(|(a, b)| (a - b).abs() > 1e-9);
+    assert!(differs, "ten iterations must not reproduce one sweep");
 }
 
 /// End-to-end: an engine with the rung-3 multi solver attached steps without

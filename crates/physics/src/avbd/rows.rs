@@ -125,7 +125,7 @@ pub(crate) fn quat_integrate(q: Quat, v: Vec3) -> Quat {
 /// chord for small angles up to fp error. Linear component differences
 /// under-report spin by ~2x and mishandle large angles; this is what their
 /// Jacobians expect.
-pub(super) fn quat_diff_vec(a: Quat, b: Quat) -> Vec3 {
+pub(crate) fn quat_diff_vec(a: Quat, b: Quat) -> Vec3 {
     let qa = a.to_array();
     let qb = b.to_array();
     let r = quat_mul(qa, [-qb[0], -qb[1], -qb[2], qb[3]]);
