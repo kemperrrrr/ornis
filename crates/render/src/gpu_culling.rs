@@ -45,6 +45,7 @@ use glam::Vec4;
 
 use crate::antialias::MotionValidity;
 use crate::camera::Frustum;
+use crate::cull_bvh::{CullBvh, CullSyncStats};
 use crate::extraction::instance_sphere;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
@@ -174,6 +175,32 @@ pub fn compact_visible_indices(instances: &[InstanceData], view_proj: &Mat4) -> 
 /// `visible` dense slots (an empty set is a valid no-op draw).
 pub fn indirect_args_for_visible(index_count: u32, visible: &[u32]) -> DrawIndexedIndirectArgs {
     DrawIndexedIndirectArgs::compacted(index_count, visible.len() as u32)
+}
+
+/// Synchronizes `bvh` with the bounding spheres ([`instance_sphere`]) of
+/// `instances` through [`CullBvh::sync_spheres`]'s dense path.
+pub fn sync_bvh_with_instances(bvh: &mut CullBvh, instances: &[InstanceData]) -> CullSyncStats {
+    bvh.sync_dense_with(instances.len(), |slot| instance_sphere(&instances[slot]))
+}
+
+/// BVH-accelerated counterpart to [`compact_visible_indices`]: the same
+/// strictly ascending visible indices in `O(log n + k)`.
+///
+/// `synced` is the token [`sync_bvh_with_instances`] returned for these
+/// `instances`. A stale token (the tree changed since then) or a length
+/// mismatch falls back to [`compact_visible_indices`].
+#[must_use]
+pub fn compact_visible_indices_with_bvh(
+    instances: &[InstanceData],
+    bvh: &CullBvh,
+    synced: &CullSyncStats,
+    view_proj: &Mat4,
+) -> Vec<u32> {
+    let len = instances.len();
+    if !bvh.synced_with(synced.epoch, len, |slot| instance_sphere(&instances[slot])) {
+        return compact_visible_indices(instances, view_proj);
+    }
+    bvh.query_frustum(&Frustum::from_view_proj(view_proj))
 }
 
 /// One dirty run of the resident staging buffer: `count` records
@@ -1584,5 +1611,28 @@ mod tests {
             "the base frame must fully re-upload after the runs entry"
         );
         assert_visible_indices_match(&device, &queue, &culler, &instances, &expected);
+    }
+
+    #[test]
+    fn compact_visible_indices_with_bvh_matches_linear_and_falls_back_when_unsynced() {
+        let (instances, view_proj, _) = cull_test_scene();
+        let expected = compact_visible_indices(&instances, &view_proj);
+        assert!(
+            !expected.is_empty(),
+            "test scene must keep visible instances"
+        );
+        let mut bvh = CullBvh::new();
+        let stale = sync_bvh_with_instances(&mut bvh, &[]);
+        let stats = sync_bvh_with_instances(&mut bvh, &instances);
+        assert_eq!(stats.inserted, instances.len());
+        // Token from an older sync: falls back to the linear reference.
+        assert_eq!(
+            compact_visible_indices_with_bvh(&instances, &bvh, &stale, &view_proj),
+            expected
+        );
+        assert_eq!(
+            compact_visible_indices_with_bvh(&instances, &bvh, &stats, &view_proj),
+            expected
+        );
     }
 }

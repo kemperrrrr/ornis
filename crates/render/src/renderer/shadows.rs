@@ -108,7 +108,7 @@ pub(super) fn shadow_up(axis: glam::Vec3) -> glam::Vec3 {
 /// ±[`SHADOW_ORTHO_HALF`] around the origin, eye on the light side.
 /// Same `directx` depth convention as the main camera, so stored
 /// depths compare directly in the evaluator.
-pub(super) fn dir_shadow_vp(to_light: glam::Vec3) -> [[f32; 4]; 4] {
+pub(crate) fn dir_shadow_vp(to_light: glam::Vec3) -> [[f32; 4]; 4] {
     let view = glam::camera::rh::view::look_at_mat4(
         to_light * SHADOW_DIR_DIST,
         glam::Vec3::ZERO,
@@ -395,7 +395,7 @@ pub fn shadow_fit_for_bounds(min: [f32; 3], max: [f32; 3]) -> ([f32; 3], f32) {
 /// to-light direction, depth range covering the box diameter plus margin.
 /// Same `directx` depth convention as [`dir_shadow_vp`]; only used when a
 /// scene fit was set via [`Renderer3D::set_shadow_bounds`].
-pub(super) fn dir_shadow_vp_fitted(
+pub(crate) fn dir_shadow_vp_fitted(
     to_light: glam::Vec3,
     center: [f32; 3],
     half: f32,
@@ -417,7 +417,7 @@ pub(super) fn dir_shadow_vp_fitted(
 /// Light-space clip matrix for a shadowed spotlight: perspective cone
 /// (`2 × outer_angle`, aspect 1) from the light position along the
 /// emission axis, far plane at the light range.
-pub(super) fn spot_shadow_vp(
+pub(crate) fn spot_shadow_vp(
     position: [f32; 3],
     axis: glam::Vec3,
     outer_angle_deg: f32,
@@ -446,7 +446,7 @@ pub(super) fn spot_shadow_vp(
 /// centered occluders vanish, large blobs only partly overlap). The
 /// negation is a reflection — winding flips, so cube faces render
 /// through the mirrored shadow pipeline (`front_face: Cw`).
-pub(super) fn point_cube_face_vp(position: [f32; 3], range: f32, face: usize) -> [[f32; 4]; 4] {
+pub(crate) fn point_cube_face_vp(position: [f32; 3], range: f32, face: usize) -> [[f32; 4]; 4] {
     let (dir, up) = CUBE_FACES[face % CUBE_FACE_COUNT];
     let eye = glam::Vec3::from_array(position);
     let view = glam::camera::rh::view::look_at_mat4(

@@ -72,6 +72,10 @@ harness = false
 required-features = ["test-util"]
 
 [[bench]]
+name = "cull_bvh_bench"
+harness = false
+
+[[bench]]
 name = "wasm2gpu_cull_ab"
 harness = false
 required-features = ["test-util"]
