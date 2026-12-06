@@ -93,6 +93,13 @@ pub struct FrameCullStats {
     pub sync: Option<CullSyncStats>,
 }
 
+impl FrameCullStats {
+    /// Candidate slots the views tested (listed plus dropped).
+    const fn queried(&self) -> usize {
+        self.listed + self.culled
+    }
+}
+
 /// Hysteresis state of [`FrameCulling::Auto`].
 #[derive(Debug, Clone, Copy, Default)]
 struct AutoPolicy {
@@ -106,7 +113,11 @@ impl AutoPolicy {
     /// Feeds one upload's preference and returns the (possibly switched)
     /// choice.
     fn feed(&mut self, prefer_bvh: bool) -> bool {
-        self.streak = if prefer_bvh == self.bvh { 0 } else { self.streak + 1 };
+        self.streak = if prefer_bvh == self.bvh {
+            0
+        } else {
+            self.streak + 1
+        };
         if self.streak >= AUTO_SWITCH_FRAMES {
             self.bvh = prefer_bvh;
             self.streak = 0;
@@ -137,11 +148,15 @@ pub(crate) fn record_sphere(record: &PerObjectGpu) -> (Vec3, f32) {
     let model = Mat4::from_cols_array_2d(&record.model);
     let axes = [model.x_axis, model.y_axis, model.z_axis].map(|axis| axis.truncate());
     let lengths = axes.map(Vec3::length);
-    let oblique = [(0, 1), (0, 2), (1, 2)].iter().any(|&(a, b)| {
-        axes[a].dot(axes[b]).abs() > ORTHOGONAL_DOT * lengths[a] * lengths[b]
-    });
+    let oblique = [(0, 1), (0, 2), (1, 2)]
+        .iter()
+        .any(|&(a, b)| axes[a].dot(axes[b]).abs() > ORTHOGONAL_DOT * lengths[a] * lengths[b]);
     let norm = match oblique {
-        true => lengths.map(|length| length * length).iter().sum::<f32>().sqrt(),
+        true => lengths
+            .map(|length| length * length)
+            .iter()
+            .sum::<f32>()
+            .sqrt(),
         false => lengths.iter().copied().fold(0.0, f32::max),
     };
     (model.w_axis.truncate(), norm * SPHERE_MARGIN)
@@ -288,7 +303,7 @@ impl FrameCull {
         let previous = self.stats;
         let reshaped = self.mirror(records, dirty);
         let moved = self.moved(reshaped);
-        let queried = self.queried(previous);
+        let queried = previous.queried();
         let preferred = prefers_bvh(records.len(), moved, previous.listed, queried);
         let bvh = self.choose_bvh(preferred);
         self.stats = FrameCullStats {
@@ -298,11 +313,6 @@ impl FrameCull {
             ..FrameCullStats::default()
         };
         self.stats.sync = self.sync_bvh(bvh, reshaped);
-    }
-
-    /// Candidate slots the views of `stats` tested.
-    const fn queried(&self, stats: FrameCullStats) -> usize {
-        stats.listed + stats.culled
     }
 
     /// Records whose sphere changed in the mirror update.
@@ -367,7 +377,7 @@ impl FrameCull {
             false => self.bvh.sync_spheres(&self.spheres),
         };
         self.uploads += 1;
-        let audit = self.uploads % VERIFY_PERIOD_UPLOADS == 0;
+        let audit = self.uploads.is_multiple_of(VERIFY_PERIOD_UPLOADS);
         if audit && !self.bvh.matches_spheres(&self.spheres) {
             stats = CullSyncStats {
                 stale_fallbacks: 1,

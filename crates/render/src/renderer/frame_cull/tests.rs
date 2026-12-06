@@ -16,7 +16,7 @@ fn view_proj(eye: Vec3, target: Vec3) -> Mat4 {
 }
 
 /// A record whose model is `model`.
-fn record(model: Mat4) -> PerObjectGpu {
+fn instance_record(model: Mat4) -> PerObjectGpu {
     let mut record: PerObjectGpu = bytemuck::Zeroable::zeroed();
     record.model = model.to_cols_array_2d();
     record
@@ -29,7 +29,7 @@ fn grid(side: usize) -> Vec<PerObjectGpu> {
         .map(|index| {
             let (x, y, z) = (index % side, index / side % side, index / (side * side));
             let at = Vec3::new(x as f32, y as f32, z as f32) * 3.0 - Vec3::splat(half);
-            record(Mat4::from_translation(at))
+            instance_record(Mat4::from_translation(at))
         })
         .collect()
 }
@@ -105,13 +105,13 @@ fn record_sphere_is_tight_for_rotation_scale_and_bounds_a_shear() {
         glam::Quat::from_rotation_y(0.7),
         Vec3::new(4.0, 5.0, 6.0),
     );
-    let (center, radius) = record_sphere(&record(rotated));
+    let (center, radius) = record_sphere(&instance_record(rotated));
     assert_eq!(center, Vec3::new(4.0, 5.0, 6.0));
     let longest = 3.0 * SPHERE_MARGIN;
     assert!((radius - longest).abs() < 1e-4, "longest axis: {radius}");
 
     let shear = Mat4::from_cols(Vec4::X, Vec4::new(1.0, 1.0, 0.0, 0.0), Vec4::Z, Vec4::W);
-    let (_, radius) = record_sphere(&record(shear));
+    let (_, radius) = record_sphere(&instance_record(shear));
     // The top singular value of [[1, 1], [0, 1]] is the golden ratio.
     let spectral = (1.0 + 5.0_f32.sqrt()) / 2.0;
     assert!(radius >= spectral, "shear escapes: {radius} < {spectral}");
@@ -144,7 +144,7 @@ fn linear_and_bvh_lists_match_the_brute_force_test() {
         for &slot in &dirty {
             let shift = Vec3::new(0.5, -0.25, 0.75) * (frame as f32 + 1.0);
             let model = Mat4::from_cols_array_2d(&records[slot as usize].model);
-            records[slot as usize] = record(Mat4::from_translation(shift) * model);
+            records[slot as usize] = instance_record(Mat4::from_translation(shift) * model);
         }
         linear.sync_records(&records, Some(&dirty));
         bvh.sync_records(&records, Some(&dirty));
@@ -164,8 +164,8 @@ fn dirty_uploads_sync_only_the_moved_records() {
     let mut records = grid(10);
     let mut cull = culler(FrameCulling::Bvh, &records);
     assert_eq!(cull.stats().moved, records.len(), "a dense first mirror");
-    records[3] = record(Mat4::from_translation(Vec3::splat(1.0)));
-    records[40] = record(Mat4::from_translation(Vec3::splat(-1.0)));
+    records[3] = instance_record(Mat4::from_translation(Vec3::splat(1.0)));
+    records[40] = instance_record(Mat4::from_translation(Vec3::splat(-1.0)));
     let dirty = [3, 17, 40];
     cull.sync_records(&records, Some(&dirty));
     let stats = cull.stats();
@@ -197,7 +197,7 @@ fn periodic_audit_keeps_a_fresh_tree() {
     for frame in 0..VERIFY_PERIOD_UPLOADS {
         let slot = (frame as usize * 13) % records.len();
         let model = Mat4::from_translation(Vec3::new(frame as f32 * 0.01, 0.0, 0.0));
-        records[slot] = record(model);
+        records[slot] = instance_record(model);
         cull.sync_records(&records, Some(&[slot as u32]));
         let sync = cull.stats().sync.expect("the BVH is in use");
         assert_eq!(sync.stale_fallbacks, 0, "frame {frame}");
@@ -276,13 +276,7 @@ fn shadow_views_order_layers_cascades_faces_then_atlas_tiles() {
     assert_eq!(ordered, expected, "unpublished views are not listed");
     assert_eq!(ends, [1, 2, 4]);
     assert!(!views.is_empty());
-    let none = ShadowViewSet {
-        layers: 0,
-        cascades: 0,
-        cube_faces: 0,
-        atlas: false,
-    };
-    assert!(none.is_empty());
+    assert!(ShadowViewSet::default().is_empty());
 }
 
 #[test]

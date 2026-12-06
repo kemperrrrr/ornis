@@ -140,15 +140,13 @@ impl Soa {
 
     /// SoA copy of `spheres`.
     fn of(spheres: &[(Vec3, f32)]) -> Self {
-        let zeros = vec![0.0; spheres.len()];
-        let mut soa = Self {
-            x: zeros.clone(),
-            y: zeros.clone(),
-            z: zeros.clone(),
-            r: zeros,
-        };
-        soa.refresh(spheres, 0..spheres.len());
-        soa
+        let column = |pick: fn(&(Vec3, f32)) -> f32| spheres.iter().map(pick).collect();
+        Self {
+            x: column(|sphere| sphere.0.x),
+            y: column(|sphere| sphere.0.y),
+            z: column(|sphere| sphere.0.z),
+            r: column(|sphere| sphere.1),
+        }
     }
 
     /// Whether `slot` passes every plane, as [`Frustum::sphere_visible`]
@@ -302,13 +300,17 @@ fn timed<T>(frame: impl FnOnce() -> T) -> Duration {
     start.elapsed()
 }
 
-/// `p50 / p99 / max` of `times`, sorted in place.
+/// `p50 / p99 / max / mean` of `times`, sorted in place.
 fn summary(times: &mut [Duration]) -> String {
     times.sort_unstable();
-    let last = times.len() - 1;
-    let rank = |percent: usize| times[last * percent / PERCENT];
-    let (median, tail, max) = (rank(PERCENT / 2), rank(PERCENTILE), times[last]);
-    format!("p50 {median:?} p{PERCENTILE} {tail:?} max {max:?}")
+    let rank = |percent: usize| times[(times.len() - 1) * percent / PERCENT];
+    let mean = times.iter().sum::<Duration>() / times.len() as u32;
+    format!(
+        "p50 {:?} p{PERCENTILE} {:?} max {:?} mean {mean:?}",
+        rank(PERCENT / 2),
+        rank(PERCENTILE),
+        rank(PERCENT)
+    )
 }
 
 /// One drawable sphere entity per position, for the host series.
@@ -419,9 +421,11 @@ fn every_path_agrees_on_every_scene() {
 #[test]
 fn spread_scene_spans_two_orders_of_magnitude() {
     let spheres = spheres_of(&scenes(2_000)[2].1);
-    let (low, high) = spheres.iter().fold((f32::MAX, 0.0_f32), |(low, high), &(_, r)| {
-        (low.min(r), high.max(r))
-    });
+    let (low, high) = spheres
+        .iter()
+        .fold((f32::MAX, 0.0_f32), |(low, high), &(_, r)| {
+            (low.min(r), high.max(r))
+        });
     assert!(high / low > 50.0, "radii {low}..{high}");
 }
 

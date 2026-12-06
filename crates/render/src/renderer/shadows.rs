@@ -1006,7 +1006,10 @@ impl Renderer3D {
         viewport: Option<TileViewport>,
     ) {
         let (classic_pipeline, skinned_pipeline) = match view_kind.mirrored() {
-            true => (&self.shadow_cube_pipeline, &self.skinned_shadow_cube_pipeline),
+            true => (
+                &self.shadow_cube_pipeline,
+                &self.skinned_shadow_cube_pipeline,
+            ),
             false => (&self.shadow_pipeline, &self.skinned_shadow_pipeline),
         };
         let ShadowDraw { mesh, customs, .. } = *draw;
