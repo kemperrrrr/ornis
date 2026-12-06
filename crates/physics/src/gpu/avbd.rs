@@ -971,6 +971,20 @@ pub struct WgpuAvbdMultiSolver {
     queue: std::sync::Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
+    /// Owning staging state: the sweep writes `sys_buf`/`row_buf` and maps the
+    /// readback buffers through `&self`, so two *concurrent* sweeps on one
+    /// solver would overwrite each other's staging and re-map a live readback.
+    ///
+    /// The solver therefore lives behind an `Arc` (one device, shared by engine
+    /// clones) but must be driven by one thread at a time. `PhysicsEngine`
+    /// requires `Send + Sync`, so the type cannot express "not shareable" —
+    /// the guarantee is the `&mut self` on `AvbdEngine::step`: reaching the
+    /// solver requires exclusive borrow of the engine that owns the `Arc`.
+    /// Clones share the device and the buffers, so stepping two clones from two
+    /// threads is the caller's contract violation, not something this type
+    /// prevents. A per-clone staging pool is the fix if that ever becomes a
+    /// real usage; it is not worth the per-sweep cost today.
+    _staging_note: std::marker::PhantomData<()>,
     sys_buf: wgpu::Buffer,
     row_buf: wgpu::Buffer,
     delta_buf: wgpu::Buffer,
@@ -1144,6 +1158,7 @@ impl WgpuAvbdMultiSolver {
             readback_ok,
             max_bodies,
             max_rows,
+            _staging_note: std::marker::PhantomData,
         }
     }
 
