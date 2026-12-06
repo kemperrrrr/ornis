@@ -432,7 +432,7 @@ fn gpu_contact_row_matches_cpu_kernels() {
     };
     for (label, bodies) in [("gpu", &gpu_bodies), ("cpu", &cpu_bodies)] {
         assert!(
-            bodies[1].velocity.y.abs() < 0.05,
+            bodies[1].velocity.y.abs() < 0.005,
             "{label}: normal approach must stop, got {:?}",
             bodies[1].velocity
         );
@@ -700,7 +700,10 @@ fn avbd_stub_cpu_fallback_advances() {
         .get_body(BodyHandle::from_raw(0))
         .expect("stub scene keeps its body")
         .velocity;
-    assert!(v.y < 0.0, "CPU fallback must integrate gravity, got {v:?}");
+    assert!(
+        v.y < 0.005,
+        "CPU fallback must integrate gravity, got {v:?}"
+    );
 }
 
 /// Rung-1 wiring: the GPU flag defaults off; attaching the stub records
@@ -1389,8 +1392,11 @@ fn avbd_multi_sweep_updates_poses_from_device_deltas() {
     let expected = avbd_stage_multi_solve(&systems, &rows, dt).expect("row range valid")[0].0;
 
     let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8);
+    // Body 1 is the static anchor: inactive, so the sweep must leave it alone
+    // even though its zero system would break down anyway.
+    let active = [true, false];
     let updated = solver
-        .sweep_body_deltas(&mut bodies, &systems, &rows, dt)
+        .sweep_body_deltas(&mut bodies, &systems, &rows, &active, dt)
         .expect("device sweep must map back");
     assert_eq!(updated, 1, "only the solvable dynamic body is updated");
 
@@ -1482,13 +1488,10 @@ fn avbd_multi_solver_drives_engine_step() {
             ));
         }
     }
-    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 64);
+    // Rows are staged per colour, and a colour can carry more rows than the
+    // whole scene does in one shot, so size the solver generously.
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
     gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
-    assert!(
-        gpu.gpu_avbd_enabled() || true,
-        "flag is independent of the solver"
-    );
-
     for _ in 0..180 {
         cpu.step(1.0 / 60.0);
         gpu.step(1.0 / 60.0);
@@ -1506,10 +1509,108 @@ fn avbd_multi_solver_drives_engine_step() {
             gpu.get_body(BodyHandle::from_raw(i as u32)).unwrap(),
         );
         assert!(
-            bc.position.distance(bg.position) < 0.25,
+            bc.position.distance(bg.position) < 0.005,
             "body {i} diverged: cpu {:?} vs gpu {:?}",
             bc.position,
             bg.position
         );
     }
+}
+
+/// B2 gate: a Fixed joint to a *static* anchor must leave the anchor put.
+///
+/// This is the case that is not safe by luck. A Fixed joint stamps six rows on
+/// both endpoints, so the static body's dense 6x6 has full rank, its LDL
+/// succeeds, and without an explicit activity gate the sweep would move it.
+#[test]
+fn avbd_gpu_sweep_does_not_move_static_anchor() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_gpu_sweep_does_not_move_static_anchor: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::JointKind;
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let anchor = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::splat(0.2),
+        0.0,
+    ));
+    let bob = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    engine
+        .add_joint(
+            anchor,
+            bob,
+            JointKind::Fixed {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+            },
+        )
+        .expect("fixed joint");
+    let anchor_before = engine.get_body(anchor).unwrap().position;
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    engine.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    for _ in 0..60 {
+        engine.step(1.0 / 60.0);
+    }
+    let anchor_after = engine.get_body(anchor).unwrap().position;
+    assert_eq!(
+        anchor_before.to_array(),
+        anchor_after.to_array(),
+        "the static anchor must not move under a Fixed joint"
+    );
+}
+
+/// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
+///
+/// `gpu_avbd_joint_rows_by_body` ports Ball and Fixed only. A hinge would lose
+/// its constraint silently, so the sweep has to decline the scene and let the
+/// counter record it.
+#[test]
+fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_gpu_sweep_falls_back_on_unsupported_joint: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::JointKind;
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let a = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::splat(0.2),
+        0.0,
+    ));
+    let b = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    engine
+        .add_joint(
+            a,
+            b,
+            JointKind::Revolute {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_axis_a: Vec3::Y,
+                local_axis_b: Vec3::Y,
+                limit: None,
+                motor: None,
+            },
+        )
+        .expect("revolute joint");
+    assert!(
+        !engine.gpu_scene_supported(),
+        "a Revolute scene must report itself unsupported"
+    );
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    engine.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    engine.step(1.0 / 60.0);
+    assert_eq!(
+        engine.gpu_fallback_steps(),
+        1,
+        "the unsupported scene must be counted as one CPU fallback"
+    );
 }

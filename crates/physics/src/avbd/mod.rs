@@ -829,16 +829,23 @@ impl AvbdEngine {
 
     /// Attach (`Some`) or detach (`None`) the opt-in rung-3 device solver.
     ///
-    /// Runs the primal sweep of every iteration on the device
-    /// (`WgpuAvbdMultiSolver::sweep_body_deltas`) with the host dual update
-    /// interleaved exactly as in the CPU loop. Unsupported scenes and dispatch
-    /// failures fall back to the CPU sweep and bump
-    /// [`AvbdEngine::gpu_fallback_steps`], so attaching never silently changes
-    /// physics.
+    /// Runs the primal sweep of every iteration on the device, ordered by graph
+    /// colour (`AvbdEngine::gpu_colored_sweep`) so it reproduces the CPU sweep's
+    /// Gauss–Seidel coupling rather than a Jacobi approximation, with the host
+    /// dual update interleaved exactly as in the CPU loop.
     ///
-    /// **Default stays off.** The per-iteration round trip currently makes this
-    /// path slower than the CPU sweep; it is the honest device pipeline, not a
-    /// speedup yet (see `AvbdEngine::gpu_primal_sweep`).
+    /// Scenes the staging cannot express are declined, not silently degraded:
+    /// a joint kind other than `Ball`/`Fixed` (see
+    /// [`AvbdEngine::gpu_scene_supported`]), a dispatch failure, or a scene that
+    /// outgrows the solver's buffers all keep the CPU sweep and bump
+    /// [`AvbdEngine::gpu_fallback_steps`]. Bodies the CPU sweep would skip
+    /// (static, kinematic, sleeping) are masked out and never written back.
+    ///
+    /// **Default stays off.** Correctness costs round trips: one dispatch per
+    /// colour per iteration, so a three-colour stack pays 30 submissions a step
+    /// and measures ~58 ms against ~0.3 ms on the CPU. The device-resident loop
+    /// (one submission per step) is the step that makes this approach viable;
+    /// until then this path exists to prove the math, not to run scenes.
     #[cfg(feature = "gpu")]
     pub fn set_gpu_multi_solver(
         &mut self,
@@ -861,23 +868,58 @@ impl AvbdEngine {
     /// and tested; making it win needs the device-resident iteration loop
     /// (`solve_iterations` shape, duals on device), which is the next step.
     #[cfg(feature = "gpu")]
-    fn gpu_primal_sweep(&mut self) -> bool {
+    /// One primal sweep on the device, ordered by graph colour.
+    ///
+    /// The CPU sweep is Gauss–Seidel: each body reads the poses its
+    /// predecessors just wrote. A single all-bodies dispatch is Jacobi instead
+    /// — every body solves from the same snapshot, so a contact's two ends
+    /// correct independently within one iteration. That is a different
+    /// dynamics, not a different implementation of the same one.
+    ///
+    /// Sweeping one colour at a time restores the coupling: bodies in a colour
+    /// share no edge, so they can solve in parallel, and each colour is staged
+    /// from the poses the previous colour wrote. The result matches the CPU
+    /// sweep's sequencing (its body order within an iteration differs, which is
+    /// a convergence detail, not a different method).
+    ///
+    /// Costs one dispatch + readback per colour instead of one per iteration,
+    /// so a scene with many colours pays more round trips — which is exactly
+    /// what the device-resident loop would remove.
+    #[cfg(feature = "gpu")]
+    fn gpu_colored_sweep(&mut self) -> bool {
         let Some(solver) = self.gpu_multi_solver.as_ref() else {
             return false;
         };
-        let (systems, rows) = self.gpu_avbd_multi_systems(DT_STEP);
-        if systems.is_empty() {
+        if !self.gpu_scene_supported() {
             return false;
         }
-        // Staged rows grow as contacts settle, so a scene can outgrow the
-        // solver's capacity after construction. That is an unsupported scene,
-        // not a panic: fall back to the CPU sweep and let the counter show it.
-        if !solver.can_stage(systems.len(), rows.len()) {
-            return false;
+        let coloring = self.gpu_avbd_coloring();
+        let active = self.gpu_active_bodies();
+        let colors = coloring.color_count();
+        // Nothing awake and no constraint to stamp: the sweep has no work, which
+        // is a successful no-op (the CPU sweep would skip every body too), not a
+        // fallback. Reporting it as one made a settled stack count 180 fallbacks.
+        if colors == 0 || !active.iter().any(|a| *a) {
+            return true;
         }
-        solver
-            .sweep_body_deltas(&mut self.bodies, &systems, &rows, DT_STEP)
-            .is_ok()
+        let color_of = coloring.colors().to_vec();
+        for color in 0..colors {
+            let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
+            if !in_color.iter().any(|c| *c) {
+                continue;
+            }
+            let (systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
+            if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
+                return false;
+            }
+            if solver
+                .sweep_body_deltas(&mut self.bodies, &systems, &rows, &active, DT_STEP)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Completed steps that fell back to CPU while a GPU dispatch was
@@ -1133,7 +1175,7 @@ impl AvbdEngine {
         let mut gpu_sweep = self.gpu_sweep_attached;
         for _ in 0..ITERS {
             #[cfg(feature = "gpu")]
-            if gpu_sweep && self.gpu_primal_sweep() {
+            if gpu_sweep && self.gpu_colored_sweep() {
                 self.dual_update();
                 continue;
             }
@@ -1305,6 +1347,28 @@ impl AvbdEngine {
         crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &self.gpu_avbd_edges())
     }
 
+    /// Whether every joint in the scene is one the GPU staging can emit.
+    ///
+    /// `gpu_avbd_joint_rows_by_body` ports `Ball` and `Fixed`. Any other kind
+    /// would silently contribute no rows, which loses the constraint instead
+    /// of falling back: a hinge or spring scene would come apart. Callers gate
+    /// the device sweep on this so such a scene keeps the CPU sweep.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_scene_supported(&self) -> bool {
+        self.joints
+            .iter()
+            .all(|j| matches!(j.kind, AvbdJointKind::Ball | AvbdJointKind::Fixed))
+    }
+
+    /// Per-body flag: whether the device sweep may solve and write back this
+    /// body. Mirrors the CPU gate `solvable(h) && !asleep[h]`.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_active_bodies(&self) -> Vec<bool> {
+        (0..self.bodies.len())
+            .map(|h| self.solvable(h) && !self.asleep.get(h).copied().unwrap_or(false))
+            .collect()
+    }
+
     /// Stage bare inertial rung-3 systems (`row_count = 0`) for every body.
     ///
     /// This mirrors the inertial block and residual of `solve_body` before
@@ -1327,6 +1391,23 @@ impl AvbdEngine {
             .enumerate()
             .map(|(h, b)| {
                 let mass = crate::gpu::GpuAvbdMass::from_body(b);
+                if !self.solvable(h) || self.asleep.get(h).copied().unwrap_or(false) {
+                    // Non-active bodies (static, kinematic, sleeping) stage a
+                    // zero system so the dense LDL breaks down and the sweep
+                    // leaves them alone. This is a hard gate, not luck: a
+                    // Fixed joint to a static body stamps six rows, giving full
+                    // rank and a *successful* solve — without this the anchor
+                    // would drift.
+                    return crate::gpu::GpuAvbdMultiSystem::new(
+                        crate::gpu::GpuAvbdMass {
+                            inertia: [0.0; ANGULAR_OFFSET],
+                            inv_mass: 0.0,
+                        },
+                        [0.0; SPATIAL_DOF],
+                        0,
+                        0,
+                    );
+                }
                 let iw = rows::world_inertia(b.inertia, b.orientation);
                 let eff = rows::eff_inv_mass(b);
                 let m_dt2 = if eff > 0.0 { 1.0 / eff / dt2 } else { 0.0 };
@@ -1525,7 +1606,6 @@ impl AvbdEngine {
             let r_b = -(b.orientation * joint.lb);
             let fa = fl.to_array();
             for (r, sign_owner) in [(r_a, joint.a), (r_b, joint.b)] {
-                let _ = sign_owner;
                 let mut h_mat = [[0.0f32; ANGULAR_OFFSET]; ANGULAR_OFFSET];
                 for (k, fk) in fa.iter().enumerate() {
                     let g = rows::geometric_stiffness_ball_socket(k, r);
@@ -1603,6 +1683,59 @@ impl AvbdEngine {
 
     fn solvable(&self, h: usize) -> bool {
         self.bodies[h].body_type == BodyType::Dynamic && self.bodies[h].inv_mass > 0.0
+    }
+
+    /// Stage one colour's worth of the scene for a colour-ordered sweep.
+    ///
+    /// The body list keeps the scene's indices (so `sweep_body_deltas` writes
+    /// back to the right body), but only bodies the colour selects receive
+    /// rows. Rows are emitted for **both** endpoints of an edge, exactly like
+    /// `gpu_avbd_multi_systems`, so a body's system carries its half of every
+    /// constraint — the difference is that the caller stamps and solves one
+    /// colour at a time, from poses the previous colour already updated.
+    ///
+    /// Bodies outside the colour stage a zero system (see
+    /// [`AvbdEngine::gpu_avbd_inertial_systems`]) and the sweep skips them.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_avbd_colored_systems(
+        &self,
+        dt: f32,
+        in_color: &[bool],
+    ) -> (
+        Vec<crate::gpu::GpuAvbdMultiSystem>,
+        Vec<crate::gpu::GpuAvbdRow>,
+    ) {
+        let mut systems = self.gpu_avbd_inertial_systems(dt);
+        let contact_rows = self.gpu_avbd_contact_rows_by_body();
+        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        let mut flat_rows = Vec::new();
+        for (h, system) in systems.iter_mut().enumerate() {
+            if !in_color.get(h).copied().unwrap_or(false) {
+                // Out-of-colour bodies must not solve at all. Zeroing only the
+                // row range is not enough: a live inertial block would still
+                // solve to a bare-gravity delta and drift the body, because the
+                // sweep's `active` mask is about static/sleeping, not colour.
+                // A zero system makes the dense LDL break down instead.
+                *system = crate::gpu::GpuAvbdMultiSystem::new(
+                    crate::gpu::GpuAvbdMass {
+                        inertia: [0.0; ANGULAR_OFFSET],
+                        inv_mass: 0.0,
+                    },
+                    [0.0; SPATIAL_DOF],
+                    0,
+                    0,
+                );
+                continue;
+            }
+            let start = flat_rows.len() as u32;
+            let mut body_rows = contact_rows.get(h).cloned().unwrap_or_default();
+            body_rows.extend(joint_rows.get(h).cloned().unwrap_or_default());
+            let count = body_rows.len() as u32;
+            flat_rows.extend(body_rows);
+            system.row_start = start as f32;
+            system.row_count = count as f32;
+        }
+        (systems, flat_rows)
     }
 
     fn ensure_scratch(&mut self) {

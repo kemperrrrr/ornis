@@ -1040,8 +1040,14 @@ impl WgpuAvbdMultiSolver {
             compilation_options: Default::default(),
             cache: None,
         });
-        let cap = max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64;
-        let row_cap = max_rows.next_power_of_two().max(MIN_BUFFER_CAP) as u64;
+        // Normalise the caps ONCE, and store the normalised values: `upload`,
+        // `solve` and `can_stage` must all compare against the same number, or
+        // a caller passing `max_bodies = 8` for a 9-body scene passes the
+        // capacity check and then panics in `upload`.
+        let max_bodies = max_bodies.next_power_of_two().max(MIN_BUFFER_CAP);
+        let max_rows = max_rows.next_power_of_two().max(MIN_BUFFER_CAP);
+        let cap = max_bodies as u64;
+        let row_cap = max_rows as u64;
         let storage_buf = |label: &str, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1141,9 +1147,7 @@ impl WgpuAvbdMultiSolver {
     /// iteration must check this instead of assuming the construction size
     /// still holds.
     pub fn can_stage(&self, systems: usize, rows: usize) -> bool {
-        let cap = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP);
-        let row_cap = self.max_rows.next_power_of_two().max(MIN_BUFFER_CAP);
-        systems <= cap && rows <= row_cap
+        systems <= self.max_bodies && rows <= self.max_rows
     }
 
     /// Upload staged systems and flattened scalar rows. Tails are zeroed.
@@ -1155,19 +1159,17 @@ impl WgpuAvbdMultiSolver {
             self.max_bodies
         );
         // Rows are per-iteration staging: the count grows as contacts settle
-        // (more points touch), so a fixed cap would fail mid-simulation. The
-        // GPU row buffer is sized once from `max_rows`; staging past it means
-        // the caller under-sized the solver. Grow the write to the buffer
-        // capacity instead of panicking on a legitimate row-count increase.
-        let row_cap = self.max_rows.next_power_of_two().max(MIN_BUFFER_CAP);
+        // (more points touch). `can_stage` is the caller-facing check for
+        // that; here the caps are already normalised, so a panic means the
+        // caller skipped it.
         assert!(
-            rows.len() <= row_cap,
-            "staged {} rows exceed row capacity {} (constructor max_rows {})",
+            rows.len() <= self.max_rows,
+            "staged {} rows exceed max_rows {}",
             rows.len(),
-            row_cap,
             self.max_rows
         );
-        let cap = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP);
+        let cap = self.max_bodies;
+        let row_cap = self.max_rows;
         let mut sys = vec![GpuAvbdMultiSystem::zeroed(); cap];
         let mut row_data = vec![GpuAvbdRow::zeroed(); row_cap];
         sys[..systems.len()].copy_from_slice(systems);
@@ -1339,6 +1341,7 @@ impl WgpuAvbdMultiSolver {
         bodies: &mut [RigidBody],
         systems: &[GpuAvbdMultiSystem],
         rows: &[GpuAvbdRow],
+        active: &[bool],
         dt: f32,
     ) -> Result<usize, GpuDispatchError> {
         if systems.is_empty() {
@@ -1351,6 +1354,12 @@ impl WgpuAvbdMultiSolver {
         for (h, ok) in oks.iter().take(systems.len()).enumerate() {
             if *ok <= 0.5 {
                 // Device breakdown: the CPU sweep leaves the pose untouched.
+                continue;
+            }
+            // A body the CPU sweep would skip (static, kinematic, sleeping)
+            // must not move even when its system solved: joint rows can give
+            // a static anchor full rank, so `ok` alone is not the gate.
+            if !active.get(h).copied().unwrap_or(false) {
                 continue;
             }
             let Some(delta) = deltas.get(h) else { continue };
