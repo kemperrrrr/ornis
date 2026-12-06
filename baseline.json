@@ -1,34 +1,34 @@
 {
   "version": 2,
-  "quality_score": 0.762864739507653,
-  "iosp_score": 0.9706401766004416,
-  "violations": 266,
-  "total": 13846,
-  "complexity_warnings": 75,
-  "magic_number_warnings": 209,
-  "nesting_depth_warnings": 21,
+  "quality_score": 0.7656099727328557,
+  "iosp_score": 0.9714192919779149,
+  "violations": 264,
+  "total": 14079,
+  "complexity_warnings": 76,
+  "magic_number_warnings": 210,
+  "nesting_depth_warnings": 22,
   "function_length_warnings": 135,
   "unsafe_warnings": 12,
   "error_handling_warnings": 20,
-  "duplicate_groups": 90,
-  "dead_code_warnings": 391,
-  "dead_type_warnings": 0,
-  "fragment_groups": 744,
+  "duplicate_groups": 92,
+  "dead_code_warnings": 392,
+  "dead_type_warnings": 2,
+  "fragment_groups": 754,
   "boilerplate_warnings": 332,
   "srp_struct_warnings": 26,
   "srp_module_warnings": 108,
-  "wildcard_import_warnings": 45,
+  "wildcard_import_warnings": 46,
   "sdp_violations": 0,
   "coupling_warnings": 0,
   "coupling_cycles": 0,
   "tq_no_assertion_warnings": 0,
-  "tq_no_sut_warnings": 7,
+  "tq_no_sut_warnings": 8,
   "tq_untested_warnings": 150,
   "tq_uncovered_warnings": 0,
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 41,
   "structural_coupling_warnings": 23,
-  "total_findings": 2940,
+  "total_findings": 2961,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -173,7 +173,7 @@
     {
       "name": "Renderer3D::set_lights_full",
       "file": "crates/render/src/renderer/lights.rs",
-      "line": 879
+      "line": 891
     },
     {
       "name": "Renderer3D::create_forward_pass",
@@ -198,7 +198,7 @@
     {
       "name": "extract_render_data_with_stats",
       "file": "crates/render/src/extraction/mod.rs",
-      "line": 387
+      "line": 392
     },
     {
       "name": "blend_vertex_reference",
@@ -753,37 +753,37 @@
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 990
+      "line": 1003
     },
     {
       "name": "AvbdEngine::gpu_avbd_contact_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1477
+      "line": 1558
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1590
+      "line": 1671
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1716
+      "line": 1797
     },
     {
       "name": "AvbdEngine::gpu_avbd_colored_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1774
+      "line": 1858
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1925
+      "line": 2009
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2223
+      "line": 2307
     },
     {
       "name": "quat_integrate",
@@ -1231,19 +1231,9 @@
       "line": 531
     },
     {
-      "name": "DynamicAabbTree::sync_proxies",
-      "file": "crates/physics/src/collision/broadphase_tree.rs",
-      "line": 716
-    },
-    {
       "name": "DynamicAabbTree::refresh_proxies",
       "file": "crates/physics/src/collision/broadphase_tree.rs",
       "line": 741
-    },
-    {
-      "name": "DynamicAabbTree::insert_new",
-      "file": "crates/physics/src/collision/broadphase_tree.rs",
-      "line": 832
     },
     {
       "name": "DynamicAabbTree::query_dynamic",

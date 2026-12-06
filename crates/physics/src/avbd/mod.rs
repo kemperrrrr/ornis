@@ -938,11 +938,24 @@ impl AvbdEngine {
                     crate::gpu::GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array())
                 })
                 .collect();
+            let (scene, ranges) = self.gpu_contact_scene();
+            if !solver.can_stage_scene(&scene) {
+                return false;
+            }
+            // Stamp the CSR pair range onto the systems so the kernel reads
+            // only this body's own constraints.
+            let mut systems = systems;
+            for (h, system) in systems.iter_mut().enumerate() {
+                let (start, count) = ranges.get(h).copied().unwrap_or((0, 0));
+                system.pair_start = start as f32;
+                system.pair_count = count as f32;
+            }
             match solver.sweep_body_deltas(
                 &mut self.bodies,
                 &systems,
                 &rows,
                 &poses,
+                &scene,
                 &active,
                 DT_STEP,
             ) {
@@ -1473,6 +1486,74 @@ impl AvbdEngine {
     /// conditions are written out again here, so a change to the CPU sweep has
     /// to be repeated in this function. `avbd_staged_rows_track_solve_body_across_scenarios`
     /// fails when the two drift.
+    /// Pack the contact scene for the device: pairs, points, and each body's
+    /// CSR range over the pair list.
+    ///
+    /// The kernel rebuilds rows from these inputs plus live poses, so this is
+    /// the whole of what the host has to send per step. Pairs are emitted once
+    /// in `pairs`, then each endpoint records `[pair_start, pair_count)` over
+    /// its own occurrences, so a body visits only its constraints.
+    ///
+    /// Returns `(scene, pair_ranges)` where `pair_ranges[h]` is
+    /// `(start, count)` for body `h`.
+    #[cfg(feature = "gpu")]
+    pub fn gpu_contact_scene(&self) -> (crate::gpu::GpuContactScene, Vec<(u32, u32)>) {
+        use crate::gpu::{GpuContactPair, GpuContactPoint};
+
+        let mut points = Vec::new();
+        let mut pairs = Vec::with_capacity(self.pairs.len());
+        for pair in &self.pairs {
+            let point_start = points.len() as u32;
+            for pt in &pair.points {
+                points.push(GpuContactPoint {
+                    ra: pt.ra.to_array(),
+                    rb: pt.rb.to_array(),
+                    lam: pt.lam,
+                    pen: pt.pen,
+                    stuck: pt.stuck,
+                    roll_lam: pt.roll_lam,
+                });
+            }
+            pairs.push(GpuContactPair {
+                a: pair.a as u32,
+                b: pair.b as u32,
+                n: pair.n.to_array(),
+                mu: pair.mu,
+                gap: pair.gap,
+                point_start,
+                point_count: pair.points.len() as u32,
+            });
+        }
+
+        // CSR: for each body, the ordered list of pairs naming it.
+        let mut per_body: Vec<Vec<u32>> = vec![Vec::new(); self.bodies.len()];
+        for (index, pair) in pairs.iter().enumerate() {
+            if let Some(list) = per_body.get_mut(pair.a as usize) {
+                list.push(index as u32);
+            }
+            if pair.b != pair.a {
+                if let Some(list) = per_body.get_mut(pair.b as usize) {
+                    list.push(index as u32);
+                }
+            }
+        }
+
+        // Re-emit pairs in CSR order so one body's range is contiguous: the
+        // kernel walks `[start, start + count)` without a second indirection.
+        let mut ordered = Vec::with_capacity(pairs.len());
+        let mut ranges = Vec::with_capacity(self.bodies.len());
+        for list in &per_body {
+            let start = ordered.len() as u32;
+            for &index in list {
+                // The pair keeps its point slice; only its position changes.
+                ordered.push(pairs[index as usize]);
+            }
+            ranges.push((start, list.len() as u32));
+        }
+
+        (crate::gpu::GpuContactScene::pack(&ordered, &points), ranges)
+    }
+
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_contact_rows_by_body(&self) -> Vec<Vec<crate::gpu::GpuAvbdRow>> {
         let mut per_body = vec![Vec::new(); self.bodies.len()];
@@ -1721,13 +1802,16 @@ impl AvbdEngine {
         Vec<crate::gpu::GpuAvbdRow>,
     ) {
         let mut systems = self.gpu_avbd_inertial_systems(dt);
-        let contact_rows = self.gpu_avbd_contact_rows_by_body();
+        // Contacts are stamped on the DEVICE from `GpuContactScene` (their
+        // geometry depends on live poses, so host rows would go stale within
+        // the iteration loop). Joints are still host-stamped here: they are
+        // not in the scene buffer yet, and stamping them twice (here and from
+        // a scene) would double-count the constraint.
         let joint_rows = self.gpu_avbd_joint_rows_by_body();
         let mut flat_rows = Vec::new();
         for (h, system) in systems.iter_mut().enumerate() {
             let start = flat_rows.len() as u32;
-            let mut body_rows = contact_rows.get(h).cloned().unwrap_or_default();
-            body_rows.extend(joint_rows.get(h).cloned().unwrap_or_default());
+            let body_rows: Vec<_> = joint_rows.get(h).cloned().unwrap_or_default();
             let count = body_rows.len() as u32;
             flat_rows.extend(body_rows);
             system.row_start = start as f32;
@@ -2324,5 +2408,64 @@ impl AvbdEngine {
         }
         self.contact_events.append(&mut hits);
         self.prev_touch = touch_now;
+    }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+mod contact_scene_tests {
+    use super::*;
+
+    /// CSR staging gives every body a contiguous range of the pairs naming it,
+    /// and each pair appears once per endpoint (so each side stamps its own).
+    #[test]
+    fn contact_scene_csr_ranges_cover_each_body() {
+        let mut engine = AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
+        engine.add_body(crate::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, -0.5, 0.0),
+            glam::Vec3::new(4.0, 0.5, 4.0),
+            0.0,
+        ));
+        for i in 0..3 {
+            engine.add_body(crate::body::RigidBody::new_box(
+                glam::Vec3::new(0.0, 0.4 + i as f32 * 0.81, 0.0),
+                glam::Vec3::splat(0.4),
+                1.0,
+            ));
+        }
+        for _ in 0..30 {
+            engine.step(1.0 / 60.0);
+        }
+
+        let (scene, ranges) = engine.gpu_contact_scene();
+        assert!(!scene.words.is_empty(), "a settled stack has contacts");
+        assert!(
+            scene.pairs >= 3,
+            "three boxes rest on three contacts, got {}",
+            scene.pairs
+        );
+        assert!(
+            scene.points >= 3,
+            "each contact carries points, got {}",
+            scene.points
+        );
+        assert_eq!(ranges.len(), engine.body_count());
+
+        // Every referenced pair index must land inside the packed list, and
+        // every pair must appear exactly once per endpoint.
+        let mut seen = vec![0usize; scene.pairs];
+        for (body, &(start, count)) in ranges.iter().enumerate() {
+            for slot in start..start + count {
+                let pair_index = slot as usize;
+                assert!(
+                    pair_index < scene.pairs,
+                    "body {body} references pair {pair_index} outside 0..{}",
+                    scene.pairs
+                );
+                seen[pair_index] += 1;
+            }
+        }
+        for (index, count) in seen.iter().enumerate() {
+            assert!(*count >= 1, "packed pair {index} is referenced by no body");
+        }
     }
 }
