@@ -54,8 +54,8 @@ fn renderer_frustum(cols: &[[f32; 4]; 4]) -> Frustum {
 /// Camera at `(0, 6, 30)` looking down the `-Z` axis, 0.1–150 m.
 fn csm_frame() -> CsmFrame {
     let (eye, target) = (Vec3::new(0.0, 6.0, 30.0), Vec3::new(0.0, 0.0, -10.0));
-    let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-    let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 150.0);
+    let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y);
+    let proj = glam::camera::rh::proj::directx::perspective(1.0, 16.0 / 9.0, 0.1, 150.0);
     let forward = (target - eye).normalize();
     CsmFrame {
         inv_view_proj: (proj * view).inverse().to_cols_array_2d(),
@@ -127,7 +127,11 @@ fn cascades_equal_build_csm_and_reach_beyond_the_legacy_box() {
     // The far grid row (z = -40) sits 70 m ahead of the camera: inside the
     // cascades, outside the legacy ±12 m box (#239 R-03).
     let mut far_row = 0..17_u32;
-    assert!(far_row.clone().all(|slot| covered.binary_search(&slot).is_ok()));
+    assert!(
+        far_row
+            .clone()
+            .all(|slot| covered.binary_search(&slot).is_ok())
+    );
     let legacy = bvh.query_frustum(&shadow_views::directional(to_light));
     assert!(far_row.all(|slot| legacy.binary_search(&slot).is_err()));
 

@@ -248,7 +248,7 @@ fn bench_cell(group: &mut BenchmarkGroup<'_, WallTime>, cell: &Cell<'_>, rng: &m
     let mut bvh_visible = Vec::new();
     let frustum = Frustum::from_view_proj(&cell.view_proj);
     bvh.query_frustum_into(&frustum, &mut CullScratch::new(), &mut bvh_visible);
-    let (label, shown, total) = (cell.label, visible.len(), cell.instances.len());
+    let (label, shown, total) = (&cell.label, visible.len(), cell.instances.len());
     assert_eq!(bvh_visible, visible, "BVH != linear ({label})");
     eprintln!("cull_bvh {label}: {shown} of {total} visible");
     bench_queries(group, cell, &bvh);

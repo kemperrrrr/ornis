@@ -32,7 +32,8 @@ pub fn directional(to_light: UnitVec3) -> Frustum {
 #[must_use]
 pub fn directional_fitted(to_light: UnitVec3, bounds: ([f32; 3], [f32; 3])) -> Frustum {
     let (center, half) = crate::renderer::shadow_fit_for_bounds(bounds.0, bounds.1);
-    frustum_of(&crate::renderer::dir_shadow_vp_fitted(to_light.get(), center, half))
+    let vp = crate::renderer::dir_shadow_vp_fitted(to_light.get(), center, half);
+    frustum_of(&vp)
 }
 
 /// Cube around the fitted scene box, used as the cascade depth fallback.
@@ -101,7 +102,9 @@ pub fn point_all_faces(position: Vec3, range: Meters) -> [Frustum; 6] {
 /// fitted or legacy single map.
 fn directional_views(to_light: UnitVec3, rig: &ShadowRig) -> LightShadowViews {
     let casters = rig.csm_casters.or(rig.scene_bounds.map(fitted_cube));
-    let fitted = rig.csm.and_then(|frame| cascades(&frame, to_light, casters));
+    let fitted = rig
+        .csm
+        .and_then(|frame| cascades(&frame, to_light, casters));
     match (fitted, rig.scene_bounds) {
         (Some(frustums), _) => LightShadowViews::Cascades(Box::new(frustums)),
         (None, Some(bounds)) => LightShadowViews::Directional(directional_fitted(to_light, bounds)),
@@ -120,7 +123,11 @@ fn light_views(light: &LightDesc, rig: &ShadowRig) -> LightShadowViews {
             outer_angle,
             ..
         } => LightShadowViews::Spot(spot(position, direction, outer_angle, range)),
-        LightDesc::Point { position, range, .. } => LightShadowViews::Point {
+        LightDesc::Point {
+            position,
+            range,
+            ..
+        } => LightShadowViews::Point {
             range: point_range(position, range),
             faces: Box::new(point_all_faces(position, range)),
         },

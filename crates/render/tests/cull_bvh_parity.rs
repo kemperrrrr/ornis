@@ -159,7 +159,10 @@ fn poisoned(kind: u8) -> (Vec3, f32) {
 
 /// Dense copy of `reference` (vacant slots refilled).
 fn densify(reference: &[Option<(Vec3, f32)>]) -> Vec<(Vec3, f32)> {
-    reference.iter().map(|entry| entry.unwrap_or(REFILL)).collect()
+    reference
+        .iter()
+        .map(|entry| entry.unwrap_or(REFILL))
+        .collect()
 }
 
 /// Applies a single-slot edit to `reference` and `bvh` through `upsert`/`remove`.

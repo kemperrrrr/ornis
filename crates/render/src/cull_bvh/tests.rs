@@ -6,7 +6,9 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::camera::Frustum;
 
-use super::bounds::{ALL_PLANES_MASK, classify_aabb_planes, same_sphere_bits, sphere_overlaps_query};
+use super::bounds::{
+    ALL_PLANES_MASK, classify_aabb_planes, same_sphere_bits, sphere_overlaps_query,
+};
 use super::query::sort_slots;
 use super::{CullAabb, CullBvh, CullBvhShape, CullScratch, CullSyncMode, CullUpdateOutcome};
 
@@ -62,7 +64,8 @@ fn aabb_predicates_and_plane_classification_are_conservative() {
     let fat = CullAabb::from_sphere_fat(Vec3::new(1.0, 2.0, 3.0), 1.5);
     assert!(fat.contains(&tight) && !tight.contains(&fat));
     assert!(fat.half_area() > tight.half_area());
-    assert!(tight.union(CullAabb::from_sphere_tight(Vec3::NEG_X, 0.5)).contains(&tight));
+    let offset = CullAabb::from_sphere_tight(Vec3::NEG_X, 0.5);
+    assert!(tight.union(offset).contains(&tight));
     assert!(tight.overlaps_sphere(Vec3::new(3.4, 2.0, 3.0), 1.0));
     assert!(!tight.overlaps_sphere(Vec3::new(10.0, 2.0, 3.0), 1.0));
     assert!(tight.inside_sphere(Vec3::new(1.0, 2.0, 3.0), 4.0));

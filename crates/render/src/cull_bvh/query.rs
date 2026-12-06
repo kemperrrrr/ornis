@@ -77,7 +77,8 @@ pub(super) fn frustum_into(
 ) {
     out.clear();
     let spheres = &bvh.slots.spheres;
-    bvh.arena.query_frustum(frustum, spheres, (&mut scratch.stack, out));
+    bvh.arena
+        .query_frustum(frustum, spheres, (&mut scratch.stack, out));
     let visible = |center, radius| frustum.sphere_visible(center, radius);
     append_unindexed(&bvh.slots, out, visible);
     sort_slots(out, spheres.len(), &mut scratch.words);
@@ -92,7 +93,8 @@ pub(super) fn sphere_into(
 ) {
     out.clear();
     let spheres = &bvh.slots.spheres;
-    bvh.arena.query_sphere(query, spheres, (&mut scratch.stack, out));
+    bvh.arena
+        .query_sphere(query, spheres, (&mut scratch.stack, out));
     append_unindexed(&bvh.slots, out, |center, radius| {
         sphere_overlaps_query(center, radius, query.0, query.1)
     });

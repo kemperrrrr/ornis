@@ -1,6 +1,10 @@
 # TEMPORARY (#239 review R-01): CPU-culling BVH vs linear numbers on Apple
 # Silicon (macos-latest is arm64) and x86-64 for the PR #335 description.
 # Removed again in a separate commit once the table is collected.
+# Artifacts are not reachable from the review sandbox, so both jobs also
+# post their output as a PR comment. The `rustqual-diff` job lists the
+# findings present on the head but not on the PR base (line numbers
+# stripped) to pin down the ratchet regression.
 name: Cull BVH bench (temporary)
 
 on:
@@ -15,6 +19,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   bench:
@@ -59,9 +67,78 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Comment
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### cull_bvh_bench on ${{ matrix.os }} (${{ github.sha }})"
+            echo '```'
+            grep -E "^cull_bvh/|time:|^cull_bvh [0-9]|^error|^warning: unused" target/cull-bench.log | head -c 60000 || true
+            echo '```'
+          } > comment.md
+          gh pr comment ${{ github.event.pull_request.number }} -R "$GITHUB_REPOSITORY" --body-file comment.md
+
       - name: Upload log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cull-bench-${{ matrix.os }}
           path: target/cull-bench.log
+
+  rustqual-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: quality
+          workspaces: |
+            third_party/rustqual -> target
+
+      - name: Build vendored rustqual
+        run: cargo build --release --manifest-path third_party/rustqual/Cargo.toml
+
+      - name: Findings on head and base
+        shell: bash
+        run: |
+          rq="$PWD/third_party/rustqual/target/release/rustqual"
+          "$rq" --findings --no-fail . > head.txt 2>/dev/null || true
+          git worktree add ../base "${{ github.event.pull_request.base.sha }}"
+          (cd ../base && "$rq" --findings --no-fail . > "$GITHUB_WORKSPACE/base.txt" 2>/dev/null || true)
+          norm() { grep -E '^  ' "$1" | sed -E 's/:[0-9]+//g' | sort; }
+          norm head.txt > head.norm
+          norm base.txt > base.norm
+          comm -13 base.norm head.norm > new.txt
+          comm -23 base.norm head.norm > gone.txt
+          wc -l head.txt base.txt new.txt gone.txt
+
+      - name: Comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### rustqual head-vs-base findings (${{ github.sha }})"
+            echo "head $(grep -c '^  ' head.txt) / base $(grep -c '^  ' base.txt)"
+            echo '#### new on head'
+            echo '```'
+            head -c 40000 new.txt
+            echo '```'
+            echo '#### gone on head'
+            echo '```'
+            head -c 20000 gone.txt
+            echo '```'
+          } > comment.md
+          gh pr comment ${{ github.event.pull_request.number }} -R "$GITHUB_REPOSITORY" --body-file comment.md

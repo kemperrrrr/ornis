@@ -110,7 +110,11 @@ fn despawn_plus_spawn_in_one_frame_takes_the_dense_path() {
     let (upload0, changes0) = extract(&engine);
     culler.sync(&upload0, Some(&changes0));
 
-    engine.world().store().expect("store").destroy_entity(spawned[5]);
+    engine
+        .world()
+        .store()
+        .expect("store")
+        .destroy_entity(spawned[5]);
     spawn(&mut engine, Vec3::new(40.0, 0.0, 0.0));
     let (upload1, changes1) = extract(&engine);
     assert_eq!(upload1.instances.len(), upload0.instances.len());

@@ -1377,12 +1377,12 @@ mod tests {
 
     #[test]
     fn csm_cascade_vps_match_build_csm() {
-        let view = glam::Mat4::look_at_rh(
+        let view = glam::camera::rh::view::look_at_mat4(
             glam::Vec3::new(0.0, 3.0, 8.0),
             glam::Vec3::ZERO,
             glam::Vec3::Y,
         );
-        let proj = glam::Mat4::perspective_rh(1.0, 1.5, 0.1, 120.0);
+        let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 120.0);
         let inv = (proj * view).inverse().to_cols_array_2d();
         let camera = CsmCamera {
             near: 0.1,

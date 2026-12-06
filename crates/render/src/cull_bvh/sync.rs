@@ -220,7 +220,10 @@ pub(crate) fn sync_dirty_with(
     let overlap = bvh.slots.states.len().min(len);
     let mut stats = CullSyncStats::incremental(truncate_tail(bvh, len), bvh.epoch);
     let mut examined = 0;
-    for &slot in dirty_slots.iter().filter(|&&slot| (slot as usize) < overlap) {
+    for &slot in dirty_slots
+        .iter()
+        .filter(|&&slot| (slot as usize) < overlap)
+    {
         let (center, radius) = sphere_at(slot as usize);
         record(&mut stats, upsert(bvh, slot, center, radius));
         examined += 1;

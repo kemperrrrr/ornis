@@ -98,7 +98,8 @@ fn compact_upload(upload: &mut FrameUpload, frustum: &Frustum, visible: &[u32]) 
             upload.instance_entities[write_idx] = upload.instance_entities[slot as usize];
         }
     }
-    upload.instance_entities.truncate(if entities_aligned { visible.len() } else { 0 });
+    let kept_entities = if entities_aligned { visible.len() } else { 0 };
+    upload.instance_entities.truncate(kept_entities);
     upload.custom_meshes.retain(|entry| {
         let (center, radius) = instance_sphere(&entry.instance);
         frustum.sphere_visible(center, radius)
