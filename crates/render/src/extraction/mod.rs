@@ -36,7 +36,6 @@ use crate::mesh_upload::SoupCache;
 use crate::mesh_upload::UploadCache;
 use crate::renderer::InstanceData;
 
-mod bvh_cull;
 mod cull;
 mod lights;
 mod materials;
@@ -44,11 +43,6 @@ mod skinning;
 #[cfg(test)]
 mod test_util;
 
-pub use bvh_cull::BvhFrameCuller;
-pub use bvh_cull::UploadSlots;
-pub use bvh_cull::cull_frame_upload_with_bvh;
-pub use bvh_cull::sync_bvh_with_upload;
-pub use bvh_cull::sync_bvh_with_upload_changes;
 pub use cull::CullStats;
 pub use cull::cull_frame_upload;
 pub use cull::cull_frame_upload_timed;

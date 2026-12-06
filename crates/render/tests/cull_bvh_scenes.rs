@@ -8,9 +8,10 @@
 //! the compiler vectorizes, the same scan split over the rayon pool, and the
 //! BVH (dirty sync plus query). p50 / p99 / max per path are printed.
 //!
-//! F1: the end-to-end host frame — ECS extract, change-log sync through the
-//! persistent entity → slot map, cull — against extract plus the linear
-//! cull, on an ECS scene that moves 1 % of its entities per frame.
+//! F1: the end-to-end host frame — ECS extract, the renderer's sphere mirror
+//! with a dirty BVH sync over the changed slots, one query — against extract
+//! plus the linear cull, on an ECS scene that moves 1 % of its entities per
+//! frame.
 //!
 //! Run (ignored by default, release build):
 //!
@@ -36,9 +37,11 @@ use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::{Engine, Entity};
 use ornis_render::camera::Frustum;
 use ornis_render::extraction::{
-    BvhFrameCuller, cull_frame_upload, extract_render_data_with_changes, instance_sphere,
+    FrameUpload, cull_frame_upload, extract_render_data_with_changes, instance_sphere,
 };
-use ornis_render::{CullBvh, CullScratch, CullSyncMode, InstanceData, compact_visible_indices};
+use ornis_render::{
+    CullBvh, CullScratch, CullSyncMode, CullSyncStats, InstanceData, compact_visible_indices,
+};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use f8::{CLOUD_HALF, Cell, JITTER, instance_at, scenes};
@@ -213,8 +216,7 @@ impl Series {
     fn bvh(&mut self) -> usize {
         self.bvh.sync_spheres_changed(&self.spheres, &self.dirty);
         let frustum = Frustum::from_view_proj(&self.view_proj);
-        self.bvh
-            .query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
+        self.bvh.query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
         self.visible.len()
     }
 
@@ -277,12 +279,56 @@ fn move_entities(engine: &mut Engine, entities: &[Entity], frame: usize, rng: &m
     }
 }
 
-/// One host frame through the BVH: extract, change-log sync, cull.
-fn bvh_host_frame(engine: &Engine, culler: &mut BvhFrameCuller, view_proj: &Mat4) -> usize {
+/// The renderer's frame culler on the host (#337): a sphere mirror of the
+/// upload diffed slot by slot, a dirty BVH sync over the changed slots, and
+/// one query per view.
+#[derive(Default)]
+struct HostCuller {
+    /// Bounding sphere of every instance of the last upload.
+    spheres: Vec<(Vec3, f32)>,
+    /// Ascending slots whose sphere changed in the last upload.
+    changed: Vec<u32>,
+    /// Tree over [`Self::spheres`].
+    bvh: CullBvh,
+    /// Query scratch.
+    scratch: CullScratch,
+    /// Visible slots of the last query.
+    visible: Vec<u32>,
+}
+
+impl HostCuller {
+    /// Mirrors `upload` and syncs the tree: densely when the instance count
+    /// changed, else over the slots whose sphere changed.
+    fn sync(&mut self, upload: &FrameUpload) -> CullSyncStats {
+        self.changed.clear();
+        if self.spheres.len() != upload.instances.len() {
+            self.spheres = upload.instances.iter().map(instance_sphere).collect();
+            return self.bvh.sync_spheres(&self.spheres);
+        }
+        for (slot, instance) in upload.instances.iter().enumerate() {
+            let sphere = instance_sphere(instance);
+            if sphere != self.spheres[slot] {
+                self.spheres[slot] = sphere;
+                self.changed.push(slot as u32);
+            }
+        }
+        self.bvh.sync_spheres_changed(&self.spheres, &self.changed)
+    }
+
+    /// Ascending slots of the last sync visible in `view_proj`.
+    fn cull(&mut self, view_proj: &Mat4) -> &[u32] {
+        let frustum = Frustum::from_view_proj(view_proj);
+        self.bvh.query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
+        &self.visible
+    }
+}
+
+/// One host frame through the BVH: extract, mirror and sync, cull.
+fn bvh_host_frame(engine: &Engine, culler: &mut HostCuller, view_proj: &Mat4) -> usize {
     let store = engine.world().store().expect("store");
-    let (mut upload, changes) = extract_render_data_with_changes(store);
-    culler.sync(&upload, Some(&changes));
-    culler.cull(&mut upload, view_proj).kept
+    let (upload, _) = extract_render_data_with_changes(store);
+    culler.sync(&upload);
+    culler.cull(view_proj).len()
 }
 
 /// One host frame through the linear cull: extract, cull.
@@ -326,7 +372,7 @@ fn host_frame_series_reports_extract_sync_cull() {
     let (warm, _) = extract_render_data_with_changes(engine.world().store().expect("store"));
     for percent in SHARES {
         let view_proj = camera_for_share(&warm.instances, percent);
-        let mut culler = BvhFrameCuller::new();
+        let mut culler = HostCuller::default();
         let (mut linear, mut bvh) = (Vec::new(), Vec::new());
         for frame in 0..FRAMES {
             move_entities(&mut engine, &entities, frame, &mut rng);
@@ -373,21 +419,24 @@ fn host_frames_stay_on_the_dirty_path_and_match_the_linear_cull() {
     let (mut engine, entities) = ecs_scene(&positions);
     let (warm, _) = extract_render_data_with_changes(engine.world().store().expect("store"));
     let view_proj = camera_for_share(&warm.instances, 10);
-    let mut culler = BvhFrameCuller::new();
+    let mut culler = HostCuller::default();
     bvh_host_frame(&engine, &mut culler, &view_proj);
     for frame in 0..12 {
         move_entities(&mut engine, &entities, frame, &mut rng);
         let store = engine.world().store().expect("store");
-        let (upload, changes) = extract_render_data_with_changes(store);
-        let stats = culler.sync(&upload, Some(&changes));
+        let (upload, _) = extract_render_data_with_changes(store);
+        let stats = culler.sync(&upload);
         assert_eq!(stats.mode, CullSyncMode::Incremental, "frame {frame}");
-        assert_eq!(stats.stale_fallbacks, 0, "frame {frame}");
         let most = upload.instances.len() * 9 / 10;
         assert!(stats.skipped >= most, "{stats:?}");
-        let (mut accel, mut linear) = (upload.clone(), upload);
-        let kept = culler.cull(&mut accel, &view_proj);
-        assert_eq!(kept, cull_frame_upload(&mut linear, &view_proj));
-        assert_eq!(accel.instance_entities, linear.instance_entities);
+        let kept: Vec<_> = culler
+            .cull(&view_proj)
+            .iter()
+            .map(|&slot| upload.instance_entities[slot as usize])
+            .collect();
+        let mut linear = upload;
+        cull_frame_upload(&mut linear, &view_proj);
+        assert_eq!(kept, linear.instance_entities, "frame {frame}");
     }
 }
 

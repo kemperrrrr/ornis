@@ -41,7 +41,7 @@
 //! must go through [`CullBvh::sync_spheres`] (dense), not the dirty-slot
 //! path. [`CullBvh::epoch`] increments on every mutation. Callers that
 //! cache "synced for frame X" compare it before trusting a query (see
-//! [`crate::extraction::BvhFrameCuller`]), and
+//! [`crate::compact_visible_indices_with_bvh`]), and
 //! [`CullBvh::matches_spheres`] verifies the content in `O(N)`.
 
 mod arena;
@@ -119,10 +119,10 @@ pub struct CullSyncStats {
     pub skipped: usize,
     /// Leaves the incremental optimizer reinserted at the end of this sync.
     pub optimized: usize,
-    /// Dense resyncs forced by a host freshness check (#337 F3): `1` when a
-    /// sampled or periodic verification found a tree sphere that no longer
-    /// matched the host input, so the host re-synced densely. [`CullBvh`]
-    /// itself always reports `0`.
+    /// Dense resyncs forced by the renderer's periodic audit (#337 F3): `1`
+    /// when the tree no longer held the mirrored spheres or answered an
+    /// audit volume unlike a linear scan, so the renderer re-synced densely.
+    /// [`CullBvh`] itself always reports `0`.
     pub stale_fallbacks: usize,
     /// [`CullBvh::epoch`] right after this sync.
     pub epoch: u64,
@@ -449,16 +449,6 @@ impl CullBvh {
     ) -> bool {
         let sized = self.slots.states.len() == len && self.active_len() == len;
         sized && (0..len).all(|slot| same_sphere_bits(self.slots.spheres[slot], sphere_at(slot)))
-    }
-
-    /// Whether `slot` (below the synced length) holds exactly `sphere`,
-    /// bit-for-bit: the `O(1)` probe behind the hosts' sampled freshness
-    /// checks (#337 F3).
-    pub(crate) fn slot_matches(&self, slot: usize, sphere: (Vec3, f32)) -> bool {
-        self.slots
-            .spheres
-            .get(slot)
-            .is_some_and(|&held| same_sphere_bits(held, sphere))
     }
 
     /// Whether the sync token `epoch` still describes this tree for a scene
