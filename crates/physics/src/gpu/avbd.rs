@@ -422,6 +422,10 @@ impl GpuAvbdMultiSystem {
     }
 }
 
+/// `f32` words a pose occupies on the device: three position lanes, one pad
+/// (16-byte alignment), four orientation lanes.
+pub const POSE_LANES: u64 = 8;
+
 /// Live pose of one body, staged into the multi solver's pose buffer.
 ///
 /// The kernel integrates the solved delta into this pose, so a device loop can
@@ -447,9 +451,8 @@ impl GpuAvbdPose {
         }
     }
 
-    /// Words this record occupies in the pose buffer (`position.xyz`, pad,
-    /// `orientation.xyzw`).
-    pub const WORDS: u64 = 8;
+    /// Words this record occupies in the pose buffer.
+    pub const WORDS: u64 = POSE_LANES;
 
     /// Bytes per record.
     pub const STRIDE: u64 = Self::WORDS * 4;
@@ -1292,7 +1295,7 @@ impl WgpuAvbdMultiSolver {
         if poses.is_empty() {
             return;
         }
-        let mut words = [0.0f32; 8];
+        let mut words = [0.0f32; POSE_LANES as usize];
         for (index, pose) in poses.iter().enumerate() {
             words[0] = pose.position[0];
             words[1] = pose.position[1];
@@ -1325,7 +1328,7 @@ impl WgpuAvbdMultiSolver {
                 let words: &[f32] = bytemuck::cast_slice(&view);
                 let mut acc = Vec::with_capacity(count);
                 for body in 0..count {
-                    let base = body * 8;
+                    let base = body * POSE_LANES as usize;
                     acc.push(GpuAvbdPose {
                         position: [words[base], words[base + 1], words[base + 2]],
                         orientation: [

@@ -228,6 +228,8 @@ const FLAG_BIAS: f32 = 0.5;
 const POSE_STRIDE: u32 = 8;
 /// Word of `orientation.x` inside a pose record.
 const POSE_ROT_OFFSET: u32 = 4;
+/// Orientation lanes in a pose record.
+const ROT_LANES: u32 = 4;
 /// One half, for the half-angle exponential.
 const HALF: f32 = 0.5;
 /// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
@@ -283,7 +285,12 @@ fn negate6(v: &[f32; DOF]) -> [f32; DOF] {
 /// Mirrors the CPU `quat_integrate` (exact exponential, not the first-order
 /// chord, which loses ~|w·dt|²/2 of angle per step).
 #[inline(always)]
-fn quat_integrate(vx: f32, vy: f32, vz: f32, q: [f32; 4]) -> [f32; 4] {
+fn quat_integrate(
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    q: [f32; ROT_LANES as usize],
+) -> [f32; ROT_LANES as usize] {
     let theta = length3(vx, vy, vz);
     if theta < VEC_EPS {
         return q;
@@ -299,7 +306,7 @@ fn quat_integrate(vx: f32, vy: f32, vz: f32, q: [f32; 4]) -> [f32; 4] {
         d[3] * q[3] - d[0] * q[0] - d[1] * q[1] - d[2] * q[2],
     ];
     let total = sqrt(dot2(out[0], out[0], out[1], out[1]) + dot2(out[2], out[2], out[3], out[3]));
-    let mut norm = [0.0f32; 4];
+    let mut norm = [0.0f32; ROT_LANES as usize];
     if total > VEC_EPS {
         norm[0] = out[0] / total;
         norm[1] = out[1] / total;
@@ -489,19 +496,25 @@ pub fn cs_main_multi(
     let dt = dt_uniform.field_f32::<0>();
     let linear = hessian_lin(systems.load(base + INV_MASS_WORD), dt);
     let mut h = [0.0f32; MATRIX_ELEMS];
-    put(&mut h, 0, 0, linear);
-    put(&mut h, 1, 1, linear);
-    put(&mut h, 2, 2, linear);
-    put(&mut h, 3, 3, hessian_ang(systems.load(base), dt));
-    put(&mut h, 4, 4, hessian_ang(systems.load(base + 1), dt));
-    put(&mut h, 5, 5, hessian_ang(systems.load(base + 2), dt));
+    let mut lane = 0u32;
+    while lane < LINEAR_DOFS {
+        // Linear diagonal `m/dt²`, angular diagonal `I_x,y,z/dt²`.
+        put(&mut h, lane, lane, linear);
+        put(
+            &mut h,
+            ANGULAR_START + lane,
+            ANGULAR_START + lane,
+            hessian_ang(systems.load(base + lane), dt),
+        );
+        lane += 1;
+    }
     let mut b = [0.0f32; DOF];
-    b[0] = systems.load(base + STATE_WORD);
-    b[1] = systems.load(base + STATE_WORD + 1);
-    b[2] = systems.load(base + STATE_WORD + 2);
-    b[3] = systems.load(base + STATE_WORD + ANGULAR_WORD);
-    b[4] = systems.load(base + STATE_WORD + ANGULAR_WORD + 1);
-    b[5] = systems.load(base + STATE_WORD + ANGULAR_WORD + 2);
+    let mut lane = 0u32;
+    while lane < LINEAR_DOFS {
+        b[lane as usize] = systems.load(base + STATE_WORD + lane);
+        b[(ANGULAR_START + lane) as usize] = systems.load(base + STATE_WORD + ANGULAR_WORD + lane);
+        lane += 1;
+    }
     let row_start = systems.load(base + ROW_START_WORD) as u32;
     let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
     let mut row_index = 0u32;
@@ -554,21 +567,20 @@ pub fn cs_main_multi(
         poses.store(p, poses.load(p) + x[0]);
         poses.store(p + 1, poses.load(p + 1) + x[1]);
         poses.store(p + 2, poses.load(p + 2) + x[2]);
-        let q = quat_integrate(
-            x[3],
-            x[4],
-            x[5],
-            [
-                poses.load(p + POSE_ROT_OFFSET),
-                poses.load(p + POSE_ROT_OFFSET + 1),
-                poses.load(p + POSE_ROT_OFFSET + 2),
-                poses.load(p + POSE_ROT_OFFSET + 3),
-            ],
-        );
-        poses.store(p + POSE_ROT_OFFSET, q[0]);
-        poses.store(p + POSE_ROT_OFFSET + 1, q[1]);
-        poses.store(p + POSE_ROT_OFFSET + 2, q[2]);
-        poses.store(p + POSE_ROT_OFFSET + 3, q[3]);
+        let q = quat_integrate(x[3], x[4], x[5], {
+            let mut q = [0.0f32; ROT_LANES as usize];
+            let mut lane = 0u32;
+            while lane < ROT_LANES {
+                q[lane as usize] = poses.load(p + POSE_ROT_OFFSET + lane);
+                lane += 1;
+            }
+            q
+        });
+        let mut lane = 0u32;
+        while lane < ROT_LANES {
+            poses.store(p + POSE_ROT_OFFSET + lane, q[lane as usize]);
+            lane += 1;
+        }
     }
     if ok <= FLAG_BIAS {
         delta.store(state, 0.0);
