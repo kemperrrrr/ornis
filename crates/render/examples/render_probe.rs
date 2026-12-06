@@ -411,6 +411,7 @@ async fn run(scene: &Scene, out_path: &str) {
         max_materials: MAX_MATERIALS,
         indirect_draw: false,
         clustered_lights: false,
+        frame_culling: ornis_render::FrameCulling::Off,
         material_anisotropy: ornis_render::AnisotropyLevel::DEFAULT,
     };
     let mut renderer: Box<dyn RenderBackend> = create_render_backend(&device, &backend_config);

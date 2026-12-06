@@ -261,20 +261,17 @@ impl Renderer3D {
     /// engages for unit-bounded shared meshes (the procedural meshes the
     /// extraction emits) and for the direct submission; the GPU indirect
     /// path keeps its own camera culling.
-    // qual:api — public renderer toggle for applications (#337); the engine default is Off.
     pub fn set_frame_culling(&self, mode: FrameCulling) {
         self.frame_cull_state().set_mode(mode);
     }
 
     /// Selected CPU culling mode (see [`Self::set_frame_culling`]).
-    // qual:api — public renderer state query for applications.
     pub fn frame_culling(&self) -> FrameCulling {
         self.frame_cull_state().mode()
     }
 
     /// Report of the current frame's CPU culling: slots, moved records,
     /// BVH use and sync, views, listed and dropped slots.
-    // qual:api — public renderer report for applications and profilers.
     pub fn frame_cull_stats(&self) -> FrameCullStats {
         self.frame_cull_state().stats()
     }

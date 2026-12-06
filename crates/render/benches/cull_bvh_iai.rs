@@ -4,7 +4,7 @@
 //! 1 % and 10 % visible, 10k instances each.
 //!
 //! Instruction counts do not depend on the runner's clock, so CI compares
-//! the paths within one run (`.github/workflows/cull-bvh-iai.yml`): the
+//! the paths within one run (`.github/workflows/cull-bvh.yml`, job `iai`): the
 //! BVH must stay below the linear pass at these sparse shares. The cell
 //! bodies live in `cull_bvh_bench/f8.rs`, pinned against the linear pass
 //! by `tests/cull_bvh_scenes.rs`.

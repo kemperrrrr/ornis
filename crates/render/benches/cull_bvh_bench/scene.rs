@@ -1,6 +1,8 @@
-//! Deterministic scene shared by the `cull_bvh` bench cells and the
-//! frame-time series in `tests/cull_bvh_frames.rs`: a cubic cloud of
-//! instances, a seeded generator, and a camera bisected to a visible share.
+//! Deterministic scene shared by the `cull_bvh` bench cells, the F8 cells
+//! (`f8.rs`, also behind `benches/cull_bvh_iai.rs`), and the frame-time
+//! series in `tests/cull_bvh_frames.rs` and `tests/cull_bvh_scenes.rs`: a
+//! cubic cloud of instances, a seeded generator, and a camera bisected to
+//! a visible share.
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_render::extraction::instance_sphere;

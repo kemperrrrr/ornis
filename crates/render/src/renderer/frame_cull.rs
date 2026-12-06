@@ -42,6 +42,22 @@ pub enum FrameCulling {
     Auto,
 }
 
+impl FrameCulling {
+    /// The mode spelled `name` (`off`, `linear`, `bvh`, `auto`,
+    /// case-insensitive), as hosts read it from a CLI flag or
+    /// [`crate::FRAME_CULLING_ENV`]; `None` for any other spelling.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "linear" => Some(Self::Linear),
+            "bvh" => Some(Self::Bvh),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
 /// Fewest slots for which [`FrameCulling::Auto`] considers the BVH.
 pub const AUTO_BVH_MIN_SLOTS: usize = 512;
 
@@ -52,8 +68,8 @@ pub const AUTO_MAX_MOVED_SHARE_DEN: usize = 4;
 /// [`FrameCulling::Auto`] switches between the linear scan and the BVH.
 pub const AUTO_SWITCH_FRAMES: u32 = 16;
 
-/// Uploads between full BVH-versus-mirror checks in release builds
-/// (#337 F3); a mismatch forces a dense resync.
+/// Uploads between full BVH-versus-mirror audits (#337 F3), in every
+/// build profile; a mismatch forces a dense resync.
 const VERIFY_PERIOD_UPLOADS: u64 = 240;
 
 /// The BVH-versus-linear criterion of [`FrameCulling::Auto`] (#337).
@@ -97,6 +113,13 @@ impl FrameCullStats {
     /// Candidate slots the views tested (listed plus dropped).
     const fn queried(&self) -> usize {
         self.listed + self.culled
+    }
+
+    /// Dense resyncs the upload's audit forced after finding stale state
+    /// (`0` on every healthy frame and while the BVH sits idle).
+    #[must_use]
+    pub fn stale_fallbacks(&self) -> usize {
+        self.sync.map_or(0, |sync| sync.stale_fallbacks)
     }
 }
 
@@ -365,7 +388,7 @@ impl FrameCull {
     }
 
     /// Syncs the BVH when `bvh` is chosen (idling it otherwise), with the
-    /// periodic full check of release builds (#337 F3).
+    /// periodic full audit (#337 F3).
     fn sync_bvh(&mut self, bvh: bool, reshaped: bool) -> Option<CullSyncStats> {
         if !bvh {
             self.bvh_epoch = None;

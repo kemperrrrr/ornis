@@ -62,7 +62,8 @@ use crate::extraction::{
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
 use crate::renderer::{
-    CustomGbufferDraw, InstanceFrame, Renderer3D, StagedCustomMesh, custom_draw_items,
+    CustomGbufferDraw, FrameCulling, InstanceFrame, Renderer3D, StagedCustomMesh,
+    custom_draw_items,
 };
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
@@ -293,6 +294,25 @@ fn csm_camera_args(view: &crate::camera::CameraView) -> Option<(f32, f32, [f32; 
     ))
 }
 
+/// Surfaces a frame-culling desync (#337 F3): when the upload's periodic
+/// audit found the tree or the sphere mirror stale and resynced densely,
+/// one stderr line names the fallback count. Silent while culling is off
+/// and on every healthy frame.
+fn report_frame_cull(renderer: &Renderer3D) {
+    if renderer.frame_culling() == FrameCulling::Off {
+        return;
+    }
+    let stats = renderer.frame_cull_stats();
+    if stats.stale_fallbacks() > 0 {
+        eprintln!(
+            "[ornis-render] frame culling: stale state resynced densely \
+             ({} fallback(s) over {} slots)",
+            stats.stale_fallbacks(),
+            stats.slots
+        );
+    }
+}
+
 /// Drop CSM so an orthographic or degenerate camera uses the legacy shadow.
 fn clear_csm(renderer: &Renderer3D) {
     renderer.clear_csm_camera();
@@ -490,6 +510,7 @@ impl System for RenderSubmit {
             fs.renderer
                 .stage_batch_inputs_changed(view_proj, converted, &dirty);
         }
+        report_frame_cull(&fs.renderer);
         *custom_meshes
             .0
             .lock()

@@ -311,8 +311,9 @@ pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBR
 pub use ornis_schedule::OrderError;
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
-    NO_VSYNC_ENV, RenderBackend, RenderBackendConfig, RenderContext, create_render_backend,
-    present_mode_for, surface_present_mode,
+    FRAME_CULLING_ENV, NO_VSYNC_ENV, RenderBackend, RenderBackendConfig, RenderContext,
+    create_render_backend, frame_culling_for, frame_culling_from_env, present_mode_for,
+    surface_present_mode,
 };
 pub use renderer::{
     AUTO_BVH_MIN_SLOTS, AUTO_MAX_MOVED_SHARE_DEN, AUTO_SWITCH_FRAMES, AoBlurInputs, AoRawInputs,
