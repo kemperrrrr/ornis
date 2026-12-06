@@ -193,7 +193,9 @@ pub(super) fn apply_dirty_slot_upserts(
             updated_in_place,
             reinserted,
             removed: 0,
-            unchanged: instances.len().saturating_sub(updated_in_place + reinserted),
+            unchanged: instances
+                .len()
+                .saturating_sub(updated_in_place + reinserted),
         }
     };
     run(bvh)
@@ -206,6 +208,7 @@ pub(super) fn apply_dirty_slot_upserts(
 /// `O(1)` without extracting spheres; pose-only mutations update only dirty
 /// slots when dense order is intact, and structural / exhaustive changes fall
 /// back to [`sync_bvh_with_upload`].
+// qual:api — host ECS-change BVH sync entry; in-tree callers are tests.
 pub fn sync_bvh_with_upload_changes(
     bvh: &mut CullBvh,
     upload: &FrameUpload,
@@ -285,6 +288,7 @@ pub fn cull_frame_upload_with_bvh(
 }
 
 /// [`cull_frame_upload_with_bvh`] plus its elapsed wall time.
+// qual:api — host profiling entry (like cull_frame_upload_timed); callers are tests.
 pub fn cull_frame_upload_with_bvh_timed(
     upload: &mut FrameUpload,
     bvh: &CullBvh,
@@ -481,7 +485,10 @@ mod tests {
             let z = (idx / 4) as f32 * -8.0;
             let store = engine.world_mut().store_mut().expect("store");
             let entity = store.create_entity();
-            store.insert(entity, TransformDesc::from_translation(Vec3::new(x, 0.0, z)));
+            store.insert(
+                entity,
+                TransformDesc::from_translation(Vec3::new(x, 0.0, z)),
+            );
             store.insert(entity, test_sphere());
             store.insert(entity, test_material());
             spawned.push(entity);
@@ -489,9 +496,8 @@ mod tests {
         let view = perspective_view();
         let (vp, _) = crate::camera::camera_view_projection(&view, (160, 90));
 
-        let (upload0, changes0) = super::super::extract_render_data_with_changes(
-            engine.world().store().expect("store"),
-        );
+        let (upload0, changes0) =
+            super::super::extract_render_data_with_changes(engine.world().store().expect("store"));
         let mut bvh = CullBvh::new();
         let stats0 = sync_bvh_with_upload_changes(&mut bvh, &upload0, &changes0);
         assert_eq!(stats0.mode, CullSyncMode::BulkRebuild);
@@ -505,9 +511,8 @@ mod tests {
         assert_eq!(accel.instance_entities, linear.instance_entities);
 
         // Static frame -> O(1) Incremental with all 16 unchanged.
-        let (upload1, changes1) = super::super::extract_render_data_with_changes(
-            engine.world().store().expect("store"),
-        );
+        let (upload1, changes1) =
+            super::super::extract_render_data_with_changes(engine.world().store().expect("store"));
         let stats1 = sync_bvh_with_upload_changes(&mut bvh, &upload1, &changes1);
         assert_eq!(stats1.mode, CullSyncMode::Incremental);
         assert_eq!(stats1.unchanged, 16);
@@ -524,9 +529,8 @@ mod tests {
                 TransformDesc::from_translation(Vec3::new(0.0, 0.0, 0.0)),
             );
         }
-        let (upload2, changes2) = super::super::extract_render_data_with_changes(
-            engine.world().store().expect("store"),
-        );
+        let (upload2, changes2) =
+            super::super::extract_render_data_with_changes(engine.world().store().expect("store"));
         let stats2 = sync_bvh_with_upload_changes(&mut bvh, &upload2, &changes2);
         assert_eq!(stats2.mode, CullSyncMode::Incremental);
         assert_eq!(stats2.updated_in_place, 1);

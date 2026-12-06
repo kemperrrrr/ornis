@@ -168,16 +168,15 @@ pub(crate) fn classify_aabb_planes(
         }
         let scale = box_scale.max(pw.abs());
         let eps = scale * PLANE_CLASSIFY_REL_EPS;
-        let px = if nx >= 0.0 { aabb.max.x } else { aabb.min.x };
-        let py = if ny >= 0.0 { aabb.max.y } else { aabb.min.y };
-        let pz = if nz >= 0.0 { aabb.max.z } else { aabb.min.z };
-        if nx * px + ny * py + nz * pz + pw < -eps {
+        // Positive (`p`) / negative (`q`) vertices along the plane normal; a
+        // `-0.0` component selects like `>= 0.0` (IEEE `-0.0 == 0.0`).
+        let positive = Vec3::new(nx, ny, nz).cmpge(Vec3::ZERO);
+        let p = Vec3::select(positive, aabb.max, aabb.min);
+        let q = Vec3::select(positive, aabb.min, aabb.max);
+        if nx * p.x + ny * p.y + nz * p.z + pw < -eps {
             return None;
         }
-        let qx = if nx >= 0.0 { aabb.min.x } else { aabb.max.x };
-        let qy = if ny >= 0.0 { aabb.min.y } else { aabb.max.y };
-        let qz = if nz >= 0.0 { aabb.min.z } else { aabb.max.z };
-        if nx * qx + ny * qy + nz * qz + pw > eps {
+        if nx * q.x + ny * q.y + nz * q.z + pw > eps {
             next_mask &= !bit;
         }
     }

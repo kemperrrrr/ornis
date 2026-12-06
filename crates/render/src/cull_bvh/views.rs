@@ -124,6 +124,7 @@ impl ShadowQuery {
     /// Scene-fitted orthographic frustum around `center` with half-extent
     /// `max(half_extent, 12 m)` matching `Renderer3D::set_shadow_bounds`.
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub fn directional_fitted(to_light: UnitVec3, center: Vec3, half_extent: Meters) -> Frustum {
         let build = |dir: Vec3, raw_center: Vec3, raw_half: f32| {
             let (fit_center, fit_half) = if raw_center.is_finite() && raw_half.is_finite() {
@@ -182,6 +183,7 @@ impl ShadowQuery {
 
     /// Single 90° cube-face frustum for a shadowed point light at `position`.
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub fn point_face(position: Vec3, range: Meters, face: CubeFace) -> Frustum {
         let build = |r: f32| {
             cube_face_frustum(
@@ -206,6 +208,7 @@ impl ShadowQuery {
     /// Builds the typed shadow query volumes for `light`, or returns `None`
     /// when `light` has `ShadowCast::Disabled`.
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub fn for_light(light: &LightDesc) -> Option<LightShadowViews> {
         let build = |desc: &LightDesc| match *desc {
             LightDesc::Directional {
@@ -245,12 +248,14 @@ pub struct ProbeQuery;
 impl ProbeQuery {
     /// Spherical influence volume around `position` with capture/blend `radius`.
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub const fn influence_sphere(position: Vec3, radius: Meters) -> VisibilityVolume {
         VisibilityVolume::sphere(position, radius)
     }
 
     /// Single 90° capture frustum for `face` of a cubemap probe at `position`.
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub fn cube_face(position: Vec3, near: Meters, far: Meters, face: CubeFace) -> Frustum {
         let build = |n: f32, f: f32| {
             let clamped_near = n.max(MIN_PROBE_DEPTH_SPAN);
@@ -263,6 +268,7 @@ impl ProbeQuery {
     /// All six 90° cubemap capture frustums for a probe at `position` in
     /// [`CubeFace::ALL`] order.
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub fn all_cube_faces(position: Vec3, near: Meters, far: Meters) -> [Frustum; 6] {
         let build = |n: Meters, f: Meters| {
             let near_m = n.get().max(MIN_PROBE_DEPTH_SPAN);
@@ -299,12 +305,7 @@ pub(super) const fn cube_face_frame(face: CubeFace) -> (Vec3, Vec3) {
 /// Shared 90° cubemap face [`Frustum`] used by both point-shadow cubes and
 /// reflection/irradiance probe capture passes.
 #[must_use]
-pub(super) fn cube_face_frustum(
-    origin: Vec3,
-    near: f32,
-    far: f32,
-    face: CubeFace,
-) -> Frustum {
+pub(super) fn cube_face_frustum(origin: Vec3, near: f32, far: f32, face: CubeFace) -> Frustum {
     let build = |eye: Vec3, z_near: f32, z_far: f32| {
         let (forward, up) = cube_face_frame(face);
         let view = glam::camera::rh::view::look_at_mat4(eye, eye + forward, up);

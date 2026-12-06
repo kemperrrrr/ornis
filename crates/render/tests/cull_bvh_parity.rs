@@ -33,11 +33,8 @@ fn frame_spec() -> FrameSpec {
 }
 
 fn make_instance(translation: Vec3, scale: f32) -> InstanceData {
-    let model = Mat4::from_scale_rotation_translation(
-        Vec3::splat(scale),
-        Quat::IDENTITY,
-        translation,
-    );
+    let model =
+        Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, translation);
     InstanceData {
         model_matrix: model,
         normal_matrix: model.inverse().transpose(),
@@ -93,29 +90,84 @@ fn changed_pixel_count(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
+/// Unit axis towards the key light ([`TO_LIGHT`]).
+fn light_axis() -> UnitVec3 {
+    UnitVec3::normalize(Vec3::from_array(TO_LIGHT)).expect("light axis")
+}
+
+/// White directional key light along [`light_axis`] with the given shadow mode.
+fn key_light(shadow: ShadowCast) -> [LightDesc; 1] {
+    [LightDesc::Directional {
+        direction: light_axis(),
+        intensity: 1.2,
+        color: [1.0, 1.0, 1.0],
+        shadow,
+    }]
+}
+
+/// One random edit: `(slot, delta)` jitter, `(slot, pos, radius)` teleport, or removal.
 #[derive(Debug, Clone)]
 enum DynamicOp {
-    Jitter { slot: usize, delta: [f32; 3] },
-    Teleport { slot: usize, pos: [f32; 3], radius: f32 },
-    Remove { slot: usize },
+    Jitter(usize, [f32; 3]),
+    Teleport(usize, [f32; 3], f32),
+    Remove(usize),
 }
 
 fn op_strategy(max_slots: usize) -> impl Strategy<Value = DynamicOp> {
     prop_oneof![
         (0..max_slots, prop::array::uniform3(-0.18_f32..0.18_f32))
-            .prop_map(|(slot, delta)| DynamicOp::Jitter { slot, delta }),
+            .prop_map(|(slot, delta)| DynamicOp::Jitter(slot, delta)),
         (
             0..max_slots,
             prop::array::uniform3(-60.0_f32..60.0_f32),
             0.1_f32..4.0_f32
         )
-            .prop_map(|(slot, pos, r)| DynamicOp::Teleport {
-                slot,
-                pos,
-                radius: r,
-            }),
-        (0..max_slots).prop_map(|slot| DynamicOp::Remove { slot }),
+            .prop_map(|(slot, pos, r)| DynamicOp::Teleport(slot, pos, r)),
+        (0..max_slots).prop_map(DynamicOp::Remove),
     ]
+}
+
+/// Applies `op` to both the linear `reference` table and `bvh`.
+fn apply_op(reference: &mut [Option<(Vec3, f32)>], bvh: &mut CullBvh, op: DynamicOp) {
+    let len = reference.len();
+    let (slot, next) = match op {
+        DynamicOp::Jitter(slot, delta) => {
+            let d = Vec3::from_array(delta);
+            let moved = match reference[slot % len] {
+                Some((c, r)) => (c + d, r),
+                None => (d, 1.0),
+            };
+            (slot % len, Some(moved))
+        }
+        DynamicOp::Teleport(slot, pos, radius) => {
+            (slot % len, Some((Vec3::from_array(pos), radius)))
+        }
+        DynamicOp::Remove(slot) => (slot % len, None),
+    };
+    reference[slot] = next;
+    match next {
+        Some((center, radius)) => {
+            bvh.upsert(slot as u32, center, radius);
+        }
+        None => {
+            bvh.remove(slot as u32);
+        }
+    }
+}
+
+/// Linear reference scan: ascending slots of live spheres accepted by `visible`.
+fn linear_visible(
+    reference: &[Option<(Vec3, f32)>],
+    visible: impl Fn(Vec3, f32) -> bool,
+) -> Vec<u32> {
+    reference
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            let (c, r) = (*entry)?;
+            visible(c, r).then_some(i as u32)
+        })
+        .collect()
 }
 
 proptest! {
@@ -134,14 +186,11 @@ proptest! {
         cam_yaw in -std::f32::consts::PI..std::f32::consts::PI,
         probe_radius in 4.0_f32..35.0_f32,
     ) {
-        let mut reference: Vec<Option<(Vec3, f32)>> = initial
-            .iter()
-            .map(|&(p, r)| Some((Vec3::from_array(p), r)))
-            .collect();
         let dense: Vec<(Vec3, f32)> = initial
             .iter()
             .map(|&(p, r)| (Vec3::from_array(p), r))
             .collect();
+        let mut reference: Vec<Option<(Vec3, f32)>> = dense.iter().copied().map(Some).collect();
         let mut bvh = CullBvh::from_spheres(&dense);
 
         let eye = Vec3::new(cam_yaw.sin() * 22.0, 4.0, cam_yaw.cos() * 22.0);
@@ -164,86 +213,31 @@ proptest! {
         let probe_vol = ProbeQuery::influence_sphere(probe_center, Meters::new(probe_radius));
 
         for op in ops {
-            match op {
-                DynamicOp::Jitter { slot, delta } => {
-                    let idx = slot % reference.len();
-                    let d = Vec3::from_array(delta);
-                    let (next_c, next_r) = match reference[idx] {
-                        Some((c, r)) => (c + d, r),
-                        None => (d, 1.0),
-                    };
-                    reference[idx] = Some((next_c, next_r));
-                    bvh.upsert(idx as u32, next_c, next_r);
-                }
-                DynamicOp::Teleport { slot, pos, radius } => {
-                    let idx = slot % reference.len();
-                    let next_c = Vec3::from_array(pos);
-                    reference[idx] = Some((next_c, radius));
-                    bvh.upsert(idx as u32, next_c, radius);
-                }
-                DynamicOp::Remove { slot } => {
-                    let idx = slot % reference.len();
-                    reference[idx] = None;
-                    bvh.remove(idx as u32);
-                }
-            }
-
-            let expected_cam: Vec<u32> = reference
-                .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| {
-                    let (c, r) = (*entry)?;
-                    cam_frustum.sphere_visible(c, r).then_some(i as u32)
-                })
-                .collect();
+            apply_op(&mut reference, &mut bvh, op);
+            let expected_cam = linear_visible(&reference, |c, r| cam_frustum.sphere_visible(c, r));
             prop_assert_eq!(bvh.query_frustum(&cam_frustum), expected_cam);
-
-            let expected_spot: Vec<u32> = reference
-                .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| {
-                    let (c, r) = (*entry)?;
-                    spot_frustum.sphere_visible(c, r).then_some(i as u32)
-                })
-                .collect();
+            let expected_spot =
+                linear_visible(&reference, |c, r| spot_frustum.sphere_visible(c, r));
             prop_assert_eq!(bvh.query_frustum(&spot_frustum), expected_spot);
-
-            let expected_probe: Vec<u32> = reference
-                .iter()
-                .enumerate()
-                .filter_map(|(i, entry)| {
-                    let (c, r) = (*entry)?;
-                    let sum = r + probe_radius;
-                    ((c - probe_center).length_squared() <= sum * sum).then_some(i as u32)
-                })
-                .collect();
+            let expected_probe = linear_visible(&reference, |c, r| {
+                let sum = r + probe_radius;
+                (c - probe_center).length_squared() <= sum * sum
+            });
             prop_assert_eq!(bvh.query_volume(&probe_vol), expected_probe);
         }
     }
 }
 
 #[test]
-fn bvh_camera_and_shadow_culling_render_bit_identical_pixels() {
+fn bvh_camera_culling_renders_bit_identical_pixels() {
     let Some((_, device, queue)) = pollster::block_on(common::request_device()) else {
         eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
         return;
     };
     let (view_proj, eye) = test_camera_vp();
-    let light_dir = UnitVec3::normalize(Vec3::from_array(TO_LIGHT)).expect("light axis");
-    let unshadowed = [LightDesc::Directional {
-        direction: light_dir,
-        intensity: 1.2,
-        color: [1.0, 1.0, 1.0],
-        shadow: ShadowCast::Disabled,
-    }];
-    let shadowed = [LightDesc::Directional {
-        direction: light_dir,
-        intensity: 1.2,
-        color: [1.0, 1.0, 1.0],
-        shadow: ShadowCast::Enabled,
-    }];
+    let unshadowed = key_light(ShadowCast::Disabled);
 
-    // 1. Camera frustum culling pixel parity (2 in-view + 60 off-view instances).
+    // Camera frustum culling pixel parity (2 in-view + 60 off-view instances).
     let mut cam_upload = FrameUpload::default();
     cam_upload.instances.push(make_instance(Vec3::ZERO, 1.5));
     let side = Vec3::new(2.5, 0.5, -1.0);
@@ -276,14 +270,24 @@ fn bvh_camera_and_shadow_culling_render_bit_identical_pixels() {
         &unshadowed,
     );
     assert_eq!(bvh_cam_pixels, unculled_cam_pixels);
+}
 
-    // 2. Shared BVH shadow + camera culling pixel parity:
-    //    slot 2 sits outside the camera frustum on TO_LIGHT and casts a real
-    //    shadow onto slot 0; slots 3..63 sit outside BOTH frustums.
+#[test]
+fn bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
+    let Some((_, device, queue)) = pollster::block_on(common::request_device()) else {
+        eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
+        return;
+    };
+    let (view_proj, eye) = test_camera_vp();
+    let unshadowed = key_light(ShadowCast::Disabled);
+    let shadowed = key_light(ShadowCast::Enabled);
+
+    // Slot 2 sits outside the camera frustum on TO_LIGHT and casts a real
+    // shadow onto slot 0; slots 3..63 sit outside BOTH frustums.
     let mut all_instances = vec![
         make_instance(Vec3::ZERO, 1.5),
         make_instance(Vec3::new(2.5, 0.5, -1.0), 1.0),
-        make_instance(light_dir.get() * CASTER_DIST, 1.2),
+        make_instance(light_axis().get() * CASTER_DIST, 1.2),
     ];
     for idx in 0..60 {
         let x = 45.0 + idx as f32 * 2.5;
@@ -334,14 +338,8 @@ fn bvh_camera_and_shadow_culling_render_bit_identical_pixels() {
         .iter()
         .map(|&slot| all_instances[slot as usize])
         .collect();
-    let bvh_shadowed_pixels = render_instances(
-        &device,
-        &queue,
-        &kept_instances,
-        &view_proj,
-        eye,
-        &shadowed,
-    );
+    let bvh_shadowed_pixels =
+        render_instances(&device, &queue, &kept_instances, &view_proj, eye, &shadowed);
     assert_eq!(
         bvh_shadowed_pixels, full_shadowed_pixels,
         "shared BVH camera+shadow culling must be pixel-identical to unculled rendering"

@@ -34,6 +34,18 @@ pub(super) struct BvhNode {
     pub(super) kind: NodeKind,
 }
 
+impl BvhNode {
+    /// Leaf node owning `slot` under `parent` with bounds `aabb`.
+    #[must_use]
+    pub(super) const fn leaf(aabb: CullAabb, parent: u32, slot: u32) -> Self {
+        Self {
+            aabb,
+            parent,
+            kind: NodeKind::Leaf { slot },
+        }
+    }
+}
+
 /// Iterative dynamic + bulk-built AABB tree over `u32` slot indices.
 #[derive(Debug, Clone)]
 pub(crate) struct BvhArena {
@@ -101,11 +113,10 @@ impl BvhArena {
             return;
         }
         self.root = 0;
-        let run_build = |nodes: &mut Vec<BvhNode>,
-                         work: &mut [(u32, CullAabb, Vec3)],
-                         leaves: &mut [u32]| {
-            build_bulk_nodes(nodes, work, leaves);
-        };
+        let run_build =
+            |nodes: &mut Vec<BvhNode>, work: &mut [(u32, CullAabb, Vec3)], leaves: &mut [u32]| {
+                build_bulk_nodes(nodes, work, leaves);
+            };
         run_build(&mut self.nodes, items, slot_leaves);
     }
 
@@ -116,15 +127,10 @@ impl BvhArena {
         let alloc = |nodes: &mut Vec<BvhNode>, free: &mut Vec<u32>, node: BvhNode| {
             alloc_node_in(nodes, free, node)
         };
-        let leaf_idx = alloc(
-            &mut self.nodes,
-            &mut self.free_nodes,
-            BvhNode {
-                aabb: fat_aabb,
-                parent: NULL_NODE,
-                kind: NodeKind::Leaf { slot },
-            },
-        );
+        let alloc_leaf = |nodes: &mut Vec<BvhNode>, free: &mut Vec<u32>| {
+            alloc_node_in(nodes, free, BvhNode::leaf(fat_aabb, NULL_NODE, slot))
+        };
+        let leaf_idx = alloc_leaf(&mut self.nodes, &mut self.free_nodes);
         if self.root == NULL_NODE {
             self.root = leaf_idx;
             return leaf_idx;

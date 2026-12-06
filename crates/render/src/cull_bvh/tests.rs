@@ -259,14 +259,29 @@ fn sync_spheres_and_sync_spheres_changed_track_incremental_and_rebalance_modes()
     assert!(bvh.is_empty());
 }
 
-#[test]
-fn shared_shadow_and_probe_queries_match_linear_visibility_across_all_views() {
-    let spheres: Vec<(Vec3, f32)> = (-4..=4)
+/// 9x9 grid of `0.8 m` spheres at a `5 m` pitch on the `y = 0` plane.
+fn shadow_probe_grid() -> Vec<(Vec3, f32)> {
+    (-4..=4)
         .flat_map(|ix| {
             let x = ix as f32 * 5.0;
             (-4..=4).map(move |iz| (Vec3::new(x, 0.0, iz as f32 * 5.0), 0.8))
         })
-        .collect();
+        .collect()
+}
+
+/// White unit-intensity `+Y` directional light with the given shadow mode.
+fn vertical_directional_light(shadow: ShadowCast) -> LightDesc {
+    LightDesc::Directional {
+        direction: UnitVec3::Y,
+        intensity: 1.0,
+        color: [1.0, 1.0, 1.0],
+        shadow,
+    }
+}
+
+#[test]
+fn directional_shadow_queries_match_linear_visibility() {
+    let spheres = shadow_probe_grid();
     let bvh = CullBvh::from_spheres(&spheres);
 
     // Vertical +Y directional light exercises the collinear-up (+X) fallback.
@@ -276,11 +291,8 @@ fn shared_shadow_and_probe_queries_match_linear_visibility_across_all_views() {
         linear_frustum_visible(&spheres, &dir_frustum)
     );
 
-    let fitted = ShadowQuery::directional_fitted(
-        UnitVec3::Z,
-        Vec3::new(5.0, 0.0, -5.0),
-        Meters::new(18.0),
-    );
+    let fitted =
+        ShadowQuery::directional_fitted(UnitVec3::Z, Vec3::new(5.0, 0.0, -5.0), Meters::new(18.0));
     assert_eq!(
         bvh.query_frustum(&fitted),
         linear_frustum_visible(&spheres, &fitted)
@@ -291,21 +303,11 @@ fn shared_shadow_and_probe_queries_match_linear_visibility_across_all_views() {
         linear_frustum_visible(&spheres, &nan_fitted)
     );
 
-    // LightDesc -> Option<LightShadowViews> for Disabled and all three Enabled kinds.
-    let unshadowed = LightDesc::Directional {
-        direction: UnitVec3::Y,
-        intensity: 1.0,
-        color: [1.0, 1.0, 1.0],
-        shadow: ShadowCast::Disabled,
-    };
+    // LightDesc -> Option<LightShadowViews>: Disabled yields no views.
+    let unshadowed = vertical_directional_light(ShadowCast::Disabled);
     assert!(ShadowQuery::for_light(&unshadowed).is_none());
 
-    let shadowed_dir = LightDesc::Directional {
-        direction: UnitVec3::Y,
-        intensity: 1.0,
-        color: [1.0, 1.0, 1.0],
-        shadow: ShadowCast::Enabled,
-    };
+    let shadowed_dir = vertical_directional_light(ShadowCast::Enabled);
     let Some(LightShadowViews::Directional(dir_from_desc)) = ShadowQuery::for_light(&shadowed_dir)
     else {
         panic!("expected Directional shadow view");
@@ -314,6 +316,12 @@ fn shared_shadow_and_probe_queries_match_linear_visibility_across_all_views() {
         bvh.query_frustum(&dir_from_desc),
         bvh.query_frustum(&dir_frustum)
     );
+}
+
+#[test]
+fn spot_and_point_shadow_queries_match_linear_visibility() {
+    let spheres = shadow_probe_grid();
+    let bvh = CullBvh::from_spheres(&spheres);
 
     let spot_light = LightDesc::Spot {
         position: Vec3::new(0.0, 8.0, 0.0),
@@ -358,6 +366,12 @@ fn shared_shadow_and_probe_queries_match_linear_visibility_across_all_views() {
     for (face_vis, face_frustum) in per_face.iter().zip(faces.iter()) {
         assert_eq!(face_vis, &linear_frustum_visible(&spheres, face_frustum));
     }
+}
+
+#[test]
+fn probe_queries_match_linear_visibility_and_cover_nearby_casters() {
+    let spheres = shadow_probe_grid();
+    let bvh = CullBvh::from_spheres(&spheres);
 
     // Probe influence sphere + 6 cubemap capture faces cover all nearby casters.
     let probe_vol = ProbeQuery::influence_sphere(Vec3::ZERO, Meters::new(9.0));

@@ -33,50 +33,41 @@ pub(super) fn build_bulk_nodes(
     work_items: &mut [(u32, CullAabb, Vec3)],
     leaves_out: &mut [u32],
 ) {
-    let run = |pool: &mut Vec<BvhNode>,
-               items: &mut [(u32, CullAabb, Vec3)],
-               out_leaves: &mut [u32]| {
-        pool.reserve(items.len() * 2 - 1);
-        pool.push(BvhNode {
-            aabb: items[0].1,
-            parent: NULL_NODE,
-            kind: NodeKind::Leaf { slot: 0 },
-        });
-        let mut stack = vec![(0_u32, 0_usize, items.len())];
-        while let Some((node_idx, start, end)) = stack.pop() {
-            let count = end - start;
-            if count == 1 {
-                let (slot, fat_aabb, _) = items[start];
-                pool[node_idx as usize].aabb = fat_aabb;
-                pool[node_idx as usize].kind = NodeKind::Leaf { slot };
-                if let Some(dst) = out_leaves.get_mut(slot as usize) {
-                    *dst = node_idx;
+    let run =
+        |pool: &mut Vec<BvhNode>, items: &mut [(u32, CullAabb, Vec3)], out_leaves: &mut [u32]| {
+            pool.reserve(items.len() * 2 - 1);
+            pool.push(BvhNode::leaf(items[0].1, NULL_NODE, 0));
+            let mut stack = vec![(0_u32, 0_usize, items.len())];
+            while let Some((node_idx, start, end)) = stack.pop() {
+                let count = end - start;
+                if count == 1 {
+                    let (slot, fat_aabb, _) = items[start];
+                    pool[node_idx as usize].aabb = fat_aabb;
+                    pool[node_idx as usize].kind = NodeKind::Leaf { slot };
+                    if let Some(dst) = out_leaves.get_mut(slot as usize) {
+                        *dst = node_idx;
+                    }
+                    continue;
                 }
-                continue;
+                let (bounds, axis) = range_bounds_and_split_axis(&items[start..end]);
+                let mid_offset = count / 2;
+                items[start..end]
+                    .select_nth_unstable_by(mid_offset, |a, b| a.2[axis].total_cmp(&b.2[axis]));
+                let mid = start + mid_offset;
+                let placeholder = BvhNode::leaf(bounds, node_idx, 0);
+                let left_idx = pool.len() as u32;
+                pool.push(placeholder);
+                let right_idx = pool.len() as u32;
+                pool.push(placeholder);
+                pool[node_idx as usize].aabb = bounds;
+                pool[node_idx as usize].kind = NodeKind::Internal {
+                    left: left_idx,
+                    right: right_idx,
+                };
+                stack.push((right_idx, mid, end));
+                stack.push((left_idx, start, mid));
             }
-            let (bounds, axis) = range_bounds_and_split_axis(&items[start..end]);
-            let mid_offset = count / 2;
-            items[start..end]
-                .select_nth_unstable_by(mid_offset, |a, b| a.2[axis].total_cmp(&b.2[axis]));
-            let mid = start + mid_offset;
-            let placeholder = BvhNode {
-                aabb: bounds,
-                parent: node_idx,
-                kind: NodeKind::Leaf { slot: 0 },
-            };
-            let left_idx = pool.len() as u32;
-            pool.push(placeholder);
-            let right_idx = pool.len() as u32;
-            pool.push(placeholder);
-            pool[node_idx as usize].aabb = bounds;
-            pool[node_idx as usize].kind = NodeKind::Internal {
-                left: left_idx,
-                right: right_idx,
-            };
-            stack.push((right_idx, mid, end));
-            stack.push((left_idx, start, mid));
-        }
-    };
+        };
     run(nodes, work_items, leaves_out);
 }
 
@@ -124,11 +115,7 @@ pub(super) fn pick_best_sibling_in(nodes: &[BvhNode], root: u32, fat_aabb: CullA
         if direct_cost < left_cost && direct_cost < right_cost {
             break;
         }
-            cur = if left_cost <= right_cost {
-                left
-            } else {
-                right
-            };
+        cur = if left_cost <= right_cost { left } else { right };
     }
     cur
 }
@@ -180,14 +167,14 @@ pub(super) fn walk_frustum_nodes(
         let mut stack = vec![(root, ALL_PLANES_MASK)];
         while let Some((node_idx, mask)) = stack.pop() {
             let node = &nodes[node_idx as usize];
-                let next_mask = if mask == 0 {
-                    0
-                } else {
-                    let Some(m) = classify_aabb_planes(&node.aabb, &planes, mask) else {
-                        continue;
-                    };
-                    m
+            let next_mask = if mask == 0 {
+                0
+            } else {
+                let Some(m) = classify_aabb_planes(&node.aabb, &planes, mask) else {
+                    continue;
                 };
+                m
+            };
             match node.kind {
                 NodeKind::Leaf { slot } => {
                     if next_mask == 0 {

@@ -13,9 +13,9 @@
 //!   tree topology; larger moves reinsert via a greedy surface-area heuristic.
 //! - **Exact parity with linear culling**: frustum walks use 6-bit plane
 //!   masking to accept whole interior subtrees without per-leaf dot products,
-//!   evaluate [`Frustum::sphere_visible`] at boundary leaves, keep non-finite
-//!   or negative-radius spheres in a fail-open side list, and emit sorted
-//!   ascending slot indices identical to linear scans.
+//!   evaluate [`crate::camera::Frustum::sphere_visible`] at boundary leaves,
+//!   keep non-finite or negative-radius spheres in a fail-open side list, and
+//!   emit sorted ascending slot indices identical to linear scans.
 
 mod arena;
 mod bounds;
@@ -104,6 +104,7 @@ impl CullBvh {
 
     /// Builds a balanced [`CullBvh`] in `O(N log N)` from `spheres` (`0..N`).
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub fn from_spheres(spheres: &[(Vec3, f32)]) -> Self {
         let mut bvh = Self::new();
         bvh.rebuild(spheres);
@@ -233,6 +234,7 @@ impl CullBvh {
 
     /// Returns sorted ascending slot indices overlapping `volume`.
     #[must_use]
+    // qual:api — #239 shadow/probe query API; in-tree callers are tests.
     pub fn query_volume(&self, volume: &VisibilityVolume) -> Vec<u32> {
         let mut out = Vec::new();
         self.query_volume_into(volume, &mut out);
