@@ -216,7 +216,8 @@ impl Series {
     fn bvh(&mut self) -> usize {
         self.bvh.sync_spheres_changed(&self.spheres, &self.dirty);
         let frustum = Frustum::from_view_proj(&self.view_proj);
-        self.bvh.query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
+        self.bvh
+            .query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
         self.visible.len()
     }
 
@@ -318,7 +319,8 @@ impl HostCuller {
     /// Ascending slots of the last sync visible in `view_proj`.
     fn cull(&mut self, view_proj: &Mat4) -> &[u32] {
         let frustum = Frustum::from_view_proj(view_proj);
-        self.bvh.query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
+        self.bvh
+            .query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
         &self.visible
     }
 }
