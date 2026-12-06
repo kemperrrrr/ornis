@@ -1624,7 +1624,10 @@ mod tests {
     fn compact_visible_indices_with_bvh_matches_linear_and_falls_back_when_unsynced() {
         let (instances, view_proj, _) = cull_test_scene();
         let expected = compact_visible_indices(&instances, &view_proj);
-        assert!(!expected.is_empty(), "test scene must keep visible instances");
+        assert!(
+            !expected.is_empty(),
+            "test scene must keep visible instances"
+        );
         let mut bvh = CullBvh::new();
         // Unsynced fallback matches linear reference.
         assert_eq!(

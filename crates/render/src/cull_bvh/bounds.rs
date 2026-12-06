@@ -35,7 +35,7 @@ impl CullAabb {
     #[must_use]
     pub fn from_sphere_tight(center: Vec3, radius: f32) -> Self {
         let clamped_r = radius.max(0.0);
-        let ext = Vec3::splat(clamped_r);
+        let ext = Vec3::ONE * clamped_r;
         Self {
             min: center - ext,
             max: center + ext,
@@ -48,7 +48,7 @@ impl CullAabb {
     pub fn from_sphere_fat(center: Vec3, radius: f32) -> Self {
         let clamped_r = radius.max(0.0);
         let margin = (clamped_r * FAT_RADIUS_SCALE).max(MIN_FAT_MARGIN);
-        let ext = Vec3::splat(clamped_r + margin);
+        let ext = Vec3::ONE * (clamped_r + margin);
         Self {
             min: center - ext,
             max: center + ext,
@@ -152,6 +152,15 @@ pub(crate) fn classify_aabb_planes(
     active_mask: u8,
 ) -> Option<u8> {
     let box_scale = aabb.min.abs().max(aabb.max.abs()).max_element().max(1.0);
+    // Positive (`p`) / negative (`q`) box vertices along a plane normal; a
+    // `-0.0` component selects like `>= 0.0` (IEEE `-0.0 == 0.0`).
+    let support_corners = |normal: Vec3| {
+        let positive = normal.cmpge(Vec3::ZERO);
+        (
+            Vec3::select(positive, aabb.max, aabb.min),
+            Vec3::select(positive, aabb.min, aabb.max),
+        )
+    };
     let mut next_mask = active_mask;
     for (idx, plane) in planes.iter().enumerate() {
         let bit = 1_u8 << idx;
@@ -168,11 +177,7 @@ pub(crate) fn classify_aabb_planes(
         }
         let scale = box_scale.max(pw.abs());
         let eps = scale * PLANE_CLASSIFY_REL_EPS;
-        // Positive (`p`) / negative (`q`) vertices along the plane normal; a
-        // `-0.0` component selects like `>= 0.0` (IEEE `-0.0 == 0.0`).
-        let positive = Vec3::new(nx, ny, nz).cmpge(Vec3::ZERO);
-        let p = Vec3::select(positive, aabb.max, aabb.min);
-        let q = Vec3::select(positive, aabb.min, aabb.max);
+        let (p, q) = support_corners(plane.truncate());
         if nx * p.x + ny * p.y + nz * p.z + pw < -eps {
             return None;
         }
