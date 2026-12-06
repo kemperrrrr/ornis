@@ -129,12 +129,13 @@ pub(crate) const SPATIAL_DOF: usize = 6;
 /// the lower-right 3x3 of constraint rows): the 3 linear DOFs come first.
 pub(crate) const ANGULAR_OFFSET: usize = 3;
 
-use self::rows::{
-    inverse_symmetric, mat3_vec, pair_allowed, quat_diff_vec, shape_min_dimension, world_inertia,
-};
+use self::rows::{inverse_symmetric, mat3_vec, pair_allowed, shape_min_dimension, world_inertia};
 // The GPU sweep applies a solved 6-vector exactly like `solve_body`, so the
 // pose integrator is shared rather than re-derived on the device path.
 pub(crate) use self::rows::quat_integrate;
+// The device residual reference and `solve_body` must measure the same spin,
+// so they share one implementation instead of two.
+pub(crate) use self::rows::quat_diff_vec;
 
 use glam::{Quat, Vec3};
 use std::collections::BTreeSet;
@@ -1448,7 +1449,14 @@ impl AvbdEngine {
                 let rl = m_dt2 * (b.position - inertial);
                 let ra = rows::mat3_vec(iw, rows::quat_diff_vec(b.orientation, inertial_rot)) / dt2;
                 let residual = [rl.x, rl.y, rl.z, ra.x, ra.y, ra.z];
-                crate::gpu::GpuAvbdMultiSystem::new(mass, residual, 0, 0)
+                let pos0 = self.pos0.get(h).copied().unwrap_or(b.position);
+                let rot0 = self.rot0.get(h).copied().unwrap_or(b.orientation);
+                crate::gpu::GpuAvbdMultiSystem::new(mass, residual, 0, 0).with_targets(
+                    [inertial.x, inertial.y, inertial.z],
+                    inertial_rot.to_array(),
+                    [pos0.x, pos0.y, pos0.z],
+                    rot0.to_array(),
+                )
             })
             .collect()
     }

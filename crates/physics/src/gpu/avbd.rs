@@ -383,9 +383,22 @@ pub struct GpuAvbdMultiSystem {
     pub row_start: f32,
     /// Number of scalar rows for this body (`f32` lane for WGSL).
     pub row_count: f32,
-    /// Explicit tail padding to keep the struct 16-byte aligned.
-    #[wgsl(skip)]
-    _pad: [f32; 2],
+    /// Explicit pad: `inertial` is a `vec4` (16-byte aligned), and these two
+    /// words are the gap `repr(C, align(16))` would otherwise leave implicit —
+    /// which `bytemuck::Pod` rejects.
+    pub row_pad: [f32; 2],
+    /// Inertial target the residual is measured from (`xyz`, pad).
+    ///
+    /// The kernel rebuilds the residual each iteration as
+    /// `m/dt²·(pos − inertial)`, so a device loop accumulates instead of
+    /// re-solving the same linearisation `ITERS` times.
+    pub inertial: [f32; 4],
+    /// Inertial target orientation (`xyzw`).
+    pub inertial_rot: [f32; 4],
+    /// Step-start position (`xyz`, pad): the row linearisation point.
+    pub pos0: [f32; 4],
+    /// Step-start orientation (`xyzw`).
+    pub rot0: [f32; 4],
 }
 
 impl GpuAvbdMultiSystem {
@@ -417,8 +430,30 @@ impl GpuAvbdMultiSystem {
             state: GpuBodyState::from_residual(residual),
             row_start: row_start as f32,
             row_count: row_count as f32,
-            _pad: [0.0; 2],
+            row_pad: [0.0; 2],
+            inertial: [0.0; 4],
+            inertial_rot: [0.0, 0.0, 0.0, 1.0],
+            pos0: [0.0; 4],
+            rot0: [0.0, 0.0, 0.0, 1.0],
         }
+    }
+
+    /// Attach the linearisation targets the kernel rebuilds its residual from:
+    /// the inertial pose (where the body is heading) and the step-start pose
+    /// (where the rows were stamped).
+    #[must_use]
+    pub fn with_targets(
+        mut self,
+        inertial: [f32; 3],
+        inertial_rot: [f32; 4],
+        pos0: [f32; 3],
+        rot0: [f32; 4],
+    ) -> Self {
+        self.inertial = [inertial[0], inertial[1], inertial[2], 0.0];
+        self.inertial_rot = inertial_rot;
+        self.pos0 = [pos0[0], pos0[1], pos0[2], 0.0];
+        self.rot0 = rot0;
+        self
     }
 }
 
@@ -619,17 +654,70 @@ pub fn avbd_multi_wgsl() -> String {
 pub fn avbd_stage_multi_solve(
     systems: &[GpuAvbdMultiSystem],
     rows: &[GpuAvbdRow],
+    poses: &[GpuAvbdPose],
     dt: f32,
 ) -> Option<Vec<([f32; SPATIAL_DOF], bool)>> {
     systems
         .iter()
-        .map(|system| avbd_stage_multi_solve_one(system, rows, dt))
+        .enumerate()
+        .map(|(i, system)| {
+            let pose = poses.get(i).copied().unwrap_or(GpuAvbdPose {
+                position: [0.0; 3],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            });
+            avbd_stage_multi_solve_one(system, pose, rows, dt)
+        })
         .collect()
+}
+
+/// Residual the kernel assembles from the live pose:
+/// `m/dt²·(pos − inertial)` and `I⁻¹/dt²·rotvec(q, q_inertial)`.
+///
+/// Mirrors `cs_main_multi`. The staged `system.state` is no longer the residual
+/// — the kernel rebuilds it every iteration so batched dispatches accumulate.
+fn device_residual(system: &GpuAvbdMultiSystem, pose: &GpuAvbdPose, dt: f32) -> [f32; SPATIAL_DOF] {
+    let dt2 = dt * dt;
+    let m_dt2 = if system.mass.inv_mass > 0.0 {
+        1.0 / system.mass.inv_mass / dt2
+    } else {
+        0.0
+    };
+    let mut out = [0.0f32; SPATIAL_DOF];
+    for k in 0..ANGULAR_OFFSET {
+        out[k] = m_dt2 * (pose.position[k] - system.inertial[k]);
+    }
+    let q = glam::Quat::from_xyzw(
+        pose.orientation[0],
+        pose.orientation[1],
+        pose.orientation[2],
+        pose.orientation[3],
+    );
+    let qi = glam::Quat::from_xyzw(
+        system.inertial_rot[0],
+        system.inertial_rot[1],
+        system.inertial_rot[2],
+        system.inertial_rot[3],
+    );
+    let spin = crate::avbd::quat_diff_vec(q, qi);
+    // `R·(I ⊙ (Rᵀ·v))` — the world inertia applied without forming the matrix.
+    let local = q.inverse() * spin;
+    let scaled = glam::Vec3::new(
+        local.x * system.mass.inertia[0],
+        local.y * system.mass.inertia[1],
+        local.z * system.mass.inertia[2],
+    );
+    let angular = q * scaled;
+    let inv_dt2 = if dt2 > 0.0 { 1.0 / dt2 } else { 0.0 };
+    for k in 0..ANGULAR_OFFSET {
+        out[ANGULAR_OFFSET + k] = angular.to_array()[k] * inv_dt2;
+    }
+    out
 }
 
 /// CPU reference for one rung-3 multi-row body.
 fn avbd_stage_multi_solve_one(
     system: &GpuAvbdMultiSystem,
+    pose: GpuAvbdPose,
     rows: &[GpuAvbdRow],
     dt: f32,
 ) -> Option<([f32; SPATIAL_DOF], bool)> {
@@ -644,7 +732,7 @@ fn avbd_stage_multi_solve_one(
     for (i, row_lhs) in lhs.iter_mut().enumerate() {
         row_lhs[i] = diag[i];
     }
-    let mut full_rhs = system.state.to_residual();
+    let mut full_rhs = device_residual(system, &pose, dt);
     for row in &rows[start..end] {
         if row.is_angular() {
             avbd_stamp_angular_row_cpu(&mut lhs, &mut full_rhs, row.axis, row.pen, row.force);
@@ -1291,7 +1379,8 @@ impl WgpuAvbdMultiSolver {
     }
 
     /// Upload each body's live pose into the pose buffer.
-    fn upload_poses(&self, poses: &[GpuAvbdPose]) {
+    /// Upload each body's live pose into the pose buffer.
+    pub fn upload_poses(&self, poses: &[GpuAvbdPose]) {
         if poses.is_empty() {
             return;
         }
@@ -1531,17 +1620,19 @@ impl WgpuAvbdMultiSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_multi_iters"),
             });
-        {
+        // One pass per iteration: wgpu then inserts an explicit storage
+        // barrier between passes, so the next dispatch observes the poses the
+        // previous one wrote. Dispatches inside a single pass get no such
+        // guarantee for read_write storage.
+        let groups = count.div_ceil(MIN_BUFFER_CAP as u32);
+        for _ in 0..iters {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("physics_avbd_multi_iters_pass"),
                 timestamp_writes: None,
             });
             cpass.set_pipeline(&self.pipeline);
             cpass.set_bind_group(0, &self.bind_group, &[]);
-            let groups = count.div_ceil(MIN_BUFFER_CAP as u32);
-            for _ in 0..iters {
-                cpass.dispatch_workgroups(groups, 1, 1);
-            }
+            cpass.dispatch_workgroups(groups, 1, 1);
         }
         self.queue.submit([encoder.finish()]);
         self.device

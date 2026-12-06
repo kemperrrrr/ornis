@@ -33,6 +33,7 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_F32;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
+use ornis_gpu_shader::acos;
 use ornis_gpu_shader::cos;
 use ornis_gpu_shader::dot2;
 use ornis_gpu_shader::global_invocation_lane;
@@ -234,6 +235,8 @@ const ROT_LANES: u32 = 4;
 const HALF: f32 = 0.5;
 /// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
 const VEC_EPS: f32 = 1e-9;
+/// `pi/2`, for the `asin` identity over the SDK's `acos`.
+const PI_HALF: f32 = 1.570_796_4;
 /// Entries in the dense `6×6` system.
 const MATRIX_ELEMS: usize = DOF * DOF;
 /// Words per scalar row in the rung-3 flattened row buffer.
@@ -248,12 +251,18 @@ const ROW_FORCE_OFFSET: u32 = 7;
 const ROW_SIGN_OFFSET: u32 = 8;
 /// Word carrying pure-angular kind in scalar-row padding.
 const ROW_KIND_OFFSET: u32 = 9;
-/// Words per rung-3 system record: mass (4) + body state (8) + row range (4).
-const MULTI_SYSTEM_WORDS: u32 = 16;
+/// Words per rung-3 system record: mass (4) + body state (8) + row range (2) +
+/// pad (2) + inertial pose (4) + inertial rot (4) + step-start pose (4) +
+/// step-start rot (4) = 32 words / 128 bytes.
+const MULTI_SYSTEM_WORDS: u32 = 32;
 /// Word of `row_start` inside a rung-3 system record.
 const ROW_START_WORD: u32 = 12;
 /// Word of `row_count` inside a rung-3 system record.
 const ROW_COUNT_WORD: u32 = 13;
+/// Word of `inertial.x` inside a rung-3 system record (offset 64 bytes).
+const INERTIAL_WORD: u32 = 16;
+/// Word of `inertial_rot.x` inside a rung-3 system record (offset 80).
+const INERTIAL_ROT_WORD: u32 = 20;
 
 /// `h[row * DOF + col]`, the dense row-major accessor both sides spell.
 #[inline(always)]
@@ -316,6 +325,71 @@ fn quat_integrate(
         norm[3] = 1.0;
     }
     norm
+}
+
+/// Hamilton product `a * b` on raw quaternion components.
+#[inline(always)]
+fn quat_mul(
+    a: [f32; ROT_LANES as usize],
+    b: [f32; ROT_LANES as usize],
+) -> [f32; ROT_LANES as usize] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Rotate `v` by unit quaternion `q`.
+#[inline(always)]
+fn quat_apply(q: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
+    // `v' = v + 2*q.xyz × (q.xyz × v + q.w*v)`
+    let qv = [q[0], q[1], q[2]];
+    let t = [
+        qv[1] * v[2] - qv[2] * v[1] + q[3] * v[0],
+        qv[2] * v[0] - qv[0] * v[2] + q[3] * v[1],
+        qv[0] * v[1] - qv[1] * v[0] + q[3] * v[2],
+    ];
+    [
+        v[0] + 2.0 * (qv[1] * t[2] - qv[2] * t[1]),
+        v[1] + 2.0 * (qv[2] * t[0] - qv[0] * t[2]),
+        v[2] + 2.0 * (qv[0] * t[1] - qv[1] * t[0]),
+    ]
+}
+
+/// Rotation vector of `a * conj(b)`, short path (`2*asin(|xyz|)`).
+///
+/// `asin(x) = pi/2 - acos(x)` because the SDK exposes `acos`, not `asin`.
+#[inline(always)]
+fn quat_diff(a: [f32; ROT_LANES as usize], b: [f32; ROT_LANES as usize]) -> [f32; 3] {
+    let conj = [-b[0], -b[1], -b[2], b[3]];
+    let r = quat_mul(a, conj);
+    let mut xyz = [r[0], r[1], r[2]];
+    if r[3] < 0.0 {
+        xyz = [-xyz[0], -xyz[1], -xyz[2]];
+    }
+    let s = length3(xyz[0], xyz[1], xyz[2]);
+    if s < VEC_EPS {
+        return [0.0; 3];
+    }
+    let clamped = if s > 1.0 { 1.0 } else { s };
+    let angle = 2.0 * (PI_HALF - acos(clamped));
+    [xyz[0] * angle / s, xyz[1] * angle / s, xyz[2] * angle / s]
+}
+
+/// Apply the world inertia tensor `R·diag(I)·Rᵀ` to `v`, without forming the
+/// matrix: `R·(I ⊙ (Rᵀ·v))`.
+#[inline(always)]
+fn world_inertia_apply(inertia: [f32; 3], rot: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
+    let conj = [-rot[0], -rot[1], -rot[2], rot[3]];
+    let local = quat_apply(conj, v);
+    let scaled = [
+        local[0] * inertia[0],
+        local[1] * inertia[1],
+        local[2] * inertia[2],
+    ];
+    quat_apply(rot, scaled)
 }
 
 /// One contact row stamped into the dense 6×6 system, exactly as
@@ -508,11 +582,50 @@ pub fn cs_main_multi(
         );
         lane += 1;
     }
+    // Rebuild the residual from the LIVE pose, not from a staged snapshot:
+    // `m/dt²·(pos − inertial)` and `I⁻¹/dt²·rotvec(q, q_inertial)`. Without
+    // this the second iteration solves the same linearisation again, so ten
+    // batched dispatches produce exactly the first iteration's answer.
+    let pose_base = index * POSE_STRIDE;
+    let pos = [
+        poses.load(pose_base),
+        poses.load(pose_base + 1),
+        poses.load(pose_base + 2),
+    ];
+    let mut q = [0.0f32; ROT_LANES as usize];
+    let mut lane = 0u32;
+    while lane < ROT_LANES {
+        q[lane as usize] = poses.load(pose_base + POSE_ROT_OFFSET + lane);
+        lane += 1;
+    }
+    let inertial = [
+        systems.load(base + INERTIAL_WORD),
+        systems.load(base + INERTIAL_WORD + 1),
+        systems.load(base + INERTIAL_WORD + 2),
+    ];
+    let mut q_inertial = [0.0f32; ROT_LANES as usize];
+    let mut lane = 0u32;
+    while lane < ROT_LANES {
+        q_inertial[lane as usize] = systems.load(base + INERTIAL_ROT_WORD + lane);
+        lane += 1;
+    }
     let mut b = [0.0f32; DOF];
     let mut lane = 0u32;
     while lane < LINEAR_DOFS {
-        b[lane as usize] = systems.load(base + STATE_WORD + lane);
-        b[(ANGULAR_START + lane) as usize] = systems.load(base + STATE_WORD + ANGULAR_WORD + lane);
+        b[lane as usize] = linear * (pos[lane as usize] - inertial[lane as usize]);
+        lane += 1;
+    }
+    let spin = quat_diff(q, q_inertial);
+    let inertia = [
+        systems.load(base),
+        systems.load(base + 1),
+        systems.load(base + 2),
+    ];
+    let angular = world_inertia_apply(inertia, q, spin);
+    let inv_dt2 = 1.0 / (dt * dt);
+    let mut lane = 0u32;
+    while lane < LINEAR_DOFS {
+        b[(ANGULAR_START + lane) as usize] = angular[lane as usize] * inv_dt2;
         lane += 1;
     }
     let row_start = systems.load(base + ROW_START_WORD) as u32;
