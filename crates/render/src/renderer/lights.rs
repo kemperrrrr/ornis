@@ -915,6 +915,7 @@ impl Renderer3D {
         // block the pack keeps the legacy path exactly.
         let csm = self.csm_upload_for(lights);
         let csm_owner = csm.as_ref().map(|(index, _)| *index);
+        self.record_cull_lights(lights);
         let mut built = build_lighting_uniform(
             ambient,
             ambient_intensity,

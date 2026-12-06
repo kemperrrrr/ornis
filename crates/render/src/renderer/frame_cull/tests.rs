@@ -4,8 +4,11 @@
 
 use glam::Vec4;
 
+use ornis_assets::scene::{LightDesc, ShadowCast};
+use ornis_core::units::Meters;
+
 use super::*;
-use crate::cull_bvh::CullSyncMode;
+use crate::cull_bvh::{CullSyncMode, ShadowRig, VisibilityVolume};
 
 /// 60° perspective view-projection from `eye` toward `target`.
 fn view_proj(eye: Vec3, target: Vec3) -> Mat4 {
@@ -203,6 +206,55 @@ fn periodic_audit_keeps_a_fresh_tree() {
         assert_eq!(sync.stale_fallbacks, 0, "frame {frame}");
     }
     assert!(cull.bvh.matches_spheres(&cull.spheres));
+}
+
+/// A shadowed point light at `position` reaching `range` metres.
+fn point_light(position: Vec3, range: f32) -> LightDesc {
+    LightDesc::Point {
+        position,
+        intensity: 100.0,
+        color: [1.0, 1.0, 1.0],
+        range: Meters::new(range),
+        shadow: ShadowCast::Enabled,
+    }
+}
+
+#[test]
+fn periodic_audit_queries_light_and_published_volumes() {
+    let records = grid(5);
+    let mut cull = culler(FrameCulling::Bvh, &records);
+    let light = point_light(Vec3::new(2.0, 1.0, 0.0), 6.0);
+    cull.lights.record(&[light], ShadowRig::default());
+    let vp = views()[0].to_cols_array_2d();
+    cull.shadow.publish_layer_vps(&[vp], &[]);
+    cull.shadow.publish_cascade_vps(&[vp, vp]);
+    // `culler` made the first upload; the audit runs on upload 240.
+    for frame in 2..VERIFY_PERIOD_UPLOADS {
+        cull.sync_records(&records, Some(&[]));
+        assert_eq!(cull.stats().audited_volumes, 0, "frame {frame}");
+    }
+    cull.sync_records(&records, Some(&[]));
+    let stats = cull.stats();
+    // Point range plus six faces, then one layer and two cascades.
+    assert_eq!(stats.audited_volumes, 7 + 3);
+    assert_eq!(stats.stale_fallbacks(), 0);
+}
+
+#[test]
+fn query_audit_flags_a_tree_that_answers_unlike_the_mirror() {
+    let records = grid(4);
+    let cull = culler(FrameCulling::Bvh, &records);
+    let volumes = [
+        VisibilityVolume::from_view_proj(&views()[0]),
+        VisibilityVolume::sphere(Vec3::ZERO, Meters::new(4.0)),
+    ];
+    assert!(audit::queries_match(&cull.bvh, &cull.spheres, &volumes));
+    let moved: Vec<(Vec3, f32)> = cull
+        .spheres
+        .iter()
+        .map(|&(center, radius)| (center + Vec3::splat(500.0), radius))
+        .collect();
+    assert!(!audit::queries_match(&cull.bvh, &moved, &volumes));
 }
 
 #[test]

@@ -426,7 +426,6 @@ impl CullBvh {
 
     /// Allocating convenience form of [`Self::query_volume_into`].
     #[must_use]
-    // qual:api — #239 one-off query helper; in-tree callers are tests.
     pub fn query_volume(&self, volume: &VisibilityVolume) -> Vec<u32> {
         let mut out = Vec::new();
         self.query_volume_into(volume, &mut CullScratch::new(), &mut out);

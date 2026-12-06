@@ -14,6 +14,7 @@
 //! stay bit-identical to the unculled draw. Custom and skinned entries keep
 //! drawing unconditionally (their meshes are not unit-bounded).
 
+mod audit;
 mod gpu;
 #[cfg(test)]
 mod tests;
@@ -107,6 +108,9 @@ pub struct FrameCullStats {
     pub culled: usize,
     /// BVH sync of the upload; `None` while the BVH sits idle.
     pub sync: Option<CullSyncStats>,
+    /// Query volumes the upload's periodic audit compared against a linear
+    /// scan (#337 F3); `0` on every other upload.
+    pub audited_volumes: usize,
 }
 
 impl FrameCullStats {
@@ -211,6 +215,8 @@ pub(crate) struct FrameCull {
     stats: FrameCullStats,
     /// Published shadow views and the pipelines drawing their lists.
     shadow: ShadowCull,
+    /// Lights of the latest upload, for the query audit.
+    lights: audit::AuditLights,
 }
 
 /// Shadow side of the frame culler: the published view-projections and
@@ -401,7 +407,7 @@ impl FrameCull {
         };
         self.uploads += 1;
         let audit = self.uploads.is_multiple_of(VERIFY_PERIOD_UPLOADS);
-        if audit && !self.bvh.matches_spheres(&self.spheres) {
+        if audit && !self.audit_passes() {
             stats = CullSyncStats {
                 stale_fallbacks: 1,
                 ..self.bvh.sync_spheres(&self.spheres)
@@ -409,6 +415,17 @@ impl FrameCull {
         }
         self.bvh_epoch = Some(stats.epoch);
         Some(stats)
+    }
+
+    /// The periodic audit: the tree mirrors [`Self::spheres`] and answers
+    /// every audit volume like a linear scan (see `audit.rs`).
+    fn audit_passes(&mut self) -> bool {
+        if !self.bvh.matches_spheres(&self.spheres) {
+            return false;
+        }
+        let volumes = audit::audit_volumes(&self.lights, &self.shadow.vps);
+        self.stats.audited_volumes = volumes.len();
+        audit::queries_match(&self.bvh, &self.spheres, &volumes)
     }
 
     /// Whether a draw of `instance_count` shared-batch slots can be culled:

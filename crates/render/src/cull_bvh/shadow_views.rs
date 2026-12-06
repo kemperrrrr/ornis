@@ -155,7 +155,6 @@ pub fn for_light(light: &LightDesc, rig: &ShadowRig) -> Option<LightShadowViews>
 /// first shadowed directional light among the first `MAX_LIGHTS`, matching
 /// the renderer's CSM owner selection.
 #[must_use]
-// qual:api — #239 shadow query API; the renderer lists casters per published VP (#337).
 pub fn for_lights(lights: &[LightDesc], rig: &ShadowRig) -> Vec<Option<LightShadowViews>> {
     let owner = lights
         .iter()

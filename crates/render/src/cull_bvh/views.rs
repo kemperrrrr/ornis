@@ -4,6 +4,7 @@
 use glam::{Mat4, Vec3};
 use ornis_core::Meters;
 
+use super::bounds::sphere_overlaps_query;
 use crate::camera::Frustum;
 
 /// Conservative world-space visibility volume queried against [`super::CullBvh`].
@@ -37,6 +38,21 @@ impl VisibilityVolume {
         Self::Sphere {
             center,
             radius: radius.get(),
+        }
+    }
+
+    /// Whether a query of this volume lists a slot bounded by the sphere
+    /// `(center, radius)`: the exact leaf test of
+    /// [`super::CullBvh::query_volume_into`], so a linear scan with it lists
+    /// the same slots as the tree.
+    #[must_use]
+    pub fn lists_sphere(&self, center: Vec3, radius: f32) -> bool {
+        match self {
+            Self::Frustum(frustum) => frustum.sphere_visible(center, radius),
+            Self::Sphere {
+                center: query_center,
+                radius: query_radius,
+            } => sphere_overlaps_query(center, radius, *query_center, *query_radius),
         }
     }
 }
