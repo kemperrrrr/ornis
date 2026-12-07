@@ -264,7 +264,8 @@ struct HostCuller {
 
 impl HostCuller {
     /// Mirrors `upload`: densely when the instance count changed, else the
-    /// slots whose sphere changed.
+    /// slots whose sphere changed (then refits their lane groups, as the
+    /// renderer does; `Series::jitter` leaves them widened).
     fn mirror(&mut self, upload: &FrameUpload) {
         self.changed.clear();
         if self.spheres.len() != upload.instances.len() {
@@ -281,6 +282,7 @@ impl HostCuller {
                 self.changed.push(slot as u32);
             }
         }
+        self.lanes.tighten();
     }
 
     /// Mirrors `upload` and syncs the tree over the changed slots.

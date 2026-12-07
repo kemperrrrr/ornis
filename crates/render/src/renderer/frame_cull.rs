@@ -6,7 +6,9 @@
 //! over the mirror in `O(K log N)` for the `K` records whose sphere
 //! changed. Draws then ask for per-view slot lists: the camera list of the
 //! g-buffer and one caster list per shadow layer, CSM cascade, cube face,
-//! or atlas tile. The linear path scans the lanes eight spheres at a time;
+//! or atlas tile. The linear path scans the lanes eight spheres at a time
+//! and skips every 256-slot group whose box lies outside a plane (the
+//! mirror refits the groups it touched after each upload, #233);
 //! #337 review F-04 measured it 7–37× ahead of the BVH query at 100k
 //! instances, so the BVH stays an explicit opt-in. [`FrameCulling::Auto`]
 //! — the default (#233) — spreads the same scan over the rayon pool once
@@ -332,6 +334,7 @@ impl FrameCull {
             Some(dirty) => self.diff(records, dirty.iter().copied()),
             None => self.diff(records, 0..records.len() as u32),
         }
+        self.lanes.tighten();
         false
     }
 
