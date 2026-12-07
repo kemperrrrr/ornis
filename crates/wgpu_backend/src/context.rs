@@ -1,15 +1,27 @@
-//! `wgpu` instance/adapter/device initialization.
+//! `wgpu` instance/adapter/device/queue initialization.
 //!
-//! [`WgpuContext`] picks a high-performance adapter across all backends and
-//! requests a device with downlevel-compatible limits, so the same context
-//! works on native and web targets. Construction panics when no compatible
-//! adapter exists.
+//! [`WgpuContext`] picks a high-performance adapter across all backends.
+//! [`WgpuContext::new`] keeps downlevel-compatible limits, while
+//! [`WgpuContext::try_new_with_limits`] lets GPU-driven kernels request only
+//! the additional capacity their bind layout actually needs.
+
+/// Why a [`WgpuContext`] could not be initialized.
+#[derive(Debug, thiserror::Error)]
+pub enum WgpuContextError {
+    /// No compatible high-performance adapter was available.
+    #[error("no compatible GPU adapter found: {0}")]
+    Adapter(#[from] wgpu::RequestAdapterError),
+    /// The selected adapter could not create a device with the requested limits.
+    #[error("failed to create wgpu device: {0}")]
+    Device(#[from] wgpu::RequestDeviceError),
+}
 
 /// Fully initialized `wgpu` handles for a high-performance adapter.
 ///
-/// Construction picks the best available backend and requests a device with
-/// downlevel-compatible limits, so the same context works on native and web
-/// targets.
+/// Construction picks the best available backend. The default constructor
+/// requests downlevel-compatible limits so the same context works on native
+/// and web targets; use [`try_new_with_limits`](Self::try_new_with_limits)
+/// when a kernel has a larger explicit binding contract.
 pub struct WgpuContext {
     /// Entry point owning the underlying graphics backend connections.
     pub instance: wgpu::Instance,
@@ -32,7 +44,25 @@ impl WgpuContext {
     /// Requests a high-performance adapter and a device with downlevel limits.
     ///
     /// Panics if no compatible GPU adapter is found or device creation fails.
+    // qual:allow(complexity,error_handling) reason: "infallible construction requires a GPU; callers with a fallback use try_new_with_limits"
     pub async fn new() -> Self {
+        Self::try_new_with_limits(wgpu::Limits::downlevel_defaults())
+            .await
+            .expect("failed to initialize wgpu context")
+    }
+
+    /// Requests a device with explicit limits, for callers with a CPU fallback.
+    ///
+    /// Start from `downlevel_defaults()` and raise only fields required by the
+    /// shader bindings, rather than requesting adapter maxima.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgpuContextError::Adapter`] when no compatible adapter exists,
+    /// or [`WgpuContextError::Device`] when the requested device is unsupported.
+    pub async fn try_new_with_limits(
+        required_limits: wgpu::Limits,
+    ) -> Result<Self, WgpuContextError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             flags: wgpu::InstanceFlags::empty(),
@@ -40,7 +70,6 @@ impl WgpuContext {
             backend_options: Default::default(),
             display: None,
         });
-
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -48,27 +77,23 @@ impl WgpuContext {
                 compatible_surface: None,
                 apply_limit_buckets: false,
             })
-            .await
-            .expect("no compatible GPU adapter found");
-
+            .await?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("ornis device"),
                 default_queue: wgpu::QueueDescriptor { label: None },
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             })
-            .await
-            .expect("failed to create wgpu device");
-
-        Self {
+            .await?;
+        Ok(Self {
             instance,
             adapter,
             device,
             queue,
-        }
+        })
     }
 }

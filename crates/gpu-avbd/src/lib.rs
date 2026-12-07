@@ -249,8 +249,6 @@ const C_EPS: f32 = 1e-7;
 const ALPHA: f32 = 0.99;
 /// Speculative contact margin folded into the normal `C0`.
 const MARGIN: f32 = 0.01;
-/// Additive penalty ramp scale (CPU `BETA`).
-const BETA: f32 = 10000.0;
 /// Contact penalty cap (CPU `PENALTY_MAX`).
 const PENALTY_MAX: f32 = 1.0e10;
 
@@ -275,9 +273,8 @@ const ROW_FORCE_OFFSET: u32 = 7;
 const ROW_SIGN_OFFSET: u32 = 8;
 /// Word carrying pure-angular kind in scalar-row padding.
 const ROW_KIND_OFFSET: u32 = 9;
-/// Words per rung-3 system record: mass (4) + body state (8) + row range (2) +
-/// pad (2) + inertial pose (4) + inertial rot (4) + step-start pose (4) +
-/// step-start rot (4) = 32 words / 128 bytes.
+/// Words per rung-3 system record: mass/state (12), row range/shape (4),
+/// inertial/step-start poses (16), pair range (2), solve flag/pad (2).
 const MULTI_SYSTEM_WORDS: u32 = 36;
 /// Word of `row_start` inside a rung-3 system record.
 const ROW_START_WORD: u32 = 12;
@@ -287,6 +284,8 @@ const ROW_COUNT_WORD: u32 = 13;
 const PAIR_START_WORD: u32 = 32;
 /// Word of `pair_count` inside a rung-3 system record.
 const PAIR_COUNT_WORD: u32 = 33;
+/// Word of the independent per-dispatch solve gate.
+const SOLVE_ENABLED_WORD: u32 = 34;
 
 // Contact scene layout (mirrors `crates/physics/src/gpu/avbd_scene.rs`).
 /// Words per packed contact pair.
@@ -305,7 +304,6 @@ const SCENE_POINT_RB: u32 = 3;
 const SCENE_POINT_LAM: u32 = 6;
 const SCENE_POINT_PEN: u32 = 9;
 const SCENE_POINT_STUCK: u32 = 12;
-const SCENE_POINT_ROLL_LAM: u32 = 13;
 /// Word of `inertial.x` inside a rung-3 system record (offset 64 bytes).
 const INERTIAL_WORD: u32 = 16;
 /// Word of `inertial_rot.x` inside a rung-3 system record (offset 80).
@@ -654,12 +652,6 @@ fn solve(h: &[f32; MATRIX_ELEMS], b: &[f32; DOF], out: &mut [f32; DOF]) -> f32 {
     ok
 }
 
-/// Rung-3 kernel: inertial Hessian, any number of stamped rows per body and a
-/// dense `6×6` LDL per body, one invocation per staged system.
-///
-/// `systems` carries mass + base residual + `row_start`/`row_count`; `rows`
-/// carries all scalar constraint rows flattened in body order. The flag buffer
-/// mirrors `cs_main_row`: `1.0` solved, `0.0` breakdown with a zeroed delta.
 /// Tangent frame for a unit normal `n`: the pair `(t1, t2)` spanning the
 /// plane perpendicular to it. Mirrors the CPU `tangent_basis`.
 #[inline(always)]
@@ -820,9 +812,20 @@ fn row_c(
         )
 }
 
+/// Rung-3 kernel: rebuild contact rows from the device scene, add host-stamped
+/// joint rows and solve one dense `6×6` LDL per enabled body.
+///
+/// Contact geometry and residual always use live poses. `solve_enabled = 0`
+/// skips only that body's solve; its mass and geometry remain available to its
+/// neighbours. `ok_flags` is `1.0` on success and `0.0` with a zeroed delta.
+#[gpu_entry(compute(threads(64)))]
+// Eight separate arguments are the fixed wgpu binding ABI, not a Rust data API.
+#[allow(clippy::too_many_arguments)]
+// qual:allow(complexity, max_cyclomatic=48) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
+// qual:allow(complexity, max_cognitive=149) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
+// qual:allow(complexity, max_nesting_depth=7) reason: "pair → point → separated/touching is the physical control flow; vector math and stamping are already helpers"
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_multi")]`.
-#[gpu_entry(compute(threads(64)))]
 pub fn cs_main_multi(
     #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
     #[gpu(storage_buffer, group = 0, binding = 1)] rows: Storage<f32>,
@@ -831,9 +834,8 @@ pub fn cs_main_multi(
     #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
     #[gpu(uniform, group = 0, binding = 5)] dt_uniform: Uniform<Timestep>,
     #[gpu(storage_buffer, group = 0, binding = 6)] poses: Storage<f32, ReadWrite>,
-    // Contact scene: pairs then points, CSR-indexed per body. Empty when the
-    // host still stamps rows itself, in which case `row_count > 0` and the
-    // kernel reads the staged rows instead.
+    // Contact scene: pairs then points, CSR-indexed per body. Host-row-only
+    // dispatches leave every `pair_count` at zero, so this binding stays unread.
     #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32>,
 ) {
     let index = global_invocation_lane::<0>();
@@ -841,6 +843,17 @@ pub fn cs_main_multi(
         return;
     }
     let base = index * MULTI_SYSTEM_WORDS;
+    if systems.load(base + SOLVE_ENABLED_WORD) <= FLAG_BIAS {
+        let state = index * STATE_WORDS;
+        delta.store(state, 0.0);
+        delta.store(state + 1, 0.0);
+        delta.store(state + 2, 0.0);
+        delta.store(state + ANGULAR_WORD, 0.0);
+        delta.store(state + ANGULAR_WORD + 1, 0.0);
+        delta.store(state + ANGULAR_WORD + 2, 0.0);
+        ok_flags.store(index, 0.0);
+        return;
+    }
     let dt = dt_uniform.field_f32::<0>();
     let linear = hessian_lin(systems.load(base + INV_MASS_WORD), dt);
     let mut h = [0.0f32; MATRIX_ELEMS];
@@ -965,7 +978,29 @@ pub fn cs_main_multi(
                 other_q[lane as usize] = poses.load(other_pose + POSE_ROT_OFFSET + lane);
                 lane += 1;
             }
-            let _ = other_base;
+            let other_pos0 = [
+                systems.load(other_base + SYS_POS0_WORD),
+                systems.load(other_base + SYS_POS0_WORD + 1),
+                systems.load(other_base + SYS_POS0_WORD + 2),
+            ];
+            let mut other_q0 = [0.0f32; ROT_LANES as usize];
+            let mut lane = 0u32;
+            while lane < ROT_LANES {
+                other_q0[lane as usize] = systems.load(other_base + SYS_ROT0_WORD + lane);
+                lane += 1;
+            }
+            let (pos_a, pos_b) = if is_a {
+                (pos, other_pos)
+            } else {
+                (other_pos, pos)
+            };
+            let (q_a, q_b) = if is_a { (q, other_q) } else { (other_q, q) };
+            let (pos0_a, pos0_b) = if is_a {
+                (pos0, other_pos0)
+            } else {
+                (other_pos0, pos0)
+            };
+            let (q0_a, q0_b) = if is_a { (q0, other_q0) } else { (other_q0, q0) };
             let touching = gap <= 0.0;
             let mut point_index = 0u32;
             while point_index < point_count {
@@ -995,11 +1030,11 @@ pub fn cs_main_multi(
                 // Levers: this body's material anchor on its own side, the
                 // other body's on the other side (`contact_levers`).
                 let my_local = if is_a { ra_local } else { rb_local };
+                let other_is_sphere = systems.load(other_base + SYS_SHAPE_WORD) > FLAG_BIAS;
                 let other_world = contact_lever(
-                    is_a,
-                    other == a_body
-                        && systems.load(other * MULTI_SYSTEM_WORDS + SYS_SHAPE_WORD) > FLAG_BIAS,
-                    systems.load(other * MULTI_SYSTEM_WORDS + SYS_SHAPE_WORD + 1),
+                    !is_a,
+                    other_is_sphere,
+                    systems.load(other_base + SYS_SHAPE_WORD + 1),
                     n,
                     if other == a_body { ra_local } else { rb_local },
                     other_q,
@@ -1012,49 +1047,34 @@ pub fn cs_main_multi(
                 };
                 // `C` at the step-start linearisation point.
                 let c0 = if touching {
-                    if is_sphere
-                        || systems.load(other * MULTI_SYSTEM_WORDS + SYS_SHAPE_WORD) > FLAG_BIAS
-                    {
+                    if is_sphere || other_is_sphere {
                         gap + MARGIN
                     } else {
-                        let pa = [
-                            pos0[0] + quat_apply(q0, ra_local)[0],
-                            pos0[1] + quat_apply(q0, ra_local)[1],
-                            pos0[2] + quat_apply(q0, ra_local)[2],
-                        ];
-                        let other_pos0 = [
-                            systems.load(other * MULTI_SYSTEM_WORDS + SYS_POS0_WORD),
-                            systems.load(other * MULTI_SYSTEM_WORDS + SYS_POS0_WORD + 1),
-                            systems.load(other * MULTI_SYSTEM_WORDS + SYS_POS0_WORD + 2),
-                        ];
-                        let mut other_q0 = [0.0f32; ROT_LANES as usize];
-                        let mut lane = 0u32;
-                        while lane < ROT_LANES {
-                            other_q0[lane as usize] =
-                                systems.load(other * MULTI_SYSTEM_WORDS + SYS_ROT0_WORD + lane);
-                            lane += 1;
-                        }
-                        let rb0 = quat_apply(other_q0, rb_local);
+                        let ra0 = quat_apply(q0_a, ra_local);
+                        let rb0 = quat_apply(q0_b, rb_local);
                         dot3(
                             n[0],
                             n[1],
                             n[2],
-                            pa[0] - other_pos0[0] - rb0[0],
-                            pa[1] - other_pos0[1] - rb0[1],
-                            pa[2] - other_pos0[2] - rb0[2],
+                            pos0_a[0] + ra0[0] - pos0_b[0] - rb0[0],
+                            pos0_a[1] + ra0[1] - pos0_b[1] - rb0[1],
+                            pos0_a[2] + ra0[2] - pos0_b[2] - rb0[2],
                         ) + MARGIN
                     }
                 } else {
                     0.0
                 };
                 let r_side = if is_a { ra_w } else { rb_w };
+                let cn = row_c(
+                    pos_a, pos0_a, q_a, q0_a, n, pos_b, ra_w, rb_w, c0, q_b, pos0_b, q0_b,
+                );
                 if !touching {
                     // Separated damper with the imminence gate: fire only when
                     // the pair will touch down within this step.
                     let other_vel = [
-                        systems.load(other * MULTI_SYSTEM_WORDS + STATE_WORD),
-                        systems.load(other * MULTI_SYSTEM_WORDS + STATE_WORD + 1),
-                        systems.load(other * MULTI_SYSTEM_WORDS + STATE_WORD + 2),
+                        systems.load(other_base + STATE_WORD),
+                        systems.load(other_base + STATE_WORD + 1),
+                        systems.load(other_base + STATE_WORD + 2),
                     ];
                     let my_vel = [
                         systems.load(base + STATE_WORD),
@@ -1078,37 +1098,31 @@ pub fn cs_main_multi(
                         let d = dot3(dv[0], dv[1], dv[2], n[0], n[1], n[2]);
                         if d > 0.0 { d } else { 0.0 }
                     };
-                    if gap - approach * dt <= 0.0 {
-                        let cn = dot3(
-                            n[0],
-                            n[1],
-                            n[2],
-                            pos[0] - pos0[0],
-                            pos[1] - pos0[1],
-                            pos[2] - pos0[2],
-                        );
-                        if abs(cn) >= C_EPS {
-                            let ka = systems.load(base + INV_MASS_WORD);
-                            let kb = systems.load(other * MULTI_SYSTEM_WORDS + INV_MASS_WORD);
-                            let mut m_red = 0.0;
-                            if ka + kb > VEC_EPS {
-                                m_red = 1.0 / (ka + kb);
+                    if gap - approach * dt > 0.0 {
+                        point_index += 1;
+                        continue;
+                    }
+                    if abs(cn) >= C_EPS {
+                        let ka = systems.load(base + INV_MASS_WORD);
+                        let kb = systems.load(other_base + INV_MASS_WORD);
+                        let mut m_red = 0.0;
+                        if ka + kb > VEC_EPS {
+                            m_red = 1.0 / (ka + kb);
+                        }
+                        if m_red > 0.0 {
+                            let mut npts = point_count as f32;
+                            if npts < 1.0 {
+                                npts = 1.0;
                             }
-                            if m_red > 0.0 {
-                                let mut npts = point_count as f32;
-                                if npts < 1.0 {
-                                    npts = 1.0;
-                                }
-                                let mut pen_d = 2.0 * m_red / (dt * dt) / npts;
-                                if pen_d > PENALTY_MAX {
-                                    pen_d = PENALTY_MAX;
-                                }
-                                let mut f_d = pen_d * cn;
-                                if f_d > 0.0 {
-                                    f_d = 0.0;
-                                }
-                                stamp_contact_row(&mut h, &mut b, n, r_side, sign, pen_d, f_d);
+                            let mut pen_d = 2.0 * m_red / (dt * dt) / npts;
+                            if pen_d > PENALTY_MAX {
+                                pen_d = PENALTY_MAX;
                             }
+                            let mut f_d = pen_d * cn;
+                            if f_d > 0.0 {
+                                f_d = 0.0;
+                            }
+                            stamp_contact_row(&mut h, &mut b, n, r_side, sign, pen_d, f_d);
                         }
                     }
                 } else {
@@ -1117,36 +1131,15 @@ pub fn cs_main_multi(
                     let basis = tangent_basis(n);
                     let t1 = basis[0];
                     let t2 = basis[1];
-                    let fl = friction_levers(ra_w, rb_w, pos, other_pos, n);
+                    let fl = friction_levers(ra_w, rb_w, pos_a, pos_b, n);
                     let ra_f = fl[0];
                     let rb_f = fl[1];
                     let r_side_f = if is_a { ra_f } else { rb_f };
-                    let other_pos0 = [
-                        systems.load(other * MULTI_SYSTEM_WORDS + SYS_POS0_WORD),
-                        systems.load(other * MULTI_SYSTEM_WORDS + SYS_POS0_WORD + 1),
-                        systems.load(other * MULTI_SYSTEM_WORDS + SYS_POS0_WORD + 2),
-                    ];
-                    let mut other_q0 = [0.0f32; ROT_LANES as usize];
-                    let mut lane = 0u32;
-                    while lane < ROT_LANES {
-                        other_q0[lane as usize] =
-                            systems.load(other * MULTI_SYSTEM_WORDS + SYS_ROT0_WORD + lane);
-                        lane += 1;
-                    }
                     let ct1 = row_c(
-                        pos, pos0, q, q0, t1, other_pos, ra_f, rb_f, 0.0, other_q, other_pos0,
-                        other_q0,
+                        pos_a, pos0_a, q_a, q0_a, t1, pos_b, ra_f, rb_f, 0.0, q_b, pos0_b, q0_b,
                     );
                     let ct2 = row_c(
-                        pos, pos0, q, q0, t2, other_pos, ra_f, rb_f, 0.0, other_q, other_pos0,
-                        other_q0,
-                    );
-                    // The normal row uses the *material* levers (per-point
-                    // depth is the normal signal), unlike the friction rows
-                    // above which use the coincident pair.
-                    let cn = row_c(
-                        pos, pos0, q, q0, n, other_pos, ra_w, rb_w, c0, other_q, other_pos0,
-                        other_q0,
+                        pos_a, pos0_a, q_a, q0_a, t2, pos_b, ra_f, rb_f, 0.0, q_b, pos0_b, q0_b,
                     );
                     let f = contact_force(cn, pen, lam, [ct1, ct2], mu);
                     if row_live(cn, f[0]) {

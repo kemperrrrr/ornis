@@ -80,36 +80,14 @@ mod work {
     }
 
     fn create_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            memory_budget_thresholds: Default::default(),
-            backend_options: Default::default(),
-            display: None,
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("ornis-physics gpu avbd bench"),
-            required_features: wgpu::Features::empty(),
-            required_limits: {
-                // The multi-row kernel binds five storage buffers (systems, rows,
-                // delta, flags, poses); `downlevel_defaults` allows four.
-                let mut limits = wgpu::Limits::downlevel_defaults();
-                limits.max_storage_buffers_per_shader_stage = 8;
-                limits
-            },
-            // `..Default` keeps this building when wgpu grows a descriptor
-            // field (31 added `default_queue`), instead of breaking the bench.
-            ..Default::default()
-        }))
-        .ok()?;
-        Some((Arc::new(device), Arc::new(queue)))
+        // The multi-row kernel binds six storage buffers; downlevel defaults
+        // allow four. Request only the additional binding capacity we use.
+        let mut limits = wgpu::Limits::downlevel_defaults();
+        limits.max_storage_buffers_per_shader_stage = 8;
+        let context =
+            pollster::block_on(ornis_wgpu_backend::WgpuContext::try_new_with_limits(limits))
+                .ok()?;
+        Some((Arc::new(context.device), Arc::new(context.queue)))
     }
 
     /// Time `f` over [`STEPS`] calls after [`WARMUP_STEPS`] untimed ones.
@@ -163,7 +141,7 @@ mod work {
         solver: &WgpuAvbdMultiSolver,
         n_bodies: usize,
     ) -> (Sample, Sample, Sample) {
-        let (systems, all_rows) = cpu.gpu_avbd_multi_systems(DT);
+        let (systems, all_rows, scene) = cpu.gpu_avbd_multi_scene_systems(DT);
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let count = systems.len() as u32;
         // Staging is part of what a real iteration pays, so it is inside the
@@ -173,7 +151,7 @@ mod work {
         // comparison does not depend on how loaded the host happens to be.
         let two_submit = timed(|| {
             solver.upload(&systems, &all_rows);
-            solver.solve(count, DT);
+            solver.solve_scene(count, &scene, DT);
             let _ = solver.try_download().expect("download must map");
         });
         // Live poses for the sweep; the kernel integrates into them.
@@ -186,7 +164,7 @@ mod work {
             .collect();
         let sweep_ms = timed(|| {
             let _ = solver
-                .sweep_round_trip(&systems, &all_rows, &poses, DT)
+                .sweep_round_trip(&systems, &all_rows, &poses, &scene, DT)
                 .expect("round trip");
         });
         // Batch: the same staged state, `ITERS` dispatches in one submission.
@@ -194,7 +172,7 @@ mod work {
         // poses, so it is NOT the cost of an iteration loop.
         let batch_ms = timed(|| {
             solver.upload(&systems, &all_rows);
-            solver.solve_iterations(count, DT, ITERS);
+            solver.solve_iterations_scene(count, DT, ITERS, &scene);
             let _ = solver.try_download().expect("download must map");
         });
         (sweep_ms, two_submit, batch_ms)
@@ -207,12 +185,18 @@ mod work {
         per_stack: usize,
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
-        max_rows: usize,
+        capacities: (usize, usize),
     ) -> (Sample, u64) {
+        let (max_rows, scene_words) = capacities;
         let mut engine = build(stacks, per_stack);
         let n = engine.body_count();
-        let solver =
-            WgpuAvbdMultiSolver::new(device, queue, n.next_power_of_two().max(MIN_CAP), max_rows);
+        let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
+            device,
+            queue,
+            n.next_power_of_two().max(MIN_CAP),
+            max_rows,
+            scene_words,
+        );
         engine.set_gpu_multi_solver(Some(Arc::new(solver)));
         let ms = timed(|| engine.step(DT));
         (ms, engine.gpu_fallback_steps())
@@ -240,20 +224,22 @@ mod work {
         for _ in 0..SETTLE_STEPS {
             layout.step(DT);
         }
-        let (systems, rows) = layout.gpu_avbd_multi_systems(DT);
-        // Row staging is per-iteration state and grows as the stack settles
-        // (more points touch), so leave real headroom above the first count.
+        let (systems, rows, scene) = layout.gpu_avbd_multi_scene_systems(DT);
+        // Joint rows and packed pair/point words are independent budgets.
         let max_rows = (rows.len() * 4).max(MIN_CAP);
-        let solver = WgpuAvbdMultiSolver::new(
+        let scene_words = (scene.words.len() * 2).max(MIN_CAP);
+        let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
             device.clone(),
             queue.clone(),
             n_bodies.next_power_of_two().max(MIN_CAP),
             max_rows,
+            scene_words,
         );
         assert!(solver.runs_on_device(), "multi solver must dispatch");
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let (sweep_ms, two_submit_ms, batch_ms) = measure_sweep(&layout, &solver, n_bodies);
-        let (engine_ms, fallbacks) = measure_engine(stacks, per_stack, device, queue, max_rows);
+        let (engine_ms, fallbacks) =
+            measure_engine(stacks, per_stack, device, queue, (max_rows, scene_words));
 
         report(
             stacks,

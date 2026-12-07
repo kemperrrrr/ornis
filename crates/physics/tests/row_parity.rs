@@ -13,6 +13,8 @@
 
 use glam::Vec3;
 
+type ForceCase = ([f32; 3], [f32; 3], [f32; 2], [f32; 2]);
+
 /// `contact_force` invariants: push-only normal, and each tangential
 /// component stays inside its own Coulomb bound.
 ///
@@ -21,7 +23,7 @@ use glam::Vec3;
 #[test]
 fn contact_force_invariants_hold() {
     // (cn, pen, lam, ct, mu)
-    let cases: [([f32; 3], [f32; 3], [f32; 2], [f32; 2]); 8] = [
+    let cases: [ForceCase; 8] = [
         ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0], [0.5, 0.5]),
         (
             [100.0, 10.0, 10.0],
@@ -136,14 +138,25 @@ fn tangent_basis_is_orthonormal() {
 /// rather than an error. This pins them.
 #[test]
 fn system_record_stride_matches_kernel_words() {
-    use ornis_physics::gpu::GPU_AVBD_MULTI_SYSTEM_STRIDE;
+    use ornis_physics::gpu::{GPU_AVBD_MULTI_SYSTEM_STRIDE, GpuAvbdMass, GpuAvbdMultiSystem};
+
+    let record = GpuAvbdMultiSystem::new(
+        GpuAvbdMass {
+            inertia: [1.0; 3],
+            inv_mass: 1.0,
+        },
+        [0.0; 6],
+        0,
+        0,
+    );
+    assert_eq!(std::mem::size_of_val(&record) as u64, 144);
 
     // `MULTI_SYSTEM_WORDS` is the kernel's `const`; its WGSL spells the record
     // as plain words, so the only thing to compare against on this side is the
     // Rust layout.
     assert_eq!(
         GPU_AVBD_MULTI_SYSTEM_STRIDE,
-        std::mem::size_of::<ornis_physics::gpu::GpuAvbdMultiSystem>() as u64,
+        std::mem::size_of::<GpuAvbdMultiSystem>() as u64,
         "the exported stride must be the struct's size"
     );
     assert_eq!(
@@ -183,5 +196,10 @@ fn system_record_field_offsets_match_kernel_words() {
     assert_eq!(
         word(std::mem::offset_of!(GpuAvbdMultiSystem, pair_count)),
         33
+    );
+    assert_eq!(
+        word(std::mem::offset_of!(GpuAvbdMultiSystem, tail_pad)),
+        34,
+        "word 34 is the independent solve gate used by colour staging"
     );
 }

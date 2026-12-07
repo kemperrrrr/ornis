@@ -13,12 +13,12 @@ use ornis_physics::gpu::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport,
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
     GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
-    GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState, GpuContactScene,
-    GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver,
-    WgpuAvbdSolver, avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_inertial_hessian_diag,
-    avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve,
-    avbd_stage_multi_solve, avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl,
-    pack_single_point_batches, solve_params_bool,
+    GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState,
+    GpuContactScene, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver,
+    WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu, avbd_dual_update_scalar,
+    avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
+    avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu, avbd_stub_wgsl,
+    contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
 };
 use std::sync::Arc;
 
@@ -28,6 +28,25 @@ fn poses_from(bodies: &[RigidBody]) -> Vec<GpuAvbdPose> {
         .iter()
         .map(|b| GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array()))
         .collect()
+}
+
+/// Ground plus `extra + 1` dynamic boxes, optionally separated by `gap`.
+fn avbd_stack(extra: usize, gap: f32) -> ornis_physics::avbd::AvbdEngine {
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(4.0, 0.5, 4.0),
+        0.0,
+    ));
+    for i in 0..=extra {
+        let y = 0.4 + gap + i as f32 * 0.81;
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(0.0, y, 0.0),
+            Vec3::splat(0.4),
+            1.0,
+        ));
+    }
+    engine
 }
 
 /// Bulk params layout (no device): pass `k` carries `(k, total, rest)`
@@ -173,39 +192,13 @@ fn generated_wgsl_validates_with_naga() {
 /// is available (e.g. a machine without GPU drivers) — the device tests
 /// then skip instead of failing.
 fn create_test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        memory_budget_thresholds: Default::default(),
-        backend_options: Default::default(),
-        display: None,
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    }))
-    .ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("ornis-physics gpu test"),
-        default_queue: wgpu::QueueDescriptor { label: None },
-        required_features: wgpu::Features::empty(),
-        // The multi-row kernel binds five storage buffers (systems, rows,
-        // delta, flags, poses). `downlevel_defaults` allows only four, so ask
-        // for the extra one explicitly: the adapter has 29 on Metal, and the
-        // limit is ours to raise, not a platform wall.
-        required_limits: {
-            let mut limits = wgpu::Limits::downlevel_defaults();
-            limits.max_storage_buffers_per_shader_stage = 8;
-            limits
-        },
-        experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        memory_hints: wgpu::MemoryHints::Performance,
-        trace: wgpu::Trace::Off,
-    }))
-    .ok()?;
-    Some((Arc::new(device), Arc::new(queue)))
+    // The multi-row kernel binds six storage buffers (systems, rows, delta,
+    // flags, poses, scene); downlevel defaults allow only four.
+    let mut limits = wgpu::Limits::downlevel_defaults();
+    limits.max_storage_buffers_per_shader_stage = 8;
+    let context =
+        pollster::block_on(ornis_wgpu_backend::WgpuContext::try_new_with_limits(limits)).ok()?;
+    Some((Arc::new(context.device), Arc::new(context.queue)))
 }
 
 /// Direct solver-level check: a sphere falling onto a static sphere must
@@ -1454,10 +1447,7 @@ fn avbd_multi_sweep_updates_poses_from_device_deltas() {
     let updated = solver
         .sweep_body_deltas(
             &mut bodies,
-            &systems,
-            &rows,
-            &poses_bodies,
-            &GpuContactScene::default(),
+            GpuAvbdSceneInput::new(&systems, &rows, &poses_bodies, &GpuContactScene::default()),
             &active,
             dt,
         )
@@ -1566,23 +1556,8 @@ fn avbd_multi_solver_drives_engine_step() {
         eprintln!("avbd_multi_solver_drives_engine_step: no adapter — skipped");
         return;
     };
-    let gravity = Vec3::new(0.0, -9.81, 0.0);
-    let mut cpu = ornis_physics::avbd::AvbdEngine::new(gravity);
-    let mut gpu = ornis_physics::avbd::AvbdEngine::new(gravity);
-    for engine in [&mut cpu, &mut gpu] {
-        engine.add_body(RigidBody::new_box(
-            Vec3::new(0.0, -0.5, 0.0),
-            Vec3::new(4.0, 0.5, 4.0),
-            0.0,
-        ));
-        for i in 0..4 {
-            engine.add_body(RigidBody::new_box(
-                Vec3::new(0.0, 0.4 + i as f32 * 0.81, 0.0),
-                Vec3::splat(0.4),
-                1.0,
-            ));
-        }
-    }
+    let mut cpu = avbd_stack(3, 0.0);
+    let mut gpu = cpu.clone();
     // Rows are staged per colour, and a colour can carry more rows than the
     // whole scene does in one shot, so size the solver generously.
     let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
@@ -1710,6 +1685,30 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
     );
 }
 
+/// Contact modes not represented by the device scene must not silently drop
+/// constraints: anisotropic frames and rolling/torsional resistance go to CPU.
+#[test]
+fn avbd_gpu_sweep_falls_back_on_unsupported_contact_modes() {
+    let Some((device, queue)) = create_test_device() else {
+        return;
+    };
+    for anisotropic in [false, true] {
+        let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        let mut body = RigidBody::new_sphere(Vec3::ZERO, 0.5, 1.0);
+        if anisotropic {
+            body.friction_dir = Some(Vec3::X);
+        } else {
+            body.rolling_friction = 0.1;
+        }
+        engine.add_body(body);
+        assert!(!engine.gpu_scene_supported());
+        let solver = WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 64, 1024);
+        engine.set_gpu_multi_solver(Some(Arc::new(solver)));
+        engine.step(1.0 / 60.0);
+        assert_eq!(engine.gpu_fallback_steps(), 1);
+    }
+}
+
 /// Direct parity against the real CPU sweep: one `solve_body` step and one
 /// `cs_main_multi` dispatch from the same state must produce the same delta.
 ///
@@ -1769,10 +1768,7 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
     solver
         .sweep_body_deltas(
             &mut bodies,
-            &systems,
-            &rows,
-            &poses_bodies,
-            &GpuContactScene::default(),
+            GpuAvbdSceneInput::new(&systems, &rows, &poses_bodies, &GpuContactScene::default()),
             &active,
             dt,
         )
@@ -1787,65 +1783,77 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
     );
 }
 
-/// Drift detector for the duplicated row staging (review M8).
+/// Sphere poles use the other body's shape as well as the current one: this
+/// catches A/B-side lever and metadata mistakes that a box stack cannot see.
+#[test]
+fn avbd_sphere_scene_matches_solve_body_delta() {
+    let Some((device, queue)) = create_test_device() else {
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.5, 0.0));
+    engine.add_body(RigidBody::new_sphere(Vec3::new(0.0, 0.99, 0.0), 0.5, 1.0));
+    for _ in 0..20 {
+        engine.step(dt);
+    }
+    let before = engine.bodies_for_test();
+    let (systems, rows, scene) = engine.gpu_avbd_multi_scene_systems(dt);
+    let active = engine.gpu_active_bodies();
+    let poses = poses_from(&before);
+    let mut device_bodies = before.clone();
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 1024);
+    solver
+        .sweep_body_deltas(
+            &mut device_bodies,
+            GpuAvbdSceneInput::new(&systems, &rows, &poses, &scene),
+            &active,
+            dt,
+        )
+        .expect("sphere device sweep");
+    let mut cpu = engine.clone();
+    cpu.solve_body_for_test(1);
+    let cpu_delta = cpu.get_body(BodyHandle::from_raw(1)).unwrap().position - before[1].position;
+    let gpu_delta = device_bodies[1].position - before[1].position;
+    let err = (cpu_delta - gpu_delta).length();
+    assert!(
+        err <= 1e-3 * cpu_delta.length().max(1e-6) + 1e-4,
+        "sphere delta {gpu_delta:?} vs {cpu_delta:?} (err {err})"
+    );
+    assert_eq!(device_bodies[0].position, before[0].position);
+}
+
+/// Drift detector for contact rows rebuilt from the device scene.
 ///
-/// `gpu_avbd_contact_rows_by_body` re-derives the per-body row sequence that
-/// `solve_body` stamps inline. The arithmetic helpers are shared
-/// (`contact_force`, `friction_levers`, `row_c_levers`, `row_live`), but the
-/// *order and gating* are written twice, so a change to `solve_body` can leave
-/// the device path behind.
-///
-/// This walks a set of scenarios that between them hit the branches that can
-/// drift — resting contact, friction, rolling, a separated pair inside the
-/// imminence window, one outside it — and asserts the device delta matches a
-/// full `solve_body` sweep for every body. It does not make divergence
-/// impossible; it makes it fail CI instead of drifting silently.
+/// The kernel mirrors `solve_body`, but the A/B canonicalisation, CSR ranges
+/// and neighbour metadata live at a different boundary. These scenarios cover
+/// resting contact, the first touching step, separated pairs inside and outside
+/// the imminence window, and a multi-body friction stack. Every device delta is
+/// compared with the real `solve_body`, not with the kernel's own CPU mirror.
 #[test]
 fn avbd_staged_rows_track_solve_body_across_scenarios() {
     let Some((device, queue)) = create_test_device() else {
         eprintln!("avbd_staged_rows_track_solve_body_across_scenarios: no adapter — skipped");
         return;
     };
-    use ornis_physics::avbd::AvbdEngine;
-
     let dt = 1.0 / 60.0;
 
-    /// One scenario: a box on the ground plus `extra` boxes on top.
-    fn build(extra: usize, gap: f32) -> AvbdEngine {
-        let mut e = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
-        e.add_body(RigidBody::new_box(
-            Vec3::new(0.0, -0.5, 0.0),
-            Vec3::new(4.0, 0.5, 4.0),
-            0.0,
-        ));
-        for i in 0..=extra {
-            // `gap` > 0 leaves the bottom box floating: exercises the
-            // separated-pair path and its imminence gate.
-            let y = 0.4 + gap + i as f32 * 0.81;
-            e.add_body(RigidBody::new_box(
-                Vec3::new(0.0, y, 0.0),
-                Vec3::splat(0.4),
-                1.0,
-            ));
-        }
-        e
-    }
-
-    let scenarios: [(usize, f32, usize); 4] = [
+    let scenarios: [(usize, f32, usize); 5] = [
         (0, 0.0, 20),   // single resting box
         (2, 0.0, 30),   // three-box stack, friction + resting
+        (3, 0.0, 5),    // first touching step of a four-box stack
         (0, 0.002, 12), // separated but imminent
         (0, 0.30, 8),   // separated and out of the imminence window
     ];
 
     let solver = WgpuAvbdMultiSolver::new(device, queue, 64, 4096);
     for (extra, gap, settle) in scenarios {
-        let mut engine = build(extra, gap);
+        let mut engine = avbd_stack(extra, gap);
         for _ in 0..settle {
             engine.step(dt);
         }
         let before = engine.bodies_for_test();
-        let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
+        let (systems, rows, scene) = engine.gpu_avbd_multi_scene_systems(dt);
         let active = engine.gpu_active_bodies();
 
         let mut device_bodies = before.clone();
@@ -1853,10 +1861,7 @@ fn avbd_staged_rows_track_solve_body_across_scenarios() {
         solver
             .sweep_body_deltas(
                 &mut device_bodies,
-                &systems,
-                &rows,
-                &poses_device,
-                &GpuContactScene::default(),
+                GpuAvbdSceneInput::new(&systems, &rows, &poses_device, &scene),
                 &active,
                 dt,
             )

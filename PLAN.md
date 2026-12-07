@@ -1736,7 +1736,9 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
 - **GPU AVBD rung 2 ✅ уже был** (`bd3bad1`: `avbd_row_kernel`,
   плотный 6×6 LDL, round-trip с допуском, opt-in `set_gpu_avbd`);
   волной закрыт только док-долг («rung 1» → «rung 2» в `avbd/mod.rs`).
-  Остаток — rung 3 (host discovery, мульти-ряды, итерации + dual-update).
+  Rung 3: CSR-свип, residual и интеграция позы на устройстве ✅, контактные
+  строки из упакованной device scene ✅; остаток — dual-update на устройстве
+  и объединение primal/dual в один submission loop.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),

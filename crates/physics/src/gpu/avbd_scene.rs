@@ -25,8 +25,6 @@
 //! Per body the system record carries `[pair_start, pair_count]` into `pairs`,
 //! so a body touches only its own pairs instead of scanning the scene.
 
-use glam::Vec3;
-
 /// Words per packed contact pair.
 pub const PAIR_WORDS: usize = 12;
 /// Offset of body A's index.
@@ -43,10 +41,6 @@ pub const PAIR_GAP: usize = 7;
 pub const PAIR_POINT_START: usize = 8;
 /// Offset of this pair's point count.
 pub const PAIR_POINT_COUNT: usize = 9;
-/// Offset of the pair's first body's own index inside the CSR range (unused
-/// by the kernel today, reserved so the record needs no repack later).
-pub const PAIR_RESERVED: usize = 10;
-
 /// Words per packed contact point.
 pub const POINT_WORDS: usize = 16;
 /// Offset of the A-side material anchor.
