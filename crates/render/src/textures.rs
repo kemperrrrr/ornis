@@ -354,6 +354,42 @@ impl TextureCache {
     }
 }
 
+/// Encoding of a tangent-space normal map.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NormalMapFormat {
+    /// Three encoded components, including signed Z; the glTF default.
+    #[default]
+    Rgb,
+    /// Encoded X and Y, with Z reconstructed in the positive hemisphere.
+    ///
+    /// Provide compatible authored mips: automatic normal-map mip generation
+    /// currently assumes RGB and can change the encoded XY values.
+    TwoChannel,
+}
+
+/// Maps a reconstructed normal from `[-1, 1]` back into an encoded texel.
+const HALF_RANGE: f32 = 0.5;
+
+impl NormalMapFormat {
+    /// Decodes a linear sampled texel using the same scale and format as the shaders.
+    pub fn decode(self, mut texel: [f32; 3], normal_scale: f32) -> [f32; 3] {
+        if self == Self::TwoChannel {
+            let x = (texel[0] * 2.0 - 1.0) * normal_scale;
+            let y = (texel[1] * 2.0 - 1.0) * normal_scale;
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            texel[2] = (z + 1.0) * HALF_RANGE;
+        }
+        ornis_texture::decode_normal_map(texel, normal_scale)
+    }
+
+    fn shader_flag(self) -> f32 {
+        match self {
+            Self::Rgb => 0.0,
+            Self::TwoChannel => 1.0,
+        }
+    }
+}
+
 /// Per-material texture bind: optional cache handle per [`TextureRole`].
 ///
 /// Pairs with one `OpenPBRMaterial` table entry: `None` means the slot is
@@ -372,6 +408,8 @@ pub struct MaterialTextureSet {
     pub emissive: Option<TextureHandle>,
     /// Tangent-space normal map ([`TextureRole::Normal`]), if bound.
     pub normal: Option<TextureHandle>,
+    /// Encoding of the normal map; glTF maps use [`NormalMapFormat::Rgb`].
+    pub normal_format: NormalMapFormat,
     /// Occlusion map ([`TextureRole::Occlusion`]), if bound. Red channel.
     pub occlusion: Option<TextureHandle>,
     /// glTF `normalScale`. Ignored when [`Self::normal`] is unbound (the
@@ -413,6 +451,34 @@ impl MaterialTextureSet {
             && self.normal.is_none()
             && self.occlusion.is_none()
     }
+
+    /// Scale, occlusion strength, normal format flag and a reserved lane.
+    /// A missing cache entry uses the same neutral factors as an unbound slot.
+    pub(crate) fn map_factors(&self, cache: &TextureCache) -> [f32; 4] {
+        let live = |role| {
+            self.binding(role)
+                .and_then(|handle| cache.get(handle))
+                .is_some_and(|texture| texture.role == role)
+        };
+        [
+            if live(TextureRole::Normal) {
+                self.normal_scale
+            } else {
+                0.0
+            },
+            if live(TextureRole::Occlusion) {
+                self.occlusion_strength
+            } else {
+                0.0
+            },
+            if live(TextureRole::Normal) {
+                self.normal_format.shader_flag()
+            } else {
+                0.0
+            },
+            0.0,
+        ]
+    }
 }
 
 impl Default for MaterialTextureSet {
@@ -424,6 +490,7 @@ impl Default for MaterialTextureSet {
             metallic_roughness: None,
             emissive: None,
             normal: None,
+            normal_format: NormalMapFormat::default(),
             occlusion: None,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
@@ -699,6 +766,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_map_handles_have_neutral_factors() {
+        let cache = TextureCache::new();
+        let textures = MaterialTextureSet {
+            normal: Some(TextureHandle::from_raw(1)),
+            occlusion: Some(TextureHandle::from_raw(2)),
+            normal_scale: 2.0,
+            normal_format: NormalMapFormat::TwoChannel,
+            occlusion_strength: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(textures.map_factors(&cache), [0.0; 4]);
+    }
+
+    #[test]
+    fn normal_formats_decode_explicitly() {
+        assert_eq!(NormalMapFormat::default(), NormalMapFormat::Rgb);
+        assert_eq!(
+            NormalMapFormat::Rgb.decode([0.5, 0.5, 0.0], 1.0),
+            [0.0, 0.0, -1.0]
+        );
+        assert_eq!(
+            NormalMapFormat::TwoChannel.decode([0.5, 0.5, 0.0], 1.0),
+            [0.0, 0.0, 1.0]
+        );
+        let xy = NormalMapFormat::TwoChannel.decode([0.8, 0.5, 1.0], 1.0);
+        assert!((xy[0] - 0.6).abs() < 1e-6 && (xy[2] - 0.8).abs() < 1e-6);
+        assert_eq!(
+            NormalMapFormat::TwoChannel.decode([1.0, 0.5, 0.0], 0.0),
+            [0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            NormalMapFormat::Rgb.decode([1.0, 1.0, 1.0], 0.0),
+            [0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
     fn gpu_upload_roundtrip_skips_without_adapter() {
         // Real `upload_texture` + `upload_cached` dedup when an adapter
         // exists; a loud skip otherwise (same contract as the pixel-parity
@@ -744,6 +848,31 @@ mod tests {
             .expect("data role uploads separately");
         assert_eq!(data_handle, TextureHandle::from_raw(1));
         assert_eq!(cache.len(), 2);
+        let mut maps = MaterialTextureSet {
+            normal: Some(data_handle),
+            occlusion: Some(TextureHandle::from_raw(42)),
+            normal_scale: 2.0,
+            normal_format: NormalMapFormat::TwoChannel,
+            occlusion_strength: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(maps.map_factors(&cache), [0.0; 4]);
+        maps.normal_format = NormalMapFormat::Rgb;
+        maps.normal = Some(
+            cache
+                .upload_cached(&device, &queue, &image, TextureRole::Normal)
+                .expect("normal uploads"),
+        );
+        maps.occlusion = Some(
+            cache
+                .upload_cached(&device, &queue, &image, TextureRole::Occlusion)
+                .expect("occlusion uploads"),
+        );
+        assert_eq!(maps.map_factors(&cache), [2.0, 0.5, 0.0, 0.0]);
+        maps.normal_format = NormalMapFormat::TwoChannel;
+        assert_eq!(maps.map_factors(&cache), [2.0, 0.5, 1.0, 0.0]);
+        maps.normal = None;
+        assert_eq!(maps.map_factors(&cache), [0.0, 0.5, 0.0, 0.0]);
         assert_eq!(
             cache
                 .get(TextureHandle::from_raw(1))
@@ -760,7 +889,7 @@ mod tests {
         };
         let failed = cache.upload_cached(&device, &queue, &bad, TextureRole::BaseColor);
         assert!(failed.is_err());
-        assert_eq!(cache.len(), 2, "failures are not cached");
+        assert_eq!(cache.len(), 4, "failures are not cached");
     }
 
     /// Adapter handle, or `None` on headless hosts without a GPU — the

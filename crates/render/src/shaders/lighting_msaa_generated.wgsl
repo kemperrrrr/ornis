@@ -119,13 +119,13 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
     var u_u002e_sroa_u002e_0_u002e_0_1: f32;
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;
     var vis_u002e_sroa_u002e_0_u002e_0_: f32;
+    var _0_u002e_sroa_u002e_0_u002e_0_1: f32;
     var tc_u002e_sroa_u002e_0_u002e_0_: f32;
     var sc_u002e_sroa_u002e_0_u002e_0_: f32;
     var face_u002e_sroa_u002e_0_u002e_0_: f32;
     var tc_u002e_sroa_u002e_0_u002e_0_1: f32;
     var sc_u002e_sroa_u002e_0_u002e_0_1: f32;
     var face_u002e_sroa_u002e_0_u002e_0_1: f32;
-    var _0_u002e_sroa_u002e_0_u002e_0_1: f32;
     var extinction_u002e_sroa_u002e_0_u002e_0_: f32;
     var extinction_u002e_sroa_u002e_5_u002e_0_: f32;
     var extinction_u002e_sroa_u002e_8_u002e_0_: f32;

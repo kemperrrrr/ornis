@@ -648,6 +648,7 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
                 morph_weights: vec![],
                 target_names: vec![],
                 tangents: None,
+                textured_view: Default::default(),
             },
             material: LoadedMaterial {
                 base_color: [1.0, 1.0, 1.0],

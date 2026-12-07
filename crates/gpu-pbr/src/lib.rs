@@ -148,6 +148,8 @@ const EPS: f32 = 0.000001;
 const UNLIT_THRESHOLD: f32 = 0.5;
 /// Factor of the reflection direction: `2 · dot(n, v)`.
 const REFLECT_SCALE: f32 = 2.0;
+/// `map_factors.z` at or above this value selects two-channel Z reconstruction.
+const TWO_CHANNEL_FORMAT: f32 = 0.5;
 /// The thin-film thickness arrives in micrometers and the layer wants
 /// nanometers.
 const NANOMETERS_PER_MICROMETER: f32 = 1000.0;
@@ -340,7 +342,8 @@ pub fn fs_main_textured(
         u,
         w,
     );
-    let ts = decode_tangent_normal(nx, ny, nz, normal_scale);
+    let normal_format = map_factors.vec4_lane::<MAP_FACTORS_FIELD, Z_LANE_U>();
+    let ts = decode_tangent_normal(nx, ny, nz, normal_scale, normal_format);
     let n = apply_normal(n, t, b, ts);
     let nov = max_f32(dot3(n.x, n.y, n.z, v.x, v.y, v.z), EPS);
     mat.specular_roughness = specular_aa_roughness(mat.specular_roughness_raw * roughness_map, n);
@@ -555,15 +558,13 @@ pub fn reflect_dir(n: Vec3, v: Vec3) -> Vec3 {
     )
 }
 
-/// glTF normal-map decode: `2c - 1`, `normalScale` on XY, Z reconstructed
-/// when the blue channel is zero (BC5 / two-channel).
-// qual:allow(test_quality, untested) reason: "shader helper; the CPU decode in ornis-texture is the reference, and the textured GPU gate covers this entry"
+/// RGB decode or positive Z reconstruction when explicitly marked two-channel.
 #[inline(always)]
-fn decode_tangent_normal(x: f32, y: f32, z: f32, normal_scale: f32) -> Vec3 {
+fn decode_tangent_normal(x: f32, y: f32, z: f32, normal_scale: f32, format: f32) -> Vec3 {
     let sx = (x * REFLECT_SCALE - 1.0) * normal_scale;
     let sy = (y * REFLECT_SCALE - 1.0) * normal_scale;
     let rest = 1.0 - sx * sx - sy * sy;
-    let sz = if z <= 0.0 {
+    let sz = if format > TWO_CHANNEL_FORMAT {
         sqrt(if rest > 0.0 { rest } else { 0.0 })
     } else {
         z * REFLECT_SCALE - 1.0
@@ -614,7 +615,7 @@ fn ambient_color(lighting: &Uniform<Lighting, GROUP, LIGHTING_BINDING>) -> Vec3 
 
 #[cfg(test)]
 mod frame_tests {
-    use super::tangent_bitangent;
+    use super::{decode_tangent_normal, tangent_bitangent};
     use ornis_gpu_shader::Vec3;
 
     /// The bitangent completes the frame: `t × b` returns the normal, so
@@ -633,5 +634,25 @@ mod frame_tests {
         );
         assert_eq!(t_cross_b, n);
         assert_eq!(tangent_bitangent(n, n), Vec3::new(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn normal_format_selects_rgb_or_reconstructed_z() {
+        assert_eq!(
+            decode_tangent_normal(0.5, 0.5, 0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0)
+        );
+        assert_eq!(
+            decode_tangent_normal(0.5, 0.5, 0.0, 1.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0)
+        );
+        let tilted = decode_tangent_normal(0.8, 0.5, 1.0, 1.0, 1.0);
+        assert!((tilted.x - 0.6).abs() < 1e-6 && (tilted.z - 0.8).abs() < 1e-6);
+        let clamped = decode_tangent_normal(1.0, 0.5, 1.0, 2.0, 1.0);
+        assert_eq!(clamped, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(
+            decode_tangent_normal(1.0, 1.0, 1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0)
+        );
     }
 }

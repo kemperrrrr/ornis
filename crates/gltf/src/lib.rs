@@ -19,11 +19,11 @@
 //! | every scene node, including mesh-less | one [`ModelNode`] (local TRS, parent) | one entity per node at spawn (Core track) |
 //! | node TRS / matrix, **local** | [`ModelNode::local`] ([`ornis_core::Transform`]) | world pose via [`Model::world_transform`] |
 //! | node name | [`ModelNode::name`] (`None` when omitted) | `EntityDesc.name` (unnamed → `mesh_{node}_{prim}`) |
-//! | primitive `POSITION` | [`LoadedMesh::positions`] (verbatim) | `MeshDesc::Custom.positions` |
-//! | primitive indices (`u8`/`u16`/`u32`) | [`LoadedMesh::indices`] as `u32` (verbatim; absent → sequential) | `MeshDesc::Custom.indices` |
-//! | primitive `NORMAL` | [`LoadedMesh::normals`] (`Some`, verbatim) | dropped: recomputed at upload |
+//! | primitive `POSITION` | [`LoadedMesh::positions`] (possibly duplicated at tangent seams) | `MeshDesc::Custom.positions` |
+//! | primitive indices (`u8`/`u16`/`u32`) | [`LoadedMesh::indices`] as `u32` (possibly remapped; absent → sequential) | `MeshDesc::Custom.indices` |
+//! | primitive `NORMAL` | [`LoadedMesh::normals`] (`Some`, verbatim) | stored in `MeshAttributes`; extraction is opt-in |
 //! | absent `NORMAL` | [`LoadedMesh::normals`] is `None`; [`LoadedMesh::resolved_normals`] recomputes area-weighted (as `custom_mesh_data`) | `mesh_upload::custom_mesh_data` |
-//! | primitive `TEXCOORD_0` | [`LoadedMesh::uvs`] (`Some`, cast to `f32`) | dropped: rebuilt at upload |
+//! | primitive `TEXCOORD_0` | [`LoadedMesh::uvs`] (`Some`, cast to `f32`) | stored in `MeshAttributes`; extraction is opt-in |
 //! | absent `TEXCOORD_0` | [`LoadedMesh::uvs`] is `None`; [`LoadedMesh::resolved_uvs`] rebuilds with a box projection (as `custom_mesh_data`) | `mesh_upload::custom_mesh_data` |
 //! | primitive `JOINTS_0` (+`JOINTS_1..` when present) | [`LoadedMesh::joints`] (`Some`, top-4 by weight, `u16`) | `SkinnedMesh.joints` via `ornis-animation` builders |
 //! | primitive `WEIGHTS_0` (+`WEIGHTS_1..` when present) | [`LoadedMesh::weights`] (`Some`, normalized, `sum == 1`) | `SkinnedMesh.weights` via `ornis-animation` builders |
@@ -35,7 +35,13 @@
 //! | `emissiveTexture` | [`LoadedTextures::emissive_texture`] (RGBA8 or KTX2) | emission bind at upload |
 //! | `normalTexture` (+ `scale`) | [`LoadedTextures::normal_texture`], [`LoadedMaterial::normal_scale`] | tangent-space normal in the textured passes |
 //! | `occlusionTexture` (+ `strength`) | [`LoadedTextures::occlusion_texture`], [`LoadedMaterial::occlusion_strength`] | ambient/IBL only |
-//! | `TANGENT`, or a MikkTSpace bake when absent | [`LoadedMesh::tangents`] (`w` = bitangent sign) | vertex attribute, location 6 |
+//! | `TANGENT` | [`LoadedMesh::tangents`] (`w` = bitangent sign) | stored in `MeshAttributes`; extraction is opt-in |
+//! | generated MikkTSpace frames | [`LoadedMesh::textured_view`] | separate view, not yet consumed by extraction |
+//!
+//! A normal-mapped primitive without authored tangents is baked at import.
+//! Conflicting corner frames split only the separate textured view, including
+//! skin and morph lanes. The original topology remains intact. Bake errors are
+//! retained in [`TexturedView::Failed`] and do not prevent legacy import.
 //!
 //! # Skip rules (honest: skip + counter, never a stub mesh)
 //!
@@ -176,18 +182,15 @@ impl From<[u32; 3]> for Triangle {
 
 /// Triangle soup of one primitive; positions/indices feed `MeshDesc::Custom`.
 ///
-/// Attribute presence is preserved (`Some` = verbatim source data) so hosts
-/// that can carry normals/uvs keep them, while the `MeshDesc::Custom` path
-/// uses [`LoadedMesh::into_custom`] plus the `resolved_*` fallbacks — the
-/// same contract as `mesh_upload::custom_mesh_data` (normals recomputed,
-/// uvs box-projected, never transported).
+/// The top-level lanes always retain the original topology. A generated
+/// tangent view, when needed, is stored separately in [`Self::textured_view`].
 #[derive(Debug, Clone)]
 pub struct LoadedMesh {
-    /// Vertex positions, copied verbatim (CCW winding preserved).
+    /// Original vertex positions.
     pub positions: Vec<[f32; 3]>,
-    /// Triangle index list (`u32`, triples, CCW from outside).
+    /// Original triangle index list (`u32`, triples, CCW from outside).
     pub indices: Vec<u32>,
-    /// Verbatim `NORMAL` when present and well-formed, else `None`.
+    /// `NORMAL` when present and well-formed.
     pub normals: Option<Vec<[f32; 3]>>,
     /// Verbatim `TEXCOORD_0` (cast to `f32`) when present and well-formed,
     /// else `None`.
@@ -211,10 +214,23 @@ pub struct LoadedMesh {
     /// Morph target names (`mesh.extras.targetNames`, diagnostics only;
     /// length may differ from `morph_targets`).
     pub target_names: Vec<String>,
-    /// Verbatim `TANGENT` (`xyz` plus the bitangent sign in `w`) when the
-    /// accessor matches the vertex count, else the MikkTSpace bake from
-    /// [`Self::resolved_tangents`] stored at import.
+    /// Verbatim `TANGENT` when present.
     pub tangents: Option<Vec<[f32; 4]>>,
+    /// Optional generated topology and its bake status; never changes the
+    /// authoritative lanes above.
+    pub textured_view: TexturedView,
+}
+
+/// Result of preparing a separate normal-mapped view during import.
+#[derive(Debug, Clone, Default)]
+pub enum TexturedView {
+    /// No bake was required; use the authoritative mesh.
+    #[default]
+    NotRequired,
+    /// A baked mesh; its own `textured_view` is [`Self::NotRequired`].
+    Ready(Box<LoadedMesh>),
+    /// Strict MikkTSpace validation failed; the original mesh is still usable.
+    Failed(ornis_texture::TangentError),
 }
 
 /// One morph target ("blend shape"): per-vertex deltas relative to the base
@@ -343,14 +359,31 @@ impl LoadedMesh {
     ///
     /// `w` is the bitangent sign. A mirrored UV island is `-1`. The same
     /// generator runs at mesh upload when the soup carries no authored tangent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if generation fails; use [`Self::try_resolved_tangents`] to
+    /// handle invalid meshes and vertices needing multiple corner frames.
     // qual:api — hosts ask for tangents after import; in-tree the import test is the gate.
+    // qual:allow(complexity, error_handling) reason: "documented panic wrapper; try_resolved_tangents is the fallible path"
     pub fn resolved_tangents(&self) -> Vec<[f32; 4]> {
+        self.try_resolved_tangents()
+            .expect("MikkTSpace generation failed")
+    }
+
+    /// Resolves stored or generated per-vertex tangents without panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the mesh is invalid or a vertex requires
+    /// different corner tangents.
+    pub fn try_resolved_tangents(&self) -> Result<Vec<[f32; 4]>, ornis_texture::TangentError> {
         if let Some(tangents) = &self.tangents
             && tangents.len() == self.positions.len()
         {
-            return tangents.clone();
+            return Ok(tangents.clone());
         }
-        ornis_texture::mikktspace_tangents(
+        ornis_texture::try_mikktspace_tangents(
             &self.positions,
             &self.resolved_normals(),
             &self.resolved_uvs(),
@@ -491,6 +524,9 @@ pub enum ImportError {
     /// The document has no scenes to traverse.
     #[error("glTF document has no scenes")]
     NoScene,
+    /// Reserved for callers that require successful tangent generation.
+    #[error("MikkTSpace generation failed: {0}")]
+    Tangents(ornis_texture::TangentError),
     /// A `BIN`-chunk buffer with no binary chunk (truncated `.glb`).
     #[error("GLB buffer has no BIN chunk")]
     MissingBlob,

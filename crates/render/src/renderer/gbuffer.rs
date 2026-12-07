@@ -3,15 +3,15 @@ use super::*;
 /// G-buffer texture views, fed either from persistent textures (legacy
 /// path) or from render-plan pool slots (plan path).
 pub struct GbufferTargets<'a> {
-    /// Base albedo (sRGB) view.
+    /// Linear base albedo view (`Rgba8Unorm`).
     pub albedo: &'a wgpu::TextureView,
     /// View-space/world normals view.
     pub normal: &'a wgpu::TextureView,
     /// Material identifier view.
     pub material_id: &'a wgpu::TextureView,
-    /// World-space positions view.
+    /// World-space XY in legacy frames; emissive-map RG in textured frames.
     pub world_position: &'a wgpu::TextureView,
-    /// Material parameter table view.
+    /// Material parameters; Z holds emissive-map B in textured frames.
     pub material_params: &'a wgpu::TextureView,
     /// Depth buffer view.
     pub depth: &'a wgpu::TextureView,
@@ -42,11 +42,11 @@ pub struct GBufferTextures {
     pub material_id: wgpu::Texture,
     /// View of [`GBufferTextures::material_id`].
     pub material_id_view: wgpu::TextureView,
-    /// World-space position target (Rg16Float xy + z from depth).
+    /// World-space XY in legacy frames; emissive-map RG in textured frames.
     pub world_position: wgpu::Texture,
     /// View of [`GBufferTextures::world_position`].
     pub world_position_view: wgpu::TextureView,
-    /// Material parameter target (Rgba16Float).
+    /// Material parameters; Z holds emissive-map B in textured frames.
     pub material_params: wgpu::Texture,
     /// View of [`GBufferTextures::material_params`].
     pub material_params_view: wgpu::TextureView,
@@ -81,6 +81,10 @@ pub(super) struct GbufferResolves {
     _material_params_texture: wgpu::Texture,
     /// View of the material-params resolve texture, sampled downstream.
     pub(super) material_params_view: wgpu::TextureView,
+    /// Resolve texture for the textured occlusion factor.
+    _occlusion_texture: wgpu::Texture,
+    /// Single-sample occlusion factor sampled by textured lighting.
+    pub(super) occlusion_view: wgpu::TextureView,
 }
 
 /// Selector for one MSAA-resolvable g-buffer float color layer (see
@@ -96,6 +100,8 @@ pub(super) enum GbufferResolveSlot {
     WorldPosition,
     /// Material parameter layer.
     MaterialParams,
+    /// Textured material-occlusion factor.
+    Occlusion,
 }
 
 /// Build a WGSL shader module for either g-buffer vertex layout.
@@ -277,6 +283,13 @@ impl Renderer3D {
                 wgpu::TextureFormat::Rgba16Float,
                 "gbuffer material_params resolve",
             );
+            let (occlusion_texture, occlusion_view) = Self::create_resolve_target(
+                device,
+                width,
+                height,
+                wgpu::TextureFormat::Rg8Unorm,
+                "gbuffer occlusion resolve",
+            );
             GbufferResolves {
                 _albedo_texture: albedo_texture,
                 albedo_view,
@@ -286,6 +299,8 @@ impl Renderer3D {
                 world_position_view,
                 _material_params_texture: material_params_texture,
                 material_params_view,
+                _occlusion_texture: occlusion_texture,
+                occlusion_view,
             }
         });
 
@@ -512,6 +527,7 @@ impl Renderer3D {
             GbufferResolveSlot::Normal => &resolves.normal_view,
             GbufferResolveSlot::WorldPosition => &resolves.world_position_view,
             GbufferResolveSlot::MaterialParams => &resolves.material_params_view,
+            GbufferResolveSlot::Occlusion => &resolves.occlusion_view,
         })
     }
 
@@ -945,19 +961,163 @@ pub struct TexturedGbufferDraw<'a> {
 /// is not rebuilt.
 pub struct TexturedGbufferPass {
     pipeline: wgpu::RenderPipeline,
+    emissive_identity_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     fallback_color: crate::textures::GpuTexture,
     fallback_data: crate::textures::GpuTexture,
     sampler: wgpu::Sampler,
 }
 
+/// Pipeline writing white to the three repurposed emissive lanes only.
+fn create_emissive_identity_pipeline(
+    device: &wgpu::Device,
+    fs_module: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    let quad = gbuffer_shader_module(
+        device,
+        "emissive identity vertex",
+        shaders::lighting_generated::wgsl_vertex_source(),
+    );
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("emissive identity layout"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let targets = [
+        None,
+        None,
+        None,
+        gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+        Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba16Float,
+            blend: None,
+            write_mask: wgpu::ColorWrites::BLUE,
+        }),
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("emissive identity"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &quad,
+            entry_point: Some(shaders::lighting_generated::VS_ENTRY),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: fs_module,
+            entry_point: Some(shaders::gbuffer_generated::EMISSIVE_IDENTITY_FS_ENTRY),
+            targets: &targets,
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Fill the emissive factors without modifying the other material lanes.
+fn render_emissive_identity(
+    encoder: &mut wgpu::CommandEncoder,
+    g: &GbufferTargets<'_>,
+    pipeline: &wgpu::RenderPipeline,
+) {
+    let load = |view| {
+        Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })
+    };
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("mixed legacy emissive identity"),
+        color_attachments: &[
+            None,
+            None,
+            None,
+            load(g.world_position),
+            load(g.material_params),
+        ],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
+}
+
 impl Renderer3D {
+    /// Record legacy shared/custom geometry and textured draws into one
+    /// g-buffer at 1× or 4×. Legacy draws precede textured draws and both use the same
+    /// depth buffer with `Less` comparison; equal-depth legacy fragments win.
+    /// Shared targets and depth are cleared once, and material AO is cleared
+    /// to one before textured fragments overwrite it. Shade the result with
+    /// [`Self::render_lighting_textured`], supplying `occlusion` as AO.
+    ///
+    /// Textured draws use the non-skinned vertex pipeline. The caller must
+    /// combine material AO with screen-space AO separately. The textured
+    /// lighting path reads quantized g-buffer color even for legacy draws;
+    /// use [`Self::render_gbuffer_with_custom`] and [`Self::render_lighting`]
+    /// for the unchanged texture-off path.
+    /// In this opt-in path `world_position.xy` and `material_params.z` carry
+    /// linear emissive-map RGB, including white for legacy geometry. Custom
+    /// consumers must reconstruct position from depth and obtain IOR from the
+    /// material table.
+    ///
+    /// # Panics
+    /// Panics unless the textured pipeline was initialized or either motion
+    /// target is present. `occlusion` must
+    /// be `Rg8Unorm`, multisampled exactly like the renderer, and renderable.
+    /// At 4× it resolves into the renderer's occlusion view. Motion targets
+    /// remain unsupported: they do not fit beside the occlusion attachment.
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(srp, max_parameters=8) reason: "legacy custom draws and textured draws share one depth target"
+    pub fn render_gbuffer_mixed(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        g: &GbufferTargets<'_>,
+        occlusion: &wgpu::TextureView,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[TexturedGbufferDraw<'_>],
+    ) {
+        self.assert_textured_gbuffer_supported(g);
+        self.render_gbuffer_with_custom(device, encoder, g, mesh, instance_count, customs);
+        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, textured, true);
+    }
+
+    // qual:allow(srp, slm) reason: "the check only reads the renderer sample count and the motion targets"
+    fn assert_textured_gbuffer_supported(&self, g: &GbufferTargets<'_>) {
+        assert!(
+            self.sample_count == 1 || self.sample_count == 4,
+            "textured g-buffer supports 1x and 4x"
+        );
+        assert!(
+            g.motion.is_none() && g.previous_depth.is_none(),
+            "textured g-buffer does not write motion"
+        );
+        assert!(
+            self.textured_gbuffer.is_some(),
+            "initialize the textured g-buffer before drawing"
+        );
+    }
+
     /// Build the textured g-buffer pipeline and its white fallbacks.
     ///
     /// A second call is a no-op. Unbound roles sample the white fallback;
     /// an unbound normal is shaded at scale `0` (exact geometric normal).
-    // qual:api — opt-in pipeline; in-tree the normal-map gate is the caller.
-    // qual:allow(complexity, max_function_lines=115) reason: "one pipeline: layouts, targets and the two shader modules"
+    // qual:allow(complexity, max_function_lines=120) reason: "one pipeline: layouts, targets and the two shader modules"
     pub fn ensure_textured_gbuffer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.textured_gbuffer.is_some() {
             return;
@@ -1021,9 +1181,8 @@ impl Renderer3D {
             gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
             None,
             None,
-            // Rg8 stays inside WebGPU's 32-byte color-attachment budget
-            // (the five shared targets already cost 26). Red is occlusion,
-            // green is the sampled emissive sum.
+            // 26 bytes for the shared targets plus 2 here: 28 of WebGPU's
+            // 32-byte budget. Lighting samples red.
             gbuffer_float_target(wgpu::TextureFormat::Rg8Unorm),
         ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1065,8 +1224,10 @@ impl Renderer3D {
             multiview_mask: None,
             cache: None,
         });
+        let emissive_identity_pipeline = create_emissive_identity_pipeline(device, &fs_module);
         self.textured_gbuffer = Some(TexturedGbufferPass {
             pipeline,
+            emissive_identity_pipeline,
             bind_group_layout,
             fallback_color,
             fallback_data,
@@ -1077,12 +1238,12 @@ impl Renderer3D {
     /// Draw every entry of `draws` into the g-buffer in one pass.
     ///
     /// The pass clears color and depth once, then each draw loads what the
-    /// previous one stored. `occlusion` is `Rg8Unorm`; both lanes are the
+    /// previous one stored. `occlusion` is `Rg8Unorm`; its red lane is the
     /// occlusion factor. Pass its view as the lighting pass's AO texture to
     /// darken ambient and IBL only. Combining that factor with screen-space
     /// AO is the caller's job ([`crate::normal_map::combine_occlusion`] is the
-    /// CPU reference, not a frame pass). Emissive maps are not applied:
-    /// deferred emission stays the material record.
+    /// CPU reference, not a frame pass). Emissive map RGB replaces the
+    /// world-position XY and material-params Z lanes, as in mixed frames.
     ///
     /// Requires [`ensure_textured_gbuffer`](Self::ensure_textured_gbuffer),
     /// `sample_count == 1`, and `g.motion` / `g.previous_depth` of `None`.
@@ -1091,8 +1252,11 @@ impl Renderer3D {
     /// error or a stale vector. An `Rgba16Float` occlusion target does not
     /// fit: the five shared targets already cost 26 of the 32 bytes per
     /// sample in the WebGPU pixel-byte-cost table (`Rgba8Unorm` counts as 8).
-    // qual:api — opt-in draw; in-tree the normal-map gate is the caller.
-    // qual:allow(complexity, max_function_lines=133) reason: "one pass: a bind group per material, then the cleared attachments"
+    ///
+    /// # Panics
+    /// Panics if the textured pipeline is uninitialized, multisampling is
+    /// enabled, or either motion target is present.
+    // qual:test_helper
     pub fn render_gbuffer_textured(
         &self,
         device: &wgpu::Device,
@@ -1101,17 +1265,30 @@ impl Renderer3D {
         occlusion: &wgpu::TextureView,
         draws: &[TexturedGbufferDraw<'_>],
     ) {
-        debug_assert_eq!(
-            self.sample_count, 1,
-            "textured g-buffer occlusion is single-sample"
-        );
-        debug_assert!(
-            g.motion.is_none() && g.previous_depth.is_none(),
-            "textured g-buffer does not write motion"
-        );
-        let Some(pass) = self.textured_gbuffer.as_ref() else {
-            return;
-        };
+        self.assert_textured_gbuffer_supported(g);
+        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, draws, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(complexity, max_function_lines=152) reason: "one pass builds a bind group per material and then the attachments"
+    // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the targets, the occlusion view and the draws"
+    // qual:allow(complexity, error_handling) reason: "the textured pipeline is created by ensure_textured_gbuffer before this pass"
+    fn render_gbuffer_textured_impl(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        g: &GbufferTargets<'_>,
+        occlusion: &wgpu::TextureView,
+        draws: &[TexturedGbufferDraw<'_>],
+        load_shared: bool,
+    ) {
+        let pass = self
+            .textured_gbuffer
+            .as_ref()
+            .expect("textured g-buffer initialized");
+        if load_shared {
+            render_emissive_identity(encoder, g, &pass.emissive_identity_pipeline);
+        }
         let material = read_lock(&self.material_buffer);
         let per_object = read_lock(&self.per_object_buffer);
         let mut resources = Vec::new();
@@ -1134,21 +1311,13 @@ impl Renderer3D {
             };
             let base_view = view(crate::TextureRole::BaseColor);
             let mr_view = view(crate::TextureRole::MetallicRoughness);
+            let emissive_view = view(crate::TextureRole::Emissive);
             let normal_view = view(crate::TextureRole::Normal);
             let occlusion_view = view(crate::TextureRole::Occlusion);
-            let scale = if draw.textures.normal.is_some() {
-                draw.textures.normal_scale
-            } else {
-                0.0
-            };
-            let strength = if draw.textures.occlusion.is_some() {
-                draw.textures.occlusion_strength
-            } else {
-                0.0
-            };
+            let factors = draw.textures.map_factors(draw.cache);
             let map_factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gbuffer map factors"),
-                contents: bytemuck::bytes_of(&[scale, strength, 0.0, 0.0]),
+                contents: bytemuck::bytes_of(&factors),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1160,6 +1329,7 @@ impl Renderer3D {
                     "materials" => Some(material.as_entire_binding()),
                     "base_color_tex" => Some(wgpu::BindingResource::TextureView(base_view)),
                     "metallic_roughness_tex" => Some(wgpu::BindingResource::TextureView(mr_view)),
+                    "emissive_tex" => Some(wgpu::BindingResource::TextureView(emissive_view)),
                     "normal_tex" => Some(wgpu::BindingResource::TextureView(normal_view)),
                     "occlusion_tex" => Some(wgpu::BindingResource::TextureView(occlusion_view)),
                     "material_sampler" => Some(wgpu::BindingResource::Sampler(&pass.sampler)),
@@ -1176,26 +1346,51 @@ impl Renderer3D {
                 draw.instance_count,
             ));
         }
-        let attachment = |view| {
+        let attachment = |view, resolve, load| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
-                resolve_target: None,
+                resolve_target: resolve,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })
         };
+        let shared_load = if load_shared {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
         let color_attachments = [
-            attachment(g.albedo),
-            attachment(g.normal),
-            attachment(g.material_id),
-            attachment(g.world_position),
-            attachment(g.material_params),
+            attachment(
+                g.albedo,
+                self.gbuffer_resolve_target(GbufferResolveSlot::Albedo),
+                shared_load,
+            ),
+            attachment(
+                g.normal,
+                self.gbuffer_resolve_target(GbufferResolveSlot::Normal),
+                shared_load,
+            ),
+            attachment(g.material_id, None, shared_load),
+            attachment(
+                g.world_position,
+                self.gbuffer_resolve_target(GbufferResolveSlot::WorldPosition),
+                shared_load,
+            ),
+            attachment(
+                g.material_params,
+                self.gbuffer_resolve_target(GbufferResolveSlot::MaterialParams),
+                shared_load,
+            ),
             None,
             None,
-            attachment(occlusion),
+            attachment(
+                occlusion,
+                self.gbuffer_resolve_target(GbufferResolveSlot::Occlusion),
+                wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            ),
         ];
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("textured gbuffer pass"),
@@ -1203,7 +1398,11 @@ impl Renderer3D {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: g.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: if load_shared {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(1.0)
+                    },
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -1222,3 +1421,7 @@ impl Renderer3D {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "gbuffer_mixed_gpu.rs"]
+mod mixed_gpu;

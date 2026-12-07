@@ -120,6 +120,10 @@ struct RenderComponents {
     pub mesh: MeshDesc,
     #[serde(rename = "Material")]
     pub material: MaterialDesc,
+    #[serde(rename = "MeshAttributes", default)]
+    pub mesh_attributes: Option<ornis_assets::scene::MeshAttributes>,
+    #[serde(rename = "MaterialImages", default)]
+    pub material_images: Option<ornis_assets::material_images::MaterialImages>,
     /// Gizmo handle identity, present only on editor chrome.
     #[serde(rename = "GizmoHandle", default)]
     pub gizmo: Option<GizmoHandle>,
@@ -141,6 +145,8 @@ impl ApiScene {
                 transform: components.transform,
                 mesh: components.mesh,
                 material: components.material,
+                mesh_attributes: components.mesh_attributes,
+                material_images: components.material_images,
             });
             meta.push(SnapshotEntityMeta {
                 id,

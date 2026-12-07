@@ -29,6 +29,102 @@ const MAT4_DIM: usize = 4;
 /// Weight-sum floor before normalize.
 const NEAR_ZERO: f32 = 1e-6;
 
+/// Bakes corner frames, duplicating every vertex attribute at tangent seams.
+// qual:allow(complexity, max_cognitive=28) reason: "each attribute lane is remapped with the same seam split"
+// qual:allow(complexity, max_function_lines=96) reason: "each attribute lane is remapped with the same seam split"
+fn bake_tangents(mesh: &mut LoadedMesh) -> Result<(), ornis_texture::TangentError> {
+    use ornis_texture::TangentError;
+
+    let normals = mesh.resolved_normals();
+    let uvs = mesh.resolved_uvs();
+    let corners =
+        ornis_texture::mikktspace_corner_tangents(&mesh.positions, &normals, &uvs, &mesh.indices)?;
+    let count = mesh.positions.len();
+    let mut tangents =
+        ornis_texture::try_mikktspace_tangents(&mesh.positions, &normals, &uvs, &[])?;
+    let mut assigned = vec![false; count];
+    let mut origins: Vec<usize> = (0..count).collect();
+    let mut by_frame = HashMap::new();
+    let mut indices = Vec::with_capacity(mesh.indices.len());
+    for (&index, tangent) in mesh.indices.iter().zip(corners) {
+        let origin = index as usize;
+        // Canonicalize signed zero so equivalent tangents do not split.
+        let key = (
+            index,
+            tangent.map(|v| if v == 0.0 { 0 } else { v.to_bits() }),
+        );
+        let new_index = if let Some(&known) = by_frame.get(&key) {
+            known
+        } else {
+            let new_index = if assigned[origin] {
+                let new_index =
+                    u32::try_from(origins.len()).map_err(|_| TangentError::InvalidMesh)?;
+                origins.push(origin);
+                tangents.push(tangent);
+                new_index
+            } else {
+                assigned[origin] = true;
+                tangents[origin] = tangent;
+                index
+            };
+            by_frame.insert(key, new_index);
+            new_index
+        };
+        indices.push(new_index);
+    }
+    if origins.len() != count {
+        // An absent POSITION delta represents no contribution; a malformed
+        // nonempty lane cannot safely be duplicated.
+        if mesh.joints.as_ref().is_some_and(|lane| lane.len() != count)
+            || mesh
+                .weights
+                .as_ref()
+                .is_some_and(|lane| lane.len() != count)
+            || mesh.morph_targets.iter().any(|target| {
+                (!target.positions.is_empty() && target.positions.len() != count)
+                    || target
+                        .normals
+                        .as_ref()
+                        .is_some_and(|lane| lane.len() != count)
+                    || target
+                        .tangents
+                        .as_ref()
+                        .is_some_and(|lane| lane.len() != count)
+            })
+        {
+            return Err(TangentError::InvalidMesh);
+        }
+        mesh.positions = remap(&mesh.positions, &origins);
+        // Freeze resolved attributes: recomputing after a split changes normals.
+        mesh.normals = Some(remap(&normals, &origins));
+        mesh.uvs = Some(remap(&uvs, &origins));
+        if let Some(joints) = &mut mesh.joints {
+            *joints = remap(joints, &origins);
+        }
+        if let Some(weights) = &mut mesh.weights {
+            *weights = remap(weights, &origins);
+        }
+        for target in &mut mesh.morph_targets {
+            if !target.positions.is_empty() {
+                target.positions = remap(&target.positions, &origins);
+            }
+            if let Some(normals) = &mut target.normals {
+                *normals = remap(normals, &origins);
+            }
+            if let Some(tangents) = &mut target.tangents {
+                *tangents = remap(tangents, &origins);
+            }
+        }
+    }
+    mesh.indices = indices;
+    mesh.tangents = Some(tangents);
+    Ok(())
+}
+
+fn remap<T: Copy>(values: &[T], origins: &[usize]) -> Vec<T> {
+    origins.iter().map(|&index| values[index]).collect()
+}
+
 /// Parses a `.glb` or `.gltf` document held in memory.
 ///
 /// `.glb` (binary chunk) and embedded `data:` buffers resolve directly;
@@ -39,7 +135,8 @@ const NEAR_ZERO: f32 = 1e-6;
 /// # Errors
 ///
 /// [`ImportError::Parse`] on malformed bytes, [`ImportError::NoScene`] on a
-/// sceneless document, buffer errors as documented per variant.
+/// sceneless document, or buffer errors as documented per variant. A failed
+/// tangent bake is recorded on the mesh without failing the import.
 pub fn load_slice(bytes: &[u8]) -> Result<Model, ImportError> {
     let parsed = crate::basis_extension::parse(bytes)?;
     let gltf = &parsed.gltf;
@@ -438,24 +535,8 @@ impl<'a> Import<'a> {
         // Authored tangents are kept. A missing `TANGENT` is baked only when
         // the primitive has a normal map; otherwise the 16 bytes per vertex
         // are wasted, and `resolved_tangents` still bakes on demand.
-        let tangents = if let Some(authored) = authored_tangents {
-            Some(authored)
-        } else if primitive.material().normal_texture().is_some() {
-            let normal_src = normals
-                .clone()
-                .unwrap_or_else(|| geom::area_weighted_normals(&positions, &indices));
-            let uv_src = uvs
-                .clone()
-                .unwrap_or_else(|| geom::box_project_uvs(&positions, &normal_src));
-            Some(ornis_texture::mikktspace_tangents(
-                &positions,
-                &normal_src,
-                &uv_src,
-                &indices,
-            ))
-        } else {
-            None
-        };
+        let generate_tangents =
+            authored_tangents.is_none() && primitive.material().normal_texture().is_some();
         let (joints, weights) = influences.unzip();
         // Morph targets ("blend shapes"): per-vertex deltas relative to the
         // base soup; read verbatim, missing lanes read as no contribution.
@@ -486,21 +567,27 @@ impl<'a> Import<'a> {
         morph_weights.resize(target_count, 0.0);
         morph_weights.truncate(target_count);
         let target_names = target_names.to_vec();
-        Some((
-            LoadedMesh {
-                positions,
-                indices,
-                normals,
-                uvs,
-                joints,
-                weights,
-                morph_targets,
-                morph_weights,
-                target_names,
-                tangents,
-            },
-            read_material(primitive, self.images),
-        ))
+        let mut mesh = LoadedMesh {
+            positions,
+            indices,
+            normals,
+            uvs,
+            joints,
+            weights,
+            morph_targets,
+            morph_weights,
+            target_names,
+            tangents: authored_tangents,
+            textured_view: crate::TexturedView::NotRequired,
+        };
+        if generate_tangents {
+            let mut view = mesh.clone();
+            mesh.textured_view = match bake_tangents(&mut view) {
+                Ok(()) => crate::TexturedView::Ready(Box::new(view)),
+                Err(error) => crate::TexturedView::Failed(error),
+            };
+        }
+        Some((mesh, read_material(primitive, self.images)))
     }
 
     /// Resolves a node skin to the scene-level [`LoadedSkin`] table,
@@ -894,6 +981,183 @@ mod tests {
         assert_eq!(scene.stats.primitives_total, 1);
         assert_eq!(scene.stats.entities, 1);
         assert!(scene.stats.is_clean());
+    }
+
+    #[test]
+    fn normal_map_import_splits_mirrored_corners_and_skin() {
+        let mut fixture = skinned_triangle();
+        fixture.positions.push([-1.0, 0.0, 0.0]);
+        fixture.normals = Some(vec![[0.0, 0.0, 1.0]; 4]);
+        fixture.uvs = Some(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]);
+        fixture.indices = FixtureIndices::U16(vec![0, 1, 2, 0, 2, 3]);
+        let influence = fixture.influence.as_mut().unwrap();
+        influence.joints.push([0; 4]);
+        influence.weights.push([1.0, 0.0, 0.0, 0.0]);
+        // qual:allow(dry, fragment) reason: "the seam test builds the same one-pixel normal image to force a bake"
+        fixture.images.push(fixtures::FixtureImage {
+            width: 1,
+            height: 1,
+            rgba: vec![128, 128, 255, 255],
+            encoding: fixtures::FixtureEncoding::Png,
+            storage: fixtures::FixtureImageStorage::BufferView,
+            mime_override: None,
+        });
+        fixture.normal_texture = Some(0);
+        let model = load_slice(&build_glb(&fixture)).unwrap();
+        let source = &model.primitives[0].mesh;
+        assert_eq!(source.positions.len(), 4);
+        assert_eq!(source.indices, [0, 1, 2, 0, 2, 3]);
+        let crate::TexturedView::Ready(mesh) = &source.textured_view else {
+            panic!("expected baked view");
+        };
+        assert_eq!(mesh.positions.len(), 6);
+        assert_eq!(mesh.indices, [0, 1, 2, 4, 5, 3]);
+        assert_eq!(mesh.positions[4], mesh.positions[0]);
+        assert_eq!(mesh.positions[5], mesh.positions[2]);
+        assert_eq!(
+            mesh.joints.as_ref().unwrap()[4],
+            mesh.joints.as_ref().unwrap()[0]
+        );
+        assert_eq!(
+            mesh.weights.as_ref().unwrap()[5],
+            mesh.weights.as_ref().unwrap()[2]
+        );
+        let tangents = mesh.tangents.as_ref().unwrap();
+        assert_eq!(tangents[0], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(tangents[4], [-1.0, 0.0, 0.0, -1.0]);
+        assert_eq!(mesh.try_resolved_tangents().unwrap(), *tangents);
+        fixture.normals.as_mut().unwrap()[0] = [0.0; 3];
+        let model = load_slice(&build_glb(&fixture)).unwrap();
+        assert!(matches!(
+            model.primitives[0].mesh.textured_view,
+            crate::TexturedView::Failed(ornis_texture::TangentError::InvalidMesh)
+        ));
+    }
+
+    #[test]
+    fn normal_map_seams_leave_legacy_topology_and_normals_unchanged() {
+        let mut fixture = skinned_triangle();
+        fixture.positions.push([-1.0, 0.0, 1.0]);
+        fixture.normals = None;
+        fixture.uvs = Some(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]);
+        fixture.indices = FixtureIndices::U16(vec![0, 1, 2, 0, 2, 3]);
+        let influence = fixture.influence.as_mut().unwrap();
+        influence.joints.push([0; 4]);
+        influence.weights.push([1.0, 0.0, 0.0, 0.0]);
+        let baseline = load_slice(&build_glb(&fixture)).unwrap();
+        fixture.images.push(fixtures::FixtureImage {
+            width: 1,
+            height: 1,
+            rgba: vec![128, 128, 255, 255],
+            encoding: fixtures::FixtureEncoding::Png,
+            storage: fixtures::FixtureImageStorage::BufferView,
+            mime_override: None,
+        });
+        fixture.normal_texture = Some(0);
+        let model = load_slice(&build_glb(&fixture)).unwrap();
+        let source = &model.primitives[0].mesh;
+        let old = &baseline.primitives[0].mesh;
+        assert_eq!(source.positions, old.positions);
+        assert_eq!(source.indices, old.indices);
+        assert_eq!(source.normals, None);
+        let normal = source.resolved_normals()[0];
+        let inv = 1.0 / 5.0_f32.sqrt();
+        assert!((normal[0] - inv).abs() < 1e-6);
+        assert!((normal[1]).abs() < 1e-6);
+        assert!((normal[2] - 2.0 * inv).abs() < 1e-6);
+        let crate::TexturedView::Ready(view) = &source.textured_view else {
+            panic!("expected seam-split view");
+        };
+        assert!(view.positions.len() > source.positions.len());
+        assert_eq!(view.normals.as_ref().unwrap()[0], normal);
+        for (&source_index, &view_index) in source.indices.iter().zip(&view.indices) {
+            let (source_index, view_index) = (source_index as usize, view_index as usize);
+            assert_eq!(view.positions[view_index], source.positions[source_index]);
+            assert_eq!(
+                view.normals.as_ref().unwrap()[view_index],
+                source.resolved_normals()[source_index]
+            );
+            assert_eq!(
+                view.joints.as_ref().unwrap()[view_index],
+                source.joints.as_ref().unwrap()[source_index]
+            );
+            assert_eq!(
+                view.weights.as_ref().unwrap()[view_index],
+                source.weights.as_ref().unwrap()[source_index]
+            );
+        }
+    }
+
+    #[test]
+    fn seam_split_preserves_all_morph_lanes_and_resolved_attributes() {
+        let mut mesh = LoadedMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            normals: None,
+            uvs: Some(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
+            joints: Some(vec![[0, 1, 2, 3], [1, 2, 3, 4], [2, 3, 4, 5], [3, 4, 5, 6]]),
+            weights: Some(vec![[0.4, 0.3, 0.2, 0.1]; 4]),
+            morph_targets: vec![crate::LoadedMorphTarget {
+                positions: vec![
+                    [1.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0],
+                    [3.0, 0.0, 0.0],
+                    [4.0, 0.0, 0.0],
+                ],
+                normals: Some(vec![
+                    [0.0, 1.0, 0.0],
+                    [0.0, 2.0, 0.0],
+                    [0.0, 3.0, 0.0],
+                    [0.0, 4.0, 0.0],
+                ]),
+                tangents: Some(vec![
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, 2.0],
+                    [0.0, 0.0, 3.0],
+                    [0.0, 0.0, 4.0],
+                ]),
+            }],
+            morph_weights: vec![0.5],
+            target_names: vec!["morph".to_string()],
+            tangents: None,
+            textured_view: crate::TexturedView::NotRequired,
+        };
+        let source = mesh.clone();
+        let old_normals = source.resolved_normals();
+        bake_tangents(&mut mesh).unwrap();
+        assert_eq!(mesh.indices, [0, 1, 2, 4, 5, 3]);
+        assert_eq!(mesh.normals.as_ref().unwrap()[4], old_normals[0]);
+        let target = &mesh.morph_targets[0];
+        assert_eq!(target.positions[4], target.positions[0]);
+        assert_eq!(target.positions[5], target.positions[2]);
+        assert_eq!(target.normals.as_ref().unwrap().len(), 6);
+        assert_eq!(target.tangents.as_ref().unwrap().len(), 6);
+        assert_eq!(mesh.morph_weights, [0.5]);
+        for (&source_index, &view_index) in source.indices.iter().zip(&mesh.indices) {
+            let (s, v) = (source_index as usize, view_index as usize);
+            assert_eq!(
+                mesh.joints.as_ref().unwrap()[v],
+                source.joints.as_ref().unwrap()[s]
+            );
+            assert_eq!(
+                mesh.weights.as_ref().unwrap()[v],
+                source.weights.as_ref().unwrap()[s]
+            );
+            assert_eq!(target.positions[v], source.morph_targets[0].positions[s]);
+            assert_eq!(
+                target.normals.as_ref().unwrap()[v],
+                source.morph_targets[0].normals.as_ref().unwrap()[s]
+            );
+            assert_eq!(
+                target.tangents.as_ref().unwrap()[v],
+                source.morph_targets[0].tangents.as_ref().unwrap()[s]
+            );
+        }
     }
 
     #[test]

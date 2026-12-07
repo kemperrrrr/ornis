@@ -404,6 +404,7 @@ impl Renderer3D {
         textures
             .binding(role)
             .and_then(|handle| cache.get(handle))
+            .filter(|texture| texture.role == role)
             .map_or(
                 match role {
                     TextureRole::MetallicRoughness
@@ -728,6 +729,101 @@ impl Renderer3D {
         textures: &MaterialTextureSet,
         cache: &TextureCache,
     ) {
+        self.render_forward_textured_range(
+            device,
+            encoder,
+            depth,
+            output,
+            mesh,
+            0,
+            instance_count,
+            clear_depth,
+            false,
+            textures,
+            cache,
+        );
+    }
+
+    /// Records a 1x opaque forward layer with disjoint plain and textured draws.
+    ///
+    /// Clears color and depth once, then loads both for every textured draw.
+    /// Draw ranges refer to the same uploaded instance buffer as `customs`.
+    /// This does not sort transparent draws or add textured shadow casters.
+    ///
+    /// # Panics
+    /// Panics unless the renderer uses 1x opaque forward pipelines, every
+    /// plain custom draw is CPU-layout, and the textured pipeline exists.
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(srp, max_parameters=8) reason: "the shared mesh, the custom draws and the textured draws share one depth clear"
+    pub fn render_forward_mixed(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        output: &wgpu::TextureView,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[super::TexturedGbufferDraw<'_>],
+    ) {
+        assert_eq!(self.sample_count, 1, "mixed forward requires 1x");
+        assert!(
+            !self.transparency.sorted_alpha(),
+            "mixed forward is opaque only"
+        );
+        assert!(
+            self.textured_forward.is_some(),
+            "initialize textured forward"
+        );
+        assert!(
+            customs
+                .iter()
+                .all(|draw| matches!(draw.draw, SkinnedDraw::Cpu)),
+            "mixed forward does not support GPU-skinned draws"
+        );
+        self.render_forward_with_custom(
+            encoder,
+            depth,
+            output,
+            mesh,
+            instance_count,
+            true,
+            customs,
+        );
+        for draw in textured {
+            self.render_forward_textured_range(
+                device,
+                encoder,
+                depth,
+                output,
+                draw.mesh,
+                draw.instance_offset,
+                draw.instance_count,
+                false,
+                true,
+                draw.textures,
+                draw.cache,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(iosp) reason: "one textured draw binds the material maps and records the pass for that instance range"
+    // qual:allow(srp, max_parameters=11) reason: "the encoder, the mesh range and the texture set are one draw"
+    fn render_forward_textured_range(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        output: &wgpu::TextureView,
+        mesh: &Mesh,
+        instance_offset: u32,
+        instance_count: u32,
+        clear_depth: bool,
+        load_color: bool,
+        textures: &MaterialTextureSet,
+        cache: &TextureCache,
+    ) {
         let Some(pass) = self.textured_forward.as_ref() else {
             return;
         };
@@ -773,22 +869,12 @@ impl Renderer3D {
             &pass.fallback_data.view,
             TextureRole::Occlusion,
         );
-        // Unbound normal scale is 0: a white fallback decodes to tangent +Z.
-        // Unbound occlusion strength is 0: the factor stays exactly 1.
-        // qual:allow(dry, fragment) reason: "the unbound-scale fold is the same rule as the textured g-buffer"
-        let scale = if textures.normal.is_some() {
-            textures.normal_scale
-        } else {
-            0.0
-        };
-        let strength = if textures.occlusion.is_some() {
-            textures.occlusion_strength
-        } else {
-            0.0
-        };
+        // A missing or mismatched handle selects the white fallback, so its
+        // factor must be neutral too.
+        let factors = textures.map_factors(cache);
         let map_factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material map factors"),
-            contents: bytemuck::bytes_of(&[scale, strength, 0.0, 0.0]),
+            contents: bytemuck::bytes_of(&factors),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -840,12 +926,16 @@ impl Renderer3D {
                 depth_slice: None,
                 resolve_target: self.forward_pass.resolve_view.as_ref(),
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }),
+                    load: if load_color {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        })
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -863,7 +953,11 @@ impl Renderer3D {
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
+        rpass.draw_indexed(
+            0..mesh.num_indices,
+            0,
+            instance_offset..instance_offset + instance_count,
+        );
     }
 }
 

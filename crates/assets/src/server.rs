@@ -581,6 +581,12 @@ fn insert_asset_entity(store: &mut SmartStore, desc: &EntityDesc) -> Entity {
     store.insert(entity, desc.transform.clone());
     store.insert(entity, desc.mesh.clone());
     store.insert(entity, desc.material.clone());
+    if let Some(attributes) = &desc.mesh_attributes {
+        store.insert(entity, attributes.clone());
+    }
+    if let Some(images) = &desc.material_images {
+        store.insert(entity, images.clone());
+    }
     entity
 }
 
@@ -619,6 +625,8 @@ mod tests {
                 emission: [0.0, 0.0, 0.0],
                 metallic: ornis_core::Metallic::new(1.0),
             },
+            mesh_attributes: None,
+            material_images: None,
         }
     }
 

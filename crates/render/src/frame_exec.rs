@@ -17,17 +17,20 @@ use crate::frame_passes::{
     BloomDown2Pass, BloomUp0Pass, BloomUp1Pass, Composite, CompositeDeferred,
     CompositeDeferredBloom, CompositeForward, CompositeForwardBloom, CompositeHybrid,
     CompositeHybridBloom, Depth, EdgeFilterPass, FogPass, FogPlacement, FogWiring, Forward,
-    FromDeferred, FromForward, GbufferMotionPass, GbufferPass, Hdr, HdrFwd, LdrLayer,
-    LightingAoPass, LightingPass, MaterialId, MaterialParams, Motion, Normal, OutlineState,
-    OwnsDepth, PreviousDepth, SharedDepth, TaaPass, Target, WorldPosition,
+    FromDeferred, FromForward, GbufferMixedPass, GbufferMotionPass, GbufferPass, Hdr, HdrFwd,
+    LdrLayer, LightingAoPass, LightingPass, LightingTexturedAoPass, LightingTexturedPass,
+    MaterialAo, MaterialId, MaterialParams, Motion, Normal, OutlineState, OwnsDepth, PreviousDepth,
+    SharedDepth, TaaPass, Target, WorldPosition,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::gpu_resources::FrameCommandBuffers;
 use crate::mesh::Mesh;
 use crate::pass_profiler::{self, FrameGpuTimes, PassProfiler, RecordingArm};
-use crate::renderer::{CustomGbufferDraw, Renderer3D, SINGLE_SAMPLE_COUNT};
+use crate::renderer::{CustomGbufferDraw, Renderer3D, SINGLE_SAMPLE_COUNT, TexturedGbufferDraw};
 use crate::schedule_bridge::ProjectionError;
-use crate::system::{Frame, SystemSet};
+use crate::system::{
+    ClearTransparent, ClearWhite, Frame, FramePass, SystemSet, SystemViews, WriteClear,
+};
 use crate::transient_pool::{
     Budget, FrameLayout, PassLayout, ResourceId, ResourceLayout, TransientPool,
     format_bytes_per_pixel,
@@ -611,6 +614,7 @@ pub struct RenderFrame3D {
     /// against, whose pipelines and resolve targets are built for the same
     /// count. Single-sample resources stay 1x in all modes.
     sample_count: u32,
+    textured: bool,
     /// Opt-in editor outline flags (see [`OutlineState`]); `None` on plans
     /// that do not overlay the outline in the composite pass.
     outline: Option<Arc<OutlineState>>,
@@ -700,6 +704,101 @@ struct FramePassWiring {
     ao: Option<crate::ao::AoWiring>,
     aa: Option<AaWiring>,
     outline: Option<Arc<OutlineState>>,
+    textured: bool,
+}
+
+/// Forward-only mixed opaque pass with the same static shadow casters.
+struct TexturedForwardPass;
+
+impl FramePass for TexturedForwardPass {
+    type Reads = ();
+    type Writes = (
+        WriteClear<Depth, ClearWhite>,
+        WriteClear<HdrFwd, ClearTransparent>,
+    );
+
+    fn name(&self) -> &'static str {
+        "forward_textured"
+    }
+
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        frame.renderer.render_shadows_with_textured(
+            frame.device,
+            frame.encoder,
+            frame.mesh,
+            frame.instance_count,
+            frame.customs,
+            frame.textured,
+        );
+        let (Some(depth), Some(output)) = (views.get::<Depth>(), views.get::<HdrFwd>()) else {
+            return;
+        };
+        frame.renderer.render_forward_mixed(
+            frame.device,
+            frame.encoder,
+            depth,
+            output,
+            frame.mesh,
+            frame.instance_count,
+            frame.customs,
+            frame.textured,
+        );
+    }
+}
+
+/// An incompatible execution request for the textured frame plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TexturedFrameError {
+    /// The plan was not built with textured wiring.
+    #[error("textured draws require a textured frame plan")]
+    NotTexturedPlan,
+    /// The renderer uses multisampling.
+    #[error("textured rendering requires a single-sample renderer")]
+    MultisampledRenderer,
+    /// The plan's resource sample count was changed after construction.
+    #[error("textured rendering requires a single-sample plan")]
+    MultisampledPlan,
+    /// TAA jitters the camera and requires motion outputs unavailable here.
+    #[error("textured rendering does not support TAA")]
+    TemporalAntiAlias,
+    /// The plan does not contain the requested post-process filter.
+    #[error("textured rendering does not wire FXAA or SMAA")]
+    PostProcessAntiAlias,
+    /// The mixed forward path cannot sort transparent draws.
+    #[error("mixed textured forward rendering supports opaque pipelines only")]
+    TransparentForward,
+    /// There is no GPU-skinned forward pipeline.
+    #[error("mixed textured forward rendering does not support GPU-skinned draws")]
+    SkinnedForward,
+}
+
+fn validate_textured_frame(
+    textured: bool,
+    plan_samples: u32,
+    renderer_samples: u32,
+    aa: AntiAliasMode,
+    technique: Technique,
+) -> Result<(), TexturedFrameError> {
+    if !textured {
+        return Err(TexturedFrameError::NotTexturedPlan);
+    }
+    if plan_samples != renderer_samples {
+        return Err(if plan_samples == SINGLE_SAMPLE_COUNT {
+            TexturedFrameError::MultisampledRenderer
+        } else {
+            TexturedFrameError::MultisampledPlan
+        });
+    }
+    if plan_samples != SINGLE_SAMPLE_COUNT
+        && (plan_samples != crate::renderer::MSAA_SAMPLE_COUNT || technique == Technique::Forward)
+    {
+        return Err(TexturedFrameError::MultisampledPlan);
+    }
+    match aa {
+        AntiAliasMode::Taa => Err(TexturedFrameError::TemporalAntiAlias),
+        AntiAliasMode::Fxaa | AntiAliasMode::Smaa => Err(TexturedFrameError::PostProcessAntiAlias),
+        AntiAliasMode::Off | AntiAliasMode::Msaa => Ok(()),
+    }
 }
 
 impl RenderFrame3D {
@@ -746,6 +845,115 @@ impl RenderFrame3D {
             bloom,
             FramePassWiring::default(),
             crate::renderer::SINGLE_SAMPLE_COUNT,
+        )
+    }
+
+    /// Builds an opt-in, single-sample deferred plan with material AO.
+    ///
+    /// This plan has no TAA or forward layer. Use [`Self::new_textured_samples`]
+    /// for 4× and [`Self::new_textured_with_ao`] for screen-space AO.
+    // qual:test_helper
+    pub fn new_textured(
+        surface_format: wgpu::TextureFormat,
+        surface_size: (u32, u32),
+        bloom: crate::flags::Bloom,
+    ) -> Self {
+        Self::build::<Target>(
+            surface_format,
+            surface_size,
+            Technique::Deferred,
+            bloom,
+            FramePassWiring {
+                textured: true,
+                ..FramePassWiring::default()
+            },
+            SINGLE_SAMPLE_COUNT,
+        )
+    }
+
+    /// Like [`Self::new_textured`] at `sample_count` (`1` or `4`).
+    ///
+    /// Motion targets are not allocated. Normals, depth and material ids stay
+    /// per sample at 4×; colour and material AO resolve before lighting.
+    pub fn new_textured_samples(
+        surface_format: wgpu::TextureFormat,
+        surface_size: (u32, u32),
+        bloom: crate::flags::Bloom,
+        sample_count: u32,
+    ) -> Self {
+        Self::build::<Target>(
+            surface_format,
+            surface_size,
+            Technique::Deferred,
+            bloom,
+            FramePassWiring {
+                textured: true,
+                ..FramePassWiring::default()
+            },
+            sample_count,
+        )
+    }
+
+    /// Builds the textured 1x deferred plan with SSAO or GTAO. The blurred
+    /// screen-space factor multiplies material AO in the lighting shader.
+    // qual:test_helper
+    pub fn new_textured_with_ao(
+        surface_format: wgpu::TextureFormat,
+        surface_size: (u32, u32),
+        bloom: crate::flags::Bloom,
+        ao: crate::ao::AoWiring,
+    ) -> Self {
+        Self::new_textured_with_ao_samples(
+            surface_format,
+            surface_size,
+            bloom,
+            ao,
+            SINGLE_SAMPLE_COUNT,
+        )
+    }
+
+    /// Like [`Self::new_textured_with_ao`] at `sample_count` (`1` or `4`).
+    pub fn new_textured_with_ao_samples(
+        surface_format: wgpu::TextureFormat,
+        surface_size: (u32, u32),
+        bloom: crate::flags::Bloom,
+        ao: crate::ao::AoWiring,
+        sample_count: u32,
+    ) -> Self {
+        Self::build::<Target>(
+            surface_format,
+            surface_size,
+            Technique::Deferred,
+            bloom,
+            FramePassWiring {
+                textured: true,
+                ao: Some(ao),
+                ..FramePassWiring::default()
+            },
+            sample_count,
+        )
+    }
+
+    /// Builds an opt-in 1x opaque forward plan with mixed material draws.
+    ///
+    /// This path supports the forward shader's emissive map but has no AA,
+    /// screen-space AO. It does not sort transparent
+    /// materials and does not support skinned textured draws.
+    pub fn new_textured_forward(
+        surface_format: wgpu::TextureFormat,
+        surface_size: (u32, u32),
+        bloom: crate::flags::Bloom,
+    ) -> Self {
+        Self::build::<Target>(
+            surface_format,
+            surface_size,
+            Technique::Forward,
+            bloom,
+            FramePassWiring {
+                textured: true,
+                ..FramePassWiring::default()
+            },
+            SINGLE_SAMPLE_COUNT,
         )
     }
 
@@ -1060,6 +1268,7 @@ impl RenderFrame3D {
         surface_format: wgpu::TextureFormat,
         technique: Technique,
         aa: Option<AaWiring>,
+        textured: bool,
     ) -> FrameIds {
         let ids = FrameIds {
             albedo: systems.register_resource::<Albedo>(surface_format),
@@ -1084,7 +1293,10 @@ impl RenderFrame3D {
             systems.register_resource::<PreviousDepth>(surface_format);
         }
         if technique.has_deferred() {
-            if taa {
+            if textured {
+                systems.register_resource::<MaterialAo>(surface_format);
+                systems.add_system(GbufferMixedPass);
+            } else if taa {
                 systems.add_system(GbufferMotionPass);
             } else {
                 systems.add_system(GbufferPass);
@@ -1141,6 +1353,8 @@ impl RenderFrame3D {
     /// optional AO chain (`ao_raw` → `ao_blur` → occluded `lighting`), the
     /// optional bloom chain, the optional fog node (at `fog` placement),
     /// then the composite pass.
+    // qual:allow(complexity, max_cognitive=24) reason: "the plan registers AO, bloom and fog as optional chains on one schedule"
+    // qual:allow(complexity, max_function_lines=102) reason: "the plan registers AO, bloom and fog as optional chains on one schedule"
     fn build<O: crate::system::FrameResource>(
         surface_format: wgpu::TextureFormat,
         surface_size: (u32, u32),
@@ -1154,17 +1368,23 @@ impl RenderFrame3D {
             ao,
             aa,
             outline,
+            textured,
         } = passes;
         // Register resources by type in the plan's stable declaration order.
         let mut systems = SystemSet::new();
         systems.set_sample_count(sample_count);
         let sample_count = systems.sample_count();
         systems.set_surface_size(surface_size);
-        let ids = Self::register_frame_resources(&mut systems, surface_format, technique, aa);
+        let ids =
+            Self::register_frame_resources(&mut systems, surface_format, technique, aa, textured);
         // Opt-in AO between gbuffer and lighting (see `register_ao`).
         let ao_lighting = Self::register_ao(&mut systems, surface_format, ao, technique);
         if technique.has_deferred() {
-            if ao_lighting {
+            if textured && ao_lighting {
+                systems.add_system(LightingTexturedAoPass);
+            } else if textured {
+                systems.add_system(LightingTexturedPass);
+            } else if ao_lighting {
                 systems.add_system(LightingAoPass);
             } else {
                 systems.add_system(LightingPass);
@@ -1172,7 +1392,9 @@ impl RenderFrame3D {
         }
         if technique.has_forward() {
             // Forward owns depth; hybrid shares the g-buffer depth.
-            if technique == Technique::Forward {
+            if technique == Technique::Forward && textured {
+                systems.add_system(TexturedForwardPass);
+            } else if technique == Technique::Forward {
                 systems.add_system(Forward::<OwnsDepth>::new());
             } else {
                 systems.add_system(Forward::<SharedDepth>::new());
@@ -1220,8 +1442,16 @@ impl RenderFrame3D {
             systems,
             bloom,
             technique,
-            anti_alias: aa.map_or(AntiAliasMode::Msaa, |wiring| wiring.mode),
+            anti_alias: aa.map_or(
+                if textured {
+                    AntiAliasMode::Off
+                } else {
+                    AntiAliasMode::Msaa
+                },
+                |wiring| wiring.mode,
+            ),
             sample_count,
+            textured,
             outline,
         }
     }
@@ -1356,6 +1586,9 @@ impl RenderFrame3D {
     /// enabled, the composite pass mixes the bloom chain into the HDR
     /// result; without it, a zero-intensity stub keeps the composite
     /// pixel-identical to the legacy path.
+    ///
+    /// # Panics
+    /// Panics for a textured plan; use [`Self::render_textured`].
     pub fn render(
         &mut self,
         context: crate::render_backend::RenderContext<'_>,
@@ -1371,6 +1604,9 @@ impl RenderFrame3D {
     /// sphere instances occupy `0..instance_count`, custom instances the
     /// slots above. Empty `customs` renders exactly like
     /// [`render`](Self::render).
+    ///
+    /// # Panics
+    /// Panics for a textured plan; use [`Self::render_textured`].
     pub fn render_with_custom(
         &mut self,
         context: crate::render_backend::RenderContext<'_>,
@@ -1378,6 +1614,74 @@ impl RenderFrame3D {
         mesh: &Mesh,
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
+    ) {
+        assert!(!self.textured, "use render_textured with a textured plan");
+        self.render_draws(context, renderer, mesh, instance_count, customs, &[]);
+    }
+
+    /// Records a textured deferred or forward frame with caller-prepared draws.
+    ///
+    /// Initialize the matching pipeline with
+    /// [`Renderer3D::ensure_textured_gbuffer`] or
+    /// [`Renderer3D::ensure_textured_forward`], disable TAA before setting
+    /// the camera, and upload instance records before calling. The caller
+    /// owns draw ranges, texture caches and disjointness from plain batches.
+    /// Textured draws do not participate in the shadow pre-pass. Deferred
+    /// lighting uses the material's emission color but cannot sample an
+    /// emissive map; forward samples the map, multiplied by emission color
+    /// and luminance. Neither plan combines material AO with SSAO/GTAO.
+    ///
+    /// # Errors
+    /// Returns an error for a standard or multisampled plan, a multisampled
+    /// renderer, TAA, an unwired FXAA/SMAA filter, or transparent forward.
+    /// MSAA mode is accepted here only with a 1x renderer; the native host
+    /// instead requires explicit AA Off.
+    ///
+    /// # Panics
+    /// Panics if the selected textured pipeline was not initialized.
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(srp, max_parameters=6) reason: "the frame context, the renderer, the shared mesh and the two draw lists"
+    pub fn render_textured(
+        &mut self,
+        context: crate::render_backend::RenderContext<'_>,
+        renderer: &Renderer3D,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[TexturedGbufferDraw<'_>],
+    ) -> Result<(), TexturedFrameError> {
+        validate_textured_frame(
+            self.textured,
+            self.systems.sample_count(),
+            renderer.sample_count(),
+            renderer.anti_alias_mode(),
+            self.technique,
+        )?;
+        if self.technique == Technique::Forward && renderer.transparency().sorted_alpha() {
+            return Err(TexturedFrameError::TransparentForward);
+        }
+        if self.technique == Technique::Forward
+            && customs
+                .iter()
+                .any(|draw| !matches!(draw.draw, crate::skinning::SkinnedDraw::Cpu))
+        {
+            return Err(TexturedFrameError::SkinnedForward);
+        }
+        self.render_draws(context, renderer, mesh, instance_count, customs, textured);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(srp, max_parameters=6) reason: "the frame context, the renderer, the shared mesh and the two draw lists"
+    // qual:allow(srp, nms) reason: "the method records draws through the renderer and does not mutate the plan"
+    fn render_draws(
+        &mut self,
+        context: crate::render_backend::RenderContext<'_>,
+        renderer: &Renderer3D,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[TexturedGbufferDraw<'_>],
     ) {
         let Self {
             executor,
@@ -1420,6 +1724,7 @@ impl RenderFrame3D {
             mesh,
             instance_count,
             customs,
+            textured,
         };
         if *parallel_recording {
             executor.execute_parallel(device, queue, &layout, |_index, pass, enc| {
@@ -1450,6 +1755,9 @@ impl RenderFrame3D {
     /// Returns the [`ProjectionError`] of
     /// [`schedule_bridge::try_project_schedule`](crate::schedule_bridge::try_project_schedule)
     /// when a pass touches a resource without a typed registry identity.
+    ///
+    /// # Panics
+    /// Panics for a textured plan; use [`Self::render_textured`].
     pub fn render_schedule(
         &mut self,
         context: crate::render_backend::RenderContext<'_>,
@@ -1469,6 +1777,9 @@ impl RenderFrame3D {
     /// Returns the [`ProjectionError`] of
     /// [`schedule_bridge::try_project_schedule`](crate::schedule_bridge::try_project_schedule)
     /// when a pass touches a resource without a typed registry identity.
+    ///
+    /// # Panics
+    /// Panics for a textured plan; use [`Self::render_textured`].
     pub fn render_schedule_with_custom(
         &mut self,
         context: crate::render_backend::RenderContext<'_>,
@@ -1477,6 +1788,7 @@ impl RenderFrame3D {
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
     ) -> Result<(), ProjectionError> {
+        assert!(!self.textured, "textured plans require render_textured");
         let Self {
             executor,
             ids,
@@ -1493,6 +1805,7 @@ impl RenderFrame3D {
             mesh,
             instance_count,
             customs,
+            textured: &[],
         };
         executor.execute_in_order(
             context.device,
@@ -1522,11 +1835,15 @@ impl RenderFrame3D {
     /// # Errors
     /// Returns the [`ProjectionError`] of the schedule projection when a
     /// pass touches a resource without a typed registry identity.
+    ///
+    /// # Panics
+    /// Panics for a textured plan; use [`Self::render_textured`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn render_to_buffers(
         &mut self,
         context: BufferRenderContext<'_>,
     ) -> Result<(), ProjectionError> {
+        assert!(!self.textured, "textured plans require render_textured");
         let Self {
             executor,
             ids,
@@ -1561,6 +1878,7 @@ impl RenderFrame3D {
             mesh: context.mesh,
             instance_count: context.instance_count,
             customs: context.customs,
+            textured: &[],
         };
         executor.record_in_order(
             context.device,
@@ -1607,6 +1925,7 @@ struct PassDispatch<'a> {
     mesh: &'a Mesh,
     instance_count: u32,
     customs: &'a [CustomGbufferDraw<'a>],
+    textured: &'a [TexturedGbufferDraw<'a>],
 }
 
 /// Frame inputs for [`RenderFrame3D::render_to_buffers`] (E2): GPU
@@ -1648,6 +1967,7 @@ fn dispatch_pass(
         mesh: dispatch.mesh,
         instance_count: dispatch.instance_count,
         customs: dispatch.customs,
+        textured: dispatch.textured,
     };
     if !dispatch.systems.run_pass(pass.pass().id, pass, &mut frame) {
         unreachable!(
@@ -1661,6 +1981,133 @@ fn dispatch_pass(
 mod tests {
     use super::*;
     use crate::transient_pool::{SizePolicy, TextureSpec};
+
+    #[test]
+    fn textured_plan_wires_material_ao_without_changing_standard_plan() {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        for bloom in [Bloom::Off, Bloom::On] {
+            let mut plain = RenderFrame3D::new_with(format, (64, 32), Technique::Deferred, bloom);
+            let before = plain.systems.build().debug_dump();
+            let mut textured = RenderFrame3D::new_textured(format, (64, 32), bloom);
+            let layout = textured.systems.build();
+            let ao = layout
+                .resources
+                .iter()
+                .find(|r| r.name == "material_ao")
+                .unwrap();
+            assert_eq!(ao.spec.format, wgpu::TextureFormat::Rg8Unorm);
+            assert_eq!(ao.spec.size, SizePolicy::MatchSurface);
+            assert_eq!(ao.spec.samples, 1);
+            assert_eq!((ao.first_use, ao.last_use), (0, 1));
+            assert!(
+                layout.passes[0]
+                    .writes
+                    .contains(&(ao.id, Some(wgpu::Color::WHITE)))
+            );
+            assert!(layout.passes[1].reads.contains(&ao.id));
+            assert!(
+                !layout
+                    .resources
+                    .iter()
+                    .any(|r| r.name == "ao" || r.name == "motion")
+            );
+            assert_eq!(format_bytes_per_pixel(ao.spec.format), 2);
+            assert_eq!(plain.systems.build().debug_dump(), before);
+            assert!(plain.systems.resource_id::<MaterialAo>().is_none());
+            assert_eq!(textured.technique(), Technique::Deferred);
+            assert_eq!(textured.sample_count(), 1);
+            assert_eq!(textured.anti_alias_mode(), AntiAliasMode::Off);
+        }
+    }
+
+    #[test]
+    fn textured_ao_plan_reads_both_factors_after_blur() {
+        for method in [crate::ao::AoMethod::Ssao, crate::ao::AoMethod::Gtao] {
+            let settings = crate::ao::AoSettings::new(method, 0.5, 1.0, 0.025).unwrap();
+            let mut frame = RenderFrame3D::new_textured_with_ao(
+                wgpu::TextureFormat::Rgba8Unorm,
+                (64, 32),
+                Bloom::Off,
+                crate::ao::AoWiring::new(settings),
+            );
+            let layout = frame.systems.build();
+            let passes: Vec<_> = layout.passes.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(
+                passes,
+                ["gbuffer", "ao_raw", "ao_blur", "lighting", "composite"]
+            );
+            let lighting = &layout.passes[3];
+            for name in ["material_ao", "ao"] {
+                let resource = layout.resources.iter().find(|r| r.name == name).unwrap();
+                assert!(lighting.reads.contains(&resource.id), "missing {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn textured_forward_plan_uses_a_separate_forward_pass() {
+        let mut frame = RenderFrame3D::new_textured_forward(
+            wgpu::TextureFormat::Rgba8Unorm,
+            (64, 32),
+            Bloom::Off,
+        );
+        let layout = frame.systems.build();
+        let names: Vec<_> = layout
+            .passes
+            .iter()
+            .map(|pass| pass.name.as_str())
+            .collect();
+        assert!(names.contains(&"forward_textured"));
+        assert!(!names.contains(&"gbuffer"));
+        assert!(!names.contains(&"lighting"));
+        assert_eq!(frame.technique(), Technique::Forward);
+        assert_eq!(frame.anti_alias_mode(), AntiAliasMode::Off);
+        assert_eq!(frame.sample_count(), 1);
+    }
+
+    #[test]
+    fn textured_plan_rejects_incompatible_frame_inputs() {
+        use TexturedFrameError::{
+            MultisampledPlan, MultisampledRenderer, NotTexturedPlan, PostProcessAntiAlias,
+            TemporalAntiAlias,
+        };
+        assert_eq!(
+            validate_textured_frame(false, 1, 1, AntiAliasMode::Off, Technique::Deferred),
+            Err(NotTexturedPlan)
+        );
+        assert_eq!(
+            validate_textured_frame(true, 4, 1, AntiAliasMode::Off, Technique::Deferred),
+            Err(MultisampledPlan)
+        );
+        assert_eq!(
+            validate_textured_frame(true, 1, 4, AntiAliasMode::Msaa, Technique::Deferred),
+            Err(MultisampledRenderer)
+        );
+        assert_eq!(
+            validate_textured_frame(true, 4, 4, AntiAliasMode::Msaa, Technique::Forward),
+            Err(MultisampledPlan)
+        );
+        assert_eq!(
+            validate_textured_frame(true, 1, 1, AntiAliasMode::Taa, Technique::Deferred),
+            Err(TemporalAntiAlias)
+        );
+        assert_eq!(
+            validate_textured_frame(true, 1, 1, AntiAliasMode::Fxaa, Technique::Deferred),
+            Err(PostProcessAntiAlias)
+        );
+        assert_eq!(
+            validate_textured_frame(true, 1, 1, AntiAliasMode::Smaa, Technique::Deferred),
+            Err(PostProcessAntiAlias)
+        );
+        assert_eq!(
+            validate_textured_frame(true, 1, 1, AntiAliasMode::Off, Technique::Deferred),
+            Ok(())
+        );
+        assert_eq!(
+            validate_textured_frame(true, 4, 4, AntiAliasMode::Msaa, Technique::Deferred),
+            Ok(())
+        );
+    }
 
     #[test]
     fn pass_profiler_stays_off_until_enabled() {

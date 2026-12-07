@@ -112,6 +112,10 @@ typed_resource!(
     F::Rgba16Float
 );
 
+/// Full-resolution material occlusion factor, separate from screen-space AO.
+pub struct MaterialAo;
+typed_resource!(MaterialAo, "material_ao", owned_msaa, F::Rg8Unorm);
+
 /// Depth buffer (multisampled at 4x with no resolve target; shared with
 /// the forward pass in hybrid mode).
 pub struct Depth;
@@ -258,6 +262,58 @@ impl FramePass for GbufferPass {
     }
 }
 
+/// Mixed 1x geometry pass; the renderer clears material AO to neutral white.
+pub struct GbufferMixedPass;
+impl FramePass for GbufferMixedPass {
+    type Reads = ();
+    type Writes = (
+        Write<Albedo>,
+        Write<Normal>,
+        Write<MaterialId>,
+        Write<WorldPosition>,
+        Write<MaterialParams>,
+        Write<Depth>,
+        WriteClear<MaterialAo, ClearWhite>,
+    );
+    fn name(&self) -> &'static str {
+        "gbuffer"
+    }
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        let (
+            Some(albedo),
+            Some(normal),
+            Some(material_id),
+            Some(world_position),
+            Some(material_params),
+            Some(depth),
+            Some(ao),
+        ) = views.writes
+        else {
+            return;
+        };
+        let g = GbufferTargets {
+            albedo,
+            normal,
+            material_id,
+            world_position,
+            material_params,
+            depth,
+            motion: None,
+            previous_depth: None,
+        };
+        frame.renderer.render_gbuffer_mixed(
+            frame.device,
+            frame.encoder,
+            &g,
+            ao,
+            frame.mesh,
+            frame.instance_count,
+            frame.customs,
+            frame.textured,
+        );
+    }
+}
+
 /// Motion-aware g-buffer pass used by TAA: writes the lighting layers,
 /// reprojection vector, and packed previous-frame depth/validity.
 ///
@@ -364,6 +420,122 @@ impl FramePass for LightingPass {
         frame
             .renderer
             .render_lighting(frame.device, frame.encoder, &g, hdr, None);
+    }
+}
+
+/// Textured deferred lighting using the material AO attachment.
+pub struct LightingTexturedPass;
+impl FramePass for LightingTexturedPass {
+    type Reads = (
+        Read<Albedo>,
+        Read<Normal>,
+        Read<MaterialId>,
+        Read<WorldPosition>,
+        Read<MaterialParams>,
+        Read<Depth>,
+        Read<MaterialAo>,
+    );
+    type Writes = (WriteClear<Hdr, ClearBlack>,);
+    fn name(&self) -> &'static str {
+        "lighting"
+    }
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        let (
+            Some(albedo),
+            Some(normal),
+            Some(material_id),
+            Some(world_position),
+            Some(material_params),
+            Some(depth),
+            Some(ao),
+        ) = views.reads
+        else {
+            return;
+        };
+        let (Some(hdr),) = views.writes else { return };
+        let g = GbufferTargets {
+            albedo,
+            normal,
+            material_id,
+            world_position,
+            material_params,
+            depth,
+            motion: None,
+            previous_depth: None,
+        };
+        frame.renderer.render_shadows_with_textured(
+            frame.device,
+            frame.encoder,
+            frame.mesh,
+            frame.instance_count,
+            frame.customs,
+            frame.textured,
+        );
+        frame
+            .renderer
+            .render_lighting_textured(frame.device, frame.encoder, &g, hdr, Some(ao));
+    }
+}
+
+/// Textured lighting with both full-resolution material AO and blurred
+/// half-resolution SSAO/GTAO.
+pub struct LightingTexturedAoPass;
+impl FramePass for LightingTexturedAoPass {
+    type Reads = (
+        Read<Albedo>,
+        Read<Normal>,
+        Read<MaterialId>,
+        Read<WorldPosition>,
+        Read<MaterialParams>,
+        Read<Depth>,
+        Read<MaterialAo>,
+        Read<Ao>,
+    );
+    type Writes = (WriteClear<Hdr, ClearBlack>,);
+    fn name(&self) -> &'static str {
+        "lighting"
+    }
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        let (
+            Some(albedo),
+            Some(normal),
+            Some(material_id),
+            Some(world_position),
+            Some(material_params),
+            Some(depth),
+            Some(material_ao),
+            Some(screen_ao),
+        ) = views.reads
+        else {
+            return;
+        };
+        let (Some(hdr),) = views.writes else { return };
+        let g = GbufferTargets {
+            albedo,
+            normal,
+            material_id,
+            world_position,
+            material_params,
+            depth,
+            motion: None,
+            previous_depth: None,
+        };
+        frame.renderer.render_shadows_with_textured(
+            frame.device,
+            frame.encoder,
+            frame.mesh,
+            frame.instance_count,
+            frame.customs,
+            frame.textured,
+        );
+        frame.renderer.render_lighting_textured_with_ao(
+            frame.device,
+            frame.encoder,
+            &g,
+            hdr,
+            Some(material_ao),
+            Some(screen_ao),
+        );
     }
 }
 

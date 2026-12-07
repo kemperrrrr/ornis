@@ -24,6 +24,10 @@ pub mod handle;
 pub mod import;
 /// Format importers and the extension registry.
 pub mod importer;
+/// CPU material images and their scene transport.
+pub mod material_images;
+/// Serializable original and textured imported mesh views.
+pub mod mesh_views;
 /// RON-serializable scene description types (moved from `ornis-render`).
 pub mod scene;
 /// Typed asset registry: ids, events and the reload dirty-set.

@@ -220,8 +220,34 @@ pub const LIGHTING_RESOURCES: [Resource; 23] = [
     },
 ];
 
+/// Additional binding for emissive-map RG in the textured 1x g-buffer.
+pub const TEXTURED_EMISSIVE_RESOURCE: Resource = Resource {
+    group: 0,
+    binding: 23,
+    visibility: wgpu::ShaderStages::FRAGMENT,
+    name: "emissive_rg_tex",
+    kind: ResourceKind::TextureFloat,
+    min_size: None,
+};
+
 /// The translated 1x artifact: `fs_main_lighting` of `ornis-gpu-lighting`.
 pub const LIGHTING_1X: &str = include_str!("lighting_generated.wgsl");
+
+/// Opt-in 1x lighting for the textured g-buffer.
+pub const LIGHTING_TEXTURED_1X: &str = include_str!("lighting_textured_generated.wgsl");
+
+/// Fragment entry for [`LIGHTING_TEXTURED_1X`].
+pub const LIGHTING_TEXTURED_1X_ENTRY: &str = "fs_main_lighting_textured";
+
+/// Opt-in 4× lighting for the textured g-buffer.
+///
+/// Built with the same multisampled bindings as [`LIGHTING_MSAA`]. Resolved
+/// colour, material parameters, emissive factors and material AO stay
+/// single-sample.
+pub const LIGHTING_TEXTURED_MSAA: &str = include_str!("lighting_textured_msaa_generated.wgsl");
+
+/// Fragment entry for [`LIGHTING_TEXTURED_MSAA`].
+pub const LIGHTING_TEXTURED_MSAA_ENTRY: &str = "fs_main_lighting_textured_msaa";
 
 /// The translated 4x artifact: `fs_main_lighting_msaa` of `ornis-gpu-lighting`.
 ///
@@ -291,6 +317,36 @@ mod tests {
     #[test]
     fn lighting_generated_validates_with_naga() {
         assert_valid_wgsl("lighting_generated", &wgsl_source());
+        assert_valid_wgsl("lighting_textured_generated", LIGHTING_TEXTURED_1X);
+    }
+
+    #[test]
+    fn textured_lighting_keeps_texture_floor_and_both_ao_bindings() {
+        let module = naga::front::wgsl::parse_str(LIGHTING_TEXTURED_1X).expect("textured shader");
+        let images = module
+            .global_variables
+            .iter()
+            .filter(|(_, global)| {
+                global.binding.is_some()
+                    && matches!(module.types[global.ty].inner, naga::TypeInner::Image { .. })
+            })
+            .count();
+        assert!(
+            images <= 16,
+            "fragment texture count {images} exceeds WebGPU floor"
+        );
+        assert!(LIGHTING_TEXTURED_1X.contains("textureSampleLevel(tex_0_6_"));
+        assert!(LIGHTING_TEXTURED_1X.contains("textureSampleLevel(tex_0_17_"));
+        assert!(LIGHTING_TEXTURED_1X.contains("textureSampleLevel(tex_0_23_"));
+        assert!(module.global_variables.iter().any(|(_, global)| {
+            global.binding.as_ref().is_some_and(|binding| {
+                (binding.group, binding.binding)
+                    == (
+                        TEXTURED_EMISSIVE_RESOURCE.group,
+                        TEXTURED_EMISSIVE_RESOURCE.binding,
+                    )
+            })
+        }));
     }
 
     /// The artifact is a single fully-inlined module, so the checks are on the

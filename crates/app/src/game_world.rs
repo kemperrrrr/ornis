@@ -120,6 +120,12 @@ impl GameWorld {
             crate::insert_flat_pose(store, entity, &desc.transform);
             store.insert(entity, desc.mesh.clone());
             store.insert(entity, desc.material.clone());
+            if let Some(attributes) = &desc.mesh_attributes {
+                store.insert(entity, attributes.clone());
+            }
+            if let Some(images) = &desc.material_images {
+                store.insert(entity, images.clone());
+            }
         }
         Ok(root)
     }
@@ -573,6 +579,12 @@ fn insert_scene_entities(engine: &mut Engine, entities: &[EntityDesc]) -> Vec<En
         crate::insert_flat_pose(store, handle, &entity.transform);
         store.insert(handle, entity.mesh.clone());
         store.insert(handle, entity.material.clone());
+        if let Some(attributes) = &entity.mesh_attributes {
+            store.insert(handle, attributes.clone());
+        }
+        if let Some(images) = &entity.material_images {
+            store.insert(handle, images.clone());
+        }
         handles.push(handle);
     }
     handles
@@ -850,6 +862,12 @@ fn insert_model_primitives(
         store.insert(entity, ornis_core::GlobalTransform::IDENTITY);
         store.insert(entity, desc.mesh.clone());
         store.insert(entity, desc.material.clone());
+        if let Some(attributes) = &desc.mesh_attributes {
+            store.insert(entity, attributes.clone());
+        }
+        if let Some(images) = &desc.material_images {
+            store.insert(entity, images.clone());
+        }
         if let Some(surface) = surface {
             store.insert(entity, surface);
         }
@@ -1021,6 +1039,8 @@ mod tests {
                 emission: [0.0, 0.0, 0.0],
                 metallic: ornis_core::Metallic::new(0.0),
             },
+            mesh_attributes: None,
+            material_images: None,
         };
         Scene {
             name: "runtime-test".into(),
@@ -1056,6 +1076,8 @@ mod tests {
                     emission: [0.0, 0.0, 0.0],
                     metallic: ornis_core::Metallic::new(1.0),
                 },
+                mesh_attributes: None,
+                material_images: None,
             }],
             lights: Vec::new(),
             camera: CameraDesc {
@@ -1467,6 +1489,8 @@ mod tests {
                         emission: [0.0, 0.0, 0.0],
                         metallic: ornis_core::Metallic::new(0.0),
                     },
+                    mesh_attributes: None,
+                    material_images: None,
                 },
                 EntityDesc {
                     name: "metal".into(),
@@ -1486,6 +1510,8 @@ mod tests {
                         emission: [0.0, 0.0, 0.0],
                         metallic: ornis_core::Metallic::new(1.0),
                     },
+                    mesh_attributes: None,
+                    material_images: None,
                 },
                 EntityDesc {
                     name: "coat".into(),
@@ -1506,6 +1532,8 @@ mod tests {
                         emission: [0.0, 0.0, 0.0],
                         metallic: ornis_core::Metallic::new(0.0),
                     },
+                    mesh_attributes: None,
+                    material_images: None,
                 },
             ],
             lights: Vec::new(),
@@ -1567,6 +1595,8 @@ mod tests {
                         emission: [0.0, 0.0, 0.0],
                         metallic: ornis_core::Metallic::new(1.0),
                     },
+                    mesh_attributes: None,
+                    material_images: None,
                 },
                 EntityDesc {
                     name: "coarse".into(),
@@ -1582,6 +1612,8 @@ mod tests {
                         emission: [0.0, 0.0, 0.0],
                         metallic: ornis_core::Metallic::new(0.0),
                     },
+                    mesh_attributes: None,
+                    material_images: None,
                 },
             ],
             lights: Vec::new(),

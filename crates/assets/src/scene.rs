@@ -68,6 +68,35 @@ pub struct EntityDesc {
     pub mesh: MeshDesc,
     /// OpenPBR surface description.
     pub material: MaterialDesc,
+    /// Optional per-vertex shading data for the custom mesh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_attributes: Option<MeshAttributes>,
+    /// Optional CPU material images and map factors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_images: Option<crate::material_images::MaterialImages>,
+}
+
+/// Optional custom-mesh attributes in vertex order.
+///
+/// Each present array must match the position count. Tangent `w` is the
+/// bitangent sign. Missing or malformed arrays are independently rebuilt.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeshAttributes {
+    /// Authored vertex normals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// Authored texture coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvs: Option<Vec<[f32; 2]>>,
+    /// Tangent direction and bitangent sign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangents: Option<Vec<[f32; 4]>>,
+    /// Imported original and generated textured topology, when available.
+    ///
+    /// A consumer must reject this data when the authoritative mesh or
+    /// attributes no longer match the original view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_views: Option<crate::mesh_views::ImportedMeshViews>,
 }
 
 /// Placement of an entity in world space.
@@ -173,9 +202,9 @@ pub enum MeshDesc {
         radial_segments: u32,
     },
     /// Inline vertex soup: positions plus a triangle index list.
-    /// Shading normals are NOT stored — recompute them at load (see
-    /// `MeshData::from_positions` + `with_computed_normals` in the mesh
-    /// editor); shape checks also live there, not in the transport.
+    /// Optional shading attributes are stored separately in
+    /// [`EntityDesc::mesh_attributes`]; otherwise they are rebuilt at load.
+    /// Shape checks live in the mesh editor, not in this transport.
     Custom {
         /// Vertex positions in engine units.
         positions: Vec<[f32; 3]>,

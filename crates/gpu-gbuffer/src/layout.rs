@@ -56,8 +56,7 @@ pub(crate) const SPECULAR_PARAMS_WORD: u32 = 8;
 pub(crate) const COAT_PARAMS_WORD: u32 = 48;
 /// Word of `OpenPBRMaterial::emission_color`.
 ///
-/// Textured deferred does not sample the emissive map; the word stays so the
-/// record layout documented here still names the slot lighting reads.
+/// The textured lighting pass reads this slot and applies the map factor.
 #[allow(dead_code)]
 pub(crate) const EMISSION_COLOR_WORD: u32 = 68;
 /// `base_params` lane of the metalness.
@@ -130,7 +129,7 @@ pub(crate) const HOMOGENEOUS: f32 = 1.0;
 /// [pixel-byte-cost table](https://gpuweb.github.io/gpuweb/#render-target-pixel-byte-cost),
 /// the same number `TextureFormat::target_pixel_byte_cost` reports). An extra
 /// `Rgba16Float` is another 8 and was rejected at 34. Lighting reads lane 0.
-/// Emissive maps are not stored: deferred emission stays the material record.
+/// Emissive map factors use other existing g-buffer lanes in the textured path.
 pub(crate) const OCCLUSION_TARGET: u32 = 7;
 /// Binding of the sampler shared by the five role textures.
 pub(crate) const SAMPLER: u32 = 8;

@@ -17,7 +17,8 @@ pub use encoding::TextureEncoding;
 pub use image::{TextureImage, TextureLevels};
 pub use mipmaps::generate_mipmaps;
 pub use normal_map::{
-    apply_tbn, combine_occlusion, decode_normal_map, mikktspace_tangents, occlusion_factor,
+    TangentError, apply_tbn, combine_occlusion, cross, decode_normal_map,
+    mikktspace_corner_tangents, mikktspace_tangents, occlusion_factor, try_mikktspace_tangents,
 };
 
 /// Maximum texture edge in pixels accepted by [`CpuImage::validate`].

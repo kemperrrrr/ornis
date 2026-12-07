@@ -25,6 +25,11 @@ struct UniformStruct0_ {
 }
 
 struct FragmentOut_1 {
+    @location(3) o3_: vec2<f32>,
+    @location(4) o4_: vec4<f32>,
+}
+
+struct FragmentOut_2 {
     @location(0) o0_: vec4<f32>,
     @location(1) o1_: vec2<f32>,
     @location(2) o2_: u32,
@@ -58,6 +63,8 @@ var tex_0_3_: texture_2d<f32>;
 var sampler_0_8_: sampler;
 @group(0) @binding(4)
 var tex_0_4_: texture_2d<f32>;
+@group(0) @binding(5)
+var tex_0_5_: texture_2d<f32>;
 @group(0) @binding(6)
 var tex_0_6_: texture_2d<f32>;
 @group(0) @binding(7)
@@ -185,63 +192,74 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
 }
 
 @fragment
-fn fs_main_textured(@builtin(position) position_1: vec4<f32>, @location(0) in0_1: vec3<f32>, @location(1) in1_1: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_1: u32, @location(6) in6_: vec2<f32>) -> FragmentOut_1 {
+fn fs_main_emissive_identity(@builtin(position) position_1: vec4<f32>) -> FragmentOut_1 {
     var fragment_out_1: FragmentOut_1;
-    var sz_u002e_sroa_u002e_0_u002e_0_: f32;
+
+    fragment_out_1.o3_ = vec2<f32>(1f, 1f);
+    fragment_out_1.o4_ = vec4<f32>(1f, 1f, 1f, 1f);
+    let _e14 = fragment_out_1;
+    return _e14;
+}
+
+@fragment
+fn fs_main_textured(@builtin(position) position_2: vec4<f32>, @location(1) in1_1: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_1: u32, @location(6) in6_: vec2<f32>) -> FragmentOut_2 {
+    var fragment_out_2: FragmentOut_2;
+    var _0_u002e_sroa_u002e_0_u002e_0_: f32;
     var encoded_y_u002e_sroa_u002e_0_u002e_0_1: f32;
     var encoded_x_u002e_sroa_u002e_0_u002e_0_1: f32;
 
-    let _e9 = vec2<f32>(in2_.x, in2_.y);
-    let _e12 = textureSample(tex_0_3_, sampler_0_8_, _e9);
-    let _e17 = textureSample(tex_0_4_, sampler_0_8_, _e9);
-    let _e21 = textureSample(tex_0_6_, sampler_0_8_, _e9);
-    let _e26 = textureSample(tex_0_7_, sampler_0_8_, _e9);
-    let _e31 = uniform_struct_0_9_.f0_.x;
-    let _e35 = uniform_struct_0_9_.f0_.y;
-    let _e40 = (((_e21.x * 2f) + -1f) * _e31);
-    let _e45 = (((_e21.y * 2f) + -1f) * _e31);
-    if !((_e21.z <= 0f)) {
-        sz_u002e_sroa_u002e_0_u002e_0_ = ((_e21.z * 2f) + -1f);
+    let _e8 = vec2<f32>(in2_.x, in2_.y);
+    let _e11 = textureSample(tex_0_3_, sampler_0_8_, _e8);
+    let _e16 = textureSample(tex_0_4_, sampler_0_8_, _e8);
+    let _e20 = textureSample(tex_0_5_, sampler_0_8_, _e8);
+    let _e25 = textureSample(tex_0_6_, sampler_0_8_, _e8);
+    let _e30 = textureSample(tex_0_7_, sampler_0_8_, _e8);
+    let _e35 = uniform_struct_0_9_.f0_.x;
+    let _e39 = uniform_struct_0_9_.f0_.y;
+    let _e43 = uniform_struct_0_9_.f0_.z;
+    let _e48 = (((_e25.x * 2f) + -1f) * _e35);
+    let _e53 = (((_e25.y * 2f) + -1f) * _e35);
+    if (_e43 > 0f) {
+        let _e60 = ((1f - (_e48 * _e48)) - (_e53 * _e53));
+        _0_u002e_sroa_u002e_0_u002e_0_ = sqrt(select(0f, _e60, (_e60 > 0f)));
     } else {
-        let _e58 = ((1f - (_e40 * _e40)) - (_e45 * _e45));
-        sz_u002e_sroa_u002e_0_u002e_0_ = sqrt(select(0f, _e58, (_e58 > 0f)));
+        _0_u002e_sroa_u002e_0_u002e_0_ = ((_e25.z * 2f) + -1f);
     }
-    let _e66 = sz_u002e_sroa_u002e_0_u002e_0_;
-    let _e120 = ((normalize(vec3<f32>(_e40, _e45, _e66)).z * normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x) + ((normalize(vec3<f32>(_e40, _e45, _e66)).x * normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x) + (normalize(vec3<f32>(_e40, _e45, _e66)).y * (in6_.x * cross(vec3<f32>(normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z), vec3<f32>(normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z)).x))));
-    let _e125 = ((normalize(vec3<f32>(_e40, _e45, _e66)).z * normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y) + ((normalize(vec3<f32>(_e40, _e45, _e66)).x * normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y) + (normalize(vec3<f32>(_e40, _e45, _e66)).y * (in6_.x * cross(vec3<f32>(normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z), vec3<f32>(normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z)).y))));
-    let _e130 = ((normalize(vec3<f32>(_e40, _e45, _e66)).z * normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z) + ((normalize(vec3<f32>(_e40, _e45, _e66)).x * normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z) + (normalize(vec3<f32>(_e40, _e45, _e66)).y * (in6_.x * cross(vec3<f32>(normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z), vec3<f32>(normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z)).z))));
-    let _e146 = (1f / ((abs(normalize(vec3<f32>(_e120, _e125, _e130)).x) + abs(normalize(vec3<f32>(_e120, _e125, _e130)).y)) + abs(normalize(vec3<f32>(_e120, _e125, _e130)).z)));
-    let _e147 = (normalize(vec3<f32>(_e120, _e125, _e130)).x * _e146);
-    let _e148 = (normalize(vec3<f32>(_e120, _e125, _e130)).y * _e146);
-    if (normalize(vec3<f32>(_e120, _e125, _e130)).z < 0f) {
+    let _e73 = _0_u002e_sroa_u002e_0_u002e_0_;
+    let _e127 = ((normalize(vec3<f32>(_e48, _e53, _e73)).z * normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x) + ((normalize(vec3<f32>(_e48, _e53, _e73)).x * normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x) + (normalize(vec3<f32>(_e48, _e53, _e73)).y * (in6_.x * cross(vec3<f32>(normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z), vec3<f32>(normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z)).x))));
+    let _e132 = ((normalize(vec3<f32>(_e48, _e53, _e73)).z * normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y) + ((normalize(vec3<f32>(_e48, _e53, _e73)).x * normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y) + (normalize(vec3<f32>(_e48, _e53, _e73)).y * (in6_.x * cross(vec3<f32>(normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z), vec3<f32>(normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z)).y))));
+    let _e137 = ((normalize(vec3<f32>(_e48, _e53, _e73)).z * normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z) + ((normalize(vec3<f32>(_e48, _e53, _e73)).x * normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z) + (normalize(vec3<f32>(_e48, _e53, _e73)).y * (in6_.x * cross(vec3<f32>(normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).x, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).y, normalize(vec3<f32>(in1_1.x, in1_1.y, in1_1.z)).z), vec3<f32>(normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).x, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).y, normalize(vec3<f32>(in3_.x, in3_.y, in3_.z)).z)).z))));
+    let _e153 = (1f / ((abs(normalize(vec3<f32>(_e127, _e132, _e137)).x) + abs(normalize(vec3<f32>(_e127, _e132, _e137)).y)) + abs(normalize(vec3<f32>(_e127, _e132, _e137)).z)));
+    let _e154 = (normalize(vec3<f32>(_e127, _e132, _e137)).x * _e153);
+    let _e155 = (normalize(vec3<f32>(_e127, _e132, _e137)).y * _e153);
+    if (normalize(vec3<f32>(_e127, _e132, _e137)).z < 0f) {
     } else {
-        encoded_y_u002e_sroa_u002e_0_u002e_0_1 = _e148;
-        encoded_x_u002e_sroa_u002e_0_u002e_0_1 = _e147;
-        let _e154 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
-        let _e156 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
-        let _e158 = (in4_1 * 80u);
-        let _e163 = storage_0_2_[(_e158 | 4u)];
-        let _e169 = storage_0_2_[(_e158 | 5u)];
-        let _e175 = storage_0_2_[(_e158 | 6u)];
-        let _e181 = storage_0_2_[(_e158 | 7u)];
-        let _e186 = storage_0_2_[(_e158 | 9u)];
-        let _e192 = storage_0_2_[(_e158 | 2u)];
-        let _e198 = storage_0_2_[(_e158 | 10u)];
-        let _e203 = storage_0_2_[(_e158 + 48u)];
-        let _e208 = (((_e26.x + -1f) * _e35) + 1f);
-        fragment_out_1.o0_ = vec4<f32>((_e12.x * _e163), (_e12.y * _e169), (_e12.z * _e175), _e181);
-        fragment_out_1.o1_ = vec2<f32>(_e156, _e154);
-        fragment_out_1.o2_ = in4_1;
-        fragment_out_1.o3_ = vec2<f32>(in0_1.x, in0_1.y);
-        fragment_out_1.o4_ = vec4<f32>((_e17.y * _e186), (_e17.z * _e192), _e198, _e203);
-        fragment_out_1.o7_ = vec2<f32>(_e208, _e208);
-        let _e229 = fragment_out_1;
+        encoded_y_u002e_sroa_u002e_0_u002e_0_1 = _e155;
+        encoded_x_u002e_sroa_u002e_0_u002e_0_1 = _e154;
+        let _e161 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
+        let _e163 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
+        let _e165 = (in4_1 * 80u);
+        let _e170 = storage_0_2_[(_e165 | 4u)];
+        let _e176 = storage_0_2_[(_e165 | 5u)];
+        let _e182 = storage_0_2_[(_e165 | 6u)];
+        let _e188 = storage_0_2_[(_e165 | 7u)];
+        let _e193 = storage_0_2_[(_e165 | 9u)];
+        let _e199 = storage_0_2_[(_e165 | 2u)];
+        let _e205 = storage_0_2_[(_e165 + 48u)];
+        let _e210 = (((_e30.x + -1f) * _e39) + 1f);
+        fragment_out_2.o0_ = vec4<f32>((_e11.x * _e170), (_e11.y * _e176), (_e11.z * _e182), _e188);
+        fragment_out_2.o1_ = vec2<f32>(_e163, _e161);
+        fragment_out_2.o2_ = in4_1;
+        fragment_out_2.o3_ = vec2<f32>(_e20.x, _e20.y);
+        fragment_out_2.o4_ = vec4<f32>((_e16.y * _e193), (_e16.z * _e199), _e20.z, _e205);
+        fragment_out_2.o7_ = vec2<f32>(_e210, _e210);
+        let _e229 = fragment_out_2;
         return _e229;
     }
-    let _e233 = sign(_e147);
-    let _e242 = sign(_e148);
-    encoded_y_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e147)) * select(_e242, 1f, (_e242 == 0f)));
-    encoded_x_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e148)) * select(_e233, 1f, (_e233 == 0f)));
+    let _e233 = sign(_e154);
+    let _e242 = sign(_e155);
+    encoded_y_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e154)) * select(_e242, 1f, (_e242 == 0f)));
+    encoded_x_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e155)) * select(_e233, 1f, (_e233 == 0f)));
     let _e251 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
     let _e253 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
     let _e255 = (in4_1 * 80u);
@@ -251,21 +269,20 @@ fn fs_main_textured(@builtin(position) position_1: vec4<f32>, @location(0) in0_1
     let _e278 = storage_0_2_[(_e255 | 7u)];
     let _e283 = storage_0_2_[(_e255 | 9u)];
     let _e289 = storage_0_2_[(_e255 | 2u)];
-    let _e295 = storage_0_2_[(_e255 | 10u)];
-    let _e300 = storage_0_2_[(_e255 + 48u)];
-    let _e305 = (((_e26.x + -1f) * _e35) + 1f);
-    fragment_out_1.o0_ = vec4<f32>((_e12.x * _e260), (_e12.y * _e266), (_e12.z * _e272), _e278);
-    fragment_out_1.o1_ = vec2<f32>(_e253, _e251);
-    fragment_out_1.o2_ = in4_1;
-    fragment_out_1.o3_ = vec2<f32>(in0_1.x, in0_1.y);
-    fragment_out_1.o4_ = vec4<f32>((_e17.y * _e283), (_e17.z * _e289), _e295, _e300);
-    fragment_out_1.o7_ = vec2<f32>(_e305, _e305);
-    let _e326 = fragment_out_1;
-    return _e326;
+    let _e295 = storage_0_2_[(_e255 + 48u)];
+    let _e300 = (((_e30.x + -1f) * _e39) + 1f);
+    fragment_out_2.o0_ = vec4<f32>((_e11.x * _e260), (_e11.y * _e266), (_e11.z * _e272), _e278);
+    fragment_out_2.o1_ = vec2<f32>(_e253, _e251);
+    fragment_out_2.o2_ = in4_1;
+    fragment_out_2.o3_ = vec2<f32>(_e20.x, _e20.y);
+    fragment_out_2.o4_ = vec4<f32>((_e16.y * _e283), (_e16.z * _e289), _e20.z, _e295);
+    fragment_out_2.o7_ = vec2<f32>(_e300, _e300);
+    let _e319 = fragment_out_2;
+    return _e319;
 }
 
 @vertex
-fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec3<f32>, @location(1) in1_2: vec3<f32>, @location(2) in2_1: vec2<f32>, @location(3) in3_1: vec3<f32>, @location(6) in6_1: vec2<f32>) -> VertexOut {
+fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_1: vec3<f32>, @location(1) in1_2: vec3<f32>, @location(2) in2_1: vec2<f32>, @location(3) in3_1: vec3<f32>, @location(6) in6_1: vec2<f32>) -> VertexOut {
     var vertex_out: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_: f32;
 
@@ -293,7 +310,7 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec
     let _e94 = storage_0_1_[_e91];
     let _e99 = (_e7 + 14u);
     let _e102 = storage_0_1_[_e99];
-    vertex_out.o0_ = vec3<f32>(((((in0_2.x * bitcast<f32>(_e13)) + (in0_2.y * bitcast<f32>(_e20))) + (in0_2.z * bitcast<f32>(_e28))) + bitcast<f32>(_e36)), ((((in0_2.x * bitcast<f32>(_e46)) + (in0_2.y * bitcast<f32>(_e53))) + (in0_2.z * bitcast<f32>(_e61))) + bitcast<f32>(_e69)), ((((in0_2.x * bitcast<f32>(_e79)) + (in0_2.y * bitcast<f32>(_e86))) + (in0_2.z * bitcast<f32>(_e94))) + bitcast<f32>(_e102)));
+    vertex_out.o0_ = vec3<f32>(((((in0_1.x * bitcast<f32>(_e13)) + (in0_1.y * bitcast<f32>(_e20))) + (in0_1.z * bitcast<f32>(_e28))) + bitcast<f32>(_e36)), ((((in0_1.x * bitcast<f32>(_e46)) + (in0_1.y * bitcast<f32>(_e53))) + (in0_1.z * bitcast<f32>(_e61))) + bitcast<f32>(_e69)), ((((in0_1.x * bitcast<f32>(_e79)) + (in0_1.y * bitcast<f32>(_e86))) + (in0_1.z * bitcast<f32>(_e94))) + bitcast<f32>(_e102)));
     let _e115 = storage_0_1_[(_e7 + 16u)];
     let _e122 = storage_0_1_[(_e7 + 20u)];
     let _e130 = storage_0_1_[(_e7 + 24u)];
@@ -346,22 +363,22 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec
         let _e426 = storage_0_1_[(_e7 + 38u)];
         let _e434 = storage_0_1_[(_e7 + 42u)];
         let _e442 = storage_0_1_[(_e7 + 46u)];
-        vertex_out.o5_ = vec4<f32>(((((in0_2.x * bitcast<f32>(_e353)) + (in0_2.y * bitcast<f32>(_e360))) + (in0_2.z * bitcast<f32>(_e368))) + bitcast<f32>(_e376)), ((((in0_2.x * bitcast<f32>(_e386)) + (in0_2.y * bitcast<f32>(_e393))) + (in0_2.z * bitcast<f32>(_e401))) + bitcast<f32>(_e409)), ((((in0_2.x * bitcast<f32>(_e419)) + (in0_2.y * bitcast<f32>(_e426))) + (in0_2.z * bitcast<f32>(_e434))) + bitcast<f32>(_e442)), _e345);
+        vertex_out.o5_ = vec4<f32>(((((in0_1.x * bitcast<f32>(_e353)) + (in0_1.y * bitcast<f32>(_e360))) + (in0_1.z * bitcast<f32>(_e368))) + bitcast<f32>(_e376)), ((((in0_1.x * bitcast<f32>(_e386)) + (in0_1.y * bitcast<f32>(_e393))) + (in0_1.z * bitcast<f32>(_e401))) + bitcast<f32>(_e409)), ((((in0_1.x * bitcast<f32>(_e419)) + (in0_1.y * bitcast<f32>(_e426))) + (in0_1.z * bitcast<f32>(_e434))) + bitcast<f32>(_e442)), _e345);
         let _e453 = storage_0_1_[_e7];
         let _e458 = storage_0_1_[_e17];
         let _e464 = storage_0_1_[_e25];
         let _e470 = storage_0_1_[_e33];
-        let _e472 = ((((in0_2.x * bitcast<f32>(_e453)) + (in0_2.y * bitcast<f32>(_e458))) + (in0_2.z * bitcast<f32>(_e464))) + bitcast<f32>(_e470));
+        let _e472 = ((((in0_1.x * bitcast<f32>(_e453)) + (in0_1.y * bitcast<f32>(_e458))) + (in0_1.z * bitcast<f32>(_e464))) + bitcast<f32>(_e470));
         let _e478 = storage_0_1_[_e43];
         let _e483 = storage_0_1_[_e50];
         let _e489 = storage_0_1_[_e58];
         let _e495 = storage_0_1_[_e66];
-        let _e497 = ((((in0_2.x * bitcast<f32>(_e478)) + (in0_2.y * bitcast<f32>(_e483))) + (in0_2.z * bitcast<f32>(_e489))) + bitcast<f32>(_e495));
+        let _e497 = ((((in0_1.x * bitcast<f32>(_e478)) + (in0_1.y * bitcast<f32>(_e483))) + (in0_1.z * bitcast<f32>(_e489))) + bitcast<f32>(_e495));
         let _e503 = storage_0_1_[_e76];
         let _e508 = storage_0_1_[_e83];
         let _e514 = storage_0_1_[_e91];
         let _e520 = storage_0_1_[_e99];
-        let _e522 = ((((in0_2.x * bitcast<f32>(_e503)) + (in0_2.y * bitcast<f32>(_e508))) + (in0_2.z * bitcast<f32>(_e514))) + bitcast<f32>(_e520));
+        let _e522 = ((((in0_1.x * bitcast<f32>(_e503)) + (in0_1.y * bitcast<f32>(_e508))) + (in0_1.z * bitcast<f32>(_e514))) + bitcast<f32>(_e520));
         let _e526 = uniform_struct_0_0_.f0_.x;
         let _e531 = uniform_struct_0_0_.f1_.x;
         let _e537 = uniform_struct_0_0_.f2_.x;
@@ -386,7 +403,7 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec
     let _e630 = storage_0_1_[(_e7 + 39u)];
     let _e638 = storage_0_1_[(_e7 + 43u)];
     let _e646 = storage_0_1_[(_e7 + 47u)];
-    previous_w_u002e_sroa_u002e_0_u002e_0_ = ((((in0_2.x * bitcast<f32>(_e623)) + (in0_2.y * bitcast<f32>(_e630))) + (in0_2.z * bitcast<f32>(_e638))) + bitcast<f32>(_e646));
+    previous_w_u002e_sroa_u002e_0_u002e_0_ = ((((in0_1.x * bitcast<f32>(_e623)) + (in0_1.y * bitcast<f32>(_e630))) + (in0_1.z * bitcast<f32>(_e638))) + bitcast<f32>(_e646));
     let _e651 = previous_w_u002e_sroa_u002e_0_u002e_0_;
     let _e659 = storage_0_1_[(_e7 + 32u)];
     let _e666 = storage_0_1_[(_e7 + 36u)];
@@ -400,22 +417,22 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec
     let _e732 = storage_0_1_[(_e7 + 38u)];
     let _e740 = storage_0_1_[(_e7 + 42u)];
     let _e748 = storage_0_1_[(_e7 + 46u)];
-    vertex_out.o5_ = vec4<f32>(((((in0_2.x * bitcast<f32>(_e659)) + (in0_2.y * bitcast<f32>(_e666))) + (in0_2.z * bitcast<f32>(_e674))) + bitcast<f32>(_e682)), ((((in0_2.x * bitcast<f32>(_e692)) + (in0_2.y * bitcast<f32>(_e699))) + (in0_2.z * bitcast<f32>(_e707))) + bitcast<f32>(_e715)), ((((in0_2.x * bitcast<f32>(_e725)) + (in0_2.y * bitcast<f32>(_e732))) + (in0_2.z * bitcast<f32>(_e740))) + bitcast<f32>(_e748)), _e651);
+    vertex_out.o5_ = vec4<f32>(((((in0_1.x * bitcast<f32>(_e659)) + (in0_1.y * bitcast<f32>(_e666))) + (in0_1.z * bitcast<f32>(_e674))) + bitcast<f32>(_e682)), ((((in0_1.x * bitcast<f32>(_e692)) + (in0_1.y * bitcast<f32>(_e699))) + (in0_1.z * bitcast<f32>(_e707))) + bitcast<f32>(_e715)), ((((in0_1.x * bitcast<f32>(_e725)) + (in0_1.y * bitcast<f32>(_e732))) + (in0_1.z * bitcast<f32>(_e740))) + bitcast<f32>(_e748)), _e651);
     let _e759 = storage_0_1_[_e7];
     let _e764 = storage_0_1_[_e17];
     let _e770 = storage_0_1_[_e25];
     let _e776 = storage_0_1_[_e33];
-    let _e778 = ((((in0_2.x * bitcast<f32>(_e759)) + (in0_2.y * bitcast<f32>(_e764))) + (in0_2.z * bitcast<f32>(_e770))) + bitcast<f32>(_e776));
+    let _e778 = ((((in0_1.x * bitcast<f32>(_e759)) + (in0_1.y * bitcast<f32>(_e764))) + (in0_1.z * bitcast<f32>(_e770))) + bitcast<f32>(_e776));
     let _e784 = storage_0_1_[_e43];
     let _e789 = storage_0_1_[_e50];
     let _e795 = storage_0_1_[_e58];
     let _e801 = storage_0_1_[_e66];
-    let _e803 = ((((in0_2.x * bitcast<f32>(_e784)) + (in0_2.y * bitcast<f32>(_e789))) + (in0_2.z * bitcast<f32>(_e795))) + bitcast<f32>(_e801));
+    let _e803 = ((((in0_1.x * bitcast<f32>(_e784)) + (in0_1.y * bitcast<f32>(_e789))) + (in0_1.z * bitcast<f32>(_e795))) + bitcast<f32>(_e801));
     let _e809 = storage_0_1_[_e76];
     let _e814 = storage_0_1_[_e83];
     let _e820 = storage_0_1_[_e91];
     let _e826 = storage_0_1_[_e99];
-    let _e828 = ((((in0_2.x * bitcast<f32>(_e809)) + (in0_2.y * bitcast<f32>(_e814))) + (in0_2.z * bitcast<f32>(_e820))) + bitcast<f32>(_e826));
+    let _e828 = ((((in0_1.x * bitcast<f32>(_e809)) + (in0_1.y * bitcast<f32>(_e814))) + (in0_1.z * bitcast<f32>(_e820))) + bitcast<f32>(_e826));
     let _e832 = uniform_struct_0_0_.f0_.x;
     let _e837 = uniform_struct_0_0_.f1_.x;
     let _e843 = uniform_struct_0_0_.f2_.x;
@@ -438,7 +455,7 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_2: vec
 }
 
 @vertex
-fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0) in0_3: vec3<f32>, @location(1) in1_3: vec3<f32>, @location(2) in2_2: vec2<f32>, @location(3) in3_2: vec3<f32>, @location(6) in6_2: vec2<f32>) -> VertexOut {
+fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0) in0_2: vec3<f32>, @location(1) in1_3: vec3<f32>, @location(2) in2_2: vec2<f32>, @location(3) in3_2: vec3<f32>, @location(6) in6_2: vec2<f32>) -> VertexOut {
     var vertex_out_1: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_1: f32;
 
@@ -467,7 +484,7 @@ fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0)
     let _e97 = storage_0_1_[_e94];
     let _e102 = (_e10 + 14u);
     let _e105 = storage_0_1_[_e102];
-    vertex_out_1.o0_ = vec3<f32>(((((in0_3.x * bitcast<f32>(_e16)) + (in0_3.y * bitcast<f32>(_e23))) + (in0_3.z * bitcast<f32>(_e31))) + bitcast<f32>(_e39)), ((((in0_3.x * bitcast<f32>(_e49)) + (in0_3.y * bitcast<f32>(_e56))) + (in0_3.z * bitcast<f32>(_e64))) + bitcast<f32>(_e72)), ((((in0_3.x * bitcast<f32>(_e82)) + (in0_3.y * bitcast<f32>(_e89))) + (in0_3.z * bitcast<f32>(_e97))) + bitcast<f32>(_e105)));
+    vertex_out_1.o0_ = vec3<f32>(((((in0_2.x * bitcast<f32>(_e16)) + (in0_2.y * bitcast<f32>(_e23))) + (in0_2.z * bitcast<f32>(_e31))) + bitcast<f32>(_e39)), ((((in0_2.x * bitcast<f32>(_e49)) + (in0_2.y * bitcast<f32>(_e56))) + (in0_2.z * bitcast<f32>(_e64))) + bitcast<f32>(_e72)), ((((in0_2.x * bitcast<f32>(_e82)) + (in0_2.y * bitcast<f32>(_e89))) + (in0_2.z * bitcast<f32>(_e97))) + bitcast<f32>(_e105)));
     let _e118 = storage_0_1_[(_e10 + 16u)];
     let _e125 = storage_0_1_[(_e10 + 20u)];
     let _e133 = storage_0_1_[(_e10 + 24u)];
@@ -520,22 +537,22 @@ fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0)
         let _e429 = storage_0_1_[(_e10 + 38u)];
         let _e437 = storage_0_1_[(_e10 + 42u)];
         let _e445 = storage_0_1_[(_e10 + 46u)];
-        vertex_out_1.o5_ = vec4<f32>(((((in0_3.x * bitcast<f32>(_e356)) + (in0_3.y * bitcast<f32>(_e363))) + (in0_3.z * bitcast<f32>(_e371))) + bitcast<f32>(_e379)), ((((in0_3.x * bitcast<f32>(_e389)) + (in0_3.y * bitcast<f32>(_e396))) + (in0_3.z * bitcast<f32>(_e404))) + bitcast<f32>(_e412)), ((((in0_3.x * bitcast<f32>(_e422)) + (in0_3.y * bitcast<f32>(_e429))) + (in0_3.z * bitcast<f32>(_e437))) + bitcast<f32>(_e445)), _e348);
+        vertex_out_1.o5_ = vec4<f32>(((((in0_2.x * bitcast<f32>(_e356)) + (in0_2.y * bitcast<f32>(_e363))) + (in0_2.z * bitcast<f32>(_e371))) + bitcast<f32>(_e379)), ((((in0_2.x * bitcast<f32>(_e389)) + (in0_2.y * bitcast<f32>(_e396))) + (in0_2.z * bitcast<f32>(_e404))) + bitcast<f32>(_e412)), ((((in0_2.x * bitcast<f32>(_e422)) + (in0_2.y * bitcast<f32>(_e429))) + (in0_2.z * bitcast<f32>(_e437))) + bitcast<f32>(_e445)), _e348);
         let _e456 = storage_0_1_[_e10];
         let _e461 = storage_0_1_[_e20];
         let _e467 = storage_0_1_[_e28];
         let _e473 = storage_0_1_[_e36];
-        let _e475 = ((((in0_3.x * bitcast<f32>(_e456)) + (in0_3.y * bitcast<f32>(_e461))) + (in0_3.z * bitcast<f32>(_e467))) + bitcast<f32>(_e473));
+        let _e475 = ((((in0_2.x * bitcast<f32>(_e456)) + (in0_2.y * bitcast<f32>(_e461))) + (in0_2.z * bitcast<f32>(_e467))) + bitcast<f32>(_e473));
         let _e481 = storage_0_1_[_e46];
         let _e486 = storage_0_1_[_e53];
         let _e492 = storage_0_1_[_e61];
         let _e498 = storage_0_1_[_e69];
-        let _e500 = ((((in0_3.x * bitcast<f32>(_e481)) + (in0_3.y * bitcast<f32>(_e486))) + (in0_3.z * bitcast<f32>(_e492))) + bitcast<f32>(_e498));
+        let _e500 = ((((in0_2.x * bitcast<f32>(_e481)) + (in0_2.y * bitcast<f32>(_e486))) + (in0_2.z * bitcast<f32>(_e492))) + bitcast<f32>(_e498));
         let _e506 = storage_0_1_[_e79];
         let _e511 = storage_0_1_[_e86];
         let _e517 = storage_0_1_[_e94];
         let _e523 = storage_0_1_[_e102];
-        let _e525 = ((((in0_3.x * bitcast<f32>(_e506)) + (in0_3.y * bitcast<f32>(_e511))) + (in0_3.z * bitcast<f32>(_e517))) + bitcast<f32>(_e523));
+        let _e525 = ((((in0_2.x * bitcast<f32>(_e506)) + (in0_2.y * bitcast<f32>(_e511))) + (in0_2.z * bitcast<f32>(_e517))) + bitcast<f32>(_e523));
         let _e529 = uniform_struct_0_0_.f0_.x;
         let _e534 = uniform_struct_0_0_.f1_.x;
         let _e540 = uniform_struct_0_0_.f2_.x;
@@ -560,7 +577,7 @@ fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0)
     let _e633 = storage_0_1_[(_e10 + 39u)];
     let _e641 = storage_0_1_[(_e10 + 43u)];
     let _e649 = storage_0_1_[(_e10 + 47u)];
-    previous_w_u002e_sroa_u002e_0_u002e_0_1 = ((((in0_3.x * bitcast<f32>(_e626)) + (in0_3.y * bitcast<f32>(_e633))) + (in0_3.z * bitcast<f32>(_e641))) + bitcast<f32>(_e649));
+    previous_w_u002e_sroa_u002e_0_u002e_0_1 = ((((in0_2.x * bitcast<f32>(_e626)) + (in0_2.y * bitcast<f32>(_e633))) + (in0_2.z * bitcast<f32>(_e641))) + bitcast<f32>(_e649));
     let _e654 = previous_w_u002e_sroa_u002e_0_u002e_0_1;
     let _e662 = storage_0_1_[(_e10 + 32u)];
     let _e669 = storage_0_1_[(_e10 + 36u)];
@@ -574,22 +591,22 @@ fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0)
     let _e735 = storage_0_1_[(_e10 + 38u)];
     let _e743 = storage_0_1_[(_e10 + 42u)];
     let _e751 = storage_0_1_[(_e10 + 46u)];
-    vertex_out_1.o5_ = vec4<f32>(((((in0_3.x * bitcast<f32>(_e662)) + (in0_3.y * bitcast<f32>(_e669))) + (in0_3.z * bitcast<f32>(_e677))) + bitcast<f32>(_e685)), ((((in0_3.x * bitcast<f32>(_e695)) + (in0_3.y * bitcast<f32>(_e702))) + (in0_3.z * bitcast<f32>(_e710))) + bitcast<f32>(_e718)), ((((in0_3.x * bitcast<f32>(_e728)) + (in0_3.y * bitcast<f32>(_e735))) + (in0_3.z * bitcast<f32>(_e743))) + bitcast<f32>(_e751)), _e654);
+    vertex_out_1.o5_ = vec4<f32>(((((in0_2.x * bitcast<f32>(_e662)) + (in0_2.y * bitcast<f32>(_e669))) + (in0_2.z * bitcast<f32>(_e677))) + bitcast<f32>(_e685)), ((((in0_2.x * bitcast<f32>(_e695)) + (in0_2.y * bitcast<f32>(_e702))) + (in0_2.z * bitcast<f32>(_e710))) + bitcast<f32>(_e718)), ((((in0_2.x * bitcast<f32>(_e728)) + (in0_2.y * bitcast<f32>(_e735))) + (in0_2.z * bitcast<f32>(_e743))) + bitcast<f32>(_e751)), _e654);
     let _e762 = storage_0_1_[_e10];
     let _e767 = storage_0_1_[_e20];
     let _e773 = storage_0_1_[_e28];
     let _e779 = storage_0_1_[_e36];
-    let _e781 = ((((in0_3.x * bitcast<f32>(_e762)) + (in0_3.y * bitcast<f32>(_e767))) + (in0_3.z * bitcast<f32>(_e773))) + bitcast<f32>(_e779));
+    let _e781 = ((((in0_2.x * bitcast<f32>(_e762)) + (in0_2.y * bitcast<f32>(_e767))) + (in0_2.z * bitcast<f32>(_e773))) + bitcast<f32>(_e779));
     let _e787 = storage_0_1_[_e46];
     let _e792 = storage_0_1_[_e53];
     let _e798 = storage_0_1_[_e61];
     let _e804 = storage_0_1_[_e69];
-    let _e806 = ((((in0_3.x * bitcast<f32>(_e787)) + (in0_3.y * bitcast<f32>(_e792))) + (in0_3.z * bitcast<f32>(_e798))) + bitcast<f32>(_e804));
+    let _e806 = ((((in0_2.x * bitcast<f32>(_e787)) + (in0_2.y * bitcast<f32>(_e792))) + (in0_2.z * bitcast<f32>(_e798))) + bitcast<f32>(_e804));
     let _e812 = storage_0_1_[_e79];
     let _e817 = storage_0_1_[_e86];
     let _e823 = storage_0_1_[_e94];
     let _e829 = storage_0_1_[_e102];
-    let _e831 = ((((in0_3.x * bitcast<f32>(_e812)) + (in0_3.y * bitcast<f32>(_e817))) + (in0_3.z * bitcast<f32>(_e823))) + bitcast<f32>(_e829));
+    let _e831 = ((((in0_2.x * bitcast<f32>(_e812)) + (in0_2.y * bitcast<f32>(_e817))) + (in0_2.z * bitcast<f32>(_e823))) + bitcast<f32>(_e829));
     let _e835 = uniform_struct_0_0_.f0_.x;
     let _e840 = uniform_struct_0_0_.f1_.x;
     let _e846 = uniform_struct_0_0_.f2_.x;

@@ -900,6 +900,50 @@ impl Renderer3D {
         self.render_shadows_batch(device, encoder, mesh, instance_count, customs);
     }
 
+    /// Render shared, legacy custom and textured static meshes into the same
+    /// shadow maps. Textured ranges use the existing opaque depth-only
+    /// pipeline; texture alpha is not sampled. Includes atlas and cube faces.
+    ///
+    /// When atlas caching is enabled the caller's caster stamp must also
+    /// change when textured casters or their transforms change.
+    ///
+    /// # Panics
+    /// Panics if a textured instance range overflows `u32`.
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(complexity, error_handling) reason: "an instance range that does not fit in u32 is a caller bug"
+    // qual:allow(srp, max_parameters=6) reason: "the shared mesh, the custom casters and the textured casters share one shadow pass"
+    pub fn render_shadows_with_textured(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[TexturedGbufferDraw<'_>],
+    ) {
+        if textured.is_empty() {
+            self.render_shadows_with_custom(device, encoder, mesh, instance_count, customs);
+            return;
+        }
+        let mut draws = customs.to_vec();
+        for draw in textured {
+            let end = draw
+                .instance_offset
+                .checked_add(draw.instance_count)
+                .expect("textured shadow instance range overflow");
+            draws.extend(
+                (draw.instance_offset..end).map(|instance_slot| CustomGbufferDraw {
+                    mesh: draw.mesh,
+                    instance_slot,
+                    draw: SkinnedDraw::Cpu,
+                    shadow: SkinnedDraw::Cpu,
+                    morph: None,
+                }),
+            );
+        }
+        self.render_shadows_batch(device, encoder, mesh, instance_count, &draws);
+    }
+
     /// Layer/cube loop of the depth pre-pass over the staged range.
     ///
     /// Shadows never reuse the camera-compacted batch: the pre-pass must
@@ -1754,6 +1798,231 @@ mod tests {
     use super::*;
     use crate::render_backend::tests::yawed_eye;
     use ornis_assets::scene::ShadowCast;
+
+    #[test]
+    // qual:allow(complexity, max_function_lines=243) reason: "one mixed frame checks atlas and cube shadows for the textured caster"
+    fn textured_static_caster_shadows_mixed_frame() {
+        let Some((device, queue)) = try_device() else {
+            return;
+        };
+        const W: u32 = 160;
+        const H: u32 = 90;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: W,
+            height: H,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let mut renderer = Renderer3D::new(&device, &config, 1);
+        renderer.ensure_textured_gbuffer(&device, &queue);
+        let mesh = crate::mesh::create_sphere(&device, 1.0, 24, 16);
+        let mut material = ornis_core::material::OpenPBRMaterial::dielectric();
+        material.base.color_rgb([0.8; 3]);
+        material.specular.roughness(0.5);
+        renderer.upload_materials(&device, &queue, &[material]);
+        let place = |translation: [f32; 3], scale: f32| {
+            let model = glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::splat(scale),
+                glam::Quat::IDENTITY,
+                glam::Vec3::from_array(translation),
+            );
+            InstanceData {
+                model_matrix: model,
+                normal_matrix: model.inverse().transpose(),
+                material_index: MaterialIdx::from_raw(0),
+            }
+        };
+        renderer.upload_instances(
+            &device,
+            &queue,
+            &[
+                place([0.0, 0.0, 0.0], 2.0),
+                place([-5.0, 0.0, 0.0], 0.8),
+                place([1.5, 2.9, 1.05], 0.9),
+            ],
+        );
+        let eye = glam::Vec3::new(0.0, 3.0, 10.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, glam::Vec3::Y, glam::Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(
+            55.0f32.to_radians(),
+            W as f32 / H as f32,
+            0.1,
+            100.0,
+        );
+        renderer.set_camera(&queue, &(proj * view).to_cols_array_2d(), eye.to_array());
+        let textures = crate::textures::MaterialTextureSet::default();
+        let cache = crate::textures::TextureCache::new();
+        let textured = [TexturedGbufferDraw {
+            mesh: &mesh,
+            instance_offset: 2,
+            instance_count: 1,
+            textures: &textures,
+            cache: &cache,
+        }];
+        let customs = [CustomGbufferDraw {
+            mesh: &mesh,
+            instance_slot: 1,
+            draw: SkinnedDraw::Cpu,
+            shadow: SkinnedDraw::Cpu,
+            morph: None,
+        }];
+        let (target, target_view) = offscreen_target(&device, W, H);
+        let mut plan = crate::frame_exec::RenderFrame3D::new_textured(
+            format,
+            (W, H),
+            crate::flags::Bloom::Off,
+        );
+        let render = |plan: &mut crate::frame_exec::RenderFrame3D, shadow| {
+            renderer.set_lights(
+                &queue,
+                [0.05, 0.05, 0.08],
+                &[dir_probe([0.42, 0.84, 0.3], shadow)],
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            plan.render_textured(
+                crate::render_backend::RenderContext {
+                    device: &device,
+                    queue: &queue,
+                    encoder: &mut encoder,
+                    target: &target_view,
+                },
+                &renderer,
+                &mesh,
+                1,
+                &customs,
+                &textured,
+            )
+            .expect("textured frame");
+            queue.submit([encoder.finish()]);
+            readback_rgba8(&device, &queue, &target, W, H)
+        };
+        let on = render(&mut plan, ShadowCast::Enabled);
+        // The separate legacy custom caster survives the textured draw in
+        // the same depth map.
+        let depths = renderer.read_shadow_layer_for_tests(&device, &queue, 0);
+        let vp = dir_shadow_vp(glam::Vec3::new(0.42, 0.84, 0.3).normalize());
+        let texel = shadow_texel(vp, [-5.0, 0.0, 0.0]);
+        let index = texel[1] as usize * SHADOW_SIZE as usize + texel[0] as usize;
+        assert!(depths[index] < 1.0, "legacy custom caster disappeared");
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render_shadows_with_custom(&device, &mut encoder, &mesh, 1, &customs);
+        queue.submit([encoder.finish()]);
+        let legacy_depths = renderer.read_shadow_layer_for_tests(&device, &queue, 0);
+        let added = depths
+            .iter()
+            .zip(&legacy_depths)
+            .filter(|(mixed, legacy)| **mixed + 0.0001 < **legacy)
+            .count();
+        assert!(
+            added > 100,
+            "textured caster wrote no extra shadow depth: {added}"
+        );
+        assert!(
+            (depths[index] - legacy_depths[index]).abs() < 1e-6,
+            "textured draw erased legacy custom depth"
+        );
+        let ao = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow test material AO"),
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let ao_view = ao.create_view(&Default::default());
+        let g = GbufferTargets {
+            albedo: &renderer.gbuffer.albedo_view,
+            normal: &renderer.gbuffer.normal_view,
+            material_id: &renderer.gbuffer.material_id_view,
+            world_position: &renderer.gbuffer.world_position_view,
+            material_params: &renderer.gbuffer.material_params_view,
+            depth: &renderer.gbuffer.depth_view,
+            motion: None,
+            previous_depth: None,
+        };
+        // Keep geometry and light identical while switching only the textured
+        // caster in the shadow pass, so receiver darkening cannot be confused
+        // with receiver self-shadowing.
+        let shade = |include_textured: bool| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render_gbuffer_mixed(
+                &device,
+                &mut encoder,
+                &g,
+                &ao_view,
+                &mesh,
+                1,
+                &customs,
+                &textured,
+            );
+            renderer.render_shadows_with_textured(
+                &device,
+                &mut encoder,
+                &mesh,
+                1,
+                &customs,
+                if include_textured { &textured } else { &[] },
+            );
+            renderer.render_lighting_textured(
+                &device,
+                &mut encoder,
+                &g,
+                &renderer.pbr_texture_view,
+                Some(&ao_view),
+            );
+            renderer.render_composite(
+                &device,
+                &queue,
+                &mut encoder,
+                CompositeInputs {
+                    target: &target_view,
+                    hdr: &renderer.pbr_texture_view,
+                    hdr_fwd: &renderer.pbr_texture_view,
+                    bloom: &renderer.pbr_texture_view,
+                    bloom_intensity: 0.0,
+                    mode: 0,
+                },
+                0.0,
+            );
+            queue.submit([encoder.finish()]);
+            readback_rgba8(&device, &queue, &target, W, H)
+        };
+        let with_caster = shade(true);
+        let without_caster = shade(false);
+        let caused_by_textured = with_caster
+            .chunks_exact(4)
+            .zip(without_caster.chunks_exact(4))
+            .filter(|(a, b)| (0..3).map(|i| b[i] as i32 - a[i] as i32).sum::<i32>() > 9)
+            .count();
+        assert!(
+            caused_by_textured > 20,
+            "textured caster did not darken receiver: {caused_by_textured}"
+        );
+        let off = render(&mut plan, ShadowCast::Disabled);
+        let darker = on
+            .chunks_exact(4)
+            .zip(off.chunks_exact(4))
+            .filter(|(a, b)| (0..3).map(|i| b[i] as i32 - a[i] as i32).sum::<i32>() > 9)
+            .count();
+        assert!(
+            darker > 20,
+            "textured caster should visibly shadow receiver: {darker} pixels"
+        );
+    }
+
     #[test]
     fn dir_shadow_vp_centers_origin_with_light_depth_order() {
         // Light above: to-light = +Y, eye at +Y·30 looking at origin.
