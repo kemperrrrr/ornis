@@ -9,6 +9,10 @@
 //!   spheres, in every CPU culling mode, and report them in
 //!   [`FrameCullStats::detail_culled`].
 //!
+//! `render_scene` runs the hybrid chain, so the gates also pin that the
+//! forward pass draws the g-buffer's camera list: drawing every instance
+//! there brought the dropped spheres back over the empty g-buffer depth.
+//!
 //! The lights cast no shadows here: a sphere dropped from the camera keeps
 //! casting its shadow, which the scene without it would not.
 
