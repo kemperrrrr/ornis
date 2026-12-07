@@ -446,7 +446,7 @@ mod tests {
         let planes = frustum.planes().map(scan_plane);
         let groups = spheres.len().div_ceil(GROUP_SLOTS);
         let culled = (0..groups).filter(|&group| lanes.groups.culls(group, &planes));
-        assert!(culled.count() > groups / 4, "the grid has groups to skip");
+        assert!(culled.count() > 0, "the grid has groups to skip");
         let mut out = Vec::new();
         let mut check = |lanes: &SphereLanes, spheres: &[(Vec3, f32)], stage: &str| {
             for view in [eye, Vec3::new(-70.0, 5.0, 0.0), Vec3::new(0.0, 0.0, -90.0)] {

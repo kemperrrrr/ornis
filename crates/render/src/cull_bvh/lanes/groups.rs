@@ -123,8 +123,8 @@ impl GroupBox {
     /// A NaN anywhere (the infinite box, an overflowing center) keeps the
     /// group.
     fn outside(self, plane: Vec4) -> bool {
-        let center = (self.min + self.max) * 0.5;
-        let extent = (self.max - self.min) * 0.5;
+        let center = self.min.midpoint(self.max);
+        let extent = self.max - center;
         let normal = plane.truncate();
         let reach = normal.abs().dot(extent);
         let magnitude = normal.abs().dot(center.abs() + extent) + plane.w.abs();
