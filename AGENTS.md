@@ -21,13 +21,22 @@
   `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
   -- -D warnings`, тесты тронутых крейтов с теми же фичами, что
   CI-шарды (`--features gpu` для физики — шейдерные гейты живут только
-  там), `rustqual --compare baseline.json --fail-on-regression --no-fail`
-  и `cargo outdated --workspace --exit-code 1` (hard gate: зависимости
+  там), `cargo xtask quality --only rustqual` и
+  `cargo outdated --workspace --exit-code 1` (hard gate: зависимости
   обязаны быть latest — иначе `cargo update`). Цена ~5–15 минут против
   нескольких итераций «пуш → красный → чини». Тяжёлые крейты
   (wasm/physics) проверять через CI, но компилируемость их таргетов
   (`--all-targets`, wasm32) обязательна до пуша.
-- Complexity-гейт: `rustqual` против `baseline.json` (ratchet: `rustqual --compare baseline.json --fail-on-regression --no-fail`). Рост сложности — осознанно: обновить baseline точечно (`rustqual --save-baseline baseline.json`), с проверкой `rustqual` Score не регрессирует.
+
+## rustqual
+
+- Инструмент — форк в `third_party/rustqual/` (описание правил —
+  `third_party/rustqual/book/`), пороги и категории для ornis —
+  `rustqual.toml`, ratchet-база — `baseline.json`.
+- Перед пушем: `cargo xtask quality --only rustqual`. Если бинаря
+  ещё нет: `cargo build --manifest-path third_party/rustqual/Cargo.toml`.
+- `baseline.json` не ослаблять: новые находки чинить в коде, а не
+  повышением baseline.
 
 ## Границы изменений
 
