@@ -709,15 +709,15 @@ fn native_textured_submit_uses_split_view_and_falls_back_when_stale() {
             .unwrap()
             .last_error(),
         None,
-        "a stale tangent view is omitted and the frame still runs"
+        "a stale tangent view draws the source mesh and keeps the frame"
     );
-    let fallback =
-        crate::extraction::extract_textured_with_changes(engine.world().store().unwrap()).0;
-    assert!(
-        fallback
-            .custom_meshes
-            .iter()
-            .all(|entry| entry.entity != entity),
-        "the stale split is not drawn"
-    );
+    let (fallback, _, stats) =
+        crate::extraction::extract_textured_with_changes(engine.world().store().unwrap());
+    let entry = fallback
+        .custom_meshes
+        .iter()
+        .find(|entry| entry.entity == entity)
+        .expect("source mesh stays in the frame");
+    assert_eq!(entry.vertices.len(), 4);
+    assert_eq!(stats.textured_fallbacks, 1);
 }

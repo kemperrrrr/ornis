@@ -343,17 +343,27 @@ pub fn extract_render_data(store: &SmartStore) -> FrameUpload {
 /// enable is exhaustive by construction (writes from before it are not
 /// logged). Call this at most once per frame — the feed drains on read.
 pub fn extract_render_data_with_changes(store: &SmartStore) -> (FrameUpload, ComponentChanges) {
-    extract_with_changes(store, false)
+    let (upload, changes, _) = extract_with_changes(store, false);
+    (upload, changes)
 }
 
 /// Extracts imported attributes for textured static meshes in the native host.
-pub(crate) fn extract_textured_with_changes(store: &SmartStore) -> (FrameUpload, ComponentChanges) {
+///
+/// The stats count meshes whose tangent view was stale, failed, or could not
+/// be remapped. Those meshes are still in the upload, drawn from the source
+/// geometry.
+pub(crate) fn extract_textured_with_changes(
+    store: &SmartStore,
+) -> (FrameUpload, ComponentChanges, ExtractionStats) {
     extract_with_changes(store, true)
 }
 
 // qual:allow(iosp) reason: "one frame drains every lane into a single change feed; splitting the fold would take each log twice"
-fn extract_with_changes(store: &SmartStore, textured: bool) -> (FrameUpload, ComponentChanges) {
-    let upload = extract_with_stats(store, textured).0;
+fn extract_with_changes(
+    store: &SmartStore,
+    textured: bool,
+) -> (FrameUpload, ComponentChanges, ExtractionStats) {
+    let (upload, stats) = extract_with_stats(store, textured);
     let mut changes = ComponentChanges {
         ids: Vec::new(),
         exhaustive: false,
@@ -371,7 +381,27 @@ fn extract_with_changes(store: &SmartStore, textured: bool) -> (FrameUpload, Com
     ] {
         changes.exhaustive |= lane;
     }
-    (upload, changes)
+    (upload, changes, stats)
+}
+
+fn note_textured_fallback(stats: &mut ExtractionStats, entity: Entity, reason: &'static str) {
+    stats.textured_fallbacks = stats.textured_fallbacks.saturating_add(1);
+    log_textured_fallback_once(entity, reason);
+}
+
+fn log_textured_fallback_once(entity: Entity, reason: &'static str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<(u32, u32, &'static str)>> = Mutex::new(Vec::new());
+    let key = (entity.id(), entity.generation(), reason);
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    eprintln!(
+        "ornis: entity {} textured view fallback ({reason}); drawing the source mesh",
+        entity.id()
+    );
 }
 
 /// Drains one pose lane's log into `merged`, keeping the entity handles
@@ -601,23 +631,22 @@ fn extract_with_stats(store: &SmartStore, textured: bool) -> (FrameUpload, Extra
                                                 mesh_views: None,
                                             });
                                     }
-                                    None => {
-                                        stats.textured_fallbacks =
-                                            stats.textured_fallbacks.saturating_add(1);
-                                        continue;
-                                    }
+                                    None => note_textured_fallback(
+                                        &mut stats,
+                                        entity,
+                                        "morph targets do not match the tangent view",
+                                    ),
                                 }
                             }
-                            None => {
-                                stats.textured_fallbacks =
-                                    stats.textured_fallbacks.saturating_add(1);
-                                continue;
-                            }
+                            None => note_textured_fallback(
+                                &mut stats,
+                                entity,
+                                "tangent view is stale or inconsistent",
+                            ),
                         }
                     }
                     ornis_assets::mesh_views::TexturedView::Failed(_) => {
-                        stats.textured_fallbacks = stats.textured_fallbacks.saturating_add(1);
-                        continue;
+                        note_textured_fallback(&mut stats, entity, "tangent bake failed");
                     }
                 }
             }

@@ -681,7 +681,11 @@ impl System for RenderSubmit {
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
         let (extracted, mut changes) = if textured.is_some() {
-            extract_textured_with_changes(store)
+            let (upload, changes, stats) = extract_textured_with_changes(store);
+            // Fallback lines are logged once per entity during extraction.
+            // The count is part of the returned stats; the frame still draws.
+            let _ = stats.textured_fallbacks;
+            (upload, changes)
         } else {
             extract_render_data_with_changes(store)
         };

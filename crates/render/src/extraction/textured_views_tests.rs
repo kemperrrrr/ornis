@@ -117,12 +117,9 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     view.indices[0] = 999;
     let store = engine.world_mut().store_mut().unwrap();
     store.insert(entity, corrupt);
-    assert!(
-        extract_textured_with_changes(store)
-            .0
-            .custom_meshes
-            .is_empty()
-    );
+    let (textured, _, stats) = extract_textured_with_changes(store);
+    assert_eq!(textured.custom_meshes[0].indices, baseline.1);
+    assert_eq!(stats.textured_fallbacks, 1);
     assert_eq!(
         extract_render_data(store).custom_meshes[0].indices,
         baseline.1
@@ -133,12 +130,10 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
         positions[0][0] = 0.25;
     }
     store.insert(entity, edited);
-    assert!(
-        extract_textured_with_changes(store)
-            .0
-            .custom_meshes
-            .is_empty()
-    );
+    let (textured, _, stats) = extract_textured_with_changes(store);
+    assert_eq!(textured.custom_meshes[0].indices, baseline.1);
+    assert_eq!(textured.custom_meshes[0].vertices[0].position[0], 0.25);
+    assert_eq!(stats.textured_fallbacks, 1);
     assert_eq!(
         extract_render_data(store).custom_meshes[0].indices,
         baseline.1
@@ -208,12 +203,16 @@ fn textured_morph_lanes_follow_the_selected_topology() {
     let mut edited = target;
     edited.positions[0][0] = 9.0;
     store.insert_cold(entity, ornis_animation::MorphTargets::new(vec![edited]));
-    assert!(
-        extract_textured_with_changes(store)
-            .0
-            .custom_meshes
-            .is_empty()
+    let (textured, _, stats) = extract_textured_with_changes(store);
+    assert_eq!(
+        textured.custom_meshes[0].morph_targets[0].positions.len(),
+        4
     );
+    assert_eq!(
+        textured.custom_meshes[0].morph_targets[0].positions[0][0],
+        9.0
+    );
+    assert_eq!(stats.textured_fallbacks, 1);
 }
 
 #[test]

@@ -65,17 +65,38 @@ impl Default for MaterialImages {
 // qual:allow(dry, boilerplate) reason: "the image set is the loaded material's five slots; cloning them is the conversion"
 impl From<&ornis_gltf::LoadedMaterial> for MaterialImages {
     fn from(material: &ornis_gltf::LoadedMaterial) -> Self {
+        let normal = expand_luma_alpha_normal(material.textures.normal_texture.clone());
         Self {
             base_color: material.textures.base_color_texture.clone(),
             metallic_roughness: material.textures.metallic_roughness_texture.clone(),
             emissive: material.textures.emissive_texture.clone(),
-            normal: material.textures.normal_texture.clone(),
+            normal_format: normal_format_of(normal.as_ref()),
+            normal,
             occlusion: material.textures.occlusion_texture.clone(),
             normal_scale: material.normal_scale,
             occlusion_strength: material.occlusion_strength,
-            normal_format: normal_format_of(material.textures.normal_texture.as_ref()),
         }
     }
+}
+
+#[cfg(feature = "gltf")]
+// qual:allow(complexity, magic_numbers) reason: "LA expands to (L, A, 0, 255): unused blue and opaque alpha"
+fn expand_luma_alpha_normal(image: Option<TextureImage>) -> Option<TextureImage> {
+    let Some(TextureImage::Rgba8(cpu)) = &image else {
+        return image;
+    };
+    if cpu.source_channels != 2 {
+        return image;
+    }
+    // `image` expands gray+alpha to (L, L, L, A). The second authored channel
+    // is alpha, and a two-channel normal decode reads Y from green.
+    let mut pixels = Vec::with_capacity(cpu.pixels.len());
+    for texel in cpu.pixels.chunks_exact(4) {
+        pixels.extend_from_slice(&[texel[0], texel[3], 0, 255]);
+    }
+    Some(TextureImage::Rgba8(
+        CpuImage::new(cpu.width, cpu.height, pixels).with_source_channels(2),
+    ))
 }
 
 #[cfg(feature = "gltf")]
@@ -214,5 +235,32 @@ mod tests {
             serde_json::from_str::<MaterialImages>(legacy).unwrap(),
             images
         );
+    }
+
+    #[cfg(feature = "gltf")]
+    #[test]
+    // qual:allow(complexity, magic_numbers) reason: "the fixture is one LA texel and its swizzled RGBA"
+    fn luma_alpha_png_normal_moves_the_second_channel_into_green() {
+        // `to_rgba8` of a gray+alpha texel is (L, L, L, A). The import test
+        // in `ornis-gltf` checks that a real LA PNG arrives in this shape.
+        let source =
+            TextureImage::Rgba8(CpuImage::new(1, 1, vec![10, 10, 10, 200]).with_source_channels(2));
+        let images = MaterialImages::from(&ornis_gltf::LoadedMaterial {
+            base_color: [1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            emission: [0.0, 0.0, 0.0],
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            textures: ornis_gltf::LoadedTextures {
+                normal_texture: Some(source),
+                ..Default::default()
+            },
+        });
+        assert_eq!(images.normal_format, NormalMapFormat::TwoChannel);
+        let TextureImage::Rgba8(normal) = images.normal.as_ref().expect("normal") else {
+            panic!("rgba normal");
+        };
+        assert_eq!(normal.pixels.as_ref(), &[10, 200, 0, 255]);
     }
 }

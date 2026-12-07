@@ -173,6 +173,21 @@ mod tests {
         load_triangle, triangle,
     };
     use crate::{TextureRole, load_path, load_slice};
+    use image::{DynamicImage, ImageBuffer, ImageFormat};
+
+    #[test]
+    // qual:allow(complexity, magic_numbers) reason: "the fixture is one gray+alpha texel and its RGBA expansion"
+    fn luma_alpha_png_arrives_as_two_source_channels() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageLumaA8(ImageBuffer::from_raw(1, 1, vec![10, 200]).expect("1x1"))
+            .write_to(&mut png, ImageFormat::Png)
+            .expect("png");
+        let LoadedImage::Rgba8(cpu) = decode_image(png.get_ref(), "la").expect("decodes") else {
+            panic!("rgba");
+        };
+        assert_eq!(cpu.source_channels, 2);
+        assert_eq!(cpu.pixels.as_ref(), &[10, 10, 10, 200]);
+    }
 
     #[test]
     fn mime_gate_accepts_core_pair_and_extension_fallback() {
