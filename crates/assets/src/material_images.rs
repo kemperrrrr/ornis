@@ -46,6 +46,60 @@ fn one() -> f32 {
     1.0
 }
 
+/// Shares one pixel buffer across equal images loaded into one scene.
+///
+/// Deserialization builds a fresh `Arc` per entity. Dedup then compares those
+/// bytes on every frame. Sharing once at load makes later equality an
+/// `Arc::ptr_eq`.
+#[derive(Default)]
+pub(crate) struct ImageShare {
+    rgba: std::collections::HashMap<u64, Vec<CpuImage>>,
+    ktx2: std::collections::HashMap<u64, Vec<Ktx2Image>>,
+}
+
+impl ImageShare {
+    fn share_owned(&mut self, image: TextureImage) -> TextureImage {
+        match image {
+            TextureImage::Rgba8(cpu) => TextureImage::Rgba8(self.share_rgba(cpu)),
+            TextureImage::Ktx2(image) => TextureImage::Ktx2(self.share_ktx2(image)),
+        }
+    }
+
+    fn share_rgba(&mut self, image: CpuImage) -> CpuImage {
+        let bucket = self.rgba.entry(image.content_id()).or_default();
+        if let Some(existing) = bucket.iter().find(|known| *known == &image) {
+            return existing.clone();
+        }
+        bucket.push(image.clone());
+        image
+    }
+
+    fn share_ktx2(&mut self, image: Ktx2Image) -> Ktx2Image {
+        let bucket = self.ktx2.entry(image.content_id).or_default();
+        if let Some(existing) = bucket.iter().find(|known| *known == &image) {
+            return existing.clone();
+        }
+        bucket.push(image.clone());
+        image
+    }
+}
+
+impl MaterialImages {
+    pub(crate) fn share_with(&mut self, share: &mut ImageShare) {
+        for slot in [
+            &mut self.base_color,
+            &mut self.metallic_roughness,
+            &mut self.emissive,
+            &mut self.normal,
+            &mut self.occlusion,
+        ] {
+            if let Some(image) = slot.take() {
+                *slot = Some(share.share_owned(image));
+            }
+        }
+    }
+}
+
 impl Default for MaterialImages {
     fn default() -> Self {
         Self {
@@ -143,6 +197,13 @@ mod image {
         value: &Option<TextureImage>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
+        if let Some(TextureImage::Rgba8(image)) = value
+            && image.pixels.len() > ornis_texture::MAX_STORED_RGBA_BYTES
+        {
+            return Err(serde::ser::Error::custom(
+                "image exceeds the stored texture budget",
+            ));
+        }
         let value = value.as_ref().map(|image| match image {
             TextureImage::Rgba8(image) => ImageRef::Rgba8 {
                 width: image.width,
@@ -184,9 +245,16 @@ mod image {
         let value = PixelBlob::deserialize(deserializer)?;
         match value {
             PixelBlob::Base64(text) => {
-                const MAX_BASE64_CHARS: usize = 64 * 1024 * 1024;
+                // Base64 of the largest KTX2 file `Ktx2Image::from_bytes` accepts.
+                // An RGBA8 payload is checked again, after decode, against
+                // [`ornis_texture::MAX_STORED_RGBA_BYTES`]. A 4096² map is
+                // about 89 million characters and must pass this gate.
+                const MAX_CONTAINER_BYTES: usize = 512 * 1024 * 1024;
+                const MAX_BASE64_CHARS: usize = MAX_CONTAINER_BYTES.div_ceil(3) * 4;
                 if text.len() > MAX_BASE64_CHARS {
-                    return Err(serde::de::Error::custom("image base64 exceeds 64 MiB"));
+                    return Err(serde::de::Error::custom(
+                        "image base64 exceeds the stored texture budget",
+                    ));
                 }
                 base64::engine::general_purpose::STANDARD
                     .decode(text)
@@ -235,6 +303,93 @@ mod tests {
         let decoded: MaterialImages =
             serde_json::from_str(&serde_json::to_string(&images).unwrap()).unwrap();
         assert_eq!(decoded, images);
+    }
+
+    #[test]
+    fn a_four_k_rgba_image_round_trips() {
+        const EDGE: usize = 4096;
+        let pixels = vec![0; EDGE * EDGE * 4];
+        let images = MaterialImages {
+            base_color: Some(TextureImage::Rgba8(
+                CpuImage::new(EDGE as u32, EDGE as u32, pixels).with_source_channels(4),
+            )),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&images).unwrap();
+        assert!(encoded.len() > 64 * 1024 * 1024);
+        let decoded: MaterialImages = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, images);
+    }
+
+    #[test]
+    fn a_loaded_scene_shares_one_buffer_for_equal_images() {
+        use std::sync::Arc;
+        let images = MaterialImages {
+            base_color: Some(TextureImage::Rgba8(
+                CpuImage::from_rgba8(2, 2, vec![7; 16]).unwrap(),
+            )),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&images).unwrap();
+        let mut first: MaterialImages = serde_json::from_str(&json).unwrap();
+        let mut second: MaterialImages = serde_json::from_str(&json).unwrap();
+        let first_pixels = Arc::as_ptr(&first.base_color.as_ref().unwrap().rgba8().unwrap().pixels);
+        let second_pixels =
+            Arc::as_ptr(&second.base_color.as_ref().unwrap().rgba8().unwrap().pixels);
+        assert_ne!(first_pixels, second_pixels);
+        let mut share = ImageShare::default();
+        first.share_with(&mut share);
+        second.share_with(&mut share);
+        assert!(Arc::ptr_eq(
+            &first.base_color.as_ref().unwrap().rgba8().unwrap().pixels,
+            &second.base_color.as_ref().unwrap().rgba8().unwrap().pixels
+        ));
+        let mut scene = crate::scene::Scene {
+            name: "shared".into(),
+            entities: vec![loaded_entity("a", first), loaded_entity("b", second)],
+            lights: Vec::new(),
+            camera: crate::scene::CameraDesc {
+                position: glam::Vec3::new(0.0, 2.5, 9.0),
+                target: glam::Vec3::ZERO,
+                up: ornis_core::units::UnitVec3::Y,
+                fov: ornis_core::units::Degrees::new(60.0),
+                near: ornis_core::units::Meters::new(0.1),
+                far: ornis_core::units::Meters::new(100.0),
+                projection: crate::scene::CameraProjection::Perspective,
+            },
+            ambient: [0.0; 3],
+        };
+        scene.share_material_images();
+        let shared = scene.entities[0]
+            .material_images
+            .as_ref()
+            .unwrap()
+            .base_color
+            .as_ref()
+            .unwrap()
+            .rgba8()
+            .unwrap();
+        let other = scene.entities[1]
+            .material_images
+            .as_ref()
+            .unwrap()
+            .base_color
+            .as_ref()
+            .unwrap()
+            .rgba8()
+            .unwrap();
+        assert!(Arc::ptr_eq(&shared.pixels, &other.pixels));
+    }
+
+    fn loaded_entity(name: &str, images: MaterialImages) -> crate::scene::EntityDesc {
+        crate::scene::EntityDesc {
+            name: name.into(),
+            transform: crate::scene::TransformDesc::from_translation(glam::Vec3::ZERO),
+            mesh: crate::scene::MeshDesc::default(),
+            material: crate::scene::MaterialDesc::default(),
+            mesh_attributes: None,
+            material_images: Some(images),
+        }
     }
 
     #[test]

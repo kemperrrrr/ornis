@@ -26,6 +26,14 @@ pub use normal_map::{
 /// Matches the guaranteed WebGPU limit (`maxTextureDimension2D` floor), so an
 /// image passing validation is uploadable on every backend.
 pub const MAX_TEXTURE_EDGE: u32 = 8192;
+
+/// Largest RGBA8 payload a scene file will store: one [`MAX_TEXTURE_EDGE`] square.
+///
+/// Import may still decode a wider image for CPU use. Saving and loading a
+/// scene both refuse a buffer past this size, so a file that was written can
+/// be read again.
+pub const MAX_STORED_RGBA_BYTES: usize =
+    (MAX_TEXTURE_EDGE as usize) * (MAX_TEXTURE_EDGE as usize) * RGBA8_BYTES;
 /// Bytes per RGBA8 texel.
 const RGBA8_BYTES: usize = 4;
 /// Channel count recorded when the source was already RGBA or was not counted.
@@ -228,6 +236,9 @@ fn stored_pixels(width: u32, height: u32, len: usize) -> Result<(), TextureUploa
         return Err(TextureUploadError::EmptyDimensions { width, height });
     }
     let expected = width as u64 * height as u64 * RGBA8_BYTES as u64;
+    if expected > MAX_STORED_RGBA_BYTES as u64 {
+        return Err(TextureUploadError::ImageTooLarge { width, height });
+    }
     if len as u64 != expected {
         return Err(TextureUploadError::PixelLengthMismatch {
             expected,
@@ -277,7 +288,7 @@ pub enum TextureUploadError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuImage, MAX_TEXTURE_EDGE};
+    use super::{CpuImage, MAX_TEXTURE_EDGE, TextureUploadError};
 
     #[test]
     fn stored_image_skips_the_upload_edge_and_rejects_a_short_buffer() {
@@ -288,5 +299,9 @@ mod tests {
         assert!(CpuImage::from_rgba8(wide, 1, vec![0; wide as usize * 4]).is_err());
         assert!(CpuImage::from_stored(1, 1, vec![0; 3]).is_err());
         assert!(CpuImage::from_stored(0, 1, Vec::new()).is_err());
+        assert!(matches!(
+            CpuImage::from_stored(MAX_TEXTURE_EDGE, MAX_TEXTURE_EDGE + 1, Vec::new()),
+            Err(TextureUploadError::ImageTooLarge { .. })
+        ));
     }
 }

@@ -1081,7 +1081,22 @@ impl CameraDesc {
 impl Scene {
     /// Load a scene from a RON file.
     pub fn from_ron(ron_str: &str) -> Result<Self, ron::error::SpannedError> {
-        ron::de::from_str(ron_str)
+        let mut scene: Self = ron::de::from_str(ron_str)?;
+        scene.share_material_images();
+        Ok(scene)
+    }
+
+    /// Points equal material images at one pixel buffer.
+    ///
+    /// RON and JSON give every entity its own copy. Extraction compares those
+    /// images every frame, so the copies are joined once here.
+    pub fn share_material_images(&mut self) {
+        let mut share = crate::material_images::ImageShare::default();
+        for entity in &mut self.entities {
+            if let Some(images) = &mut entity.material_images {
+                images.share_with(&mut share);
+            }
+        }
     }
 
     /// Save scene to RON string.

@@ -174,7 +174,9 @@ impl ApiScene {
 /// intentionally — for the reduced server variant without per-entity
 /// `components`, so the caller reports the error instead of rendering.
 pub fn parse_scene_json(json: &str) -> Result<SceneSnapshot, serde_json::Error> {
-    Ok(serde_json::from_str::<ApiScene>(json)?.into_snapshot())
+    let mut snapshot = serde_json::from_str::<ApiScene>(json)?.into_snapshot();
+    snapshot.scene.share_material_images();
+    Ok(snapshot)
 }
 
 #[cfg(test)]
