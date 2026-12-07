@@ -121,6 +121,7 @@ struct GroupBox {
 
 impl GroupBox {
     /// The box of no sphere: the identity of [`Self::union`].
+    #[cfg(test)]
     const EMPTY: Self = Self {
         min: Vec3::INFINITY,
         max: Vec3::NEG_INFINITY,

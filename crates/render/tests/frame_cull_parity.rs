@@ -18,9 +18,9 @@ use ornis_core::units::{Clamped01, Degrees, Meters, UnitVec3};
 use ornis_core::{Engine, Metallic};
 use ornis_render::{
     AaWiring, AntiAliasMode, Bloom, CullDisengaged, FrameCullStats, FrameCulling, InstanceData,
-    MSAA_SAMPLE_COUNT, MaterialIdx, Mesh, OpenPBRMaterial, RenderContext, RenderFrame3D,
-    Renderer3D, SINGLE_SAMPLE_COUNT, StagedCustomMesh, Technique, create_sphere, custom_draw_items,
-    extract_render_data, negotiate_sample_count,
+    MSAA_SAMPLE_COUNT, MaterialIdx, Mesh, OpenPBRMaterial, PARALLEL_SCAN_CHUNK, RenderContext,
+    RenderFrame3D, Renderer3D, SINGLE_SAMPLE_COUNT, StagedCustomMesh, Technique, create_sphere,
+    custom_draw_items, extract_render_data, negotiate_sample_count,
 };
 
 const FRAME_W: u32 = 320;
@@ -32,6 +32,9 @@ const TO_LIGHT: [f32; 3] = [0.42, 0.84, 0.3];
 const CASTER_DIST: f32 = 9.0;
 const FAR_INSTANCES: usize = 60;
 const AMBIENT: [f32; 3] = [0.05, 0.05, 0.08];
+/// Spheres per axis of the crowd: 36³ = 46 656 slots in the camera view,
+/// so `Auto` keeps more than two parallel scan chunks (#233 review F6).
+const CROWD_SIDE: usize = 36;
 /// Culling mode of each frame of the temporal series: a mid-series switch
 /// from the linear scan to the BVH and on to Auto.
 const TAA_SCHEDULE: [FrameCulling; 8] = [
@@ -54,6 +57,8 @@ struct Setup {
     atlas: bool,
     /// Render with 4x MSAA when the adapter supports it.
     msaa: bool,
+    /// Render [`crowd`] with a low-poly sphere (else [`scene`]).
+    crowd: bool,
 }
 
 fn frame_spec() -> FrameSpec {
@@ -108,6 +113,25 @@ fn scene() -> Vec<InstanceData> {
         let x = 60.0 + idx as f32 * 2.5;
         instances.push(make_instance(Vec3::new(x, 0.0, 60.0), 0.9));
     }
+    instances
+}
+
+/// A dense block of small spheres in front of the camera, slot by slot
+/// row-major, then the far row of [`scene`].
+fn crowd() -> Vec<InstanceData> {
+    let side = CROWD_SIDE;
+    let mut instances: Vec<InstanceData> = (0..side.pow(3))
+        .map(|index| {
+            let (x, y, z) = (index % side, index / side % side, index / side.pow(2));
+            let at = Vec3::new(
+                x as f32 * 0.16 - 2.8,
+                y as f32 * 0.07 - 1.2,
+                z as f32 * 0.1 - 1.8,
+            );
+            make_instance(at, 0.05)
+        })
+        .collect();
+    instances.extend(scene().into_iter().skip(4));
     instances
 }
 
@@ -181,9 +205,12 @@ fn render(
         let forward = (Vec3::from_array(TARGET) - Vec3::from_array(EYE)).normalize();
         renderer.set_csm_camera(0.1, 100.0, forward.to_array());
     }
-    let mesh = create_sphere(device, 1.0, 24, 16);
+    let (instances, (sectors, stacks)) = match setup.crowd {
+        true => (crowd(), (6, 4)),
+        false => (scene(), (24, 16)),
+    };
+    let mesh = create_sphere(device, 1.0, sectors, stacks);
     renderer.upload_materials(device, queue, &[gray_material()]);
-    let instances = scene();
     renderer.upload_instances(device, queue, &instances);
     renderer.set_camera(queue, &camera_vp().to_cols_array_2d(), EYE);
     renderer.set_lights(queue, AMBIENT, &lights());
@@ -227,6 +254,7 @@ fn gpu_parity_layer_and_cube_caster_lists_render_bit_identical_pixels() {
         csm: false,
         atlas: false,
         msaa: false,
+        crowd: false,
     });
 }
 
@@ -236,6 +264,7 @@ fn gpu_parity_csm_caster_lists_render_bit_identical_pixels() {
         csm: true,
         atlas: false,
         msaa: false,
+        crowd: false,
     });
 }
 
@@ -245,6 +274,7 @@ fn gpu_parity_atlas_caster_lists_render_bit_identical_pixels() {
         csm: false,
         atlas: true,
         msaa: false,
+        crowd: false,
     });
 }
 
@@ -254,7 +284,39 @@ fn gpu_parity_msaa_camera_and_caster_lists_render_bit_identical_pixels() {
         csm: true,
         atlas: true,
         msaa: true,
+        crowd: false,
     });
+}
+
+#[test]
+fn gpu_parity_auto_past_two_scan_chunks_renders_bit_identical_pixels() {
+    let Some((_, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let setup = Setup {
+        csm: false,
+        atlas: false,
+        msaa: false,
+        crowd: true,
+    };
+    let (unculled, _) = render(
+        &device,
+        &queue,
+        FrameCulling::Off,
+        (setup, SINGLE_SAMPLE_COUNT),
+    );
+    let (culled, stats) = render(
+        &device,
+        &queue,
+        FrameCulling::Auto,
+        (setup, SINGLE_SAMPLE_COUNT),
+    );
+    assert!(stats.listed >= 2 * PARALLEL_SCAN_CHUNK, "{stats:?}");
+    assert!(stats.culled >= FAR_INSTANCES * stats.views, "{stats:?}");
+    assert!(
+        culled == unculled,
+        "Auto past two scan chunks: pixels differ"
+    );
 }
 
 #[test]
@@ -266,6 +328,7 @@ fn gpu_parity_culling_drops_casters_without_dropping_the_off_camera_shadow() {
         csm: false,
         atlas: false,
         msaa: false,
+        crowd: false,
     };
     let (_, stats) = render(
         &device,
