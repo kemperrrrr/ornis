@@ -44,7 +44,7 @@ const MOUSE_FORWARD: u8 = 4;
 /// Native runner options shown by `--help`.
 pub const NATIVE_USAGE: &str = "Native rendering options:\n\
   --aa off|msaa|taa|fxaa|smaa  anti-aliasing (default: msaa)\n\
-  --textured-materials           textured deferred (requires --aa off)\n\
+  --textured-materials           textured deferred (--aa off or msaa)\n\
   --textured-forward             opaque textured forward (requires --aa off)\n\
   --ao off|ssao|gtao             screen AO (default: off; requires textured deferred)\n\
   --remote-editor                serve the browser editor\n\
@@ -103,7 +103,7 @@ pub struct NativeOptions {
     pub remote_editor: bool,
     /// The anti-aliasing mode of the frame (`--aa off|msaa|taa|fxaa|smaa`).
     pub anti_alias: AntiAliasMode,
-    /// Opt in to textured deferred materials (requires AA Off).
+    /// Opt in to textured deferred materials (`--aa off` or `msaa`).
     pub textured_materials: bool,
     /// Select textured forward instead of textured deferred (requires textured materials).
     pub textured_forward: bool,
@@ -124,7 +124,7 @@ impl NativeOptions {
     /// `--remote-editor` serves the editor on
     /// [`EDITOR_HTTP_PORT`], `--frames N` exits after N frames, `--stats`
     /// (or `ORNIS_STATS=1`) opens the debug stats window. `--textured-materials`
-    /// opts into deferred material textures and requires `--aa off`.
+    /// opts into deferred material textures with `--aa off` or `msaa`.
     /// `--textured-forward` opts into the opaque forward variant instead.
     /// `--ao off|ssao|gtao` opts into screen AO for textured deferred.
     pub fn from_env(title: impl Into<String>) -> Self {

@@ -1634,8 +1634,9 @@ impl RenderFrame3D {
     /// # Errors
     /// Returns an error for a standard or multisampled plan, a multisampled
     /// renderer, TAA, an unwired FXAA/SMAA filter, or transparent forward.
-    /// MSAA mode is accepted here only with a 1x renderer; the native host
-    /// instead requires explicit AA Off.
+    /// MSAA mode is accepted here only with a 1x renderer. The native host
+    /// accepts `--aa off` or `msaa` for textured deferred and `--aa off`
+    /// for textured forward.
     ///
     /// # Panics
     /// Panics if the selected textured pipeline was not initialized.

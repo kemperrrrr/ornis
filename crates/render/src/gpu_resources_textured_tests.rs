@@ -519,7 +519,7 @@ fn submit_routes_mixed_instances_and_reports_bad_images() {
             .unwrap()
             .last_error()
             .unwrap()
-            .contains("AA Off")
+            .contains("without TAA")
     );
     engine.world_mut().store_mut().unwrap().insert(
         entity,
