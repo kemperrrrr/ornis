@@ -272,12 +272,17 @@ mod tests {
         );
     }
 
+    /// Columns (x, y, z, radius) of `count` unit spheres along x, one per
+    /// unit.
+    fn unit_row(count: usize) -> [Vec<f32>; 4] {
+        let x = (0..count).map(|slot| slot as f32).collect();
+        [x, vec![0.0; count], vec![0.0; count], vec![1.0; count]]
+    }
+
     #[test]
     fn widened_groups_hold_their_spheres_until_refitted() {
         // Two groups of unit spheres along x: 0..GROUP_SLOTS, then the rest.
-        let count = GROUP_SLOTS + 3;
-        let mut x: Vec<f32> = (0..count).map(|slot| slot as f32).collect();
-        let (y, z, r) = (vec![0.0; count], vec![0.0; count], vec![1.0; count]);
+        let [mut x, y, z, r] = unit_row(GROUP_SLOTS + 3);
         let mut groups = LaneGroups::default();
         groups.rebuild([&x, &y, &z, &r]);
         assert_eq!(groups.boxes.len(), 2);
@@ -315,9 +320,7 @@ mod tests {
     #[test]
     fn a_tighten_call_refits_a_bounded_share_oldest_first() {
         let groups = 8 * REFIT_MIN;
-        let count = groups * GROUP_SLOTS;
-        let mut x: Vec<f32> = (0..count).map(|slot| slot as f32).collect();
-        let (y, z, r) = (vec![0.0; count], vec![0.0; count], vec![1.0; count]);
+        let [mut x, y, z, r] = unit_row(groups * GROUP_SLOTS);
         let mut lanes = LaneGroups::default();
         lanes.rebuild([&x, &y, &z, &r]);
         // The first lane of every group (it holds the min x face) moves in.

@@ -148,11 +148,17 @@ fn scan_cut(
     let ScanParts { kept, cuts, lists } = parts;
     let (kept, cuts) = (&*kept, &*cuts);
     lists.resize_with(cuts.len() + 1, Vec::new);
-    let task = |(index, list): (usize, &mut Vec<u32>)| {
+    // Each task pushes into a list moved onto its own stack: the list
+    // headers sit side by side in `lists`, and a push per kept slot to a
+    // shared cache line (false sharing) cost a dense view more than the
+    // pool saved.
+    let task = |(index, slot): (usize, &mut Vec<u32>)| {
+        let mut list = std::mem::take(slot);
         list.clear();
         let start = index.checked_sub(1).map_or(0, |cut| cuts[cut]);
         let end = cuts.get(index).copied().unwrap_or(slots);
-        lanes.scan_kept(planes, start..end, kept, list);
+        lanes.scan_kept(planes, start..end, kept, &mut list);
+        *slot = list;
     };
     #[cfg(not(target_family = "wasm"))]
     lists.par_iter_mut().enumerate().for_each(task);
@@ -737,7 +743,7 @@ mod tests {
             let mut lanes = SphereLanes::from_spheres(&spheres);
             let (mut out, mut parts) = (Vec::new(), ScanParts::default());
             let all = 0..spheres.len();
-            lanes.scan_range(&frustum, all.clone(), &mut out);
+            lanes.scan(&frustum, spheres.len(), &mut out);
             prop_assert_eq!(&out, &scalar(&spheres, &frustum, all.clone()));
             for (slot, draw) in moves {
                 let slot = slot % spheres.len();
@@ -745,10 +751,10 @@ mod tests {
                 lanes.set(slot, spheres[slot]);
             }
             let expected = scalar(&spheres, &frustum, all.clone());
-            lanes.scan_range(&frustum, all.clone(), &mut out);
+            lanes.scan(&frustum, spheres.len(), &mut out);
             prop_assert_eq!(&out, &expected, "widened");
             lanes.tighten();
-            lanes.scan_range(&frustum, all.clone(), &mut out);
+            lanes.scan(&frustum, spheres.len(), &mut out);
             prop_assert_eq!(&out, &expected, "refitted");
             lanes.scan_parallel(&frustum, spheres.len(), &mut parts, &mut out);
             prop_assert_eq!(&out, &expected, "parallel");
