@@ -50,7 +50,9 @@ fn whole_or_runs(
     full: bool,
     runs: impl FnOnce() -> Vec<DirtyRange>,
 ) -> Vec<DirtyRange> {
-    let count = u32::try_from(len).expect("record indices fit u32 (max_objects is a u32)");
+    // Record counts are bounded by `max_objects` (a u32); the clamp only
+    // keeps the conversion total.
+    let count = u32::try_from(len).unwrap_or(u32::MAX);
     if count == 0 || (dirty == 0 && !full) {
         Vec::new()
     } else if full || dirty >= len {

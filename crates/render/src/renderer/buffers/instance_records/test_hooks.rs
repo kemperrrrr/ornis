@@ -8,7 +8,7 @@
 use ornis_core::ComponentChanges;
 
 use super::super::super::{Renderer3D, write_lock};
-use super::{InstanceFrame, PerObjectGpu, RecordCache, upload_ranges};
+use super::{InstanceFrame, PerObjectGpu, upload_ranges};
 
 /// What the per-object buffer may still lack of the cached records after
 /// staging hooks built records without writing them.
@@ -24,7 +24,7 @@ pub(crate) enum WriteDebt {
     Whole,
 }
 
-/// The test-util write state of one [`RecordCache`].
+/// The test-util write state of one [`RecordCache`](super::RecordCache).
 #[derive(Debug, Default)]
 pub(crate) struct TestWrites {
     /// Every write covers the whole frame, as before the dirty runs (the
@@ -53,15 +53,6 @@ impl TestWrites {
     }
 }
 
-impl RecordCache {
-    /// Whether this upload must write the whole frame instead of its
-    /// dirty runs: the test-util reference switch, or a staging hook's
-    /// unwritten build (settled by this write).
-    pub(super) fn take_full_write(&mut self) -> bool {
-        self.test_writes.take_full()
-    }
-}
-
 /// One staged frame's records plus the ascending record indices whose
 /// content differs from the previously staged frame — the return value
 /// of the staging hooks (tests and the culling bench); production frames
@@ -81,7 +72,7 @@ impl Renderer3D {
     /// Test-util hook: the record build alone, without a change feed (a
     /// full conversion). Returns a copy of the built records and owes
     /// their write ([`Self::write_instance_records`], or the next
-    /// production upload writes the whole frame), see [`RecordCache`].
+    /// production upload writes the whole frame), see [`RecordCache`](super::RecordCache).
     pub(in super::super) fn stage_instance_records(
         &self,
         device: &wgpu::Device,

@@ -108,15 +108,6 @@ pub(crate) struct RecordCache {
     pub(super) test_writes: test_hooks::TestWrites,
 }
 
-impl RecordCache {
-    /// Whether this upload must write the whole frame instead of its
-    /// dirty runs: never in a production build.
-    #[cfg(not(any(test, feature = "test-util")))]
-    fn take_full_write(&mut self) -> bool {
-        false
-    }
-}
-
 impl Renderer3D {
     /// One frame's instance upload: build the records into the cache
     /// (patching only what `changed` names when the cache can be trusted,
@@ -142,7 +133,12 @@ impl Renderer3D {
     ) -> Vec<u32> {
         let mut cache = write_lock(&self.record_cache);
         let dirty = self.stage_records(&mut cache, device, frame, changed);
-        let full = cache.take_full_write();
+        // A production upload writes exactly the dirty runs; a test-util
+        // build may owe the whole frame (reference switch, hook debt).
+        #[cfg(any(test, feature = "test-util"))]
+        let full = cache.test_writes.take_full();
+        #[cfg(not(any(test, feature = "test-util")))]
+        let full = false;
         let ranges = upload_ranges(cache.records.len(), Some(&dirty), full);
         self.write_record_ranges(queue, &cache.records, &ranges);
         self.sync_frame_cull(queue, &cache.records, changed.map(|_| dirty.as_slice()));
