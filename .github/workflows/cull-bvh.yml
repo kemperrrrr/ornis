@@ -99,3 +99,15 @@ jobs:
             grep -E '^(cpus:|cull scenes|host frames)' target/cull-bvh-wall.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # One notice per scene (and the host series) so the numbers are
+          # readable from the check-run annotations as well.
+          notice() {
+            grep -E "$1" target/cull-bvh-wall.log \
+              | awk 'BEGIN{ORS="%0A"} {print}' \
+              | sed "s/^/::notice title=$2::/;s/%0A\$//" || true
+            echo
+          }
+          for scene in uniform clustered spread; do
+            notice "^cull scenes $scene/" "wall-clock $scene"
+          done
+          notice '^host frames' 'wall-clock host frames'
