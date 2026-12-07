@@ -36,7 +36,7 @@
 //! | `normalTexture` (+ `scale`) | [`LoadedTextures::normal_texture`], [`LoadedMaterial::normal_scale`] | tangent-space normal in the textured passes |
 //! | `occlusionTexture` (+ `strength`) | [`LoadedTextures::occlusion_texture`], [`LoadedMaterial::occlusion_strength`] | ambient/IBL only |
 //! | `TANGENT` | [`LoadedMesh::tangents`] (`w` = bitangent sign) | stored in `MeshAttributes`; extraction is opt-in |
-//! | generated MikkTSpace frames | [`LoadedMesh::textured_view`] | separate view, not yet consumed by extraction |
+//! | generated MikkTSpace frames | [`LoadedMesh::textured_view`] | extraction selects this view when textured materials are enabled |
 //!
 //! A normal-mapped primitive without authored tangents is baked at import.
 //! Conflicting corner frames split only the separate textured view, including

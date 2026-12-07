@@ -324,8 +324,8 @@ pub fn fs_main_lighting_msaa(
 
 /// Textured lighting at 4×.
 ///
-/// Depth, the material index and the normal stay per sample, as in
-/// [`fs_main_lighting_msaa`]. Base colour, roughness, metalness, emissive
+/// Depth, the material index and the normal stay per sample, as in the
+/// untextured 4× lighting entry. Base colour, roughness, metalness, emissive
 /// factors and material AO are the hardware-resolved layers: an interior
 /// pixel is uniform, and an edge keeps sample 0's shading with the resolved
 /// colour. Material AO and screen-space AO multiply and affect only ambient
