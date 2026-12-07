@@ -171,21 +171,13 @@ impl CpuImage {
     ///
     /// Returns [`TextureUploadError::EmptyDimensions`] or
     /// [`TextureUploadError::PixelLengthMismatch`].
+    // qual:allow(iosp) reason: "one constructor: reject a bad length, then fingerprint the bytes"
     pub fn from_stored(
         width: u32,
         height: u32,
         pixels: Vec<u8>,
     ) -> Result<Self, TextureUploadError> {
-        if width == 0 || height == 0 {
-            return Err(TextureUploadError::EmptyDimensions { width, height });
-        }
-        let expected = width as u64 * height as u64 * RGBA8_BYTES as u64;
-        if pixels.len() as u64 != expected {
-            return Err(TextureUploadError::PixelLengthMismatch {
-                expected,
-                actual: pixels.len() as u64,
-            });
-        }
+        stored_pixels(width, height, pixels.len())?;
         Ok(Self::new(width, height, pixels))
     }
 
@@ -231,6 +223,20 @@ impl CpuImage {
     }
 }
 
+fn stored_pixels(width: u32, height: u32, len: usize) -> Result<(), TextureUploadError> {
+    if width == 0 || height == 0 {
+        return Err(TextureUploadError::EmptyDimensions { width, height });
+    }
+    let expected = width as u64 * height as u64 * RGBA8_BYTES as u64;
+    if len as u64 != expected {
+        return Err(TextureUploadError::PixelLengthMismatch {
+            expected,
+            actual: len as u64,
+        });
+    }
+    Ok(())
+}
+
 /// Invalid image data or unsupported texture container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TextureUploadError {
@@ -267,4 +273,20 @@ pub enum TextureUploadError {
     /// Basis transcoding or native block decoding failed.
     #[error("texture transcoding failed")]
     Transcode,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CpuImage, MAX_TEXTURE_EDGE};
+
+    #[test]
+    fn stored_image_skips_the_upload_edge_and_rejects_a_short_buffer() {
+        let wide = MAX_TEXTURE_EDGE + 1;
+        let pixels = vec![0; wide as usize * 4];
+        let image = CpuImage::from_stored(wide, 1, pixels).unwrap();
+        assert_eq!(image.width, wide);
+        assert!(CpuImage::from_rgba8(wide, 1, vec![0; wide as usize * 4]).is_err());
+        assert!(CpuImage::from_stored(1, 1, vec![0; 3]).is_err());
+        assert!(CpuImage::from_stored(0, 1, Vec::new()).is_err());
+    }
 }

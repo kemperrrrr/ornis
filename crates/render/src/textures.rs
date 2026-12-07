@@ -375,12 +375,13 @@ pub(crate) fn expand_two_channel_normal(
 ) -> ornis_texture::CpuImage {
     const BYTE_MAX: f32 = 255.0;
     const RGBA_BYTES: usize = 4;
+    const UNORM_HALF: f32 = 0.5;
     let mut pixels = image.pixels.to_vec();
     for texel in pixels.chunks_exact_mut(RGBA_BYTES) {
         let x = texel[0] as f32 / BYTE_MAX * 2.0 - 1.0;
         let y = texel[1] as f32 / BYTE_MAX * 2.0 - 1.0;
         let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-        texel[2] = ((z * 0.5 + 0.5) * BYTE_MAX).round() as u8;
+        texel[2] = ((z * UNORM_HALF + UNORM_HALF) * BYTE_MAX).round() as u8;
         texel[3] = BYTE_MAX as u8;
     }
     ornis_texture::CpuImage::new(image.width, image.height, pixels)

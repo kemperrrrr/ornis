@@ -179,7 +179,6 @@ mod image {
     }
 
     // qual:allow(test_quality, untested) reason: "serde(with) calls this; the material-image round trip is the test"
-    // qual:allow(complexity, magic_numbers) reason: "64 MiB is the stored-image cap, written as 64 * 1024 * 1024"
     fn pixels_any<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         use base64::Engine;
         let value = PixelBlob::deserialize(deserializer)?;
