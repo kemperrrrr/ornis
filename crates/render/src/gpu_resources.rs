@@ -310,10 +310,8 @@ fn degrade_unsupported_textured(
         let morph = !upload.custom_meshes[index].morph_targets.is_empty();
         let material_index = upload.custom_meshes[index].instance.material_index;
         if has_material_textures(upload, material_index) && (skinned || morph) {
-            let next = untexture_material(
-                upload,
-                upload.custom_meshes[index].instance.material_index,
-            );
+            let next =
+                untexture_material(upload, upload.custom_meshes[index].instance.material_index);
             upload.custom_meshes[index].instance.material_index = next;
             changed = changed.saturating_add(1);
             log_degrade_once("textured skinned or morph mesh drawn without maps");
