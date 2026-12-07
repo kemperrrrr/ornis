@@ -388,6 +388,8 @@ impl CustomMeshCache {
                 index_buffer,
                 num_indices: indices.len() as u32,
                 vertex_count,
+                // Never in the culled shared batch (#337): unbounded.
+                bounding_radius: f32::INFINITY,
             },
             morph: morph_draw,
         }

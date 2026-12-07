@@ -6,7 +6,7 @@
 //! factory [`create_render_backend`] returns the production implementation.
 use crate::flags::AnisotropyLevel;
 use crate::mesh::Mesh;
-use crate::renderer::InstanceData;
+use crate::renderer::{FrameCulling, InstanceData};
 use crate::textures::{MaterialTextureSet, TextureCache};
 use ornis_assets::scene::LightDesc;
 use ornis_core::material::OpenPBRMaterial;
@@ -50,6 +50,12 @@ pub struct RenderBackendConfig {
     /// `false` (default) keeps every frame bit-identical to the legacy
     /// uniform window.
     pub clustered_lights: bool,
+    /// CPU culling of the shared instance batch (#337), applied through
+    /// [`crate::renderer::Renderer3D::set_frame_culling`];
+    /// [`FrameCulling::Off`] (default) keeps the historical frame. Hosts
+    /// read the setting from [`FRAME_CULLING_ENV`] with
+    /// [`frame_culling_from_env`].
+    pub frame_culling: FrameCulling,
     /// Anisotropic level of the textured-forward material sampler.
     ///
     /// [`AnisotropyLevel::DEFAULT`] (16) is the project default. The value
@@ -84,6 +90,27 @@ pub fn surface_present_mode() -> wgpu::PresentMode {
     present_mode_for(std::env::var(NO_VSYNC_ENV).ok().as_deref())
 }
 
+/// Environment variable selecting the CPU frame culling of the shared
+/// instance batch (#337): `off`, `linear`, `bvh`, or `auto`
+/// (case-insensitive). Anything else keeps [`FrameCulling::Off`].
+pub const FRAME_CULLING_ENV: &str = "ORNIS_FRAME_CULLING";
+
+/// Frame culling for a given [`FRAME_CULLING_ENV`] value:
+/// [`FrameCulling::from_name`], [`FrameCulling::Off`] when unset or unknown.
+#[must_use]
+pub fn frame_culling_for(value: Option<&str>) -> FrameCulling {
+    value
+        .and_then(|name| FrameCulling::from_name(name.trim()))
+        .unwrap_or_default()
+}
+
+/// Frame culling every host applies at renderer construction: the
+/// [`FRAME_CULLING_ENV`] opt-in, [`FrameCulling::Off`] otherwise.
+#[must_use]
+pub fn frame_culling_from_env() -> FrameCulling {
+    frame_culling_for(std::env::var(FRAME_CULLING_ENV).ok().as_deref())
+}
+
 impl Default for RenderBackendConfig {
     fn default() -> Self {
         Self {
@@ -104,6 +131,7 @@ impl Default for RenderBackendConfig {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
+            frame_culling: FrameCulling::Off,
             material_anisotropy: AnisotropyLevel::DEFAULT,
         }
     }
@@ -212,6 +240,7 @@ pub fn create_render_backend(
     renderer.set_exposure(config.exposure);
     renderer.set_indirect_draw(config.indirect_draw);
     renderer.set_clustered_lights(config.clustered_lights);
+    renderer.set_frame_culling(config.frame_culling);
     renderer.set_material_anisotropy(device, config.material_anisotropy);
     Box::new(renderer)
 }

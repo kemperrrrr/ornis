@@ -7,6 +7,7 @@ use crate::camera::Frustum;
 
 use super::CullBvhError;
 use super::bounds::CullAabb;
+use super::rotate::{refit_rotating_in, tree_sah_cost};
 use super::traverse::{
     BuildItem, WalkEntry, alloc_node_in, build_bulk_nodes, pick_best_sibling_in,
     refit_ancestors_in, replace_child_in, tree_depth, walk_frustum_nodes, walk_sphere_nodes,
@@ -113,7 +114,8 @@ impl BvhArena {
     }
 
     /// Inserts a single `(slot, fat_aabb)` leaf in `O(log N)` using a greedy
-    /// surface-area heuristic (SAH) descent and refits ancestor bounds.
+    /// surface-area heuristic (SAH) descent, then refits and rotates the
+    /// ancestors (see [`refit_rotating_in`]).
     pub(crate) fn insert_leaf(&mut self, slot: u32, fat_aabb: CullAabb) -> u32 {
         let leaf = BvhNode::leaf(fat_aabb, NULL_NODE, slot);
         let leaf_idx = alloc_node_in(&mut self.nodes, &mut self.free_nodes, leaf);
@@ -124,8 +126,10 @@ impl BvhArena {
         }
         let sibling_idx = pick_best_sibling_in(&self.nodes, self.root, fat_aabb);
         let sibling = self.nodes[sibling_idx as usize];
+        // The new parent starts with the box its position already had, so
+        // the refit walk below stops exactly where the boxes stop changing.
         let parent = BvhNode {
-            aabb: sibling.aabb.union(fat_aabb),
+            aabb: sibling.aabb,
             parent: sibling.parent,
             kind: NodeKind::Internal {
                 left: sibling_idx,
@@ -136,6 +140,7 @@ impl BvhArena {
         self.nodes[sibling_idx as usize].parent = parent_idx;
         self.nodes[leaf_idx as usize].parent = parent_idx;
         self.link_to_parent(sibling.parent, sibling_idx, parent_idx);
+        refit_rotating_in(&mut self.nodes, parent_idx);
         leaf_idx
     }
 
@@ -163,6 +168,7 @@ impl BvhArena {
         let sibling_idx = if left == leaf_idx { right } else { left };
         self.nodes[sibling_idx as usize].parent = grandparent_idx;
         self.link_to_parent(grandparent_idx, parent_idx, sibling_idx);
+        refit_ancestors_in(&mut self.nodes, grandparent_idx);
         self.release_pair(leaf_idx, parent_idx);
         self.leaf_count -= 1;
         true
@@ -198,15 +204,14 @@ impl BvhArena {
         marked && reachable + self.free_nodes.len() == self.nodes.len()
     }
 
-    /// Hangs `new_child` where `old_child` was below `parent_idx` (or makes
-    /// it the root) and refits the ancestors.
+    /// Hangs `new_child` where `old_child` was below `parent_idx`, or makes
+    /// it the root; the caller refits the ancestors.
     fn link_to_parent(&mut self, parent_idx: u32, old_child: u32, new_child: u32) {
         if parent_idx == NULL_NODE {
             self.root = new_child;
             return;
         }
         replace_child_in(&mut self.nodes, parent_idx, old_child, new_child);
-        refit_ancestors_in(&mut self.nodes, parent_idx);
     }
 
     /// Appends every indexed slot visible in `frustum` to `out` (DFS order).
@@ -233,6 +238,12 @@ impl BvhArena {
     #[must_use]
     pub(crate) fn depth(&self) -> usize {
         tree_depth(&self.nodes, self.root)
+    }
+
+    /// SAH cost of the current tree (see [`tree_sah_cost`]).
+    #[must_use]
+    pub(crate) fn sah_cost(&self) -> f32 {
+        tree_sah_cost(&self.nodes, self.root)
     }
 
     /// Slot owned by leaf `leaf_idx`, or `None` when it is not a leaf.
@@ -274,6 +285,17 @@ impl BvhArena {
             Ok(())
         } else {
             Err(CullBvhError::Tree)
+        }
+    }
+}
+
+#[cfg(test)]
+impl BvhArena {
+    /// Test hook: moves the root's box far away from every leaf, a
+    /// structural fault no sphere sync repairs (#337 review R3).
+    pub(crate) fn corrupt_root_for_test(&mut self) {
+        if let Some(node) = self.nodes.get_mut(self.root as usize) {
+            node.aabb = CullAabb::from_sphere_tight(Vec3::splat(1.0e6), 1.0);
         }
     }
 }

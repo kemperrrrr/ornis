@@ -1,0 +1,57 @@
+//! Report of the frame culler: [`FrameCullStats`] and the reasons culling
+//! stays disengaged.
+
+use crate::cull_bvh::CullSyncStats;
+
+/// Why a draw of the shared batch drew every slot although a culling mode
+/// is selected (see [`FrameCullStats::disengaged`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CullDisengaged {
+    /// The shared mesh reaches past the unit sphere the instance spheres
+    /// bound (`Mesh::bounding_radius > 1`, e.g. `create_sphere(device, 2.0,
+    /// ..)`); scale the instances instead of the mesh.
+    NonUnitMesh,
+    /// The GPU indirect submission drew the batch; it keeps its own camera
+    /// culling.
+    IndirectPath,
+    /// No mirror of the live records covers the batch: no instance upload
+    /// since the mode was selected, or more slots drawn than uploaded.
+    Uncovered,
+    /// The device cannot read the two storage buffers the listed vertex
+    /// entry needs (`max_storage_buffers_in_vertex_stage < 2`, e.g. a
+    /// WebGL2 or compat adapter); the mode fell back to
+    /// [`FrameCulling::Off`](super::FrameCulling::Off).
+    NoVertexStorage,
+}
+
+/// Per-upload report of the frame culler (see
+/// [`Renderer3D::frame_cull_stats`](crate::Renderer3D::frame_cull_stats)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameCullStats {
+    /// Records mirrored by the last instance upload.
+    pub slots: usize,
+    /// Records whose sphere changed in that upload.
+    pub moved: usize,
+    /// Whether this frame's views query the BVH (else a linear scan).
+    pub bvh: bool,
+    /// Views culled since the upload (camera plus shadow views).
+    pub views: usize,
+    /// Slots listed across those views.
+    pub listed: usize,
+    /// Slots dropped across those views.
+    pub culled: usize,
+    /// BVH sync of the upload; `None` while the BVH sits idle.
+    pub sync: Option<CullSyncStats>,
+    /// Query volumes the upload's step of the periodic audit compared
+    /// against a linear scan (#337 F3); `0` on uploads outside an audit
+    /// round. A failed audit shows up in
+    /// [`CullSyncStats::stale_fallbacks`] of [`Self::sync`] instead.
+    pub audited_volumes: usize,
+    /// Why the latest shared-batch draw drew every slot; `None` once a draw
+    /// was culled (and before the first draw).
+    pub disengaged: Option<CullDisengaged>,
+    /// Whether the BVH failed its audit even after a rebuild from the
+    /// mirror, so the views fell back to the linear scan until the next
+    /// [`Renderer3D::set_frame_culling`](crate::Renderer3D::set_frame_culling).
+    pub bvh_quarantined: bool,
+}

@@ -236,3 +236,29 @@ fn probe_volumes_match_the_linear_scan() {
     );
     assert!(clamped.planes().iter().all(|plane| plane.is_finite()));
 }
+
+#[test]
+fn lists_sphere_is_the_linear_reference_of_every_volume_kind() {
+    let mut spheres = caster_grid();
+    spheres.push((Vec3::new(f32::NAN, 0.0, 0.0), 1.0));
+    spheres.push((Vec3::new(3.0, 0.0, 3.0), -1.0));
+    let eye = Vec3::new(0.0, 30.0, 45.0);
+    let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+    let proj = glam::camera::rh::proj::directx::perspective(0.9, 1.5, 0.5, 120.0);
+    let volumes = [
+        VisibilityVolume::from_view_proj(&(proj * view)),
+        VisibilityVolume::sphere(Vec3::new(10.0, 0.0, -5.0), Meters::new(12.0)),
+        VisibilityVolume::sphere(Vec3::new(500.0, 0.0, 0.0), Meters::new(1.0)),
+    ];
+    let bvh = CullBvh::from_spheres(&spheres);
+    for volume in &volumes {
+        let listed: Vec<u32> = (0..spheres.len() as u32)
+            .filter(|&slot| {
+                let (center, radius) = spheres[slot as usize];
+                volume.lists_sphere(center, radius)
+            })
+            .collect();
+        assert_eq!(listed, linear_volume(&spheres, volume), "{volume:?}");
+        assert_eq!(bvh.query_volume(volume), listed, "{volume:?}");
+    }
+}

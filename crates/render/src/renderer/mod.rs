@@ -35,6 +35,7 @@ mod construct;
 mod culling;
 mod deferred;
 mod forward;
+mod frame_cull;
 mod gbuffer;
 mod ibl_bind;
 mod lights;
@@ -74,6 +75,7 @@ pub use forward::{
     BlendMode, ForwardPass, TexturedForwardPass, TransparencyError, TransparencyOptions,
     forward_blend_state, sort_by_depth,
 };
+pub use frame_cull::{CullDisengaged, FrameCullStats, FrameCulling};
 pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, TexturedGbufferPass};
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
@@ -96,6 +98,7 @@ pub use shadows::{
 pub(crate) use lights::csm_cascade_vps;
 pub(crate) use shadows::{dir_shadow_vp, dir_shadow_vp_fitted, point_cube_face_vp, spot_shadow_vp};
 
+use frame_cull::{ListedBatch, ShadowDraw, ShadowView, ShadowViewSet};
 use shadows::CUBE_FACE_COUNT;
 
 /// Shared read guard that recovers from a poisoned [`std::sync::RwLock`].
@@ -466,6 +469,10 @@ pub struct Renderer3D {
     /// [`prepare_indirect_batch`](Self::prepare_indirect_batch) on the
     /// record path. Never consumed without the opt-in flag.
     staged_batch: std::sync::RwLock<Option<StagedBatch>>,
+    /// CPU frame culling of the shared batch (#337): the record sphere
+    /// mirror, the BVH, the shadow view-projections, and the listed shadow
+    /// pipelines (see [`set_frame_culling`](Self::set_frame_culling)).
+    frame_cull: std::sync::Mutex<frame_cull::FrameCull>,
     lighting_pass: LightingPass,
     forward_pass: ForwardPass,
     /// Textured-forward pipeline plus fallbacks, built on demand by
@@ -814,6 +821,7 @@ impl Renderer3D {
         self.gbuffer_bind_group_layout = gbuffer_bind_group_layout;
         self.gbuffer_indices_bind_group_layout = gbuffer_indices_bind_group_layout;
         *write_lock(&self.gbuffer_bind_group) = gbuffer_bind_group;
+        self.forget_listed_shadow_state();
 
         self.lighting_pass =
             Self::create_lighting_pass(device, &self.pbr_texture_view, self.sample_count);
@@ -948,6 +956,7 @@ impl Renderer3D {
         };
         *write_lock(&self.camera_cpu) = uniform;
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        self.rewind_cull_lists();
     }
 
     /// Opt into cascaded shadows for the next [`set_lights`](Self::set_lights)

@@ -30,8 +30,9 @@ use ornis_editor::{
     install_editor, install_plane_camera, pick_gizmo, pick_ray, read_plane_camera, set_selection,
 };
 use ornis_render::{
-    AntiAliasMode, CameraView, FrameUpload, OrbitCamera, PointerDpr, RenderContext, RenderFrame3D,
-    RenderLights, Renderer3D, Technique, camera_view_projection, read_orbit_camera,
+    AntiAliasMode, CameraView, FrameCulling, FrameUpload, OrbitCamera, PointerDpr, RenderContext,
+    RenderFrame3D, RenderLights, Renderer3D, Technique, camera_view_projection, frame_culling_for,
+    read_orbit_camera,
 };
 
 // Public so the `qual:api` marker on the `set_editor_mode` wasm-bindgen
@@ -389,6 +390,22 @@ pub fn ws_events_url(page_protocol: &str, host: &str) -> String {
         "ws:"
     };
     format!("{scheme}//{host}/api/events")
+}
+
+/// Page query key that opts the browser renderer into CPU frame culling
+/// (#337), the counterpart of the native `ORNIS_FRAME_CULLING` variable.
+pub const FRAME_CULLING_QUERY: &str = "frame_culling";
+
+/// Frame culling selected by a page query string such as
+/// `?frame_culling=bvh`: the last [`FRAME_CULLING_QUERY`] value through
+/// [`frame_culling_for`], [`FrameCulling::Off`] when absent or unknown.
+pub fn frame_culling_from_query(search: &str) -> FrameCulling {
+    let value = search
+        .trim_start_matches('?')
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix(FRAME_CULLING_QUERY)?.strip_prefix('='))
+        .next_back();
+    frame_culling_for(value)
 }
 
 /// `/api/events` socket for outbound gameplay input and editor commands.
@@ -1870,6 +1887,10 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
 
     let renderer = Renderer3D::new(&ctx.device, &ctx.config, 1);
     renderer.set_anti_alias(AntiAliasMode::Fxaa); // WASM has no hardware MSAA.
+    let location = web_sys::window().map(|window| window.location());
+    let search = location.and_then(|location| location.search().ok());
+    let culling = frame_culling_from_query(&search.unwrap_or_default());
+    renderer.set_frame_culling(culling);
     let frame3d = RenderFrame3D::new_with_aa_outline(
         ctx.config.format,
         (ctx.config.width, ctx.config.height),
@@ -2671,6 +2692,21 @@ mod integration_tests {
         assert!(!accept_live_scene_version(5, Some(7), 7));
         assert!(accept_live_scene_version(5, Some(7), 8));
         assert!(accept_live_scene_version(0, None, 1));
+    }
+
+    #[test]
+    fn frame_culling_query_opts_in_and_defaults_off() {
+        let cases = [
+            ("", FrameCulling::Off),
+            ("?frame_culling=bvh", FrameCulling::Bvh),
+            ("?scene=a&frame_culling=linear", FrameCulling::Linear),
+            ("?frame_culling=off&frame_culling=auto", FrameCulling::Auto),
+            ("?frame_culling=nope", FrameCulling::Off),
+            ("?culling=bvh", FrameCulling::Off),
+        ];
+        for (search, mode) in cases {
+            assert_eq!(frame_culling_from_query(search), mode, "{search}");
+        }
     }
 
     #[test]

@@ -1,13 +1,16 @@
-//! Slot transitions, dense / dirty synchronization, and the rebalance policy
-//! backing [`super::CullBvh`].
+//! Slot transitions, dense / dirty synchronization, and the incremental
+//! optimizer backing [`super::CullBvh`].
 //!
-//! Every tree edit (leaf insert or removal) adds one to `CullBvh::churn`.
-//! Once churn exceeds twice the indexed leaf count, the tree is rebuilt with
-//! a median split over the current spheres, which also re-tightens the fat
-//! boxes. A full rebuild costs `O(N log N)` and happens at most once per
-//! `~N` reinsertions, so the cost per reinsertion stays `O(log N)`. One
-//! policy covers [`super::CullBvh::upsert`], [`super::CullBvh::remove`],
-//! and both sync paths (#239 R-04).
+//! Tree quality is kept without full rebuilds (#337 F2). Insertions rotate
+//! their path (see `rotate.rs`), and every tree edit (leaf insert or
+//! removal) earns one credit; each [`EDITS_PER_OPTIMIZE`] credits buy one
+//! round-robin reinsertion of an indexed leaf around its current sphere,
+//! which also re-centres its fat box (Bullet `optimizeIncremental`). The
+//! optimizer's cost is thus a fixed share of the edits the caller already
+//! made, with no `O(N log N)` spike. One policy covers
+//! [`super::CullBvh::upsert`], [`super::CullBvh::remove`], and both sync
+//! paths (#239 R-04). A bulk rebuild happens only on a cold start, a 2×
+//! dense growth, or a dirty sync touching more than half the slots.
 
 use glam::Vec3;
 
@@ -18,8 +21,16 @@ use super::traverse::BuildItem;
 use super::{CullBvh, CullSyncStats, CullUpdateOutcome};
 
 /// Scene size below which no automatic bulk rebuild is triggered by a
-/// high dirty ratio, and the floor of the rebalance churn budget.
+/// high dirty ratio.
 pub(super) const BULK_REBUILD_MIN_LEN: usize = 64;
+
+/// Tree edits that pay for one optimizer reinsertion (itself two edits), so
+/// the optimizer adds at most a quarter to the caller's edit cost.
+pub(super) const EDITS_PER_OPTIMIZE: usize = 8;
+
+/// Slots the optimizer examines per reinsertion before giving up, which
+/// bounds its scan over vacant or unindexed slots.
+const OPTIMIZE_SCAN: usize = 16;
 
 /// Minimum baseline slot count used when detecting 2× scene-load growth.
 const GROWTH_BASELINE_MIN: usize = 16;
@@ -32,7 +43,7 @@ fn place(bvh: &mut CullBvh, slot: u32, fat: Option<CullAabb>) {
     };
     let leaf = bvh.arena.insert_leaf(slot, fat);
     bvh.slots.states[slot as usize] = SlotState::Indexed { leaf };
-    bvh.churn += 1;
+    bvh.optimize_credit += 1;
 }
 
 /// Unlinks `slot` from the tree or the unindexed list and marks it vacant.
@@ -41,7 +52,7 @@ fn detach(bvh: &mut CullBvh, slot: u32, state: SlotState) {
         SlotState::Indexed { leaf } => {
             let removed = bvh.arena.remove_leaf(leaf);
             debug_assert!(removed, "slot {slot} pointed at a non-leaf node {leaf}");
-            bvh.churn += 1;
+            bvh.optimize_credit += 1;
         }
         SlotState::Unindexed { pos } => bvh.slots.swap_remove_unindexed(pos),
         SlotState::Vacant => {}
@@ -49,7 +60,7 @@ fn detach(bvh: &mut CullBvh, slot: u32, state: SlotState) {
     bvh.slots.states[slot as usize] = SlotState::Vacant;
 }
 
-/// Inserts or updates one slot (no epoch bump, no rebalance check).
+/// Inserts or updates one slot (no epoch bump, no optimizer pass).
 pub(super) fn upsert(bvh: &mut CullBvh, slot: u32, center: Vec3, radius: f32) -> CullUpdateOutcome {
     bvh.slots.ensure_slot(slot);
     let idx = slot as usize;
@@ -77,7 +88,7 @@ pub(super) fn upsert(bvh: &mut CullBvh, slot: u32, center: Vec3, radius: f32) ->
     }
 }
 
-/// Removes `slot` when active (no epoch bump, no rebalance check).
+/// Removes `slot` when active (no epoch bump, no optimizer pass).
 pub(super) fn remove(bvh: &mut CullBvh, slot: u32) -> bool {
     let state = bvh.slots.state(slot);
     if state == SlotState::Vacant {
@@ -99,7 +110,8 @@ fn truncate_tail(bvh: &mut CullBvh, new_len: usize) -> usize {
     removed
 }
 
-/// Builds the tree from `items` and records each slot's leaf; resets churn.
+/// Builds the tree from `items` and records each slot's leaf; a fresh tree
+/// owes the optimizer nothing.
 fn finish_bulk(bvh: &mut CullBvh, items: &mut [BuildItem]) {
     let mut leaves = vec![NULL_NODE; bvh.slots.states.len()];
     bvh.arena.rebuild_bulk(items, &mut leaves);
@@ -108,7 +120,7 @@ fn finish_bulk(bvh: &mut CullBvh, items: &mut [BuildItem]) {
             *state = SlotState::Indexed { leaf };
         }
     }
-    bvh.churn = 0;
+    bvh.optimize_credit = 0;
 }
 
 /// Replaces every slot with `sphere_at(0..len)` and bulk-builds the tree.
@@ -131,32 +143,41 @@ pub(super) fn rebuild_from(
     finish_bulk(bvh, &mut items);
 }
 
-/// Rebuilds only the tree from the currently indexed slots, re-fitting each
-/// fat box around the slot's current sphere.
-fn rebuild_tree_from_slots(bvh: &mut CullBvh) {
-    let mut items = Vec::with_capacity(bvh.arena.leaf_count);
-    for slot in 0..bvh.slots.states.len() as u32 {
-        let SlotState::Indexed { .. } = bvh.slots.states[slot as usize] else {
-            continue;
-        };
-        let (center, radius) = bvh.slots.spheres[slot as usize];
-        match indexable_fat_aabb(center, radius) {
-            Some(fat) => items.push((slot, fat, center)),
-            None => bvh.slots.push_unindexed(slot),
+/// Advances the optimizer cursor to the next indexed slot, examining at
+/// most [`OPTIMIZE_SCAN`] slots; returns the slot and its state.
+fn next_indexed_slot(bvh: &mut CullBvh) -> Option<(u32, SlotState)> {
+    let len = bvh.slots.states.len();
+    for _ in 0..len.min(OPTIMIZE_SCAN) {
+        let slot = bvh.optimize_cursor % len;
+        bvh.optimize_cursor = slot + 1;
+        let state = bvh.slots.states[slot];
+        if let SlotState::Indexed { .. } = state {
+            return Some((slot as u32, state));
         }
     }
-    finish_bulk(bvh, &mut items);
+    None
 }
 
-/// Applies the churn policy: rebuilds once tree edits since the last build
-/// exceed twice the indexed leaf count (floor [`BULK_REBUILD_MIN_LEN`]).
-pub(super) fn rebalance_if_degraded(bvh: &mut CullBvh) -> bool {
-    let budget = 2 * bvh.arena.leaf_count.max(BULK_REBUILD_MIN_LEN);
-    let degraded = bvh.churn > budget;
-    if degraded {
-        rebuild_tree_from_slots(bvh);
-    }
-    degraded
+/// Reinserts the next indexed slot around its current sphere; `None` when
+/// the scan found none.
+fn reinsert_next(bvh: &mut CullBvh) -> Option<u32> {
+    let (slot, state) = next_indexed_slot(bvh)?;
+    let (center, radius) = bvh.slots.spheres[slot as usize];
+    detach(bvh, slot, state);
+    place(bvh, slot, indexable_fat_aabb(center, radius));
+    Some(slot)
+}
+
+/// Spends the edit credit on round-robin reinsertions, one per
+/// [`EDITS_PER_OPTIMIZE`] edits; returns how many leaves were reinserted.
+/// The optimizer's own edits earn no credit.
+pub(super) fn optimize_incremental(bvh: &mut CullBvh) -> usize {
+    let credit = bvh.optimize_credit;
+    let reinserted = (0..credit / EDITS_PER_OPTIMIZE)
+        .filter_map(|_| reinsert_next(bvh))
+        .count();
+    bvh.optimize_credit = credit % EDITS_PER_OPTIMIZE;
+    reinserted
 }
 
 /// Adds one per-slot `outcome` to `stats`.
@@ -195,7 +216,7 @@ pub(super) fn dense(
         let (center, radius) = sphere_at(slot);
         tally_outcome(&mut stats, upsert(bvh, slot as u32, center, radius));
     }
-    stats.rebalanced = rebalance_if_degraded(bvh);
+    stats.optimized = optimize_incremental(bvh);
     stats
 }
 
@@ -226,6 +247,6 @@ pub(super) fn dirty(
         tally_outcome(&mut stats, upsert(bvh, slot as u32, center, radius));
     }
     stats.skipped = overlap - examined.min(overlap);
-    stats.rebalanced = rebalance_if_degraded(bvh);
+    stats.optimized = optimize_incremental(bvh);
     stats
 }

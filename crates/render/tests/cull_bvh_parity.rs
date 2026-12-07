@@ -10,10 +10,10 @@ use glam::{Mat4, Quat, Vec3};
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::{Degrees, Meters, UnitVec3};
 use ornis_render::camera::Frustum;
-use ornis_render::extraction::{FrameUpload, cull_frame_upload_with_bvh, sync_bvh_with_upload};
 use ornis_render::{
     CullBvh, CullScratch, InstanceData, LightShadowViews, MaterialIdx, OpenPBRMaterial, Renderer3D,
-    ShadowRig, VisibilityVolume, create_sphere, probe_views, shadow_views, sync_bvh_with_instances,
+    ShadowRig, VisibilityVolume, compact_visible_indices_with_bvh, create_sphere, probe_views,
+    shadow_views, sync_bvh_with_instances,
 };
 use proptest::prelude::*;
 
@@ -325,7 +325,7 @@ proptest! {
 }
 
 #[test]
-fn bvh_camera_culling_renders_bit_identical_pixels() {
+fn gpu_parity_bvh_camera_culling_renders_bit_identical_pixels() {
     // `ORNIS_REQUIRE_GPU=1` (CI) turns a missing adapter into a failure.
     let Some((_, device, queue)) = common::adapter_or_skip() else {
         return;
@@ -334,40 +334,39 @@ fn bvh_camera_culling_renders_bit_identical_pixels() {
     let unshadowed = key_light(ShadowCast::Disabled);
 
     // Camera frustum culling pixel parity (2 in-view + 60 off-view instances).
-    let mut cam_upload = FrameUpload::default();
-    cam_upload.instances.push(make_instance(Vec3::ZERO, 1.5));
+    let mut cam_instances = vec![make_instance(Vec3::ZERO, 1.5)];
     let side = Vec3::new(2.5, 0.5, -1.0);
-    cam_upload.instances.push(make_instance(side, 1.0));
+    cam_instances.push(make_instance(side, 1.0));
     for idx in 0..60 {
         let x = (idx % 6) as f32 * 4.0;
         let z = 25.0 + idx as f32 * 2.0;
         let pos = Vec3::new(x, 0.0, z);
-        cam_upload.instances.push(make_instance(pos, 1.0));
+        cam_instances.push(make_instance(pos, 1.0));
     }
     let unculled_cam_pixels = render_instances(
         &device,
         &queue,
-        &cam_upload.instances,
+        &cam_instances,
         (&view_proj, eye),
         &unshadowed,
     );
     let mut cam_bvh = CullBvh::new();
-    let synced = sync_bvh_with_upload(&mut cam_bvh, &cam_upload);
-    let cull_stats = cull_frame_upload_with_bvh(&mut cam_upload, &cam_bvh, &synced, &view_proj);
-    assert_eq!(cull_stats.kept, 2);
-    assert_eq!(cull_stats.culled, 60);
-    let bvh_cam_pixels = render_instances(
-        &device,
-        &queue,
-        &cam_upload.instances,
-        (&view_proj, eye),
-        &unshadowed,
+    let synced = sync_bvh_with_instances(&mut cam_bvh, &cam_instances);
+    let visible = compact_visible_indices_with_bvh(&cam_instances, &cam_bvh, &synced, &view_proj);
+    assert_eq!(visible, [0, 1]);
+    let culled: Vec<InstanceData> = visible
+        .iter()
+        .map(|&slot| cam_instances[slot as usize])
+        .collect();
+    assert_eq!(
+        render_instances(&device, &queue, &culled, (&view_proj, eye), &unshadowed),
+        unculled_cam_pixels,
+        "BVH camera culling changed pixels"
     );
-    assert_eq!(bvh_cam_pixels, unculled_cam_pixels);
 }
 
 #[test]
-fn bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
+fn gpu_parity_bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
     // `ORNIS_REQUIRE_GPU=1` (CI) turns a missing adapter into a failure.
     let Some((_, device, queue)) = common::adapter_or_skip() else {
         return;

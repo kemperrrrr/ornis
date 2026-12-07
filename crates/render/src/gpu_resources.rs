@@ -62,7 +62,8 @@ use crate::extraction::{
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
 use crate::renderer::{
-    CustomGbufferDraw, InstanceFrame, Renderer3D, StagedCustomMesh, custom_draw_items,
+    CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceFrame, Renderer3D, StagedCustomMesh,
+    custom_draw_items,
 };
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
@@ -293,6 +294,40 @@ fn csm_camera_args(view: &crate::camera::CameraView) -> Option<(f32, f32, [f32; 
     ))
 }
 
+/// Surfaces the frame culler's host-facing events (#337): each new reason
+/// a selected mode left the shared batch unculled (once per reason, review
+/// R9) and every audit rebuild.
+fn report_frame_cull(renderer: &Renderer3D) {
+    report_cull_disengaged(renderer.take_frame_cull_notice());
+    report_cull_rebuild(renderer);
+}
+
+/// One stderr line for a new disengage reason (nothing for `None`).
+fn report_cull_disengaged(reason: Option<CullDisengaged>) {
+    if let Some(reason) = reason {
+        eprintln!("[ornis-render] frame culling: shared batch drawn unculled ({reason:?})");
+    }
+}
+
+/// Surfaces a frame-culling desync (#337 F3): when the upload's periodic
+/// audit found the tree stale and rebuilt it from the mirror, one stderr
+/// line names the fallback count. Silent while culling is off and on every
+/// healthy frame.
+fn report_cull_rebuild(renderer: &Renderer3D) {
+    if renderer.frame_culling() == FrameCulling::Off {
+        return;
+    }
+    let stats = renderer.frame_cull_stats();
+    let fallbacks = stats.sync.map_or(0, |sync| sync.stale_fallbacks);
+    if fallbacks > 0 {
+        eprintln!(
+            "[ornis-render] frame culling: stale BVH rebuilt from the mirror \
+             ({fallbacks} fallback(s) over {} slots)",
+            stats.slots
+        );
+    }
+}
+
 /// Drop CSM so an orthographic or degenerate camera uses the legacy shadow.
 fn clear_csm(renderer: &Renderer3D) {
     renderer.clear_csm_camera();
@@ -490,6 +525,7 @@ impl System for RenderSubmit {
             fs.renderer
                 .stage_batch_inputs_changed(view_proj, converted, &dirty);
         }
+        report_frame_cull(&fs.renderer);
         *custom_meshes
             .0
             .lock()

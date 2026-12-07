@@ -18,7 +18,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ornis_app::GameWorld;
 use ornis_app::session::clamp_frame_dt;
 use ornis_core::InputState;
-use ornis_render::AntiAliasMode;
+use ornis_render::{AntiAliasMode, FrameCulling};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -46,7 +46,8 @@ const MOUSE_FORWARD: u8 = 4;
 pub type BuildWorld = Box<dyn FnOnce() -> (GameWorld, u32)>;
 
 /// Native run options: window title plus the CLI conventions
-/// (`--remote-editor`, `--frames N`, `--aa MODE`, `--stats`); see
+/// (`--remote-editor`, `--frames N`, `--aa MODE`, `--frame-culling MODE`,
+/// `--stats`); see
 /// [`NativeOptions::from_env`].
 pub struct NativeOptions {
     /// Window title.
@@ -59,6 +60,10 @@ pub struct NativeOptions {
     pub anti_alias: AntiAliasMode,
     /// Open the debug stats window (`--stats` or `ORNIS_STATS=1`).
     pub stats: bool,
+    /// CPU culling of the shared instance batch (#337):
+    /// `--frame-culling off|linear|bvh|auto`, else
+    /// [`ornis_render::FRAME_CULLING_ENV`], else off.
+    pub frame_culling: FrameCulling,
 }
 
 impl NativeOptions {
@@ -73,16 +78,23 @@ impl NativeOptions {
         let mut frames = None;
         let mut remote_editor = false;
         let mut anti_alias = AntiAliasMode::Msaa;
+        let mut frame_culling = None;
         while let Some(arg) = args.next() {
-            if arg == "--remote-editor" {
-                remote_editor = true;
-            } else if arg == "--frames" {
-                frames = args.next().and_then(|n| n.parse().ok());
-            } else if arg == "--aa" {
-                anti_alias = args
-                    .next()
-                    .and_then(|mode| anti_alias_by_name(&mode))
-                    .unwrap_or(AntiAliasMode::Msaa);
+            match arg.as_str() {
+                "--remote-editor" => remote_editor = true,
+                "--frames" => frames = args.next().and_then(|n| n.parse().ok()),
+                "--aa" => {
+                    anti_alias = args
+                        .next()
+                        .and_then(|mode| anti_alias_by_name(&mode))
+                        .unwrap_or(AntiAliasMode::Msaa);
+                }
+                "--frame-culling" => {
+                    frame_culling = args.next().and_then(|name| {
+                        known_frame_culling(FrameCulling::from_name(&name), &name)
+                    });
+                }
+                _ => {}
             }
         }
         Self {
@@ -91,6 +103,7 @@ impl NativeOptions {
             remote_editor,
             anti_alias,
             stats,
+            frame_culling: frame_culling.unwrap_or_else(ornis_render::frame_culling_from_env),
         }
     }
 }
@@ -106,6 +119,29 @@ fn anti_alias_by_name(name: &str) -> Option<AntiAliasMode> {
         "smaa" => Some(AntiAliasMode::Smaa),
         _ => None,
     }
+}
+
+/// `mode` as parsed from the `--frame-culling` value `name`; an unknown
+/// name warns once on stderr (a typo in a performance flag would otherwise
+/// fall back silently) and yields `None`.
+fn known_frame_culling(mode: Option<FrameCulling>, name: &str) -> Option<FrameCulling> {
+    if mode.is_none() {
+        eprintln!(
+            "[ornis-runner] unknown --frame-culling value `{name}` (expected off, linear, bvh, \
+             or auto); using {} or off",
+            ornis_render::FRAME_CULLING_ENV
+        );
+    }
+    mode
+}
+
+/// Render settings [`GameApp::initialize`] applies to the renderer.
+#[derive(Debug, Clone, Copy)]
+struct RenderOptions {
+    /// Anti-aliasing mode of the frame.
+    anti_alias: AntiAliasMode,
+    /// CPU culling mode of the shared instance batch.
+    frame_culling: FrameCulling,
 }
 
 /// Turns a world source into the builder [`run_native`] runs.
@@ -210,8 +246,12 @@ impl GameApp {
         build: BuildWorld,
         title: String,
         frames: Option<u64>,
-        anti_alias: AntiAliasMode,
+        render: RenderOptions,
     ) -> Result<GameContext, String> {
+        let RenderOptions {
+            anti_alias,
+            frame_culling,
+        } = render;
         let window_attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(PhysicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT));
@@ -316,6 +356,7 @@ impl GameApp {
         };
         let renderer3d = ornis_render::Renderer3D::new(&device, &surface_config, sample_count);
         renderer3d.set_anti_alias(anti_alias);
+        renderer3d.set_frame_culling(frame_culling);
         let frame3d = if anti_alias.is_enabled() {
             ornis_render::RenderFrame3D::new_with_aa(
                 surface_format,
@@ -562,7 +603,10 @@ impl ApplicationHandler for GameApp {
             let build = self.build.take();
             let options_title = self.options.title.clone();
             let options_frames = self.options.frames;
-            let options_anti_alias = self.options.anti_alias;
+            let options_render = RenderOptions {
+                anti_alias: self.options.anti_alias,
+                frame_culling: self.options.frame_culling,
+            };
             match build {
                 Some(build) => match Self::initialize(
                     event_loop,
@@ -571,7 +615,7 @@ impl ApplicationHandler for GameApp {
                     build,
                     options_title,
                     options_frames,
-                    options_anti_alias,
+                    options_render,
                 ) {
                     Ok(mut ctx) => {
                         // Opt-in stats window; a failure only logs (the
@@ -773,7 +817,7 @@ impl ApplicationHandler for GameApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{AntiAliasMode, anti_alias_by_name};
+    use super::{AntiAliasMode, FrameCulling, anti_alias_by_name, known_frame_culling};
 
     #[test]
     fn native_cli_recognizes_every_anti_alias_mode() {
@@ -787,5 +831,13 @@ mod tests {
             assert_eq!(anti_alias_by_name(name), Some(expected));
         }
         assert_eq!(anti_alias_by_name("unknown"), None);
+    }
+
+    #[test]
+    fn native_cli_keeps_known_frame_culling_and_rejects_typos() {
+        let known = known_frame_culling(FrameCulling::from_name("bvh"), "bvh");
+        assert_eq!(known, Some(FrameCulling::Bvh));
+        let typo = known_frame_culling(FrameCulling::from_name("bvhh"), "bvhh");
+        assert_eq!(typo, None, "a typo falls back after the warning");
     }
 }
