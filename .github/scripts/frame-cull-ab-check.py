@@ -30,13 +30,18 @@ LINE = re.compile(
     rf"gbuffer_gpu (?:{PAIR}|unmeasured) shadows_gpu (?:{PAIR}|unmeasured) "
     r"samples (\d+) views (\d+) listed (\d+) culled (\d+)"
 )
+STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
 
 
-def parse(lines):
-    """Row per (scene, mode): the twelve timings (None when unmeasured)
-    and the four counters."""
+def parse(lines, notes):
+    """Row per (scene, mode): the ten timings (None when unmeasured) and
+    the four counters; the timestamp support line of every scene goes to
+    `notes`."""
     rows = {}
     for line in lines:
+        stamps = STAMPS.search(line)
+        if stamps:
+            notes.append(f"{stamps.group(1)}: {stamps.group(2).strip()}")
         found = LINE.search(line)
         if not found:
             continue
@@ -55,7 +60,8 @@ def fmt(value):
 def main():
     source = open(sys.argv[1], encoding="utf-8") if len(sys.argv) > 1 else sys.stdin
     title = sys.argv[2] if len(sys.argv) > 2 else "frame A/B"
-    rows = parse(source)
+    notes = []
+    rows = parse(source, notes)
     print(f"#### {title} (ms, p50 / p99)")
     print()
     print("| scene | mode | cpu | gbuffer wall | shadows wall | gbuffer gpu | shadows gpu "
@@ -90,6 +96,8 @@ def main():
         for (scene, mode), (t, _) in rows.items()
     )
     print(f"::notice title={title}::{summary or 'no frame ab line parsed'}")
+    if notes:
+        print(f"::notice title={title} timestamps::{'; '.join(notes)}")
     for failure in failures:
         print(f"::error title={title} gate::{failure}")
     if not rows:
