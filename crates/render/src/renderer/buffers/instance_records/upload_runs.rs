@@ -12,7 +12,12 @@ const RECORD_BYTES: usize = std::mem::size_of::<PerObjectGpu>();
 /// allocation, the copy it records for the next submit), in bytes of
 /// copy that cost the same. `tests/write_buffer_cost.rs` measures it
 /// (`call_bytes`, the per-call cost over the per-byte cost, submit
-/// included) on the frame A/B runners.
+/// included) on the frame A/B runners; the per-byte cost agrees
+/// (~0.5 ns/B), the call cost does not: ~12 records on lavapipe (1.3 us
+/// per call), ~620 on the macOS runner's virtualised Metal (72 us).
+/// 256 sits near the bound that minimises the worst absolute loss over
+/// both (~330: a wrongly merged gap costs at most ~26 us on lavapipe, a
+/// wrongly split one at most ~40 us on Metal), so it stays.
 const WRITE_CALL_BYTES: usize = 256 * RECORD_BYTES;
 
 /// Longest clean gap (records) rewritten instead of splitting the write
