@@ -484,6 +484,15 @@ impl CullBvh {
 }
 
 #[cfg(test)]
+impl CullBvh {
+    /// Test hook: corrupts the root box (see
+    /// [`BvhArena::corrupt_root_for_test`]).
+    pub(crate) fn corrupt_root_for_test(&mut self) {
+        self.arena.corrupt_root_for_test();
+    }
+}
+
+#[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
 mod quality_tests;

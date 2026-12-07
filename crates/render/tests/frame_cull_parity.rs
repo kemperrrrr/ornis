@@ -2,17 +2,21 @@
 //! ([`Renderer3D::set_frame_culling`]): the camera list of the g-buffer and
 //! the per-view caster lists of the shadow pre-pass (2D layers, CSM
 //! cascades, cube faces, atlas tiles) must render bit-identical frames to
-//! the unculled renderer, through both the linear scan and the BVH.
+//! the unculled renderer, through both the linear scan and the BVH. The
+//! temporal series adds the TAA jitter, the motion g-buffer pipeline,
+//! rotated and sheared instances, an instance crossing the frame edge, and
+//! mode switches between frames (#337 review R2).
 
 #[allow(dead_code)]
 mod common;
 
 use common::sized::{FrameSpec, render_and_readback};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::{Degrees, Meters, UnitVec3};
 use ornis_render::{
-    FrameCullStats, FrameCulling, InstanceData, MaterialIdx, OpenPBRMaterial, Renderer3D,
+    AaWiring, AntiAliasMode, Bloom, CullDisengaged, FrameCullStats, FrameCulling, InstanceData,
+    MaterialIdx, Mesh, OpenPBRMaterial, RenderContext, RenderFrame3D, Renderer3D, Technique,
     create_sphere,
 };
 
@@ -24,6 +28,19 @@ const TARGET: [f32; 3] = [0.5, 0.0, 0.0];
 const TO_LIGHT: [f32; 3] = [0.42, 0.84, 0.3];
 const CASTER_DIST: f32 = 9.0;
 const FAR_INSTANCES: usize = 60;
+const AMBIENT: [f32; 3] = [0.05, 0.05, 0.08];
+/// Culling mode of each frame of the temporal series: a mid-series switch
+/// from the linear scan to the BVH and on to Auto.
+const TAA_SCHEDULE: [FrameCulling; 8] = [
+    FrameCulling::Linear,
+    FrameCulling::Linear,
+    FrameCulling::Linear,
+    FrameCulling::Bvh,
+    FrameCulling::Bvh,
+    FrameCulling::Bvh,
+    FrameCulling::Auto,
+    FrameCulling::Auto,
+];
 
 /// One shadow setup of the parity matrix.
 #[derive(Debug, Clone, Copy)]
@@ -42,8 +59,14 @@ fn frame_spec() -> FrameSpec {
 }
 
 fn make_instance(translation: Vec3, scale: f32) -> InstanceData {
-    let model =
-        Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, translation);
+    instance_from(Mat4::from_scale_rotation_translation(
+        Vec3::splat(scale),
+        Quat::IDENTITY,
+        translation,
+    ))
+}
+
+fn instance_from(model: Mat4) -> InstanceData {
     InstanceData {
         model_matrix: model,
         normal_matrix: model.inverse().transpose(),
@@ -81,6 +104,31 @@ fn scene() -> Vec<InstanceData> {
         instances.push(make_instance(Vec3::new(x, 0.0, 60.0), 0.9));
     }
     instances
+}
+
+/// [`scene`] plus rotated, non-uniformly scaled, and sheared instances
+/// (the oblique bound of the culling sphere) that spin with `frame`, and a
+/// mover crossing the left frame edge (motion vectors at the cull border).
+fn moving_scene(frame: usize) -> Vec<InstanceData> {
+    let mut instances = scene();
+    let shear = Mat4::from_cols(Vec4::X, Vec4::new(0.6, 1.0, 0.0, 0.0), Vec4::Z, Vec4::W);
+    for (index, x) in [-3.0_f32, -1.0, 1.0, 3.0].into_iter().enumerate() {
+        let spin = Quat::from_rotation_y(0.4 * index as f32 + 0.05 * frame as f32);
+        let place = Mat4::from_translation(Vec3::new(x, 1.8, -2.0)) * Mat4::from_quat(spin);
+        let stretch = Mat4::from_scale(Vec3::new(0.5, 0.8, 0.3));
+        instances.push(instance_from(place * shear * stretch));
+    }
+    let mover = Vec3::new(-7.4 + 0.25 * frame as f32, 0.5, 0.0);
+    instances.push(make_instance(mover, 0.7));
+    instances
+}
+
+/// Mid-gray dielectric of every instance.
+fn gray_material() -> OpenPBRMaterial {
+    let mut gray = OpenPBRMaterial::dielectric();
+    gray.base.color_rgb([0.8, 0.8, 0.8]);
+    gray.specular.roughness(0.5);
+    gray
 }
 
 /// Shadowed directional key, spot, and point lights.
@@ -128,14 +176,11 @@ fn render(
         renderer.set_csm_camera(0.1, 100.0, forward.to_array());
     }
     let mesh = create_sphere(device, 1.0, 24, 16);
-    let mut gray = OpenPBRMaterial::dielectric();
-    gray.base.color_rgb([0.8, 0.8, 0.8]);
-    gray.specular.roughness(0.5);
-    renderer.upload_materials(device, queue, &[gray]);
+    renderer.upload_materials(device, queue, &[gray_material()]);
     let instances = scene();
     renderer.upload_instances(device, queue, &instances);
     renderer.set_camera(queue, &camera_vp().to_cols_array_2d(), EYE);
-    renderer.set_lights(queue, [0.05, 0.05, 0.08], &lights());
+    renderer.set_lights(queue, AMBIENT, &lights());
     let count = instances.len() as u32;
     let pixels = render_and_readback(device, queue, &frame_spec(), |encoder, target| {
         renderer.render_scene(device, queue, encoder, target, &mesh, count);
@@ -167,7 +212,7 @@ fn assert_parity(setup: Setup) {
 }
 
 #[test]
-fn layer_and_cube_caster_lists_render_bit_identical_pixels() {
+fn gpu_parity_layer_and_cube_caster_lists_render_bit_identical_pixels() {
     assert_parity(Setup {
         csm: false,
         atlas: false,
@@ -175,7 +220,7 @@ fn layer_and_cube_caster_lists_render_bit_identical_pixels() {
 }
 
 #[test]
-fn csm_caster_lists_render_bit_identical_pixels() {
+fn gpu_parity_csm_caster_lists_render_bit_identical_pixels() {
     assert_parity(Setup {
         csm: true,
         atlas: false,
@@ -183,7 +228,7 @@ fn csm_caster_lists_render_bit_identical_pixels() {
 }
 
 #[test]
-fn atlas_caster_lists_render_bit_identical_pixels() {
+fn gpu_parity_atlas_caster_lists_render_bit_identical_pixels() {
     assert_parity(Setup {
         csm: false,
         atlas: true,
@@ -191,7 +236,7 @@ fn atlas_caster_lists_render_bit_identical_pixels() {
 }
 
 #[test]
-fn culling_drops_casters_without_dropping_the_off_camera_shadow() {
+fn gpu_parity_culling_drops_casters_without_dropping_the_off_camera_shadow() {
     let Some((_, device, queue)) = common::adapter_or_skip() else {
         return;
     };
@@ -206,4 +251,121 @@ fn culling_drops_casters_without_dropping_the_off_camera_shadow() {
     assert_eq!(stats.slots, slots);
     assert_eq!(stats.listed + stats.culled, slots * stats.views);
     assert!(stats.sync.is_some(), "the BVH synced with the upload");
+}
+
+/// One frame of the temporal series through the full TAA frame graph.
+struct TaaFrame<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    renderer: &'a Renderer3D,
+    mesh: &'a Mesh,
+}
+
+impl TaaFrame<'_> {
+    /// Uploads frame `frame` of [`moving_scene`] under `mode` and renders
+    /// it through `plan`.
+    fn render(
+        &self,
+        plan: &mut RenderFrame3D,
+        frame: usize,
+        mode: FrameCulling,
+    ) -> (Vec<u8>, FrameCullStats) {
+        let (device, queue, renderer) = (self.device, self.queue, self.renderer);
+        if renderer.frame_culling() != mode {
+            renderer.set_frame_culling(mode);
+        }
+        let instances = moving_scene(frame);
+        renderer.upload_instances(device, queue, &instances);
+        renderer.set_camera(queue, &camera_vp().to_cols_array_2d(), EYE);
+        renderer.set_lights(queue, AMBIENT, &lights());
+        let count = instances.len() as u32;
+        let pixels = render_and_readback(device, queue, &frame_spec(), |encoder, target| {
+            let context = RenderContext {
+                device,
+                queue,
+                encoder,
+                target,
+            };
+            plan.render(context, renderer, self.mesh, count);
+        });
+        (pixels, renderer.frame_cull_stats())
+    }
+}
+
+/// Renders [`TAA_SCHEDULE`]'s frames with TAA, every frame under `mode`
+/// (`None`: the schedule's mode of that frame).
+fn render_taa_series(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mode: Option<FrameCulling>,
+) -> Vec<(Vec<u8>, FrameCullStats)> {
+    let renderer = Renderer3D::new(device, &frame_spec().surface_config(), 1);
+    renderer.set_anti_alias(AntiAliasMode::Taa);
+    renderer.upload_materials(device, queue, &[gray_material()]);
+    let mesh = create_sphere(device, 1.0, 24, 16);
+    let mut plan = RenderFrame3D::new_with_aa(
+        FORMAT,
+        (FRAME_W, FRAME_H),
+        Technique::Hybrid,
+        Bloom::Off,
+        AaWiring::new(AntiAliasMode::Taa),
+    );
+    let frame = TaaFrame {
+        device,
+        queue,
+        renderer: &renderer,
+        mesh: &mesh,
+    };
+    TAA_SCHEDULE
+        .iter()
+        .enumerate()
+        .map(|(index, &scheduled)| frame.render(&mut plan, index, mode.unwrap_or(scheduled)))
+        .collect()
+}
+
+#[test]
+fn gpu_parity_taa_motion_and_mode_switches_render_bit_identical_pixels() {
+    let Some((_, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let unculled = render_taa_series(&device, &queue, Some(FrameCulling::Off));
+    let culled = render_taa_series(&device, &queue, None);
+    let frames = unculled.iter().zip(&culled).zip(TAA_SCHEDULE);
+    for (index, (((off, _), (pixels, stats)), mode)) in frames.enumerate() {
+        assert_eq!(
+            stats.bvh,
+            mode == FrameCulling::Bvh,
+            "frame {index}: {stats:?}"
+        );
+        assert_eq!(stats.disengaged, None, "frame {index}: {stats:?}");
+        assert!(stats.culled >= FAR_INSTANCES, "frame {index}: {stats:?}");
+        assert!(pixels == off, "frame {index} ({mode:?}): pixels differ");
+    }
+    let jittered = unculled
+        .windows(2)
+        .skip(2)
+        .any(|pair| pair[0].0 != pair[1].0);
+    assert!(jittered, "the TAA series must change between frames");
+}
+
+#[test]
+fn gpu_parity_non_unit_mesh_reports_why_culling_stays_off() {
+    let Some((_, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let renderer = Renderer3D::new(&device, &frame_spec().surface_config(), 1);
+    renderer.set_frame_culling(FrameCulling::Bvh);
+    renderer.upload_materials(&device, &queue, &[gray_material()]);
+    let instances = scene();
+    renderer.upload_instances(&device, &queue, &instances);
+    renderer.set_camera(&queue, &camera_vp().to_cols_array_2d(), EYE);
+    renderer.set_lights(&queue, AMBIENT, &lights());
+    let mesh = create_sphere(&device, 2.0, 24, 16);
+    let count = instances.len() as u32;
+    render_and_readback(&device, &queue, &frame_spec(), |encoder, target| {
+        renderer.render_scene(&device, &queue, encoder, target, &mesh, count);
+    });
+    let stats = renderer.frame_cull_stats();
+    assert_eq!(stats.disengaged, Some(CullDisengaged::NonUnitMesh));
+    assert_eq!(stats.views, 0, "{stats:?}");
 }

@@ -47,7 +47,7 @@ fn culler(mode: FrameCulling, records: &[PerObjectGpu]) -> FrameCull {
 
 /// Slots below `limit` whose record sphere touches `view_proj`.
 fn brute_force(records: &[PerObjectGpu], view_proj: &Mat4, limit: usize) -> Vec<u32> {
-    let frustum = Frustum::from_view_proj(view_proj);
+    let frustum = Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS);
     (0..limit.min(records.len()))
         .filter(|&slot| {
             let (center, radius) = record_sphere(&records[slot]);
@@ -228,16 +228,23 @@ fn periodic_audit_queries_light_and_published_volumes() {
     let vp = views()[0].to_cols_array_2d();
     cull.shadow.publish_layer_vps(&[vp], &[]);
     cull.shadow.publish_cascade_vps(&[vp, vp]);
-    // `culler` made the first upload; the audit runs on upload 240.
-    for frame in 2..VERIFY_PERIOD_UPLOADS {
+    cull.note_camera(views()[1], 0, records.len());
+    // `culler` made the first upload; the round starts on upload 240 with
+    // the mirror check and no volume.
+    for frame in 2..=VERIFY_PERIOD_UPLOADS {
         cull.sync_records(&records, Some(&[]));
         assert_eq!(cull.stats().audited_volumes, 0, "frame {frame}");
     }
-    cull.sync_records(&records, Some(&[]));
-    let stats = cull.stats();
-    // Point range plus six faces, then one layer and two cascades.
-    assert_eq!(stats.audited_volumes, 7 + 3);
-    assert_eq!(stats.sync.map(|sync| sync.stale_fallbacks), Some(0));
+    // Point range plus six faces, the camera, one layer and two cascades:
+    // eleven volumes, two per upload.
+    let mut audited = Vec::new();
+    for _ in 0..7 {
+        cull.sync_records(&records, Some(&[]));
+        let stats = cull.stats();
+        assert_eq!(stats.sync.map(|sync| sync.stale_fallbacks), Some(0));
+        audited.push(stats.audited_volumes);
+    }
+    assert_eq!(audited, [2, 2, 2, 2, 2, 1, 0]);
 }
 
 #[test]
@@ -264,6 +271,7 @@ fn auto_mode_moves_to_the_bvh_for_a_sparse_static_scene() {
     let sparse = views()[3];
     for _ in 0..=AUTO_SWITCH_FRAMES {
         assert!(listed(&mut cull, &sparse, records.len() as u32).is_empty());
+        cull.note_camera(sparse, 0, records.len());
         cull.sync_records(&records, Some(&[]));
     }
     assert!(cull.stats().bvh, "a held sparse preference selects the BVH");
@@ -271,10 +279,18 @@ fn auto_mode_moves_to_the_bvh_for_a_sparse_static_scene() {
     for _ in 0..=AUTO_SWITCH_FRAMES {
         let all = listed(&mut cull, &wide, records.len() as u32);
         assert_eq!(all.len(), records.len());
+        cull.note_camera(wide, all.len(), records.len());
         cull.sync_records(&records, Some(&[]));
     }
     assert!(!cull.stats().bvh, "a held dense preference goes linear");
     assert!(cull.stats().sync.is_none());
+    for _ in 0..=AUTO_SWITCH_FRAMES {
+        cull.sync_records(&records, Some(&[]));
+    }
+    assert!(
+        !cull.stats().bvh,
+        "uploads without a drawn frame hold the choice"
+    );
 }
 
 #[test]
@@ -339,3 +355,5 @@ fn only_cube_faces_flip_the_shadow_winding() {
     assert!(!ShadowView::Layer(0).mirrored());
     assert!(!ShadowView::Cascade(1).mirrored());
 }
+
+mod repair;

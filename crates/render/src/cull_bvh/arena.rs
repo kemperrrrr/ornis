@@ -288,3 +288,14 @@ impl BvhArena {
         }
     }
 }
+
+#[cfg(test)]
+impl BvhArena {
+    /// Test hook: moves the root's box far away from every leaf, a
+    /// structural fault no sphere sync repairs (#337 review R3).
+    pub(crate) fn corrupt_root_for_test(&mut self) {
+        if let Some(node) = self.nodes.get_mut(self.root as usize) {
+            node.aabb = CullAabb::from_sphere_tight(Vec3::splat(1.0e6), 1.0);
+        }
+    }
+}

@@ -76,8 +76,8 @@ pub use forward::{
     forward_blend_state, sort_by_depth,
 };
 pub use frame_cull::{
-    AUTO_BVH_MIN_SLOTS, AUTO_MAX_MOVED_SHARE_DEN, AUTO_SWITCH_FRAMES, FrameCullStats, FrameCulling,
-    prefers_bvh,
+    AUTO_BVH_MIN_SLOTS, AUTO_MAX_MOVED_SHARE_DEN, AUTO_SWITCH_FRAMES, CullDisengaged,
+    FrameCullStats, FrameCulling, prefers_bvh,
 };
 pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, TexturedGbufferPass};
 pub use lights::CsmCamera;
@@ -959,6 +959,7 @@ impl Renderer3D {
         };
         *write_lock(&self.camera_cpu) = uniform;
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        self.rewind_cull_lists();
     }
 
     /// Opt into cascaded shadows for the next [`set_lights`](Self::set_lights)

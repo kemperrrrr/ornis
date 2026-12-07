@@ -1,7 +1,7 @@
 //! #337 F8 instruction counts (gungraun / Callgrind): the reference linear
 //! pass against one BVH query and one BVH frame (1 % dirty sync plus the
-//! query) on the clustered and the two-orders-of-magnitude radii scenes at
-//! 1 % and 10 % visible, 10k instances each.
+//! query) on the uniform cloud, the clustered, and the two-orders-of-magnitude
+//! radii scenes at 1 % and 10 % visible, 10k instances each.
 //!
 //! Instruction counts do not depend on the runner's clock, so CI compares
 //! the paths within one run (`.github/workflows/cull-bvh.yml`, job `iai`): the
@@ -42,6 +42,8 @@ fn cell(name: &str, percent: usize) -> Cell {
 
 // qual:allow(test_quality, untested) reason: "Callgrind cell; its f8::Cell body is pinned in tests"
 #[library_benchmark]
+#[bench::uniform_1(args = ("uniform", 1), setup = cell)]
+#[bench::uniform_10(args = ("uniform", 10), setup = cell)]
 #[bench::clustered_1(args = ("clustered", 1), setup = cell)]
 #[bench::clustered_10(args = ("clustered", 10), setup = cell)]
 #[bench::spread_1(args = ("spread", 1), setup = cell)]
@@ -52,6 +54,8 @@ fn linear(cell: Cell) -> usize {
 
 // qual:allow(test_quality, untested) reason: "Callgrind cell; its f8::Cell body is pinned in tests"
 #[library_benchmark]
+#[bench::uniform_1(args = ("uniform", 1), setup = cell)]
+#[bench::uniform_10(args = ("uniform", 10), setup = cell)]
 #[bench::clustered_1(args = ("clustered", 1), setup = cell)]
 #[bench::clustered_10(args = ("clustered", 10), setup = cell)]
 #[bench::spread_1(args = ("spread", 1), setup = cell)]
@@ -62,6 +66,8 @@ fn bvh_query(mut cell: Cell) -> usize {
 
 // qual:allow(test_quality, untested) reason: "Callgrind cell; its f8::Cell body is pinned in tests"
 #[library_benchmark]
+#[bench::uniform_1(args = ("uniform", 1), setup = cell)]
+#[bench::uniform_10(args = ("uniform", 10), setup = cell)]
 #[bench::clustered_1(args = ("clustered", 1), setup = cell)]
 #[bench::clustered_10(args = ("clustered", 10), setup = cell)]
 #[bench::spread_1(args = ("spread", 1), setup = cell)]

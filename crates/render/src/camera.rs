@@ -326,6 +326,19 @@ pub fn camera_view_projection(view: &CameraView, surface_size: (u32, u32)) -> (M
     (projection * view_matrix, view.eye)
 }
 
+/// `plane` pushed outward by `pad` (in its unnormalized units) and
+/// normalized. A degenerate (zero-length or non-finite) normal becomes NaN
+/// so the query fails open instead of culling the frame.
+fn normalized_plane(plane: Vec4, pad: f32) -> Vec4 {
+    /// Length floor for a usable frustum-plane normal.
+    const PLANE_NORMAL_EPS: f32 = 1e-12;
+    let len = plane.truncate().length();
+    match len.is_finite() && len > PLANE_NORMAL_EPS {
+        true => plane.truncate().extend(plane.w + pad) / len,
+        false => Vec4::NAN,
+    }
+}
+
 /// Six normalized world-space frustum planes for CPU-side sphere culling.
 ///
 /// Read-only helper: built once per frame from the frame `view_proj` and
@@ -342,33 +355,33 @@ pub struct Frustum {
 impl Frustum {
     /// Extracts the six planes from `view_proj` and normalizes them.
     pub fn from_view_proj(view_proj: &Mat4) -> Self {
+        Self::from_view_proj_padded(view_proj, 0.0)
+    }
+
+    /// [`Self::from_view_proj`] with every plane pushed outward by `ulps`
+    /// units of `f32` roundoff of its distance term: `ulps * EPSILON`
+    /// times the summed magnitudes of the two matrix entries that term
+    /// adds. A camera far from the origin carries large translation
+    /// entries, so the absolute float error of the plane test (and of the
+    /// GPU clipper evaluating the same rows) grows with them; the pad
+    /// keeps the CPU frame culler conservative there (#337). `0` pads
+    /// nothing.
+    pub fn from_view_proj_padded(view_proj: &Mat4, ulps: f32) -> Self {
         /// Homogeneous (clip-w) row of a 4×4 view-projection matrix.
         const CLIP_W_ROW: usize = 3;
-        let r0 = view_proj.row(0);
-        let r1 = view_proj.row(1);
-        let r2 = view_proj.row(2);
-        let r3 = view_proj.row(CLIP_W_ROW);
+        let [r0, r1, r2, r3] = [0, 1, 2, CLIP_W_ROW].map(|row| view_proj.row(row));
+        let pad = |a: Vec4, b: Vec4| (a.w.abs() + b.w.abs()) * f32::EPSILON * ulps;
+        // Left, right, bottom, top, near (DirectX 0..1), far.
+        let planes = [
+            (r3 + r0, pad(r3, r0)),
+            (r3 - r0, pad(r3, r0)),
+            (r3 + r1, pad(r3, r1)),
+            (r3 - r1, pad(r3, r1)),
+            (r2, pad(r2, Vec4::ZERO)),
+            (r3 - r2, pad(r3, r2)),
+        ];
         Self {
-            planes: [
-                r3 + r0, // left
-                r3 - r0, // right
-                r3 + r1, // bottom
-                r3 - r1, // top
-                r2,      // near (DirectX 0..1)
-                r3 - r2, // far
-            ]
-            .map(|p| {
-                let len = p.truncate().length();
-                /// Squared-length floor for a usable frustum-plane normal.
-                const PLANE_NORMAL_EPS: f32 = 1e-12;
-                if len.is_finite() && len > PLANE_NORMAL_EPS {
-                    p / len
-                } else {
-                    // Degenerate: mark with a NaN normal so the query
-                    // fails open instead of culling the frame.
-                    Vec4::NAN
-                }
-            }),
+            planes: planes.map(|(plane, pad)| normalized_plane(plane, pad)),
         }
     }
 
@@ -765,6 +778,35 @@ mod tests {
             frustum.sphere_visible(Vec3::new(10.0, 0.0, 0.0), f32::NAN),
             "a non-finite radius must never falsely cull"
         );
+    }
+
+    #[test]
+    fn padded_frustum_only_widens_far_from_the_origin() {
+        let eye = Vec3::new(5.0e4, 10.0, 5.0e4);
+        let view = glam::camera::rh::view::look_at_mat4(eye, eye - Vec3::Z, Vec3::Y);
+        let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 1.0e3);
+        let view_proj = projection * view;
+        let plain = Frustum::from_view_proj(&view_proj);
+        assert_eq!(
+            Frustum::from_view_proj_padded(&view_proj, 0.0).planes(),
+            plain.planes(),
+            "no pad is the plain extraction"
+        );
+        let padded = Frustum::from_view_proj_padded(&view_proj, 16.0);
+        for (plain, padded) in plain.planes().iter().zip(padded.planes()) {
+            assert_eq!(plain.truncate(), padded.truncate(), "same normals");
+            assert!(padded.w >= plain.w, "planes only move outward");
+        }
+        // Small spheres sliding out through the left plane, 1 km away: the
+        // padded test keeps every sphere the plain one keeps.
+        let left = plain.planes()[0];
+        let on_plane = eye - Vec3::Z * 500.0;
+        let on_plane = on_plane - left.truncate() * (left.truncate().dot(on_plane) + left.w);
+        for step in 0..64 {
+            let center = on_plane - left.truncate() * (0.01 + step as f32 * 1.0e-4);
+            let kept = plain.sphere_visible(center, 0.01);
+            assert!(!kept || padded.sphere_visible(center, 0.01), "step {step}");
+        }
     }
 
     #[test]

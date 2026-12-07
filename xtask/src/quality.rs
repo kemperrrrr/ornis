@@ -1456,14 +1456,15 @@ fn level1(stages: &mut StageList<'_>) {
     // migrated and whose bin-0/exposure contract used to be asserted on
     // generated identifiers: the parity test compares production
     // histogram + adapt against the wasm guest and the CPU reference. The
-    // BVH and frame-culling pixel-parity gates (#239, #337) ride along: the
-    // filters after `--` select them in their integration-test binaries.
+    // BVH and frame-culling pixel-parity gates (#239, #337) ride along: every
+    // one is named `gpu_parity_*`, so the filter after `--` selects them in
+    // their integration-test binaries and a renamed gate keeps the prefix
+    // (#337 review R11).
     stages.run(
         "test-render-gpu",
         "test (render gpu)",
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
-         --test frame_cull_parity -- --test-threads=1 auto_exposure:: bit_identical_pixels \
-         culling_drops_casters",
+         --test frame_cull_parity -- --test-threads=1 auto_exposure:: gpu_parity_",
         stages.cargo(&[
             "test",
             "-p",
@@ -1478,8 +1479,7 @@ fn level1(stages: &mut StageList<'_>) {
             "--",
             "--test-threads=1",
             "auto_exposure::",
-            "bit_identical_pixels",
-            "culling_drops_casters",
+            "gpu_parity_",
         ]),
         false,
     );

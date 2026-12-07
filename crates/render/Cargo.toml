@@ -55,7 +55,7 @@ ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
 criterion = { version = "0.8", features = ["rayon"] }
 # #337 F8: Callgrind instruction counts of the culling paths
 # (`benches/cull_bvh_iai.rs`); the runner binary is pinned to the same
-# version in `.github/workflows/cull-bvh-iai.yml`.
+# version in `.github/workflows/cull-bvh.yml`.
 gungraun = "0.20.1"
 # #337 F8: the work-stealing parallel scan of `tests/cull_bvh_scenes.rs`.
 rayon = "1.12"

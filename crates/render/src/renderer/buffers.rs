@@ -403,7 +403,7 @@ impl Renderer3D {
             InstanceFrame::new(instances, motion_valid, entities),
         );
         self.write_instance_records(queue, &records);
-        self.sync_frame_cull(&records, None);
+        self.sync_frame_cull(queue, &records, None);
         records
     }
 
@@ -422,7 +422,7 @@ impl Renderer3D {
     ) -> StagedRecords {
         let staged = self.stage_instance_records_changed(device, frame, changed);
         self.write_instance_records(queue, &staged.records);
-        self.sync_frame_cull(&staged.records, Some(staged.dirty.as_slice()));
+        self.sync_frame_cull(queue, &staged.records, Some(staged.dirty.as_slice()));
         staged
     }
 

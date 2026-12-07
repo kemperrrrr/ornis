@@ -16,6 +16,9 @@
 
 mod audit;
 mod gpu;
+mod lists;
+mod shadow;
+mod stats;
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +28,14 @@ use super::PerObjectGpu;
 use crate::camera::Frustum;
 use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats};
 
-pub(crate) use gpu::{ListedBatch, ShadowDraw, ShadowView, ShadowViewSet};
+pub(crate) use lists::ListedBatch;
+use shadow::{ShadowCull, ShadowVps, ordered_vps};
+pub(crate) use shadow::{ShadowDraw, ShadowView, ShadowViewSet};
+pub use stats::{
+    AUTO_BVH_MIN_SLOTS, AUTO_MAX_MOVED_SHARE_DEN, AUTO_SWITCH_FRAMES, CullDisengaged,
+    FrameCullStats, prefers_bvh,
+};
+use stats::{AutoPolicy, CameraSample};
 
 /// CPU culling mode of the shared instance batch (#337); see
 /// [`Renderer3D::set_frame_culling`](super::Renderer3D::set_frame_culling).
@@ -59,94 +69,9 @@ impl FrameCulling {
     }
 }
 
-/// Fewest slots for which [`FrameCulling::Auto`] considers the BVH.
-pub const AUTO_BVH_MIN_SLOTS: usize = 512;
-
-/// Denominator of the largest moved share [`prefers_bvh`] accepts (`1/4`).
-pub const AUTO_MAX_MOVED_SHARE_DEN: usize = 4;
-
-/// Consecutive uploads a new preference must hold before
-/// [`FrameCulling::Auto`] switches between the linear scan and the BVH.
-pub const AUTO_SWITCH_FRAMES: u32 = 16;
-
-/// Uploads between full BVH-versus-mirror audits (#337 F3), in every
-/// build profile; a mismatch forces a dense resync.
+/// Uploads between periodic BVH audit rounds (#337 F3), in every build
+/// profile; a failed round rebuilds the tree from the mirror.
 const VERIFY_PERIOD_UPLOADS: u64 = 240;
-
-/// The BVH-versus-linear criterion of [`FrameCulling::Auto`] (#337).
-///
-/// PR #335 measured the BVH ahead when at most ~10 % of the slots are
-/// visible and little moves, and at parity or behind when everything is
-/// visible and many objects teleport (every teleport is a reinsertion).
-/// The rule therefore wants at least [`AUTO_BVH_MIN_SLOTS`] slots, at most
-/// `1 / AUTO_MAX_MOVED_SHARE_DEN` of them moved by the last upload, and at
-/// most half of the queried slots visible over the last frame's views
-/// (`visible` listed out of `queried` candidates; `0` of `0` counts as
-/// sparse).
-#[must_use]
-pub const fn prefers_bvh(slots: usize, moved: usize, visible: usize, queried: usize) -> bool {
-    slots >= AUTO_BVH_MIN_SLOTS
-        && moved * AUTO_MAX_MOVED_SHARE_DEN <= slots
-        && visible * 2 <= queried
-}
-
-/// Per-upload report of the frame culler (see
-/// [`Renderer3D::frame_cull_stats`](super::Renderer3D::frame_cull_stats)).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FrameCullStats {
-    /// Records mirrored by the last instance upload.
-    pub slots: usize,
-    /// Records whose sphere changed in that upload.
-    pub moved: usize,
-    /// Whether this frame's views query the BVH (else a linear scan).
-    pub bvh: bool,
-    /// Views culled since the upload (camera plus shadow views).
-    pub views: usize,
-    /// Slots listed across those views.
-    pub listed: usize,
-    /// Slots dropped across those views.
-    pub culled: usize,
-    /// BVH sync of the upload; `None` while the BVH sits idle.
-    pub sync: Option<CullSyncStats>,
-    /// Query volumes the upload's periodic audit compared against a linear
-    /// scan (#337 F3); `0` on every other upload and when the audit failed
-    /// (then [`CullSyncStats::stale_fallbacks`] of [`Self::sync`]
-    /// reports the resync).
-    pub audited_volumes: usize,
-}
-
-impl FrameCullStats {
-    /// Candidate slots the views tested (listed plus dropped).
-    const fn queried(&self) -> usize {
-        self.listed + self.culled
-    }
-}
-
-/// Hysteresis state of [`FrameCulling::Auto`].
-#[derive(Debug, Clone, Copy, Default)]
-struct AutoPolicy {
-    /// Current choice.
-    bvh: bool,
-    /// Consecutive uploads that preferred the other choice.
-    streak: u32,
-}
-
-impl AutoPolicy {
-    /// Feeds one upload's preference and returns the (possibly switched)
-    /// choice.
-    fn feed(&mut self, prefer_bvh: bool) -> bool {
-        self.streak = if prefer_bvh == self.bvh {
-            0
-        } else {
-            self.streak + 1
-        };
-        if self.streak >= AUTO_SWITCH_FRAMES {
-            self.bvh = prefer_bvh;
-            self.streak = 0;
-        }
-        self.bvh
-    }
-}
 
 /// Whether two spheres are bit-identical.
 fn same_sphere(a: (Vec3, f32), b: (Vec3, f32)) -> bool {
@@ -154,10 +79,21 @@ fn same_sphere(a: (Vec3, f32), b: (Vec3, f32)) -> bool {
         && a.1.to_bits() == b.1.to_bits()
 }
 
-/// Relative slack of every culling sphere: covers the float error of the
-/// CPU plane extraction against the GPU clipper and the tessellation
-/// overshoot of the unit meshes, so a dropped slot never touches a pixel.
+/// Relative slack of every culling sphere: the tessellation overshoot of
+/// the unit meshes and the relative float error of the model axes.
 const SPHERE_MARGIN: f32 = 1.001;
+
+/// Units of `f32` roundoff (`EPSILON`) the culler adds per unit of operand
+/// magnitude, on both sides of the plane test `n·c + w`: to every sphere
+/// radius per unit of `|center|` ([`record_sphere`]) and to every view
+/// plane per unit of its distance term
+/// ([`Frustum::from_view_proj_padded`] in [`FrameCull::list_view`]). Far from the
+/// origin the absolute error of the CPU test and of the GPU vertex
+/// transform grows with those magnitudes while a relative radius margin
+/// does not (an `r = 0.5` object at `1e4` m has `5e-4` m of relative slack
+/// against a `1e-3` m ulp), so the absolute term keeps a dropped slot off
+/// every pixel there too.
+const PLANE_ERR_ULPS: f32 = 16.0;
 
 /// Largest relative axis dot product still treated as orthogonal.
 const ORTHOGONAL_DOT: f32 = 1e-4;
@@ -165,7 +101,9 @@ const ORTHOGONAL_DOT: f32 = 1e-4;
 /// Conservative bounding sphere of a unit-bounded mesh under a per-object
 /// record: the model translation and the spectral norm of the model axes,
 /// which is the longest axis for a rotation-scale model and is bounded by
-/// the Frobenius norm once a sheared hierarchy makes the axes oblique.
+/// the Frobenius norm once a sheared hierarchy makes the axes oblique. The
+/// radius carries the relative [`SPHERE_MARGIN`] plus [`PLANE_ERR_ULPS`]
+/// of roundoff per unit of the largest center coordinate.
 pub(crate) fn record_sphere(record: &PerObjectGpu) -> (Vec3, f32) {
     let model = Mat4::from_cols_array_2d(&record.model);
     let axes = [model.x_axis, model.y_axis, model.z_axis].map(|axis| axis.truncate());
@@ -181,7 +119,23 @@ pub(crate) fn record_sphere(record: &PerObjectGpu) -> (Vec3, f32) {
             .sqrt(),
         false => lengths.iter().copied().fold(0.0, f32::max),
     };
-    (model.w_axis.truncate(), norm * SPHERE_MARGIN)
+    let center = model.w_axis.truncate();
+    let roundoff = center.abs().max_element() * f32::EPSILON * PLANE_ERR_ULPS;
+    (center, norm * SPHERE_MARGIN + roundoff)
+}
+
+/// Draw-side notes of the frame culler that outlive one upload: the Auto
+/// vote of the camera, the disengage reason, and the BVH quarantine.
+#[derive(Debug, Default)]
+struct CullNotes {
+    /// Camera list of the latest draw; taken by the next upload.
+    camera: Option<CameraSample>,
+    /// Why the latest shared-batch draw drew every slot.
+    disengaged: Option<CullDisengaged>,
+    /// Last disengage reason handed to the host log.
+    reported: Option<CullDisengaged>,
+    /// Whether the BVH failed its audit after a rebuild (views go linear).
+    quarantined: bool,
 }
 
 /// Sphere mirror, BVH, and view lists behind [`FrameCulling`]; one per
@@ -206,91 +160,26 @@ pub(crate) struct FrameCull {
     policy: AutoPolicy,
     /// Report of the current frame.
     stats: FrameCullStats,
+    /// Draw-side notes that outlive one upload.
+    notes: CullNotes,
     /// Published shadow views and the pipelines drawing their lists.
     shadow: ShadowCull,
-    /// Upload counter and lights of the periodic audit.
+    /// Upload counter, lights, and round cursor of the periodic audit.
     audit: audit::Audit,
-}
-
-/// Shadow side of the frame culler: the published view-projections and
-/// the listed pipelines that draw their caster lists.
-#[derive(Debug, Default)]
-pub(crate) struct ShadowCull {
-    /// Last published shadow view-projections.
-    vps: ShadowVps,
-    /// Listed shadow pipelines, built on first use.
-    pipelines: Option<gpu::ListedShadowPipelines>,
-}
-
-/// CPU copy of the published shadow view-projections, in publish order.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ShadowVps {
-    /// 2D layers (legacy, fitted, spot), layer `i` ↔ entry `i`.
-    pub(crate) layers: Vec<Mat4>,
-    /// CSM cascades.
-    pub(crate) cascades: Vec<Mat4>,
-    /// Point cube faces, slot-major.
-    pub(crate) cube_faces: Vec<Mat4>,
-}
-
-/// Copies `vps` into `out`, reusing its allocation.
-fn mirror_vps(out: &mut Vec<Mat4>, vps: &[[[f32; 4]; 4]]) {
-    out.clear();
-    out.extend(vps.iter().map(Mat4::from_cols_array_2d));
-}
-
-/// The first `count` view-projections of `vps`, each drawn.
-fn leading(vps: &[Mat4], count: usize) -> Vec<Option<Mat4>> {
-    vps.iter().take(count).copied().map(Some).collect()
-}
-
-/// View-projections of `views` in pre-pass order (layers, cascades, cube
-/// faces, atlas draws) and the end of each of the first three runs.
-fn ordered_vps(
-    vps: &ShadowVps,
-    views: ShadowViewSet,
-    atlas: &[Option<Mat4>],
-) -> (Vec<Option<Mat4>>, [usize; 3]) {
-    let layers = leading(&vps.layers, views.layers);
-    let cascades = leading(&vps.cascades, views.cascades);
-    let faces = leading(&vps.cube_faces, views.cube_faces);
-    let ends = [
-        layers.len(),
-        layers.len() + cascades.len(),
-        layers.len() + cascades.len() + faces.len(),
-    ];
-    let mut ordered = layers;
-    ordered.extend(cascades.iter().chain(&faces).chain(atlas).copied());
-    (ordered, ends)
-}
-
-impl ShadowCull {
-    /// Records the published 2D-layer and cube-face view-projections.
-    pub(crate) fn publish_layer_vps(&mut self, layers: &[[[f32; 4]; 4]], faces: &[[[f32; 4]; 4]]) {
-        mirror_vps(&mut self.vps.layers, layers);
-        mirror_vps(&mut self.vps.cube_faces, faces);
-    }
-
-    /// Records the published CSM cascade view-projections.
-    pub(crate) fn publish_cascade_vps(&mut self, cascades: &[[[f32; 4]; 4]]) {
-        mirror_vps(&mut self.vps.cascades, cascades);
-    }
-
-    /// Drops the listed pipelines (their layouts were replaced) and the
-    /// published views: until the next publish every view draws all.
-    pub(crate) fn forget(&mut self) {
-        self.pipelines = None;
-        self.vps = ShadowVps::default();
-    }
+    /// Persistent GPU list buffers and the queue that fills them.
+    lists: lists::ListBuffers,
 }
 
 impl FrameCull {
-    /// Selects `mode`; the next upload re-mirrors densely.
+    /// Selects `mode`; the next upload re-mirrors densely, the audit phase
+    /// restarts, and the disengage reason and quarantine clear.
     pub(crate) fn set_mode(&mut self, mode: FrameCulling) {
         self.mode = mode;
         self.mirrored = false;
         self.bvh_epoch = None;
         self.policy = AutoPolicy::default();
+        self.notes = CullNotes::default();
+        self.audit.restart();
     }
 
     /// Selected mode.
@@ -298,9 +187,13 @@ impl FrameCull {
         self.mode
     }
 
-    /// Report of the current frame.
-    pub(crate) const fn stats(&self) -> FrameCullStats {
-        self.stats
+    /// Report of the current frame, with the draw-side notes.
+    pub(crate) fn stats(&self) -> FrameCullStats {
+        FrameCullStats {
+            disengaged: self.notes.disengaged,
+            bvh_quarantined: self.notes.quarantined,
+            ..self.stats
+        }
     }
 
     /// Mirrors `records` after an upload; `dirty` names the only records
@@ -320,13 +213,15 @@ impl FrameCull {
         self.stats = FrameCullStats::default();
     }
 
-    /// [`Self::sync_records`] for an active mode.
+    /// [`Self::sync_records`] for an active mode. Auto votes with the
+    /// camera list of the frame drawn since the previous upload and holds
+    /// its choice when no frame was drawn.
     fn sync_active(&mut self, records: &[PerObjectGpu], dirty: Option<&[u32]>) {
-        let previous = self.stats;
         let reshaped = self.mirror(records, dirty);
         let moved = self.moved(reshaped);
-        let queried = previous.queried();
-        let preferred = prefers_bvh(records.len(), moved, previous.listed, queried);
+        let vote = self.notes.camera.take();
+        let preferred =
+            vote.map(|camera| prefers_bvh(records.len(), moved, camera.visible, camera.queried));
         let bvh = self.choose_bvh(preferred);
         self.stats = FrameCullStats {
             slots: records.len(),
@@ -345,13 +240,18 @@ impl FrameCull {
         }
     }
 
-    /// Whether this frame queries the BVH under the selected mode.
-    fn choose_bvh(&mut self, preferred: bool) -> bool {
-        match self.mode {
+    /// Whether this frame queries the BVH under the selected mode; Auto
+    /// feeds `preferred` (holding its choice without a vote), and a
+    /// quarantined BVH is never chosen.
+    fn choose_bvh(&mut self, preferred: Option<bool>) -> bool {
+        let held = self.policy.bvh;
+        let auto = preferred.map_or(held, |prefer| self.policy.feed(prefer));
+        let wanted = match self.mode {
             FrameCulling::Off | FrameCulling::Linear => false,
             FrameCulling::Bvh => true,
-            FrameCulling::Auto => self.policy.feed(preferred),
-        }
+            FrameCulling::Auto => auto,
+        };
+        wanted && !self.notes.quarantined
     }
 
     /// Updates [`Self::spheres`] and [`Self::changed`]; `true` when the
@@ -386,30 +286,82 @@ impl FrameCull {
         }
     }
 
-    /// Syncs the BVH when `bvh` is chosen (idling it otherwise), with the
-    /// periodic full audit (#337 F3).
+    /// Syncs the BVH when `bvh` is chosen (idling it otherwise) and runs
+    /// this upload's step of the periodic audit (#337 F3).
     fn sync_bvh(&mut self, bvh: bool, reshaped: bool) -> Option<CullSyncStats> {
-        if !bvh {
-            self.bvh_epoch = None;
-            return None;
+        match bvh {
+            true => Some(self.sync_tree(reshaped)),
+            false => self.idle_tree(),
         }
+    }
+
+    /// Forgets the tree epoch: the views scan the mirror linearly.
+    fn idle_tree(&mut self) -> Option<CullSyncStats> {
+        self.bvh_epoch = None;
+        None
+    }
+
+    /// Syncs the tree with the mirror, audits it, and adopts its epoch.
+    fn sync_tree(&mut self, reshaped: bool) -> CullSyncStats {
+        let synced = self.sync_tree_spheres(reshaped);
+        let audited = self.audit_tree(synced);
+        self.adopt_tree(audited)
+    }
+
+    /// Incremental sync of the changed spheres while the tree mirrors the
+    /// previous upload, else a dense sync.
+    fn sync_tree_spheres(&mut self, reshaped: bool) -> CullSyncStats {
         let fresh = !reshaped && self.bvh_epoch == Some(self.bvh.epoch());
-        let mut stats = match fresh {
+        match fresh {
             true => self.bvh.sync_spheres_changed(&self.spheres, &self.changed),
             false => self.bvh.sync_spheres(&self.spheres),
-        };
-        match self.audit.check(&self.bvh, &self.spheres, &self.shadow.vps) {
-            audit::Verdict::Skipped => {}
-            audit::Verdict::Passed(volumes) => self.stats.audited_volumes = volumes,
-            audit::Verdict::Failed => {
-                stats = CullSyncStats {
-                    stale_fallbacks: 1,
-                    ..self.bvh.sync_spheres(&self.spheres)
-                };
-            }
         }
-        self.bvh_epoch = Some(stats.epoch);
-        Some(stats)
+    }
+
+    /// This upload's audit step; a failed step rebuilds the tree (see
+    /// [`Self::repair_bvh`]).
+    fn audit_tree(&mut self, synced: CullSyncStats) -> CullSyncStats {
+        match self.audit.check(&self.bvh, &self.spheres, &self.shadow.vps) {
+            audit::Verdict::Skipped => synced,
+            audit::Verdict::Passed(volumes) => self.count_audited(synced, volumes),
+            audit::Verdict::Failed => self.repair_bvh(),
+        }
+    }
+
+    /// Reports `volumes` audited by this upload.
+    fn count_audited(&mut self, synced: CullSyncStats, volumes: usize) -> CullSyncStats {
+        self.stats.audited_volumes = volumes;
+        synced
+    }
+
+    /// Lets the views query the tree at `stats.epoch`, unless it is
+    /// quarantined (then they scan the mirror).
+    fn adopt_tree(&mut self, stats: CullSyncStats) -> CullSyncStats {
+        let usable = !self.notes.quarantined;
+        self.bvh_epoch = usable.then_some(stats.epoch);
+        self.stats.bvh = usable;
+        stats
+    }
+
+    /// Recovers from a failed audit: a dense upsert cannot fix a structural
+    /// fault (a stale fat AABB keeps every slot "unchanged"), so the tree is
+    /// cleared and bulk-rebuilt from the mirror, then audited in full at
+    /// once. A tree that still fails is quarantined: the views fall back to
+    /// the linear scan until the mode is selected again, and one stderr
+    /// line says so. The report counts the rebuild in
+    /// [`CullSyncStats::stale_fallbacks`].
+    fn repair_bvh(&mut self) -> CullSyncStats {
+        self.bvh.clear();
+        let rebuilt = self.bvh.sync_spheres(&self.spheres);
+        let healthy = self
+            .audit
+            .full_check(&self.bvh, &self.spheres, &self.shadow.vps);
+        self.notes.quarantined = !healthy;
+        audit::report_quarantine(self.notes.quarantined, self.spheres.len());
+        CullSyncStats {
+            stale_fallbacks: 1,
+            ..rebuilt
+        }
     }
 
     /// Whether a draw of `instance_count` shared-batch slots can be culled:
@@ -420,10 +372,53 @@ impl FrameCull {
             && instance_count as usize <= self.spheres.len()
     }
 
+    /// Whether a shared-batch draw is culled, given why it cannot be
+    /// (`reason`); notes the reason for the report. Only the camera draw
+    /// (`camera`) clears a noted reason, so a culled shadow pass cannot
+    /// hide why the g-buffer drew everything. Nothing is noted while
+    /// culling is off. A device without vertex-stage storage drops the mode
+    /// to [`FrameCulling::Off`] with one stderr line, keeping the reason.
+    pub(crate) fn engage(&mut self, reason: Option<CullDisengaged>, camera: bool) -> bool {
+        if self.mode == FrameCulling::Off {
+            return false;
+        }
+        if reason == Some(CullDisengaged::NoVertexStorage) {
+            self.mode = FrameCulling::Off;
+            self.mirrored = false;
+            self.bvh_epoch = None;
+            eprintln!(
+                "[ornis-render] frame culling: the device reads fewer than two storage \
+                 buffers in the vertex stage; culling falls back to off"
+            );
+        }
+        if camera || reason.is_some() {
+            self.notes.disengaged = reason;
+        }
+        reason.is_none()
+    }
+
+    /// The disengage reason of the latest draw when the host log has not
+    /// seen it yet (each new reason is handed out once).
+    pub(crate) fn take_new_disengaged(&mut self) -> Option<CullDisengaged> {
+        let fresh = self
+            .notes
+            .disengaged
+            .filter(|&reason| self.notes.reported != Some(reason));
+        self.notes.reported = self.notes.disengaged;
+        fresh
+    }
+
+    /// Records the camera list of a draw (`visible` of `queried` slots
+    /// in `view_proj`) as the next Auto vote and the audit's camera volume.
+    pub(crate) fn note_camera(&mut self, view_proj: Mat4, visible: usize, queried: usize) {
+        self.notes.camera = Some(CameraSample { visible, queried });
+        self.audit.camera = Some(view_proj);
+    }
+
     /// Writes the ascending slots below `limit` visible in `view_proj` into
     /// `out` (BVH or linear scan, identical results) and counts the view.
     pub(crate) fn list_view(&mut self, view_proj: &Mat4, limit: u32, out: &mut Vec<u32>) {
-        let frustum = Frustum::from_view_proj(view_proj);
+        let frustum = Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS);
         let limit = limit as usize;
         match self.bvh_epoch == Some(self.bvh.epoch()) {
             true => {
@@ -449,9 +444,12 @@ impl FrameCull {
 }
 
 impl super::Renderer3D {
-    /// Drops the listed shadow pipelines and published views after the
-    /// layouts they were built against were replaced.
+    /// Drops the listed shadow pipelines, the published views, and the
+    /// list buffers' bindings after the layouts they were built against
+    /// were replaced.
     pub(crate) fn forget_listed_shadow_state(&self) {
-        self.frame_cull_state().shadow.forget();
+        let mut cull = self.frame_cull_state();
+        cull.shadow.forget();
+        cull.lists.forget();
     }
 }

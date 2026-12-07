@@ -18,10 +18,12 @@ check or when no cell was parsed.
 import re
 import sys
 
-# Largest bvh_query / linear Ir ratio per visible share (percent -> ratio).
-RATIO_QUERY = {1: 0.5, 10: 1.0}
-# Largest bvh_frame / linear Ir ratio at 1 % visible.
-RATIO_FRAME = 1.0
+# Largest bvh_query / linear Ir ratio per visible share (percent -> ratio):
+# about 1.5x the worst measured ratio (#337 review R10; CI 47677685937 measured
+# 0.16-0.19 at 1 % and 0.27-0.45 at 10 % on the clustered and spread scenes).
+RATIO_QUERY = {1: 0.3, 10: 0.7}
+# Largest bvh_frame / linear Ir ratio at 1 % visible (measured 0.32-0.49).
+RATIO_FRAME = 0.75
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 HEADER = re.compile(r"cull_f8::(linear|bvh_query|bvh_frame)\s+(\w+?)_(\d+)\b")

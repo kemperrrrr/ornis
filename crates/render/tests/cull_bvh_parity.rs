@@ -325,7 +325,7 @@ proptest! {
 }
 
 #[test]
-fn bvh_camera_culling_renders_bit_identical_pixels() {
+fn gpu_parity_bvh_camera_culling_renders_bit_identical_pixels() {
     // `ORNIS_REQUIRE_GPU=1` (CI) turns a missing adapter into a failure.
     let Some((_, device, queue)) = common::adapter_or_skip() else {
         return;
@@ -366,7 +366,7 @@ fn bvh_camera_culling_renders_bit_identical_pixels() {
 }
 
 #[test]
-fn bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
+fn gpu_parity_bvh_shared_camera_and_shadow_culling_render_bit_identical_pixels() {
     // `ORNIS_REQUIRE_GPU=1` (CI) turns a missing adapter into a failure.
     let Some((_, device, queue)) = common::adapter_or_skip() else {
         return;

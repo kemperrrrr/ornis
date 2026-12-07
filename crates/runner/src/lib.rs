@@ -90,7 +90,9 @@ impl NativeOptions {
                         .unwrap_or(AntiAliasMode::Msaa);
                 }
                 "--frame-culling" => {
-                    frame_culling = args.next().and_then(|mode| FrameCulling::from_name(&mode));
+                    frame_culling = args.next().and_then(|name| {
+                        known_frame_culling(FrameCulling::from_name(&name), &name)
+                    });
                 }
                 _ => {}
             }
@@ -117,6 +119,29 @@ fn anti_alias_by_name(name: &str) -> Option<AntiAliasMode> {
         "smaa" => Some(AntiAliasMode::Smaa),
         _ => None,
     }
+}
+
+/// `mode` as parsed from the `--frame-culling` value `name`; an unknown
+/// name warns once on stderr (a typo in a performance flag would otherwise
+/// fall back silently) and yields `None`.
+fn known_frame_culling(mode: Option<FrameCulling>, name: &str) -> Option<FrameCulling> {
+    if mode.is_none() {
+        eprintln!(
+            "[ornis-runner] unknown --frame-culling value `{name}` (expected off, linear, bvh, \
+             or auto); using {} or off",
+            ornis_render::FRAME_CULLING_ENV
+        );
+    }
+    mode
+}
+
+/// Render settings [`GameApp::initialize`] applies to the renderer.
+#[derive(Debug, Clone, Copy)]
+struct RenderOptions {
+    /// Anti-aliasing mode of the frame.
+    anti_alias: AntiAliasMode,
+    /// CPU culling mode of the shared instance batch.
+    frame_culling: FrameCulling,
 }
 
 /// Turns a world source into the builder [`run_native`] runs.
@@ -221,8 +246,12 @@ impl GameApp {
         build: BuildWorld,
         title: String,
         frames: Option<u64>,
-        (anti_alias, frame_culling): (AntiAliasMode, FrameCulling),
+        render: RenderOptions,
     ) -> Result<GameContext, String> {
+        let RenderOptions {
+            anti_alias,
+            frame_culling,
+        } = render;
         let window_attrs = WindowAttributes::default()
             .with_title(title)
             .with_inner_size(PhysicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT));
@@ -574,7 +603,10 @@ impl ApplicationHandler for GameApp {
             let build = self.build.take();
             let options_title = self.options.title.clone();
             let options_frames = self.options.frames;
-            let options_render = (self.options.anti_alias, self.options.frame_culling);
+            let options_render = RenderOptions {
+                anti_alias: self.options.anti_alias,
+                frame_culling: self.options.frame_culling,
+            };
             match build {
                 Some(build) => match Self::initialize(
                     event_loop,
@@ -785,7 +817,7 @@ impl ApplicationHandler for GameApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{AntiAliasMode, anti_alias_by_name};
+    use super::{AntiAliasMode, FrameCulling, anti_alias_by_name, known_frame_culling};
 
     #[test]
     fn native_cli_recognizes_every_anti_alias_mode() {
@@ -799,5 +831,13 @@ mod tests {
             assert_eq!(anti_alias_by_name(name), Some(expected));
         }
         assert_eq!(anti_alias_by_name("unknown"), None);
+    }
+
+    #[test]
+    fn native_cli_keeps_known_frame_culling_and_rejects_typos() {
+        let known = known_frame_culling(FrameCulling::from_name("bvh"), "bvh");
+        assert_eq!(known, Some(FrameCulling::Bvh));
+        let typo = known_frame_culling(FrameCulling::from_name("bvhh"), "bvhh");
+        assert_eq!(typo, None, "a typo falls back after the warning");
     }
 }

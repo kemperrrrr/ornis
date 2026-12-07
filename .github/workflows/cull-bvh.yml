@@ -8,6 +8,9 @@ name: Cull BVH
 # (`.github/scripts/cull-bvh-iai-check.py`) instead of against a stored
 # wall-clock baseline. The runner binary must match the library version.
 # The long F11 rebalancing proptest stays in `determinism-nightly.yml`.
+# The `wall-clock` job prints the p50 / p99 wall-clock series of
+# `tests/cull_bvh_scenes.rs` into the run summary for reference only: a
+# shared runner's clock is too noisy to gate on (#337 review R5, R10).
 
 on:
   pull_request:
@@ -66,3 +69,33 @@ jobs:
           status=${PIPESTATUS[0]}
           grep '^|' target/cull-bvh-iai.md >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
+
+  wall-clock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: cull-bvh-wall-clock
+
+      - name: Wall-clock series (reference, not a gate)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p target
+          nproc | sed 's/^/cpus: /' | tee target/cull-bvh-wall.log
+          cargo test --locked --release -p ornis-render --test cull_bvh_scenes -- \
+            --ignored --nocapture --test-threads=1 2>&1 | tee -a target/cull-bvh-wall.log
+          {
+            echo '### Cull BVH wall-clock (ubuntu-latest, reference only)'
+            echo '```text'
+            grep -E '^(cpus:|cull scenes|host frames)' target/cull-bvh-wall.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

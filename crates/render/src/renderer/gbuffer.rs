@@ -698,7 +698,10 @@ impl Renderer3D {
         // CPU frame culling (#337) lists the direct batch's camera slots.
         let listed = match batch {
             BatchDraw::Direct { instance_count } => self.camera_list(device, mesh, instance_count),
-            BatchDraw::Indirect { .. } => None,
+            BatchDraw::Indirect { .. } => {
+                self.note_indirect_batch();
+                None
+            }
         };
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gbuffer pass"),
@@ -824,8 +827,8 @@ impl Renderer3D {
     }
 
     /// Records the camera-listed direct batch (#337): the indirect vertex
-    /// entry over the staged per-object buffer, drawing the listed slots
-    /// `0..count` (nothing when the camera sees none).
+    /// entry over the staged per-object buffer, drawing the list's instance
+    /// range of the bound list buffer (nothing when the camera sees none).
     fn draw_listed_batch(
         &self,
         rpass: &mut wgpu::RenderPass<'_>,
@@ -844,7 +847,7 @@ impl Renderer3D {
         rpass.set_bind_group(1, indices, &[]);
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed(0..mesh.num_indices, 0, 0..listed.count);
+        rpass.draw_indexed(0..mesh.num_indices, 0, listed.instances());
     }
 
     fn draw_shared_batch(
