@@ -243,8 +243,10 @@ impl SphereLanes {
     /// split into [`PARALLEL_SCAN_CHUNK`]-slot ranges scanned as separate
     /// tasks into `parts` (per-task lists, reused across calls), then
     /// concatenated in order into `out` — exactly the list of
-    /// [`Self::scan`]. Below two chunks the scan stays on the calling
-    /// thread.
+    /// [`Self::scan`]. The scan stays on the calling thread unless the
+    /// groups that survive the group test hold two chunks of slots: a
+    /// view that sees a corner of a large scene is a few microseconds of
+    /// work, less than waking the pool.
     pub fn scan_parallel(
         &self,
         frustum: &Frustum,
@@ -253,10 +255,19 @@ impl SphereLanes {
         out: &mut Vec<u32>,
     ) {
         let slots = limit.min(self.len());
-        match parallel_chunks(slots) {
+        let planes = frustum.planes().map(scan_plane);
+        match parallel_chunks(self.kept_slots(&planes, slots)) {
             0 => self.scan(frustum, slots, out),
-            chunks => self.scan_chunks(frustum, (slots, chunks), parts, out),
+            _ => self.scan_chunks(frustum, (slots, parallel_chunks(slots)), parts, out),
         }
+    }
+
+    /// Slots below `slots` in groups no plane of `planes` culls whole.
+    fn kept_slots(&self, planes: &Planes, slots: usize) -> usize {
+        group_segments(0..slots, self.len())
+            .filter(|&(group, _)| !self.groups.culls(group, planes))
+            .map(|(_, segment)| segment.len())
+            .sum()
     }
 
     /// The `chunks` ranges of the slots below `slots`, one task each (on
@@ -469,6 +480,27 @@ mod tests {
         check(&lanes, &spheres, "widened");
         lanes.tighten();
         check(&lanes, &spheres, "refitted");
+    }
+
+    #[test]
+    fn a_view_culled_to_under_two_chunks_stays_on_the_calling_thread() {
+        // 102 400 spheres in rows of 320; the view keeps a band of rows.
+        let side = 320;
+        let spheres: Vec<(Vec3, f32)> = (0..side * side)
+            .map(|index| {
+                let (x, z) = ((index % side) as f32, (index / side) as f32);
+                (Vec3::new(x - 160.0, 0.0, z - 160.0), 0.3)
+            })
+            .collect();
+        let lanes = SphereLanes::from_spheres(&spheres);
+        let frustum = Frustum::from_view_proj_padded(&view_proj(Vec3::new(0.0, 30.0, 40.0)), 16.0);
+        let planes = frustum.planes().map(scan_plane);
+        assert!(lanes.kept_slots(&planes, spheres.len()) < 2 * PARALLEL_SCAN_CHUNK);
+        let (mut parts, mut out) = (Vec::new(), Vec::new());
+        lanes.scan_parallel(&frustum, spheres.len(), &mut parts, &mut out);
+        assert!(parts.is_empty(), "no task was handed to the pool");
+        assert!(!out.is_empty());
+        assert_eq!(out, scalar(&spheres, &frustum, 0..spheres.len()));
     }
 
     #[test]

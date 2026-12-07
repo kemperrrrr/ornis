@@ -12,7 +12,7 @@
 //! #337 review F-04 measured it 7–37× ahead of the BVH query at 100k
 //! instances, so the BVH stays an explicit opt-in. [`FrameCulling::Auto`]
 //! — the default (#233) — spreads the same scan over the rayon pool once
-//! a view covers two scan chunks
+//! the groups a view keeps hold two scan chunks
 //! ([`PARALLEL_SCAN_CHUNK`](crate::cull_bvh::PARALLEL_SCAN_CHUNK)), the
 //! way production engines frustum-cull on worker threads;
 //! [`FrameCulling::Linear`] keeps it on the calling thread (the
