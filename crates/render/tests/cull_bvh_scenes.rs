@@ -9,14 +9,22 @@
 //!
 //! - `linear`: the renderer's `Linear` / `Auto` scan ([`SphereLanes`]);
 //! - `scalar`: the per-sphere scan of the array-of-structs mirror;
-//! - `parallel`: the `linear` scan split over the rayon pool;
+//! - `auto`: the renderer's default `Auto` scan
+//!   ([`SphereLanes::scan_parallel`]: the `linear` scan on the rayon pool
+//!   once the kept groups hold two chunks);
 //! - `bvh`: the dirty sync of the moved slots plus the query;
 //! - `matrices`: [`compact_visible_indices`], which derives every sphere
 //!   from two matrices per call (the reference of the first F8 report;
 //!   listed for context only).
 //!
-//! p50 / p99 / max per path are printed; CI gates the in-run ratio of
-//! `linear` to `scalar` (`.github/scripts/cull-bvh-wall-check.py`).
+//! p50 / p99 / max per path are printed, plus `tighten`: the refit of the
+//! group boxes the jitter widened (part of every upload of the renderer).
+//! CI gates the in-run ratios of `linear` to `scalar` and of `auto` to
+//! `linear` (`.github/scripts/cull-bvh-wall-check.py`).
+//!
+//! #233 review F1: the million series times `linear` against `auto` on the
+//! uniform cloud (random slot order, so no group is skipped) at 10, 50, and
+//! 100 % visible — the case the rayon pool is for.
 //!
 //! F1: the end-to-end host frame — ECS extract, the renderer's sphere mirror
 //! diffed slot by slot, then either a dirty BVH sync plus one query or the
@@ -48,13 +56,12 @@ use ornis_render::extraction::{
     FrameUpload, cull_frame_upload, extract_render_data_with_changes, instance_sphere,
 };
 use ornis_render::{
-    CullBvh, CullScratch, CullSyncMode, CullSyncStats, InstanceData, SPHERE_LANES, SphereLanes,
+    CullBvh, CullScratch, CullSyncMode, CullSyncStats, InstanceData, ScanParts, SphereLanes,
     compact_visible_indices,
 };
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use f8::{CLOUD_HALF, Cell, JITTER, instance_at, scenes};
-use scene::{MOVER_STRIDE, PERCENT, Rng, SEED, camera_for_share, spheres_of};
+use scene::{MOVER_STRIDE, PERCENT, Rng, SEED, camera_for_share, cloud, spheres_of};
 
 /// Instances per manual scene.
 const SIZE: usize = 100_000;
@@ -69,27 +76,13 @@ const PERCENTILE: usize = 99;
 /// Entities of the manual end-to-end host series.
 const ECS_SIZE: usize = 20_000;
 /// The F8 paths, in timing and report order.
-const PATHS: [&str; 5] = ["linear", "scalar", "parallel", "bvh", "matrices"];
-
-/// [`SphereLanes::scan_range`] over every slot on the rayon pool:
-/// `threads` lane-aligned chunks, each scanned into its own list, then
-/// concatenated in chunk order so the result stays ascending.
-fn scan_parallel(lanes: &SphereLanes, frustum: &Frustum, threads: usize, out: &mut Vec<u32>) {
-    let len = lanes.len();
-    let per_thread = len.div_ceil(threads.max(1));
-    let chunk = per_thread.next_multiple_of(SPHERE_LANES).max(SPHERE_LANES);
-    let parts: Vec<Vec<u32>> = (0..len.div_ceil(chunk))
-        .into_par_iter()
-        .map(|index| {
-            let start = index * chunk;
-            let mut part = Vec::new();
-            lanes.scan_range(frustum, start..(start + chunk).min(len), &mut part);
-            part
-        })
-        .collect();
-    out.clear();
-    parts.iter().for_each(|part| out.extend_from_slice(part));
-}
+const PATHS: [&str; 5] = ["linear", "scalar", "auto", "bvh", "matrices"];
+/// Instances of the million series.
+const MILLION: usize = 1_000_000;
+/// Frames timed per million series.
+const MILLION_FRAMES: usize = 200;
+/// Visible shares of the million series, in percent.
+const MILLION_SHARES: [usize; 3] = [10, 50, 100];
 
 /// Live state of one F8 series.
 struct Series {
@@ -102,7 +95,7 @@ struct Series {
     visible: Vec<u32>,
     frustum: Frustum,
     view_proj: Mat4,
-    threads: usize,
+    parts: ScanParts,
 }
 
 impl Series {
@@ -119,7 +112,7 @@ impl Series {
             visible: Vec::new(),
             frustum: Frustum::from_view_proj(&view_proj),
             view_proj,
-            threads: rayon::current_num_threads(),
+            parts: ScanParts::default(),
         }
     }
 
@@ -159,9 +152,18 @@ impl Series {
         self.visible.len()
     }
 
-    fn parallel(&mut self) -> usize {
-        scan_parallel(&self.lanes, &self.frustum, self.threads, &mut self.visible);
+    fn auto(&mut self) -> usize {
+        let limit = self.lanes.len();
+        self.lanes
+            .scan_parallel(&self.frustum, limit, &mut self.parts, &mut self.visible);
         self.visible.len()
+    }
+
+    /// Refits the group boxes the jitter widened, as the renderer does
+    /// after every upload.
+    fn tighten(&mut self) -> usize {
+        self.lanes.tighten();
+        self.lanes.len()
     }
 
     fn bvh(&mut self) -> usize {
@@ -180,7 +182,7 @@ impl Series {
         match index {
             0 => self.linear(),
             1 => self.scalar(),
-            2 => self.parallel(),
+            2 => self.auto(),
             3 => self.bvh(),
             _ => self.matrices(),
         }
@@ -338,8 +340,10 @@ fn scene_series_report_bvh_against_tuned_linear_passes() {
             let label = format!("{name}/{SIZE}/{percent}pct");
             let mut series = Series::new(&instances, percent);
             let mut times: [Vec<Duration>; PATHS.len()] = Default::default();
+            let mut refits = Vec::new();
             for frame in 0..FRAMES {
                 series.jitter(frame, &mut rng);
+                refits.push(timed(|| series.tighten()));
                 for (index, samples) in times.iter_mut().enumerate() {
                     samples.push(timed(|| series.run(index)));
                 }
@@ -349,6 +353,38 @@ fn scene_series_report_bvh_against_tuned_linear_passes() {
                 let line = summary(&mut samples[WARMUP..]);
                 println!("cull scenes {label} {path:8}: {line}");
             }
+            let line = summary(&mut refits[WARMUP..]);
+            println!("cull scenes {label} tighten : {line}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual M1/x86 benchmark; run with --release --ignored --nocapture"]
+fn million_series_report_auto_against_linear() {
+    let mut rng = Rng(SEED ^ 5);
+    let instances = cloud(MILLION, &mut Rng(SEED));
+    for percent in MILLION_SHARES {
+        let label = format!("uniform/{MILLION}/{percent}pct");
+        let mut series = Series::new(&instances, percent);
+        let (mut linear, mut auto, mut refits) = (Vec::new(), Vec::new(), Vec::new());
+        for frame in 0..MILLION_FRAMES {
+            series.jitter(frame, &mut rng);
+            refits.push(timed(|| series.tighten()));
+            linear.push(timed(|| series.linear()));
+            auto.push(timed(|| series.auto()));
+        }
+        series.auto();
+        let listed = series.visible.clone();
+        series.linear();
+        assert_eq!(series.visible, listed, "{label}");
+        for (path, samples) in [
+            ("linear", &mut linear),
+            ("auto", &mut auto),
+            ("tighten", &mut refits),
+        ] {
+            let line = summary(&mut samples[WARMUP..]);
+            println!("cull scenes {label} {path:8}: {line}");
         }
     }
 }

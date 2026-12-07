@@ -135,7 +135,7 @@ impl Default for RenderBackendConfig {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: FrameCulling::Auto,
+            frame_culling: FrameCulling::default(),
             material_anisotropy: AnisotropyLevel::DEFAULT,
         }
     }

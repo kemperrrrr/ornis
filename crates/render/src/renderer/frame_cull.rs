@@ -37,7 +37,7 @@ use glam::{Mat4, Vec3};
 
 use super::PerObjectGpu;
 use crate::camera::Frustum;
-use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats, SphereLanes};
+use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats, ScanParts, SphereLanes};
 
 pub(crate) use lists::ListedBatch;
 use shadow::{ShadowCull, ShadowVps, ordered_vps};
@@ -185,7 +185,9 @@ enum ViewScan {
     /// The linear scan on the calling thread ([`FrameCulling::Linear`],
     /// or a quarantined tree).
     Linear,
-    /// The linear scan on the rayon pool ([`FrameCulling::Auto`]).
+    /// The linear scan on the rayon pool ([`FrameCulling::Auto`]): on the
+    /// calling thread when the view keeps under two scan chunks, on wasm,
+    /// and on a one-thread pool, at the cost of [`Self::Linear`].
     Parallel,
 }
 
@@ -235,8 +237,8 @@ pub(crate) struct FrameCull {
     bvh_epoch: Option<u64>,
     /// Traversal scratch reused by every query.
     scratch: CullScratch,
-    /// Per-task lists of the parallel scan, reused by every view.
-    scan_parts: Vec<Vec<u32>>,
+    /// Scratch of the parallel scan, reused by every view.
+    scan_parts: ScanParts,
     /// Report of the current frame.
     stats: FrameCullStats,
     /// Draw-side notes that outlive one upload.

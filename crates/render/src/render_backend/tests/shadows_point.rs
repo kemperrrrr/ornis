@@ -55,8 +55,9 @@ fn shadowed_point_without_occluder_has_no_acne() {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: crate::FrameCulling::Auto,
             material_anisotropy: crate::AnisotropyLevel::DEFAULT,
+            // The default frame culling (#233 review F6).
+            ..Default::default()
         },
     );
     let mesh = crate::mesh::create_sphere(&device, 1.0, 24, 16);
