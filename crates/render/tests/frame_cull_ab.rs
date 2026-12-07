@@ -246,10 +246,14 @@ fn assert_engaged(spec: SceneSpec, arm: Arm, stats: FrameCullStats) {
         spec.label,
         arm.name
     );
+    // The camera and at least one shadow view, or only the shadow views
+    // when the camera draw went to the GPU compaction.
+    let views = if arm.indirect { 1 } else { 2 };
     assert!(
-        stats.culled > 0 && stats.views >= 2,
-        "{} {mode:?}: {stats:?}",
-        spec.label
+        stats.culled > 0 && stats.views >= views,
+        "{} {}: {stats:?}",
+        spec.label,
+        arm.name
     );
     assert_eq!(
         stats.bvh,

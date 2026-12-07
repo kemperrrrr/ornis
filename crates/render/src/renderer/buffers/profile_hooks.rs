@@ -56,11 +56,10 @@ impl Renderer3D {
     /// ([`upload_instances_with_changes`](Self::upload_instances_with_changes):
     /// the changed-only record build, the write of its dirty runs, and the
     /// frame-cull mirror sync), so the frame-culling A/B (#337) drives
-    /// the upload the ECS hosts run.
+    /// the upload the ECS hosts run. Returns the dirty record indices, for
+    /// [`profile_prepare_indirect`](Self::profile_prepare_indirect).
     // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
     #[doc(hidden)]
-    /// Returns the dirty record indices, for
-    /// [`profile_prepare_indirect`](Self::profile_prepare_indirect).
     pub fn profile_upload_changed(
         &self,
         device: &wgpu::Device,
