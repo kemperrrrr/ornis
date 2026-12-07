@@ -62,6 +62,14 @@ impl MaterialImageCache {
         let mut textures = MaterialTextureSet {
             normal_scale: images.normal_scale,
             occlusion_strength: images.occlusion_strength,
+            normal_format: match images.normal_format {
+                ornis_assets::material_images::NormalMapFormat::Rgb => {
+                    crate::textures::NormalMapFormat::Rgb
+                }
+                ornis_assets::material_images::NormalMapFormat::TwoChannel => {
+                    crate::textures::NormalMapFormat::TwoChannel
+                }
+            },
             ..Default::default()
         };
         for (role, image) in [

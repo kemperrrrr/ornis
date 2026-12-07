@@ -1074,8 +1074,7 @@ impl Renderer3D {
     /// material table.
     ///
     /// # Panics
-    /// Panics unless the textured pipeline was initialized or either motion
-    /// target is present. `occlusion` must
+    /// Panics if the textured pipeline was not initialized. `occlusion` must
     /// be `Rg8Unorm`, multisampled exactly like the renderer, and renderable.
     /// At 4× it resolves into the renderer's occlusion view. Motion targets
     /// remain unsupported: they do not fit beside the occlusion attachment.

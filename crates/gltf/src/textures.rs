@@ -160,11 +160,12 @@ fn decode_image(bytes: &[u8], context: &str) -> Result<LoadedImage, ImportError>
     let (width, height) = decoded.dimensions();
     // Import is GPU-independent. The renderer validates the 8192/device
     // limit at upload, preserving large PNG/JPEG images for CPU asset use.
-    let image = ornis_texture::CpuImage {
-        width,
-        height,
-        pixels: decoded.to_rgba8().into_raw(),
+    let channels = match decoded.color().channel_count() {
+        count @ (1..=4) => count,
+        _ => 4,
     };
+    let image = ornis_texture::CpuImage::new(width, height, decoded.to_rgba8().into_raw())
+        .with_source_channels(channels);
     Ok(LoadedImage::Rgba8(image))
 }
 
@@ -271,7 +272,10 @@ mod tests {
             .expect("base color bound");
         assert_eq!(image.rgba8().expect("RGBA8").width, 2);
         assert_eq!(image.rgba8().expect("RGBA8").height, 2);
-        assert_eq!(image.rgba8().expect("RGBA8").pixels, rgba);
+        assert_eq!(
+            image.rgba8().expect("RGBA8").pixels.as_ref(),
+            rgba.as_slice()
+        );
         assert!(material.textures.metallic_roughness_texture.is_none());
         assert!(material.textures.emissive_texture.is_none());
         assert_eq!(
@@ -315,7 +319,10 @@ mod tests {
             ),
             (3, 1)
         );
-        assert_eq!(image.rgba8().expect("RGBA8").pixels, rgba);
+        assert_eq!(
+            image.rgba8().expect("RGBA8").pixels.as_ref(),
+            rgba.as_slice()
+        );
         assert_eq!(
             material
                 .texture(TextureRole::Emissive)
@@ -388,20 +395,20 @@ mod tests {
         let scene = load_slice(&build_glb(&fixture)).expect("textured parses");
         let material = &scene.primitives[0].material;
         assert_eq!(
-            material
-                .textures
-                .base_color_texture
-                .as_ref()
-                .map(|i| &i.rgba8().expect("RGBA8").pixels),
-            Some(&rgba)
+            material.textures.base_color_texture.as_ref().map(|i| i
+                .rgba8()
+                .expect("RGBA8")
+                .pixels
+                .as_ref()),
+            Some(rgba.as_slice())
         );
         assert_eq!(
-            material
-                .textures
-                .emissive_texture
-                .as_ref()
-                .map(|i| &i.rgba8().expect("RGBA8").pixels),
-            Some(&rgba)
+            material.textures.emissive_texture.as_ref().map(|i| i
+                .rgba8()
+                .expect("RGBA8")
+                .pixels
+                .as_ref()),
+            Some(rgba.as_slice())
         );
     }
 
@@ -455,7 +462,10 @@ mod tests {
             ),
             (2, 2)
         );
-        assert_eq!(image.rgba8().expect("RGBA8").pixels, rgba);
+        assert_eq!(
+            image.rgba8().expect("RGBA8").pixels.as_ref(),
+            rgba.as_slice()
+        );
         std::fs::remove_dir_all(&dir).expect("temp cleanup");
     }
 
@@ -538,8 +548,8 @@ mod tests {
             material
                 .texture(TextureRole::Occlusion)
                 .and_then(|image| image.rgba8())
-                .map(|image| image.pixels.clone()),
-            Some(rgba)
+                .map(|image| image.pixels.as_ref()),
+            Some(rgba.as_slice())
         );
         assert_eq!(
             scene.primitives[0].mesh.tangents.as_deref(),

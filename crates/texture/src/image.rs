@@ -22,6 +22,14 @@ impl TextureImage {
         }
     }
 
+    /// Fingerprint of the payload, computed when the image was built.
+    pub fn content_id(&self) -> u64 {
+        match self {
+            Self::Rgba8(image) => image.content_id(),
+            Self::Ktx2(image) => image.content_id(),
+        }
+    }
+
     /// Decoded pixels, or `None` for a deferred KTX2 payload.
     pub fn rgba8(&self) -> Option<&CpuImage> {
         match self {
@@ -66,7 +74,7 @@ impl TextureLevels {
     pub fn from_rgba8(image: &CpuImage, role: TextureRole) -> Result<Self, TextureUploadError> {
         let levels = generate_mipmaps(image, role)?
             .into_iter()
-            .map(|l| l.pixels)
+            .map(|level| level.pixels.to_vec())
             .collect();
         Self::checked(image.width, image.height, TextureEncoding::Rgba8, levels)
     }

@@ -5182,11 +5182,11 @@ mod tests {
 
         let mut model = ornis_gltf::load_slice(&authored_triangle_glb()).unwrap();
         let rgba = |value| {
-            Some(TextureImage::Rgba8(CpuImage {
-                width: 1,
-                height: 1,
-                pixels: vec![value, value + 1, value + 2, 255],
-            }))
+            Some(TextureImage::Rgba8(CpuImage::new(
+                1,
+                1,
+                vec![value, value + 1, value + 2, 255],
+            )))
         };
         let bytes = include_bytes!("../../texture/tests/data/uastc.ktx2");
         let ktx = Ktx2Image::from_bytes(bytes.as_slice()).unwrap();

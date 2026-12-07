@@ -827,12 +827,12 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
             .expect("loads");
         assert_eq!(levels.dimensions(), (8, 8));
         assert_eq!(levels.levels().len(), 4, "8x8 keeps four levels");
-        assert_eq!(levels.levels()[0], source.pixels);
+        assert_eq!(levels.levels()[0].as_slice(), source.pixels.as_ref());
         let expected: Vec<Vec<u8>> =
             ornis_texture::generate_mipmaps(&source, TextureRole::BaseColor)
                 .expect("chain")
                 .into_iter()
-                .map(|level| level.pixels)
+                .map(|level| level.pixels.to_vec())
                 .collect();
         assert_eq!(levels.levels(), expected.as_slice());
     }

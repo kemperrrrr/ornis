@@ -245,6 +245,9 @@ pub struct ExtractionStats {
     /// `MeshDesc::Custom` entities skipped for an empty soup or a soup
     /// failing validation (no panic, no sphere stub).
     pub skipped_bad_custom: u32,
+    /// Textured views that were stale or failed to bake. Those entities
+    /// still draw from the source mesh, without the split tangent frame.
+    pub textured_fallbacks: u32,
     /// `SkinnedMesh` entities skipped for inconsistent skin-lane arrays
     /// (length defects, empty binds, bad indices — see
     /// [`extract_render_data_with_stats`]). Missing skeleton/pose freshness
@@ -583,30 +586,35 @@ fn extract_with_stats(store: &SmartStore, textured: bool) -> (FrameUpload, Extra
                 match &views.textured {
                     ornis_assets::mesh_views::TexturedView::NotRequired => {}
                     ornis_assets::mesh_views::TexturedView::Ready(_) => {
-                        let Some(view) =
-                            views.validated_textured_view(positions, indices, attributes)
-                        else {
-                            stats.skipped_bad_custom += 1;
-                            continue;
-                        };
-                        let Some(remapped) = remap_textured_morphs(&morph_targets, views, view)
-                        else {
-                            stats.skipped_bad_custom += 1;
-                            continue;
-                        };
-                        morph_targets = remapped;
-                        selected_positions = &view.positions;
-                        selected_indices = &view.indices;
-                        view_attributes = Some(ornis_assets::scene::MeshAttributes {
-                            normals: view.normals.clone(),
-                            uvs: view.uvs.clone(),
-                            tangents: view.tangents.clone(),
-                            mesh_views: None,
-                        });
+                        match views.validated_textured_view(positions, indices, attributes) {
+                            Some(view) => {
+                                match remap_textured_morphs(&morph_targets, views, view) {
+                                    Some(remapped) => {
+                                        morph_targets = remapped;
+                                        selected_positions = &view.positions;
+                                        selected_indices = &view.indices;
+                                        view_attributes =
+                                            Some(ornis_assets::scene::MeshAttributes {
+                                                normals: view.normals.clone(),
+                                                uvs: view.uvs.clone(),
+                                                tangents: view.tangents.clone(),
+                                                mesh_views: None,
+                                            });
+                                    }
+                                    None => {
+                                        stats.textured_fallbacks =
+                                            stats.textured_fallbacks.saturating_add(1);
+                                    }
+                                }
+                            }
+                            None => {
+                                stats.textured_fallbacks =
+                                    stats.textured_fallbacks.saturating_add(1);
+                            }
+                        }
                     }
                     ornis_assets::mesh_views::TexturedView::Failed(_) => {
-                        stats.skipped_bad_custom += 1;
-                        continue;
+                        stats.textured_fallbacks = stats.textured_fallbacks.saturating_add(1);
                     }
                 }
             }
@@ -1333,6 +1341,7 @@ mod tests {
             ExtractionStats {
                 skipped_incomplete: 2,
                 skipped_bad_custom: 0,
+                textured_fallbacks: 0,
                 skipped_bad_skin: 0,
                 skipped_unknown_mesh: 0,
                 materials_deduped: 0,

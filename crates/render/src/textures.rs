@@ -154,7 +154,7 @@ pub fn texture_cache_key(image: &CpuImage, role: TextureRole) -> u64 {
     role.hash(&mut hasher);
     image.width.hash(&mut hasher);
     image.height.hash(&mut hasher);
-    image.pixels.hash(&mut hasher);
+    image.content_id().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -503,16 +503,16 @@ mod tests {
     use super::*;
 
     fn solid_image(width: u32, height: u32, texel: [u8; 4]) -> CpuImage {
-        CpuImage {
+        CpuImage::new(
             width,
             height,
-            pixels: texel
+            texel
                 .iter()
                 .cycle()
                 .take(width as usize * height as usize * 4)
                 .copied()
-                .collect(),
-        }
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[test]
@@ -882,11 +882,7 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm
         );
         // Validation failures never populate the cache.
-        let bad = CpuImage {
-            width: 2,
-            height: 2,
-            pixels: vec![0; 15],
-        };
+        let bad = CpuImage::new(2, 2, vec![0; 15]);
         let failed = cache.upload_cached(&device, &queue, &bad, TextureRole::BaseColor);
         assert!(failed.is_err());
         assert_eq!(cache.len(), 4, "failures are not cached");

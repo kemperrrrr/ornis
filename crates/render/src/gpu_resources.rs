@@ -188,6 +188,8 @@ pub struct GpuTexturedMaterials(Mutex<TexturedMaterials>);
 struct TexturedMaterials {
     cache: crate::material_images::MaterialImageCache,
     table: Vec<Option<crate::textures::MaterialTextureSet>>,
+    /// Fingerprints of the material images last uploaded into `table`.
+    image_keys: Vec<u64>,
     instance_count: u32,
     error: Option<String>,
 }
@@ -197,6 +199,7 @@ impl Default for TexturedMaterials {
         Self {
             cache: crate::material_images::MaterialImageCache::new(),
             table: Vec::new(),
+            image_keys: Vec::new(),
             instance_count: 0,
             error: Some("waiting for the first textured frame upload".into()),
         }
@@ -216,11 +219,15 @@ impl GpuTexturedMaterials {
 
 /// Installs persistent texture state for a host using a textured frame plan.
 ///
-/// The host must create the matching 1x textured plan, set AA to Off, and
-/// initialize the matching textured pipeline before installing GPU resources.
-/// Textured procedural, skinned and morph meshes, indirect draws and parallel
-/// frame recording are rejected. Forward is opaque-only and rejects all skinned
-/// draws. Both textured plans sample emissive maps and scale the material's
+/// The host must create the matching textured plan and initialize its pipeline
+/// before installing GPU resources. Deferred accepts `--aa off` and `msaa`
+/// (1× or 4×, with the plan and the renderer sharing the sample count).
+/// Forward accepts only `--aa off` and is opaque-only. TAA, FXAA and SMAA
+/// are rejected. Textured procedural meshes, indirect draws and parallel
+/// frame recording are rejected. Forward rejects skinned draws; deferred
+/// rejects textured skinned and morph meshes. A stale or failed tangent view
+/// draws that mesh from its source geometry and does not drop the frame.
+/// Both textured plans sample emissive maps and scale the material's
 /// emission color; zero emission luminance still produces no emission.
 /// Both plans include static textured shadow casters. The deferred AO plan
 /// multiplies material AO by SSAO/GTAO; textured forward does not support it.
@@ -231,7 +238,6 @@ impl GpuTexturedMaterials {
 /// Material roles use one UV set and a shared renderer sampler; per-texture
 /// glTF UV selections and sampler state are not preserved. The device-local
 /// image cache retains uploaded content until the host is dropped.
-/// FXAA, SMAA, TAA and MSAA (including negotiated 1x MSAA) are unsupported.
 /// The last frame error is exposed via [`GpuTexturedMaterials`].
 pub fn install_textured_materials(engine: &mut ornis_core::Engine) {
     let _ = engine.world_mut().insert(GpuTexturedMaterials::default());
@@ -283,24 +289,42 @@ fn textured_input_error(
     None
 }
 
-fn missing_textured_geometry(
-    legacy: &crate::extraction::FrameUpload,
-    textured: &crate::extraction::FrameUpload,
-) -> Option<String> {
-    legacy.custom_meshes.iter().find_map(|entry| {
-        let has_image = legacy.material_images.get(entry.instance.material_index.index())
-            .and_then(Option::as_ref).is_some_and(images_have_textures);
-        (has_image && !textured.custom_meshes.iter().any(|actual| actual.entity == entry.entity))
-            .then(|| format!("textured mesh {:?} was rejected during extraction (invalid or stale mesh view or attributes)", entry.entity))
-    })
-}
-
 fn textured_host_compatible(fs: &GpuFrameState) -> bool {
     let mode = fs.renderer.anti_alias_mode();
     matches!(mode, crate::AntiAliasMode::Off | crate::AntiAliasMode::Msaa)
         && fs.renderer.sample_count() == fs.frame3d.sample_count()
         && (fs.frame3d.technique() != crate::frame_exec::Technique::Forward
             || fs.renderer.sample_count() == crate::renderer::SINGLE_SAMPLE_COUNT)
+}
+
+fn material_image_keys(
+    images: &[Option<ornis_assets::material_images::MaterialImages>],
+) -> Vec<u64> {
+    images
+        .iter()
+        .map(|entry| entry.as_ref().map(material_image_key).unwrap_or(0))
+        .collect()
+}
+
+fn material_image_key(images: &ornis_assets::material_images::MaterialImages) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    images.normal_scale.to_bits().hash(&mut hasher);
+    images.occlusion_strength.to_bits().hash(&mut hasher);
+    images.normal_format.hash(&mut hasher);
+    for image in [
+        &images.base_color,
+        &images.metallic_roughness,
+        &images.emissive,
+        &images.normal,
+        &images.occlusion,
+    ] {
+        image
+            .as_ref()
+            .map(ornis_texture::TextureImage::content_id)
+            .hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn set_textured_error(state: &mut TexturedMaterials, error: Option<String>) {
@@ -632,7 +656,6 @@ impl System for RenderSubmit {
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
-        let legacy = textured.map(|_| extract_render_data(store));
         let (extracted, mut changes) = if textured.is_some() {
             extract_textured_with_changes(store)
         } else {
@@ -657,36 +680,38 @@ impl System for RenderSubmit {
             {
                 Some("native textured forward supports opaque pipelines only".to_string())
             } else {
-                legacy
-                    .as_ref()
-                    .and_then(|legacy| missing_textured_geometry(legacy, &extracted))
-                    .or_else(|| {
-                        textured_input_error(
-                            store,
-                            &extracted,
-                            fs.frame3d.technique() == crate::frame_exec::Technique::Forward,
-                        )
-                    })
+                textured_input_error(
+                    store,
+                    &extracted,
+                    fs.frame3d.technique() == crate::frame_exec::Technique::Forward,
+                )
             };
             if let Some(error) = compatibility_error {
                 set_textured_error(&mut state, Some(error));
                 return;
             }
-            match state
-                .cache
-                .upload_table(&device.0, &queue.0, &extracted.material_images)
-            {
-                Ok(mut table) => {
-                    for (entry, images) in table.iter_mut().zip(&extracted.material_images) {
-                        if !images.as_ref().is_some_and(images_have_textures) {
-                            *entry = None;
+            let image_keys = material_image_keys(&extracted.material_images);
+            if image_keys != state.image_keys {
+                match state
+                    .cache
+                    .upload_table(&device.0, &queue.0, &extracted.material_images)
+                {
+                    Ok(mut table) => {
+                        for (entry, images) in table.iter_mut().zip(&extracted.material_images) {
+                            if !images.as_ref().is_some_and(images_have_textures) {
+                                *entry = None;
+                            }
                         }
+                        state.table = table;
+                        state.image_keys = image_keys;
                     }
-                    state.table = table;
-                }
-                Err(error) => {
-                    set_textured_error(&mut state, Some(format!("material image upload: {error}")));
-                    return;
+                    Err(error) => {
+                        set_textured_error(
+                            &mut state,
+                            Some(format!("material image upload: {error}")),
+                        );
+                        return;
+                    }
                 }
             }
             state.instance_count = extracted.instances.len() as u32;

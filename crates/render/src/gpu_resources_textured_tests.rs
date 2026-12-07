@@ -453,11 +453,7 @@ fn submit_routes_mixed_instances_and_reports_bad_images() {
         "untextured neighbor remains unchanged"
     );
     let invalid = MaterialImages {
-        base_color: Some(TextureImage::Rgba8(CpuImage {
-            width: 1,
-            height: 1,
-            pixels: vec![],
-        })),
+        base_color: Some(TextureImage::Rgba8(CpuImage::new(1, 1, Vec::<u8>::new()))),
         ..Default::default()
     };
     engine
@@ -621,7 +617,7 @@ fn textured_cpu_skinned_mesh_is_rejected() {
 
 #[test]
 // qual:allow(dry, boilerplate) reason: "the stale view is the ready view with one lane replaced"
-fn native_textured_submit_uses_split_view_and_rejects_stale_geometry() {
+fn native_textured_submit_uses_split_view_and_falls_back_when_stale() {
     use ornis_assets::mesh_views::{ImportedMeshView, ImportedMeshViews, TexturedView};
     let Some((device, queue)) = crate::try_headless_device() else {
         assert_ne!(
@@ -705,14 +701,22 @@ fn native_textured_submit_uses_split_view_and_rejects_stale_geometry() {
         .unwrap()
         .insert(entity, edited);
     RenderSubmit.run(engine.world().resources());
-    assert!(
+    assert_eq!(
         engine
             .world()
             .resources()
             .get::<GpuTexturedMaterials>()
             .unwrap()
-            .last_error()
-            .unwrap()
-            .contains("rejected during extraction")
+            .last_error(),
+        None,
+        "a stale tangent view draws the source mesh and keeps the frame"
     );
+    let fallback =
+        crate::extraction::extract_textured_with_changes(engine.world().store().unwrap()).0;
+    let entry = fallback
+        .custom_meshes
+        .iter()
+        .find(|entry| entry.entity == entity)
+        .unwrap();
+    assert_eq!(entry.vertices.len(), 4, "the split frame is not used");
 }
