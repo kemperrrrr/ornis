@@ -13,10 +13,11 @@ use super::DirtyRange;
 use super::DrawIndexedIndirectArgs;
 use super::INDIRECT_ARGS_WORD_BYTES;
 use super::INDIRECT_ARGS_WORD_COUNT;
-use super::cull_params;
+use super::cull_params_with_detail;
 use super::cull_workgroup_count;
 use super::merge_close_ranges;
 use super::stage_next_instances;
+use crate::detail_cull::DetailCulling;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
 
@@ -94,6 +95,9 @@ pub struct Culler {
     /// handed a different count (growth or shrinkage) uploads every
     /// record, whatever runs it reports.
     upload_count: std::sync::atomic::AtomicU32,
+    /// Distance and screen-size thresholds every staged frame packs
+    /// (see [`Culler::set_detail_culling`]).
+    detail: std::sync::Mutex<DetailCulling>,
 }
 
 /// Double-buffered reusable staging of [`Culler`]: both vectors keep
@@ -252,7 +256,16 @@ impl Culler {
             staged_count: std::sync::atomic::AtomicU32::new(0),
             upload_valid: std::sync::atomic::AtomicBool::new(false),
             upload_count: std::sync::atomic::AtomicU32::new(0),
+            detail: std::sync::Mutex::new(DetailCulling::OFF),
         })
+    }
+
+    /// Sets the distance and screen-size culling (#233) the next staged
+    /// frames apply on top of the frustum test, resolved against each
+    /// frame's `view_proj` (see [`super::cull_params_with_detail`]).
+    /// [`DetailCulling::OFF`] (the default) keeps the frustum-only pass.
+    pub fn set_detail_culling(&self, detail: DetailCulling) {
+        *self.detail.lock().unwrap_or_else(PoisonError::into_inner) = detail;
     }
 
     /// One write of the staged records' dirty runs into the source
@@ -367,11 +380,13 @@ impl Culler {
         self.write_dirty(queue, records, &runs);
     }
 
-    /// Pre-writes the per-frame uniform, the indirect args (with a zero
+    /// Pre-writes the per-frame uniform (with the detail thresholds of
+    /// [`Culler::set_detail_culling`]), the indirect args (with a zero
     /// instance counter, so consecutive frames never accumulate) and the
     /// staged count shared by every staging entry point.
     fn prewrite_frame(&self, queue: &wgpu::Queue, view_proj: &Mat4, index_count: u32, count: u32) {
-        let params = cull_params(view_proj, count);
+        let detail = *self.detail.lock().unwrap_or_else(PoisonError::into_inner);
+        let params = cull_params_with_detail(view_proj, count, detail);
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let args = DrawIndexedIndirectArgs::compacted(index_count, 0);
         queue.write_buffer(&self.args_buffer, 0, bytemuck::bytes_of(&args));

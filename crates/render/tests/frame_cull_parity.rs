@@ -11,27 +11,25 @@
 #[allow(dead_code)]
 mod common;
 
-use common::sized::{FrameSpec, render_and_readback};
+use common::cull_scene::{
+    AMBIENT, EYE, FORMAT, FRAME_H, FRAME_W, TARGET, camera_vp, frame_spec, gray_material,
+    instance_from, make_instance, render_batch,
+};
+use common::sized::render_and_readback;
 use glam::{Mat4, Quat, Vec3, Vec4};
 use ornis_assets::scene::{LightDesc, MaterialDesc, MeshDesc, ShadowCast, TransformDesc};
 use ornis_core::units::{Clamped01, Degrees, Meters, UnitVec3};
 use ornis_core::{Engine, Metallic};
 use ornis_render::{
     AaWiring, AntiAliasMode, Bloom, CullDisengaged, FrameCullStats, FrameCulling, InstanceData,
-    MSAA_SAMPLE_COUNT, MaterialIdx, Mesh, OpenPBRMaterial, PARALLEL_SCAN_CHUNK, RenderContext,
-    RenderFrame3D, Renderer3D, SINGLE_SAMPLE_COUNT, StagedCustomMesh, Technique, create_sphere,
-    custom_draw_items, extract_render_data, negotiate_sample_count,
+    MSAA_SAMPLE_COUNT, MaterialIdx, Mesh, PARALLEL_SCAN_CHUNK, RenderContext, RenderFrame3D,
+    Renderer3D, SINGLE_SAMPLE_COUNT, StagedCustomMesh, Technique, create_sphere, custom_draw_items,
+    extract_render_data, negotiate_sample_count,
 };
 
-const FRAME_W: u32 = 320;
-const FRAME_H: u32 = 180;
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const EYE: [f32; 3] = [0.0, 2.5, 9.0];
-const TARGET: [f32; 3] = [0.5, 0.0, 0.0];
 const TO_LIGHT: [f32; 3] = [0.42, 0.84, 0.3];
 const CASTER_DIST: f32 = 9.0;
 const FAR_INSTANCES: usize = 60;
-const AMBIENT: [f32; 3] = [0.05, 0.05, 0.08];
 /// Spheres per axis of the crowd: 36³ = 46 656 slots in the camera view,
 /// so `Auto` keeps more than two parallel scan chunks (#233 review F6).
 const CROWD_SIDE: usize = 36;
@@ -59,44 +57,6 @@ struct Setup {
     msaa: bool,
     /// Render [`crowd`] with a low-poly sphere (else [`scene`]).
     crowd: bool,
-}
-
-fn frame_spec() -> FrameSpec {
-    FrameSpec {
-        size: (FRAME_W, FRAME_H),
-        format: FORMAT,
-    }
-}
-
-fn make_instance(translation: Vec3, scale: f32) -> InstanceData {
-    instance_from(Mat4::from_scale_rotation_translation(
-        Vec3::splat(scale),
-        Quat::IDENTITY,
-        translation,
-    ))
-}
-
-fn instance_from(model: Mat4) -> InstanceData {
-    InstanceData {
-        model_matrix: model,
-        normal_matrix: model.inverse().transpose(),
-        material_index: MaterialIdx::from_raw(0),
-    }
-}
-
-fn camera_vp() -> Mat4 {
-    let view = glam::camera::rh::view::look_at_mat4(
-        Vec3::from_array(EYE),
-        Vec3::from_array(TARGET),
-        Vec3::Y,
-    );
-    let proj = glam::camera::rh::proj::directx::perspective(
-        55.0_f32.to_radians(),
-        FRAME_W as f32 / FRAME_H as f32,
-        0.1,
-        100.0,
-    );
-    proj * view
 }
 
 /// Receiver, in-view neighbour, an off-camera caster on the key-light
@@ -152,14 +112,6 @@ fn moving_scene(frame: usize) -> Vec<InstanceData> {
     instances
 }
 
-/// Mid-gray dielectric of every instance.
-fn gray_material() -> OpenPBRMaterial {
-    let mut gray = OpenPBRMaterial::dielectric();
-    gray.base.color_rgb([0.8, 0.8, 0.8]);
-    gray.specular.roughness(0.5);
-    gray
-}
-
 /// Shadowed directional key, spot, and point lights.
 fn lights() -> [LightDesc; 3] {
     let unit = |v: Vec3| UnitVec3::normalize(v).expect("non-zero axis");
@@ -211,13 +163,7 @@ fn render(
     };
     let mesh = create_sphere(device, 1.0, sectors, stacks);
     renderer.upload_materials(device, queue, &[gray_material()]);
-    renderer.upload_instances(device, queue, &instances);
-    renderer.set_camera(queue, &camera_vp().to_cols_array_2d(), EYE);
-    renderer.set_lights(queue, AMBIENT, &lights());
-    let count = instances.len() as u32;
-    let pixels = render_and_readback(device, queue, &frame_spec(), |encoder, target| {
-        renderer.render_scene(device, queue, encoder, target, &mesh, count);
-    });
+    let pixels = render_batch(device, queue, &renderer, (&instances, &mesh, &lights()));
     (pixels, renderer.frame_cull_stats())
 }
 
@@ -484,15 +430,8 @@ fn gpu_parity_non_unit_mesh_reports_why_culling_stays_off() {
     let renderer = Renderer3D::new(&device, &frame_spec().surface_config(), 1);
     renderer.set_frame_culling(FrameCulling::Bvh);
     renderer.upload_materials(&device, &queue, &[gray_material()]);
-    let instances = scene();
-    renderer.upload_instances(&device, &queue, &instances);
-    renderer.set_camera(&queue, &camera_vp().to_cols_array_2d(), EYE);
-    renderer.set_lights(&queue, AMBIENT, &lights());
     let mesh = create_sphere(&device, 2.0, 24, 16);
-    let count = instances.len() as u32;
-    render_and_readback(&device, &queue, &frame_spec(), |encoder, target| {
-        renderer.render_scene(&device, &queue, encoder, target, &mesh, count);
-    });
+    render_batch(&device, &queue, &renderer, (&scene(), &mesh, &lights()));
     let stats = renderer.frame_cull_stats();
     assert_eq!(stats.disengaged, Some(CullDisengaged::NonUnitMesh));
     assert_eq!(stats.views, 0, "{stats:?}");

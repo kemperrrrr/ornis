@@ -13,6 +13,7 @@ use std::ops::Range;
 use glam::Mat4;
 
 use super::FrameCull;
+use crate::detail_cull::DetailView;
 
 /// Bytes per packed slot index.
 const INDEX_BYTES: usize = std::mem::size_of::<u32>();
@@ -142,14 +143,18 @@ impl ListBuffers {
     }
 }
 
-/// Lists every view of `vps` (slots below `limit`; a `None` view is
-/// skipped this frame and gets an empty list) back to back into `packed`,
-/// returning each view's `(start, count)` span within it.
+/// The views one [`pack_lists`] call lists: their view-projections (a
+/// `None` view is skipped this frame and gets an empty list), the slot
+/// limit, and the distance and screen-size test of the camera view
+/// (`None` for shadow views, #233).
+pub(super) type PackedViews<'a> = (&'a [Option<Mat4>], u32, Option<&'a DetailView>);
+
+/// Lists every view of `views` back to back into `packed`, returning each
+/// view's `(start, count)` span within it.
 fn pack_views(
     cull: &mut FrameCull,
     packed: &mut Vec<u32>,
-    vps: &[Option<Mat4>],
-    limit: u32,
+    (vps, limit, detail): PackedViews<'_>,
 ) -> Vec<(u32, u32)> {
     packed.clear();
     let mut list = Vec::new();
@@ -157,7 +162,7 @@ fn pack_views(
         .map(|view_proj| {
             list.clear();
             if let Some(view_proj) = view_proj {
-                cull.list_view(view_proj, limit, &mut list);
+                cull.list_view((view_proj, detail), limit, &mut list);
             }
             let span = (packed.len() as u32, list.len() as u32);
             packed.extend_from_slice(&list);
@@ -166,17 +171,17 @@ fn pack_views(
         .collect()
 }
 
-/// Lists every view of `vps` (slots below `limit`), appends the lists to
-/// the list buffer, and binds them; `None` (draw all) without a queue.
+/// Lists every view of `views` (see [`PackedViews`]), appends the lists
+/// to the list buffer, and binds them; `None` (draw all) without a queue.
 pub(super) fn pack_lists(
     cull: &mut FrameCull,
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    (vps, limit): (&[Option<Mat4>], u32),
+    views: PackedViews<'_>,
 ) -> Option<Vec<ListedBatch>> {
     cull.lists.queue.as_ref()?;
     let mut packed = std::mem::take(&mut cull.lists.packed);
-    let spans = pack_views(cull, &mut packed, vps, limit);
+    let spans = pack_views(cull, &mut packed, views);
     let bound = cull.lists.append(device, layout, &packed);
     cull.lists.packed = packed;
     let base = bound.as_ref().map_or(0, |&(_, first)| first);

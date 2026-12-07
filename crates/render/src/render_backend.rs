@@ -4,6 +4,7 @@
 //! callers (and tests) can drive a full frame — camera, lights, uploads, one
 //! draw — without touching [`crate::renderer::Renderer3D`] directly. The
 //! factory [`create_render_backend`] returns the production implementation.
+use crate::detail_cull::DetailCulling;
 use crate::flags::AnisotropyLevel;
 use crate::mesh::Mesh;
 use crate::renderer::{FrameCulling, InstanceData};
@@ -57,6 +58,11 @@ pub struct RenderBackendConfig {
     /// read the setting from [`FRAME_CULLING_ENV`] with
     /// [`frame_culling_from_env`].
     pub frame_culling: FrameCulling,
+    /// Distance and screen-size culling of the camera view (#233), applied
+    /// through [`crate::renderer::Renderer3D::set_detail_culling`];
+    /// [`DetailCulling::OFF`] by default, since unlike frustum culling it
+    /// drops instances that would still show.
+    pub detail_culling: DetailCulling,
     /// Anisotropic level of the textured-forward material sampler.
     ///
     /// [`AnisotropyLevel::DEFAULT`] (16) is the project default. The value
@@ -136,6 +142,7 @@ impl Default for RenderBackendConfig {
             indirect_draw: false,
             clustered_lights: false,
             frame_culling: FrameCulling::default(),
+            detail_culling: DetailCulling::OFF,
             material_anisotropy: AnisotropyLevel::DEFAULT,
         }
     }
@@ -245,6 +252,7 @@ pub fn create_render_backend(
     renderer.set_indirect_draw(config.indirect_draw);
     renderer.set_clustered_lights(config.clustered_lights);
     renderer.set_frame_culling(config.frame_culling);
+    renderer.set_detail_culling(config.detail_culling);
     renderer.set_material_anisotropy(device, config.material_anisotropy);
     Box::new(renderer)
 }

@@ -10,6 +10,7 @@ use glam::Mat4;
 use super::lists::{ListedBatch, pack_lists};
 use super::shadow::{ListedShadowPipelines, ShadowCasterLists, ShadowViewSet};
 use super::{CullDisengaged, FrameCull, FrameCullStats, FrameCulling, ordered_vps};
+use crate::detail_cull::{DetailCulling, DetailView};
 use crate::mesh::Mesh;
 use crate::renderer::{PerObjectGpu, Renderer3D, read_lock};
 
@@ -62,6 +63,25 @@ impl Renderer3D {
     /// [`FrameCulling::Off`] with one stderr line.
     pub fn set_frame_culling(&self, mode: FrameCulling) {
         self.frame_cull_state().set_mode(mode);
+    }
+
+    /// Distance and screen-size culling of the camera view (#233), on top
+    /// of the frustum test: an instance whose bounding sphere lies beyond
+    /// [`DetailCulling::max_distance`] or projects smaller than
+    /// [`DetailCulling::min_screen_size`] leaves the g-buffer draw. Both
+    /// the CPU camera list and the opt-in GPU compaction
+    /// ([`Self::set_indirect_draw`]) apply it; the shadow views keep every
+    /// caster. [`DetailCulling::OFF`] (the default) changes no pixel. The
+    /// CPU list needs an active [`FrameCulling`] mode:
+    /// [`FrameCulling::Off`] draws every instance.
+    pub fn set_detail_culling(&self, detail: DetailCulling) {
+        self.frame_cull_state().set_detail(detail);
+    }
+
+    /// Distance and screen-size culling of the camera view (see
+    /// [`Self::set_detail_culling`]).
+    pub fn detail_culling(&self) -> DetailCulling {
+        self.frame_cull_state().detail()
     }
 
     /// Selected CPU culling mode (see [`Self::set_frame_culling`]).
@@ -172,8 +192,16 @@ impl Renderer3D {
         let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
         let layout = &self.gbuffer_indices_bind_group_layout;
         let views = [Some(view_proj)];
+        let detail = DetailView::of(cull.detail(), &view_proj);
         let list = Self::cull_engages(cull, device, (mesh, instance_count), true)
-            .then(|| pack_lists(cull, device, layout, (&views, instance_count)))
+            .then(|| {
+                pack_lists(
+                    cull,
+                    device,
+                    layout,
+                    (&views, instance_count, detail.as_ref()),
+                )
+            })
             .flatten()
             .and_then(|mut lists| lists.pop());
         list.inspect(|_| cull.note_camera(view_proj))
@@ -236,7 +264,7 @@ impl Renderer3D {
         let (vps, [layers_end, cascades_end, faces_end]) =
             ordered_vps(&cull.shadow.vps, views, atlas);
         let layout = &self.gbuffer_indices_bind_group_layout;
-        let mut layers = pack_lists(cull, device, layout, (&vps, limit))?;
+        let mut layers = pack_lists(cull, device, layout, (&vps, limit, None))?;
         let pipelines = cull
             .shadow
             .pipelines

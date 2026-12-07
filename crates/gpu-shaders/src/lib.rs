@@ -6,6 +6,8 @@
 //! per source record runs the sphere-vs-six-planes test, reserves a dense slot
 //! with the indirect-args atomic, and stores the source index (`u32`). The
 //! vertex stage resolves `per_objects[visible_indices[instance_index]]`.
+//! A sphere that passes the planes also meets the distance and screen-size
+//! test of the uniform's detail limits (#233), which a zero limit skips.
 //!
 //! The body touches no raw `ornis_gpu` import: `#[gpu_entry]` binds the
 //! `#[gpu(…)]` parameters to typed [`Storage`]/[`Uniform`] values that carry
@@ -46,15 +48,23 @@ const TAG_U32: u8 = ornis_gpu_shader::TYPE_TAG_U32;
 /// Field index of the `u32` instance count in [`CullParams`].
 pub const COUNT_FIELD: usize = 6;
 
-/// The packed `CullParams` uniform: six normalized frustum planes and the
-/// source instance count, laid out exactly like the host `CullParams`
-/// (`112` bytes, the count padded to the 16-byte uniform stride).
+/// Field index of the world-space eye (`vec4`, `w` unused) in [`CullParams`].
+pub const EYE_FIELD: usize = 7;
+
+/// Field index of the detail limits in [`CullParams`]: the draw distance in
+/// lane 0 and the size scale in lane 1, `0` switching a test off (#233).
+pub const DETAIL_FIELD: usize = 8;
+
+/// The packed `CullParams` uniform: six normalized frustum planes, the
+/// source instance count (padded to the 16-byte uniform stride), the eye,
+/// and the detail limits, laid out exactly like the host `CullParams`
+/// (`144` bytes).
 pub struct CullParams;
 
 impl GpuStruct for CullParams {
     const ID: u32 = 0;
     const FIELD_TAGS: &'static [u8] = &[
-        TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_U32,
+        TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_U32, TAG_VEC4, TAG_VEC4,
     ];
 }
 
@@ -88,6 +98,38 @@ macro_rules! plane_tests {
         plane_test!($params, 3, $cx, $cy, $cz, $radius);
         plane_test!($params, 4, $cx, $cy, $cz, $radius);
         plane_test!($params, 5, $cx, $cy, $cz, $radius);
+    }};
+}
+
+/// Distance and screen-size test (#233) of a sphere that passed the planes:
+/// returns from the entry when its surface lies beyond the draw distance
+/// (`d² > (max + r)²`) or when it projects smaller than the minimum screen
+/// size (`d² > (scale · r)²`). A zero limit switches its test off, and a
+/// negative or NaN radius skips both, like the plane tests. The host
+/// reference (`DetailView::keeps`) evaluates the same products in the same
+/// order.
+macro_rules! detail_tests {
+    ($params:expr, $cx:expr, $cy:expr, $cz:expr, $radius:expr) => {{
+        if $radius >= 0.0 {
+            let dx = $cx - $params.vec4_lane::<EYE_FIELD, 0>();
+            let dy = $cy - $params.vec4_lane::<EYE_FIELD, 1>();
+            let dz = $cz - $params.vec4_lane::<EYE_FIELD, 2>();
+            let squared = dx * dx + dy * dy + dz * dz;
+            let max_distance = $params.vec4_lane::<DETAIL_FIELD, 0>();
+            if max_distance > 0.0 {
+                let far = max_distance + $radius;
+                if squared > far * far {
+                    return;
+                }
+            }
+            let size_scale = $params.vec4_lane::<DETAIL_FIELD, 1>();
+            if size_scale > 0.0 {
+                let near = size_scale * $radius;
+                if squared > near * near {
+                    return;
+                }
+            }
+        }
     }};
 }
 
@@ -137,6 +179,7 @@ pub fn cs_main(
     let rxy = if rx > ry { rx } else { ry };
     let radius = if rxy > rz { rxy } else { rz };
     plane_tests!(params, m12, m13, m14, radius);
+    detail_tests!(params, m12, m13, m14, radius);
     let slot = args.atomic_add(ARGS_COUNT, 1);
     if slot >= dst_slots {
         return;
