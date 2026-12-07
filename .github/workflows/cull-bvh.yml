@@ -106,10 +106,13 @@ jobs:
           nproc | sed 's/^/cpus: /' | tee target/cull-bvh-wall.log
           cargo test --locked --release -p ornis-render --test cull_bvh_scenes -- \
             --ignored --nocapture --test-threads=1 2>&1 | tee -a target/cull-bvh-wall.log
+          # F2 series: 1 % teleported per frame, p99 against the rebuild spike.
+          cargo test --locked --release -p ornis-render --test cull_bvh_frames -- \
+            --ignored --nocapture --test-threads=1 2>&1 | tee -a target/cull-bvh-wall.log
           {
             echo '### Cull BVH wall-clock (ubuntu-latest, absolute values for reference)'
             echo '```text'
-            grep -oE '(cpus:|cull scenes|host frames).*' target/cull-bvh-wall.log
+            grep -oE '(cpus:|cull scenes|host frames|cull_bvh frames).*' target/cull-bvh-wall.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           # One notice per scene (and the host series) so the numbers are
@@ -125,6 +128,7 @@ jobs:
             notice "cull scenes $scene/" "wall-clock $scene"
           done
           notice 'host frames' 'wall-clock host frames'
+          notice 'cull_bvh frames' 'wall-clock F2 teleport frames'
 
       - name: Wall-clock gate (linear scan against the per-sphere scan, same run)
         if: always()
