@@ -2,14 +2,16 @@
 //! the change-feed upload, and the record write reached on their own by
 //! the culling bench and the frame-culling A/B (separate crate roots).
 
-use super::super::Renderer3D;
+use super::super::{Renderer3D, write_lock};
 use super::{Entity, InstanceData, InstanceFrame, MotionValidity, PerObjectGpu};
 
 impl Renderer3D {
     /// Test-only profiling hook: the record-building half of the upload
     /// (`stage_instance_records`) without the queue write, so the
-    /// culling bench times the conversion on its own. Production frames
-    /// go through `upload_instances_with_motion_flags`.
+    /// culling bench times the conversion on its own (plus one copy of the
+    /// records out of the cache). Production frames go through
+    /// `upload_instances_with_motion_flags`. Pair every call with
+    /// [`profile_write_records`](Self::profile_write_records).
     // qual:api — external consumer is the culling criterion bench (separate crate root), invisible to the in-crate call graph.
     #[doc(hidden)]
     pub fn profile_stage_records(
@@ -29,7 +31,8 @@ impl Renderer3D {
     /// [`upload_instances_with_changes`](Self::upload_instances_with_changes)
     /// without the queue write, so the culling bench times the changed-only
     /// conversion against the full one. Returns the records and the dirty
-    /// record indices.
+    /// record indices; pair every call with
+    /// [`profile_write_records`](Self::profile_write_records).
     // qual:allow(test_quality, untested) reason: "test-util profiling hook reached only by the criterion culling bench (a separate crate), never under libtest"
     #[doc(hidden)]
     pub fn profile_stage_records_changed(
@@ -50,8 +53,8 @@ impl Renderer3D {
 
     /// Test-only profiling hook: the production change-feed upload
     /// ([`upload_instances_with_changes`](Self::upload_instances_with_changes):
-    /// the changed-only record build, the full write, and the frame-cull
-    /// mirror sync), so the frame-culling A/B (#337 review F-02) drives the
+    /// the changed-only record build, the write of its dirty runs, and the
+    /// frame-cull mirror sync), so the frame-culling A/B (#337 review F-02) drives the
     /// upload the ECS hosts run.
     // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
     #[doc(hidden)]
@@ -66,12 +69,28 @@ impl Renderer3D {
         let _ = self.upload_instances_with_changes(device, queue, frame, changed);
     }
 
-    /// Test-only profiling hook: the full-frame instance write
+    /// Test-only reference switch: `true` makes every instance upload
+    /// write the whole frame again, as before the dirty runs (#337 review
+    /// F-03), so the frame A/B times both uploads in one run.
+    // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
+    #[doc(hidden)]
+    pub fn profile_force_full_upload(&self, full: bool) {
+        write_lock(&self.record_cache).force_full = full;
+    }
+
+    /// Test-only profiling hook: the instance write
     /// (`write_instance_records`) timed on its own by the culling bench
     /// — this is the `upload_per_objects` stage of the profile report.
+    /// `dirty` (the indices a changed staging returned) writes their runs
+    /// as production does; `None` writes the whole frame.
     // qual:api — external consumer is the culling criterion bench (separate crate root), invisible to the in-crate call graph.
     #[doc(hidden)]
-    pub fn profile_write_records(&self, queue: &wgpu::Queue, records: &[PerObjectGpu]) {
-        self.write_instance_records(queue, records);
+    pub fn profile_write_records(
+        &self,
+        queue: &wgpu::Queue,
+        records: &[PerObjectGpu],
+        dirty: Option<&[u32]>,
+    ) {
+        self.write_instance_records(queue, records, dirty);
     }
 }

@@ -171,7 +171,7 @@ jobs:
         with:
           shared-key: frame-ab-${{ matrix.os }}
 
-      - name: Frame A/B (Off / Linear / Bvh / Auto)
+      - name: Frame A/B (Off / Linear / Bvh / Auto, Off with the full upload)
         shell: bash
         run: |
           set -o pipefail

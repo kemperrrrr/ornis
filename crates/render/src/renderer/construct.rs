@@ -350,7 +350,11 @@ impl Renderer3D {
         let per_object_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("per-object buffer"),
             size: (std::mem::size_of::<PerObjectGpu>() * max_objects as usize) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // COPY_SRC: the dirty-run upload tests read the resident
+            // records back (growth keeps the usage).
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
 

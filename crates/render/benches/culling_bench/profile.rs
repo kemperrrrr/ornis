@@ -91,10 +91,12 @@ fn profile_frame(frame: &mut Frame) -> Stages {
 
     stages.build = build_records(frame, &moved, first_frame);
     if frame.path != BenchPath::Compact {
+        // The changed path writes its dirty runs, as production does.
+        let dirty = (frame.path == BenchPath::Changed).then_some(frame.dirty.as_slice());
         let clock = Instant::now();
         frame
             .renderer
-            .profile_write_records(frame.setup.queue, &frame.records);
+            .profile_write_records(frame.setup.queue, &frame.records, dirty);
         stages.upload = clock.elapsed();
         stages.upload_measured = true;
     }

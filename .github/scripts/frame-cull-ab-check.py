@@ -12,7 +12,10 @@ a shared runner are reference only):
 - `auto` CPU p50 at most RATIO_AUTO x `linear` CPU p50 (Auto is the linear
   scan; a mode flip to the BVH or a slower Auto path fails this);
 - `linear` frame p50 (cpu + gbuffer + shadows wall clock) at most
-  RATIO_FRAME x `off`: culling must pay for itself on the frame.
+  RATIO_FRAME x `off`: culling must pay for itself on the frame;
+- `off` CPU p50 at most RATIO_UPLOAD x `off_full` CPU p50 (#337 review
+  F-03): the dirty-run instance upload is never slower than the
+  whole-frame write it replaced, beyond the noise of paired blocks.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -22,6 +25,7 @@ import sys
 
 RATIO_AUTO = 1.25
 RATIO_FRAME = 1.0
+RATIO_UPLOAD = 1.15
 
 NUM = r"([0-9.]+)"
 PAIR = rf"{NUM} {NUM}"
@@ -83,6 +87,14 @@ def main():
             failures.append(
                 f"{scene}: auto cpu p50 {auto[0][0]:.3f} ms > {RATIO_AUTO} x linear "
                 f"{linear[0][0]:.3f} ms"
+            )
+        full = get("off_full")
+        if full is None:
+            failures.append(f"{scene}: off_full missing")
+        elif off[0][0] > RATIO_UPLOAD * full[0][0]:
+            failures.append(
+                f"{scene}: off cpu p50 {off[0][0]:.3f} ms > {RATIO_UPLOAD} x off_full "
+                f"{full[0][0]:.3f} ms"
             )
         frame = lambda row: row[0][0] + row[0][2] + row[0][4]
         if frame(linear) > RATIO_FRAME * frame(off):
