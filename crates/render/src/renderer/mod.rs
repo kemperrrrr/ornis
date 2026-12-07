@@ -772,10 +772,8 @@ impl Renderer3D {
     /// Reallocate all size-dependent textures and re-record dependent
     /// pipelines after the output extent changed. Extents are clamped to >= 1.
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
-        self.width = width;
-        self.height = height;
+        let (width, height) = (width.max(1), height.max(1));
+        (self.width, self.height) = (width, height);
 
         self.pbr_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("pbr render target"),
