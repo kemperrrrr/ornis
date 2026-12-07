@@ -384,24 +384,8 @@ fn extract_with_changes(
     (upload, changes, stats)
 }
 
-fn note_textured_fallback(stats: &mut ExtractionStats, entity: Entity, reason: &'static str) {
+fn note_textured_fallback(stats: &mut ExtractionStats) {
     stats.textured_fallbacks = stats.textured_fallbacks.saturating_add(1);
-    log_textured_fallback_once(entity, reason);
-}
-
-fn log_textured_fallback_once(entity: Entity, reason: &'static str) {
-    use std::sync::Mutex;
-    static SEEN: Mutex<Vec<(u32, u32, &'static str)>> = Mutex::new(Vec::new());
-    let key = (entity.id(), entity.generation(), reason);
-    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if seen.contains(&key) {
-        return;
-    }
-    seen.push(key);
-    eprintln!(
-        "ornis: entity {} textured view fallback ({reason}); drawing the source mesh",
-        entity.id()
-    );
 }
 
 /// Drains one pose lane's log into `merged`, keeping the entity handles
@@ -631,22 +615,14 @@ fn extract_with_stats(store: &SmartStore, textured: bool) -> (FrameUpload, Extra
                                                 mesh_views: None,
                                             });
                                     }
-                                    None => note_textured_fallback(
-                                        &mut stats,
-                                        entity,
-                                        "morph targets do not match the tangent view",
-                                    ),
+                                    None => note_textured_fallback(&mut stats),
                                 }
                             }
-                            None => note_textured_fallback(
-                                &mut stats,
-                                entity,
-                                "tangent view is stale or inconsistent",
-                            ),
+                            None => note_textured_fallback(&mut stats),
                         }
                     }
                     ornis_assets::mesh_views::TexturedView::Failed(_) => {
-                        note_textured_fallback(&mut stats, entity, "tangent bake failed");
+                        note_textured_fallback(&mut stats);
                     }
                 }
             }
