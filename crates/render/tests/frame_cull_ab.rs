@@ -1,5 +1,5 @@
-//! #337 review F-02: frame A/B of the CPU frame-culling modes through the
-//! renderer itself, on the scenes the review asked for.
+//! #337: frame A/B of the CPU frame-culling modes and of the dirty-run
+//! instance upload, through the renderer itself.
 //!
 //! - `vertex`: 1M static unit spheres (24×16 segments) on a grid, the
 //!   camera sees well under 5 % of them, one shadowed directional light.
@@ -7,19 +7,24 @@
 //! - `cpu`: 100k low-poly spheres, 1 % of them move every frame through
 //!   the ECS change feed, shadowed directional, spot, and point lights
 //!   (nine culled views per frame: camera, two layers, six cube faces).
+//! - `cluster`: the `cpu` grid with only the directional light, 1 % of
+//!   it moving in ten contiguous blocks: the sparse write runs.
 //!
 //! Every frame runs the production upload (`upload_instances_with_changes`
 //! through the `profile_upload_changed` hook: changed-only record build,
-//! full write, frame-cull mirror sync), the camera upload, and the
-//! g-buffer and shadow encodes. `cpu` times exactly that CPU part. The two
+//! the write of its dirty runs, frame-cull mirror sync), the camera upload, and the
+//! g-buffer and shadow encodes. `cpu` times exactly that CPU part, and
+//! `upload` the instance upload inside it. The two
 //! encoders are then submitted one at a time: `gbuffer` / `shadows` run
 //! from submit to device idle (wall clock, every platform), and with
 //! `wgpu::Features::TIMESTAMP_QUERY` `gbuffer_gpu` / `shadows_gpu` are the
 //! GPU timestamps between a one-thread compute bracket before and after
 //! the renderer's passes in the same encoder. Lighting and composite do
-//! not depend on culling and stay out. The modes run in interleaved blocks
-//! (`ROUNDS` × `Off`, `Linear`, `Auto`, `Bvh`; `Auto` before `Linear` in
-//! odd rounds) on one renderer, and the
+//! not depend on culling and stay out. The arms run in interleaved blocks
+//! on one renderer (`ROUNDS` × [`ARMS`], see [`round_order`]): the four
+//! culling modes, plus `off_full` — `Off` with the instance upload forced
+//! back to a whole-frame write, the in-run reference of the dirty-run
+//! upload. The
 //! first `WARM_FRAMES` of each block (the dense re-mirror after the mode
 //! switch, the BVH bulk build) are left out. On the `cpu` scene one extra
 //! `bvh_audit` block runs the BVH past its first periodic audit round, so
@@ -27,7 +32,9 @@
 //!
 //! Output: one `frame ab` line per scene and mode (milliseconds), which
 //! `.github/scripts/frame-cull-ab-check.py` turns into the run summary and
-//! the in-run ratio gate (`Auto` against `Linear` CPU time). On a CPU
+//! the in-run ratio gates (`Auto` against `Linear` CPU time, `off`
+//! against `off_full` upload and frame time, `linear` frame against
+//! `off`). On a CPU
 //! adapter (lavapipe) the GPU columns measure the software rasterizer.
 //!
 //! ```text
@@ -35,7 +42,8 @@
 //!     -- --include-ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`) runs one scene only.
+//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, a comma list)
+//! runs those scenes only.
 
 #![cfg(feature = "test-util")]
 
@@ -54,7 +62,9 @@ use ornis_render::{
     FrameCullStats, FrameCulling, InstanceData, Mesh, OpenPBRMaterial, Renderer3D, create_sphere,
 };
 use report::{Sample, Series, report};
-use scene::{EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, surface_config};
+use scene::{
+    EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, movers, surface_config,
+};
 use stamps::{Stamps, timed_passes};
 
 /// Mode blocks per scene, each mode once per round.
@@ -66,18 +76,48 @@ const WARM_FRAMES: usize = 2;
 /// Frames of the `bvh_audit` block: past the first audit round (upload
 /// 240 checks the mirror, the following uploads one volume each).
 const AUDIT_FRAMES: usize = 270;
-/// Every `MOVER_STRIDE`-th instance moves per frame (1 %).
-const MOVER_STRIDE: usize = 100;
-/// The interleaved modes, in block order of the even rounds; the odd
-/// rounds swap `Linear` and `Auto`, so the gated pair runs back to back
-/// and neither always runs first.
-const MODES: [FrameCulling; 4] = [
-    FrameCulling::Off,
-    FrameCulling::Linear,
-    FrameCulling::Auto,
-    FrameCulling::Bvh,
+/// One interleaved block kind: a culling mode, and whether the instance
+/// upload writes the whole frame as before the dirty runs (`off_full`,
+/// the in-run reference of the upload).
+#[derive(Clone, Copy)]
+struct Arm {
+    name: &'static str,
+    mode: FrameCulling,
+    full_upload: bool,
+}
+
+const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
+    Arm {
+        name,
+        mode,
+        full_upload,
+    }
+}
+
+/// The `bvh` arm; the `bvh_audit` block runs it past the first audit.
+const BVH: Arm = arm("bvh", FrameCulling::Bvh, false);
+/// The interleaved arms, in report order. Each gated pair (`off` /
+/// `off_full`, `linear` / `auto`) sits side by side, so it runs back to
+/// back in every round ([`round_order`]).
+const ARMS: [Arm; 5] = [
+    arm("off", FrameCulling::Off, false),
+    arm("off_full", FrameCulling::Off, true),
+    arm("linear", FrameCulling::Linear, false),
+    arm("auto", FrameCulling::Auto, false),
+    BVH,
 ];
-/// Scene filter variable (`cpu`, `vertex`; unset runs both).
+
+/// Block order of `round`: [`ARMS`] forwards on even rounds, backwards
+/// on odd ones — every arm once, the gated pairs back to back, and
+/// neither side of a pair always first.
+fn round_order(round: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..ARMS.len()).collect();
+    if !round.is_multiple_of(2) {
+        order.reverse();
+    }
+    order
+}
+/// Scene filter variable (`vertex`, `cpu`, `cluster`; unset runs all).
 const SCENES_ENV: &str = "ORNIS_FRAME_AB_SCENES";
 /// GPU objects and scene state of one A/B run.
 struct Bench {
@@ -130,24 +170,22 @@ impl Bench {
         }
     }
 
-    /// Moves this frame's 1 % (a rotating stride, drifting in place) and
-    /// returns the change feed of the frame.
+    /// Moves this frame's 1 % ([`movers`] of the scene's motion,
+    /// drifting in place) and returns the change feed of the frame.
     fn motion(&mut self) -> ComponentChanges {
         let first = self.step == 0;
-        let offset = self.step % MOVER_STRIDE;
         let drift = if self.step.is_multiple_of(2) {
             0.25
         } else {
             -0.25
         };
+        let moved = movers(self.spec.motion, self.step, self.instances.len());
         self.step += 1;
-        let mut ids = Vec::new();
-        if self.spec.moving {
-            for index in (offset..self.instances.len()).step_by(MOVER_STRIDE) {
-                let model = &mut self.instances[index].model_matrix;
-                *model = Mat4::from_translation(Vec3::new(drift, 0.0, 0.0)) * *model;
-                ids.push(self.entities[index]);
-            }
+        let mut ids = Vec::with_capacity(moved.len());
+        for index in moved {
+            let model = &mut self.instances[index].model_matrix;
+            *model = Mat4::from_translation(Vec3::new(drift, 0.0, 0.0)) * *model;
+            ids.push(self.entities[index]);
         }
         ComponentChanges {
             ids,
@@ -164,7 +202,9 @@ impl Bench {
         let stamps = self.stamps.as_ref();
         let clock = Instant::now();
         let frame = (self.instances.as_slice(), self.entities.as_slice());
+        let upload_clock = Instant::now();
         renderer.profile_upload_changed(device, queue, frame, &changes);
+        let upload = upload_clock.elapsed();
         renderer.set_camera(queue, &self.view_proj.to_cols_array_2d(), EYE);
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();
@@ -183,6 +223,7 @@ impl Bench {
         let shadows = submit_and_wait(device, queue, shadows);
         Sample {
             cpu,
+            upload,
             gbuffer,
             shadows,
             gpu: stamps.and_then(|stamps| stamps.read(device, queue)),
@@ -197,9 +238,10 @@ impl Bench {
         format!("TIMESTAMP_QUERY {adapter}, period {period} ns")
     }
 
-    /// A block of `frames` frames under `mode`, the warm-up left out.
-    fn block(&mut self, mode: FrameCulling, frames: usize, series: &mut Series) {
-        self.renderer.set_frame_culling(mode);
+    /// A block of `frames` frames under `arm`, the warm-up left out.
+    fn block(&mut self, arm: Arm, frames: usize, series: &mut Series) {
+        self.renderer.set_frame_culling(arm.mode);
+        self.renderer.profile_force_full_upload(arm.full_upload);
         for index in 0..frames {
             let sample = self.frame();
             if index >= WARM_FRAMES {
@@ -239,16 +281,12 @@ fn assert_engaged(spec: SceneSpec, mode: FrameCulling, stats: FrameCullStats) {
 /// Runs every mode of `spec` and prints one line per mode.
 fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     let mut bench = Bench::new(device, queue, spec);
-    let mut series: [Series; 4] = Default::default();
+    let mut series: [Series; ARMS.len()] = std::array::from_fn(|_| Series::default());
     for round in 0..ROUNDS {
-        let mut order = [0, 1, 2, 3];
-        if round % 2 == 1 {
-            order.swap(1, 2);
-        }
-        for index in order {
-            let mode = MODES[index];
-            bench.block(mode, BLOCK_FRAMES, &mut series[index]);
-            assert_engaged(spec, mode, series[index].stats);
+        for index in round_order(round) {
+            let arm = ARMS[index];
+            bench.block(arm, BLOCK_FRAMES, &mut series[index]);
+            assert_engaged(spec, arm.mode, series[index].stats);
         }
     }
     println!(
@@ -256,13 +294,12 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
         spec.label,
         bench.timestamp_note()
     );
-    for (mode, series) in MODES.iter().zip(&series) {
-        let name = format!("{mode:?}").to_ascii_lowercase();
-        println!("{}", report(spec.label, &name, series));
+    for (arm, series) in ARMS.iter().zip(&series) {
+        println!("{}", report(spec.label, arm.name, series));
     }
-    if spec.moving {
+    if spec.audit {
         let mut audit = Series::default();
-        bench.block(FrameCulling::Bvh, AUDIT_FRAMES, &mut audit);
+        bench.block(BVH, AUDIT_FRAMES, &mut audit);
         assert_engaged(spec, FrameCulling::Bvh, audit.stats);
         println!("{}", report(spec.label, "bvh_audit", &audit));
     }

@@ -508,7 +508,7 @@ impl System for RenderSubmit {
         instance_entities.extend(staged.iter().map(|entry| entry.entity));
         // Convert once: the merged records feed the direct upload, and the
         // sphere prefix (customs never indirect) stages the shared batch.
-        let staged_records = fs.renderer.upload_instances_with_changes(
+        let mut dirty = fs.renderer.upload_instances_with_changes(
             &device.0,
             &queue.0,
             InstanceFrame::new(&instances, &motion_valid, &instance_entities),
@@ -518,9 +518,7 @@ impl System for RenderSubmit {
             // The shared batch is the sphere prefix; custom meshes follow
             // it and never indirect, so their dirty indices are dropped.
             let record_count = extracted.instances.len();
-            let mut converted = staged_records.records;
-            converted.truncate(record_count);
-            let mut dirty = staged_records.dirty;
+            let converted = fs.renderer.staged_record_prefix(record_count);
             dirty.truncate(dirty.partition_point(|&index| (index as usize) < record_count));
             fs.renderer
                 .stage_batch_inputs_changed(view_proj, converted, &dirty);

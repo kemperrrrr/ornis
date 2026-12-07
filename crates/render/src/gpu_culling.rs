@@ -276,11 +276,18 @@ const CLOSE_GAP_RECORDS: u32 = 256;
 /// wrong: a clean record's staged value equals what the source buffer
 /// already holds.
 pub(crate) fn merge_close_ranges(ranges: &[DirtyRange]) -> Vec<DirtyRange> {
+    merge_ranges_within(ranges, CLOSE_GAP_RECORDS)
+}
+
+/// [`merge_close_ranges`] with the clean-gap bound `max_gap` (records) as
+/// a parameter: the per-object upload derives its own from the cost of
+/// one `queue.write_buffer` call.
+pub(crate) fn merge_ranges_within(ranges: &[DirtyRange], max_gap: u32) -> Vec<DirtyRange> {
     let mut merged: Vec<DirtyRange> = Vec::with_capacity(ranges.len());
     for &range in ranges {
         if let Some(last) = merged.last_mut() {
             let gap = range.start.saturating_sub(last.start + last.count);
-            if gap <= CLOSE_GAP_RECORDS {
+            if gap <= max_gap {
                 last.count = range.start + range.count - last.start;
                 continue;
             }

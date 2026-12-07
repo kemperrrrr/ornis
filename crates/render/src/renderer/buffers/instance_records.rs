@@ -1,12 +1,16 @@
 //! Per-object record conversion phases of one frame: the build half
 //! (capacity growth, per-entity previous-transform refresh, record
-//! conversion) and the write half (one full-frame `queue.write_buffer`).
+//! conversion) and the write half (the dirty runs of the frame, see the
+//! `upload_runs` submodule). The test-util staging hooks and write state
+//! live in the `test_hooks` submodule.
 //!
-//! Split out of `upload_instances_with_motion_flags` only so the culling
-//! profile bench can time the conversion and `upload_per_objects`
-//! apart — the production entry point in the parent module composes
-//! exactly these two methods, so the frame still runs one conversion and
-//! one upload.
+//! The records live in the [`RecordCache`] only: a build patches or
+//! refills the cached records in place, the write reads them from there,
+//! and the frame-cull mirror syncs from the same slice, all under one
+//! cache lock ([`Renderer3D::upload_records`]). No frame copies the record
+//! list. The test-util staging hooks reach the two halves apart so the
+//! culling profile bench can time the conversion and `upload_per_objects`
+//! on their own.
 //!
 //! Incremental build: the record cache of the previous frame lets a frame
 //! with an ECS change feed ([`ComponentChanges`]) rebuild only the records
@@ -25,20 +29,12 @@ use super::MotionValidity;
 use super::PerObjectGpu;
 use super::previous_instance_state;
 use super::staging_capacity_for_instances;
+use crate::gpu_culling::DirtyRange;
+use upload_runs::upload_ranges;
 
-/// One staged frame's records plus the ascending record indices whose
-/// content differs from the previously staged frame.
-///
-/// A full rebuild reports every index; an incremental one reports only
-/// the rebuilt records (the changed entities and the movers that settled
-/// last frame). The GPU culler turns the indices into dirty runs, so an
-/// untouched static frame uploads nothing.
-pub(crate) struct StagedRecords {
-    /// This frame's per-object records, in dense instance order.
-    pub(crate) records: Vec<PerObjectGpu>,
-    /// Ascending, deduplicated record indices that changed this frame.
-    pub(crate) dirty: Vec<u32>,
-}
+#[cfg(any(test, feature = "test-util"))]
+mod test_hooks;
+mod upload_runs;
 
 /// The per-frame inputs of a record build: the instances, their motion
 /// validity and their ECS identities — three parallel slices that always
@@ -74,6 +70,14 @@ impl<'a> InstanceFrame<'a> {
 /// built for: the records themselves, the entity → record index map the
 /// change feed resolves through, and the indices that moved last frame
 /// (their `previous_model` must settle to their own model this frame).
+///
+/// Invariant: the per-object buffer holds exactly [`Self::records`] once
+/// a build's dirty records are written, so the next build only has to
+/// upload what it rebuilds. [`Renderer3D::upload_records`] keeps it by
+/// writing under the same lock. The test-util staging hooks (the
+/// `test_hooks` submodule) build without writing; they record what they
+/// left unwritten, and the next write — the paired hook write or a
+/// production upload — covers it.
 #[derive(Default)]
 pub(crate) struct RecordCache {
     /// Entity identities the cached records were built from, in record
@@ -91,70 +95,95 @@ pub(crate) struct RecordCache {
     /// (first appearance — their motion flag is still `Invalid`). Both
     /// settle exactly one frame later, against the then-known history.
     pending: Vec<u32>,
+    /// The motion validity each record was built with (the frame's
+    /// `motion_valid`, clipped to the record count; empty when the frame
+    /// passes none). A patch also rebuilds the records whose validity
+    /// changed without a pose change — a CPU-deformed custom mesh, a
+    /// skinned palette that lost or regained its history — so no stale
+    /// motion flag survives in the cache, and with it on the GPU.
+    motion_valid: Vec<MotionValidity>,
+    /// The test-util write state: the whole-frame reference switch and
+    /// the staging hooks' write debt. Absent from production builds.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) test_writes: test_hooks::TestWrites,
 }
 
 impl Renderer3D {
-    /// Convert one frame into per-object records — the CPU half of
-    /// `upload_instances_with_motion_flags`: buffer growth, the
-    /// per-entity previous-transform refresh and the record conversion
-    /// itself, no queue write. Returns exactly the records the paired
-    /// write uploads (clamped to the grown capacity).
+    /// One frame's instance upload: build the records into the cache
+    /// (patching only what `changed` names when the cache can be trusted,
+    /// see [`Self::stage_records`]), write their dirty runs into the
+    /// per-object buffer, and sync the frame-cull mirror from the same
+    /// records — all under one cache lock, so the buffer never falls
+    /// behind the cache. `changed: None` (no change feed) rebuilds and
+    /// re-mirrors the whole frame. Returns the ascending dirty indices.
     ///
-    /// Without a change feed this is a full conversion; the cache is
-    /// still refreshed, so a later
-    /// [`stage_instance_records_changed`](Self::stage_instance_records_changed)
-    /// frame can build incrementally.
-    pub(super) fn stage_instance_records(
+    /// The cache write lock spans the whole upload: buffer growth and
+    /// rebind, the queue writes, and the frame-cull sync (on a 1M scene
+    /// that can be a BVH build or an O(N) audit). Nothing else takes the
+    /// lock today (`staged_record_prefix` and the test hooks run on the
+    /// same thread, after the upload); a reader added later waits for the
+    /// sync, by design — releasing it early would let the mirror sync
+    /// from records another build already replaced.
+    pub(super) fn upload_records(
         &self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         frame: InstanceFrame<'_>,
-    ) -> Vec<PerObjectGpu> {
-        self.stage_instance_records_with(device, frame, None)
-            .records
+        changed: Option<&ComponentChanges>,
+    ) -> Vec<u32> {
+        let mut cache = write_lock(&self.record_cache);
+        let dirty = self.stage_records(&mut cache, device, frame, changed);
+        // A production upload writes exactly the dirty runs; a test-util
+        // build may owe the whole frame (reference switch, hook debt).
+        #[cfg(any(test, feature = "test-util"))]
+        let full = cache.test_writes.take_full();
+        #[cfg(not(any(test, feature = "test-util")))]
+        let full = false;
+        let ranges = upload_ranges(cache.records.len(), Some(&dirty), full);
+        self.write_record_ranges(queue, &cache.records, &ranges);
+        self.sync_frame_cull(queue, &cache.records, changed.map(|_| dirty.as_slice()));
+        dirty
     }
 
-    /// [`stage_instance_records`](Self::stage_instance_records) driven by
-    /// an ECS change feed: when the entity list is unchanged and the
-    /// change set is not exhaustive, only the records of changed entities
-    /// (plus the ones that settled last frame) are rebuilt and reported
-    /// dirty. Returns the full record list either way — the GPU culler
-    /// needs every record, only the dirty subset is uploaded.
-    pub(super) fn stage_instance_records_changed(
-        &self,
-        device: &wgpu::Device,
-        frame: InstanceFrame<'_>,
-        changed: &ComponentChanges,
-    ) -> StagedRecords {
-        self.stage_instance_records_with(device, frame, Some(changed))
+    /// The first `count` records of the last build (the indirect batch
+    /// stages the shared sphere prefix from them).
+    pub(crate) fn staged_record_prefix(&self, count: usize) -> Vec<PerObjectGpu> {
+        let cache = read_lock(&self.record_cache);
+        cache.records[..count.min(cache.records.len())].to_vec()
     }
 
-    /// The single record build both entry points share: cache hit means
-    /// patch the changed records only, anything else means convert all.
+    /// The single record build every entry point shares: buffer growth,
+    /// then a patch of the changed records when the cache can be trusted
+    /// (same entity list, a non-exhaustive feed naming less than half the
+    /// frame, no buffer reallocation), a full rebuild otherwise. Returns
+    /// the ascending indices of the records that changed.
     // qual:allow(iosp) reason: "Keep instance identities, previous transforms, and GPU staging aligned in one frame transition"
-    fn stage_instance_records_with(
+    fn stage_records(
         &self,
+        cache: &mut RecordCache,
         device: &wgpu::Device,
         frame: InstanceFrame<'_>,
         changed: Option<&ComponentChanges>,
-    ) -> StagedRecords {
-        self.ensure_instance_capacity(device, frame.instances.len());
+    ) -> Vec<u32> {
+        let grew = self.ensure_instance_capacity(device, frame.instances.len());
         let count = frame
             .instances
             .len()
             .min(self.max_objects.load(std::sync::atomic::Ordering::Relaxed) as usize);
         let identity_complete = frame.entities.len() >= count;
-        let mut cache = write_lock(&self.record_cache);
-        let reusable = identity_complete
+        let reusable = !grew
+            && identity_complete
             && cache.records.len() == count
             && cache.entities.len() == count
+            && cache.motion_valid.len() == frame.motion_valid.len().min(count)
             && cache.entities == frame.entities[..count];
         match changed {
             Some(changed)
                 if reusable && !changed.exhaustive && !names_most_of_the_frame(changed, count) =>
             {
-                self.patch_instance_records(&mut cache, frame, changed)
+                self.patch_instance_records(cache, frame, changed)
             }
-            _ => self.rebuild_instance_records(&mut cache, count, frame, identity_complete),
+            _ => self.rebuild_instance_records(cache, count, frame, identity_complete),
         }
     }
 
@@ -167,7 +196,7 @@ impl Renderer3D {
         count: usize,
         frame: InstanceFrame<'_>,
         identity_complete: bool,
-    ) -> StagedRecords {
+    ) -> Vec<u32> {
         let InstanceFrame {
             instances,
             motion_valid,
@@ -176,8 +205,9 @@ impl Renderer3D {
         let previous_by_entity = read_lock(&self.previous_instance_models);
         let mut next_by_entity = HashMap::with_capacity(count);
         let mut without_history: Vec<u32> = Vec::new();
-        let mut records: Vec<PerObjectGpu> =
-            Vec::with_capacity(staging_capacity_for_instances(count));
+        let mut records = std::mem::take(&mut cache.records);
+        records.clear();
+        records.reserve(staging_capacity_for_instances(count));
         for (index, inst) in instances.iter().take(count).enumerate() {
             let entity = entities.get(index).copied();
             let has_history = identity_complete
@@ -219,21 +249,24 @@ impl Renderer3D {
                     .map(|(index, entity)| (*entity, index as u32)),
             );
         }
-        let dirty = (0..count as u32).collect();
         cache.pending = without_history;
-        cache.records.clone_from(&records);
-        StagedRecords { records, dirty }
+        cache.records = records;
+        cache.motion_valid.clear();
+        cache
+            .motion_valid
+            .extend_from_slice(&motion_valid[..motion_valid.len().min(count)]);
+        (0..count as u32).collect()
     }
 
-    /// Incremental rebuild: patch the records of the entities the change
-    /// feed names and the ones that settled last frame, returning the
-    /// cached records with those patches applied.
+    /// Incremental rebuild: patch the cached records of the entities the
+    /// change feed names and the ones that settled last frame, in place,
+    /// and return their indices.
     fn patch_instance_records(
         &self,
         cache: &mut RecordCache,
         frame: InstanceFrame<'_>,
         changed: &ComponentChanges,
-    ) -> StagedRecords {
+    ) -> Vec<u32> {
         let InstanceFrame {
             instances,
             motion_valid,
@@ -250,13 +283,15 @@ impl Renderer3D {
         let mut dirty: Vec<u32> = Vec::with_capacity(changed_indices.len() + cache.pending.len());
         dirty.extend_from_slice(&changed_indices);
         dirty.extend_from_slice(&cache.pending);
+        let motion_valid = &motion_valid[..cache.motion_valid.len()];
+        if cache.motion_valid != motion_valid {
+            dirty.extend(validity_changes(&cache.motion_valid, motion_valid));
+            cache.motion_valid.copy_from_slice(motion_valid);
+        }
         dirty.sort_unstable();
         dirty.dedup();
         if dirty.is_empty() {
-            return StagedRecords {
-                records: cache.records.clone(),
-                dirty,
-            };
+            return dirty;
         }
         let previous_by_entity = read_lock(&self.previous_instance_models);
         let mut next_by_entity = HashMap::with_capacity(dirty.len());
@@ -284,22 +319,33 @@ impl Renderer3D {
             }
         }
         cache.pending = changed_indices;
-        StagedRecords {
-            records: cache.records.clone(),
-            dirty,
-        }
+        dirty
     }
 
-    /// Push staged records into the per-object buffer — the GPU half of
-    /// the upload: one full-frame `queue.write_buffer`, submitted by the
-    /// frame like every other staged write. This is the
-    /// `upload_per_objects` stage of the profile report.
-    pub(super) fn write_instance_records(&self, queue: &wgpu::Queue, records: &[PerObjectGpu]) {
-        queue.write_buffer(
-            &read_lock(&self.per_object_buffer),
-            0,
-            bytemuck::cast_slice(records),
-        );
+    /// Writes `ranges` of `records` into the per-object buffer, one
+    /// `queue.write_buffer` per range (the `upload_per_objects` stage of
+    /// the profile report).
+    fn write_record_ranges(
+        &self,
+        queue: &wgpu::Queue,
+        records: &[PerObjectGpu],
+        ranges: &[DirtyRange],
+    ) {
+        let buffer = read_lock(&self.per_object_buffer);
+        let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
+        for range in ranges {
+            let (start, end) = (range.start as usize, (range.start + range.count) as usize);
+            debug_assert!(
+                end <= records.len(),
+                "write run {start}..{end} past the {} cached records",
+                records.len()
+            );
+            queue.write_buffer(
+                &buffer,
+                start as u64 * record_bytes,
+                bytemuck::cast_slice(&records[start..end]),
+            );
+        }
     }
 }
 
@@ -309,6 +355,20 @@ impl Renderer3D {
 /// feed is a sort of a million `u32`s, a rebuild is one linear pass).
 fn names_most_of_the_frame(changed: &ComponentChanges, count: usize) -> bool {
     changed.ids.len().saturating_mul(2) >= count
+}
+
+/// The record indices whose requested motion validity (`frame`) differs
+/// from the one their record was built with (`cached`); both slices
+/// cover the same records. A frame-long byte compare finds no difference
+/// on almost every frame, so the scan runs only when one exists.
+fn validity_changes(cached: &[MotionValidity], frame: &[MotionValidity]) -> Vec<u32> {
+    cached
+        .iter()
+        .zip(frame)
+        .enumerate()
+        .filter(|(_, (cached, requested))| cached != requested)
+        .map(|(index, _)| index as u32)
+        .collect()
 }
 
 /// One record for `inst` with its already-resolved temporal history.
@@ -324,10 +384,14 @@ fn record_for(inst: &InstanceData, previous: glam::Mat4, validity: MotionValidit
 }
 
 #[cfg(test)]
+mod upload_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::MaterialIdx;
     use super::super::test_util;
-    use super::{InstanceData, InstanceFrame, MotionValidity, PerObjectGpu, StagedRecords};
+    use super::test_hooks::StagedRecords;
+    use super::{InstanceData, InstanceFrame, MotionValidity, PerObjectGpu};
     use glam::{Mat4, Vec3};
     use ornis_core::{ComponentChanges, Entity};
 

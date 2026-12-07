@@ -67,11 +67,18 @@ pub(super) fn fill_culling(frame: &mut Frame) -> (Duration, usize) {
         }
         BenchPath::Changed => profile::runs_from_indices(&frame.dirty),
     };
-    let staged = frame.staged_records().len();
+    // The records this path stages into the culler: the changed path
+    // writes them straight from the incremental build, the other two from
+    // the staging copy the diff produced.
+    let records = match frame.path {
+        BenchPath::Changed => &frame.records,
+        BenchPath::Compact | BenchPath::Records => &frame.next,
+    };
+    let staged = records.len();
     frame
         .setup
         .culler
-        .profile_write_dirty(frame.setup.queue, frame.staged_records(), &ranges);
+        .profile_write_dirty(frame.setup.queue, records, &ranges);
     let elapsed = clock.elapsed();
     if frame.path != BenchPath::Changed {
         std::mem::swap(&mut frame.prev, &mut frame.next);

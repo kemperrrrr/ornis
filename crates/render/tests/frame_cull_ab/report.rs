@@ -12,6 +12,8 @@ const PERCENTILE: usize = 99;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Sample {
     pub(super) cpu: Duration,
+    /// The instance upload inside `cpu`.
+    pub(super) upload: Duration,
     pub(super) gbuffer: Duration,
     pub(super) shadows: Duration,
     /// GPU timestamps of the g-buffer and shadow passes, when measured.
@@ -57,9 +59,10 @@ pub(super) fn report(scene: &str, mode: &str, series: &Series) -> String {
     let samples = &series.samples;
     let stats = series.stats;
     format!(
-        "frame ab {scene} {mode}: cpu {} gbuffer {} shadows {} {} samples {} views {} listed {} \
-         culled {} slots {} disengaged {:?}",
+        "frame ab {scene} {mode}: cpu {} upload {} gbuffer {} shadows {} {} samples {} views {} \
+         listed {} culled {} slots {} disengaged {:?}",
         column(samples.iter().map(|s| s.cpu)),
+        column(samples.iter().map(|s| s.upload)),
         column(samples.iter().map(|s| s.gbuffer)),
         column(samples.iter().map(|s| s.shadows)),
         gpu_columns(samples),

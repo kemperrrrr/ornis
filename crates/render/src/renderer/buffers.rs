@@ -6,7 +6,7 @@ use ornis_core::Entity;
 mod instance_records;
 #[cfg(feature = "test-util")]
 mod profile_hooks;
-pub(crate) use instance_records::{InstanceFrame, RecordCache, StagedRecords};
+pub(crate) use instance_records::{InstanceFrame, RecordCache};
 /// GPU per-instance record mirroring CPU [`InstanceData`] with padding to 16 bytes.
 ///
 /// The WGSL `PerObject` declaration is generated from this layout
@@ -197,12 +197,14 @@ impl Renderer3D {
         capacity.store(grown, std::sync::atomic::Ordering::Relaxed);
         // Destroying the buffer under a live bind group would fault the
         // next submit; wgpu defers actual destruction until the GPU is
-        // done, so replace-then-rebind inside the same frame is safe.
+        // done, so replace-then-rebind inside the same frame is safe. The
+        // grown buffer keeps the usage of the one it replaces.
+        let usage = old.usage();
         old.destroy();
         Some(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: (element_bytes * grown as usize) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage,
             mapped_at_creation: false,
         }))
     }
@@ -295,7 +297,9 @@ impl Renderer3D {
     /// Ensure the per-object buffer fits `needed` instances, growing and
     /// rebinding when it does not. The lighting frame bind group is built
     /// per frame from the live buffer, so it needs no rebuild here.
-    fn ensure_instance_capacity(&self, device: &wgpu::Device, needed: usize) {
+    /// Returns whether the buffer was replaced (its contents are gone, so
+    /// the next write must cover the whole frame).
+    fn ensure_instance_capacity(&self, device: &wgpu::Device, needed: usize) -> bool {
         let grown = {
             let old = read_lock(&self.per_object_buffer);
             Self::grown_storage_buffer(
@@ -307,10 +311,12 @@ impl Renderer3D {
                 &self.max_objects,
             )
         };
+        let replaced = grown.is_some();
         if let Some(buffer) = grown {
             *write_lock(&self.per_object_buffer) = buffer;
             self.rebind_storage_buffers(device);
         }
+        replaced
     }
 
     /// Ensure the material buffer fits `needed` entries, growing and
@@ -385,13 +391,8 @@ impl Renderer3D {
     /// temporal reuse; CPU-deformed custom meshes do the same through
     /// [`MotionValidity::Invalid`].
     ///
-    /// The converted records come back next to the upload, so the caller
-    /// can stage the very same records for the GPU culler instead of
-    /// converting the frame a second time. The two halves
-    /// (`stage_instance_records`, `write_instance_records`, the sibling
-    /// `instance_records` module) stay separate methods so the culling
-    /// profile bench can time them apart while the frame runs the same
-    /// composition.
+    /// Without a change feed every record is rebuilt and written (see
+    /// the sibling `instance_records` module).
     pub(crate) fn upload_instances_with_motion_flags(
         &self,
         device: &wgpu::Device,
@@ -399,33 +400,26 @@ impl Renderer3D {
         instances: &[InstanceData],
         motion_valid: &[MotionValidity],
         entities: &[Entity],
-    ) -> Vec<PerObjectGpu> {
-        let records = self.stage_instance_records(
-            device,
-            InstanceFrame::new(instances, motion_valid, entities),
-        );
-        self.write_instance_records(queue, &records);
-        self.sync_frame_cull(queue, &records, None);
-        records
+    ) {
+        let frame = InstanceFrame::new(instances, motion_valid, entities);
+        let _ = self.upload_records(device, queue, frame, None);
     }
 
     /// Upload instances with an ECS change feed: the record build rebuilds
-    /// only the records the feed names (see
-    /// [`stage_instance_records_changed`](Self::stage_instance_records_changed)),
-    /// the write stays full-frame (the direct draw path reads every slot).
-    /// Returns the records and the ascending dirty record indices, which
-    /// the indirect-batch staging turns into upload runs.
+    /// only the records the feed names, and only their runs reach the
+    /// per-object buffer (a static frame writes nothing, #337). Returns
+    /// the ascending dirty record indices, which the indirect-batch
+    /// staging turns into upload runs
+    /// ([`staged_record_prefix`](Self::staged_record_prefix) gives it the
+    /// records).
     pub(crate) fn upload_instances_with_changes(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: InstanceFrame<'_>,
         changed: &ornis_core::ComponentChanges,
-    ) -> StagedRecords {
-        let staged = self.stage_instance_records_changed(device, frame, changed);
-        self.write_instance_records(queue, &staged.records);
-        self.sync_frame_cull(queue, &staged.records, Some(staged.dirty.as_slice()));
-        staged
+    ) -> Vec<u32> {
+        self.upload_records(device, queue, frame, Some(changed))
     }
 
     /// Ensure the palette buffer fits `needed` slots, growing it (and only

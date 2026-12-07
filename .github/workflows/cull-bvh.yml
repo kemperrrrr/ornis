@@ -12,16 +12,19 @@ name: Cull BVH
 # fails on an `Ir` growth past its soft limit.
 #
 # The gates are wall-clock ratios between paths timed in the same process
-# (#337 review F-05, F-07); absolute times are reference only:
+# (#337); absolute times are reference only:
 # - `wall-clock`: the F8 series of `tests/cull_bvh_scenes.rs`, gated by
 #   `.github/scripts/cull-bvh-wall-check.py` (the linear scan ahead of the
 #   per-sphere scan of the same mirror);
 # - `frame-ab`: the renderer frame A/B of `tests/frame_cull_ab.rs`
-#   (Off / Linear / Bvh / Auto, #337 review F-02) on macos-latest (Apple
-#   M1, GPU timestamps) and ubuntu-latest (x86, lavapipe, CPU-bound scene
-#   only: the software rasterizer would spend minutes on every unculled
-#   vertex-bound frame), gated by `.github/scripts/frame-cull-ab-check.py`
-#   (Auto against Linear CPU time, Linear against Off frame time).
+#   (Off / Linear / Bvh / Auto, and Off with the whole-frame instance
+#   upload) on macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe,
+#   CPU-bound scenes only: the software rasterizer would spend minutes on
+#   every unculled vertex-bound frame), gated by
+#   `.github/scripts/frame-cull-ab-check.py` (Auto against Linear CPU
+#   time, Linear against Off frame time, the dirty-run upload against the
+#   whole-frame one), plus the `write_buffer` cost model of
+#   `tests/write_buffer_cost.rs` (reported, not gated).
 # The long F11 rebalancing proptest stays in `determinism-nightly.yml`.
 
 on:
@@ -148,9 +151,9 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex
+            scenes: cpu,vertex,cluster
           - os: ubuntu-latest
-            scenes: cpu
+            scenes: cpu,cluster
     env:
       # A missing adapter fails the job instead of skipping the A/B.
       ORNIS_REQUIRE_GPU: "1"
@@ -171,13 +174,20 @@ jobs:
         with:
           shared-key: frame-ab-${{ matrix.os }}
 
-      - name: Frame A/B (Off / Linear / Bvh / Auto)
+      - name: Frame A/B (Off / Linear / Bvh / Auto, Off with the full upload)
         shell: bash
         run: |
           set -o pipefail
           mkdir -p target
           cargo test --locked --release -p ornis-render --features test-util --test frame_cull_ab -- \
             --include-ignored --nocapture --test-threads=1 2>&1 | tee target/frame-ab.log
+
+      - name: write_buffer cost model (reported)
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p ornis-render --features test-util --test write_buffer_cost -- \
+            --include-ignored --nocapture --test-threads=1 2>&1 | tee -a target/frame-ab.log
 
       - name: Frame A/B gate (ratios within this run)
         if: always()
@@ -189,5 +199,6 @@ jobs:
             grep -E '^(\||#)' target/frame-ab.md
             echo
             grep -oE 'frame ab [a-z]+ timestamps: .*' target/frame-ab.log | sed 's/^/- /'
+            grep -E '^- write cost' target/frame-ab.md
           } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
