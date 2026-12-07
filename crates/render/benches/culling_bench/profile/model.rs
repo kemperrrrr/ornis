@@ -221,16 +221,6 @@ pub(super) struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    /// The records this path stages into the culler: the changed path
-    /// writes them straight from the incremental build, the other two from
-    /// the staging copy the diff produced.
-    // qual:allow(test_quality, untested) reason: "bench-only accessor, driven by the criterion harness, never under libtest"
-    pub(super) fn staged_records(&self) -> &[PerObjectGpu] {
-        match self.path {
-            BenchPath::Changed => &self.records,
-            BenchPath::Compact | BenchPath::Records => &self.next,
-        }
-    }
     /// A fresh cell: a private copy of the base scene, a fresh renderer
     /// (clean previous-frame history) and empty histories — the warm-up
     /// frame fills them before the first measurement, so no row pays for

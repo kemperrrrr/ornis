@@ -1,13 +1,19 @@
-//! #337 review F-03: the dirty-run upload. [`upload_ranges`] picks the
-//! write runs, and on a device the per-object buffer read back after
-//! every upload equals the record cache, frame after frame — static,
-//! sparse, scattered, regrown and rebuilt frames alike.
+//! The dirty-run upload (#337). [`upload_ranges`] picks the write runs;
+//! on a device the per-object buffer read back after every upload must
+//! equal both the record cache and a reference renderer that rebuilds
+//! every frame without a change feed. A skipped write, or a patch that
+//! leaves the cache wrong, cannot hide behind a cache that only agrees
+//! with itself.
 
-use super::super::super::{Renderer3D, read_lock, test_util};
-use super::super::{InstanceData, MaterialIdx};
+use super::super::super::{Renderer3D, read_lock, test_util, write_lock};
+use super::super::{InstanceData, MaterialIdx, MotionValidity, PerObjectGpu};
+use super::test_hooks::WriteDebt;
+use super::upload_runs::MERGE_GAP_RECORDS;
 use super::{DirtyRange, InstanceFrame, upload_ranges};
 use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
+
+const RECORD_BYTES: usize = std::mem::size_of::<PerObjectGpu>();
 
 fn run(start: u32, count: u32) -> DirtyRange {
     DirtyRange { start, count }
@@ -30,32 +36,52 @@ fn every_index_dirty_is_one_full_write() {
     assert_eq!(upload_ranges(64, None, false), vec![run(0, 64)]);
 }
 
-/// Sparse runs stay apart across a wide clean gap and merge across a
-/// small one.
+/// A clean gap up to the call cost is rewritten, one record more splits
+/// the write.
 #[test]
-fn sparse_runs_merge_only_across_small_gaps() {
+fn runs_merge_across_gaps_up_to_the_call_cost() {
+    let gap = MERGE_GAP_RECORDS;
+    let len = 4 * (gap as usize + 2);
+    assert_eq!(
+        upload_ranges(len, Some(&[0, 1 + gap]), false),
+        vec![run(0, 2 + gap)]
+    );
+    assert_eq!(
+        upload_ranges(len, Some(&[0, 2 + gap]), false),
+        vec![run(0, 1), run(2 + gap, 1)]
+    );
+}
+
+/// Sparse runs far apart stay separate writes.
+#[test]
+fn sparse_runs_stay_apart() {
     let ranges = upload_ranges(100_000, Some(&[10, 11, 12, 20, 50_000]), false);
     assert_eq!(ranges, vec![run(10, 11), run(50_000, 1)]);
 }
 
-/// A scattered mover set (1 % on a stride) merges into most of the
-/// frame, so it becomes one full write instead of many calls.
+/// Movers closer than the call cost merge into one write from the first
+/// to the last mover instead of one call each.
 #[test]
-fn scattered_movers_fall_back_to_one_full_write() {
-    let movers: Vec<u32> = (0..100_000).step_by(100).collect();
+fn close_movers_merge_into_one_write() {
+    let stride = MERGE_GAP_RECORDS as usize / 2 + 1;
+    let movers: Vec<u32> = (0..100_000).step_by(stride).collect();
+    let last = *movers.last().expect("movers");
     assert_eq!(
         upload_ranges(100_000, Some(&movers), false),
-        vec![run(0, 100_000)]
+        vec![run(0, last + 1)]
     );
 }
 
-/// Device, queue and renderer of the readback test.
+/// Device, queue, the renderer under test, and the reference renderer
+/// that rebuilds every frame without a change feed.
 struct Rig {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer3D,
+    reference: Renderer3D,
     instances: Vec<InstanceData>,
     entities: Vec<Entity>,
+    motion_valid: Vec<MotionValidity>,
 }
 
 impl Rig {
@@ -72,19 +98,20 @@ impl Rig {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        let renderer = Renderer3D::new(&device, &config, 1);
         let mut rig = Self {
+            renderer: Renderer3D::new(&device, &config, 1),
+            reference: Renderer3D::new(&device, &config, 1),
             device,
             queue,
-            renderer,
             instances: Vec::new(),
             entities: Vec::new(),
+            motion_valid: Vec::new(),
         };
         rig.resize(n);
         Some(rig)
     }
 
-    /// `n` instances in slot order, entity `i` at slot `i`.
+    /// `n` instances in slot order, entity `i` at slot `i`, all valid.
     fn resize(&mut self, n: usize) {
         self.instances = (0..n)
             .map(|index| InstanceData {
@@ -94,6 +121,11 @@ impl Rig {
             })
             .collect();
         self.entities = (0..n as u32).map(Entity::new).collect();
+        self.motion_valid = vec![MotionValidity::Valid; n];
+    }
+
+    fn frame(&self) -> InstanceFrame<'_> {
+        InstanceFrame::new(&self.instances, &self.motion_valid, &self.entities)
     }
 
     /// Moves the instances at `indices` and returns their change feed
@@ -108,42 +140,91 @@ impl Rig {
         }
     }
 
-    /// [`Self::move_instances`], then the production upload of the frame.
-    fn upload_moved(&mut self, indices: &[usize], exhaustive: bool) -> Vec<u32> {
-        let changes = self.move_instances(indices, exhaustive);
-        let frame = InstanceFrame::new(&self.instances, &[], &self.entities);
-        self.renderer
-            .upload_instances_with_changes(&self.device, &self.queue, frame, &changes)
+    /// The reference renderer's frame: a full rebuild, no change feed.
+    fn upload_reference(&self) {
+        let _ = self
+            .reference
+            .upload_records(&self.device, &self.queue, self.frame(), None);
     }
 
-    /// Panics unless the resident records equal the cached ones.
-    fn assert_resident(&self, label: &str) {
-        let records = self.renderer.staged_record_prefix(self.instances.len());
-        assert_eq!(records.len(), self.instances.len(), "{label}: cache size");
-        let bytes = std::mem::size_of_val(records.as_slice()) as u64;
+    /// [`Self::move_instances`], then the production upload of the frame
+    /// (and the reference's). Returns the dirty indices.
+    fn upload_moved(&mut self, indices: &[usize], exhaustive: bool) -> Vec<u32> {
+        let changes = self.move_instances(indices, exhaustive);
+        let frame = self.frame();
+        let dirty =
+            self.renderer
+                .upload_instances_with_changes(&self.device, &self.queue, frame, &changes);
+        self.upload_reference();
+        dirty
+    }
+
+    /// [`Self::move_instances`], then the test-util staging hook alone
+    /// (no write; the reference uploads as usual).
+    fn stage_moved(&mut self, indices: &[usize], exhaustive: bool) {
+        let changes = self.move_instances(indices, exhaustive);
+        let frame = self.frame();
+        let _ = self
+            .renderer
+            .stage_instance_records_changed(&self.device, frame, &changes);
+        self.upload_reference();
+    }
+
+    /// The per-object buffer's first `len` records, as bytes.
+    fn resident(&self) -> Vec<u8> {
+        let bytes = (self.instances.len() * RECORD_BYTES) as u64;
         let buffer = read_lock(&self.renderer.per_object_buffer);
         let resident = crate::read_bytes_back(&self.device, &self.queue, &buffer, bytes)
             .expect("per-object readback");
         drop(buffer);
-        let expected: &[u8] = bytemuck::cast_slice(&records);
+        resident[..bytes as usize].to_vec()
+    }
+
+    /// The cached records of the renderer under test, as bytes, after
+    /// checking them against the reference's full rebuild.
+    fn expected(&self, label: &str) -> Vec<u8> {
+        let n = self.instances.len();
+        let records = self.renderer.staged_record_prefix(n);
+        let reference = self.reference.staged_record_prefix(n);
+        assert_eq!(records.len(), n, "{label}: cache size");
+        let records: &[u8] = bytemuck::cast_slice(&records);
         assert!(
-            resident[..expected.len()] == *expected,
+            records == bytemuck::cast_slice::<PerObjectGpu, u8>(&reference),
+            "{label}: the patched cache differs from a full rebuild"
+        );
+        records.to_vec()
+    }
+
+    /// Panics unless the resident records equal the cache, and the cache
+    /// equals the full rebuild.
+    fn assert_resident(&self, label: &str) {
+        assert!(
+            self.resident() == self.expected(label),
             "{label}: the per-object buffer differs from the record cache"
         );
     }
+
+    /// Overwrites record `index` in the per-object buffer behind the
+    /// cache's back.
+    fn corrupt(&self, index: usize) {
+        let buffer = read_lock(&self.renderer.per_object_buffer);
+        let garbage = [0xAB_u8; RECORD_BYTES];
+        let offset = (index * RECORD_BYTES) as u64;
+        self.queue.write_buffer(&buffer, offset, &garbage);
+    }
 }
 
-/// Every upload kind leaves the buffer equal to the cache: the first
-/// (exhaustive) frame, the settle frame, a static frame (no write), a
-/// sparse move (runs), a scattered move (full fallback), growth (new
-/// buffer, full write) and a shrunk list (rebuild).
+/// Every upload kind leaves the buffer equal to the cache and to a full
+/// rebuild: the first (exhaustive) frame, the settle frame, a static
+/// frame, a sparse move (runs), close movers (one merged run), a feed
+/// naming most of the frame, a reordered entity list of the same length
+/// (both rebuild), growth (new buffer, full write), and a shrunk list.
 #[test]
-fn dirty_uploads_keep_the_buffer_equal_to_the_cache() {
+fn dirty_uploads_match_the_cache_and_a_full_rebuild() {
     let Some(mut rig) = Rig::new(4096) else {
         return;
     };
-    let dirty = rig.upload_moved(&[], true);
-    assert_eq!(dirty.len(), 4096, "first frame rebuilds");
+    assert_eq!(rig.upload_moved(&[], true).len(), 4096, "first frame");
     rig.assert_resident("first frame");
     let _ = rig.upload_moved(&[], false);
     rig.assert_resident("settle frame");
@@ -153,9 +234,19 @@ fn dirty_uploads_keep_the_buffer_equal_to_the_cache() {
     rig.assert_resident("sparse move");
     let _ = rig.upload_moved(&[], false);
     rig.assert_resident("sparse settle");
-    let scattered: Vec<usize> = (7..4096).step_by(100).collect();
-    let _ = rig.upload_moved(&scattered, false);
-    rig.assert_resident("scattered move");
+    let close: Vec<usize> = (7..4096).step_by(100).collect();
+    let _ = rig.upload_moved(&close, false);
+    rig.assert_resident("close movers");
+    let most: Vec<usize> = (0..3000).collect();
+    assert_eq!(
+        rig.upload_moved(&most, false).len(),
+        4096,
+        "most of the frame"
+    );
+    rig.assert_resident("most of the frame");
+    rig.entities.swap(0, 1);
+    assert_eq!(rig.upload_moved(&[], false).len(), 4096, "reordered list");
+    rig.assert_resident("reordered list");
     rig.resize(9000);
     let _ = rig.upload_moved(&[], false);
     rig.assert_resident("grown buffer");
@@ -164,22 +255,84 @@ fn dirty_uploads_keep_the_buffer_equal_to_the_cache() {
     rig.assert_resident("shrunk list");
 }
 
-/// The test-util hook pair the culling bench times (staging, then
-/// `write_instance_records` with the staged dirty indices) keeps the
-/// same invariant as the production upload.
+/// A motion-validity flip without a pose change (a custom mesh turning
+/// CPU-deformed, a palette losing its history) rebuilds that record
+/// alone, both ways.
 #[test]
-fn staging_hooks_write_the_staged_dirty_runs() {
+fn validity_flips_rebuild_their_record() {
     let Some(mut rig) = Rig::new(512) else {
         return;
     };
-    for (moved, exhaustive) in [(vec![], true), (vec![], false), (vec![9, 300], false)] {
-        let changes = rig.move_instances(&moved, exhaustive);
-        let frame = InstanceFrame::new(&rig.instances, &[], &rig.entities);
-        let staged = rig
-            .renderer
-            .stage_instance_records_changed(&rig.device, frame, &changes);
-        rig.renderer
-            .write_instance_records(&rig.queue, &staged.records, Some(&staged.dirty));
-        rig.assert_resident("staging hooks");
-    }
+    let _ = rig.upload_moved(&[], true);
+    let _ = rig.upload_moved(&[], false);
+    rig.motion_valid[500] = MotionValidity::Invalid;
+    assert_eq!(rig.upload_moved(&[], false), vec![500], "turned invalid");
+    rig.assert_resident("turned invalid");
+    rig.motion_valid[500] = MotionValidity::Valid;
+    assert_eq!(rig.upload_moved(&[], false), vec![500], "valid again");
+    rig.assert_resident("valid again");
+}
+
+/// A static frame really writes nothing (a record overwritten behind the
+/// cache stays overwritten), and the reference switch writes the frame.
+#[test]
+fn static_frames_write_nothing_until_forced() {
+    let Some(mut rig) = Rig::new(1024) else {
+        return;
+    };
+    let _ = rig.upload_moved(&[], true);
+    let _ = rig.upload_moved(&[], false);
+    rig.corrupt(7);
+    assert!(rig.upload_moved(&[], false).is_empty(), "static frame");
+    let (resident, expected) = (rig.resident(), rig.expected("static frame"));
+    let record = 7 * RECORD_BYTES..8 * RECORD_BYTES;
+    assert!(
+        resident[record.clone()] != expected[record.clone()],
+        "no write"
+    );
+    assert!(
+        resident[record.end..] == expected[record.end..],
+        "rest intact"
+    );
+    write_lock(&rig.renderer.record_cache)
+        .test_writes
+        .force_full = true;
+    let _ = rig.upload_moved(&[], false);
+    rig.assert_resident("forced full write");
+}
+
+/// The staging hooks owe their write: the hook write settles one build's
+/// runs or, after two unwritten builds, the whole frame; a production
+/// upload after an unwritten build writes the whole frame — even when
+/// its own build has nothing to rebuild (here a validity flip the hook
+/// build already took into the cache).
+#[test]
+fn staging_hooks_owe_their_write() {
+    let Some(mut rig) = Rig::new(512) else {
+        return;
+    };
+    rig.stage_moved(&[], true);
+    rig.renderer.write_instance_records(&rig.queue);
+    rig.assert_resident("hook first frame");
+    rig.stage_moved(&[9, 300], false);
+    rig.renderer.write_instance_records(&rig.queue);
+    rig.assert_resident("hook sparse move");
+    rig.stage_moved(&[5], false);
+    rig.stage_moved(&[7], false);
+    assert_eq!(
+        read_lock(&rig.renderer.record_cache).test_writes.debt,
+        WriteDebt::Whole,
+        "two unwritten builds"
+    );
+    rig.renderer.write_instance_records(&rig.queue);
+    rig.assert_resident("hook write after two builds");
+    rig.stage_moved(&[], false);
+    rig.renderer.write_instance_records(&rig.queue);
+    rig.motion_valid[11] = MotionValidity::Invalid;
+    rig.stage_moved(&[], false);
+    assert!(
+        rig.upload_moved(&[], false).is_empty(),
+        "nothing to rebuild"
+    );
+    rig.assert_resident("production upload after an unwritten build");
 }

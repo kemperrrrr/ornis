@@ -407,9 +407,9 @@ impl Renderer3D {
 
     /// Upload instances with an ECS change feed: the record build rebuilds
     /// only the records the feed names, and only their runs reach the
-    /// per-object buffer (a static frame writes nothing, #337 review
-    /// F-03). Returns the ascending dirty record indices, which the
-    /// indirect-batch staging turns into upload runs
+    /// per-object buffer (a static frame writes nothing, #337). Returns
+    /// the ascending dirty record indices, which the indirect-batch
+    /// staging turns into upload runs
     /// ([`staged_record_prefix`](Self::staged_record_prefix) gives it the
     /// records).
     pub(crate) fn upload_instances_with_changes(

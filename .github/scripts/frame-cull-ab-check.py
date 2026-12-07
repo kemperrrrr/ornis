@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""#337 review F-02 / F-07 in-run gate over the frame A/B of
+"""#337 in-run gate over the frame A/B of
 `crates/render/tests/frame_cull_ab.rs`.
 
-Reads the `frame ab <scene> <mode>: cpu <p50> <p99> gbuffer <p50> <p99>
-shadows <p50> <p99> gbuffer_gpu ... shadows_gpu ... samples ... views ...
-listed ... culled ...` lines (milliseconds) of one run, prints them as a
-Markdown table (for $GITHUB_STEP_SUMMARY), and gates on ratios between the
-modes of the same run, which interleave on one renderer (absolute times of
-a shared runner are reference only):
+Reads the `frame ab <scene> <mode>: cpu <p50> <p99> upload <p50> <p99>
+gbuffer <p50> <p99> shadows <p50> <p99> gbuffer_gpu ... shadows_gpu ...
+samples ... views ... listed ... culled ...` lines (milliseconds) of one
+run, prints them as a Markdown table (for $GITHUB_STEP_SUMMARY), and gates
+on ratios between the modes of the same run, which interleave on one
+renderer (absolute times of a shared runner are reference only):
 
 - `auto` CPU p50 at most RATIO_AUTO x `linear` CPU p50 (Auto is the linear
   scan; a mode flip to the BVH or a slower Auto path fails this);
 - `linear` frame p50 (cpu + gbuffer + shadows wall clock) at most
   RATIO_FRAME x `off`: culling must pay for itself on the frame;
-- `off` CPU p50 at most RATIO_UPLOAD x `off_full` CPU p50 (#337 review
-  F-03): the dirty-run instance upload is never slower than the
-  whole-frame write it replaced, beyond the noise of paired blocks.
+- `off` upload p50 at most RATIO_UPLOAD[scene] x `off_full` upload p50:
+  the dirty-run instance upload against the whole-frame write it
+  replaced. Strict where the runs are sparse (`vertex` static: nothing to
+  write; `cluster`: ten short runs), noise-wide where they merge into
+  nearly the whole buffer (`cpu`, a 1 % stride);
+- `off` frame p50 at most RATIO_UPLOAD_FRAME x `off_full`: the transfer
+  of the written bytes happens at submit (inside `gbuffer` wall), so the
+  frame must not lose what the upload column wins.
+
+`write cost` lines (`tests/write_buffer_cost.rs`) are copied into the
+summary as they are.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -25,36 +33,69 @@ import sys
 
 RATIO_AUTO = 1.25
 RATIO_FRAME = 1.0
-RATIO_UPLOAD = 1.15
+RATIO_UPLOAD = {"vertex": 0.25, "cluster": 0.5}
+RATIO_UPLOAD_DEFAULT = 1.15
+RATIO_UPLOAD_FRAME = 1.15
 
 NUM = r"([0-9.]+)"
 PAIR = rf"{NUM} {NUM}"
 LINE = re.compile(
-    rf"frame ab (\w+) (\w+): cpu {PAIR} gbuffer {PAIR} shadows {PAIR} "
+    rf"frame ab (\w+) (\w+): cpu {PAIR} upload {PAIR} gbuffer {PAIR} shadows {PAIR} "
     rf"gbuffer_gpu (?:{PAIR}|unmeasured) shadows_gpu (?:{PAIR}|unmeasured) "
     r"samples (\d+) views (\d+) listed (\d+) culled (\d+)"
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
+WRITE_COST = re.compile(r"(write cost .*)")
+
+# Timing columns of a parsed row (p50 at the index, p99 right after it).
+CPU, UPLOAD, GBUFFER, SHADOWS, GBUFFER_GPU, SHADOWS_GPU = 0, 2, 4, 6, 8, 10
 
 
-def parse(lines, notes):
-    """Row per (scene, mode): the ten timings (None when unmeasured) and
-    the four counters; the timestamp support line of every scene goes to
-    `notes`."""
+def parse(lines, notes, costs):
+    """Row per (scene, mode): the twelve timings (None when unmeasured)
+    and the four counters; the timestamp support line of every scene goes
+    to `notes`, the `write cost` lines to `costs`."""
     rows = {}
     for line in lines:
         stamps = STAMPS.search(line)
         if stamps:
             notes.append(f"{stamps.group(1)}: {stamps.group(2).strip()}")
+        cost = WRITE_COST.search(line)
+        if cost:
+            costs.append(cost.group(1).strip())
         found = LINE.search(line)
         if not found:
             continue
         groups = found.groups()
         scene, mode = groups[0], groups[1]
-        times = [None if g is None else float(g) for g in groups[2:12]]
-        counters = [int(g) for g in groups[12:16]]
+        times = [None if g is None else float(g) for g in groups[2:14]]
+        counters = [int(g) for g in groups[14:18]]
         rows[(scene, mode)] = (times, counters)
     return rows
+
+
+def frame_p50(row):
+    """cpu + gbuffer + shadows wall-clock p50 of a row."""
+    return row[0][CPU] + row[0][GBUFFER] + row[0][SHADOWS]
+
+
+def gate_upload(scene, get, failures):
+    """The `off` / `off_full` upload and frame checks of one scene."""
+    off, full = get("off"), get("off_full")
+    if off is None or full is None:
+        failures.append(f"{scene}: off or off_full missing")
+        return
+    ratio = RATIO_UPLOAD.get(scene, RATIO_UPLOAD_DEFAULT)
+    if off[0][UPLOAD] > ratio * full[0][UPLOAD]:
+        failures.append(
+            f"{scene}: off upload p50 {off[0][UPLOAD]:.3f} ms > {ratio} x off_full "
+            f"{full[0][UPLOAD]:.3f} ms"
+        )
+    if frame_p50(off) > RATIO_UPLOAD_FRAME * frame_p50(full):
+        failures.append(
+            f"{scene}: off frame p50 {frame_p50(off):.3f} ms > {RATIO_UPLOAD_FRAME} x "
+            f"off_full {frame_p50(full):.3f} ms"
+        )
 
 
 def fmt(value):
@@ -64,18 +105,22 @@ def fmt(value):
 def main():
     source = open(sys.argv[1], encoding="utf-8") if len(sys.argv) > 1 else sys.stdin
     title = sys.argv[2] if len(sys.argv) > 2 else "frame A/B"
-    notes = []
-    rows = parse(source, notes)
+    notes, costs = [], []
+    rows = parse(source, notes, costs)
     print(f"#### {title} (ms, p50 / p99)")
     print()
-    print("| scene | mode | cpu | gbuffer wall | shadows wall | gbuffer gpu | shadows gpu "
-          "| frame p50 | views | listed | culled |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| scene | mode | cpu | upload | gbuffer wall | shadows wall | gbuffer gpu "
+          "| shadows gpu | frame p50 | views | listed | culled |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for (scene, mode), (t, c) in rows.items():
-        pairs = [f"{fmt(t[i])} / {fmt(t[i + 1])}" for i in range(0, 10, 2)]
-        frame = t[0] + t[2] + t[4]
+        pairs = [f"{fmt(t[i])} / {fmt(t[i + 1])}" for i in range(0, 12, 2)]
+        frame = frame_p50((t, c))
         print(f"| {scene} | {mode} | {' | '.join(pairs)} | {frame:.3f} | "
               f"{c[1]} | {c[2]} | {c[3]} |")
+    if costs:
+        print()
+        for cost in costs:
+            print(f"- {cost}")
     failures = []
     for scene in sorted({scene for (scene, _) in rows}):
         get = lambda mode: rows.get((scene, mode))
@@ -83,33 +128,28 @@ def main():
         if None in (off, linear, auto):
             failures.append(f"{scene}: off, linear, or auto missing")
             continue
-        if auto[0][0] > RATIO_AUTO * linear[0][0]:
+        if auto[0][CPU] > RATIO_AUTO * linear[0][CPU]:
             failures.append(
-                f"{scene}: auto cpu p50 {auto[0][0]:.3f} ms > {RATIO_AUTO} x linear "
-                f"{linear[0][0]:.3f} ms"
+                f"{scene}: auto cpu p50 {auto[0][CPU]:.3f} ms > {RATIO_AUTO} x linear "
+                f"{linear[0][CPU]:.3f} ms"
             )
-        full = get("off_full")
-        if full is None:
-            failures.append(f"{scene}: off_full missing")
-        elif off[0][0] > RATIO_UPLOAD * full[0][0]:
+        gate_upload(scene, get, failures)
+        if frame_p50(linear) > RATIO_FRAME * frame_p50(off):
             failures.append(
-                f"{scene}: off cpu p50 {off[0][0]:.3f} ms > {RATIO_UPLOAD} x off_full "
-                f"{full[0][0]:.3f} ms"
-            )
-        frame = lambda row: row[0][0] + row[0][2] + row[0][4]
-        if frame(linear) > RATIO_FRAME * frame(off):
-            failures.append(
-                f"{scene}: linear frame p50 {frame(linear):.3f} ms > {RATIO_FRAME} x off "
-                f"{frame(off):.3f} ms"
+                f"{scene}: linear frame p50 {frame_p50(linear):.3f} ms > {RATIO_FRAME} x off "
+                f"{frame_p50(off):.3f} ms"
             )
     summary = "; ".join(
-        f"{scene} {mode}: cpu {fmt(t[0])} gbuffer {fmt(t[2])} shadows {fmt(t[4])} "
-        f"gpu {fmt(t[6])}/{fmt(t[8])}"
+        f"{scene} {mode}: cpu {fmt(t[CPU])} upload {fmt(t[UPLOAD])} "
+        f"gbuffer {fmt(t[GBUFFER])} shadows {fmt(t[SHADOWS])} "
+        f"gpu {fmt(t[GBUFFER_GPU])}/{fmt(t[SHADOWS_GPU])}"
         for (scene, mode), (t, _) in rows.items()
     )
     print(f"::notice title={title}::{summary or 'no frame ab line parsed'}")
     if notes:
         print(f"::notice title={title} timestamps::{'; '.join(notes)}")
+    if costs:
+        print(f"::notice title={title} write cost::{'; '.join(costs)}")
     for failure in failures:
         print(f"::error title={title} gate::{failure}")
     if not rows:

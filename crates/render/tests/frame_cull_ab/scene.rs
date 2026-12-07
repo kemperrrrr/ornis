@@ -15,6 +15,26 @@ pub(super) const RADIUS: f32 = 0.5;
 pub(super) const EYE: [f32; 3] = [-10.0, 15.0, -10.0];
 const TARGET: [f32; 3] = [40.0, 0.0, 40.0];
 
+/// Every `MOVER_STRIDE`-th instance moves per frame under
+/// [`Motion::Strided`] (1 %).
+const MOVER_STRIDE: usize = 100;
+/// Contiguous mover blocks per frame under [`Motion::Clustered`].
+const MOVER_BLOCKS: usize = 10;
+
+/// Which 1 % of the instances move every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Motion {
+    /// Nothing moves: a static frame rebuilds and writes nothing.
+    Static,
+    /// Every 100th instance (a rotating stride): the dirty records sit
+    /// closer than the cost of one write call, so they merge into one run
+    /// over nearly the whole buffer.
+    Strided,
+    /// [`MOVER_BLOCKS`] contiguous blocks (rotating): a handful of short
+    /// runs, the sparse write path.
+    Clustered,
+}
+
 /// One A/B scene.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SceneSpec {
@@ -22,20 +42,22 @@ pub(super) struct SceneSpec {
     pub(super) count: usize,
     /// Sphere tessellation (segments, rings).
     pub(super) tessellation: (u32, u32),
-    /// Whether 1 % of the instances move every frame.
-    pub(super) moving: bool,
+    pub(super) motion: Motion,
+    /// Whether an extra `bvh_audit` block runs past the first audit round.
+    pub(super) audit: bool,
     /// Whether the spot and point lights cast shadows too.
     pub(super) all_lights: bool,
     /// Camera far plane (m): bounds the visible share.
     pub(super) far: f32,
 }
 
-pub(super) const SCENES: [SceneSpec; 2] = [
+pub(super) const SCENES: [SceneSpec; 3] = [
     SceneSpec {
         label: "vertex",
         count: 1_000_000,
         tessellation: (24, 16),
-        moving: false,
+        motion: Motion::Static,
+        audit: false,
         all_lights: false,
         far: 200.0,
     },
@@ -43,11 +65,39 @@ pub(super) const SCENES: [SceneSpec; 2] = [
         label: "cpu",
         count: 100_000,
         tessellation: (8, 6),
-        moving: true,
+        motion: Motion::Strided,
+        audit: true,
         all_lights: true,
         far: 120.0,
     },
+    SceneSpec {
+        label: "cluster",
+        count: 100_000,
+        tessellation: (8, 6),
+        motion: Motion::Clustered,
+        audit: false,
+        all_lights: false,
+        far: 120.0,
+    },
 ];
+
+/// The instance indices `motion` moves on frame `step` of `len`
+/// instances (1 % of them; ascending).
+pub(super) fn movers(motion: Motion, step: usize, len: usize) -> Vec<usize> {
+    let phase = step % MOVER_STRIDE;
+    match motion {
+        Motion::Static => Vec::new(),
+        Motion::Strided => (phase..len).step_by(MOVER_STRIDE).collect(),
+        Motion::Clustered => {
+            let (span, block) = (len / MOVER_BLOCKS, len / MOVER_STRIDE / MOVER_BLOCKS);
+            let offset = (phase % (span / block.max(1)).max(1)) * block;
+            (0..MOVER_BLOCKS)
+                .flat_map(|index| index * span + offset..index * span + offset + block)
+                .filter(|&index| index < len)
+                .collect()
+        }
+    }
+}
 
 /// Instance of radius [`RADIUS`] at `center`.
 fn instance_at(center: Vec3) -> InstanceData {

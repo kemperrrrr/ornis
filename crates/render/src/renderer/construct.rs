@@ -1,8 +1,14 @@
 //! Renderer construction: `new` variants plus the legacy core resources (uniform buffers, PBR pipeline, palette store, render target) owned by `Renderer3D`.
 use super::ao::ao_white_staging_bytes;
 use super::*;
-/// Usage of the per-object record buffer. COPY_SRC lets the dirty-run
-/// upload tests read the resident records back; growth keeps the usage.
+/// Usage of the per-object record buffer (growth keeps it, see
+/// `grown_storage_buffer`).
+#[cfg(not(test))]
+const PER_OBJECT_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
+/// Test builds add `COPY_SRC`: the dirty-run upload tests read the
+/// resident records back.
+#[cfg(test)]
 const PER_OBJECT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
