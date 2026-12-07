@@ -39,8 +39,11 @@
 
 #![cfg(feature = "test-util")]
 
+#[path = "frame_cull_ab/report.rs"]
 mod report;
+#[path = "frame_cull_ab/scene.rs"]
 mod scene;
+#[path = "frame_cull_ab/stamps.rs"]
 mod stamps;
 
 use std::time::{Duration, Instant};

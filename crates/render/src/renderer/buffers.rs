@@ -4,6 +4,8 @@ use super::*;
 use crate::antialias::MotionValidity;
 use ornis_core::Entity;
 mod instance_records;
+#[cfg(feature = "test-util")]
+mod profile_hooks;
 pub(crate) use instance_records::{InstanceFrame, RecordCache, StagedRecords};
 /// GPU per-instance record mirroring CPU [`InstanceData`] with padding to 16 bytes.
 ///
@@ -424,79 +426,6 @@ impl Renderer3D {
         self.write_instance_records(queue, &staged.records);
         self.sync_frame_cull(queue, &staged.records, Some(staged.dirty.as_slice()));
         staged
-    }
-
-    /// Test-only profiling hook: the record-building half of the upload
-    /// (`stage_instance_records`) without the queue write, so the
-    /// culling bench times the conversion on its own. Production frames
-    /// go through `upload_instances_with_motion_flags`.
-    // qual:api — external consumer is the culling criterion bench (separate crate root), invisible to the in-crate call graph.
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn profile_stage_records(
-        &self,
-        device: &wgpu::Device,
-        instances: &[InstanceData],
-        motion_valid: &[MotionValidity],
-        entities: &[Entity],
-    ) -> Vec<PerObjectGpu> {
-        self.stage_instance_records(
-            device,
-            InstanceFrame::new(instances, motion_valid, entities),
-        )
-    }
-
-    /// Test-only profiling hook: the incremental record build of
-    /// [`upload_instances_with_changes`](Self::upload_instances_with_changes)
-    /// without the queue write, so the culling bench times the changed-only
-    /// conversion against the full one. Returns the records and the dirty
-    /// record indices.
-    // qual:allow(test_quality, untested) reason: "test-util profiling hook reached only by the criterion culling bench (a separate crate), never under libtest"
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn profile_stage_records_changed(
-        &self,
-        device: &wgpu::Device,
-        instances: &[InstanceData],
-        motion_valid: &[MotionValidity],
-        entities: &[Entity],
-        changed: &ornis_core::ComponentChanges,
-    ) -> (Vec<PerObjectGpu>, Vec<u32>) {
-        let staged = self.stage_instance_records_changed(
-            device,
-            InstanceFrame::new(instances, motion_valid, entities),
-            changed,
-        );
-        (staged.records, staged.dirty)
-    }
-
-    /// Test-only profiling hook: the production change-feed upload
-    /// ([`upload_instances_with_changes`](Self::upload_instances_with_changes):
-    /// the changed-only record build, the full write, and the frame-cull
-    /// mirror sync), so the frame-culling A/B (#337 review F-02) drives the
-    /// upload the ECS hosts run.
-    // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn profile_upload_changed(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        (instances, entities): (&[InstanceData], &[Entity]),
-        changed: &ornis_core::ComponentChanges,
-    ) {
-        let frame = InstanceFrame::new(instances, &[], entities);
-        let _ = self.upload_instances_with_changes(device, queue, frame, changed);
-    }
-
-    /// Test-only profiling hook: the full-frame instance write
-    /// (`write_instance_records`) timed on its own by the culling bench
-    /// — this is the `upload_per_objects` stage of the profile report.
-    // qual:api — external consumer is the culling criterion bench (separate crate root), invisible to the in-crate call graph.
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn profile_write_records(&self, queue: &wgpu::Queue, records: &[PerObjectGpu]) {
-        self.write_instance_records(queue, records);
     }
 
     /// Ensure the palette buffer fits `needed` slots, growing it (and only
