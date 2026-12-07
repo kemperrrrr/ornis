@@ -1,39 +1,7 @@
-//! Report and Auto policy of the frame culler: [`FrameCullStats`], the
-//! reasons culling stays disengaged, and the BVH-versus-linear criterion
-//! with its hysteresis.
+//! Report of the frame culler: [`FrameCullStats`] and the reasons culling
+//! stays disengaged.
 
 use crate::cull_bvh::CullSyncStats;
-
-/// Fewest slots for which [`FrameCulling::Auto`](super::FrameCulling::Auto)
-/// considers the BVH.
-pub const AUTO_BVH_MIN_SLOTS: usize = 512;
-
-/// Denominator of the largest moved share [`prefers_bvh`] accepts (`1/4`).
-pub const AUTO_MAX_MOVED_SHARE_DEN: usize = 4;
-
-/// Consecutive uploads a new preference must hold before
-/// [`FrameCulling::Auto`](super::FrameCulling::Auto) switches between the
-/// linear scan and the BVH.
-pub const AUTO_SWITCH_FRAMES: u32 = 16;
-
-/// The BVH-versus-linear criterion of
-/// [`FrameCulling::Auto`](super::FrameCulling::Auto) (#337).
-///
-/// PR #335 measured the BVH ahead when at most ~10 % of the slots are
-/// visible and little moves, and at parity or behind when everything is
-/// visible and many objects teleport (every teleport is a reinsertion).
-/// The rule therefore wants at least [`AUTO_BVH_MIN_SLOTS`] slots, at most
-/// `1 / AUTO_MAX_MOVED_SHARE_DEN` of them moved by the last upload, and at
-/// most half of the camera's candidate slots visible in the last drawn
-/// frame (`visible` listed out of `queried`; `0` of `0` counts as sparse).
-/// Shadow views do not vote: their caster lists run denser than the
-/// camera list and would bias the choice toward the linear scan.
-#[must_use]
-pub const fn prefers_bvh(slots: usize, moved: usize, visible: usize, queried: usize) -> bool {
-    slots >= AUTO_BVH_MIN_SLOTS
-        && moved * AUTO_MAX_MOVED_SHARE_DEN <= slots
-        && visible * 2 <= queried
-}
 
 /// Why a draw of the shared batch drew every slot although a culling mode
 /// is selected (see [`FrameCullStats::disengaged`]).
@@ -86,40 +54,4 @@ pub struct FrameCullStats {
     /// mirror, so the views fell back to the linear scan until the next
     /// [`Renderer3D::set_frame_culling`](crate::Renderer3D::set_frame_culling).
     pub bvh_quarantined: bool,
-}
-
-/// Hysteresis state of [`FrameCulling::Auto`](super::FrameCulling::Auto).
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct AutoPolicy {
-    /// Current choice.
-    pub(super) bvh: bool,
-    /// Consecutive uploads that preferred the other choice.
-    streak: u32,
-}
-
-impl AutoPolicy {
-    /// Feeds one upload's preference and returns the (possibly switched)
-    /// choice.
-    pub(super) fn feed(&mut self, prefer_bvh: bool) -> bool {
-        self.streak = if prefer_bvh == self.bvh {
-            0
-        } else {
-            self.streak + 1
-        };
-        if self.streak >= AUTO_SWITCH_FRAMES {
-            self.bvh = prefer_bvh;
-            self.streak = 0;
-        }
-        self.bvh
-    }
-}
-
-/// Camera list of the latest drawn frame: the only vote of
-/// [`FrameCulling::Auto`](super::FrameCulling::Auto) (see [`prefers_bvh`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CameraSample {
-    /// Listed camera slots.
-    pub(super) visible: usize,
-    /// Candidate camera slots (listed plus dropped).
-    pub(super) queried: usize,
 }

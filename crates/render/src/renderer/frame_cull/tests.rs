@@ -1,6 +1,6 @@
-//! CPU tests of the frame culler: the BVH criterion and its hysteresis,
-//! the conservative record spheres, the mirror sync, and linear-versus-BVH
-//! list parity against a brute-force sphere test.
+//! CPU tests of the frame culler: the mode-to-path mapping, the
+//! conservative record spheres, the mirror sync, and linear-versus-BVH list
+//! parity against a brute-force sphere test.
 
 use glam::Vec4;
 
@@ -75,30 +75,15 @@ fn views() -> Vec<Mat4> {
 }
 
 #[test]
-fn prefers_bvh_wants_many_slots_little_motion_and_a_sparse_view() {
-    assert!(prefers_bvh(AUTO_BVH_MIN_SLOTS, 0, 0, 0));
-    assert!(!prefers_bvh(AUTO_BVH_MIN_SLOTS - 1, 0, 0, 0));
-    let quarter = AUTO_BVH_MIN_SLOTS / AUTO_MAX_MOVED_SHARE_DEN;
-    assert!(prefers_bvh(AUTO_BVH_MIN_SLOTS, quarter, 10, 100));
-    assert!(!prefers_bvh(AUTO_BVH_MIN_SLOTS, quarter + 1, 10, 100));
-    assert!(prefers_bvh(AUTO_BVH_MIN_SLOTS, 0, 50, 100));
-    assert!(!prefers_bvh(AUTO_BVH_MIN_SLOTS, 0, 51, 100));
-}
-
-#[test]
-fn auto_policy_switches_only_after_a_held_preference() {
-    let mut policy = AutoPolicy::default();
-    for _ in 1..AUTO_SWITCH_FRAMES {
-        assert!(!policy.feed(true), "the switch waits for the full streak");
+fn only_the_explicit_bvh_mode_queries_the_tree() {
+    for mode in [FrameCulling::Off, FrameCulling::Linear, FrameCulling::Auto] {
+        assert!(!uses_bvh(mode, false), "{mode:?}");
     }
-    assert!(policy.feed(true), "the streak completes on the last frame");
-    assert!(policy.feed(true));
-    assert!(policy.feed(false), "one dissent does not switch back");
-    assert!(policy.feed(true), "an agreeing frame resets the streak");
-    for _ in 1..AUTO_SWITCH_FRAMES {
-        assert!(policy.feed(false));
-    }
-    assert!(!policy.feed(false));
+    assert!(uses_bvh(FrameCulling::Bvh, false));
+    assert!(
+        !uses_bvh(FrameCulling::Bvh, true),
+        "a quarantined tree idles"
+    );
 }
 
 #[test]
@@ -228,7 +213,7 @@ fn periodic_audit_queries_light_and_published_volumes() {
     let vp = views()[0].to_cols_array_2d();
     cull.shadow.publish_layer_vps(&[vp], &[]);
     cull.shadow.publish_cascade_vps(&[vp, vp]);
-    cull.note_camera(views()[1], 0, records.len());
+    cull.note_camera(views()[1]);
     // `culler` made the first upload; the round starts on upload 240 with
     // the mirror check and no volume.
     for frame in 2..=VERIFY_PERIOD_UPLOADS {
@@ -236,15 +221,15 @@ fn periodic_audit_queries_light_and_published_volumes() {
         assert_eq!(cull.stats().audited_volumes, 0, "frame {frame}");
     }
     // Point range plus six faces, the camera, one layer and two cascades:
-    // eleven volumes, two per upload.
+    // eleven volumes, one per upload.
     let mut audited = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..12 {
         cull.sync_records(&records, Some(&[]));
         let stats = cull.stats();
         assert_eq!(stats.sync.map(|sync| sync.stale_fallbacks), Some(0));
         audited.push(stats.audited_volumes);
     }
-    assert_eq!(audited, [2, 2, 2, 2, 2, 1, 0]);
+    assert_eq!(audited, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
 }
 
 #[test]
@@ -265,32 +250,33 @@ fn query_audit_flags_a_tree_that_answers_unlike_the_mirror() {
 }
 
 #[test]
-fn auto_mode_moves_to_the_bvh_for_a_sparse_static_scene() {
+fn auto_mode_scans_linearly_for_any_scene() {
     let records = grid(10);
-    let mut cull = culler(FrameCulling::Auto, &records);
-    let sparse = views()[3];
-    for _ in 0..=AUTO_SWITCH_FRAMES {
-        assert!(listed(&mut cull, &sparse, records.len() as u32).is_empty());
-        cull.note_camera(sparse, 0, records.len());
-        cull.sync_records(&records, Some(&[]));
+    let mut auto = culler(FrameCulling::Auto, &records);
+    let mut linear = culler(FrameCulling::Linear, &records);
+    for view in [views()[3], view_proj(Vec3::new(0.0, 0.0, 60.0), Vec3::ZERO)] {
+        for _ in 0..4 {
+            auto.sync_records(&records, Some(&[]));
+            let stats = auto.stats();
+            assert!(!stats.bvh && stats.sync.is_none(), "{stats:?}");
+            let count = records.len() as u32;
+            assert_eq!(
+                listed(&mut auto, &view, count),
+                listed(&mut linear, &view, count)
+            );
+        }
     }
-    assert!(cull.stats().bvh, "a held sparse preference selects the BVH");
-    let wide = view_proj(Vec3::new(0.0, 0.0, 60.0), Vec3::ZERO);
-    for _ in 0..=AUTO_SWITCH_FRAMES {
-        let all = listed(&mut cull, &wide, records.len() as u32);
-        assert_eq!(all.len(), records.len());
-        cull.note_camera(wide, all.len(), records.len());
-        cull.sync_records(&records, Some(&[]));
-    }
-    assert!(!cull.stats().bvh, "a held dense preference goes linear");
-    assert!(cull.stats().sync.is_none());
-    for _ in 0..=AUTO_SWITCH_FRAMES {
-        cull.sync_records(&records, Some(&[]));
-    }
-    assert!(
-        !cull.stats().bvh,
-        "uploads without a drawn frame hold the choice"
-    );
+}
+
+#[test]
+fn switching_to_off_clears_the_report() {
+    let records = grid(4);
+    let mut cull = culler(FrameCulling::Bvh, &records);
+    listed(&mut cull, &views()[0], records.len() as u32);
+    assert_ne!(cull.stats(), FrameCullStats::default());
+    cull.set_mode(FrameCulling::Off);
+    assert_eq!(cull.stats(), FrameCullStats::default());
+    assert!(!cull.covers(1));
 }
 
 #[test]

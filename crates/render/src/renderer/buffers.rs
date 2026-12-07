@@ -470,6 +470,25 @@ impl Renderer3D {
         (staged.records, staged.dirty)
     }
 
+    /// Test-only profiling hook: the production change-feed upload
+    /// ([`upload_instances_with_changes`](Self::upload_instances_with_changes):
+    /// the changed-only record build, the full write, and the frame-cull
+    /// mirror sync), so the frame-culling A/B (#337 review F-02) drives the
+    /// upload the ECS hosts run.
+    // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn profile_upload_changed(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        (instances, entities): (&[InstanceData], &[Entity]),
+        changed: &ornis_core::ComponentChanges,
+    ) {
+        let frame = InstanceFrame::new(instances, &[], entities);
+        let _ = self.upload_instances_with_changes(device, queue, frame, changed);
+    }
+
     /// Test-only profiling hook: the full-frame instance write
     /// (`write_instance_records`) timed on its own by the culling bench
     /// — this is the `upload_per_objects` stage of the profile report.

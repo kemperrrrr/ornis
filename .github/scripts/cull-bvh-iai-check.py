@@ -1,33 +1,34 @@
 #!/usr/bin/env python3
-"""#337 F8 gate over the gungraun output of `benches/cull_bvh_iai.rs`.
+"""#337 F8 report over the gungraun output of `benches/cull_bvh_iai.rs`.
 
-Reads the bench log (stdin or a path), collects the Callgrind instruction
-count (`Ir`) of every `cull_f8::<path> <id>` cell, and checks the BVH against
-the linear pass of the same scene and share inside this one run (instruction
-counts are deterministic, so no stored baseline is needed):
+Reads the bench log (stdin or a path) and collects the Callgrind instruction
+count (`Ir`) of every `cull_f8::<path> <scene>_<percent>` cell. Every path
+reads the same prepared sphere mirror (#337 review F-05); the baseline is
+`linear`, the renderer's `Linear` / `Auto` scan (`SphereLanes`), and every
+other path is reported as a ratio to it:
 
-- `bvh_query` at most RATIO_QUERY of `linear` for every cell;
-- `bvh_frame` (1 % dirty sync plus the query) at most RATIO_FRAME of
-  `linear` at 1 % visible.
+- `scalar`: the per-sphere scan of an array-of-structs mirror;
+- `bvh_query`: one BVH query;
+- `linear_frame` / `bvh_frame`: the staged 1 % jitter written into the
+  lanes, or dirty-synced into the tree, plus the scan or the query.
+
+Instruction counts ignore branch mispredictions and memory stalls, the very
+costs the vectorized scan removes, so they gate nothing between paths: the
+in-run gates are wall-clock ratios (`cull-bvh-wall-check.py`,
+`frame-cull-ab-check.py`). This script fails only when a cell is missing;
+the bench itself fails on an `Ir` growth past its soft limit.
 
 Prints a Markdown table (for $GITHUB_STEP_SUMMARY) and one `::notice::` with
-the counts, plus one `::error::` per failed check. Exit code 1 on a failed
-check or when no cell was parsed.
+the counts. Exit code 1 when a cell is missing or nothing was parsed.
 """
 
 import re
 import sys
 
-# Largest bvh_query / linear Ir ratio per visible share (percent -> ratio):
-# about 1.5x the worst measured ratio (#337 review R10; CI 47754679613 measured
-# 0.16-0.19 at 1 % and 0.27-0.48 at 10 % over the uniform, clustered, and
-# spread scenes).
-RATIO_QUERY = {1: 0.3, 10: 0.7}
-# Largest bvh_frame / linear Ir ratio at 1 % visible (measured 0.32-0.49).
-RATIO_FRAME = 0.75
+PATHS = ("linear", "scalar", "bvh_query", "linear_frame", "bvh_frame")
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-HEADER = re.compile(r"cull_f8::(linear|bvh_query|bvh_frame)\s+(\w+?)_(\d+)\b")
+HEADER = re.compile(r"cull_f8::(" + "|".join(PATHS) + r")\s+(\w+?)_(\d+)\b")
 INSTRUCTIONS = re.compile(r"^\s+Instructions:\s+([0-9][0-9,_]*)")
 
 
@@ -49,49 +50,42 @@ def parse(lines):
     return counts
 
 
-def check(counts):
-    """Table rows and failure messages."""
-    rows, failures = [], []
+def rows_of(counts):
+    """One row per cell (`Ir` of every path in PATHS order) and the missing cells."""
+    rows, missing = [], []
     cells = sorted({(scene, percent) for (_, scene, percent) in counts})
     for scene, percent in cells:
-        linear = counts.get(("linear", scene, percent))
-        query = counts.get(("bvh_query", scene, percent))
-        frame = counts.get(("bvh_frame", scene, percent))
-        if None in (linear, query, frame):
-            failures.append(f"{scene}/{percent}%: missing cell in the bench output")
+        values = [counts.get((path, scene, percent)) for path in PATHS]
+        absent = [path for path, value in zip(PATHS, values) if value is None]
+        if absent:
+            missing.append(f"{scene}/{percent}%: missing {', '.join(absent)}")
             continue
-        rows.append((scene, percent, linear, query, frame))
-        limit = RATIO_QUERY.get(percent)
-        if limit is not None and query > linear * limit:
-            failures.append(
-                f"{scene}/{percent}%: bvh_query {query} Ir > {limit} x linear {linear} Ir"
-            )
-        if percent == 1 and frame > linear * RATIO_FRAME:
-            failures.append(
-                f"{scene}/{percent}%: bvh_frame {frame} Ir > {RATIO_FRAME} x linear {linear} Ir"
-            )
-    return rows, failures
+        rows.append((scene, percent, values))
+    return rows, missing
 
 
 def main():
     source = open(sys.argv[1]) if len(sys.argv) > 1 else sys.stdin
-    counts = parse(source)
-    rows, failures = check(counts)
-    print("| scene | visible | linear Ir | bvh_query Ir | bvh_frame Ir | query/linear |")
-    print("|---|---|---|---|---|---|")
-    for scene, percent, linear, query, frame in rows:
-        print(f"| {scene} | {percent} % | {linear} | {query} | {frame} | {query / linear:.3f} |")
+    rows, missing = rows_of(parse(source))
+    ratios = " | ".join(f"{path}/linear" for path in PATHS[1:])
+    print(f"| scene | visible | {' | '.join(f'{path} Ir' for path in PATHS)} | {ratios} |")
+    print("|---|---|" + "---|" * (2 * len(PATHS) - 1))
+    for scene, percent, values in rows:
+        linear = values[0]
+        cells = " | ".join(str(value) for value in values)
+        shares = " | ".join(f"{value / linear:.2f}" for value in values[1:])
+        print(f"| {scene} | {percent} % | {cells} | {shares} |")
     summary = "; ".join(
-        f"{scene}/{percent}%: linear {linear} query {query} frame {frame}"
-        for scene, percent, linear, query, frame in rows
+        f"{scene}/{percent}%: " + " ".join(f"{p} {v}" for p, v in zip(PATHS, values))
+        for scene, percent, values in rows
     )
     print(f"::notice title=F8 instruction counts::{summary or 'no cells parsed'}")
-    for failure in failures:
-        print(f"::error title=F8 gate::{failure}")
+    for cell in missing:
+        print(f"::error title=F8 report::{cell}")
     if not rows:
-        print("::error title=F8 gate::no cull_f8 cell parsed from the bench output")
+        print("::error title=F8 report::no cull_f8 cell parsed from the bench output")
         return 1
-    return 1 if failures else 0
+    return 1 if missing else 0
 
 
 if __name__ == "__main__":

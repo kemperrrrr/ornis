@@ -84,7 +84,8 @@ impl Renderer3D {
 
     /// Mirrors the records of an instance upload (see
     /// [`FrameCull::sync_records`]) and keeps its queue for the list
-    /// buffers.
+    /// buffers; [`FrameCulling::Off`] returns right after the mode check
+    /// (#337 review F-09: the mode switch already dropped the mirror).
     pub(crate) fn sync_frame_cull(
         &self,
         queue: &wgpu::Queue,
@@ -92,8 +93,10 @@ impl Renderer3D {
         dirty: Option<&[u32]>,
     ) {
         let mut cull = self.frame_cull_state();
-        cull.lists.adopt_queue(queue);
-        cull.sync_records(records, dirty);
+        match cull.mode() {
+            FrameCulling::Off => {}
+            _ => cull.adopt_upload(queue, records, dirty),
+        }
     }
 
     /// Rewinds the list buffer for a new frame's camera (see
@@ -142,29 +145,43 @@ impl Renderer3D {
     }
 
     /// The camera list of the g-buffer's shared batch, culled against the
-    /// uploaded camera matrix (TAA jitter included) and recorded as the
-    /// Auto vote; `None` draws all.
+    /// uploaded camera matrix (TAA jitter included); `None` draws all.
+    /// [`FrameCulling::Off`] returns right after the mode check (#337
+    /// review F-09).
     pub(crate) fn camera_list(
         &self,
         device: &wgpu::Device,
         mesh: &Mesh,
         instance_count: u32,
     ) -> Option<ListedBatch> {
+        let mut cull = self.frame_cull_state();
+        match cull.mode() {
+            FrameCulling::Off => None,
+            _ => self.list_camera(&mut cull, device, (mesh, instance_count)),
+        }
+    }
+
+    /// [`Self::camera_list`] for an active mode; a culled draw notes its
+    /// view-projection as the audit's camera volume.
+    fn list_camera(
+        &self,
+        cull: &mut FrameCull,
+        device: &wgpu::Device,
+        (mesh, instance_count): (&Mesh, u32),
+    ) -> Option<ListedBatch> {
         let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
         let layout = &self.gbuffer_indices_bind_group_layout;
         let views = [Some(view_proj)];
-        let mut cull = self.frame_cull_state();
-        let list = Self::cull_engages(&mut cull, device, (mesh, instance_count), true)
-            .then(|| pack_lists(&mut cull, device, layout, (&views, instance_count)))
+        let list = Self::cull_engages(cull, device, (mesh, instance_count), true)
+            .then(|| pack_lists(cull, device, layout, (&views, instance_count)))
             .flatten()
             .and_then(|mut lists| lists.pop());
-        list.inspect(|list| {
-            cull.note_camera(view_proj, list.count as usize, instance_count as usize);
-        })
+        list.inspect(|_| cull.note_camera(view_proj))
     }
 
     /// Caster lists for one depth pre-pass over `views`; `None` draws
-    /// every caster into every view.
+    /// every caster into every view. [`FrameCulling::Off`] returns right
+    /// after the mode check (#337 review F-09).
     pub(crate) fn shadow_caster_lists(
         &self,
         device: &wgpu::Device,
@@ -172,10 +189,24 @@ impl Renderer3D {
         instance_count: u32,
         views: ShadowViewSet,
     ) -> Option<ShadowCasterLists> {
-        let atlas = self.atlas_cull_vps(views.atlas);
         let mut cull = self.frame_cull_state();
-        Self::cull_engages(&mut cull, device, (mesh, instance_count), false)
-            .then(|| self.build_caster_lists(&mut cull, device, views, &atlas, instance_count))
+        match cull.mode() {
+            FrameCulling::Off => None,
+            _ => self.list_casters(&mut cull, device, (mesh, instance_count), views),
+        }
+    }
+
+    /// [`Self::shadow_caster_lists`] for an active mode.
+    fn list_casters(
+        &self,
+        cull: &mut FrameCull,
+        device: &wgpu::Device,
+        (mesh, instance_count): (&Mesh, u32),
+        views: ShadowViewSet,
+    ) -> Option<ShadowCasterLists> {
+        let atlas = self.atlas_cull_vps(views.atlas);
+        Self::cull_engages(cull, device, (mesh, instance_count), false)
+            .then(|| self.build_caster_lists(cull, device, views, &atlas, instance_count))
             .flatten()
     }
 

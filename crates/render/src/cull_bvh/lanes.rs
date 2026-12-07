@@ -1,0 +1,275 @@
+//! Structure-of-arrays sphere mirror and its vectorized frustum scan
+//! ([`SphereLanes`]): the linear path of the renderer's frame culling
+//! (#337 review F-04, F-05).
+//!
+//! The scan tests [`SPHERE_LANES`] spheres per step with a branch-free
+//! mask the compiler turns into SIMD compares, and lists exactly the slots
+//! [`Frustum::sphere_visible`] keeps: every input it treats as "never cull"
+//! (a non-finite center or radius, a negative radius) is stored as an
+//! always-visible lane, a non-finite plane is replaced by a plane every
+//! stored lane passes, and the plane distance is evaluated in the same
+//! operation order, so the lists are bit-for-bit those of the scalar test
+//! (and of [`super::CullBvh`]).
+
+use std::ops::Range;
+
+use glam::{Vec3, Vec4};
+
+use crate::camera::Frustum;
+
+/// Spheres one scan step tests at once (one AVX or two SSE / NEON registers).
+pub const SPHERE_LANES: usize = 8;
+
+/// Columns of one scan block: center x, y, z and radius.
+const COLUMNS: usize = 4;
+
+/// One scan block: [`COLUMNS`] columns of [`SPHERE_LANES`] lanes.
+type Block = [[f32; SPHERE_LANES]; COLUMNS];
+
+/// Planes of a frustum.
+type Planes = [Vec4; 6];
+
+/// The lane stored for `sphere`: the sphere itself, or the always-visible
+/// lane (origin, infinite radius) for an input
+/// [`Frustum::sphere_visible`] never culls.
+fn lane_of((center, radius): (Vec3, f32)) -> [f32; COLUMNS] {
+    let valid = center.is_finite() && radius.is_finite() && radius >= 0.0;
+    match valid {
+        true => [center.x, center.y, center.z, radius],
+        false => [0.0, 0.0, 0.0, f32::INFINITY],
+    }
+}
+
+/// `plane`, or the zero plane for a non-finite one: every stored lane has
+/// a finite center and a non-negative radius, so it passes the zero plane
+/// exactly like [`Frustum::sphere_visible`] skips the non-finite one.
+fn scan_plane(plane: Vec4) -> Vec4 {
+    match plane.is_finite() {
+        true => plane,
+        false => Vec4::ZERO,
+    }
+}
+
+/// `range` clamped to `len`, split at the end of its whole
+/// [`SPHERE_LANES`] blocks: `(start, full, end)`.
+fn split_range(range: Range<usize>, len: usize) -> (usize, usize, usize) {
+    let end = range.end.min(len);
+    let start = range.start.min(end);
+    (start, end - (end - start) % SPHERE_LANES, end)
+}
+
+/// Appends the slots of `columns` (whole [`SPHERE_LANES`] blocks of center
+/// x, y, z and radius, slot `first` at index `0`) that pass every plane.
+/// A lane is dropped only when its signed distance to a plane lies below
+/// `-radius`; a NaN distance keeps it, as the scalar `distance < -radius`
+/// test does. The mask stays branch-free so the plane loop vectorizes.
+fn scan_blocks(planes: &Planes, columns: [&[f32]; COLUMNS], first: usize, out: &mut Vec<u32>) {
+    let [x, y, z, r] = columns.map(|column| column.as_chunks::<SPHERE_LANES>().0);
+    for block in 0..r.len() {
+        let (x, y, z, r) = (&x[block], &y[block], &z[block], &r[block]);
+        let mut keep = [true; SPHERE_LANES];
+        for plane in planes {
+            for lane in 0..SPHERE_LANES {
+                let distance = plane.x * x[lane] + plane.y * y[lane] + plane.z * z[lane] + plane.w;
+                keep[lane] &= distance >= -r[lane] || distance.is_nan();
+            }
+        }
+        let start = first + block * SPHERE_LANES;
+        let kept = keep.iter().enumerate().filter(|(_, keep)| **keep);
+        out.extend(kept.map(|(lane, _)| (start + lane) as u32));
+    }
+}
+
+/// Structure-of-arrays copy of a sphere array, scanned against frusta
+/// [`SPHERE_LANES`] slots at a time (see the module docs).
+#[derive(Debug, Clone, Default)]
+pub struct SphereLanes {
+    /// Center x of every slot.
+    x: Vec<f32>,
+    /// Center y of every slot.
+    y: Vec<f32>,
+    /// Center z of every slot.
+    z: Vec<f32>,
+    /// Radius of every slot (`+inf` for an always-visible slot).
+    r: Vec<f32>,
+}
+
+impl SphereLanes {
+    /// Lanes of `spheres`.
+    #[must_use]
+    pub fn from_spheres(spheres: &[(Vec3, f32)]) -> Self {
+        let mut lanes = Self::default();
+        lanes.rebuild(spheres);
+        lanes
+    }
+
+    /// Slots mirrored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.r.len()
+    }
+
+    /// Whether no slot is mirrored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.r.is_empty()
+    }
+
+    /// Replaces every lane with the spheres of `spheres`.
+    pub fn rebuild(&mut self, spheres: &[(Vec3, f32)]) {
+        let columns = [&mut self.x, &mut self.y, &mut self.z, &mut self.r];
+        for column in columns {
+            column.clear();
+            column.reserve(spheres.len());
+        }
+        spheres.iter().for_each(|&sphere| {
+            let [x, y, z, r] = lane_of(sphere);
+            self.x.push(x);
+            self.y.push(y);
+            self.z.push(z);
+            self.r.push(r);
+        });
+    }
+
+    /// Replaces the lane of `slot` (below [`Self::len`]) with `sphere`.
+    pub fn set(&mut self, slot: usize, sphere: (Vec3, f32)) {
+        let [x, y, z, r] = lane_of(sphere);
+        self.x[slot] = x;
+        self.y[slot] = y;
+        self.z[slot] = z;
+        self.r[slot] = r;
+    }
+
+    /// Writes into `out` the ascending slots below `limit` (clamped to
+    /// [`Self::len`]) whose sphere touches `frustum`: exactly the slots
+    /// [`Frustum::sphere_visible`] keeps.
+    pub fn scan(&self, frustum: &Frustum, limit: usize, out: &mut Vec<u32>) {
+        out.clear();
+        self.scan_range(frustum, 0..limit, out);
+    }
+
+    /// Appends to `out` the ascending slots of `range` (clamped to
+    /// [`Self::len`]) whose sphere touches `frustum`; disjoint ranges can be
+    /// scanned on separate threads and concatenated in order.
+    pub fn scan_range(&self, frustum: &Frustum, range: Range<usize>, out: &mut Vec<u32>) {
+        let planes = frustum.planes().map(scan_plane);
+        let (start, full, end) = split_range(range, self.len());
+        let [x, y, z, r] = self.columns().map(|column| &column[start..full]);
+        scan_blocks(&planes, [x, y, z, r], start, out);
+        (full..end).step_by(SPHERE_LANES).for_each(|first| {
+            let [x, y, z, r] = self.tail_block(first, end);
+            scan_blocks(&planes, [&x, &y, &z, &r], first, out);
+        });
+    }
+
+    /// The four columns, in [`Block`] order.
+    fn columns(&self) -> [&[f32]; COLUMNS] {
+        [&self.x, &self.y, &self.z, &self.r]
+    }
+
+    /// The partial block of the slots `first..end` (fewer than
+    /// [`SPHERE_LANES`]); the lanes past `end` get a radius of `-inf`,
+    /// which every plane drops.
+    fn tail_block(&self, first: usize, end: usize) -> Block {
+        let mut block = [[0.0; SPHERE_LANES]; COLUMNS];
+        block[COLUMNS - 1] = [f32::NEG_INFINITY; SPHERE_LANES];
+        let count = end - first;
+        let columns = [&self.x, &self.y, &self.z, &self.r];
+        for (lanes, column) in block.iter_mut().zip(columns) {
+            lanes[..count].copy_from_slice(&column[first..end]);
+        }
+        block
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Mat4;
+
+    use super::*;
+
+    /// 60° perspective view-projection from `eye` toward the origin.
+    fn view_proj(eye: Vec3) -> Mat4 {
+        let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
+        let projection =
+            glam::camera::rh::proj::directx::perspective(60.0_f32.to_radians(), 1.5, 0.1, 50.0);
+        projection * view
+    }
+
+    /// Slots of `spheres` the scalar test keeps.
+    fn scalar(spheres: &[(Vec3, f32)], frustum: &Frustum, range: Range<usize>) -> Vec<u32> {
+        range
+            .filter(|&slot| frustum.sphere_visible(spheres[slot].0, spheres[slot].1))
+            .map(|slot| slot as u32)
+            .collect()
+    }
+
+    /// A line of spheres across the view, plus every degenerate input.
+    fn spheres() -> Vec<(Vec3, f32)> {
+        let mut spheres: Vec<(Vec3, f32)> = (0..61)
+            .map(|index| {
+                let x = index as f32 * 1.7 - 50.0;
+                (
+                    Vec3::new(x, (index % 5) as f32 - 2.0, -(index % 7) as f32),
+                    0.4 + (index % 3) as f32,
+                )
+            })
+            .collect();
+        spheres.extend([
+            (Vec3::new(f32::NAN, 0.0, 0.0), 1.0),
+            (Vec3::new(0.0, f32::INFINITY, 0.0), 1.0),
+            (Vec3::new(400.0, 0.0, 0.0), f32::NAN),
+            (Vec3::new(400.0, 0.0, 0.0), -1.0),
+            (Vec3::new(400.0, 0.0, 0.0), f32::INFINITY),
+            (Vec3::new(3e38, -3e38, 3e38), 0.0),
+        ]);
+        spheres
+    }
+
+    #[test]
+    fn scan_lists_exactly_what_the_scalar_test_keeps() {
+        let spheres = spheres();
+        let lanes = SphereLanes::from_spheres(&spheres);
+        assert_eq!(lanes.len(), spheres.len());
+        for eye in [
+            Vec3::new(0.0, 3.0, 20.0),
+            Vec3::new(-30.0, 2.0, 5.0),
+            Vec3::new(0.0, 0.0, -90.0),
+        ] {
+            let frustum = Frustum::from_view_proj_padded(&view_proj(eye), 16.0);
+            for limit in [0, 5, 8, 9, 40, spheres.len(), spheres.len() + 3] {
+                let mut out = vec![u32::MAX];
+                lanes.scan(&frustum, limit, &mut out);
+                let expected = scalar(&spheres, &frustum, 0..limit.min(spheres.len()));
+                assert_eq!(out, expected, "eye {eye}, limit {limit}");
+            }
+            let mut parts = Vec::new();
+            lanes.scan_range(&frustum, 0..13, &mut parts);
+            lanes.scan_range(&frustum, 13..spheres.len(), &mut parts);
+            assert_eq!(parts, scalar(&spheres, &frustum, 0..spheres.len()));
+        }
+    }
+
+    #[test]
+    fn non_finite_planes_are_skipped_and_updates_land() {
+        let mut spheres = spheres();
+        let mut lanes = SphereLanes::from_spheres(&spheres);
+        let mut broken = view_proj(Vec3::new(0.0, 3.0, 20.0));
+        broken.x_axis.x = f32::NAN;
+        let frustum = Frustum::from_view_proj(&broken);
+        let mut out = Vec::new();
+        lanes.scan(&frustum, spheres.len(), &mut out);
+        assert_eq!(out, scalar(&spheres, &frustum, 0..spheres.len()));
+        spheres[3] = (Vec3::new(0.0, 0.0, 0.0), 1.0);
+        spheres[62] = (Vec3::new(500.0, 0.0, 0.0), 1.0);
+        lanes.set(3, spheres[3]);
+        lanes.set(62, spheres[62]);
+        let frustum = Frustum::from_view_proj(&view_proj(Vec3::new(0.0, 3.0, 20.0)));
+        lanes.scan(&frustum, spheres.len(), &mut out);
+        assert_eq!(out, scalar(&spheres, &frustum, 0..spheres.len()));
+        lanes.rebuild(&[]);
+        assert!(lanes.is_empty());
+        lanes.scan(&frustum, 10, &mut out);
+        assert!(out.is_empty());
+    }
+}

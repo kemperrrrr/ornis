@@ -1,11 +1,15 @@
 //! CPU frame culling of the shared instance batch (#337).
 //!
 //! Every instance upload mirrors the bounding sphere of each per-object
-//! record ([`FrameCull::sync_records`]) and, while the BVH is in use,
-//! syncs a [`CullBvh`] over the mirror in `O(K log N)` for the `K` records
-//! whose sphere changed. Draws then ask for per-view slot lists: the camera
-//! list of the g-buffer and one caster list per shadow layer, CSM cascade,
-//! cube face, or atlas tile.
+//! record ([`FrameCull::sync_records`]) into a structure-of-arrays
+//! [`SphereLanes`] copy and, while the BVH is in use, syncs a [`CullBvh`]
+//! over the mirror in `O(K log N)` for the `K` records whose sphere
+//! changed. Draws then ask for per-view slot lists: the camera list of the
+//! g-buffer and one caster list per shadow layer, CSM cascade, cube face,
+//! or atlas tile. The linear path scans the lanes eight spheres at a time;
+//! #337 review F-04 measured it 7–37× ahead of the BVH query at 100k
+//! instances, so [`FrameCulling::Auto`] uses it and the BVH stays an
+//! explicit opt-in.
 //!
 //! The lists come from the very matrices the passes rasterize with (the
 //! camera uniform and the published shadow view-projections), and a slot
@@ -26,16 +30,12 @@ use glam::{Mat4, Vec3};
 
 use super::PerObjectGpu;
 use crate::camera::Frustum;
-use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats};
+use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats, SphereLanes};
 
 pub(crate) use lists::ListedBatch;
 use shadow::{ShadowCull, ShadowVps, ordered_vps};
 pub(crate) use shadow::{ShadowDraw, ShadowView, ShadowViewSet};
-pub use stats::{
-    AUTO_BVH_MIN_SLOTS, AUTO_MAX_MOVED_SHARE_DEN, AUTO_SWITCH_FRAMES, CullDisengaged,
-    FrameCullStats, prefers_bvh,
-};
-use stats::{AutoPolicy, CameraSample};
+pub use stats::{CullDisengaged, FrameCullStats};
 
 /// CPU culling mode of the shared instance batch (#337); see
 /// [`Renderer3D::set_frame_culling`](super::Renderer3D::set_frame_culling).
@@ -44,12 +44,16 @@ pub enum FrameCulling {
     /// Every pass draws every instance: the historical frame.
     #[default]
     Off,
-    /// Per-view lists from a linear scan of the mirrored spheres.
+    /// Per-view lists from the vectorized linear scan of the mirrored
+    /// spheres ([`SphereLanes`]).
     Linear,
-    /// Per-view lists from the shared [`CullBvh`].
+    /// Per-view lists from the shared [`CullBvh`] (explicit opt-in: the
+    /// query, its sync, and the periodic audit cost more CPU than the
+    /// linear scan at every measured scene size and visible share).
     Bvh,
-    /// [`Self::Linear`] or [`Self::Bvh`], whichever [`prefers_bvh`] picks;
-    /// a preference must hold for [`AUTO_SWITCH_FRAMES`] uploads to switch.
+    /// The mode hosts should pick: currently [`Self::Linear`]. A future
+    /// policy may route views elsewhere only on frame measurements (#337
+    /// review F-04, F-08).
     Auto,
 }
 
@@ -124,12 +128,10 @@ pub(crate) fn record_sphere(record: &PerObjectGpu) -> (Vec3, f32) {
     (center, norm * SPHERE_MARGIN + roundoff)
 }
 
-/// Draw-side notes of the frame culler that outlive one upload: the Auto
-/// vote of the camera, the disengage reason, and the BVH quarantine.
+/// Draw-side notes of the frame culler that outlive one upload: the
+/// disengage reason and the BVH quarantine.
 #[derive(Debug, Default)]
 struct CullNotes {
-    /// Camera list of the latest draw; taken by the next upload.
-    camera: Option<CameraSample>,
     /// Why the latest shared-batch draw drew every slot.
     disengaged: Option<CullDisengaged>,
     /// Last disengage reason handed to the host log.
@@ -159,23 +161,10 @@ const fn moved_records(reshaped: bool, spheres: usize, changed: usize) -> usize 
     }
 }
 
-/// Whether this frame queries the BVH under `mode`; Auto feeds
-/// `preferred` to `policy` (holding its choice without a vote), and a
-/// `quarantined` BVH is never chosen.
-fn choose_bvh(
-    mode: FrameCulling,
-    policy: &mut AutoPolicy,
-    preferred: Option<bool>,
-    quarantined: bool,
-) -> bool {
-    let held = policy.bvh;
-    let auto = preferred.map_or(held, |prefer| policy.feed(prefer));
-    let wanted = match mode {
-        FrameCulling::Off | FrameCulling::Linear => false,
-        FrameCulling::Bvh => true,
-        FrameCulling::Auto => auto,
-    };
-    wanted && !quarantined
+/// Whether this frame queries the BVH under `mode`: only the explicit
+/// [`FrameCulling::Bvh`], and never a `quarantined` tree.
+fn uses_bvh(mode: FrameCulling, quarantined: bool) -> bool {
+    mode == FrameCulling::Bvh && !quarantined
 }
 
 /// Forgets the tree epoch: the views scan the mirror linearly.
@@ -202,6 +191,8 @@ pub(crate) struct FrameCull {
     mode: FrameCulling,
     /// Bounding sphere of every per-object record of the last upload.
     spheres: Vec<(Vec3, f32)>,
+    /// Structure-of-arrays copy of [`Self::spheres`] the linear path scans.
+    lanes: SphereLanes,
     /// Whether [`Self::spheres`] mirrors the live per-object buffer.
     mirrored: bool,
     /// Ascending records whose sphere changed in the last upload (reused).
@@ -212,8 +203,6 @@ pub(crate) struct FrameCull {
     bvh_epoch: Option<u64>,
     /// Traversal scratch reused by every query.
     scratch: CullScratch,
-    /// Auto-mode hysteresis.
-    policy: AutoPolicy,
     /// Report of the current frame.
     stats: FrameCullStats,
     /// Draw-side notes that outlive one upload.
@@ -228,12 +217,11 @@ pub(crate) struct FrameCull {
 
 impl FrameCull {
     /// Selects `mode`; the next upload re-mirrors densely, the audit phase
-    /// restarts, and the disengage reason and quarantine clear.
+    /// restarts, and the report, the disengage reason, and the quarantine
+    /// clear.
     pub(crate) fn set_mode(&mut self, mode: FrameCulling) {
         self.mode = mode;
-        self.mirrored = false;
-        self.bvh_epoch = None;
-        self.policy = AutoPolicy::default();
+        self.idle();
         self.notes = CullNotes::default();
         self.audit.restart();
     }
@@ -262,6 +250,18 @@ impl FrameCull {
         }
     }
 
+    /// Keeps the queue of an instance upload for the list buffers and
+    /// mirrors its records (see [`Self::sync_records`]).
+    pub(crate) fn adopt_upload(
+        &mut self,
+        queue: &wgpu::Queue,
+        records: &[PerObjectGpu],
+        dirty: Option<&[u32]>,
+    ) {
+        self.lists.adopt_queue(queue);
+        self.sync_records(records, dirty);
+    }
+
     /// Forgets the mirror, the tree epoch, and the report.
     fn idle(&mut self) {
         self.mirrored = false;
@@ -269,21 +269,11 @@ impl FrameCull {
         self.stats = FrameCullStats::default();
     }
 
-    /// [`Self::sync_records`] for an active mode. Auto votes with the
-    /// camera list of the frame drawn since the previous upload and holds
-    /// its choice when no frame was drawn.
+    /// [`Self::sync_records`] for an active mode.
     fn sync_active(&mut self, records: &[PerObjectGpu], dirty: Option<&[u32]>) {
         let reshaped = self.mirror(records, dirty);
         let moved = moved_records(reshaped, self.spheres.len(), self.changed.len());
-        let vote = self.notes.camera.take();
-        let preferred =
-            vote.map(|camera| prefers_bvh(records.len(), moved, camera.visible, camera.queried));
-        let bvh = choose_bvh(
-            self.mode,
-            &mut self.policy,
-            preferred,
-            self.notes.quarantined,
-        );
+        let bvh = uses_bvh(self.mode, self.notes.quarantined);
         self.stats = FrameCullStats {
             slots: records.len(),
             moved,
@@ -293,8 +283,9 @@ impl FrameCull {
         self.stats.sync = self.sync_bvh(bvh, reshaped);
     }
 
-    /// Updates [`Self::spheres`] and [`Self::changed`]; `true` when the
-    /// record count changed or no mirror existed (a dense re-mirror).
+    /// Updates [`Self::spheres`], [`Self::lanes`], and [`Self::changed`];
+    /// `true` when the record count changed or no mirror existed (a dense
+    /// re-mirror).
     fn mirror(&mut self, records: &[PerObjectGpu], dirty: Option<&[u32]>) -> bool {
         self.changed.clear();
         let reshaped = !self.mirrored || self.spheres.len() != records.len();
@@ -302,6 +293,7 @@ impl FrameCull {
         if reshaped {
             self.spheres.clear();
             self.spheres.extend(records.iter().map(record_sphere));
+            self.lanes.rebuild(&self.spheres);
             return true;
         }
         match dirty {
@@ -320,6 +312,7 @@ impl FrameCull {
             let sphere = record_sphere(record);
             if !same_sphere(sphere, self.spheres[slot as usize]) {
                 self.spheres[slot as usize] = sphere;
+                self.lanes.set(slot as usize, sphere);
                 self.changed.push(slot);
             }
         }
@@ -413,6 +406,7 @@ impl FrameCull {
             self.mode = FrameCulling::Off;
             self.mirrored = false;
             self.bvh_epoch = None;
+            self.stats = FrameCullStats::default();
             eprintln!(
                 "[ornis-render] frame culling: the device reads fewer than two storage \
                  buffers in the vertex stage; culling falls back to off"
@@ -424,15 +418,15 @@ impl FrameCull {
         reason.is_none()
     }
 
-    /// Records the camera list of a draw (`visible` of `queried` slots
-    /// in `view_proj`) as the next Auto vote and the audit's camera volume.
-    pub(crate) fn note_camera(&mut self, view_proj: Mat4, visible: usize, queried: usize) {
-        self.notes.camera = Some(CameraSample { visible, queried });
+    /// Records the camera view-projection of a culled draw as the audit's
+    /// camera volume.
+    pub(crate) fn note_camera(&mut self, view_proj: Mat4) {
         self.audit.camera = Some(view_proj);
     }
 
     /// Writes the ascending slots below `limit` visible in `view_proj` into
-    /// `out` (BVH or linear scan, identical results) and counts the view.
+    /// `out` (BVH query or vectorized linear scan, identical results) and
+    /// counts the view.
     pub(crate) fn list_view(&mut self, view_proj: &Mat4, limit: u32, out: &mut Vec<u32>) {
         let frustum = Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS);
         let limit = limit as usize;
@@ -442,16 +436,7 @@ impl FrameCull {
                     .query_frustum_into(&frustum, &mut self.scratch, out);
                 out.truncate(out.partition_point(|&slot| (slot as usize) < limit));
             }
-            false => {
-                out.clear();
-                out.extend(
-                    self.spheres[..limit]
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, sphere)| frustum.sphere_visible(sphere.0, sphere.1))
-                        .map(|(slot, _)| slot as u32),
-                );
-            }
+            false => self.lanes.scan(&frustum, limit, out),
         }
         self.stats.views += 1;
         self.stats.listed += out.len();

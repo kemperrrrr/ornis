@@ -1,17 +1,26 @@
 //! #337 F8 and F1 measurements.
 //!
-//! F8: the BVH against tuned linear passes on three scenes — the uniform
+//! F8: the BVH against the linear scans on three scenes — the uniform
 //! cloud of `benches/cull_bvh_bench`, a clustered cloud, and a cloud whose
 //! radii spread over two orders of magnitude. Each frame jitters 1 % of the
-//! instances, then culls with one camera through four paths: the reference
-//! linear scan ([`compact_visible_indices`]), a structure-of-arrays scan
-//! the compiler vectorizes, the same scan split over the rayon pool, and the
-//! BVH (dirty sync plus query). p50 / p99 / max per path are printed.
+//! instances and refreshes the sphere mirrors every path reads (outside
+//! the timing, as the renderer mirrors every upload in every mode), then
+//! culls with one camera through five paths (#337 review F-05):
+//!
+//! - `linear`: the renderer's `Linear` / `Auto` scan ([`SphereLanes`]);
+//! - `scalar`: the per-sphere scan of the array-of-structs mirror;
+//! - `parallel`: the `linear` scan split over the rayon pool;
+//! - `bvh`: the dirty sync of the moved slots plus the query;
+//! - `matrices`: [`compact_visible_indices`], which derives every sphere
+//!   from two matrices per call (the reference of the first F8 report;
+//!   listed for context only).
+//!
+//! p50 / p99 / max per path are printed; CI gates the in-run ratio of
+//! `linear` to `scalar` (`.github/scripts/cull-bvh-wall-check.py`).
 //!
 //! F1: the end-to-end host frame — ECS extract, the renderer's sphere mirror
-//! with a dirty BVH sync over the changed slots, one query — against extract
-//! plus the linear cull, on an ECS scene that moves 1 % of its entities per
-//! frame.
+//! diffed slot by slot, then either a dirty BVH sync plus one query or the
+//! linear scan — on an ECS scene that moves 1 % of its entities per frame.
 //!
 //! Run (ignored by default, release build):
 //!
@@ -29,10 +38,9 @@ mod f8;
 mod scene;
 
 use std::hint::black_box;
-use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::{Engine, Entity};
 use ornis_render::camera::Frustum;
@@ -40,7 +48,8 @@ use ornis_render::extraction::{
     FrameUpload, cull_frame_upload, extract_render_data_with_changes, instance_sphere,
 };
 use ornis_render::{
-    CullBvh, CullScratch, CullSyncMode, CullSyncStats, InstanceData, compact_visible_indices,
+    CullBvh, CullScratch, CullSyncMode, CullSyncStats, InstanceData, SPHERE_LANES, SphereLanes,
+    compact_visible_indices,
 };
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -59,104 +68,39 @@ const SHARES: [usize; 3] = [1, 10, 100];
 const PERCENTILE: usize = 99;
 /// Entities of the manual end-to-end host series.
 const ECS_SIZE: usize = 20_000;
-/// Lanes of one vectorized plane test.
-const LANES: usize = 8;
+/// The F8 paths, in timing and report order.
+const PATHS: [&str; 5] = ["linear", "scalar", "parallel", "bvh", "matrices"];
 
-/// Structure-of-arrays copy of the instance spheres.
-#[derive(Default)]
-struct Soa {
-    x: Vec<f32>,
-    y: Vec<f32>,
-    z: Vec<f32>,
-    r: Vec<f32>,
-}
-
-impl Soa {
-    /// Writes the sphere of every listed slot.
-    fn refresh(&mut self, spheres: &[(Vec3, f32)], slots: impl Iterator<Item = usize>) {
-        for slot in slots {
-            let (center, radius) = spheres[slot];
-            (self.x[slot], self.y[slot], self.z[slot]) = (center.x, center.y, center.z);
-            self.r[slot] = radius;
-        }
-    }
-
-    /// SoA copy of `spheres`.
-    fn of(spheres: &[(Vec3, f32)]) -> Self {
-        let column = |pick: fn(&(Vec3, f32)) -> f32| spheres.iter().map(pick).collect();
-        Self {
-            x: column(|sphere| sphere.0.x),
-            y: column(|sphere| sphere.0.y),
-            z: column(|sphere| sphere.0.z),
-            r: column(|sphere| sphere.1),
-        }
-    }
-
-    /// Whether `slot` passes every plane, as [`Frustum::sphere_visible`]
-    /// decides it for finite input.
-    fn visible(&self, planes: &[Vec4; 6], slot: usize) -> bool {
-        planes.iter().all(|plane| {
-            let distance = plane.x * self.x[slot] + plane.y * self.y[slot] + plane.z * self.z[slot];
-            distance + plane.w >= -self.r[slot]
+/// [`SphereLanes::scan_range`] over every slot on the rayon pool:
+/// `threads` lane-aligned chunks, each scanned into its own list, then
+/// concatenated in chunk order so the result stays ascending.
+fn scan_parallel(lanes: &SphereLanes, frustum: &Frustum, threads: usize, out: &mut Vec<u32>) {
+    let len = lanes.len();
+    let per_thread = len.div_ceil(threads.max(1));
+    let chunk = per_thread.next_multiple_of(SPHERE_LANES).max(SPHERE_LANES);
+    let parts: Vec<Vec<u32>> = (0..len.div_ceil(chunk))
+        .into_par_iter()
+        .map(|index| {
+            let start = index * chunk;
+            let mut part = Vec::new();
+            lanes.scan_range(frustum, start..(start + chunk).min(len), &mut part);
+            part
         })
-    }
-
-    /// Appends the visible slots of `range` to `out`, [`LANES`] at a time
-    /// through a branch-free mask the compiler vectorizes.
-    fn scan(&self, planes: &[Vec4; 6], range: Range<usize>, out: &mut Vec<u32>) {
-        let mut start = range.start;
-        while start + LANES <= range.end {
-            let lanes = start..start + LANES;
-            let x = &self.x[lanes.clone()];
-            let y = &self.y[lanes.clone()];
-            let z = &self.z[lanes.clone()];
-            let r = &self.r[lanes];
-            let mut mask = [true; LANES];
-            for plane in planes {
-                for (lane, keep) in mask.iter_mut().enumerate() {
-                    let d = plane.x * x[lane] + plane.y * y[lane] + plane.z * z[lane];
-                    *keep &= d + plane.w >= -r[lane];
-                }
-            }
-            let kept = mask.iter().enumerate().filter(|(_, keep)| **keep);
-            out.extend(kept.map(|(lane, _)| (start + lane) as u32));
-            start += LANES;
-        }
-        let tail = (start..range.end).filter(|&slot| self.visible(planes, slot));
-        out.extend(tail.map(|slot| slot as u32));
-    }
-
-    /// [`Self::scan`] over every slot on the rayon pool: `threads`
-    /// [`LANES`]-aligned chunks, each scanned into its own list, then
-    /// concatenated in chunk order so the result stays ascending.
-    fn scan_parallel(&self, planes: &[Vec4; 6], threads: usize, out: &mut Vec<u32>) {
-        let len = self.r.len();
-        let per_thread = len.div_ceil(threads.max(1));
-        let chunk = per_thread.next_multiple_of(LANES).max(LANES);
-        let parts: Vec<Vec<u32>> = (0..len.div_ceil(chunk))
-            .into_par_iter()
-            .map(|index| {
-                let start = index * chunk;
-                let mut part = Vec::new();
-                self.scan(planes, start..(start + chunk).min(len), &mut part);
-                part
-            })
-            .collect();
-        out.clear();
-        parts.iter().for_each(|part| out.extend_from_slice(part));
-    }
+        .collect();
+    out.clear();
+    parts.iter().for_each(|part| out.extend_from_slice(part));
 }
 
 /// Live state of one F8 series.
 struct Series {
     instances: Vec<InstanceData>,
     spheres: Vec<(Vec3, f32)>,
-    soa: Soa,
+    lanes: SphereLanes,
     dirty: Vec<u32>,
     bvh: CullBvh,
     scratch: CullScratch,
     visible: Vec<u32>,
-    planes: [Vec4; 6],
+    frustum: Frustum,
     view_proj: Mat4,
     threads: usize,
 }
@@ -167,69 +111,88 @@ impl Series {
         let view_proj = camera_for_share(instances, percent);
         Self {
             bvh: CullBvh::from_spheres(&spheres),
-            soa: Soa::of(&spheres),
+            lanes: SphereLanes::from_spheres(&spheres),
             instances: instances.to_vec(),
             spheres,
             dirty: Vec::new(),
             scratch: CullScratch::new(),
             visible: Vec::new(),
-            planes: Frustum::from_view_proj(&view_proj).planes(),
+            frustum: Frustum::from_view_proj(&view_proj),
             view_proj,
             threads: rayon::current_num_threads(),
         }
     }
 
     /// Jitters every [`MOVER_STRIDE`]th instance from a rotating offset and
-    /// refreshes the sphere mirrors (shared by every path).
+    /// refreshes both sphere mirrors (shared by every path; the tree syncs
+    /// inside [`Self::bvh`]).
     fn jitter(&mut self, frame: usize, rng: &mut Rng) {
         let offset = frame % MOVER_STRIDE;
         self.dirty.clear();
         let movers = (offset..self.instances.len()).step_by(MOVER_STRIDE);
         self.dirty.extend(movers.map(|slot| slot as u32));
         for &slot in &self.dirty {
-            let (center, radius) = self.spheres[slot as usize];
+            let slot = slot as usize;
+            let (center, radius) = self.spheres[slot];
             let shift = (rng.point() / CLOUD_HALF) * JITTER;
-            self.instances[slot as usize] = instance_at(center + shift, radius);
-            self.spheres[slot as usize] = instance_sphere(&self.instances[slot as usize]);
+            self.instances[slot] = instance_at(center + shift, radius);
+            self.spheres[slot] = instance_sphere(&self.instances[slot]);
+            self.lanes.set(slot, self.spheres[slot]);
         }
-        let slots = self.dirty.iter().map(|&slot| slot as usize);
-        self.soa.refresh(&self.spheres, slots);
     }
 
-    fn linear(&self) -> usize {
-        compact_visible_indices(black_box(&self.instances), &self.view_proj).len()
+    fn linear(&mut self) -> usize {
+        let limit = self.lanes.len();
+        self.lanes.scan(&self.frustum, limit, &mut self.visible);
+        self.visible.len()
     }
 
-    fn soa(&mut self) -> usize {
+    fn scalar(&mut self) -> usize {
         self.visible.clear();
-        let all = 0..self.spheres.len();
-        self.soa.scan(&self.planes, all, &mut self.visible);
+        let frustum = &self.frustum;
+        let visible = self
+            .spheres
+            .iter()
+            .enumerate()
+            .filter(|(_, sphere)| frustum.sphere_visible(sphere.0, sphere.1));
+        self.visible.extend(visible.map(|(slot, _)| slot as u32));
         self.visible.len()
     }
 
     fn parallel(&mut self) -> usize {
-        let (planes, threads) = (&self.planes, self.threads);
-        self.soa.scan_parallel(planes, threads, &mut self.visible);
+        scan_parallel(&self.lanes, &self.frustum, self.threads, &mut self.visible);
         self.visible.len()
     }
 
     fn bvh(&mut self) -> usize {
         self.bvh.sync_spheres_changed(&self.spheres, &self.dirty);
-        let frustum = Frustum::from_view_proj(&self.view_proj);
         self.bvh
-            .query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
+            .query_frustum_into(&self.frustum, &mut self.scratch, &mut self.visible);
         self.visible.len()
     }
 
-    /// Panics unless all four paths list the same slots.
+    fn matrices(&self) -> usize {
+        compact_visible_indices(black_box(&self.instances), &self.view_proj).len()
+    }
+
+    /// Runs path `index` of [`PATHS`].
+    fn run(&mut self, index: usize) -> usize {
+        match index {
+            0 => self.linear(),
+            1 => self.scalar(),
+            2 => self.parallel(),
+            3 => self.bvh(),
+            _ => self.matrices(),
+        }
+    }
+
+    /// Panics unless every path lists the slots of the matrix reference.
     fn assert_parity(&mut self, label: &str) {
-        let linear = compact_visible_indices(&self.instances, &self.view_proj);
-        self.soa();
-        assert_eq!(self.visible, linear, "soa != linear ({label})");
-        self.parallel();
-        assert_eq!(self.visible, linear, "parallel != linear ({label})");
-        self.bvh();
-        assert_eq!(self.visible, linear, "bvh != linear ({label})");
+        let reference = compact_visible_indices(&self.instances, &self.view_proj);
+        for (index, path) in PATHS.iter().enumerate().take(PATHS.len() - 1) {
+            self.run(index);
+            assert_eq!(self.visible, reference, "{path} != matrices ({label})");
+        }
     }
 }
 
@@ -281,51 +244,74 @@ fn move_entities(engine: &mut Engine, entities: &[Entity], frame: usize, rng: &m
 }
 
 /// The renderer's frame culler on the host (#337): a sphere mirror of the
-/// upload diffed slot by slot, a dirty BVH sync over the changed slots, and
-/// one query per view.
+/// upload diffed slot by slot (array-of-structs and lanes), then a dirty
+/// BVH sync over the changed slots plus one query, or the linear scan.
 #[derive(Default)]
 struct HostCuller {
     /// Bounding sphere of every instance of the last upload.
     spheres: Vec<(Vec3, f32)>,
+    /// Lanes of [`Self::spheres`].
+    lanes: SphereLanes,
     /// Ascending slots whose sphere changed in the last upload.
     changed: Vec<u32>,
     /// Tree over [`Self::spheres`].
     bvh: CullBvh,
     /// Query scratch.
     scratch: CullScratch,
-    /// Visible slots of the last query.
+    /// Visible slots of the last cull.
     visible: Vec<u32>,
 }
 
 impl HostCuller {
-    /// Mirrors `upload` and syncs the tree: densely when the instance count
-    /// changed, else over the slots whose sphere changed.
-    fn sync(&mut self, upload: &FrameUpload) -> CullSyncStats {
+    /// Mirrors `upload`: densely when the instance count changed, else the
+    /// slots whose sphere changed.
+    fn mirror(&mut self, upload: &FrameUpload) {
         self.changed.clear();
         if self.spheres.len() != upload.instances.len() {
             self.spheres = upload.instances.iter().map(instance_sphere).collect();
-            return self.bvh.sync_spheres(&self.spheres);
+            self.lanes.rebuild(&self.spheres);
+            self.changed.extend(0..self.spheres.len() as u32);
+            return;
         }
         for (slot, instance) in upload.instances.iter().enumerate() {
             let sphere = instance_sphere(instance);
             if sphere != self.spheres[slot] {
                 self.spheres[slot] = sphere;
+                self.lanes.set(slot, sphere);
                 self.changed.push(slot as u32);
             }
         }
-        self.bvh.sync_spheres_changed(&self.spheres, &self.changed)
     }
 
-    /// Ascending slots of the last sync visible in `view_proj`.
+    /// Mirrors `upload` and syncs the tree over the changed slots.
+    fn sync(&mut self, upload: &FrameUpload) -> CullSyncStats {
+        let reshaped = self.spheres.len() != upload.instances.len();
+        self.mirror(upload);
+        match reshaped {
+            true => self.bvh.sync_spheres(&self.spheres),
+            false => self.bvh.sync_spheres_changed(&self.spheres, &self.changed),
+        }
+    }
+
+    /// Ascending slots of the last sync visible in `view_proj`, by the tree.
     fn cull(&mut self, view_proj: &Mat4) -> &[u32] {
         let frustum = Frustum::from_view_proj(view_proj);
         self.bvh
             .query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
         &self.visible
     }
+
+    /// Ascending slots of the last mirror visible in `view_proj`, by the
+    /// linear scan.
+    fn scan(&mut self, view_proj: &Mat4) -> &[u32] {
+        let frustum = Frustum::from_view_proj(view_proj);
+        let limit = self.lanes.len();
+        self.lanes.scan(&frustum, limit, &mut self.visible);
+        &self.visible
+    }
 }
 
-/// One host frame through the BVH: extract, mirror and sync, cull.
+/// One host frame through the BVH: extract, mirror and sync, query.
 fn bvh_host_frame(engine: &Engine, culler: &mut HostCuller, view_proj: &Mat4) -> usize {
     let store = engine.world().store().expect("store");
     let (upload, _) = extract_render_data_with_changes(store);
@@ -333,11 +319,12 @@ fn bvh_host_frame(engine: &Engine, culler: &mut HostCuller, view_proj: &Mat4) ->
     culler.cull(view_proj).len()
 }
 
-/// One host frame through the linear cull: extract, cull.
-fn linear_host_frame(engine: &Engine, view_proj: &Mat4) -> usize {
+/// One host frame through the linear scan: extract, mirror, scan.
+fn linear_host_frame(engine: &Engine, culler: &mut HostCuller, view_proj: &Mat4) -> usize {
     let store = engine.world().store().expect("store");
-    let (mut upload, _) = extract_render_data_with_changes(store);
-    cull_frame_upload(&mut upload, view_proj).kept
+    let (upload, _) = extract_render_data_with_changes(store);
+    culler.mirror(&upload);
+    culler.scan(view_proj).len()
 }
 
 #[test]
@@ -348,16 +335,15 @@ fn scene_series_report_bvh_against_tuned_linear_passes() {
         for percent in SHARES {
             let label = format!("{name}/{SIZE}/{percent}pct");
             let mut series = Series::new(&instances, percent);
-            let mut times: [Vec<Duration>; 4] = Default::default();
+            let mut times: [Vec<Duration>; PATHS.len()] = Default::default();
             for frame in 0..FRAMES {
                 series.jitter(frame, &mut rng);
-                times[0].push(timed(|| series.linear()));
-                times[1].push(timed(|| series.soa()));
-                times[2].push(timed(|| series.parallel()));
-                times[3].push(timed(|| series.bvh()));
+                for (index, samples) in times.iter_mut().enumerate() {
+                    samples.push(timed(|| series.run(index)));
+                }
             }
             series.assert_parity(&label);
-            for (path, samples) in ["linear", "soa", "parallel", "bvh"].iter().zip(&mut times) {
+            for (path, samples) in PATHS.iter().zip(&mut times) {
                 let line = summary(&mut samples[WARMUP..]);
                 println!("cull scenes {label} {path:8}: {line}");
             }
@@ -374,12 +360,14 @@ fn host_frame_series_reports_extract_sync_cull() {
     let (warm, _) = extract_render_data_with_changes(engine.world().store().expect("store"));
     for percent in SHARES {
         let view_proj = camera_for_share(&warm.instances, percent);
-        let mut culler = HostCuller::default();
+        let (mut scanner, mut tree) = (HostCuller::default(), HostCuller::default());
         let (mut linear, mut bvh) = (Vec::new(), Vec::new());
         for frame in 0..FRAMES {
             move_entities(&mut engine, &entities, frame, &mut rng);
-            bvh.push(timed(|| bvh_host_frame(&engine, &mut culler, &view_proj)));
-            linear.push(timed(|| linear_host_frame(&engine, &view_proj)));
+            bvh.push(timed(|| bvh_host_frame(&engine, &mut tree, &view_proj)));
+            linear.push(timed(|| {
+                linear_host_frame(&engine, &mut scanner, &view_proj)
+            }));
         }
         let label = format!("{ECS_SIZE}/{percent}pct");
         let (linear, bvh) = (summary(&mut linear[WARMUP..]), summary(&mut bvh[WARMUP..]));
@@ -436,6 +424,8 @@ fn host_frames_stay_on_the_dirty_path_and_match_the_linear_cull() {
             .iter()
             .map(|&slot| upload.instance_entities[slot as usize])
             .collect();
+        let scanned = culler.scan(&view_proj).to_vec();
+        assert_eq!(scanned, culler.cull(&view_proj), "frame {frame}");
         let mut linear = upload;
         cull_frame_upload(&mut linear, &view_proj);
         assert_eq!(kept, linear.instance_entities, "frame {frame}");
@@ -444,19 +434,23 @@ fn host_frames_stay_on_the_dirty_path_and_match_the_linear_cull() {
 
 #[test]
 fn f8_cells_list_what_the_linear_passes_list() {
-    for name in ["clustered", "spread"] {
+    for name in ["uniform", "clustered", "spread"] {
         for percent in [1, 10] {
             let mut cell = Cell::new(name, 2_000, percent);
-            let linear = cell.linear();
-            assert_eq!(cell.bvh_query(), linear, "{name}/{percent}pct query");
+            let reference = cell.reference();
+            assert_eq!(cell.linear(), reference, "{name}/{percent}pct linear");
+            assert_eq!(cell.scalar(), reference, "{name}/{percent}pct scalar");
+            assert_eq!(cell.bvh_query(), reference, "{name}/{percent}pct query");
             assert!(
-                linear * PERCENT >= 2_000 * percent,
+                reference * PERCENT >= 2_000 * percent,
                 "{name}/{percent}pct share"
             );
+            let moved = cell.reference_moved();
+            assert_eq!(cell.bvh_frame(), moved, "{name}/{percent}pct bvh frame");
             assert_eq!(
-                cell.bvh_frame(),
-                cell.linear_moved(),
-                "{name}/{percent}pct frame"
+                cell.linear_frame(),
+                moved,
+                "{name}/{percent}pct linear frame"
             );
         }
     }

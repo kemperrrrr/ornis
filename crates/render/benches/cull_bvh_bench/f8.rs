@@ -1,12 +1,23 @@
 //! #337 F8 scenes and cells shared by the wall-clock series in
 //! `tests/cull_bvh_scenes.rs` and the Callgrind bench `cull_bvh_iai`: a
 //! clustered cloud, a cloud whose radii spread over two orders of
-//! magnitude, and one [`Cell`] per scene and visible share that runs the
-//! linear pass, the BVH query, and one BVH frame (dirty sync plus query).
+//! magnitude, and one [`Cell`] per scene and visible share.
+//!
+//! Every path of a cell reads the same prepared sphere mirror, as the
+//! renderer does (#337 review F-05): [`Cell::linear`] is the renderer's
+//! `Linear` / `Auto` scan ([`SphereLanes`]), [`Cell::scalar`] the
+//! per-sphere scan of an array-of-structs mirror, [`Cell::bvh_query`] the
+//! tree. The frame cells add the update of the staged 1 % jitter to the
+//! measured work: [`Cell::linear_frame`] writes the moved lanes,
+//! [`Cell::bvh_frame`] runs the dirty sync. The matrix-based
+//! [`compact_visible_indices`] (which derives every sphere from two
+//! matrices per call) is only the parity reference, never a baseline.
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_render::camera::Frustum;
-use ornis_render::{CullBvh, CullScratch, InstanceData, MaterialIdx, compact_visible_indices};
+use ornis_render::{
+    CullBvh, CullScratch, InstanceData, MaterialIdx, SphereLanes, compact_visible_indices,
+};
 
 use crate::scene::{MOVER_STRIDE, Rng, SEED, camera_for_share, cloud, spheres_of};
 
@@ -73,18 +84,24 @@ pub(crate) fn scenes(count: usize) -> [(&'static str, Vec<InstanceData>); 3] {
     ]
 }
 
-/// One scene at one visible share, with the tree built and one frame of
-/// 1 % jitter staged.
+/// One scene at one visible share, with the mirrors and the tree built and
+/// one frame of 1 % jitter staged.
 pub(crate) struct Cell {
-    /// Scene instances (the linear pass input).
+    /// Scene instances (the matrix-based parity reference only).
     instances: Vec<InstanceData>,
     /// Camera hitting the visible share.
+    frustum: Frustum,
+    /// Camera matrix of [`Self::frustum`].
     view_proj: Mat4,
+    /// Array-of-structs sphere mirror of the scene.
+    spheres: Vec<(Vec3, f32)>,
+    /// Structure-of-arrays mirror of the scene (the renderer's).
+    lanes: SphereLanes,
     /// Tree over the scene spheres.
     bvh: CullBvh,
     /// Query scratch.
     scratch: CullScratch,
-    /// Query output.
+    /// Output list of every path.
     visible: Vec<u32>,
     /// Scene spheres after the staged jitter.
     moved: Vec<(Vec3, f32)>,
@@ -111,28 +128,48 @@ impl Cell {
         for &slot in &dirty {
             moved[slot as usize].0 += rng.point() / CLOUD_HALF * JITTER;
         }
+        let view_proj = camera_for_share(&instances, percent);
         Self {
-            view_proj: camera_for_share(&instances, percent),
+            frustum: Frustum::from_view_proj(&view_proj),
+            view_proj,
+            lanes: SphereLanes::from_spheres(&spheres),
             bvh: CullBvh::from_spheres(&spheres),
             scratch: CullScratch::new(),
             visible: Vec::new(),
             instances,
+            spheres,
             moved,
             dirty,
         }
     }
 
-    /// Visible count of the reference linear pass.
-    pub(crate) fn linear(&self) -> usize {
-        compact_visible_indices(&self.instances, &self.view_proj).len()
+    /// Visible count of the renderer's linear scan over the unmoved scene.
+    pub(crate) fn linear(&mut self) -> usize {
+        let limit = self.lanes.len();
+        self.lanes.scan(&self.frustum, limit, &mut self.visible);
+        self.visible.len()
+    }
+
+    /// Visible count of the per-sphere scan of the array-of-structs mirror.
+    pub(crate) fn scalar(&self) -> usize {
+        let visible = |sphere: &&(Vec3, f32)| self.frustum.sphere_visible(sphere.0, sphere.1);
+        self.spheres.iter().filter(visible).count()
     }
 
     /// Visible count of one BVH query over the unmoved scene.
     pub(crate) fn bvh_query(&mut self) -> usize {
-        let frustum = Frustum::from_view_proj(&self.view_proj);
         self.bvh
-            .query_frustum_into(&frustum, &mut self.scratch, &mut self.visible);
+            .query_frustum_into(&self.frustum, &mut self.scratch, &mut self.visible);
         self.visible.len()
+    }
+
+    /// Visible count of one linear frame: the moved lanes written, then
+    /// the scan.
+    pub(crate) fn linear_frame(&mut self) -> usize {
+        for &slot in &self.dirty {
+            self.lanes.set(slot as usize, self.moved[slot as usize]);
+        }
+        self.linear()
     }
 
     /// Visible count of one BVH frame: dirty sync of the staged jitter,
@@ -142,11 +179,16 @@ impl Cell {
         self.bvh_query()
     }
 
-    /// Visible count of the linear pass over the jittered spheres, the
-    /// reference of [`Self::bvh_frame`].
-    pub(crate) fn linear_moved(&self) -> usize {
-        let frustum = Frustum::from_view_proj(&self.view_proj);
-        let visible = |sphere: &&(Vec3, f32)| frustum.sphere_visible(sphere.0, sphere.1);
+    /// Visible count of the matrix-based linear pass over the unmoved
+    /// scene: the parity reference of [`Self::linear`].
+    pub(crate) fn reference(&self) -> usize {
+        compact_visible_indices(&self.instances, &self.view_proj).len()
+    }
+
+    /// Visible count of the per-sphere scan over the jittered spheres: the
+    /// parity reference of the frame cells.
+    pub(crate) fn reference_moved(&self) -> usize {
+        let visible = |sphere: &&(Vec3, f32)| self.frustum.sphere_visible(sphere.0, sphere.1);
         self.moved.iter().filter(visible).count()
     }
 }

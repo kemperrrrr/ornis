@@ -20,7 +20,7 @@ fn audit_rebuilds_a_tree_with_a_corrupted_box() {
     let camera = views()[0];
     let expected = brute_force(&records, &camera, records.len());
     let mut cull = culler(FrameCulling::Bvh, &records);
-    cull.note_camera(camera, expected.len(), records.len());
+    cull.note_camera(camera);
     cull.bvh.corrupt_root_for_test();
     assert!(
         listed(&mut cull, &camera, count).is_empty(),

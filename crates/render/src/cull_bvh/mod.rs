@@ -46,6 +46,7 @@
 
 mod arena;
 mod bounds;
+mod lanes;
 pub mod probe_views;
 mod query;
 mod rotate;
@@ -65,6 +66,7 @@ use query::TreeView;
 use slots::SlotTable;
 
 pub use bounds::CullAabb;
+pub use lanes::{SPHERE_LANES, SphereLanes};
 pub use query::CullScratch;
 pub use views::{CsmFrame, LightShadowViews, ShadowRig, VisibilityVolume};
 

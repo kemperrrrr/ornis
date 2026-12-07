@@ -6,11 +6,13 @@
 //! volumes of the latest lights ([`shadow_views::for_lights`]: directional
 //! maps or CSM cascades, spot cones or ranges, point ranges and cube faces),
 //! the latest camera view-projection, and every published shadow
-//! view-projection. The round is spread over the
-//! following uploads, [`AUDIT_VOLUMES_PER_UPLOAD`] volumes each, so no
-//! frame pays `O(N·V)` for all `V` volumes at once. Any difference makes
-//! the culler rebuild the tree from the mirror and shows up in
-//! [`crate::CullSyncStats::stale_fallbacks`].
+//! view-projection. The `O(N)` mirror check gets an upload of its own and
+//! the volumes are spread over the following uploads,
+//! [`AUDIT_VOLUMES_PER_UPLOAD`] each, so an audited upload pays at most one
+//! extra `O(N)` pass on top of its frame (#337 review F-06). Any difference
+//! makes the culler rebuild the tree from the mirror and shows up in
+//! [`crate::CullSyncStats::stale_fallbacks`]. Only [`super::FrameCulling::Bvh`]
+//! audits: the linear scan has no tree to drift.
 
 use glam::{Mat4, Vec3};
 use ornis_assets::scene::LightDesc;
@@ -22,8 +24,8 @@ use crate::cull_bvh::{
 use crate::renderer::{MAX_LIGHTS, Renderer3D, read_lock};
 
 /// Audit volumes compared per upload once a round has checked the mirror:
-/// each costs one linear scan of the spheres.
-const AUDIT_VOLUMES_PER_UPLOAD: usize = 2;
+/// each costs one linear scan of the spheres plus one tree query.
+const AUDIT_VOLUMES_PER_UPLOAD: usize = 1;
 
 /// Lights and shadow rig of the latest light upload, the source of the
 /// audit's light volumes.

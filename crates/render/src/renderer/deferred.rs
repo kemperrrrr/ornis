@@ -239,16 +239,7 @@ impl Renderer3D {
         instance_count: u32,
         depths: [f32; CSM_CASCADES],
     ) {
-        let g = GbufferTargets {
-            albedo: &self.gbuffer.albedo_view,
-            normal: &self.gbuffer.normal_view,
-            material_id: &self.gbuffer.material_id_view,
-            world_position: &self.gbuffer.world_position_view,
-            material_params: &self.gbuffer.material_params_view,
-            depth: &self.gbuffer.depth_view,
-            motion: None,
-            previous_depth: None,
-        };
+        let g = self.scene_gbuffer_targets();
         self.render_gbuffer(context.device, context.encoder, &g, mesh, instance_count);
         self.mark_csm_depths(context.encoder, depths);
         self.render_lighting(
@@ -293,16 +284,7 @@ impl Renderer3D {
         target: &wgpu::TextureView,
         mesh: &Mesh,
     ) {
-        let g = GbufferTargets {
-            albedo: &self.gbuffer.albedo_view,
-            normal: &self.gbuffer.normal_view,
-            material_id: &self.gbuffer.material_id_view,
-            world_position: &self.gbuffer.world_position_view,
-            material_params: &self.gbuffer.material_params_view,
-            depth: &self.gbuffer.depth_view,
-            motion: None,
-            previous_depth: None,
-        };
+        let g = self.scene_gbuffer_targets();
         self.render_gbuffer(device, encoder, &g, mesh, 1);
         self.render_lighting(device, encoder, &g, &self.pbr_texture_view, None);
         self.render_composite(
@@ -321,6 +303,32 @@ impl Renderer3D {
         );
     }
 
+    /// Test-only profiling hook: the g-buffer targets
+    /// [`render_scene`](Self::render_scene) draws into (no motion, no
+    /// previous depth), so the frame-culling A/B (#337 review F-02) submits
+    /// the g-buffer and shadow passes apart and times each.
+    // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn profile_gbuffer_targets(&self) -> GbufferTargets<'_> {
+        self.scene_gbuffer_targets()
+    }
+
+    /// The renderer's persistent g-buffer targets without motion or
+    /// previous depth: the targets of the legacy all-in-one frames.
+    fn scene_gbuffer_targets(&self) -> GbufferTargets<'_> {
+        GbufferTargets {
+            albedo: &self.gbuffer.albedo_view,
+            normal: &self.gbuffer.normal_view,
+            material_id: &self.gbuffer.material_id_view,
+            world_position: &self.gbuffer.world_position_view,
+            material_params: &self.gbuffer.material_params_view,
+            depth: &self.gbuffer.depth_view,
+            motion: None,
+            previous_depth: None,
+        }
+    }
+
     /// All-in-one legacy frame on the renderer's persistent targets:
     /// gbuffer -> lighting -> forward -> composite straight into `target`.
     /// The render-graph path (`frame_exec`) supersedes this for plan-driven
@@ -334,16 +342,7 @@ impl Renderer3D {
         mesh: &Mesh,
         instance_count: u32,
     ) {
-        let g = GbufferTargets {
-            albedo: &self.gbuffer.albedo_view,
-            normal: &self.gbuffer.normal_view,
-            material_id: &self.gbuffer.material_id_view,
-            world_position: &self.gbuffer.world_position_view,
-            material_params: &self.gbuffer.material_params_view,
-            depth: &self.gbuffer.depth_view,
-            motion: None,
-            previous_depth: None,
-        };
+        let g = self.scene_gbuffer_targets();
         self.render_gbuffer(device, encoder, &g, mesh, instance_count);
         // Depth pre-passes for shadowed lights (no-op when none).
         self.render_shadows(device, encoder, mesh, instance_count);
