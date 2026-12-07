@@ -151,14 +151,20 @@ mod image {
             .map_err(serde::de::Error::custom)
     }
 
+    // qual:allow(test_quality, untested) reason: "serde(with) calls this; the material-image round trip is the test"
     fn pixels_b64<S: Serializer>(pixels: &&[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_b64(pixels))
+        use base64::Engine;
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(pixels))
     }
 
+    // qual:allow(test_quality, untested) reason: "serde(with) calls this; the material-image round trip is the test"
     fn pixels_any<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        use base64::Engine;
         let value = PixelBlob::deserialize(deserializer)?;
         match value {
-            PixelBlob::Base64(text) => decode_b64(&text).map_err(serde::de::Error::custom),
+            PixelBlob::Base64(text) => base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .map_err(serde::de::Error::custom),
             PixelBlob::Numbers(bytes) => Ok(bytes),
         }
     }
@@ -168,74 +174,6 @@ mod image {
     enum PixelBlob {
         Base64(String),
         Numbers(Vec<u8>),
-    }
-
-    fn encode_b64(bytes: &[u8]) -> String {
-        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-            let packed = (b0 << 16) | (b1 << 8) | b2;
-            out.push(TABLE[((packed >> 18) & 63) as usize] as char);
-            out.push(TABLE[((packed >> 12) & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                TABLE[((packed >> 6) & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                TABLE[(packed & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
-    fn decode_b64(text: &str) -> Result<Vec<u8>, &'static str> {
-        fn value(byte: u8) -> Result<u8, &'static str> {
-            match byte {
-                b'A'..=b'Z' => Ok(byte - b'A'),
-                b'a'..=b'z' => Ok(byte - b'a' + 26),
-                b'0'..=b'9' => Ok(byte - b'0' + 52),
-                b'+' => Ok(62),
-                b'/' => Ok(63),
-                _ => Err("pixel base64"),
-            }
-        }
-        let bytes = text.as_bytes();
-        if !bytes.len().is_multiple_of(4) {
-            return Err("pixel base64 length");
-        }
-        let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-        for chunk in bytes.chunks(4) {
-            let pad = chunk.iter().filter(|byte| **byte == b'=').count();
-            if pad > 2 {
-                return Err("pixel base64 padding");
-            }
-            let packed = (u32::from(value(chunk[0])?) << 18)
-                | (u32::from(value(chunk[1])?) << 12)
-                | (u32::from(if chunk[2] == b'=' {
-                    0
-                } else {
-                    value(chunk[2])?
-                }) << 6)
-                | u32::from(if chunk[3] == b'=' {
-                    0
-                } else {
-                    value(chunk[3])?
-                });
-            out.push((packed >> 16) as u8);
-            if pad < 2 {
-                out.push((packed >> 8) as u8);
-            }
-            if pad < 1 {
-                out.push(packed as u8);
-            }
-        }
-        Ok(out)
     }
 }
 

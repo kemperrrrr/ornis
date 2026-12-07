@@ -147,34 +147,32 @@ impl NativeOptions {
         let mut ambient_occlusion = Ok(None);
         let mut show_help = false;
         while let Some(arg) = args.next() {
-            if arg == "--remote-editor" {
-                remote_editor = true;
-            } else if arg == "--textured-materials" {
-                textured_materials = true;
-            } else if arg == "--textured-forward" {
-                textured_materials = true;
-                textured_forward = true;
-            } else if arg == "--help" || arg == "-h" {
-                show_help = true;
-            } else if arg == "--ao" {
-                let parsed = parse_ao(next_option_value(&mut args));
-                if ambient_occlusion.is_ok() {
-                    ambient_occlusion = parsed;
+            match arg.as_str() {
+                "--remote-editor" => remote_editor = true,
+                "--textured-materials" => textured_materials = true,
+                "--textured-forward" => {
+                    textured_materials = true;
+                    textured_forward = true;
                 }
-            } else if let Some(value) = arg.strip_prefix("--ao=") {
-                let parsed = parse_ao((!value.is_empty()).then_some(value));
-                if ambient_occlusion.is_ok() {
-                    ambient_occlusion = parsed;
+                "--help" | "-h" => show_help = true,
+                "--ao" => keep_first_ao(&mut ambient_occlusion, next_option_value(&mut args)),
+                "--frames" => {
+                    frames = next_option_value(&mut args).and_then(|n| n.parse().ok());
                 }
-            } else if arg == "--frames" {
-                frames = next_option_value(&mut args).and_then(|n| n.parse().ok());
-            } else if arg == "--aa" {
-                anti_alias = next_option_value(&mut args)
-                    .and_then(anti_alias_by_name)
-                    .unwrap_or(AntiAliasMode::Msaa);
-            } else if arg == "--frame-culling" {
-                if let Some(name) = next_option_value(&mut args) {
-                    frame_culling = known_frame_culling(FrameCulling::from_name(name), name);
+                "--aa" => {
+                    anti_alias = next_option_value(&mut args)
+                        .and_then(anti_alias_by_name)
+                        .unwrap_or(AntiAliasMode::Msaa);
+                }
+                "--frame-culling" => {
+                    if let Some(name) = next_option_value(&mut args) {
+                        frame_culling = known_frame_culling(FrameCulling::from_name(name), name);
+                    }
+                }
+                other => {
+                    if let Some(value) = other.strip_prefix("--ao=") {
+                        keep_first_ao(&mut ambient_occlusion, (!value.is_empty()).then_some(value));
+                    }
                 }
             }
         }
@@ -190,6 +188,12 @@ impl NativeOptions {
             stats,
             frame_culling: frame_culling.unwrap_or_else(ornis_render::frame_culling_from_env),
         }
+    }
+}
+
+fn keep_first_ao(slot: &mut Result<Option<AoSettings>, NativeAoError>, value: Option<&str>) {
+    if slot.is_ok() {
+        *slot = parse_ao(value);
     }
 }
 

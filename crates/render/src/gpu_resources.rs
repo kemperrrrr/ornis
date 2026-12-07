@@ -297,6 +297,30 @@ fn textured_host_compatible(fs: &GpuFrameState) -> bool {
             || fs.renderer.sample_count() == crate::renderer::SINGLE_SAMPLE_COUNT)
 }
 
+fn refresh_uploaded_images(
+    state: &mut TexturedMaterials,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    images: &[Option<ornis_assets::material_images::MaterialImages>],
+) -> Result<(), String> {
+    let image_keys = material_image_keys(images);
+    if image_keys == state.image_keys {
+        return Ok(());
+    }
+    let mut table = state
+        .cache
+        .upload_table(device, queue, images)
+        .map_err(|error| format!("material image upload: {error}"))?;
+    for (entry, images) in table.iter_mut().zip(images) {
+        if !images.as_ref().is_some_and(images_have_textures) {
+            *entry = None;
+        }
+    }
+    state.table = table;
+    state.image_keys = image_keys;
+    Ok(())
+}
+
 fn material_image_keys(
     images: &[Option<ornis_assets::material_images::MaterialImages>],
 ) -> Vec<u64> {
@@ -690,29 +714,11 @@ impl System for RenderSubmit {
                 set_textured_error(&mut state, Some(error));
                 return;
             }
-            let image_keys = material_image_keys(&extracted.material_images);
-            if image_keys != state.image_keys {
-                match state
-                    .cache
-                    .upload_table(&device.0, &queue.0, &extracted.material_images)
-                {
-                    Ok(mut table) => {
-                        for (entry, images) in table.iter_mut().zip(&extracted.material_images) {
-                            if !images.as_ref().is_some_and(images_have_textures) {
-                                *entry = None;
-                            }
-                        }
-                        state.table = table;
-                        state.image_keys = image_keys;
-                    }
-                    Err(error) => {
-                        set_textured_error(
-                            &mut state,
-                            Some(format!("material image upload: {error}")),
-                        );
-                        return;
-                    }
-                }
+            if let Err(error) =
+                refresh_uploaded_images(&mut state, &device.0, &queue.0, &extracted.material_images)
+            {
+                set_textured_error(&mut state, Some(error));
+                return;
             }
             state.instance_count = extracted.instances.len() as u32;
             set_textured_error(&mut state, None);

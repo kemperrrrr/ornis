@@ -604,17 +604,20 @@ fn extract_with_stats(store: &SmartStore, textured: bool) -> (FrameUpload, Extra
                                     None => {
                                         stats.textured_fallbacks =
                                             stats.textured_fallbacks.saturating_add(1);
+                                        continue;
                                     }
                                 }
                             }
                             None => {
                                 stats.textured_fallbacks =
                                     stats.textured_fallbacks.saturating_add(1);
+                                continue;
                             }
                         }
                     }
                     ornis_assets::mesh_views::TexturedView::Failed(_) => {
                         stats.textured_fallbacks = stats.textured_fallbacks.saturating_add(1);
+                        continue;
                     }
                 }
             }

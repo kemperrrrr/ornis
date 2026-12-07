@@ -17,7 +17,8 @@ pub struct Ktx2Image {
     encoding: Option<TextureEncoding>,
     /// `VkFormat` of the container, when the header names one.
     format_code: Option<u32>,
-    fingerprint: u64,
+    /// Fingerprint of the file bytes, computed when the container was parsed.
+    pub content_id: u64,
 }
 
 impl PartialEq for Ktx2Image {
@@ -26,7 +27,7 @@ impl PartialEq for Ktx2Image {
             && self.height == other.height
             && self.encoding == other.encoding
             && self.format_code == other.format_code
-            && self.fingerprint == other.fingerprint
+            && self.content_id == other.content_id
     }
 }
 
@@ -38,7 +39,7 @@ impl std::hash::Hash for Ktx2Image {
         self.height.hash(state);
         self.encoding.hash(state);
         self.format_code.hash(state);
-        self.fingerprint.hash(state);
+        self.content_id.hash(state);
     }
 }
 
@@ -77,7 +78,7 @@ impl Ktx2Image {
             crate::basis::validate(&reader)?;
         }
         Ok(Self {
-            fingerprint: crate::fingerprint_of(&bytes),
+            content_id: crate::fingerprint_of(&bytes),
             bytes,
             width: header.pixel_width,
             height: header.pixel_height,
@@ -99,11 +100,6 @@ impl Ktx2Image {
     /// Native block format, or `None` when Basis needs a target format.
     pub fn encoding(&self) -> Option<TextureEncoding> {
         self.encoding
-    }
-
-    /// Fingerprint of the file bytes, computed when the container was parsed.
-    pub fn content_id(&self) -> u64 {
-        self.fingerprint
     }
 
     /// Whether the container is a two-channel normal map (RG or BC5).

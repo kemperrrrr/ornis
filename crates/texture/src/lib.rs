@@ -28,6 +28,8 @@ pub use normal_map::{
 pub const MAX_TEXTURE_EDGE: u32 = 8192;
 /// Bytes per RGBA8 texel.
 const RGBA8_BYTES: usize = 4;
+/// Channel count recorded when the source was already RGBA or was not counted.
+const RGBA_SOURCE_CHANNELS: u8 = 4;
 
 pub(crate) fn fingerprint_of(bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -142,7 +144,7 @@ impl CpuImage {
             height,
             pixels,
             fingerprint,
-            source_channels: 4,
+            source_channels: RGBA_SOURCE_CHANNELS,
         }
     }
 

@@ -26,7 +26,7 @@ impl TextureImage {
     pub fn content_id(&self) -> u64 {
         match self {
             Self::Rgba8(image) => image.content_id(),
-            Self::Ktx2(image) => image.content_id(),
+            Self::Ktx2(image) => image.content_id,
         }
     }
 
