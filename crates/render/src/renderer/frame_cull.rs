@@ -250,8 +250,9 @@ pub(crate) struct FrameCull {
     audit: audit::Audit,
     /// Persistent GPU list buffers and the queue that fills them.
     lists: lists::ListBuffers,
-    /// Distance and screen-size thresholds of the camera list (#233).
-    detail: DetailCulling,
+    /// Distance and screen-size thresholds of the camera list (#233);
+    /// set through `Renderer3D::set_detail_culling`.
+    pub(crate) detail: DetailCulling,
 }
 
 impl FrameCull {
@@ -268,17 +269,6 @@ impl FrameCull {
     /// Selected mode.
     pub(crate) const fn mode(&self) -> FrameCulling {
         self.mode
-    }
-
-    /// Sets the distance and screen-size thresholds of the camera list;
-    /// the mode, the mirror, and the shadow views stay as they are.
-    pub(crate) fn set_detail(&mut self, detail: DetailCulling) {
-        self.detail = detail;
-    }
-
-    /// Distance and screen-size thresholds of the camera list.
-    pub(crate) const fn detail(&self) -> DetailCulling {
-        self.detail
     }
 
     /// Report of the current frame, with the draw-side notes.
@@ -477,11 +467,11 @@ impl FrameCull {
 
     /// Writes the ascending slots below `limit` visible in `view_proj` into
     /// `out` (BVH query, or the vectorized linear scan on this thread or
-    /// the rayon pool: identical results), drops the slots `detail`
-    /// rejects (the camera view, #233), and counts the view.
+    /// the rayon pool: identical results), drops from the `camera` view
+    /// the slots [`Self::detail`] rejects (#233), and counts the view.
     pub(crate) fn list_view(
         &mut self,
-        (view_proj, detail): (&Mat4, Option<&DetailView>),
+        (view_proj, camera): (&Mat4, bool),
         limit: u32,
         out: &mut Vec<u32>,
     ) {
@@ -500,16 +490,18 @@ impl FrameCull {
                     .scan_parallel(&frustum, limit, &mut self.scan_parts, out);
             }
         }
-        self.drop_details(detail, out);
+        self.drop_details(view_proj, camera, out);
         self.stats.views += 1;
         self.stats.listed += out.len();
         self.stats.culled += limit - out.len();
     }
 
-    /// Drops from `out` the slots whose mirrored sphere `detail` rejects
-    /// ([`DetailView::keeps`]) and counts them; nothing without a test.
-    fn drop_details(&mut self, detail: Option<&DetailView>, out: &mut Vec<u32>) {
-        if let Some(detail) = detail {
+    /// Drops from the camera list `out` the slots whose mirrored sphere
+    /// fails [`Self::detail`] in `view_proj` ([`DetailView::keeps`]) and
+    /// counts them; shadow lists and views without a test keep every slot.
+    fn drop_details(&mut self, view_proj: &Mat4, camera: bool, out: &mut Vec<u32>) {
+        let detail = camera.then(|| DetailView::of(self.detail, view_proj));
+        if let Some(detail) = detail.flatten() {
             let listed = out.len();
             let spheres = &self.spheres;
             out.retain(|&slot| {

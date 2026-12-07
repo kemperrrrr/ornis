@@ -13,7 +13,6 @@ use std::ops::Range;
 use glam::Mat4;
 
 use super::FrameCull;
-use crate::detail_cull::DetailView;
 
 /// Bytes per packed slot index.
 const INDEX_BYTES: usize = std::mem::size_of::<u32>();
@@ -145,16 +144,16 @@ impl ListBuffers {
 
 /// The views one [`pack_lists`] call lists: their view-projections (a
 /// `None` view is skipped this frame and gets an empty list), the slot
-/// limit, and the distance and screen-size test of the camera view
-/// (`None` for shadow views, #233).
-pub(super) type PackedViews<'a> = (&'a [Option<Mat4>], u32, Option<&'a DetailView>);
+/// limit, and whether they are the camera view, which alone gets the
+/// distance and screen-size test (#233).
+pub(super) type PackedViews<'a> = (&'a [Option<Mat4>], u32, bool);
 
 /// Lists every view of `views` back to back into `packed`, returning each
 /// view's `(start, count)` span within it.
 fn pack_views(
     cull: &mut FrameCull,
     packed: &mut Vec<u32>,
-    (vps, limit, detail): PackedViews<'_>,
+    (vps, limit, camera): PackedViews<'_>,
 ) -> Vec<(u32, u32)> {
     packed.clear();
     let mut list = Vec::new();
@@ -162,7 +161,7 @@ fn pack_views(
         .map(|view_proj| {
             list.clear();
             if let Some(view_proj) = view_proj {
-                cull.list_view((view_proj, detail), limit, &mut list);
+                cull.list_view((view_proj, camera), limit, &mut list);
             }
             let span = (packed.len() as u32, list.len() as u32);
             packed.extend_from_slice(&list);

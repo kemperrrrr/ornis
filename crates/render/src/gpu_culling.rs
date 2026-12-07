@@ -130,7 +130,7 @@ pub struct CullParams {
     _pad: [u32; CULL_PARAM_PAD_WORDS],
     /// World-space eye of the view (`w` unused).
     pub eye: [f32; 4],
-    /// [`DetailView::max_distance`] and [`DetailView::size_scale`] (`0`
+    /// The draw distance and the size scale of the [`DetailView`] (`0`
     /// switches a test off), then two unused words.
     pub detail: [f32; 4],
 }
@@ -163,9 +163,9 @@ pub fn cull_params_with_detail(view_proj: &Mat4, count: u32, detail: DetailCulli
         }),
         count,
         _pad: [0; CULL_PARAM_PAD_WORDS],
-        eye: detail.map_or([0.0; 4], |view| view.eye().extend(0.0).to_array()),
-        detail: detail.map_or([0.0; 4], |view| {
-            [view.max_distance(), view.size_scale(), 0.0, 0.0]
+        eye: detail.map_or_else(Default::default, |view| view.eye.extend(0.0).to_array()),
+        detail: detail.map_or_else(Default::default, |view| {
+            [view.max_distance, view.size_scale, 0.0, 0.0]
         }),
     }
 }

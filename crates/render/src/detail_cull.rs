@@ -70,46 +70,30 @@ fn threshold(value: f32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetailView {
     /// World-space eye of the view.
-    eye: Vec3,
+    pub(crate) eye: Vec3,
     /// [`DetailCulling::max_distance`], `0` when off.
-    max_distance: f32,
-    /// Eye distance per unit of radius at which a sphere shrinks to
-    /// [`DetailCulling::min_screen_size`], `0` when off.
-    size_scale: f32,
+    pub(crate) max_distance: f32,
+    /// Eye distance per unit of radius below which a sphere is still large
+    /// enough to draw ([`DetailCulling::min_screen_size`]), `0` when off.
+    pub(crate) size_scale: f32,
 }
 
 impl DetailView {
     /// The test of `culling` in the perspective `view_proj`. Returns `None`
-    /// when no threshold is on, or when `view_proj` is orthographic or
-    /// degenerate and has no eye.
+    /// when no threshold is on (without touching `view_proj`, so the
+    /// default costs nothing per view), or when `view_proj` is
+    /// orthographic or degenerate and has no eye.
     #[must_use]
     pub fn of(culling: DetailCulling, view_proj: &Mat4) -> Option<Self> {
-        perspective(view_proj)
+        (!culling.is_off())
+            .then(|| perspective(view_proj))
+            .flatten()
             .map(|(eye, scale)| Self {
                 eye,
                 max_distance: threshold(culling.max_distance),
                 size_scale: size_scale(scale, threshold(culling.min_screen_size)),
             })
             .filter(|view| view.max_distance > 0.0 || view.size_scale > 0.0)
-    }
-
-    /// World-space eye of the view.
-    #[must_use]
-    pub const fn eye(&self) -> Vec3 {
-        self.eye
-    }
-
-    /// Draw distance, `0` when off.
-    #[must_use]
-    pub const fn max_distance(&self) -> f32 {
-        self.max_distance
-    }
-
-    /// Eye distance per unit of radius below which a sphere is still large
-    /// enough to draw, `0` when off.
-    #[must_use]
-    pub const fn size_scale(&self) -> f32 {
-        self.size_scale
     }
 
     /// Whether the sphere at `center` with `radius` stays drawn. It is
@@ -136,7 +120,7 @@ impl DetailView {
     }
 }
 
-/// [`DetailView::size_scale`] for the vertical projection scale `scale`
+/// `DetailView::size_scale` for the vertical projection scale `scale`
 /// and the [`threshold`] `min`; `0` when the threshold is off or the
 /// quotient leaves `f32`.
 fn size_scale(scale: f64, min: f32) -> f32 {

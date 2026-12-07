@@ -15,7 +15,9 @@
 #[allow(dead_code)]
 mod common;
 
-use common::cull_scene::{EYE, TARGET, frame_spec, gray_material, make_instance, render_batch};
+use common::cull_scene::{
+    EYE, FRAME_H, FRAME_W, TARGET, frame_spec, gray_material, make_instance, render_batch,
+};
 use glam::Vec3;
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::{Meters, UnitVec3};
@@ -24,11 +26,13 @@ use ornis_render::{
     create_sphere,
 };
 
+/// Vertical field of view of `common::cull_scene::camera_vp`.
+const FOV_Y_DEGREES: f32 = 55.0;
 /// Draw distance of the culling arm: the far spheres sit 70–90 m out.
 const MAX_DISTANCE: f32 = 50.0;
 /// Minimum screen size of the culling arm: about `1.92 · r / 0.01 = 192 · r`
 /// metres of reach at the 55° field of view, so a 0.02 m sphere leaves
-/// past 3.8 m and the near spheres (9 m, `r ≥ 0.6`) stay.
+/// past 3.8 m and the near spheres (about 9 m out, `r ≥ 0.6`) stay.
 const MIN_SCREEN_SIZE: f32 = 0.01;
 
 /// Which spheres a frame holds.
@@ -40,8 +44,21 @@ enum Spheres {
     All,
 }
 
-/// The near spheres, then (for [`Spheres::All`]) large spheres 70–90 m
-/// down the view axis and small ones 10–14 m out, all inside the frustum.
+/// The point `depth` metres down the view axis that projects to
+/// `(ndc_x, ndc_y)`.
+fn on_screen(ndc_x: f32, ndc_y: f32, depth: f32) -> Vec3 {
+    let eye = Vec3::from_array(EYE);
+    let axis = (Vec3::from_array(TARGET) - eye).normalize();
+    let right = axis.cross(Vec3::Y).normalize();
+    let up = right.cross(axis);
+    let half_height = depth * (FOV_Y_DEGREES / 2.0).to_radians().tan();
+    let half_width = half_height * FRAME_W as f32 / FRAME_H as f32;
+    eye + axis * depth + right * (ndc_x * half_width) + up * (ndc_y * half_height)
+}
+
+/// The near spheres (inside `|ndc y| < 0.35`), then for [`Spheres::All`]
+/// large spheres 70–90 m out across the top of the frame and small ones
+/// 10–14 m out across the bottom, clear of the near spheres.
 fn scene(spheres: Spheres) -> Vec<InstanceData> {
     let mut instances = vec![
         make_instance(Vec3::ZERO, 1.5),
@@ -49,15 +66,12 @@ fn scene(spheres: Spheres) -> Vec<InstanceData> {
         make_instance(Vec3::new(-2.0, 0.6, 1.5), 0.6),
     ];
     if spheres == Spheres::All {
-        let eye = Vec3::from_array(EYE);
-        let axis = (Vec3::from_array(TARGET) - eye).normalize();
-        for (index, depth) in [70.0_f32, 80.0, 90.0].into_iter().enumerate() {
-            let side = Vec3::X * (index as f32 * 6.0 - 6.0);
-            instances.push(make_instance(eye + axis * depth + side, 3.0));
+        let columns = [-0.6_f32, 0.0, 0.6];
+        for (ndc_x, depth) in columns.into_iter().zip([70.0, 80.0, 90.0]) {
+            instances.push(make_instance(on_screen(ndc_x, 0.65, depth), 3.0));
         }
-        for (index, depth) in [10.0_f32, 12.0, 14.0].into_iter().enumerate() {
-            let side = Vec3::new(index as f32 * 0.8 - 0.8, 0.9, 0.0);
-            instances.push(make_instance(eye + axis * depth + side, 0.02));
+        for (ndc_x, depth) in columns.into_iter().zip([10.0, 12.0, 14.0]) {
+            instances.push(make_instance(on_screen(ndc_x, -0.65, depth), 0.02));
         }
     }
     instances

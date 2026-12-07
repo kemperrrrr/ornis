@@ -62,13 +62,13 @@ fn thresholds_that_are_not_finite_and_positive_are_off() {
 #[test]
 fn the_eye_comes_back_from_the_view_projection_with_and_without_jitter() {
     let plain = detail(distance(10.0));
-    assert!(plain.eye().distance(EYE) < 1e-4, "{:?}", plain.eye());
+    assert!(plain.eye.distance(EYE) < 1e-4, "{:?}", plain.eye);
     let culling = size(0.01);
     let still = detail(culling);
     let jittered = DetailView::of(culling, &view_proj((0.003, -0.002))).expect("perspective");
-    assert!(jittered.eye().distance(EYE) < 1e-4, "{:?}", jittered.eye());
-    let drift = (jittered.size_scale() - still.size_scale()).abs();
-    assert!(drift <= still.size_scale() * 1e-6, "{drift}");
+    assert!(jittered.eye.distance(EYE) < 1e-4, "{:?}", jittered.eye);
+    let drift = (jittered.size_scale - still.size_scale).abs();
+    assert!(drift <= still.size_scale * 1e-6, "{drift}");
 }
 
 #[test]
@@ -87,8 +87,8 @@ fn orthographic_and_degenerate_views_are_never_detail_culled() {
 #[test]
 fn the_draw_distance_drops_spheres_whose_surface_lies_beyond_it() {
     let test = detail(distance(10.0));
-    assert_eq!(test.max_distance(), 10.0);
-    assert_eq!(test.size_scale(), 0.0);
+    assert_eq!(test.max_distance, 10.0);
+    assert_eq!(test.size_scale, 0.0);
     assert!(!test.keeps(ahead(11.0), 0.5), "surface at 10.5");
     assert!(test.keeps(ahead(11.0), 1.5), "surface at 9.5");
     assert!(test.keeps(EYE + Vec3::X * 9.0, 0.1), "beside the eye");
@@ -111,12 +111,12 @@ fn the_size_scale_matches_the_projected_diameter() {
     // Half the viewport height spans one NDC unit, so the diameter share is
     // the NDC half-extent of the sphere.
     let share = ndc_y(ahead(depth) + Vec3::Y * radius) - ndc_y(ahead(depth));
-    let estimate = radius * test.size_scale() * culling.min_screen_size / depth;
+    let estimate = radius * test.size_scale * culling.min_screen_size / depth;
     assert!(
         (share - estimate).abs() < share * 1e-3,
         "{share} {estimate}"
     );
-    let edge = radius * test.size_scale();
+    let edge = radius * test.size_scale;
     let expected = radius / (FOV_Y.to_radians() / 2.0).tan() / culling.min_screen_size;
     assert!(
         (edge - expected).abs() < expected * 1e-5,

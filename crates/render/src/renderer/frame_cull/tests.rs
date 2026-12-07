@@ -57,10 +57,10 @@ fn brute_force(records: &[PerObjectGpu], view_proj: &Mat4, limit: usize) -> Vec<
         .collect()
 }
 
-/// The list of `view_proj` below `limit`.
+/// The list of the shadow view `view_proj` below `limit`.
 fn listed(cull: &mut FrameCull, view_proj: &Mat4, limit: u32) -> Vec<u32> {
     let mut out = Vec::new();
-    cull.list_view((view_proj, None), limit, &mut out);
+    cull.list_view((view_proj, false), limit, &mut out);
     out
 }
 
@@ -371,10 +371,9 @@ fn detail_lists_drop_exactly_the_slots_the_detail_test_rejects_in_every_mode() {
     );
     for mode in [FrameCulling::Linear, FrameCulling::Bvh, FrameCulling::Auto] {
         let mut cull = culler(mode, &records);
-        cull.set_detail(thresholds);
-        assert_eq!(cull.detail(), thresholds);
+        cull.detail = thresholds;
         let mut out = Vec::new();
-        cull.list_view((&view, Some(&detail)), limit, &mut out);
+        cull.list_view((&view, true), limit, &mut out);
         assert_eq!(out, expected, "{mode:?}");
         assert_eq!(cull.stats().detail_culled, dropped, "{mode:?}");
         assert_eq!(
@@ -384,10 +383,6 @@ fn detail_lists_drop_exactly_the_slots_the_detail_test_rejects_in_every_mode() {
         );
         assert_eq!(cull.stats().detail_culled, dropped, "{mode:?}");
         cull.set_mode(FrameCulling::Linear);
-        assert_eq!(
-            cull.detail(),
-            thresholds,
-            "{mode:?}: a mode switch keeps it"
-        );
+        assert_eq!(cull.detail, thresholds, "{mode:?}: a mode switch keeps it");
     }
 }

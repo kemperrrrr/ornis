@@ -61,9 +61,9 @@ fn detail_params_pack_the_eye_and_both_limits_after_the_frustum_block() {
     let view = DetailView::of(thresholds(), &view_proj).expect("perspective");
     assert_eq!(packed.count, 7);
     assert_eq!(packed.planes, off.planes);
-    assert_eq!(packed.eye, view.eye().extend(0.0).to_array());
-    assert_eq!(packed.detail, [MAX_DISTANCE, view.size_scale(), 0.0, 0.0]);
-    assert!(view.eye().distance(perspective_view().eye) < 1e-4);
+    assert_eq!(packed.eye, view.eye.extend(0.0).to_array());
+    assert_eq!(packed.detail, [MAX_DISTANCE, view.size_scale, 0.0, 0.0]);
+    assert!(view.eye.distance(perspective_view().eye) < 1e-4);
 }
 
 #[test]
