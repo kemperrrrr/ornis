@@ -192,6 +192,8 @@ struct TexturedMaterials {
     image_keys: Vec<u64>,
     instance_count: u32,
     error: Option<String>,
+    /// Last present failure already written to stderr.
+    present_error: Option<String>,
 }
 
 impl Default for TexturedMaterials {
@@ -202,6 +204,7 @@ impl Default for TexturedMaterials {
             image_keys: Vec::new(),
             instance_count: 0,
             error: Some("waiting for the first textured frame upload".into()),
+            present_error: None,
         }
     }
 }
@@ -223,9 +226,10 @@ impl GpuTexturedMaterials {
 /// before installing GPU resources. Deferred accepts `--aa off` and `msaa`
 /// (1× or 4×, with the plan and the renderer sharing the sample count).
 /// Forward accepts only `--aa off` and is opaque-only. TAA, FXAA and SMAA
-/// are rejected. Textured procedural meshes, indirect draws and parallel
-/// frame recording are rejected. Forward rejects skinned draws; deferred
-/// rejects textured skinned and morph meshes. A stale or failed tangent view
+/// are rejected. Indirect draws and parallel frame recording are rejected.
+/// A textured procedural, skinned or morph mesh draws on the untextured path.
+/// Forward has no GPU-skinning pipeline, so a GPU-skinned mesh is omitted
+/// and the rest of the frame is presented. A stale or failed tangent view
 /// draws that mesh from its source geometry and does not drop the frame.
 /// Both textured plans sample emissive maps and scale the material's
 /// emission color; zero emission luminance still produces no emission.
@@ -243,50 +247,91 @@ pub fn install_textured_materials(engine: &mut ornis_core::Engine) {
     let _ = engine.world_mut().insert(GpuTexturedMaterials::default());
 }
 
-fn textured_input_error(
-    store: &SmartStore,
+fn has_material_textures(
     upload: &crate::extraction::FrameUpload,
-    forward: bool,
-) -> Option<String> {
-    let has_textures = |index: crate::renderer::MaterialIdx| {
-        upload
-            .material_images
-            .get(index.index())
-            .and_then(Option::as_ref)
-            .is_some_and(images_have_textures)
+    index: crate::renderer::MaterialIdx,
+) -> bool {
+    upload
+        .material_images
+        .get(index.index())
+        .and_then(Option::as_ref)
+        .is_some_and(images_have_textures)
+}
+
+fn untexture_material(
+    upload: &mut crate::extraction::FrameUpload,
+    index: crate::renderer::MaterialIdx,
+) -> crate::renderer::MaterialIdx {
+    let Some(material) = upload.materials.get(index.index()).copied() else {
+        return index;
     };
-    if upload
+    upload.materials.push(material);
+    upload.material_images.push(None);
+    crate::renderer::MaterialIdx::from_raw((upload.materials.len() - 1) as u32)
+}
+
+/// Draws unsupported textured entities without maps.
+///
+/// A GPU-skinned mesh cannot use textured forward, so that entry is left
+/// out and the other draws still run. Returns how many entities changed.
+fn degrade_unsupported_textured(
+    store: &SmartStore,
+    upload: &mut crate::extraction::FrameUpload,
+    forward: bool,
+) -> u32 {
+    let mut changed = 0u32;
+    let procedural: Vec<usize> = upload
         .instances
         .iter()
-        .any(|instance| has_textures(instance.material_index))
-    {
-        return Some("textured procedural meshes are not supported".into());
+        .enumerate()
+        .filter(|(_, instance)| has_material_textures(upload, instance.material_index))
+        .map(|(index, _)| index)
+        .collect();
+    for index in procedural {
+        let next = untexture_material(upload, upload.instances[index].material_index);
+        upload.instances[index].material_index = next;
+        changed = changed.saturating_add(1);
+        log_degrade_once("textured procedural mesh drawn without maps");
     }
     let skins = store.read_lane::<SkinnedMesh>();
-    for entry in &upload.custom_meshes {
-        if forward
-            && skins
-                .as_ref()
-                .is_some_and(|lane| lane.get(entry.entity).is_some())
-        {
-            return Some(format!(
-                "skinned mesh {:?} is not supported by native textured forward",
-                entry.entity
-            ));
+    let mut index = 0;
+    while index < upload.custom_meshes.len() {
+        let entity = upload.custom_meshes[index].entity;
+        let skinned = skins
+            .as_ref()
+            .is_some_and(|lane| lane.get(entity).is_some());
+        let gpu_skinned = skinned && upload.custom_meshes[index].skinning.is_gpu();
+        if forward && gpu_skinned {
+            upload.custom_meshes.remove(index);
+            changed = changed.saturating_add(1);
+            log_degrade_once("GPU-skinned mesh omitted from textured forward");
+            continue;
         }
-        if has_textures(entry.instance.material_index)
-            && (skins
-                .as_ref()
-                .is_some_and(|lane| lane.get(entry.entity).is_some())
-                || !entry.morph_targets.is_empty())
-        {
-            return Some(format!(
-                "textured skinned or morph mesh {:?} is not supported",
-                entry.entity
-            ));
+        let morph = !upload.custom_meshes[index].morph_targets.is_empty();
+        let material_index = upload.custom_meshes[index].instance.material_index;
+        if has_material_textures(upload, material_index) && (skinned || morph) {
+            let next = untexture_material(
+                upload,
+                upload.custom_meshes[index].instance.material_index,
+            );
+            upload.custom_meshes[index].instance.material_index = next;
+            changed = changed.saturating_add(1);
+            log_degrade_once("textured skinned or morph mesh drawn without maps");
         }
+        index += 1;
     }
-    None
+    changed
+}
+
+fn log_degrade_once(message: &'static str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seen.contains(&message) {
+        return;
+    }
+    seen.push(message);
+    eprintln!("ornis: {message}");
 }
 
 fn textured_host_compatible(fs: &GpuFrameState) -> bool {
@@ -349,6 +394,14 @@ fn material_image_key(images: &ornis_assets::material_images::MaterialImages) ->
             .hash(&mut hasher);
     }
     hasher.finish()
+}
+
+fn note_present_error(state: &mut TexturedMaterials, message: &str) {
+    if state.present_error.as_deref() == Some(message) {
+        return;
+    }
+    eprintln!("ornis: textured frame skipped: {message}");
+    state.present_error = Some(message.to_owned());
 }
 
 fn set_textured_error(state: &mut TexturedMaterials, error: Option<String>) {
@@ -680,7 +733,7 @@ impl System for RenderSubmit {
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
-        let (extracted, mut changes) = if textured.is_some() {
+        let (mut extracted, mut changes) = if textured.is_some() {
             let (upload, changes, stats) = extract_textured_with_changes(store);
             // Fallback lines are logged once per entity during extraction.
             // The count is part of the returned stats; the frame still draws.
@@ -708,12 +761,15 @@ impl System for RenderSubmit {
             {
                 Some("native textured forward supports opaque pipelines only".to_string())
             } else {
-                textured_input_error(
-                    store,
-                    &extracted,
-                    fs.frame3d.technique() == crate::frame_exec::Technique::Forward,
-                )
+                None
             };
+            if compatibility_error.is_none() {
+                let _ = degrade_unsupported_textured(
+                    store,
+                    &mut extracted,
+                    fs.frame3d.technique() == crate::frame_exec::Technique::Forward,
+                );
+            }
             if let Some(error) = compatibility_error {
                 set_textured_error(&mut state, Some(error));
                 return;
@@ -954,9 +1010,9 @@ impl System for RenderPresent {
                     || fs.renderer.indirect_draw()
                     || fs.frame3d.parallel_recording()
                 {
-                    set_textured_error(
+                    note_present_error(
                         &mut state,
-                        Some("textured frames require Off or MSAA, matching samples, direct draws and sequential recording".into()),
+                        "textured frames require Off or MSAA, matching samples, direct draws and sequential recording",
                     );
                     return;
                 }
@@ -982,9 +1038,10 @@ impl System for RenderPresent {
                     &textured_draws,
                 );
                 if let Err(error) = result {
-                    set_textured_error(&mut state, Some(error.to_string()));
+                    note_present_error(&mut state, &error.to_string());
                     return;
                 }
+                state.present_error = None;
                 buffers
                     .0
                     .lock()

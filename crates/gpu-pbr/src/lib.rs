@@ -561,15 +561,16 @@ pub fn reflect_dir(n: Vec3, v: Vec3) -> Vec3 {
 /// RGB decode or positive Z reconstruction when explicitly marked two-channel.
 #[inline(always)]
 fn decode_tangent_normal(x: f32, y: f32, z: f32, normal_scale: f32, format: f32) -> Vec3 {
-    let sx = (x * REFLECT_SCALE - 1.0) * normal_scale;
-    let sy = (y * REFLECT_SCALE - 1.0) * normal_scale;
-    let rest = 1.0 - sx * sx - sy * sy;
+    let raw_x = x * REFLECT_SCALE - 1.0;
+    let raw_y = y * REFLECT_SCALE - 1.0;
+    // Two-channel maps reconstruct Z from the unscaled XY, then scale XY.
     let sz = if format > TWO_CHANNEL_FORMAT {
+        let rest = 1.0 - raw_x * raw_x - raw_y * raw_y;
         sqrt(if rest > 0.0 { rest } else { 0.0 })
     } else {
         z * REFLECT_SCALE - 1.0
     };
-    normalize3(v3(sx, sy, sz))
+    normalize3(v3(raw_x * normal_scale, raw_y * normal_scale, sz))
 }
 
 /// `t * x + b * y + n * z`, normalized. A tangent-space `+Z` returns `n`.
@@ -650,6 +651,9 @@ mod frame_tests {
         assert!((tilted.x - 0.6).abs() < 1e-6 && (tilted.z - 0.8).abs() < 1e-6);
         let clamped = decode_tangent_normal(1.0, 0.5, 1.0, 2.0, 1.0);
         assert_eq!(clamped, Vec3::new(1.0, 0.0, 0.0));
+        let scaled = decode_tangent_normal(0.75, 0.5, 0.0, 2.0, 1.0);
+        assert!((scaled.x - 0.7559289).abs() < 1e-5);
+        assert!((scaled.z - 0.6546537).abs() < 1e-5);
         assert_eq!(
             decode_tangent_normal(1.0, 1.0, 1.0, 0.0, 0.0),
             Vec3::new(0.0, 0.0, 1.0)

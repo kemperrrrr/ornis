@@ -165,7 +165,7 @@ mod image {
                     width,
                     height,
                     pixels,
-                } => CpuImage::from_rgba8(width, height, pixels).map(TextureImage::Rgba8),
+                } => CpuImage::from_stored(width, height, pixels).map(TextureImage::Rgba8),
                 ImageOwned::Ktx2(bytes) => Ktx2Image::from_bytes(bytes).map(TextureImage::Ktx2),
             })
             .transpose()
@@ -179,13 +179,20 @@ mod image {
     }
 
     // qual:allow(test_quality, untested) reason: "serde(with) calls this; the material-image round trip is the test"
+    // qual:allow(complexity, magic_numbers) reason: "64 MiB is the stored-image cap, written as 64 * 1024 * 1024"
     fn pixels_any<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         use base64::Engine;
         let value = PixelBlob::deserialize(deserializer)?;
         match value {
-            PixelBlob::Base64(text) => base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .map_err(serde::de::Error::custom),
+            PixelBlob::Base64(text) => {
+                const MAX_BASE64_CHARS: usize = 64 * 1024 * 1024;
+                if text.len() > MAX_BASE64_CHARS {
+                    return Err(serde::de::Error::custom("image base64 exceeds 64 MiB"));
+                }
+                base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .map_err(serde::de::Error::custom)
+            }
             PixelBlob::Numbers(bytes) => Ok(bytes),
         }
     }
@@ -213,6 +220,22 @@ mod tests {
             .is_err()
         );
         assert!(serde_json::from_str::<MaterialImages>(r#"{"normal":{"Ktx2":[1,2,3]}}"#).is_err());
+    }
+
+    #[test]
+    fn an_image_past_the_upload_edge_still_round_trips() {
+        let width = ornis_texture::MAX_TEXTURE_EDGE + 1;
+        let pixels = vec![0; width as usize * 4];
+        let images = MaterialImages {
+            base_color: Some(TextureImage::Rgba8(
+                CpuImage::new(width, 1, pixels).with_source_channels(4),
+            )),
+            ..Default::default()
+        };
+        assert!(CpuImage::from_rgba8(width, 1, vec![0; width as usize * 4]).is_err());
+        let decoded: MaterialImages =
+            serde_json::from_str(&serde_json::to_string(&images).unwrap()).unwrap();
+        assert_eq!(decoded, images);
     }
 
     #[test]

@@ -80,7 +80,21 @@ impl MaterialImageCache {
             (TextureRole::Occlusion, &images.occlusion),
         ] {
             if let Some(image) = image {
-                let handle = self.cache.upload_image_cached(device, queue, image, role)?;
+                let handle = if role == TextureRole::Normal
+                    && images.normal_format
+                        == ornis_assets::material_images::NormalMapFormat::TwoChannel
+                    && let Some(rgba) = image.rgba8()
+                {
+                    textures.normal_format = crate::textures::NormalMapFormat::Rgb;
+                    self.cache.upload_cached(
+                        device,
+                        queue,
+                        &crate::textures::expand_two_channel_normal(rgba),
+                        role,
+                    )?
+                } else {
+                    self.cache.upload_image_cached(device, queue, image, role)?
+                };
                 textures.set(role, handle);
             }
         }

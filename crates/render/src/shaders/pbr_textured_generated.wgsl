@@ -289,19 +289,21 @@ fn fs_main_textured(@builtin(position) position: vec4<f32>, @location(0) in0_: v
     let _e466 = uniform_struct_0_22_.f0_.x;
     let _e468 = textureSample(tex_0_20_, sampler_0_19_, _e440);
     let _e475 = uniform_struct_0_22_.f0_.z;
-    let _e480 = (_e466 * ((_e468.x * 2f) + -1f));
-    let _e485 = (_e466 * ((_e468.y * 2f) + -1f));
+    let _e479 = ((_e468.x * 2f) + -1f);
+    let _e483 = ((_e468.y * 2f) + -1f);
     if (_e475 > 0.5f) {
-        let _e492 = ((1f - (_e480 * _e480)) - (_e485 * _e485));
-        sz_u002e_sroa_u002e_0_u002e_0_ = sqrt(select(0f, _e492, (_e492 > 0f)));
+        let _e490 = ((1f - (_e479 * _e479)) - (_e483 * _e483));
+        sz_u002e_sroa_u002e_0_u002e_0_ = sqrt(select(0f, _e490, (_e490 > 0f)));
     } else {
         sz_u002e_sroa_u002e_0_u002e_0_ = ((_e468.z * 2f) + -1f);
     }
-    let _e505 = sz_u002e_sroa_u002e_0_u002e_0_;
-    let _e509 = (1f / length(vec3<f32>(_e480, _e485, _e505)));
-    let _e510 = (_e480 * _e509);
-    let _e511 = (_e485 * _e509);
-    let _e512 = (_e505 * _e509);
+    let _e503 = sz_u002e_sroa_u002e_0_u002e_0_;
+    let _e504 = (_e466 * _e479);
+    let _e505 = (_e466 * _e483);
+    let _e509 = (1f / length(vec3<f32>(_e504, _e505, _e503)));
+    let _e510 = (_e504 * _e509);
+    let _e511 = (_e505 * _e509);
+    let _e512 = (_e503 * _e509);
     let _e525 = ((_e17 * _e512) + ((_e49 * _e510) + (_e65 * _e511)));
     let _e526 = ((_e18 * _e512) + ((_e50 * _e510) + (_e66 * _e511)));
     let _e527 = ((_e19 * _e512) + ((_e51 * _e510) + (_e67 * _e511)));

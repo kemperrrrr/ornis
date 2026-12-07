@@ -362,22 +362,47 @@ pub enum NormalMapFormat {
     Rgb,
     /// Encoded X and Y, with Z reconstructed in the positive hemisphere.
     ///
-    /// Provide compatible authored mips: automatic normal-map mip generation
-    /// currently assumes RGB and can change the encoded XY values.
+    /// An RGBA8 image is expanded to a unit RGB normal before mip generation
+    /// and then sampled as [`Self::Rgb`]. A KTX2 image keeps this format and
+    /// uses the container's own mip chain. Basis containers are not classified
+    /// as two-channel; there is no RG fixture for that path.
     TwoChannel,
 }
 
-/// Maps a reconstructed normal from `[-1, 1]` back into an encoded texel.
-const HALF_RANGE: f32 = 0.5;
+/// Writes reconstructed Z into an RGBA8 two-channel normal before RGB mips.
+pub(crate) fn expand_two_channel_normal(
+    image: &ornis_texture::CpuImage,
+) -> ornis_texture::CpuImage {
+    const BYTE_MAX: f32 = 255.0;
+    const RGBA_BYTES: usize = 4;
+    let mut pixels = image.pixels.to_vec();
+    for texel in pixels.chunks_exact_mut(RGBA_BYTES) {
+        let x = texel[0] as f32 / BYTE_MAX * 2.0 - 1.0;
+        let y = texel[1] as f32 / BYTE_MAX * 2.0 - 1.0;
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        texel[2] = ((z * 0.5 + 0.5) * BYTE_MAX).round() as u8;
+        texel[3] = BYTE_MAX as u8;
+    }
+    ornis_texture::CpuImage::new(image.width, image.height, pixels)
+        .with_source_channels(image.source_channels)
+}
+
+fn normalize_tangent(value: [f32; 3]) -> [f32; 3] {
+    let len = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
+    if len <= f32::EPSILON {
+        return [0.0, 0.0, 1.0];
+    }
+    [value[0] / len, value[1] / len, value[2] / len]
+}
 
 impl NormalMapFormat {
     /// Decodes a linear sampled texel using the same scale and format as the shaders.
-    pub fn decode(self, mut texel: [f32; 3], normal_scale: f32) -> [f32; 3] {
+    pub fn decode(self, texel: [f32; 3], normal_scale: f32) -> [f32; 3] {
         if self == Self::TwoChannel {
-            let x = (texel[0] * 2.0 - 1.0) * normal_scale;
-            let y = (texel[1] * 2.0 - 1.0) * normal_scale;
+            let x = texel[0] * 2.0 - 1.0;
+            let y = texel[1] * 2.0 - 1.0;
             let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-            texel[2] = (z + 1.0) * HALF_RANGE;
+            return normalize_tangent([x * normal_scale, y * normal_scale, z]);
         }
         ornis_texture::decode_normal_map(texel, normal_scale)
     }

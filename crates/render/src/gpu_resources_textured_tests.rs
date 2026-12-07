@@ -562,7 +562,7 @@ fn submit_routes_mixed_instances_and_reports_bad_images() {
 }
 
 #[test]
-fn textured_morph_is_rejected_but_plain_morph_is_not() {
+fn textured_morph_draws_without_maps_and_plain_morph_stays() {
     let mut store = SmartStore::new();
     let plain = add_mesh(&mut store, -1.0, false);
     let textured = add_mesh(&mut store, 1.0, true);
@@ -571,19 +571,21 @@ fn textured_morph_is_rejected_but_plain_morph_is_not() {
             vec![[0.0; 3]; 4],
         )]);
     store.insert_cold(plain, targets.clone());
-    let upload = crate::extraction::extract_render_data(&store);
-    assert!(textured_input_error(&store, &upload, false).is_none());
+    let mut upload = crate::extraction::extract_render_data(&store);
+    assert_eq!(degrade_unsupported_textured(&store, &mut upload, false), 0);
     store.insert_cold(textured, targets);
-    let upload = crate::extraction::extract_render_data(&store);
-    assert!(
-        textured_input_error(&store, &upload, false)
-            .unwrap()
-            .contains("morph")
-    );
+    let mut upload = crate::extraction::extract_render_data(&store);
+    assert_eq!(degrade_unsupported_textured(&store, &mut upload, false), 1);
+    let entry = upload
+        .custom_meshes
+        .iter()
+        .find(|entry| entry.entity == textured)
+        .expect("morph mesh stays in the frame");
+    assert!(upload.material_images[entry.instance.material_index.index()].is_none());
 }
 
 #[test]
-fn textured_cpu_skinned_mesh_is_rejected() {
+fn textured_cpu_skinned_mesh_draws_without_maps() {
     let mut store = SmartStore::new();
     let entity = add_mesh(&mut store, 0.0, true);
     let skeleton = store.create_entity();
@@ -598,21 +600,26 @@ fn textured_cpu_skinned_mesh_is_rejected() {
         vec![0, 1, 2],
     );
     store.insert(entity, skin);
-    let upload = crate::extraction::extract_render_data(&store);
+    let mut upload = crate::extraction::extract_render_data(&store);
     assert_eq!(upload.custom_meshes.len(), 1);
+    assert_eq!(degrade_unsupported_textured(&store, &mut upload, false), 1);
     assert!(
-        textured_input_error(&store, &upload, false)
-            .unwrap()
-            .contains("skinned")
+        upload.material_images[upload.custom_meshes[0].instance.material_index.index()].is_none()
     );
     store.insert(entity, MaterialImages::default());
-    let plain = crate::extraction::extract_render_data(&store);
-    assert!(textured_input_error(&store, &plain, false).is_none());
-    assert!(
-        textured_input_error(&store, &plain, true)
-            .unwrap()
-            .contains("skinned")
-    );
+    let mut plain = crate::extraction::extract_render_data(&store);
+    assert_eq!(degrade_unsupported_textured(&store, &mut plain, false), 0);
+    assert_eq!(degrade_unsupported_textured(&store, &mut plain, true), 0);
+    assert_eq!(plain.custom_meshes.len(), 1);
+}
+
+#[test]
+fn a_repeated_present_error_keeps_one_message() {
+    let mut state = TexturedMaterials::default();
+    note_present_error(&mut state, "pipeline missing");
+    note_present_error(&mut state, "pipeline missing");
+    assert_eq!(state.present_error.as_deref(), Some("pipeline missing"));
+    assert!(state.error.is_some());
 }
 
 #[test]

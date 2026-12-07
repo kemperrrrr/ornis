@@ -27,7 +27,9 @@ impl PartialEq for Ktx2Image {
             && self.height == other.height
             && self.encoding == other.encoding
             && self.format_code == other.format_code
-            && self.content_id == other.content_id
+            && (std::sync::Arc::ptr_eq(&self.bytes, &other.bytes)
+                || (self.content_id == other.content_id
+                    && self.bytes.as_ref() == other.bytes.as_ref()))
     }
 }
 

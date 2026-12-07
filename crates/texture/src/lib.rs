@@ -74,8 +74,8 @@ impl TextureRole {
 ///
 /// PNG and JPEG decode to this representation. `pixels` holds exactly
 /// `width * height * 4` bytes and is shared on clone. Equality and hashing
-/// use a fingerprint taken once at construction, so a later frame does not
-/// walk the pixels again.
+/// use the construction fingerprint. When two fingerprints match, equality
+/// still compares the bytes, because `pixels` can be replaced afterwards.
 #[derive(Debug, Clone)]
 pub struct CpuImage {
     /// Width in pixels.
@@ -98,7 +98,9 @@ impl PartialEq for CpuImage {
         self.width == other.width
             && self.height == other.height
             && self.source_channels == other.source_channels
-            && self.fingerprint == other.fingerprint
+            && (std::sync::Arc::ptr_eq(&self.pixels, &other.pixels)
+                || (self.fingerprint == other.fingerprint
+                    && self.pixels.as_ref() == other.pixels.as_ref()))
     }
 }
 
@@ -157,6 +159,34 @@ impl CpuImage {
     /// Fingerprint of the pixel bytes, computed when the image was built.
     pub fn content_id(&self) -> u64 {
         self.fingerprint
+    }
+
+    /// Builds an image that may exceed [`MAX_TEXTURE_EDGE`].
+    ///
+    /// Scene files keep the pixels the importer stored. Upload still rejects
+    /// an edge past [`MAX_TEXTURE_EDGE`]. Only a zero edge or a pixel-length
+    /// mismatch fails here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TextureUploadError::EmptyDimensions`] or
+    /// [`TextureUploadError::PixelLengthMismatch`].
+    pub fn from_stored(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> Result<Self, TextureUploadError> {
+        if width == 0 || height == 0 {
+            return Err(TextureUploadError::EmptyDimensions { width, height });
+        }
+        let expected = width as u64 * height as u64 * RGBA8_BYTES as u64;
+        if pixels.len() as u64 != expected {
+            return Err(TextureUploadError::PixelLengthMismatch {
+                expected,
+                actual: pixels.len() as u64,
+            });
+        }
+        Ok(Self::new(width, height, pixels))
     }
 
     /// Checks dimensions and pixel length (see [`Self::from_rgba8`]).

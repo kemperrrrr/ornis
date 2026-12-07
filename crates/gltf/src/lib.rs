@@ -355,20 +355,23 @@ impl LoadedMesh {
         geom::box_project_uvs(&self.positions, &self.resolved_normals())
     }
 
-    /// Stored `TANGENT`, or a MikkTSpace bake from the resolved normal and uv.
+    /// Stored `TANGENT`, a per-vertex MikkTSpace bake, or a geometric frame.
     ///
-    /// `w` is the bitangent sign. A mirrored UV island is `-1`. The same
-    /// generator runs at mesh upload when the soup carries no authored tangent.
-    ///
-    /// # Panics
-    ///
-    /// Panics if generation fails; use [`Self::try_resolved_tangents`] to
-    /// handle invalid meshes and vertices needing multiple corner frames.
+    /// `w` is the bitangent sign. A mirrored UV island needs more than one
+    /// frame on a shared vertex: that bake lives on [`Self::textured_view`],
+    /// and this method returns one orthogonal frame per source vertex instead
+    /// of panicking. [`Self::try_resolved_tangents`] still reports that case.
     // qual:api — hosts ask for tangents after import; in-tree the import test is the gate.
-    // qual:allow(complexity, error_handling) reason: "documented panic wrapper; try_resolved_tangents is the fallible path"
     pub fn resolved_tangents(&self) -> Vec<[f32; 4]> {
         self.try_resolved_tangents()
-            .expect("MikkTSpace generation failed")
+            .unwrap_or_else(|_| self.geometric_tangents())
+    }
+
+    fn geometric_tangents(&self) -> Vec<[f32; 4]> {
+        self.resolved_normals()
+            .into_iter()
+            .map(geometric_tangent)
+            .collect()
     }
 
     /// Resolves stored or generated per-vertex tangents without panicking.
@@ -390,6 +393,25 @@ impl LoadedMesh {
             &self.indices,
         )
     }
+}
+
+fn geometric_tangent(normal: [f32; 3]) -> [f32; 4] {
+    const AXIS_BIAS: f32 = 0.9;
+    let axis = if normal[0].abs() < AXIS_BIAS {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let t = [
+        normal[1] * axis[2] - normal[2] * axis[1],
+        normal[2] * axis[0] - normal[0] * axis[2],
+        normal[0] * axis[1] - normal[1] * axis[0],
+    ];
+    let len = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+    if len <= f32::EPSILON {
+        return [1.0, 0.0, 0.0, 1.0];
+    }
+    [t[0] / len, t[1] / len, t[2] / len, 1.0]
 }
 
 /// Scalar PBR factors of one primitive plus its decoded texture slots.
@@ -524,9 +546,6 @@ pub enum ImportError {
     /// The document has no scenes to traverse.
     #[error("glTF document has no scenes")]
     NoScene,
-    /// Reserved for callers that require successful tangent generation.
-    #[error("MikkTSpace generation failed: {0}")]
-    Tangents(ornis_texture::TangentError),
     /// A `BIN`-chunk buffer with no binary chunk (truncated `.glb`).
     #[error("GLB buffer has no BIN chunk")]
     MissingBlob,
