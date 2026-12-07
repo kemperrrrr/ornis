@@ -57,13 +57,14 @@ use ornis_core::{Resources, SmartStore, System, SystemAccess};
 use crate::antialias::MotionValidity;
 use crate::camera::camera_view_projection;
 use crate::extraction::{
-    RenderLights, extract_render_data, extract_render_data_with_changes, max_mesh_params,
+    RenderLights, extract_render_data, extract_render_data_with_changes,
+    extract_textured_with_changes, images_have_textures, max_mesh_params,
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
 use crate::renderer::{
     CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceFrame, Renderer3D, StagedCustomMesh,
-    custom_draw_items,
+    TexturedGbufferDraw, custom_draw_items,
 };
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
@@ -177,6 +178,261 @@ pub struct GpuMesh {
 /// called in steady state).
 #[derive(Default)]
 pub struct GpuCustomMeshes(pub Mutex<Vec<StagedCustomMesh>>);
+
+/// Native textured-frame state, installed only by an explicitly opting-in host.
+///
+/// The cache and its handles live together for the lifetime of the GPU device.
+#[derive(Default)]
+pub struct GpuTexturedMaterials(Mutex<TexturedMaterials>);
+
+struct TexturedMaterials {
+    cache: crate::material_images::MaterialImageCache,
+    table: Vec<Option<crate::textures::MaterialTextureSet>>,
+    /// Fingerprints of the material images last uploaded into `table`.
+    image_keys: Vec<u64>,
+    instance_count: u32,
+    error: Option<String>,
+    /// Last present failure already written to stderr.
+    present_error: Option<String>,
+}
+
+impl Default for TexturedMaterials {
+    fn default() -> Self {
+        Self {
+            cache: crate::material_images::MaterialImageCache::new(),
+            table: Vec::new(),
+            image_keys: Vec::new(),
+            instance_count: 0,
+            error: Some("waiting for the first textured frame upload".into()),
+            present_error: None,
+        }
+    }
+}
+
+impl GpuTexturedMaterials {
+    /// Most recent frame preparation error, if any. An erroneous frame is not presented.
+    pub fn last_error(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .error
+            .clone()
+    }
+}
+
+/// Installs persistent texture state for a host using a textured frame plan.
+///
+/// The host must create the matching textured plan and initialize its pipeline
+/// before installing GPU resources. Deferred accepts `--aa off` and `msaa`
+/// (1× or 4×, with the plan and the renderer sharing the sample count).
+/// Forward accepts only `--aa off` and is opaque-only. TAA, FXAA and SMAA
+/// are rejected. Indirect draws and parallel frame recording are rejected.
+/// A textured procedural, skinned or morph mesh draws on the untextured path.
+/// Forward has no GPU-skinning pipeline, so a GPU-skinned mesh is omitted
+/// and the rest of the frame is presented. A stale or failed tangent view
+/// draws that mesh from its source geometry and does not drop the frame.
+/// Both textured plans sample emissive maps and scale the material's
+/// emission color; zero emission luminance still produces no emission.
+/// Both plans include static textured shadow casters. The deferred AO plan
+/// multiplies material AO by SSAO/GTAO; textured forward does not support it.
+/// The mixed deferred g-buffer clamps and quantizes base color, including
+/// the plain draws rendered through that opt-in plan.
+/// The material shaders sample base-color RGB but not its alpha channel;
+/// glTF transparency and alpha masking are not supported by this host.
+/// Material roles use one UV set and a shared renderer sampler; per-texture
+/// glTF UV selections and sampler state are not preserved. The device-local
+/// image cache retains uploaded content until the host is dropped.
+/// The last frame error is exposed via [`GpuTexturedMaterials`].
+pub fn install_textured_materials(engine: &mut ornis_core::Engine) {
+    let _ = engine.world_mut().insert(GpuTexturedMaterials::default());
+}
+
+fn has_material_textures(
+    upload: &crate::extraction::FrameUpload,
+    index: crate::renderer::MaterialIdx,
+) -> bool {
+    upload
+        .material_images
+        .get(index.index())
+        .and_then(Option::as_ref)
+        .is_some_and(images_have_textures)
+}
+
+fn untexture_material(
+    upload: &mut crate::extraction::FrameUpload,
+    index: crate::renderer::MaterialIdx,
+) -> crate::renderer::MaterialIdx {
+    let Some(material) = upload.materials.get(index.index()).copied() else {
+        return index;
+    };
+    upload.materials.push(material);
+    upload.material_images.push(None);
+    crate::renderer::MaterialIdx::from_raw((upload.materials.len() - 1) as u32)
+}
+
+/// Draws unsupported textured entities without maps.
+///
+/// A GPU-skinned mesh cannot use textured forward, so that entry is left
+/// out and the other draws still run. Returns how many entities changed.
+fn degrade_unsupported_textured(
+    store: &SmartStore,
+    upload: &mut crate::extraction::FrameUpload,
+    forward: bool,
+) -> u32 {
+    let mut changed = 0u32;
+    let procedural: Vec<usize> = upload
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(_, instance)| has_material_textures(upload, instance.material_index))
+        .map(|(index, _)| index)
+        .collect();
+    for index in procedural {
+        let next = untexture_material(upload, upload.instances[index].material_index);
+        upload.instances[index].material_index = next;
+        changed = changed.saturating_add(1);
+        log_degrade_once("textured procedural mesh drawn without maps");
+    }
+    let skins = store.read_lane::<SkinnedMesh>();
+    let mut index = 0;
+    while index < upload.custom_meshes.len() {
+        let entity = upload.custom_meshes[index].entity;
+        let skinned = skins
+            .as_ref()
+            .is_some_and(|lane| lane.get(entity).is_some());
+        let gpu_skinned = skinned && upload.custom_meshes[index].skinning.is_gpu();
+        if forward && gpu_skinned {
+            upload.custom_meshes.remove(index);
+            changed = changed.saturating_add(1);
+            log_degrade_once("GPU-skinned mesh omitted from textured forward");
+            continue;
+        }
+        let morph = !upload.custom_meshes[index].morph_targets.is_empty();
+        let material_index = upload.custom_meshes[index].instance.material_index;
+        if has_material_textures(upload, material_index) && (skinned || morph) {
+            let next =
+                untexture_material(upload, upload.custom_meshes[index].instance.material_index);
+            upload.custom_meshes[index].instance.material_index = next;
+            changed = changed.saturating_add(1);
+            log_degrade_once("textured skinned or morph mesh drawn without maps");
+        }
+        index += 1;
+    }
+    changed
+}
+
+fn log_degrade_once(message: &'static str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seen.contains(&message) {
+        return;
+    }
+    seen.push(message);
+    eprintln!("ornis: {message}");
+}
+
+fn textured_host_compatible(fs: &GpuFrameState) -> bool {
+    let mode = fs.renderer.anti_alias_mode();
+    matches!(mode, crate::AntiAliasMode::Off | crate::AntiAliasMode::Msaa)
+        && fs.renderer.sample_count() == fs.frame3d.sample_count()
+        && (fs.frame3d.technique() != crate::frame_exec::Technique::Forward
+            || fs.renderer.sample_count() == crate::renderer::SINGLE_SAMPLE_COUNT)
+}
+
+fn refresh_uploaded_images(
+    state: &mut TexturedMaterials,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    images: &[Option<ornis_assets::material_images::MaterialImages>],
+) -> Result<(), String> {
+    let image_keys = material_image_keys(images);
+    if image_keys == state.image_keys {
+        return Ok(());
+    }
+    let mut table = state
+        .cache
+        .upload_table(device, queue, images)
+        .map_err(|error| format!("material image upload: {error}"))?;
+    for (entry, images) in table.iter_mut().zip(images) {
+        if !images.as_ref().is_some_and(images_have_textures) {
+            *entry = None;
+        }
+    }
+    state.table = table;
+    state.image_keys = image_keys;
+    Ok(())
+}
+
+fn material_image_keys(
+    images: &[Option<ornis_assets::material_images::MaterialImages>],
+) -> Vec<u64> {
+    images
+        .iter()
+        .map(|entry| entry.as_ref().map(material_image_key).unwrap_or(0))
+        .collect()
+}
+
+fn material_image_key(images: &ornis_assets::material_images::MaterialImages) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    images.normal_scale.to_bits().hash(&mut hasher);
+    images.occlusion_strength.to_bits().hash(&mut hasher);
+    images.normal_format.hash(&mut hasher);
+    for image in [
+        &images.base_color,
+        &images.metallic_roughness,
+        &images.emissive,
+        &images.normal,
+        &images.occlusion,
+    ] {
+        image
+            .as_ref()
+            .map(ornis_texture::TextureImage::content_id)
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn note_present_error(state: &mut TexturedMaterials, message: &str) {
+    if state.present_error.as_deref() == Some(message) {
+        return;
+    }
+    eprintln!("ornis: textured frame skipped: {message}");
+    state.present_error = Some(message.to_owned());
+}
+
+fn set_textured_error(state: &mut TexturedMaterials, error: Option<String>) {
+    if state.error != error {
+        if let Some(message) = &error {
+            eprintln!("ornis: textured frame skipped: {message}");
+        }
+        state.error = error;
+    }
+}
+
+fn mixed_draws<'a>(
+    staged: &'a [StagedCustomMesh],
+    base_slot: u32,
+    state: &'a TexturedMaterials,
+) -> (Vec<CustomGbufferDraw<'a>>, Vec<TexturedGbufferDraw<'a>>) {
+    let mut customs = Vec::new();
+    let mut textured = Vec::new();
+    for (entry, draw) in staged.iter().zip(custom_draw_items(staged, base_slot)) {
+        if let Some(Some(textures)) = state.table.get(entry.instance.material_index.index()) {
+            textured.push(TexturedGbufferDraw {
+                mesh: &entry.mesh,
+                instance_offset: draw.instance_slot,
+                instance_count: 1,
+                textures,
+                cache: state.cache.textures(),
+            });
+        } else {
+            customs.push(draw);
+        }
+    }
+    (customs, textured)
+}
 
 /// Registers [`GpuMesh`] in the world plus its rebuild system (X2).
 ///
@@ -422,17 +678,25 @@ impl System for RenderSubmit {
             .reads_lane::<MaterialDesc>()
             .reads_lane::<ornis_core::Surface>()
             .reads_lane::<SkinnedMesh>()
+            .reads_lane::<ornis_animation::MorphWeights>()
+            .reads_lane::<ornis_animation::MorphTargets>()
+            .reads_lane::<ornis_assets::scene::MeshAttributes>()
+            .reads_lane::<ornis_assets::material_images::MaterialImages>()
+            .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<Skeleton>()
             .reads_lane::<JointPose>()
             .reads::<Mutex<crate::camera::OrbitCamera>>()
             .reads::<RenderLights>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<GpuCustomMeshes>()
+            .writes::<GpuTexturedMaterials>()
             .reads::<GpuDevice>()
             .reads::<GpuQueue>()
             .reads::<GpuSurfaceState>()
     }
 
+    // qual:allow(complexity, max_cognitive=31) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_nesting_depth=5) reason: "the textured branch checks the host, then the mesh, then the images"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
             return;
@@ -466,7 +730,57 @@ impl System for RenderSubmit {
         // X1/X4: direct lane read through the shared canon — no snapshot.
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
-        let (extracted, changes) = extract_render_data_with_changes(store);
+        let textured = resources.get::<GpuTexturedMaterials>();
+        let (mut extracted, mut changes) = if textured.is_some() {
+            let (upload, changes, stats) = extract_textured_with_changes(store);
+            // Fallback lines are logged once per entity during extraction.
+            // The count is part of the returned stats; the frame still draws.
+            let _ = stats.textured_fallbacks;
+            (upload, changes)
+        } else {
+            extract_render_data_with_changes(store)
+        };
+        if let Some(textured) = textured {
+            let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Failed frames drain the change feed without updating GPU records.
+            // Rebuild all records on recovery, including intervening pose edits.
+            changes.exhaustive |= state.error.is_some();
+            let compatibility_error = if !textured_host_compatible(&fs) {
+                Some(
+                    "textured frames require matching 1x/4x plans and Off or MSAA, without TAA"
+                        .to_string(),
+                )
+            } else if fs.renderer.indirect_draw() {
+                Some("indirect drawing is not supported by the native textured host".to_string())
+            } else if fs.frame3d.parallel_recording() {
+                Some("parallel recording is not supported by the native textured host".to_string())
+            } else if fs.frame3d.technique() == crate::frame_exec::Technique::Forward
+                && fs.renderer.transparency().sorted_alpha()
+            {
+                Some("native textured forward supports opaque pipelines only".to_string())
+            } else {
+                None
+            };
+            if compatibility_error.is_none() {
+                let _ = degrade_unsupported_textured(
+                    store,
+                    &mut extracted,
+                    fs.frame3d.technique() == crate::frame_exec::Technique::Forward,
+                );
+            }
+            if let Some(error) = compatibility_error {
+                set_textured_error(&mut state, Some(error));
+                return;
+            }
+            if let Err(error) =
+                refresh_uploaded_images(&mut state, &device.0, &queue.0, &extracted.material_images)
+            {
+                set_textured_error(&mut state, Some(error));
+                return;
+            }
+            state.instance_count = extracted.instances.len() as u32;
+            set_textured_error(&mut state, None);
+        }
         // S7: the camera math lives in `camera_view_projection` — `run`
         // stays pure orchestration (IOSP).
         let view = orbit.view_parameters();
@@ -566,10 +880,16 @@ impl System for RenderPresent {
             .reads_lane::<MaterialDesc>()
             .reads_lane::<ornis_core::Surface>()
             .reads_lane::<SkinnedMesh>()
+            .reads_lane::<ornis_animation::MorphWeights>()
+            .reads_lane::<ornis_animation::MorphTargets>()
+            .reads_lane::<ornis_assets::scene::MeshAttributes>()
+            .reads_lane::<ornis_assets::material_images::MaterialImages>()
+            .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<Skeleton>()
             .reads_lane::<JointPose>()
             .reads::<Mutex<GpuMesh>>()
             .reads::<GpuCustomMeshes>()
+            .reads::<GpuTexturedMaterials>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<FrameCommandBuffers>()
             .writes::<FramePresentTarget>()
@@ -606,6 +926,10 @@ impl System for RenderPresent {
         let Some(present_target) = resources.get::<FramePresentTarget>() else {
             return;
         };
+        let textured = resources.get::<GpuTexturedMaterials>();
+        if textured.is_some_and(|state| state.last_error().is_some()) {
+            return;
+        }
 
         // Acquire swapchain texture. Hold the Surface lock only for the acquire
         // and for an optional reconfigure on Outdated/Lost.
@@ -652,7 +976,16 @@ impl System for RenderPresent {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         // X4: instance count straight from the lane canon — no snapshot.
-        let instance_count = extract_render_data(store).instances.len() as u32;
+        let instance_count = textured.map_or_else(
+            || extract_render_data(store).instances.len() as u32,
+            |state| {
+                state
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .instance_count
+            },
+        );
 
         {
             // X2: the mesh is its own resource — lock order mesh before
@@ -666,44 +999,88 @@ impl System for RenderPresent {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Custom instances were uploaded contiguously above the sphere
             // slots, so each item draws its single-instance range.
-            let customs: Vec<CustomGbufferDraw<'_>> =
-                custom_draw_items(&customs_state, instance_count);
             let mut fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
-            // renderer + frame3d from the same Mutex<GpuFrameState>.
-            // Raw pointers avoid double &mut borrow of disjoint fields through
-            // a single MutexGuard (safe: different fields).
-            let renderer = &fs.renderer as *const Renderer3D;
-            let frame3d = &mut fs.frame3d as *mut RenderFrame3D;
-            // SAFETY: both pointers derive from `fs`, whose MutexGuard is
-            // held for the whole block; they target disjoint fields
-            // (`renderer` is only used through `&`-methods with interior
-            // mutability, `frame3d` only written), so no aliasing `&mut`
-            // exists, and neither pointer escapes the block.
-            unsafe {
-                // Slice 2c selection: compact the staged batch when the
-                // opt-in flag armed it (a no-op resetting to direct
-                // otherwise); the gbuffer node submits the armed batch
-                // indirectly, shadows stay direct, and a
-                // `CapacityExceeded` compact falls back to direct.
-                (*renderer).prepare_indirect_batch(
-                    &device.0,
-                    &queue.0,
-                    mesh_state.mesh.num_indices,
-                );
-                // E2: encoder context as frame data — per-pass encoders
-                // land in FrameCommandBuffers; submit + present live in
-                // RenderFlush now.
-                let context = BufferRenderContext {
-                    device: &device.0,
-                    queue: &queue.0,
-                    target: &frame_view,
-                    renderer: &*renderer,
-                    mesh: &mesh_state.mesh,
+            if let Some(textured_state) = textured {
+                let mut state = textured_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !textured_host_compatible(&fs)
+                    || fs.renderer.indirect_draw()
+                    || fs.frame3d.parallel_recording()
+                {
+                    note_present_error(
+                        &mut state,
+                        "textured frames require Off or MSAA, matching samples, direct draws and sequential recording",
+                    );
+                    return;
+                }
+                let (customs, textured_draws) = mixed_draws(&customs_state, instance_count, &state);
+                let GpuFrameState { renderer, frame3d } = &mut *fs;
+                let mut encoder =
+                    device
+                        .0
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("native textured frame"),
+                        });
+                let result = frame3d.render_textured(
+                    crate::render_backend::RenderContext {
+                        device: &device.0,
+                        queue: &queue.0,
+                        encoder: &mut encoder,
+                        target: &frame_view,
+                    },
+                    renderer,
+                    &mesh_state.mesh,
                     instance_count,
-                    buffers,
-                    customs: &customs,
-                };
-                let _ = (*frame3d).render_to_buffers(context);
+                    &customs,
+                    &textured_draws,
+                );
+                if let Err(error) = result {
+                    note_present_error(&mut state, &error.to_string());
+                    return;
+                }
+                state.present_error = None;
+                buffers
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(encoder.finish());
+            } else {
+                let all_customs = custom_draw_items(&customs_state, instance_count);
+                // renderer + frame3d from the same Mutex<GpuFrameState>.
+                // Raw pointers avoid double &mut borrow of disjoint fields through
+                // a single MutexGuard (safe: different fields).
+                let renderer = &fs.renderer as *const Renderer3D;
+                let frame3d = &mut fs.frame3d as *mut RenderFrame3D;
+                // SAFETY: both pointers derive from `fs`, whose MutexGuard is
+                // held for the whole block; they target disjoint fields
+                // (`renderer` is only used through `&`-methods with interior
+                // mutability, `frame3d` only written), so no aliasing `&mut`
+                // exists, and neither pointer escapes the block.
+                unsafe {
+                    // Slice 2c selection: compact the staged batch when the
+                    // opt-in flag armed it (a no-op resetting to direct
+                    // otherwise); the gbuffer node submits the armed batch
+                    // indirectly, shadows stay direct, and a
+                    // `CapacityExceeded` compact falls back to direct.
+                    (*renderer).prepare_indirect_batch(
+                        &device.0,
+                        &queue.0,
+                        mesh_state.mesh.num_indices,
+                    );
+                    // E2: encoder context as frame data — per-pass encoders
+                    // land in FrameCommandBuffers; submit + present live in
+                    // RenderFlush now.
+                    let context = BufferRenderContext {
+                        device: &device.0,
+                        queue: &queue.0,
+                        target: &frame_view,
+                        renderer: &*renderer,
+                        mesh: &mesh_state.mesh,
+                        instance_count,
+                        buffers,
+                        customs: &all_customs,
+                    };
+                    let _ = (*frame3d).render_to_buffers(context);
+                }
             }
         }
 
@@ -897,7 +1274,8 @@ mod tests {
             submit.writes,
             vec![
                 TypeId::of::<Mutex<GpuFrameState>>(),
-                TypeId::of::<GpuCustomMeshes>()
+                TypeId::of::<GpuCustomMeshes>(),
+                TypeId::of::<GpuTexturedMaterials>()
             ]
         );
         assert!(submit.reads.contains(&TypeId::of::<RenderLights>()));
@@ -953,3 +1331,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "gpu_resources_textured_tests.rs"]
+mod textured_tests;

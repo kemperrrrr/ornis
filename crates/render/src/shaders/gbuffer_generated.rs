@@ -8,7 +8,7 @@
 //! and quantized previous depth).
 //!
 //! `xtask build-shaders --package ornis-gpu-gbuffer --entry all` writes the
-//! checked-in `gbuffer_generated.wgsl` (all three entries, one module);
+//! checked-in `gbuffer_generated.wgsl` (all entries, one module);
 //! `--entry vs_main` writes `gbuffer_vertex_generated.wgsl`, the vertex-only
 //! module the forward-PBR pass shares. `--check` in CI catches drift.
 
@@ -25,7 +25,7 @@ pub const VS_INDIRECT_ENTRY: &str = "vs_main_indirect";
 /// Fragment entry point of the translated module.
 pub const FS_ENTRY: &str = "fs_main";
 
-/// The generated g-buffer module: both vertex entries and the fragment stage.
+/// The generated g-buffer module, including the opt-in textured entries.
 pub fn wgsl_source() -> String {
     include_str!("gbuffer_generated.wgsl").to_string()
 }
@@ -74,11 +74,8 @@ pub const GBUFFER_RESOURCES: [Resource; 3] = [
 
 /// Textured g-buffer resources after the camera and per-object rows.
 ///
-/// Four sampled textures (base, metallic-roughness, normal, occlusion), not
-/// one per scene material, and no emissive map: deferred lighting reads
-/// emission from the material record. WebGPU guarantees only 16 sampled
-/// textures per stage; further materials are further draws.
-pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 7] = [
+/// Five sampled textures per draw, below WebGPU's 16-texture stage limit.
+pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 8] = [
     Resource {
         group: 0,
         binding: 2,
@@ -100,6 +97,14 @@ pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 7] = [
         binding: 4,
         visibility: wgpu::ShaderStages::FRAGMENT,
         name: "metallic_roughness_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 5,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "emissive_tex",
         kind: ResourceKind::TextureFloat,
         min_size: None,
     },
@@ -140,6 +145,9 @@ pub const TEXTURED_GBUFFER_RESOURCES: [Resource; 7] = [
 /// Fragment entry of the textured g-buffer.
 pub const TEXTURED_FS_ENTRY: &str = "fs_main_textured";
 
+/// Initializes mixed-frame legacy pixels' emissive factors to white.
+pub const EMISSIVE_IDENTITY_FS_ENTRY: &str = "fs_main_emissive_identity";
+
 /// Group-1 compacted source indices for the indirect vertex entry.
 pub(crate) const GBUFFER_INDICES_RESOURCES: &[Resource] = &[Resource {
     group: 1,
@@ -154,6 +162,24 @@ pub(crate) const GBUFFER_INDICES_RESOURCES: &[Resource] = &[Resource {
 mod tests {
     use super::super::{bgl_entry, declared_bindings, entry_stage};
     use super::*;
+
+    #[test]
+    fn textured_targets_fit_webgpu_color_budget() {
+        use wgpu::TextureFormat::{R16Uint, Rg8Unorm, Rg16Float, Rgba8Unorm, Rgba16Float};
+        let cost: u32 = [
+            Rgba8Unorm,
+            Rg16Float,
+            R16Uint,
+            Rg16Float,
+            Rgba16Float,
+            Rg8Unorm,
+        ]
+        .iter()
+        .map(|format| format.target_pixel_byte_cost().expect("renderable format"))
+        .sum();
+        assert_eq!(cost, 28);
+        assert!(cost <= 32);
+    }
 
     fn assert_valid_wgsl(name: &str, source: &str) {
         let module = naga::front::wgsl::parse_str(source)
@@ -247,6 +273,14 @@ mod tests {
                 resource.name
             );
         }
+        assert_eq!(
+            TEXTURED_GBUFFER_RESOURCES
+                .iter()
+                .filter(|r| matches!(r.kind, ResourceKind::TextureFloat))
+                .count(),
+            5
+        );
+        assert!(bindings.contains(&(0, 5)), "emissive map binding");
         for resource in GBUFFER_RESOURCES {
             assert!(
                 bindings.contains(&(resource.group, resource.binding)),

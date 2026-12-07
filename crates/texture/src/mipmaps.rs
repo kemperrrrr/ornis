@@ -47,11 +47,7 @@ fn downsample(src: &CpuImage, role: TextureRole) -> CpuImage {
             pixels.extend_from_slice(&encode(average, role));
         }
     }
-    CpuImage {
-        width,
-        height,
-        pixels,
-    }
+    CpuImage::new(width, height, pixels)
 }
 
 fn area_average(
@@ -154,11 +150,11 @@ mod tests {
         let image = CpuImage::from_rgba8(2, 1, vec![0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
         for role in [TextureRole::BaseColor, TextureRole::Emissive] {
             let levels = generate_mipmaps(&image, role).unwrap();
-            assert_eq!(levels[1].pixels, [188, 188, 188, 128]);
+            assert_eq!(&*levels[1].pixels, &[188, 188, 188, 128]);
         }
         assert_eq!(
-            generate_mipmaps(&image, TextureRole::MetallicRoughness).unwrap()[1].pixels,
-            [128; 4]
+            &*generate_mipmaps(&image, TextureRole::MetallicRoughness).unwrap()[1].pixels,
+            &[128; 4]
         );
     }
 
@@ -168,8 +164,8 @@ mod tests {
             CpuImage::from_rgba8(3, 1, vec![0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255])
                 .unwrap();
         assert_eq!(
-            generate_mipmaps(&image, TextureRole::MetallicRoughness).unwrap()[1].pixels,
-            [85, 85, 85, 255]
+            &*generate_mipmaps(&image, TextureRole::MetallicRoughness).unwrap()[1].pixels,
+            &[85, 85, 85, 255]
         );
         let normals =
             CpuImage::from_rgba8(2, 1, vec![255, 128, 128, 255, 128, 255, 128, 255]).unwrap();
@@ -183,8 +179,8 @@ mod tests {
         assert!(result[0] > 210 && result[1] > 210);
         let cancel = CpuImage::from_rgba8(2, 1, vec![255, 255, 255, 0, 0, 0, 0, 255]).unwrap();
         assert_eq!(
-            generate_mipmaps(&cancel, TextureRole::Normal).unwrap()[1].pixels,
-            [128, 128, 255, 128]
+            &*generate_mipmaps(&cancel, TextureRole::Normal).unwrap()[1].pixels,
+            &[128, 128, 255, 128]
         );
     }
 }

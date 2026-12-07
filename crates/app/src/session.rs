@@ -137,6 +137,8 @@ static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<TransformDesc>();
     registry.register_default_component::<MeshDesc>();
     registry.register_default_component::<MaterialDesc>();
+    registry.register::<ornis_assets::scene::MeshAttributes>("MeshAttributes");
+    registry.register::<ornis_assets::material_images::MaterialImages>("MaterialImages");
     registry.register_default_component::<ColliderDesc>();
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
@@ -820,7 +822,17 @@ impl EditorSession {
         let count = scene.entities.len();
         let mut fresh = EditorSession::new();
         for e in scene.entities {
-            fresh.spawn_with(Some(e.name), e.transform, e.mesh, e.material);
+            let entity = fresh.spawn_with(Some(e.name), e.transform, e.mesh, e.material);
+            if let Some(attributes) = e.mesh_attributes
+                && let Some(store) = fresh.store_mut()
+            {
+                store.insert(entity, attributes);
+            }
+            if let Some(images) = e.material_images
+                && let Some(store) = fresh.store_mut()
+            {
+                store.insert(entity, images);
+            }
         }
         if let Some(env) = fresh.environment_mut() {
             *env = SceneEnvironment {
@@ -1078,6 +1090,8 @@ fn entity_desc(world: &EditorSession, entity: Entity) -> EntityDesc {
             transform: default_transform(),
             mesh: default_mesh(),
             material: default_material(),
+            mesh_attributes: None,
+            material_images: None,
         },
     }
 }
@@ -1094,6 +1108,12 @@ fn entity_desc_from(store: &SmartStore, entity: Entity) -> EntityDesc {
         transform: read_component(store, entity).unwrap_or_else(default_transform),
         mesh: read_component(store, entity).unwrap_or_else(default_mesh),
         material: read_component(store, entity).unwrap_or_else(default_material),
+        mesh_attributes: store
+            .read_lane::<ornis_assets::scene::MeshAttributes>()
+            .and_then(|lane| lane.get(entity).cloned()),
+        material_images: store
+            .read_lane::<ornis_assets::material_images::MaterialImages>()
+            .and_then(|lane| lane.get(entity).cloned()),
     }
 }
 
@@ -5041,6 +5061,208 @@ mod tests {
     /// it at runtime).
     use ornis_animation::{AnimClip, AnimPlayer, try_animator};
 
+    fn authored_triangle_glb() -> Vec<u8> {
+        let json = r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":150}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":36},{"buffer":0,"byteOffset":72,"byteLength":24},{"buffer":0,"byteOffset":96,"byteLength":48},{"buffer":0,"byteOffset":144,"byteLength":6}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"},{"bufferView":4,"componentType":5123,"count":3,"type":"SCALAR"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TANGENT":3},"indices":4}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#;
+        let mut bin = Vec::new();
+        for value in [
+            0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, // positions
+            0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, // normals
+            0.2, 0.7, 0.8, 0.7, 0.2, 0.1, // UVs
+            1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, -1.0,
+        ] {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+        for index in [0_u16, 1, 2] {
+            bin.extend_from_slice(&index.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut json = json.as_bytes().to_vec();
+        // qual:allow(dry, fragment) reason: "the glTF chunk pad matches the extraction fixture; both build a minimal GLB the importer can open"
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut glb = Vec::new();
+        for value in [
+            0x4654_6c67_u32,
+            2,
+            (12 + 8 + json.len() + 8 + bin.len()) as u32,
+            json.len() as u32,
+            0x4e4f_534a,
+        ] {
+            glb.extend_from_slice(&value.to_le_bytes());
+        }
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004e_4942_u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn imported_static_attributes_survive_scene_and_editor_snapshot() {
+        let model = ornis_gltf::load_slice(&authored_triangle_glb()).unwrap();
+        let mesh = &model.primitives[0].mesh;
+        let expected = ornis_assets::scene::MeshAttributes {
+            normals: mesh.normals.clone(),
+            uvs: mesh.uvs.clone(),
+            tangents: mesh.tangents.clone(),
+            mesh_views: Some(mesh.into()),
+        };
+        let mut spawned = SmartStore::new();
+        crate::anim_wiring::spawn_gltf_world(&mut spawned, &model);
+        let baseline = ornis_render::mesh_upload::custom_vertices(&mesh.positions, &mesh.indices)
+            .unwrap()
+            .0;
+        assert_eq!(
+            ornis_render::extract_render_data(&spawned).custom_meshes[0].vertices[0].handedness,
+            baseline[0].handedness
+        );
+        let scene = ornis_assets::scene_from_model(&model);
+        assert_eq!(scene.entities[0].mesh_attributes.as_ref(), Some(&expected));
+
+        let mut session = EditorSession::new();
+        session.load_scene(scene);
+        let saved = session.to_scene();
+        let serialized = saved.to_ron().unwrap();
+        let decoded = ornis_assets::parse_scene_ron(&serialized).unwrap();
+        assert_eq!(
+            decoded.entities[0].mesh_attributes.as_ref(),
+            Some(&expected)
+        );
+        let snapshot = crate::scene_snapshot::parse_scene_json(&session.scene_json()).unwrap();
+        assert_eq!(
+            snapshot.scene.entities[0].mesh_attributes.as_ref(),
+            Some(&expected)
+        );
+        let replica = ornis_render::RenderWorld::from_scene(&snapshot.scene);
+        assert_eq!(
+            replica.frame_upload().custom_meshes[0].vertices[0].handedness,
+            baseline[0].handedness
+        );
+        let store = session.store().unwrap();
+        let upload = ornis_render::extract_render_data(store);
+        let vertices = &upload.custom_meshes[0].vertices;
+        assert_eq!(vertices[0].normal, baseline[0].normal);
+        assert_eq!(vertices[0].uv, baseline[0].uv);
+        assert_eq!(vertices[0].tangent, baseline[0].tangent);
+        assert_eq!(vertices[0].handedness, baseline[0].handedness);
+    }
+
+    #[test]
+    fn split_mesh_view_survives_editor_scene_and_snapshot() {
+        let mut model = ornis_gltf::load_slice(&authored_triangle_glb()).unwrap();
+        let source = &mut model.primitives[0].mesh;
+        let mut split = source.clone();
+        split.positions.push(split.positions[0]);
+        let normal = split.normals.as_ref().unwrap()[0];
+        let uv = split.uvs.as_ref().unwrap()[0];
+        let tangent = split.tangents.as_ref().unwrap()[0];
+        split.normals.as_mut().unwrap().push(normal);
+        split.uvs.as_mut().unwrap().push(uv);
+        split.tangents.as_mut().unwrap().push(tangent);
+        split.indices[0] = 3;
+        source.textured_view = ornis_gltf::TexturedView::Ready(Box::new(split));
+        let scene = ornis_assets::scene_from_model(&model);
+        let expected = scene.entities[0].mesh_attributes.clone();
+        let mut session = EditorSession::new();
+        session.load_scene(scene);
+        let saved = session.to_scene();
+        let decoded = ornis_assets::parse_scene_ron(&saved.to_ron().unwrap()).unwrap();
+        assert_eq!(decoded.entities[0].mesh_attributes, expected);
+        let snapshot = crate::scene_snapshot::parse_scene_json(&session.scene_json()).unwrap();
+        assert_eq!(snapshot.scene.entities[0].mesh_attributes, expected);
+    }
+
+    #[test]
+    fn imported_material_images_survive_scene_snapshot_and_extraction() {
+        use ornis_assets::material_images::MaterialImages;
+        use ornis_render::{CpuImage, Ktx2Image, TextureEncoding, TextureImage};
+
+        let mut model = ornis_gltf::load_slice(&authored_triangle_glb()).unwrap();
+        let rgba = |value| {
+            Some(TextureImage::Rgba8(CpuImage::new(
+                1,
+                1,
+                vec![value, value + 1, value + 2, 255],
+            )))
+        };
+        let bytes = include_bytes!("../../texture/tests/data/uastc.ktx2");
+        let ktx = Ktx2Image::from_bytes(bytes.as_slice()).unwrap();
+        let levels = ktx.transcode(TextureEncoding::Rgba8).unwrap();
+        assert_eq!(levels.levels().len(), 6);
+        let material = &mut model.primitives[0].material;
+        material.textures.base_color_texture = rgba(10);
+        material.textures.metallic_roughness_texture = Some(TextureImage::Ktx2(ktx));
+        material.textures.emissive_texture = rgba(30);
+        material.textures.normal_texture = rgba(40);
+        material.textures.occlusion_texture = rgba(50);
+        material.normal_scale = 0.35;
+        material.occlusion_strength = 0.6;
+        let expected = MaterialImages::from(&*material);
+        let mut different = model.primitives[0].clone();
+        different.material.textures.normal_texture = rgba(60);
+        let different_expected = MaterialImages::from(&different.material);
+        model.primitives.push(different);
+        model.primitives.push(model.primitives[0].clone());
+
+        let assert_upload = |upload: &ornis_render::FrameUpload| {
+            assert_eq!(upload.custom_meshes.len(), 3);
+            assert_eq!(upload.materials.len(), 2);
+            assert_eq!(upload.material_images.len(), upload.materials.len());
+            let index = |i: usize| upload.custom_meshes[i].instance.material_index.index();
+            assert_eq!(index(0), index(2));
+            assert_ne!(index(0), index(1));
+            assert_eq!(upload.material_images[index(0)].as_ref(), Some(&expected));
+            assert_eq!(
+                upload.material_images[index(1)].as_ref(),
+                Some(&different_expected)
+            );
+            let Some(TextureImage::Ktx2(actual)) = &upload.material_images[index(0)]
+                .as_ref()
+                .unwrap()
+                .metallic_roughness
+            else {
+                panic!("KTX2 must remain encoded");
+            };
+            assert_eq!(actual.bytes(), bytes);
+            assert_eq!(
+                actual.transcode(TextureEncoding::Rgba8).unwrap().levels(),
+                levels.levels()
+            );
+        };
+
+        let scene = ornis_assets::scene_from_model(&model);
+        let ron = scene.to_ron().unwrap();
+        let decoded = ornis_assets::parse_scene_ron(&ron).unwrap();
+        assert_eq!(
+            decoded.entities[0].material_images.as_ref(),
+            Some(&expected)
+        );
+        let mut spawned = SmartStore::new();
+        crate::anim_wiring::spawn_gltf_world(&mut spawned, &model);
+        assert_upload(&ornis_render::extract_render_data(&spawned));
+
+        let mut session = EditorSession::new();
+        session.load_scene(decoded);
+        assert_eq!(
+            session.to_scene().entities[0].material_images.as_ref(),
+            Some(&expected)
+        );
+        let snapshot = crate::scene_snapshot::parse_scene_json(&session.scene_json()).unwrap();
+        assert_eq!(
+            snapshot.scene.entities[0].material_images.as_ref(),
+            Some(&expected)
+        );
+        assert_upload(&ornis_render::RenderWorld::from_scene(&snapshot.scene).frame_upload());
+        assert_upload(
+            &crate::game_world::ReplicaGameWorld::from_scene_replica(&snapshot.scene)
+                .frame_upload(),
+        );
+        assert_upload(&ornis_render::extract_render_data(session.store().unwrap()));
+    }
+
     /// Render scene matching [`animated_loaded`] 1:1 (two mesh entities).
     fn animated_scene() -> Scene {
         fn desc(name: &str) -> EntityDesc {
@@ -5052,6 +5274,8 @@ mod tests {
                     indices: vec![0, 1, 2],
                 },
                 material: default_material(),
+                mesh_attributes: None,
+                material_images: None,
             }
         }
         Scene {
@@ -5093,6 +5317,7 @@ mod tests {
                 morph_weights: vec![],
                 target_names: vec![],
                 tangents: None,
+                textured_view: Default::default(),
             }
         }
         fn material() -> LoadedMaterial {

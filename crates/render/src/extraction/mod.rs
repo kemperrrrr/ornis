@@ -17,8 +17,10 @@
 
 use glam::Mat4;
 use glam::Vec3;
+use ornis_animation::MorphTarget;
 use ornis_animation::SkinnedMesh;
 use ornis_animation::SkinningMode;
+use ornis_assets::material_images::MaterialImages;
 use ornis_assets::scene::MaterialDesc;
 use ornis_assets::scene::MeshDesc;
 use ornis_assets::scene::Scene;
@@ -42,6 +44,8 @@ mod materials;
 mod skinning;
 #[cfg(test)]
 mod test_util;
+#[cfg(test)]
+mod textured_views_tests;
 
 pub use cull::CullStats;
 pub use cull::cull_frame_upload;
@@ -55,6 +59,22 @@ pub use materials::unlit_material;
 pub use skinning::CustomMeshEntry;
 pub use skinning::MeshPose;
 pub use skinning::SkinInfluences;
+
+/// Opts a static custom mesh into its imported shading attributes.
+///
+/// The caller must keep these attributes synchronized with geometry changes;
+/// the default without this component retains the legacy untextured frame.
+/// This marker alone does not bind material textures.
+#[derive(Debug, Clone, Copy)]
+pub struct UseMeshAttributes;
+
+pub(crate) fn images_have_textures(images: &MaterialImages) -> bool {
+    images.base_color.is_some()
+        || images.metallic_roughness.is_some()
+        || images.emissive.is_some()
+        || images.normal.is_some()
+        || images.occlusion.is_some()
+}
 
 use self::materials::deduped_material_index;
 use self::skinning::bind_pose_entry;
@@ -79,6 +99,9 @@ pub struct FrameUpload {
     /// (both [`Self::instances`] and [`Self::custom_meshes`]) points
     /// into this table.
     pub materials: Vec<OpenPBRMaterial>,
+    /// CPU images and map factors parallel to `materials`, indexed by material index.
+    /// `None` retains the legacy untextured material path.
+    pub material_images: Vec<Option<MaterialImages>>,
     /// Per-entity model/normal matrices and material indices (procedural
     /// meshes only — drawn with the shared unit meshes, size baked into
     /// the model matrix).
@@ -99,6 +122,7 @@ impl Default for FrameUpload {
         Self {
             mesh_params: DEFAULT_MESH_PARAMS,
             materials: Vec::new(),
+            material_images: Vec::new(),
             instances: Vec::new(),
             instance_entities: Vec::new(),
             custom_meshes: Vec::new(),
@@ -221,6 +245,9 @@ pub struct ExtractionStats {
     /// `MeshDesc::Custom` entities skipped for an empty soup or a soup
     /// failing validation (no panic, no sphere stub).
     pub skipped_bad_custom: u32,
+    /// Textured views that were stale or failed to bake. Those entities
+    /// still draw from the source mesh, without the split tangent frame.
+    pub textured_fallbacks: u32,
     /// `SkinnedMesh` entities skipped for inconsistent skin-lane arrays
     /// (length defects, empty binds, bad indices — see
     /// [`extract_render_data_with_stats`]). Missing skeleton/pose freshness
@@ -305,7 +332,7 @@ pub fn extract_render_data(store: &SmartStore) -> FrameUpload {
 /// [`TransformDesc`] and [`GlobalTransform`] mutations name the entities
 /// whose record may be rebuilt (dense lane position is the record index),
 /// while any mutation — or the first frame after tracking was enabled —
-/// on the composition lanes ([`MeshDesc`], [`MaterialDesc`],
+/// on the composition lanes ([`MeshDesc`], [`MaterialDesc`], [`MaterialImages`],
 /// [`Surface`](ornis_core::Surface), [`SkinnedMesh`]) escalates the whole
 /// feed to [`ComponentChanges::exhaustive`]: those lanes shift the record
 /// list, its order, or the material table every index points into, so the
@@ -316,7 +343,27 @@ pub fn extract_render_data(store: &SmartStore) -> FrameUpload {
 /// enable is exhaustive by construction (writes from before it are not
 /// logged). Call this at most once per frame — the feed drains on read.
 pub fn extract_render_data_with_changes(store: &SmartStore) -> (FrameUpload, ComponentChanges) {
-    let upload = extract_render_data(store);
+    let (upload, changes, _) = extract_with_changes(store, false);
+    (upload, changes)
+}
+
+/// Extracts imported attributes for textured static meshes in the native host.
+///
+/// The stats count meshes whose tangent view was stale, failed, or could not
+/// be remapped. Those meshes are still in the upload, drawn from the source
+/// geometry.
+pub(crate) fn extract_textured_with_changes(
+    store: &SmartStore,
+) -> (FrameUpload, ComponentChanges, ExtractionStats) {
+    extract_with_changes(store, true)
+}
+
+// qual:allow(iosp) reason: "one frame drains every lane into a single change feed; splitting the fold would take each log twice"
+fn extract_with_changes(
+    store: &SmartStore,
+    textured: bool,
+) -> (FrameUpload, ComponentChanges, ExtractionStats) {
+    let (upload, stats) = extract_with_stats(store, textured);
     let mut changes = ComponentChanges {
         ids: Vec::new(),
         exhaustive: false,
@@ -326,12 +373,35 @@ pub fn extract_render_data_with_changes(store: &SmartStore) -> (FrameUpload, Com
     for lane in [
         content_changed::<MeshDesc>(store),
         content_changed::<MaterialDesc>(store),
+        content_changed::<MaterialImages>(store),
         content_changed::<ornis_core::Surface>(store),
         content_changed::<SkinnedMesh>(store),
+        content_changed::<ornis_assets::scene::MeshAttributes>(store),
+        content_changed::<UseMeshAttributes>(store),
     ] {
         changes.exhaustive |= lane;
     }
-    (upload, changes)
+    (upload, changes, stats)
+}
+
+fn note_textured_fallback(stats: &mut ExtractionStats, entity: Entity, reason: &'static str) {
+    stats.textured_fallbacks = stats.textured_fallbacks.saturating_add(1);
+    log_textured_fallback_once(entity, reason);
+}
+
+fn log_textured_fallback_once(entity: Entity, reason: &'static str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Vec<(u32, u32, &'static str)>> = Mutex::new(Vec::new());
+    let key = (entity.id(), entity.generation(), reason);
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seen.contains(&key) {
+        return;
+    }
+    seen.push(key);
+    eprintln!(
+        "ornis: entity {} textured view fallback ({reason}); drawing the source mesh",
+        entity.id()
+    );
 }
 
 /// Drains one pose lane's log into `merged`, keeping the entity handles
@@ -364,7 +434,7 @@ fn content_changed<T: 'static + Send + Sync>(store: &SmartStore) -> bool {
 /// [`GlobalTransform`] when that component is present, otherwise
 /// [`TransformDesc`]. Dense [`TransformDesc`] lane order is the
 /// deterministic extraction order; [`GlobalTransform`] entities with no
-/// desc follow it. Identical [`MaterialDesc`]
+/// desc follow it. Identical [`MaterialDesc`], image and map-factor
 /// values share one [`FrameUpload::materials`] entry (see
 /// `deduped_material_index`), so `materials.len()` is the number of
 /// *distinct* materials, not entities. A [`ornis_core::Surface`] on the
@@ -385,6 +455,12 @@ fn content_changed<T: 'static + Send + Sync>(store: &SmartStore) -> bool {
 /// [`ExtractionStats::skipped_bad_skin`] — even when its classic soup
 /// would decode, a claimed skin must not silently render unskinned.
 pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, ExtractionStats) {
+    extract_with_stats(store, false)
+}
+
+// qual:allow(iosp) reason: "one walk builds the upload and the skip counts; the textured flag only chooses the mesh view"
+// qual:allow(dry, boilerplate) reason: "the upload struct is filled field by field from the entity lanes"
+fn extract_with_stats(store: &SmartStore, textured: bool) -> (FrameUpload, ExtractionStats) {
     let mut extracted = FrameUpload::default();
     let mut stats = ExtractionStats::default();
     let order = posed_entities(store);
@@ -401,11 +477,14 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
     };
     let skinned = store.read_lane::<SkinnedMesh>();
     let surfaces = store.read_lane::<ornis_core::Surface>();
+    let material_images = store.read_lane::<MaterialImages>();
+    let mesh_attributes = store.read_lane::<ornis_assets::scene::MeshAttributes>();
+    let use_mesh_attributes = store.read_lane::<UseMeshAttributes>();
 
-    // Parallel to `extracted.materials`: the source desc plus an optional
-    // surface override, for exact (`PartialEq`) dedup. Linear scan is
+    // Parallel to `extracted.materials`: borrowed source data for exact
+    // (`PartialEq`) dedup without another copy of image bytes. Linear scan is
     // fine — frames hold tens of distinct materials, not thousands.
-    let mut seen: Vec<(MaterialDesc, Option<ornis_core::Surface>)> = Vec::new();
+    let mut seen = Vec::new();
     // Per-frame Custom soup conversion cache: identical soups convert
     // once (see `mesh_upload::SoupCache`). Staging is reserved once from
     // the lane length (capped): the map grows at most once per frame and
@@ -442,6 +521,7 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                 &mut seen,
                 material,
                 surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
+                material_images.as_ref().and_then(|lane| lane.get(entity)),
                 &mut stats,
             );
             let (skinning, joint_palette) = match gpu_joint_palette(store, skin) {
@@ -513,9 +593,72 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                 stats.skipped_bad_custom += 1;
                 continue;
             }
-            let Ok(((vertices, soup_indices), outcome)) =
-                soup_cache.get_or_convert(positions, indices)
-            else {
+            let explicitly_enabled = use_mesh_attributes
+                .as_ref()
+                .and_then(|lane| lane.get(entity))
+                .is_some();
+            let has_images = material_images
+                .as_ref()
+                .and_then(|lane| lane.get(entity))
+                .is_some_and(images_have_textures);
+            let attributes = (explicitly_enabled || (textured && has_images))
+                .then(|| mesh_attributes.as_ref().and_then(|lane| lane.get(entity)))
+                .flatten();
+            let mut morph_targets = static_morph_targets(store, entity);
+            let mut view_attributes = None;
+            let mut selected_positions = positions;
+            let mut selected_indices = indices;
+            if textured
+                && has_images
+                && let Some(attributes) = attributes
+                && let Some(views) = &attributes.mesh_views
+            {
+                match &views.textured {
+                    ornis_assets::mesh_views::TexturedView::NotRequired => {}
+                    ornis_assets::mesh_views::TexturedView::Ready(_) => {
+                        match views.validated_textured_view(positions, indices, attributes) {
+                            Some(view) => {
+                                match remap_textured_morphs(&morph_targets, views, view) {
+                                    Some(remapped) => {
+                                        morph_targets = remapped;
+                                        selected_positions = &view.positions;
+                                        selected_indices = &view.indices;
+                                        view_attributes =
+                                            Some(ornis_assets::scene::MeshAttributes {
+                                                normals: view.normals.clone(),
+                                                uvs: view.uvs.clone(),
+                                                tangents: view.tangents.clone(),
+                                                mesh_views: None,
+                                            });
+                                    }
+                                    None => note_textured_fallback(
+                                        &mut stats,
+                                        entity,
+                                        "morph targets do not match the tangent view",
+                                    ),
+                                }
+                            }
+                            None => note_textured_fallback(
+                                &mut stats,
+                                entity,
+                                "tangent view is stale or inconsistent",
+                            ),
+                        }
+                    }
+                    ornis_assets::mesh_views::TexturedView::Failed(_) => {
+                        note_textured_fallback(&mut stats, entity, "tangent bake failed");
+                    }
+                }
+            }
+            let converted = match view_attributes.as_ref().or(attributes) {
+                Some(attributes) => soup_cache.get_or_convert_with_attributes(
+                    selected_positions,
+                    selected_indices,
+                    attributes,
+                ),
+                None => soup_cache.get_or_convert(selected_positions, selected_indices),
+            };
+            let Ok(((vertices, soup_indices), outcome)) = converted else {
                 stats.skipped_bad_custom += 1;
                 continue;
             };
@@ -533,6 +676,7 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                 &mut seen,
                 material,
                 surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
+                material_images.as_ref().and_then(|lane| lane.get(entity)),
                 &mut stats,
             );
             let instance = InstanceData {
@@ -540,11 +684,7 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
                 normal_matrix: model.inverse().transpose(),
                 material_index,
             };
-            let (morph_targets, morph_stage) = {
-                let targets = static_morph_targets(store, entity);
-                let stage = stage_morphs(store, entity, &targets, vertices.len());
-                (targets, stage)
-            };
+            let morph_stage = stage_morphs(store, entity, &morph_targets, vertices.len());
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices,
@@ -600,6 +740,7 @@ pub fn extract_render_data_with_stats(store: &SmartStore) -> (FrameUpload, Extra
             &mut seen,
             material,
             surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
+            material_images.as_ref().and_then(|lane| lane.get(entity)),
             &mut stats,
         );
         extracted.instances.push(InstanceData {
@@ -661,10 +802,48 @@ fn insert_scene_entities(
         store.insert(handle, entity.transform.clone());
         store.insert(handle, entity.mesh.clone());
         store.insert(handle, entity.material.clone());
+        if let Some(attributes) = &entity.mesh_attributes {
+            store.insert(handle, attributes.clone());
+        }
+        if let Some(images) = &entity.material_images {
+            store.insert(handle, images.clone());
+        }
         handles.push(handle);
     }
     handles
 }
+fn remap_textured_morphs(
+    current: &[MorphTarget],
+    views: &ornis_assets::mesh_views::ImportedMeshViews,
+    view: &ornis_assets::mesh_views::ImportedMeshView,
+) -> Option<Vec<MorphTarget>> {
+    if current.is_empty() {
+        return Some(Vec::new());
+    }
+    if current.len() != views.original.morph_targets.len()
+        || !current
+            .iter()
+            .zip(&views.original.morph_targets)
+            .all(|(a, b)| {
+                a.positions == b.positions && a.normals == b.normals && a.tangents == b.tangents
+            })
+    {
+        return None;
+    }
+    Some(
+        current
+            .iter()
+            .zip(&view.morph_targets)
+            .map(|(target, mapped)| MorphTarget {
+                positions: mapped.positions.clone(),
+                normals: mapped.normals.clone(),
+                tangents: mapped.tangents.clone(),
+                name: target.name.clone(),
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_util::push_test_entity;
@@ -752,6 +931,25 @@ mod tests {
             changed.exhaustive,
             "a composition-lane write forces a full record rebuild"
         );
+    }
+
+    #[test]
+    fn image_change_updates_material_table_and_change_feed() {
+        let mut store = SmartStore::new();
+        let entity = store.create_entity();
+        store.insert(entity, TransformDesc::IDENTITY);
+        store.insert(entity, test_sphere());
+        store.insert(entity, test_material());
+        let (upload, _) = extract_render_data_with_changes(&store);
+        assert_eq!(upload.material_images, vec![None]);
+        let images = MaterialImages {
+            normal_scale: 0.25,
+            ..Default::default()
+        };
+        store.insert(entity, images.clone());
+        let (upload, changes) = extract_render_data_with_changes(&store);
+        assert!(changes.exhaustive);
+        assert_eq!(upload.material_images, vec![Some(images)]);
     }
 
     #[test]
@@ -869,6 +1067,106 @@ mod tests {
             "global-only entity draws, got {posed_translation:?}"
         );
         assert_eq!(max_mesh_params(&store), (40, 30));
+    }
+
+    #[test]
+    fn custom_extraction_keeps_distinct_attributes_on_identical_soups() {
+        let mut store = SmartStore::new();
+        let mesh = MeshDesc::Custom {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            indices: vec![0, 1, 2],
+        };
+        for sign in [1.0, -1.0, -1.0] {
+            let entity = store.create_entity();
+            store.insert(entity, TransformDesc::IDENTITY);
+            store.insert(entity, mesh.clone());
+            store.insert(entity, test_material());
+            store.insert(entity, UseMeshAttributes);
+            store.insert(
+                entity,
+                ornis_assets::scene::MeshAttributes {
+                    normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+                    uvs: Some(vec![[0.2, 0.3], [0.8, 0.3], [0.2, 0.9]]),
+                    tangents: Some(vec![[1.0, 0.0, 0.0, sign]; 3]),
+                    mesh_views: None,
+                },
+            );
+        }
+        let (upload, stats) = extract_render_data_with_stats(&store);
+        assert_eq!(upload.custom_meshes.len(), 3);
+        assert_eq!((stats.custom_cache_hits, stats.custom_cache_misses), (1, 2));
+        for (entry, sign) in upload.custom_meshes.iter().zip([1.0, -1.0, -1.0]) {
+            assert_eq!(entry.vertices[0].uv, [0.2, 0.3]);
+            assert_eq!(entry.vertices[0].handedness[0], sign);
+        }
+    }
+
+    #[test]
+    fn imported_attributes_are_disabled_by_default() {
+        let mut store = SmartStore::new();
+        let entity = store.create_entity();
+        store.insert(entity, TransformDesc::IDENTITY);
+        store.insert(
+            entity,
+            MeshDesc::Custom {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                indices: vec![0, 1, 2],
+            },
+        );
+        store.insert(entity, test_material());
+        store.insert(
+            entity,
+            ornis_assets::scene::MeshAttributes {
+                normals: Some(vec![[0.0, 0.0, -1.0]; 3]),
+                uvs: Some(vec![[0.2, 0.3]; 3]),
+                tangents: Some(vec![[1.0, 0.0, 0.0, -1.0]; 3]),
+                mesh_views: None,
+            },
+        );
+        let upload = extract_render_data(&store);
+        let vertex = &upload.custom_meshes[0].vertices[0];
+        assert_eq!(vertex.normal, [0.0, 0.0, 1.0]);
+        assert_ne!(vertex.uv, [0.2, 0.3]);
+    }
+
+    #[test]
+    fn textured_extraction_enables_imported_attributes_only_for_image_materials() {
+        let mut store = SmartStore::new();
+        let entity = store.create_entity();
+        store.insert(entity, TransformDesc::IDENTITY);
+        store.insert(entity, test_quad());
+        store.insert(entity, test_material());
+        store.insert(
+            entity,
+            ornis_assets::scene::MeshAttributes {
+                normals: Some(vec![[0.0, 0.0, -1.0]; 4]),
+                uvs: Some(vec![[0.2, 0.3]; 4]),
+                tangents: Some(vec![[1.0, 0.0, 0.0, -1.0]; 4]),
+                mesh_views: None,
+            },
+        );
+        store.insert(entity, MaterialImages::default());
+        assert_ne!(
+            extract_textured_with_changes(&store).0.custom_meshes[0].vertices[0].uv,
+            [0.2, 0.3]
+        );
+        let image = ornis_texture::TextureImage::Rgba8(
+            ornis_texture::CpuImage::from_rgba8(1, 1, vec![255; 4]).unwrap(),
+        );
+        store.insert(
+            entity,
+            MaterialImages {
+                base_color: Some(image),
+                ..Default::default()
+            },
+        );
+        assert_ne!(
+            extract_render_data(&store).custom_meshes[0].vertices[0].uv,
+            [0.2, 0.3]
+        );
+        let upload = extract_textured_with_changes(&store).0;
+        assert_eq!(upload.custom_meshes[0].vertices[0].uv, [0.2, 0.3]);
+        assert_eq!(upload.custom_meshes[0].vertices[0].handedness[0], -1.0);
     }
 
     #[test]
@@ -1075,6 +1373,7 @@ mod tests {
             ExtractionStats {
                 skipped_incomplete: 2,
                 skipped_bad_custom: 0,
+                textured_fallbacks: 0,
                 skipped_bad_skin: 0,
                 skipped_unknown_mesh: 0,
                 materials_deduped: 0,

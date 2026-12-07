@@ -38,6 +38,8 @@ fn legacy_scene() -> Scene {
                 emission: [0.0, 0.0, 0.0],
                 metallic: ornis_core::Metallic::new(1.0),
             },
+            mesh_attributes: None,
+            material_images: None,
         }],
         lights: vec![
             LightDesc::Directional {

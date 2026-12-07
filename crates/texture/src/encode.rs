@@ -41,7 +41,10 @@ pub fn encode_rgba8_ktx2(
     role: TextureRole,
 ) -> Result<Vec<u8>, TextureUploadError> {
     let levels = generate_mipmaps(image, role)?;
-    let payloads: Vec<Vec<u8>> = levels.into_iter().map(|level| level.pixels).collect();
+    let payloads: Vec<Vec<u8>> = levels
+        .into_iter()
+        .map(|level| level.pixels.to_vec())
+        .collect();
     ktx2_container(format_for(role), image.width, image.height, &payloads)
 }
 
@@ -169,7 +172,7 @@ mod tests {
                 .expect("prepares");
             assert_eq!(levels.encoding(), TextureEncoding::Rgba8);
             assert_eq!(levels.levels().len(), 3, "4x4 keeps three levels");
-            assert_eq!(levels.levels()[0], source.pixels);
+            assert_eq!(levels.levels()[0].as_slice(), source.pixels.as_ref());
             assert_eq!(levels.levels()[1].len(), 2 * 2 * 4);
             assert_eq!(levels.levels()[2].len(), 4, "1x1 tail is one texel");
         }
@@ -198,17 +201,9 @@ mod tests {
 
     #[test]
     fn rejects_invalid_base_images() {
-        let empty = CpuImage {
-            width: 0,
-            height: 0,
-            pixels: Vec::new(),
-        };
+        let empty = CpuImage::new(0, 0, Vec::<u8>::new());
         assert!(encode_rgba8_ktx2(&empty, TextureRole::BaseColor).is_err());
-        let short = CpuImage {
-            width: 2,
-            height: 2,
-            pixels: vec![0; 3],
-        };
+        let short = CpuImage::new(2, 2, vec![0; 3]);
         assert!(encode_rgba8_ktx2(&short, TextureRole::BaseColor).is_err());
     }
 
@@ -223,7 +218,7 @@ mod tests {
             .expect("prepares");
         assert_eq!(levels.dimensions(), (3, 1));
         assert_eq!(levels.levels().len(), 2, "3x1 has two levels");
-        assert_eq!(levels.levels()[0], image.pixels);
+        assert_eq!(levels.levels()[0].as_slice(), image.pixels.as_ref());
     }
 
     #[test]

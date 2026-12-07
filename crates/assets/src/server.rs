@@ -581,6 +581,12 @@ fn insert_asset_entity(store: &mut SmartStore, desc: &EntityDesc) -> Entity {
     store.insert(entity, desc.transform.clone());
     store.insert(entity, desc.mesh.clone());
     store.insert(entity, desc.material.clone());
+    if let Some(attributes) = &desc.mesh_attributes {
+        store.insert(entity, attributes.clone());
+    }
+    if let Some(images) = &desc.material_images {
+        store.insert(entity, images.clone());
+    }
     entity
 }
 
@@ -619,6 +625,8 @@ mod tests {
                 emission: [0.0, 0.0, 0.0],
                 metallic: ornis_core::Metallic::new(1.0),
             },
+            mesh_attributes: None,
+            material_images: None,
         }
     }
 
@@ -926,7 +934,7 @@ mod tests {
             .expect("loads");
         let image = albedo(&server, id).rgba8().expect("decoded pixels");
         assert_eq!((image.width, image.height), (8, 8));
-        assert_eq!(image.pixels, png_pixels());
+        assert_eq!(image.pixels.as_ref(), png_pixels().as_slice());
     }
 
     #[cfg(feature = "gltf")]
@@ -964,11 +972,11 @@ mod tests {
             .prepare(TextureRole::BaseColor, TextureEncoding::Bc7)
             .expect("loads");
         assert_eq!(levels.levels().len(), 4, "8x8 authored chain is complete");
-        assert_eq!(levels.levels()[0], source.pixels);
+        assert_eq!(levels.levels()[0].as_slice(), source.pixels.as_ref());
         let expected: Vec<_> = generate_mipmaps(&source, TextureRole::BaseColor)
             .expect("chain")
             .into_iter()
-            .map(|level| level.pixels)
+            .map(|level| level.pixels.to_vec())
             .collect();
         assert_eq!(levels.levels(), expected.as_slice());
     }
