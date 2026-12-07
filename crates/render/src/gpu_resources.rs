@@ -302,9 +302,12 @@ fn report_frame_cull(renderer: &Renderer3D) {
     report_cull_rebuild(renderer);
 }
 
-/// One stderr line for a new disengage reason (nothing for `None`).
+/// One stderr line for a new disengage reason (nothing for `None`, nor
+/// for [`CullDisengaged::IndirectPath`]: the GPU compaction culls that
+/// camera draw itself, so with culling on by default it is no warning).
 fn report_cull_disengaged(reason: Option<CullDisengaged>) {
-    if let Some(reason) = reason {
+    let unculled = reason.filter(|&reason| reason != CullDisengaged::IndirectPath);
+    if let Some(reason) = unculled {
         eprintln!("[ornis-render] frame culling: shared batch drawn unculled ({reason:?})");
     }
 }

@@ -8,8 +8,13 @@
 //! g-buffer and one caster list per shadow layer, CSM cascade, cube face,
 //! or atlas tile. The linear path scans the lanes eight spheres at a time;
 //! #337 review F-04 measured it 7–37× ahead of the BVH query at 100k
-//! instances, so [`FrameCulling::Auto`] uses it and the BVH stays an
-//! explicit opt-in.
+//! instances, so the BVH stays an explicit opt-in. [`FrameCulling::Auto`]
+//! — the default (#233) — spreads the same scan over the rayon pool once
+//! a view covers two scan chunks
+//! ([`PARALLEL_SCAN_CHUNK`](crate::cull_bvh::PARALLEL_SCAN_CHUNK)), the
+//! way production engines frustum-cull on worker threads;
+//! [`FrameCulling::Linear`] keeps it on the calling thread (the
+//! single-thread reference of the frame A/B).
 //!
 //! The lists come from the very matrices the passes rasterize with (the
 //! camera uniform and the published shadow view-projections), and a slot
@@ -41,19 +46,22 @@ pub use stats::{CullDisengaged, FrameCullStats};
 /// [`Renderer3D::set_frame_culling`](super::Renderer3D::set_frame_culling).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FrameCulling {
-    /// Every pass draws every instance: the historical frame.
-    #[default]
+    /// Every pass draws every instance: the historical frame (a debug and
+    /// benchmark switch, `ORNIS_FRAME_CULLING=off`).
     Off,
     /// Per-view lists from the vectorized linear scan of the mirrored
-    /// spheres ([`SphereLanes`]).
+    /// spheres ([`SphereLanes`]), on the calling thread.
     Linear,
     /// Per-view lists from the shared [`CullBvh`] (explicit opt-in: the
     /// query, its sync, and the periodic audit cost more CPU than the
     /// linear scan at every measured scene size and visible share).
     Bvh,
-    /// The mode hosts should pick: currently [`Self::Linear`]. A future
-    /// policy may route views elsewhere only on frame measurements (#337
-    /// review F-04, F-08).
+    /// The default (#233): the linear scan of [`Self::Linear`], spread
+    /// over the rayon pool for views of at least two scan chunks
+    /// ([`SphereLanes::scan_parallel`], the same lists). A future policy
+    /// may route views elsewhere only on frame measurements (#337 review
+    /// F-04, F-08).
+    #[default]
     Auto,
 }
 
@@ -167,6 +175,28 @@ fn uses_bvh(mode: FrameCulling, quarantined: bool) -> bool {
     mode == FrameCulling::Bvh && !quarantined
 }
 
+/// How [`FrameCull::list_view`] lists a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewScan {
+    /// The synced BVH ([`FrameCulling::Bvh`]).
+    Tree,
+    /// The linear scan on the calling thread ([`FrameCulling::Linear`],
+    /// or a quarantined tree).
+    Linear,
+    /// The linear scan on the rayon pool ([`FrameCulling::Auto`]).
+    Parallel,
+}
+
+/// The scan of a view under `mode`, given whether the BVH mirrors the
+/// current upload (`tree_current`).
+fn view_scan(mode: FrameCulling, tree_current: bool) -> ViewScan {
+    match (tree_current, mode) {
+        (true, _) => ViewScan::Tree,
+        (false, FrameCulling::Auto) => ViewScan::Parallel,
+        (false, _) => ViewScan::Linear,
+    }
+}
+
 /// Forgets the tree epoch: the views scan the mirror linearly.
 fn idle_tree(epoch: &mut Option<u64>) -> Option<CullSyncStats> {
     *epoch = None;
@@ -203,6 +233,8 @@ pub(crate) struct FrameCull {
     bvh_epoch: Option<u64>,
     /// Traversal scratch reused by every query.
     scratch: CullScratch,
+    /// Per-task lists of the parallel scan, reused by every view.
+    scan_parts: Vec<Vec<u32>>,
     /// Report of the current frame.
     stats: FrameCullStats,
     /// Draw-side notes that outlive one upload.
@@ -425,18 +457,23 @@ impl FrameCull {
     }
 
     /// Writes the ascending slots below `limit` visible in `view_proj` into
-    /// `out` (BVH query or vectorized linear scan, identical results) and
-    /// counts the view.
+    /// `out` (BVH query, or the vectorized linear scan on this thread or
+    /// the rayon pool: identical results) and counts the view.
     pub(crate) fn list_view(&mut self, view_proj: &Mat4, limit: u32, out: &mut Vec<u32>) {
         let frustum = Frustum::from_view_proj_padded(view_proj, PLANE_ERR_ULPS);
         let limit = limit as usize;
-        match self.bvh_epoch == Some(self.bvh.epoch()) {
-            true => {
+        let tree_current = self.bvh_epoch == Some(self.bvh.epoch());
+        match view_scan(self.mode, tree_current) {
+            ViewScan::Tree => {
                 self.bvh
                     .query_frustum_into(&frustum, &mut self.scratch, out);
                 out.truncate(out.partition_point(|&slot| (slot as usize) < limit));
             }
-            false => self.lanes.scan(&frustum, limit, out),
+            ViewScan::Linear => self.lanes.scan(&frustum, limit, out),
+            ViewScan::Parallel => {
+                self.lanes
+                    .scan_parallel(&frustum, limit, &mut self.scan_parts, out);
+            }
         }
         self.stats.views += 1;
         self.stats.listed += out.len();

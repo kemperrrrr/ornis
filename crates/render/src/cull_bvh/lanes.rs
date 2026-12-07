@@ -10,15 +10,28 @@
 //! stored lane passes, and the plane distance is evaluated in the same
 //! operation order, so the lists are bit-for-bit those of the scalar test
 //! (and of [`super::CullBvh`]).
+//!
+//! [`SphereLanes::scan_parallel`] splits a large scan into
+//! [`PARALLEL_SCAN_CHUNK`]-slot ranges on the rayon pool and concatenates
+//! them in order — the same list, the way production engines spread frustum
+//! culling over worker threads. On wasm (no rayon threads, like the ECS
+//! executor) the ranges run one after another.
 
 use std::ops::Range;
 
 use glam::{Vec3, Vec4};
+#[cfg(not(target_family = "wasm"))]
+use rayon::prelude::*;
 
 use crate::camera::Frustum;
 
 /// Spheres one scan step tests at once (one AVX or two SSE / NEON registers).
 pub const SPHERE_LANES: usize = 8;
+
+/// Slots one task of [`SphereLanes::scan_parallel`] scans (a whole number
+/// of [`SPHERE_LANES`] blocks): about 10 µs of scan, well above the cost
+/// of handing a task to the pool.
+pub const PARALLEL_SCAN_CHUNK: usize = 16 * 1024;
 
 /// Columns of one scan block: center x, y, z and radius.
 const COLUMNS: usize = 4;
@@ -77,6 +90,16 @@ fn scan_blocks(planes: &Planes, columns: [&[f32]; COLUMNS], first: usize, out: &
         let start = first + block * SPHERE_LANES;
         let kept = keep.iter().enumerate().filter(|(_, keep)| **keep);
         out.extend(kept.map(|(lane, _)| (start + lane) as u32));
+    }
+}
+
+/// Tasks of a parallel scan over `slots` slots: one per
+/// [`PARALLEL_SCAN_CHUNK`], or none below two chunks (a single task would
+/// only add the hand-off to the pool).
+const fn parallel_chunks(slots: usize) -> usize {
+    match slots >= 2 * PARALLEL_SCAN_CHUNK {
+        true => slots.div_ceil(PARALLEL_SCAN_CHUNK),
+        false => 0,
     }
 }
 
@@ -160,6 +183,54 @@ impl SphereLanes {
             let [x, y, z, r] = self.tail_block(first, end);
             scan_blocks(&planes, [&x, &y, &z, &r], first, out);
         });
+    }
+
+    /// [`Self::scan`] spread over the rayon pool: the slots below `limit`
+    /// split into [`PARALLEL_SCAN_CHUNK`]-slot ranges scanned as separate
+    /// tasks into `parts` (per-task lists, reused across calls), then
+    /// concatenated in order into `out` — exactly the list of
+    /// [`Self::scan`]. Below two chunks the scan stays on the calling
+    /// thread.
+    pub fn scan_parallel(
+        &self,
+        frustum: &Frustum,
+        limit: usize,
+        parts: &mut Vec<Vec<u32>>,
+        out: &mut Vec<u32>,
+    ) {
+        let slots = limit.min(self.len());
+        match parallel_chunks(slots) {
+            0 => self.scan(frustum, slots, out),
+            chunks => self.scan_chunks(frustum, (slots, chunks), parts, out),
+        }
+    }
+
+    /// The `chunks` ranges of the slots below `slots`, one task each (on
+    /// the rayon pool off wasm), concatenated into `out`.
+    fn scan_chunks(
+        &self,
+        frustum: &Frustum,
+        (slots, chunks): (usize, usize),
+        parts: &mut Vec<Vec<u32>>,
+        out: &mut Vec<u32>,
+    ) {
+        if parts.len() < chunks {
+            parts.resize_with(chunks, Vec::new);
+        }
+        let task = |(chunk, part): (usize, &mut Vec<u32>)| {
+            part.clear();
+            let start = chunk * PARALLEL_SCAN_CHUNK;
+            let end = slots.min(start + PARALLEL_SCAN_CHUNK);
+            self.scan_range(frustum, start..end, part);
+        };
+        #[cfg(not(target_family = "wasm"))]
+        parts[..chunks].par_iter_mut().enumerate().for_each(task);
+        #[cfg(target_family = "wasm")]
+        parts[..chunks].iter_mut().enumerate().for_each(task);
+        out.clear();
+        parts[..chunks]
+            .iter()
+            .for_each(|part| out.extend_from_slice(part));
     }
 
     /// The four columns, in [`Block`] order.
@@ -248,6 +319,51 @@ mod tests {
             lanes.scan_range(&frustum, 13..spheres.len(), &mut parts);
             assert_eq!(parts, scalar(&spheres, &frustum, 0..spheres.len()));
         }
+    }
+
+    /// `count` spheres on a grid around the origin, every 37th degenerate.
+    fn grid_spheres(count: usize) -> Vec<(Vec3, f32)> {
+        (0..count)
+            .map(|index| {
+                let (x, z) = ((index % 400) as f32, (index / 400) as f32);
+                match index % 37 {
+                    0 => (Vec3::new(x, 0.0, z), f32::NAN),
+                    _ => (Vec3::new(x * 0.5 - 100.0, 0.0, z * 0.5 - 100.0), 0.3),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_scan_lists_exactly_what_the_scan_lists() {
+        let spheres = grid_spheres(5 * PARALLEL_SCAN_CHUNK + 13);
+        let lanes = SphereLanes::from_spheres(&spheres);
+        let mut parts = Vec::new();
+        for eye in [Vec3::new(0.0, 30.0, 20.0), Vec3::new(-90.0, 5.0, -90.0)] {
+            let frustum = Frustum::from_view_proj_padded(&view_proj(eye), 16.0);
+            for limit in [
+                0,
+                2 * PARALLEL_SCAN_CHUNK - 1,
+                2 * PARALLEL_SCAN_CHUNK,
+                3 * PARALLEL_SCAN_CHUNK + 5,
+                spheres.len() + 8,
+            ] {
+                let mut expected = Vec::new();
+                lanes.scan(&frustum, limit, &mut expected);
+                let mut out = vec![u32::MAX];
+                lanes.scan_parallel(&frustum, limit, &mut parts, &mut out);
+                assert_eq!(out, expected, "eye {eye}, limit {limit}");
+            }
+        }
+        assert!(parts.len() >= 5, "the pool scanned per chunk");
+    }
+
+    #[test]
+    fn chunking_starts_at_two_chunks() {
+        assert_eq!(parallel_chunks(0), 0);
+        assert_eq!(parallel_chunks(2 * PARALLEL_SCAN_CHUNK - 1), 0);
+        assert_eq!(parallel_chunks(2 * PARALLEL_SCAN_CHUNK), 2);
+        assert_eq!(parallel_chunks(2 * PARALLEL_SCAN_CHUNK + 1), 3);
     }
 
     #[test]

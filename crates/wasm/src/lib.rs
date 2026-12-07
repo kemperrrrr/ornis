@@ -392,13 +392,15 @@ pub fn ws_events_url(page_protocol: &str, host: &str) -> String {
     format!("{scheme}//{host}/api/events")
 }
 
-/// Page query key that opts the browser renderer into CPU frame culling
-/// (#337), the counterpart of the native `ORNIS_FRAME_CULLING` variable.
+/// Page query key selecting the browser renderer's CPU frame culling
+/// (#337; auto by default, #233), the counterpart of the native
+/// `ORNIS_FRAME_CULLING` variable.
 pub const FRAME_CULLING_QUERY: &str = "frame_culling";
 
 /// Frame culling selected by a page query string such as
 /// `?frame_culling=bvh`: the last [`FRAME_CULLING_QUERY`] value through
-/// [`frame_culling_for`], [`FrameCulling::Off`] when absent or unknown.
+/// [`frame_culling_for`], the default [`FrameCulling::Auto`] (#233) when
+/// absent or unknown; `?frame_culling=off` turns culling off.
 pub fn frame_culling_from_query(search: &str) -> FrameCulling {
     let value = search
         .trim_start_matches('?')
@@ -2695,14 +2697,15 @@ mod integration_tests {
     }
 
     #[test]
-    fn frame_culling_query_opts_in_and_defaults_off() {
+    fn frame_culling_query_selects_and_defaults_auto() {
         let cases = [
-            ("", FrameCulling::Off),
+            ("", FrameCulling::Auto),
+            ("?frame_culling=off", FrameCulling::Off),
             ("?frame_culling=bvh", FrameCulling::Bvh),
             ("?scene=a&frame_culling=linear", FrameCulling::Linear),
             ("?frame_culling=off&frame_culling=auto", FrameCulling::Auto),
-            ("?frame_culling=nope", FrameCulling::Off),
-            ("?culling=bvh", FrameCulling::Off),
+            ("?frame_culling=nope", FrameCulling::Auto),
+            ("?culling=bvh", FrameCulling::Auto),
         ];
         for (search, mode) in cases {
             assert_eq!(frame_culling_from_query(search), mode, "{search}");

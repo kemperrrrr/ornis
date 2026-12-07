@@ -52,7 +52,8 @@ pub struct RenderBackendConfig {
     pub clustered_lights: bool,
     /// CPU culling of the shared instance batch (#337), applied through
     /// [`crate::renderer::Renderer3D::set_frame_culling`];
-    /// [`FrameCulling::Off`] (default) keeps the historical frame. Hosts
+    /// [`FrameCulling::Auto`] by default (#233), [`FrameCulling::Off`]
+    /// restores the unculled frame for debugging and benchmarks. Hosts
     /// read the setting from [`FRAME_CULLING_ENV`] with
     /// [`frame_culling_from_env`].
     pub frame_culling: FrameCulling,
@@ -92,11 +93,13 @@ pub fn surface_present_mode() -> wgpu::PresentMode {
 
 /// Environment variable selecting the CPU frame culling of the shared
 /// instance batch (#337): `off`, `linear`, `bvh`, or `auto`
-/// (case-insensitive). Anything else keeps [`FrameCulling::Off`].
+/// (case-insensitive). Anything else keeps the default,
+/// [`FrameCulling::Auto`] (#233); `off` is the debug and benchmark switch.
 pub const FRAME_CULLING_ENV: &str = "ORNIS_FRAME_CULLING";
 
 /// Frame culling for a given [`FRAME_CULLING_ENV`] value:
-/// [`FrameCulling::from_name`], [`FrameCulling::Off`] when unset or unknown.
+/// [`FrameCulling::from_name`], the default [`FrameCulling::Auto`] when
+/// unset or unknown.
 #[must_use]
 pub fn frame_culling_for(value: Option<&str>) -> FrameCulling {
     value
@@ -105,7 +108,8 @@ pub fn frame_culling_for(value: Option<&str>) -> FrameCulling {
 }
 
 /// Frame culling every host applies at renderer construction: the
-/// [`FRAME_CULLING_ENV`] opt-in, [`FrameCulling::Off`] otherwise.
+/// [`FRAME_CULLING_ENV`] choice, the default [`FrameCulling::Auto`]
+/// otherwise.
 #[must_use]
 pub fn frame_culling_from_env() -> FrameCulling {
     frame_culling_for(std::env::var(FRAME_CULLING_ENV).ok().as_deref())
@@ -131,7 +135,7 @@ impl Default for RenderBackendConfig {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: FrameCulling::Off,
+            frame_culling: FrameCulling::Auto,
             material_anisotropy: AnisotropyLevel::DEFAULT,
         }
     }

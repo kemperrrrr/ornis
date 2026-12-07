@@ -88,7 +88,8 @@ impl ViewportFrame {
         };
         let renderer = Renderer3D::new(&device, &config, ornis_render::SINGLE_SAMPLE_COUNT);
         renderer.set_anti_alias(AntiAliasMode::Fxaa);
-        // #337: the same opt-in as the native runner (`ORNIS_FRAME_CULLING`).
+        // #337/#233: the same choice as the native runner
+        // (`ORNIS_FRAME_CULLING`, auto by default).
         renderer.set_frame_culling(ornis_render::frame_culling_from_env());
         let plan = RenderFrame3D::new_with_aa_outline(
             spec.format,

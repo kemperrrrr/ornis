@@ -55,7 +55,7 @@ fn shadowed_point_without_occluder_has_no_acne() {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: crate::FrameCulling::Off,
+            frame_culling: crate::FrameCulling::Auto,
             material_anisotropy: crate::AnisotropyLevel::DEFAULT,
         },
     );

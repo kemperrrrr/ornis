@@ -272,8 +272,8 @@ pub use camera::{
 pub use composite::CompositePass as LegacyCompositePass;
 pub use cull_bvh::{
     CsmFrame, CullAabb, CullBvh, CullBvhError, CullBvhShape, CullScratch, CullSyncMode,
-    CullSyncStats, CullUpdateOutcome, LightShadowViews, SPHERE_LANES, ShadowRig, SphereLanes,
-    VisibilityVolume, probe_views, shadow_views,
+    CullSyncStats, CullUpdateOutcome, LightShadowViews, PARALLEL_SCAN_CHUNK, SPHERE_LANES,
+    ShadowRig, SphereLanes, VisibilityVolume, probe_views, shadow_views,
 };
 pub use extraction::{
     ExtractionStats, FrameUpload, MeshPose, RenderLights, RenderWorld, SkinInfluences,

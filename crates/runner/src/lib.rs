@@ -62,7 +62,7 @@ pub struct NativeOptions {
     pub stats: bool,
     /// CPU culling of the shared instance batch (#337):
     /// `--frame-culling off|linear|bvh|auto`, else
-    /// [`ornis_render::FRAME_CULLING_ENV`], else off.
+    /// [`ornis_render::FRAME_CULLING_ENV`], else auto (#233).
     pub frame_culling: FrameCulling,
 }
 
@@ -128,7 +128,7 @@ fn known_frame_culling(mode: Option<FrameCulling>, name: &str) -> Option<FrameCu
     if mode.is_none() {
         eprintln!(
             "[ornis-runner] unknown --frame-culling value `{name}` (expected off, linear, bvh, \
-             or auto); using {} or off",
+             or auto); using {} or auto",
             ornis_render::FRAME_CULLING_ENV
         );
     }

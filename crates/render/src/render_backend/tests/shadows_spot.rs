@@ -54,7 +54,7 @@ fn spot_shadow_falls_on_occluder_side() {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: crate::FrameCulling::Off,
+            frame_culling: crate::FrameCulling::Auto,
             material_anisotropy: crate::AnisotropyLevel::DEFAULT,
         },
     );

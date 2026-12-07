@@ -22,10 +22,11 @@
 //! the renderer's passes in the same encoder. Lighting and composite do
 //! not depend on culling and stay out. The arms run in interleaved blocks
 //! on one renderer (`ROUNDS` × [`ARMS`], see [`round_order`]): the four
-//! culling modes, plus `off_full` — `Off` with the instance upload forced
-//! back to a whole-frame write, the in-run reference of the dirty-run
-//! upload. The
-//! first `WARM_FRAMES` of each block (the dense re-mirror after the mode
+//! culling modes (`auto`, the default, scans on the rayon pool; `linear`
+//! is its single-thread reference), plus `off_full` — `Off` with the
+//! instance upload forced back to a whole-frame write, the in-run
+//! reference of the dirty-run upload — and `indirect`: `auto` with the
+//! camera draw compacted on the GPU (#233). The first `WARM_FRAMES` of each block (the dense re-mirror after the mode
 //! switch, the BVH bulk build) are left out. On the `cpu` scene one extra
 //! `bvh_audit` block runs the BVH past its first periodic audit round, so
 //! its p99 carries the audit.
@@ -33,8 +34,8 @@
 //! Output: one `frame ab` line per scene and mode (milliseconds), which
 //! `.github/scripts/frame-cull-ab-check.py` turns into the run summary and
 //! the in-run ratio gates (`Auto` against `Linear` CPU time, `off`
-//! against `off_full` upload and frame time, `linear` frame against
-//! `off`). On a CPU
+//! against `off_full` upload and frame time, `linear` and `auto` frame
+//! against `off`). On a CPU
 //! adapter (lavapipe) the GPU columns measure the software rasterizer.
 //!
 //! ```text
@@ -47,6 +48,8 @@
 
 #![cfg(feature = "test-util")]
 
+#[path = "frame_cull_ab/arms.rs"]
+mod arms;
 #[path = "frame_cull_ab/report.rs"]
 mod report;
 #[path = "frame_cull_ab/scene.rs"]
@@ -56,10 +59,12 @@ mod stamps;
 
 use std::time::{Duration, Instant};
 
+use arms::{ARMS, Arm, BVH, round_order};
 use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
 use ornis_render::{
-    FrameCullStats, FrameCulling, InstanceData, Mesh, OpenPBRMaterial, Renderer3D, create_sphere,
+    CullDisengaged, FrameCullStats, FrameCulling, InstanceData, Mesh, OpenPBRMaterial, Renderer3D,
+    create_sphere,
 };
 use report::{Sample, Series, report};
 use scene::{
@@ -76,47 +81,6 @@ const WARM_FRAMES: usize = 2;
 /// Frames of the `bvh_audit` block: past the first audit round (upload
 /// 240 checks the mirror, the following uploads one volume each).
 const AUDIT_FRAMES: usize = 270;
-/// One interleaved block kind: a culling mode, and whether the instance
-/// upload writes the whole frame as before the dirty runs (`off_full`,
-/// the in-run reference of the upload).
-#[derive(Clone, Copy)]
-struct Arm {
-    name: &'static str,
-    mode: FrameCulling,
-    full_upload: bool,
-}
-
-const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
-    Arm {
-        name,
-        mode,
-        full_upload,
-    }
-}
-
-/// The `bvh` arm; the `bvh_audit` block runs it past the first audit.
-const BVH: Arm = arm("bvh", FrameCulling::Bvh, false);
-/// The interleaved arms, in report order. Each gated pair (`off` /
-/// `off_full`, `linear` / `auto`) sits side by side, so it runs back to
-/// back in every round ([`round_order`]).
-const ARMS: [Arm; 5] = [
-    arm("off", FrameCulling::Off, false),
-    arm("off_full", FrameCulling::Off, true),
-    arm("linear", FrameCulling::Linear, false),
-    arm("auto", FrameCulling::Auto, false),
-    BVH,
-];
-
-/// Block order of `round`: [`ARMS`] forwards on even rounds, backwards
-/// on odd ones — every arm once, the gated pairs back to back, and
-/// neither side of a pair always first.
-fn round_order(round: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..ARMS.len()).collect();
-    if !round.is_multiple_of(2) {
-        order.reverse();
-    }
-    order
-}
 /// Scene filter variable (`vertex`, `cpu`, `cluster`; unset runs all).
 const SCENES_ENV: &str = "ORNIS_FRAME_AB_SCENES";
 /// GPU objects and scene state of one A/B run.
@@ -131,6 +95,8 @@ struct Bench {
     view_proj: Mat4,
     step: usize,
     stamps: Option<Stamps>,
+    /// Frames of the current block that drew an armed indirect batch.
+    armed: usize,
 }
 
 /// Wall time from submitting `encoder` to an idle device.
@@ -167,6 +133,7 @@ impl Bench {
             spec,
             view_proj,
             step: 0,
+            armed: 0,
         }
     }
 
@@ -203,13 +170,15 @@ impl Bench {
         let clock = Instant::now();
         let frame = (self.instances.as_slice(), self.entities.as_slice());
         let upload_clock = Instant::now();
-        renderer.profile_upload_changed(device, queue, frame, &changes);
+        let dirty = renderer.profile_upload_changed(device, queue, frame, &changes);
         let upload = upload_clock.elapsed();
         renderer.set_camera(queue, &self.view_proj.to_cols_array_2d(), EYE);
+        let indirect = (dirty.as_slice(), self.mesh.num_indices);
+        let armed = renderer.profile_prepare_indirect(device, queue, self.view_proj, indirect);
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();
         timed_passes(stamps, &mut gbuffer, 0, |encoder| {
-            renderer.render_gbuffer(device, encoder, &targets, &self.mesh, count);
+            renderer.render_gbuffer_with_custom(device, encoder, &targets, &self.mesh, count, &[]);
         });
         let mut shadows = device.create_command_encoder(&Default::default());
         timed_passes(stamps, &mut shadows, 1, |encoder| {
@@ -221,6 +190,7 @@ impl Bench {
         }
         let gbuffer = submit_and_wait(device, queue, gbuffer);
         let shadows = submit_and_wait(device, queue, shadows);
+        self.armed += usize::from(armed);
         Sample {
             cpu,
             upload,
@@ -242,6 +212,8 @@ impl Bench {
     fn block(&mut self, arm: Arm, frames: usize, series: &mut Series) {
         self.renderer.set_frame_culling(arm.mode);
         self.renderer.profile_force_full_upload(arm.full_upload);
+        self.renderer.set_indirect_draw(arm.indirect);
+        self.armed = 0;
         for index in 0..frames {
             let sample = self.frame();
             if index >= WARM_FRAMES {
@@ -252,9 +224,12 @@ impl Bench {
     }
 }
 
-/// Panics unless `mode` culled with nothing disengaged (`Off`: never
-/// culled), so a silently unculled mode cannot pass for a measurement.
-fn assert_engaged(spec: SceneSpec, mode: FrameCulling, stats: FrameCullStats) {
+/// Panics unless `arm` culled with nothing disengaged (`Off`: never
+/// culled; `indirect`: the camera draw left to the GPU compaction while
+/// it is armed), so a silently unculled mode cannot pass for a
+/// measurement.
+fn assert_engaged(spec: SceneSpec, arm: Arm, stats: FrameCullStats) {
+    let mode = arm.mode;
     if mode == FrameCulling::Off {
         assert_eq!(
             stats,
@@ -264,7 +239,13 @@ fn assert_engaged(spec: SceneSpec, mode: FrameCulling, stats: FrameCullStats) {
         );
         return;
     }
-    assert_eq!(stats.disengaged, None, "{} {mode:?}: {stats:?}", spec.label);
+    let indirect = arm.indirect.then_some(CullDisengaged::IndirectPath);
+    assert!(
+        stats.disengaged.is_none() || stats.disengaged == indirect,
+        "{} {}: {stats:?}",
+        spec.label,
+        arm.name
+    );
     assert!(
         stats.culled > 0 && stats.views >= 2,
         "{} {mode:?}: {stats:?}",
@@ -282,11 +263,13 @@ fn assert_engaged(spec: SceneSpec, mode: FrameCulling, stats: FrameCullStats) {
 fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     let mut bench = Bench::new(device, queue, spec);
     let mut series: [Series; ARMS.len()] = std::array::from_fn(|_| Series::default());
+    let mut armed = [0; ARMS.len()];
     for round in 0..ROUNDS {
         for index in round_order(round) {
             let arm = ARMS[index];
             bench.block(arm, BLOCK_FRAMES, &mut series[index]);
-            assert_engaged(spec, arm.mode, series[index].stats);
+            assert_engaged(spec, arm, series[index].stats);
+            armed[index] += bench.armed;
         }
     }
     println!(
@@ -297,10 +280,17 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     for (arm, series) in ARMS.iter().zip(&series) {
         println!("{}", report(spec.label, arm.name, series));
     }
+    let frames = ROUNDS * BLOCK_FRAMES;
+    for (arm, armed) in ARMS.iter().zip(armed).filter(|(arm, _)| arm.indirect) {
+        println!(
+            "frame ab {} {} armed: {armed} of {frames}",
+            spec.label, arm.name
+        );
+    }
     if spec.audit {
         let mut audit = Series::default();
         bench.block(BVH, AUDIT_FRAMES, &mut audit);
-        assert_engaged(spec, FrameCulling::Bvh, audit.stats);
+        assert_engaged(spec, BVH, audit.stats);
         println!("{}", report(spec.label, "bvh_audit", &audit));
     }
 }

@@ -54,7 +54,7 @@ fn custom_quad_renders_nonempty_pixels_distinct_from_empty() {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: crate::FrameCulling::Off,
+            frame_culling: crate::FrameCulling::Auto,
             material_anisotropy: crate::AnisotropyLevel::DEFAULT,
         },
     );

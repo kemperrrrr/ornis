@@ -429,11 +429,11 @@ fn present_mode_defaults_to_vsync_and_env_opts_out() {
 }
 
 #[test]
-fn frame_culling_defaults_off_and_env_names_every_mode() {
+fn frame_culling_defaults_auto_and_env_names_every_mode() {
     use crate::FrameCulling;
     use crate::render_backend::{FRAME_CULLING_ENV, frame_culling_for, frame_culling_from_env};
-    assert_eq!(frame_culling_for(None), FrameCulling::Off);
-    assert_eq!(frame_culling_for(Some("fast")), FrameCulling::Off);
+    assert_eq!(frame_culling_for(None), FrameCulling::Auto);
+    assert_eq!(frame_culling_for(Some("fast")), FrameCulling::Auto);
     for (name, mode) in [
         ("off", FrameCulling::Off),
         ("linear", FrameCulling::Linear),
@@ -444,7 +444,7 @@ fn frame_culling_defaults_off_and_env_names_every_mode() {
     }
     assert_eq!(
         RenderBackendConfig::default().frame_culling,
-        FrameCulling::Off
+        FrameCulling::Auto
     );
     let env = std::env::var(FRAME_CULLING_ENV).ok();
     assert_eq!(frame_culling_from_env(), frame_culling_for(env.as_deref()));
