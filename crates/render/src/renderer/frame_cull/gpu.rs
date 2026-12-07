@@ -113,17 +113,19 @@ impl Renderer3D {
         self.frame_cull_state().shadow.publish_cascade_vps(cascades);
     }
 
-    /// Notes that the GPU indirect submission drew the shared batch, so the
-    /// camera list stayed unbuilt (see [`CullDisengaged::IndirectPath`]).
-    pub(crate) fn note_indirect_batch(&self) {
+    /// The camera list of a shared batch the GPU indirect submission draws:
+    /// none (it keeps its own culling), noted as
+    /// [`CullDisengaged::IndirectPath`].
+    pub(crate) fn indirect_camera_list(&self) -> Option<ListedBatch> {
         let mut cull = self.frame_cull_state();
         cull.engage(Some(CullDisengaged::IndirectPath), true);
+        None
     }
 
     /// A disengage reason the host log has not printed yet (see
-    /// [`FrameCull::take_new_disengaged`]).
+    /// `CullNotes::take_new_disengaged`).
     pub(crate) fn take_frame_cull_notice(&self) -> Option<CullDisengaged> {
-        self.frame_cull_state().take_new_disengaged()
+        self.frame_cull_state().notes.take_new_disengaged()
     }
 
     /// Whether culling lists `instance_count` slots drawn with `mesh` on
@@ -156,10 +158,9 @@ impl Renderer3D {
             .then(|| pack_lists(&mut cull, device, layout, (&views, instance_count)))
             .flatten()
             .and_then(|mut lists| lists.pop());
-        if let Some(list) = &list {
+        list.inspect(|list| {
             cull.note_camera(view_proj, list.count as usize, instance_count as usize);
-        }
-        list
+        })
     }
 
     /// Caster lists for one depth pre-pass over `views`; `None` draws

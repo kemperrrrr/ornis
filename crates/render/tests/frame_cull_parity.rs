@@ -4,20 +4,23 @@
 //! cascades, cube faces, atlas tiles) must render bit-identical frames to
 //! the unculled renderer, through both the linear scan and the BVH. The
 //! temporal series adds the TAA jitter, the motion g-buffer pipeline,
-//! rotated and sheared instances, an instance crossing the frame edge, and
-//! mode switches between frames (#337 review R2).
+//! rotated and sheared instances, an instance crossing the frame edge, a
+//! custom mesh drawn next to the shared batch, and mode switches between
+//! frames; one matrix entry renders with MSAA (#337 review R2).
 
 #[allow(dead_code)]
 mod common;
 
 use common::sized::{FrameSpec, render_and_readback};
 use glam::{Mat4, Quat, Vec3, Vec4};
-use ornis_assets::scene::{LightDesc, ShadowCast};
-use ornis_core::units::{Degrees, Meters, UnitVec3};
+use ornis_assets::scene::{LightDesc, MaterialDesc, MeshDesc, ShadowCast, TransformDesc};
+use ornis_core::units::{Clamped01, Degrees, Meters, UnitVec3};
+use ornis_core::{Engine, Metallic};
 use ornis_render::{
     AaWiring, AntiAliasMode, Bloom, CullDisengaged, FrameCullStats, FrameCulling, InstanceData,
-    MaterialIdx, Mesh, OpenPBRMaterial, RenderContext, RenderFrame3D, Renderer3D, Technique,
-    create_sphere,
+    MSAA_SAMPLE_COUNT, MaterialIdx, Mesh, OpenPBRMaterial, RenderContext, RenderFrame3D,
+    Renderer3D, SINGLE_SAMPLE_COUNT, StagedCustomMesh, Technique, create_sphere, custom_draw_items,
+    extract_render_data, negotiate_sample_count,
 };
 
 const FRAME_W: u32 = 320;
@@ -49,6 +52,8 @@ struct Setup {
     csm: bool,
     /// Route point and spot shadows through the atlas.
     atlas: bool,
+    /// Render with 4x MSAA when the adapter supports it.
+    msaa: bool,
 }
 
 fn frame_spec() -> FrameSpec {
@@ -161,14 +166,15 @@ fn lights() -> [LightDesc; 3] {
     ]
 }
 
-/// Renders the scene once under `mode` and `setup`.
+/// Renders the scene once under `mode` and `setup` with `samples` per
+/// pixel.
 fn render(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     mode: FrameCulling,
-    setup: Setup,
+    (setup, samples): (Setup, u32),
 ) -> (Vec<u8>, FrameCullStats) {
-    let renderer = Renderer3D::new(device, &frame_spec().surface_config(), 1);
+    let renderer = Renderer3D::new(device, &frame_spec().surface_config(), samples);
     renderer.set_frame_culling(mode);
     renderer.set_shadow_atlas(setup.atlas);
     if setup.csm {
@@ -191,13 +197,17 @@ fn render(
 /// Asserts both culling modes reproduce the unculled frame of `setup`.
 fn assert_parity(setup: Setup) {
     // `ORNIS_REQUIRE_GPU=1` (CI) turns a missing adapter into a failure.
-    let Some((_, device, queue)) = common::adapter_or_skip() else {
+    let Some((adapter, device, queue)) = common::adapter_or_skip() else {
         return;
     };
-    let (unculled, off_stats) = render(&device, &queue, FrameCulling::Off, setup);
+    let samples = match setup.msaa {
+        true => negotiate_sample_count(&adapter, MSAA_SAMPLE_COUNT),
+        false => SINGLE_SAMPLE_COUNT,
+    };
+    let (unculled, off_stats) = render(&device, &queue, FrameCulling::Off, (setup, samples));
     assert_eq!(off_stats, FrameCullStats::default(), "off mode never culls");
     for mode in [FrameCulling::Linear, FrameCulling::Bvh] {
-        let (culled, stats) = render(&device, &queue, mode, setup);
+        let (culled, stats) = render(&device, &queue, mode, (setup, samples));
         assert_eq!(stats.bvh, mode == FrameCulling::Bvh, "{setup:?} {mode:?}");
         assert!(stats.views >= 2, "camera plus shadow views: {stats:?}");
         // Wide CSM cascades may still reach the far row; every other view
@@ -216,6 +226,7 @@ fn gpu_parity_layer_and_cube_caster_lists_render_bit_identical_pixels() {
     assert_parity(Setup {
         csm: false,
         atlas: false,
+        msaa: false,
     });
 }
 
@@ -224,6 +235,7 @@ fn gpu_parity_csm_caster_lists_render_bit_identical_pixels() {
     assert_parity(Setup {
         csm: true,
         atlas: false,
+        msaa: false,
     });
 }
 
@@ -232,6 +244,16 @@ fn gpu_parity_atlas_caster_lists_render_bit_identical_pixels() {
     assert_parity(Setup {
         csm: false,
         atlas: true,
+        msaa: false,
+    });
+}
+
+#[test]
+fn gpu_parity_msaa_camera_and_caster_lists_render_bit_identical_pixels() {
+    assert_parity(Setup {
+        csm: true,
+        atlas: true,
+        msaa: true,
     });
 }
 
@@ -243,8 +265,14 @@ fn gpu_parity_culling_drops_casters_without_dropping_the_off_camera_shadow() {
     let setup = Setup {
         csm: false,
         atlas: false,
+        msaa: false,
     };
-    let (_, stats) = render(&device, &queue, FrameCulling::Bvh, setup);
+    let (_, stats) = render(
+        &device,
+        &queue,
+        FrameCulling::Bvh,
+        (setup, SINGLE_SAMPLE_COUNT),
+    );
     let slots = scene().len();
     // Camera, one directional layer, one spot layer, six point faces.
     assert_eq!(stats.views, 9, "{stats:?}");
@@ -253,17 +281,46 @@ fn gpu_parity_culling_drops_casters_without_dropping_the_off_camera_shadow() {
     assert!(stats.sync.is_some(), "the BVH synced with the upload");
 }
 
+/// One static custom triangle (not unit-bounded) in front of the spheres,
+/// staged through the production path: it draws through its own call,
+/// never through a slot list.
+fn custom_triangle(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &Renderer3D,
+) -> Vec<StagedCustomMesh> {
+    let mut engine = Engine::new();
+    let store = engine.world_mut().store_mut().expect("store");
+    let entity = store.create_entity();
+    store.insert(entity, TransformDesc::IDENTITY);
+    let positions = vec![[-3.0, 0.3, 1.5], [3.0, 0.3, 1.5], [0.0, 3.2, 1.5]];
+    let indices = vec![0, 1, 2];
+    store.insert(entity, MeshDesc::Custom { positions, indices });
+    let material = MaterialDesc::Dielectric {
+        base_color: [0.8, 0.6, 0.4],
+        roughness: Clamped01::new(0.5),
+        emission: [0.0, 0.0, 0.0],
+        metallic: Metallic::new(0.0),
+    };
+    store.insert(entity, material);
+    let upload = extract_render_data(engine.world().store().expect("store"));
+    assert_eq!(upload.custom_meshes.len(), 1, "one custom entry");
+    renderer.stage_custom_meshes(device, queue, &upload.custom_meshes)
+}
+
 /// One frame of the temporal series through the full TAA frame graph.
 struct TaaFrame<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     renderer: &'a Renderer3D,
     mesh: &'a Mesh,
+    /// Custom entries drawn after the shared batch's slots.
+    customs: &'a [StagedCustomMesh],
 }
 
 impl TaaFrame<'_> {
-    /// Uploads frame `frame` of [`moving_scene`] under `mode` and renders
-    /// it through `plan`.
+    /// Uploads frame `frame` of [`moving_scene`] (plus the custom entries'
+    /// records after it) under `mode` and renders it through `plan`.
     fn render(
         &self,
         plan: &mut RenderFrame3D,
@@ -274,11 +331,17 @@ impl TaaFrame<'_> {
         if renderer.frame_culling() != mode {
             renderer.set_frame_culling(mode);
         }
-        let instances = moving_scene(frame);
+        let mut instances = moving_scene(frame);
+        let count = instances.len() as u32;
+        let gray = MaterialIdx::from_raw(0);
+        instances.extend(self.customs.iter().map(|entry| InstanceData {
+            material_index: gray,
+            ..entry.instance
+        }));
         renderer.upload_instances(device, queue, &instances);
         renderer.set_camera(queue, &camera_vp().to_cols_array_2d(), EYE);
         renderer.set_lights(queue, AMBIENT, &lights());
-        let count = instances.len() as u32;
+        let items = custom_draw_items(self.customs, count);
         let pixels = render_and_readback(device, queue, &frame_spec(), |encoder, target| {
             let context = RenderContext {
                 device,
@@ -286,7 +349,7 @@ impl TaaFrame<'_> {
                 encoder,
                 target,
             };
-            plan.render(context, renderer, self.mesh, count);
+            plan.render_with_custom(context, renderer, self.mesh, count, &items);
         });
         (pixels, renderer.frame_cull_stats())
     }
@@ -303,6 +366,7 @@ fn render_taa_series(
     renderer.set_anti_alias(AntiAliasMode::Taa);
     renderer.upload_materials(device, queue, &[gray_material()]);
     let mesh = create_sphere(device, 1.0, 24, 16);
+    let customs = custom_triangle(device, queue, &renderer);
     let mut plan = RenderFrame3D::new_with_aa(
         FORMAT,
         (FRAME_W, FRAME_H),
@@ -315,6 +379,7 @@ fn render_taa_series(
         queue,
         renderer: &renderer,
         mesh: &mesh,
+        customs: &customs,
     };
     TAA_SCHEDULE
         .iter()

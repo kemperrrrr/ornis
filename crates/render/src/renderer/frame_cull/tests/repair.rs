@@ -123,11 +123,11 @@ fn a_device_without_vertex_storage_drops_culling_to_off() {
         Some(CullDisengaged::NoVertexStorage)
     );
     assert_eq!(
-        cull.take_new_disengaged(),
+        cull.notes.take_new_disengaged(),
         Some(CullDisengaged::NoVertexStorage)
     );
     assert_eq!(
-        cull.take_new_disengaged(),
+        cull.notes.take_new_disengaged(),
         None,
         "each reason is reported once"
     );
@@ -140,24 +140,24 @@ fn disengage_reasons_are_noted_per_draw_and_reported_once() {
     assert!(!cull.engage(Some(CullDisengaged::NonUnitMesh), true));
     assert_eq!(cull.stats().disengaged, Some(CullDisengaged::NonUnitMesh));
     assert_eq!(
-        cull.take_new_disengaged(),
+        cull.notes.take_new_disengaged(),
         Some(CullDisengaged::NonUnitMesh)
     );
     assert!(!cull.engage(Some(CullDisengaged::NonUnitMesh), true));
-    assert_eq!(cull.take_new_disengaged(), None);
+    assert_eq!(cull.notes.take_new_disengaged(), None);
     assert!(cull.engage(None, true));
     assert_eq!(cull.stats().disengaged, None);
-    assert_eq!(cull.take_new_disengaged(), None);
+    assert_eq!(cull.notes.take_new_disengaged(), None);
     assert!(!cull.engage(Some(CullDisengaged::IndirectPath), true));
     assert_eq!(
-        cull.take_new_disengaged(),
+        cull.notes.take_new_disengaged(),
         Some(CullDisengaged::IndirectPath)
     );
     assert!(
         cull.engage(None, false),
         "a culled shadow pass keeps the note"
     );
-    assert_eq!(cull.take_new_disengaged(), None);
+    assert_eq!(cull.notes.take_new_disengaged(), None);
     assert_eq!(cull.stats().disengaged, Some(CullDisengaged::IndirectPath));
     let mut off = culler(FrameCulling::Off, &records);
     assert!(!off.engage(Some(CullDisengaged::IndirectPath), true));

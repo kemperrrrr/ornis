@@ -138,6 +138,62 @@ struct CullNotes {
     quarantined: bool,
 }
 
+impl CullNotes {
+    /// The disengage reason of the latest draw when the host log has not
+    /// seen it yet (each new reason is handed out once).
+    pub(crate) fn take_new_disengaged(&mut self) -> Option<CullDisengaged> {
+        let fresh = self
+            .disengaged
+            .filter(|&reason| self.reported != Some(reason));
+        self.reported = self.disengaged;
+        fresh
+    }
+}
+
+/// Records whose sphere changed in a mirror update of `spheres` slots
+/// with `changed` re-mirrored ones (all of them when `reshaped`).
+const fn moved_records(reshaped: bool, spheres: usize, changed: usize) -> usize {
+    match reshaped {
+        true => spheres,
+        false => changed,
+    }
+}
+
+/// Whether this frame queries the BVH under `mode`; Auto feeds
+/// `preferred` to `policy` (holding its choice without a vote), and a
+/// `quarantined` BVH is never chosen.
+fn choose_bvh(
+    mode: FrameCulling,
+    policy: &mut AutoPolicy,
+    preferred: Option<bool>,
+    quarantined: bool,
+) -> bool {
+    let held = policy.bvh;
+    let auto = preferred.map_or(held, |prefer| policy.feed(prefer));
+    let wanted = match mode {
+        FrameCulling::Off | FrameCulling::Linear => false,
+        FrameCulling::Bvh => true,
+        FrameCulling::Auto => auto,
+    };
+    wanted && !quarantined
+}
+
+/// Forgets the tree epoch: the views scan the mirror linearly.
+fn idle_tree(epoch: &mut Option<u64>) -> Option<CullSyncStats> {
+    *epoch = None;
+    None
+}
+
+/// Reports `volumes` audited by this upload in `stats`.
+fn count_audited(
+    stats: &mut FrameCullStats,
+    synced: CullSyncStats,
+    volumes: usize,
+) -> CullSyncStats {
+    stats.audited_volumes = volumes;
+    synced
+}
+
 /// Sphere mirror, BVH, and view lists behind [`FrameCulling`]; one per
 /// renderer, behind a mutex.
 #[derive(Debug, Default)]
@@ -218,11 +274,16 @@ impl FrameCull {
     /// its choice when no frame was drawn.
     fn sync_active(&mut self, records: &[PerObjectGpu], dirty: Option<&[u32]>) {
         let reshaped = self.mirror(records, dirty);
-        let moved = self.moved(reshaped);
+        let moved = moved_records(reshaped, self.spheres.len(), self.changed.len());
         let vote = self.notes.camera.take();
         let preferred =
             vote.map(|camera| prefers_bvh(records.len(), moved, camera.visible, camera.queried));
-        let bvh = self.choose_bvh(preferred);
+        let bvh = choose_bvh(
+            self.mode,
+            &mut self.policy,
+            preferred,
+            self.notes.quarantined,
+        );
         self.stats = FrameCullStats {
             slots: records.len(),
             moved,
@@ -230,28 +291,6 @@ impl FrameCull {
             ..FrameCullStats::default()
         };
         self.stats.sync = self.sync_bvh(bvh, reshaped);
-    }
-
-    /// Records whose sphere changed in the mirror update.
-    fn moved(&self, reshaped: bool) -> usize {
-        match reshaped {
-            true => self.spheres.len(),
-            false => self.changed.len(),
-        }
-    }
-
-    /// Whether this frame queries the BVH under the selected mode; Auto
-    /// feeds `preferred` (holding its choice without a vote), and a
-    /// quarantined BVH is never chosen.
-    fn choose_bvh(&mut self, preferred: Option<bool>) -> bool {
-        let held = self.policy.bvh;
-        let auto = preferred.map_or(held, |prefer| self.policy.feed(prefer));
-        let wanted = match self.mode {
-            FrameCulling::Off | FrameCulling::Linear => false,
-            FrameCulling::Bvh => true,
-            FrameCulling::Auto => auto,
-        };
-        wanted && !self.notes.quarantined
     }
 
     /// Updates [`Self::spheres`] and [`Self::changed`]; `true` when the
@@ -291,14 +330,8 @@ impl FrameCull {
     fn sync_bvh(&mut self, bvh: bool, reshaped: bool) -> Option<CullSyncStats> {
         match bvh {
             true => Some(self.sync_tree(reshaped)),
-            false => self.idle_tree(),
+            false => idle_tree(&mut self.bvh_epoch),
         }
-    }
-
-    /// Forgets the tree epoch: the views scan the mirror linearly.
-    fn idle_tree(&mut self) -> Option<CullSyncStats> {
-        self.bvh_epoch = None;
-        None
     }
 
     /// Syncs the tree with the mirror, audits it, and adopts its epoch.
@@ -323,15 +356,9 @@ impl FrameCull {
     fn audit_tree(&mut self, synced: CullSyncStats) -> CullSyncStats {
         match self.audit.check(&self.bvh, &self.spheres, &self.shadow.vps) {
             audit::Verdict::Skipped => synced,
-            audit::Verdict::Passed(volumes) => self.count_audited(synced, volumes),
+            audit::Verdict::Passed(volumes) => count_audited(&mut self.stats, synced, volumes),
             audit::Verdict::Failed => self.repair_bvh(),
         }
-    }
-
-    /// Reports `volumes` audited by this upload.
-    fn count_audited(&mut self, synced: CullSyncStats, volumes: usize) -> CullSyncStats {
-        self.stats.audited_volumes = volumes;
-        synced
     }
 
     /// Lets the views query the tree at `stats.epoch`, unless it is
@@ -395,17 +422,6 @@ impl FrameCull {
             self.notes.disengaged = reason;
         }
         reason.is_none()
-    }
-
-    /// The disengage reason of the latest draw when the host log has not
-    /// seen it yet (each new reason is handed out once).
-    pub(crate) fn take_new_disengaged(&mut self) -> Option<CullDisengaged> {
-        let fresh = self
-            .notes
-            .disengaged
-            .filter(|&reason| self.notes.reported != Some(reason));
-        self.notes.reported = self.notes.disengaged;
-        fresh
     }
 
     /// Records the camera list of a draw (`visible` of `queried` slots

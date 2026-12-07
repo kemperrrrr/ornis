@@ -698,10 +698,7 @@ impl Renderer3D {
         // CPU frame culling (#337) lists the direct batch's camera slots.
         let listed = match batch {
             BatchDraw::Direct { instance_count } => self.camera_list(device, mesh, instance_count),
-            BatchDraw::Indirect { .. } => {
-                self.note_indirect_batch();
-                None
-            }
+            BatchDraw::Indirect { .. } => self.indirect_camera_list(),
         };
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gbuffer pass"),

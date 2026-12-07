@@ -145,7 +145,7 @@ impl Audit {
         let mirrored = bvh.matches_spheres(spheres);
         mirrored
             .then(|| queries_match(bvh, spheres, &volumes))
-            .unwrap_or_default()
+            .is_some_and(|matched| matched)
     }
 }
 
