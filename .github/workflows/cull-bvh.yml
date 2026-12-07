@@ -181,5 +181,9 @@ jobs:
         run: |
           python3 .github/scripts/frame-cull-ab-check.py target/frame-ab.log "frame A/B ${{ matrix.os }}" | tee target/frame-ab.md
           status=${PIPESTATUS[0]}
-          grep -E '^(\||#)' target/frame-ab.md >> "$GITHUB_STEP_SUMMARY" || true
+          {
+            grep -E '^(\||#)' target/frame-ab.md
+            echo
+            grep -oE 'frame ab [a-z]+ timestamps: .*' target/frame-ab.log | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
