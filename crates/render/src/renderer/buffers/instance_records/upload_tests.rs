@@ -96,16 +96,21 @@ impl Rig {
         self.entities = (0..n as u32).map(Entity::new).collect();
     }
 
-    /// Moves the instances at `indices` and uploads the frame with their
-    /// change feed (`exhaustive` for the first frame of a list).
-    fn upload_moved(&mut self, indices: &[usize], exhaustive: bool) -> Vec<u32> {
+    /// Moves the instances at `indices` and returns their change feed
+    /// (`exhaustive` for the first frame of a list).
+    fn move_instances(&mut self, indices: &[usize], exhaustive: bool) -> ComponentChanges {
         for &index in indices {
             self.instances[index].model_matrix *= Mat4::from_translation(Vec3::Y);
         }
-        let changes = ComponentChanges {
+        ComponentChanges {
             ids: indices.iter().map(|&index| self.entities[index]).collect(),
             exhaustive,
-        };
+        }
+    }
+
+    /// [`Self::move_instances`], then the production upload of the frame.
+    fn upload_moved(&mut self, indices: &[usize], exhaustive: bool) -> Vec<u32> {
+        let changes = self.move_instances(indices, exhaustive);
         let frame = InstanceFrame::new(&self.instances, &[], &self.entities);
         self.renderer
             .upload_instances_with_changes(&self.device, &self.queue, frame, &changes)
@@ -157,4 +162,24 @@ fn dirty_uploads_keep_the_buffer_equal_to_the_cache() {
     rig.resize(1000);
     let _ = rig.upload_moved(&[5], false);
     rig.assert_resident("shrunk list");
+}
+
+/// The test-util hook pair the culling bench times (staging, then
+/// `write_instance_records` with the staged dirty indices) keeps the
+/// same invariant as the production upload.
+#[test]
+fn staging_hooks_write_the_staged_dirty_runs() {
+    let Some(mut rig) = Rig::new(512) else {
+        return;
+    };
+    for (moved, exhaustive) in [(vec![], true), (vec![], false), (vec![9, 300], false)] {
+        let changes = rig.move_instances(&moved, exhaustive);
+        let frame = InstanceFrame::new(&rig.instances, &[], &rig.entities);
+        let staged = rig
+            .renderer
+            .stage_instance_records_changed(&rig.device, frame, &changes);
+        rig.renderer
+            .write_instance_records(&rig.queue, &staged.records, Some(&staged.dirty));
+        rig.assert_resident("staging hooks");
+    }
 }

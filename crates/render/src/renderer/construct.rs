@@ -1,6 +1,12 @@
 //! Renderer construction: `new` variants plus the legacy core resources (uniform buffers, PBR pipeline, palette store, render target) owned by `Renderer3D`.
 use super::ao::ao_white_staging_bytes;
 use super::*;
+/// Usage of the per-object record buffer. COPY_SRC lets the dirty-run
+/// upload tests read the resident records back; growth keeps the usage.
+const PER_OBJECT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
+
 impl Renderer3D {
     /// Host-filled `COPY_SRC` buffer (IBL and AO white staging).
     fn copy_src_staging(
@@ -350,11 +356,7 @@ impl Renderer3D {
         let per_object_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("per-object buffer"),
             size: (std::mem::size_of::<PerObjectGpu>() * max_objects as usize) as u64,
-            // COPY_SRC: the dirty-run upload tests read the resident
-            // records back (growth keeps the usage).
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
+            usage: PER_OBJECT_USAGE,
             mapped_at_creation: false,
         });
 

@@ -177,7 +177,7 @@ impl Renderer3D {
 
     /// Test-util hook: the write half for records staged by the hooks
     /// above — the dirty runs of `dirty`, or the whole frame for `None`.
-    #[cfg(feature = "test-util")]
+    #[cfg(any(test, feature = "test-util"))]
     pub(super) fn write_instance_records(
         &self,
         queue: &wgpu::Queue,

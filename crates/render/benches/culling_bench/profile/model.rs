@@ -224,6 +224,7 @@ impl<'a> Frame<'a> {
     /// The records this path stages into the culler: the changed path
     /// writes them straight from the incremental build, the other two from
     /// the staging copy the diff produced.
+    // qual:allow(test_quality, untested) reason: "bench-only accessor, driven by the criterion harness, never under libtest"
     pub(super) fn staged_records(&self) -> &[PerObjectGpu] {
         match self.path {
             BenchPath::Changed => &self.records,
