@@ -264,6 +264,7 @@ impl FrameCull {
         self.idle();
         self.notes = CullNotes::default();
         self.audit.restart();
+        self.lists.forget_camera();
     }
 
     /// Selected mode.
@@ -490,27 +491,26 @@ impl FrameCull {
                     .scan_parallel(&frustum, limit, &mut self.scan_parts, out);
             }
         }
-        self.drop_details(view_proj, camera, out);
+        let detail = camera.then(|| DetailView::of(self.detail, view_proj));
+        self.stats.detail_culled += drop_details(detail.flatten(), &self.spheres, out);
         self.stats.views += 1;
         self.stats.listed += out.len();
         self.stats.culled += limit - out.len();
     }
+}
 
-    /// Drops from the camera list `out` the slots whose mirrored sphere
-    /// fails [`Self::detail`] in `view_proj` ([`DetailView::keeps`]) and
-    /// counts them; shadow lists and views without a test keep every slot.
-    fn drop_details(&mut self, view_proj: &Mat4, camera: bool, out: &mut Vec<u32>) {
-        let detail = camera.then(|| DetailView::of(self.detail, view_proj));
-        if let Some(detail) = detail.flatten() {
-            let listed = out.len();
-            let spheres = &self.spheres;
-            out.retain(|&slot| {
-                let (center, radius) = spheres[slot as usize];
-                detail.keeps(center, radius)
-            });
-            self.stats.detail_culled += listed - out.len();
-        }
+/// Drops from `out` the slots whose sphere in `spheres` fails `detail`
+/// ([`DetailView::keeps`]) and returns how many it dropped; nothing without
+/// a test (shadow views, thresholds off).
+fn drop_details(detail: Option<DetailView>, spheres: &[(Vec3, f32)], out: &mut Vec<u32>) -> usize {
+    let listed = out.len();
+    if let Some(detail) = detail {
+        out.retain(|&slot| {
+            let (center, radius) = spheres[slot as usize];
+            detail.keeps(center, radius)
+        });
     }
+    listed - out.len()
 }
 
 impl super::Renderer3D {

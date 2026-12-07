@@ -838,6 +838,7 @@ impl Renderer3D {
             &self.csm_array_view,
             &self.ibl,
             &self.clusters,
+            &self.gbuffer_indices_bind_group_layout,
             width,
             height,
             self.sample_count,
