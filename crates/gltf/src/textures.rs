@@ -160,12 +160,8 @@ fn decode_image(bytes: &[u8], context: &str) -> Result<LoadedImage, ImportError>
     let (width, height) = decoded.dimensions();
     // Import is GPU-independent. The renderer validates the 8192/device
     // limit at upload, preserving large PNG/JPEG images for CPU asset use.
-    let channels = match decoded.color().channel_count() {
-        count @ (1..=4) => count,
-        _ => 4,
-    };
     let image = ornis_texture::CpuImage::new(width, height, decoded.to_rgba8().into_raw())
-        .with_source_channels(channels);
+        .with_source_channels(decoded.color().channel_count());
     Ok(LoadedImage::Rgba8(image))
 }
 
