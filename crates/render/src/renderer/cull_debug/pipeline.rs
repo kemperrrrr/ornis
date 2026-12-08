@@ -61,10 +61,7 @@ impl CullDebugGpu {
         let camera = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cull debug camera"),
             layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera.as_entire_binding(),
-            }],
+            entries: &[buffer_entry(0, camera)],
         });
         let args: [u32; DRAW_ARGS_WORDS] = [SPHERE_VERTICES, 0, 0, 0];
         let hidden_args = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -90,17 +87,13 @@ impl CullDebugGpu {
         [camera, records, list]: [&wgpu::Buffer; 3],
     ) -> Option<(&wgpu::RenderPipeline, wgpu::BindGroup)> {
         let (pipeline, layout) = self.hidden.as_ref()?;
-        let entry = |binding, buffer: &wgpu::Buffer| wgpu::BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        };
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cull debug hidden"),
             layout,
             entries: &[
-                entry(0, camera),
-                entry(STORAGE_RECORDS, records),
-                entry(STORAGE_LIST, list),
+                buffer_entry(0, camera),
+                buffer_entry(STORAGE_RECORDS, records),
+                buffer_entry(STORAGE_LIST, list),
             ],
         });
         Some((pipeline, group))
@@ -139,6 +132,14 @@ fn hidden_pipeline(
 const STORAGE_RECORDS: u32 = 1;
 /// Binding of the culled list in the hidden group.
 const STORAGE_LIST: u32 = 2;
+
+/// `buffer` whole at `binding`.
+fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }
+}
 
 /// The camera uniform at binding 0 of the vertex stage.
 fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
