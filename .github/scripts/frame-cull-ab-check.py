@@ -17,16 +17,17 @@ renderer (absolute times of a shared runner are reference only):
   pay for itself on the frame;
 - `off` upload p50 at most RATIO_UPLOAD[scene] x `off_full` upload p50:
   the dirty-run instance upload against the whole-frame write it
-  replaced. Strict where the runs are sparse (`vertex` static: nothing to
-  write; `cluster`: ten short runs), noise-wide where they merge into
-  nearly the whole buffer (`cpu`, a 1 % stride);
+  replaced. Strict where the runs are sparse (`vertex` and `occluded`
+  static: nothing to write; `cluster`: ten short runs), noise-wide where
+  they merge into nearly the whole buffer (`cpu`, a 1 % stride);
 - `off` frame p50 at most RATIO_UPLOAD_FRAME x `off_full`: the transfer
   of the written bytes happens at submit (inside `gbuffer` wall), so the
   frame must not lose what the upload column wins.
 
 `write cost` lines (`tests/write_buffer_cost.rs`) and the `armed` lines of
-the `indirect` arm are copied into the summary as they are; `indirect`
-itself is reported, not gated.
+the `indirect` and `occlusion` arms (the latter with the Hi-Z
+early/deferred/late/culled counts, #233) are copied into the summary as
+they are; `indirect` and `occlusion` themselves are reported, not gated.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -36,7 +37,7 @@ import sys
 
 RATIO_AUTO = 1.25
 RATIO_FRAME = 1.0
-RATIO_UPLOAD = {"vertex": 0.25, "cluster": 0.5}
+RATIO_UPLOAD = {"vertex": 0.25, "occluded": 0.25, "cluster": 0.5}
 RATIO_UPLOAD_DEFAULT = 1.15
 RATIO_UPLOAD_FRAME = 1.15
 
