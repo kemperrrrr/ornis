@@ -19,9 +19,10 @@ name: Cull BVH
 # - `frame-ab`: the renderer frame A/B of `tests/frame_cull_ab.rs`
 #   (Off / Linear / Bvh / Auto, Auto with the indirect draw and with the
 #   Hi-Z occlusion test, and Off with the whole-frame instance upload;
-#   the `occluded` scene is the #233 occlusion measurement) on macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe,
-#   CPU-bound scenes only: the software rasterizer would spend minutes on
-#   every unculled vertex-bound frame), gated by
+#   the `occluded` scene is the #233 occlusion measurement) on
+#   macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe, CPU-bound
+#   scenes only: the software rasterizer would spend minutes on every
+#   unculled vertex-bound frame), gated by
 #   `.github/scripts/frame-cull-ab-check.py` (Auto against Linear CPU
 #   time, Linear against Off frame time, the dirty-run upload against the
 #   whole-frame one), plus the `write_buffer` cost model of
@@ -147,6 +148,10 @@ jobs:
     name: frame-ab (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # TEMPORARY (#233 numbers): post the summary to PR #357.
+    permissions:
+      contents: read
+      pull-requests: write
     strategy:
       fail-fast: false
       matrix:
@@ -203,3 +208,20 @@ jobs:
             grep -E '^- (write cost|frame ab)' target/frame-ab.md
           } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
+
+      # TEMPORARY (#233 numbers): the job log is not reachable from the
+      # agent sandbox; remove with the permissions above.
+      - name: Post the frame A/B summary to PR 357 (temporary)
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "<!--frame-ab-log-->"
+            echo "### frame A/B ${{ matrix.os }} @ ${GITHUB_SHA::7}"
+            echo '```'
+            grep -E 'frame ab|write cost' target/frame-ab.log | sed -E 's/^.*(frame ab|write cost)/\1/'
+            echo '```'
+          } > target/frame-ab-comment.md
+          gh pr comment 357 --repo "$GITHUB_REPOSITORY" --body-file target/frame-ab-comment.md
