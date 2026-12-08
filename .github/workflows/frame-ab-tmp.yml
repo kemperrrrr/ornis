@@ -17,20 +17,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        patched: ["1", "0"]
+        patched: ["0"]
+        ref: [7fc5317277217b5fce86e857efed66a339ba2301, arena/ef74dd4a-ornis]
         copy: [a, b]
     env:
       ORNIS_REQUIRE_GPU: "1"
       ORNIS_FRAME_AB_SCENES: vertex
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
       - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
       - name: Patch, run, aggregate
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PATCHED: ${{ matrix.patched }}
-          COPY: ${{ matrix.copy }}
+          COPY: ${{ matrix.copy }} ref=${{ matrix.ref }} sha=${{ github.sha }}
         run: |
           set +e
           sysctl -n machdep.cpu.brand_string hw.memsize || true
@@ -63,6 +66,8 @@ jobs:
                   rows.setdefault(m.group(1), []).append([int(x) for x in m.groups()[1:]])
           print("<!--frame-ab-split-->")
           import os, platform
+          import subprocess
+          print("checked out " + subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip())
           print(f"### vertex cpu split, macOS (µs), patched={os.environ.get('PATCHED')} copy={os.environ.get('COPY')} host={platform.machine()} {platform.mac_ver()[0]} cpus={os.cpu_count()}")
           print("| indirect | frames | prepare p50 | gbuffer p50 | shadows p50 | prepare p90 | gbuffer p90 | shadows p90 |")
           print("|---|---|---|---|---|---|---|---|")
