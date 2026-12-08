@@ -186,3 +186,42 @@ fn gpu_parity_occlusion_culling_without_indirect_draw_keeps_the_frame() {
     }
     assert!(pixels[0] == pixels[1], "the direct path ignores the switch");
 }
+
+/// Pixels of `pixels` (RGBA8) close to the overlay colour `[r, g, b]`
+/// after the sRGB encode of the target.
+fn overlay_pixels(pixels: &[u8], [r, g, b]: [std::ops::RangeInclusive<u8>; 3]) -> usize {
+    pixels
+        .chunks_exact(4)
+        .filter(|px| r.contains(&px[0]) && g.contains(&px[1]) && b.contains(&px[2]))
+        .count()
+}
+
+#[test]
+fn gpu_parity_cull_debug_overlay_marks_the_spheres_the_hi_z_test_culled() {
+    let Some((_, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let mesh = create_sphere(&device, 1.0, 24, 16);
+    let (culled, mut plan) = renderer(&device, &queue, true);
+    let (plain, mut plain_plan) = renderer(&device, &queue, true);
+    culled.set_cull_debug(true);
+    assert!(culled.cull_debug() && !plain.cull_debug());
+    // Magenta (1, 0.2, 1) and green (0.1, 1, 0.2), sRGB-encoded.
+    let magenta = [250..=255, 100..=150, 250..=255];
+    let green = [60..=120, 250..=255, 100..=150];
+    let mut hidden = Vec::new();
+    for _ in 0..2 {
+        let pixels = frame(gpu, (&culled, &mut plan), &mesh, Occluder::InFront);
+        let reference = frame(gpu, (&plain, &mut plain_plan), &mesh, Occluder::InFront);
+        assert!(pixels != reference, "the overlay draws");
+        assert_eq!(overlay_pixels(&reference, magenta.clone()), 0);
+        assert!(
+            overlay_pixels(&pixels, green.clone()) > 0,
+            "visible spheres"
+        );
+        hidden.push(overlay_pixels(&pixels, magenta.clone()));
+    }
+    assert_eq!(hidden[0], 0, "the first frame culls nothing");
+    assert!(hidden[1] > 0, "the second frame marks the culled spheres");
+}

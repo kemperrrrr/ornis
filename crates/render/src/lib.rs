@@ -319,9 +319,10 @@ pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBR
 pub use ornis_schedule::OrderError;
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
-    DETAIL_CULLING_ENV, FRAME_CULLING_ENV, NO_VSYNC_ENV, RenderBackend, RenderBackendConfig,
-    RenderContext, create_render_backend, detail_culling_for, detail_culling_from_env,
-    frame_culling_for, frame_culling_from_env, present_mode_for, surface_present_mode,
+    CULL_DEBUG_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, NO_VSYNC_ENV, RenderBackend,
+    RenderBackendConfig, RenderContext, create_render_backend, cull_debug_for, cull_debug_from_env,
+    detail_culling_for, detail_culling_from_env, frame_culling_for, frame_culling_from_env,
+    present_mode_for, surface_present_mode,
 };
 /// Test-util readback of the Hi-Z occlusion lists (#233).
 #[cfg(feature = "test-util")]

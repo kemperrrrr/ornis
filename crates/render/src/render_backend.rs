@@ -88,11 +88,10 @@ pub const NO_VSYNC_ENV: &str = "ORNIS_NO_VSYNC";
 /// [`wgpu::PresentMode::AutoNoVsync`] when the opt-out is set.
 #[must_use]
 pub fn present_mode_for(no_vsync: Option<&str>) -> wgpu::PresentMode {
-    match no_vsync.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => {
-            wgpu::PresentMode::AutoNoVsync
-        }
-        _ => wgpu::PresentMode::AutoVsync,
+    if switch_on(no_vsync) {
+        wgpu::PresentMode::AutoNoVsync
+    } else {
+        wgpu::PresentMode::AutoVsync
     }
 }
 
@@ -148,6 +147,33 @@ pub fn detail_culling_for(value: Option<&str>) -> DetailCulling {
 #[must_use]
 pub fn detail_culling_from_env() -> DetailCulling {
     detail_culling_for(std::env::var(DETAIL_CULLING_ENV).ok().as_deref())
+}
+
+/// Environment variable that turns the culling debug overlay on (#241;
+/// `1` / `true` / `yes`, case-insensitive): see
+/// [`crate::renderer::Renderer3D::set_cull_debug`]. Anything else keeps it
+/// off.
+pub const CULL_DEBUG_ENV: &str = "ORNIS_CULL_DEBUG";
+
+/// Whether a [`CULL_DEBUG_ENV`] value turns the overlay on.
+#[must_use]
+pub fn cull_debug_for(value: Option<&str>) -> bool {
+    switch_on(value)
+}
+
+/// Whether a boolean environment value is on: `1`, `true`, or `yes`
+/// (trimmed, case-insensitive).
+fn switch_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|value| {
+        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// The culling debug overlay every host applies at renderer construction:
+/// on when [`CULL_DEBUG_ENV`] asks for it.
+#[must_use]
+pub fn cull_debug_from_env() -> bool {
+    cull_debug_for(std::env::var(CULL_DEBUG_ENV).ok().as_deref())
 }
 
 impl Default for RenderBackendConfig {
@@ -284,6 +310,7 @@ pub fn create_render_backend(
     renderer.set_clustered_lights(config.clustered_lights);
     renderer.set_frame_culling(config.frame_culling);
     renderer.set_detail_culling(config.detail_culling);
+    renderer.set_cull_debug(cull_debug_from_env());
     renderer.set_material_anisotropy(device, config.material_anisotropy);
     Box::new(renderer)
 }

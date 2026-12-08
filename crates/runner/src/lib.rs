@@ -51,6 +51,7 @@ pub const NATIVE_USAGE: &str = "Native rendering options:\n\
   --frames N                     stop after N frames\n\
   --frame-culling MODE           off|linear|bvh|auto (default: auto)\n\
   --detail-culling SPEC          off|DIST|DIST,SIZE camera distance/size culling\n\
+  --cull-debug                   draw what culling dropped (or ORNIS_CULL_DEBUG=1)\n\
   --stats                        show frame statistics\n\
   --help, -h                     show these options";
 
@@ -279,6 +280,12 @@ fn known_detail_culling(spec: &str) -> Option<DetailCulling> {
         );
     }
     thresholds
+}
+
+/// Whether the culling debug overlay is on: `--cull-debug` in `argv`, else
+/// the [`ornis_render::CULL_DEBUG_ENV`] switch `env`.
+fn cull_debug_requested(argv: impl IntoIterator<Item = String>, env: bool) -> bool {
+    env || argv.into_iter().any(|arg| arg == "--cull-debug")
 }
 
 /// Render settings [`GameApp::initialize`] applies to the renderer.
@@ -587,6 +594,10 @@ impl GameApp {
         renderer3d.set_anti_alias(anti_alias);
         renderer3d.set_frame_culling(frame_culling);
         renderer3d.set_detail_culling(detail_culling);
+        renderer3d.set_cull_debug(cull_debug_requested(
+            std::env::args(),
+            ornis_render::cull_debug_from_env(),
+        ));
         let frame3d = if textured_materials {
             if textured_forward {
                 renderer3d.ensure_textured_forward(&device, &queue);
@@ -1074,8 +1085,8 @@ impl ApplicationHandler for GameApp {
 mod tests {
     use super::{
         AntiAliasMode, AoMethod, AoSettings, DetailCulling, FrameCulling, NATIVE_USAGE,
-        NativeAoError, NativeOptions, anti_alias_by_name, known_detail_culling,
-        known_frame_culling, textured_deferred_plan, validate_ao_options,
+        NativeAoError, NativeOptions, anti_alias_by_name, cull_debug_requested,
+        known_detail_culling, known_frame_culling, textured_deferred_plan, validate_ao_options,
         validate_textured_options,
     };
 
@@ -1226,6 +1237,14 @@ mod tests {
         assert_eq!(known, Some(FrameCulling::Bvh));
         let typo = known_frame_culling(FrameCulling::from_name("bvhh"), "bvhh");
         assert_eq!(typo, None, "a typo falls back after the warning");
+    }
+
+    #[test]
+    fn native_cli_reads_the_cull_debug_switch() {
+        let argv = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        assert!(cull_debug_requested(argv(&["app", "--cull-debug"]), false));
+        assert!(cull_debug_requested(argv(&["app"]), true));
+        assert!(!cull_debug_requested(argv(&["app", "--stats"]), false));
     }
 
     #[test]

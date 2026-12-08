@@ -30,9 +30,9 @@ mod gpu;
 mod lists;
 mod shadow;
 mod stats;
-mod verdicts;
 #[cfg(test)]
 mod tests;
+mod verdicts;
 
 use glam::{Mat4, Vec3};
 

@@ -338,6 +338,19 @@ impl OcclusionGpu {
         })
     }
 
+    /// The second phase's culled list and its args with the byte offset of
+    /// the culled count (for the debug overlay); `None` before the first
+    /// frame.
+    pub(crate) fn hidden(&self) -> Option<(wgpu::Buffer, (wgpu::Buffer, u64))> {
+        let count_offset = u64::from(HIDDEN_COUNT_WORD) * std::mem::size_of::<u32>() as u64;
+        self.lists.as_ref().map(|lists| {
+            (
+                lists.hidden.clone(),
+                (lists.second_args.clone(), count_offset),
+            )
+        })
+    }
+
     /// Both phases' args buffers (for the test readback hook).
     #[cfg(feature = "test-util")]
     pub(crate) fn args(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {

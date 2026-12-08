@@ -142,6 +142,15 @@ impl Renderer3D {
         self.occlusion_state().drawn.clone()
     }
 
+    /// This frame's Hi-Z culled list and its args with the byte offset of
+    /// the culled count, for the debug overlay; `None` when occlusion
+    /// culling did not run.
+    pub(crate) fn occlusion_hidden(&self) -> Option<(wgpu::Buffer, (wgpu::Buffer, u64))> {
+        let state = self.occlusion_state();
+        state.drawn.as_ref()?;
+        state.gpu.as_ref()?.hidden()
+    }
+
     /// The g-buffer's indirect source group (camera, the culler's records,
     /// materials), cached like the single-pass indirect draw caches it.
     pub(crate) fn indirect_source_group(

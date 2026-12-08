@@ -32,6 +32,7 @@ mod ao;
 mod buffers;
 mod clusters;
 mod construct;
+mod cull_debug;
 mod culling;
 mod deferred;
 mod forward;
@@ -480,6 +481,9 @@ pub struct Renderer3D {
     /// Two-phase Hi-Z occlusion culling of the indirect batch (#233; see
     /// [`set_occlusion_culling`](Self::set_occlusion_culling)).
     occlusion: std::sync::Mutex<occlusion::Occlusion>,
+    /// Culling debug overlay switch and pipelines (#241; see
+    /// [`set_cull_debug`](Self::set_cull_debug)).
+    cull_debug: std::sync::Mutex<cull_debug::CullDebug>,
     lighting_pass: LightingPass,
     forward_pass: ForwardPass,
     /// Textured-forward pipeline plus fallbacks, built on demand by

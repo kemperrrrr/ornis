@@ -472,3 +472,14 @@ fn detail_culling_defaults_off_and_env_reads_a_spec() {
         detail_culling_for(env.as_deref())
     );
 }
+
+#[test]
+fn cull_debug_defaults_off_and_env_reads_a_switch() {
+    use crate::render_backend::{CULL_DEBUG_ENV, cull_debug_for, cull_debug_from_env};
+    assert!(!cull_debug_for(None));
+    assert!(!cull_debug_for(Some("off")));
+    assert!(cull_debug_for(Some(" Yes ")));
+    assert!(cull_debug_for(Some("1")));
+    let env = std::env::var(CULL_DEBUG_ENV).ok();
+    assert_eq!(cull_debug_from_env(), cull_debug_for(env.as_deref()));
+}
