@@ -165,6 +165,13 @@ fn gpu_parity_occlusion_culling_renders_bit_identical_pixels_across_phases() {
         assert_eq!(read, Some(expected), "frame {step}: {occluder:?}");
         assert!(pixels == unculled, "frame {step}: pixels differ");
     }
+    culled.set_occlusion_culling(false);
+    frame(gpu, (&culled, &mut culled_plan), &mesh, Occluder::InFront);
+    assert_eq!(
+        culled.read_occlusion_counts(&device, &queue),
+        None,
+        "a frame without the test reads no stale counts"
+    );
     assert_eq!(
         reference.read_occlusion_counts(&device, &queue),
         None,

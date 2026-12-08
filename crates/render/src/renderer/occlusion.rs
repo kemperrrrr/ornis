@@ -188,8 +188,10 @@ impl Renderer3D {
     }
 
     /// Test-only readback of the last frame's occlusion counts: the early,
-    /// deferred, late, and culled list lengths; `None` before the first
-    /// armed frame or when the readback fails.
+    /// deferred, late, and culled list lengths; `None` when the last frame
+    /// did not run the two phases (switched off, not armed) or when the
+    /// readback fails, so a frame without the test never reports the
+    /// counts an earlier one left in the args buffers.
     // qual:api — external consumer is the occlusion parity test (separate crate root), invisible to the in-crate call graph.
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
@@ -200,6 +202,7 @@ impl Renderer3D {
     ) -> Option<OcclusionCounts> {
         const WORD: usize = std::mem::size_of::<u32>();
         let state = self.occlusion_state();
+        state.drawn.as_ref()?;
         let (first, second) = state.gpu.as_ref()?.args()?;
         let read = |buffer| {
             let bytes = crate::read_bytes_back(device, queue, buffer, layout::PHASE_ARGS_BYTES)?;
