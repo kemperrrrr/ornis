@@ -18,7 +18,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ornis_app::GameWorld;
 use ornis_app::session::clamp_frame_dt;
 use ornis_core::InputState;
-use ornis_render::{AntiAliasMode, AoMethod, AoSettings, AoWiring, FrameCulling};
+use ornis_render::{AntiAliasMode, AoMethod, AoSettings, AoWiring, DetailCulling, FrameCulling};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -49,6 +49,8 @@ pub const NATIVE_USAGE: &str = "Native rendering options:\n\
   --ao off|ssao|gtao             screen AO (default: off; requires textured deferred)\n\
   --remote-editor                serve the browser editor\n\
   --frames N                     stop after N frames\n\
+  --frame-culling MODE           off|linear|bvh|auto (default: auto)\n\
+  --detail-culling SPEC          off|DIST|DIST,SIZE camera distance/size culling\n\
   --stats                        show frame statistics\n\
   --help, -h                     show these options";
 
@@ -92,7 +94,7 @@ pub type BuildWorld = Box<dyn FnOnce() -> (GameWorld, u32)>;
 
 /// Native run options: window title plus the CLI conventions
 /// (`--remote-editor`, `--frames N`, `--aa MODE`, `--frame-culling MODE`,
-/// `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`); see
+/// `--detail-culling SPEC`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`); see
 /// [`NativeOptions::from_env`].
 pub struct NativeOptions {
     /// Window title.
@@ -117,6 +119,10 @@ pub struct NativeOptions {
     /// `--frame-culling off|linear|bvh|auto`, else
     /// [`ornis_render::FRAME_CULLING_ENV`], else auto (#233).
     pub frame_culling: FrameCulling,
+    /// Distance and screen-size culling of the camera view (#233):
+    /// `--detail-culling off|DIST|DIST,SIZE`, else
+    /// [`ornis_render::DETAIL_CULLING_ENV`], else off.
+    pub detail_culling: DetailCulling,
 }
 
 impl NativeOptions {
@@ -142,6 +148,7 @@ impl NativeOptions {
         let mut remote_editor = false;
         let mut anti_alias = AntiAliasMode::Msaa;
         let mut frame_culling = None;
+        let mut detail_culling = None;
         let mut textured_materials = false;
         let mut textured_forward = false;
         let mut ambient_occlusion = Ok(None);
@@ -163,6 +170,9 @@ impl NativeOptions {
                     anti_alias = next_option_value(&mut args)
                         .and_then(anti_alias_by_name)
                         .unwrap_or(AntiAliasMode::Msaa);
+                }
+                "--detail-culling" => {
+                    detail_culling = next_option_value(&mut args).map(known_detail_culling);
                 }
                 "--frame-culling" => {
                     if let Some(name) = next_option_value(&mut args) {
@@ -187,6 +197,9 @@ impl NativeOptions {
             show_help,
             stats,
             frame_culling: frame_culling.unwrap_or_else(ornis_render::frame_culling_from_env),
+            detail_culling: detail_culling
+                .flatten()
+                .unwrap_or_else(ornis_render::detail_culling_from_env),
         }
     }
 }
@@ -254,6 +267,20 @@ fn known_frame_culling(mode: Option<FrameCulling>, name: &str) -> Option<FrameCu
     mode
 }
 
+/// The thresholds of the `--detail-culling` value `spec`; an unknown
+/// spelling warns on stderr and yields `None` (the environment or off).
+fn known_detail_culling(spec: &str) -> Option<DetailCulling> {
+    let thresholds = DetailCulling::from_spec(spec);
+    if thresholds.is_none() {
+        eprintln!(
+            "[ornis-runner] unknown --detail-culling value `{spec}` (expected off, DIST, or \
+             DIST,SIZE); using {} or off",
+            ornis_render::DETAIL_CULLING_ENV
+        );
+    }
+    thresholds
+}
+
 /// Render settings [`GameApp::initialize`] applies to the renderer.
 #[derive(Debug, Clone, Copy)]
 struct RenderOptions {
@@ -261,6 +288,8 @@ struct RenderOptions {
     anti_alias: AntiAliasMode,
     /// CPU culling mode of the shared instance batch.
     frame_culling: FrameCulling,
+    /// Distance and screen-size culling of the camera view.
+    detail_culling: DetailCulling,
     /// Textured deferred materials are active.
     textured_materials: bool,
     /// Textured forward replaces textured deferred.
@@ -447,6 +476,7 @@ impl GameApp {
         let RenderOptions {
             anti_alias,
             frame_culling,
+            detail_culling,
             textured_materials,
             textured_forward,
             ambient_occlusion,
@@ -556,6 +586,7 @@ impl GameApp {
         let mut renderer3d = ornis_render::Renderer3D::new(&device, &surface_config, sample_count);
         renderer3d.set_anti_alias(anti_alias);
         renderer3d.set_frame_culling(frame_culling);
+        renderer3d.set_detail_culling(detail_culling);
         let frame3d = if textured_materials {
             if textured_forward {
                 renderer3d.ensure_textured_forward(&device, &queue);
@@ -826,6 +857,7 @@ impl ApplicationHandler for GameApp {
             let options_render = RenderOptions {
                 anti_alias: self.options.anti_alias,
                 frame_culling: self.options.frame_culling,
+                detail_culling: self.options.detail_culling,
                 textured_materials: self.options.textured_materials,
                 textured_forward: self.options.textured_forward,
                 ambient_occlusion: self.ambient_occlusion,
@@ -1041,9 +1073,10 @@ impl ApplicationHandler for GameApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        AntiAliasMode, AoMethod, AoSettings, FrameCulling, NATIVE_USAGE, NativeAoError,
-        NativeOptions, anti_alias_by_name, known_frame_culling, textured_deferred_plan,
-        validate_ao_options, validate_textured_options,
+        AntiAliasMode, AoMethod, AoSettings, DetailCulling, FrameCulling, NATIVE_USAGE,
+        NativeAoError, NativeOptions, anti_alias_by_name, known_detail_culling,
+        known_frame_culling, textured_deferred_plan, validate_ao_options,
+        validate_textured_options,
     };
 
     fn options(args: &[&str]) -> NativeOptions {
@@ -1193,5 +1226,17 @@ mod tests {
         assert_eq!(known, Some(FrameCulling::Bvh));
         let typo = known_frame_culling(FrameCulling::from_name("bvhh"), "bvhh");
         assert_eq!(typo, None, "a typo falls back after the warning");
+    }
+
+    #[test]
+    fn native_cli_reads_detail_culling_and_rejects_typos() {
+        let parsed = options(&["--detail-culling", "300,0.004"]).detail_culling;
+        assert_eq!(
+            parsed,
+            DetailCulling::from_spec("300,0.004").unwrap_or_default()
+        );
+        assert!(!parsed.is_off());
+        assert_eq!(known_detail_culling("off"), Some(DetailCulling::OFF));
+        assert_eq!(known_detail_culling("far"), None, "a typo falls back");
     }
 }

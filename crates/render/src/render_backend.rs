@@ -61,7 +61,8 @@ pub struct RenderBackendConfig {
     /// Distance and screen-size culling of the camera view (#233), applied
     /// through [`crate::renderer::Renderer3D::set_detail_culling`];
     /// [`DetailCulling::OFF`] by default, since unlike frustum culling it
-    /// drops instances that would still show.
+    /// drops instances that would still show. Hosts read the setting from
+    /// [`DETAIL_CULLING_ENV`] with [`detail_culling_from_env`].
     pub detail_culling: DetailCulling,
     /// Anisotropic level of the textured-forward material sampler.
     ///
@@ -119,6 +120,29 @@ pub fn frame_culling_for(value: Option<&str>) -> FrameCulling {
 #[must_use]
 pub fn frame_culling_from_env() -> FrameCulling {
     frame_culling_for(std::env::var(FRAME_CULLING_ENV).ok().as_deref())
+}
+
+/// Environment variable selecting the distance and screen-size culling of
+/// the camera view (#233): `off`, `DISTANCE`, or `DISTANCE,SIZE`
+/// ([`DetailCulling::from_spec`]). Unset or unknown keeps
+/// [`DetailCulling::OFF`].
+pub const DETAIL_CULLING_ENV: &str = "ORNIS_DETAIL_CULLING";
+
+/// Detail culling for a given [`DETAIL_CULLING_ENV`] value:
+/// [`DetailCulling::from_spec`], [`DetailCulling::OFF`] when unset or
+/// unknown.
+#[must_use]
+pub fn detail_culling_for(value: Option<&str>) -> DetailCulling {
+    value
+        .and_then(DetailCulling::from_spec)
+        .unwrap_or(DetailCulling::OFF)
+}
+
+/// Detail culling every host applies at renderer construction: the
+/// [`DETAIL_CULLING_ENV`] choice, [`DetailCulling::OFF`] otherwise.
+#[must_use]
+pub fn detail_culling_from_env() -> DetailCulling {
+    detail_culling_for(std::env::var(DETAIL_CULLING_ENV).ok().as_deref())
 }
 
 impl Default for RenderBackendConfig {

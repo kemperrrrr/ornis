@@ -9,9 +9,13 @@
 //!   spheres, in every CPU culling mode, and report them in
 //!   [`FrameCullStats::detail_culled`].
 //!
+//! * The opt-in GPU compaction (`set_indirect_draw`) with the same
+//!   thresholds renders the same pixels.
+//!
 //! `render_scene` runs the hybrid chain, so the gates also pin that the
-//! forward pass draws the g-buffer's camera list: drawing every instance
-//! there brought the dropped spheres back over the empty g-buffer depth.
+//! forward pass draws the g-buffer's camera list (or, on the indirect
+//! path, the compacted indices): drawing every instance there brought the
+//! dropped spheres back over the empty g-buffer depth.
 //!
 //! The lights cast no shadows here: a sphere dropped from the camera keeps
 //! casting its shadow, which the scene without it would not.
@@ -178,4 +182,36 @@ fn gpu_parity_detail_culling_renders_the_scene_without_the_far_and_tiny_spheres(
     );
     assert_eq!(stats, FrameCullStats::default(), "off mode lists nothing");
     assert!(unculled == everything, "off mode draws every instance");
+}
+
+/// Needs the test-util indirect staging hook; the GPU stage builds with it.
+#[cfg(feature = "test-util")]
+#[test]
+fn gpu_parity_detail_compaction_renders_the_scene_without_the_far_and_tiny_spheres() {
+    let Some((_, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let off = (FrameCulling::Off, DetailCulling::OFF);
+    let (near_only, _) = render(&device, &queue, off, Spheres::Near);
+    let mesh = create_sphere(&device, 1.0, 24, 16);
+    let renderer = Renderer3D::new(&device, &frame_spec().surface_config(), SINGLE_SAMPLE_COUNT);
+    renderer.upload_materials(&device, &queue, &[gray_material()]);
+    renderer.set_detail_culling(culling());
+    renderer.set_indirect_draw(true);
+    let instances = scene(Spheres::All);
+    renderer.upload_instances(&device, &queue, &instances);
+    let dirty: Vec<u32> = (0..instances.len() as u32).collect();
+    let indirect = (dirty.as_slice(), mesh.num_indices);
+    let armed = renderer.profile_prepare_indirect(
+        &device,
+        &queue,
+        common::cull_scene::camera_vp(),
+        indirect,
+    );
+    assert!(armed, "the compaction is armed");
+    let pixels = render_batch(&device, &queue, &renderer, (&instances, &mesh, &lights()));
+    assert!(
+        pixels == near_only,
+        "the g-buffer and the forward pass drop the same spheres"
+    );
 }

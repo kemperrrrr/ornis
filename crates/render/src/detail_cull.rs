@@ -57,6 +57,40 @@ impl DetailCulling {
     }
 }
 
+impl DetailCulling {
+    /// The thresholds spelled `spec`, as hosts read them from a CLI flag or
+    /// [`crate::DETAIL_CULLING_ENV`]: `off`, `DISTANCE`, or
+    /// `DISTANCE,SIZE` (`500,0.002`; an empty or `0` part switches its
+    /// test off, so `,0.002` is the screen-size test alone). `None` for any
+    /// other spelling.
+    #[must_use]
+    pub fn from_spec(spec: &str) -> Option<Self> {
+        let spec = spec.trim();
+        match spec.eq_ignore_ascii_case("off") {
+            true => Some(Self::OFF),
+            false => parse_thresholds(spec),
+        }
+    }
+}
+
+/// `DISTANCE[,SIZE]` of [`DetailCulling::from_spec`].
+fn parse_thresholds(spec: &str) -> Option<DetailCulling> {
+    let (distance, size) = spec.split_once(',').unwrap_or((spec, ""));
+    Some(DetailCulling {
+        max_distance: threshold_part(distance)?,
+        min_screen_size: threshold_part(size)?,
+    })
+}
+
+/// One part of a threshold spec: `0` when empty, else the number.
+fn threshold_part(text: &str) -> Option<f32> {
+    let text = text.trim();
+    match text.is_empty() {
+        true => Some(0.0),
+        false => text.parse().ok(),
+    }
+}
+
 /// `value` when it switches a threshold on (finite and positive), else `0`.
 fn threshold(value: f32) -> f32 {
     match value.is_finite() && value > 0.0 {

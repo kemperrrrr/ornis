@@ -30,9 +30,9 @@ use ornis_editor::{
     install_editor, install_plane_camera, pick_gizmo, pick_ray, read_plane_camera, set_selection,
 };
 use ornis_render::{
-    AntiAliasMode, CameraView, FrameCulling, FrameUpload, OrbitCamera, PointerDpr, RenderContext,
-    RenderFrame3D, RenderLights, Renderer3D, Technique, camera_view_projection, frame_culling_for,
-    read_orbit_camera,
+    AntiAliasMode, CameraView, DetailCulling, FrameCulling, FrameUpload, OrbitCamera, PointerDpr,
+    RenderContext, RenderFrame3D, RenderLights, Renderer3D, Technique, camera_view_projection,
+    detail_culling_for, frame_culling_for, read_orbit_camera,
 };
 
 // Public so the `qual:api` marker on the `set_editor_mode` wasm-bindgen
@@ -402,12 +402,29 @@ pub const FRAME_CULLING_QUERY: &str = "frame_culling";
 /// [`frame_culling_for`], the default [`FrameCulling::Auto`] (#233) when
 /// absent or unknown; `?frame_culling=off` turns culling off.
 pub fn frame_culling_from_query(search: &str) -> FrameCulling {
-    let value = search
+    frame_culling_for(query_value(search, FRAME_CULLING_QUERY))
+}
+
+/// Page query key selecting the distance and screen-size culling of the
+/// camera view (#233), the counterpart of the native
+/// `ORNIS_DETAIL_CULLING` variable: `off`, `DIST`, or `DIST,SIZE`.
+pub const DETAIL_CULLING_QUERY: &str = "detail_culling";
+
+/// Detail culling selected by a page query string such as
+/// `?detail_culling=300,0.004`: the last [`DETAIL_CULLING_QUERY`] value
+/// through [`detail_culling_for`], [`DetailCulling::OFF`] when absent or
+/// unknown.
+pub fn detail_culling_from_query(search: &str) -> DetailCulling {
+    detail_culling_for(query_value(search, DETAIL_CULLING_QUERY))
+}
+
+/// The last value of `key` in the page query string `search`.
+fn query_value<'a>(search: &'a str, key: &str) -> Option<&'a str> {
+    search
         .trim_start_matches('?')
         .split('&')
-        .filter_map(|pair| pair.strip_prefix(FRAME_CULLING_QUERY)?.strip_prefix('='))
-        .next_back();
-    frame_culling_for(value)
+        .filter_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+        .next_back()
 }
 
 /// `/api/events` socket for outbound gameplay input and editor commands.
@@ -1891,8 +1908,9 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     renderer.set_anti_alias(AntiAliasMode::Fxaa); // WASM has no hardware MSAA.
     let location = web_sys::window().map(|window| window.location());
     let search = location.and_then(|location| location.search().ok());
-    let culling = frame_culling_from_query(&search.unwrap_or_default());
-    renderer.set_frame_culling(culling);
+    let search = search.unwrap_or_default();
+    renderer.set_frame_culling(frame_culling_from_query(&search));
+    renderer.set_detail_culling(detail_culling_from_query(&search));
     let frame3d = RenderFrame3D::new_with_aa_outline(
         ctx.config.format,
         (ctx.config.width, ctx.config.height),
@@ -2694,6 +2712,19 @@ mod integration_tests {
         assert!(!accept_live_scene_version(5, Some(7), 7));
         assert!(accept_live_scene_version(5, Some(7), 8));
         assert!(accept_live_scene_version(0, None, 1));
+    }
+
+    #[test]
+    fn detail_culling_query_reads_a_spec_and_defaults_off() {
+        assert_eq!(detail_culling_from_query(""), DetailCulling::OFF);
+        assert_eq!(
+            detail_culling_from_query("?detail_culling=far"),
+            DetailCulling::OFF
+        );
+        let both = detail_culling_from_query("?scene=a&detail_culling=300,0.004");
+        assert_eq!((both.max_distance, both.min_screen_size), (300.0, 0.004));
+        let last = detail_culling_from_query("?detail_culling=300&detail_culling=off");
+        assert_eq!(last, DetailCulling::OFF);
     }
 
     #[test]
