@@ -245,9 +245,15 @@ pub struct ExtractionStats {
     /// `MeshDesc::Custom` entities skipped for an empty soup or a soup
     /// failing validation (no panic, no sphere stub).
     pub skipped_bad_custom: u32,
-    /// Textured views that were stale or failed to bake. Those entities
-    /// still draw from the source mesh, without the split tangent frame.
+    /// Textured views that were stale, mismatched, or failed to bake.
+    ///
+    /// The sum of [`Self::fallback_reasons`]. Those entities still draw
+    /// from the source mesh, without the split tangent frame.
     pub textured_fallbacks: u32,
+    /// Why each textured view fell back to the source mesh.
+    pub fallback_reasons: TexturedFallbackCounts,
+    /// Last bake failure seen while counting [`Self::fallback_reasons`].
+    pub bake_error: Option<ornis_assets::mesh_views::TangentBakeError>,
     /// `SkinnedMesh` entities skipped for inconsistent skin-lane arrays
     /// (length defects, empty binds, bad indices — see
     /// [`extract_render_data_with_stats`]). Missing skeleton/pose freshness
@@ -384,8 +390,47 @@ fn extract_with_changes(
     (upload, changes, stats)
 }
 
-fn note_textured_fallback(stats: &mut ExtractionStats) {
-    stats.textured_fallbacks = stats.textured_fallbacks.saturating_add(1);
+/// Why a textured view was not used and the source mesh was drawn instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexturedFallbackReason {
+    /// The generated view no longer matches the source mesh.
+    StaleView,
+    /// Morph targets could not be remapped onto the split view.
+    MorphMismatch,
+    /// Tangent generation failed. The payload is the bake error.
+    BakeFailed(ornis_assets::mesh_views::TangentBakeError),
+}
+
+/// Fallback counts split by [`TexturedFallbackReason`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexturedFallbackCounts {
+    /// Views rejected because the source mesh changed.
+    pub stale_view: u32,
+    /// Views whose morph targets did not remap.
+    pub morph_mismatch: u32,
+    /// Views whose tangent bake failed.
+    pub bake_failed: u32,
+}
+
+impl TexturedFallbackCounts {
+    /// Sum of the three reasons.
+    pub const fn total(self) -> u32 {
+        self.stale_view
+            .saturating_add(self.morph_mismatch)
+            .saturating_add(self.bake_failed)
+    }
+}
+
+fn note_textured_fallback(stats: &mut ExtractionStats, reason: TexturedFallbackReason) {
+    match reason {
+        TexturedFallbackReason::StaleView => stats.fallback_reasons.stale_view += 1,
+        TexturedFallbackReason::MorphMismatch => stats.fallback_reasons.morph_mismatch += 1,
+        TexturedFallbackReason::BakeFailed(error) => {
+            stats.fallback_reasons.bake_failed += 1;
+            stats.bake_error = Some(error);
+        }
+    }
+    stats.textured_fallbacks += 1;
 }
 
 /// Drains one pose lane's log into `merged`, keeping the entity handles
@@ -615,14 +660,23 @@ fn extract_with_stats(store: &SmartStore, textured: bool) -> (FrameUpload, Extra
                                                 mesh_views: None,
                                             });
                                     }
-                                    None => note_textured_fallback(&mut stats),
+                                    None => note_textured_fallback(
+                                        &mut stats,
+                                        TexturedFallbackReason::MorphMismatch,
+                                    ),
                                 }
                             }
-                            None => note_textured_fallback(&mut stats),
+                            None => note_textured_fallback(
+                                &mut stats,
+                                TexturedFallbackReason::StaleView,
+                            ),
                         }
                     }
-                    ornis_assets::mesh_views::TexturedView::Failed(_) => {
-                        note_textured_fallback(&mut stats);
+                    ornis_assets::mesh_views::TexturedView::Failed(error) => {
+                        note_textured_fallback(
+                            &mut stats,
+                            TexturedFallbackReason::BakeFailed(*error),
+                        );
                     }
                 }
             }
@@ -1350,6 +1404,8 @@ mod tests {
                 skipped_incomplete: 2,
                 skipped_bad_custom: 0,
                 textured_fallbacks: 0,
+                fallback_reasons: TexturedFallbackCounts::default(),
+                bake_error: None,
                 skipped_bad_skin: 0,
                 skipped_unknown_mesh: 0,
                 materials_deduped: 0,

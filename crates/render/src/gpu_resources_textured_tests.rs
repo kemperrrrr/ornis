@@ -694,6 +694,174 @@ fn gpu_skinned_forward_is_omitted_and_counted() {
 }
 
 #[test]
+fn textured_counts_log_only_when_a_counter_rises() {
+    let mut state = TexturedMaterials::default();
+    let busy = TexturedDegradeCounts {
+        drawn_without_maps: 2,
+        ..TexturedDegradeCounts::default()
+    };
+    assert!(note_textured_counts(&mut state, TexturedDegradeCounts::default()).is_none());
+    assert!(note_textured_counts(&mut state, busy).is_some());
+    assert!(note_textured_counts(&mut state, busy).is_none());
+    let quieter = TexturedDegradeCounts {
+        drawn_without_maps: 1,
+        ..TexturedDegradeCounts::default()
+    };
+    assert!(note_textured_counts(&mut state, quieter).is_none());
+    assert!(note_textured_counts(&mut state, TexturedDegradeCounts::default()).is_none());
+    assert!(note_textured_counts(&mut state, busy).is_some());
+    let host = GpuTexturedMaterials(std::sync::Mutex::new(state));
+    assert_eq!(host.degrade_counts(), busy);
+}
+
+#[test]
+fn different_materials_get_different_plain_slots() {
+    let mut store = SmartStore::new();
+    for (x, pixel) in [(-1.0, [255, 0, 0, 255]), (1.0, [0, 255, 0, 255])] {
+        let entity = store.create_entity();
+        store.insert(
+            entity,
+            TransformDesc::from_translation(Vec3::new(x, 0.0, 0.0)),
+        );
+        store.insert(
+            entity,
+            MeshDesc::Sphere {
+                radius: PositiveF32::expect_valid(0.3),
+                segments: 8,
+                rings: 6,
+            },
+        );
+        store.insert(
+            entity,
+            MaterialDesc::Dielectric {
+                base_color: [1.0; 3],
+                roughness: Clamped01::new(0.5),
+                emission: [0.0; 3],
+                metallic: ornis_core::Metallic::new(0.0),
+            },
+        );
+        store.insert(entity, image(pixel));
+    }
+    let mut upload = crate::extraction::extract_render_data(&store);
+    let before = upload.materials.len();
+    let report = degrade_unsupported_textured(&store, &mut upload, false);
+    assert_eq!(report.drawn_without_maps, 2);
+    assert_eq!(upload.materials.len(), before + 2);
+    assert_ne!(
+        upload.instances[0].material_index,
+        upload.instances[1].material_index
+    );
+}
+
+#[test]
+fn a_sphere_and_a_morph_mesh_share_one_plain_slot() {
+    let mut store = SmartStore::new();
+    let sphere = store.create_entity();
+    store.insert(
+        sphere,
+        TransformDesc::from_translation(Vec3::new(-1.0, 0.0, 0.0)),
+    );
+    store.insert(
+        sphere,
+        MeshDesc::Sphere {
+            radius: PositiveF32::expect_valid(0.3),
+            segments: 8,
+            rings: 6,
+        },
+    );
+    store.insert(
+        sphere,
+        MaterialDesc::Dielectric {
+            base_color: [1.0; 3],
+            roughness: Clamped01::new(0.5),
+            emission: [0.0; 3],
+            metallic: ornis_core::Metallic::new(0.0),
+        },
+    );
+    store.insert(sphere, image([255, 0, 0, 255]));
+    let morph = add_mesh(&mut store, 1.0, true);
+    store.insert_cold(
+        morph,
+        ornis_animation::MorphTargets::new(vec![ornis_animation::MorphTarget::positions(vec![
+            [0.0; 3];
+            4
+        ])]),
+    );
+    let mut upload = crate::extraction::extract_render_data(&store);
+    let before = upload.materials.len();
+    let report = degrade_unsupported_textured(&store, &mut upload, false);
+    assert_eq!(report.drawn_without_maps, 2);
+    assert_eq!(upload.materials.len(), before + 1);
+    let mesh = upload
+        .custom_meshes
+        .iter()
+        .find(|entry| entry.entity == morph)
+        .expect("morph mesh stays");
+    assert_eq!(
+        upload.instances[0].material_index,
+        mesh.instance.material_index
+    );
+}
+
+#[test]
+fn gpu_skinned_deferred_draws_without_maps() {
+    let mut store = SmartStore::new();
+    let entity = add_mesh(&mut store, 0.0, true);
+    let skeleton = store.create_entity();
+    store.insert(
+        entity,
+        SkinnedMesh::new(
+            skeleton,
+            vec![[0; 4]; 4],
+            vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            vec![[0.0; 3]; 4],
+            vec![[0.0, 0.0, 1.0]; 4],
+            vec![[0.0; 2]; 4],
+            vec![0, 1, 2, 0, 2, 3],
+        ),
+    );
+    let mut upload = crate::extraction::extract_render_data(&store);
+    upload.custom_meshes[0].skinning = ornis_animation::SkinningMode::Gpu;
+    let report = degrade_unsupported_textured(&store, &mut upload, false);
+    assert_eq!(report.omitted_gpu_skinned, 0);
+    assert_eq!(report.drawn_without_maps, 1);
+    assert_eq!(upload.custom_meshes.len(), 1);
+    assert!(
+        upload.material_images[upload.custom_meshes[0].instance.material_index.index()].is_none()
+    );
+}
+
+#[test]
+fn omitting_one_gpu_skinned_mesh_keeps_the_other() {
+    let mut store = SmartStore::new();
+    let kept = add_mesh(&mut store, -1.0, false);
+    let omitted = add_mesh(&mut store, 1.0, true);
+    let skeleton = store.create_entity();
+    store.insert(
+        omitted,
+        SkinnedMesh::new(
+            skeleton,
+            vec![[0; 4]; 4],
+            vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            vec![[0.0; 3]; 4],
+            vec![[0.0, 0.0, 1.0]; 4],
+            vec![[0.0; 2]; 4],
+            vec![0, 1, 2, 0, 2, 3],
+        ),
+    );
+    let mut upload = crate::extraction::extract_render_data(&store);
+    for entry in &mut upload.custom_meshes {
+        if entry.entity == omitted {
+            entry.skinning = ornis_animation::SkinningMode::Gpu;
+        }
+    }
+    let report = degrade_unsupported_textured(&store, &mut upload, true);
+    assert_eq!(report.omitted_gpu_skinned, 1);
+    assert_eq!(upload.custom_meshes.len(), 1);
+    assert_eq!(upload.custom_meshes[0].entity, kept);
+}
+
+#[test]
 fn a_repeated_present_error_keeps_one_message() {
     let mut state = TexturedMaterials::default();
     assert!(note_present_error(&mut state, "pipeline missing"));
