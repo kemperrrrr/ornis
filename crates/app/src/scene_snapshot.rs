@@ -147,6 +147,7 @@ impl ApiScene {
                 material: components.material,
                 mesh_attributes: components.mesh_attributes,
                 material_images: components.material_images,
+                ..EntityDesc::default()
             });
             meta.push(SnapshotEntityMeta {
                 id,
@@ -164,6 +165,7 @@ impl ApiScene {
                 lights: self.lights,
                 camera: self.camera,
                 ambient: self.ambient,
+                ..Scene::default()
             },
             meta,
         }

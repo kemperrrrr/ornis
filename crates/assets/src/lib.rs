@@ -59,7 +59,8 @@ pub use importer::{ImportedAsset, Importer, ImporterRegistry, RonSceneImporter, 
 #[cfg(feature = "gltf")]
 pub use ornis_gltf::{Model, ModelNode, ModelPrimitive, NodeIdx};
 pub use scene::{
-    CameraDesc, CameraProjection, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene,
-    TransformDesc, TriIndex, Triangle,
+    BodyDesc, CameraDesc, CameraProjection, EntityDesc, InstanceDesc, LightDesc, MaterialDesc,
+    MeshDesc, ResourceDesc, SCENE_FORMAT_LEGACY, SCENE_FORMAT_V1, Scene, SceneError, TransformDesc,
+    TriIndex, Triangle, scene_id_from_name,
 };
 pub use server::{AssetEvent, AssetId, AssetKind, AssetServer, SceneLoadError, parse_scene_ron};

@@ -1041,6 +1041,7 @@ mod tests {
             },
             mesh_attributes: None,
             material_images: None,
+            ..EntityDesc::default()
         };
         Scene {
             name: "runtime-test".into(),
@@ -1056,6 +1057,7 @@ mod tests {
                 projection: CameraProjection::Perspective,
             },
             ambient: [0.1, 0.1, 0.1],
+            ..Scene::default()
         }
     }
 
@@ -1078,6 +1080,7 @@ mod tests {
                 },
                 mesh_attributes: None,
                 material_images: None,
+                ..EntityDesc::default()
             }],
             lights: Vec::new(),
             camera: CameraDesc {
@@ -1090,6 +1093,7 @@ mod tests {
                 projection: CameraProjection::Perspective,
             },
             ambient: [0.1, 0.1, 0.1],
+            ..Scene::default()
         }
     }
 
@@ -1491,6 +1495,7 @@ mod tests {
                     },
                     mesh_attributes: None,
                     material_images: None,
+                    ..EntityDesc::default()
                 },
                 EntityDesc {
                     name: "metal".into(),
@@ -1512,6 +1517,7 @@ mod tests {
                     },
                     mesh_attributes: None,
                     material_images: None,
+                    ..EntityDesc::default()
                 },
                 EntityDesc {
                     name: "coat".into(),
@@ -1534,6 +1540,7 @@ mod tests {
                     },
                     mesh_attributes: None,
                     material_images: None,
+                    ..EntityDesc::default()
                 },
             ],
             lights: Vec::new(),
@@ -1547,6 +1554,7 @@ mod tests {
                 projection: CameraProjection::Perspective,
             },
             ambient: [0.1, 0.1, 0.1],
+            ..Scene::default()
         };
         let mut world = GameWorld::from_scene(&varied);
         world.frame(0.0);
@@ -1597,6 +1605,7 @@ mod tests {
                     },
                     mesh_attributes: None,
                     material_images: None,
+                    ..EntityDesc::default()
                 },
                 EntityDesc {
                     name: "coarse".into(),
@@ -1614,6 +1623,7 @@ mod tests {
                     },
                     mesh_attributes: None,
                     material_images: None,
+                    ..EntityDesc::default()
                 },
             ],
             lights: Vec::new(),
@@ -1627,6 +1637,7 @@ mod tests {
                 projection: CameraProjection::Perspective,
             },
             ambient: [0.1, 0.1, 0.1],
+            ..Scene::default()
         };
         let mut world = GameWorld::from_scene(&complete);
         // Incomplete entity: mesh + material without a transform lane

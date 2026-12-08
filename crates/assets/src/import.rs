@@ -64,6 +64,8 @@ pub fn scene_from_model(model: &Model) -> Scene {
         lights: Vec::new(),
         camera: default_camera(),
         ambient: DEFAULT_AMBIENT_RGB,
+        format: crate::scene::SCENE_FORMAT_LEGACY,
+        resources: Vec::new(),
     }
 }
 
@@ -106,6 +108,7 @@ fn entity_from_primitive(model: &Model, index: usize, primitive: &ModelPrimitive
             let images = crate::material_images::MaterialImages::from(&primitive.material);
             (images != Default::default()).then_some(images)
         },
+        ..EntityDesc::default()
     }
 }
 
