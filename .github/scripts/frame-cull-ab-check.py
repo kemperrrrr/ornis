@@ -10,9 +10,11 @@ on ratios between the modes of the same run, which interleave on one
 renderer (absolute times of a shared runner are reference only):
 
 - `auto` CPU p50 at most RATIO_AUTO x `linear` CPU p50 (Auto is the linear
-  scan; a mode flip to the BVH or a slower Auto path fails this);
-- `linear` frame p50 (cpu + gbuffer + shadows wall clock) at most
-  RATIO_FRAME x `off`: culling must pay for itself on the frame;
+  scan spread over the rayon pool; a mode flip to the BVH or a parallel
+  scan slower than the single-thread one fails this);
+- `linear` and `auto` frame p50 (cpu + gbuffer + shadows wall clock) at
+  most RATIO_FRAME x `off`: culling, on by default as `auto` (#233), must
+  pay for itself on the frame;
 - `off` upload p50 at most RATIO_UPLOAD[scene] x `off_full` upload p50:
   the dirty-run instance upload against the whole-frame write it
   replaced. Strict where the runs are sparse (`vertex` static: nothing to
@@ -22,8 +24,9 @@ renderer (absolute times of a shared runner are reference only):
   of the written bytes happens at submit (inside `gbuffer` wall), so the
   frame must not lose what the upload column wins.
 
-`write cost` lines (`tests/write_buffer_cost.rs`) are copied into the
-summary as they are.
+`write cost` lines (`tests/write_buffer_cost.rs`) and the `armed` lines of
+the `indirect` arm are copied into the summary as they are; `indirect`
+itself is reported, not gated.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -45,7 +48,7 @@ LINE = re.compile(
     r"samples (\d+) views (\d+) listed (\d+) culled (\d+)"
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
-WRITE_COST = re.compile(r"(write cost .*)")
+WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ armed: .*)")
 
 # Timing columns of a parsed row (p50 at the index, p99 right after it).
 CPU, UPLOAD, GBUFFER, SHADOWS, GBUFFER_GPU, SHADOWS_GPU = 0, 2, 4, 6, 8, 10
@@ -134,11 +137,12 @@ def main():
                 f"{linear[0][CPU]:.3f} ms"
             )
         gate_upload(scene, get, failures)
-        if frame_p50(linear) > RATIO_FRAME * frame_p50(off):
-            failures.append(
-                f"{scene}: linear frame p50 {frame_p50(linear):.3f} ms > {RATIO_FRAME} x off "
-                f"{frame_p50(off):.3f} ms"
-            )
+        for name, row in (("linear", linear), ("auto", auto)):
+            if frame_p50(row) > RATIO_FRAME * frame_p50(off):
+                failures.append(
+                    f"{scene}: {name} frame p50 {frame_p50(row):.3f} ms > {RATIO_FRAME} x off "
+                    f"{frame_p50(off):.3f} ms"
+                )
     summary = "; ".join(
         f"{scene} {mode}: cpu {fmt(t[CPU])} upload {fmt(t[UPLOAD])} "
         f"gbuffer {fmt(t[GBUFFER])} shadows {fmt(t[SHADOWS])} "
@@ -149,7 +153,7 @@ def main():
     if notes:
         print(f"::notice title={title} timestamps::{'; '.join(notes)}")
     if costs:
-        print(f"::notice title={title} write cost::{'; '.join(costs)}")
+        print(f"::notice title={title} notes::{'; '.join(costs)}")
     for failure in failures:
         print(f"::error title={title} gate::{failure}")
     if not rows:

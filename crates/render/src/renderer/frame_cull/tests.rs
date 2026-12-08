@@ -57,10 +57,10 @@ fn brute_force(records: &[PerObjectGpu], view_proj: &Mat4, limit: usize) -> Vec<
         .collect()
 }
 
-/// The list of `view_proj` below `limit`.
+/// The list of the shadow view `view_proj` below `limit`.
 fn listed(cull: &mut FrameCull, view_proj: &Mat4, limit: u32) -> Vec<u32> {
     let mut out = Vec::new();
-    cull.list_view(view_proj, limit, &mut out);
+    cull.list_view((view_proj, false), limit, &mut out);
     out
 }
 
@@ -343,3 +343,46 @@ fn only_cube_faces_flip_the_shadow_winding() {
 }
 
 mod repair;
+
+#[test]
+fn detail_lists_drop_exactly_the_slots_the_detail_test_rejects_in_every_mode() {
+    let records = grid(9);
+    let limit = records.len() as u32;
+    let view = view_proj(Vec3::new(0.0, 0.0, 30.0), Vec3::ZERO);
+    let thresholds = DetailCulling {
+        max_distance: 36.0,
+        min_screen_size: 0.04,
+    };
+    let detail = DetailView::of(thresholds, &view).expect("a perspective camera");
+    let frustum = brute_force(&records, &view, records.len());
+    let expected: Vec<u32> = frustum
+        .iter()
+        .copied()
+        .filter(|&slot| {
+            let (center, radius) = record_sphere(&records[slot as usize]);
+            detail.keeps(center, radius)
+        })
+        .collect();
+    let dropped = frustum.len() - expected.len();
+    assert!(
+        dropped > 0 && !expected.is_empty(),
+        "{dropped} of {}",
+        frustum.len()
+    );
+    for mode in [FrameCulling::Linear, FrameCulling::Bvh, FrameCulling::Auto] {
+        let mut cull = culler(mode, &records);
+        cull.detail = thresholds;
+        let mut out = Vec::new();
+        cull.list_view((&view, true), limit, &mut out);
+        assert_eq!(out, expected, "{mode:?}");
+        assert_eq!(cull.stats().detail_culled, dropped, "{mode:?}");
+        assert_eq!(
+            listed(&mut cull, &view, limit),
+            frustum,
+            "{mode:?}: shadow views"
+        );
+        assert_eq!(cull.stats().detail_culled, dropped, "{mode:?}");
+        cull.set_mode(FrameCulling::Linear);
+        assert_eq!(cull.detail, thresholds, "{mode:?}: a mode switch keeps it");
+    }
+}

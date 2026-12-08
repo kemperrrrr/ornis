@@ -10,6 +10,7 @@ use glam::Mat4;
 use super::lists::{ListedBatch, pack_lists};
 use super::shadow::{ListedShadowPipelines, ShadowCasterLists, ShadowViewSet};
 use super::{CullDisengaged, FrameCull, FrameCullStats, FrameCulling, ordered_vps};
+use crate::detail_cull::DetailCulling;
 use crate::mesh::Mesh;
 use crate::renderer::{PerObjectGpu, Renderer3D, read_lock};
 
@@ -62,6 +63,30 @@ impl Renderer3D {
     /// [`FrameCulling::Off`] with one stderr line.
     pub fn set_frame_culling(&self, mode: FrameCulling) {
         self.frame_cull_state().set_mode(mode);
+    }
+
+    /// Distance and screen-size culling of the camera view (#233), on top
+    /// of the frustum test: an instance whose bounding sphere lies beyond
+    /// [`DetailCulling::max_distance`] or projects smaller than
+    /// [`DetailCulling::min_screen_size`] leaves the g-buffer draw and the
+    /// forward pass of the same frame, which draws the g-buffer's camera
+    /// list. The shadow views keep every caster.
+    /// [`DetailCulling::OFF`] (the default) changes no pixel. The CPU list
+    /// needs an active [`FrameCulling`] mode: [`FrameCulling::Off`] draws
+    /// every instance. The opt-in GPU compaction
+    /// ([`Self::set_indirect_draw`]) applies the same test to the g-buffer
+    /// draw only: its forward pass still draws every instance, and so does
+    /// the textured forward pass, which never lists.
+    pub fn set_detail_culling(&self, detail: DetailCulling) {
+        let mut cull = self.frame_cull_state();
+        cull.detail = detail;
+        cull.lists.forget_camera();
+    }
+
+    /// Distance and screen-size culling of the camera view (see
+    /// [`Self::set_detail_culling`]).
+    pub fn detail_culling(&self) -> DetailCulling {
+        self.frame_cull_state().detail
     }
 
     /// Selected CPU culling mode (see [`Self::set_frame_culling`]).
@@ -173,10 +198,25 @@ impl Renderer3D {
         let layout = &self.gbuffer_indices_bind_group_layout;
         let views = [Some(view_proj)];
         let list = Self::cull_engages(cull, device, (mesh, instance_count), true)
-            .then(|| pack_lists(cull, device, layout, (&views, instance_count)))
+            .then(|| pack_lists(cull, device, layout, (&views, instance_count, true)))
             .flatten()
             .and_then(|mut lists| lists.pop());
-        list.inspect(|_| cull.note_camera(view_proj))
+        list.inspect(|listed| {
+            cull.note_camera(view_proj);
+            cull.lists.keep_camera(view_proj, instance_count, listed);
+        })
+    }
+
+    /// The camera list the g-buffer drew this frame's `instance_count`
+    /// shared slots with, for the forward pass (#233): `Some` only while
+    /// the camera matrix, the instance count, the mode, and the thresholds
+    /// are the ones it was listed for and no upload rewound the lists, so
+    /// both passes drop the same instances.
+    pub(crate) fn kept_camera_list(&self, instance_count: u32) -> Option<ListedBatch> {
+        let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
+        self.frame_cull_state()
+            .lists
+            .camera(&view_proj, instance_count)
     }
 
     /// Caster lists for one depth pre-pass over `views`; `None` draws
@@ -236,7 +276,7 @@ impl Renderer3D {
         let (vps, [layers_end, cascades_end, faces_end]) =
             ordered_vps(&cull.shadow.vps, views, atlas);
         let layout = &self.gbuffer_indices_bind_group_layout;
-        let mut layers = pack_lists(cull, device, layout, (&vps, limit))?;
+        let mut layers = pack_lists(cull, device, layout, (&vps, limit, false))?;
         let pipelines = cull
             .shadow
             .pipelines

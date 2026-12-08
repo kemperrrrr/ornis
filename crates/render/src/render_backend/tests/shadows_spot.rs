@@ -54,8 +54,9 @@ fn spot_shadow_falls_on_occluder_side() {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: crate::FrameCulling::Off,
             material_anisotropy: crate::AnisotropyLevel::DEFAULT,
+            // The default frame culling (#233 review F6).
+            ..Default::default()
         },
     );
     let mesh = crate::mesh::create_sphere(&device, 1.0, 24, 16);

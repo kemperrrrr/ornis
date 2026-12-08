@@ -4,6 +4,7 @@
 //! callers (and tests) can drive a full frame — camera, lights, uploads, one
 //! draw — without touching [`crate::renderer::Renderer3D`] directly. The
 //! factory [`create_render_backend`] returns the production implementation.
+use crate::detail_cull::DetailCulling;
 use crate::flags::AnisotropyLevel;
 use crate::mesh::Mesh;
 use crate::renderer::{FrameCulling, InstanceData};
@@ -52,10 +53,16 @@ pub struct RenderBackendConfig {
     pub clustered_lights: bool,
     /// CPU culling of the shared instance batch (#337), applied through
     /// [`crate::renderer::Renderer3D::set_frame_culling`];
-    /// [`FrameCulling::Off`] (default) keeps the historical frame. Hosts
+    /// [`FrameCulling::Auto`] by default (#233), [`FrameCulling::Off`]
+    /// restores the unculled frame for debugging and benchmarks. Hosts
     /// read the setting from [`FRAME_CULLING_ENV`] with
     /// [`frame_culling_from_env`].
     pub frame_culling: FrameCulling,
+    /// Distance and screen-size culling of the camera view (#233), applied
+    /// through [`crate::renderer::Renderer3D::set_detail_culling`];
+    /// [`DetailCulling::OFF`] by default, since unlike frustum culling it
+    /// drops instances that would still show.
+    pub detail_culling: DetailCulling,
     /// Anisotropic level of the textured-forward material sampler.
     ///
     /// [`AnisotropyLevel::DEFAULT`] (16) is the project default. The value
@@ -92,11 +99,13 @@ pub fn surface_present_mode() -> wgpu::PresentMode {
 
 /// Environment variable selecting the CPU frame culling of the shared
 /// instance batch (#337): `off`, `linear`, `bvh`, or `auto`
-/// (case-insensitive). Anything else keeps [`FrameCulling::Off`].
+/// (case-insensitive). Anything else keeps the default,
+/// [`FrameCulling::Auto`] (#233); `off` is the debug and benchmark switch.
 pub const FRAME_CULLING_ENV: &str = "ORNIS_FRAME_CULLING";
 
 /// Frame culling for a given [`FRAME_CULLING_ENV`] value:
-/// [`FrameCulling::from_name`], [`FrameCulling::Off`] when unset or unknown.
+/// [`FrameCulling::from_name`], the default [`FrameCulling::Auto`] when
+/// unset or unknown.
 #[must_use]
 pub fn frame_culling_for(value: Option<&str>) -> FrameCulling {
     value
@@ -105,7 +114,8 @@ pub fn frame_culling_for(value: Option<&str>) -> FrameCulling {
 }
 
 /// Frame culling every host applies at renderer construction: the
-/// [`FRAME_CULLING_ENV`] opt-in, [`FrameCulling::Off`] otherwise.
+/// [`FRAME_CULLING_ENV`] choice, the default [`FrameCulling::Auto`]
+/// otherwise.
 #[must_use]
 pub fn frame_culling_from_env() -> FrameCulling {
     frame_culling_for(std::env::var(FRAME_CULLING_ENV).ok().as_deref())
@@ -131,7 +141,8 @@ impl Default for RenderBackendConfig {
             max_materials: 64,
             indirect_draw: false,
             clustered_lights: false,
-            frame_culling: FrameCulling::Off,
+            frame_culling: FrameCulling::default(),
+            detail_culling: DetailCulling::OFF,
             material_anisotropy: AnisotropyLevel::DEFAULT,
         }
     }
@@ -241,6 +252,7 @@ pub fn create_render_backend(
     renderer.set_indirect_draw(config.indirect_draw);
     renderer.set_clustered_lights(config.clustered_lights);
     renderer.set_frame_culling(config.frame_culling);
+    renderer.set_detail_culling(config.detail_culling);
     renderer.set_material_anisotropy(device, config.material_anisotropy);
     Box::new(renderer)
 }

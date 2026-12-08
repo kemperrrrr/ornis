@@ -608,9 +608,17 @@ fn report_frame_cull(renderer: &Renderer3D) {
     report_cull_rebuild(renderer);
 }
 
-/// One stderr line for a new disengage reason (nothing for `None`).
+/// One stderr line for a new disengage reason (nothing for `None`, nor
+/// for [`CullDisengaged::IndirectPath`]: with culling on by default it is
+/// no warning). `IndirectPath` is noted only for a `BatchDraw::Indirect`
+/// g-buffer draw, which `select_shared_batch` returns only while
+/// `indirect_batch_ready()` holds; that draw consumes the culler's
+/// compacted list, so it is culled on the GPU. A batch that is not armed
+/// draws `BatchDraw::Direct` and takes the CPU camera list like any other
+/// frame (#233 review F7).
 fn report_cull_disengaged(reason: Option<CullDisengaged>) {
-    if let Some(reason) = reason {
+    let unculled = reason.filter(|&reason| reason != CullDisengaged::IndirectPath);
+    if let Some(reason) = unculled {
         eprintln!("[ornis-render] frame culling: shared batch drawn unculled ({reason:?})");
     }
 }
