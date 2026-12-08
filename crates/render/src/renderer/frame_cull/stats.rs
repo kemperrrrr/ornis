@@ -40,6 +40,9 @@ pub struct FrameCullStats {
     pub listed: usize,
     /// Slots dropped across those views.
     pub culled: usize,
+    /// Slots of the camera list the distance and screen-size test dropped
+    /// after the frustum scan (#233), included in [`Self::culled`].
+    pub detail_culled: usize,
     /// BVH sync of the upload; `None` while the BVH sits idle.
     pub sync: Option<CullSyncStats>,
     /// Query volumes the upload's step of the periodic audit compared

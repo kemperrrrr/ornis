@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=430) reason: "the 4x resolve and its textured twin share the Karis tail and the multisampled binding types"
 //! The 4x deferred-lighting resolve.
 //!
 //! The g-buffer keeps depth, the material index and the octahedral normal per
@@ -28,6 +29,7 @@ use layout::GROUP;
 use layout::LIGHTING_SAMPLER_BINDING;
 use ornis_gpu_openpbr::layers::normalize3;
 use ornis_gpu_openpbr::math::add3;
+use ornis_gpu_openpbr::math::mul3;
 use ornis_gpu_openpbr::math::octahedral_decode;
 use ornis_gpu_openpbr::math::scale3;
 use ornis_gpu_openpbr::math::sub3;
@@ -313,6 +315,178 @@ pub fn fs_main_lighting_msaa(
     // and the translator lowers blocks in file order.
     let disagree = min_f32(disagree_acc, 1.0);
     let calm = if disagree == 0.0 { 1.0 } else { 0.0 };
+    let edge = 1.0 - max_f32(all_clear, all_hit * calm);
+    let divisor = max_f32(weight, EPS);
+    let color = mix3(single, scale3(acc, 1.0 / divisor), edge);
+    let out_alpha = mix_f32(single_alpha, alpha_acc / divisor, edge);
+    fragment_store(color.x, color.y, color.z, out_alpha);
+}
+
+/// Textured lighting at 4×.
+///
+/// Depth, the material index and the normal stay per sample, as in the
+/// untextured 4× lighting entry. Base colour, roughness, metalness, emissive
+/// factors and material AO are the hardware-resolved layers: an interior
+/// pixel is uniform, and an edge keeps sample 0's shading with the resolved
+/// colour. Material AO and screen-space AO multiply and affect only ambient
+/// and IBL. Emission is multiplied before that factor.
+#[gpu_entry(fragment)]
+#[allow(clippy::too_many_arguments)]
+// qual:allow(srp, max_parameters=24) reason: "one parameter per textured deferred binding"
+// qual:allow(complexity, max_function_lines=146) reason: "the 4x resolve plus the resolved material maps; splitting the loop would move its accumulators into a struct"
+// qual:api — GPU export declared by `#[gpu_entry]`.
+pub fn fs_main_lighting_textured_msaa(
+    #[gpu(uniform, group = 0, binding = 0)] camera: Uniform<Camera>,
+    #[gpu(uniform, group = 0, binding = 1)] lighting: Uniform<Lighting>,
+    #[gpu(storage_buffer, group = 0, binding = 2, read_only)] materials: Storage<u32>,
+    #[gpu(texture_2d, group = 0, binding = 3)] albedo_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 4)] normal_tex: Texture2d,
+    #[gpu(texture_2d_u32, group = 0, binding = 5)] material_id_tex: Texture2dU32,
+    #[gpu(texture_2d, group = 0, binding = 6)] material_ao_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 7)] mat_params_tex: Texture2d,
+    #[gpu(depth_texture_2d, group = 0, binding = 8)] depth_tex: DepthTexture2d,
+    #[gpu(sampler, group = 0, binding = 9)] lighting_sampler: Sampler,
+    #[gpu(depth_texture_2d_array, group = 0, binding = 10)] shadow_tex: DepthTexture2dArray,
+    #[gpu(comparison_sampler, group = 0, binding = 11)] shadow_sampler: ComparisonSampler,
+    #[gpu(depth_texture_cube_array, group = 0, binding = 12)] shadow_cube_tex: DepthCubeArray,
+    #[gpu(texture_cube, group = 0, binding = 13)] prefilter_cube: TextureCube,
+    #[gpu(texture_cube, group = 0, binding = 14)] irradiance_cube: TextureCube,
+    #[gpu(texture_2d, group = 0, binding = 15)] brdf_lut: Texture2d,
+    #[gpu(sampler, group = 0, binding = 16)] ibl_sampler: Sampler,
+    #[gpu(texture_2d, group = 0, binding = 17)] ao_tex: Texture2d,
+    #[gpu(depth_texture_2d_array, group = 0, binding = 18)] csm_tex: DepthTexture2dArray,
+    #[gpu(uniform, group = 0, binding = 19)] cluster_params: Uniform<ClusterParams>,
+    #[gpu(storage_buffer, group = 0, binding = 20, read_only)] clustered_lights: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 21, read_only)] cluster_light_indices: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 22, read_only)] cluster_grid: Storage<u32>,
+    #[gpu(texture_2d, group = 0, binding = 23)] emissive_rg_tex: Texture2d,
+) {
+    let u = fragment_input_lane::<UV_LOC, 2, 0>();
+    let w = fragment_input_lane::<UV_LOC, 2, 1>();
+    let width = depth_tex.width();
+    let height = depth_tex.height();
+    let texel_x = (u * width as f32) as u32;
+    let texel_y = (w * height as f32) as u32;
+    let alpha = albedo_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, ALPHA_LANE>(
+        lighting_sampler,
+        u,
+        w,
+    );
+    let base_color = v3(
+        albedo_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 0>(lighting_sampler, u, w),
+        albedo_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 1>(lighting_sampler, u, w),
+        albedo_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 2>(lighting_sampler, u, w),
+    );
+    let roughness =
+        mat_params_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 0>(lighting_sampler, u, w);
+    let metalness =
+        mat_params_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 1>(lighting_sampler, u, w);
+    let emission_map = v3(
+        emissive_rg_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 0>(lighting_sampler, u, w),
+        emissive_rg_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 1>(lighting_sampler, u, w),
+        mat_params_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 2>(lighting_sampler, u, w),
+    );
+    let material_ao =
+        material_ao_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 0>(lighting_sampler, u, w);
+    let screen_ao =
+        ao_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 0>(lighting_sampler, u, w);
+    let ao = screen_ao * material_ao;
+    let cam_pos = layout::camera_position(&camera);
+    let clustered = layout::clustered(&cluster_params);
+    let debug_view = lighting.field_u32::<DEBUG_VIEW_FIELD>();
+    let light_count = layout::light_count(&lighting);
+    if alpha < ALPHA_CUTOFF {
+        fragment_discard();
+    }
+    let mut acc = v3(0.0, 0.0, 0.0);
+    let mut alpha_acc = 0.0;
+    let mut weight = 0.0;
+    let mut single = v3(0.0, 0.0, 0.0);
+    let mut single_alpha = 0.0;
+    let mut covered_count = 0.0;
+    let mut have_ref = 0.0;
+    let mut disagree_acc = 0.0;
+    let mut ref_depth = CLEAR_DEPTH;
+    let mut ref_id = 0;
+    let mut ref_normal = v3(0.0, 0.0, 1.0);
+    let mut s = 0;
+    while s < MSAA_SAMPLES {
+        let depth = depth_tex.load_sample(texel_x, texel_y, s);
+        let id = material_id_tex.load_sample(texel_x, texel_y, s);
+        let n = octahedral_decode((
+            normal_tex.load_sample::<0>(texel_x, texel_y, s),
+            normal_tex.load_sample::<1>(texel_x, texel_y, s),
+        ));
+        let covered = if depth < CLEAR_DEPTH { 1.0 } else { 0.0 };
+        let is_ref = if have_ref == 0.0 && covered == 1.0 {
+            1.0
+        } else {
+            0.0
+        };
+        let split = samples_disagree(depth, n, id, ref_depth, ref_normal, ref_id);
+        disagree_acc += split * covered * have_ref;
+        ref_normal = mix3(ref_normal, n, is_ref);
+        ref_depth = mix_f32(ref_depth, depth, is_ref);
+        ref_id = if is_ref == 1.0 { id } else { ref_id };
+        have_ref = max_f32(have_ref, covered);
+        covered_count += covered;
+        let world_pos = layout::reconstruct_world_pos(&camera, u, w, depth);
+        let v = normalize3(sub3(cam_pos, world_pos));
+        let nov = {
+            let d = dot3(n.x, n.y, n.z, v.x, v.y, v.z);
+            if d > EPS { d } else { EPS }
+        };
+        let mut mat = Material::load(&materials, id, n);
+        mat.base_color = base_color;
+        mat.metalness = metalness;
+        mat.emission_color = mul3(mat.emission_color, emission_map);
+        mat.specular_roughness = ornis_gpu_openpbr::layers::specular_aa_roughness(roughness, n);
+        let opacity = mat.opacity;
+        let (t, b) = tangent_frame(n);
+        let span_base = ornis_gpu_pbr::cluster_index(&camera, world_pos) * CLUSTER_SPAN_WORDS;
+        let frame = frame_of(&mat, world_pos, cam_pos, n, v, t, b, nov);
+        let drawn = Sample {
+            mat,
+            frame,
+            alpha,
+            ao,
+            debug_view,
+            light_count,
+            span_offset: cluster_grid.load(span_base) * clustered,
+            span_count: cluster_grid.load(span_base + 1) * clustered,
+        };
+        let lit = shade(
+            drawn,
+            &lighting,
+            &shadow_tex,
+            shadow_sampler,
+            &shadow_cube_tex,
+            &prefilter_cube,
+            &irradiance_cube,
+            &brdf_lut,
+            ibl_sampler,
+            &csm_tex,
+            &clustered_lights,
+            &cluster_light_indices,
+        );
+        let karis = covered / (KARIS_LUMA_BIAS + luminance(lit));
+        acc = add3(acc, scale3(lit, karis));
+        alpha_acc += opacity * covered;
+        weight += karis;
+        let first = if s == 0 { 1.0 } else { 0.0 };
+        single = mix3(single, lit, first);
+        single_alpha = mix_f32(single_alpha, opacity, first);
+        s += 1;
+    }
+    let all_clear = if covered_count == 0.0 { 1.0 } else { 0.0 };
+    let all_hit = if covered_count == MSAA_SAMPLES_F {
+        1.0
+    } else {
+        0.0
+    };
+    let disagree = min_f32(disagree_acc, 1.0);
+    let calm = if disagree == 0.0 { 1.0 } else { 0.0 };
+    // qual:allow(dry, fragment) reason: "the untextured 4x entry resolves coverage with the same Karis tail"
     let edge = 1.0 - max_f32(all_clear, all_hit * calm);
     let divisor = max_f32(weight, EPS);
     let color = mix3(single, scale3(acc, 1.0 / divisor), edge);

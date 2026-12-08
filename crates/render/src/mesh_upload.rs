@@ -17,6 +17,8 @@ use crate::mesh::{Mesh, Vertex};
 const VEC3_COMPONENTS: usize = 3;
 /// UV fallback for a degenerate projected span.
 const HALF: f32 = 0.5;
+/// Squared length below which an authored normal or tangent is rejected.
+const MIN_SHADING_LEN2: f32 = 1e-12;
 
 /// Upload of [`ornis_mesh_editor::MeshData`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -95,9 +97,8 @@ pub type ConvertedSoup = (Vec<Vertex>, Vec<u32>);
 
 /// Convert [`ornis_mesh_editor::MeshData`] into GPU-ready vertices + indices.
 ///
-/// Positions, normals and uvs are copied verbatim. The tangent is the
-/// MikkTSpace bake ([`crate::normal_map::mikktspace_tangents`]): `xyz` is
-/// orthogonal to the normal and `handedness.x` is the bitangent sign.
+/// Positions, normals and uvs are copied verbatim. Tangents use the legacy
+/// custom-soup calculation so existing untextured rendering stays unchanged.
 ///
 /// # Errors
 ///
@@ -106,12 +107,8 @@ pub fn to_vertices(
     data: &ornis_mesh_editor::MeshData,
 ) -> Result<(Vec<Vertex>, Vec<u32>), UploadError> {
     data.validate().map_err(UploadError::InvalidMesh)?;
-    let tangents = crate::normal_map::mikktspace_tangents(
-        &data.positions,
-        &data.normals,
-        &data.uvs,
-        &data.indices,
-    );
+    let tangents =
+        crate::legacy_tangent::tangents(&data.positions, &data.normals, &data.uvs, &data.indices);
     let vertices = data
         .positions
         .iter()
@@ -199,7 +196,7 @@ pub fn custom_mesh_data(
 ///
 /// Per-soup budget: time is `O(V + T)` over `V` vertices and `T`
 /// triangles (one area-weighted normal pass, one box-projection UV pass,
-/// one MikkTSpace tangent pass with two temporary accumulators);
+/// one legacy tangent pass with two temporary accumulators);
 /// memory is 52 bytes per output [`Vertex`] plus 4 bytes per index, with
 /// ~32 bytes per vertex of transient [`ornis_mesh_editor::MeshData`]
 /// scratch (positions + normals + uvs) freed on return. Guidance: keep
@@ -217,6 +214,66 @@ pub fn custom_vertices(
     indices: &[u32],
 ) -> Result<(Vec<Vertex>, Vec<u32>), UploadError> {
     to_vertices(&custom_mesh_data(positions, indices)?)
+}
+
+/// Convert a custom soup while preserving valid per-vertex shading attributes.
+///
+/// Missing, malformed or non-finite attributes use the same normal,
+/// box-projection UV and legacy tangent fallbacks as ordinary custom soups,
+/// independently.
+///
+/// # Errors
+///
+/// Returns the same errors as [`custom_vertices`].
+pub fn custom_vertices_with_attributes(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    attributes: &ornis_assets::scene::MeshAttributes,
+) -> Result<ConvertedSoup, UploadError> {
+    let mut mesh = custom_mesh_data(positions, indices)?;
+    if let Some(normals) = attributes.normals.as_ref().filter(|v| {
+        v.len() == positions.len()
+            && v.iter().all(|n| {
+                n.iter().all(|x| x.is_finite())
+                    && glam::Vec3::from_array(*n).length_squared() > MIN_SHADING_LEN2
+            })
+    }) {
+        mesh.normals.clone_from(normals);
+        // The UV fallback depends on the resolved normals.
+        apply_box_project_uvs(&mut mesh);
+    }
+    if let Some(uvs) = attributes
+        .uvs
+        .as_ref()
+        .filter(|v| v.len() == positions.len() && v.iter().flatten().all(|x| x.is_finite()))
+    {
+        mesh.uvs.clone_from(uvs);
+    }
+    if let Some(tangents) = attributes.tangents.as_ref().filter(|v| {
+        v.len() == positions.len()
+            && v.iter().all(|t| {
+                t.iter().all(|x| x.is_finite())
+                    && glam::Vec3::new(t[0], t[1], t[2]).length_squared() > MIN_SHADING_LEN2
+                    && (t[3] == -1.0 || t[3] == 1.0)
+            })
+    }) {
+        let vertices = mesh
+            .positions
+            .iter()
+            .zip(&mesh.normals)
+            .zip(&mesh.uvs)
+            .zip(tangents)
+            .map(|(((&position, &normal), &uv), tangent)| Vertex {
+                position,
+                normal,
+                uv,
+                tangent: [tangent[0], tangent[1], tangent[2]],
+                handedness: [tangent[3], 0.0],
+            })
+            .collect();
+        return Ok((vertices, mesh.indices));
+    }
+    to_vertices(&mesh)
 }
 
 /// Deterministic hash of an inline `MeshDesc::Custom` soup (`positions` +
@@ -304,6 +361,45 @@ impl SoupCache {
             UploadCache::Miss => self.misses += 1,
         }
         Ok((converted, outcome))
+    }
+
+    /// Convert a soup with shading attributes, caching the complete input.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`custom_vertices_with_attributes`].
+    // qual:allow(iosp) reason: "the cache key hashes every attribute lane and the hit counter updates from that same lookup"
+    pub fn get_or_convert_with_attributes(
+        &mut self,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        attributes: &ornis_assets::scene::MeshAttributes,
+    ) -> Result<(ConvertedSoup, UploadCache), UploadError> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        soup_hash(positions, indices).hash(&mut hasher);
+        fn hash_array<const N: usize>(value: &Option<Vec<[f32; N]>>, hasher: &mut impl Hasher) {
+            value.is_some().hash(hasher);
+            if let Some(rows) = value {
+                rows.len().hash(hasher);
+                for row in rows {
+                    for component in row {
+                        component.to_bits().hash(hasher);
+                    }
+                }
+            }
+        }
+        hash_array(&attributes.normals, &mut hasher);
+        hash_array(&attributes.uvs, &mut hasher);
+        hash_array(&attributes.tangents, &mut hasher);
+        let key = SoupHash::from_raw(hasher.finish());
+        if let Some(converted) = self.map.get(&key) {
+            self.hits += 1;
+            return Ok((converted.clone(), UploadCache::Hit));
+        }
+        let converted = custom_vertices_with_attributes(positions, indices, attributes)?;
+        self.map.insert(key, converted.clone());
+        self.misses += 1;
+        Ok((converted, UploadCache::Miss))
     }
 
     /// Hits this frame (see [`UploadCache::Hit`]).
@@ -422,6 +518,146 @@ fn fallback_tangent(normal: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    // qual:allow(dry, fragment) reason: "the fallback test repeats the triangle soup so each attribute lane can fail on its own"
+    fn authored_attributes_and_independent_fallbacks() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let indices = [0, 1, 2];
+        let attrs = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![[0.0, 1.0, 0.0]; 3]),
+            uvs: Some(vec![[0.8, 0.2], [0.2, 0.4], [0.3, 0.7]]),
+            tangents: Some(vec![[0.0, 0.0, 1.0, -1.0]; 3]),
+            mesh_views: None,
+        };
+        let (vertices, _) = custom_vertices_with_attributes(&positions, &indices, &attrs).unwrap();
+        for (i, vertex) in vertices.iter().enumerate() {
+            assert_eq!(vertex.normal, [0.0, 1.0, 0.0]);
+            assert_eq!(vertex.uv, attrs.uvs.as_ref().unwrap()[i]);
+            assert_eq!(vertex.tangent, [0.0, 0.0, 1.0]);
+            assert_eq!(vertex.handedness, [-1.0, 0.0]);
+        }
+        let malformed = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![[1.0, 0.0, 0.0]]),
+            uvs: None,
+            tangents: Some(vec![]),
+            mesh_views: None,
+        };
+        let (fallback, _) =
+            custom_vertices_with_attributes(&positions, &indices, &malformed).unwrap();
+        let (legacy, _) = custom_vertices(&positions, &indices).unwrap();
+        for (a, b) in fallback.iter().zip(&legacy) {
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.uv, b.uv);
+            assert_eq!(a.tangent, b.tangent);
+            assert_eq!(a.handedness, b.handedness);
+        }
+        let no_uv = ornis_assets::scene::MeshAttributes {
+            uvs: None,
+            tangents: None,
+            ..attrs
+        };
+        let (resolved, _) = custom_vertices_with_attributes(&positions, &indices, &no_uv).unwrap();
+        assert_eq!(
+            resolved[2].uv,
+            [0.0, 0.5],
+            "UV fallback uses authored normal"
+        );
+        let mirrored = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+            uvs: Some(vec![[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]]),
+            tangents: None,
+            mesh_views: None,
+        };
+        let (resolved, _) =
+            custom_vertices_with_attributes(&positions, &indices, &mirrored).unwrap();
+        assert!(resolved.iter().all(|v| v.handedness[0] == -1.0));
+    }
+
+    #[test]
+    fn cache_separates_equal_geometry_with_different_attributes() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let indices = [0, 1, 2];
+        let mut attrs = ornis_assets::scene::MeshAttributes {
+            tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 3]),
+            ..Default::default()
+        };
+        let mut cache = SoupCache::new();
+        let (first, outcome) = cache
+            .get_or_convert_with_attributes(&positions, &indices, &attrs)
+            .unwrap();
+        assert_eq!(outcome, UploadCache::Miss);
+        attrs.tangents.as_mut().unwrap()[0][3] = -1.0;
+        let (second, outcome) = cache
+            .get_or_convert_with_attributes(&positions, &indices, &attrs)
+            .unwrap();
+        assert_eq!(outcome, UploadCache::Miss);
+        assert_eq!(first.0[0].handedness[0], 1.0);
+        assert_eq!(second.0[0].handedness[0], -1.0);
+        assert_eq!(
+            cache
+                .get_or_convert_with_attributes(&positions, &indices, &attrs)
+                .unwrap()
+                .1,
+            UploadCache::Hit
+        );
+    }
+
+    #[test]
+    fn invalid_tangent_inputs_do_not_panic_or_drop_custom_geometry() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let attrs = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![[0.0, 2.0, 0.0]; 3]),
+            ..Default::default()
+        };
+        let (vertices, indices) =
+            custom_vertices_with_attributes(&positions, &[0, 1, 2], &attrs).unwrap();
+        assert_eq!(indices, [0, 1, 2]);
+        assert!(
+            vertices
+                .iter()
+                .all(|v| v.tangent.iter().all(|x| x.is_finite()))
+        );
+        let seam = ornis_mesh_editor::MeshData {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let (vertices, indices) = to_vertices(&seam).unwrap();
+        assert_eq!(indices, seam.indices);
+        assert!(
+            vertices
+                .iter()
+                .all(|v| v.tangent.iter().all(|x| x.is_finite()))
+        );
+    }
+
+    #[test]
+    // qual:allow(dry, fragment) reason: "the non-finite case repeats the triangle soup used by the authored-attribute test"
+    fn non_finite_and_zero_attributes_use_legacy_fallback() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let indices = [0, 1, 2];
+        let attrs = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![[0.0; 3]; 3]),
+            uvs: Some(vec![[f32::NAN, 0.0]; 3]),
+            tangents: Some(vec![[0.0, 0.0, 0.0, 1.0]; 3]),
+            mesh_views: None,
+        };
+        let (actual, _) = custom_vertices_with_attributes(&positions, &indices, &attrs).unwrap();
+        let (expected, _) = custom_vertices(&positions, &indices).unwrap();
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.uv, b.uv);
+            assert_eq!(a.tangent, b.tangent);
+            assert_eq!(a.handedness, b.handedness);
+        }
+    }
 
     #[test]
     fn unit_box_converts_to_24_vertices_and_36_indices() {

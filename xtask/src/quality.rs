@@ -1456,15 +1456,17 @@ fn level1(stages: &mut StageList<'_>) {
     // migrated and whose bin-0/exposure contract used to be asserted on
     // generated identifiers: the parity test compares production
     // histogram + adapt against the wasm guest and the CPU reference. The
-    // BVH and frame-culling pixel-parity gates (#239, #337) ride along: every
-    // one is named `gpu_parity_*`, so the filter after `--` selects them in
-    // their integration-test binaries and a renamed gate keeps the prefix
+    // BVH, frame-culling, and detail-culling pixel-parity gates (#239, #337,
+    // #233) ride along: every one is named `gpu_parity_*`, so the filter
+    // after `--` selects them in their integration-test binaries (and the
+    // GPU compaction parity in the lib) and a renamed gate keeps the prefix
     // (#337 review R11).
     stages.run(
         "test-render-gpu",
         "test (render gpu)",
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
-         --test frame_cull_parity -- --test-threads=1 auto_exposure:: gpu_parity_",
+         --test frame_cull_parity --test detail_cull_parity -- --test-threads=1 \
+         auto_exposure:: gpu_parity_",
         stages.cargo(&[
             "test",
             "-p",
@@ -1476,6 +1478,8 @@ fn level1(stages: &mut StageList<'_>) {
             "cull_bvh_parity",
             "--test",
             "frame_cull_parity",
+            "--test",
+            "detail_cull_parity",
             "--",
             "--test-threads=1",
             "auto_exposure::",
@@ -2300,12 +2304,27 @@ fn ci_stages(stages: &mut StageList<'_>) {
         "crates/render/src/shaders/lighting_generated.wgsl",
         "cargo xtask build-shaders --check (deferred lighting WGSL drift)",
     );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-lighting"),
+        Some("fs_main_lighting_textured"),
+        "crates/render/src/shaders/lighting_textured_generated.wgsl",
+        "cargo xtask build-shaders --check (textured deferred lighting WGSL drift)",
+    );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-lighting"),
         Some("fs_main_lighting_msaa"),
         "crates/render/src/shaders/lighting_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (deferred lighting 4x WGSL drift)",
+        "0:4,0:5,0:8",
+    );
+    check_shader_artifact_listed(
+        stages,
+        Some("ornis-gpu-lighting"),
+        Some("fs_main_lighting_textured_msaa"),
+        "crates/render/src/shaders/lighting_textured_msaa_generated.wgsl",
+        "cargo xtask build-shaders --check (textured deferred lighting 4x WGSL drift)",
         "0:4,0:5,0:8",
     );
     check_shader_artifact(

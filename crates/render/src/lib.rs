@@ -19,6 +19,9 @@ pub mod composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared
 /// visibility queries for camera, shadow, and probe culling.
 pub mod cull_bvh;
+/// Distance and screen-size culling of the camera view (#233), off by
+/// default.
+pub mod detail_cull;
 /// Shared ECS-to-render extraction and logical render-world frame host.
 pub mod extraction;
 /// Typed replacements for `bool`/`u32` frame-plan flags.
@@ -45,8 +48,11 @@ pub mod gpu_culling;
 pub mod gpu_resources;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
 pub mod ibl;
+mod legacy_tangent;
 /// Typed directional light spawned into a world light rig.
 pub mod light;
+/// Device-local cache for extracted material images.
+pub mod material_images;
 /// GPU mesh representation and primitive generation.
 pub mod mesh;
 /// Upload of `ornis-mesh-editor` mesh data to the GPU.
@@ -272,9 +278,10 @@ pub use camera::{
 pub use composite::CompositePass as LegacyCompositePass;
 pub use cull_bvh::{
     CsmFrame, CullAabb, CullBvh, CullBvhError, CullBvhShape, CullScratch, CullSyncMode,
-    CullSyncStats, CullUpdateOutcome, LightShadowViews, SPHERE_LANES, ShadowRig, SphereLanes,
-    VisibilityVolume, probe_views, shadow_views,
+    CullSyncStats, CullUpdateOutcome, LightShadowViews, PARALLEL_SCAN_CHUNK, SPHERE_LANES,
+    ScanParts, ShadowRig, SphereLanes, VisibilityVolume, probe_views, shadow_views,
 };
+pub use detail_cull::{DetailCulling, DetailView};
 pub use extraction::{
     ExtractionStats, FrameUpload, MeshPose, RenderLights, RenderWorld, SkinInfluences,
     extract_render_data, extract_render_data_with_stats, max_mesh_params, unlit_material,
@@ -292,7 +299,8 @@ pub use gpu_culling::{
     CULL_COMPUTE_WGSL, CULL_PARAMS_BYTE_SIZE, CULL_WORKGROUP_SIZE, CullParams, Culler, CullerError,
     DrawIndexedIndirectArgs, FRUSTUM_PLANE_COUNT, INDIRECT_ARGS_WORD_BYTES,
     INDIRECT_ARGS_WORD_COUNT, INSTANCE_COUNT_WORD, compact_visible_indices,
-    compact_visible_indices_with_bvh, cull_params, cull_workgroup_count, indirect_args_for_visible,
+    compact_visible_indices_with_bvh, compact_visible_indices_with_detail, cull_params,
+    cull_params_with_detail, cull_workgroup_count, indirect_args_for_visible,
     reset_indirect_instance_count, sync_bvh_with_instances,
 };
 pub use ibl::{

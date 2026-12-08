@@ -275,7 +275,7 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
             }
         }
     }
-    assign_mikktspace(&mut vertices, &indices);
+    assign_legacy_tangents(&mut vertices, &indices);
 
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("sphere vertex buffer"),
@@ -356,7 +356,7 @@ pub fn box_data(size: [f32; 3]) -> (Vec<Vertex>, Vec<u32>) {
         const V3: u32 = 3;
         indices.extend([base, base + V2, base + V1, base, base + V3, base + V2]);
     }
-    assign_mikktspace(&mut vertices, &indices);
+    assign_legacy_tangents(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -400,7 +400,7 @@ pub fn plane_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
     // CCW seen from +Y (verified by the winding test below).
     let mut vertices = vertices;
     let indices = vec![0, 2, 1, 0, 3, 2];
-    assign_mikktspace(&mut vertices, &indices);
+    assign_legacy_tangents(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -446,7 +446,7 @@ pub fn quad_data(size: [f32; 2]) -> (Vec<Vertex>, Vec<u32>) {
     // CCW seen from +Z (verified by the winding test below).
     let mut vertices = vertices;
     let indices = vec![0, 3, 2, 0, 2, 1];
-    assign_mikktspace(&mut vertices, &indices);
+    assign_legacy_tangents(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -528,7 +528,7 @@ pub fn cylinder_data(radius: f32, height: f32, radial_segments: u32) -> (Vec<Ver
             }
         }
     }
-    assign_mikktspace(&mut vertices, &indices);
+    assign_legacy_tangents(&mut vertices, &indices);
     (vertices, indices)
 }
 
@@ -586,7 +586,7 @@ pub(crate) fn create_facing_quad(device: &wgpu::Device, size: [f32; 2], normal: 
     let mut vertices = vertices;
     let last = vertices.len() as u32 - 1;
     let indices = [0, 1, 2, 0, 2, last];
-    assign_mikktspace(&mut vertices, &indices);
+    assign_legacy_tangents(&mut vertices, &indices);
     upload_vertices(
         device,
         "facing quad vertex buffer",
@@ -667,15 +667,12 @@ fn upload_vertices(
     }
 }
 
-/// Replace placeholder tangents with a MikkTSpace frame for these UVs.
-///
-/// Analytic tangents ignore the UV orientation, so a face whose U runs
-/// backwards gets a mirrored relief when `w` stays `+1`.
-fn assign_mikktspace(vertices: &mut [Vertex], indices: &[u32]) {
+/// Keep the pre-texture tangent calculation for procedural geometry.
+fn assign_legacy_tangents(vertices: &mut [Vertex], indices: &[u32]) {
     let positions: Vec<_> = vertices.iter().map(|vertex| vertex.position).collect();
     let normals: Vec<_> = vertices.iter().map(|vertex| vertex.normal).collect();
     let uvs: Vec<_> = vertices.iter().map(|vertex| vertex.uv).collect();
-    let tangents = crate::normal_map::mikktspace_tangents(&positions, &normals, &uvs, indices);
+    let tangents = crate::legacy_tangent::tangents(&positions, &normals, &uvs, indices);
     for (vertex, tangent) in vertices.iter_mut().zip(tangents) {
         vertex.tangent = [tangent[0], tangent[1], tangent[2]];
         vertex.handedness = [tangent[3], 0.0];
@@ -702,6 +699,38 @@ mod tests {
         let (vertices, _) = box_data([2.0, 2.0, 2.0]);
         assert!((vertex_radius(&vertices) - 3.0_f32.sqrt()).abs() < 1e-5);
         assert_eq!(vertex_radius(&[]), 0.0);
+    }
+
+    #[test]
+    fn conflicting_corner_frames_use_legacy_tangents() {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+        ];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]];
+        let mut vertices: Vec<_> = positions
+            .into_iter()
+            .zip(uvs)
+            .map(|(position, uv)| Vertex {
+                position,
+                normal: [0.0, 0.0, 1.0],
+                uv,
+                tangent: [0.0, 1.0, 0.0],
+                handedness: [1.0, 0.0],
+            })
+            .collect();
+        let indices = [0, 1, 2, 0, 2, 3];
+        let expected =
+            crate::legacy_tangent::tangents(&positions, &[[0.0, 0.0, 1.0]; 4], &uvs, &indices);
+        assign_legacy_tangents(&mut vertices, &indices);
+        assert_eq!(vertices[0].tangent, [0.0, 1.0, 0.0]);
+        assert_eq!(vertices[0].handedness[0], 1.0);
+        for (vertex, tangent) in vertices.iter().zip(expected) {
+            assert_eq!(vertex.tangent, tangent[..3]);
+            assert_eq!(vertex.handedness[0], tangent[3]);
+        }
     }
 
     fn assert_orthogonal_unit_tangents(vertices: &[Vertex]) {

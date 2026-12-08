@@ -6,6 +6,8 @@ struct UniformStruct0_ {
     f4_: vec4<f32>,
     f5_: vec4<f32>,
     f6_: u32,
+    f7_: vec4<f32>,
+    f8_: vec4<f32>,
 }
 
 @group(0) @binding(1)
@@ -75,12 +77,61 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         if (dot(vec4<f32>(_e63, _e68, _e73, 1f), _e133) < _e101) {
             return;
         }
-        let _e142 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
-        if (_e142 < _e7) {
+        let _e141 = uniform_struct_0_0_.f7_.x;
+        let _e142 = (_e63 - _e141);
+        let _e146 = uniform_struct_0_0_.f7_.y;
+        let _e147 = (_e68 - _e146);
+        let _e151 = uniform_struct_0_0_.f7_.z;
+        let _e152 = (_e73 - _e151);
+        let _e157 = (((_e142 * _e142) + (_e147 * _e147)) + (_e152 * _e152));
+        let _e161 = uniform_struct_0_0_.f8_.x;
+        if (_e161 > 0f) {
+            let _e164 = (_e83 + _e161);
+            if (_e157 > (_e164 * _e164)) {
+                return;
+            }
+            let _e170 = uniform_struct_0_0_.f8_.y;
+            if (_e170 > 0f) {
+                let _e173 = (_e83 * _e170);
+                if (_e157 > (_e173 * _e173)) {
+                    return;
+                }
+                let _e180 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e180 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e180] = global_invocation_id.x;
+            } else {
+                let _e188 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e188 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e188] = global_invocation_id.x;
+            }
         } else {
-            return;
+            let _e195 = uniform_struct_0_0_.f8_.y;
+            if (_e195 > 0f) {
+                let _e198 = (_e83 * _e195);
+                if (_e157 > (_e198 * _e198)) {
+                    return;
+                }
+                let _e205 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e205 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e205] = global_invocation_id.x;
+            } else {
+                let _e213 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e213 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e213] = global_invocation_id.x;
+            }
         }
-        storage_0_2_[_e142] = global_invocation_id.x;
     }
     return;
 }

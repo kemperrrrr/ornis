@@ -129,7 +129,8 @@ pub enum TransparencyError {
 /// stable). Off by default so the default frame stays golden-pinned.
 ///
 /// Order contract: the current forward submit is a single instanced
-/// `draw_indexed` over `0..instance_count` (see
+/// `draw_indexed` over `0..instance_count`, or over the frame's camera
+/// list in ascending slot order when frame culling listed one (see
 /// [`render_forward`](Renderer3D::render_forward)), which ignores instance
 /// order — sorting is a no-op today and only takes effect with future
 /// multi-draw submits (one draw per instance, back-to-front).
@@ -192,6 +193,9 @@ pub fn sort_by_depth(depths: &[f32]) -> Vec<u32> {
 pub struct ForwardPass {
     /// Lit-forward pipeline (same shading as the lighting pass).
     pipeline: wgpu::RenderPipeline,
+    /// [`Self::pipeline`] with the g-buffer's indirect vertex entry, which
+    /// reads the camera list bound as group 1 (#233).
+    listed_pipeline: wgpu::RenderPipeline,
     /// Bindings for the forward pipeline (layout is stable).
     pub(super) bind_group_layout: wgpu::BindGroupLayout,
     /// Current bind group, rebuilt whenever a storage buffer grows.
@@ -245,6 +249,7 @@ impl Renderer3D {
         csm_array_view: &wgpu::TextureView,
         ibl: &crate::ibl::IblTargets,
         clusters: &ClusteredLights,
+        indices_layout: &wgpu::BindGroupLayout,
         width: u32,
         height: u32,
         sample_count: u32,
@@ -329,58 +334,31 @@ impl Renderer3D {
             source: wgpu::ShaderSource::Wgsl(Cow::Owned(shaders::pbr_fragment())),
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("forward pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
+        let pipeline = forward_pipeline(
+            device,
+            &[Some(&bind_group_layout)],
+            (&vs_module, shaders::gbuffer_generated::VS_ENTRY),
+            &fs_module,
+            (sample_count, transparency),
+        );
+        let listed_vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("forward listed vertex"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(shaders::gbuffer_vertex())),
         });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("forward pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &vs_module,
-                entry_point: Some(shaders::gbuffer_generated::VS_ENTRY),
-                buffers: &[Some(Vertex::desc())],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &fs_module,
-                entry_point: Some(shaders::pbr_generated::FS_ENTRY),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: Some(forward_blend_state(transparency)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
-        });
+        let listed_pipeline = forward_pipeline(
+            device,
+            &[Some(&bind_group_layout), Some(indices_layout)],
+            (
+                &listed_vs_module,
+                shaders::gbuffer_generated::VS_INDIRECT_ENTRY,
+            ),
+            &fs_module,
+            (sample_count, transparency),
+        );
 
         ForwardPass {
             pipeline,
+            listed_pipeline,
             bind_group_layout,
             bind_group,
             _color_texture: color_texture,
@@ -404,6 +382,7 @@ impl Renderer3D {
         textures
             .binding(role)
             .and_then(|handle| cache.get(handle))
+            .filter(|texture| texture.role == role)
             .map_or(
                 match role {
                     TextureRole::MetallicRoughness
@@ -604,6 +583,20 @@ impl Renderer3D {
             multiview_mask: None,
         });
 
+        self.draw_forward_batch(&mut rpass, mesh, instance_count);
+    }
+
+    /// The shared batch of the forward pass: the g-buffer's camera list of
+    /// this frame when there is one, so detail culling drops the same
+    /// instances from both layers (#233), else every slot below
+    /// `instance_count`. Leaves the plain forward pipeline and group 0
+    /// bound for the custom draws.
+    fn draw_forward_batch(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        mesh: &Mesh,
+        instance_count: u32,
+    ) {
         rpass.set_pipeline(&self.forward_pass.pipeline);
         {
             let bind_group = read_lock(&self.forward_pass.bind_group);
@@ -611,7 +604,27 @@ impl Renderer3D {
         }
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
+        match self.kept_camera_list(instance_count) {
+            Some(listed) => self.draw_forward_listed(rpass, mesh, &listed),
+            None => rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count),
+        }
+    }
+
+    /// Draws `listed` (nothing for an empty list) through the listed
+    /// forward pipeline, then rebinds the plain one.
+    fn draw_forward_listed(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        mesh: &Mesh,
+        listed: &ListedBatch,
+    ) {
+        let Some(indices) = listed.indices.as_ref() else {
+            return;
+        };
+        rpass.set_pipeline(&self.forward_pass.listed_pipeline);
+        rpass.set_bind_group(1, indices, &[]);
+        rpass.draw_indexed(0..mesh.num_indices, 0, listed.instances());
+        rpass.set_pipeline(&self.forward_pass.pipeline);
     }
 
     /// Record the forward pass with per-entity custom draws: the shared
@@ -674,14 +687,7 @@ impl Renderer3D {
             multiview_mask: None,
         });
 
-        rpass.set_pipeline(&self.forward_pass.pipeline);
-        {
-            let bind_group = read_lock(&self.forward_pass.bind_group);
-            rpass.set_bind_group(0, &*bind_group, &[]);
-        }
-        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
+        self.draw_forward_batch(&mut rpass, mesh, instance_count);
         for custom in customs {
             let SkinnedDraw::Cpu = custom.draw else {
                 continue;
@@ -725,6 +731,101 @@ impl Renderer3D {
         mesh: &Mesh,
         instance_count: u32,
         clear_depth: bool,
+        textures: &MaterialTextureSet,
+        cache: &TextureCache,
+    ) {
+        self.render_forward_textured_range(
+            device,
+            encoder,
+            depth,
+            output,
+            mesh,
+            0,
+            instance_count,
+            clear_depth,
+            false,
+            textures,
+            cache,
+        );
+    }
+
+    /// Records a 1x opaque forward layer with disjoint plain and textured draws.
+    ///
+    /// Clears color and depth once, then loads both for every textured draw.
+    /// Draw ranges refer to the same uploaded instance buffer as `customs`.
+    /// This does not sort transparent draws or add textured shadow casters.
+    ///
+    /// # Panics
+    /// Panics unless the renderer uses 1x opaque forward pipelines, every
+    /// plain custom draw is CPU-layout, and the textured pipeline exists.
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(srp, max_parameters=8) reason: "the shared mesh, the custom draws and the textured draws share one depth clear"
+    pub fn render_forward_mixed(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        output: &wgpu::TextureView,
+        mesh: &Mesh,
+        instance_count: u32,
+        customs: &[CustomGbufferDraw<'_>],
+        textured: &[super::TexturedGbufferDraw<'_>],
+    ) {
+        assert_eq!(self.sample_count, 1, "mixed forward requires 1x");
+        assert!(
+            !self.transparency.sorted_alpha(),
+            "mixed forward is opaque only"
+        );
+        assert!(
+            self.textured_forward.is_some(),
+            "initialize textured forward"
+        );
+        assert!(
+            customs
+                .iter()
+                .all(|draw| matches!(draw.draw, SkinnedDraw::Cpu)),
+            "mixed forward does not support GPU-skinned draws"
+        );
+        self.render_forward_with_custom(
+            encoder,
+            depth,
+            output,
+            mesh,
+            instance_count,
+            true,
+            customs,
+        );
+        for draw in textured {
+            self.render_forward_textured_range(
+                device,
+                encoder,
+                depth,
+                output,
+                draw.mesh,
+                draw.instance_offset,
+                draw.instance_count,
+                false,
+                true,
+                draw.textures,
+                draw.cache,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(iosp) reason: "one textured draw binds the material maps and records the pass for that instance range"
+    // qual:allow(srp, max_parameters=11) reason: "the encoder, the mesh range and the texture set are one draw"
+    fn render_forward_textured_range(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        output: &wgpu::TextureView,
+        mesh: &Mesh,
+        instance_offset: u32,
+        instance_count: u32,
+        clear_depth: bool,
+        load_color: bool,
         textures: &MaterialTextureSet,
         cache: &TextureCache,
     ) {
@@ -773,22 +874,12 @@ impl Renderer3D {
             &pass.fallback_data.view,
             TextureRole::Occlusion,
         );
-        // Unbound normal scale is 0: a white fallback decodes to tangent +Z.
-        // Unbound occlusion strength is 0: the factor stays exactly 1.
-        // qual:allow(dry, fragment) reason: "the unbound-scale fold is the same rule as the textured g-buffer"
-        let scale = if textures.normal.is_some() {
-            textures.normal_scale
-        } else {
-            0.0
-        };
-        let strength = if textures.occlusion.is_some() {
-            textures.occlusion_strength
-        } else {
-            0.0
-        };
+        // A missing or mismatched handle selects the white fallback, so its
+        // factor must be neutral too.
+        let factors = textures.map_factors(cache);
         let map_factors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("material map factors"),
-            contents: bytemuck::bytes_of(&[scale, strength, 0.0, 0.0]),
+            contents: bytemuck::bytes_of(&factors),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -840,12 +931,16 @@ impl Renderer3D {
                 depth_slice: None,
                 resolve_target: self.forward_pass.resolve_view.as_ref(),
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }),
+                    load: if load_color {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        })
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -863,8 +958,72 @@ impl Renderer3D {
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
+        rpass.draw_indexed(
+            0..mesh.num_indices,
+            0,
+            instance_offset..instance_offset + instance_count,
+        );
     }
+}
+
+/// One forward pipeline over `layouts` whose vertex stage is `entry` of
+/// `vs_module`: the plain pipeline (`vs_main`, group 0) and the listed one
+/// (`vs_main_indirect`, the camera list as group 1) share everything else.
+fn forward_pipeline(
+    device: &wgpu::Device,
+    layouts: &[Option<&wgpu::BindGroupLayout>],
+    (vs_module, entry): (&wgpu::ShaderModule, &str),
+    fs_module: &wgpu::ShaderModule,
+    (sample_count, transparency): (u32, TransparencyOptions),
+) -> wgpu::RenderPipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("forward pipeline layout"),
+        bind_group_layouts: layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("forward pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: vs_module,
+            entry_point: Some(entry),
+            buffers: &[Some(Vertex::desc())],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: fs_module,
+            entry_point: Some(shaders::pbr_generated::FS_ENTRY),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(forward_blend_state(transparency)),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 #[cfg(test)]

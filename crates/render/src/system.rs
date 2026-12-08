@@ -290,6 +290,8 @@ pub struct Frame<'a> {
     /// Per-entity custom draws of this frame (staged by `RenderSubmit`,
     /// empty when the scene holds no custom geometry — spheres-unchanged).
     pub customs: &'a [crate::renderer::CustomGbufferDraw<'a>],
+    /// Textured draws prepared by the caller for the opt-in deferred plan.
+    pub textured: &'a [crate::renderer::TexturedGbufferDraw<'a>],
 }
 
 /// A pass declared through its signature: `Reads`/`Writes` type-level sets

@@ -18,6 +18,7 @@ ornis-gltf = { path = "../gltf", version = "0.1.0", optional = true }
 ornis-texture = { path = "../texture", version = "0.1.0" }
 # `Vec3`/`Quat` behind the typed scene descriptors (same version as ornis-core).
 glam = "0.34"
+base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Scene `.ron` is the canonical scene format: always available (no feature).

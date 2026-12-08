@@ -18,7 +18,7 @@ use super::FrameCull;
 const INDEX_BYTES: usize = std::mem::size_of::<u32>();
 
 /// One view's slot list, bound for the indirect vertex entry.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ListedBatch {
     /// Group-1 binding of the consumer's list buffer; `None` when the list
     /// is empty.
@@ -98,24 +98,54 @@ pub(crate) struct ListBuffers {
     cursor: usize,
     /// Packing scratch reused by every draw.
     pub(super) packed: Vec<u32>,
+    /// The camera list listed since the rewind, with the camera matrix and
+    /// the instance count it was listed for: the forward pass draws the
+    /// g-buffer's list again (#233).
+    camera: Option<(Mat4, u32, ListedBatch)>,
 }
 
 impl ListBuffers {
     /// Remembers the queue of an instance upload and rewinds the cursor.
     pub(crate) fn adopt_queue(&mut self, queue: &wgpu::Queue) {
         self.queue = Some(queue.clone());
-        self.cursor = 0;
+        self.rewind();
     }
 
-    /// Rewinds the cursor (a new frame's camera was uploaded).
+    /// Rewinds the cursor (a new frame's camera was uploaded); the kept
+    /// camera list goes with the words it points at.
     pub(crate) fn rewind(&mut self) {
         self.cursor = 0;
+        self.camera = None;
     }
 
     /// Drops the buffer (its binding targets a replaced layout).
     pub(crate) fn forget(&mut self) {
         self.buffer = None;
-        self.cursor = 0;
+        self.rewind();
+    }
+
+    /// Keeps `listed` as the camera list of `view_proj` over
+    /// `instance_count` slots until the next rewind.
+    pub(super) fn keep_camera(
+        &mut self,
+        view_proj: Mat4,
+        instance_count: u32,
+        listed: &ListedBatch,
+    ) {
+        self.camera = Some((view_proj, instance_count, listed.clone()));
+    }
+
+    /// Forgets the kept camera list (the thresholds or the mode changed).
+    pub(super) fn forget_camera(&mut self) {
+        self.camera = None;
+    }
+
+    /// The kept camera list of `view_proj` over `instance_count` slots.
+    pub(super) fn camera(&self, view_proj: &Mat4, instance_count: u32) -> Option<ListedBatch> {
+        self.camera
+            .as_ref()
+            .filter(|(listed_vp, count, _)| listed_vp == view_proj && *count == instance_count)
+            .map(|(_, _, listed)| listed.clone())
     }
 
     /// Appends `packed` (moving to a new buffer when it does not fit) and
@@ -142,14 +172,18 @@ impl ListBuffers {
     }
 }
 
-/// Lists every view of `vps` (slots below `limit`; a `None` view is
-/// skipped this frame and gets an empty list) back to back into `packed`,
-/// returning each view's `(start, count)` span within it.
+/// The views one [`pack_lists`] call lists: their view-projections (a
+/// `None` view is skipped this frame and gets an empty list), the slot
+/// limit, and whether they are the camera view, which alone gets the
+/// distance and screen-size test (#233).
+pub(super) type PackedViews<'a> = (&'a [Option<Mat4>], u32, bool);
+
+/// Lists every view of `views` back to back into `packed`, returning each
+/// view's `(start, count)` span within it.
 fn pack_views(
     cull: &mut FrameCull,
     packed: &mut Vec<u32>,
-    vps: &[Option<Mat4>],
-    limit: u32,
+    (vps, limit, camera): PackedViews<'_>,
 ) -> Vec<(u32, u32)> {
     packed.clear();
     let mut list = Vec::new();
@@ -157,7 +191,7 @@ fn pack_views(
         .map(|view_proj| {
             list.clear();
             if let Some(view_proj) = view_proj {
-                cull.list_view(view_proj, limit, &mut list);
+                cull.list_view((view_proj, camera), limit, &mut list);
             }
             let span = (packed.len() as u32, list.len() as u32);
             packed.extend_from_slice(&list);
@@ -166,17 +200,17 @@ fn pack_views(
         .collect()
 }
 
-/// Lists every view of `vps` (slots below `limit`), appends the lists to
-/// the list buffer, and binds them; `None` (draw all) without a queue.
+/// Lists every view of `views` (see [`PackedViews`]), appends the lists
+/// to the list buffer, and binds them; `None` (draw all) without a queue.
 pub(super) fn pack_lists(
     cull: &mut FrameCull,
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    (vps, limit): (&[Option<Mat4>], u32),
+    views: PackedViews<'_>,
 ) -> Option<Vec<ListedBatch>> {
     cull.lists.queue.as_ref()?;
     let mut packed = std::mem::take(&mut cull.lists.packed);
-    let spans = pack_views(cull, &mut packed, vps, limit);
+    let spans = pack_views(cull, &mut packed, views);
     let bound = cull.lists.append(device, layout, &packed);
     cull.lists.packed = packed;
     let base = bound.as_ref().map_or(0, |&(_, first)| first);

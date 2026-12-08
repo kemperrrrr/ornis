@@ -1,17 +1,32 @@
+// qual:allow(srp, file_length=340) reason: "legacy and textured deferred lighting share one bind-group encoder"
 //! Deferred frame assembly: the fullscreen lighting pass plus `render_deferred_frame`/`render_scene`, the all-in-one frame drivers.
 use super::*;
+
+enum LightingAo<'a> {
+    Legacy(Option<&'a wgpu::TextureView>),
+    Textured {
+        material: Option<&'a wgpu::TextureView>,
+        screen: Option<&'a wgpu::TextureView>,
+    },
+}
 /// Full-screen deferred lighting pass: reads the five g-buffer targets +
 /// depth, evaluates the PBR BRDF, writes the HDR color image.
 pub struct LightingPass {
     /// Full-screen triangle-strip pipeline writing Rgba16Float HDR.
     pipeline: wgpu::RenderPipeline,
+    /// Opt-in pipeline reading textured material data at this sample count.
+    textured_pipeline: Option<wgpu::RenderPipeline>,
     /// Bindings: camera/lighting/material buffers, 5 gbuffer views, depth, sampler.
     bind_group_layout: wgpu::BindGroupLayout,
+    /// Textured bindings include the emissive-factor layer.
+    textured_bind_group_layout: Option<wgpu::BindGroupLayout>,
     /// Linear sampler for gbuffer fetches (MSAA resolve handled upstream).
     sampler: wgpu::Sampler,
 }
 
 impl Renderer3D {
+    // qual:allow(complexity, max_function_lines=145) reason: "legacy and textured layouts plus their shared pipeline descriptor"
+    // qual:allow(dry, boilerplate) reason: "the textured pipeline copies the legacy descriptor and replaces the shader and the layout"
     pub(super) fn create_lighting_pass(
         device: &wgpu::Device,
         output_view: &wgpu::TextureView,
@@ -65,53 +80,98 @@ impl Renderer3D {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lighting pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &vs_module,
-                entry_point: Some(shaders::lighting_generated::VS_ENTRY),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+        let make_pipeline =
+            |fragment_module: &wgpu::ShaderModule, entry: &str, layout: &wgpu::PipelineLayout| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("lighting pipeline"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: &vs_module,
+                        entry_point: Some(shaders::lighting_generated::VS_ENTRY),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: fragment_module,
+                        entry_point: Some(entry),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: output_view.texture().format(),
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: None,
+                    // Fullscreen pass over resolved layers: single-sample in all
+                    // modes (the output target is single-sample; see `new`).
+                    multisample: wgpu::MultisampleState {
+                        count: SINGLE_SAMPLE_COUNT,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let pipeline = make_pipeline(
+            &fs_module,
+            if sample_count <= 1 {
+                shaders::lighting_generated::LIGHTING_1X_ENTRY
+            } else {
+                shaders::lighting_generated::LIGHTING_MSAA_ENTRY
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &fs_module,
-                entry_point: Some(if sample_count <= 1 {
-                    shaders::lighting_generated::LIGHTING_1X_ENTRY
-                } else {
-                    shaders::lighting_generated::LIGHTING_MSAA_ENTRY
-                }),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: output_view.texture().format(),
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            // Fullscreen pass over resolved layers: single-sample in all
-            // modes (the output target is single-sample; see `new`).
-            multisample: wgpu::MultisampleState {
-                count: SINGLE_SAMPLE_COUNT,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
+            &pipeline_layout,
+        );
+        let (textured_source, textured_entry) = if sample_count <= 1 {
+            (
+                shaders::lighting_generated::LIGHTING_TEXTURED_1X,
+                shaders::lighting_generated::LIGHTING_TEXTURED_1X_ENTRY,
+            )
+        } else {
+            (
+                shaders::lighting_generated::LIGHTING_TEXTURED_MSAA,
+                shaders::lighting_generated::LIGHTING_TEXTURED_MSAA_ENTRY,
+            )
+        };
+        let mut textured_entries = bgl_entries.clone();
+        textured_entries.push(shaders::bgl_entry(
+            &shaders::lighting_generated::TEXTURED_EMISSIVE_RESOURCE,
+            false,
+        ));
+        let textured_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("textured lighting bind group layout"),
+            entries: &textured_entries,
         });
+        let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("textured lighting pipeline layout"),
+            bind_group_layouts: &[Some(&textured_bgl)],
+            immediate_size: 0,
+        });
+        let textured_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("textured lighting fragment (generated)"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(textured_source)),
+        });
+        let textured_pipeline = Some(make_pipeline(
+            &textured_module,
+            textured_entry,
+            &textured_layout,
+        ));
+        let textured_bind_group_layout = Some(textured_bgl);
 
         LightingPass {
             pipeline,
+            textured_pipeline,
             bind_group_layout,
+            textured_bind_group_layout,
             sampler,
         }
     }
@@ -140,6 +200,92 @@ impl Renderer3D {
         output: &wgpu::TextureView,
         ao: Option<&wgpu::TextureView>,
     ) {
+        self.render_lighting_impl(
+            device,
+            encoder,
+            g,
+            output,
+            LightingAo::Legacy(ao),
+            &self.lighting_pass.pipeline,
+        );
+    }
+
+    /// Shade a 1x g-buffer written by [`Self::render_gbuffer_textured`] or
+    /// [`Self::render_gbuffer_mixed`].
+    ///
+    /// The caller supplies material AO; absent AO binds white. For separate
+    /// screen-space AO use [`Self::render_lighting_textured_with_ao`].
+    /// The g-buffer's unorm base colour is clamped and quantized.
+    /// Its world-position XY and material-params Z contain linear emissive
+    /// texture factors; material emission remains HDR and is not occluded.
+    /// For mixed draws the same quantization applies to untextured geometry;
+    /// use [`Self::render_lighting`] for the unchanged texture-off path.
+    /// At 4×, normals, depth and material ids stay per sample. Colour,
+    /// emissive factors and occlusion use the renderer's resolves. TAA motion
+    /// targets are not part of this path.
+    ///
+    /// # Panics
+    /// Panics if the textured pipeline was not created.
+    pub fn render_lighting_textured(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        g: &GbufferTargets<'_>,
+        output: &wgpu::TextureView,
+        ao: Option<&wgpu::TextureView>,
+    ) {
+        self.render_lighting_textured_with_ao(device, encoder, g, output, ao, None);
+    }
+
+    /// Shade a textured 1x g-buffer with independent material and
+    /// screen-space AO. Each missing factor binds white; the shader multiplies
+    /// both and applies the result to ambient and IBL, not direct light.
+    ///
+    /// # Panics
+    /// Panics if the textured pipeline was not created.
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(complexity, error_handling) reason: "a missing textured pipeline is a caller bug, same as the untextured lighting entry"
+    // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the g-buffer, the output and the two AO views"
+    pub fn render_lighting_textured_with_ao(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        g: &GbufferTargets<'_>,
+        output: &wgpu::TextureView,
+        material_ao: Option<&wgpu::TextureView>,
+        screen_ao: Option<&wgpu::TextureView>,
+    ) {
+        let pipeline = self
+            .lighting_pass
+            .textured_pipeline
+            .as_ref()
+            .expect("textured lighting pipeline");
+        self.render_lighting_impl(
+            device,
+            encoder,
+            g,
+            output,
+            LightingAo::Textured {
+                material: material_ao,
+                screen: screen_ao,
+            },
+            pipeline,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // qual:allow(complexity, max_function_lines=123) reason: "two binding tables and one render pass"
+    // qual:allow(srp, max_parameters=6) reason: "pass resources plus the selected pipeline"
+    // qual:allow(complexity, error_handling) reason: "a missing textured layout is a caller bug after ensure_textured_gbuffer"
+    fn render_lighting_impl(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        g: &GbufferTargets<'_>,
+        output: &wgpu::TextureView,
+        ao: LightingAo<'_>,
+        pipeline: &wgpu::RenderPipeline,
+    ) {
         // The bind group is rebuilt per frame: gbuffer views come from the
         // render-plan pool (transient) or from persistent textures, and the
         // material buffer may have grown since the last frame.
@@ -153,47 +299,72 @@ impl Renderer3D {
         let resolves = self.gbuffer.resolves.as_ref();
         let albedo_view = resolves.map_or(g.albedo, |r| &r.albedo_view);
         let normal_view = g.normal;
-        let world_position_view = resolves.map_or(g.world_position, |r| &r.world_position_view);
+        // The textured shader reconstructs world position from depth and
+        // repurposes binding 6 for material AO; the legacy binding is unchanged.
+        let is_textured = matches!(ao, LightingAo::Textured { .. });
+        let (world_position_view, screen_ao) = match ao {
+            LightingAo::Legacy(screen) => (
+                resolves.map_or(g.world_position, |r| &r.world_position_view),
+                screen,
+            ),
+            LightingAo::Textured { material, screen } => {
+                let resolved = self
+                    .gbuffer
+                    .resolves
+                    .as_ref()
+                    .map(|resolves| &resolves.occlusion_view);
+                (
+                    resolved.unwrap_or_else(|| material.unwrap_or_else(|| self.ao_white_view())),
+                    screen,
+                )
+            }
+        };
         let material_params_view = resolves.map_or(g.material_params, |r| &r.material_params_view);
+        let mut resources = shaders::lighting_generated::LIGHTING_RESOURCES.to_vec();
+        let bind_layout = if is_textured {
+            resources.push(shaders::lighting_generated::TEXTURED_EMISSIVE_RESOURCE);
+            self.lighting_pass
+                .textured_bind_group_layout
+                .as_ref()
+                .expect("textured lighting layout")
+        } else {
+            &self.lighting_pass.bind_group_layout
+        };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lighting bind group (frame)"),
-            layout: &self.lighting_pass.bind_group_layout,
-            entries: &shaders::bind_group_entries(
-                &shaders::lighting_generated::LIGHTING_RESOURCES,
-                |r| match r.name {
-                    "camera" => Some(self.camera_buffer.as_entire_binding()),
-                    "lighting" => Some(self.lighting_buffer.as_entire_binding()),
-                    "materials" => Some(material.as_entire_binding()),
-                    "albedo_tex" => Some(wgpu::BindingResource::TextureView(albedo_view)),
-                    "normal_tex" => Some(wgpu::BindingResource::TextureView(normal_view)),
-                    "material_id_tex" => Some(wgpu::BindingResource::TextureView(g.material_id)),
-                    "world_pos_tex" => {
-                        Some(wgpu::BindingResource::TextureView(world_position_view))
-                    }
-                    "mat_params_tex" => {
-                        Some(wgpu::BindingResource::TextureView(material_params_view))
-                    }
-                    "depth_tex" => Some(wgpu::BindingResource::TextureView(g.depth)),
-                    "lighting_sampler" => {
-                        Some(wgpu::BindingResource::Sampler(&self.lighting_pass.sampler))
-                    }
-                    "shadow_tex" => Some(wgpu::BindingResource::TextureView(
-                        self.shadow_sample_view(),
-                    )),
-                    "csm_tex" => Some(wgpu::BindingResource::TextureView(&self.csm_array_view)),
-                    "shadow_sampler" => Some(wgpu::BindingResource::Sampler(&self.shadow_sampler)),
-                    "shadow_cube_tex" => Some(wgpu::BindingResource::TextureView(
-                        &self.shadow_cube_array_view,
-                    )),
-                    "prefilter_cube" | "irradiance_cube" | "brdf_lut" | "ibl_sampler" => {
-                        self.ibl.binding(r.name)
-                    }
-                    "ao_tex" => Some(wgpu::BindingResource::TextureView(
-                        ao.unwrap_or_else(|| self.ao_white_view()),
-                    )),
-                    _ => self.clusters.entry(r.name),
-                },
-            )
+            layout: bind_layout,
+            entries: &shaders::bind_group_entries(&resources, |r| match r.name {
+                "camera" => Some(self.camera_buffer.as_entire_binding()),
+                "lighting" => Some(self.lighting_buffer.as_entire_binding()),
+                "materials" => Some(material.as_entire_binding()),
+                "albedo_tex" => Some(wgpu::BindingResource::TextureView(albedo_view)),
+                "normal_tex" => Some(wgpu::BindingResource::TextureView(normal_view)),
+                "material_id_tex" => Some(wgpu::BindingResource::TextureView(g.material_id)),
+                "world_pos_tex" => Some(wgpu::BindingResource::TextureView(world_position_view)),
+                "mat_params_tex" => Some(wgpu::BindingResource::TextureView(material_params_view)),
+                "emissive_rg_tex" => Some(wgpu::BindingResource::TextureView(
+                    resolves.map_or(g.world_position, |resolves| &resolves.world_position_view),
+                )),
+                "depth_tex" => Some(wgpu::BindingResource::TextureView(g.depth)),
+                "lighting_sampler" => {
+                    Some(wgpu::BindingResource::Sampler(&self.lighting_pass.sampler))
+                }
+                "shadow_tex" => Some(wgpu::BindingResource::TextureView(
+                    self.shadow_sample_view(),
+                )),
+                "csm_tex" => Some(wgpu::BindingResource::TextureView(&self.csm_array_view)),
+                "shadow_sampler" => Some(wgpu::BindingResource::Sampler(&self.shadow_sampler)),
+                "shadow_cube_tex" => Some(wgpu::BindingResource::TextureView(
+                    &self.shadow_cube_array_view,
+                )),
+                "prefilter_cube" | "irradiance_cube" | "brdf_lut" | "ibl_sampler" => {
+                    self.ibl.binding(r.name)
+                }
+                "ao_tex" => Some(wgpu::BindingResource::TextureView(
+                    screen_ao.unwrap_or_else(|| self.ao_white_view()),
+                )),
+                _ => self.clusters.entry(r.name),
+            })
             .unwrap_or_default(),
         });
 
@@ -222,7 +393,7 @@ impl Renderer3D {
             multiview_mask: None,
         });
 
-        rpass.set_pipeline(&self.lighting_pass.pipeline);
+        rpass.set_pipeline(pipeline);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
     }

@@ -40,6 +40,8 @@ fn probe_scene(tessellations: &[(u32, u32)]) -> Scene {
                     emission: [0.0, 0.0, 0.0],
                     metallic: ornis_core::Metallic::new(0.0),
                 },
+                mesh_attributes: None,
+                material_images: None,
             })
             .collect(),
         lights: Vec::new(),

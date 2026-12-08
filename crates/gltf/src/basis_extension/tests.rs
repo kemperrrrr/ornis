@@ -215,7 +215,7 @@ fn optional_invalid_or_unsupported_basis_uses_png_but_required_returns_error() {
         ));
         doc.as_object_mut().unwrap().remove("extensionsRequired");
         let image = selected(&doc).unwrap();
-        assert_eq!(image.rgba8().unwrap().pixels, [17, 83, 191, 255]);
+        assert_eq!(image.rgba8().unwrap().pixels.as_ref(), &[17, 83, 191, 255]);
         doc["textures"][0].as_object_mut().unwrap().remove("source");
         assert!(
             selected(&doc).is_err(),
@@ -239,8 +239,14 @@ fn source_selection_is_per_texture_not_per_image() {
     let material = &model.primitives[0].material;
     for role in [crate::TextureRole::BaseColor, crate::TextureRole::Normal] {
         assert_eq!(
-            material.texture(role).unwrap().rgba8().unwrap().pixels,
-            [17, 83, 191, 255]
+            material
+                .texture(role)
+                .unwrap()
+                .rgba8()
+                .unwrap()
+                .pixels
+                .as_ref(),
+            &[17, 83, 191, 255]
         );
     }
 }

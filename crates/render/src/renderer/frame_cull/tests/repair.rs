@@ -1,7 +1,7 @@
 //! CPU tests of the frame culler's self-repair and reporting (#337 review
 //! R1, R3, R7, R9): a structurally corrupted tree rebuilt by the audit,
 //! the quarantine fallback, small objects far from the origin, and the
-//! disengage notes.
+//! disengage notes; plus the scan each mode routes a view to (#233).
 
 use super::*;
 
@@ -166,4 +166,37 @@ fn disengage_reasons_are_noted_per_draw_and_reported_once() {
         None,
         "nothing is noted while culling is off"
     );
+}
+
+#[test]
+fn each_mode_routes_its_views_to_its_scan() {
+    assert_eq!(view_scan(FrameCulling::Auto, false), ViewScan::Parallel);
+    assert_eq!(view_scan(FrameCulling::Linear, false), ViewScan::Linear);
+    assert_eq!(
+        view_scan(FrameCulling::Bvh, false),
+        ViewScan::Linear,
+        "a quarantined or idle tree scans on the calling thread"
+    );
+    assert_eq!(view_scan(FrameCulling::Bvh, true), ViewScan::Tree);
+    assert_eq!(FrameCulling::default(), FrameCulling::Auto, "#233");
+}
+
+#[test]
+fn auto_lists_a_large_scene_like_the_single_thread_scan() {
+    // 35³ = 42 875 records: past two parallel scan chunks.
+    let records = grid(35);
+    let count = records.len() as u32;
+    assert!(records.len() >= 2 * crate::cull_bvh::PARALLEL_SCAN_CHUNK);
+    let mut auto = culler(FrameCulling::Auto, &records);
+    let mut linear = culler(FrameCulling::Linear, &records);
+    for view in views() {
+        let expected = brute_force(&records, &view, records.len());
+        assert_eq!(listed(&mut auto, &view, count), expected);
+        assert_eq!(listed(&mut linear, &view, count), expected);
+        let limit = count - 9;
+        assert_eq!(
+            listed(&mut auto, &view, limit),
+            brute_force(&records, &view, limit as usize)
+        );
+    }
 }

@@ -65,7 +65,9 @@ impl Renderer3D {
     /// without re-converting under its `view_proj`, and arms the
     /// indirect batch when opted in via
     /// [`set_indirect_draw`](Self::set_indirect_draw). A no-op resetting
-    /// to direct when opted out or when no batch was staged. When the
+    /// to direct when opted out or when no batch was staged. The
+    /// compaction applies the distance and screen-size culling of
+    /// [`set_detail_culling`](Self::set_detail_culling) (#233). When the
     /// staging reports
     /// [`CullerError::CapacityExceeded`](crate::gpu_culling::CullerError),
     /// the frame transparently falls back to the direct `draw_indexed`
@@ -97,7 +99,9 @@ impl Renderer3D {
             return;
         };
         self.ensure_culler_capacity(device, records.len());
+        let detail = self.detail_culling();
         let ready = read_lock(&self.culler).as_ref().is_some_and(|culler| {
+            culler.set_detail_culling(detail);
             culler
                 .compact_changed(queue, &view_proj, index_count, &records, &dirty)
                 .is_ok()

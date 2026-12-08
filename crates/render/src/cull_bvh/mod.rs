@@ -66,7 +66,7 @@ use query::TreeView;
 use slots::SlotTable;
 
 pub use bounds::CullAabb;
-pub use lanes::{SPHERE_LANES, SphereLanes};
+pub use lanes::{PARALLEL_SCAN_CHUNK, SPHERE_LANES, ScanParts, SphereLanes};
 pub use query::CullScratch;
 pub use views::{CsmFrame, LightShadowViews, ShadowRig, VisibilityVolume};
 

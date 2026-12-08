@@ -163,12 +163,13 @@ impl Cell {
         self.visible.len()
     }
 
-    /// Visible count of one linear frame: the moved lanes written, then
-    /// the scan.
+    /// Visible count of one linear frame: the moved lanes written and
+    /// their groups refitted, then the scan.
     pub(crate) fn linear_frame(&mut self) -> usize {
         for &slot in &self.dirty {
             self.lanes.set(slot as usize, self.moved[slot as usize]);
         }
+        self.lanes.tighten();
         self.linear()
     }
 

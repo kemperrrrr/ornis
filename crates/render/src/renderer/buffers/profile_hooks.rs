@@ -56,7 +56,8 @@ impl Renderer3D {
     /// ([`upload_instances_with_changes`](Self::upload_instances_with_changes):
     /// the changed-only record build, the write of its dirty runs, and the
     /// frame-cull mirror sync), so the frame-culling A/B (#337) drives
-    /// the upload the ECS hosts run.
+    /// the upload the ECS hosts run. Returns the dirty record indices, for
+    /// [`profile_prepare_indirect`](Self::profile_prepare_indirect).
     // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
     #[doc(hidden)]
     pub fn profile_upload_changed(
@@ -65,9 +66,38 @@ impl Renderer3D {
         queue: &wgpu::Queue,
         (instances, entities): (&[InstanceData], &[Entity]),
         changed: &ornis_core::ComponentChanges,
-    ) {
+    ) -> Vec<u32> {
         let frame = InstanceFrame::new(instances, &[], entities);
-        let _ = self.upload_instances_with_changes(device, queue, frame, changed);
+        self.upload_instances_with_changes(device, queue, frame, changed)
+    }
+
+    /// Test-only profiling hook: the indirect half of a production frame
+    /// (#233) — with [`set_indirect_draw`](Self::set_indirect_draw) on,
+    /// what `RenderSubmit` stages (the record prefix copy and the dirty
+    /// runs of the upload, every record being part of the shared batch
+    /// here) and what `RenderPresent` dispatches (the culler compaction
+    /// under `view_proj` for a mesh of `index_count` indices); with it
+    /// off, only the reset to the direct batch. Returns whether the
+    /// indirect batch is armed, so the frame A/B times the GPU-culled
+    /// camera path against the CPU lists through
+    /// [`render_gbuffer_with_custom`](Self::render_gbuffer_with_custom).
+    // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
+    #[doc(hidden)]
+    pub fn profile_prepare_indirect(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_proj: glam::Mat4,
+        (dirty, index_count): (&[u32], u32),
+    ) -> bool {
+        let staged = self
+            .indirect_draw()
+            .then(|| self.staged_record_prefix(usize::MAX));
+        staged
+            .into_iter()
+            .for_each(|records| self.stage_batch_inputs_changed(view_proj, records, dirty));
+        self.prepare_indirect_batch(device, queue, index_count);
+        self.indirect_batch_ready()
     }
 
     /// Test-only reference switch: `true` makes every instance upload

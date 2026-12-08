@@ -5,8 +5,8 @@
 //! imported primitive becomes one entity at the node's world TRS. The
 //! [`Model`](ornis_gltf::Model) itself keeps the node tree. Cameras, lights
 //! and ambient come from host defaults — a glTF file carries no editor
-//! lighting rig. Textured materials keep their scalar fallback until the
-//! GPU upload step learns images (see `ornis-gltf` docs).
+//! lighting rig. Images and map factors remain alongside the scalar fallback;
+//! the frame renderer still uses the scalar material.
 
 use ornis_gltf::{Model, ModelPrimitive};
 
@@ -66,6 +66,18 @@ pub fn scene_from_model(model: &Model) -> Scene {
     }
 }
 
+/// Flattens a model while retaining both mesh topologies and all vertex lanes.
+///
+/// The envelope also provides a parallel, index-addressed view of the mesh
+/// data now carried by the scene's mesh attributes.
+// qual:test_helper — the scene envelope is exercised by the import tests; production reads mesh attributes
+pub fn scene_with_mesh_views_from_model(model: &Model) -> crate::mesh_views::SceneWithMeshViews {
+    crate::mesh_views::SceneWithMeshViews {
+        scene: scene_from_model(model),
+        mesh_views: model.primitives.iter().map(|p| (&p.mesh).into()).collect(),
+    }
+}
+
 fn entity_from_primitive(model: &Model, index: usize, primitive: &ModelPrimitive) -> EntityDesc {
     let (positions, indices) = primitive.mesh.clone().into_custom();
     let _typed: Vec<ornis_gltf::Triangle> = indices
@@ -82,6 +94,16 @@ fn entity_from_primitive(model: &Model, index: usize, primitive: &ModelPrimitive
         ),
         mesh: MeshDesc::Custom { positions, indices },
         material: material_from_gltf(&primitive.material),
+        mesh_attributes: Some(crate::scene::MeshAttributes {
+            normals: primitive.mesh.normals.clone(),
+            uvs: primitive.mesh.uvs.clone(),
+            tangents: primitive.mesh.tangents.clone(),
+            mesh_views: Some((&primitive.mesh).into()),
+        }),
+        material_images: {
+            let images = crate::material_images::MaterialImages::from(&primitive.material);
+            (images != Default::default()).then_some(images)
+        },
     }
 }
 
@@ -146,6 +168,7 @@ mod tests {
             morph_weights: vec![],
             target_names: vec![],
             tangents: None,
+            textured_view: Default::default(),
         }
     }
 
@@ -198,6 +221,137 @@ mod tests {
         assert!(matches!(entity.material, MaterialDesc::Metal { .. }));
         assert_eq!(entity.material.metallic_units().get(), 1.0);
         assert!(scene.lights.is_empty());
+    }
+
+    #[test]
+    fn old_entity_serialization_without_attributes_still_round_trips() {
+        let entity = entity_from_primitive(
+            &Model {
+                name: "test".into(),
+                nodes: vec![ModelNode {
+                    name: None,
+                    parent: None,
+                    local: Transform::IDENTITY,
+                    primitives: vec![0],
+                    skin: None,
+                }],
+                roots: vec![NodeIdx(0)],
+                primitives: vec![ModelPrimitive {
+                    node: NodeIdx(0),
+                    mesh: mesh(),
+                    material: material(),
+                }],
+                skins: vec![],
+                skel_clips: vec![],
+                anim_clips: vec![],
+                stats: ImportStats::default(),
+            },
+            0,
+            &ModelPrimitive {
+                node: NodeIdx(0),
+                mesh: mesh(),
+                material: material(),
+            },
+        );
+        let mut old = entity;
+        old.mesh_attributes = None;
+        old.material_images = None;
+        let ron = ron::to_string(&old).unwrap();
+        assert!(!ron.contains("mesh_attributes"));
+        assert!(!ron.contains("material_images"));
+        let decoded: EntityDesc = ron::from_str(&ron).unwrap();
+        assert!(decoded.mesh_attributes.is_none());
+        assert!(decoded.material_images.is_none());
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("mesh_attributes"));
+        assert!(!json.contains("material_images"));
+        let decoded: EntityDesc = serde_json::from_str(&json).unwrap();
+        assert!(decoded.mesh_attributes.is_none());
+        assert!(decoded.material_images.is_none());
+    }
+
+    #[test]
+    fn mesh_views_survive_ron_and_json_with_all_vertex_lanes() {
+        let mut original = mesh();
+        original.joints = Some(vec![[1, 2, 3, 4]; 3]);
+        original.weights = Some(vec![[0.4, 0.3, 0.2, 0.1]; 3]);
+        original.morph_targets = vec![ornis_gltf::LoadedMorphTarget {
+            positions: vec![[1.0, 0.0, 0.0]; 3],
+            normals: Some(vec![[0.0, 1.0, 0.0]; 3]),
+            tangents: Some(vec![[0.0, 0.0, 1.0]; 3]),
+        }];
+        original.morph_weights = vec![0.5];
+        original.target_names = vec!["shape".into()];
+        let mut view = original.clone();
+        view.positions.push(view.positions[0]);
+        view.indices[0] = 3;
+        view.joints.as_mut().unwrap().push([1, 2, 3, 4]);
+        view.weights.as_mut().unwrap().push([0.4, 0.3, 0.2, 0.1]);
+        view.morph_targets[0].positions.push([1.0, 0.0, 0.0]);
+        view.morph_targets[0]
+            .normals
+            .as_mut()
+            .unwrap()
+            .push([0.0, 1.0, 0.0]);
+        view.morph_targets[0]
+            .tangents
+            .as_mut()
+            .unwrap()
+            .push([0.0, 0.0, 1.0]);
+        original.textured_view = ornis_gltf::TexturedView::Ready(Box::new(view));
+        let model = Model {
+            name: "views".into(),
+            nodes: vec![ModelNode {
+                name: None,
+                parent: None,
+                local: Transform::IDENTITY,
+                primitives: vec![0],
+                skin: None,
+            }],
+            roots: vec![NodeIdx(0)],
+            primitives: vec![ModelPrimitive {
+                node: NodeIdx(0),
+                mesh: original,
+                material: material(),
+            }],
+            skins: vec![],
+            skel_clips: vec![],
+            anim_clips: vec![],
+            stats: ImportStats::default(),
+        };
+        let envelope = scene_with_mesh_views_from_model(&model);
+        assert_eq!(
+            envelope.scene.entities[0].mesh.as_custom().unwrap().0.len(),
+            3
+        );
+        let expected = envelope.scene.entities[0].mesh_attributes.clone();
+        let ron_scene = envelope.scene.to_ron().unwrap();
+        let decoded = Scene::from_ron(&ron_scene).unwrap();
+        assert_eq!(decoded.entities[0].mesh_attributes, expected);
+        let json_scene = serde_json::to_string(&envelope.scene).unwrap();
+        let decoded: Scene = serde_json::from_str(&json_scene).unwrap();
+        assert_eq!(decoded.entities[0].mesh_attributes, expected);
+        for (text, json) in [
+            (ron::to_string(&envelope).unwrap(), false),
+            (serde_json::to_string(&envelope).unwrap(), true),
+        ] {
+            let back: crate::mesh_views::SceneWithMeshViews = if json {
+                serde_json::from_str(&text).unwrap()
+            } else {
+                ron::from_str(&text).unwrap()
+            };
+            assert_eq!(back.mesh_views, envelope.mesh_views);
+        }
+    }
+
+    #[test]
+    fn legacy_mesh_attributes_without_views_parse_in_ron_and_json() {
+        let ron = "(normals:None,uvs:None,tangents:None)";
+        let json = r#"{"normals":null,"uvs":null,"tangents":null}"#;
+        let a: crate::scene::MeshAttributes = ron::from_str(ron).unwrap();
+        let b: crate::scene::MeshAttributes = serde_json::from_str(json).unwrap();
+        assert_eq!(a, b);
+        assert!(a.mesh_views.is_none());
     }
 
     #[test]

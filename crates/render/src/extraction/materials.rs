@@ -2,40 +2,52 @@
 
 use super::ExtractionStats;
 use super::FrameUpload;
+use ornis_assets::material_images::MaterialImages;
 use ornis_assets::scene::MaterialDesc;
 use ornis_core::OpenPBRMaterial;
 use ornis_core::material::ShadingMode;
 use ornis_core::units::LinearRgb;
 
+type MaterialKey<'a> = (
+    &'a MaterialDesc,
+    Option<ornis_core::Surface>,
+    Option<&'a MaterialImages>,
+);
+
 /// Returns the [`FrameUpload::materials`] index for `material`,
 /// pushing its GPU conversion only on first sight (exact `PartialEq`
 /// dedup — identical [`MaterialDesc`] values with the same
-/// [`ornis_core::Surface`] share one entry). Every reuse of an existing
+/// [`ornis_core::Surface`] and images share one entry). Every reuse of an existing
 /// entry bumps [`ExtractionStats::materials_deduped`].
 ///
 /// `surface` is applied after [`material_to_gpu`], so a glTF metalness
 /// value (the assets track writes it as a number) is the input and
 /// the override replaces only the three surface slots.
-pub(super) fn deduped_material_index(
+// qual:allow(srp, max_parameters=6) reason: "the upload, the seen-set and the four parts of one material key"
+pub(super) fn deduped_material_index<'a>(
     extracted: &mut FrameUpload,
-    seen: &mut Vec<(MaterialDesc, Option<ornis_core::Surface>)>,
-    material: &MaterialDesc,
+    seen: &mut Vec<MaterialKey<'a>>,
+    material: &'a MaterialDesc,
     surface: Option<ornis_core::Surface>,
+    images: Option<&'a MaterialImages>,
     stats: &mut ExtractionStats,
 ) -> crate::renderer::MaterialIdx {
     if let Some(index) = seen
         .iter()
-        .position(|(known, known_surface)| known == material && *known_surface == surface)
+        .position(|(known, known_surface, known_images)| {
+            *known == material && *known_surface == surface && *known_images == images
+        })
     {
         stats.materials_deduped += 1;
         return crate::renderer::MaterialIdx::from(index as u32);
     }
-    seen.push((material.clone(), surface));
+    seen.push((material, surface, images));
     let mut gpu = material_to_gpu(material);
     if let Some(surface) = surface {
         apply_surface_override(&mut gpu, &surface);
     }
     extracted.materials.push(gpu);
+    extracted.material_images.push(images.cloned());
     crate::renderer::MaterialIdx::from_raw(extracted.materials.len() as u32 - 1)
 }
 /// `specular.params[0]`: specular lobe weight.

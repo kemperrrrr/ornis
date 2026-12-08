@@ -174,7 +174,7 @@ jobs:
         with:
           shared-key: frame-ab-${{ matrix.os }}
 
-      - name: Frame A/B (Off / Linear / Bvh / Auto, Off with the full upload)
+      - name: Frame A/B (Off / Linear / Auto / Auto+indirect / Bvh, Off with the full upload)
         shell: bash
         run: |
           set -o pipefail
@@ -199,6 +199,6 @@ jobs:
             grep -E '^(\||#)' target/frame-ab.md
             echo
             grep -oE 'frame ab [a-z]+ timestamps: .*' target/frame-ab.log | sed 's/^/- /'
-            grep -E '^- write cost' target/frame-ab.md
+            grep -E '^- (write cost|frame ab)' target/frame-ab.md
           } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"

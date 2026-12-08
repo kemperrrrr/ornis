@@ -46,6 +46,7 @@ use glam::Vec4;
 use crate::antialias::MotionValidity;
 use crate::camera::Frustum;
 use crate::cull_bvh::{CullBvh, CullSyncStats};
+use crate::detail_cull::{DetailCulling, DetailView};
 use crate::extraction::instance_sphere;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
@@ -68,9 +69,10 @@ pub const INDIRECT_ARGS_WORD_BYTES: u64 = 4;
 /// [`reset_indirect_instance_count`].
 pub const INSTANCE_COUNT_WORD: usize = 1;
 
-/// Byte size of the [`CullParams`] uniform block: six `vec4` planes plus
-/// the instance count padded to a 16-byte stride.
-pub const CULL_PARAMS_BYTE_SIZE: u64 = 112;
+/// Byte size of the [`CullParams`] uniform block: six `vec4` planes, the
+/// instance count padded to a 16-byte stride, and the two detail-culling
+/// `vec4`s (#233).
+pub const CULL_PARAMS_BYTE_SIZE: u64 = 144;
 
 /// Pad words after [`CullParams::count`]: the count is one `u32` inside a
 /// 16-byte uniform stride.
@@ -113,8 +115,10 @@ impl DrawIndexedIndirectArgs {
 }
 
 /// Uniform block of [`CULL_COMPUTE_WGSL`]: the six normalized frustum
-/// planes plus the source instance count, padded to `112` bytes (see
-/// [`CULL_PARAMS_BYTE_SIZE`]).
+/// planes, the source instance count padded to a 16-byte stride, and the
+/// distance and screen-size test of [`DetailView`] (#233), `144` bytes in
+/// all (see [`CULL_PARAMS_BYTE_SIZE`]). The first `112` bytes keep the
+/// frustum-only layout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CullParams {
@@ -124,6 +128,11 @@ pub struct CullParams {
     pub count: u32,
     /// Padding to the 16-byte uniform stride (never read).
     _pad: [u32; CULL_PARAM_PAD_WORDS],
+    /// World-space eye of the view (`w` unused).
+    pub eye: [f32; 4],
+    /// The draw distance and the size scale of the [`DetailView`] (`0`
+    /// switches a test off), then two unused words.
+    pub detail: [f32; 4],
 }
 
 /// Packs the frame culling uniform from `view_proj`: the same six
@@ -135,7 +144,15 @@ pub struct CullParams {
 /// fails open exactly like [`Frustum::sphere_visible`], which skips
 /// them on the CPU.
 pub fn cull_params(view_proj: &Mat4, count: u32) -> CullParams {
+    cull_params_with_detail(view_proj, count, DetailCulling::OFF)
+}
+
+/// [`cull_params`] with the distance and screen-size test of `detail` in
+/// `view_proj` ([`DetailView::of`]); an off test packs zeros, which the
+/// kernel skips.
+pub fn cull_params_with_detail(view_proj: &Mat4, count: u32, detail: DetailCulling) -> CullParams {
     let planes: [Vec4; FRUSTUM_PLANE_COUNT] = Frustum::from_view_proj(view_proj).planes();
+    let detail = DetailView::of(detail, view_proj);
     CullParams {
         planes: planes.map(|plane| {
             if plane.is_finite() {
@@ -146,6 +163,10 @@ pub fn cull_params(view_proj: &Mat4, count: u32) -> CullParams {
         }),
         count,
         _pad: [0; CULL_PARAM_PAD_WORDS],
+        eye: detail.map_or_else(Default::default, |view| view.eye.extend(0.0).to_array()),
+        detail: detail.map_or_else(Default::default, |view| {
+            [view.max_distance, view.size_scale, 0.0, 0.0]
+        }),
     }
 }
 
@@ -158,15 +179,28 @@ pub fn cull_params(view_proj: &Mat4, count: u32) -> CullParams {
 /// mutating the input, so the kept set always matches the destructive
 /// CPU culler. Cost is `O(n)` sphere tests.
 pub fn compact_visible_indices(instances: &[InstanceData], view_proj: &Mat4) -> Vec<u32> {
+    compact_visible_indices_with_detail(instances, view_proj, DetailCulling::OFF)
+}
+
+/// [`compact_visible_indices`] that also drops the instances the distance
+/// and screen-size test of `detail` rejects ([`DetailView::keeps`] on
+/// [`instance_sphere`]): the reference of the GPU pass under
+/// [`cull_params_with_detail`] (#233).
+pub fn compact_visible_indices_with_detail(
+    instances: &[InstanceData],
+    view_proj: &Mat4,
+    detail: DetailCulling,
+) -> Vec<u32> {
     let frustum = Frustum::from_view_proj(view_proj);
+    let detail = DetailView::of(detail, view_proj);
     instances
         .iter()
         .enumerate()
         .filter_map(|(index, instance)| {
             let (center, radius) = instance_sphere(instance);
-            frustum
-                .sphere_visible(center, radius)
-                .then_some(index as u32)
+            let kept = frustum.sphere_visible(center, radius)
+                && detail.is_none_or(|view| view.keeps(center, radius));
+            kept.then_some(index as u32)
         })
         .collect()
 }
@@ -530,6 +564,8 @@ pub use culler::{Culler, CullerError};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod detail;
     use crate::camera::CameraView;
     use crate::extraction::cull_frame_upload;
     use crate::extraction::extract_render_data;
