@@ -1484,8 +1484,12 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   сна, событий, в оркестратор `Engine`/`SolverKind` не заведён —
   осознанно (см. шапку модуля).
 - **D1 — Deformables / Soft Bodies (план, IDEAS §29):** предусловие
-  §29 («когда дойдём — брать XPBD Мюллера») закрыто XPBD-движком выше —
-  compliance-ядро `Δλ` уже лежит в `xpbd.rs` и переиспользуется 1:1.
+  §29 образца 2026-09-01 («когда дойдём — брать XPBD Мюллера») было
+  закрыто XPBD-движком выше — compliance-ядро `Δλ` лежит в `xpbd.rs`
+  и переиспользуется 1:1. **Обновление 2026-12-07:** §29 пересмотрен:
+  цель — один солвер AVBD для rigid+soft (issues #348, #349 и #350);
+  XPBD-путь для soft остаётся запасным, не удаляется. Для жидкостей
+  (D2 ниже) рекомендация «брать XPBD, не AVBD» не меняется.
   Сущности сейчас нет (поиск `soft|cloth|particle|deform` по крейтам
   пуст; `RigidBody` не подходит — частице не нужны кватернион/инерция).
   Шаги: (1) `SoftBody { particles: Vec<Particle{position, prev_position,
@@ -1572,8 +1576,9 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
 - **D2 — Жидкости: Position Based Fluids (план, IDEAS §29):** тот же
   XPBD-ядро `Δλ = (−C − α̃λ)/(w + α̃)` из `crates/physics/src/xpbd.rs`,
   но констрейнт плотности `C = ρ/ρ₀ − 1` с Poly6/Spiky-ядрами +
-  XSPH-вязкость/завихренность (Macklin–Müller 2013; §29 предписывает
-  «для частиц брать XPBD Мюллера, не AVBD»). Шаги: (1) `fluid.rs` +
+  XSPH-вязкость/завихренность (Macklin–Müller 2013; после пересмотра
+  §29 2026-12-07 рекомендация для жидкостей та же: «брать XPBD
+  Мюллера, не AVBD»). Шаги: (1) `fluid.rs` +
   `FluidBody { particles, rest_density, smoothing_radius }`; (2) соседский
   поиск расширением `soft_self.rs`-грида (сейчас `cell=2r` под
   self-collision — вернуть пары для SPH-сумм); (3) density-пасс в том же
