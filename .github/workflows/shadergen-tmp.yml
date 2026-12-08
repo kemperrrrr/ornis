@@ -1,11 +1,11 @@
 # TEMPORARY (#233): generates the checked-in Hi-Z WGSL from the new
 # wasm2gpu kernel crate without a local toolchain, then commits it back.
 # Removed in the next commit.
-name: Hi-Z WGSL generation (temporary)
+name: Hi-Z and cull debug WGSL generation (temporary)
 on:
   push:
     branches: [arena/ef74dd4a-ornis]
-    paths: [".github/workflows/shadergen-tmp.yml", "crates/gpu-hiz/**"]
+    paths: [".github/workflows/shadergen-tmp.yml", "crates/gpu-hiz/**", "crates/gpu-cull-debug/**"]
 permissions:
   contents: write
   pull-requests: write
@@ -26,7 +26,11 @@ jobs:
           run() { echo "### $*" >> "$RUNNER_TEMP/log.txt"; "$@" 2>&1 | tee -a "$RUNNER_TEMP/log.txt"; [ "${PIPESTATUS[0]}" = 0 ] || status=1; }
           run cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main_pyramid --artifact crates/render/src/renderer/occlusion/pyramid_generated.wgsl
           run cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main --artifact crates/render/src/renderer/occlusion/test_generated.wgsl
-          run cargo clippy -p ornis-gpu-hiz --all-targets -- -D warnings
+          mkdir -p crates/render/src/renderer/cull_debug
+          run cargo xtask build-shaders --package ornis-gpu-cull-debug --entry vs_main --artifact crates/render/src/renderer/cull_debug/bounds_vertex_generated.wgsl
+          run cargo xtask build-shaders --package ornis-gpu-cull-debug --entry vs_hidden --artifact crates/render/src/renderer/cull_debug/hidden_vertex_generated.wgsl
+          run cargo xtask build-shaders --package ornis-gpu-cull-debug --entry fs_main --artifact crates/render/src/renderer/cull_debug/fragment_generated.wgsl
+          run cargo clippy -p ornis-gpu-hiz -p ornis-gpu-cull-debug --all-targets -- -D warnings
           exit $status
       - name: Post the failure log to the PR
         if: failure()
@@ -45,7 +49,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add crates/render/src/renderer/occlusion/*.wgsl
+          git add crates/render/src/renderer/occlusion/*.wgsl crates/render/src/renderer/cull_debug/*.wgsl
           git diff --cached --stat
-          git commit -m "chore(shaders): generate the Hi-Z WGSL (#233)" || exit 0
+          git commit -m "chore(shaders): generate the Hi-Z and cull debug WGSL (#233, #241)" || exit 0
           git push

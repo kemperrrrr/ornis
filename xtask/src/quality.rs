@@ -2452,6 +2452,27 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-cull-debug"),
+        Some("vs_main"),
+        "crates/render/src/renderer/cull_debug/bounds_vertex_generated.wgsl",
+        "cargo xtask build-shaders --check (cull debug bounds vertex WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-cull-debug"),
+        Some("vs_hidden"),
+        "crates/render/src/renderer/cull_debug/hidden_vertex_generated.wgsl",
+        "cargo xtask build-shaders --check (cull debug occlusion vertex WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-cull-debug"),
+        Some("fs_main"),
+        "crates/render/src/renderer/cull_debug/fragment_generated.wgsl",
+        "cargo xtask build-shaders --check (cull debug fragment WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-hiz"),
         Some("cs_main_pyramid"),
         "crates/render/src/renderer/occlusion/pyramid_generated.wgsl",

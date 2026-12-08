@@ -34,6 +34,7 @@ members = [
     "crates/gpu-blur",
     "crates/gpu-histogram",
     "crates/gpu-hiz",
+    "crates/gpu-cull-debug",
     "crates/gpu-adapt",
     "crates/gpu-avbd",
     "crates/gpu-blit",

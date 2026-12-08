@@ -1,9 +1,9 @@
 //! Headless GPU pixel gates for the two-phase Hi-Z occlusion culling of
 //! the indirect batch (#233, [`Renderer3D::set_occlusion_culling`]).
 //!
-//! Two renderers run the same frames over the GPU compaction
-//! (`set_indirect_draw`), one with occlusion culling on, and every frame
-//! must render bit-identical pixels:
+//! Two renderers run the same frames through the frame plan over the GPU
+//! compaction (`set_indirect_draw`), one with occlusion culling on, and
+//! every frame must render bit-identical pixels:
 //!
 //! 1. The first frame has no previous pyramid: every candidate is drawn
 //!    early and nothing is culled.
@@ -14,8 +14,8 @@
 //!    defers the spheres, and the second phase must bring them back as
 //!    the late list: a first-phase guess never drops an instance.
 //!
-//! `render_scene` runs the hybrid chain, so the gates also pin that the
-//! forward pass draws the early and the late list (drawing the culler's
+//! The plan runs the hybrid chain, so the gates also pin that the forward
+//! pass draws the early and the late list (drawing the culler's
 //! whole list there would be invisible here, the culled spheres failing
 //! the depth test; dropping the late list would not). The lights cast no
 //! shadows, which take every caster on the CPU path.
@@ -25,12 +25,17 @@
 #[allow(dead_code)]
 mod common;
 
-use common::cull_scene::{camera_vp, frame_spec, gray_material, make_instance, on_screen};
+use common::cull_scene::{
+    AMBIENT, EYE, FORMAT, FRAME_H, FRAME_W, camera_vp, frame_spec, gray_material, make_instance,
+    on_screen,
+};
+use common::sized::render_and_readback;
 use glam::Vec3;
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::UnitVec3;
 use ornis_render::{
-    InstanceData, Mesh, OcclusionCounts, Renderer3D, SINGLE_SAMPLE_COUNT, create_sphere,
+    InstanceData, Mesh, OcclusionCounts, RenderContext, RenderFrame3D, Renderer3D,
+    SINGLE_SAMPLE_COUNT, create_sphere,
 };
 
 /// Spheres hidden behind the occluder in [`Occluder::InFront`].
@@ -76,30 +81,49 @@ fn lights() -> [LightDesc; 1] {
     }]
 }
 
-/// A renderer on the GPU compaction, with occlusion culling per `occlusion`.
-fn renderer(device: &wgpu::Device, queue: &wgpu::Queue, occlusion: bool) -> Renderer3D {
+/// A renderer on the GPU compaction, with occlusion culling per
+/// `occlusion`, and the frame plan it renders through: the plan's g-buffer
+/// pass takes the armed indirect batch (`render_scene` always draws the
+/// g-buffer directly).
+fn renderer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    occlusion: bool,
+) -> (Renderer3D, RenderFrame3D) {
     let renderer = Renderer3D::new(device, &frame_spec().surface_config(), SINGLE_SAMPLE_COUNT);
     renderer.upload_materials(device, queue, &[gray_material()]);
     renderer.set_indirect_draw(true);
     renderer.set_occlusion_culling(occlusion);
     assert_eq!(renderer.occlusion_culling(), occlusion);
-    renderer
+    (renderer, RenderFrame3D::new(FORMAT, (FRAME_W, FRAME_H)))
 }
 
-/// Stages and renders one frame of `occluder`'s scene; returns the pixels.
+/// Stages and renders one frame of `occluder`'s scene through `plan`;
+/// returns the pixels.
 fn frame(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
-    renderer: &Renderer3D,
+    (renderer, plan): (&Renderer3D, &mut RenderFrame3D),
     mesh: &Mesh,
     occluder: Occluder,
 ) -> Vec<u8> {
     let instances = scene(occluder);
+    let count = instances.len() as u32;
     renderer.upload_instances(device, queue, &instances);
-    let dirty: Vec<u32> = (0..instances.len() as u32).collect();
+    renderer.set_camera(queue, &camera_vp().to_cols_array_2d(), EYE);
+    renderer.set_lights(queue, AMBIENT, &lights());
+    let dirty: Vec<u32> = (0..count).collect();
     let indirect = (dirty.as_slice(), mesh.num_indices);
     let armed = renderer.profile_prepare_indirect(device, queue, camera_vp(), indirect);
     assert!(armed, "the compaction is armed");
-    common::cull_scene::render_batch(device, queue, renderer, (&instances, mesh, &lights()))
+    render_and_readback(device, queue, &frame_spec(), |encoder, target| {
+        let context = RenderContext {
+            device,
+            queue,
+            encoder,
+            target,
+        };
+        plan.render(context, renderer, mesh, count);
+    })
 }
 
 /// The expected counts of a frame whose first phase draws `early` and
@@ -120,8 +144,8 @@ fn gpu_parity_occlusion_culling_renders_bit_identical_pixels_across_phases() {
     };
     let gpu = (&device, &queue);
     let mesh = create_sphere(&device, 1.0, 24, 16);
-    let reference = renderer(&device, &queue, false);
-    let culled = renderer(&device, &queue, true);
+    let (reference, mut reference_plan) = renderer(&device, &queue, false);
+    let (culled, mut culled_plan) = renderer(&device, &queue, true);
     let all = 1 + BESIDE + HIDDEN;
     let steps = [
         (Occluder::InFront, counts(all, 0, 0)),
@@ -129,8 +153,8 @@ fn gpu_parity_occlusion_culling_renders_bit_identical_pixels_across_phases() {
         (Occluder::Aside, counts(1 + BESIDE, HIDDEN, HIDDEN)),
     ];
     for (step, (occluder, expected)) in steps.into_iter().enumerate() {
-        let unculled = frame(gpu, &reference, &mesh, occluder);
-        let pixels = frame(gpu, &culled, &mesh, occluder);
+        let unculled = frame(gpu, (&reference, &mut reference_plan), &mesh, occluder);
+        let pixels = frame(gpu, (&culled, &mut culled_plan), &mesh, occluder);
         let read = culled.read_occlusion_counts(&device, &queue);
         assert_eq!(read, Some(expected), "frame {step}: {occluder:?}");
         assert!(pixels == unculled, "frame {step}: pixels differ");
@@ -153,7 +177,7 @@ fn gpu_parity_occlusion_culling_without_indirect_draw_keeps_the_frame() {
     let batch = (instances.as_slice(), &mesh, lights.as_slice());
     let mut pixels = Vec::new();
     for occlusion in [false, true] {
-        let direct = renderer(&device, &queue, occlusion);
+        let (direct, _) = renderer(&device, &queue, occlusion);
         direct.set_indirect_draw(false);
         pixels.push(common::cull_scene::render_batch(
             &device, &queue, &direct, batch,

@@ -1,0 +1,17 @@
+[package]
+name = "ornis-gpu-cull-debug"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Line shaders of the culling debug overlay (bounds and frusta) on the llvm2gpu SDK"
+
+[dependencies]
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true
