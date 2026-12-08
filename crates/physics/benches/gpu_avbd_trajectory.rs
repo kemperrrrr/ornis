@@ -149,7 +149,7 @@ mod work {
         // `sweep_round_trip`. Both see the same machine noise, so the
         // comparison does not depend on how loaded the host happens to be.
         let two_submit = timed(|| {
-            solver.upload(&systems, &all_rows);
+            solver.upload(&systems, &all_rows).expect("systems upload");
             solver.solve_scene(count, &scene, DT).expect("scene solve");
             let _ = solver.try_download().expect("download must map");
         });
@@ -170,7 +170,7 @@ mod work {
         // This bounds submission cost only — it does not re-stage rows or write
         // poses, so it is NOT the cost of an iteration loop.
         let batch_ms = timed(|| {
-            solver.upload(&systems, &all_rows);
+            solver.upload(&systems, &all_rows).expect("systems upload");
             solver
                 .solve_iterations_scene(count, DT, ITERS, &scene)
                 .expect("scene batch");

@@ -22,7 +22,7 @@ type ForceCase = ([f32; 3], [f32; 3], [f32; 2], [f32; 2]);
 /// against the device runs through `gpu_batches` once the staging uses it.
 #[test]
 fn contact_force_invariants_hold() {
-    // (cn, pen, lam, ct, mu)
+    // (pen, lam, ct, mu)
     let cases: [ForceCase; 8] = [
         ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0], [0.5, 0.5]),
         (
@@ -49,8 +49,18 @@ fn contact_force_invariants_hold() {
         ),
     ];
     for (i, (pen, lam, ct, mu)) in cases.iter().enumerate() {
-        let cn = 0.0;
-        let f = contact_force_cpu(cn, *pen, *lam, *ct, *mu);
+        let cn = if i % 2 == 0 { -0.02 } else { 0.015 };
+        let expected = ornis_physics::avbd::contact_force_for_test(cn, *pen, *lam, *ct, *mu);
+        let f = ornis_gpu_avbd::contact_force(cn, *pen, *lam, *ct, *mu);
+        for axis in 0..3 {
+            let tolerance = 1e-4 + 1e-5 * expected[axis].abs().max(f[axis].abs());
+            assert!(
+                (f[axis] - expected[axis]).abs() <= tolerance,
+                "case {i}, axis {axis}: kernel {} vs CPU {} (tol {tolerance})",
+                f[axis],
+                expected[axis]
+            );
+        }
         assert!(
             f[0] <= 0.0,
             "case {i}: normal force {} is not push-only",
@@ -73,37 +83,6 @@ fn contact_force_invariants_hold() {
             );
         }
     }
-}
-
-/// The CPU `contact_force`, copied here so the gate does not depend on it
-/// staying public. Must stay byte-identical to `avbd::rows::contact_force`.
-fn contact_force_cpu(
-    cn: f32,
-    pens: [f32; 3],
-    lam: [f32; 3],
-    ct: [f32; 2],
-    mu: [f32; 2],
-) -> [f32; 3] {
-    let fn_c = (pens[0] * cn + lam[0]).min(0.0);
-    let ft_raw = [pens[1] * ct[0] + lam[1], pens[2] * ct[1] + lam[2]];
-    let b1 = fn_c.abs() * mu[0];
-    let b2 = fn_c.abs() * mu[1];
-    if b1 <= 0.0 || b2 <= 0.0 {
-        let t1 = if b1 <= 0.0 {
-            0.0
-        } else {
-            ft_raw[0].clamp(-b1, b1)
-        };
-        let t2 = if b2 <= 0.0 {
-            0.0
-        } else {
-            ft_raw[1].clamp(-b2, b2)
-        };
-        return [fn_c, t1, t2];
-    }
-    let s = (ft_raw[0] / b1) * (ft_raw[0] / b1) + (ft_raw[1] / b2) * (ft_raw[1] / b2);
-    let k = if s > 1.0 { 1.0 / s.sqrt() } else { 1.0 };
-    [fn_c, ft_raw[0] * k, ft_raw[1] * k]
 }
 
 /// `tangent_basis` must return an orthonormal pair perpendicular to `n`,

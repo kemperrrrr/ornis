@@ -118,6 +118,17 @@ mod contact_tests;
 #[cfg(test)]
 mod joint_tests;
 
+#[doc(hidden)]
+// qual:api — public counterpart for cross-crate contact-force parity tests.
+pub fn contact_force_for_test(
+    cn: f32,
+    pens: [f32; 3],
+    lam: [f32; 3],
+    ct: [f32; 2],
+    mu: [f32; 2],
+) -> [f32; 3] {
+    AvbdEngine::contact_force(cn, pens, lam, ct, mu)
+}
 pub use assembly::solve_6x6;
 
 /// Spatial degrees of freedom per rigid body (3 linear + 3 angular):
@@ -419,6 +430,19 @@ struct Discovered {
     fresh: Vec<(Vec3, Vec3)>,
     wake_vote: bool,
 }
+/// Why the device sweep declined a step and used the CPU instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuFallbackReason {
+    /// A joint or contact mode is not represented by the device scene.
+    UnsupportedScene,
+    /// Contact indices or adjacency cannot cross the device ABI.
+    SceneLayout,
+    /// Systems, rows, or packed scene exceed their allocated capacity.
+    Capacity,
+    /// Device dispatch or readback failed.
+    Dispatch,
+}
+
 /// AVBD rigid-body engine; see the module docs for formulation and scope.
 ///
 /// Bodies are stored in handle order (`swap_remove` on removal, exactly like
@@ -471,11 +495,16 @@ pub struct AvbdEngine {
     /// CPU fallback, not one per iteration.
     #[cfg(feature = "gpu")]
     gpu_sweep_attached: bool,
-    /// Cached graph colouring for the current contact/joint graph, keyed by
-    /// `(bodies, pairs, joints)` counts. Recomputed when the graph changes;
-    /// reused across the `ITERS` sweeps of one step.
+    /// Cached graph colouring for the current exact edge list. Recomputed when
+    /// topology changes; reused across the `ITERS` sweeps of one step.
     #[cfg(feature = "gpu")]
-    gpu_color_cache: Option<((usize, usize, usize), crate::gpu::GpuAvbdColoring)>,
+    gpu_color_cache: Option<(Vec<crate::gpu::GpuAvbdEdge>, crate::gpu::GpuAvbdColoring)>,
+    /// Per-step cache for the all-scene support check.
+    #[cfg(feature = "gpu")]
+    gpu_support_cache: Option<bool>,
+    /// Last reason the device sweep declined work, for diagnostics only.
+    #[cfg(feature = "gpu")]
+    gpu_last_fallback_reason: Option<GpuFallbackReason>,
     /// Set by `step_inner` when any iteration of the current step ran on the
     /// CPU because the device path was unavailable; consumed (and reset) by
     /// `step_cpu` so the fallback counter is per completed step.
@@ -821,6 +850,7 @@ impl AvbdEngine {
     /// solver ([`crate::gpu::WgpuAvbdSolver`]) is not attachable here yet:
     /// it solves staged linear systems on the device, while engine stepping
     /// needs host discovery staging rows into that solve (rung 3).
+    // qual:allow(dry, boilerplate) reason: "intentional opt-in setter matching set_gpu_multi_solver; no duplicated solver policy"
     #[cfg(feature = "gpu")]
     pub fn set_gpu_avbd(&mut self, stub: Option<crate::gpu::GpuAvbdStub>) {
         self.gpu_avbd = stub;
@@ -881,26 +911,20 @@ impl AvbdEngine {
     /// Costs one dispatch + readback per colour instead of one per iteration,
     /// so a scene with many colours pays more round trips — which is exactly
     /// what the device-resident loop would remove.
+    ///
+    /// If a later colour fails after earlier colours succeeded, their pose
+    /// updates remain in `bodies`; the CPU fallback continues from those current
+    /// poses rather than restarting at the step-start pose. This mixed fallback
+    /// is intentional and is counted once in `gpu_fallback_steps`.
     #[cfg(feature = "gpu")]
     fn gpu_colored_sweep(&mut self) -> bool {
-        let Some(solver) = self.gpu_multi_solver.as_ref() else {
+        let Some(solver) = self.gpu_multi_solver.clone() else {
             return false;
         };
-        if !self.gpu_scene_supported() {
+        if !self.gpu_scene_supported_cached() {
             return false;
         }
-        // The colouring depends only on the contact/joint graph, which every
-        // iteration of one step shares: compute it once per step instead of
-        // `ITERS` times. Keyed on (body, pair, joint) counts so a scene change
-        // (contact appearing, joint added) recomputes.
-        let graph_key = (self.bodies.len(), self.pairs.len(), self.joints.len());
-        if self.gpu_color_cache.as_ref().map(|(k, _)| *k) != Some(graph_key) {
-            let coloring = self.gpu_avbd_coloring();
-            self.gpu_color_cache = Some((graph_key, coloring));
-        }
-        let Some((_, coloring)) = self.gpu_color_cache.clone() else {
-            return false;
-        };
+        let coloring = self.gpu_coloring_cached();
         let active = self.gpu_active_bodies();
         let colors = coloring.color_count();
         // Nothing awake and no constraint to stamp: the sweep has no work, which
@@ -913,9 +937,13 @@ impl AvbdEngine {
         // and upload them once per iteration; only systems and poses refresh.
         let (scene, ranges) = match self.gpu_contact_scene() {
             Ok(staged) => staged,
-            Err(_) => return false,
+            Err(_) => {
+                self.gpu_last_fallback_reason = Some(GpuFallbackReason::SceneLayout);
+                return false;
+            }
         };
-        if !solver.can_stage_scene(&scene) || solver.upload_scene(&scene).is_err() {
+        if solver.upload_scene(&scene).is_err() {
+            self.gpu_last_fallback_reason = Some(GpuFallbackReason::Capacity);
             return false;
         }
         let color_of = coloring.colors().to_vec();
@@ -926,6 +954,7 @@ impl AvbdEngine {
             }
             let (systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
             if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
+                self.gpu_last_fallback_reason = Some(GpuFallbackReason::Capacity);
                 return false;
             }
             // Stage each body's live pose; the kernel integrates the solved
@@ -940,15 +969,7 @@ impl AvbdEngine {
             // Stamp the CSR pair range onto the systems so the kernel reads
             // only this body's own constraints.
             let mut systems = systems;
-            for (h, system) in systems.iter_mut().enumerate() {
-                let (start, count) = if in_color.get(h).copied().unwrap_or(false) {
-                    ranges.get(h).copied().unwrap_or((0, 0))
-                } else {
-                    (0, 0)
-                };
-                system.pair_start = start as f32;
-                system.pair_count = count as f32;
-            }
+            attach_pair_ranges(&mut systems, &ranges, Some(&in_color));
             match solver.sweep_body_deltas_staged_scene(
                 &mut self.bodies,
                 crate::gpu::GpuAvbdSceneInput::new(&systems, &rows, &poses, &scene),
@@ -956,7 +977,10 @@ impl AvbdEngine {
                 DT_STEP,
             ) {
                 Ok(_) => {}
-                Err(_) => return false,
+                Err(_) => {
+                    self.gpu_last_fallback_reason = Some(GpuFallbackReason::Dispatch);
+                    return false;
+                }
             }
         }
         true
@@ -964,6 +988,7 @@ impl AvbdEngine {
 
     /// Completed steps that fell back to CPU while a GPU dispatch was
     /// attached. Zero when detached; observability only, never an input.
+    // qual:allow(dry, boilerplate) reason: "intentional zero-cost diagnostic getter for the documented fallback counter API"
     #[cfg(feature = "gpu")]
     pub fn gpu_fallback_steps(&self) -> u64 {
         self.gpu_fallback_steps
@@ -998,6 +1023,11 @@ impl AvbdEngine {
     /// host step's last substep (earlier ones only advance state).
     fn step_inner(&mut self, emit: bool) {
         self.ensure_scratch();
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_support_cache = None;
+            self.gpu_last_fallback_reason = None;
+        }
         self.wake_joint_motion();
         self.update_gear_mem();
         let n = self.bodies.len();
@@ -1352,6 +1382,10 @@ impl AvbdEngine {
             #[cfg(feature = "gpu")]
             gpu_color_cache: None,
             #[cfg(feature = "gpu")]
+            gpu_support_cache: None,
+            #[cfg(feature = "gpu")]
+            gpu_last_fallback_reason: None,
+            #[cfg(feature = "gpu")]
             gpu_step_fell_back: false,
             #[cfg(feature = "gpu")]
             gpu_fallback_steps: 0,
@@ -1383,7 +1417,28 @@ impl AvbdEngine {
         edges
     }
 
+    /// Colour the current topology, reusing a cached result only while the
+    /// exact ordered edge list is unchanged. Counts alone are insufficient:
+    /// replacing A–B with B–C changes which bodies may share a dispatch.
+    #[cfg(feature = "gpu")]
+    fn gpu_coloring_cached(&mut self) -> crate::gpu::GpuAvbdColoring {
+        let edges = self.gpu_avbd_edges();
+        let stale = self
+            .gpu_color_cache
+            .as_ref()
+            .is_none_or(|(cached, _)| cached != &edges);
+        if stale {
+            let coloring = crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &edges);
+            self.gpu_color_cache = Some((edges, coloring));
+        }
+        match &self.gpu_color_cache {
+            Some((_, coloring)) => coloring.clone(),
+            None => crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &self.gpu_avbd_edges()),
+        }
+    }
+
     /// Current contact + joint graph colored for parallel GPU primal sweeps.
+    // qual:api — public graph-coloring entry for low-level device callers and tests.
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_coloring(&self) -> crate::gpu::GpuAvbdColoring {
         crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &self.gpu_avbd_edges())
@@ -1407,6 +1462,27 @@ impl AvbdEngine {
                 && body.torsion_friction <= 0.0
         });
         joints_ok && contacts_ok
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_scene_supported_cached(&mut self) -> bool {
+        if let Some(supported) = self.gpu_support_cache {
+            return supported;
+        }
+        let supported = self.gpu_scene_supported();
+        self.gpu_support_cache = Some(supported);
+        if !supported {
+            self.gpu_last_fallback_reason = Some(GpuFallbackReason::UnsupportedScene);
+        }
+        supported
+    }
+
+    /// Last reason the device sweep declined work, if any. Reset each substep.
+    // qual:api — public diagnostic accessor, not a simulation input.
+    // qual:allow(dry, boilerplate) reason: "intentional zero-cost diagnostic getter for the documented fallback counter/reason API"
+    #[cfg(feature = "gpu")]
+    pub fn gpu_last_fallback_reason(&self) -> Option<GpuFallbackReason> {
+        self.gpu_last_fallback_reason
     }
 
     /// Per-body flag: whether the device sweep may solve and write back this
@@ -1481,21 +1557,17 @@ impl AvbdEngine {
     /// CSR range over the pair list.
     ///
     /// The kernel rebuilds rows from these inputs plus live poses, so this is
-    /// the whole of what the host has to send per step. Pairs are emitted once
-    /// in `pairs`, then each endpoint records `[pair_start, pair_count)` over
-    /// its own occurrences, so a body visits only its constraints.
+    /// the whole of what the host has to send per step. Each contact is emitted
+    /// once per endpoint (two pair records), while each endpoint records its own
+    /// CSR `[pair_start, pair_count)` and visits only its constraints.
     ///
     /// Returns `(scene, pair_ranges)` where `pair_ranges[h]` is
     /// `(start, count)` for body `h`.
     ///
     /// # Errors
-    /// Returns an error when contact indices cannot cross the packed device ABI.
-    ///
-    /// # Panics
-    /// Panics if a contact names a body outside the engine roster; that would
-    /// violate the contact-discovery invariant.
+    /// Returns an error for self-contacts, out-of-roster endpoints, or indices
+    /// that cannot cross the packed device ABI.
     #[cfg(feature = "gpu")]
-    // qual:allow(complexity,error_handling) reason: "pair endpoints are roster indices by discovery invariant; invalid input is a programmer bug, not recoverable scene data"
     pub fn gpu_contact_scene(
         &self,
     ) -> Result<(crate::gpu::GpuContactScene, Vec<(u32, u32)>), crate::gpu::GpuContactSceneError>
@@ -1533,9 +1605,8 @@ impl AvbdEngine {
         }
 
         let edges: Vec<_> = pairs.iter().map(|pair| (pair.a, pair.b)).collect();
-        let (order, ranges) = ornis_wgpu_backend::endpoint_adjacency(self.bodies.len(), &edges)
-            .unwrap_or_else(|error| panic!("contact endpoints must index bodies: {error}"))
-            .into_parts();
+        let (order, ranges) =
+            ornis_wgpu_backend::endpoint_adjacency(self.bodies.len(), &edges)?.into_parts();
         let ordered: Vec<_> = order
             .into_iter()
             .map(|index| pairs[index as usize])
@@ -1849,7 +1920,7 @@ impl AvbdEngine {
     > {
         let (mut systems, rows) = self.gpu_avbd_multi_systems(dt);
         let (scene, ranges) = self.gpu_contact_scene()?;
-        attach_pair_ranges(&mut systems, &ranges);
+        attach_pair_ranges(&mut systems, &ranges, None);
         Ok((systems, rows, scene))
     }
 
@@ -1931,10 +2002,15 @@ impl AvbdEngine {
 }
 
 #[cfg(feature = "gpu")]
-fn attach_pair_ranges(systems: &mut [crate::gpu::GpuAvbdMultiSystem], ranges: &[(u32, u32)]) {
-    for (system, &(start, count)) in systems.iter_mut().zip(ranges) {
-        system.pair_start = start as f32;
-        system.pair_count = count as f32;
+fn attach_pair_ranges(
+    systems: &mut [crate::gpu::GpuAvbdMultiSystem],
+    ranges: &[(u32, u32)],
+    in_color: Option<&[bool]>,
+) {
+    for (h, (system, &(start, count))) in systems.iter_mut().zip(ranges).enumerate() {
+        let enabled = in_color.is_none_or(|mask| mask.get(h).copied().unwrap_or(false));
+        system.pair_start = if enabled { start as f32 } else { 0.0 };
+        system.pair_count = if enabled { count as f32 } else { 0.0 };
     }
 }
 
@@ -2472,6 +2548,55 @@ mod contact_scene_tests {
         ))
     }
 
+    #[test]
+    fn coloring_cache_rebuilds_on_topology_change_with_equal_counts() {
+        let mut engine = AvbdEngine::new(glam::Vec3::ZERO);
+        for _ in 0..3 {
+            engine.add_body(crate::body::RigidBody::new_box(
+                glam::Vec3::ZERO,
+                glam::Vec3::splat(0.2),
+                1.0,
+            ));
+        }
+        let joint = |_, _| crate::joint::JointKind::Ball {
+            local_anchor_a: glam::Vec3::ZERO,
+            local_anchor_b: glam::Vec3::ZERO,
+        };
+        engine
+            .add_joint(
+                crate::body::BodyHandle::from_raw(0),
+                crate::body::BodyHandle::from_raw(1),
+                joint(0, 1),
+            )
+            .unwrap();
+        engine
+            .add_joint(
+                crate::body::BodyHandle::from_raw(1),
+                crate::body::BodyHandle::from_raw(2),
+                joint(1, 2),
+            )
+            .unwrap();
+        assert_eq!(engine.gpu_coloring_cached().colors(), &[0, 1, 0]);
+
+        engine.joints.clear();
+        engine
+            .add_joint(
+                crate::body::BodyHandle::from_raw(0),
+                crate::body::BodyHandle::from_raw(1),
+                joint(0, 1),
+            )
+            .unwrap();
+        engine
+            .add_joint(
+                crate::body::BodyHandle::from_raw(0),
+                crate::body::BodyHandle::from_raw(2),
+                joint(0, 2),
+            )
+            .unwrap();
+        assert_eq!(engine.joints.len(), 2);
+        assert_eq!(engine.gpu_coloring_cached().colors(), &[0, 1, 1]);
+    }
+
     /// CSR staging gives every body a contiguous range of the pairs naming it,
     /// and each pair appears once per endpoint (so each side stamps its own).
     #[test]
@@ -2495,8 +2620,10 @@ mod contact_scene_tests {
         );
         assert_eq!(ranges.len(), engine.body_count());
 
-        // Every referenced pair index must land inside the packed list, and
-        // every pair must appear exactly once per endpoint.
+        // Every referenced slot must land inside the packed list. The packed
+        // pair list contains incidence records, not unique contacts: an ordinary
+        // contact is intentionally present once in each endpoint's CSR range.
+        assert_eq!(scene.pairs, 2 * engine.pairs.len());
         let mut seen = vec![0usize; scene.pairs];
         for (body, &(start, count)) in ranges.iter().enumerate() {
             for slot in start..start + count {
@@ -2510,20 +2637,33 @@ mod contact_scene_tests {
             }
         }
         for (index, count) in seen.iter().enumerate() {
-            assert!(*count >= 1, "packed pair {index} is referenced by no body");
+            assert_eq!(
+                *count, 1,
+                "packed incidence {index} must be covered exactly once; ranges={ranges:?} seen={seen:?}"
+            );
         }
     }
 
     #[test]
-    fn kernel_constants_match_cpu_contact_math() {
+    fn kernel_constants_and_force_match_cpu_contact_math() {
         assert_eq!(super::ALPHA, ornis_gpu_avbd::ALPHA);
         assert_eq!(super::MARGIN, ornis_gpu_avbd::MARGIN);
         assert_eq!(super::C_EPS, ornis_gpu_avbd::C_EPS);
         assert_eq!(super::PENALTY_MAX, ornis_gpu_avbd::PENALTY_MAX);
         assert_eq!(
             crate::math::TANGENT_REF_AXIS_DOT,
-            ornis_gpu_avbd::tangent_reference_dot()
+            ornis_gpu_avbd::TANGENT_REF_DOT
         );
+        let args = (
+            -0.02,
+            [50.0, 10.0, 10.0],
+            [-1.0, 0.2, -0.2],
+            [0.1, -0.1],
+            [0.4, 0.6],
+        );
+        let expected = super::contact_force_for_test(args.0, args.1, args.2, args.3, args.4);
+        let actual = ornis_gpu_avbd::contact_force(args.0, args.1, args.2, args.3, args.4);
+        assert_eq!(actual, expected);
     }
 
     #[test]

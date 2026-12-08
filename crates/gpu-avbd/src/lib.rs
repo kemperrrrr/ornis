@@ -30,6 +30,7 @@
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::StorageAccess;
 use ornis_gpu_shader::TYPE_TAG_F32;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
@@ -50,8 +51,8 @@ pub struct BodyCount;
 impl GpuStruct for BodyCount {
     /// The count uniform is struct 0.
     const ID: u32 = 0;
-    /// `count`, pair-region offset, point-region offset, pad. The offsets are
-    /// word indices into the scene buffer, which the host repacks per step.
+    /// `count`, reserved, point-region offset, pad. The point offset is a word
+    /// index into the scene buffer; word 1 is reserved for future scene atlases.
     const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; 4];
 }
 
@@ -244,12 +245,6 @@ const PI_HALF: f32 = 1.570_796_4;
 /// (mirrors the CPU `TANGENT_REF_AXIS_DOT`).
 pub const TANGENT_REF_DOT: f32 = 0.9;
 
-/// Return the tangent reference threshold as a callable parity probe.
-// qual:api — public callable counterpart of the exported layout/numeric constants.
-#[must_use]
-pub const fn tangent_reference_dot() -> f32 {
-    TANGENT_REF_DOT
-}
 /// Contact rows with `|C|` below this carry no fresh violation.
 pub const C_EPS: f32 = 1e-7;
 /// Stabilization: only `(1 - ALPHA)` of the step-start violation enters `C`.
@@ -340,6 +335,33 @@ fn at(matrix: &[f32; MATRIX_ELEMS], row: u32, col: u32) -> f32 {
 #[inline(always)]
 fn put(matrix: &mut [f32; MATRIX_ELEMS], row: u32, col: u32, value: f32) {
     matrix[(row * DOF as u32 + col) as usize] = value;
+}
+
+// qual:allow(test_quality, untested) reason: "generic Storage reads are exercised end-to-end by GPU parity tests on real device scenes"
+#[inline(always)]
+fn load_vec3<const G: u32, const B: u32, A: StorageAccess>(
+    storage: &Storage<f32, G, B, A>,
+    base: u32,
+) -> [f32; 3] {
+    [
+        storage.load(base),
+        storage.load(base + 1),
+        storage.load(base + 2),
+    ]
+}
+
+// qual:allow(test_quality, untested) reason: "generic Storage reads are exercised end-to-end by GPU parity tests on real device scenes"
+#[inline(always)]
+fn load_quat<const G: u32, const B: u32, A: StorageAccess>(
+    storage: &Storage<f32, G, B, A>,
+    base: u32,
+) -> [f32; ROT_LANES as usize] {
+    [
+        storage.load(base),
+        storage.load(base + 1),
+        storage.load(base + 2),
+        storage.load(base + ROT_LANES - 1),
+    ]
 }
 
 /// Negate a 6-vector: `solve_body` solves `h · dx = -rhs`, so the residual
@@ -704,11 +726,19 @@ fn tangent_basis(n: [f32; 3]) -> [[f32; 3]; 2] {
 /// Clamped contact force triple: push-only normal plus the elliptical Coulomb
 /// cone on the tangents.
 ///
-/// Byte-for-byte the CPU `contact_force`: a zero-`mu` axis is a degenerate
-/// ellipse (that axis locks to zero, the live one clamps to its own bound),
-/// and outside the ellipse the pair scales uniformly.
+/// Same formulation as the CPU `contact_force`: a zero-`mu` axis is a
+/// degenerate ellipse (that axis locks to zero, the live one clamps to its own
+/// bound), and outside the ellipse the pair scales uniformly.
+#[doc(hidden)]
+// qual:api — public CPU counterpart used by cross-crate parity tests.
 #[inline(always)]
-fn contact_force(cn: f32, pens: [f32; 3], lam: [f32; 3], ct: [f32; 2], mu: [f32; 2]) -> [f32; 3] {
+pub fn contact_force(
+    cn: f32,
+    pens: [f32; 3],
+    lam: [f32; 3],
+    ct: [f32; 2],
+    mu: [f32; 2],
+) -> [f32; 3] {
     let mut fn_c = pens[0] * cn + lam[0];
     if fn_c > 0.0 {
         fn_c = 0.0;
@@ -819,18 +849,19 @@ fn stamp_contact_row(
 struct RowSide {
     pos: [f32; 3],
     pos0: [f32; 3],
-    q: [f32; ROT_LANES as usize],
-    q0: [f32; ROT_LANES as usize],
+    spin: [f32; 3],
 }
 
 impl RowSide {
+    #[inline(always)]
     fn new(
         pos: [f32; 3],
         pos0: [f32; 3],
         q: [f32; ROT_LANES as usize],
         q0: [f32; ROT_LANES as usize],
     ) -> Self {
-        Self { pos, pos0, q, q0 }
+        let spin = quat_diff(q, q0);
+        Self { pos, pos0, spin }
     }
 }
 
@@ -840,8 +871,8 @@ impl RowSide {
 /// rotation term `u·((r×u)·rotvec(q, q0))`, blended with `(1-ALPHA)·c0`.
 #[inline(always)]
 fn row_c(a: RowSide, b: RowSide, u: [f32; 3], ra_w: [f32; 3], rb_w: [f32; 3], c0: f32) -> f32 {
-    let spin_a = quat_diff(a.q, a.q0);
-    let spin_b = quat_diff(b.q, b.q0);
+    let spin_a = a.spin;
+    let spin_b = b.spin;
     let ra_cross = [
         ra_w[1] * u[2] - ra_w[2] * u[1],
         ra_w[2] * u[0] - ra_w[0] * u[2],
@@ -898,9 +929,9 @@ fn row_c(a: RowSide, b: RowSide, u: [f32; 3], ra_w: [f32; 3], rb_w: [f32; 3], c0
 #[gpu_entry(compute(threads(64)))]
 // Eight separate arguments are the fixed wgpu binding ABI, not a Rust data API.
 #[allow(clippy::too_many_arguments)]
-// qual:allow(complexity, max_cyclomatic=48) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
-// qual:allow(complexity, max_cognitive=149) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
-// qual:allow(complexity, max_nesting_depth=7) reason: "pair → point → separated/touching is the physical control flow; vector math and stamping are already helpers"
+// qual:allow(complexity, max_cyclomatic=36) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
+// qual:allow(complexity, max_cognitive=95) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
+// qual:allow(complexity, max_nesting_depth=5) reason: "pair → point → separated/touching is the physical control flow; vector math and stamping are already helpers"
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_multi")]`.
 pub fn cs_main_multi(
@@ -951,28 +982,10 @@ pub fn cs_main_multi(
     // this the second iteration solves the same linearisation again, so ten
     // batched dispatches produce exactly the first iteration's answer.
     let pose_base = index * POSE_STRIDE;
-    let pos = [
-        poses.load(pose_base),
-        poses.load(pose_base + 1),
-        poses.load(pose_base + 2),
-    ];
-    let mut q = [0.0f32; ROT_LANES as usize];
-    let mut lane = 0u32;
-    while lane < ROT_LANES {
-        q[lane as usize] = poses.load(pose_base + POSE_ROT_OFFSET + lane);
-        lane += 1;
-    }
-    let inertial = [
-        systems.load(base + INERTIAL_WORD),
-        systems.load(base + INERTIAL_WORD + 1),
-        systems.load(base + INERTIAL_WORD + 2),
-    ];
-    let mut q_inertial = [0.0f32; ROT_LANES as usize];
-    let mut lane = 0u32;
-    while lane < ROT_LANES {
-        q_inertial[lane as usize] = systems.load(base + INERTIAL_ROT_WORD + lane);
-        lane += 1;
-    }
+    let pos = load_vec3(&poses, pose_base);
+    let q = load_quat(&poses, pose_base + POSE_ROT_OFFSET);
+    let inertial = load_vec3(&systems, base + INERTIAL_WORD);
+    let q_inertial = load_quat(&systems, base + INERTIAL_ROT_WORD);
     let mut b = [0.0f32; DOF];
     let mut lane = 0u32;
     while lane < LINEAR_DOFS {
@@ -980,11 +993,7 @@ pub fn cs_main_multi(
         lane += 1;
     }
     let spin = quat_diff(q, q_inertial);
-    let inertia = [
-        systems.load(base),
-        systems.load(base + 1),
-        systems.load(base + 2),
-    ];
+    let inertia = load_vec3(&systems, base);
     let angular = world_inertia_apply(inertia, q, spin);
     let inv_dt2 = 1.0 / (dt * dt);
     let mut lane = 0u32;
@@ -1003,20 +1012,10 @@ pub fn cs_main_multi(
     let pair_count = systems.load(base + PAIR_COUNT_WORD) as u32;
     let is_sphere = systems.load(base + SYS_SHAPE_WORD) > FLAG_BIAS;
     let radius = systems.load(base + SYS_SHAPE_WORD + 1);
-    let pos0 = [
-        systems.load(base + SYS_POS0_WORD),
-        systems.load(base + SYS_POS0_WORD + 1),
-        systems.load(base + SYS_POS0_WORD + 2),
-    ];
-    let mut q0 = [0.0f32; ROT_LANES as usize];
-    let mut lane = 0u32;
-    while lane < ROT_LANES {
-        q0[lane as usize] = systems.load(base + SYS_ROT0_WORD + lane);
-        lane += 1;
-    }
-    // Scene region offsets. Pairs start at word 0 of the scene buffer, so the
-    // pair offset is carried only to stay symmetric with the point region.
-    let scene_pairs_off = count.field_u32::<1>();
+    let pos0 = load_vec3(&systems, base + SYS_POS0_WORD);
+    let q0 = load_quat(&systems, base + SYS_ROT0_WORD);
+    // Pairs start at word 0; only the point region needs a variable offset.
+    let scene_pairs_off = 0;
     let scene_points_off = count.field_u32::<2>();
     let mut pair_index = 0u32;
     while pair_index < pair_count {
@@ -1027,11 +1026,7 @@ pub fn cs_main_multi(
         let is_b = b_body == index;
         if is_a || is_b {
             let sign = if is_a { 1.0 } else { -1.0 };
-            let n = [
-                scene.load(pair_base + SCENE_PAIR_N),
-                scene.load(pair_base + SCENE_PAIR_N + 1),
-                scene.load(pair_base + SCENE_PAIR_N + 2),
-            ];
+            let n = load_vec3(&scene, pair_base + SCENE_PAIR_N);
             let mu = [
                 scene.load(pair_base + SCENE_PAIR_MU),
                 scene.load(pair_base + SCENE_PAIR_MU + 1),
@@ -1044,28 +1039,10 @@ pub fn cs_main_multi(
             let other = if is_a { b_body } else { a_body };
             let other_base = other * MULTI_SYSTEM_WORDS;
             let other_pose = other * POSE_STRIDE;
-            let other_pos = [
-                poses.load(other_pose),
-                poses.load(other_pose + 1),
-                poses.load(other_pose + 2),
-            ];
-            let mut other_q = [0.0f32; ROT_LANES as usize];
-            let mut lane = 0u32;
-            while lane < ROT_LANES {
-                other_q[lane as usize] = poses.load(other_pose + POSE_ROT_OFFSET + lane);
-                lane += 1;
-            }
-            let other_pos0 = [
-                systems.load(other_base + SYS_POS0_WORD),
-                systems.load(other_base + SYS_POS0_WORD + 1),
-                systems.load(other_base + SYS_POS0_WORD + 2),
-            ];
-            let mut other_q0 = [0.0f32; ROT_LANES as usize];
-            let mut lane = 0u32;
-            while lane < ROT_LANES {
-                other_q0[lane as usize] = systems.load(other_base + SYS_ROT0_WORD + lane);
-                lane += 1;
-            }
+            let other_pos = load_vec3(&poses, other_pose);
+            let other_q = load_quat(&poses, other_pose + POSE_ROT_OFFSET);
+            let other_pos0 = load_vec3(&systems, other_base + SYS_POS0_WORD);
+            let other_q0 = load_quat(&systems, other_base + SYS_ROT0_WORD);
             let (pos_a, pos_b) = if is_a {
                 (pos, other_pos)
             } else {
@@ -1083,16 +1060,8 @@ pub fn cs_main_multi(
             let touching = gap <= 0.0;
             let other_is_sphere = systems.load(other_base + SYS_SHAPE_WORD) > FLAG_BIAS;
             let other_radius = systems.load(other_base + SYS_SHAPE_WORD + 1);
-            let other_vel = [
-                systems.load(other_base + STATE_WORD),
-                systems.load(other_base + STATE_WORD + 1),
-                systems.load(other_base + STATE_WORD + 2),
-            ];
-            let my_vel = [
-                systems.load(base + STATE_WORD),
-                systems.load(base + STATE_WORD + 1),
-                systems.load(base + STATE_WORD + 2),
-            ];
+            let other_vel = load_vec3(&systems, other_base + STATE_WORD);
+            let my_vel = load_vec3(&systems, base + STATE_WORD);
             let (vel_a, vel_b) = if is_a {
                 (my_vel, other_vel)
             } else {
@@ -1112,26 +1081,10 @@ pub fn cs_main_multi(
             let mut point_index = 0u32;
             while point_index < point_count {
                 let point_base = scene_points_off + (point_start + point_index) * SCENE_POINT_WORDS;
-                let ra_local = [
-                    scene.load(point_base + SCENE_POINT_RA),
-                    scene.load(point_base + SCENE_POINT_RA + 1),
-                    scene.load(point_base + SCENE_POINT_RA + 2),
-                ];
-                let rb_local = [
-                    scene.load(point_base + SCENE_POINT_RB),
-                    scene.load(point_base + SCENE_POINT_RB + 1),
-                    scene.load(point_base + SCENE_POINT_RB + 2),
-                ];
-                let lam = [
-                    scene.load(point_base + SCENE_POINT_LAM),
-                    scene.load(point_base + SCENE_POINT_LAM + 1),
-                    scene.load(point_base + SCENE_POINT_LAM + 2),
-                ];
-                let pen = [
-                    scene.load(point_base + SCENE_POINT_PEN),
-                    scene.load(point_base + SCENE_POINT_PEN + 1),
-                    scene.load(point_base + SCENE_POINT_PEN + 2),
-                ];
+                let ra_local = load_vec3(&scene, point_base + SCENE_POINT_RA);
+                let rb_local = load_vec3(&scene, point_base + SCENE_POINT_RB);
+                let lam = load_vec3(&scene, point_base + SCENE_POINT_LAM);
+                let pen = load_vec3(&scene, point_base + SCENE_POINT_PEN);
                 // Levers: this body's material anchor on its own side, the
                 // other body's on the other side (`contact_levers`).
                 let my_local = if is_a { ra_local } else { rb_local };

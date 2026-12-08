@@ -201,6 +201,25 @@ pub enum GpuDispatchError {
         /// Device limit.
         actual: u32,
     },
+    /// An input exceeds a declared solver or device capacity.
+    #[error("{resource} requires {needed}, capacity is {capacity}")]
+    CapacityExceeded {
+        /// Buffer or roster being measured.
+        resource: &'static str,
+        /// Requested size.
+        needed: u64,
+        /// Available size.
+        capacity: u64,
+    },
+    /// A scene-enabled system carries residual data instead of body velocities.
+    #[error("scene-enabled systems require body-state velocities in the state slot")]
+    StateKindMismatch,
+    /// A staged sweep names a different scene snapshot than the uploaded one.
+    #[error("staged scene snapshot does not match the uploaded scene")]
+    SceneSnapshotMismatch,
+    /// The staged scene lock was poisoned by a previous failure.
+    #[error("staged scene state is unavailable after a poisoned lock")]
+    SceneStatePoisoned,
 }
 
 /// Block until a `map_async(Read)` callback fires and return its outcome.

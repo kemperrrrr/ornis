@@ -1,21 +1,21 @@
 {
   "version": 2,
-  "quality_score": 0.7791129611199561,
-  "iosp_score": 0.9729365408544173,
+  "quality_score": 0.7819715569212248,
+  "iosp_score": 0.9732992327365729,
   "violations": 261,
-  "total": 14734,
+  "total": 14922,
   "complexity_warnings": 75,
   "magic_number_warnings": 207,
   "nesting_depth_warnings": 21,
   "function_length_warnings": 131,
   "unsafe_warnings": 12,
   "error_handling_warnings": 19,
-  "duplicate_groups": 92,
-  "dead_code_warnings": 391,
+  "duplicate_groups": 90,
+  "dead_code_warnings": 392,
   "dead_type_warnings": 0,
-  "fragment_groups": 742,
+  "fragment_groups": 740,
   "boilerplate_warnings": 331,
-  "srp_struct_warnings": 25,
+  "srp_struct_warnings": 26,
   "srp_module_warnings": 108,
   "wildcard_import_warnings": 45,
   "sdp_violations": 0,
@@ -23,12 +23,12 @@
   "coupling_cycles": 0,
   "tq_no_assertion_warnings": 0,
   "tq_no_sut_warnings": 7,
-  "tq_untested_warnings": 140,
+  "tq_untested_warnings": 141,
   "tq_uncovered_warnings": 0,
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2938,
+  "total_findings": 2934,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -128,17 +128,17 @@
     {
       "name": "GameApp::process_remote_commands",
       "file": "crates/runner/src/lib.rs",
-      "line": 689
+      "line": 732
     },
     {
       "name": "GameApp::window_event",
       "file": "crates/runner/src/lib.rs",
-      "line": 878
+      "line": 922
     },
     {
       "name": "GameApp::about_to_wait",
       "file": "crates/runner/src/lib.rs",
-      "line": 1021
+      "line": 1065
     },
     {
       "name": "RenderSubmit::run",
@@ -183,7 +183,7 @@
     {
       "name": "RenderFrame3D::build",
       "file": "crates/render/src/frame_exec.rs",
-      "line": 1358
+      "line": 1367
     },
     {
       "name": "skinned_tangent",
@@ -733,42 +733,42 @@
     {
       "name": "AvbdEngine::gpu_colored_sweep",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 885
+      "line": 920
     },
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 999
+      "line": 1024
     },
     {
       "name": "AvbdEngine::gpu_avbd_contact_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1558
+      "line": 1629
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1671
+      "line": 1742
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1799
+      "line": 1870
     },
     {
       "name": "AvbdEngine::gpu_avbd_colored_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1882
+      "line": 1953
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2031
+      "line": 2107
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2329
+      "line": 2405
     },
     {
       "name": "quat_integrate",
@@ -1328,7 +1328,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2677
+      "line": 2714
     },
     {
       "name": "showcase_engine",

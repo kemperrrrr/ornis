@@ -83,6 +83,15 @@ pub enum GpuContactSceneError {
     /// Packed words or the point-region offset do not fit the `u32` shader ABI.
     #[error("packed scene word offset {0} does not fit the u32 shader ABI")]
     WordOffsetOverflow(usize),
+    /// A contact would constrain a body against itself.
+    #[error("self-contact on body {body} is not supported")]
+    SelfContact {
+        /// Body named by both endpoints.
+        body: u32,
+    },
+    /// The endpoint-to-CSR conversion failed.
+    #[error(transparent)]
+    Adjacency(#[from] ornis_wgpu_backend::CsrError),
 }
 
 fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {
@@ -135,7 +144,7 @@ pub struct GpuContactScene {
     pub words: Vec<f32>,
     /// Word offset of the point region.
     pub points_off: usize,
-    /// Number of pairs.
+    /// Number of pair incidence records (two for each ordinary contact).
     pub pairs: usize,
     /// Number of points.
     pub points: usize,
@@ -229,6 +238,9 @@ impl GpuContactScene {
 }
 
 fn validate_pair(pair: &GpuContactPair, points: usize) -> Result<(), GpuContactSceneError> {
+    if pair.a == pair.b {
+        return Err(GpuContactSceneError::SelfContact { body: pair.a });
+    }
     f32_index(pair.a as usize, "pair.a")?;
     f32_index(pair.b as usize, "pair.b")?;
     f32_index(pair.point_start as usize, "pair.point_start")?;
@@ -327,6 +339,14 @@ mod tests {
                 field: "pair.a",
                 value: F32_EXACT_MAX + 1,
             })
+        );
+    }
+
+    #[test]
+    fn self_contacts_are_rejected() {
+        assert_eq!(
+            GpuContactScene::pack(&[pair(1, 1, 0, 0)], &[]),
+            Err(GpuContactSceneError::SelfContact { body: 1 })
         );
     }
 

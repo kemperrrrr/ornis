@@ -1029,7 +1029,7 @@ impl AvbdEngine {
     /// is bit-identical to the legacy circular cone. A zero-`mu` axis is
     /// a degenerate ellipse (segment/point): that axis locks to zero and
     /// the live axis clamps to its own bound instead of dying with it.
-    pub(super) fn contact_force(
+    pub(crate) fn contact_force(
         cn: f32,
         pens: [f32; 3],
         lam: [f32; 3],

@@ -14,8 +14,8 @@ use ornis_physics::gpu::{
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
     GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
     GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState,
-    GpuContactScene, GpuDispatchError, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY,
-    WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
+    GpuContactPair, GpuContactScene, GpuDispatchError, GpuSequentialImpulse, LaneInput,
+    SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
     avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
     avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu,
     avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
@@ -1323,9 +1323,9 @@ fn avbd_multi_solve_device_round_trip() {
     let expected = avbd_stage_multi_solve(&systems, &rows, &poses, dt).expect("row ranges valid");
     let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8).expect("multi solver");
     assert!(solver.runs_on_device());
-    solver.upload(&systems, &rows);
+    solver.upload(&systems, &rows).expect("systems upload");
     solver.upload_poses(&poses);
-    solver.solve(2, dt);
+    solver.solve(2, dt).expect("host rows only");
     let (deltas, oks) = solver.try_download().expect("multi download must map");
     assert!(oks[0] > 0.5, "dynamic two-row system must solve on device");
     assert!(oks[1] < 0.5, "static system must break down on device");
@@ -1500,15 +1500,15 @@ fn avbd_multi_batched_iterations_dispatch_and_agree() {
 
     let single =
         WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 8, 8).expect("multi solver");
-    single.upload(&systems, &rows);
+    single.upload(&systems, &rows).expect("systems upload");
     single.upload_poses(&poses);
-    single.solve(1, dt);
+    single.solve(1, dt).expect("host rows only");
     let (one_sweep, oks) = single.try_download().expect("single download");
     assert!(oks[0] > 0.5, "the staged system must solve");
 
     let batch =
         WgpuAvbdMultiSolver::new(device.clone(), queue.clone(), 8, 8).expect("multi solver");
-    batch.upload(&systems, &rows);
+    batch.upload(&systems, &rows).expect("systems upload");
     batch.upload_poses(&poses);
     batch.solve_iterations(1, dt, 10).expect("host rows only");
     let (after, oks) = batch.try_download().expect("batched download");
@@ -1518,10 +1518,10 @@ fn avbd_multi_batched_iterations_dispatch_and_agree() {
     // rebuilds its residual from the pose each iteration, so the batch
     // accumulates instead of replaying the first answer.
     let sequential = WgpuAvbdMultiSolver::new(device, queue, 8, 8).expect("multi solver");
-    sequential.upload(&systems, &rows);
+    sequential.upload(&systems, &rows).expect("systems upload");
     sequential.upload_poses(&poses);
     for _ in 0..10 {
-        sequential.solve(1, dt);
+        sequential.solve(1, dt).expect("host rows only");
     }
     let (seq, seq_oks) = sequential.try_download().expect("sequential download");
     assert!(seq_oks[0] > 0.5);
@@ -1573,9 +1573,18 @@ fn avbd_multi_scene_capacity_and_host_row_contracts_are_typed_errors() {
     };
     let mut system = GpuAvbdMultiSystem::from_residual(mass, [0.0; 6], 0, 0);
     system.pair_count = 1.0;
-    solver.upload(&[system], &[]);
+    assert!(matches!(
+        solver.upload(&[system], &[]),
+        Err(GpuDispatchError::StateKindMismatch)
+    ));
+    system.flags[1] = 1.0;
+    solver.upload(&[system], &[]).expect("systems upload");
     assert!(matches!(
         solver.solve_iterations(1, 1.0 / 60.0, 2),
+        Err(GpuDispatchError::SceneRequired)
+    ));
+    assert!(matches!(
+        solver.solve(1, 1.0 / 60.0),
         Err(GpuDispatchError::SceneRequired)
     ));
 
@@ -1589,6 +1598,27 @@ fn avbd_multi_scene_capacity_and_host_row_contracts_are_typed_errors() {
             words: 65,
             capacity_words: 64,
         })
+    ));
+
+    solver
+        .upload_scene(&GpuContactScene::default())
+        .expect("empty scene");
+    let other = GpuContactScene::pack(
+        &[GpuContactPair {
+            a: 0,
+            b: 1,
+            n: [0.0, 1.0, 0.0],
+            mu: [0.5, 0.5],
+            gap: 0.0,
+            point_start: 0,
+            point_count: 0,
+        }],
+        &[],
+    )
+    .expect("other scene");
+    assert!(matches!(
+        solver.sweep_round_trip_staged_scene(&[system], &[], &[], &other, 1.0 / 60.0),
+        Err(GpuDispatchError::SceneSnapshotMismatch)
     ));
 }
 
@@ -1765,6 +1795,10 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_contact_modes() {
         engine.set_gpu_multi_solver(Some(Arc::new(solver)));
         engine.step(1.0 / 60.0);
         assert_eq!(engine.gpu_fallback_steps(), 1);
+        assert_eq!(
+            engine.gpu_last_fallback_reason(),
+            Some(ornis_physics::avbd::GpuFallbackReason::UnsupportedScene)
+        );
     }
 }
 

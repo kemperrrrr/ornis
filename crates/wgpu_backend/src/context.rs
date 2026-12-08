@@ -103,6 +103,7 @@ impl WgpuContext {
     /// Without `ORNIS_REQUIRE_GPU`, initialization failure prints the cause and
     /// returns `None`. With the variable set, the same failure panics so CI
     /// cannot report a GPU test as passing without executing it.
+    #[cfg(feature = "test-util")]
     #[doc(hidden)]
     #[must_use]
     // qual:allow(complexity,error_handling) reason: "test-only policy: ORNIS_REQUIRE_GPU must fail with the original initialization error instead of silently skipping a required GPU test"

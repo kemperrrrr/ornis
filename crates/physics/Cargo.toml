@@ -42,6 +42,9 @@ rapier = []
 box3d = []
 
 [dev-dependencies]
+# Integration tests and benchmarks opt into the backend's test-only helpers;
+# normal `gpu` builds do not expose them.
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
 criterion = { version = "0.8", features = ["rayon"] }
 naga = "31"
 pollster = "1.0"
