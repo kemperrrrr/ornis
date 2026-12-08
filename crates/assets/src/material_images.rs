@@ -396,6 +396,7 @@ mod tests {
                 projection: crate::scene::CameraProjection::Perspective,
             },
             ambient: [0.0; 3],
+            ..crate::scene::Scene::default()
         };
         scene.share_material_images();
         let shared = scene.entities[0]
@@ -427,6 +428,7 @@ mod tests {
             material: crate::scene::MaterialDesc::default(),
             mesh_attributes: None,
             material_images: Some(images),
+            ..crate::scene::EntityDesc::default()
         }
     }
 

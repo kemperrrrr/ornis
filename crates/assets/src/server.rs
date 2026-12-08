@@ -627,6 +627,7 @@ mod tests {
             },
             mesh_attributes: None,
             material_images: None,
+            ..EntityDesc::default()
         }
     }
 
@@ -645,6 +646,7 @@ mod tests {
                 projection: CameraProjection::Perspective,
             },
             ambient: [0.1, 0.1, 0.1],
+            ..Scene::default()
         }
     }
 

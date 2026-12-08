@@ -42,6 +42,7 @@ fn probe_scene(tessellations: &[(u32, u32)]) -> Scene {
                 },
                 mesh_attributes: None,
                 material_images: None,
+                ..EntityDesc::default()
             })
             .collect(),
         lights: Vec::new(),
@@ -55,6 +56,7 @@ fn probe_scene(tessellations: &[(u32, u32)]) -> Scene {
             projection: CameraProjection::Perspective,
         },
         ambient: [0.1, 0.1, 0.1],
+        ..Scene::default()
     }
 }
 

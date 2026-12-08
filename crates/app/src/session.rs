@@ -28,13 +28,18 @@
 //!       "Mesh": {"Sphere": {"radius": 1.0, "segments": 32, "rings": 24}},
 //!       "Material": {"Dielectric": {"base_color": [0.8, 0.2, 0.2], "roughness": 0.5}}
 //!     },
-//!     "editor": {"editor_only": false, "selected": false, "hovered": false}
+//!     "editor": {"editor_only": false, "selected": false, "hovered": false},
+//!     "parent": null
 //!   }],
 //!   "lights": [{"Directional": {"direction": [1, 1, 1], "intensity": 0.6, "color": [1, 1, 1]}}],
 //!   "camera": {"position": [0, 2.5, 9], "target": [0, 0, 0], "up": [0, 1, 0], "fov": 60.0, "near": 0.1, "far": 100.0},
 //!   "ambient": [0.10, 0.10, 0.15]
 //! }
 //! ```
+//!
+//! `parent` is the live id of the `ChildOf` parent (absent or `null` for
+//! roots); the hierarchy panel builds its tree from it. The scene file
+//! uses stable string ids instead, assigned on load and preserved on save.
 //!
 //! Commands (`POST /api/command`, body `{"type": …, "request_id"?: u64,
 //! "data": …}`) receive a queue-level ACK; the engine emits a correlated
@@ -69,7 +74,7 @@
 //! changes. Invalid commands never panic: they produce an `error` event and
 //! leave the world (and its version) untouched.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -81,6 +86,7 @@ use glam::Vec3;
 use serde_json::Value;
 
 use ornis_animation::{Animator, JointPose, SkelClip, SkelPlayer, Skeleton, SkinnedMesh};
+use ornis_core::hierarchy::{ChildOf, set_parent};
 use ornis_core::mutation::{
     AppliedMutation, FixedStructuralQueue, FrameStructuralQueue, Mutation, MutationBus,
     MutationPlugin, apply_mutations,
@@ -103,9 +109,10 @@ use crate::{
     GameWorld, install_gameplay_physics_bridge, install_object_animation,
     install_skeletal_animation,
 };
+use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
-    CameraDesc, CameraProjection, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene,
+    BodyDesc, CameraDesc, CameraProjection, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene,
     TransformDesc,
 };
 use ornis_audio::{AudioPlugin, bridge::install_gameplay_audio_bridge};
@@ -140,6 +147,9 @@ static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register::<ornis_assets::scene::MeshAttributes>("MeshAttributes");
     registry.register::<ornis_assets::material_images::MaterialImages>("MaterialImages");
     registry.register_default_component::<ColliderDesc>();
+    registry.register_default_component::<BodyDesc>();
+    registry.register_default_component::<LightDesc>();
+    registry.register_default_component::<CameraDesc>();
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
     registry.register::<GizmoHandle>("GizmoHandle");
@@ -313,6 +323,10 @@ struct PlaySnapshot {
     scene_name: String,
     /// Lights/camera/ambient at Play start.
     environment: SceneEnvironment,
+    /// Stable scene ids at Play start; ids created during Play are dropped on Stop.
+    scene_ids: HashMap<Entity, String>,
+    /// Reverse id map at Play start.
+    id_entities: HashMap<String, Entity>,
     /// Frame clock at Play start. Restoring it rewinds `Time::frame()` too, so
     /// the frame counter is **not monotonic** across Stop: a consumer that
     /// treats it as a change tick (e.g. a replica cache key) must not assume
@@ -350,6 +364,11 @@ pub struct EditorSession {
     /// Scene-file sandbox roots for `save_scene`/`load_scene`: production
     /// code uses the workspace defaults, tests inject a temp dir.
     scene_roots: SceneRoots,
+    /// Stable scene id of each live entity, assigned at spawn or load. Editor
+    /// chrome has none: it never reaches the scene file.
+    scene_ids: HashMap<Entity, String>,
+    /// Reverse of [`Self::scene_ids`], used for parent links and overrides.
+    id_entities: HashMap<String, Entity>,
     /// Authoritative world state captured when Play starts (PLAN §i, E4).
     /// Stop restores it in place so simulation mutations never leak back
     /// into Edit. `None` while in Edit; never written to disk.
@@ -418,6 +437,8 @@ impl Default for EditorSession {
             version: SceneVersion::ZERO,
             last_saved: None,
             scene_roots: SceneRoots::workspace_defaults(),
+            scene_ids: HashMap::new(),
+            id_entities: HashMap::new(),
             play_snapshot: None,
         }
     }
@@ -498,6 +519,8 @@ impl EditorSession {
                 alive: self.alive.clone(),
                 scene_name: self.scene_name.clone(),
                 environment: self.environment().cloned().unwrap_or_default(),
+                scene_ids: self.scene_ids.clone(),
+                id_entities: self.id_entities.clone(),
                 time: resources.get::<Time>().copied().unwrap_or_default(),
                 fixed_time: resources.get::<FixedTime>().copied().unwrap_or_default(),
             });
@@ -597,8 +620,10 @@ impl EditorSession {
         for id in dirty {
             let scene = self.world.assets().get_scene(id).cloned();
             if let Some(scene) = scene {
-                self.load_scene(scene);
-                changed = true;
+                match self.load_scene_checked(scene) {
+                    Ok(_) => changed = true,
+                    Err(error) => eprintln!("asset reload: {error}"),
+                }
             }
         }
         changed
@@ -684,6 +709,9 @@ impl EditorSession {
         let entity = store.create_entity();
         self.alive.push(entity);
         let name = name.unwrap_or_else(|| default_entity_name(entity));
+        // The id follows the name at spawn and then stays put across renames.
+        let id = ornis_assets::scene_id_from_name(&name);
+        self.assign_scene_id(entity, Some(&id));
         let Some(store) = self.store_mut() else {
             return entity;
         };
@@ -699,6 +727,25 @@ impl EditorSession {
         }
         self.version.bump();
         entity
+    }
+
+    /// Give an entity a stable scene id, using the authored id when the
+    /// loader supplies one. Collisions get a numeric suffix; the reverse map
+    /// is what makes parent links and instance overrides survive a save.
+    fn assign_scene_id(&mut self, entity: Entity, requested: Option<&str>) -> String {
+        let base = requested
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("entity-{}", entity.id()));
+        let mut id = base.clone();
+        let mut suffix = 2;
+        while self.id_entities.contains_key(&id) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        self.id_entities.insert(id.clone(), entity);
+        self.scene_ids.insert(entity, id.clone());
+        id
     }
 
     /// Creates the full gizmo handle set (both spaces, all modes) around
@@ -795,6 +842,9 @@ impl EditorSession {
                 .collect()
         };
         self.alive = still_alive;
+        let alive: HashSet<Entity> = self.alive.iter().copied().collect();
+        self.scene_ids.retain(|entity, _| alive.contains(entity));
+        self.id_entities.retain(|_, entity| alive.contains(entity));
         self.version.bump();
         Some(entity)
     }
@@ -817,22 +867,90 @@ impl EditorSession {
     /// lights/camera/ambient replace the environment resource. The version
     /// stays monotonic (`max(loaded entity count, old version + 1)`) so
     /// clients polling `version` always observe the replacement.
-    /// Returns the number of entities loaded.
+    ///
+    /// Infallible convenience wrapper: an invalid scene leaves the world
+    /// untouched and returns 0. Callers that must report the cause (file
+    /// loads, hot-reload) use [`Self::load_scene_checked`].
     pub fn load_scene(&mut self, scene: Scene) -> usize {
+        self.load_scene_checked(scene).unwrap_or(0)
+    }
+
+    /// Fallible scene replacement: every component payload and parent link is
+    /// validated before the live world is touched. This is the path used by
+    /// file loads and hot-reload; an unknown component name or malformed value
+    /// is an error naming the entity and leaves the world unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`SceneLoadError`](ornis_assets::SceneLoadError) for a cycle, a
+    /// dangling parent, an unknown component or a value that does not match
+    /// the registered schema.
+    pub fn load_scene_checked(&mut self, scene: Scene) -> Result<usize, SceneLoadError> {
+        if let Some(entity) = scene
+            .entities
+            .iter()
+            .find(|entity| entity.instance.is_some())
+        {
+            let id = entity.id.as_deref().unwrap_or(&entity.name);
+            return Err(SceneLoadError::new(format!(
+                "entity '{id}': nested scene instances are not supported yet"
+            )));
+        }
+        scene
+            .validate_hierarchy()
+            .map_err(|error| SceneLoadError::new(error.to_string()))?;
+        // Parse *all* component JSON before creating a single entity: an
+        // invalid value must never leave a half-hydrated world behind.
+        let mut prepared: Vec<(String, ParsedComponents)> =
+            Vec::with_capacity(scene.entities.len());
+        for (index, desc) in scene.entities.iter().enumerate() {
+            let id = desc.id.clone().unwrap_or_else(|| format!("entity-{index}"));
+            let mut parsed = Vec::with_capacity(desc.components.len());
+            for (name, value) in &desc.components {
+                let Some(meta) = REGISTRY.by_name(name) else {
+                    return Err(SceneLoadError::new(format!(
+                        "entity '{id}': unknown component '{name}'"
+                    )));
+                };
+                let boxed = meta.parse_json(value).map_err(|error| {
+                    SceneLoadError::new(format!("entity '{id}' component '{name}': {error}"))
+                })?;
+                parsed.push((name.clone(), boxed));
+            }
+            prepared.push((id, parsed));
+        }
+
         let count = scene.entities.len();
         let mut fresh = EditorSession::new();
-        for e in scene.entities {
-            let entity = fresh.spawn_with(Some(e.name), e.transform, e.mesh, e.material);
-            if let Some(attributes) = e.mesh_attributes
-                && let Some(store) = fresh.store_mut()
-            {
-                store.insert(entity, attributes);
+        let mut by_id = HashMap::with_capacity(count);
+        for (index, desc) in scene.entities.iter().enumerate() {
+            let id = prepared[index].0.clone();
+            let entity = spawn_scene_entity(&mut fresh, desc, &id, &mut prepared[index].1);
+            by_id.insert(id, entity);
+        }
+        // Parent links are applied after every id exists, through the shared
+        // hierarchy helper (raw `ChildOf` inserts would leave `Children` stale).
+        for (index, desc) in scene.entities.iter().enumerate() {
+            let Some(parent_id) = desc.parent.as_deref() else {
+                continue;
+            };
+            let child = by_id[&prepared[index].0];
+            let Some(&parent) = by_id.get(parent_id) else {
+                return Err(SceneLoadError::new(format!(
+                    "entity '{}': dangling parent '{parent_id}'",
+                    prepared[index].0
+                )));
+            };
+            if let Some(store) = fresh.store_mut() {
+                set_parent(store, child, parent).map_err(|error| {
+                    SceneLoadError::new(format!("entity '{}': {error}", prepared[index].0))
+                })?;
             }
-            if let Some(images) = e.material_images
-                && let Some(store) = fresh.store_mut()
-            {
-                store.insert(entity, images);
-            }
+        }
+        // Parent links just changed: refresh `GlobalTransform` once so the
+        // loaded world is consistent before the first tick.
+        if let Some(store) = fresh.store_mut() {
+            ornis_core::hierarchy::propagate_transforms(store);
         }
         if let Some(env) = fresh.environment_mut() {
             *env = SceneEnvironment {
@@ -853,7 +971,7 @@ impl EditorSession {
         fresh.last_saved = self.last_saved.take();
         fresh.scene_roots = self.scene_roots.clone();
         *self = fresh;
-        count
+        Ok(count)
     }
 
     /// Parse a RON scene and load it (replacing the world, see
@@ -870,7 +988,7 @@ impl EditorSession {
         let Some(scene) = self.world.assets().get_scene(id).cloned() else {
             return Ok(0);
         };
-        Ok(self.load_scene(scene))
+        self.load_scene_checked(scene)
     }
 
     /// Serialize the world to RON and write it to `path` **atomically**
@@ -901,10 +1019,13 @@ impl EditorSession {
     /// backend and `EditorSession::scene_path` resolve user input into it).
     pub fn save_scene_file(&mut self, path: &ScenePath) -> Result<(), SceneFileError> {
         let resolved = path.as_path();
-        let scene = match self.play_snapshot.as_ref() {
+        let mut scene = match self.play_snapshot.as_ref() {
             Some(snapshot) if !self.mode().is_edit() => snapshot_to_scene(snapshot),
             _ => self.to_scene(),
         };
+        // Saves always write the current format, even if the source file was
+        // legacy; ids and component payloads were assigned on load.
+        scene.promote_to_v1();
         let ron = scene
             .to_ron()
             .map_err(|e| SceneFileError::Serialize(e.to_string()))?;
@@ -955,8 +1076,23 @@ impl EditorSession {
             path: resolved.display().to_string(),
             reason: e.to_string(),
         })?;
-        self.load_scene_ron(&ron)
-            .map_err(|e| SceneFileError::Parse(e.to_string()))
+        let id = self
+            .world
+            .assets_mut()
+            .load_scene_ron(&ron)
+            .map_err(|e| SceneFileError::Parse(e.to_string()))?;
+        let Some(scene) = self.world.assets().get_scene(id).cloned() else {
+            return Ok(0);
+        };
+        // Resource paths are workspace-relative and obey the same sandbox
+        // as the scene itself: a header can never smuggle in `../` escapes.
+        for resource in &scene.resources {
+            ScenePath::resolve(&self.scene_roots, &resource.path).map_err(|error| {
+                SceneFileError::Parse(format!("resource '{}': {error}", resource.id))
+            })?;
+        }
+        self.load_scene_checked(scene)
+            .map_err(|error| SceneFileError::Parse(error.to_string()))
     }
 
     /// Wires animation from a retained glTF [`Model`](ornis_gltf::Model) into
@@ -1047,8 +1183,11 @@ impl EditorSession {
 // gate's thresholds; the public methods above are thin delegates.
 
 /// Snapshot `world` as a [`Scene`]: every alive entity becomes an
-/// [`EntityDesc`] (missing components fall back to the spawn defaults),
-/// lights/camera/ambient come from the environment resource.
+/// [`EntityDesc`] with its stable id, parent link and a component map built
+/// from the registry (missing render components fall back to the spawn
+/// defaults), lights/camera/ambient come from the environment resource.
+/// Entities are written roots-first, then subtrees in child order, so an
+/// unchanged world saves byte-identically.
 ///
 /// Editor chrome ([`EditorOnly`](ornis_editor::EditorOnly)) is excluded:
 /// gizmos and selection proxies replicate through [`scene_json`] but must
@@ -1056,15 +1195,14 @@ impl EditorSession {
 /// [`is_editor_only`](ornis_editor::is_editor_only) predicate — the same
 /// one physics sync-in uses.
 fn to_scene(world: &EditorSession) -> Scene {
-    let entities = world
-        .alive
-        .iter()
+    let entities = ordered_scene_entities(world)
+        .into_iter()
         .filter(|entity| {
             !world
                 .store()
-                .is_some_and(|store| is_editor_only(store, **entity))
+                .is_some_and(|store| is_editor_only(store, *entity))
         })
-        .map(|&e| entity_desc(world, e))
+        .map(|e| entity_desc(world, e))
         .collect();
     let env = world.environment().cloned().unwrap_or_default();
     Scene {
@@ -1073,7 +1211,112 @@ fn to_scene(world: &EditorSession) -> Scene {
         lights: env.lights,
         camera: env.camera,
         ambient: env.ambient,
+        ..Scene::default()
     }
+}
+
+/// Entities in deterministic file order: roots first in `alive` order, then
+/// each subtree in `Children` order. Chrome is still here; `to_scene` drops
+/// it afterwards. Unknown/dangling links never drop an entity from the file.
+fn ordered_scene_entities(world: &EditorSession) -> Vec<Entity> {
+    let Some(store) = world.store() else {
+        return world.alive.clone();
+    };
+    let children = store.read_lane::<ornis_core::hierarchy::Children>();
+    let parents = store.read_lane::<ChildOf>();
+    let mut visited = HashSet::new();
+    let mut ordered = Vec::with_capacity(world.alive.len());
+    let mut stack: Vec<Entity> = world
+        .alive
+        .iter()
+        .copied()
+        .filter(|entity| {
+            parents
+                .as_ref()
+                .and_then(|lane| lane.get(*entity))
+                .is_none()
+        })
+        .rev()
+        .collect();
+    while let Some(entity) = stack.pop() {
+        if !visited.insert(entity) {
+            continue;
+        }
+        ordered.push(entity);
+        if let Some(kids) = children.as_ref().and_then(|lane| lane.get(entity)) {
+            for kid in kids.0.iter().rev() {
+                stack.push(*kid);
+            }
+        }
+    }
+    for &entity in &world.alive {
+        if visited.insert(entity) {
+            ordered.push(entity);
+        }
+    }
+    ordered
+}
+
+/// One entity's parsed component payloads: registry name plus the
+/// type-erased value `ComponentMeta::parse_json` produced.
+type ParsedComponents = Vec<(String, Box<dyn std::any::Any>)>;
+
+/// Spawn one entity from a normalized scene description. Components are
+/// inserted through the registry (the same seam as `set_component`), so the
+/// file and `/api/scene` cannot disagree about what an entity owns.
+fn spawn_scene_entity(
+    session: &mut EditorSession,
+    desc: &EntityDesc,
+    id: &str,
+    components: &mut [(String, Box<dyn std::any::Any>)],
+) -> Entity {
+    let Some(store) = session.store() else {
+        return Entity::new(0);
+    };
+    let entity = store.create_entity();
+    session.alive.push(entity);
+    session.assign_scene_id(entity, Some(id));
+    let Some(store) = session.store_mut() else {
+        return entity;
+    };
+    store.insert(entity, Name(desc.name.clone()));
+    store.insert(entity, desc.transform.clone());
+    crate::insert_flat_pose(store, entity, &desc.transform);
+    store.insert(entity, desc.mesh.clone());
+    store.insert(entity, desc.material.clone());
+    if let Some(attributes) = desc.mesh_attributes.clone() {
+        store.insert(entity, attributes);
+    }
+    if let Some(images) = desc.material_images.clone() {
+        store.insert(entity, images);
+    }
+    for entry in components.iter_mut() {
+        let boxed = std::mem::replace(&mut entry.1, Box::new(()));
+        if let Some(meta) = REGISTRY.by_name(&entry.0) {
+            meta.insert_any(store, entity, boxed);
+        }
+    }
+    // Physics is rebuilt from the authored recipe. `Collider::None` means
+    // "no body", not "auto recipe", and must survive a save/load cycle.
+    let collider = store
+        .read_lane::<ColliderDesc>()
+        .and_then(|lane| lane.get(entity).cloned());
+    if !matches!(collider, Some(ColliderDesc::None)) {
+        let mass = match store
+            .read_lane::<BodyDesc>()
+            .and_then(|lane| lane.get(entity).copied())
+        {
+            Some(BodyDesc::Dynamic { mass }) => mass.get(),
+            _ => 0.0,
+        };
+        if let Ok(Some(body)) =
+            ornis_physics::colliders::body_for(&desc.transform, &desc.mesh, collider.as_ref(), mass)
+        {
+            store.insert(entity, body);
+        }
+    }
+    session.version.bump();
+    entity
 }
 
 /// Fallback display name for an entity with no [`Name`] component.
@@ -1083,38 +1326,95 @@ fn default_entity_name(entity: Entity) -> String {
 
 /// One alive entity as an [`EntityDesc`] for [`to_scene`].
 fn entity_desc(world: &EditorSession, entity: Entity) -> EntityDesc {
-    match world.store() {
-        Some(store) => entity_desc_from(store, entity),
+    let store = world.store();
+    // Helper entities created outside `spawn_with` (animation roots, joint
+    // proxies) have no id yet: the save path derives one from the name, so
+    // the file stays stable instead of embedding an ECS handle.
+    let id = world.scene_ids.get(&entity).cloned();
+    let parent = store
+        .and_then(|store| store.read_lane::<ChildOf>())
+        .and_then(|lane| lane.get(entity).copied())
+        .and_then(|child| world.scene_ids.get(&child.0).cloned());
+    match store {
+        Some(store) => entity_desc_from(store, entity, id, parent),
         None => EntityDesc {
             name: default_entity_name(entity),
             transform: default_transform(),
             mesh: default_mesh(),
             material: default_material(),
-            mesh_attributes: None,
-            material_images: None,
+            id,
+            parent,
+            ..EntityDesc::default()
         },
     }
 }
 
 /// One alive entity as an [`EntityDesc`], read straight from `store` (the
-/// live world or the Play-start snapshot). Missing components fall back to
-/// the spawn defaults; editor chrome is filtered out by the caller.
-fn entity_desc_from(store: &SmartStore, entity: Entity) -> EntityDesc {
+/// live world or the Play-start snapshot). Every registered, serializable
+/// component becomes a JSON payload keyed by its canonical name; the render
+/// fields stay as a normalized view for consumers that only draw the scene.
+fn entity_desc_from(
+    store: &SmartStore,
+    entity: Entity,
+    id: Option<String>,
+    parent: Option<String>,
+) -> EntityDesc {
+    let mut components = BTreeMap::new();
+    for meta in REGISTRY.iter() {
+        if meta.name() == "GizmoHandle" {
+            continue; // editor chrome is filtered twice: here and in `to_scene`
+        }
+        if let Ok(Some(value)) = meta.get_json(store, entity) {
+            components.insert(meta.name().to_owned(), value);
+        }
+    }
+    let transform = component_from_json(&components, "Transform").unwrap_or_else(default_transform);
+    let mesh = component_from_json(&components, "Mesh").unwrap_or_else(default_mesh);
+    let material = component_from_json(&components, "Material").unwrap_or_else(default_material);
+    let mesh_attributes = components
+        .get("MeshAttributes")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .or_else(|| {
+            store
+                .read_lane::<ornis_assets::scene::MeshAttributes>()
+                .and_then(|lane| lane.get(entity).cloned())
+        });
+    let material_images = components
+        .get("MaterialImages")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .or_else(|| {
+            store
+                .read_lane::<ornis_assets::material_images::MaterialImages>()
+                .and_then(|lane| lane.get(entity).cloned())
+        });
     EntityDesc {
         name: store
             .read_lane::<Name>()
             .and_then(|lane| lane.get(entity).map(|name| name.0.clone()))
             .unwrap_or_else(|| default_entity_name(entity)),
-        transform: read_component(store, entity).unwrap_or_else(default_transform),
-        mesh: read_component(store, entity).unwrap_or_else(default_mesh),
-        material: read_component(store, entity).unwrap_or_else(default_material),
-        mesh_attributes: store
-            .read_lane::<ornis_assets::scene::MeshAttributes>()
-            .and_then(|lane| lane.get(entity).cloned()),
-        material_images: store
-            .read_lane::<ornis_assets::material_images::MaterialImages>()
-            .and_then(|lane| lane.get(entity).cloned()),
+        transform,
+        mesh,
+        material,
+        mesh_attributes,
+        material_images,
+        id,
+        parent,
+        components,
+        instance: None,
     }
+}
+
+/// Typed view of one registry component from a scene's JSON payloads.
+fn component_from_json<T: serde::de::DeserializeOwned>(
+    components: &BTreeMap<String, Value>,
+    name: &str,
+) -> Option<T> {
+    components
+        .get(name)
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
 }
 
 /// The authoritative scene captured at Play start (E4 review): saving while
@@ -1127,7 +1427,14 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> Scene {
         .alive
         .iter()
         .filter(|entity| !is_editor_only(store, **entity))
-        .map(|&e| entity_desc_from(store, e))
+        .map(|&e| {
+            let id = snapshot.scene_ids.get(&e).cloned();
+            let parent = store
+                .read_lane::<ChildOf>()
+                .and_then(|lane| lane.get(e).copied())
+                .and_then(|child| snapshot.scene_ids.get(&child.0).cloned());
+            entity_desc_from(store, e, id, parent)
+        })
         .collect();
     let env = snapshot.environment.clone();
     Scene {
@@ -1136,6 +1443,7 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> Scene {
         lights: env.lights,
         camera: env.camera,
         ambient: env.ambient,
+        ..Scene::default()
     }
 }
 
@@ -1175,6 +1483,8 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     let _ = resources.insert(snapshot.fixed_time);
     world.alive = snapshot.alive;
     world.scene_name = snapshot.scene_name;
+    world.scene_ids = snapshot.scene_ids;
+    world.id_entities = snapshot.id_entities;
 }
 
 /// JSON snapshot for `GET /api/scene` (see the module docs for the contract).
@@ -1182,7 +1492,15 @@ fn scene_json(world: &EditorSession) -> String {
     let entities: Vec<Value> = world
         .alive
         .iter()
-        .filter_map(|&e| world.store().map(|store| entity_json(store, e)))
+        .filter_map(|&e| {
+            world.store().map(|store| {
+                let parent = store
+                    .read_lane::<ChildOf>()
+                    .and_then(|lane| lane.get(e).copied())
+                    .map(|link| link.parent().id());
+                entity_json(store, e, parent)
+            })
+        })
         .collect();
     let env = world.environment().cloned().unwrap_or_default();
     let lights = serde_json::to_value(&env.lights).unwrap_or(Value::Null);
@@ -1707,7 +2025,7 @@ fn known_component(type_name: &str) -> Result<(), String> {
 /// the field path: an edited collider redefines collision, an edited
 /// transform is a teleport.
 fn after_component_write(world: &mut EditorSession, entity: Entity, type_name: &str) {
-    if type_name == "Collider"
+    if matches!(type_name, "Collider" | "Body")
         && let Some(store) = world.store_mut()
     {
         resync_collider_body(store, entity);
@@ -1952,7 +2270,7 @@ fn resolve_entity(world: &EditorSession, data: &Value) -> Result<Entity, String>
 /// ([`EditorOnly`](ornis_editor::EditorOnly)) is listed here like any
 /// entity — the replica draws gizmos and selection from these labels —
 /// while [`to_scene`] filters it out of the saved scene.
-fn entity_json(store: &SmartStore, entity: Entity) -> Value {
+fn entity_json(store: &SmartStore, entity: Entity, parent: Option<u32>) -> Value {
     let mut components = serde_json::Map::new();
     for meta in REGISTRY.iter() {
         // A serialization error is unreachable for plain data structs.
@@ -1966,10 +2284,13 @@ fn entity_json(store: &SmartStore, entity: Entity) -> Value {
         "generation": entity.generation(),
         "components": components,
         "editor": editor,
+        "parent": parent,
     })
 }
 
-/// Read a typed component of `entity` from the store.
+/// Read a typed component of `entity` from the store (test helper: the
+/// production paths go through the registry).
+#[cfg(test)]
 fn read_component<T: 'static + Clone + Send + Sync>(
     store: &SmartStore,
     entity: Entity,
@@ -2012,10 +2333,9 @@ fn list_entities_json(world: &EditorSession) -> String {
 /// (Re)builds the entity's solver body from its current lanes through
 /// the shared projection ([`ornis_physics::colliders::body_for`]):
 /// an explicit [`ColliderDesc`] lane entry wins, else the exact auto
-/// recipe applies. The lane body's velocity state survives the rebuild;
-/// when nothing builds the lane is left as-is (there is no lane-remove
-/// API — spawn paths start clean, so this only affects live edits that
-/// remove collision).
+/// recipe applies, and [`BodyDesc`] supplies the authored mass. The lane
+/// body's velocity state survives the rebuild. `Collider::None` removes
+/// the body; a broken collider or no recipe leaves the lane as-is.
 fn resync_collider_body(store: &mut SmartStore, entity: Entity) {
     let Some(transform) = store
         .read_lane::<TransformDesc>()
@@ -2032,13 +2352,28 @@ fn resync_collider_body(store: &mut SmartStore, entity: Entity) {
     let collider = store
         .read_lane::<ColliderDesc>()
         .and_then(|lane| lane.get(entity).cloned());
+    let mass = match store
+        .read_lane::<BodyDesc>()
+        .and_then(|lane| lane.get(entity).copied())
+    {
+        Some(BodyDesc::Dynamic { mass }) => mass.get(),
+        _ => 0.0,
+    };
     let previous = store
         .read_lane::<RigidBody>()
         .and_then(|lane| lane.get(entity).cloned());
+    // An explicit `None` means "no body": drop the solver entry instead of
+    // keeping a stale auto-recipe body.
+    if matches!(collider, Some(ColliderDesc::None)) {
+        if let Some(mut lane) = store.write_lane::<RigidBody>() {
+            lane.remove(entity);
+        }
+        return;
+    }
     // A broken collider (`Err`) leaves the lane as-is, like the
     // no-recipe (`Ok(None)`) case — failed edits never clear physics.
     if let Ok(Some(mut body)) =
-        ornis_physics::colliders::body_for(&transform, &mesh, collider.as_ref(), 0.0)
+        ornis_physics::colliders::body_for(&transform, &mesh, collider.as_ref(), mass)
     {
         if let Some(prev) = previous {
             body.velocity = prev.velocity;
@@ -2790,9 +3125,12 @@ mod tests {
 
         // External edit (removal first, so even coarse-mtime filesystems
         // observe a change): the gate must reload now.
+        // The name appears both as the entity label and as its `Name`
+        // component; an external rename edits both, or the loader rejects
+        // the disagreement.
         let edited = fs::read_to_string(path.as_path())
             .expect("saved ron")
-            .replacen("Hero", "Outsider", 1);
+            .replace("Hero", "Outsider");
         let _ = fs::remove_file(path.as_path());
         assert!(!watch.poll(), "disappearance alone never reloads");
         fs::write(path.as_path(), edited).expect("external edit");
@@ -3883,6 +4221,302 @@ mod tests {
             "no temp file left"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn component_payloads_survive_save_load() {
+        let (mut world, dir) = sandboxed_session("components");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let entity = world.spawn(Some("Hero".into()));
+        let (id, generation) = (entity.id(), entity.generation());
+        let (ev_tx, _ev_rx) = unbounded();
+        // Component values are JSON (the same shape `/api/scene` publishes).
+        for (component, value) in [
+            ("Collider", r#"{"Sphere": {"radius": 0.5}}"#),
+            ("Body", r#"{"Dynamic": {"mass": 2.0}}"#),
+            ("Velocity", "[1.0, 2.0, 3.0]"),
+        ] {
+            world.handle_command(
+                &set_component(id, Some(generation), component, value),
+                &ev_tx,
+            );
+        }
+        world.save_scene_file(&path).expect("save");
+
+        let on_disk =
+            Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
+        assert_eq!(on_disk.format, ornis_assets::SCENE_FORMAT_V1);
+        for component in ["Collider", "Body", "Velocity"] {
+            assert!(
+                on_disk.entities[0].components.contains_key(component),
+                "{component} on disk"
+            );
+        }
+
+        let mut restored = EditorSession::with_roots(SceneRoots::new(&dir));
+        restored.load_scene_file(&path).expect("load");
+        let store = restored.store().expect("store");
+        let reloaded = restored.alive[0];
+        assert!(matches!(
+            store
+                .read_lane::<ColliderDesc>()
+                .and_then(|l| l.get(reloaded).cloned()),
+            Some(ColliderDesc::Sphere { .. })
+        ));
+        assert_eq!(
+            store
+                .read_lane::<BodyDesc>()
+                .and_then(|l| l.get(reloaded).copied()),
+            Some(BodyDesc::Dynamic {
+                mass: PositiveF32::expect_valid(2.0)
+            })
+        );
+        assert_eq!(
+            store
+                .read_lane::<Velocity>()
+                .and_then(|l| l.get(reloaded).copied()),
+            Some(Velocity(Vec3::new(1.0, 2.0, 3.0)))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collider_none_survives_save_load_and_still_disables_physics() {
+        let (mut world, dir) = sandboxed_session("collider-none");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let entity = world.spawn(Some("Ghost".into()));
+        let (id, generation) = (entity.id(), entity.generation());
+        let (ev_tx, ev_rx) = unbounded();
+        world.handle_command(
+            &set_component(id, Some(generation), "Collider", "\"None\""),
+            &ev_tx,
+        );
+        let errors: Vec<String> = ev_rx
+            .try_iter()
+            .filter_map(|event| match event {
+                GameEvent::CustomEvent {
+                    cmd_type,
+                    json_data,
+                } if cmd_type.as_str() == "error" => Some(json_data),
+                _ => None,
+            })
+            .collect();
+        assert!(errors.is_empty(), "set_component failed: {errors:?}");
+        assert!(
+            world
+                .store()
+                .and_then(|s| s.read_lane::<RigidBody>())
+                .is_none_or(|l| l.get(world.alive[0]).is_none()),
+            "an explicit `None` removes the auto body"
+        );
+        world.save_scene_file(&path).expect("save");
+
+        let mut restored = EditorSession::with_roots(SceneRoots::new(&dir));
+        restored.load_scene_file(&path).expect("load");
+        let store = restored.store().expect("store");
+        let reloaded = restored.alive[0];
+        assert_eq!(
+            store
+                .read_lane::<ColliderDesc>()
+                .and_then(|l| l.get(reloaded).cloned()),
+            Some(ColliderDesc::None)
+        );
+        assert!(
+            store
+                .read_lane::<RigidBody>()
+                .is_none_or(|l| l.get(reloaded).is_none()),
+            "`Collider::None` still means no body after reload"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_link_survives_save_load_and_world_pose_matches_chain() {
+        let (mut world, dir) = sandboxed_session("hierarchy");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let parent = world.spawn(Some("Parent".into()));
+        let child = world.spawn(Some("Child".into()));
+        world.world_mut().store_mut().expect("store").insert(
+            child,
+            TransformDesc::from_arrays([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0]),
+        );
+        ornis_core::set_parent(world.world_mut().store_mut().expect("store"), child, parent)
+            .expect("parent");
+        world.save_scene_file(&path).expect("save");
+
+        let on_disk =
+            Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
+        let child_id = &on_disk.entities[1].id;
+        assert_eq!(
+            on_disk.entities[1].parent.as_deref(),
+            on_disk.entities[0].id.as_deref(),
+            "child saved under its parent"
+        );
+        assert!(child_id.is_some());
+
+        let mut restored = EditorSession::with_roots(SceneRoots::new(&dir));
+        restored.load_scene_file(&path).expect("load");
+        restored.tick(1.0 / 60.0);
+        let store = restored.store().expect("store");
+        let mut found = Vec::new();
+        if let Some(links) = store.read_lane::<ChildOf>() {
+            for entity in &restored.alive {
+                if let Some(link) = links.get(*entity) {
+                    found.push((*entity, link.parent()));
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "exactly one parent link after reload");
+        let (child, parent) = found[0];
+        assert_eq!(restored.scene_ids[&child], "child");
+        assert_eq!(restored.scene_ids[&parent], "parent");
+        let global = store
+            .read_lane::<ornis_core::GlobalTransform>()
+            .and_then(|l| l.get(child).copied())
+            .expect("propagated world pose");
+        assert_eq!(
+            global.translation,
+            glam::Vec3::new(1.0, 0.0, 0.0),
+            "child pose is the chain of local transforms"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_hierarchy_file_keeps_the_world() {
+        let (mut world, dir) = sandboxed_session("bad-hierarchy");
+        world.spawn(Some("Keep".into()));
+        let version = world.version;
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let ron = r#"
+        Scene(
+            format: 1,
+            name: "broken",
+            entities: [
+                (id: "a", name: "A", parent: Some("missing"), components: { "Name": "A" }),
+            ],
+            lights: [],
+            camera: (position: (0.0, 2.5, 9.0), target: (0.0, 0.0, 0.0), up: (0.0, 1.0, 0.0), fov: 60.0, near: 0.1, far: 100.0),
+            ambient: (0.1, 0.1, 0.15),
+        )
+        "#;
+        fs::write(path.as_path(), ron).expect("write broken scene");
+        assert!(world.load_scene_file(&path).is_err());
+        assert_eq!(world.version, version, "failed load bumps nothing");
+        assert_eq!(world.entity_count(), 1);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("Keep"));
+
+        let cycle = ron.replace("parent: Some(\"missing\")", "parent: Some(\"a\")");
+        fs::write(path.as_path(), cycle).expect("write cycle");
+        assert!(
+            world.load_scene_file(&path).is_err(),
+            "self-parent rejected"
+        );
+        assert_eq!(world.entity_count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_save_is_byte_stable() {
+        let (mut world, dir) = sandboxed_session("stable-save");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        world.spawn(Some("A".into()));
+        world.spawn(Some("B".into()));
+        world.save_scene_file(&path).expect("first save");
+        let first = fs::read_to_string(path.as_path()).unwrap();
+        world.save_scene_file(&path).expect("second save");
+        let second = fs::read_to_string(path.as_path()).unwrap();
+        assert_eq!(first, second, "re-saving an unchanged world is byte-stable");
+        let mut restored = EditorSession::with_roots(SceneRoots::new(&dir));
+        restored.load_scene_file(&path).expect("load");
+        restored.save_scene_file(&path).expect("save after load");
+        assert_eq!(
+            fs::read_to_string(path.as_path()).unwrap(),
+            first,
+            "load -> save reproduces the file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_and_wire_agree_on_component_names() {
+        let (mut world, dir) = sandboxed_session("disk-wire");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let entity = world.spawn(Some("Hero".into()));
+        let (id, generation) = (entity.id(), entity.generation());
+        let (ev_tx, _ev_rx) = unbounded();
+        for (component, value) in [
+            ("Collider", r#"Sphere(radius: 0.5)"#),
+            ("Velocity", "[1.0, 2.0, 3.0]"),
+        ] {
+            world.handle_command(
+                &set_component(id, Some(generation), component, value),
+                &ev_tx,
+            );
+        }
+        world.save_scene_file(&path).expect("save");
+        let on_disk =
+            Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
+        let wire = scene_of(&world);
+        let wire_components = wire["entities"][0]["components"]
+            .as_object()
+            .expect("wire components")
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let disk_components = on_disk.entities[0]
+            .components
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            disk_components, wire_components,
+            "the file and /api/scene show one component set"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_component_file_is_rejected_without_partial_load() {
+        let (mut world, dir) = sandboxed_session("unknown-component");
+        world.spawn(Some("Keep".into()));
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"
+            Scene(
+                format: 1,
+                name: "broken",
+                entities: [
+                    (id: "a", name: "A", components: { "Name": "A", "Nope": 1 }),
+                ],
+                lights: [],
+                ambient: (0.1, 0.1, 0.15),
+            )
+            "#,
+        )
+        .expect("write broken scene");
+        let error = world.load_scene_file(&path).expect_err("unknown component");
+        assert!(error.to_string().contains("Nope"), "{error}");
+        assert_eq!(world.entity_count(), 1);
+        assert_eq!(world.name_of(world.alive[0]).as_deref(), Some("Keep"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn despawn_parent_removes_children_and_their_ids() {
+        let mut world = EditorSession::new();
+        let parent = world.spawn(Some("Parent".into()));
+        let child = world.spawn(Some("Child".into()));
+        ornis_core::set_parent(world.world_mut().store_mut().expect("store"), child, parent)
+            .expect("parent");
+        let child_id = world.scene_ids[&child].clone();
+        world
+            .despawn(parent.id(), parent.generation())
+            .expect("parent alive");
+        assert_eq!(world.entity_count(), 0, "despawn is recursive");
+        assert!(!world.scene_ids.contains_key(&child));
+        assert!(!world.id_entities.contains_key(&child_id));
     }
 
     #[test]
@@ -5276,6 +5910,7 @@ mod tests {
                 material: default_material(),
                 mesh_attributes: None,
                 material_images: None,
+                ..EntityDesc::default()
             }
         }
         Scene {
@@ -5292,6 +5927,7 @@ mod tests {
                 projection: CameraProjection::Perspective,
             },
             ambient: [0.1, 0.1, 0.1],
+            ..Scene::default()
         }
     }
 

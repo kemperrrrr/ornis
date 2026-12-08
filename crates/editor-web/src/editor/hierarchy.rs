@@ -1,11 +1,98 @@
-//! Scene hierarchy: filterable entity tree with collapsible component rows.
+//! Scene hierarchy: filterable `ChildOf` tree with collapsible components.
+
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 
 use crate::editor::icon::Icon;
 use crate::state::{Store, component_icon, entity_icon, send_command};
-use editor_protocol::EditorCommand;
+use editor_protocol::{EditorCommand, EntitySnapshot};
 use serde_json::json;
+
+/// One visible row: the entity and its depth in the `ChildOf` tree.
+struct TreeRowData {
+    entity: EntitySnapshot,
+    depth: usize,
+}
+
+/// Build the visible tree. A filtered child keeps its ancestors so the
+/// hierarchy stays readable; chrome and non-matching subtrees are hidden.
+fn tree_rows(entities: &[EntitySnapshot], filter: &str) -> Vec<TreeRowData> {
+    let visible: Vec<&EntitySnapshot> = entities
+        .iter()
+        .filter(|entity| !entity.editor.is_some_and(|marks| marks.editor_only))
+        .collect();
+    let index: HashMap<u32, usize> = visible
+        .iter()
+        .enumerate()
+        .map(|(position, entity)| (entity.id, position))
+        .collect();
+    let mut matched: HashSet<u32> = visible
+        .iter()
+        .filter(|entity| filter.is_empty() || entity.label().to_lowercase().contains(filter))
+        .map(|entity| entity.id)
+        .collect();
+    // Keep the path to every match, otherwise a found child looks like a root.
+    let matches: Vec<u32> = matched.iter().copied().collect();
+    for id in matches {
+        let mut current = Some(id);
+        let mut guard = 0;
+        while let Some(node) = current {
+            if guard > visible.len() {
+                break;
+            }
+            guard += 1;
+            matched.insert(node);
+            current = visible[index[&node]]
+                .parent
+                .filter(|parent| index.contains_key(parent));
+        }
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for entity in &visible {
+        if let Some(parent) = entity.parent
+            && index.contains_key(&parent)
+        {
+            children.entry(parent).or_default().push(entity.id);
+        }
+    }
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<(u32, usize)> = visible
+        .iter()
+        .filter(|entity| {
+            entity
+                .parent
+                .is_none_or(|parent| !index.contains_key(&parent))
+        })
+        .map(|entity| (entity.id, 0))
+        .rev()
+        .collect();
+    while let Some((id, depth)) = stack.pop() {
+        if !seen.insert(id) || !matched.contains(&id) {
+            continue;
+        }
+        rows.push(TreeRowData {
+            entity: visible[index[&id]].clone(),
+            depth,
+        });
+        if let Some(kids) = children.get(&id) {
+            for kid in kids.iter().rev() {
+                stack.push((*kid, depth + 1));
+            }
+        }
+    }
+    // Cyclic links cannot be represented in the tree; show them as roots.
+    for entity in &visible {
+        if matched.contains(&entity.id) && seen.insert(entity.id) {
+            rows.push(TreeRowData {
+                entity: (*entity).clone(),
+                depth: 0,
+            });
+        }
+    }
+    rows
+}
 
 /// The left panel: filter, add-entity button and the entity tree.
 #[component]
@@ -21,17 +108,7 @@ pub fn Hierarchy() -> Element {
 
     let rows: Vec<_> = scene
         .as_ref()
-        .map(|scene| {
-            scene
-                .entities
-                .iter()
-                .filter(|entity| !entity.editor.is_some_and(|marks| marks.editor_only))
-                .filter(|entity| {
-                    filter.is_empty() || entity.label().to_lowercase().contains(&filter)
-                })
-                .cloned()
-                .collect()
-        })
+        .map(|scene| tree_rows(&scene.entities, &filter))
         .unwrap_or_default();
 
     rsx! {
@@ -74,12 +151,13 @@ pub fn Hierarchy() -> Element {
                 } else if rows.is_empty() {
                     div { class: "muted", "No entities match the filter." }
                 }
-                for entity in rows {
+                for row in rows {
                     TreeRow {
-                        key: "{entity.key()}",
-                        entity: entity.clone(),
-                        selected: selected.as_deref() == Some(entity.key().as_str()),
-                        collapsed: collapsed.iter().any(|key| key == &entity.key()),
+                        key: "{row.entity.key()}",
+                        entity: row.entity.clone(),
+                        depth: row.depth,
+                        selected: selected.as_deref() == Some(row.entity.key().as_str()),
+                        collapsed: collapsed.iter().any(|key| key == &row.entity.key()),
                     }
                 }
             }
@@ -89,7 +167,7 @@ pub fn Hierarchy() -> Element {
 
 /// One entity row plus its component children.
 #[component]
-fn TreeRow(entity: editor_protocol::EntitySnapshot, selected: bool, collapsed: bool) -> Element {
+fn TreeRow(entity: EntitySnapshot, depth: usize, selected: bool, collapsed: bool) -> Element {
     let mut store = use_context::<Store>();
     let key = entity.key();
     let label = entity.label();
@@ -107,10 +185,12 @@ fn TreeRow(entity: editor_protocol::EntitySnapshot, selected: bool, collapsed: b
     } else {
         "tree-row"
     };
+    let row_style = format!("padding-left: {}px", 6 + depth * 14);
 
     rsx! {
         button {
             class: "{row_class}",
+            style: "{row_style}",
             "data-id": "{key}",
             title: "id {entity.id}, generation {entity.generation}",
             onclick: move |_| store.write().select(Some(row_key.clone())),
@@ -141,5 +221,78 @@ fn TreeRow(entity: editor_protocol::EntitySnapshot, selected: bool, collapsed: b
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entity(id: u32, name: &str, parent: Option<u32>) -> EntitySnapshot {
+        let mut components = serde_json::Map::new();
+        components.insert("Name".into(), json!(name));
+        EntitySnapshot {
+            id,
+            generation: 0,
+            components,
+            editor: None,
+            parent,
+        }
+    }
+
+    #[test]
+    fn rows_follow_child_of_order_and_indent() {
+        let entities = vec![
+            entity(1, "root", None),
+            entity(2, "child", Some(1)),
+            entity(3, "grand", Some(2)),
+            entity(4, "other", None),
+        ];
+        let order: Vec<(u32, usize)> = tree_rows(&entities, "")
+            .iter()
+            .map(|row| (row.entity.id, row.depth))
+            .collect();
+        assert_eq!(order, vec![(1, 0), (2, 1), (3, 2), (4, 0)]);
+    }
+
+    #[test]
+    fn filter_keeps_ancestors_of_a_match() {
+        let entities = vec![
+            entity(1, "root", None),
+            entity(2, "child", Some(1)),
+            entity(3, "unrelated", None),
+        ];
+        let ids: Vec<u32> = tree_rows(&entities, "child")
+            .iter()
+            .map(|row| row.entity.id)
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn cyclic_parents_show_as_roots_instead_of_looping() {
+        let entities = vec![entity(1, "a", Some(2)), entity(2, "b", Some(1))];
+        let mut ids: Vec<u32> = tree_rows(&entities, "")
+            .iter()
+            .map(|row| row.entity.id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn chrome_is_hidden_but_its_children_are_not_dropped() {
+        let mut chrome = entity(1, "gizmo", None);
+        chrome.editor = Some(editor_protocol::EditorMarks {
+            editor_only: true,
+            selected: false,
+            hovered: false,
+        });
+        let entities = vec![chrome, entity(2, "child", Some(1))];
+        let ids: Vec<u32> = tree_rows(&entities, "")
+            .iter()
+            .map(|row| row.entity.id)
+            .collect();
+        assert_eq!(ids, vec![2], "orphaned children still show as roots");
     }
 }

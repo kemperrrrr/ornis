@@ -34,6 +34,11 @@ pub struct EntitySnapshot {
     /// (no live world yet) may omit the map entirely.
     #[serde(default)]
     pub components: Map<String, Value>,
+    /// Live id of the parent entity, when this entity has a `ChildOf` link.
+    /// The UI builds the hierarchy tree from these links; snapshots taken
+    /// before hierarchy support (or reduced fixtures) omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u32>,
     /// Editor marks; absent on reduced snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorMarks>,
@@ -170,6 +175,25 @@ mod tests {
         assert!(chrome.editor.is_some_and(|marks| marks.editor_only));
         assert_eq!(chrome.label(), "Entity 9 (gen 2)");
         assert_eq!(scene.sequence, 12);
+    }
+
+    #[test]
+    fn entity_rows_carry_an_optional_parent() {
+        let scene: SceneSnapshot = serde_json::from_value(serde_json::json!({
+            "version": 1, "entities": [
+                {"id": 1, "generation": 0, "parent": null},
+                {"id": 2, "generation": 0, "parent": 1},
+                {"id": 3, "generation": 0}
+            ], "sequence": 1
+        }))
+        .expect("parent links parse");
+        assert_eq!(scene.entities[0].parent, None);
+        assert_eq!(scene.entities[1].parent, Some(1));
+        // Old servers omit the field entirely.
+        assert_eq!(scene.entities[2].parent, None);
+        // Absent links stay off the wire.
+        let json = serde_json::to_value(&scene.entities[0]).expect("serialize");
+        assert!(json.get("parent").is_none());
     }
 
     #[test]
