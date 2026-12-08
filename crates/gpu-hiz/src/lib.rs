@@ -20,7 +20,7 @@
 //!   lists, counted by two indirect-args records of one atomic buffer.
 //!
 //! The test errs toward keeping: a corner at or behind the eye, a corner
-//! nearer than the near plane, a non-finite bound, a pyramid read outside
+//! nearer than the near plane, a negative or NaN radius, a pyramid read outside
 //! the buffer and a uniform announcing no levels all keep the instance.
 //! The host runs the test twice per frame (two-phase occlusion): once
 //! against the previous frame's pyramid, whose verdict is only a guess, and
@@ -161,9 +161,12 @@ fn clip_lane<const LANE: usize>(
 }
 
 /// Projects one corner of the bounding cube and grows the NDC bounds and
-/// the nearest depth; a corner at or behind the eye sets `$behind`.
+/// the nearest depth; a corner at or behind the eye returns `false`
+/// (keeps the candidate) from the enclosing function. Early returns and
+/// nested `if`s only: a negated or combined `bool` lowers to an `i1` `xor`
+/// WGSL cannot express.
 macro_rules! project_corner {
-    ($params:expr, ($x:expr, $y:expr, $z:expr), $min_x:ident, $max_x:ident, $min_y:ident, $max_y:ident, $near:ident, $behind:ident) => {{
+    ($params:expr, ($x:expr, $y:expr, $z:expr), $min_x:ident, $max_x:ident, $min_y:ident, $max_y:ident, $near:ident) => {{
         let w = clip_lane::<COLUMN_W>($params, $x, $y, $z);
         if w > MIN_W {
             let ndc_x = clip_lane::<COLUMN_X>($params, $x, $y, $z) / w;
@@ -185,7 +188,7 @@ macro_rules! project_corner {
                 $near = ndc_z;
             }
         } else {
-            $behind = true;
+            return false;
         }
     }};
 }
@@ -200,6 +203,12 @@ fn pixel(position: f32, offset: f32, size: f32) -> u32 {
 /// The farther of two depths.
 #[inline(always)]
 fn farther(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
+}
+
+/// The larger of two texel spans.
+#[inline(always)]
+fn wider(a: u32, b: u32) -> u32 {
     if b > a { b } else { a }
 }
 
@@ -231,8 +240,8 @@ fn farthest(
     let mut last_y = y1 / 2;
     let mut step = 0;
     while step < MAX_LEVELS {
-        let wide = last_x - first_x > MAX_SPAN || last_y - first_y > MAX_SPAN;
-        if wide && level < levels {
+        let span = wider(last_x - first_x, last_y - first_y);
+        if span > MAX_SPAN && level < levels {
             offset += width * height;
             width = width.div_ceil(2);
             height = height.div_ceil(2);
@@ -265,20 +274,31 @@ fn farthest(
 }
 
 /// Whether the sphere at `(cx, cy, cz)` of `radius` lies wholly behind the
-/// pyramid's depths: its bounding cube's nearest corner depth is farther
-/// than every pyramid texel under its screen rectangle. Every doubtful
-/// case keeps it (see the crate docs).
+/// pyramid's depths. A negative (or NaN) radius and a uniform announcing
+/// no levels keep it.
 #[inline(always)]
 fn occluded(
+    params: Uniform<OcclusionParams, 0, 0>,
+    pyramid: Storage<f32, 0, 4, ReadOnly>,
+    center: (f32, f32, f32),
+    radius: f32,
+) -> bool {
+    if radius >= 0.0 && params.field_u32::<LEVELS_FIELD>() > 0 {
+        return behind_pyramid(params, pyramid, center, radius);
+    }
+    false
+}
+
+/// Whether the bounding cube of the sphere at `(cx, cy, cz)` of `radius`
+/// has its nearest corner depth farther than every pyramid texel under its
+/// screen rectangle. Every doubtful case keeps it (see the crate docs).
+#[inline(always)]
+fn behind_pyramid(
     params: Uniform<OcclusionParams, 0, 0>,
     pyramid: Storage<f32, 0, 4, ReadOnly>,
     (cx, cy, cz): (f32, f32, f32),
     radius: f32,
 ) -> bool {
-    let tested = radius >= 0.0;
-    if !tested || params.field_u32::<LEVELS_FIELD>() == 0 {
-        return false;
-    }
     let (lo_x, hi_x) = (cx - radius, cx + radius);
     let (lo_y, hi_y) = (cy - radius, cy + radius);
     let (lo_z, hi_z) = (cz - radius, cz + radius);
@@ -287,90 +307,21 @@ fn occluded(
     let mut min_y = UNBOUNDED;
     let mut max_y = -UNBOUNDED;
     let mut near = UNBOUNDED;
-    let mut behind = false;
-    project_corner!(
-        params,
-        (lo_x, lo_y, lo_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    project_corner!(
-        params,
-        (hi_x, lo_y, lo_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    project_corner!(
-        params,
-        (lo_x, hi_y, lo_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    project_corner!(
-        params,
-        (hi_x, hi_y, lo_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    project_corner!(
-        params,
-        (lo_x, lo_y, hi_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    project_corner!(
-        params,
-        (hi_x, lo_y, hi_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    project_corner!(
-        params,
-        (lo_x, hi_y, hi_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    project_corner!(
-        params,
-        (hi_x, hi_y, hi_z),
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        near,
-        behind
-    );
-    let in_front = near >= 0.0;
-    let ordered = min_x <= max_x && min_y <= max_y;
-    if behind || !in_front || !ordered {
+    project_corner!(params, (lo_x, lo_y, lo_z), min_x, max_x, min_y, max_y, near);
+    project_corner!(params, (hi_x, lo_y, lo_z), min_x, max_x, min_y, max_y, near);
+    project_corner!(params, (lo_x, hi_y, lo_z), min_x, max_x, min_y, max_y, near);
+    project_corner!(params, (hi_x, hi_y, lo_z), min_x, max_x, min_y, max_y, near);
+    project_corner!(params, (lo_x, lo_y, hi_z), min_x, max_x, min_y, max_y, near);
+    project_corner!(params, (hi_x, lo_y, hi_z), min_x, max_x, min_y, max_y, near);
+    project_corner!(params, (lo_x, hi_y, hi_z), min_x, max_x, min_y, max_y, near);
+    project_corner!(params, (hi_x, hi_y, hi_z), min_x, max_x, min_y, max_y, near);
+    if near < 0.0 {
+        return false;
+    }
+    if min_x > max_x {
+        return false;
+    }
+    if min_y > max_y {
         return false;
     }
     let width = params.field_u32::<WIDTH_FIELD>() as f32;
@@ -444,6 +395,7 @@ pub fn cs_main_pyramid(
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main")]`.
 // qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main(i32)`"
+#[allow(clippy::too_many_arguments)]
 pub fn cs_main(
     id: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<OcclusionParams>,
