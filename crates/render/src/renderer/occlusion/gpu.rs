@@ -52,7 +52,9 @@ impl Lists {
     /// g-buffer's `indices` layout.
     fn new(device: &wgpu::Device, capacity: u32, indices: &wgpu::BindGroupLayout) -> Self {
         let list_bytes = u64::from(capacity) * std::mem::size_of::<u32>() as u64;
-        let list = |label| buffer(device, label, list_bytes, wgpu::BufferUsages::STORAGE);
+        // COPY_SRC: the test-util snapshot reads the lists back.
+        let list_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let list = |label| buffer(device, label, list_bytes, list_usage);
         let args_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::INDIRECT
             | wgpu::BufferUsages::COPY_DST
@@ -117,7 +119,7 @@ impl Pyramid {
                 device,
                 "occlusion pyramid",
                 bytes,
-                wgpu::BufferUsages::STORAGE,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             ),
             params,
         }
@@ -303,11 +305,28 @@ impl OcclusionGpu {
         })
     }
 
-    /// Both phases' args buffers (for the test readback hook).
+    /// The early, deferred, late, and hidden lists, then the first and the
+    /// second phase's args (for the test readbacks).
     #[cfg(feature = "test-util")]
-    pub(crate) fn args(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
-        self.lists
+    pub(crate) fn readback_lists(&self) -> Option<[&wgpu::Buffer; 6]> {
+        self.lists.as_ref().map(|lists| {
+            [
+                &lists.early,
+                &lists.deferred,
+                &lists.late,
+                &lists.hidden,
+                &lists.first_args,
+                &lists.second_args,
+            ]
+        })
+    }
+
+    /// The pyramid buffer and the depth size it was built for (for the
+    /// test snapshot).
+    #[cfg(feature = "test-util")]
+    pub(crate) fn readback_pyramid(&self) -> Option<(&wgpu::Buffer, (u32, u32))> {
+        self.pyramid
             .as_ref()
-            .map(|lists| (&lists.first_args, &lists.second_args))
+            .map(|pyramid| (&pyramid.buffer, pyramid.size))
     }
 }

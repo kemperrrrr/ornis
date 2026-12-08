@@ -244,7 +244,9 @@ impl Renderer3D {
             sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | super::occlusion::DEPTH_READBACK,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
