@@ -14,6 +14,11 @@ jobs:
   split:
     runs-on: macos-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        patched: ["1", "0"]
+        copy: [a, b]
     env:
       ORNIS_REQUIRE_GPU: "1"
       ORNIS_FRAME_AB_SCENES: vertex
@@ -24,9 +29,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PATCHED: ${{ matrix.patched }}
+          COPY: ${{ matrix.copy }}
         run: |
           set +e
-          python3 - <<'PY'
+          sysctl -n machdep.cpu.brand_string hw.memsize || true
+          [ "${{ matrix.patched }}" = 1 ] && python3 - <<'PY'
           p = "crates/render/tests/frame_cull_ab.rs"
           s = open(p).read()
           def sub(old, new):
@@ -54,7 +62,8 @@ jobs:
               if m:
                   rows.setdefault(m.group(1), []).append([int(x) for x in m.groups()[1:]])
           print("<!--frame-ab-split-->")
-          print("### vertex cpu split, macOS (µs): prepare / gbuffer encode / shadow encode")
+          import os, platform
+          print(f"### vertex cpu split, macOS (µs), patched={os.environ.get('PATCHED')} copy={os.environ.get('COPY')} host={platform.machine()} {platform.mac_ver()[0]} cpus={os.cpu_count()}")
           print("| indirect | frames | prepare p50 | gbuffer p50 | shadows p50 | prepare p90 | gbuffer p90 | shadows p90 |")
           print("|---|---|---|---|---|---|---|---|")
           for key, vals in rows.items():
@@ -63,7 +72,7 @@ jobs:
               print(f"| {key} | {len(vals)} | " + " | ".join(str(q(c, 0.5)) for c in cols) + " | " + " | ".join(str(q(c, 0.9)) for c in cols) + " |")
           print("```")
           for line in open(sys.argv[1]):
-              if re.search(r"frame ab vertex|^exit|panicked|FAILED|error", line):
+              if re.search(r"frame ab vertex|^exit|panicked|FAILED|error\[", line):
                   print(line.rstrip()[:400])
           print("```")
           PY
