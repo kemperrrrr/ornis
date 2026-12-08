@@ -603,6 +603,38 @@ mod tests {
     }
 
     #[test]
+    fn tangent_sign_snaps_near_one_and_rejects_the_rest() {
+        assert_eq!(tangent_sign(1.0005), Some(1.0));
+        assert_eq!(tangent_sign(-1.0005), Some(-1.0));
+        assert_eq!(tangent_sign(0.99), None);
+        assert_eq!(tangent_sign(1.01), None);
+    }
+
+    #[test]
+    fn a_unit_normal_keeps_its_bits_and_a_long_one_is_normalized() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let indices = [0, 1, 2];
+        let raw = [0.371_389_54, 0.557_086, 0.742_781_3];
+        let authored = glam::Vec3::from_array(raw);
+        assert!((authored.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON);
+        assert_ne!(raw, authored.normalize().to_array());
+        let kept = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![raw; 3]),
+            uvs: Some(vec![[0.0, 0.0]; 3]),
+            tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 3]),
+            mesh_views: None,
+        };
+        let (vertices, _) = custom_vertices_with_attributes(&positions, &indices, &kept).unwrap();
+        assert_eq!(vertices[0].normal, raw);
+        let long = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![[0.0, 2.0, 0.0]; 3]),
+            ..kept
+        };
+        let (vertices, _) = custom_vertices_with_attributes(&positions, &indices, &long).unwrap();
+        assert_eq!(vertices[0].normal, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
     fn cache_separates_equal_geometry_with_different_attributes() {
         let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let indices = [0, 1, 2];

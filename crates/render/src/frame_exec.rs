@@ -788,37 +788,87 @@ pub enum TexturedFrameError {
     InstanceRange,
 }
 
-impl TexturedFrameError {
-    /// Keeps the first skipped draw of this present and logs it once.
-    ///
-    /// Later errors in the same present stay behind that first one. The
-    /// caller clears the slot at the start of the next present.
-    pub(crate) fn note_skipped(slot: &mut Option<Self>, result: Result<(), Self>) {
+/// The skipped textured draw of the current present, and the last error
+/// that was written to stderr.
+///
+/// A repeated error logs once. The line is printed again only after a
+/// present with no skip, or when the error itself changes.
+#[derive(Debug, Default)]
+pub(crate) struct TexturedDrawFault {
+    current: Option<TexturedFrameError>,
+    announced: Option<TexturedFrameError>,
+}
+
+impl TexturedDrawFault {
+    /// Drops the current present's error. The last announcement stays, so
+    /// the same failure on the next present does not log again.
+    pub(crate) fn begin_present(&mut self) {
+        self.current = None;
+    }
+
+    /// Keeps the first skipped draw of this present.
+    pub(crate) fn note(&mut self, result: Result<(), TexturedFrameError>) {
         let Err(error) = result else {
             return;
         };
-        if slot.is_none() {
-            eprintln!("ornis: textured draw skipped: {error}");
-            *slot = Some(error);
+        if self.current.is_some() {
+            return;
         }
+        self.current = Some(error);
+        if self.announced != Some(error) {
+            eprintln!("ornis: textured draw skipped: {error}");
+            self.announced = Some(error);
+        }
+    }
+
+    /// Forgets the announcement when this present skipped nothing.
+    pub(crate) fn finish_present(&mut self) {
+        if self.current.is_none() {
+            self.announced = None;
+        }
+    }
+
+    /// The error recorded for this present.
+    pub(crate) fn current(&self) -> Option<TexturedFrameError> {
+        self.current
     }
 }
 
 #[cfg(test)]
 mod textured_draw_error_tests {
+    use super::TexturedDrawFault;
     use super::TexturedFrameError;
 
     #[test]
     fn the_first_skipped_draw_stays_visible() {
-        let mut slot = None;
-        TexturedFrameError::note_skipped(
-            &mut slot,
-            Err(TexturedFrameError::PipelineNotInitialized),
+        let mut fault = TexturedDrawFault::default();
+        fault.note(Err(TexturedFrameError::PipelineNotInitialized));
+        fault.note(Err(TexturedFrameError::InstanceRange));
+        assert_eq!(
+            fault.current(),
+            Some(TexturedFrameError::PipelineNotInitialized)
         );
-        TexturedFrameError::note_skipped(&mut slot, Err(TexturedFrameError::InstanceRange));
-        assert_eq!(slot, Some(TexturedFrameError::PipelineNotInitialized));
-        TexturedFrameError::note_skipped(&mut slot, Ok(()));
-        assert_eq!(slot, Some(TexturedFrameError::PipelineNotInitialized));
+        fault.note(Ok(()));
+        assert_eq!(
+            fault.current(),
+            Some(TexturedFrameError::PipelineNotInitialized)
+        );
+    }
+
+    #[test]
+    fn the_same_error_is_announced_once_until_a_clean_present() {
+        let mut fault = TexturedDrawFault::default();
+        fault.note(Err(TexturedFrameError::PipelineNotInitialized));
+        fault.begin_present();
+        fault.note(Err(TexturedFrameError::PipelineNotInitialized));
+        assert_eq!(
+            fault.current(),
+            Some(TexturedFrameError::PipelineNotInitialized)
+        );
+        fault.begin_present();
+        fault.finish_present();
+        fault.note(Err(TexturedFrameError::InstanceRange));
+        assert_eq!(fault.current(), Some(TexturedFrameError::InstanceRange));
     }
 }
 

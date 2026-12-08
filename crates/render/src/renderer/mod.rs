@@ -389,7 +389,7 @@ pub struct Renderer3D {
     material_anisotropy: AnisotropyLevel,
     /// First textured draw skipped in the current present. Cleared at the
     /// start of the next present.
-    textured_draw_error: std::sync::Mutex<Option<crate::frame_exec::TexturedFrameError>>,
+    textured_draw_error: std::sync::Mutex<crate::frame_exec::TexturedDrawFault>,
     /// Transparency mode of the forward pipeline (see
     /// [`TransparencyOptions`]); default off (golden-pinned `REPLACE`).
     transparency: TransparencyOptions,
@@ -674,27 +674,35 @@ impl Renderer3D {
         &self,
         result: Result<(), crate::frame_exec::TexturedFrameError>,
     ) {
-        let mut slot = self
-            .textured_draw_error
+        self.textured_draw_error
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::frame_exec::TexturedFrameError::note_skipped(&mut slot, result);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note(result);
     }
 
-    /// Drops the skipped-draw record before the next present's passes.
+    /// Starts a present. The last logged error stays, so a repeated skip
+    /// does not print again.
     pub(crate) fn clear_textured_draw_error(&self) {
-        *self
-            .textured_draw_error
+        self.textured_draw_error
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .begin_present();
+    }
+
+    /// Drops the logged error when this present skipped nothing.
+    pub(crate) fn finish_textured_draw_present(&self) {
+        self.textured_draw_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish_present();
     }
 
     /// The textured draw skipped in the current present, if one was.
     pub fn textured_draw_error(&self) -> Option<crate::frame_exec::TexturedFrameError> {
-        *self
-            .textured_draw_error
+        self.textured_draw_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current()
     }
 
     /// Single-sample view of the forward HDR resolve target, `Some` only in

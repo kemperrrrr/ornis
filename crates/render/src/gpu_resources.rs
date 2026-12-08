@@ -801,6 +801,10 @@ impl System for RenderSubmit {
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
+        // Taken out of the mutex so extraction does not hold the lock.
+        // RenderSubmit is the only caller and runs on one thread; the cache
+        // is stored back before any later pass reads it. A second submit
+        // during extract would see an empty cache.
         let mut geometry_cache = textured.as_ref().map(|textured| {
             std::mem::take(
                 &mut textured
@@ -1169,6 +1173,7 @@ impl System for RenderPresent {
                         customs: &all_customs,
                     };
                     let _ = (*frame3d).render_to_buffers(context);
+                    (*renderer).finish_textured_draw_present();
                 }
             }
         }

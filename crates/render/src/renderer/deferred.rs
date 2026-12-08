@@ -2,6 +2,31 @@
 //! Deferred frame assembly: the fullscreen lighting pass plus `render_deferred_frame`/`render_scene`, the all-in-one frame drivers.
 use super::*;
 
+/// Black HDR so a missing textured pipeline does not leave the previous frame.
+fn clear_hdr_target(encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("lighting clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: output,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
 enum LightingAo<'a> {
     Legacy(Option<&'a wgpu::TextureView>),
     Textured {
@@ -200,19 +225,15 @@ impl Renderer3D {
         output: &wgpu::TextureView,
         ao: Option<&wgpu::TextureView>,
     ) {
-        if self
-            .render_lighting_impl(
-                device,
-                encoder,
-                g,
-                output,
-                LightingAo::Legacy(ao),
-                &self.lighting_pass.pipeline,
-            )
-            .is_err()
-        {
-            unreachable!("legacy lighting does not select the textured pipeline");
-        }
+        self.render_lighting_impl(
+            device,
+            encoder,
+            g,
+            output,
+            LightingAo::Legacy(ao),
+            &self.lighting_pass.pipeline,
+            &self.lighting_pass.bind_group_layout,
+        );
     }
 
     /// Shade a 1x g-buffer written by [`Self::render_gbuffer_textured`] or
@@ -247,7 +268,8 @@ impl Renderer3D {
     /// both and applies the result to ambient and IBL, not direct light.
     ///
     /// # Errors
-    /// Returns an error if the textured pipeline was not created.
+    /// Returns an error if the textured pipeline was not created. The output
+    /// is cleared to black before that error returns.
     #[allow(clippy::too_many_arguments)]
     // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the g-buffer, the output and the two AO views"
     pub fn render_lighting_textured_with_ao(
@@ -259,7 +281,11 @@ impl Renderer3D {
         material_ao: Option<&wgpu::TextureView>,
         screen_ao: Option<&wgpu::TextureView>,
     ) -> Result<(), crate::frame_exec::TexturedFrameError> {
-        let Some(pipeline) = self.lighting_pass.textured_pipeline.as_ref() else {
+        let (Some(pipeline), Some(layout)) = (
+            self.lighting_pass.textured_pipeline.as_ref(),
+            self.lighting_pass.textured_bind_group_layout.as_ref(),
+        ) else {
+            clear_hdr_target(encoder, output);
             return Err(crate::frame_exec::TexturedFrameError::PipelineNotInitialized);
         };
         self.render_lighting_impl(
@@ -272,12 +298,14 @@ impl Renderer3D {
                 screen: screen_ao,
             },
             pipeline,
-        )
+            layout,
+        );
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     // qual:allow(complexity, max_function_lines=123) reason: "two binding tables and one render pass"
-    // qual:allow(srp, max_parameters=6) reason: "pass resources plus the selected pipeline"
+    // qual:allow(srp, max_parameters=7) reason: "pass resources plus the pipeline and its layout"
     fn render_lighting_impl(
         &self,
         device: &wgpu::Device,
@@ -286,7 +314,8 @@ impl Renderer3D {
         output: &wgpu::TextureView,
         ao: LightingAo<'_>,
         pipeline: &wgpu::RenderPipeline,
-    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
+        layout: &wgpu::BindGroupLayout,
+    ) {
         // The bind group is rebuilt per frame: gbuffer views come from the
         // render-plan pool (transient) or from persistent textures, and the
         // material buffer may have grown since the last frame.
@@ -322,18 +351,12 @@ impl Renderer3D {
         };
         let material_params_view = resolves.map_or(g.material_params, |r| &r.material_params_view);
         let mut resources = shaders::lighting_generated::LIGHTING_RESOURCES.to_vec();
-        let bind_layout = if is_textured {
+        if is_textured {
             resources.push(shaders::lighting_generated::TEXTURED_EMISSIVE_RESOURCE);
-            self.lighting_pass
-                .textured_bind_group_layout
-                .as_ref()
-                .ok_or(crate::frame_exec::TexturedFrameError::PipelineNotInitialized)?
-        } else {
-            &self.lighting_pass.bind_group_layout
-        };
+        }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lighting bind group (frame)"),
-            layout: bind_layout,
+            layout,
             entries: &shaders::bind_group_entries(&resources, |r| match r.name {
                 "camera" => Some(self.camera_buffer.as_entire_binding()),
                 "lighting" => Some(self.lighting_buffer.as_entire_binding()),
@@ -397,7 +420,6 @@ impl Renderer3D {
         rpass.set_pipeline(pipeline);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
-        Ok(())
     }
 
     /// Deferred frame whose CSM layers are constant depths instead of a
@@ -550,5 +572,129 @@ impl Renderer3D {
             },
             self.frame_dt_seconds(),
         );
+    }
+}
+
+#[cfg(test)]
+mod lighting_clear_tests {
+    use super::GbufferTargets;
+
+    #[test]
+    fn a_missing_textured_pipeline_clears_the_hdr_target() {
+        let Some((device, queue)) = crate::try_headless_device() else {
+            return;
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 4,
+            height: 4,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let mut renderer = super::Renderer3D::new(&device, &config, 1);
+        renderer.lighting_pass.textured_pipeline = None;
+        renderer.lighting_pass.textured_bind_group_layout = None;
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr probe"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("paint hdr red"),
+        });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("red"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+        let g = GbufferTargets {
+            albedo: &view,
+            normal: &view,
+            material_id: &view,
+            world_position: &view,
+            material_params: &view,
+            depth: &view,
+            motion: None,
+            previous_depth: None,
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("missing lighting"),
+        });
+        let error = renderer
+            .render_lighting_textured(&device, &mut encoder, &g, &view, None)
+            .expect_err("the default renderer has no textured lighting pipeline");
+        assert!(matches!(
+            error,
+            crate::frame_exec::TexturedFrameError::PipelineNotInitialized
+        ));
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &output,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("readback poll");
+        rx.recv().unwrap().expect("map");
+        let bytes = slice.get_mapped_range().expect("mapped range");
+        assert_eq!(&bytes[..6], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bytes[6..8], &[0x00, 0x3C]);
     }
 }

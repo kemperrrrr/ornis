@@ -908,7 +908,8 @@ impl Renderer3D {
     /// change when textured casters or their transforms change.
     ///
     /// # Errors
-    /// Returns an error when a textured instance range overflows `u32`.
+    /// Returns the first textured range that overflows `u32`. The shared
+    /// batch, the custom casters and the other textured casters are still drawn.
     #[allow(clippy::too_many_arguments)]
     // qual:allow(srp, max_parameters=6) reason: "the shared mesh, the custom casters and the textured casters share one shadow pass"
     pub fn render_shadows_with_textured(
@@ -924,24 +925,30 @@ impl Renderer3D {
             self.render_shadows_with_custom(device, encoder, mesh, instance_count, customs);
             return Ok(());
         }
+        let (ranges, error) = textured_shadow_ranges(
+            &textured
+                .iter()
+                .map(|draw| (draw.instance_offset, draw.instance_count))
+                .collect::<Vec<_>>(),
+        );
         let mut draws = customs.to_vec();
-        for draw in textured {
-            let end = draw
-                .instance_offset
-                .checked_add(draw.instance_count)
-                .ok_or(crate::frame_exec::TexturedFrameError::InstanceRange)?;
-            draws.extend(
-                (draw.instance_offset..end).map(|instance_slot| CustomGbufferDraw {
-                    mesh: draw.mesh,
-                    instance_slot,
-                    draw: SkinnedDraw::Cpu,
-                    shadow: SkinnedDraw::Cpu,
-                    morph: None,
-                }),
-            );
+        for (draw, range) in textured.iter().zip(ranges) {
+            let Some(range) = range else {
+                continue;
+            };
+            draws.extend(range.map(|instance_slot| CustomGbufferDraw {
+                mesh: draw.mesh,
+                instance_slot,
+                draw: SkinnedDraw::Cpu,
+                shadow: SkinnedDraw::Cpu,
+                morph: None,
+            }));
         }
         self.render_shadows_batch(device, encoder, mesh, instance_count, &draws);
-        Ok(())
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Layer/cube loop of the depth pre-pass over the staged range.
@@ -1555,6 +1562,42 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     /// ±[`SHADOW_ORTHO_HALF`] default.
     pub fn shadow_half_extent(&self) -> f32 {
         read_lock(&self.shadow_fit).map_or(SHADOW_ORTHO_HALF, |(_, half)| half)
+    }
+}
+
+/// One slot range per textured caster. `None` is an overflow; the other
+/// casters are still drawn.
+fn textured_shadow_ranges(
+    ranges: &[(u32, u32)],
+) -> (
+    Vec<Option<std::ops::Range<u32>>>,
+    Option<crate::frame_exec::TexturedFrameError>,
+) {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut error = None;
+    for &(offset, count) in ranges {
+        match offset.checked_add(count) {
+            Some(end) => out.push(Some(offset..end)),
+            None => {
+                error.get_or_insert(crate::frame_exec::TexturedFrameError::InstanceRange);
+                out.push(None);
+            }
+        }
+    }
+    (out, error)
+}
+
+#[cfg(test)]
+mod textured_shadow_range_tests {
+    use super::textured_shadow_ranges;
+    use crate::frame_exec::TexturedFrameError;
+
+    #[test]
+    fn one_overflowing_range_keeps_the_other_casters() {
+        let (ranges, error) = textured_shadow_ranges(&[(u32::MAX, 1), (1, 2)]);
+        assert_eq!(error, Some(TexturedFrameError::InstanceRange));
+        assert!(ranges[0].is_none());
+        assert_eq!(ranges[1].clone().unwrap().collect::<Vec<_>>(), vec![1, 2]);
     }
 }
 

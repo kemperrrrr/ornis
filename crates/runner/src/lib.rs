@@ -204,6 +204,15 @@ impl NativeOptions {
                             &mut argument_error,
                             (!value.is_empty()).then_some(value),
                         );
+                    } else if let Some(value) = other.strip_prefix("--frame-culling=") {
+                        if value.is_empty() {
+                            argument_error.get_or_insert_with(|| {
+                                "--frame-culling requires a value".to_owned()
+                            });
+                        } else {
+                            frame_culling =
+                                known_frame_culling(FrameCulling::from_name(value), value);
+                        }
                     } else if let Some(value) = other.strip_prefix("--frames=") {
                         assign_frames(
                             &mut frames,
@@ -1251,6 +1260,16 @@ mod tests {
                 .argument_error
                 .unwrap()
                 .contains("requires a value")
+        );
+        assert!(
+            options(&["--frame-culling="])
+                .argument_error
+                .unwrap()
+                .contains("requires a value")
+        );
+        assert_eq!(
+            options(&["--frame-culling=off"]).frame_culling,
+            FrameCulling::Off
         );
         assert!(options(&["--frames", "nope"]).argument_error.is_some());
         assert_eq!(

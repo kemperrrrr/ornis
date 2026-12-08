@@ -163,9 +163,9 @@ fn lane_touched(changes: &ComponentChanges) -> bool {
 /// Identity of the cold morph deltas. Weights are staged every frame and
 /// are not part of the stamp.
 ///
-/// The stamp is the allocation and the first row, not a hash of every delta.
-/// Import replaces the component, which moves the allocation. An in-place
-/// edit past the first row of a buffer that keeps its address is not seen.
+/// Every component is hashed. An allocation address is not an identity: the
+/// allocator can hand the same pointer to a different buffer after the old
+/// one is freed.
 fn morph_stamp(store: &SmartStore, entity: Entity) -> u64 {
     let Some(lane) = store.read_cold_lane::<MorphTargets>() else {
         return 0;
@@ -185,9 +185,8 @@ fn morph_stamp(store: &SmartStore, entity: Entity) -> u64 {
 
 fn hash_lane(rows: &[[f32; 3]], hasher: &mut impl Hasher) {
     rows.len().hash(hasher);
-    rows.as_ptr().hash(hasher);
-    if let Some(first) = rows.first() {
-        for component in first {
+    for row in rows {
+        for component in row {
             component.to_bits().hash(hasher);
         }
     }
@@ -281,5 +280,43 @@ mod tests {
             with_maps.custom_meshes[0].indices,
             first.custom_meshes[0].indices
         );
+    }
+
+    #[test]
+    fn an_edit_past_the_first_morph_row_misses_the_cache() {
+        use ornis_animation::MorphTarget;
+        use ornis_animation::MorphTargets;
+
+        let mut engine = Engine::new();
+        push_test_entity(&mut engine, Some(test_quad()), Some(test_material()));
+        let mut cache = TexturedGeometryCache::default();
+        let store = engine.world().store().unwrap();
+        let (first, _, _) = extract_textured_cached(store, &mut cache);
+        let entity = first.custom_meshes[0].entity;
+        let store = engine.world_mut().store_mut().unwrap();
+        store.insert_cold(
+            entity,
+            MorphTargets::new(vec![MorphTarget::positions(vec![
+                [0.0; 3],
+                [1.0, 0.0, 0.0],
+                [0.0; 3],
+                [0.0; 3],
+            ])]),
+        );
+        let (_, _, stats) = extract_textured_cached(store, &mut cache);
+        assert_eq!(stats.geometry_cache_hits, 0);
+        let (_, _, stats) = extract_textured_cached(store, &mut cache);
+        assert_eq!(stats.geometry_cache_hits, 1);
+
+        let mut targets = store
+            .read_cold_lane::<MorphTargets>()
+            .unwrap()
+            .get(entity)
+            .unwrap()
+            .clone();
+        targets.targets[0].positions[1][0] = 4.0;
+        store.insert_cold(entity, targets);
+        let (_, _, stats) = extract_textured_cached(store, &mut cache);
+        assert_eq!(stats.geometry_cache_hits, 0);
     }
 }
