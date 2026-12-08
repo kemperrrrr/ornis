@@ -18,7 +18,7 @@ pub struct Ktx2Image {
     /// `VkFormat` of the container, when the header names one.
     format_code: Option<u32>,
     /// Fingerprint of the file bytes, computed when the container was parsed.
-    pub content_id: u64,
+    fingerprint: u64,
 }
 
 impl PartialEq for Ktx2Image {
@@ -28,7 +28,7 @@ impl PartialEq for Ktx2Image {
             && self.encoding == other.encoding
             && self.format_code == other.format_code
             && (std::sync::Arc::ptr_eq(&self.bytes, &other.bytes)
-                || (self.content_id == other.content_id
+                || (self.fingerprint == other.fingerprint
                     && self.bytes.as_ref() == other.bytes.as_ref()))
     }
 }
@@ -41,7 +41,7 @@ impl std::hash::Hash for Ktx2Image {
         self.height.hash(state);
         self.encoding.hash(state);
         self.format_code.hash(state);
-        self.content_id.hash(state);
+        self.fingerprint.hash(state);
     }
 }
 
@@ -80,7 +80,7 @@ impl Ktx2Image {
             crate::basis::validate(&reader)?;
         }
         Ok(Self {
-            content_id: crate::fingerprint_of(&bytes),
+            fingerprint: crate::fingerprint_of(&bytes),
             bytes,
             width: header.pixel_width,
             height: header.pixel_height,
@@ -92,6 +92,11 @@ impl Ktx2Image {
     /// Original bytes used for deduplication and deferred transcoding.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Fingerprint of the file bytes, computed when the container was parsed.
+    pub fn content_id(&self) -> u64 {
+        self.fingerprint
     }
 
     /// Base dimensions in texels.

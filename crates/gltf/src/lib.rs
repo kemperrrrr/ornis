@@ -355,14 +355,24 @@ impl LoadedMesh {
         geom::box_project_uvs(&self.positions, &self.resolved_normals())
     }
 
-    /// Stored `TANGENT`, a per-vertex MikkTSpace bake, or a geometric frame.
+    /// One tangent per source vertex.
     ///
-    /// `w` is the bitangent sign. A mirrored UV island needs more than one
-    /// frame on a shared vertex: that bake lives on [`Self::textured_view`],
-    /// and this method returns one orthogonal frame per source vertex instead
-    /// of panicking. [`Self::try_resolved_tangents`] still reports that case.
+    /// `w` is the bitangent sign. Stored `TANGENT` or a per-vertex MikkTSpace
+    /// bake wins. A mirrored UV island keeps every corner frame on
+    /// [`Self::textured_view`]; this method then returns the first UV frame
+    /// written for each source vertex, which is a real tangent of that
+    /// island, not a geometric substitute. [`Self::try_resolved_tangents`]
+    /// still reports [`TangentError::ConflictingCorners`](ornis_texture::TangentError::ConflictingCorners)
+    /// when the caller needs to know a split happened. A geometric frame is
+    /// only the last resort, when no UV bake exists.
     // qual:api — hosts ask for tangents after import; in-tree the import test is the gate.
     pub fn resolved_tangents(&self) -> Vec<[f32; 4]> {
+        if let crate::TexturedView::Ready(view) = &self.textured_view
+            && let Some(tangents) = &view.tangents
+            && tangents.len() >= self.positions.len()
+        {
+            return tangents[..self.positions.len()].to_vec();
+        }
         self.try_resolved_tangents()
             .unwrap_or_else(|_| self.geometric_tangents())
     }

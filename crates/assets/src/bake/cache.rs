@@ -68,7 +68,7 @@ pub(super) fn cache_key_with_schema(
     write_producer(&mut hash, producer);
     hash.write(&image.width.to_le_bytes());
     hash.write(&image.height.to_le_bytes());
-    hash.write(&image.pixels);
+    hash.write(image.pixels());
     hash.hex()
 }
 

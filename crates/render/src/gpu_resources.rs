@@ -58,8 +58,8 @@ use ornis_core::{Resources, SmartStore, System, SystemAccess};
 use crate::antialias::MotionValidity;
 use crate::camera::camera_view_projection;
 use crate::extraction::{
-    RenderLights, extract_render_data, extract_render_data_with_changes,
-    extract_textured_with_changes, images_have_textures, max_mesh_params,
+    RenderLights, extract_render_data, extract_render_data_with_changes, extract_textured_cached,
+    images_have_textures, max_mesh_params,
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
@@ -197,6 +197,8 @@ struct TexturedMaterials {
     present_error: Option<String>,
     /// Counts from the last frame that was actually prepared.
     counts: TexturedDegradeCounts,
+    /// Converted static meshes reused while the scene is unchanged.
+    geometry: crate::extraction::TexturedGeometryCache,
 }
 
 impl Default for TexturedMaterials {
@@ -209,6 +211,7 @@ impl Default for TexturedMaterials {
             error: Some("waiting for the first textured frame upload".into()),
             present_error: None,
             counts: TexturedDegradeCounts::default(),
+            geometry: crate::extraction::TexturedGeometryCache::default(),
         }
     }
 }
@@ -372,6 +375,7 @@ fn refresh_uploaded_images(
     if image_keys == state.image_keys {
         return Ok(());
     }
+    state.cache.textures_mut().begin_use();
     let mut table = state
         .cache
         .upload_table(device, queue, images)
@@ -383,6 +387,7 @@ fn refresh_uploaded_images(
     }
     state.table = table;
     state.image_keys = image_keys;
+    state.cache.textures_mut().evict_unused();
     Ok(())
 }
 
@@ -789,8 +794,17 @@ impl System for RenderSubmit {
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
-        let (mut extracted, mut changes, stats) = if textured.is_some() {
-            extract_textured_with_changes(store)
+        let mut geometry_cache = textured.as_ref().map(|textured| {
+            std::mem::take(
+                &mut textured
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .geometry,
+            )
+        });
+        let (mut extracted, mut changes, stats) = if let Some(cache) = geometry_cache.as_mut() {
+            extract_textured_cached(store, cache)
         } else {
             let (upload, changes) = extract_render_data_with_changes(store);
             (
@@ -803,6 +817,9 @@ impl System for RenderSubmit {
         let mut skip_textured_frame = false;
         if let Some(textured) = textured {
             let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = geometry_cache.take() {
+                state.geometry = cache;
+            }
             // Failed frames drain the change feed without updating GPU records.
             // Rebuild all records on recovery, including intervening pose edits.
             changes.exhaustive |= state.error.is_some();

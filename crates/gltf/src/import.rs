@@ -1970,7 +1970,7 @@ mod tests {
             .as_ref()
             .expect("metallic-roughness still bound");
         assert_eq!(
-            image.rgba8().expect("decoded PNG").pixels.as_ref(),
+            image.rgba8().expect("decoded PNG").pixels(),
             &[0, 128, 64, 255]
         );
     }

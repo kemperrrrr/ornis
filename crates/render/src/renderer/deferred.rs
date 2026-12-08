@@ -207,7 +207,8 @@ impl Renderer3D {
             output,
             LightingAo::Legacy(ao),
             &self.lighting_pass.pipeline,
-        );
+        )
+        .ok();
     }
 
     /// Shade a 1x g-buffer written by [`Self::render_gbuffer_textured`] or
@@ -224,8 +225,8 @@ impl Renderer3D {
     /// emissive factors and occlusion use the renderer's resolves. TAA motion
     /// targets are not part of this path.
     ///
-    /// # Panics
-    /// Panics if the textured pipeline was not created.
+    /// # Errors
+    /// Returns an error if the textured pipeline was not created.
     pub fn render_lighting_textured(
         &self,
         device: &wgpu::Device,
@@ -233,18 +234,17 @@ impl Renderer3D {
         g: &GbufferTargets<'_>,
         output: &wgpu::TextureView,
         ao: Option<&wgpu::TextureView>,
-    ) {
-        self.render_lighting_textured_with_ao(device, encoder, g, output, ao, None);
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
+        self.render_lighting_textured_with_ao(device, encoder, g, output, ao, None)
     }
 
     /// Shade a textured 1x g-buffer with independent material and
     /// screen-space AO. Each missing factor binds white; the shader multiplies
     /// both and applies the result to ambient and IBL, not direct light.
     ///
-    /// # Panics
-    /// Panics if the textured pipeline was not created.
+    /// # Errors
+    /// Returns an error if the textured pipeline was not created.
     #[allow(clippy::too_many_arguments)]
-    // qual:allow(complexity, error_handling) reason: "a missing textured pipeline is a caller bug, same as the untextured lighting entry"
     // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the g-buffer, the output and the two AO views"
     pub fn render_lighting_textured_with_ao(
         &self,
@@ -254,12 +254,10 @@ impl Renderer3D {
         output: &wgpu::TextureView,
         material_ao: Option<&wgpu::TextureView>,
         screen_ao: Option<&wgpu::TextureView>,
-    ) {
-        let pipeline = self
-            .lighting_pass
-            .textured_pipeline
-            .as_ref()
-            .expect("textured lighting pipeline");
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
+        let Some(pipeline) = self.lighting_pass.textured_pipeline.as_ref() else {
+            return Err(crate::frame_exec::TexturedFrameError::PipelineNotInitialized);
+        };
         self.render_lighting_impl(
             device,
             encoder,
@@ -270,13 +268,12 @@ impl Renderer3D {
                 screen: screen_ao,
             },
             pipeline,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     // qual:allow(complexity, max_function_lines=123) reason: "two binding tables and one render pass"
     // qual:allow(srp, max_parameters=6) reason: "pass resources plus the selected pipeline"
-    // qual:allow(complexity, error_handling) reason: "a missing textured layout is a caller bug after ensure_textured_gbuffer"
     fn render_lighting_impl(
         &self,
         device: &wgpu::Device,
@@ -285,7 +282,7 @@ impl Renderer3D {
         output: &wgpu::TextureView,
         ao: LightingAo<'_>,
         pipeline: &wgpu::RenderPipeline,
-    ) {
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
         // The bind group is rebuilt per frame: gbuffer views come from the
         // render-plan pool (transient) or from persistent textures, and the
         // material buffer may have grown since the last frame.
@@ -326,7 +323,7 @@ impl Renderer3D {
             self.lighting_pass
                 .textured_bind_group_layout
                 .as_ref()
-                .expect("textured lighting layout")
+                .ok_or(crate::frame_exec::TexturedFrameError::PipelineNotInitialized)?
         } else {
             &self.lighting_pass.bind_group_layout
         };
@@ -396,6 +393,7 @@ impl Renderer3D {
         rpass.set_pipeline(pipeline);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
+        Ok(())
     }
 
     /// Deferred frame whose CSM layers are constant depths instead of a

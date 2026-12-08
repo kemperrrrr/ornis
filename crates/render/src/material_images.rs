@@ -24,6 +24,11 @@ impl MaterialImageCache {
         &self.cache
     }
 
+    /// Mutable cache, used to mark and evict images for one frame.
+    pub fn textures_mut(&mut self) -> &mut TextureCache {
+        &mut self.cache
+    }
+
     /// Uploads an extracted material table without changing its index order.
     ///
     /// # Errors
@@ -62,14 +67,7 @@ impl MaterialImageCache {
         let mut textures = MaterialTextureSet {
             normal_scale: images.normal_scale,
             occlusion_strength: images.occlusion_strength,
-            normal_format: match images.normal_format {
-                ornis_assets::material_images::NormalMapFormat::Rgb => {
-                    crate::textures::NormalMapFormat::Rgb
-                }
-                ornis_assets::material_images::NormalMapFormat::TwoChannel => {
-                    crate::textures::NormalMapFormat::TwoChannel
-                }
-            },
+            normal_format: images.normal_format,
             ..Default::default()
         };
         for (role, image) in [

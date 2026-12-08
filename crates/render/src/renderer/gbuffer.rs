@@ -1164,11 +1164,14 @@ impl Renderer3D {
     /// consumers must reconstruct position from depth and obtain IOR from the
     /// material table.
     ///
+    /// # Errors
+    /// Returns an error if the textured pipeline was not initialized.
+    ///
     /// # Panics
-    /// Panics if the textured pipeline was not initialized. `occlusion` must
-    /// be `Rg8Unorm`, multisampled exactly like the renderer, and renderable.
-    /// At 4× it resolves into the renderer's occlusion view. Motion targets
-    /// remain unsupported: they do not fit beside the occlusion attachment.
+    /// Panics unless `occlusion` is `Rg8Unorm`, multisampled exactly like the
+    /// renderer, and renderable. At 4× it resolves into the renderer's
+    /// occlusion view. Motion targets remain unsupported: they do not fit
+    /// beside the occlusion attachment.
     #[allow(clippy::too_many_arguments)]
     // qual:allow(srp, max_parameters=8) reason: "legacy custom draws and textured draws share one depth target"
     pub fn render_gbuffer_mixed(
@@ -1181,10 +1184,10 @@ impl Renderer3D {
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
         textured: &[TexturedGbufferDraw<'_>],
-    ) {
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
         self.assert_textured_gbuffer_supported(g);
         self.render_gbuffer_with_custom(device, encoder, g, mesh, instance_count, customs);
-        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, textured, true);
+        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, textured, true)
     }
 
     // qual:allow(srp, slm) reason: "the check only reads the renderer sample count and the motion targets"
@@ -1343,9 +1346,11 @@ impl Renderer3D {
     /// fit: the five shared targets already cost 26 of the 32 bytes per
     /// sample in the WebGPU pixel-byte-cost table (`Rgba8Unorm` counts as 8).
     ///
+    /// # Errors
+    /// Returns an error when the textured pipeline was not initialized.
+    ///
     /// # Panics
-    /// Panics if the textured pipeline is uninitialized, multisampling is
-    /// enabled, or either motion target is present.
+    /// Panics if multisampling is not 1× or 4×, or either motion target is present.
     // qual:test_helper
     pub fn render_gbuffer_textured(
         &self,
@@ -1354,15 +1359,14 @@ impl Renderer3D {
         g: &GbufferTargets<'_>,
         occlusion: &wgpu::TextureView,
         draws: &[TexturedGbufferDraw<'_>],
-    ) {
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
         self.assert_textured_gbuffer_supported(g);
-        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, draws, false);
+        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, draws, false)
     }
 
     #[allow(clippy::too_many_arguments)]
     // qual:allow(complexity, max_function_lines=152) reason: "one pass builds a bind group per material and then the attachments"
     // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the targets, the occlusion view and the draws"
-    // qual:allow(complexity, error_handling) reason: "the textured pipeline is created by ensure_textured_gbuffer before this pass"
     fn render_gbuffer_textured_impl(
         &self,
         device: &wgpu::Device,
@@ -1371,11 +1375,10 @@ impl Renderer3D {
         occlusion: &wgpu::TextureView,
         draws: &[TexturedGbufferDraw<'_>],
         load_shared: bool,
-    ) {
-        let pass = self
-            .textured_gbuffer
-            .as_ref()
-            .expect("textured g-buffer initialized");
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
+        let Some(pass) = self.textured_gbuffer.as_ref() else {
+            return Err(crate::frame_exec::TexturedFrameError::PipelineNotInitialized);
+        };
         if load_shared {
             render_emissive_identity(encoder, g, &pass.emissive_identity_pipeline);
         }
@@ -1509,6 +1512,7 @@ impl Renderer3D {
             let end = offset + count;
             rpass.draw_indexed(0..mesh.num_indices, 0, *offset..end);
         }
+        Ok(())
     }
 }
 

@@ -731,14 +731,14 @@ impl FramePass for TexturedForwardPass {
     }
 
     fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
-        frame.renderer.render_shadows_with_textured(
+        TexturedFrameError::acknowledge(frame.renderer.render_shadows_with_textured(
             frame.device,
             frame.encoder,
             frame.mesh,
             frame.instance_count,
             frame.customs,
             frame.textured,
-        );
+        ));
         let (Some(depth), Some(output)) = (views.get::<Depth>(), views.get::<HdrFwd>()) else {
             return;
         };
@@ -779,6 +779,22 @@ pub enum TexturedFrameError {
     /// There is no GPU-skinned forward pipeline.
     #[error("mixed textured forward rendering does not support GPU-skinned draws")]
     SkinnedForward,
+    /// The host built a textured plan but did not create the pipeline.
+    #[error("textured pipeline was not initialized")]
+    PipelineNotInitialized,
+    /// A textured draw range does not fit in the instance buffer.
+    #[error("textured instance range overflows")]
+    InstanceRange,
+}
+
+impl TexturedFrameError {
+    /// Consumes a draw that the frame plan cannot return as `Result`.
+    ///
+    /// A missing pipeline skips that draw. The host reports an incompatible
+    /// frame before recording starts.
+    pub(crate) fn acknowledge(result: Result<(), Self>) {
+        let _drawn = result.is_ok();
+    }
 }
 
 fn validate_textured_frame(

@@ -301,7 +301,7 @@ impl FramePass for GbufferMixedPass {
             motion: None,
             previous_depth: None,
         };
-        frame.renderer.render_gbuffer_mixed(
+        crate::frame_exec::TexturedFrameError::acknowledge(frame.renderer.render_gbuffer_mixed(
             frame.device,
             frame.encoder,
             &g,
@@ -310,7 +310,7 @@ impl FramePass for GbufferMixedPass {
             frame.instance_count,
             frame.customs,
             frame.textured,
-        );
+        ));
     }
 }
 
@@ -463,17 +463,21 @@ impl FramePass for LightingTexturedPass {
             motion: None,
             previous_depth: None,
         };
-        frame.renderer.render_shadows_with_textured(
-            frame.device,
-            frame.encoder,
-            frame.mesh,
-            frame.instance_count,
-            frame.customs,
-            frame.textured,
+        crate::frame_exec::TexturedFrameError::acknowledge(
+            frame.renderer.render_shadows_with_textured(
+                frame.device,
+                frame.encoder,
+                frame.mesh,
+                frame.instance_count,
+                frame.customs,
+                frame.textured,
+            ),
         );
-        frame
-            .renderer
-            .render_lighting_textured(frame.device, frame.encoder, &g, hdr, Some(ao));
+        crate::frame_exec::TexturedFrameError::acknowledge(
+            frame
+                .renderer
+                .render_lighting_textured(frame.device, frame.encoder, &g, hdr, Some(ao)),
+        );
     }
 }
 
@@ -520,21 +524,25 @@ impl FramePass for LightingTexturedAoPass {
             motion: None,
             previous_depth: None,
         };
-        frame.renderer.render_shadows_with_textured(
-            frame.device,
-            frame.encoder,
-            frame.mesh,
-            frame.instance_count,
-            frame.customs,
-            frame.textured,
+        crate::frame_exec::TexturedFrameError::acknowledge(
+            frame.renderer.render_shadows_with_textured(
+                frame.device,
+                frame.encoder,
+                frame.mesh,
+                frame.instance_count,
+                frame.customs,
+                frame.textured,
+            ),
         );
-        frame.renderer.render_lighting_textured_with_ao(
-            frame.device,
-            frame.encoder,
-            &g,
-            hdr,
-            Some(material_ao),
-            Some(screen_ao),
+        crate::frame_exec::TexturedFrameError::acknowledge(
+            frame.renderer.render_lighting_textured_with_ao(
+                frame.device,
+                frame.encoder,
+                &g,
+                hdr,
+                Some(material_ao),
+                Some(screen_ao),
+            ),
         );
     }
 }

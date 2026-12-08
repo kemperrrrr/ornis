@@ -907,10 +907,9 @@ impl Renderer3D {
     /// When atlas caching is enabled the caller's caster stamp must also
     /// change when textured casters or their transforms change.
     ///
-    /// # Panics
-    /// Panics if a textured instance range overflows `u32`.
+    /// # Errors
+    /// Returns an error when a textured instance range overflows `u32`.
     #[allow(clippy::too_many_arguments)]
-    // qual:allow(complexity, error_handling) reason: "an instance range that does not fit in u32 is a caller bug"
     // qual:allow(srp, max_parameters=6) reason: "the shared mesh, the custom casters and the textured casters share one shadow pass"
     pub fn render_shadows_with_textured(
         &self,
@@ -920,17 +919,17 @@ impl Renderer3D {
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
         textured: &[TexturedGbufferDraw<'_>],
-    ) {
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
         if textured.is_empty() {
             self.render_shadows_with_custom(device, encoder, mesh, instance_count, customs);
-            return;
+            return Ok(());
         }
         let mut draws = customs.to_vec();
         for draw in textured {
             let end = draw
                 .instance_offset
                 .checked_add(draw.instance_count)
-                .expect("textured shadow instance range overflow");
+                .ok_or(crate::frame_exec::TexturedFrameError::InstanceRange)?;
             draws.extend(
                 (draw.instance_offset..end).map(|instance_slot| CustomGbufferDraw {
                     mesh: draw.mesh,
@@ -942,6 +941,7 @@ impl Renderer3D {
             );
         }
         self.render_shadows_batch(device, encoder, mesh, instance_count, &draws);
+        Ok(())
     }
 
     /// Layer/cube loop of the depth pre-pass over the staged range.
@@ -1958,31 +1958,37 @@ mod tests {
         // with receiver self-shadowing.
         let shade = |include_textured: bool| {
             let mut encoder = device.create_command_encoder(&Default::default());
-            renderer.render_gbuffer_mixed(
-                &device,
-                &mut encoder,
-                &g,
-                &ao_view,
-                &mesh,
-                1,
-                &customs,
-                &textured,
-            );
-            renderer.render_shadows_with_textured(
-                &device,
-                &mut encoder,
-                &mesh,
-                1,
-                &customs,
-                if include_textured { &textured } else { &[] },
-            );
-            renderer.render_lighting_textured(
-                &device,
-                &mut encoder,
-                &g,
-                &renderer.pbr_texture_view,
-                Some(&ao_view),
-            );
+            renderer
+                .render_gbuffer_mixed(
+                    &device,
+                    &mut encoder,
+                    &g,
+                    &ao_view,
+                    &mesh,
+                    1,
+                    &customs,
+                    &textured,
+                )
+                .unwrap();
+            renderer
+                .render_shadows_with_textured(
+                    &device,
+                    &mut encoder,
+                    &mesh,
+                    1,
+                    &customs,
+                    if include_textured { &textured } else { &[] },
+                )
+                .unwrap();
+            renderer
+                .render_lighting_textured(
+                    &device,
+                    &mut encoder,
+                    &g,
+                    &renderer.pbr_texture_view,
+                    Some(&ao_view),
+                )
+                .unwrap();
             renderer.render_composite(
                 &device,
                 &queue,

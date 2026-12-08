@@ -180,15 +180,19 @@ fn mixed_emissive_textures_preserve_hdr_and_ignore_ao() {
         &[],
         &draws,
     );
-    renderer.render_gbuffer_mixed(&device, &mut encoder, &g, &ao_view, &mesh, 2, &[], &draws);
-    renderer.render_lighting_textured_with_ao(
-        &device,
-        &mut encoder,
-        &g,
-        &deferred_view,
-        Some(&ao_view),
-        Some(&ao_view),
-    );
+    renderer
+        .render_gbuffer_mixed(&device, &mut encoder, &g, &ao_view, &mesh, 2, &[], &draws)
+        .unwrap();
+    renderer
+        .render_lighting_textured_with_ao(
+            &device,
+            &mut encoder,
+            &g,
+            &deferred_view,
+            Some(&ao_view),
+            Some(&ao_view),
+        )
+        .unwrap();
     queue.submit([encoder.finish()]);
     let forward = read_frame(&device, &queue, &forward);
     let deferred = read_frame(&device, &queue, &deferred);
@@ -553,20 +557,24 @@ fn deferred_frame(
         motion: None,
         previous_depth: None,
     };
-    renderer.render_gbuffer_textured(
-        device,
-        &mut encoder,
-        &g,
-        &occlusion_view,
-        &[super::gbuffer::TexturedGbufferDraw {
-            mesh,
-            instance_offset: 0,
-            instance_count: 1,
-            textures,
-            cache,
-        }],
-    );
-    renderer.render_lighting_textured(device, &mut encoder, &g, &color_view, Some(&occlusion_view));
+    renderer
+        .render_gbuffer_textured(
+            device,
+            &mut encoder,
+            &g,
+            &occlusion_view,
+            &[super::gbuffer::TexturedGbufferDraw {
+                mesh,
+                instance_offset: 0,
+                instance_count: 1,
+                textures,
+                cache,
+            }],
+        )
+        .unwrap();
+    renderer
+        .render_lighting_textured(device, &mut encoder, &g, &color_view, Some(&occlusion_view))
+        .unwrap();
     queue.submit([encoder.finish()]);
     let colors = read_frame(device, queue, &color);
     drop(occlusion);
@@ -765,26 +773,30 @@ fn msaa_textured_interior_matches_single_sample() {
         motion: None,
         previous_depth: None,
     };
-    multi.render_gbuffer_textured(
-        &device,
-        &mut encoder,
-        &g,
-        &occlusion_view,
-        &[super::gbuffer::TexturedGbufferDraw {
-            mesh: &mesh,
-            instance_offset: 0,
-            instance_count: 1,
-            textures: &textures,
-            cache: &cache,
-        }],
-    );
-    multi.render_lighting_textured(
-        &device,
-        &mut encoder,
-        &g,
-        &color_view,
-        Some(&occlusion_view),
-    );
+    multi
+        .render_gbuffer_textured(
+            &device,
+            &mut encoder,
+            &g,
+            &occlusion_view,
+            &[super::gbuffer::TexturedGbufferDraw {
+                mesh: &mesh,
+                instance_offset: 0,
+                instance_count: 1,
+                textures: &textures,
+                cache: &cache,
+            }],
+        )
+        .unwrap();
+    multi
+        .render_lighting_textured(
+            &device,
+            &mut encoder,
+            &g,
+            &color_view,
+            Some(&occlusion_view),
+        )
+        .unwrap();
     queue.submit([encoder.finish()]);
     let multi_frame = read_frame(&device, &queue, &color);
     let index = (ROW * WIDTH + (WIDTH / 2)) as usize;
@@ -898,28 +910,32 @@ fn combined_ao_probe(
         motion: None,
         previous_depth: None,
     };
-    renderer.render_gbuffer_textured(
-        device,
-        &mut encoder,
-        &g,
-        &unused_ao_view,
-        &[super::gbuffer::TexturedGbufferDraw {
-            mesh,
-            instance_offset: 0,
-            instance_count: 1,
-            textures,
-            cache,
-        }],
-    );
-    for (i, (_, output)) in targets.iter().enumerate() {
-        renderer.render_lighting_textured_with_ao(
+    renderer
+        .render_gbuffer_textured(
             device,
             &mut encoder,
             &g,
-            output,
-            (i & 1 != 0).then_some(&material_view),
-            (i & 2 != 0).then_some(&screen_view),
-        );
+            &unused_ao_view,
+            &[super::gbuffer::TexturedGbufferDraw {
+                mesh,
+                instance_offset: 0,
+                instance_count: 1,
+                textures,
+                cache,
+            }],
+        )
+        .unwrap();
+    for (i, (_, output)) in targets.iter().enumerate() {
+        renderer
+            .render_lighting_textured_with_ao(
+                device,
+                &mut encoder,
+                &g,
+                output,
+                (i & 1 != 0).then_some(&material_view),
+                (i & 2 != 0).then_some(&screen_view),
+            )
+            .unwrap();
     }
     queue.submit([encoder.finish()]);
     std::array::from_fn(|i| read_luma(device, queue, &targets[i].0)[0])
@@ -1019,35 +1035,39 @@ fn two_occlusion_materials_survive_one_gbuffer_pass() {
         motion: None,
         previous_depth: None,
     };
-    renderer.render_gbuffer_textured(
-        &device,
-        &mut encoder,
-        &g,
-        &occlusion_view,
-        &[
-            super::gbuffer::TexturedGbufferDraw {
-                mesh: &mesh,
-                instance_offset: 0,
-                instance_count: 1,
-                textures: &dark,
-                cache: &dark_cache,
-            },
-            super::gbuffer::TexturedGbufferDraw {
-                mesh: &mesh,
-                instance_offset: 1,
-                instance_count: 1,
-                textures: &lit,
-                cache: &lit_cache,
-            },
-        ],
-    );
-    renderer.render_lighting_textured(
-        &device,
-        &mut encoder,
-        &g,
-        &color_view,
-        Some(&occlusion_view),
-    );
+    renderer
+        .render_gbuffer_textured(
+            &device,
+            &mut encoder,
+            &g,
+            &occlusion_view,
+            &[
+                super::gbuffer::TexturedGbufferDraw {
+                    mesh: &mesh,
+                    instance_offset: 0,
+                    instance_count: 1,
+                    textures: &dark,
+                    cache: &dark_cache,
+                },
+                super::gbuffer::TexturedGbufferDraw {
+                    mesh: &mesh,
+                    instance_offset: 1,
+                    instance_count: 1,
+                    textures: &lit,
+                    cache: &lit_cache,
+                },
+            ],
+        )
+        .unwrap();
+    renderer
+        .render_lighting_textured(
+            &device,
+            &mut encoder,
+            &g,
+            &color_view,
+            Some(&occlusion_view),
+        )
+        .unwrap();
     queue.submit([encoder.finish()]);
     let shaded = read_luma(&device, &queue, &color);
     drop(occlusion);

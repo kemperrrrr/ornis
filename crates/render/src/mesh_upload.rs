@@ -19,6 +19,20 @@ const VEC3_COMPONENTS: usize = 3;
 const HALF: f32 = 0.5;
 /// Squared length below which an authored normal or tangent is rejected.
 const MIN_SHADING_LEN2: f32 = 1e-12;
+/// How far a tangent sign may sit from ±1 and still be accepted.
+const TANGENT_SIGN_EPSILON: f32 = 1e-3;
+/// Squared-length distance from 1 at which an authored normal is already unit.
+const UNIT_NORMAL_LEN2_EPSILON: f32 = 1e-6;
+
+fn tangent_sign(handedness: f32) -> Option<f32> {
+    if (handedness - 1.0).abs() <= TANGENT_SIGN_EPSILON {
+        Some(1.0)
+    } else if (handedness + 1.0).abs() <= TANGENT_SIGN_EPSILON {
+        Some(-1.0)
+    } else {
+        None
+    }
+}
 
 /// Upload of [`ornis_mesh_editor::MeshData`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -238,7 +252,20 @@ pub fn custom_vertices_with_attributes(
                     && glam::Vec3::from_array(*n).length_squared() > MIN_SHADING_LEN2
             })
     }) {
-        mesh.normals.clone_from(normals);
+        mesh.normals = normals
+            .iter()
+            .map(|normal| {
+                let vector = glam::Vec3::from_array(*normal);
+                // Already-unit authored frames keep their bits. Renormalizing
+                // them moves the last ulps and splits a seam copy from the
+                // legacy geometric normal.
+                if (vector.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON {
+                    vector.to_array()
+                } else {
+                    vector.normalize().to_array()
+                }
+            })
+            .collect();
         // The UV fallback depends on the resolved normals.
         apply_box_project_uvs(&mut mesh);
     }
@@ -254,7 +281,7 @@ pub fn custom_vertices_with_attributes(
             && v.iter().all(|t| {
                 t.iter().all(|x| x.is_finite())
                     && glam::Vec3::new(t[0], t[1], t[2]).length_squared() > MIN_SHADING_LEN2
-                    && (t[3] == -1.0 || t[3] == 1.0)
+                    && tangent_sign(t[3]).is_some()
             })
     }) {
         let vertices = mesh
@@ -268,7 +295,7 @@ pub fn custom_vertices_with_attributes(
                 normal,
                 uv,
                 tangent: [tangent[0], tangent[1], tangent[2]],
-                handedness: [tangent[3], 0.0],
+                handedness: [tangent_sign(tangent[3]).unwrap_or(1.0), 0.0],
             })
             .collect();
         return Ok((vertices, mesh.indices));

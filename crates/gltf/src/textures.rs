@@ -176,7 +176,6 @@ mod tests {
     use image::{DynamicImage, ImageBuffer, ImageFormat};
 
     #[test]
-    // qual:allow(complexity, magic_numbers) reason: "the fixture is one gray+alpha texel and its RGBA expansion"
     fn luma_alpha_png_arrives_as_two_source_channels() {
         let mut png = std::io::Cursor::new(Vec::new());
         DynamicImage::ImageLumaA8(ImageBuffer::from_raw(1, 1, vec![10, 200]).expect("1x1"))
@@ -186,7 +185,7 @@ mod tests {
             panic!("rgba");
         };
         assert_eq!(cpu.source_channels, 2);
-        assert_eq!(cpu.pixels.as_ref(), &[10, 10, 10, 200]);
+        assert_eq!(cpu.pixels(), &[10, 10, 10, 200]);
     }
 
     #[test]
@@ -283,10 +282,7 @@ mod tests {
             .expect("base color bound");
         assert_eq!(image.rgba8().expect("RGBA8").width, 2);
         assert_eq!(image.rgba8().expect("RGBA8").height, 2);
-        assert_eq!(
-            image.rgba8().expect("RGBA8").pixels.as_ref(),
-            rgba.as_slice()
-        );
+        assert_eq!(image.rgba8().expect("RGBA8").pixels(), rgba.as_slice());
         assert!(material.textures.metallic_roughness_texture.is_none());
         assert!(material.textures.emissive_texture.is_none());
         assert_eq!(
@@ -330,10 +326,7 @@ mod tests {
             ),
             (3, 1)
         );
-        assert_eq!(
-            image.rgba8().expect("RGBA8").pixels.as_ref(),
-            rgba.as_slice()
-        );
+        assert_eq!(image.rgba8().expect("RGBA8").pixels(), rgba.as_slice());
         assert_eq!(
             material
                 .texture(TextureRole::Emissive)
@@ -371,8 +364,8 @@ mod tests {
             ),
             (4, 4)
         );
-        assert_eq!(image.rgba8().expect("RGBA8").pixels.len(), 4 * 4 * 4);
-        for pixel in image.rgba8().expect("RGBA8").pixels.chunks_exact(4) {
+        assert_eq!(image.rgba8().expect("RGBA8").pixels().len(), 4 * 4 * 4);
+        for pixel in image.rgba8().expect("RGBA8").pixels().chunks_exact(4) {
             assert_eq!(pixel[3], 255, "jpeg alpha is opaque");
             assert!(pixel[1] > 200, "green stays dominant: {pixel:?}");
             assert!(
@@ -384,7 +377,7 @@ mod tests {
             material.texture(TextureRole::MetallicRoughness).map(|i| i
                 .rgba8()
                 .expect("RGBA8")
-                .pixels
+                .pixels()
                 .len()),
             Some(64)
         );
@@ -406,19 +399,19 @@ mod tests {
         let scene = load_slice(&build_glb(&fixture)).expect("textured parses");
         let material = &scene.primitives[0].material;
         assert_eq!(
-            material.textures.base_color_texture.as_ref().map(|i| i
-                .rgba8()
-                .expect("RGBA8")
-                .pixels
-                .as_ref()),
+            material
+                .textures
+                .base_color_texture
+                .as_ref()
+                .map(|i| i.rgba8().expect("RGBA8").pixels()),
             Some(rgba.as_slice())
         );
         assert_eq!(
-            material.textures.emissive_texture.as_ref().map(|i| i
-                .rgba8()
-                .expect("RGBA8")
-                .pixels
-                .as_ref()),
+            material
+                .textures
+                .emissive_texture
+                .as_ref()
+                .map(|i| i.rgba8().expect("RGBA8").pixels()),
             Some(rgba.as_slice())
         );
     }
@@ -473,10 +466,7 @@ mod tests {
             ),
             (2, 2)
         );
-        assert_eq!(
-            image.rgba8().expect("RGBA8").pixels.as_ref(),
-            rgba.as_slice()
-        );
+        assert_eq!(image.rgba8().expect("RGBA8").pixels(), rgba.as_slice());
         std::fs::remove_dir_all(&dir).expect("temp cleanup");
     }
 
@@ -531,7 +521,7 @@ mod tests {
                 .rgba8()
                 .unwrap();
             assert_eq!((image.width, image.height), (width, 1));
-            assert_eq!(image.pixels.len(), width as usize * 4);
+            assert_eq!(image.pixels().len(), width as usize * 4);
             assert!(matches!(
                 image.validate(),
                 Err(ornis_texture::TextureUploadError::ImageTooLarge { .. })
@@ -559,7 +549,7 @@ mod tests {
             material
                 .texture(TextureRole::Occlusion)
                 .and_then(|image| image.rgba8())
-                .map(|image| image.pixels.as_ref()),
+                .map(|image| image.pixels()),
             Some(rgba.as_slice())
         );
         assert_eq!(

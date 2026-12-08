@@ -43,7 +43,7 @@ pub fn encode_rgba8_ktx2(
     let levels = generate_mipmaps(image, role)?;
     let payloads: Vec<Vec<u8>> = levels
         .into_iter()
-        .map(|level| level.pixels.to_vec())
+        .map(|level| level.pixels().to_vec())
         .collect();
     ktx2_container(format_for(role), image.width, image.height, &payloads)
 }
@@ -172,7 +172,7 @@ mod tests {
                 .expect("prepares");
             assert_eq!(levels.encoding(), TextureEncoding::Rgba8);
             assert_eq!(levels.levels().len(), 3, "4x4 keeps three levels");
-            assert_eq!(levels.levels()[0].as_slice(), source.pixels.as_ref());
+            assert_eq!(levels.levels()[0].as_slice(), source.pixels());
             assert_eq!(levels.levels()[1].len(), 2 * 2 * 4);
             assert_eq!(levels.levels()[2].len(), 4, "1x1 tail is one texel");
         }
@@ -218,7 +218,7 @@ mod tests {
             .expect("prepares");
         assert_eq!(levels.dimensions(), (3, 1));
         assert_eq!(levels.levels().len(), 2, "3x1 has two levels");
-        assert_eq!(levels.levels()[0].as_slice(), image.pixels.as_ref());
+        assert_eq!(levels.levels()[0].as_slice(), image.pixels());
     }
 
     #[test]

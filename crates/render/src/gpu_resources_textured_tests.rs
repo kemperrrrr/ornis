@@ -910,6 +910,7 @@ fn native_textured_submit_uses_split_view_and_falls_back_when_stale() {
         morph_targets: vec![],
         morph_weights: vec![],
         target_names: vec![],
+        origins: Vec::new(),
     };
     let mut split = original.clone();
     split.positions.push(split.positions[0]);

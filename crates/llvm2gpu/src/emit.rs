@@ -69,6 +69,43 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
     capabilities
 }
 
+/// Sorts each function's leading `var` declarations by name.
+///
+/// LLVM's SROA pass names those locals the same way on every platform and
+/// then emits them in an order that depends on the host. WGSL uses the
+/// names, so the declaration order can be canonical without changing the
+/// shader.
+pub fn canonical_wgsl(wgsl: &str) -> String {
+    let mut output = String::with_capacity(wgsl.len());
+    let mut lines = wgsl.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !line.trim_start().starts_with("var ") {
+            output.push_str(line);
+            output.push('\n');
+            continue;
+        }
+        let mut block = vec![line.to_owned()];
+        while let Some(next) = lines.peek() {
+            if !next.trim_start().starts_with("var ") {
+                break;
+            }
+            let Some(declaration) = lines.next() else {
+                break;
+            };
+            block.push(declaration.to_owned());
+        }
+        block.sort();
+        for declaration in block {
+            output.push_str(&declaration);
+            output.push('\n');
+        }
+    }
+    if !wgsl.is_empty() && !wgsl.ends_with('\n') {
+        output.pop();
+    }
+    output
+}
+
 /// Validate `module`, print WGSL, and emit the SPIR-V for it.
 ///
 /// The SPIR-V is the same module the WGSL is printed from, so it covers every
@@ -88,9 +125,10 @@ pub(super) fn emit(mut module: naga::Module) -> Result<Translated, TranslateErro
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&module))
             .validate(&module)
             .map_err(|err| entry_context(&entries, naga_chain(&err)))?;
-    let wgsl =
-        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|err| entry_context(&entries, err.to_string()))?;
+    let wgsl = canonical_wgsl(
+        &naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+            .map_err(|err| entry_context(&entries, err.to_string()))?,
+    );
     let parsed = naga::front::wgsl::parse_str(&wgsl)
         .map_err(|err| entry_context(&entries, err.emit_to_string(&wgsl)))?;
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&parsed))
@@ -227,4 +265,17 @@ fn reparse_spirv(words: &[u32]) -> Result<(), TranslateError> {
         .validate(&parsed)
         .map_err(|err| TranslateError::Naga(naga_chain(&err)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_wgsl;
+
+    #[test]
+    fn leading_var_declarations_sort_by_name() {
+        let swapped = "fn main() {\n    var b: i32;\n    var a: i32;\n    let x = a;\n}\n";
+        let sorted = "fn main() {\n    var a: i32;\n    var b: i32;\n    let x = a;\n}\n";
+        assert_eq!(canonical_wgsl(swapped), sorted);
+        assert_eq!(canonical_wgsl(sorted), sorted);
+    }
 }
