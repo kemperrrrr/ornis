@@ -698,6 +698,7 @@ impl Renderer3D {
     }
 
     /// The textured draw skipped in the current present, if one was.
+    // qual:api — public present query; hosts read it outside this crate's call graph.
     pub fn textured_draw_error(&self) -> Option<crate::frame_exec::TexturedFrameError> {
         self.textured_draw_error
             .lock()
