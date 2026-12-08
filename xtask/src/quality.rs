@@ -2450,6 +2450,20 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-hiz"),
+        Some("cs_main_pyramid"),
+        "crates/render/src/renderer/occlusion/pyramid_generated.wgsl",
+        "cargo xtask build-shaders --check (Hi-Z pyramid WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-hiz"),
+        Some("cs_main"),
+        "crates/render/src/renderer/occlusion/test_generated.wgsl",
+        "cargo xtask build-shaders --check (Hi-Z occlusion test WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-adapt"),
         Some("cs_main"),
         "crates/render/src/shaders/adapt_generated.wgsl",

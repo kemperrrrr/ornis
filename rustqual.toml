@@ -105,6 +105,7 @@ paths = [
     "crates/gpu-cluster/**",
     "crates/gpu-gtao/**",
     "crates/gpu-histogram/**",
+    "crates/gpu-hiz/**",
     "crates/gpu-adapt/**",
     "crates/gpu-ssao/**",
     "crates/gpu-blur/**",
@@ -179,6 +180,7 @@ ornis_gpu_wave = "foundation"
 ornis_gpu_cluster = "foundation"
 ornis_gpu_gtao = "foundation"
 ornis_gpu_histogram = "foundation"
+ornis_gpu_hiz = "foundation"
 ornis_gpu_ssao = "foundation"
 ornis_gpu_shader = "foundation"
 ornis_gpu_openpbr = "foundation"
