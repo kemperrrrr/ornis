@@ -239,6 +239,30 @@ pub(crate) fn box_project_uvs(positions: &[[f32; 3]], normals: &[[f32; 3]]) -> V
         .collect()
 }
 
+/// First split vertex that still sits on each source position.
+///
+/// A mirrored corner is appended after the vertex it was copied from, so the
+/// earliest match is that source vertex's own UV frame.
+pub(crate) fn first_uv_frames(
+    source: &[[f32; 3]],
+    split: &[[f32; 3]],
+    tangents: &[[f32; 4]],
+) -> Option<Vec<[f32; 4]>> {
+    if tangents.len() != split.len() {
+        return None;
+    }
+    source
+        .iter()
+        .map(|position| {
+            split
+                .iter()
+                .zip(tangents)
+                .find(|(candidate, _)| *candidate == position)
+                .map(|(_, tangent)| *tangent)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

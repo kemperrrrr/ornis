@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=380) reason: "the source view, the split view and the origin remap are one serializable mesh"
 //! Serializable imported mesh views and validation against their source.
 //!
 //! The original view is authoritative; a generated textured view may have a

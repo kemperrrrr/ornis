@@ -31,8 +31,8 @@ fn _RNvCs_14ornis_gpu_wave4wave(x_1: f32, phase: f32) -> f32 {
 }
 
 fn _RNvCs_29ornis_gpu_shaders_cross_crate10split_pair(z: f32) -> FloatPair {
-    var _0_u002e_sroa_u002e_6_u002e_0_: f32;
     var _0_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var _0_u002e_sroa_u002e_6_u002e_0_: f32;
 
     let _e1 = bitcast<u32>(z);
     let _e5 = ((_e1 >> 23u) & 255u);
@@ -74,24 +74,24 @@ fn _RNvNtNtCs_4libm4math8copysign9copysignf(x_2: f32, y: f32) -> f32 {
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    var total_u002e_sroa_u002e_0_u002e_0_u002e_lcssa: f32;
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;
+    var epil_u002e_iter: u32;
+    var fmod_u002e_divisor: u32;
+    var fmod_u002e_remainder: u32;
+    var fmod_u002e_shift: u32;
     var ix_u002e_sroa_u002e_0_u002e_0_: u32;
     var k_u002e_sroa_u002e_0_u002e_0_: u32;
-    var total_u002e_sroa_u002e_0_u002e_06_: f32;
-    var sroa_u002e_0_u002e_05_: u32;
     var niter: u32;
-    var total_u002e_sroa_u002e_0_u002e_06_u002e_epil: f32;
-    var sroa_u002e_0_u002e_05_u002e_epil: u32;
-    var epil_u002e_iter: u32;
-    var total_u002e_sroa_u002e_0_u002e_06_u002e_epil_u002e_init: f32;
-    var sroa_u002e_0_u002e_05_u002e_epil_u002e_init: u32;
     var out_u002e_10_: f32;
     var out_u002e_8_: f32;
     var out_u002e_9_: u32;
-    var fmod_u002e_shift: u32;
-    var fmod_u002e_remainder: u32;
-    var fmod_u002e_divisor: u32;
+    var sroa_u002e_0_u002e_05_: u32;
+    var sroa_u002e_0_u002e_05_u002e_epil: u32;
+    var sroa_u002e_0_u002e_05_u002e_epil_u002e_init: u32;
+    var total_u002e_sroa_u002e_0_u002e_06_: f32;
+    var total_u002e_sroa_u002e_0_u002e_06_u002e_epil: f32;
+    var total_u002e_sroa_u002e_0_u002e_06_u002e_epil_u002e_init: f32;
+    var total_u002e_sroa_u002e_0_u002e_0_u002e_lcssa: f32;
 
     if (global_invocation_id.x < (arrayLength((&storage_0_1_)) >> 2u)) {
     } else {

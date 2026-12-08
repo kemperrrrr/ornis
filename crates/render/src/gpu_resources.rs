@@ -376,6 +376,13 @@ fn refresh_uploaded_images(
         return Ok(());
     }
     state.cache.textures_mut().begin_use();
+    // The first pass marks live keys and uploads anything new. Eviction then
+    // renumbers handles, so the table is resolved again from those keys.
+    state
+        .cache
+        .upload_table(device, queue, images)
+        .map_err(|error| format!("material image upload: {error}"))?;
+    state.cache.textures_mut().evict_unused();
     let mut table = state
         .cache
         .upload_table(device, queue, images)
@@ -387,7 +394,6 @@ fn refresh_uploaded_images(
     }
     state.table = table;
     state.image_keys = image_keys;
-    state.cache.textures_mut().evict_unused();
     Ok(())
 }
 

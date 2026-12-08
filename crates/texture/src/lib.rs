@@ -175,6 +175,7 @@ impl CpuImage {
     }
 
     /// Whether both images share one pixel allocation.
+    // qual:api — equality of the allocation is the dedup check; the share test is the gate
     pub fn same_buffer(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.pixel_bytes, &other.pixel_bytes)
     }

@@ -90,11 +90,13 @@ impl Ktx2Image {
     }
 
     /// Original bytes used for deduplication and deferred transcoding.
+    // qual:allow(dry, boilerplate) reason: "the buffer stays private so a caller cannot swap the bytes behind the fingerprint"
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     /// Fingerprint of the file bytes, computed when the container was parsed.
+    // qual:allow(dry, boilerplate) reason: "the fingerprint stays private so callers cannot break Eq after the hash is stored"
     pub fn content_id(&self) -> u64 {
         self.fingerprint
     }
@@ -105,6 +107,7 @@ impl Ktx2Image {
     }
 
     /// Native block format, or `None` when Basis needs a target format.
+    // qual:allow(dry, boilerplate) reason: "the format stays private next to the fingerprint it was parsed with"
     pub fn encoding(&self) -> Option<TextureEncoding> {
         self.encoding
     }

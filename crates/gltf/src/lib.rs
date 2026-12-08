@@ -369,9 +369,9 @@ impl LoadedMesh {
     pub fn resolved_tangents(&self) -> Vec<[f32; 4]> {
         if let crate::TexturedView::Ready(view) = &self.textured_view
             && let Some(tangents) = &view.tangents
-            && tangents.len() >= self.positions.len()
+            && let Some(frames) = geom::first_uv_frames(&self.positions, &view.positions, tangents)
         {
-            return tangents[..self.positions.len()].to_vec();
+            return frames;
         }
         self.try_resolved_tangents()
             .unwrap_or_else(|_| self.geometric_tangents())

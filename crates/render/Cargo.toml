@@ -71,10 +71,6 @@ rayon = "1.12"
 pollster = "1.0"
 
 [[bench]]
-name = "textured_geometry_bench"
-harness = false
-
-[[bench]]
 name = "layout_bench"
 harness = false
 

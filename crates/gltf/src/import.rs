@@ -1028,7 +1028,8 @@ mod tests {
         assert_eq!(mesh.try_resolved_tangents().unwrap(), *tangents);
         let source_tangents = source.resolved_tangents();
         assert_eq!(source_tangents.len(), source.positions.len());
-        assert!(source_tangents.iter().all(|tangent| tangent[3] == 1.0));
+        assert_eq!(source_tangents, tangents[..source.positions.len()]);
+        assert_eq!(source_tangents[3][3], -1.0);
         fixture.normals.as_mut().unwrap()[0] = [0.0; 3];
         let model = load_slice(&build_glb(&fixture)).unwrap();
         assert!(matches!(

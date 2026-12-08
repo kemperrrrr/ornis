@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=330) reason: "tangent acceptance and the soup cache are the upload bridge"
 //! Upload [`ornis_mesh_editor::MeshData`] to the GPU as a [`Mesh`].
 //!
 //! Adapter direction is one-way: `ornis-render` depends on

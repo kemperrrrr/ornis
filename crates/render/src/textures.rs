@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=330) reason: "upload, reuse and eviction are one GPU image cache"
 //! GPU upload of glTF texture images (`LoadedImage` → `wgpu` texture).
 //!
 //! CPU images and material roles are shared with glTF through `ornis-texture`.
@@ -393,6 +394,7 @@ impl TextureCache {
 pub use ornis_assets::material_images::NormalMapFormat;
 
 /// Decodes a linear sampled texel using the same scale and format as the shaders.
+// qual:api — CPU reference for the shader; the normal-map tests are the gate
 pub fn decode_normal_format(
     format: NormalMapFormat,
     texel: [f32; 3],
