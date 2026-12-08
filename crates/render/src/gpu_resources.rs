@@ -49,6 +49,7 @@
 //!   (`run_frame` in the schedule + an off-plan `frame_upload` whose result
 //!   the native path discards — the systems read the lanes themselves).
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use glam::Vec3;
@@ -63,8 +64,8 @@ use crate::extraction::{
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
 use crate::renderer::{
-    CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceFrame, Renderer3D, StagedCustomMesh,
-    TexturedGbufferDraw, custom_draw_items,
+    CullDisengaged, CustomGbufferDraw, FrameCulling, InstanceFrame, MaterialIdx, Renderer3D,
+    StagedCustomMesh, TexturedGbufferDraw, custom_draw_items,
 };
 use ornis_animation::{JointPose, Skeleton, SkinnedMesh};
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
@@ -194,6 +195,8 @@ struct TexturedMaterials {
     error: Option<String>,
     /// Last present failure already written to stderr.
     present_error: Option<String>,
+    /// Counts from the last frame that was actually prepared.
+    counts: TexturedDegradeCounts,
 }
 
 impl Default for TexturedMaterials {
@@ -205,8 +208,26 @@ impl Default for TexturedMaterials {
             instance_count: 0,
             error: Some("waiting for the first textured frame upload".into()),
             present_error: None,
+            counts: TexturedDegradeCounts::default(),
         }
     }
+}
+
+/// How the last prepared textured frame treated meshes it could not draw textured.
+///
+/// A host incompatibility skips preparation and leaves the previous counts
+/// in place. [`GpuTexturedMaterials::last_error`] is set on that frame, so a
+/// caller can tell a skipped frame from a frame that prepared with zeros.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexturedDegradeCounts {
+    /// Tangent views that fell back to the source mesh, by reason.
+    pub fallbacks: crate::extraction::TexturedFallbackCounts,
+    /// Last tangent-bake failure among [`Self::fallbacks`], if one happened.
+    pub bake_error: Option<ornis_assets::mesh_views::TangentBakeError>,
+    /// Procedural, skinned, or morph meshes drawn without material maps.
+    pub drawn_without_maps: u32,
+    /// GPU-skinned meshes left out of textured forward.
+    pub omitted_gpu_skinned: u32,
 }
 
 impl GpuTexturedMaterials {
@@ -217,6 +238,13 @@ impl GpuTexturedMaterials {
             .unwrap_or_else(|e| e.into_inner())
             .error
             .clone()
+    }
+
+    /// Counts from the last textured frame that finished preparation.
+    ///
+    /// A skipped frame does not change this value.
+    pub fn degrade_counts(&self) -> TexturedDegradeCounts {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).counts
     }
 }
 
@@ -260,76 +288,70 @@ fn has_material_textures(
 
 fn untexture_material(
     upload: &mut crate::extraction::FrameUpload,
-    index: crate::renderer::MaterialIdx,
-) -> crate::renderer::MaterialIdx {
+    shared: &mut HashMap<MaterialIdx, MaterialIdx>,
+    index: MaterialIdx,
+) -> MaterialIdx {
+    if let Some(&slot) = shared.get(&index) {
+        return slot;
+    }
+    if !has_material_textures(upload, index) {
+        return index;
+    }
     let Some(material) = upload.materials.get(index.index()).copied() else {
         return index;
     };
     upload.materials.push(material);
     upload.material_images.push(None);
-    crate::renderer::MaterialIdx::from_raw((upload.materials.len() - 1) as u32)
+    let slot = MaterialIdx::from_raw((upload.materials.len() - 1) as u32);
+    shared.insert(index, slot);
+    slot
 }
 
 /// Draws unsupported textured entities without maps.
 ///
-/// A GPU-skinned mesh cannot use textured forward, so that entry is left
-/// out and the other draws still run. Returns how many entities changed.
+/// Meshes that share a material share one untextured slot. A GPU-skinned
+/// mesh cannot use textured forward, so that entry is left out and the
+/// other draws still run. Fallback reasons are filled in by the caller.
 fn degrade_unsupported_textured(
     store: &SmartStore,
     upload: &mut crate::extraction::FrameUpload,
     forward: bool,
-) -> u32 {
-    let mut changed = 0u32;
-    let procedural: Vec<usize> = upload
+) -> TexturedDegradeCounts {
+    let mut counts = TexturedDegradeCounts::default();
+    let mut shared = HashMap::new();
+    let textured_instances: Vec<usize> = upload
         .instances
         .iter()
         .enumerate()
         .filter(|(_, instance)| has_material_textures(upload, instance.material_index))
         .map(|(index, _)| index)
         .collect();
-    for index in procedural {
-        let next = untexture_material(upload, upload.instances[index].material_index);
+    for index in textured_instances {
+        let next = untexture_material(upload, &mut shared, upload.instances[index].material_index);
         upload.instances[index].material_index = next;
-        changed = changed.saturating_add(1);
-        log_degrade_once("textured procedural mesh drawn without maps");
+        counts.drawn_without_maps += 1;
     }
     let skins = store.read_lane::<SkinnedMesh>();
-    let mut index = 0;
-    while index < upload.custom_meshes.len() {
-        let entity = upload.custom_meshes[index].entity;
+    let entries = std::mem::take(&mut upload.custom_meshes);
+    let mut kept = Vec::with_capacity(entries.len());
+    for mut entry in entries {
         let skinned = skins
             .as_ref()
-            .is_some_and(|lane| lane.get(entity).is_some());
-        let gpu_skinned = skinned && upload.custom_meshes[index].skinning.is_gpu();
-        if forward && gpu_skinned {
-            upload.custom_meshes.remove(index);
-            changed = changed.saturating_add(1);
-            log_degrade_once("GPU-skinned mesh omitted from textured forward");
+            .is_some_and(|lane| lane.get(entry.entity).is_some());
+        if forward && skinned && entry.skinning.is_gpu() {
+            counts.omitted_gpu_skinned += 1;
             continue;
         }
-        let morph = !upload.custom_meshes[index].morph_targets.is_empty();
-        let material_index = upload.custom_meshes[index].instance.material_index;
-        if has_material_textures(upload, material_index) && (skinned || morph) {
-            let next =
-                untexture_material(upload, upload.custom_meshes[index].instance.material_index);
-            upload.custom_meshes[index].instance.material_index = next;
-            changed = changed.saturating_add(1);
-            log_degrade_once("textured skinned or morph mesh drawn without maps");
+        let morph = !entry.morph_targets.is_empty();
+        if has_material_textures(upload, entry.instance.material_index) && (skinned || morph) {
+            entry.instance.material_index =
+                untexture_material(upload, &mut shared, entry.instance.material_index);
+            counts.drawn_without_maps += 1;
         }
-        index += 1;
+        kept.push(entry);
     }
-    changed
-}
-
-fn log_degrade_once(message: &'static str) {
-    use std::sync::Mutex;
-    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if seen.contains(&message) {
-        return;
-    }
-    seen.push(message);
-    eprintln!("ornis: {message}");
+    upload.custom_meshes = kept;
+    counts
 }
 
 fn textured_host_compatible(fs: &GpuFrameState) -> bool {
@@ -394,12 +416,40 @@ fn material_image_key(images: &ornis_assets::material_images::MaterialImages) ->
     hasher.finish()
 }
 
-fn note_present_error(state: &mut TexturedMaterials, message: &str) {
+fn note_present_error(state: &mut TexturedMaterials, message: &str) -> bool {
     if state.present_error.as_deref() == Some(message) {
-        return;
+        return false;
     }
     eprintln!("ornis: textured frame skipped: {message}");
     state.present_error = Some(message.to_owned());
+    true
+}
+
+fn note_textured_counts(
+    state: &mut TexturedMaterials,
+    new: TexturedDegradeCounts,
+) -> Option<String> {
+    let previous = state.counts;
+    let changed = previous != new;
+    state.counts = new;
+    let rose = new.fallbacks.total() > previous.fallbacks.total()
+        || new.drawn_without_maps > previous.drawn_without_maps
+        || new.omitted_gpu_skinned > previous.omitted_gpu_skinned;
+    if !changed || !rose {
+        return None;
+    }
+    let bake = new
+        .bake_error
+        .map(|error| format!(" bake {error:?}"))
+        .unwrap_or_default();
+    Some(format!(
+        "textured frame: stale {}, morph {}, bake {}, {} drawn without maps, {} GPU-skinned omitted{bake}",
+        new.fallbacks.stale_view,
+        new.fallbacks.morph_mismatch,
+        new.fallbacks.bake_failed,
+        new.drawn_without_maps,
+        new.omitted_gpu_skinned
+    ))
 }
 
 fn set_textured_error(state: &mut TexturedMaterials, error: Option<String>) {
@@ -731,15 +781,18 @@ impl System for RenderSubmit {
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
-        let (mut extracted, mut changes) = if textured.is_some() {
-            let (upload, changes, stats) = extract_textured_with_changes(store);
-            // Fallback lines are logged once per entity during extraction.
-            // The count is part of the returned stats; the frame still draws.
-            let _ = stats.textured_fallbacks;
-            (upload, changes)
+        let (mut extracted, mut changes, stats) = if textured.is_some() {
+            extract_textured_with_changes(store)
         } else {
-            extract_render_data_with_changes(store)
+            let (upload, changes) = extract_render_data_with_changes(store);
+            (
+                upload,
+                changes,
+                crate::extraction::ExtractionStats::default(),
+            )
         };
+        let mut degrade_line = None;
+        let mut skip_textured_frame = false;
         if let Some(textured) = textured {
             let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
             // Failed frames drain the change feed without updating GPU records.
@@ -762,24 +815,33 @@ impl System for RenderSubmit {
                 None
             };
             if compatibility_error.is_none() {
-                let _ = degrade_unsupported_textured(
+                let mut counts = degrade_unsupported_textured(
                     store,
                     &mut extracted,
                     fs.frame3d.technique() == crate::frame_exec::Technique::Forward,
                 );
+                counts.fallbacks = stats.fallback_reasons;
+                counts.bake_error = stats.bake_error;
+                degrade_line = note_textured_counts(&mut state, counts);
             }
             if let Some(error) = compatibility_error {
                 set_textured_error(&mut state, Some(error));
-                return;
-            }
-            if let Err(error) =
+                skip_textured_frame = true;
+            } else if let Err(error) =
                 refresh_uploaded_images(&mut state, &device.0, &queue.0, &extracted.material_images)
             {
                 set_textured_error(&mut state, Some(error));
-                return;
+                skip_textured_frame = true;
+            } else {
+                state.instance_count = extracted.instances.len() as u32;
+                set_textured_error(&mut state, None);
             }
-            state.instance_count = extracted.instances.len() as u32;
-            set_textured_error(&mut state, None);
+        }
+        if let Some(line) = degrade_line {
+            eprintln!("ornis: {line}");
+        }
+        if skip_textured_frame {
+            return;
         }
         // S7: the camera math lives in `camera_view_projection` — `run`
         // stays pure orchestration (IOSP).

@@ -120,6 +120,7 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     let (textured, _, stats) = extract_textured_with_changes(store);
     assert_eq!(textured.custom_meshes[0].indices, baseline.1);
     assert_eq!(stats.textured_fallbacks, 1);
+    assert_eq!(stats.fallback_reasons.stale_view, 1);
     assert_eq!(
         extract_render_data(store).custom_meshes[0].indices,
         baseline.1
@@ -134,6 +135,7 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     assert_eq!(textured.custom_meshes[0].indices, baseline.1);
     assert_eq!(textured.custom_meshes[0].vertices[0].position[0], 0.25);
     assert_eq!(stats.textured_fallbacks, 1);
+    assert_eq!(stats.fallback_reasons.stale_view, 1);
     assert_eq!(
         extract_render_data(store).custom_meshes[0].indices,
         baseline.1
@@ -213,6 +215,7 @@ fn textured_morph_lanes_follow_the_selected_topology() {
         9.0
     );
     assert_eq!(stats.textured_fallbacks, 1);
+    assert_eq!(stats.fallback_reasons.morph_mismatch, 1);
 }
 
 #[test]
