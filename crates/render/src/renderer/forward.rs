@@ -588,7 +588,8 @@ impl Renderer3D {
 
     /// The shared batch of the forward pass: the g-buffer's camera list of
     /// this frame when there is one, so detail culling drops the same
-    /// instances from both layers (#233), else every slot below
+    /// instances from both layers (#233), else the GPU compaction the
+    /// g-buffer drew on the indirect path, else every slot below
     /// `instance_count`. Leaves the plain forward pipeline and group 0
     /// bound for the custom draws.
     fn draw_forward_batch(
@@ -606,7 +607,44 @@ impl Renderer3D {
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         match self.kept_camera_list(instance_count) {
             Some(listed) => self.draw_forward_listed(rpass, mesh, &listed),
-            None => rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count),
+            None => self.draw_forward_unlisted(rpass, mesh, instance_count),
+        }
+    }
+
+    /// The forward batch without a CPU camera list: the early and the late
+    /// list when the g-buffer ran the two occlusion phases; on the armed
+    /// indirect path, the culler's compacted indices with its indirect args
+    /// (the g-buffer recorded the compaction earlier in the frame and bound
+    /// [`Self::indirect_indices_bind_group`]), so the GPU frustum, detail
+    /// and occlusion tests drop the same instances from both layers (#233);
+    /// every slot below `instance_count` otherwise.
+    fn draw_forward_unlisted(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        mesh: &Mesh,
+        instance_count: u32,
+    ) {
+        if let Some(lists) = self.occlusion_draws() {
+            rpass.set_pipeline(&self.forward_pass.listed_pipeline);
+            for list in &lists {
+                rpass.set_bind_group(1, &list.indices, &[]);
+                rpass.draw_indexed_indirect(&list.args, 0);
+            }
+            rpass.set_pipeline(&self.forward_pass.pipeline);
+            return;
+        }
+        let culler = read_lock(&self.culler);
+        let indices = read_lock(&self.indirect_indices_bind_group);
+        let batch =
+            select_shared_batch(self.indirect_batch_ready(), culler.as_ref(), instance_count);
+        match (batch, indices.as_ref()) {
+            (BatchDraw::Indirect { culler }, Some(indices)) => {
+                rpass.set_pipeline(&self.forward_pass.listed_pipeline);
+                rpass.set_bind_group(1, indices, &[]);
+                rpass.draw_indexed_indirect(&culler.args_buffer, 0);
+                rpass.set_pipeline(&self.forward_pass.pipeline);
+            }
+            _ => rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count),
         }
     }
 

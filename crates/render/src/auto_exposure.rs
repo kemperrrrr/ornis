@@ -886,7 +886,7 @@ fn run_pass(
 }
 
 /// Builds a single-entry compute pipeline.
-fn compute_pipeline(
+pub(crate) fn compute_pipeline(
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::BindGroupLayout,

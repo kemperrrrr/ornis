@@ -287,6 +287,13 @@ fn gpu_parity_culling_drops_casters_without_dropping_the_off_camera_shadow() {
     assert_eq!(stats.views, 9, "{stats:?}");
     assert_eq!(stats.slots, slots);
     assert_eq!(stats.listed + stats.culled, slots * stats.views);
+    assert_eq!(
+        (stats.camera.views, stats.shadow.views),
+        (1, 8),
+        "{stats:?}"
+    );
+    let camera = stats.camera.listed + stats.camera.culled;
+    assert_eq!(camera, slots, "the camera view counts every slot once");
     assert!(stats.sync.is_some(), "the BVH synced with the upload");
 }
 

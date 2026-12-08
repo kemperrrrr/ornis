@@ -1456,8 +1456,8 @@ fn level1(stages: &mut StageList<'_>) {
     // migrated and whose bin-0/exposure contract used to be asserted on
     // generated identifiers: the parity test compares production
     // histogram + adapt against the wasm guest and the CPU reference. The
-    // BVH, frame-culling, and detail-culling pixel-parity gates (#239, #337,
-    // #233) ride along: every one is named `gpu_parity_*`, so the filter
+    // BVH, frame-culling, detail-culling, and Hi-Z occlusion pixel-parity
+    // gates (#239, #337, #233) ride along: every one is named `gpu_parity_*`, so the filter
     // after `--` selects them in their integration-test binaries (and the
     // GPU compaction parity in the lib) and a renamed gate keeps the prefix
     // (#337 review R11).
@@ -1465,8 +1465,8 @@ fn level1(stages: &mut StageList<'_>) {
         "test-render-gpu",
         "test (render gpu)",
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
-         --test frame_cull_parity --test detail_cull_parity -- --test-threads=1 \
-         auto_exposure:: gpu_parity_",
+         --test frame_cull_parity --test detail_cull_parity --test occlusion_parity \
+         -- --test-threads=1 auto_exposure:: gpu_parity_",
         stages.cargo(&[
             "test",
             "-p",
@@ -1480,6 +1480,8 @@ fn level1(stages: &mut StageList<'_>) {
             "frame_cull_parity",
             "--test",
             "detail_cull_parity",
+            "--test",
+            "occlusion_parity",
             "--",
             "--test-threads=1",
             "auto_exposure::",
@@ -2447,6 +2449,41 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("cs_main"),
         "crates/render/src/shaders/histogram_generated.wgsl",
         "cargo xtask build-shaders --check (histogram WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-cull-debug"),
+        Some("vs_main"),
+        "crates/render/src/renderer/cull_debug/bounds_vertex_generated.wgsl",
+        "cargo xtask build-shaders --check (cull debug bounds vertex WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-cull-debug"),
+        Some("vs_main_hidden"),
+        "crates/render/src/renderer/cull_debug/hidden_vertex_generated.wgsl",
+        "cargo xtask build-shaders --check (cull debug occlusion vertex WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-cull-debug"),
+        Some("fs_main"),
+        "crates/render/src/renderer/cull_debug/fragment_generated.wgsl",
+        "cargo xtask build-shaders --check (cull debug fragment WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-hiz"),
+        Some("cs_main_pyramid"),
+        "crates/render/src/renderer/occlusion/pyramid_generated.wgsl",
+        "cargo xtask build-shaders --check (Hi-Z pyramid WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-hiz"),
+        Some("cs_main"),
+        "crates/render/src/renderer/occlusion/test_generated.wgsl",
+        "cargo xtask build-shaders --check (Hi-Z occlusion test WGSL drift)",
     );
     check_shader_artifact(
         stages,

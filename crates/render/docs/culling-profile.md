@@ -383,6 +383,26 @@ shared-раннеров — шум, сравнивать стоит только
   `gpu_parity_detail_compaction_*` в `gpu_culling/tests/detail.rs` (набор
   GPU-компакции = CPU-эталон, пороги включаются и выключаются между кадрами).
 
+## Счётчики по видам отсечения (#241)
+
+- `FrameCullStats` делит итоги `views` / `listed` / `culled` на два вида:
+  `camera` (список g-buffer, его же рисует forward) и `shadow` (2D-слои,
+  каскады CSM, грани куба, тайлы атласа), оба типа `ViewCullCounts`.
+  `camera.culled` включает `detail_culled`; frustum камеры отбросил
+  `camera.culled - detail_culled`. Сумма видов равна итогам.
+- Окно статистики раннера (`--stats` / `ORNIS_STATS=1`) после каждого
+  кадра берёт снимок отчёта и показывает строку режима (`CULLING AUTO
+  SLOTS N`, карантин BVH), затем «видно / отброшено» для frustum камеры,
+  дальности и размера (`OFF`, пока порогов нет) и всех видов теней с их
+  числом, плюс причину, по которой общий батч нарисован без отсечения.
+- На пути `indirect_draw` камера отсекается на GPU без чтения счётчика
+  обратно: строка камеры пишет `ON GPU - NO COUNTS`. Hi-Z пока нет, поэтому
+  нет и его строки.
+- Счётчики уже считались при каждом списке вида; новое — только два
+  сложения на вид, кадр не меняется (пиксельные гейты прежние).
+  Гейты: `listing_splits_camera_and_shadow_counts` (CPU) и проверка
+  `camera` / `shadow` в `gpu_parity_culling_drops_casters_*`.
+
 ## Приложение A. Прогон 1 (сырые строки бенча)
 
 | сцена | размер | путь | build | diff | fill | upload_per_objects | prewrite | compute | draw | wall |

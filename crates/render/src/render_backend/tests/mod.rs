@@ -67,6 +67,10 @@ fn default_config_matches_documented_defaults() {
         "indirect submission defaults off (the default frame stays direct)"
     );
     assert!(
+        !config.occlusion_culling,
+        "occlusion culling defaults off (opt-in on the indirect path)"
+    );
+    assert!(
         !config.clustered_lights,
         "clustered lighting defaults off (the default frame is bit-identical)"
     );
@@ -448,4 +452,34 @@ fn frame_culling_defaults_auto_and_env_names_every_mode() {
     );
     let env = std::env::var(FRAME_CULLING_ENV).ok();
     assert_eq!(frame_culling_from_env(), frame_culling_for(env.as_deref()));
+}
+
+#[test]
+fn detail_culling_defaults_off_and_env_reads_a_spec() {
+    use crate::DetailCulling;
+    use crate::render_backend::{DETAIL_CULLING_ENV, detail_culling_for, detail_culling_from_env};
+    assert_eq!(detail_culling_for(None), DetailCulling::OFF);
+    assert_eq!(detail_culling_for(Some("near")), DetailCulling::OFF);
+    let spec = detail_culling_for(Some("250,0.01"));
+    assert_eq!((spec.max_distance, spec.min_screen_size), (250.0, 0.01));
+    assert_eq!(
+        RenderBackendConfig::default().detail_culling,
+        DetailCulling::OFF
+    );
+    let env = std::env::var(DETAIL_CULLING_ENV).ok();
+    assert_eq!(
+        detail_culling_from_env(),
+        detail_culling_for(env.as_deref())
+    );
+}
+
+#[test]
+fn cull_debug_defaults_off_and_env_reads_a_switch() {
+    use crate::render_backend::{CULL_DEBUG_ENV, cull_debug_for, cull_debug_from_env};
+    assert!(!cull_debug_for(None));
+    assert!(!cull_debug_for(Some("off")));
+    assert!(cull_debug_for(Some(" Yes ")));
+    assert!(cull_debug_for(Some("1")));
+    let env = std::env::var(CULL_DEBUG_ENV).ok();
+    assert_eq!(cull_debug_from_env(), cull_debug_for(env.as_deref()));
 }

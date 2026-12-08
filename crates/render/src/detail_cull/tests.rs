@@ -152,3 +152,27 @@ fn non_finite_and_negative_spheres_are_kept() {
     assert!(test.keeps(far, -1.0));
     assert!(!test.keeps(far, 0.0), "a point far away is dropped");
 }
+
+#[test]
+fn specs_name_off_a_distance_and_both_thresholds() {
+    let both = DetailCulling {
+        max_distance: 500.0,
+        min_screen_size: 0.002,
+    };
+    let size_only = DetailCulling {
+        max_distance: 0.0,
+        min_screen_size: 0.002,
+    };
+    for (spec, expected) in [
+        ("off", Some(DetailCulling::OFF)),
+        (" OFF ", Some(DetailCulling::OFF)),
+        ("", Some(DetailCulling::OFF)),
+        ("500", Some(distance(500.0))),
+        ("500, 0.002", Some(both)),
+        (",0.002", Some(size_only)),
+        ("far", None),
+        ("500,tiny", None),
+    ] {
+        assert_eq!(DetailCulling::from_spec(spec), expected, "{spec:?}");
+    }
+}

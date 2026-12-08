@@ -21,6 +21,8 @@ pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub const EYE: [f32; 3] = [0.0, 2.5, 9.0];
 /// Target of [`camera_vp`].
 pub const TARGET: [f32; 3] = [0.5, 0.0, 0.0];
+/// Vertical field of view of [`camera_vp`] in degrees.
+pub const FOV_Y_DEGREES: f32 = 55.0;
 /// Ambient light of every frame.
 pub const AMBIENT: [f32; 3] = [0.05, 0.05, 0.08];
 
@@ -58,12 +60,24 @@ pub fn camera_vp() -> Mat4 {
         Vec3::Y,
     );
     let proj = glam::camera::rh::proj::directx::perspective(
-        55.0_f32.to_radians(),
+        FOV_Y_DEGREES.to_radians(),
         FRAME_W as f32 / FRAME_H as f32,
         0.1,
         100.0,
     );
     proj * view
+}
+
+/// The point `depth` metres down the view axis of [`camera_vp`] that
+/// projects to `(ndc_x, ndc_y)`.
+pub fn on_screen(ndc_x: f32, ndc_y: f32, depth: f32) -> Vec3 {
+    let eye = Vec3::from_array(EYE);
+    let axis = (Vec3::from_array(TARGET) - eye).normalize();
+    let right = axis.cross(Vec3::Y).normalize();
+    let up = right.cross(axis);
+    let half_height = depth * (FOV_Y_DEGREES / 2.0).to_radians().tan();
+    let half_width = half_height * FRAME_W as f32 / FRAME_H as f32;
+    eye + axis * depth + right * (ndc_x * half_width) + up * (ndc_y * half_height)
 }
 
 /// Mid-gray dielectric of every instance.

@@ -44,6 +44,11 @@ pub struct RenderBackendConfig {
     /// with one `draw_indexed_indirect`; `false` (default) keeps the
     /// direct `draw_indexed` path. Shadows always draw directly.
     pub indirect_draw: bool,
+    /// Opt-in two-phase Hi-Z occlusion culling of the indirect batch
+    /// (#233), applied through
+    /// [`crate::renderer::Renderer3D::set_occlusion_culling`]; takes effect
+    /// only with [`Self::indirect_draw`]. `false` by default.
+    pub occlusion_culling: bool,
     /// Opt-in clustered point/spot lighting (#130): point/spot lights
     /// beyond the uniform window
     /// ([`crate::renderer::MAX_LIGHTS`]) reach pixels through a
@@ -61,7 +66,8 @@ pub struct RenderBackendConfig {
     /// Distance and screen-size culling of the camera view (#233), applied
     /// through [`crate::renderer::Renderer3D::set_detail_culling`];
     /// [`DetailCulling::OFF`] by default, since unlike frustum culling it
-    /// drops instances that would still show.
+    /// drops instances that would still show. Hosts read the setting from
+    /// [`DETAIL_CULLING_ENV`] with [`detail_culling_from_env`].
     pub detail_culling: DetailCulling,
     /// Anisotropic level of the textured-forward material sampler.
     ///
@@ -82,11 +88,10 @@ pub const NO_VSYNC_ENV: &str = "ORNIS_NO_VSYNC";
 /// [`wgpu::PresentMode::AutoNoVsync`] when the opt-out is set.
 #[must_use]
 pub fn present_mode_for(no_vsync: Option<&str>) -> wgpu::PresentMode {
-    match no_vsync.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => {
-            wgpu::PresentMode::AutoNoVsync
-        }
-        _ => wgpu::PresentMode::AutoVsync,
+    if switch_on(no_vsync) {
+        wgpu::PresentMode::AutoNoVsync
+    } else {
+        wgpu::PresentMode::AutoVsync
     }
 }
 
@@ -121,6 +126,56 @@ pub fn frame_culling_from_env() -> FrameCulling {
     frame_culling_for(std::env::var(FRAME_CULLING_ENV).ok().as_deref())
 }
 
+/// Environment variable selecting the distance and screen-size culling of
+/// the camera view (#233): `off`, `DISTANCE`, or `DISTANCE,SIZE`
+/// ([`DetailCulling::from_spec`]). Unset or unknown keeps
+/// [`DetailCulling::OFF`].
+pub const DETAIL_CULLING_ENV: &str = "ORNIS_DETAIL_CULLING";
+
+/// Detail culling for a given [`DETAIL_CULLING_ENV`] value:
+/// [`DetailCulling::from_spec`], [`DetailCulling::OFF`] when unset or
+/// unknown.
+#[must_use]
+pub fn detail_culling_for(value: Option<&str>) -> DetailCulling {
+    value
+        .and_then(DetailCulling::from_spec)
+        .unwrap_or(DetailCulling::OFF)
+}
+
+/// Detail culling every host applies at renderer construction: the
+/// [`DETAIL_CULLING_ENV`] choice, [`DetailCulling::OFF`] otherwise.
+#[must_use]
+pub fn detail_culling_from_env() -> DetailCulling {
+    detail_culling_for(std::env::var(DETAIL_CULLING_ENV).ok().as_deref())
+}
+
+/// Environment variable that turns the culling debug overlay on (#241;
+/// `1` / `true` / `yes`, case-insensitive): see
+/// [`crate::renderer::Renderer3D::set_cull_debug`]. Anything else keeps it
+/// off.
+pub const CULL_DEBUG_ENV: &str = "ORNIS_CULL_DEBUG";
+
+/// Whether a [`CULL_DEBUG_ENV`] value turns the overlay on.
+#[must_use]
+pub fn cull_debug_for(value: Option<&str>) -> bool {
+    switch_on(value)
+}
+
+/// Whether a boolean environment value is on: `1`, `true`, or `yes`
+/// (trimmed, case-insensitive).
+fn switch_on(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|value| {
+        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// The culling debug overlay every host applies at renderer construction:
+/// on when [`CULL_DEBUG_ENV`] asks for it.
+#[must_use]
+pub fn cull_debug_from_env() -> bool {
+    cull_debug_for(std::env::var(CULL_DEBUG_ENV).ok().as_deref())
+}
+
 impl Default for RenderBackendConfig {
     fn default() -> Self {
         Self {
@@ -140,6 +195,7 @@ impl Default for RenderBackendConfig {
             max_objects: 256,
             max_materials: 64,
             indirect_draw: false,
+            occlusion_culling: false,
             clustered_lights: false,
             frame_culling: FrameCulling::default(),
             detail_culling: DetailCulling::OFF,
@@ -250,9 +306,11 @@ pub fn create_render_backend(
         crate::renderer::Renderer3D::new(device, &config.surface_config, config.sample_count);
     renderer.set_exposure(config.exposure);
     renderer.set_indirect_draw(config.indirect_draw);
+    renderer.set_occlusion_culling(config.occlusion_culling);
     renderer.set_clustered_lights(config.clustered_lights);
     renderer.set_frame_culling(config.frame_culling);
     renderer.set_detail_culling(config.detail_culling);
+    renderer.set_cull_debug(cull_debug_from_env());
     renderer.set_material_anisotropy(device, config.material_anisotropy);
     Box::new(renderer)
 }

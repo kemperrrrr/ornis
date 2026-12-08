@@ -515,6 +515,8 @@ impl Renderer3D {
             multiview_mask: None,
         });
         self.draw_composite(&mut rpass, &bind_group, false);
+        drop(rpass);
+        self.record_cull_debug(device, encoder, inputs.target);
     }
 
     /// Composite plus the editor outline overlay in one render pass: the
@@ -559,6 +561,7 @@ impl Renderer3D {
                 }
             },
         );
+        self.record_cull_debug(device, encoder, inputs.target);
     }
 
     /// Exposure + bloom params + composite bind group (shared by both

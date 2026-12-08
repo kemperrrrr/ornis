@@ -5,13 +5,15 @@ use ornis_render::FrameCulling;
 /// One interleaved block kind: a culling mode, whether the instance
 /// upload writes the whole frame as before the dirty runs (`off_full`,
 /// the in-run reference of the upload), and whether the camera draw goes
-/// through the GPU compaction and `draw_indexed_indirect` (`indirect`).
+/// through the GPU compaction and `draw_indexed_indirect` (`indirect`),
+/// there split by the two-phase Hi-Z test (`occlusion`).
 #[derive(Clone, Copy)]
 pub(super) struct Arm {
     pub(super) name: &'static str,
     pub(super) mode: FrameCulling,
     pub(super) full_upload: bool,
     pub(super) indirect: bool,
+    pub(super) occlusion: bool,
 }
 
 const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
@@ -20,6 +22,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         mode,
         full_upload,
         indirect: false,
+        occlusion: false,
     }
 }
 
@@ -35,17 +38,29 @@ const INDIRECT: Arm = Arm {
     mode: FrameCulling::Auto,
     full_upload: false,
     indirect: true,
+    occlusion: false,
+};
+
+/// [`INDIRECT`] plus the two-phase Hi-Z occlusion test (#233 M1): the
+/// compacted camera list split against the previous and the current
+/// depth pyramid. Reported next to `indirect`, not gated.
+const OCCLUSION: Arm = Arm {
+    name: "occlusion",
+    occlusion: true,
+    ..INDIRECT
 };
 
 /// The interleaved arms, in report order. Each compared pair (`off` /
-/// `off_full`, `linear` / `auto`, `auto` / `indirect`) sits side by side,
-/// so it runs back to back in every round ([`round_order`]).
-pub(super) const ARMS: [Arm; 6] = [
+/// `off_full`, `linear` / `auto`, `auto` / `indirect`, `indirect` /
+/// `occlusion`) sits side by side, so it runs back to back in every round
+/// ([`round_order`]).
+pub(super) const ARMS: [Arm; 7] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     arm("linear", FrameCulling::Linear, false),
     arm("auto", FrameCulling::Auto, false),
     INDIRECT,
+    OCCLUSION,
     BVH,
 ];
 

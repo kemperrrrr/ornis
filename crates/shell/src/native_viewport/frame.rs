@@ -91,6 +91,7 @@ impl ViewportFrame {
         // #337/#233: the same choice as the native runner
         // (`ORNIS_FRAME_CULLING`, auto by default).
         renderer.set_frame_culling(ornis_render::frame_culling_from_env());
+        renderer.set_detail_culling(ornis_render::detail_culling_from_env());
         let plan = RenderFrame3D::new_with_aa_outline(
             spec.format,
             (config.width, config.height),

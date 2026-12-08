@@ -49,9 +49,12 @@ pub(super) struct SceneSpec {
     pub(super) all_lights: bool,
     /// Camera far plane (m): bounds the visible share.
     pub(super) far: f32,
+    /// Whether one large sphere in front of the camera ([`occluder`])
+    /// hides most of the grid the frustum keeps.
+    pub(super) occluded: bool,
 }
 
-pub(super) const SCENES: [SceneSpec; 3] = [
+pub(super) const SCENES: [SceneSpec; 4] = [
     SceneSpec {
         label: "vertex",
         count: 1_000_000,
@@ -60,6 +63,7 @@ pub(super) const SCENES: [SceneSpec; 3] = [
         audit: false,
         all_lights: false,
         far: 200.0,
+        occluded: false,
     },
     SceneSpec {
         label: "cpu",
@@ -69,6 +73,7 @@ pub(super) const SCENES: [SceneSpec; 3] = [
         audit: true,
         all_lights: true,
         far: 120.0,
+        occluded: false,
     },
     SceneSpec {
         label: "cluster",
@@ -78,6 +83,20 @@ pub(super) const SCENES: [SceneSpec; 3] = [
         audit: false,
         all_lights: false,
         far: 120.0,
+        occluded: false,
+    },
+    // #233 M1: the `vertex` view (its footprint fits a quarter of the
+    // grid) behind an occluder, so the frustum keeps instances the Hi-Z
+    // test can drop.
+    SceneSpec {
+        label: "occluded",
+        count: 250_000,
+        tessellation: (24, 16),
+        motion: Motion::Static,
+        audit: false,
+        all_lights: false,
+        far: 200.0,
+        occluded: true,
     },
 ];
 
@@ -99,9 +118,9 @@ pub(super) fn movers(motion: Motion, step: usize, len: usize) -> Vec<usize> {
     }
 }
 
-/// Instance of radius [`RADIUS`] at `center`.
-fn instance_at(center: Vec3) -> InstanceData {
-    let model = Mat4::from_scale_rotation_translation(Vec3::splat(RADIUS), Quat::IDENTITY, center);
+/// Unit-sphere instance of `radius` at `center`.
+fn instance_at(center: Vec3, radius: f32) -> InstanceData {
+    let model = Mat4::from_scale_rotation_translation(Vec3::splat(radius), Quat::IDENTITY, center);
     InstanceData {
         model_matrix: model,
         normal_matrix: model.inverse().transpose(),
@@ -115,9 +134,22 @@ pub(super) fn grid(count: usize) -> Vec<InstanceData> {
     (0..count)
         .map(|index| {
             let (x, z) = ((index % side) as f32, (index / side) as f32);
-            instance_at(Vec3::new(x * SPACING, 0.0, z * SPACING))
+            instance_at(Vec3::new(x * SPACING, 0.0, z * SPACING), RADIUS)
         })
         .collect()
+}
+
+/// Share of the way from [`EYE`] to [`TARGET`] where the occluder stands.
+const OCCLUDER_AT: f32 = 0.3;
+/// Occluder radius (m).
+const OCCLUDER_RADIUS: f32 = 8.0;
+
+/// The occluder of an `occluded` scene: a sphere on the view axis, above
+/// the grid, filling the middle of the view.
+pub(super) fn occluder() -> InstanceData {
+    let eye = Vec3::from_array(EYE);
+    let center = eye.lerp(Vec3::from_array(TARGET), OCCLUDER_AT);
+    instance_at(center, OCCLUDER_RADIUS)
 }
 
 /// Camera from [`EYE`] towards [`TARGET`] with a `far` plane (m).

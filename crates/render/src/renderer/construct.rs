@@ -215,6 +215,8 @@ impl Renderer3D {
             indirect_ready: std::sync::atomic::AtomicBool::new(false),
             staged_batch: std::sync::RwLock::new(None),
             frame_cull: std::sync::Mutex::default(),
+            occlusion: std::sync::Mutex::default(),
+            cull_debug: std::sync::Mutex::default(),
             lighting_pass,
             forward_pass,
             textured_forward: None,

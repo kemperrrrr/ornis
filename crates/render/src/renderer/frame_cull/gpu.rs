@@ -74,9 +74,8 @@ impl Renderer3D {
     /// [`DetailCulling::OFF`] (the default) changes no pixel. The CPU list
     /// needs an active [`FrameCulling`] mode: [`FrameCulling::Off`] draws
     /// every instance. The opt-in GPU compaction
-    /// ([`Self::set_indirect_draw`]) applies the same test to the g-buffer
-    /// draw only: its forward pass still draws every instance, and so does
-    /// the textured forward pass, which never lists.
+    /// ([`Self::set_indirect_draw`]) applies the same test on the GPU, and
+    /// its forward pass draws the same compacted indices.
     pub fn set_detail_culling(&self, detail: DetailCulling) {
         let mut cull = self.frame_cull_state();
         cull.detail = detail;

@@ -77,13 +77,16 @@ impl Renderer3D {
     /// `ensure_culler_capacity` runs just before the compact with the
     /// same record count and grows the culler to fit (its `try_new`
     /// fails only on zero capacity, which the doubling rules out), so a
-    /// staged frame never lands there in practice.
+    /// staged frame never lands there in practice. An armed batch also
+    /// writes the frame's Hi-Z occlusion args when
+    /// [`set_occlusion_culling`](Self::set_occlusion_culling) is on.
     pub(crate) fn prepare_indirect_batch(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         index_count: u32,
     ) {
+        self.disarm_occlusion();
         if !self
             .indirect_draw
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -108,6 +111,9 @@ impl Renderer3D {
         });
         self.indirect_ready
             .store(ready, std::sync::atomic::Ordering::Relaxed);
+        if ready {
+            self.prepare_occlusion((device, queue), &view_proj, index_count);
+        }
     }
 
     /// Stages the shared batch for a possible indirect submit: moves

@@ -9,9 +9,13 @@
 //!   spheres, in every CPU culling mode, and report them in
 //!   [`FrameCullStats::detail_culled`].
 //!
+//! * The opt-in GPU compaction (`set_indirect_draw`) with the same
+//!   thresholds renders the same pixels.
+//!
 //! `render_scene` runs the hybrid chain, so the gates also pin that the
-//! forward pass draws the g-buffer's camera list: drawing every instance
-//! there brought the dropped spheres back over the empty g-buffer depth.
+//! forward pass draws the g-buffer's camera list (or, on the indirect
+//! path, the compacted indices): drawing every instance there brought the
+//! dropped spheres back over the empty g-buffer depth.
 //!
 //! The lights cast no shadows here: a sphere dropped from the camera keeps
 //! casting its shadow, which the scene without it would not.
@@ -19,9 +23,7 @@
 #[allow(dead_code)]
 mod common;
 
-use common::cull_scene::{
-    EYE, FRAME_H, FRAME_W, TARGET, frame_spec, gray_material, make_instance, render_batch,
-};
+use common::cull_scene::{frame_spec, gray_material, make_instance, on_screen, render_batch};
 use glam::Vec3;
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::{Meters, UnitVec3};
@@ -30,8 +32,6 @@ use ornis_render::{
     create_sphere,
 };
 
-/// Vertical field of view of `common::cull_scene::camera_vp`.
-const FOV_Y_DEGREES: f32 = 55.0;
 /// Draw distance of the culling arm: the far spheres sit 70–90 m out.
 const MAX_DISTANCE: f32 = 50.0;
 /// Minimum screen size of the culling arm: about `1.92 · r / 0.01 = 192 · r`
@@ -46,18 +46,6 @@ enum Spheres {
     Near,
     /// The near, far, and tiny spheres.
     All,
-}
-
-/// The point `depth` metres down the view axis that projects to
-/// `(ndc_x, ndc_y)`.
-fn on_screen(ndc_x: f32, ndc_y: f32, depth: f32) -> Vec3 {
-    let eye = Vec3::from_array(EYE);
-    let axis = (Vec3::from_array(TARGET) - eye).normalize();
-    let right = axis.cross(Vec3::Y).normalize();
-    let up = right.cross(axis);
-    let half_height = depth * (FOV_Y_DEGREES / 2.0).to_radians().tan();
-    let half_width = half_height * FRAME_W as f32 / FRAME_H as f32;
-    eye + axis * depth + right * (ndc_x * half_width) + up * (ndc_y * half_height)
 }
 
 /// The near spheres (inside `|ndc y| < 0.35`), then for [`Spheres::All`]
@@ -178,4 +166,36 @@ fn gpu_parity_detail_culling_renders_the_scene_without_the_far_and_tiny_spheres(
     );
     assert_eq!(stats, FrameCullStats::default(), "off mode lists nothing");
     assert!(unculled == everything, "off mode draws every instance");
+}
+
+/// Needs the test-util indirect staging hook; the GPU stage builds with it.
+#[cfg(feature = "test-util")]
+#[test]
+fn gpu_parity_detail_compaction_renders_the_scene_without_the_far_and_tiny_spheres() {
+    let Some((_, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let off = (FrameCulling::Off, DetailCulling::OFF);
+    let (near_only, _) = render(&device, &queue, off, Spheres::Near);
+    let mesh = create_sphere(&device, 1.0, 24, 16);
+    let renderer = Renderer3D::new(&device, &frame_spec().surface_config(), SINGLE_SAMPLE_COUNT);
+    renderer.upload_materials(&device, &queue, &[gray_material()]);
+    renderer.set_detail_culling(culling());
+    renderer.set_indirect_draw(true);
+    let instances = scene(Spheres::All);
+    renderer.upload_instances(&device, &queue, &instances);
+    let dirty: Vec<u32> = (0..instances.len() as u32).collect();
+    let indirect = (dirty.as_slice(), mesh.num_indices);
+    let armed = renderer.profile_prepare_indirect(
+        &device,
+        &queue,
+        common::cull_scene::camera_vp(),
+        indirect,
+    );
+    assert!(armed, "the compaction is armed");
+    let pixels = render_batch(&device, &queue, &renderer, (&instances, &mesh, &lights()));
+    assert!(
+        pixels == near_only,
+        "the g-buffer and the forward pass drop the same spheres"
+    );
 }

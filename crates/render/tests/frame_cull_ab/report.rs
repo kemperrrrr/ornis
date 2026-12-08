@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ornis_render::FrameCullStats;
+use ornis_render::{FrameCullStats, OcclusionCounts};
 
 /// Percentile reported next to the median.
 const PERCENTILE: usize = 99;
@@ -25,6 +25,8 @@ pub(super) struct Sample {
 pub(super) struct Series {
     pub(super) samples: Vec<Sample>,
     pub(super) stats: FrameCullStats,
+    /// Hi-Z counts of the block's last frame, when the test ran.
+    pub(super) occlusion: Option<OcclusionCounts>,
 }
 
 /// `p50 / p99` of `times` in milliseconds.

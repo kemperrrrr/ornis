@@ -17,10 +17,12 @@ name: Cull BVH
 #   `.github/scripts/cull-bvh-wall-check.py` (the linear scan ahead of the
 #   per-sphere scan of the same mirror);
 # - `frame-ab`: the renderer frame A/B of `tests/frame_cull_ab.rs`
-#   (Off / Linear / Bvh / Auto, and Off with the whole-frame instance
-#   upload) on macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe,
-#   CPU-bound scenes only: the software rasterizer would spend minutes on
-#   every unculled vertex-bound frame), gated by
+#   (Off / Linear / Bvh / Auto, Auto with the indirect draw and with the
+#   Hi-Z occlusion test, and Off with the whole-frame instance upload;
+#   the `occluded` scene is the #233 occlusion measurement) on
+#   macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe, CPU-bound
+#   scenes only: the software rasterizer would spend minutes on every
+#   unculled vertex-bound frame), gated by
 #   `.github/scripts/frame-cull-ab-check.py` (Auto against Linear CPU
 #   time, Linear against Off frame time, the dirty-run upload against the
 #   whole-frame one), plus the `write_buffer` cost model of
@@ -151,7 +153,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex,cluster
+            scenes: cpu,vertex,cluster,occluded
           - os: ubuntu-latest
             scenes: cpu,cluster
     env:
@@ -174,7 +176,7 @@ jobs:
         with:
           shared-key: frame-ab-${{ matrix.os }}
 
-      - name: Frame A/B (Off / Linear / Auto / Auto+indirect / Bvh, Off with the full upload)
+      - name: Frame A/B (Off / Linear / Auto / Auto+indirect / +Hi-Z / Bvh, Off with the full upload)
         shell: bash
         run: |
           set -o pipefail
