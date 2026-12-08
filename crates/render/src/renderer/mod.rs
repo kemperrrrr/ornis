@@ -43,6 +43,7 @@ mod mesh_cache;
 mod meshes;
 #[cfg(test)]
 mod normal_map_gpu;
+mod occlusion;
 pub(crate) mod outline;
 mod post;
 mod shadow_atlas;
@@ -80,6 +81,8 @@ pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, Textured
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
 pub use lights::{LightUploadStats, MAX_LIGHTS, ShadingDebug, count_light_drops};
+#[cfg(feature = "test-util")]
+pub use occlusion::OcclusionCounts;
 // Path-stability re-exports: `crate::renderer::X` before the split; no
 // in-crate users outside their module right now.
 #[allow(unused_imports)]
@@ -99,6 +102,7 @@ pub(crate) use lights::csm_cascade_vps;
 pub(crate) use shadows::{dir_shadow_vp, dir_shadow_vp_fitted, point_cube_face_vp, spot_shadow_vp};
 
 use frame_cull::{ListedBatch, ShadowDraw, ShadowView, ShadowViewSet};
+use occlusion::OcclusionPass;
 use shadows::CUBE_FACE_COUNT;
 
 /// Shared read guard that recovers from a poisoned [`std::sync::RwLock`].
@@ -473,6 +477,9 @@ pub struct Renderer3D {
     /// mirror, the BVH, the shadow view-projections, and the listed shadow
     /// pipelines (see [`set_frame_culling`](Self::set_frame_culling)).
     frame_cull: std::sync::Mutex<frame_cull::FrameCull>,
+    /// Two-phase Hi-Z occlusion culling of the indirect batch (#233; see
+    /// [`set_occlusion_culling`](Self::set_occlusion_culling)).
+    occlusion: std::sync::Mutex<occlusion::Occlusion>,
     lighting_pass: LightingPass,
     forward_pass: ForwardPass,
     /// Textured-forward pipeline plus fallbacks, built on demand by

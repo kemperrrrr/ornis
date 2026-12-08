@@ -67,6 +67,10 @@ fn default_config_matches_documented_defaults() {
         "indirect submission defaults off (the default frame stays direct)"
     );
     assert!(
+        !config.occlusion_culling,
+        "occlusion culling defaults off (opt-in on the indirect path)"
+    );
+    assert!(
         !config.clustered_lights,
         "clustered lighting defaults off (the default frame is bit-identical)"
     );

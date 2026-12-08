@@ -323,6 +323,10 @@ pub use render_backend::{
     RenderContext, create_render_backend, detail_culling_for, detail_culling_from_env,
     frame_culling_for, frame_culling_from_env, present_mode_for, surface_present_mode,
 };
+/// Test-util readback of the Hi-Z occlusion lists (#233).
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub use renderer::OcclusionCounts;
 pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,
     CullDisengaged, CustomGbufferDraw, EdgeInputs, FogInputs, ForwardPass, FrameCullStats,

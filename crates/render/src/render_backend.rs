@@ -44,6 +44,11 @@ pub struct RenderBackendConfig {
     /// with one `draw_indexed_indirect`; `false` (default) keeps the
     /// direct `draw_indexed` path. Shadows always draw directly.
     pub indirect_draw: bool,
+    /// Opt-in two-phase Hi-Z occlusion culling of the indirect batch
+    /// (#233), applied through
+    /// [`crate::renderer::Renderer3D::set_occlusion_culling`]; takes effect
+    /// only with [`Self::indirect_draw`]. `false` by default.
+    pub occlusion_culling: bool,
     /// Opt-in clustered point/spot lighting (#130): point/spot lights
     /// beyond the uniform window
     /// ([`crate::renderer::MAX_LIGHTS`]) reach pixels through a
@@ -164,6 +169,7 @@ impl Default for RenderBackendConfig {
             max_objects: 256,
             max_materials: 64,
             indirect_draw: false,
+            occlusion_culling: false,
             clustered_lights: false,
             frame_culling: FrameCulling::default(),
             detail_culling: DetailCulling::OFF,
@@ -274,6 +280,7 @@ pub fn create_render_backend(
         crate::renderer::Renderer3D::new(device, &config.surface_config, config.sample_count);
     renderer.set_exposure(config.exposure);
     renderer.set_indirect_draw(config.indirect_draw);
+    renderer.set_occlusion_culling(config.occlusion_culling);
     renderer.set_clustered_lights(config.clustered_lights);
     renderer.set_frame_culling(config.frame_culling);
     renderer.set_detail_culling(config.detail_culling);

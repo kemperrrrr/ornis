@@ -3,7 +3,7 @@
 //! Two entries, translated into two WGSL modules (`xtask build-shaders
 //! --entry`):
 //!
-//! * [`cs_main_pyramid`] reduces one level of the depth pyramid: level 0
+//! * [`pyramid::cs_main_pyramid`] reduces one level of the depth pyramid: level 0
 //!   from the g-buffer depth texture, every later level from the level
 //!   before it. A texel holds the farthest (largest) depth of the 2×2
 //!   texels below it, clamped at an odd edge, so level `m` texel `(x, y)`
@@ -34,7 +34,6 @@
 #![warn(missing_docs)]
 
 use ornis_gpu_shader::AtomicU32;
-use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
@@ -44,8 +43,9 @@ use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::clamp;
 use ornis_gpu_shader::floor;
-use ornis_gpu_shader::global_invocation_lane;
 use ornis_gpu_shader::gpu_entry;
+
+pub mod pyramid;
 
 /// `f32` words in one source record (the 52-word `PerObject` layout).
 pub const RECORD_WORDS: u32 = 52;
@@ -100,36 +100,6 @@ impl GpuStruct for OcclusionParams {
         TYPE_TAG_U32,
         TYPE_TAG_U32,
     ];
-}
-
-/// Field index of the source level's first word in [`PyramidParams`].
-pub const SRC_OFFSET_FIELD: usize = 0;
-/// Field index of the source level's width in texels.
-pub const SRC_WIDTH_FIELD: usize = 1;
-/// Field index of the source level's height in texels.
-pub const SRC_HEIGHT_FIELD: usize = 2;
-/// Field index of the written level's first word.
-pub const DST_OFFSET_FIELD: usize = 3;
-/// Field index of the written level's width in texels.
-pub const DST_WIDTH_FIELD: usize = 4;
-/// Field index of the written level's height in texels.
-pub const DST_HEIGHT_FIELD: usize = 5;
-/// Field index of the source switch: non-zero reads the depth texture
-/// (level 0), zero reads the source level of the pyramid buffer.
-pub const FROM_DEPTH_FIELD: usize = 6;
-
-/// `u32` fields of [`PyramidParams`]: seven values and a pad word.
-pub const PYRAMID_FIELDS: usize = 8;
-
-/// One reduction step's uniform: source and written level (offset, width,
-/// height), the depth-texture switch, and a pad word (`32` bytes).
-pub struct PyramidParams;
-
-impl GpuStruct for PyramidParams {
-    /// The reduction uniform is struct 1.
-    const ID: u32 = 1;
-    /// Eight `u32`s, the last one padding.
-    const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; PYRAMID_FIELDS];
 }
 
 /// One half: maps NDC `[-1, 1]` onto `[0, 1]`.
@@ -202,7 +172,7 @@ fn pixel(position: f32, offset: f32, size: f32) -> u32 {
 
 /// The farther of two depths.
 #[inline(always)]
-fn farther(a: f32, b: f32) -> f32 {
+pub(crate) fn farther(a: f32, b: f32) -> f32 {
     if b > a { b } else { a }
 }
 
@@ -210,12 +180,6 @@ fn farther(a: f32, b: f32) -> f32 {
 #[inline(always)]
 fn wider(a: u32, b: u32) -> u32 {
     if b > a { b } else { a }
-}
-
-/// `next` when it is still inside a `size`-texel axis, else `last`.
-#[inline(always)]
-fn clamped_next(last: u32, size: u32) -> u32 {
-    if last + 1 < size { last + 1 } else { last }
 }
 
 /// The farthest pyramid depth over the pixel rectangle `x0..=x1` ×
@@ -335,52 +299,6 @@ fn behind_pyramid(
         pixel(HALF - min_y * HALF, GUARD_PIXELS, height),
     );
     near > farthest(params, pyramid, columns, rows)
-}
-
-/// Reduce one pyramid texel: the farthest depth of the 2×2 source texels
-/// below it (the depth texture for level 0, the previous level otherwise).
-///
-/// Bindings: `0` [`PyramidParams`] uniform, `1` the g-buffer depth texture,
-/// `2` the read-write pyramid buffer. One invocation per written texel.
-#[gpu_entry(compute(threads(8, 8)))]
-// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "cs_main_pyramid")]`.
-pub fn cs_main_pyramid(
-    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<PyramidParams>,
-    #[gpu(depth_texture_2d, group = 0, binding = 1)] depth: DepthTexture2d,
-    #[gpu(storage_buffer, group = 0, binding = 2)] pyramid: Storage<f32, ReadWrite>,
-) {
-    let x = global_invocation_lane::<0>();
-    let y = global_invocation_lane::<1>();
-    let dst_width = params.field_u32::<DST_WIDTH_FIELD>();
-    if x >= dst_width {
-        return;
-    }
-    if y >= params.field_u32::<DST_HEIGHT_FIELD>() {
-        return;
-    }
-    let src_width = params.field_u32::<SRC_WIDTH_FIELD>();
-    let left = x * 2;
-    let top = y * 2;
-    let right = clamped_next(left, src_width);
-    let bottom = clamped_next(top, params.field_u32::<SRC_HEIGHT_FIELD>());
-    let far = if params.field_u32::<FROM_DEPTH_FIELD>() == 0 {
-        let upper = params.field_u32::<SRC_OFFSET_FIELD>() + top * src_width;
-        let lower = params.field_u32::<SRC_OFFSET_FIELD>() + bottom * src_width;
-        farther(
-            farther(pyramid.load(upper + left), pyramid.load(upper + right)),
-            farther(pyramid.load(lower + left), pyramid.load(lower + right)),
-        )
-    } else {
-        farther(
-            farther(depth.load(left, top), depth.load(right, top)),
-            farther(depth.load(left, bottom), depth.load(right, bottom)),
-        )
-    };
-    pyramid.store(
-        params.field_u32::<DST_OFFSET_FIELD>() + y * dst_width + x,
-        far,
-    );
 }
 
 /// Test one candidate against the pyramid and append its source index to

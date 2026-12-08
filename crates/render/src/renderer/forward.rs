@@ -611,18 +611,28 @@ impl Renderer3D {
         }
     }
 
-    /// The forward batch without a CPU camera list: on the armed indirect
-    /// path, the culler's compacted indices with its indirect args (the
-    /// g-buffer recorded the compaction earlier in the frame and bound
-    /// [`Self::indirect_indices_bind_group`]), so the GPU frustum and detail
-    /// tests drop the same instances from both layers (#233); every slot
-    /// below `instance_count` otherwise.
+    /// The forward batch without a CPU camera list: the early and the late
+    /// list when the g-buffer ran the two occlusion phases; on the armed
+    /// indirect path, the culler's compacted indices with its indirect args
+    /// (the g-buffer recorded the compaction earlier in the frame and bound
+    /// [`Self::indirect_indices_bind_group`]), so the GPU frustum, detail
+    /// and occlusion tests drop the same instances from both layers (#233);
+    /// every slot below `instance_count` otherwise.
     fn draw_forward_unlisted(
         &self,
         rpass: &mut wgpu::RenderPass<'_>,
         mesh: &Mesh,
         instance_count: u32,
     ) {
+        if let Some(lists) = self.occlusion_draws() {
+            rpass.set_pipeline(&self.forward_pass.listed_pipeline);
+            for list in &lists {
+                rpass.set_bind_group(1, &list.indices, &[]);
+                rpass.draw_indexed_indirect(&list.args, 0);
+            }
+            rpass.set_pipeline(&self.forward_pass.pipeline);
+            return;
+        }
         let culler = read_lock(&self.culler);
         let indices = read_lock(&self.indirect_indices_bind_group);
         let batch =

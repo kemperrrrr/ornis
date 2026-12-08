@@ -716,26 +716,67 @@ impl Renderer3D {
             BatchDraw::Direct { instance_count } => self.camera_list(device, mesh, instance_count),
             BatchDraw::Indirect { .. } => self.indirect_camera_list(),
         };
-        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("gbuffer pass"),
-            color_attachments: &color_attachments,
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: g.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        if let BatchDraw::Indirect { culler } = batch
+            && let Some(pass) = self.occlusion_pass(device, g.depth, culler)
+        {
+            let targets = (color_attachments.as_slice(), g.depth, motion);
+            self.render_gbuffer_occluded(device, encoder, (mesh, culler, &pass), targets, customs);
+            return;
+        }
+        let mut rpass = begin_gbuffer_pass(
+            encoder,
+            &color_attachments,
+            g.depth,
+            wgpu::LoadOp::Clear(1.0),
+        );
 
         match listed.as_ref() {
             Some(listed) => self.draw_listed_batch(&mut rpass, mesh, listed, motion),
             None => self.draw_shared_batch(device, &mut rpass, mesh, batch, motion),
         }
+        self.draw_gbuffer_customs(device, &mut rpass, customs, motion);
+    }
+
+    /// The two-phase occlusion variant of the g-buffer pass (#233, see the
+    /// `occlusion` module): the first test, the early list and the custom
+    /// entries into the cleared targets, the pyramid and the second test,
+    /// then the late list into the loaded targets.
+    fn render_gbuffer_occluded(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        (mesh, culler, pass): (&Mesh, &Culler, &OcclusionPass),
+        (color_attachments, depth, motion): GbufferPassTargets<'_, '_>,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        let source = self.indirect_source_group(device, culler);
+        pass.record_test(encoder, false);
+        {
+            let cleared = wgpu::LoadOp::Clear(1.0);
+            let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
+            self.draw_occlusion_list(&mut rpass, (mesh, &source), &pass.early, motion);
+            self.draw_gbuffer_customs(device, &mut rpass, customs, motion);
+        }
+        pass.record_pyramid(encoder);
+        pass.record_test(encoder, true);
+        let loaded: Vec<_> = color_attachments
+            .iter()
+            .map(|attachment| attachment.as_ref().map(load_attachment))
+            .collect();
+        let mut rpass = begin_gbuffer_pass(encoder, &loaded, depth, wgpu::LoadOp::Load);
+        self.draw_occlusion_list(&mut rpass, (mesh, &source), &pass.late, motion);
+    }
+
+    /// Records the custom entries of a g-buffer pass in order: CPU-skinned
+    /// and static meshes through the classic pipeline, GPU-skinned ones
+    /// through the skinned pipeline with their palette slot bound.
+    fn draw_gbuffer_customs(
+        &self,
+        device: &wgpu::Device,
+        rpass: &mut wgpu::RenderPass<'_>,
+        customs: &[CustomGbufferDraw<'_>],
+        motion: bool,
+    ) {
         for custom in customs {
             match custom.draw {
                 SkinnedDraw::Cpu => {
@@ -933,6 +974,55 @@ impl Renderer3D {
                 rpass.draw_indexed_indirect(&culler.args_buffer, 0);
             }
         }
+    }
+}
+
+/// The color attachments, the depth view and the motion switch of a
+/// g-buffer pass.
+type GbufferPassTargets<'s, 'a> = (
+    &'s [Option<wgpu::RenderPassColorAttachment<'a>>],
+    &'s wgpu::TextureView,
+    bool,
+);
+
+/// Begins a g-buffer pass over `color_attachments` and `depth`, whose depth
+/// is cleared or loaded per `depth_load`.
+fn begin_gbuffer_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    color_attachments: &[Option<wgpu::RenderPassColorAttachment<'_>>],
+    depth: &wgpu::TextureView,
+    depth_load: wgpu::LoadOp<f32>,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("gbuffer pass"),
+        color_attachments,
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: depth_load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// `attachment` with its color loaded instead of cleared: the second
+/// occlusion pass keeps what the first one wrote.
+fn load_attachment<'a>(
+    attachment: &wgpu::RenderPassColorAttachment<'a>,
+) -> wgpu::RenderPassColorAttachment<'a> {
+    wgpu::RenderPassColorAttachment {
+        view: attachment.view,
+        depth_slice: attachment.depth_slice,
+        resolve_target: attachment.resolve_target,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Load,
+            store: attachment.ops.store,
+        },
     }
 }
 
