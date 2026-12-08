@@ -91,7 +91,8 @@ fn uniforms_and_args_match_the_kernel_layout() {
         std::mem::size_of::<OcclusionParams>(),
         OCCLUSION_PARAMS_BYTES
     );
-    assert_eq!(std::mem::size_of::<PyramidParams>(), PYRAMID_PARAMS_BYTES);
+    let params: PyramidParams = pyramid_params(&pyramid_levels(1, 1), 0, (1, 1));
+    assert_eq!(bytemuck::bytes_of(&params).len(), PYRAMID_PARAMS_BYTES);
     assert_eq!(PHASE_ARGS_BYTES, TWO_ARGS_RECORDS);
     assert_eq!(KEPT_COUNT_WORD, 1);
     assert_eq!(HIDDEN_COUNT_WORD, SECOND_RECORD_COUNT);

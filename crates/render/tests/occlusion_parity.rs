@@ -126,6 +126,13 @@ fn frame(
     })
 }
 
+/// The test device, or `None` to skip, with the sphere every instance draws.
+fn gpu_and_sphere() -> Option<(wgpu::Device, wgpu::Queue, Mesh)> {
+    let (_, device, queue) = common::adapter_or_skip()?;
+    let mesh = create_sphere(&device, 1.0, 24, 16);
+    Some((device, queue, mesh))
+}
+
 /// The expected counts of a frame whose first phase draws `early` and
 /// defers `deferred`, of which the second phase keeps `late`.
 fn counts(early: u32, deferred: u32, late: u32) -> OcclusionCounts {
@@ -139,11 +146,10 @@ fn counts(early: u32, deferred: u32, late: u32) -> OcclusionCounts {
 
 #[test]
 fn gpu_parity_occlusion_culling_renders_bit_identical_pixels_across_phases() {
-    let Some((_, device, queue)) = common::adapter_or_skip() else {
+    let Some((device, queue, mesh)) = gpu_and_sphere() else {
         return;
     };
     let gpu = (&device, &queue);
-    let mesh = create_sphere(&device, 1.0, 24, 16);
     let (reference, mut reference_plan) = renderer(&device, &queue, false);
     let (culled, mut culled_plan) = renderer(&device, &queue, true);
     let all = 1 + BESIDE + HIDDEN;
@@ -168,10 +174,9 @@ fn gpu_parity_occlusion_culling_renders_bit_identical_pixels_across_phases() {
 
 #[test]
 fn gpu_parity_occlusion_culling_without_indirect_draw_keeps_the_frame() {
-    let Some((_, device, queue)) = common::adapter_or_skip() else {
+    let Some((device, queue, mesh)) = gpu_and_sphere() else {
         return;
     };
-    let mesh = create_sphere(&device, 1.0, 24, 16);
     let instances = scene(Occluder::InFront);
     let lights = lights();
     let batch = (instances.as_slice(), &mesh, lights.as_slice());
@@ -198,11 +203,10 @@ fn overlay_pixels(pixels: &[u8], [r, g, b]: [std::ops::RangeInclusive<u8>; 3]) -
 
 #[test]
 fn gpu_parity_cull_debug_overlay_marks_the_spheres_the_hi_z_test_culled() {
-    let Some((_, device, queue)) = common::adapter_or_skip() else {
+    let Some((device, queue, mesh)) = gpu_and_sphere() else {
         return;
     };
     let gpu = (&device, &queue);
-    let mesh = create_sphere(&device, 1.0, 24, 16);
     let (culled, mut plan) = renderer(&device, &queue, true);
     let (plain, mut plain_plan) = renderer(&device, &queue, true);
     culled.set_cull_debug(true);

@@ -821,19 +821,9 @@ impl Renderer3D {
                                 "camera" => Some(self.camera_buffer.as_entire_binding()),
                                 "per_objects" => Some(per_object.as_entire_binding()),
                                 "materials" => Some(material.as_entire_binding()),
-                                "palette" => {
-                                    Some(wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: &palette,
-                                        offset: handle.byte_offset(),
-                                        size: std::num::NonZeroU64::new(PALETTE_BYTE_SIZE as u64),
-                                    }))
-                                }
+                                "palette" => Some(palette_slot(&palette, handle.byte_offset())),
                                 "previous_palette" => {
-                                    Some(wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: &previous_palette,
-                                        offset: handle.byte_offset(),
-                                        size: std::num::NonZeroU64::new(PALETTE_BYTE_SIZE as u64),
-                                    }))
+                                    Some(palette_slot(&previous_palette, handle.byte_offset()))
                                 }
                                 _ => None,
                             }
@@ -975,6 +965,15 @@ impl Renderer3D {
             }
         }
     }
+}
+
+/// One skinned entry's palette slot at `offset` in `palette`.
+fn palette_slot(palette: &wgpu::Buffer, offset: u64) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer: palette,
+        offset,
+        size: std::num::NonZeroU64::new(PALETTE_BYTE_SIZE as u64),
+    })
 }
 
 /// The color attachments, the depth view and the motion switch of a

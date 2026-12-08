@@ -29,13 +29,14 @@
 mod bind;
 mod gpu;
 mod layout;
+mod pass;
 #[cfg(test)]
 mod tests;
 
 use glam::Mat4;
 
 use gpu::OcclusionList;
-pub(crate) use gpu::OcclusionPass;
+pub(crate) use pass::OcclusionPass;
 
 use super::Mesh;
 use super::Renderer3D;

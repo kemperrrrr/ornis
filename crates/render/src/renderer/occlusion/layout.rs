@@ -66,21 +66,27 @@ pub(crate) struct PyramidLevel {
 /// packed back to back. Empty for an empty depth.
 pub(crate) fn pyramid_levels(width: u32, height: u32) -> Vec<PyramidLevel> {
     let mut levels = Vec::new();
-    let mut level = PyramidLevel {
-        offset: 0,
-        width: width.div_ceil(2),
-        height: height.div_ceil(2),
-    };
+    let mut level = halved(0, (width, height));
     while level.width > 0 && level.height > 0 {
         levels.push(level);
-        let last = level.width == 1 && level.height == 1;
-        level = PyramidLevel {
-            offset: level.offset + level.width * level.height,
-            width: if last { 0 } else { level.width.div_ceil(2) },
-            height: level.height.div_ceil(2),
-        };
+        if level.width == 1 && level.height == 1 {
+            break;
+        }
+        level = halved(
+            level.offset + level.width * level.height,
+            (level.width, level.height),
+        );
     }
     levels
+}
+
+/// The level at `offset` that halves a `width × height` one (rounded up).
+fn halved(offset: u32, (width, height): (u32, u32)) -> PyramidLevel {
+    PyramidLevel {
+        offset,
+        width: width.div_ceil(2),
+        height: height.div_ceil(2),
+    }
 }
 
 /// The reduction uniform writing `levels[index]` from the level below it

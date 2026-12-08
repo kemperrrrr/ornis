@@ -12,6 +12,7 @@ use super::layout::{
     ARGS_WORDS, HIDDEN_COUNT_WORD, KEPT_COUNT_WORD, OcclusionParams, PHASE_ARGS_BYTES,
     PyramidLevel, pyramid_levels, pyramid_params,
 };
+use super::pass::OcclusionPass;
 use crate::gpu_culling::Culler;
 
 /// Generated from `crates/gpu-hiz` (`cs_main_pyramid`) by
@@ -22,8 +23,6 @@ const TEST_WGSL: &str = include_str!("test_generated.wgsl");
 
 /// Invocations per workgroup of the test kernel.
 const TEST_WORKGROUP: u32 = 64;
-/// Invocations per workgroup axis of the pyramid kernel.
-const PYRAMID_WORKGROUP: u32 = 8;
 /// One list a phase draws: its vertex-stage indices group and its args.
 #[derive(Debug, Clone)]
 pub(crate) struct OcclusionList {
@@ -121,53 +120,6 @@ impl Pyramid {
                 wgpu::BufferUsages::STORAGE,
             ),
             params,
-        }
-    }
-}
-
-/// Everything one frame's two-phase recording needs, cloned out of the
-/// renderer's lock.
-pub(crate) struct OcclusionPass {
-    test: wgpu::ComputePipeline,
-    reduce: wgpu::ComputePipeline,
-    first: wgpu::BindGroup,
-    second: wgpu::BindGroup,
-    levels: Vec<(wgpu::BindGroup, PyramidLevel)>,
-    workgroups: u32,
-    /// The list the first g-buffer pass draws.
-    pub(crate) early: OcclusionList,
-    /// The list the second g-buffer pass draws.
-    pub(crate) late: OcclusionList,
-}
-
-impl OcclusionPass {
-    /// Records one test phase: the first against the previous frame's
-    /// pyramid, the second against this frame's.
-    pub(crate) fn record_test(&self, encoder: &mut wgpu::CommandEncoder, second: bool) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("occlusion test"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.test);
-        pass.set_bind_group(0, if second { &self.second } else { &self.first }, &[]);
-        pass.dispatch_workgroups(self.workgroups, 1, 1);
-    }
-
-    /// Records the pyramid reduction over the depth the first g-buffer pass
-    /// wrote, one dispatch per level.
-    pub(crate) fn record_pyramid(&self, encoder: &mut wgpu::CommandEncoder) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("occlusion pyramid"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.reduce);
-        for (group, level) in &self.levels {
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(
-                level.width.div_ceil(PYRAMID_WORKGROUP),
-                level.height.div_ceil(PYRAMID_WORKGROUP),
-                1,
-            );
         }
     }
 }
