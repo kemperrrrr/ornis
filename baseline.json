@@ -1,21 +1,21 @@
 {
   "version": 2,
-  "quality_score": 0.7719795150845472,
-  "iosp_score": 0.9720331773713313,
-  "violations": 263,
-  "total": 14353,
+  "quality_score": 0.7791129611199561,
+  "iosp_score": 0.9729365408544173,
+  "violations": 261,
+  "total": 14734,
   "complexity_warnings": 75,
-  "magic_number_warnings": 208,
+  "magic_number_warnings": 207,
   "nesting_depth_warnings": 21,
-  "function_length_warnings": 135,
+  "function_length_warnings": 131,
   "unsafe_warnings": 12,
-  "error_handling_warnings": 20,
+  "error_handling_warnings": 19,
   "duplicate_groups": 92,
-  "dead_code_warnings": 392,
+  "dead_code_warnings": 391,
   "dead_type_warnings": 0,
-  "fragment_groups": 744,
-  "boilerplate_warnings": 332,
-  "srp_struct_warnings": 26,
+  "fragment_groups": 742,
+  "boilerplate_warnings": 331,
+  "srp_struct_warnings": 25,
   "srp_module_warnings": 108,
   "wildcard_import_warnings": 45,
   "sdp_violations": 0,
@@ -23,12 +23,12 @@
   "coupling_cycles": 0,
   "tq_no_assertion_warnings": 0,
   "tq_no_sut_warnings": 7,
-  "tq_untested_warnings": 142,
+  "tq_untested_warnings": 140,
   "tq_uncovered_warnings": 0,
   "tq_untested_logic_warnings": 0,
-  "structural_srp_warnings": 41,
+  "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2943,
+  "total_findings": 2938,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -78,7 +78,7 @@
     {
       "name": "EditorSession::default",
       "file": "crates/app/src/session.rs",
-      "line": 365
+      "line": 367
     },
     {
       "name": "PhysicsRuntime::sync_soft_in",
@@ -128,22 +128,22 @@
     {
       "name": "GameApp::process_remote_commands",
       "file": "crates/runner/src/lib.rs",
-      "line": 470
+      "line": 689
     },
     {
       "name": "GameApp::window_event",
       "file": "crates/runner/src/lib.rs",
-      "line": 656
+      "line": 878
     },
     {
       "name": "GameApp::about_to_wait",
       "file": "crates/runner/src/lib.rs",
-      "line": 799
+      "line": 1021
     },
     {
       "name": "RenderSubmit::run",
       "file": "crates/render/src/gpu_resources.rs",
-      "line": 436
+      "line": 758
     },
     {
       "name": "Renderer3D::stage_custom_meshes",
@@ -153,17 +153,17 @@
     {
       "name": "Renderer3D::ensure_instance_capacity",
       "file": "crates/render/src/renderer/buffers.rs",
-      "line": 298
+      "line": 302
     },
     {
       "name": "Renderer3D::ensure_material_capacity",
       "file": "crates/render/src/renderer/buffers.rs",
-      "line": 318
+      "line": 324
     },
     {
       "name": "Renderer3D::ensure_palette_capacity",
       "file": "crates/render/src/renderer/buffers.rs",
-      "line": 434
+      "line": 428
     },
     {
       "name": "build_lighting_uniform",
@@ -178,27 +178,17 @@
     {
       "name": "Renderer3D::create_forward_pass",
       "file": "crates/render/src/renderer/forward.rs",
-      "line": 236
-    },
-    {
-      "name": "Renderer3D::render_forward_textured",
-      "file": "crates/render/src/renderer/forward.rs",
-      "line": 719
+      "line": 240
     },
     {
       "name": "RenderFrame3D::build",
       "file": "crates/render/src/frame_exec.rs",
-      "line": 1144
+      "line": 1358
     },
     {
       "name": "skinned_tangent",
       "file": "crates/render/src/extraction/skinning.rs",
       "line": 418
-    },
-    {
-      "name": "extract_render_data_with_stats",
-      "file": "crates/render/src/extraction/mod.rs",
-      "line": 387
     },
     {
       "name": "blend_vertex_reference",
@@ -263,7 +253,7 @@
     {
       "name": "import_gltf",
       "file": "crates/gltf/src/import.rs",
-      "line": 191
+      "line": 288
     },
     {
       "name": "TypeAnalyzer::visit_type",
@@ -748,37 +738,37 @@
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 994
+      "line": 999
     },
     {
       "name": "AvbdEngine::gpu_avbd_contact_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1550
+      "line": 1558
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1663
+      "line": 1671
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1791
+      "line": 1799
     },
     {
       "name": "AvbdEngine::gpu_avbd_colored_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1868
+      "line": 1882
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2017
+      "line": 2031
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2315
+      "line": 2329
     },
     {
       "name": "quat_integrate",
@@ -1303,17 +1293,17 @@
     {
       "name": "LightDesc::point_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 745
+      "line": 774
     },
     {
       "name": "LightDesc::spot_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 772
+      "line": 801
     },
     {
       "name": "CameraDesc::validated_framing",
       "file": "crates/assets/src/scene.rs",
-      "line": 916
+      "line": 945
     },
     {
       "name": "AssetError::from",
@@ -1338,7 +1328,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2658
+      "line": 2677
     },
     {
       "name": "showcase_engine",

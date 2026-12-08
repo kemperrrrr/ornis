@@ -25,36 +25,72 @@
 //! Per body the system record carries `[pair_start, pair_count]` into `pairs`,
 //! so a body touches only its own pairs instead of scanning the scene.
 
+/// Largest integer exactly representable in an `f32` index lane.
+pub const F32_EXACT_MAX: usize = 1 << 24;
+
 /// Words per packed contact pair.
-pub const PAIR_WORDS: usize = 12;
+pub const PAIR_WORDS: usize = ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
 /// Offset of body A's index.
-pub const PAIR_A: usize = 0;
+pub const PAIR_A: usize = ornis_gpu_avbd::SCENE_PAIR_A as usize;
 /// Offset of body B's index.
-pub const PAIR_B: usize = 1;
+pub const PAIR_B: usize = ornis_gpu_avbd::SCENE_PAIR_B as usize;
 /// Offset of the contact normal.
-pub const PAIR_N: usize = 2;
+pub const PAIR_N: usize = ornis_gpu_avbd::SCENE_PAIR_N as usize;
 /// Offset of the tangent-frame friction coefficients `[mu1, mu2]`.
-pub const PAIR_MU: usize = 5;
+pub const PAIR_MU: usize = ornis_gpu_avbd::SCENE_PAIR_MU as usize;
 /// Offset of the signed witness gap.
-pub const PAIR_GAP: usize = 7;
+pub const PAIR_GAP: usize = ornis_gpu_avbd::SCENE_PAIR_GAP as usize;
 /// Offset of the first point of this pair inside `points`.
-pub const PAIR_POINT_START: usize = 8;
+pub const PAIR_POINT_START: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize;
 /// Offset of this pair's point count.
-pub const PAIR_POINT_COUNT: usize = 9;
+pub const PAIR_POINT_COUNT: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize;
 /// Words per packed contact point.
-pub const POINT_WORDS: usize = 16;
+pub const POINT_WORDS: usize = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
 /// Offset of the A-side material anchor.
-pub const POINT_RA: usize = 0;
+pub const POINT_RA: usize = ornis_gpu_avbd::SCENE_POINT_RA as usize;
 /// Offset of the B-side material anchor.
-pub const POINT_RB: usize = 3;
+pub const POINT_RB: usize = ornis_gpu_avbd::SCENE_POINT_RB as usize;
 /// Offset of the normal dual `lambda`.
-pub const POINT_LAM: usize = 6;
+pub const POINT_LAM: usize = ornis_gpu_avbd::SCENE_POINT_LAM as usize;
 /// Offset of the per-axis penalty.
-pub const POINT_PEN: usize = 9;
-/// Offset of the static-grip flag (`1.0` stuck, `0.0` sliding).
-pub const POINT_STUCK: usize = 12;
-/// Offset of the rolling/torsion dual memory.
-pub const POINT_ROLL_LAM: usize = 13;
+pub const POINT_PEN: usize = ornis_gpu_avbd::SCENE_POINT_PEN as usize;
+/// Reserved offset of the static-grip flag for device-side dual updates.
+pub const POINT_STUCK: usize = ornis_gpu_avbd::SCENE_POINT_STUCK as usize;
+/// Reserved offset of rolling/torsion dual memory for device-side dual updates.
+pub const POINT_ROLL_LAM: usize = ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize;
+
+/// Why a contact scene cannot cross the packed `f32`/`u32` device ABI.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GpuContactSceneError {
+    /// An index would be rounded when stored in an `f32` lane.
+    #[error("{field} index {value} exceeds the exact f32 integer range")]
+    IndexNotExact {
+        /// Name of the invalid index.
+        field: &'static str,
+        /// Invalid value.
+        value: usize,
+    },
+    /// A pair references points outside the packed point region.
+    #[error("point range starting at {start} with count {count} is outside 0..{points}")]
+    PointRangeOutOfBounds {
+        /// First point index.
+        start: u32,
+        /// Number of points.
+        count: u32,
+        /// Available point count.
+        points: usize,
+    },
+    /// Packed words or the point-region offset do not fit the `u32` shader ABI.
+    #[error("packed scene word offset {0} does not fit the u32 shader ABI")]
+    WordOffsetOverflow(usize),
+}
+
+fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {
+    if value > F32_EXACT_MAX {
+        return Err(GpuContactSceneError::IndexNotExact { field, value });
+    }
+    Ok(value as f32)
+}
 
 /// One contact point ready for the kernel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,24 +146,50 @@ impl GpuContactScene {
     ///
     /// Pairs are emitted in the caller's order; each pair records the slice of
     /// the point region it owns, so the kernel walks `[start, start + count)`.
-    #[must_use]
-    pub fn pack(pairs: &[GpuContactPair], points: &[GpuContactPoint]) -> Self {
-        let mut words = vec![0.0f32; pairs.len() * PAIR_WORDS];
+    ///
+    /// # Errors
+    /// Returns an error when an index is not exact in `f32`, a point range is
+    /// invalid, or a shader word offset does not fit `u32`.
+    pub fn pack(
+        pairs: &[GpuContactPair],
+        points: &[GpuContactPoint],
+    ) -> Result<Self, GpuContactSceneError> {
+        f32_index(pairs.len(), "pairs")?;
+        f32_index(points.len(), "points")?;
+        for pair in pairs {
+            validate_pair(pair, points.len())?;
+        }
+        let points_off = pairs
+            .len()
+            .checked_mul(PAIR_WORDS)
+            .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
+        let point_words = points
+            .len()
+            .checked_mul(POINT_WORDS)
+            .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
+        let total_words = points_off
+            .checked_add(point_words)
+            .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
+        u32::try_from(total_words)
+            .map_err(|_| GpuContactSceneError::WordOffsetOverflow(total_words))?;
+
+        let mut words = vec![0.0f32; points_off];
         for (index, pair) in pairs.iter().enumerate() {
             let base = index * PAIR_WORDS;
-            words[base + PAIR_A] = pair.a as f32;
-            words[base + PAIR_B] = pair.b as f32;
+            words[base + PAIR_A] = f32_index(pair.a as usize, "pair.a")?;
+            words[base + PAIR_B] = f32_index(pair.b as usize, "pair.b")?;
             words[base + PAIR_N] = pair.n[0];
             words[base + PAIR_N + 1] = pair.n[1];
             words[base + PAIR_N + 2] = pair.n[2];
             words[base + PAIR_MU] = pair.mu[0];
             words[base + PAIR_MU + 1] = pair.mu[1];
             words[base + PAIR_GAP] = pair.gap;
-            words[base + PAIR_POINT_START] = pair.point_start as f32;
-            words[base + PAIR_POINT_COUNT] = pair.point_count as f32;
+            words[base + PAIR_POINT_START] =
+                f32_index(pair.point_start as usize, "pair.point_start")?;
+            words[base + PAIR_POINT_COUNT] =
+                f32_index(pair.point_count as usize, "pair.point_count")?;
         }
-        let points_off = words.len();
-        words.resize(points_off + points.len() * POINT_WORDS, 0.0);
+        words.resize(total_words, 0.0);
         for (index, point) in points.iter().enumerate() {
             let base = points_off + index * POINT_WORDS;
             words[base + POINT_RA] = point.ra[0];
@@ -147,13 +209,41 @@ impl GpuContactScene {
             words[base + POINT_ROLL_LAM + 1] = point.roll_lam[1];
             words[base + POINT_ROLL_LAM + 2] = point.roll_lam[2];
         }
-        Self {
+        Ok(Self {
             words,
             points_off,
             pairs: pairs.len(),
             points: points.len(),
-        }
+        })
     }
+
+    /// Point-region offset in the shader's `u32` uniform ABI.
+    ///
+    /// # Errors
+    /// Returns [`GpuContactSceneError::WordOffsetOverflow`] for a manually
+    /// constructed scene whose offset does not fit `u32`.
+    pub fn points_off_u32(&self) -> Result<u32, GpuContactSceneError> {
+        u32::try_from(self.points_off)
+            .map_err(|_| GpuContactSceneError::WordOffsetOverflow(self.points_off))
+    }
+}
+
+fn validate_pair(pair: &GpuContactPair, points: usize) -> Result<(), GpuContactSceneError> {
+    f32_index(pair.a as usize, "pair.a")?;
+    f32_index(pair.b as usize, "pair.b")?;
+    f32_index(pair.point_start as usize, "pair.point_start")?;
+    f32_index(pair.point_count as usize, "pair.point_count")?;
+    let in_bounds = (pair.point_start as usize)
+        .checked_add(pair.point_count as usize)
+        .is_some_and(|end| end <= points);
+    if !in_bounds {
+        return Err(GpuContactSceneError::PointRangeOutOfBounds {
+            start: pair.point_start,
+            count: pair.point_count,
+            points,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -188,7 +278,8 @@ mod tests {
         let scene = GpuContactScene::pack(
             &[pair(0, 1, 0, 2), pair(1, 2, 2, 1)],
             &[point(), point(), point()],
-        );
+        )
+        .expect("valid scene");
         assert_eq!(scene.pairs, 2);
         assert_eq!(scene.points, 3);
         assert_eq!(scene.points_off, 2 * PAIR_WORDS);
@@ -212,7 +303,7 @@ mod tests {
 
     #[test]
     fn empty_scene_packs_to_nothing() {
-        let scene = GpuContactScene::pack(&[], &[]);
+        let scene = GpuContactScene::pack(&[], &[]).expect("empty scene is valid");
         assert_eq!(scene.words.len(), 0);
         assert_eq!(scene.points_off, 0);
         assert_eq!(scene.pairs, 0);
@@ -221,9 +312,33 @@ mod tests {
 
     #[test]
     fn pair_without_points_is_legal() {
-        let scene = GpuContactScene::pack(&[pair(0, 1, 0, 0)], &[]);
+        let scene = GpuContactScene::pack(&[pair(0, 1, 0, 0)], &[]).expect("empty point range");
         assert_eq!(scene.points_off, PAIR_WORDS);
         assert_eq!(scene.words[PAIR_POINT_COUNT], 0.0);
         assert_eq!(scene.words.len(), PAIR_WORDS);
+    }
+
+    #[test]
+    fn inexact_f32_indices_are_rejected() {
+        let invalid = pair(F32_EXACT_MAX as u32 + 1, 0, 0, 0);
+        assert_eq!(
+            GpuContactScene::pack(&[invalid], &[]),
+            Err(GpuContactSceneError::IndexNotExact {
+                field: "pair.a",
+                value: F32_EXACT_MAX + 1,
+            })
+        );
+    }
+
+    #[test]
+    fn point_ranges_are_checked_against_the_input() {
+        assert_eq!(
+            GpuContactScene::pack(&[pair(0, 1, 1, 1)], &[]),
+            Err(GpuContactSceneError::PointRangeOutOfBounds {
+                start: 1,
+                count: 1,
+                points: 0,
+            })
+        );
     }
 }

@@ -140,7 +140,7 @@ pub struct RaycastHit {
 }
 
 /// Absolute normal·axis below which X is a safe cross-product reference.
-const TANGENT_REF_AXIS_DOT: f32 = 0.9;
+pub(crate) const TANGENT_REF_AXIS_DOT: f32 = 0.9;
 /// Midpoint / half-extent scale.
 const HALF: f32 = 0.5;
 

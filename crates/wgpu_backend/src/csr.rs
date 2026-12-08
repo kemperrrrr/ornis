@@ -49,7 +49,7 @@ pub enum CsrError {
 ///
 /// Each edge appears once in each endpoint's range, except a self-edge, which
 /// appears only once. Duplicate edges remain distinct records. Empty ranges
-/// are retained, so `ranges().len() == node_count`.
+/// are retained, so the returned ranges contain `node_count` elements.
 ///
 /// # Errors
 ///
@@ -59,47 +59,61 @@ pub fn endpoint_adjacency(
     node_count: usize,
     edges: &[(u32, u32)],
 ) -> Result<CsrAdjacency, CsrError> {
-    let mut per_node = vec![Vec::new(); node_count];
-    for (index, &(a, b)) in edges.iter().enumerate() {
-        let edge = checked_index(index)?;
-        insert_edge(&mut per_node, node_count, a, edge)?;
+    let mut ranges = vec![CsrRange { start: 0, count: 0 }; node_count];
+    for &(a, b) in edges {
+        count_incident(&mut ranges, node_count, a)?;
         if a != b {
-            insert_edge(&mut per_node, node_count, b, edge)?;
+            count_incident(&mut ranges, node_count, b)?;
         }
     }
-    flatten(per_node)
+
+    let mut total = 0usize;
+    for range in &mut ranges {
+        range.start = checked_index(total)?;
+        total = total
+            .checked_add(range.count as usize)
+            .ok_or(CsrError::IndexOverflow(total))?;
+        // Reuse `count` as the write cursor while filling, then restore it.
+        range.count = range.start;
+    }
+
+    let mut indices = vec![0; total];
+    for (index, &(a, b)) in edges.iter().enumerate() {
+        let edge = checked_index(index)?;
+        write_incident(&mut ranges, &mut indices, a, edge);
+        if a != b {
+            write_incident(&mut ranges, &mut indices, b, edge);
+        }
+    }
+    for range in &mut ranges {
+        range.count = checked_index((range.count - range.start) as usize)?;
+    }
+    Ok(CsrAdjacency { indices, ranges })
 }
 
 fn checked_index(index: usize) -> Result<u32, CsrError> {
     u32::try_from(index).map_err(|_| CsrError::IndexOverflow(index))
 }
 
-fn insert_edge(
-    per_node: &mut [Vec<u32>],
+fn count_incident(
+    ranges: &mut [CsrRange],
     node_count: usize,
     endpoint: u32,
-    edge: u32,
 ) -> Result<(), CsrError> {
-    let Some(incidents) = per_node.get_mut(endpoint as usize) else {
+    let Some(range) = ranges.get_mut(endpoint as usize) else {
         return Err(CsrError::EndpointOutOfBounds {
             endpoint,
             node_count,
         });
     };
-    incidents.push(edge);
+    range.count = checked_index(range.count as usize + 1)?;
     Ok(())
 }
 
-fn flatten(per_node: Vec<Vec<u32>>) -> Result<CsrAdjacency, CsrError> {
-    let mut indices = Vec::new();
-    let mut ranges = Vec::with_capacity(per_node.len());
-    for incidents in per_node {
-        let start = checked_index(indices.len())?;
-        let count = checked_index(incidents.len())?;
-        indices.extend(incidents);
-        ranges.push(CsrRange { start, count });
-    }
-    Ok(CsrAdjacency { indices, ranges })
+fn write_incident(ranges: &mut [CsrRange], indices: &mut [u32], endpoint: u32, edge: u32) {
+    let range = &mut ranges[endpoint as usize];
+    indices[range.count as usize] = edge;
+    range.count += 1;
 }
 
 #[cfg(test)]

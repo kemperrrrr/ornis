@@ -909,6 +909,15 @@ impl AvbdEngine {
         if colors == 0 || !active.iter().any(|a| *a) {
             return true;
         }
+        // Pair/point data and dual state stay unchanged between colours. Pack
+        // and upload them once per iteration; only systems and poses refresh.
+        let (scene, ranges) = match self.gpu_contact_scene() {
+            Ok(staged) => staged,
+            Err(_) => return false,
+        };
+        if !solver.can_stage_scene(&scene) || solver.upload_scene(&scene).is_err() {
+            return false;
+        }
         let color_of = coloring.colors().to_vec();
         for color in 0..colors {
             let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
@@ -928,10 +937,6 @@ impl AvbdEngine {
                     crate::gpu::GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array())
                 })
                 .collect();
-            let (scene, ranges) = self.gpu_contact_scene();
-            if !solver.can_stage_scene(&scene) {
-                return false;
-            }
             // Stamp the CSR pair range onto the systems so the kernel reads
             // only this body's own constraints.
             let mut systems = systems;
@@ -944,7 +949,7 @@ impl AvbdEngine {
                 system.pair_start = start as f32;
                 system.pair_count = count as f32;
             }
-            match solver.sweep_body_deltas(
+            match solver.sweep_body_deltas_staged_scene(
                 &mut self.bodies,
                 crate::gpu::GpuAvbdSceneInput::new(&systems, &rows, &poses, &scene),
                 &active,
@@ -1443,37 +1448,28 @@ impl AvbdEngine {
                 let pos0 = self.pos0.get(h).copied().unwrap_or(b.position);
                 let rot0 = self.rot0.get(h).copied().unwrap_or(b.orientation);
                 let metadata = |system: crate::gpu::GpuAvbdMultiSystem| {
-                    system
-                        .with_shape(is_sphere, radius)
-                        .with_body_state(b)
-                        .with_targets(
-                            [inertial.x, inertial.y, inertial.z],
-                            inertial_rot.to_array(),
-                            [pos0.x, pos0.y, pos0.z],
-                            rot0.to_array(),
-                        )
+                    system.with_shape(is_sphere, radius).with_targets(
+                        [inertial.x, inertial.y, inertial.z],
+                        inertial_rot.to_array(),
+                        [pos0.x, pos0.y, pos0.z],
+                        rot0.to_array(),
+                    )
                 };
                 if !self.solvable(h) || self.asleep.get(h).copied().unwrap_or(false) {
                     // The explicit gate keeps full-rank joint rows from moving
                     // anchors; real mass and geometry remain visible to neighbours.
-                    let mut system = metadata(crate::gpu::GpuAvbdMultiSystem::new(
+                    let mut system = metadata(crate::gpu::GpuAvbdMultiSystem::from_body_state(
                         crate::gpu::GpuAvbdMass::from_body(b),
-                        [0.0; SPATIAL_DOF],
+                        b,
                         0,
                         0,
                     ));
                     system.disable_solve();
                     return system;
                 }
-                let iw = rows::world_inertia(b.inertia, b.orientation);
-                let eff = rows::eff_inv_mass(b);
-                let m_dt2 = if eff > 0.0 { 1.0 / eff / dt2 } else { 0.0 };
-                let rl = m_dt2 * (b.position - inertial);
-                let ra = rows::mat3_vec(iw, rows::quat_diff_vec(b.orientation, inertial_rot)) / dt2;
-                let residual = [rl.x, rl.y, rl.z, ra.x, ra.y, ra.z];
-                metadata(crate::gpu::GpuAvbdMultiSystem::new(
+                metadata(crate::gpu::GpuAvbdMultiSystem::from_body_state(
                     crate::gpu::GpuAvbdMass::from_body(b),
-                    residual,
+                    b,
                     0,
                     0,
                 ))
@@ -1492,18 +1488,25 @@ impl AvbdEngine {
     /// Returns `(scene, pair_ranges)` where `pair_ranges[h]` is
     /// `(start, count)` for body `h`.
     ///
+    /// # Errors
+    /// Returns an error when contact indices cannot cross the packed device ABI.
+    ///
     /// # Panics
     /// Panics if a contact names a body outside the engine roster; that would
     /// violate the contact-discovery invariant.
     #[cfg(feature = "gpu")]
     // qual:allow(complexity,error_handling) reason: "pair endpoints are roster indices by discovery invariant; invalid input is a programmer bug, not recoverable scene data"
-    pub fn gpu_contact_scene(&self) -> (crate::gpu::GpuContactScene, Vec<(u32, u32)>) {
+    pub fn gpu_contact_scene(
+        &self,
+    ) -> Result<(crate::gpu::GpuContactScene, Vec<(u32, u32)>), crate::gpu::GpuContactSceneError>
+    {
         use crate::gpu::{GpuContactPair, GpuContactPoint};
 
         let mut points = Vec::new();
         let mut pairs = Vec::with_capacity(self.pairs.len());
         for pair in &self.pairs {
-            let point_start = points.len() as u32;
+            let point_start = u32::try_from(points.len())
+                .map_err(|_| crate::gpu::GpuContactSceneError::WordOffsetOverflow(points.len()))?;
             for pt in &pair.points {
                 points.push(GpuContactPoint {
                     ra: pt.ra.to_array(),
@@ -1515,13 +1518,17 @@ impl AvbdEngine {
                 });
             }
             pairs.push(GpuContactPair {
-                a: pair.a as u32,
-                b: pair.b as u32,
+                a: u32::try_from(pair.a)
+                    .map_err(|_| crate::gpu::GpuContactSceneError::WordOffsetOverflow(pair.a))?,
+                b: u32::try_from(pair.b)
+                    .map_err(|_| crate::gpu::GpuContactSceneError::WordOffsetOverflow(pair.b))?,
                 n: pair.n.to_array(),
                 mu: pair.mu,
                 gap: pair.gap,
                 point_start,
-                point_count: pair.points.len() as u32,
+                point_count: u32::try_from(pair.points.len()).map_err(|_| {
+                    crate::gpu::GpuContactSceneError::WordOffsetOverflow(pair.points.len())
+                })?,
             });
         }
 
@@ -1538,7 +1545,8 @@ impl AvbdEngine {
             .map(|range| (range.start, range.count))
             .collect();
 
-        (crate::gpu::GpuContactScene::pack(&ordered, &points), ranges)
+        let scene = crate::gpu::GpuContactScene::pack(&ordered, &points)?;
+        Ok((scene, ranges))
     }
 
     /// Contact scalar rows per body for host-stamped GPU multi-row staging.
@@ -1824,19 +1832,25 @@ impl AvbdEngine {
     ///
     /// Use this instead of attaching pair ranges manually: every returned system
     /// already points at its own incident pairs in the returned scene.
+    ///
+    /// # Errors
+    /// Returns an error when contact indices cannot cross the packed device ABI.
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_multi_scene_systems(
         &self,
         dt: f32,
-    ) -> (
-        Vec<crate::gpu::GpuAvbdMultiSystem>,
-        Vec<crate::gpu::GpuAvbdRow>,
-        crate::gpu::GpuContactScene,
-    ) {
+    ) -> Result<
+        (
+            Vec<crate::gpu::GpuAvbdMultiSystem>,
+            Vec<crate::gpu::GpuAvbdRow>,
+            crate::gpu::GpuContactScene,
+        ),
+        crate::gpu::GpuContactSceneError,
+    > {
         let (mut systems, rows) = self.gpu_avbd_multi_systems(dt);
-        let (scene, ranges) = self.gpu_contact_scene();
+        let (scene, ranges) = self.gpu_contact_scene()?;
         attach_pair_ranges(&mut systems, &ranges);
-        (systems, rows, scene)
+        Ok((systems, rows, scene))
     }
 
     fn solvable(&self, h: usize) -> bool {
@@ -2450,10 +2464,8 @@ mod contact_scene_tests {
 
     fn device() -> Option<(std::sync::Arc<wgpu::Device>, std::sync::Arc<wgpu::Queue>)> {
         let mut limits = wgpu::Limits::downlevel_defaults();
-        limits.max_storage_buffers_per_shader_stage = 8;
-        let context =
-            pollster::block_on(ornis_wgpu_backend::WgpuContext::try_new_with_limits(limits))
-                .ok()?;
+        limits.max_storage_buffers_per_shader_stage = crate::gpu::MULTI_REQUIRED_STORAGE_BUFFERS;
+        let context = ornis_wgpu_backend::WgpuContext::for_tests_or_skip(limits)?;
         Some((
             std::sync::Arc::new(context.device),
             std::sync::Arc::new(context.queue),
@@ -2469,7 +2481,7 @@ mod contact_scene_tests {
             engine.step(1.0 / 60.0);
         }
 
-        let (scene, ranges) = engine.gpu_contact_scene();
+        let (scene, ranges) = engine.gpu_contact_scene().expect("valid contact scene");
         assert!(!scene.words.is_empty(), "a settled stack has contacts");
         assert!(
             scene.pairs >= 3,
@@ -2502,8 +2514,73 @@ mod contact_scene_tests {
         }
     }
 
-    /// Separated dampers must read the real inverse mass of neighbours whose
-    /// own solve is disabled while another colour is being dispatched.
+    #[test]
+    fn kernel_constants_match_cpu_contact_math() {
+        assert_eq!(super::ALPHA, ornis_gpu_avbd::ALPHA);
+        assert_eq!(super::MARGIN, ornis_gpu_avbd::MARGIN);
+        assert_eq!(super::C_EPS, ornis_gpu_avbd::C_EPS);
+        assert_eq!(super::PENALTY_MAX, ornis_gpu_avbd::PENALTY_MAX);
+        assert_eq!(
+            crate::math::TANGENT_REF_AXIS_DOT,
+            ornis_gpu_avbd::tangent_reference_dot()
+        );
+    }
+
+    #[test]
+    fn separated_damper_uses_out_of_colour_dynamic_mass() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut lower = crate::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, 0.4, 0.0),
+            glam::Vec3::splat(0.4),
+            1.0,
+        );
+        lower.velocity = glam::Vec3::new(0.0, 0.1, 0.0);
+        let mut upper = crate::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, 1.202, 0.0),
+            glam::Vec3::splat(0.4),
+            1.0,
+        );
+        upper.velocity = glam::Vec3::new(0.0, -0.1, 0.0);
+        let mut cpu = AvbdEngine::new(glam::Vec3::ZERO);
+        cpu.add_body(lower);
+        cpu.add_body(upper);
+        cpu.step(1.0 / 60.0);
+        assert!(
+            cpu.pairs.iter().any(|pair| pair.gap > 0.0),
+            "the regression scene must remain in the separated-damper branch"
+        );
+
+        let mut gpu = cpu.clone();
+        let solver =
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 256)
+                .expect("multi solver");
+        gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+        let coloring = cpu.gpu_avbd_coloring();
+        let active = cpu.gpu_active_bodies();
+        for color in 0..coloring.color_count() {
+            for h in coloring.bodies_in_color(color) {
+                if active[h] {
+                    cpu.solve_body(h);
+                }
+            }
+        }
+        assert!(gpu.gpu_colored_sweep());
+        for h in 0..cpu.body_count() {
+            let handle = crate::body::BodyHandle::from_raw(h as u32);
+            let expected = cpu.get_body(handle).unwrap().position;
+            let actual = gpu.get_body(handle).unwrap().position;
+            let error = expected.distance(actual);
+            assert!(
+                error <= 1e-4,
+                "body {h}: separated damper used the wrong neighbour mass (err {error})"
+            );
+        }
+    }
+
+    /// Device primal iterations track the real CPU sweep in the same colour
+    /// order from the first touching step, including static/out-of-colour metadata.
     #[test]
     fn device_iterations_track_colored_cpu_from_first_contact() {
         let Some((device, queue)) = device() else {
@@ -2514,7 +2591,10 @@ mod contact_scene_tests {
             cpu.step(1.0 / 60.0);
         }
         let mut gpu = cpu.clone();
-        let solver = crate::gpu::WgpuAvbdMultiSolver::new(device, queue, 64, 4096);
+        let solver = crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+            device, queue, 64, 4096, 16_384,
+        )
+        .expect("multi solver");
         gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
         for iteration in 0..10 {
             let coloring = cpu.gpu_avbd_coloring();

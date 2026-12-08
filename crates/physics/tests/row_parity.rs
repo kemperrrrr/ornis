@@ -140,7 +140,7 @@ fn tangent_basis_is_orthonormal() {
 fn system_record_stride_matches_kernel_words() {
     use ornis_physics::gpu::{GPU_AVBD_MULTI_SYSTEM_STRIDE, GpuAvbdMass, GpuAvbdMultiSystem};
 
-    let record = GpuAvbdMultiSystem::new(
+    let record = GpuAvbdMultiSystem::from_residual(
         GpuAvbdMass {
             inertia: [1.0; 3],
             inv_mass: 1.0,
@@ -198,7 +198,7 @@ fn system_record_field_offsets_match_kernel_words() {
         33
     );
     assert_eq!(
-        word(std::mem::offset_of!(GpuAvbdMultiSystem, tail_pad)),
+        word(std::mem::offset_of!(GpuAvbdMultiSystem, flags)),
         34,
         "word 34 is the independent solve gate used by colour staging"
     );

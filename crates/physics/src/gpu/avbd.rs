@@ -377,8 +377,8 @@ impl GpuAvbdSystem {
 pub struct GpuAvbdMultiSystem {
     /// Body-frame inertia diagonal + inverse mass.
     pub mass: GpuAvbdMass,
-    /// Legacy residual storage for direct tests; engine staging replaces it with
-    /// actual body velocities for separated-contact damping.
+    /// Constructor-tagged state: [`Self::from_residual`] stores a direct-test
+    /// residual, while [`Self::from_body_state`] stores velocities for damping.
     pub state: GpuBodyState,
     /// First scalar row in the flattened row buffer (`f32` lane for WGSL).
     pub row_start: f32,
@@ -412,7 +412,7 @@ pub struct GpuAvbdMultiSystem {
     /// Word 0 is `solve_enabled` (1.0/0.0); word 1 pads the record to 16 bytes.
     /// Keeping this separate from mass lets neighbouring bodies use the real
     /// reduced mass while this body sits out of the current colour dispatch.
-    pub tail_pad: [f32; 2],
+    pub flags: [f32; 2],
 }
 
 impl GpuAvbdMultiSystem {
@@ -422,8 +422,9 @@ impl GpuAvbdMultiSystem {
     /// the embedded rung-2 row is not copied automatically. Use `row_count = 0`
     /// for a bare inertial system or `1` when `system.row` is staged at
     /// `row_start`.
+    // qual:api — public rung-2 compatibility conversion for low-level solver callers.
     pub fn from_system(system: GpuAvbdSystem, row_start: u32, row_count: u32) -> Self {
-        Self::new(
+        Self::from_residual(
             system.mass,
             system.state.to_residual(),
             row_start,
@@ -431,9 +432,10 @@ impl GpuAvbdMultiSystem {
         )
     }
 
-    /// Pack one rung-3 system. `row_start`/`row_count` address scalar
-    /// [`GpuAvbdRow`]s in a separate flattened row buffer.
-    pub fn new(
+    /// Pack a direct host-reference system whose state slot holds a residual.
+    /// `row_start`/`row_count` address scalar [`GpuAvbdRow`]s in a separate
+    /// flattened row buffer. Engine staging uses [`Self::from_body_state`].
+    pub fn from_residual(
         mass: GpuAvbdMass,
         residual: [f32; SPATIAL_DOF],
         row_start: u32,
@@ -451,14 +453,27 @@ impl GpuAvbdMultiSystem {
             rot0: [0.0, 0.0, 0.0, 1.0],
             pair_start: 0.0,
             pair_count: 0.0,
-            tail_pad: [1.0, 0.0],
+            flags: [1.0, 0.0],
         }
+    }
+
+    /// Pack an engine system whose state slot holds actual body velocities for
+    /// separated-contact damping. The residual is rebuilt from `inertial` and
+    /// the live pose, not stored in this slot.
+    #[must_use]
+    pub fn from_body_state(
+        mass: GpuAvbdMass,
+        body: &RigidBody,
+        row_start: u32,
+        row_count: u32,
+    ) -> Self {
+        Self::from_residual(mass, [0.0; SPATIAL_DOF], row_start, row_count).with_body_state(body)
     }
 
     /// Exclude this body from solving without hiding its mass or geometry from
     /// neighbouring contact rows. The kernel leaves its pose and delta untouched.
     pub fn disable_solve(&mut self) {
-        self.tail_pad[0] = 0.0;
+        self.flags[0] = 0.0;
     }
 
     /// Attach the sphere data the kernel needs for world levers.
@@ -470,8 +485,8 @@ impl GpuAvbdMultiSystem {
 
     /// Attach the body's velocities for separated-contact damping.
     ///
-    /// The primal residual is rebuilt from `inertial` and the live pose, so the
-    /// legacy `state` storage can carry the actual body state instead.
+    /// The primal residual is rebuilt from `inertial` and the live pose, so
+    /// `state` carries the actual body velocities instead.
     #[must_use]
     pub fn with_body_state(mut self, body: &RigidBody) -> Self {
         self.state = GpuBodyState::from_body(body);
@@ -1164,6 +1179,8 @@ const MULTI_BINDING_DT: u32 = 5;
 const MULTI_BINDING_POSES: u32 = 6;
 /// Bind-group slot for the packed contact scene (pairs then points).
 const MULTI_BINDING_SCENE: u32 = 7;
+/// Storage buffers the multi-row shader requires in one shader stage.
+pub const MULTI_REQUIRED_STORAGE_BUFFERS: u32 = 6;
 
 /// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
 /// [`GpuAvbdMultiSystem`] records, host-stamped joint rows and a packed contact
@@ -1199,6 +1216,8 @@ pub struct WgpuAvbdMultiSolver {
     scene_buf: wgpu::Buffer,
     /// Bytes reserved in `scene_buf`.
     scene_cap: u64,
+    /// Whether the last uploaded systems reference a packed contact scene.
+    scene_pairs_staged: std::sync::atomic::AtomicBool,
     count_buf: wgpu::Buffer,
     dt_buf: wgpu::Buffer,
     readback_delta: wgpu::Buffer,
@@ -1220,28 +1239,46 @@ impl std::fmt::Debug for WgpuAvbdMultiSolver {
 }
 
 impl WgpuAvbdMultiSolver {
-    /// Create a multi-row solver attached to the given wgpu context.
+    /// Create a host-rows-only multi-row solver with no packed-scene capacity.
+    ///
+    /// Use [`Self::new_with_scene_capacity`] when contact rows are rebuilt from
+    /// a packed device scene. This constructor intentionally has no heuristic
+    /// for pair/point storage.
+    ///
+    /// # Errors
+    /// Returns [`GpuDispatchError::StorageBufferLimit`] when the device cannot
+    /// bind all six storage buffers used by the multi-row kernel.
     pub fn new(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
         max_bodies: usize,
         max_rows: usize,
-    ) -> Self {
-        let scene_words = max_rows.saturating_mul(4);
-        Self::new_with_scene_capacity(device, queue, max_bodies, max_rows, scene_words)
+    ) -> Result<Self, GpuDispatchError> {
+        Self::new_with_scene_capacity(device, queue, max_bodies, max_rows, 0)
     }
 
     /// Create a solver with an explicit packed-scene word capacity.
     ///
     /// Use this when contact rows live in a scene buffer rather than in `rows`:
     /// joint-row count alone is not a valid estimate for pair/point storage.
+    ///
+    /// # Errors
+    /// Returns [`GpuDispatchError::StorageBufferLimit`] when the device cannot
+    /// bind all six storage buffers used by the multi-row kernel.
     pub fn new_with_scene_capacity(
         device: std::sync::Arc<wgpu::Device>,
         queue: std::sync::Arc<wgpu::Queue>,
         max_bodies: usize,
         max_rows: usize,
         scene_words: usize,
-    ) -> Self {
+    ) -> Result<Self, GpuDispatchError> {
+        let actual = device.limits().max_storage_buffers_per_shader_stage;
+        if actual < MULTI_REQUIRED_STORAGE_BUFFERS {
+            return Err(GpuDispatchError::StorageBufferLimit {
+                required: MULTI_REQUIRED_STORAGE_BUFFERS,
+                actual,
+            });
+        }
         let scene_cap = scene_words.next_power_of_two().max(MIN_BUFFER_CAP) as u64 * F32_BYTES;
         let source = avbd_multi_wgsl();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1389,7 +1426,7 @@ impl WgpuAvbdMultiSolver {
                 },
             ],
         });
-        Self {
+        Ok(Self {
             device,
             queue,
             pipeline,
@@ -1401,6 +1438,7 @@ impl WgpuAvbdMultiSolver {
             pose_buf,
             scene_buf,
             scene_cap,
+            scene_pairs_staged: std::sync::atomic::AtomicBool::new(false),
             count_buf,
             dt_buf,
             readback_delta,
@@ -1409,7 +1447,7 @@ impl WgpuAvbdMultiSolver {
             max_bodies,
             max_rows,
             _staging_note: std::marker::PhantomData,
-        }
+        })
     }
 
     /// Whether dispatching touches the device. Always `true` for this solver.
@@ -1455,6 +1493,10 @@ impl WgpuAvbdMultiSolver {
             rows.len(),
             self.max_rows
         );
+        self.scene_pairs_staged.store(
+            systems.iter().any(|system| system.pair_count > 0.0),
+            std::sync::atomic::Ordering::Release,
+        );
         if !systems.is_empty() {
             self.queue
                 .write_buffer(&self.sys_buf, 0, bytemuck::cast_slice(systems));
@@ -1476,9 +1518,18 @@ impl WgpuAvbdMultiSolver {
     }
 
     /// Dispatch one sweep whose contact rows are rebuilt from `scene`.
-    pub fn solve_scene(&self, count: u32, scene: &crate::gpu::GpuContactScene, dt: f32) {
-        self.upload_scene(scene);
-        self.solve_with_points_off(count, scene.points_off as u32, dt);
+    ///
+    /// # Errors
+    /// Returns an error when the packed scene cannot be staged.
+    pub fn solve_scene(
+        &self,
+        count: u32,
+        scene: &crate::gpu::GpuContactScene,
+        dt: f32,
+    ) -> Result<(), GpuDispatchError> {
+        self.upload_scene(scene)?;
+        self.solve_with_points_off(count, scene.points_off_u32()?, dt);
+        Ok(())
     }
 
     fn solve_with_points_off(&self, count: u32, points_off: u32, dt: f32) {
@@ -1490,7 +1541,7 @@ impl WgpuAvbdMultiSolver {
             "solve count {count} exceeds max_bodies {}",
             self.max_bodies
         );
-        self.write_params(count, 0, points_off, dt);
+        self.write_params(count, points_off, dt);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1567,29 +1618,38 @@ impl WgpuAvbdMultiSolver {
         Ok(out)
     }
 
-    /// Upload the packed contact scene (pairs then points).
-    fn upload_scene(&self, scene: &crate::gpu::GpuContactScene) {
-        assert!(
-            self.can_stage_scene(scene),
-            "packed scene has {} words but the buffer holds {} bytes",
-            scene.words.len(),
-            self.scene_cap
-        );
-        if scene.words.is_empty() {
-            return;
+    /// Upload the packed contact scene (pairs then points) once for later sweeps.
+    ///
+    /// # Errors
+    /// Returns [`GpuDispatchError::SceneTooLarge`] when the scene exceeds the
+    /// allocated capacity or [`GpuDispatchError::SceneLayout`] for an invalid
+    /// point-region offset.
+    pub fn upload_scene(
+        &self,
+        scene: &crate::gpu::GpuContactScene,
+    ) -> Result<(), GpuDispatchError> {
+        if !self.can_stage_scene(scene) {
+            return Err(GpuDispatchError::SceneTooLarge {
+                words: scene.words.len(),
+                capacity_words: usize::try_from(self.scene_cap / F32_BYTES).unwrap_or(usize::MAX),
+            });
         }
-        self.queue
-            .write_buffer(&self.scene_buf, 0, bytemuck::cast_slice(&scene.words));
+        scene.points_off_u32()?;
+        if !scene.words.is_empty() {
+            self.queue
+                .write_buffer(&self.scene_buf, 0, bytemuck::cast_slice(&scene.words));
+        }
+        Ok(())
     }
 
     /// Write the two uniforms the kernel reads.
-    fn write_params(&self, count: u32, pairs_off: u32, points_off: u32, dt: f32) {
-        // Words 1 and 2 are the scene region offsets (see the kernel's
-        // `scene_pairs_off` / `scene_points_off`).
+    fn write_params(&self, count: u32, points_off: u32, dt: f32) {
+        // Pairs start at word zero; words 1 and 2 select that fixed region and
+        // the checked point-region offset.
         self.queue.write_buffer(
             &self.count_buf,
             0,
-            bytemuck::cast_slice(&[count, pairs_off, points_off, 0]),
+            bytemuck::cast_slice(&[count, 0, points_off, 0]),
         );
         self.queue
             .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
@@ -1624,14 +1684,46 @@ impl WgpuAvbdMultiSolver {
         scene: &crate::gpu::GpuContactScene,
         dt: f32,
     ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
+        self.sweep_round_trip_impl(systems, rows, poses, scene, dt, true)
+    }
+
+    /// Sweep with a scene already staged by [`Self::upload_scene`].
+    ///
+    /// The `scene` argument still supplies the coherent point-region offset;
+    /// only its buffer upload is skipped.
+    ///
+    /// # Errors
+    /// [`GpuDispatchError`] when the offset is invalid or readback cannot be mapped.
+    pub fn sweep_round_trip_staged_scene(
+        &self,
+        systems: &[GpuAvbdMultiSystem],
+        rows: &[GpuAvbdRow],
+        poses: &[GpuAvbdPose],
+        scene: &crate::gpu::GpuContactScene,
+        dt: f32,
+    ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
+        self.sweep_round_trip_impl(systems, rows, poses, scene, dt, false)
+    }
+
+    fn sweep_round_trip_impl(
+        &self,
+        systems: &[GpuAvbdMultiSystem],
+        rows: &[GpuAvbdRow],
+        poses: &[GpuAvbdPose],
+        scene: &crate::gpu::GpuContactScene,
+        dt: f32,
+        upload_scene: bool,
+    ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
         let count = systems.len();
         if count == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
         self.upload(systems, rows);
         self.upload_poses(poses);
-        self.upload_scene(scene);
-        self.write_params(count as u32, 0, scene.points_off as u32, dt);
+        if upload_scene {
+            self.upload_scene(scene)?;
+        }
+        self.write_params(count as u32, scene.points_off_u32()?, dt);
         let live = count as u64;
         let mut encoder = self
             .device
@@ -1755,28 +1847,49 @@ impl WgpuAvbdMultiSolver {
     ///
     /// Each sweep still reads the **same** staged systems and rows, so this
     /// measures the floor for a device-resident loop (assembly and the dual
-    /// update are the caller's next steps, not this method's).
-    pub fn solve_iterations(&self, count: u32, dt: f32, iters: u32) {
+    /// update are the caller's next steps, not this method's). This method is
+    /// host-rows-only: staged systems must have zero `pair_count`.
+    ///
+    /// # Errors
+    /// Returns [`GpuDispatchError::SceneRequired`] when the last upload contains
+    /// device-scene pair ranges.
+    pub fn solve_iterations(
+        &self,
+        count: u32,
+        dt: f32,
+        iters: u32,
+    ) -> Result<(), GpuDispatchError> {
+        if self
+            .scene_pairs_staged
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(GpuDispatchError::SceneRequired);
+        }
         self.solve_iterations_with_points_off(count, dt, iters, 0);
+        Ok(())
     }
 
     /// Run `iters` sweeps in one submission, rebuilding contacts from `scene`.
+    ///
+    /// # Errors
+    /// Returns an error when the packed scene cannot be staged.
     pub fn solve_iterations_scene(
         &self,
         count: u32,
         dt: f32,
         iters: u32,
         scene: &crate::gpu::GpuContactScene,
-    ) {
-        self.upload_scene(scene);
-        self.solve_iterations_with_points_off(count, dt, iters, scene.points_off as u32);
+    ) -> Result<(), GpuDispatchError> {
+        self.upload_scene(scene)?;
+        self.solve_iterations_with_points_off(count, dt, iters, scene.points_off_u32()?);
+        Ok(())
     }
 
     fn solve_iterations_with_points_off(&self, count: u32, dt: f32, iters: u32, points_off: u32) {
         if count == 0 || iters == 0 {
             return;
         }
-        self.write_params(count, 0, points_off, dt);
+        self.write_params(count, points_off, dt);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1832,14 +1945,51 @@ impl WgpuAvbdMultiSolver {
         active: &[bool],
         dt: f32,
     ) -> Result<usize, GpuDispatchError> {
+        self.sweep_body_deltas_impl(bodies, input, active, dt, true)
+    }
+
+    /// Apply one sweep using a scene already staged by [`Self::upload_scene`].
+    ///
+    /// Systems and poses are still refreshed for the current colour. This
+    /// avoids re-packing and re-uploading unchanged pair/point data per colour.
+    ///
+    /// # Errors
+    /// [`GpuDispatchError`] on invalid scene offsets or a readback failure.
+    pub fn sweep_body_deltas_staged_scene(
+        &self,
+        bodies: &mut [RigidBody],
+        input: GpuAvbdSceneInput<'_>,
+        active: &[bool],
+        dt: f32,
+    ) -> Result<usize, GpuDispatchError> {
+        self.sweep_body_deltas_impl(bodies, input, active, dt, false)
+    }
+
+    fn sweep_body_deltas_impl(
+        &self,
+        bodies: &mut [RigidBody],
+        input: GpuAvbdSceneInput<'_>,
+        active: &[bool],
+        dt: f32,
+        upload_scene: bool,
+    ) -> Result<usize, GpuDispatchError> {
         if input.systems.is_empty() {
             return Ok(0);
         }
         // One submission for upload + dispatch + readback (see
         // `sweep_round_trip`): the colour loop pays this per colour, so a
         // second submission here doubles the fixed latency per sweep.
-        let (_deltas, oks) =
-            self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?;
+        let (_deltas, oks) = if upload_scene {
+            self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?
+        } else {
+            self.sweep_round_trip_staged_scene(
+                input.systems,
+                input.rows,
+                input.poses,
+                input.scene,
+                dt,
+            )?
+        };
         // The kernel already integrated the pose; adopt it instead of
         // re-applying the delta on the host. That is what lets a device loop
         // run several sweeps without returning in between.

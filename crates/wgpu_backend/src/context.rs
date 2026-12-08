@@ -96,4 +96,27 @@ impl WgpuContext {
             queue,
         })
     }
+
+    /// Initialize a test device, or report why the test is skipped.
+    ///
+    /// This is shared test infrastructure, not a production fallback policy.
+    /// Without `ORNIS_REQUIRE_GPU`, initialization failure prints the cause and
+    /// returns `None`. With the variable set, the same failure panics so CI
+    /// cannot report a GPU test as passing without executing it.
+    #[doc(hidden)]
+    #[must_use]
+    // qual:allow(complexity,error_handling) reason: "test-only policy: ORNIS_REQUIRE_GPU must fail with the original initialization error instead of silently skipping a required GPU test"
+    // qual:allow(iosp) reason: "the test harness boundary intentionally returns Some/None locally and panics only when CI requires a real adapter"
+    pub fn for_tests_or_skip(required_limits: wgpu::Limits) -> Option<Self> {
+        match pollster::block_on(Self::try_new_with_limits(required_limits)) {
+            Ok(context) => Some(context),
+            Err(error) if std::env::var_os("ORNIS_REQUIRE_GPU").is_some() => {
+                panic!("ORNIS_REQUIRE_GPU is set, but GPU initialization failed: {error}")
+            }
+            Err(error) => {
+                eprintln!("skipped GPU test: {error}");
+                None
+            }
+        }
+    }
 }
