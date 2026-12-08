@@ -1,0 +1,40 @@
+# TEMPORARY (#233): refreshes Cargo.lock without a local toolchain (basisu
+# 0.1.1, syn for the `outdated` hard gate) and reports where syn 2 still comes
+# from, then commits the lock back. Removed in the next commit.
+name: Dependency refresh (temporary)
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths: [".github/workflows/depsgen-tmp.yml"]
+permissions:
+  contents: write
+jobs:
+  deps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-outdated@0.19.0
+      - name: Report (before)
+        run: |
+          report() { printf '::notice title=%s::%s\n' "$1" "$(echo "$2" | head -c 6000 | sed -z 's/%/%25/g; s/\n/%0A/g')"; }
+          report "outdated before" "$(cargo outdated --workspace 2>&1)"
+          report "syn2 tree before" "$(cargo tree -i syn@2 -e normal,build --target all -p ornis-shell 2>&1 | head -60)"
+      - name: Update compatible versions
+        run: cargo update 2>&1 | tee /tmp/update.log
+      - name: Report (after)
+        run: |
+          report() { printf '::notice title=%s::%s\n' "$1" "$(echo "$2" | head -c 6000 | sed -z 's/%/%25/g; s/\n/%0A/g')"; }
+          report "cargo update" "$(cat /tmp/update.log)"
+          report "outdated after" "$(cargo outdated --workspace 2>&1)"
+          report "syn2 tree after" "$(cargo tree -i syn@2 -e normal,build --target all -p ornis-shell 2>&1 | head -60)"
+      - name: Commit Cargo.lock
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock
+          git diff --cached --stat
+          git commit -m "chore(lock): refresh compatible versions for the outdated gate (basisu 0.1.1)" || exit 0
+          git push
