@@ -148,10 +148,6 @@ jobs:
     name: frame-ab (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    # TEMPORARY (#233 numbers): post the summary to PR #357.
-    permissions:
-      contents: read
-      pull-requests: write
     strategy:
       fail-fast: false
       matrix:
@@ -208,20 +204,3 @@ jobs:
             grep -E '^- (write cost|frame ab)' target/frame-ab.md
           } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
-
-      # TEMPORARY (#233 numbers): the job log is not reachable from the
-      # agent sandbox; remove with the permissions above.
-      - name: Post the frame A/B summary to PR 357 (temporary)
-        if: always()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          {
-            echo "<!--frame-ab-log-->"
-            echo "### frame A/B ${{ matrix.os }} @ ${GITHUB_SHA::7}"
-            echo '```'
-            grep -E 'frame ab|write cost' target/frame-ab.log | sed -E 's/^.*(frame ab|write cost)/\1/'
-            echo '```'
-          } > target/frame-ab-comment.md
-          gh pr comment 357 --repo "$GITHUB_REPOSITORY" --body-file target/frame-ab-comment.md
