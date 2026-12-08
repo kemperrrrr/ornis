@@ -43,7 +43,7 @@ use crate::detail_cull::{DetailCulling, DetailView};
 pub(crate) use lists::ListedBatch;
 use shadow::{ShadowCull, ShadowVps, ordered_vps};
 pub(crate) use shadow::{ShadowDraw, ShadowView, ShadowViewSet};
-pub use stats::{CullDisengaged, FrameCullStats};
+pub use stats::{CullDisengaged, FrameCullStats, ViewCullCounts};
 
 /// CPU culling mode of the shared instance batch (#337); see
 /// [`Renderer3D::set_frame_culling`](super::Renderer3D::set_frame_culling).
@@ -493,9 +493,7 @@ impl FrameCull {
         }
         let detail = camera.then(|| DetailView::of(self.detail, view_proj));
         self.stats.detail_culled += drop_details(detail.flatten(), &self.spheres, out);
-        self.stats.views += 1;
-        self.stats.listed += out.len();
-        self.stats.culled += limit - out.len();
+        self.stats.count_view(camera, out.len(), limit - out.len());
     }
 }
 

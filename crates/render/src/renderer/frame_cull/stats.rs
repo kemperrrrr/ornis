@@ -24,6 +24,17 @@ pub enum CullDisengaged {
     NoVertexStorage,
 }
 
+/// Visible and dropped shared-batch slots of one kind of view (#241).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewCullCounts {
+    /// Views of this kind culled since the upload.
+    pub views: usize,
+    /// Slots listed across those views.
+    pub listed: usize,
+    /// Slots dropped across those views.
+    pub culled: usize,
+}
+
 /// Per-upload report of the frame culler (see
 /// [`Renderer3D::frame_cull_stats`](crate::Renderer3D::frame_cull_stats)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,6 +51,13 @@ pub struct FrameCullStats {
     pub listed: usize,
     /// Slots dropped across those views.
     pub culled: usize,
+    /// The camera views among [`Self::views`] (the g-buffer list, which the
+    /// forward pass reuses): their `culled` holds the frustum drops plus
+    /// [`Self::detail_culled`] (#241).
+    pub camera: ViewCullCounts,
+    /// The shadow views among [`Self::views`] (2D layers, CSM cascades,
+    /// cube faces, atlas tiles), culled by the frustum test alone (#241).
+    pub shadow: ViewCullCounts,
     /// Slots of the camera list the distance and screen-size test dropped
     /// after the frustum scan (#233), included in [`Self::culled`].
     pub detail_culled: usize,
@@ -57,4 +75,42 @@ pub struct FrameCullStats {
     /// mirror, so the views fell back to the linear scan until the next
     /// [`Renderer3D::set_frame_culling`](crate::Renderer3D::set_frame_culling).
     pub bvh_quarantined: bool,
+}
+
+/// Adds one view with its `listed` and `culled` slots to the counters
+/// `(views, kept, dropped)`.
+fn tally(
+    (views, kept, dropped): (&mut usize, &mut usize, &mut usize),
+    listed: usize,
+    culled: usize,
+) {
+    *views += 1;
+    *kept += listed;
+    *dropped += culled;
+}
+
+impl FrameCullStats {
+    /// Counts one listed view, a `camera` view or a shadow view, with its
+    /// `listed` and `culled` slots: in the totals and in its kind (#241).
+    pub(crate) fn count_view(&mut self, camera: bool, listed: usize, culled: usize) {
+        let kind = self.kind_mut(camera);
+        tally(
+            (&mut kind.views, &mut kind.listed, &mut kind.culled),
+            listed,
+            culled,
+        );
+        tally(
+            (&mut self.views, &mut self.listed, &mut self.culled),
+            listed,
+            culled,
+        );
+    }
+
+    /// The counters of the `camera` views or of the shadow views.
+    fn kind_mut(&mut self, camera: bool) -> &mut ViewCullCounts {
+        match camera {
+            true => &mut self.camera,
+            false => &mut self.shadow,
+        }
+    }
 }

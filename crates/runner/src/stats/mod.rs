@@ -1,11 +1,13 @@
 //! Opt-in debug statistics (`--stats` / `ORNIS_STATS=1`): a second OS
 //! window beside the render window showing FPS, frame time (average,
-//! recent worst, history graph) and per-stage / per-system time drained
-//! from the schedule timers (`ornis_core::Engine::take_stage_timings`).
+//! recent worst, history graph), the visible and culled instances per
+//! kind of culling (#241, see [`cull`]) and per-stage / per-system time
+//! drained from the schedule timers (`ornis_core::Engine::take_stage_timings`).
 //!
 //! Without the flag nothing here is constructed: no window, no clock
 //! samples in the schedules, the frame loop is unchanged.
 
+mod cull;
 mod font;
 mod panel;
 mod window;
@@ -15,6 +17,7 @@ use std::time::{Duration, Instant};
 use ornis_core::{ScheduleTimings, Stage};
 use ornis_schedule::FrameHistory;
 
+pub(crate) use cull::CullSnapshot;
 pub(crate) use window::StatsWindow;
 
 /// Environment switch equivalent to `--stats`.
@@ -71,6 +74,8 @@ pub(crate) struct StatsCollector {
     pub work: FrameHistory,
     /// Stage rows first, then the heaviest systems.
     pub rows: Vec<TimingRow>,
+    /// Culling state after the latest frame (`None` without a renderer).
+    pub cull: Option<CullSnapshot>,
     pending: Vec<Accum>,
     pending_frames: u32,
     last_refresh: Option<Instant>,
@@ -82,6 +87,7 @@ impl Default for StatsCollector {
             frames: FrameHistory::new(HISTORY_FRAMES),
             work: FrameHistory::new(HISTORY_FRAMES),
             rows: Vec::new(),
+            cull: None,
             pending: Vec::new(),
             pending_frames: 0,
             last_refresh: None,

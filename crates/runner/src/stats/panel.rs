@@ -1,12 +1,14 @@
 //! CPU-rasterized stats panel: an RGBA8 [`Canvas`] with rectangle and
-//! bitmap-text primitives, and [`draw_panel`] laying out the readouts and
-//! the frame-time history graph from a [`StatsCollector`]. Kept free of
+//! bitmap-text primitives, and [`draw_panel`] laying out the readouts, the
+//! frame-time history graph and the culling counters from a
+//! [`StatsCollector`]. Kept free of
 //! GPU types so the layout is unit-testable; the window only uploads the
 //! finished pixels.
 
 use std::time::Duration;
 
 use super::StatsCollector;
+use super::cull::cull_lines;
 use super::font::{self, ADVANCE, HEIGHT, WIDTH};
 
 /// RGBA8 color.
@@ -144,6 +146,7 @@ pub fn draw_panel(canvas: &mut Canvas, stats: &StatsCollector) {
     y += MARGIN;
     draw_graph(canvas, stats, y, width.saturating_sub(2 * MARGIN));
     y += GRAPH_HEIGHT + MARGIN + 2;
+    y = draw_cull(canvas, stats, y);
     canvas.text(MARGIN, y, "PHASE / SYSTEM        AVG MS  MAX MS", DIM);
     y += LINE;
     for row in &stats.rows {
@@ -157,6 +160,19 @@ pub fn draw_panel(canvas: &mut Canvas, stats: &StatsCollector) {
         canvas.text(MARGIN + indent * ADVANCE, y, &line, TEXT);
         y += LINE;
     }
+}
+
+/// The culling counters (#241) from logical row `top`, title dimmed;
+/// returns the row below them (`top` without a snapshot).
+fn draw_cull(canvas: &mut Canvas, stats: &StatsCollector, top: u32) -> u32 {
+    let lines = stats.cull.as_ref().map(cull_lines).unwrap_or_default();
+    let colors = std::iter::once(DIM).chain(std::iter::repeat(TEXT));
+    let mut y = top;
+    for (line, color) in lines.iter().zip(colors) {
+        canvas.text(MARGIN, y, line, color);
+        y += LINE;
+    }
+    y + MARGIN * u32::from(!lines.is_empty())
 }
 
 /// Frame-time history as one bar per frame (newest on the right) with
@@ -222,6 +238,19 @@ mod tests {
         assert_eq!(budget_color(Duration::from_millis(20)), WARN);
         assert_eq!(budget_color(Duration::from_millis(40)), BAD);
         assert_eq!(format_ms(Duration::from_micros(16_667)), "16.67");
+    }
+
+    #[test]
+    fn cull_counters_take_rows_only_with_a_snapshot() {
+        let mut stats = StatsCollector::default();
+        let mut c = Canvas::new(300, 400, 1);
+        assert_eq!(draw_cull(&mut c, &stats, 10), 10);
+        stats.cull = Some(super::super::CullSnapshot {
+            mode: ornis_render::FrameCulling::Off,
+            detail_off: true,
+            stats: ornis_render::FrameCullStats::default(),
+        });
+        assert_eq!(draw_cull(&mut c, &stats, 10), 10 + LINE + MARGIN);
     }
 
     #[test]

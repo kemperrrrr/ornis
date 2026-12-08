@@ -75,7 +75,7 @@ pub use forward::{
     BlendMode, ForwardPass, TexturedForwardPass, TransparencyError, TransparencyOptions,
     forward_blend_state, sort_by_depth,
 };
-pub use frame_cull::{CullDisengaged, FrameCullStats, FrameCulling};
+pub use frame_cull::{CullDisengaged, FrameCullStats, FrameCulling, ViewCullCounts};
 pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, TexturedGbufferPass};
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};

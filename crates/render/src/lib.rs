@@ -328,8 +328,9 @@ pub use renderer::{
     CullDisengaged, CustomGbufferDraw, EdgeInputs, FogInputs, ForwardPass, FrameCullStats,
     FrameCulling, GBufferTextures, GbufferTargets, InstanceData, LightingPass, MSAA_SAMPLE_COUNT,
     MaterialIdx, PerObjectGpu, Renderer3D, SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh,
-    TaaInputs, TransparencyError, TransparencyOptions, custom_draw_items, forward_blend_state,
-    negotiate_sample_count, normalize_sample_count, sort_by_depth, upload_vertex_rows,
+    TaaInputs, TransparencyError, TransparencyOptions, ViewCullCounts, custom_draw_items,
+    forward_blend_state, negotiate_sample_count, normalize_sample_count, sort_by_depth,
+    upload_vertex_rows,
 };
 pub use schedule_bridge::{ProjectionError, try_project_schedule};
 pub use skinning::{

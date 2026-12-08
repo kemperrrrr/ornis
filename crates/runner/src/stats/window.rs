@@ -11,13 +11,13 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use super::StatsCollector;
 use super::panel::{Canvas, PIXEL_STRIDE, draw_panel};
+use super::{CullSnapshot, StatsCollector};
 
 /// Vertices of the fullscreen blit triangle.
 const FULLSCREEN_TRIANGLE: std::ops::Range<u32> = 0..3;
 /// Logical stats window size.
-const SIZE: (u32, u32) = (420, 380);
+const SIZE: (u32, u32) = (420, 460);
 
 /// The blit module, translated from `ornis-gpu-blit` through LLVM IR.
 ///
@@ -144,14 +144,16 @@ impl StatsWindow {
         self.target = None;
     }
 
-    /// Records one frame and redraws the panel when a refresh is due.
+    /// Records one frame with the renderer's culling state after it and
+    /// redraws the panel when a refresh is due.
     pub fn on_frame(
         &mut self,
-        interval: Duration,
-        work: Duration,
+        (interval, work): (Duration, Duration),
         stages: &[(Stage, ScheduleTimings)],
+        cull: Option<CullSnapshot>,
     ) {
         self.collector.record(interval, work, stages);
+        self.collector.cull = cull;
         self.redraw_if_due(Instant::now());
     }
 

@@ -291,6 +291,35 @@ fn listing_counts_views_listed_and_culled_slots() {
     assert_eq!(stats.views, 2);
     assert_eq!(stats.listed, first.len());
     assert_eq!(stats.culled, 2 * 40 - first.len());
+    let shadow = ViewCullCounts {
+        views: 2,
+        listed: first.len(),
+        culled: 2 * 40 - first.len(),
+    };
+    assert_eq!(
+        (stats.camera, stats.shadow),
+        (ViewCullCounts::default(), shadow)
+    );
+}
+
+#[test]
+fn listing_splits_camera_and_shadow_counts() {
+    let records = grid(4);
+    let mut cull = culler(FrameCulling::Linear, &records);
+    let view = views()[0];
+    let shadow = listed(&mut cull, &view, 40);
+    let mut camera = Vec::new();
+    cull.list_view((&view, true), 40, &mut camera);
+    let stats = cull.stats();
+    assert_eq!(camera, shadow, "no detail thresholds: the same list");
+    let counts = ViewCullCounts {
+        views: 1,
+        listed: camera.len(),
+        culled: 40 - camera.len(),
+    };
+    assert_eq!((stats.camera, stats.shadow), (counts, counts));
+    assert_eq!(stats.views, 2);
+    assert_eq!(stats.listed, 2 * camera.len());
 }
 
 #[test]

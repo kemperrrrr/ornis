@@ -664,7 +664,8 @@ impl GameApp {
         ctx.runtime.frame_secs(clamp_frame_dt(elapsed));
         let work = work.elapsed();
         let stages = ctx.runtime.engine_mut().take_stage_timings();
-        stats.on_frame(elapsed, work, &stages);
+        let cull = stats::CullSnapshot::of_engine(ctx.runtime.engine());
+        stats.on_frame((elapsed, work), &stages, cull);
     }
 }
 
