@@ -8,6 +8,7 @@ on:
     paths: [".github/workflows/shadergen-tmp.yml", "crates/gpu-hiz/**"]
 permissions:
   contents: write
+  pull-requests: write
 jobs:
   wgsl:
     runs-on: ubuntu-latest
@@ -16,12 +17,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
-      - name: Generate the pyramid WGSL
-        run: cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main_pyramid --artifact crates/render/src/renderer/occlusion/pyramid_generated.wgsl
-      - name: Generate the occlusion test WGSL
-        run: cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main --artifact crates/render/src/renderer/occlusion/test_generated.wgsl
-      - name: Clippy the kernel crate
-        run: cargo clippy -p ornis-gpu-hiz --all-targets -- -D warnings
+      - name: Generate the WGSL and clippy the kernel crate
+        shell: bash
+        run: |
+          status=0
+          run() { echo "### $*" >> "$RUNNER_TEMP/log.txt"; "$@" 2>&1 | tee -a "$RUNNER_TEMP/log.txt"; [ "${PIPESTATUS[0]}" = 0 ] || status=1; }
+          run cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main_pyramid --artifact crates/render/src/renderer/occlusion/pyramid_generated.wgsl
+          run cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main --artifact crates/render/src/renderer/occlusion/test_generated.wgsl
+          run cargo clippy -p ornis-gpu-hiz --all-targets -- -D warnings
+          exit $status
+      - name: Post the failure log to the PR
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo '<!--shadergen-log-->'
+            echo '```'
+            grep -v -E '^\s*(Compiling|Downloaded|Downloading|Checking|Updating|Locking|Adding) ' "$RUNNER_TEMP/log.txt" | tail -c 60000
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          gh pr comment 357 --body-file "$RUNNER_TEMP/body.md"
       - name: Commit the artifacts
         run: |
           git config user.name "github-actions[bot]"
