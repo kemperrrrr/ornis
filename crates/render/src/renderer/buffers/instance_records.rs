@@ -8,7 +8,9 @@
 //! refills the cached records in place, the write reads them from there,
 //! and the frame-cull mirror syncs from the same slice, all under one
 //! cache lock ([`Renderer3D::upload_records`]). No frame copies the record
-//! list. The test-util staging hooks reach the two halves apart so the
+//! list: the indirect batch shares the records behind their `Arc` (#345),
+//! and a build copies them only while a staged batch still holds them.
+//! The test-util staging hooks reach the two halves apart so the
 //! culling profile bench can time the conversion and `upload_per_objects`
 //! on their own.
 //!
@@ -19,9 +21,11 @@
 //! different entity list, an exhaustive change set (late enable, log
 //! overflow), or no change feed at all.
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ornis_core::ComponentChanges;
 
+use super::super::culling::SharedRecords;
 use super::super::{Renderer3D, read_lock, write_lock};
 use super::Entity;
 use super::InstanceData;
@@ -83,8 +87,10 @@ pub(crate) struct RecordCache {
     /// Entity identities the cached records were built from, in record
     /// order. A mismatch with the frame's list forces a full rebuild.
     entities: Vec<Entity>,
-    /// Cached records, one per entry of [`Self::entities`].
-    records: Vec<PerObjectGpu>,
+    /// Cached records, one per entry of [`Self::entities`], shared with the
+    /// staged indirect batch (#345): a build writes in place while no batch
+    /// holds them, and copies on write otherwise.
+    records: Arc<Vec<PerObjectGpu>>,
     /// Entity → record index; only the change feed and the settling
     /// refresh resolve through it, so a frame without changes touches no
     /// entry.
@@ -145,11 +151,12 @@ impl Renderer3D {
         dirty
     }
 
-    /// The first `count` records of the last build (the indirect batch
-    /// stages the shared sphere prefix from them).
-    pub(crate) fn staged_record_prefix(&self, count: usize) -> Vec<PerObjectGpu> {
+    /// The first `count` records of the last build, shared rather than
+    /// copied (the indirect batch stages the sphere prefix from them; a
+    /// static frame copies nothing, #345).
+    pub(crate) fn staged_record_prefix(&self, count: usize) -> SharedRecords {
         let cache = read_lock(&self.record_cache);
-        cache.records[..count.min(cache.records.len())].to_vec()
+        SharedRecords::new(Arc::clone(&cache.records), count)
     }
 
     /// The single record build every entry point shares: buffer growth,
@@ -205,7 +212,9 @@ impl Renderer3D {
         let previous_by_entity = read_lock(&self.previous_instance_models);
         let mut next_by_entity = HashMap::with_capacity(count);
         let mut without_history: Vec<u32> = Vec::new();
-        let mut records = std::mem::take(&mut cache.records);
+        // A staged batch still sharing the records keeps them; the rebuild
+        // starts from an empty buffer instead of copying them.
+        let mut records = Arc::try_unwrap(std::mem::take(&mut cache.records)).unwrap_or_default();
         records.clear();
         records.reserve(staging_capacity_for_instances(count));
         for (index, inst) in instances.iter().take(count).enumerate() {
@@ -250,7 +259,7 @@ impl Renderer3D {
             );
         }
         cache.pending = without_history;
-        cache.records = records;
+        cache.records = Arc::new(records);
         cache.motion_valid.clear();
         cache
             .motion_valid
@@ -295,6 +304,7 @@ impl Renderer3D {
         }
         let previous_by_entity = read_lock(&self.previous_instance_models);
         let mut next_by_entity = HashMap::with_capacity(dirty.len());
+        let records = Arc::make_mut(&mut cache.records);
         for &index in &dirty {
             let inst = &instances[index as usize];
             let entity = entities[index as usize];
@@ -309,7 +319,7 @@ impl Renderer3D {
                 true,
             );
             next_by_entity.insert(entity, inst.model_matrix);
-            cache.records[index as usize] = record_for(inst, previous, validity);
+            records[index as usize] = record_for(inst, previous, validity);
         }
         drop(previous_by_entity);
         {

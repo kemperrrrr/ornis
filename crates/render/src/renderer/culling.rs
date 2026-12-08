@@ -6,8 +6,37 @@ use super::PerObjectGpu;
 use super::Renderer3D;
 use super::read_lock;
 use super::write_lock;
-use crate::gpu_culling::ranges_from_sorted_indices;
+use crate::gpu_culling::{merge_dirty_ranges, ranges_from_sorted_indices};
 use glam::Mat4;
+use std::sync::Arc;
+
+/// The shared sphere prefix of one record build (#345): the record cache's
+/// records behind their `Arc` and the prefix length. Staging clones the
+/// `Arc`, not the records; the next build writes in place once
+/// [`Renderer3D::prepare_indirect_batch`] dropped the batch, and copies on
+/// write only when a batch is still alive (a skipped present, a
+/// `render_custom_entry` between submit and present).
+#[derive(Clone)]
+pub(crate) struct SharedRecords {
+    records: Arc<Vec<PerObjectGpu>>,
+    count: usize,
+}
+
+impl SharedRecords {
+    /// The first `count` of `records` (clipped to their length).
+    pub(crate) fn new(records: Arc<Vec<PerObjectGpu>>, count: usize) -> Self {
+        let count = count.min(records.len());
+        Self { records, count }
+    }
+}
+
+impl std::ops::Deref for SharedRecords {
+    type Target = [PerObjectGpu];
+
+    fn deref(&self) -> &[PerObjectGpu] {
+        &self.records[..self.count]
+    }
+}
 
 impl Renderer3D {
     /// Opt-in switch for indirect submission of the shared mesh batch:
@@ -93,6 +122,9 @@ impl Renderer3D {
         {
             self.indirect_ready
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+            // A batch staged before the opt-out would pin the shared
+            // records and make every later record patch copy them.
+            write_lock(&self.staged_batch).take();
             return;
         }
         let staged = write_lock(&self.staged_batch).take();
@@ -131,21 +163,32 @@ impl Renderer3D {
                 count: records.len() as u32,
             }]
         };
+        let count = records.len();
+        let records = SharedRecords::new(Arc::new(records), count);
         *write_lock(&self.staged_batch) = Some((view_proj, records, dirty));
     }
 
     /// Stages the shared batch with the change feed's dirty record indices:
     /// the culler patches exactly those runs instead of diffing the frame.
     /// `dirty` must be ascending and within `records` (the record build
-    /// yields it that way).
+    /// yields it that way). A batch no frame consumed (the present skipped)
+    /// folds its runs into this one: its records were never uploaded, and
+    /// the culler would otherwise keep their stale copies.
     pub(crate) fn stage_batch_inputs_changed(
         &self,
         view_proj: Mat4,
-        records: Vec<PerObjectGpu>,
+        records: SharedRecords,
         dirty: &[u32],
     ) {
-        *write_lock(&self.staged_batch) =
-            Some((view_proj, records, ranges_from_sorted_indices(dirty)));
+        let fresh = ranges_from_sorted_indices(dirty);
+        let mut staged = write_lock(&self.staged_batch);
+        let unconsumed = staged.take().map(|(_, _, ranges)| ranges);
+        let ranges = merge_dirty_ranges(
+            &unconsumed.unwrap_or_default(),
+            &fresh,
+            records.len() as u32,
+        );
+        *staged = Some((view_proj, records, ranges));
     }
 
     /// Whether the last [`prepare_indirect_batch`](Self::prepare_indirect_batch)

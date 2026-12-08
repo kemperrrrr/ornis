@@ -73,7 +73,7 @@ impl Renderer3D {
 
     /// Test-only profiling hook: the indirect half of a production frame
     /// (#233) — with [`set_indirect_draw`](Self::set_indirect_draw) on,
-    /// what `RenderSubmit` stages (the record prefix copy and the dirty
+    /// what `RenderSubmit` stages (the shared record prefix and the dirty
     /// runs of the upload, every record being part of the shared batch
     /// here) and what `RenderPresent` dispatches (the culler compaction
     /// under `view_proj` for a mesh of `index_count` indices); with it

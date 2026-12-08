@@ -340,11 +340,12 @@ struct CoreBuffers {
 }
 
 /// One frame's staged indirect-batch inputs: the projection, the
-/// pre-converted records in instance order, and the dirty record runs
+/// pre-converted records in instance order (shared with the record cache,
+/// never copied — #345), and the dirty record runs
 /// [`prepare_indirect_batch`](Renderer3D::prepare_indirect_batch) uploads.
 pub(crate) type StagedBatch = (
     glam::Mat4,
-    Vec<PerObjectGpu>,
+    culling::SharedRecords,
     Vec<crate::gpu_culling::DirtyRange>,
 );
 

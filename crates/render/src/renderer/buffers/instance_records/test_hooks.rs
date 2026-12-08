@@ -81,7 +81,7 @@ impl Renderer3D {
         let mut cache = write_lock(&self.record_cache);
         let dirty = self.stage_records(&mut cache, device, frame, None);
         cache.test_writes.owe(&dirty);
-        cache.records.clone()
+        cache.records.to_vec()
     }
 
     /// Test-util hook: [`Self::stage_instance_records`] driven by an ECS
@@ -97,7 +97,7 @@ impl Renderer3D {
         let dirty = self.stage_records(&mut cache, device, frame, Some(changed));
         cache.test_writes.owe(&dirty);
         StagedRecords {
-            records: cache.records.clone(),
+            records: cache.records.to_vec(),
             dirty,
         }
     }
