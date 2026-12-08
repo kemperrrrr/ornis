@@ -353,31 +353,6 @@ pub(crate) fn ranges_from_sorted_indices(indices: &[u32]) -> Vec<DirtyRange> {
     ranges
 }
 
-/// The union of two run lists, clipped to the first `count` records:
-/// ascending, non-overlapping, adjacent runs joined. The indirect staging
-/// folds a batch that no frame consumed (the present skipped: no surface
-/// texture) into the next one, so its runs still reach the culler.
-pub(crate) fn merge_dirty_ranges(
-    first: &[DirtyRange],
-    second: &[DirtyRange],
-    count: u32,
-) -> Vec<DirtyRange> {
-    let mut runs: Vec<DirtyRange> = first
-        .iter()
-        .chain(second)
-        .filter_map(|range| {
-            let end = range.start.saturating_add(range.count).min(count);
-            let clipped = DirtyRange {
-                start: range.start,
-                count: end.saturating_sub(range.start),
-            };
-            (clipped.count > 0).then_some(clipped)
-        })
-        .collect();
-    runs.sort_unstable_by_key(|range| range.start);
-    merge_ranges_within(&runs, 0)
-}
-
 /// Rebuilds `next` from `instances` and returns the dirty runs against
 /// `prev` (empty when the frames are identical — a static scene uploads
 /// nothing). Indices past `prev` count as dirty (growth uploads the
@@ -1302,24 +1277,6 @@ mod tests {
         assert_eq!(merge_close_ranges(&[]), Vec::<DirtyRange>::new());
         let one = [DirtyRange { start: 7, count: 3 }];
         assert_eq!(merge_close_ranges(&one), one, "a single run passes through");
-    }
-
-    #[test]
-    fn merge_dirty_ranges_joins_both_lists_within_the_records() {
-        use super::{DirtyRange, merge_dirty_ranges};
-        let run = |start, count| DirtyRange { start, count };
-        assert_eq!(merge_dirty_ranges(&[], &[], 10), Vec::<DirtyRange>::new());
-        assert_eq!(merge_dirty_ranges(&[], &[run(2, 3)], 10), vec![run(2, 3)]);
-        assert_eq!(
-            merge_dirty_ranges(&[run(0, 2), run(8, 4)], &[run(1, 3), run(6, 2)], 10),
-            vec![run(0, 4), run(6, 4)],
-            "overlapping and adjacent runs join; the tail clips to the records"
-        );
-        assert_eq!(
-            merge_dirty_ranges(&[run(12, 3), run(u32::MAX, 5)], &[run(4, 0)], 10),
-            Vec::<DirtyRange>::new(),
-            "runs past the records and empty runs vanish, without overflow"
-        );
     }
 
     /// [`ranges_from_sorted_indices`] groups consecutive indices into
