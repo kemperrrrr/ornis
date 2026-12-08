@@ -376,17 +376,18 @@ fn refresh_uploaded_images(
         return Ok(());
     }
     state.cache.textures_mut().begin_use();
-    // The first pass marks live keys and uploads anything new. Eviction then
-    // renumbers handles, so the table is resolved again from those keys.
-    state
-        .cache
-        .upload_table(device, queue, images)
-        .map_err(|error| format!("material image upload: {error}"))?;
-    state.cache.textures_mut().evict_unused();
+    // Eviction renumbers handles only when an image dropped out. The table
+    // is resolved again from the keys that survived, which are cache hits.
     let mut table = state
         .cache
         .upload_table(device, queue, images)
         .map_err(|error| format!("material image upload: {error}"))?;
+    if state.cache.textures_mut().evict_unused() {
+        table = state
+            .cache
+            .upload_table(device, queue, images)
+            .map_err(|error| format!("material image upload: {error}"))?;
+    }
     for (entry, images) in table.iter_mut().zip(images) {
         if !images.as_ref().is_some_and(images_have_textures) {
             *entry = None;
@@ -1148,6 +1149,7 @@ impl System for RenderPresent {
                     // otherwise); the gbuffer node submits the armed batch
                     // indirectly, shadows stay direct, and a
                     // `CapacityExceeded` compact falls back to direct.
+                    (*renderer).clear_textured_draw_error();
                     (*renderer).prepare_indirect_batch(
                         &device.0,
                         &queue.0,

@@ -33,6 +33,11 @@ pub(super) struct StoredSoup<'a> {
     pub morph_targets: &'a [MorphTarget],
     /// Why the source mesh was drawn, when the textured view was not used.
     pub fallback: Option<TexturedFallbackReason>,
+    /// Whether material maps were bound when this soup was converted.
+    ///
+    /// The split view is selected only while maps are present, so a later
+    /// add or remove must miss the cache.
+    pub had_images: bool,
 }
 
 /// Converted geometry of one static custom mesh.
@@ -43,13 +48,15 @@ struct CachedTexturedSoup {
     morph_targets: Vec<MorphTarget>,
     fallback: Option<TexturedFallbackReason>,
     morph_stamp: u64,
+    had_images: bool,
 }
 
 /// Geometry reused across textured frames, keyed by entity.
 ///
 /// The first frame after change tracking starts rebuilds every entry. Later
-/// frames rebuild an entity only when its mesh, imported attributes or morph
-/// deltas change. Pose and material edits do not drop the converted soup.
+/// frames rebuild an entity only when its mesh, imported attributes, morph
+/// deltas, or the presence of material maps change. Pose edits do not drop
+/// the converted soup.
 #[derive(Debug, Default)]
 pub struct TexturedGeometryCache {
     entries: HashMap<Entity, CachedTexturedSoup>,
@@ -90,13 +97,14 @@ impl TexturedGeometryCache {
         &mut self,
         store: &SmartStore,
         entity: Entity,
+        has_images: bool,
         stats: &mut ExtractionStats,
     ) -> Option<(Vec<Vertex>, Vec<u32>, Vec<MorphTarget>)> {
         let stamp = morph_stamp(store, entity);
         if self
             .entries
             .get(&entity)
-            .is_some_and(|cached| cached.morph_stamp != stamp)
+            .is_some_and(|cached| cached.morph_stamp != stamp || cached.had_images != has_images)
         {
             self.entries.remove(&entity);
             return None;
@@ -125,6 +133,7 @@ impl TexturedGeometryCache {
                 morph_targets: soup.morph_targets.to_vec(),
                 fallback: soup.fallback,
                 morph_stamp: morph_stamp(store, entity),
+                had_images: soup.had_images,
             },
         );
     }
@@ -151,8 +160,12 @@ fn lane_touched(changes: &ComponentChanges) -> bool {
     changes.exhaustive || !changes.ids.is_empty()
 }
 
-/// Fingerprint of the cold morph deltas. Weights are staged every frame and
+/// Identity of the cold morph deltas. Weights are staged every frame and
 /// are not part of the stamp.
+///
+/// The stamp is the allocation and the first row, not a hash of every delta.
+/// Import replaces the component, which moves the allocation. An in-place
+/// edit past the first row of a buffer that keeps its address is not seen.
 fn morph_stamp(store: &SmartStore, entity: Entity) -> u64 {
     let Some(lane) = store.read_cold_lane::<MorphTargets>() else {
         return 0;
@@ -163,17 +176,18 @@ fn morph_stamp(store: &SmartStore, entity: Entity) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     component.targets.len().hash(&mut hasher);
     for target in &component.targets {
-        hash_rows(&target.positions, &mut hasher);
-        hash_rows(target.normals.as_deref().unwrap_or(&[]), &mut hasher);
-        hash_rows(target.tangents.as_deref().unwrap_or(&[]), &mut hasher);
+        hash_lane(&target.positions, &mut hasher);
+        hash_lane(target.normals.as_deref().unwrap_or(&[]), &mut hasher);
+        hash_lane(target.tangents.as_deref().unwrap_or(&[]), &mut hasher);
     }
     hasher.finish()
 }
 
-fn hash_rows(rows: &[[f32; 3]], hasher: &mut impl Hasher) {
+fn hash_lane(rows: &[[f32; 3]], hasher: &mut impl Hasher) {
     rows.len().hash(hasher);
-    for row in rows {
-        for component in row {
+    rows.as_ptr().hash(hasher);
+    if let Some(first) = rows.first() {
+        for component in first {
             component.to_bits().hash(hasher);
         }
     }
@@ -234,5 +248,38 @@ mod tests {
         let (edited, _, stats) = extract_textured_cached(store, &mut cache);
         assert_eq!(stats.geometry_cache_hits, 0);
         assert_ne!(edited.custom_meshes[0].vertices[0].position, first_position);
+    }
+
+    #[test]
+    fn adding_material_images_misses_the_geometry_cache() {
+        use ornis_assets::material_images::MaterialImages;
+        use ornis_texture::CpuImage;
+        use ornis_texture::TextureImage;
+
+        let mut engine = Engine::new();
+        push_test_entity(&mut engine, Some(test_quad()), Some(test_material()));
+        let mut cache = TexturedGeometryCache::default();
+        let store = engine.world().store().unwrap();
+        let (first, _, _) = extract_textured_cached(store, &mut cache);
+        let entity = first.custom_meshes[0].entity;
+        let (_, _, stats) = extract_textured_cached(store, &mut cache);
+        assert_eq!(stats.geometry_cache_hits, 1);
+
+        let store = engine.world_mut().store_mut().unwrap();
+        store.insert(
+            entity,
+            MaterialImages {
+                base_color: Some(TextureImage::Rgba8(
+                    CpuImage::from_rgba8(1, 1, vec![9, 8, 7, 255]).unwrap(),
+                )),
+                ..Default::default()
+            },
+        );
+        let (with_maps, _, stats) = extract_textured_cached(store, &mut cache);
+        assert_eq!(stats.geometry_cache_hits, 0);
+        assert_eq!(
+            with_maps.custom_meshes[0].indices,
+            first.custom_meshes[0].indices
+        );
     }
 }

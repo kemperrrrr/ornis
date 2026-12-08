@@ -69,24 +69,43 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
     capabilities
 }
 
-/// Sorts each function's leading `var` declarations by name.
+// qual:allow(iosp) reason: "one pass sorts a declaration block or leaves an initializer in source order"
+/// Sorts a run of `var` declarations by variable name.
 ///
 /// LLVM's SROA pass names those locals the same way on every platform and
 /// then emits them in an order that depends on the host. WGSL uses the
-/// names, so the declaration order can be canonical without changing the
-/// shader.
+/// names. A declaration with an initializer stays in source order, because
+/// sorting it could put `var b = a` above `var a`. SPIR-V is emitted from
+/// the naga module, not from this text. Line endings become `\n`.
 pub fn canonical_wgsl(wgsl: &str) -> String {
+    fn is_var_declaration(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("var ") || trimmed.starts_with("var<")
+    }
+    fn var_name(line: &str) -> &str {
+        let rest = line.trim_start().trim_start_matches("var").trim_start();
+        let rest = if let Some(rest) = rest.strip_prefix('<') {
+            rest.split_once('>').map(|(_, name)| name).unwrap_or(rest)
+        } else {
+            rest
+        };
+        let rest = rest.trim_start();
+        let end = rest
+            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
     let mut output = String::with_capacity(wgsl.len());
     let mut lines = wgsl.lines().peekable();
     while let Some(line) = lines.next() {
-        if !line.trim_start().starts_with("var ") {
+        if !is_var_declaration(line) {
             output.push_str(line);
             output.push('\n');
             continue;
         }
         let mut block = vec![line.to_owned()];
         while let Some(next) = lines.peek() {
-            if !next.trim_start().starts_with("var ") {
+            if !is_var_declaration(next) {
                 break;
             }
             let Some(declaration) = lines.next() else {
@@ -94,7 +113,9 @@ pub fn canonical_wgsl(wgsl: &str) -> String {
             };
             block.push(declaration.to_owned());
         }
-        block.sort();
+        if block.iter().all(|declaration| !declaration.contains('=')) {
+            block.sort_by(|left, right| var_name(left).cmp(var_name(right)));
+        }
         for declaration in block {
             output.push_str(&declaration);
             output.push('\n');
@@ -106,6 +127,7 @@ pub fn canonical_wgsl(wgsl: &str) -> String {
     output
 }
 
+// qual:allow(iosp) reason: "validation, canonical WGSL and SPIR-V are one translation of the same module"
 /// Validate `module`, print WGSL, and emit the SPIR-V for it.
 ///
 /// The SPIR-V is the same module the WGSL is printed from, so it covers every
@@ -277,5 +299,21 @@ mod tests {
         let sorted = "fn main() {\n    var a: i32;\n    var b: i32;\n    let x = a;\n}\n";
         assert_eq!(canonical_wgsl(swapped), sorted);
         assert_eq!(canonical_wgsl(sorted), sorted);
+    }
+
+    #[test]
+    fn an_initializer_keeps_declaration_order() {
+        let source = "var b = a;\nvar a: i32;\n";
+        assert_eq!(canonical_wgsl(source), source);
+    }
+
+    #[test]
+    fn private_vars_sort_by_name_and_crlf_becomes_lf() {
+        let source = "var<private> b: i32;\r\nvar<private> a: i32;\r\n";
+        assert_eq!(
+            canonical_wgsl(source),
+            "var<private> a: i32;\nvar<private> b: i32;\n"
+        );
+        assert_eq!(canonical_wgsl(""), "");
     }
 }

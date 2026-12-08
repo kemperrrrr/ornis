@@ -731,14 +731,15 @@ impl FramePass for TexturedForwardPass {
     }
 
     fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
-        TexturedFrameError::acknowledge(frame.renderer.render_shadows_with_textured(
+        let shadows = frame.renderer.render_shadows_with_textured(
             frame.device,
             frame.encoder,
             frame.mesh,
             frame.instance_count,
             frame.customs,
             frame.textured,
-        ));
+        );
+        frame.renderer.record_skipped_textured_draw(shadows);
         let (Some(depth), Some(output)) = (views.get::<Depth>(), views.get::<HdrFwd>()) else {
             return;
         };
@@ -788,12 +789,36 @@ pub enum TexturedFrameError {
 }
 
 impl TexturedFrameError {
-    /// Consumes a draw that the frame plan cannot return as `Result`.
+    /// Keeps the first skipped draw of this present and logs it once.
     ///
-    /// A missing pipeline skips that draw. The host reports an incompatible
-    /// frame before recording starts.
-    pub(crate) fn acknowledge(result: Result<(), Self>) {
-        let _drawn = result.is_ok();
+    /// Later errors in the same present stay behind that first one. The
+    /// caller clears the slot at the start of the next present.
+    pub(crate) fn note_skipped(slot: &mut Option<Self>, result: Result<(), Self>) {
+        let Err(error) = result else {
+            return;
+        };
+        if slot.is_none() {
+            eprintln!("ornis: textured draw skipped: {error}");
+            *slot = Some(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod textured_draw_error_tests {
+    use super::TexturedFrameError;
+
+    #[test]
+    fn the_first_skipped_draw_stays_visible() {
+        let mut slot = None;
+        TexturedFrameError::note_skipped(
+            &mut slot,
+            Err(TexturedFrameError::PipelineNotInitialized),
+        );
+        TexturedFrameError::note_skipped(&mut slot, Err(TexturedFrameError::InstanceRange));
+        assert_eq!(slot, Some(TexturedFrameError::PipelineNotInitialized));
+        TexturedFrameError::note_skipped(&mut slot, Ok(()));
+        assert_eq!(slot, Some(TexturedFrameError::PipelineNotInitialized));
     }
 }
 

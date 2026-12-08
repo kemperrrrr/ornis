@@ -182,6 +182,7 @@ impl Renderer3D {
             sample_count,
             exposure: 1.0,
             material_anisotropy: AnisotropyLevel::DEFAULT,
+            textured_draw_error: std::sync::Mutex::new(None),
             transparency: TransparencyOptions::default(),
             max_objects: std::sync::atomic::AtomicU32::new(max_objects),
             max_materials: std::sync::atomic::AtomicU32::new(max_materials),

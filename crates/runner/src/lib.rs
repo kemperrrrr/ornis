@@ -185,11 +185,15 @@ impl NativeOptions {
                 "--detail-culling" => {
                     detail_culling = next_option_value(&mut args).map(known_detail_culling);
                 }
-                "--frame-culling" => {
-                    if let Some(name) = next_option_value(&mut args) {
+                "--frame-culling" => match next_option_value(&mut args) {
+                    Some(name) => {
                         frame_culling = known_frame_culling(FrameCulling::from_name(name), name);
                     }
-                }
+                    None => {
+                        argument_error
+                            .get_or_insert_with(|| "--frame-culling requires a value".to_owned());
+                    }
+                },
                 other => {
                     if let Some(value) = other.strip_prefix("--ao=") {
                         keep_first_ao(&mut ambient_occlusion, (!value.is_empty()).then_some(value));
@@ -233,14 +237,15 @@ impl NativeOptions {
 }
 
 fn assign_aa(slot: &mut AntiAliasMode, error: &mut Option<String>, value: Option<&str>) {
-    match value.and_then(|name| anti_alias_by_name(name).map(|mode| (name, mode))) {
-        Some((_, mode)) => *slot = mode,
+    let Some(name) = value.filter(|name| !name.is_empty()) else {
+        error.get_or_insert_with(|| "--aa requires a value".to_owned());
+        return;
+    };
+    match anti_alias_by_name(name) {
+        Some(mode) => *slot = mode,
         None => {
             error.get_or_insert_with(|| {
-                format!(
-                    "unknown --aa mode {}; expected off, msaa, taa, fxaa or smaa",
-                    value.unwrap_or("")
-                )
+                format!("unknown --aa mode {name}; expected off, msaa, taa, fxaa or smaa")
             });
         }
     }
@@ -1229,7 +1234,24 @@ mod tests {
         assert_eq!(equal.anti_alias, AntiAliasMode::Off);
         assert_eq!(equal.frames, Some(3));
         assert!(equal.argument_error.is_none());
-        assert!(options(&["--aa", "nope"]).argument_error.is_some());
+        assert!(
+            options(&["--aa", "nope"])
+                .argument_error
+                .unwrap()
+                .contains("unknown --aa mode")
+        );
+        assert!(
+            options(&["--aa"])
+                .argument_error
+                .unwrap()
+                .contains("requires a value")
+        );
+        assert!(
+            options(&["--frame-culling"])
+                .argument_error
+                .unwrap()
+                .contains("requires a value")
+        );
         assert!(options(&["--frames", "nope"]).argument_error.is_some());
         assert_eq!(
             options(&["--textured-forward"]).anti_alias,

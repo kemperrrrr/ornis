@@ -359,19 +359,24 @@ impl LoadedMesh {
     ///
     /// `w` is the bitangent sign. Stored `TANGENT` or a per-vertex MikkTSpace
     /// bake wins. A mirrored UV island keeps every corner frame on
-    /// [`Self::textured_view`]; this method then returns the first UV frame
-    /// written for each source vertex, which is a real tangent of that
-    /// island, not a geometric substitute. [`Self::try_resolved_tangents`]
-    /// still reports [`TangentError::ConflictingCorners`](ornis_texture::TangentError::ConflictingCorners)
+    /// [`Self::textured_view`]. The importer writes the first frame of source
+    /// vertex `i` at split vertex `i` and appends mirrored copies after the
+    /// source count, so this method returns that prefix. Matching by position
+    /// would hand a later source vertex the frame of an earlier vertex that
+    /// shares its position. [`Self::try_resolved_tangents`] still reports
+    /// [`TangentError::ConflictingCorners`](ornis_texture::TangentError::ConflictingCorners)
     /// when the caller needs to know a split happened. A geometric frame is
     /// only the last resort, when no UV bake exists.
     // qual:api — hosts ask for tangents after import; in-tree the import test is the gate.
     pub fn resolved_tangents(&self) -> Vec<[f32; 4]> {
+        let count = self.positions.len();
         if let crate::TexturedView::Ready(view) = &self.textured_view
             && let Some(tangents) = &view.tangents
-            && let Some(frames) = geom::first_uv_frames(&self.positions, &view.positions, tangents)
+            && tangents.len() == view.positions.len()
+            && view.positions.len() >= count
+            && view.positions[..count] == self.positions[..]
         {
-            return frames;
+            return tangents[..count].to_vec();
         }
         self.try_resolved_tangents()
             .unwrap_or_else(|_| self.geometric_tangents())
@@ -608,4 +613,47 @@ pub enum ImportError {
     /// Filesystem failure inside [`load_path`] (asset or sibling buffer).
     #[error("glTF IO error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+#[cfg(test)]
+mod resolved_tangent_tests {
+    use super::LoadedMesh;
+    use super::TexturedView;
+
+    fn bare(positions: Vec<[f32; 3]>, tangents: Option<Vec<[f32; 4]>>) -> LoadedMesh {
+        LoadedMesh {
+            positions,
+            indices: vec![0, 1, 2],
+            normals: None,
+            uvs: None,
+            joints: None,
+            weights: None,
+            morph_targets: Vec::new(),
+            morph_weights: Vec::new(),
+            target_names: Vec::new(),
+            tangents,
+            textured_view: TexturedView::NotRequired,
+        }
+    }
+
+    #[test]
+    fn coincident_positions_keep_their_own_first_uv_frame() {
+        let positions = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let mut split = bare(
+            vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            Some(vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, -1.0],
+                [1.0, 0.0, 0.0, 1.0],
+            ]),
+        );
+        split.indices = vec![0, 1, 2];
+        let mesh = LoadedMesh {
+            textured_view: TexturedView::Ready(Box::new(split)),
+            ..bare(positions, None)
+        };
+        let resolved = mesh.resolved_tangents();
+        assert_eq!(resolved[0][3], 1.0);
+        assert_eq!(resolved[1][3], -1.0);
+    }
 }

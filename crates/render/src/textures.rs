@@ -286,15 +286,19 @@ impl TextureCache {
     }
 
     /// Drops GPU images that this frame did not request.
-    pub fn evict_unused(&mut self) {
-        if self.index.len() == self.used.len() {
-            return;
+    ///
+    /// Returns whether handles were renumbered. Survivors keep their relative
+    /// order, so the new indices do not depend on `HashMap` iteration.
+    /// A key is live only after a successful upload, so a failed upload cannot
+    /// hide an unused entry by padding the used-set length.
+    pub fn evict_unused(&mut self) -> bool {
+        if self.index.keys().all(|key| self.used.contains(key)) {
+            return false;
         }
         let old = std::mem::take(&mut self.entries);
         let old_index = std::mem::take(&mut self.index);
         let mut slots: Vec<Option<GpuTexture>> = old.into_iter().map(Some).collect();
-        let mut entries = Vec::new();
-        let mut index = HashMap::new();
+        let mut kept = Vec::new();
         for (key, handle) in old_index {
             if !self.used.contains(&key) {
                 continue;
@@ -302,12 +306,19 @@ impl TextureCache {
             let Some(entry) = slots.get_mut(handle.index()).and_then(Option::take) else {
                 continue;
             };
+            kept.push((handle.index(), key, entry));
+        }
+        kept.sort_by_key(|(index, _, _)| *index);
+        let mut entries = Vec::new();
+        let mut index = HashMap::new();
+        for (_, key, entry) in kept {
             let new_handle = TextureHandle::from(entries.len());
             entries.push(entry);
             index.insert(key, new_handle);
         }
         self.entries = entries;
         self.index = index;
+        true
     }
 
     /// Number of uploaded entries.
@@ -345,14 +356,15 @@ impl TextureCache {
     ) -> Result<TextureHandle, TextureUploadError> {
         image.validate()?;
         let key = texture_cache_key(image, role);
-        self.used.insert(key);
         if let Some(handle) = self.index.get(&key) {
+            self.used.insert(key);
             return Ok(*handle);
         }
         let entry = upload_texture(device, queue, image, role)?;
         let handle = TextureHandle::from(self.entries.len());
         self.entries.push(entry);
         self.index.insert(key, handle);
+        self.used.insert(key);
         Ok(handle)
     }
 
@@ -378,14 +390,15 @@ impl TextureCache {
         role.hash(&mut hasher);
         image.hash(&mut hasher);
         let key = hasher.finish();
-        self.used.insert(key);
         if let Some(handle) = self.index.get(&key) {
+            self.used.insert(key);
             return Ok(*handle);
         }
         let entry = crate::texture_upload::upload_image(device, queue, image, role)?;
         let handle = TextureHandle::from(self.entries.len());
         self.entries.push(entry);
         self.index.insert(key, handle);
+        self.used.insert(key);
         Ok(handle)
     }
 }

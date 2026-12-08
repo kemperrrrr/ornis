@@ -387,6 +387,9 @@ pub struct Renderer3D {
     /// (the backend factory forwards
     /// [`crate::render_backend::RenderBackendConfig::material_anisotropy`]).
     material_anisotropy: AnisotropyLevel,
+    /// First textured draw skipped in the current present. Cleared at the
+    /// start of the next present.
+    textured_draw_error: std::sync::Mutex<Option<crate::frame_exec::TexturedFrameError>>,
     /// Transparency mode of the forward pipeline (see
     /// [`TransparencyOptions`]); default off (golden-pinned `REPLACE`).
     transparency: TransparencyOptions,
@@ -664,6 +667,34 @@ impl Renderer3D {
     /// else passed to [`new`](Self::new) normalizes to 1.
     pub fn sample_count(&self) -> u32 {
         self.sample_count
+    }
+
+    /// Records the first skipped textured draw of this present.
+    pub(crate) fn record_skipped_textured_draw(
+        &self,
+        result: Result<(), crate::frame_exec::TexturedFrameError>,
+    ) {
+        let mut slot = self
+            .textured_draw_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::frame_exec::TexturedFrameError::note_skipped(&mut slot, result);
+    }
+
+    /// Drops the skipped-draw record before the next present's passes.
+    pub(crate) fn clear_textured_draw_error(&self) {
+        *self
+            .textured_draw_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// The textured draw skipped in the current present, if one was.
+    pub fn textured_draw_error(&self) -> Option<crate::frame_exec::TexturedFrameError> {
+        *self
+            .textured_draw_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Single-sample view of the forward HDR resolve target, `Some` only in

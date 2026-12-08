@@ -168,11 +168,21 @@ fn normal_format_of(image: Option<&ornis_texture::TextureImage>) -> NormalMapFor
 
 mod image {
     use super::{CpuImage, Ktx2Image, TextureImage};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     fn rgba_channels() -> u8 {
         4
     }
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn stored_channels(channels: u8) -> u8 {
+        const MIN_SOURCE_CHANNELS: u8 = 1;
+        const MAX_SOURCE_CHANNELS: u8 = 4;
+        if (MIN_SOURCE_CHANNELS..=MAX_SOURCE_CHANNELS).contains(&channels) {
+            channels
+        } else {
+            MAX_SOURCE_CHANNELS
+        }
+    }
 
     #[derive(Serialize)]
     enum ImageRef<'a> {
@@ -236,7 +246,7 @@ mod image {
                     pixels,
                     source_channels,
                 } => CpuImage::from_stored(width, height, pixels)
-                    .map(|image| image.with_source_channels(source_channels))
+                    .map(|image| image.with_source_channels(stored_channels(source_channels)))
                     .map(TextureImage::Rgba8),
                 ImageOwned::Ktx2(bytes) => Ktx2Image::from_bytes(bytes).map(TextureImage::Ktx2),
             })
@@ -440,6 +450,28 @@ mod tests {
             serde_json::from_str::<MaterialImages>(legacy).unwrap(),
             images
         );
+    }
+
+    #[test]
+    fn source_channels_round_trip_and_out_of_range_becomes_rgba() {
+        let images = MaterialImages {
+            base_color: Some(TextureImage::Rgba8(
+                CpuImage::new(1, 1, vec![1, 2, 3, 4]).with_source_channels(2),
+            )),
+            ..Default::default()
+        };
+        let decoded: MaterialImages =
+            serde_json::from_str(&serde_json::to_string(&images).unwrap()).unwrap();
+        let TextureImage::Rgba8(image) = decoded.base_color.unwrap() else {
+            panic!("rgba");
+        };
+        assert_eq!(image.source_channels, 2);
+        let odd = r#"{"base_color":{"Rgba8":{"width":1,"height":1,"pixels":[1,2,3,4],"source_channels":9}}}"#;
+        let decoded: MaterialImages = serde_json::from_str(odd).unwrap();
+        let TextureImage::Rgba8(image) = decoded.base_color.unwrap() else {
+            panic!("rgba");
+        };
+        assert_eq!(image.source_channels, 4);
     }
 
     #[cfg(feature = "gltf")]

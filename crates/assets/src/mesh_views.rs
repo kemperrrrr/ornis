@@ -164,33 +164,34 @@ impl ImportedMeshViews {
 
 impl ImportedMeshView {
     fn expand(&self, source: &ImportedMeshView) -> Option<Self> {
-        let positions = remap_lane(&self.origins, &Some(source.positions.clone()))?;
-        Some(Self {
-            positions,
-            normals: self
-                .normals
-                .clone()
-                .or_else(|| remap_lane(&self.origins, &source.normals)),
-            uvs: self
-                .uvs
-                .clone()
-                .or_else(|| remap_lane(&self.origins, &source.uvs)),
-            joints: self
-                .joints
-                .clone()
-                .or_else(|| remap_lane(&self.origins, &source.joints)),
-            weights: self
-                .weights
-                .clone()
-                .or_else(|| remap_lane(&self.origins, &source.weights)),
-            origins: Vec::new(),
-            ..self.clone()
-        })
+        let mut expanded = self.clone();
+        expanded.positions = remap_from(&self.origins, &source.positions)?;
+        expanded.normals = self
+            .normals
+            .clone()
+            .or_else(|| remap_lane(&self.origins, &source.normals));
+        expanded.uvs = self
+            .uvs
+            .clone()
+            .or_else(|| remap_lane(&self.origins, &source.uvs));
+        expanded.joints = self
+            .joints
+            .clone()
+            .or_else(|| remap_lane(&self.origins, &source.joints));
+        expanded.weights = self
+            .weights
+            .clone()
+            .or_else(|| remap_lane(&self.origins, &source.weights));
+        expanded.origins.clear();
+        Some(expanded)
     }
 }
 
 fn remap_lane<T: Copy>(origins: &[u32], lane: &Option<Vec<T>>) -> Option<Vec<T>> {
-    let values = lane.as_ref()?;
+    remap_from(origins, lane.as_ref()?)
+}
+
+fn remap_from<T: Copy>(origins: &[u32], values: &[T]) -> Option<Vec<T>> {
     origins
         .iter()
         .map(|origin| values.get(*origin as usize).copied())
@@ -343,23 +344,28 @@ fn compact_split(source: &ornis_gltf::LoadedMesh, mut view: ImportedMeshView) ->
     if view.positions.len() <= source.positions.len() {
         return view;
     }
-    let mut origins = Vec::with_capacity(view.positions.len());
-    for position in &view.positions {
-        let Some(origin) = source
-            .positions
-            .iter()
-            .position(|candidate| candidate == position)
-        else {
+    let source_count = source.positions.len();
+    if view.positions.get(..source_count) != Some(source.positions.as_slice()) {
+        return view;
+    }
+    let mut first_index = std::collections::HashMap::new();
+    let mut shared_position = std::collections::HashSet::new();
+    for (index, position) in source.positions.iter().enumerate() {
+        let key = position.map(f32::to_bits);
+        if first_index.insert(key, index as u32).is_some() {
+            shared_position.insert(key);
+        }
+    }
+    let mut origins: Vec<u32> = (0..source_count as u32).collect();
+    for position in &view.positions[source_count..] {
+        let key = position.map(f32::to_bits);
+        if shared_position.contains(&key) {
+            return view;
+        }
+        let Some(&origin) = first_index.get(&key) else {
             return view;
         };
-        origins.push(origin as u32);
-    }
-    if !lane_is_remap(
-        &Some(source.positions.clone()),
-        &Some(view.positions.clone()),
-        &origins,
-    ) {
-        return view;
+        origins.push(origin);
     }
     view.origins = origins.clone();
     view.positions.clear();

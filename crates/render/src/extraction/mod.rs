@@ -664,9 +664,13 @@ fn extract_with_stats(
                 stats.skipped_bad_custom += 1;
                 continue;
             }
+            let has_images = material_images
+                .as_ref()
+                .and_then(|lane| lane.get(entity))
+                .is_some_and(images_have_textures);
             if let Some(cache) = geometry.as_mut()
                 && let Some((vertices, soup_indices, morph_targets)) =
-                    cache.reuse(store, entity, &mut stats)
+                    cache.reuse(store, entity, has_images, &mut stats)
             {
                 push_static_custom(
                     &mut extracted,
@@ -690,10 +694,6 @@ fn extract_with_stats(
                 .as_ref()
                 .and_then(|lane| lane.get(entity))
                 .is_some();
-            let has_images = material_images
-                .as_ref()
-                .and_then(|lane| lane.get(entity))
-                .is_some_and(images_have_textures);
             let attributes = (explicitly_enabled || (textured && has_images))
                 .then(|| mesh_attributes.as_ref().and_then(|lane| lane.get(entity)))
                 .flatten();
@@ -783,6 +783,7 @@ fn extract_with_stats(
                         indices: &soup_indices,
                         morph_targets: &morph_targets,
                         fallback,
+                        had_images: has_images,
                     },
                 );
             }

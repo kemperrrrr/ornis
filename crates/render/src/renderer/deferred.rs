@@ -200,15 +200,19 @@ impl Renderer3D {
         output: &wgpu::TextureView,
         ao: Option<&wgpu::TextureView>,
     ) {
-        self.render_lighting_impl(
-            device,
-            encoder,
-            g,
-            output,
-            LightingAo::Legacy(ao),
-            &self.lighting_pass.pipeline,
-        )
-        .ok();
+        if self
+            .render_lighting_impl(
+                device,
+                encoder,
+                g,
+                output,
+                LightingAo::Legacy(ao),
+                &self.lighting_pass.pipeline,
+            )
+            .is_err()
+        {
+            unreachable!("legacy lighting does not select the textured pipeline");
+        }
     }
 
     /// Shade a 1x g-buffer written by [`Self::render_gbuffer_textured`] or
