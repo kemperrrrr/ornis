@@ -19,6 +19,12 @@
 //! whole list there would be invisible here, the culled spheres failing
 //! the depth test; dropping the late list would not). The lights cast no
 //! shadows, which take every caster on the CPU path.
+//!
+//! The same frames also pin the kernels against their CPU reference
+//! (#160, [`hiz_reference_pyramid`], [`hiz_reference_occluded`]): the GPU
+//! pyramid is the reference pyramid of the read-back depth, and every
+//! index either phase kept or culled gets the same verdict from the
+//! reference test against the same pyramid.
 
 #![cfg(feature = "test-util")]
 
@@ -30,12 +36,12 @@ use common::cull_scene::{
     on_screen,
 };
 use common::sized::render_and_readback;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::UnitVec3;
 use ornis_render::{
-    InstanceData, Mesh, OcclusionCounts, RenderContext, RenderFrame3D, Renderer3D,
-    SINGLE_SAMPLE_COUNT, create_sphere,
+    InstanceData, Mesh, OcclusionCounts, OcclusionSnapshot, RenderContext, RenderFrame3D,
+    Renderer3D, SINGLE_SAMPLE_COUNT, create_sphere, hiz_reference_occluded, hiz_reference_pyramid,
 };
 
 /// Spheres hidden behind the occluder in [`Occluder::InFront`].
@@ -177,6 +183,90 @@ fn gpu_parity_occlusion_culling_renders_bit_identical_pixels_across_phases() {
         None,
         "occlusion culling off records nothing"
     );
+}
+
+/// Asserts that the GPU pyramid is the reference pyramid of the frame's
+/// depth: equal when the late pass drew nothing; otherwise the late draws
+/// only brought the depth nearer, so the reference is nowhere farther.
+fn assert_pyramid(snapshot: &OcclusionSnapshot, step: usize) {
+    let reference = hiz_reference_pyramid(&snapshot.depth, snapshot.size);
+    assert_eq!(reference.len(), snapshot.pyramid.len(), "frame {step}");
+    let pairs = || reference.iter().zip(&snapshot.pyramid);
+    let mismatched = if snapshot.late.is_empty() {
+        pairs().filter(|(cpu, gpu)| cpu != gpu).count()
+    } else {
+        pairs().filter(|(cpu, gpu)| cpu > gpu).count()
+    };
+    assert_eq!(
+        mismatched, 0,
+        "frame {step}: pyramid texels off the reference"
+    );
+}
+
+/// Asserts that the reference test against `pyramid` keeps every index of
+/// `kept` and culls every index of `culled`, as one phase of the GPU did.
+fn assert_verdicts(
+    models: &[Mat4],
+    pyramid: (&[f32], (u32, u32)),
+    (kept, culled): (&[u32], &[u32]),
+    phase: &str,
+) {
+    let occluded =
+        |index: u32| hiz_reference_occluded(&camera_vp(), pyramid, &models[index as usize]);
+    for &index in kept {
+        assert!(
+            !occluded(index),
+            "{phase}: the GPU kept {index}, the reference culls it"
+        );
+    }
+    for &index in culled {
+        assert!(
+            occluded(index),
+            "{phase}: the GPU culled {index}, the reference keeps it"
+        );
+    }
+}
+
+#[test]
+fn gpu_parity_occlusion_kernels_match_the_cpu_reference() {
+    let Some((device, queue, mesh)) = gpu_and_sphere() else {
+        return;
+    };
+    let (culled, mut plan) = renderer(&device, &queue, true);
+    let mut previous: Vec<f32> = Vec::new();
+    let mut hidden = 0;
+    let occluders = [Occluder::InFront, Occluder::InFront, Occluder::Aside];
+    for (step, occluder) in occluders.into_iter().enumerate() {
+        frame((&device, &queue), (&culled, &mut plan), &mesh, occluder);
+        let snapshot = culled
+            .read_occlusion_snapshot(&device, &queue)
+            .expect("the frame ran both phases");
+        assert_pyramid(&snapshot, step);
+        let models: Vec<Mat4> = scene(occluder)
+            .iter()
+            .map(|instance| instance.model_matrix)
+            .collect();
+        let first = (snapshot.early.as_slice(), snapshot.deferred.as_slice());
+        let second = (snapshot.late.as_slice(), snapshot.hidden.as_slice());
+        assert_verdicts(&models, (&previous, snapshot.size), first, "first phase");
+        assert_verdicts(
+            &models,
+            (&snapshot.pyramid, snapshot.size),
+            second,
+            "second phase",
+        );
+        let mut split: Vec<u32> = [snapshot.late.as_slice(), snapshot.hidden.as_slice()].concat();
+        let mut deferred = snapshot.deferred.clone();
+        split.sort_unstable();
+        deferred.sort_unstable();
+        assert_eq!(
+            split, deferred,
+            "frame {step}: the second phase splits the deferred"
+        );
+        hidden += snapshot.hidden.len();
+        previous = snapshot.pyramid;
+    }
+    assert!(hidden > 0, "the frames exercise a culled verdict");
 }
 
 #[test]

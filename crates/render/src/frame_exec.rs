@@ -485,6 +485,13 @@ fn create_pooled_texture(
     index: usize,
 ) -> PooledTexture {
     let (width, height) = slot.spec.size.resolve(surface_size);
+    // The Hi-Z test-util snapshot copies a single-sample depth out.
+    let depth = slot.spec.format == wgpu::TextureFormat::Depth32Float && slot.spec.samples == 1;
+    let readback = if depth {
+        crate::renderer::DEPTH_READBACK
+    } else {
+        wgpu::TextureUsages::empty()
+    };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(&format!("frame plan slot #{index}")),
         size: wgpu::Extent3d {
@@ -496,7 +503,9 @@ fn create_pooled_texture(
         sample_count: slot.spec.samples,
         dimension: wgpu::TextureDimension::D2,
         format: slot.spec.format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | readback,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });

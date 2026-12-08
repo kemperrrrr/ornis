@@ -30,6 +30,12 @@ mod bind;
 mod gpu;
 mod layout;
 mod pass;
+#[cfg(feature = "test-util")]
+mod readback;
+#[cfg(any(test, feature = "test-util"))]
+mod reference;
+#[cfg(test)]
+mod reference_tests;
 #[cfg(test)]
 mod tests;
 
@@ -37,12 +43,25 @@ use glam::Mat4;
 
 use gpu::OcclusionList;
 pub(crate) use pass::OcclusionPass;
+#[cfg(feature = "test-util")]
+pub use readback::{OcclusionCounts, OcclusionSnapshot};
+#[cfg(feature = "test-util")]
+pub use reference::{hiz_reference_occluded, hiz_reference_pyramid};
 
 use super::Mesh;
 use super::Renderer3D;
 use super::read_lock;
 use super::write_lock;
 use crate::gpu_culling::Culler;
+
+/// Extra usage of a depth target the Hi-Z pass may reduce: the test-util
+/// snapshot copies it out; production builds add nothing.
+#[cfg(feature = "test-util")]
+pub(crate) const DEPTH_READBACK: wgpu::TextureUsages = wgpu::TextureUsages::COPY_SRC;
+/// Extra usage of a depth target the Hi-Z pass may reduce: none outside
+/// test-util.
+#[cfg(not(feature = "test-util"))]
+pub(crate) const DEPTH_READBACK: wgpu::TextureUsages = wgpu::TextureUsages::empty();
 
 /// The renderer's occlusion state: the switch, the GPU side (built on first
 /// use), and this frame's progress.
@@ -54,6 +73,9 @@ pub(crate) struct Occlusion {
     armed: bool,
     /// The g-buffer recorded both phases; the forward pass draws their lists.
     drawn: Option<[OcclusionList; 2]>,
+    /// The depth the last pyramid was built from (for the test snapshot).
+    #[cfg(feature = "test-util")]
+    depth: Option<wgpu::Texture>,
 }
 
 impl Renderer3D {
@@ -134,6 +156,10 @@ impl Renderer3D {
         let pass = state.gpu.as_mut()?.pass(device, depth, culler)?;
         state.armed = false;
         state.drawn = Some([pass.early.clone(), pass.late.clone()]);
+        #[cfg(feature = "test-util")]
+        {
+            state.depth = Some(texture.clone());
+        }
         Some(pass)
     }
 
@@ -186,58 +212,4 @@ impl Renderer3D {
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         rpass.draw_indexed_indirect(&list.args, 0);
     }
-
-    /// Test-only readback of the last frame's occlusion counts: the early,
-    /// deferred, late, and culled list lengths; `None` when the last frame
-    /// did not run the two phases (switched off, not armed) or when the
-    /// readback fails, so a frame without the test never reports the
-    /// counts an earlier one left in the args buffers.
-    // qual:api — external consumer is the occlusion parity test (separate crate root), invisible to the in-crate call graph.
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn read_occlusion_counts(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Option<OcclusionCounts> {
-        const WORD: usize = std::mem::size_of::<u32>();
-        let state = self.occlusion_state();
-        state.drawn.as_ref()?;
-        let (first, second) = state.gpu.as_ref()?.args()?;
-        let read = |buffer| {
-            let bytes = crate::read_bytes_back(device, queue, buffer, layout::PHASE_ARGS_BYTES)?;
-            let word = |index: u32| {
-                let start = index as usize * WORD;
-                let raw: [u8; WORD] = bytes.get(start..start + WORD)?.try_into().ok()?;
-                Some(u32::from_ne_bytes(raw))
-            };
-            Some((
-                word(layout::KEPT_COUNT_WORD)?,
-                word(layout::HIDDEN_COUNT_WORD)?,
-            ))
-        };
-        let (early, deferred) = read(first)?;
-        let (late, culled) = read(second)?;
-        Some(OcclusionCounts {
-            early,
-            deferred,
-            late,
-            culled,
-        })
-    }
-}
-
-/// One frame's occlusion list lengths, read back from the GPU.
-#[cfg(feature = "test-util")]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OcclusionCounts {
-    /// Candidates the first phase kept (drawn by the first g-buffer pass).
-    pub early: u32,
-    /// Candidates the first phase deferred to the second.
-    pub deferred: u32,
-    /// Deferred candidates the second phase kept (drawn by the second pass).
-    pub late: u32,
-    /// Deferred candidates the second phase culled: hidden by this frame's
-    /// early geometry.
-    pub culled: u32,
 }

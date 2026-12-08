@@ -82,8 +82,11 @@ pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, Textured
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
 pub use lights::{LightUploadStats, MAX_LIGHTS, ShadingDebug, count_light_drops};
+pub(crate) use occlusion::DEPTH_READBACK;
 #[cfg(feature = "test-util")]
-pub use occlusion::OcclusionCounts;
+pub use occlusion::{
+    OcclusionCounts, OcclusionSnapshot, hiz_reference_occluded, hiz_reference_pyramid,
+};
 // Path-stability re-exports: `crate::renderer::X` before the split; no
 // in-crate users outside their module right now.
 #[allow(unused_imports)]
