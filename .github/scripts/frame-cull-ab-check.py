@@ -22,8 +22,10 @@ renderer (absolute times of a shared runner are reference only):
 - `off` upload p50 at most RATIO_UPLOAD[scene] x `off_full` upload p50:
   the dirty-run instance upload against the whole-frame write it
   replaced. Strict where the runs are sparse (`vertex` and `occluded`
-  static: nothing to write; `cluster`: ten short runs), noise-wide where
-  they merge into nearly the whole buffer (`cpu`, a 1 % stride);
+  static: nothing to write; `cluster`: ten short runs, with room for the
+  lavapipe runner, which measured 0.52-0.53 against 0.5 on unrelated
+  changes and passed on re-run), noise-wide where they merge into nearly
+  the whole buffer (`cpu`, a 1 % stride);
 - `off` frame p50 at most RATIO_UPLOAD_FRAME x `off_full`: the transfer
   of the written bytes happens at submit (inside `gbuffer` wall), so the
   frame must not lose what the upload column wins.
@@ -42,7 +44,7 @@ import sys
 RATIO_AUTO = 1.25
 AUTO_UNGATED = {"occluded"}
 RATIO_FRAME = 1.0
-RATIO_UPLOAD = {"vertex": 0.25, "occluded": 0.25, "cluster": 0.5}
+RATIO_UPLOAD = {"vertex": 0.25, "occluded": 0.25, "cluster": 0.6}
 RATIO_UPLOAD_DEFAULT = 1.15
 RATIO_UPLOAD_FRAME = 1.15
 
