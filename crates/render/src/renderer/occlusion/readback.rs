@@ -108,7 +108,6 @@ impl Renderer3D {
     /// did not run the two phases (switched off, not armed) or when the
     /// readback fails, so a frame without the test never reports the
     /// counts an earlier one left in the args buffers.
-    // qual:api — external consumer is the occlusion parity test (separate crate root), invisible to the in-crate call graph.
     #[doc(hidden)]
     pub fn read_occlusion_counts(
         &self,

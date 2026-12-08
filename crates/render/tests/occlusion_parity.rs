@@ -232,13 +232,12 @@ fn gpu_parity_occlusion_kernels_match_the_cpu_reference() {
     let Some((device, queue, mesh)) = gpu_and_sphere() else {
         return;
     };
-    let gpu = (&device, &queue);
     let (culled, mut plan) = renderer(&device, &queue, true);
     let mut previous: Vec<f32> = Vec::new();
     let mut hidden = 0;
     let occluders = [Occluder::InFront, Occluder::InFront, Occluder::Aside];
     for (step, occluder) in occluders.into_iter().enumerate() {
-        frame(gpu, (&culled, &mut plan), &mesh, occluder);
+        frame((&device, &queue), (&culled, &mut plan), &mesh, occluder);
         let snapshot = culled
             .read_occlusion_snapshot(&device, &queue)
             .expect("the frame ran both phases");

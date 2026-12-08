@@ -62,7 +62,6 @@ fn reduce(source: &[f32], (width, height): (u32, u32), level: &PyramidLevel) -> 
 
 /// The Hi-Z pyramid of a row-major `width × height` depth: every level of
 /// `pyramid_levels` back to back, level 0 halving the depth.
-// qual:api — external consumer is the occlusion parity test (separate crate root), invisible to the in-crate call graph.
 pub fn hiz_reference_pyramid(depth: &[f32], size: (u32, u32)) -> Vec<f32> {
     let start = (Vec::new(), (depth.to_vec(), size));
     let (pyramid, _) = pyramid_levels(size.0, size.1).iter().fold(
@@ -81,7 +80,6 @@ pub fn hiz_reference_pyramid(depth: &[f32], size: (u32, u32)) -> Vec<f32> {
 /// `pyramid` of a `size` depth under `view_proj`. An empty pyramid (no
 /// previous frame), a negative or NaN radius, a corner at or behind the
 /// eye, and a corner nearer than the near plane keep it.
-// qual:api — external consumer is the occlusion parity test (separate crate root), invisible to the in-crate call graph.
 pub fn hiz_reference_occluded(
     view_proj: &Mat4,
     (pyramid, size): (&[f32], (u32, u32)),
