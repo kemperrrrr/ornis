@@ -30,6 +30,7 @@ mod gpu;
 mod lists;
 mod shadow;
 mod stats;
+mod verdicts;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +45,7 @@ pub(crate) use lists::ListedBatch;
 use shadow::{ShadowCull, ShadowVps, ordered_vps};
 pub(crate) use shadow::{ShadowDraw, ShadowView, ShadowViewSet};
 pub use stats::{CullDisengaged, FrameCullStats, ViewCullCounts};
+pub(crate) use verdicts::Verdict;
 
 /// CPU culling mode of the shared instance batch (#337); see
 /// [`Renderer3D::set_frame_culling`](super::Renderer3D::set_frame_culling).

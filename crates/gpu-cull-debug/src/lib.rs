@@ -9,7 +9,7 @@
 //!   per-instance inputs, one instance per sphere the host classified
 //!   (visible, outside the frustum, dropped by distance or size). A frustum
 //!   edge is the unit sphere `(0, 0, 0, 1)` around world-space endpoints.
-//! * [`vs_hidden`] draws the instances the Hi-Z occlusion test culled on the
+//! * [`vs_main_hidden`] draws the instances the Hi-Z occlusion test culled on the
 //!   GPU: the instance index walks the test's culled list, and the sphere is
 //!   the one the test used (translation and longest model axis of the
 //!   per-object record), so no list ever reaches the CPU.
@@ -164,9 +164,9 @@ fn axis_length(records: &Storage<f32, 0, 1, ReadOnly>, base: u32, axis: u32) -> 
 /// culled-list entry `instance_index`, in [`HIDDEN_R`], [`HIDDEN_G`],
 /// [`HIDDEN_B`].
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "vs_hidden")]`.
+// attribute, not the macro's `#[unsafe(export_name = "vs_main_hidden")]`.
 #[gpu_entry(vertex)]
-pub fn vs_hidden(
+pub fn vs_main_hidden(
     #[gpu(uniform, group = 0, binding = 0)] camera: Uniform<Camera>,
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] records: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 2, read_only)] hidden: Storage<u32, ReadOnly>,

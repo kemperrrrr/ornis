@@ -28,7 +28,7 @@ jobs:
           run cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main --artifact crates/render/src/renderer/occlusion/test_generated.wgsl
           mkdir -p crates/render/src/renderer/cull_debug
           run cargo xtask build-shaders --package ornis-gpu-cull-debug --entry vs_main --artifact crates/render/src/renderer/cull_debug/bounds_vertex_generated.wgsl
-          run cargo xtask build-shaders --package ornis-gpu-cull-debug --entry vs_hidden --artifact crates/render/src/renderer/cull_debug/hidden_vertex_generated.wgsl
+          run cargo xtask build-shaders --package ornis-gpu-cull-debug --entry vs_main_hidden --artifact crates/render/src/renderer/cull_debug/hidden_vertex_generated.wgsl
           run cargo xtask build-shaders --package ornis-gpu-cull-debug --entry fs_main --artifact crates/render/src/renderer/cull_debug/fragment_generated.wgsl
           run cargo clippy -p ornis-gpu-hiz -p ornis-gpu-cull-debug --all-targets -- -D warnings
           exit $status

@@ -2460,7 +2460,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
     check_shader_artifact(
         stages,
         Some("ornis-gpu-cull-debug"),
-        Some("vs_hidden"),
+        Some("vs_main_hidden"),
         "crates/render/src/renderer/cull_debug/hidden_vertex_generated.wgsl",
         "cargo xtask build-shaders --check (cull debug occlusion vertex WGSL drift)",
     );
