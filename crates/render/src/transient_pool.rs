@@ -38,7 +38,7 @@ const BYTES_PER_PIXEL_128: u32 = 16;
 /// Bytes per pixel for the texture formats used by the engine's renderer.
 pub fn format_bytes_per_pixel(format: wgpu::TextureFormat) -> u32 {
     match format {
-        wgpu::TextureFormat::R16Uint => BYTES_PER_PIXEL_16,
+        wgpu::TextureFormat::R16Uint | wgpu::TextureFormat::Rg8Unorm => BYTES_PER_PIXEL_16,
         wgpu::TextureFormat::Rgba8Unorm
         | wgpu::TextureFormat::Rgba8UnormSrgb
         | wgpu::TextureFormat::Bgra8UnormSrgb

@@ -48,8 +48,11 @@ pub mod gpu_culling;
 pub mod gpu_resources;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
 pub mod ibl;
+mod legacy_tangent;
 /// Typed directional light spawned into a world light rig.
 pub mod light;
+/// Device-local cache for extracted material images.
+pub mod material_images;
 /// GPU mesh representation and primitive generation.
 pub mod mesh;
 /// Upload of `ornis-mesh-editor` mesh data to the GPU.

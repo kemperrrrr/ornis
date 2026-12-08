@@ -18,7 +18,7 @@ use crossbeam_channel::{Receiver, Sender};
 use ornis_app::GameWorld;
 use ornis_app::session::clamp_frame_dt;
 use ornis_core::InputState;
-use ornis_render::{AntiAliasMode, FrameCulling};
+use ornis_render::{AntiAliasMode, AoMethod, AoSettings, AoWiring, FrameCulling};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -41,13 +41,58 @@ const MOUSE_BACK: u8 = 3;
 /// Raw wire code for mouse Forward.
 const MOUSE_FORWARD: u8 = 4;
 
+/// Native runner options shown by `--help`.
+pub const NATIVE_USAGE: &str = "Native rendering options:\n\
+  --aa off|msaa|taa|fxaa|smaa  anti-aliasing (default: msaa)\n\
+  --textured-materials           textured deferred (--aa off or msaa)\n\
+  --textured-forward             opaque textured forward (requires --aa off)\n\
+  --ao off|ssao|gtao             screen AO (default: off; requires textured deferred)\n\
+  --remote-editor                serve the browser editor\n\
+  --frames N                     stop after N frames\n\
+  --stats                        show frame statistics\n\
+  --help, -h                     show these options";
+
+/// Invalid or unsupported native screen-space AO selection.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NativeAoError {
+    /// `--ao` requires a value.
+    MissingValue,
+    /// The requested kernel is not one of `off`, `ssao`, or `gtao`.
+    UnknownValue(String),
+    /// The requested screen-space AO has no compatible native plan.
+    RequiresTexturedDeferred,
+}
+
+impl std::fmt::Debug for NativeAoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Display for NativeAoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingValue => write!(f, "--ao requires off, ssao or gtao"),
+            Self::UnknownValue(value) => {
+                write!(f, "unknown --ao mode {value:?}; expected off, ssao or gtao")
+            }
+            Self::RequiresTexturedDeferred => write!(
+                f,
+                "screen-space AO requires --textured-materials (not --textured-forward) and --aa off or --aa msaa"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NativeAoError {}
+
 /// World builder handed to [`run_native`]: a ready-to-run [`GameWorld`]
 /// plus its entity count (window title/diagnostics).
 pub type BuildWorld = Box<dyn FnOnce() -> (GameWorld, u32)>;
 
 /// Native run options: window title plus the CLI conventions
 /// (`--remote-editor`, `--frames N`, `--aa MODE`, `--frame-culling MODE`,
-/// `--stats`); see
+/// `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`); see
 /// [`NativeOptions::from_env`].
 pub struct NativeOptions {
     /// Window title.
@@ -58,6 +103,14 @@ pub struct NativeOptions {
     pub remote_editor: bool,
     /// The anti-aliasing mode of the frame (`--aa off|msaa|taa|fxaa|smaa`).
     pub anti_alias: AntiAliasMode,
+    /// Opt in to textured deferred materials (`--aa off` or `msaa`).
+    pub textured_materials: bool,
+    /// Select textured forward instead of textured deferred (requires textured materials).
+    pub textured_forward: bool,
+    /// Screen-space AO settings or a CLI parsing error; `Ok(None)` disables AO.
+    pub ambient_occlusion: Result<Option<AoSettings>, NativeAoError>,
+    /// Print native options and exit without opening a window.
+    pub show_help: bool,
     /// Open the debug stats window (`--stats` or `ORNIS_STATS=1`).
     pub stats: bool,
     /// CPU culling of the shared instance batch (#337):
@@ -70,31 +123,57 @@ impl NativeOptions {
     /// Parses the shell CLI conventions with the given window title:
     /// `--remote-editor` serves the editor on
     /// [`EDITOR_HTTP_PORT`], `--frames N` exits after N frames, `--stats`
-    /// (or `ORNIS_STATS=1`) opens the debug stats window.
+    /// (or `ORNIS_STATS=1`) opens the debug stats window. `--textured-materials`
+    /// opts into deferred material textures with `--aa off` or `msaa`.
+    /// `--textured-forward` opts into the opaque forward variant instead.
+    /// `--ao off|ssao|gtao` opts into screen AO for textured deferred.
     pub fn from_env(title: impl Into<String>) -> Self {
         let argv: Vec<String> = std::env::args().collect();
-        let stats = stats::stats_requested(&argv, std::env::var(stats::STATS_ENV).ok().as_deref());
-        let mut args = argv.into_iter();
+        let stats_env = std::env::var(stats::STATS_ENV).ok();
+        Self::from_args(title, &argv, stats_env.as_deref())
+    }
+
+    // qual:allow(complexity, max_cognitive=66) reason: "each flag is one match arm; a table would hide the incompatible pairs"
+    // qual:allow(complexity, max_nesting_depth=9) reason: "flag pairs nest only while the parser checks textured mode against AA and AO"
+    fn from_args(title: impl Into<String>, argv: &[String], stats_env: Option<&str>) -> Self {
+        let stats = stats::stats_requested(argv, stats_env);
+        let mut args = argv.iter().peekable();
         let mut frames = None;
         let mut remote_editor = false;
         let mut anti_alias = AntiAliasMode::Msaa;
         let mut frame_culling = None;
+        let mut textured_materials = false;
+        let mut textured_forward = false;
+        let mut ambient_occlusion = Ok(None);
+        let mut show_help = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--remote-editor" => remote_editor = true,
-                "--frames" => frames = args.next().and_then(|n| n.parse().ok()),
+                "--textured-materials" => textured_materials = true,
+                "--textured-forward" => {
+                    textured_materials = true;
+                    textured_forward = true;
+                }
+                "--help" | "-h" => show_help = true,
+                "--ao" => keep_first_ao(&mut ambient_occlusion, next_option_value(&mut args)),
+                "--frames" => {
+                    frames = next_option_value(&mut args).and_then(|n| n.parse().ok());
+                }
                 "--aa" => {
-                    anti_alias = args
-                        .next()
-                        .and_then(|mode| anti_alias_by_name(&mode))
+                    anti_alias = next_option_value(&mut args)
+                        .and_then(anti_alias_by_name)
                         .unwrap_or(AntiAliasMode::Msaa);
                 }
                 "--frame-culling" => {
-                    frame_culling = args.next().and_then(|name| {
-                        known_frame_culling(FrameCulling::from_name(&name), &name)
-                    });
+                    if let Some(name) = next_option_value(&mut args) {
+                        frame_culling = known_frame_culling(FrameCulling::from_name(name), name);
+                    }
                 }
-                _ => {}
+                other => {
+                    if let Some(value) = other.strip_prefix("--ao=") {
+                        keep_first_ao(&mut ambient_occlusion, (!value.is_empty()).then_some(value));
+                    }
+                }
             }
         }
         Self {
@@ -102,10 +181,50 @@ impl NativeOptions {
             frames,
             remote_editor,
             anti_alias,
+            textured_materials,
+            textured_forward,
+            ambient_occlusion,
+            show_help,
             stats,
             frame_culling: frame_culling.unwrap_or_else(ornis_render::frame_culling_from_env),
         }
     }
+}
+
+fn keep_first_ao(slot: &mut Result<Option<AoSettings>, NativeAoError>, value: Option<&str>) {
+    if slot.is_ok() {
+        *slot = parse_ao(value);
+    }
+}
+
+fn next_option_value<'a>(
+    args: &mut std::iter::Peekable<std::slice::Iter<'a, String>>,
+) -> Option<&'a str> {
+    if args.peek().is_some_and(|value| !value.starts_with('-')) {
+        args.next().map(String::as_str)
+    } else {
+        None
+    }
+}
+
+fn parse_ao(value: Option<&str>) -> Result<Option<AoSettings>, NativeAoError> {
+    let method = match value {
+        None => return Err(NativeAoError::MissingValue),
+        Some("off") => return Ok(None),
+        Some("ssao") => AoMethod::Ssao,
+        Some("gtao") => AoMethod::Gtao,
+        Some(other) => return Err(NativeAoError::UnknownValue(other.to_owned())),
+    };
+    let defaults = AoSettings::default();
+    Ok(Some(
+        AoSettings::new(
+            method,
+            defaults.radius(),
+            defaults.intensity(),
+            defaults.bias(),
+        )
+        .unwrap_or(defaults),
+    ))
 }
 
 /// The anti-aliasing mode named on the command line (`None` for an
@@ -142,6 +261,12 @@ struct RenderOptions {
     anti_alias: AntiAliasMode,
     /// CPU culling mode of the shared instance batch.
     frame_culling: FrameCulling,
+    /// Textured deferred materials are active.
+    textured_materials: bool,
+    /// Textured forward replaces textured deferred.
+    textured_forward: bool,
+    /// Screen-space AO for the textured deferred plan.
+    ambient_occlusion: Option<AoSettings>,
 }
 
 /// Turns a world source into the builder [`run_native`] runs.
@@ -194,21 +319,91 @@ impl IntoNativeOptions for &'static str {
 ///
 /// # Errors
 ///
-/// When the event loop or GPU init fails; runtime frame errors never
-/// surface here (initialization failures print to stderr instead).
+/// When the event loop fails or the selected AO/AA modes are incompatible.
+/// GPU initialization failures print to stderr instead.
 pub fn run_native(
     build: impl IntoWorldBuild,
     options: impl IntoNativeOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let options = options.into_native_options();
+    if options.show_help {
+        println!("{NATIVE_USAGE}");
+        return Ok(());
+    }
+    validate_textured_options(
+        options.textured_materials,
+        options.textured_forward,
+        options.anti_alias,
+    )?;
+    if options.textured_forward && !options.textured_materials {
+        return Err("textured forward requires textured materials".into());
+    }
+    let ambient_occlusion = validate_ao_options(&options)?;
     let event_loop = EventLoop::new()?;
     let mut app = GameApp {
         context: None,
         remote_editor: None,
         build: Some(build.into_world_build()),
-        options: options.into_native_options(),
+        options,
+        ambient_occlusion,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+fn validate_ao_options(options: &NativeOptions) -> Result<Option<AoSettings>, NativeAoError> {
+    let ao = options.ambient_occlusion.clone()?;
+    if ao.is_some()
+        && (!options.textured_materials
+            || options.textured_forward
+            || !matches!(options.anti_alias, AntiAliasMode::Off | AntiAliasMode::Msaa))
+    {
+        return Err(NativeAoError::RequiresTexturedDeferred);
+    }
+    Ok(ao)
+}
+
+fn textured_deferred_plan(
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    ao: Option<AoSettings>,
+    sample_count: u32,
+) -> ornis_render::RenderFrame3D {
+    match ao {
+        Some(settings) => ornis_render::RenderFrame3D::new_textured_with_ao_samples(
+            format,
+            size,
+            ornis_render::Bloom::Off,
+            AoWiring::new(settings),
+            sample_count,
+        ),
+        None => ornis_render::RenderFrame3D::new_textured_samples(
+            format,
+            size,
+            ornis_render::Bloom::Off,
+            sample_count,
+        ),
+    }
+}
+
+fn validate_textured_options(
+    textured: bool,
+    forward: bool,
+    aa: AntiAliasMode,
+) -> Result<(), &'static str> {
+    if !textured {
+        return Ok(());
+    }
+    let allowed = if forward {
+        aa == AntiAliasMode::Off
+    } else {
+        matches!(aa, AntiAliasMode::Off | AntiAliasMode::Msaa)
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err("textured materials support --aa off, and deferred also supports msaa")
+    }
 }
 
 struct GameApp {
@@ -216,6 +411,7 @@ struct GameApp {
     remote_editor: Option<editor_backend::RemoteEditor>,
     build: Option<BuildWorld>,
     options: NativeOptions,
+    ambient_occlusion: Option<AoSettings>,
 }
 
 struct GameContext {
@@ -238,7 +434,7 @@ impl GameApp {
         self.context.as_mut()
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn initialize(
         event_loop: &ActiveEventLoop,
         remote_cmd_rx: Receiver<editor_backend::ipc::UiCommand>,
@@ -251,6 +447,9 @@ impl GameApp {
         let RenderOptions {
             anti_alias,
             frame_culling,
+            textured_materials,
+            textured_forward,
+            ambient_occlusion,
         } = render;
         let window_attrs = WindowAttributes::default()
             .with_title(title)
@@ -354,10 +553,27 @@ impl GameApp {
                 ornis_render::SINGLE_SAMPLE_COUNT
             }
         };
-        let renderer3d = ornis_render::Renderer3D::new(&device, &surface_config, sample_count);
+        let mut renderer3d = ornis_render::Renderer3D::new(&device, &surface_config, sample_count);
         renderer3d.set_anti_alias(anti_alias);
         renderer3d.set_frame_culling(frame_culling);
-        let frame3d = if anti_alias.is_enabled() {
+        let frame3d = if textured_materials {
+            if textured_forward {
+                renderer3d.ensure_textured_forward(&device, &queue);
+                ornis_render::RenderFrame3D::new_textured_forward(
+                    surface_format,
+                    (surface_config.width, surface_config.height),
+                    ornis_render::Bloom::Off,
+                )
+            } else {
+                renderer3d.ensure_textured_gbuffer(&device, &queue);
+                textured_deferred_plan(
+                    surface_format,
+                    (surface_config.width, surface_config.height),
+                    ambient_occlusion,
+                    sample_count,
+                )
+            }
+        } else if anti_alias.is_enabled() {
             ornis_render::RenderFrame3D::new_with_aa(
                 surface_format,
                 (surface_config.width, surface_config.height),
@@ -406,6 +622,9 @@ impl GameApp {
                     params: (DEFAULT_SPHERE_SEGMENTS, DEFAULT_SPHERE_RINGS),
                 },
             );
+            if textured_materials {
+                ornis_render::gpu_resources::install_textured_materials(runtime.engine_mut());
+            }
         }
 
         Ok(GameContext {
@@ -606,6 +825,9 @@ impl ApplicationHandler for GameApp {
             let options_render = RenderOptions {
                 anti_alias: self.options.anti_alias,
                 frame_culling: self.options.frame_culling,
+                textured_materials: self.options.textured_materials,
+                textured_forward: self.options.textured_forward,
+                ambient_occlusion: self.ambient_occlusion,
             };
             match build {
                 Some(build) => match Self::initialize(
@@ -817,7 +1039,138 @@ impl ApplicationHandler for GameApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{AntiAliasMode, FrameCulling, anti_alias_by_name, known_frame_culling};
+    use super::{
+        AntiAliasMode, AoMethod, AoSettings, FrameCulling, NATIVE_USAGE, NativeAoError,
+        NativeOptions, anti_alias_by_name, known_frame_culling, textured_deferred_plan,
+        validate_ao_options, validate_textured_options,
+    };
+
+    fn options(args: &[&str]) -> NativeOptions {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).into()).collect();
+        NativeOptions::from_args("test", &args, None)
+    }
+
+    #[test]
+    fn ao_cli_does_not_silently_drop_requested_modes() {
+        let default = options(&[]);
+        assert_eq!(default.ambient_occlusion, Ok(None));
+        for (name, method) in [("ssao", AoMethod::Ssao), ("gtao", AoMethod::Gtao)] {
+            let selected = options(&["--textured-materials", "--aa", "off", "--ao", name]);
+            assert_eq!(
+                validate_ao_options(&selected).unwrap().unwrap().method(),
+                method
+            );
+            assert_eq!(
+                validate_ao_options(&options(&["--ao", name])),
+                Err(NativeAoError::RequiresTexturedDeferred)
+            );
+            assert_eq!(
+                validate_ao_options(&options(&[
+                    "--textured-forward",
+                    "--aa",
+                    "off",
+                    "--ao",
+                    name
+                ])),
+                Err(NativeAoError::RequiresTexturedDeferred)
+            );
+            assert_eq!(
+                validate_ao_options(&options(&["--textured-materials", "--ao", name]))
+                    .unwrap()
+                    .unwrap()
+                    .method(),
+                method,
+                "the default MSAA mode keeps screen-space AO"
+            );
+            assert_eq!(
+                validate_ao_options(&options(&[
+                    "--textured-materials",
+                    "--aa",
+                    "taa",
+                    "--ao",
+                    name
+                ])),
+                Err(NativeAoError::RequiresTexturedDeferred)
+            );
+        }
+        assert_eq!(validate_ao_options(&options(&["--ao", "off"])), Ok(None));
+        assert_eq!(
+            validate_ao_options(&options(&["--ao"])),
+            Err(NativeAoError::MissingValue)
+        );
+        assert_eq!(
+            validate_ao_options(&options(&["--ao", "--aa", "off"])),
+            Err(NativeAoError::MissingValue)
+        );
+        assert_eq!(
+            options(&["--aa", "--ao", "ssao"])
+                .ambient_occlusion
+                .unwrap()
+                .unwrap()
+                .method(),
+            AoMethod::Ssao
+        );
+        assert_eq!(
+            options(&["--frames", "--ao=gtao"])
+                .ambient_occlusion
+                .unwrap()
+                .unwrap()
+                .method(),
+            AoMethod::Gtao
+        );
+        assert_eq!(
+            validate_ao_options(&options(&["--ao="])),
+            Err(NativeAoError::MissingValue)
+        );
+        assert_eq!(
+            validate_ao_options(&options(&["--ao", "bad", "--ao", "off"])),
+            Err(NativeAoError::UnknownValue("bad".into()))
+        );
+        assert!(options(&["--help"]).show_help);
+        assert!(NATIVE_USAGE.contains("--ao off|ssao|gtao"));
+    }
+
+    #[test]
+    fn native_deferred_plan_keeps_screen_ao_wiring() {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut plain = textured_deferred_plan(format, (64, 64), None, 1);
+        assert!(!plain.layout_dump().contains("ao_raw"));
+        for method in [AoMethod::Ssao, AoMethod::Gtao] {
+            let settings = AoSettings::new(method, 0.75, 0.4, 0.02).unwrap();
+            let mut selected = textured_deferred_plan(format, (64, 64), Some(settings), 1);
+            let layout = selected.layout_dump();
+            assert!(layout.contains("ao_raw"), "{method:?}: {layout}");
+            assert!(layout.contains("ao_blur"), "{method:?}: {layout}");
+        }
+    }
+
+    #[test]
+    fn native_entry_rejects_bad_ao_before_opening_a_window() {
+        let never_build = || -> (ornis_app::GameWorld, u32) { panic!("world must not be built") };
+        for args in [
+            vec!["--ao", "ssao", "--aa", "off"],
+            vec!["--textured-forward", "--aa", "off", "--ao", "gtao"],
+            vec!["--textured-materials", "--aa", "off", "--ao", "invalid"],
+        ] {
+            assert!(
+                super::run_native(never_build, options(&args)).is_err(),
+                "{args:?}"
+            );
+        }
+        assert!(super::run_native(never_build, options(&["--help"])).is_ok());
+    }
+
+    #[test]
+    fn textured_mode_accepts_msaa_only_for_deferred() {
+        for aa in [AntiAliasMode::Taa, AntiAliasMode::Fxaa, AntiAliasMode::Smaa] {
+            assert!(validate_textured_options(true, false, aa).is_err());
+            assert!(validate_textured_options(false, false, aa).is_ok());
+        }
+        assert!(validate_textured_options(true, false, AntiAliasMode::Off).is_ok());
+        assert!(validate_textured_options(true, false, AntiAliasMode::Msaa).is_ok());
+        assert!(validate_textured_options(true, true, AntiAliasMode::Off).is_ok());
+        assert!(validate_textured_options(true, true, AntiAliasMode::Msaa).is_err());
+    }
 
     #[test]
     fn native_cli_recognizes_every_anti_alias_mode() {

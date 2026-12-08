@@ -120,6 +120,10 @@ struct RenderComponents {
     pub mesh: MeshDesc,
     #[serde(rename = "Material")]
     pub material: MaterialDesc,
+    #[serde(rename = "MeshAttributes", default)]
+    pub mesh_attributes: Option<ornis_assets::scene::MeshAttributes>,
+    #[serde(rename = "MaterialImages", default)]
+    pub material_images: Option<ornis_assets::material_images::MaterialImages>,
     /// Gizmo handle identity, present only on editor chrome.
     #[serde(rename = "GizmoHandle", default)]
     pub gizmo: Option<GizmoHandle>,
@@ -141,6 +145,8 @@ impl ApiScene {
                 transform: components.transform,
                 mesh: components.mesh,
                 material: components.material,
+                mesh_attributes: components.mesh_attributes,
+                material_images: components.material_images,
             });
             meta.push(SnapshotEntityMeta {
                 id,
@@ -168,7 +174,9 @@ impl ApiScene {
 /// intentionally — for the reduced server variant without per-entity
 /// `components`, so the caller reports the error instead of rendering.
 pub fn parse_scene_json(json: &str) -> Result<SceneSnapshot, serde_json::Error> {
-    Ok(serde_json::from_str::<ApiScene>(json)?.into_snapshot())
+    let mut snapshot = serde_json::from_str::<ApiScene>(json)?.into_snapshot();
+    snapshot.scene.share_material_images();
+    Ok(snapshot)
 }
 
 #[cfg(test)]

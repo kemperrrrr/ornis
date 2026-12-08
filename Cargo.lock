@@ -322,6 +322,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bevy_mikktspace"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f"
+
+[[package]]
 name = "bincode-next"
 version = "3.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1028,7 +1034,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3932,6 +3938,7 @@ dependencies = [
 name = "ornis-assets"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "glam",
  "image",
  "ornis-core",
@@ -4426,6 +4433,7 @@ name = "ornis-texture"
 version = "0.1.0"
 dependencies = [
  "basisu",
+ "bevy_mikktspace",
  "ktx2",
  "ornis-mesh-editor",
  "proptest",

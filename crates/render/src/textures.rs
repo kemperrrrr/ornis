@@ -154,7 +154,7 @@ pub fn texture_cache_key(image: &CpuImage, role: TextureRole) -> u64 {
     role.hash(&mut hasher);
     image.width.hash(&mut hasher);
     image.height.hash(&mut hasher);
-    image.pixels.hash(&mut hasher);
+    image.content_id().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -354,6 +354,68 @@ impl TextureCache {
     }
 }
 
+/// Encoding of a tangent-space normal map.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NormalMapFormat {
+    /// Three encoded components, including signed Z; the glTF default.
+    #[default]
+    Rgb,
+    /// Encoded X and Y, with Z reconstructed in the positive hemisphere.
+    ///
+    /// An RGBA8 image is expanded to a unit RGB normal before mip generation
+    /// and then sampled as [`Self::Rgb`]. A KTX2 image keeps this format and
+    /// uses the container's own mip chain. Basis containers are not classified
+    /// as two-channel; there is no RG fixture for that path.
+    TwoChannel,
+}
+
+/// Writes reconstructed Z into an RGBA8 two-channel normal before RGB mips.
+pub(crate) fn expand_two_channel_normal(
+    image: &ornis_texture::CpuImage,
+) -> ornis_texture::CpuImage {
+    const BYTE_MAX: f32 = 255.0;
+    const RGBA_BYTES: usize = 4;
+    const UNORM_HALF: f32 = 0.5;
+    let mut pixels = image.pixels.to_vec();
+    for texel in pixels.chunks_exact_mut(RGBA_BYTES) {
+        let x = texel[0] as f32 / BYTE_MAX * 2.0 - 1.0;
+        let y = texel[1] as f32 / BYTE_MAX * 2.0 - 1.0;
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        texel[2] = ((z * UNORM_HALF + UNORM_HALF) * BYTE_MAX).round() as u8;
+        texel[3] = BYTE_MAX as u8;
+    }
+    ornis_texture::CpuImage::new(image.width, image.height, pixels)
+        .with_source_channels(image.source_channels)
+}
+
+fn normalize_tangent(value: [f32; 3]) -> [f32; 3] {
+    let len = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
+    if len <= f32::EPSILON {
+        return [0.0, 0.0, 1.0];
+    }
+    [value[0] / len, value[1] / len, value[2] / len]
+}
+
+impl NormalMapFormat {
+    /// Decodes a linear sampled texel using the same scale and format as the shaders.
+    pub fn decode(self, texel: [f32; 3], normal_scale: f32) -> [f32; 3] {
+        if self == Self::TwoChannel {
+            let x = texel[0] * 2.0 - 1.0;
+            let y = texel[1] * 2.0 - 1.0;
+            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+            return normalize_tangent([x * normal_scale, y * normal_scale, z]);
+        }
+        ornis_texture::decode_normal_map(texel, normal_scale)
+    }
+
+    fn shader_flag(self) -> f32 {
+        match self {
+            Self::Rgb => 0.0,
+            Self::TwoChannel => 1.0,
+        }
+    }
+}
+
 /// Per-material texture bind: optional cache handle per [`TextureRole`].
 ///
 /// Pairs with one `OpenPBRMaterial` table entry: `None` means the slot is
@@ -372,6 +434,8 @@ pub struct MaterialTextureSet {
     pub emissive: Option<TextureHandle>,
     /// Tangent-space normal map ([`TextureRole::Normal`]), if bound.
     pub normal: Option<TextureHandle>,
+    /// Encoding of the normal map; glTF maps use [`NormalMapFormat::Rgb`].
+    pub normal_format: NormalMapFormat,
     /// Occlusion map ([`TextureRole::Occlusion`]), if bound. Red channel.
     pub occlusion: Option<TextureHandle>,
     /// glTF `normalScale`. Ignored when [`Self::normal`] is unbound (the
@@ -413,6 +477,34 @@ impl MaterialTextureSet {
             && self.normal.is_none()
             && self.occlusion.is_none()
     }
+
+    /// Scale, occlusion strength, normal format flag and a reserved lane.
+    /// A missing cache entry uses the same neutral factors as an unbound slot.
+    pub(crate) fn map_factors(&self, cache: &TextureCache) -> [f32; 4] {
+        let live = |role| {
+            self.binding(role)
+                .and_then(|handle| cache.get(handle))
+                .is_some_and(|texture| texture.role == role)
+        };
+        [
+            if live(TextureRole::Normal) {
+                self.normal_scale
+            } else {
+                0.0
+            },
+            if live(TextureRole::Occlusion) {
+                self.occlusion_strength
+            } else {
+                0.0
+            },
+            if live(TextureRole::Normal) {
+                self.normal_format.shader_flag()
+            } else {
+                0.0
+            },
+            0.0,
+        ]
+    }
 }
 
 impl Default for MaterialTextureSet {
@@ -424,6 +516,7 @@ impl Default for MaterialTextureSet {
             metallic_roughness: None,
             emissive: None,
             normal: None,
+            normal_format: NormalMapFormat::default(),
             occlusion: None,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
@@ -436,16 +529,16 @@ mod tests {
     use super::*;
 
     fn solid_image(width: u32, height: u32, texel: [u8; 4]) -> CpuImage {
-        CpuImage {
+        CpuImage::new(
             width,
             height,
-            pixels: texel
+            texel
                 .iter()
                 .cycle()
                 .take(width as usize * height as usize * 4)
                 .copied()
-                .collect(),
-        }
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[test]
@@ -699,6 +792,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_map_handles_have_neutral_factors() {
+        let cache = TextureCache::new();
+        let textures = MaterialTextureSet {
+            normal: Some(TextureHandle::from_raw(1)),
+            occlusion: Some(TextureHandle::from_raw(2)),
+            normal_scale: 2.0,
+            normal_format: NormalMapFormat::TwoChannel,
+            occlusion_strength: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(textures.map_factors(&cache), [0.0; 4]);
+    }
+
+    #[test]
+    fn normal_formats_decode_explicitly() {
+        assert_eq!(NormalMapFormat::default(), NormalMapFormat::Rgb);
+        assert_eq!(
+            NormalMapFormat::Rgb.decode([0.5, 0.5, 0.0], 1.0),
+            [0.0, 0.0, -1.0]
+        );
+        assert_eq!(
+            NormalMapFormat::TwoChannel.decode([0.5, 0.5, 0.0], 1.0),
+            [0.0, 0.0, 1.0]
+        );
+        let xy = NormalMapFormat::TwoChannel.decode([0.8, 0.5, 1.0], 1.0);
+        assert!((xy[0] - 0.6).abs() < 1e-6 && (xy[2] - 0.8).abs() < 1e-6);
+        assert_eq!(
+            NormalMapFormat::TwoChannel.decode([1.0, 0.5, 0.0], 0.0),
+            [0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            NormalMapFormat::Rgb.decode([1.0, 1.0, 1.0], 0.0),
+            [0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
     fn gpu_upload_roundtrip_skips_without_adapter() {
         // Real `upload_texture` + `upload_cached` dedup when an adapter
         // exists; a loud skip otherwise (same contract as the pixel-parity
@@ -744,6 +874,31 @@ mod tests {
             .expect("data role uploads separately");
         assert_eq!(data_handle, TextureHandle::from_raw(1));
         assert_eq!(cache.len(), 2);
+        let mut maps = MaterialTextureSet {
+            normal: Some(data_handle),
+            occlusion: Some(TextureHandle::from_raw(42)),
+            normal_scale: 2.0,
+            normal_format: NormalMapFormat::TwoChannel,
+            occlusion_strength: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(maps.map_factors(&cache), [0.0; 4]);
+        maps.normal_format = NormalMapFormat::Rgb;
+        maps.normal = Some(
+            cache
+                .upload_cached(&device, &queue, &image, TextureRole::Normal)
+                .expect("normal uploads"),
+        );
+        maps.occlusion = Some(
+            cache
+                .upload_cached(&device, &queue, &image, TextureRole::Occlusion)
+                .expect("occlusion uploads"),
+        );
+        assert_eq!(maps.map_factors(&cache), [2.0, 0.5, 0.0, 0.0]);
+        maps.normal_format = NormalMapFormat::TwoChannel;
+        assert_eq!(maps.map_factors(&cache), [2.0, 0.5, 1.0, 0.0]);
+        maps.normal = None;
+        assert_eq!(maps.map_factors(&cache), [0.0, 0.5, 0.0, 0.0]);
         assert_eq!(
             cache
                 .get(TextureHandle::from_raw(1))
@@ -753,14 +908,10 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm
         );
         // Validation failures never populate the cache.
-        let bad = CpuImage {
-            width: 2,
-            height: 2,
-            pixels: vec![0; 15],
-        };
+        let bad = CpuImage::new(2, 2, vec![0; 15]);
         let failed = cache.upload_cached(&device, &queue, &bad, TextureRole::BaseColor);
         assert!(failed.is_err());
-        assert_eq!(cache.len(), 2, "failures are not cached");
+        assert_eq!(cache.len(), 4, "failures are not cached");
     }
 
     /// Adapter handle, or `None` on headless hosts without a GPU — the

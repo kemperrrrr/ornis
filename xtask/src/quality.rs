@@ -2304,12 +2304,27 @@ fn ci_stages(stages: &mut StageList<'_>) {
         "crates/render/src/shaders/lighting_generated.wgsl",
         "cargo xtask build-shaders --check (deferred lighting WGSL drift)",
     );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-lighting"),
+        Some("fs_main_lighting_textured"),
+        "crates/render/src/shaders/lighting_textured_generated.wgsl",
+        "cargo xtask build-shaders --check (textured deferred lighting WGSL drift)",
+    );
     check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-lighting"),
         Some("fs_main_lighting_msaa"),
         "crates/render/src/shaders/lighting_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (deferred lighting 4x WGSL drift)",
+        "0:4,0:5,0:8",
+    );
+    check_shader_artifact_listed(
+        stages,
+        Some("ornis-gpu-lighting"),
+        Some("fs_main_lighting_textured_msaa"),
+        "crates/render/src/shaders/lighting_textured_msaa_generated.wgsl",
+        "cargo xtask build-shaders --check (textured deferred lighting 4x WGSL drift)",
         "0:4,0:5,0:8",
     );
     check_shader_artifact(

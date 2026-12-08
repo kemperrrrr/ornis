@@ -8,6 +8,7 @@ repository.workspace = true
 description = "GPU-independent material images, role-aware mip generation and KTX2 transcoding"
 
 [dependencies]
+bevy_mikktspace = "1.0"
 ktx2 = "0.5"
 # Pure Rust (including Zstd): the same transcoder builds on native and wasm.
 # Disable its ruzstd 0.7 dependency (RUSTSEC-2026-0344); inflate with the

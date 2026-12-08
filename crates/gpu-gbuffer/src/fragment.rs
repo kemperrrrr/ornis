@@ -59,6 +59,17 @@ fn fold(value: f32) -> f32 {
     }
 }
 
+/// Decodes Z from RGB or reconstructs it for an explicit two-channel map.
+#[inline(always)]
+fn decode_normal_z(encoded_z: f32, sx: f32, sy: f32, format: f32) -> f32 {
+    let rest = 1.0 - sx * sx - sy * sy;
+    if format > DIRECTION {
+        sqrt(if rest > DIRECTION { rest } else { DIRECTION })
+    } else {
+        encoded_z * 2.0 - 1.0
+    }
+}
+
 /// G-buffer fragment stage: materials → albedo, normal, motion, previous depth.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "fs_main")]`.
@@ -136,26 +147,26 @@ pub fn fs_main(
 
 /// Textured g-buffer: the same targets, with material maps folded in.
 ///
-/// One draw binds one material's base, metallic-roughness, normal and
-/// occlusion textures plus one sampler. That stays under WebGPU's floor of
+/// One draw binds base, metallic-roughness, emissive, normal and occlusion
+/// textures plus one sampler. That stays under WebGPU's floor of
 /// 16 sampled textures per stage; further materials are further draws rather
 /// than a texture array, because array layers must share a size and glTF
 /// images do not. An unbound normal uses scale `0`, which decodes a white
 /// fallback to tangent-space `+Z` and leaves the geometric normal exact.
 ///
 /// Location 7 is the occlusion factor in both lanes of an `Rg8Unorm` target.
-/// Emissive maps are not applied here: deferred lighting still reads emission
-/// from the material record, and a summed channel would clamp HDR values and
-/// then go unread. The untextured entry does not write location 7, so the
-/// default pipeline stays the previous one. This entry does not write motion.
-// qual:allow(complexity, max_function_lines=90) reason: "one fragment entry: four samples, the normalized TBN and the g-buffer stores"
-// qual:allow(srp, max_parameters=7) reason: "one parameter per binding this entry declares"
+/// Emissive map RGB is stored as linear factors in world-position XY and
+/// material-params Z. The material's HDR emission colour and luminance remain
+/// in the table. These lanes have different meanings in the legacy g-buffer.
+/// The untextured entry is unchanged. This entry does not write motion.
+// qual:allow(srp, max_parameters=8) reason: "one parameter per binding this entry declares"
 #[gpu_entry(fragment)]
 #[allow(clippy::too_many_arguments)]
 pub fn fs_main_textured(
     #[gpu(storage_buffer, group = 0, binding = 2, read_only)] materials: Storage<f32>,
     #[gpu(texture_2d, group = 0, binding = 3)] base_color_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 4)] metallic_roughness_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 5)] emissive_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 6)] normal_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 7)] occlusion_tex: Texture2d,
     #[gpu(sampler, group = 0, binding = 8)] material_sampler: Sampler,
@@ -172,20 +183,19 @@ pub fn fs_main_textured(
         metallic_roughness_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
     let metallic_map =
         metallic_roughness_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
+    let emission_r = emissive_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
+    let emission_g = emissive_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
+    let emission_b = emissive_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
     let normal_x = normal_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
     let normal_y = normal_tex.sample_auto_lane::<0, SAMPLER, 1>(material_sampler, u, v);
     let normal_z = normal_tex.sample_auto_lane::<0, SAMPLER, 2>(material_sampler, u, v);
     let occlusion_r = occlusion_tex.sample_auto_lane::<0, SAMPLER, 0>(material_sampler, u, v);
     let scale = map_factors.vec4_lane::<MAP_FACTORS_FIELD, { X_LANE }>();
     let strength = map_factors.vec4_lane::<MAP_FACTORS_FIELD, { Y_LANE }>();
+    let format = map_factors.vec4_lane::<MAP_FACTORS_FIELD, { Z_LANE }>();
     let sx = (normal_x * 2.0 - 1.0) * scale;
     let sy = (normal_y * 2.0 - 1.0) * scale;
-    let rest = 1.0 - sx * sx - sy * sy;
-    let sz = if normal_z <= DIRECTION {
-        sqrt(if rest > DIRECTION { rest } else { DIRECTION })
-    } else {
-        normal_z * 2.0 - 1.0
-    };
+    let sz = decode_normal_z(normal_z, sx, sy, format);
     let ts_x = normalize_lane::<0>(sx, sy, sz);
     let ts_y = normalize_lane::<1>(sx, sy, sz);
     let ts_z = normalize_lane::<2>(sx, sy, sz);
@@ -230,15 +240,35 @@ pub fn fs_main_textured(
     let opacity = materials.load(base + BASE_COLOR_WORD + OPACITY_LANE);
     let roughness = materials.load(base + SPECULAR_PARAMS_WORD + ROUGHNESS_LANE) * roughness_map;
     let metalness = materials.load(base + BASE_PARAMS_WORD + METALNESS_LANE) * metallic_map;
-    let specular_ior = materials.load(base + SPECULAR_PARAMS_WORD + SPECULAR_IOR_LANE);
     let coat_weight = materials.load(base + COAT_PARAMS_WORD + X_LANE as u32);
     let occlusion = HOMOGENEOUS + strength * (occlusion_r - HOMOGENEOUS);
-    let world_x = world_lane::<{ X_LANE as u32 }>();
-    let world_y = world_lane::<{ Y_LANE as u32 }>();
     fragment_store_at::<{ ALBEDO_TARGET }>(albedo_r, albedo_g, albedo_b, opacity);
     fragment_store_2_at::<{ NORMAL_TARGET }>(encoded_x, encoded_y);
     fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(material);
-    fragment_store_2_at::<{ WORLD_POS_TARGET }>(world_x, world_y);
-    fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, specular_ior, coat_weight);
+    fragment_store_2_at::<{ WORLD_POS_TARGET }>(emission_r, emission_g);
+    fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, emission_b, coat_weight);
     fragment_store_2_at::<{ OCCLUSION_TARGET }>(occlusion, occlusion);
+}
+
+/// Initialize the emissive factors of legacy pixels in an opt-in mixed frame.
+/// The host pipeline masks the material-parameter write to the blue lane.
+// qual:api — wasm export declared by `#[gpu_entry]`.
+#[gpu_entry(fragment)]
+pub fn fs_main_emissive_identity() {
+    fragment_store_2_at::<{ WORLD_POS_TARGET }>(1.0, 1.0);
+    fragment_store_at::<{ MAT_PARAMS_TARGET }>(1.0, 1.0, 1.0, 1.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_normal_z;
+
+    #[test]
+    fn normal_format_selects_rgb_or_reconstructed_z() {
+        assert_eq!(decode_normal_z(0.0, 0.0, 0.0, 0.0), -1.0);
+        assert_eq!(decode_normal_z(0.0, 0.0, 0.0, 1.0), 1.0);
+        assert!((decode_normal_z(1.0, 0.6, 0.0, 1.0) - 0.8).abs() < 1e-6);
+        assert_eq!(decode_normal_z(0.0, 2.0, 0.0, 1.0), 0.0);
+        assert_eq!(decode_normal_z(1.0, 0.0, 0.0, 0.0), 1.0);
+    }
 }

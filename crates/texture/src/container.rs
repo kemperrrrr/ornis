@@ -9,12 +9,40 @@ const MAX_FILE_BYTES: usize = 512 * 1024 * 1024;
 /// Validated material KTX2 (single 2D image, no arrays, cubemaps or HDR).
 /// Bytes are shared on clone; untrusted dimensions and level lengths are checked
 /// before the transcoder can allocate output or inflate Zstd data.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct Ktx2Image {
     bytes: Arc<[u8]>,
     width: u32,
     height: u32,
     encoding: Option<TextureEncoding>,
+    /// `VkFormat` of the container, when the header names one.
+    format_code: Option<u32>,
+    /// Fingerprint of the file bytes, computed when the container was parsed.
+    pub content_id: u64,
+}
+
+impl PartialEq for Ktx2Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.encoding == other.encoding
+            && self.format_code == other.format_code
+            && (std::sync::Arc::ptr_eq(&self.bytes, &other.bytes)
+                || (self.content_id == other.content_id
+                    && self.bytes.as_ref() == other.bytes.as_ref()))
+    }
+}
+
+impl Eq for Ktx2Image {}
+
+impl std::hash::Hash for Ktx2Image {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.width.hash(state);
+        self.height.hash(state);
+        self.encoding.hash(state);
+        self.format_code.hash(state);
+        self.content_id.hash(state);
+    }
 }
 
 impl Ktx2Image {
@@ -52,10 +80,12 @@ impl Ktx2Image {
             crate::basis::validate(&reader)?;
         }
         Ok(Self {
+            content_id: crate::fingerprint_of(&bytes),
             bytes,
             width: header.pixel_width,
             height: header.pixel_height,
             encoding,
+            format_code: header.format.map(|format| format.value()),
         })
     }
 
@@ -72,6 +102,15 @@ impl Ktx2Image {
     /// Native block format, or `None` when Basis needs a target format.
     pub fn encoding(&self) -> Option<TextureEncoding> {
         self.encoding
+    }
+
+    /// Whether the container is a two-channel normal map (RG or BC5).
+    ///
+    /// Those formats reconstruct Z in the shader. The importer still rejects
+    /// a container it cannot transcode; this reports the header of one that
+    /// was accepted.
+    pub fn is_two_channel(&self) -> bool {
+        matches!(self.format_code, Some(16 | 17 | 141 | 142))
     }
 
     /// Transcodes Basis mips, passes through native blocks, or decodes RGBA8 fallback.

@@ -347,6 +347,12 @@ pub fn spawn_gltf_world(store: &mut SmartStore, model: &Model) -> GltfSpawn {
         crate::insert_flat_pose(store, entity, &desc.transform);
         store.insert(entity, desc.mesh.clone());
         store.insert(entity, desc.material.clone());
+        if let Some(attributes) = &desc.mesh_attributes {
+            store.insert(entity, attributes.clone());
+        }
+        if let Some(images) = &desc.material_images {
+            store.insert(entity, images.clone());
+        }
         insert_morph_lanes(store, entity, &primitive.mesh);
         node_to_entity.entry(primitive.node).or_insert(entity);
         entities.push(entity);
@@ -1365,6 +1371,7 @@ mod tests {
             morph_weights: vec![],
             target_names: vec![],
             tangents: None,
+            textured_view: Default::default(),
         }
     }
 
@@ -1771,6 +1778,7 @@ mod tests {
             morph_weights: vec![],
             target_names: vec![],
             tangents: None,
+            textured_view: Default::default(),
         };
         assert!(skinned_mesh_from_loaded(skeleton, &bare).is_none());
         let half = LoadedMesh {
@@ -1795,6 +1803,7 @@ mod tests {
             morph_weights: vec![],
             target_names: vec![],
             tangents: None,
+            textured_view: Default::default(),
         };
         let live = skinned_mesh_from_loaded(skeleton, &mesh).expect("skinned mesh");
         assert_eq!(live.skeleton, skeleton);

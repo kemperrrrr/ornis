@@ -5,11 +5,9 @@
 //! bitangent is not stored: `w` is its sign, and the shader builds
 //! `b = cross(n, t) * w`. A mirrored UV island gets `w = -1`.
 //!
-//! The generator accumulates Lengyel partial derivatives per triangle, then
-//! Gram-Schmidt-orthogonalizes them against the shading normal. That is the
-//! MikkTSpace result for a mesh whose vertices are already split on hard
-//! edges — glTF's usual layout, and every primitive this engine builds. It
-//! does not weld vertices the source kept apart.
+//! MikkTSpace works on face corners and internally welds matching attributes.
+//! An indexed vertex can therefore require several different tangent frames.
+//! Callers that can split vertices should use the per-corner API.
 //!
 //! Occlusion darkens ambient and image-based light only. It is combined with
 //! screen-space AO by a product: the two measures are different scales
@@ -18,75 +16,173 @@
 
 /// Vertices in one triangle.
 const TRIANGLE: usize = 3;
-/// Below this UV-area the triangle does not contribute a tangent.
-const DEGENERATE_DET: f32 = 1e-8;
 /// Below this squared length a vector is treated as zero.
 const DEGENERATE_LEN2: f32 = 1e-12;
-/// Encoded normal blue at or below this means a two-channel (BC5) map.
-const TWO_CHANNEL_BLUE: f32 = 0.0;
+/// How far a shading normal may drift from unit length.
+const UNIT_NORMAL_EPSILON: f32 = 1e-3;
+/// Why an indexed mesh cannot be converted to MikkTSpace tangents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TangentError {
+    /// Attribute lengths, indices, normals, or floating-point values are invalid.
+    #[error("invalid tangent mesh attributes or indices")]
+    InvalidMesh,
+    /// A vertex has distinct corner frames and must be split.
+    #[error("vertex {vertex} needs distinct MikkTSpace corner tangents")]
+    ConflictingCorners {
+        /// Index of the vertex that needs splitting.
+        vertex: usize,
+    },
+}
 
-/// Per-vertex tangents `[tx, ty, tz, w]` for one indexed triangle mesh.
+/// Per-vertex MikkTSpace tangents `[tx, ty, tz, w]`.
 ///
-/// `w` is `+1` when `cross(n, t)` agrees with the accumulated bitangent and
-/// `-1` when the UV island is mirrored. A vertex no triangle covers, or a
-/// mesh with mismatched attribute lengths, gets a unit tangent orthogonal to
-/// its normal and `w = +1` (the untextured frame's handedness).
+/// Unused vertices receive an arbitrary orthogonal frame.
+///
+/// # Panics
+///
+/// Panics on invalid input or when a vertex needs multiple corner frames.
+/// Use [`try_mikktspace_tangents`] to handle these cases.
+// qual:allow(complexity, error_handling) reason: "documented panic wrapper; try_mikktspace_tangents is the fallible path"
 pub fn mikktspace_tangents(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     uvs: &[[f32; 2]],
     indices: &[u32],
 ) -> Vec<[f32; 4]> {
-    let count = positions.len();
-    if normals.len() != count || uvs.len() != count {
-        return (0..count)
-            .map(|index| {
-                let normal = normals.get(index).copied().unwrap_or([0.0, 1.0, 0.0]);
-                let tangent = orthogonal_to(normal);
-                [tangent[0], tangent[1], tangent[2], 1.0]
-            })
-            .collect();
+    try_mikktspace_tangents(positions, normals, uvs, indices).expect("MikkTSpace generation failed")
+}
+
+/// Generates a tangent per index, in triangle-corner order.
+///
+/// Normals must be finite unit vectors. Isolated degenerate corners for which
+/// MikkTSpace produces no frame use an arbitrary orthogonal frame with `w = 1`.
+/// `w` encodes `bitangent = cross(normal, tangent) * w`.
+///
+/// # Errors
+///
+/// Returns [`TangentError::InvalidMesh`] on mismatched lengths, non-finite
+/// attributes, non-unit normals, incomplete triangles or out-of-range indices.
+pub fn mikktspace_corner_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Result<Vec<[f32; 4]>, TangentError> {
+    if normals.len() != positions.len()
+        || uvs.len() != positions.len()
+        || !indices.len().is_multiple_of(TRIANGLE)
+        || indices.iter().any(|&i| i as usize >= positions.len())
+        || positions.iter().flatten().any(|x| !x.is_finite())
+        || uvs.iter().flatten().any(|x| !x.is_finite())
+        || normals.iter().any(|n| {
+            n.iter().any(|x| !x.is_finite()) || (len2(*n) - 1.0).abs() > UNIT_NORMAL_EPSILON
+        })
+    {
+        return Err(TangentError::InvalidMesh);
     }
-    let mut tan1 = vec![[0.0f32; 3]; count];
-    let mut tan2 = vec![[0.0f32; 3]; count];
-    for tri in indices.chunks_exact(TRIANGLE) {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if i0 >= count || i1 >= count || i2 >= count {
-            continue;
-        }
-        let (Some(sdir), Some(tdir)) = face_derivatives(
-            [positions[i0], positions[i1], positions[i2]],
-            [uvs[i0], uvs[i1], uvs[i2]],
-        ) else {
-            continue;
-        };
-        for index in [i0, i1, i2] {
-            tan1[index] = add3(tan1[index], sdir);
-            tan2[index] = add3(tan2[index], tdir);
-        }
+    if indices.is_empty() {
+        return Ok(Vec::new());
     }
-    tan1.into_iter()
-        .zip(tan2)
-        .zip(normals)
-        .map(|((tangent, bitangent), normal)| finish_tangent(*normal, tangent, bitangent))
+    let mut mesh = TangentMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        tangents: vec![None; indices.len()],
+    };
+    // The dependency's error enum is currently uninhabited.
+    bevy_mikktspace::generate_tangents(&mut mesh).map_err(|_| TangentError::InvalidMesh)?;
+    mesh.tangents
+        .into_iter()
+        .zip(indices)
+        .map(|(tangent, &index)| {
+            let tangent = tangent.unwrap_or_else(|| fallback_tangent(normals[index as usize]));
+            if tangent.iter().all(|v| v.is_finite()) {
+                Ok(tangent)
+            } else {
+                Err(TangentError::InvalidMesh)
+            }
+        })
         .collect()
+}
+
+/// Generates per-vertex tangents only if all corners of each vertex agree.
+///
+/// # Errors
+///
+/// Returns [`TangentError::InvalidMesh`] for invalid input or
+/// [`TangentError::ConflictingCorners`] if the vertex must be split.
+pub fn try_mikktspace_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> Result<Vec<[f32; 4]>, TangentError> {
+    let corners = mikktspace_corner_tangents(positions, normals, uvs, indices)?;
+    let mut tangents = vec![None; positions.len()];
+    for (&index, tangent) in indices.iter().zip(corners) {
+        let vertex = index as usize;
+        if tangents[vertex].is_some_and(|existing| existing != tangent) {
+            return Err(TangentError::ConflictingCorners { vertex });
+        }
+        tangents[vertex] = Some(tangent);
+    }
+    Ok(tangents
+        .into_iter()
+        .zip(normals)
+        .map(|(tangent, &normal)| tangent.unwrap_or_else(|| fallback_tangent(normal)))
+        .collect())
+}
+
+struct TangentMesh<'a> {
+    positions: &'a [[f32; 3]],
+    normals: &'a [[f32; 3]],
+    uvs: &'a [[f32; 2]],
+    indices: &'a [u32],
+    tangents: Vec<Option<[f32; 4]>>,
+}
+
+impl bevy_mikktspace::Geometry for TangentMesh<'_> {
+    fn num_faces(&self) -> usize {
+        self.indices.len() / TRIANGLE
+    }
+    fn num_vertices_of_face(&self, _: usize) -> usize {
+        TRIANGLE
+    }
+    fn position(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.positions[self.indices[face * TRIANGLE + vert] as usize]
+    }
+    fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
+        self.normals[self.indices[face * TRIANGLE + vert] as usize]
+    }
+    fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
+        self.uvs[self.indices[face * TRIANGLE + vert] as usize]
+    }
+    fn set_tangent(
+        &mut self,
+        tangent: Option<bevy_mikktspace::TangentSpace>,
+        face: usize,
+        vert: usize,
+    ) {
+        self.tangents[face * TRIANGLE + vert] = tangent.map(|t| t.tangent_encoded());
+    }
+}
+
+fn fallback_tangent(normal: [f32; 3]) -> [f32; 4] {
+    let t = orthogonal_to(normal);
+    [t[0], t[1], t[2], 1.0]
 }
 
 /// Decode one normal-map texel into a tangent-space vector.
 ///
 /// `texel` is linear `[0, 1]` (the hardware `unorm` sample). `normal_scale`
 /// is glTF `normalScale`: it scales X and Y after the `2c - 1` decode, and a
-/// scale of `0` leaves a flat `+Z` when the blue channel is present. A blue
-/// channel of `0` is a two-channel map (BC5 / RG): Z is reconstructed as the
-/// positive square root so the vector stays in the outward hemisphere.
+/// scale of `0` removes the XY components. All three channels are decoded,
+/// including a zero blue channel, as required for glTF RGB normal maps.
 pub fn decode_normal_map(texel: [f32; 3], normal_scale: f32) -> [f32; 3] {
     let x = (texel[0] * 2.0 - 1.0) * normal_scale;
     let y = (texel[1] * 2.0 - 1.0) * normal_scale;
-    let z = if texel[2] <= TWO_CHANNEL_BLUE {
-        (1.0 - x * x - y * y).max(0.0).sqrt()
-    } else {
-        texel[2] * 2.0 - 1.0
-    };
+    let z = texel[2] * 2.0 - 1.0;
     normalize3([x, y, z])
 }
 
@@ -121,44 +217,6 @@ pub fn combine_occlusion(screen_ao: f32, material_ao: f32) -> f32 {
     screen_ao * material_ao
 }
 
-/// Partial derivatives of one triangle, or `None` when the UV area vanishes.
-fn face_derivatives(
-    positions: [[f32; 3]; TRIANGLE],
-    uvs: [[f32; 2]; TRIANGLE],
-) -> (Option<[f32; 3]>, Option<[f32; 3]>) {
-    let (p0, p1, p2) = (positions[0], positions[1], positions[2]);
-    let (uv0, uv1, uv2) = (uvs[0], uvs[1], uvs[2]);
-    let e1 = sub3(p1, p0);
-    let e2 = sub3(p2, p0);
-    let duv1 = [uv1[0] - uv0[0], uv1[1] - uv0[1]];
-    let duv2 = [uv2[0] - uv0[0], uv2[1] - uv0[1]];
-    let det = duv1[0] * duv2[1] - duv2[0] * duv1[1];
-    if det.abs() <= DEGENERATE_DET {
-        return (None, None);
-    }
-    let r = 1.0 / det;
-    let sdir = scale3(sub3(scale3(e1, duv2[1]), scale3(e2, duv1[1])), r);
-    let tdir = scale3(sub3(scale3(e2, duv1[0]), scale3(e1, duv2[0])), r);
-    (Some(sdir), Some(tdir))
-}
-
-/// Gram-Schmidt tangent plus the bitangent sign.
-fn finish_tangent(normal: [f32; 3], tangent: [f32; 3], bitangent: [f32; 3]) -> [f32; 4] {
-    let n = normalize3(normal);
-    let projected = sub3(tangent, scale3(n, dot3(n, tangent)));
-    let t = if len2(projected) <= DEGENERATE_LEN2 {
-        orthogonal_to(n)
-    } else {
-        normalize3(projected)
-    };
-    let w = if dot3(cross(n, t), bitangent) < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    [t[0], t[1], t[2], w]
-}
-
 /// Any unit vector orthogonal to `normal` (`+X` when `normal` vanishes).
 fn orthogonal_to(normal: [f32; 3]) -> [f32; 3] {
     if len2(normal) <= DEGENERATE_LEN2 {
@@ -179,10 +237,6 @@ fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
 fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
     [v[0] * s, v[1] * s, v[2] * s]
 }
@@ -191,7 +245,9 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+/// Right-handed cross product of two 3-vectors.
+#[must_use]
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -264,23 +320,133 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_fan_matches_original_c_reference_per_corner() {
+        // Generated with genTangSpaceDefault from mmikk/MikkTSpace, via
+        // mikktspace-sys 0.1.1's bundled C source. The nonuniform angles and
+        // UV derivatives distinguish Mikk's weighting from a derivative sum.
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 4];
+        let uvs = [[0.0, 0.0], [2.0, 0.0], [0.0, 1.0], [-1.0, -1.0]];
+        let expected = [
+            [0.92387945, -0.38268343, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.94847924, -0.31683907, 0.0, 1.0],
+            [0.92387945, -0.38268343, 0.0, 1.0],
+            [0.94847924, -0.31683907, 0.0, 1.0],
+            [0.70710677, -0.70710677, 0.0, 1.0],
+        ];
+        let actual =
+            mikktspace_corner_tangents(&positions, &normals, &uvs, &[0, 1, 2, 0, 2, 3]).unwrap();
+        for (actual, expected) in actual.iter().zip(expected) {
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-5, "{actual:?} != {expected:?}");
+            }
+        }
+        // The reference welds identical position/normal/UV triples even when
+        // the input indices differ.
+        let unwelded_positions = [
+            positions[0],
+            positions[1],
+            positions[2],
+            positions[3],
+            positions[0],
+            positions[2],
+        ];
+        let unwelded_uvs = [uvs[0], uvs[1], uvs[2], uvs[3], uvs[0], uvs[2]];
+        let unwelded = mikktspace_corner_tangents(
+            &unwelded_positions,
+            &[[0.0, 0.0, 1.0]; 6],
+            &unwelded_uvs,
+            &[0, 1, 2, 4, 5, 3],
+        )
+        .unwrap();
+        for (frame, expected) in unwelded.iter().zip(expected) {
+            for (a, e) in frame.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-5, "{frame:?} != {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_shared_vertices_require_split() {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 4];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0]];
+        let indices = [0, 1, 2, 0, 2, 3];
+        let corners = mikktspace_corner_tangents(&positions, &normals, &uvs, &indices).unwrap();
+        for tangent in &corners[..3] {
+            assert_eq!(*tangent, [1.0, 0.0, 0.0, 1.0]);
+        }
+        for tangent in &corners[3..] {
+            assert_eq!(*tangent, [-1.0, 0.0, 0.0, -1.0]);
+        }
+        assert_eq!(
+            try_mikktspace_tangents(&positions, &normals, &uvs, &indices),
+            Err(TangentError::ConflictingCorners { vertex: 0 })
+        );
+    }
+
+    #[test]
+    fn validates_input_and_handles_unused_and_degenerate_vertices() {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ];
+        let normals = [[0.0, 0.0, 1.0]; 4];
+        let uvs = [[0.0, 0.0]; 4];
+        let frames = try_mikktspace_tangents(&positions, &normals, &uvs, &[0, 1, 2]).unwrap();
+        for frame in frames {
+            assert_unit_orthogonal([0.0, 0.0, 1.0], frame);
+        }
+        for bad in [&[0, 1][..], &[0, 1, 4][..]] {
+            assert_eq!(
+                mikktspace_corner_tangents(&positions, &normals, &uvs, bad),
+                Err(TangentError::InvalidMesh)
+            );
+        }
+        assert_eq!(
+            mikktspace_corner_tangents(&positions, &normals[..3], &uvs, &[]),
+            Err(TangentError::InvalidMesh)
+        );
+        let mut bad_normals = normals;
+        bad_normals[0] = [0.0; 3];
+        assert_eq!(
+            mikktspace_corner_tangents(&positions, &bad_normals, &uvs, &[]),
+            Err(TangentError::InvalidMesh)
+        );
+    }
+
+    #[test]
     fn cube_tangents_are_unit_orthogonal_and_signed() {
         let mesh = ornis_mesh_editor::MeshData::unit_box();
         let tangents =
-            mikktspace_tangents(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices);
-        assert_eq!(tangents.len(), mesh.positions.len());
-        for (tangent, normal) in tangents.iter().zip(&mesh.normals) {
-            assert_unit_orthogonal(*normal, *tangent);
+            mikktspace_corner_tangents(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices)
+                .unwrap();
+        assert_eq!(tangents.len(), mesh.indices.len());
+        for (tangent, &index) in tangents.iter().zip(&mesh.indices) {
+            assert_unit_orthogonal(mesh.normals[index as usize], *tangent);
         }
     }
 
     #[test]
     fn sphere_tangents_stay_on_the_surface() {
         let (positions, normals, uvs, indices) = uv_sphere(8, 4);
-        let tangents = mikktspace_tangents(&positions, &normals, &uvs, &indices);
-        assert_eq!(tangents.len(), positions.len());
-        for (tangent, normal) in tangents.iter().zip(&normals) {
-            assert_unit_orthogonal(*normal, *tangent);
+        let tangents = mikktspace_corner_tangents(&positions, &normals, &uvs, &indices).unwrap();
+        assert_eq!(tangents.len(), indices.len());
+        for (tangent, &index) in tangents.iter().zip(&indices) {
+            assert_unit_orthogonal(normals[index as usize], *tangent);
         }
     }
 
@@ -292,8 +458,8 @@ mod tests {
         let scaled = decode_normal_map([1.0, 0.5, 1.0], 0.0);
         assert!(scaled[0].abs() < 1e-6 && scaled[1].abs() < 1e-6);
         assert!((scaled[2] - 1.0).abs() < 1e-6);
-        let reconstructed = decode_normal_map([0.5, 0.5, 0.0], 1.0);
-        assert!((reconstructed[2] - 1.0).abs() < 1e-5, "{reconstructed:?}");
+        let negative_z = decode_normal_map([0.5, 0.5, 0.0], 1.0);
+        assert_eq!(negative_z, [0.0, 0.0, -1.0]);
         let geometric = [0.0, 0.0, 1.0];
         let tangent = [1.0, 0.0, 0.0, 1.0];
         let unchanged = apply_tbn(geometric, tangent, [0.0, 0.0, 1.0]);
