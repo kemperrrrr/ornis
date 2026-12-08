@@ -13,6 +13,15 @@ const CIRCLES: usize = 3;
 pub(super) const SPHERE_VERTICES: u32 = (CIRCLES * CIRCLE_SEGMENTS * 2) as u32;
 /// Line-list vertices of one frustum's twelve edges.
 pub(super) const FRUSTUM_VERTICES: u32 = 24;
+/// Corners of a frustum; corner `i` sets [`X_BIT`], [`Y_BIT`], [`Z_BIT`]
+/// for its far side along each axis.
+const CORNERS: usize = 8;
+/// Corner bit of the `+x` side.
+const X_BIT: usize = 1;
+/// Corner bit of the `+y` side.
+const Y_BIT: usize = 2;
+/// Corner bit of the far plane.
+const Z_BIT: usize = 4;
 
 /// Colour of an instance in the camera list.
 const VISIBLE: [f32; 4] = [0.1, 1.0, 0.2, 1.0];
@@ -83,13 +92,13 @@ pub(super) fn push_unit_sphere(points: &mut Vec<[f32; 3]>) {
 pub(super) fn push_frustum(points: &mut Vec<[f32; 3]>, view_proj: &Mat4) -> bool {
     let inverse = view_proj.inverse();
     let corner = |index: usize| {
-        let x = if index & 1 == 0 { -1.0 } else { 1.0 };
-        let y = if index & 2 == 0 { -1.0 } else { 1.0 };
-        let z = if index & 4 == 0 { 0.0 } else { 1.0 };
+        let x = if index & X_BIT == 0 { -1.0 } else { 1.0 };
+        let y = if index & Y_BIT == 0 { -1.0 } else { 1.0 };
+        let z = if index & Z_BIT == 0 { 0.0 } else { 1.0 };
         let world = inverse * Vec4::new(x, y, z, 1.0);
         world.truncate() / world.w
     };
-    let corners: Vec<Vec3> = (0..8).map(corner).collect();
+    let corners: Vec<Vec3> = (0..CORNERS).map(corner).collect();
     if !corners.iter().all(|corner| corner.is_finite()) {
         return false;
     }
@@ -100,11 +109,11 @@ pub(super) fn push_frustum(points: &mut Vec<[f32; 3]>, view_proj: &Mat4) -> bool
     true
 }
 
-/// The twelve edges of a box whose corner `i` has bit 0 = `x`, bit 1 =
-/// `y`, bit 2 = `z`: every pair of corners differing in one bit.
+/// The twelve edges of a box over [`CORNERS`]: every pair of corners
+/// differing in one bit.
 fn frustum_edges() -> impl Iterator<Item = (usize, usize)> {
-    (0..8_usize).flat_map(|from| {
-        [1_usize, 2, 4]
+    (0..CORNERS).flat_map(|from| {
+        [X_BIT, Y_BIT, Z_BIT]
             .into_iter()
             .filter(move |bit| from & bit == 0)
             .map(move |bit| (from, from | bit))
