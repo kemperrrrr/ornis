@@ -1,7 +1,8 @@
-# TEMPORARY (#345): the frame A/B `vertex` scene on the merge base and on
-# the branch, alternating in one macOS job, posted as a PR comment (the
-# job logs are not reachable from the agent sandbox). Removed before merge.
-name: frame A/B before/after (temporary)
+# TEMPORARY (#345/#127): splits the frame A/B `cpu` column of the
+# `vertex` scene into prepare / gbuffer encode / shadow encode (patched in
+# CI only, nothing committed to the test), posted as a PR comment.
+# Removed before merge.
+name: frame A/B cpu split (temporary)
 on:
   push:
     branches: [arena/ef74dd4a-ornis]
@@ -10,45 +11,60 @@ permissions:
   contents: read
   pull-requests: write
 jobs:
-  ab:
+  split:
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       ORNIS_REQUIRE_GPU: "1"
       ORNIS_FRAME_AB_SCENES: vertex
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
-      - name: Base and branch, alternating
+      - name: Patch, run, aggregate
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          base=7fc5317277217b5fce86e857efed66a339ba2301
-          git worktree add -q "$RUNNER_TEMP/base" "$base"
-          export CARGO_TARGET_DIR="$PWD/target"
-          run() {
-            cargo test --locked --release -p ornis-render --features test-util --test frame_cull_ab -- \
-              --include-ignored --nocapture --test-threads=1 > "$1" 2>&1
-            echo "exit $?" >> "$1"
-          }
-          for round in 1 2 3; do
-            (cd "$RUNNER_TEMP/base" && run "$RUNNER_TEMP/base$round.log")
-            run "$RUNNER_TEMP/head$round.log"
-          done
-          {
-            echo '<!--frame-ab-tmp-->'
-            echo '### frame A/B `vertex`, macOS (ms, p50 p99), base `7fc5317` vs branch, 3 alternating rounds'
-            for round in 1 2 3; do
-              for side in base head; do
-                echo "#### round $round: $side"
-                echo '```'
-                grep -E 'frame ab vertex|^exit|panicked|FAILED' "$RUNNER_TEMP/$side$round.log" | head -c 6000
-                echo '```'
-              done
-            done
-          } > "$RUNNER_TEMP/body.md"
+          python3 - <<'PY'
+          p = "crates/render/tests/frame_cull_ab.rs"
+          s = open(p).read()
+          def sub(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          sub("        let armed = renderer.profile_prepare_indirect(",
+              "        let t0 = Instant::now();\n        let armed = renderer.profile_prepare_indirect(")
+          sub("        let mut gbuffer = device.create_command_encoder(&Default::default());",
+              "        let t1 = Instant::now();\n        let mut gbuffer = device.create_command_encoder(&Default::default());")
+          sub("        let mut shadows = device.create_command_encoder(&Default::default());",
+              "        let t2 = Instant::now();\n        let mut shadows = device.create_command_encoder(&Default::default());")
+          sub("        let cpu = clock.elapsed();",
+              "        let t3 = Instant::now();\n        eprintln!(\"SPLIT {} {} {} {}\", renderer.indirect_draw(), (t1 - t0).as_micros(), (t2 - t1).as_micros(), (t3 - t2).as_micros());\n        let cpu = clock.elapsed();")
+          open(p, "w").write(s)
+          PY
+          cargo test --locked --release -p ornis-render --features test-util --test frame_cull_ab -- \
+            --include-ignored --nocapture --test-threads=1 > "$RUNNER_TEMP/ab.log" 2>&1
+          echo "exit $?" >> "$RUNNER_TEMP/ab.log"
+          python3 - "$RUNNER_TEMP/ab.log" > "$RUNNER_TEMP/body.md" <<'PY'
+          import re, statistics, sys
+          rows = {}
+          for line in open(sys.argv[1]):
+              m = re.search(r"SPLIT (true|false) (\d+) (\d+) (\d+)", line)
+              if m:
+                  rows.setdefault(m.group(1), []).append([int(x) for x in m.groups()[1:]])
+          print("<!--frame-ab-split-->")
+          print("### vertex cpu split, macOS (µs): prepare / gbuffer encode / shadow encode")
+          print("| indirect | frames | prepare p50 | gbuffer p50 | shadows p50 | prepare p90 | gbuffer p90 | shadows p90 |")
+          print("|---|---|---|---|---|---|---|---|")
+          for key, vals in rows.items():
+              cols = list(zip(*vals))
+              q = lambda c, f: sorted(c)[int(len(c) * f)]
+              print(f"| {key} | {len(vals)} | " + " | ".join(str(q(c, 0.5)) for c in cols) + " | " + " | ".join(str(q(c, 0.9)) for c in cols) + " |")
+          print("```")
+          for line in open(sys.argv[1]):
+              if re.search(r"frame ab vertex|^exit|panicked|FAILED|error", line):
+                  print(line.rstrip()[:400])
+          print("```")
+          PY
           gh pr comment 359 --body-file "$RUNNER_TEMP/body.md"
