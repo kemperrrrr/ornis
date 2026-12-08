@@ -20,7 +20,9 @@ jobs:
       - name: Generate the WGSL and clippy the kernel crate
         shell: bash
         run: |
+          set +e
           status=0
+          mkdir -p crates/render/src/renderer/occlusion
           run() { echo "### $*" >> "$RUNNER_TEMP/log.txt"; "$@" 2>&1 | tee -a "$RUNNER_TEMP/log.txt"; [ "${PIPESTATUS[0]}" = 0 ] || status=1; }
           run cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main_pyramid --artifact crates/render/src/renderer/occlusion/pyramid_generated.wgsl
           run cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main --artifact crates/render/src/renderer/occlusion/test_generated.wgsl
@@ -29,12 +31,13 @@ jobs:
       - name: Post the failure log to the PR
         if: failure()
         env:
+          CARGO_TERM_COLOR: never
           GH_TOKEN: ${{ github.token }}
         run: |
           {
             echo '<!--shadergen-log-->'
             echo '```'
-            grep -v -E '^\s*(Compiling|Downloaded|Downloading|Checking|Updating|Locking|Adding) ' "$RUNNER_TEMP/log.txt" | tail -c 60000
+            sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/log.txt" | grep -v -E '^\s*(Compiling|Downloaded|Downloading|Checking|Updating|Locking|Adding) ' | tail -c 60000
             echo '```'
           } > "$RUNNER_TEMP/body.md"
           gh pr comment 357 --body-file "$RUNNER_TEMP/body.md"
