@@ -142,7 +142,6 @@ impl NativeOptions {
         Self::from_args(title, &argv, stats_env.as_deref())
     }
 
-    // qual:allow(complexity, max_nesting_depth=5) reason: "flag pairs nest only while the parser checks textured mode against AA and AO"
     fn from_args(title: impl Into<String>, argv: &[String], stats_env: Option<&str>) -> Self {
         let stats = stats::stats_requested(argv, stats_env);
         let mut args = argv.iter().peekable();
@@ -185,42 +184,22 @@ impl NativeOptions {
                 "--detail-culling" => {
                     detail_culling = next_option_value(&mut args).map(known_detail_culling);
                 }
-                "--frame-culling" => match next_option_value(&mut args) {
-                    Some(name) => {
-                        frame_culling = known_frame_culling(FrameCulling::from_name(name), name);
-                    }
-                    None => {
-                        argument_error
-                            .get_or_insert_with(|| "--frame-culling requires a value".to_owned());
-                    }
-                },
-                other => {
-                    if let Some(value) = other.strip_prefix("--ao=") {
-                        keep_first_ao(&mut ambient_occlusion, (!value.is_empty()).then_some(value));
-                    } else if let Some(value) = other.strip_prefix("--aa=") {
-                        aa_explicit = true;
-                        assign_aa(
-                            &mut anti_alias,
-                            &mut argument_error,
-                            (!value.is_empty()).then_some(value),
-                        );
-                    } else if let Some(value) = other.strip_prefix("--frame-culling=") {
-                        if value.is_empty() {
-                            argument_error.get_or_insert_with(|| {
-                                "--frame-culling requires a value".to_owned()
-                            });
-                        } else {
-                            frame_culling =
-                                known_frame_culling(FrameCulling::from_name(value), value);
-                        }
-                    } else if let Some(value) = other.strip_prefix("--frames=") {
-                        assign_frames(
-                            &mut frames,
-                            &mut argument_error,
-                            (!value.is_empty()).then_some(value),
-                        );
-                    }
-                }
+                "--frame-culling" => assign_frame_culling(
+                    &mut frame_culling,
+                    &mut argument_error,
+                    next_option_value(&mut args),
+                ),
+                other => assign_equals_options(
+                    other,
+                    &mut EqualsOptions {
+                        ambient_occlusion: &mut ambient_occlusion,
+                        aa_explicit: &mut aa_explicit,
+                        anti_alias: &mut anti_alias,
+                        argument_error: &mut argument_error,
+                        frame_culling: &mut frame_culling,
+                        frames: &mut frames,
+                    },
+                ),
             }
         }
         if textured_forward && !aa_explicit {
@@ -245,6 +224,43 @@ impl NativeOptions {
     }
 }
 
+struct EqualsOptions<'a> {
+    ambient_occlusion: &'a mut Result<Option<AoSettings>, NativeAoError>,
+    aa_explicit: &'a mut bool,
+    anti_alias: &'a mut AntiAliasMode,
+    argument_error: &'a mut Option<String>,
+    frame_culling: &'a mut Option<FrameCulling>,
+    frames: &'a mut Option<u64>,
+}
+
+fn assign_equals_options(arg: &str, options: &mut EqualsOptions<'_>) {
+    if let Some(value) = arg.strip_prefix("--ao=") {
+        keep_first_ao(
+            options.ambient_occlusion,
+            (!value.is_empty()).then_some(value),
+        );
+    } else if let Some(value) = arg.strip_prefix("--aa=") {
+        *options.aa_explicit = true;
+        assign_aa(
+            options.anti_alias,
+            options.argument_error,
+            (!value.is_empty()).then_some(value),
+        );
+    } else if let Some(value) = arg.strip_prefix("--frame-culling=") {
+        assign_frame_culling(
+            options.frame_culling,
+            options.argument_error,
+            (!value.is_empty()).then_some(value),
+        );
+    } else if let Some(value) = arg.strip_prefix("--frames=") {
+        assign_frames(
+            options.frames,
+            options.argument_error,
+            (!value.is_empty()).then_some(value),
+        );
+    }
+}
+
 fn assign_aa(slot: &mut AntiAliasMode, error: &mut Option<String>, value: Option<&str>) {
     let Some(name) = value.filter(|name| !name.is_empty()) else {
         error.get_or_insert_with(|| "--aa requires a value".to_owned());
@@ -258,6 +274,18 @@ fn assign_aa(slot: &mut AntiAliasMode, error: &mut Option<String>, value: Option
             });
         }
     }
+}
+
+fn assign_frame_culling(
+    slot: &mut Option<FrameCulling>,
+    error: &mut Option<String>,
+    value: Option<&str>,
+) {
+    let Some(name) = value.filter(|name| !name.is_empty()) else {
+        error.get_or_insert_with(|| "--frame-culling requires a value".to_owned());
+        return;
+    };
+    *slot = known_frame_culling(FrameCulling::from_name(name), name);
 }
 
 fn assign_frames(slot: &mut Option<u64>, error: &mut Option<String>, value: Option<&str>) {
