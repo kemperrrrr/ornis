@@ -9,6 +9,9 @@
 //!   (nine culled views per frame: camera, two layers, six cube faces).
 //! - `cluster`: the `cpu` grid with only the directional light, 1 % of
 //!   it moving in ten contiguous blocks: the sparse write runs.
+//! - `occluded` (#233 M1): 250k static `vertex` spheres seen through the
+//!   same camera, with one large sphere in front of it hiding most of
+//!   what the frustum keeps.
 //!
 //! Every frame runs the production upload (`upload_instances_with_changes`
 //! through the `profile_upload_changed` hook: changed-only record build,
@@ -26,7 +29,9 @@
 //! is its single-thread reference), plus `off_full` — `Off` with the
 //! instance upload forced back to a whole-frame write, the in-run
 //! reference of the dirty-run upload — and `indirect`: `auto` with the
-//! camera draw compacted on the GPU (#233). The first `WARM_FRAMES` of each block (the dense re-mirror after the mode
+//! camera draw compacted on the GPU (#233), and `occlusion`: `indirect`
+//! with the two-phase Hi-Z test on (its `armed` line adds the last
+//! frame's early / deferred / late / culled counts). The first `WARM_FRAMES` of each block (the dense re-mirror after the mode
 //! switch, the BVH bulk build) are left out. On the `cpu` scene one extra
 //! `bvh_audit` block runs the BVH past its first periodic audit round, so
 //! its p99 carries the audit.
@@ -68,7 +73,7 @@ use ornis_render::{
 };
 use report::{Sample, Series, report};
 use scene::{
-    EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, movers, surface_config,
+    EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, movers, occluder, surface_config,
 };
 use stamps::{Stamps, timed_passes};
 
@@ -122,10 +127,12 @@ impl Bench {
         renderer.set_camera(&queue, &view_proj.to_cols_array_2d(), EYE);
         renderer.set_lights(&queue, [0.05, 0.05, 0.08], &lights(spec.all_lights));
         let (segments, rings) = spec.tessellation;
+        let mut instances = grid(spec.count);
+        instances.extend(spec.occluded.then(occluder));
         Self {
             mesh: create_sphere(&device, 1.0, segments, rings),
-            instances: grid(spec.count),
-            entities: (0..spec.count as u32).map(Entity::new).collect(),
+            entities: (0..instances.len() as u32).map(Entity::new).collect(),
+            instances,
             stamps: Stamps::new(&device, &queue),
             device,
             queue,
@@ -213,6 +220,7 @@ impl Bench {
         self.renderer.set_frame_culling(arm.mode);
         self.renderer.profile_force_full_upload(arm.full_upload);
         self.renderer.set_indirect_draw(arm.indirect);
+        self.renderer.set_occlusion_culling(arm.occlusion);
         self.armed = 0;
         for index in 0..frames {
             let sample = self.frame();
@@ -221,6 +229,9 @@ impl Bench {
             }
         }
         series.stats = self.renderer.frame_cull_stats();
+        series.occlusion = self
+            .renderer
+            .read_occlusion_counts(&self.device, &self.queue);
     }
 }
 
@@ -285,11 +296,15 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
         println!("{}", report(spec.label, arm.name, series));
     }
     let frames = ROUNDS * BLOCK_FRAMES;
-    for (arm, armed) in ARMS.iter().zip(armed).filter(|(arm, _)| arm.indirect) {
-        println!(
-            "frame ab {} {} armed: {armed} of {frames}",
-            spec.label, arm.name
-        );
+    for ((arm, armed), series) in ARMS.iter().zip(armed).zip(&series) {
+        if arm.indirect {
+            println!(
+                "frame ab {} {} armed: {armed} of {frames}{}",
+                spec.label,
+                arm.name,
+                occlusion_note(series)
+            );
+        }
     }
     if spec.audit {
         let mut audit = Series::default();
@@ -297,6 +312,17 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
         assert_engaged(spec, BVH, audit.stats);
         println!("{}", report(spec.label, "bvh_audit", &audit));
     }
+}
+
+/// The Hi-Z counts of a block's last frame, for its `armed` line; empty
+/// when occlusion culling did not run.
+fn occlusion_note(series: &Series) -> String {
+    series.occlusion.map_or_else(String::new, |counts| {
+        format!(
+            ", hi-z early {} deferred {} late {} culled {}",
+            counts.early, counts.deferred, counts.late, counts.culled
+        )
+    })
 }
 
 #[test]
