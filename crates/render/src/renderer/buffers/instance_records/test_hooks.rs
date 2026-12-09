@@ -8,7 +8,7 @@
 use ornis_core::ComponentChanges;
 
 use super::super::super::{Renderer3D, write_lock};
-use super::{InstanceFrame, PerObjectGpu, upload_ranges};
+use super::{DirtyRange, InstanceFrame, PerObjectGpu, upload_ranges};
 
 /// What the per-object buffer may still lack of the cached records after
 /// staging hooks built records without writing them.
@@ -32,6 +32,30 @@ pub(crate) struct TestWrites {
     pub(crate) force_full: bool,
     /// The unwritten part of the cache.
     pub(crate) debt: WriteDebt,
+    /// Every record write so far (#361).
+    pub(crate) tally: WriteTally,
+}
+
+/// `queue.write_buffer` calls and bytes into the per-object buffer since
+/// the renderer was created (#361): the frame A/B gates the dirty-run
+/// upload on these instead of on runner time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteTally {
+    /// Record writes, one per run.
+    pub(crate) calls: u64,
+    /// Bytes those writes carried.
+    pub(crate) bytes: u64,
+}
+
+impl WriteTally {
+    /// Counts the writes of `ranges`, one call per run.
+    pub(crate) fn add(&mut self, ranges: &[DirtyRange]) {
+        let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64;
+        for range in ranges {
+            self.calls += 1;
+            self.bytes += u64::from(range.count) * record_bytes;
+        }
+    }
 }
 
 impl TestWrites {
@@ -117,6 +141,7 @@ impl Renderer3D {
             WriteDebt::Runs(dirty) => upload_ranges(len, Some(&dirty), full),
             WriteDebt::Whole => upload_ranges(len, None, full),
         };
+        cache.test_writes.tally.add(&ranges);
         self.write_record_ranges(queue, &cache.records, &ranges);
         self.write_cull_spheres(queue, &cache.records, &ranges);
     }

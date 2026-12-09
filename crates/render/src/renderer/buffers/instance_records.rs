@@ -151,6 +151,8 @@ impl Renderer3D {
         #[cfg(not(any(test, feature = "test-util")))]
         let full = false;
         let ranges = upload_ranges(cache.records.len(), Some(&dirty), full);
+        #[cfg(any(test, feature = "test-util"))]
+        cache.test_writes.tally.add(&ranges);
         self.write_record_ranges(queue, &cache.records, &ranges);
         self.write_cull_spheres(queue, &cache.records, &ranges);
         self.sync_frame_cull(queue, &cache.records, changed.map(|_| dirty.as_slice()));

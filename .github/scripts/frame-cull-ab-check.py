@@ -19,11 +19,20 @@ renderer (absolute times of a shared runner are reference only):
 - `linear` and `auto` frame p50 (cpu + gbuffer + shadows wall clock) at
   most RATIO_FRAME x `off`: culling, on by default as `auto` (#233), must
   pay for itself on the frame;
-- `off` upload p50 at most RATIO_UPLOAD[scene] x `off_full` upload p50:
-  the dirty-run instance upload against the whole-frame write it
-  replaced. Strict where the runs are sparse (`vertex` and `occluded`
-  static: nothing to write; `cluster`: ten short runs), noise-wide where
-  they merge into nearly the whole buffer (`cpu`, a 1 % stride);
+- the dirty-run instance upload against the whole-frame write it
+  replaced (`off` against `off_full`), on what it writes (#361): the
+  `writes` / `bytes` columns count the `queue.write_buffer` calls and
+  bytes into the per-object buffer, so these gates do not depend on the
+  runner's clock. On every scene `off_full` writes the frame in one call
+  per frame and `off` never writes more bytes than that. Where the runs
+  are sparse (WRITE_GATED: `vertex` and `occluded` static, nothing to
+  write; `cluster`, ten short blocks moving) `off` stays within
+  WRITE_GATED[scene] = (calls, share of the `off_full` bytes) on every
+  frame. Upload time is gated only on the dense scenes, where the runs
+  merge into nearly the whole buffer (`cpu`, a 1 % stride): `off` upload
+  p50 at most RATIO_UPLOAD x `off_full`, noise-wide. The sparse scenes'
+  upload time is reported only: `cluster` at 0.5 failed on runner noise
+  (#361);
 - `off` frame p50 at most RATIO_UPLOAD_FRAME x `off_full`: the transfer
   of the written bytes happens at submit (inside `gbuffer` wall), so the
   frame must not lose what the upload column wins.
@@ -42,8 +51,12 @@ import sys
 RATIO_AUTO = 1.25
 AUTO_UNGATED = {"occluded"}
 RATIO_FRAME = 1.0
-RATIO_UPLOAD = {"vertex": 0.25, "occluded": 0.25, "cluster": 0.5}
-RATIO_UPLOAD_DEFAULT = 1.15
+# Sparse scenes: (most `off` write calls per frame, most `off` bytes per
+# frame as a share of the `off_full` frame write). `cluster` moves ten
+# blocks of 100 records; with last frame's movers settling next to them
+# each block is one run (two at the phase wrap), about 2 % of the frame.
+WRITE_GATED = {"vertex": (0, 0.0), "occluded": (0, 0.0), "cluster": (20, 0.1)}
+RATIO_UPLOAD = 1.15
 RATIO_UPLOAD_FRAME = 1.15
 
 NUM = r"([0-9.]+)"
@@ -51,18 +64,22 @@ PAIR = rf"{NUM} {NUM}"
 LINE = re.compile(
     rf"frame ab (\w+) (\w+): cpu {PAIR} upload {PAIR} gbuffer {PAIR} shadows {PAIR} "
     rf"gbuffer_gpu (?:{PAIR}|unmeasured) shadows_gpu (?:{PAIR}|unmeasured) "
-    r"samples (\d+) views (\d+) listed (\d+) culled (\d+)"
+    r"samples (\d+) views (\d+) listed (\d+) culled (\d+) "
+    r"writes (\d+) (\d+) bytes (\d+) (\d+)"
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
 WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ armed: .*)")
 
 # Timing columns of a parsed row (p50 at the index, p99 right after it).
 CPU, UPLOAD, GBUFFER, SHADOWS, GBUFFER_GPU, SHADOWS_GPU = 0, 2, 4, 6, 8, 10
+# Counter columns: samples, views, listed, culled, then the write calls
+# and bytes of the upload (p50 at the index, max right after it).
+VIEWS, LISTED, CULLED, CALLS, BYTES = 1, 2, 3, 4, 6
 
 
 def parse(lines, notes, costs):
     """Row per (scene, mode): the twelve timings (None when unmeasured)
-    and the four counters; the timestamp support line of every scene goes
+    and the eight counters; the timestamp support line of every scene goes
     to `notes`, the `write cost` lines to `costs`."""
     rows = {}
     for line in lines:
@@ -78,7 +95,7 @@ def parse(lines, notes, costs):
         groups = found.groups()
         scene, mode = groups[0], groups[1]
         times = [None if g is None else float(g) for g in groups[2:14]]
-        counters = [int(g) for g in groups[14:18]]
+        counters = [int(g) for g in groups[14:22]]
         rows[(scene, mode)] = (times, counters)
     return rows
 
@@ -88,16 +105,42 @@ def frame_p50(row):
     return row[0][CPU] + row[0][GBUFFER] + row[0][SHADOWS]
 
 
+def gate_writes(scene, off, full, failures):
+    """The clock-free `off` / `off_full` write checks of one scene (#361)."""
+    full_calls, full_bytes = full[1][CALLS], full[1][BYTES]
+    if full_calls != 1 or full[1][CALLS + 1] != 1 or full_bytes == 0:
+        failures.append(
+            f"{scene}: off_full writes {full_calls}..{full[1][CALLS + 1]} calls of "
+            f"{full_bytes} B per frame, expected one whole-frame write"
+        )
+        return
+    off_calls, off_bytes = off[1][CALLS + 1], off[1][BYTES + 1]
+    if off_bytes > full_bytes:
+        failures.append(
+            f"{scene}: off writes up to {off_bytes} B per frame > off_full {full_bytes} B"
+        )
+    if scene not in WRITE_GATED:
+        return
+    max_calls, share = WRITE_GATED[scene]
+    if off_calls > max_calls:
+        failures.append(f"{scene}: off writes up to {off_calls} calls per frame > {max_calls}")
+    if off_bytes > share * full_bytes:
+        failures.append(
+            f"{scene}: off writes up to {off_bytes} B per frame > {share} x off_full "
+            f"{full_bytes} B"
+        )
+
+
 def gate_upload(scene, get, failures):
-    """The `off` / `off_full` upload and frame checks of one scene."""
+    """The `off` / `off_full` write, upload, and frame checks of one scene."""
     off, full = get("off"), get("off_full")
     if off is None or full is None:
         failures.append(f"{scene}: off or off_full missing")
         return
-    ratio = RATIO_UPLOAD.get(scene, RATIO_UPLOAD_DEFAULT)
-    if off[0][UPLOAD] > ratio * full[0][UPLOAD]:
+    gate_writes(scene, off, full, failures)
+    if scene not in WRITE_GATED and off[0][UPLOAD] > RATIO_UPLOAD * full[0][UPLOAD]:
         failures.append(
-            f"{scene}: off upload p50 {off[0][UPLOAD]:.3f} ms > {ratio} x off_full "
+            f"{scene}: off upload p50 {off[0][UPLOAD]:.3f} ms > {RATIO_UPLOAD} x off_full "
             f"{full[0][UPLOAD]:.3f} ms"
         )
     if frame_p50(off) > RATIO_UPLOAD_FRAME * frame_p50(full):
@@ -116,16 +159,17 @@ def main():
     title = sys.argv[2] if len(sys.argv) > 2 else "frame A/B"
     notes, costs = [], []
     rows = parse(source, notes, costs)
-    print(f"#### {title} (ms, p50 / p99)")
+    print(f"#### {title} (ms, p50 / p99; writes and bytes per frame, p50 / max)")
     print()
     print("| scene | mode | cpu | upload | gbuffer wall | shadows wall | gbuffer gpu "
-          "| shadows gpu | frame p50 | views | listed | culled |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "| shadows gpu | frame p50 | views | listed | culled | writes | bytes |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for (scene, mode), (t, c) in rows.items():
         pairs = [f"{fmt(t[i])} / {fmt(t[i + 1])}" for i in range(0, 12, 2)]
         frame = frame_p50((t, c))
         print(f"| {scene} | {mode} | {' | '.join(pairs)} | {frame:.3f} | "
-              f"{c[1]} | {c[2]} | {c[3]} |")
+              f"{c[VIEWS]} | {c[LISTED]} | {c[CULLED]} | {c[CALLS]} / {c[CALLS + 1]} | "
+              f"{c[BYTES]} / {c[BYTES + 1]} |")
     if costs:
         print()
         for cost in costs:
@@ -152,8 +196,9 @@ def main():
     summary = "; ".join(
         f"{scene} {mode}: cpu {fmt(t[CPU])} upload {fmt(t[UPLOAD])} "
         f"gbuffer {fmt(t[GBUFFER])} shadows {fmt(t[SHADOWS])} "
-        f"gpu {fmt(t[GBUFFER_GPU])}/{fmt(t[SHADOWS_GPU])}"
-        for (scene, mode), (t, _) in rows.items()
+        f"gpu {fmt(t[GBUFFER_GPU])}/{fmt(t[SHADOWS_GPU])} "
+        f"writes {c[CALLS + 1]} bytes {c[BYTES + 1]}"
+        for (scene, mode), (t, c) in rows.items()
     )
     print(f"::notice title={title}::{summary or 'no frame ab line parsed'}")
     if notes:

@@ -25,7 +25,7 @@ name: Cull BVH
 #   unculled vertex-bound frame), gated by
 #   `.github/scripts/frame-cull-ab-check.py` (Auto against Linear CPU
 #   time, Linear against Off frame time, the dirty-run upload against the
-#   whole-frame one), plus the `write_buffer` cost model of
+#   whole-frame one by written calls and bytes, #361), plus the `write_buffer` cost model of
 #   `tests/write_buffer_cost.rs` (reported, not gated).
 # The long F11 rebalancing proptest stays in `determinism-nightly.yml`.
 

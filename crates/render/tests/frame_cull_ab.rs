@@ -17,7 +17,9 @@
 //! through the `profile_upload_changed` hook: changed-only record build,
 //! the write of its dirty runs, frame-cull mirror sync), the camera upload, and the
 //! g-buffer and shadow encodes. `cpu` times exactly that CPU part, and
-//! `upload` the instance upload inside it. The two
+//! `upload` the instance upload inside it; `writes` / `bytes` count the
+//! `queue.write_buffer` calls and bytes that upload put into the
+//! per-object buffer (#361), the clock-free measure of the dirty runs. The two
 //! encoders are then submitted one at a time: `gbuffer` / `shadows` run
 //! from submit to device idle (wall clock, every platform), and with
 //! `wgpu::Features::TIMESTAMP_QUERY` `gbuffer_gpu` / `shadows_gpu` are the
@@ -38,9 +40,9 @@
 //!
 //! Output: one `frame ab` line per scene and mode (milliseconds), which
 //! `.github/scripts/frame-cull-ab-check.py` turns into the run summary and
-//! the in-run ratio gates (`Auto` against `Linear` CPU time, `off`
-//! against `off_full` upload and frame time, `linear` and `auto` frame
-//! against `off`). On a CPU
+//! the in-run gates (`Auto` against `Linear` CPU time, `off` against
+//! `off_full` written bytes and calls, upload time on the dense scene,
+//! and frame time, `linear` and `auto` frame against `off`). On a CPU
 //! adapter (lavapipe) the GPU columns measure the software rasterizer.
 //!
 //! ```text
@@ -71,7 +73,7 @@ use ornis_render::{
     CullDisengaged, FrameCullStats, FrameCulling, InstanceData, Mesh, OpenPBRMaterial, Renderer3D,
     create_sphere,
 };
-use report::{Sample, Series, report};
+use report::{Sample, Series, Writes, report};
 use scene::{
     EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, movers, occluder, surface_config,
 };
@@ -176,9 +178,11 @@ impl Bench {
         let stamps = self.stamps.as_ref();
         let clock = Instant::now();
         let frame = (self.instances.as_slice(), self.entities.as_slice());
+        let (calls_before, bytes_before) = renderer.profile_record_writes();
         let upload_clock = Instant::now();
         renderer.profile_upload_changed(device, queue, frame, &changes);
         let upload = upload_clock.elapsed();
+        let (calls_after, bytes_after) = renderer.profile_record_writes();
         renderer.set_camera(queue, &self.view_proj.to_cols_array_2d(), EYE);
         let indirect = (self.instances.len(), self.mesh.num_indices);
         let armed = renderer.profile_prepare_indirect(device, queue, self.view_proj, indirect);
@@ -201,6 +205,10 @@ impl Bench {
         Sample {
             cpu,
             upload,
+            writes: Writes {
+                calls: calls_after - calls_before,
+                bytes: bytes_after - bytes_before,
+            },
             gbuffer,
             shadows,
             gpu: stamps.and_then(|stamps| stamps.read(device, queue)),
