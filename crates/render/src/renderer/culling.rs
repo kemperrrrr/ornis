@@ -47,9 +47,18 @@ impl Renderer3D {
     /// of `draw_indexed`. Default off (direct path — every existing
     /// frame is unchanged). Set from
     /// [`crate::render_backend::RenderBackendConfig::indirect_draw`].
+    /// Opting out invalidates the culler's upload: the frames drawn
+    /// meanwhile never reach it, so the first armed frame after opting
+    /// back in uploads every record instead of only its own dirty runs
+    /// (#362). Opting in leaves the upload alone, so a host re-applying
+    /// the flag every frame costs nothing.
     pub fn set_indirect_draw(&self, enabled: bool) {
         self.indirect_draw
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        read_lock(&self.culler)
+            .iter()
+            .filter(|_| !enabled)
+            .for_each(Culler::invalidate_upload);
     }
 
     /// Whether indirect submission is opted in (read by the submit

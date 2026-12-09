@@ -4,6 +4,7 @@
 //! reference.
 
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering::Relaxed;
 
 use glam::Mat4;
 
@@ -390,8 +391,7 @@ impl Culler {
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
         let args = DrawIndexedIndirectArgs::compacted(index_count, 0);
         queue.write_buffer(&self.args_buffer, 0, bytemuck::bytes_of(&args));
-        self.staged_count
-            .store(count, std::sync::atomic::Ordering::Relaxed);
+        self.staged_count.store(count, Relaxed);
     }
 
     /// Stages one culling frame from caller-converted `records` and the
@@ -432,8 +432,7 @@ impl Culler {
             });
         }
         let count = records.len() as u32;
-        let complete = self.upload_valid.load(std::sync::atomic::Ordering::Relaxed)
-            && self.upload_count.load(std::sync::atomic::Ordering::Relaxed) == count;
+        let complete = self.upload_valid.load(Relaxed) && self.upload_count.load(Relaxed) == count;
         {
             let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
             staging.prev.clear();
@@ -447,12 +446,18 @@ impl Culler {
             &full
         };
         self.write_dirty(queue, records, ranges);
-        self.upload_valid
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.upload_count
-            .store(count, std::sync::atomic::Ordering::Relaxed);
+        self.upload_valid.store(true, Relaxed);
+        self.upload_count.store(count, Relaxed);
         self.prewrite_frame(queue, view_proj, index_count, count);
         Ok(())
+    }
+
+    /// Forgets the source buffer's upload, so the next
+    /// [`Culler::compact_changed`] writes every record again: frames drawn
+    /// without the culler (indirect opted out) never sent it their dirty
+    /// runs (#362).
+    pub(crate) fn invalidate_upload(&self) {
+        self.upload_valid.store(false, Relaxed);
     }
 
     /// Records the compaction dispatch into the caller's encoder (no
@@ -494,7 +499,7 @@ impl Culler {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        let staged = self.staged_count.load(std::sync::atomic::Ordering::Relaxed);
+        let staged = self.staged_count.load(Relaxed);
         pass.dispatch_workgroups(cull_workgroup_count(staged), 1, 1);
     }
 }
