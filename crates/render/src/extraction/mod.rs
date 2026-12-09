@@ -676,16 +676,18 @@ fn extract_with_stats(
                     &mut seen,
                     &mut stats,
                     store,
-                    entity,
-                    material,
-                    surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
-                    material_images.as_ref().and_then(|lane| lane.get(entity)),
-                    translation,
-                    rotation,
-                    scale,
-                    soup.vertices,
-                    soup.indices,
-                    soup.morph_targets,
+                    StaticCustom {
+                        entity,
+                        material,
+                        surface: surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
+                        images: material_images.as_ref().and_then(|lane| lane.get(entity)),
+                        translation,
+                        rotation,
+                        scale,
+                        vertices: soup.vertices,
+                        indices: soup.indices,
+                        morph_targets: soup.morph_targets,
+                    },
                 );
                 continue;
             }
@@ -793,16 +795,18 @@ fn extract_with_stats(
                 &mut seen,
                 &mut stats,
                 store,
-                entity,
-                material,
-                surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
-                material_images.as_ref().and_then(|lane| lane.get(entity)),
-                translation,
-                rotation,
-                scale,
-                vertices,
-                soup_indices,
-                morph_targets,
+                StaticCustom {
+                    entity,
+                    material,
+                    surface: surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
+                    images: material_images.as_ref().and_then(|lane| lane.get(entity)),
+                    translation,
+                    rotation,
+                    scale,
+                    vertices,
+                    indices: soup_indices,
+                    morph_targets,
+                },
             );
             continue;
         }
@@ -858,13 +862,8 @@ fn extract_with_stats(
     end_frame(extracted, stats, geometry)
 }
 
-// qual:allow(srp, max_parameters=14) reason: "one static custom entry is the pose, the material key and the converted soup"
-#[allow(clippy::too_many_arguments)]
-fn push_static_custom<'a>(
-    extracted: &mut FrameUpload,
-    seen: &mut Vec<materials::MaterialKey<'a>>,
-    stats: &mut ExtractionStats,
-    store: &SmartStore,
+/// One static custom entry: its pose, material key and converted soup.
+struct StaticCustom<'a> {
     entity: Entity,
     material: &'a MaterialDesc,
     surface: Option<ornis_core::Surface>,
@@ -875,7 +874,27 @@ fn push_static_custom<'a>(
     vertices: std::sync::Arc<[crate::mesh::Vertex]>,
     indices: std::sync::Arc<[u32]>,
     morph_targets: std::sync::Arc<[MorphTarget]>,
+}
+
+fn push_static_custom<'a>(
+    extracted: &mut FrameUpload,
+    seen: &mut Vec<materials::MaterialKey<'a>>,
+    stats: &mut ExtractionStats,
+    store: &SmartStore,
+    custom: StaticCustom<'a>,
 ) {
+    let StaticCustom {
+        entity,
+        material,
+        surface,
+        images,
+        translation,
+        rotation,
+        scale,
+        vertices,
+        indices,
+        morph_targets,
+    } = custom;
     let model = Mat4::from_scale_rotation_translation(scale, rotation, translation);
     let material_index = deduped_material_index(extracted, seen, material, surface, images, stats);
     let morph_stage = stage_morphs(store, entity, &morph_targets, vertices.len());
