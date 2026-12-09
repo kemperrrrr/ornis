@@ -3,9 +3,11 @@
 //! The crate is a normal `no_std` library: cargo checks it on the host, while
 //! the renderer build compiles the same source for `wasm32-unknown-unknown`
 //! with `--emit=llvm-ir` and feeds the IR to `ornis-llvm2gpu`. One invocation
-//! per source record runs the sphere-vs-six-planes test, reserves a dense slot
-//! with the indirect-args atomic, and stores the source index (`u32`). The
-//! vertex stage resolves `per_objects[visible_indices[instance_index]]`.
+//! per instance reads its bounding sphere (`vec4`: center, radius — the host
+//! derives it from the model matrix when it writes the record, #127), runs
+//! the sphere-vs-six-planes test, reserves a dense slot with the
+//! indirect-args atomic, and stores the source index (`u32`). The vertex
+//! stage resolves `per_objects[visible_indices[instance_index]]`.
 //! A sphere that passes the planes also meets the distance and screen-size
 //! test of the uniform's detail limits (#233), which a zero limit skips.
 //!
@@ -28,15 +30,13 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
 
-/// `f32` words in one source record (the 52-word `PerObject` layout).
-pub const RECORD_WORDS: u32 = 52;
+/// `f32` words in one source sphere: the world-space center, then the
+/// radius (16 bytes, against the 208 of the `PerObject` record it is
+/// derived from — the pass is bound by the bytes it reads, #127).
+pub const SPHERE_WORDS: u32 = 4;
 
-/// Word offset of the x/y/z scale of the model matrix's second row.
-const ROW_Y: u32 = 4;
-/// Word offset of the x/y/z scale of the model matrix's third row.
-const ROW_Z: u32 = 8;
-/// Word offset of the record's translation column.
-const TRANSLATION: u32 = 12;
+/// Word offset of the radius inside a sphere.
+const RADIUS: u32 = 3;
 /// Word offset of the source index word inside the indirect-args array.
 const ARGS_COUNT: u32 = 1;
 
@@ -66,15 +66,6 @@ impl GpuStruct for CullParams {
     const FIELD_TAGS: &'static [u8] = &[
         TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_U32, TAG_VEC4, TAG_VEC4,
     ];
-}
-
-/// Length of the `(x, y, z)` vector: the row scale of a model matrix.
-///
-/// One `length` instruction instead of three multiplies and a software square
-/// root: `no_std` has no `f32::sqrt`, and the import lowers to WGSL `length`.
-#[inline(always)]
-fn length3(x: f32, y: f32, z: f32) -> f32 {
-    ornis_gpu_shader::Vec3::new(x, y, z).length()
 }
 
 /// One plane test; `$plane` is a literal field index, so the uniform access is
@@ -135,9 +126,10 @@ macro_rules! detail_tests {
 
 /// Cull one instance and append its source index to the dense output.
 ///
-/// Bindings: `0` padded `CullParams` uniform, `1` read-only `f32` source
-/// view of `PerObject` records, `2` read-write compacted `u32` indices, `3`
-/// five-word indirect args with `instance_count` at word 1.
+/// Bindings: `0` padded `CullParams` uniform, `1` read-only `f32` view of
+/// the instance spheres ([`SPHERE_WORDS`] each), `2` read-write compacted
+/// `u32` indices, `3` five-word indirect args with `instance_count` at
+/// word 1.
 ///
 /// A plain safe `fn`: `#[gpu_entry]` attaches the export name, and the resource
 /// parameters are zero-sized, so the compiled entry is still `cs_main(i32)`.
@@ -151,35 +143,22 @@ pub fn cs_main(
     #[gpu(storage_buffer, group = 0, binding = 2)] dst: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 3)] args: Storage<AtomicU32, ReadWrite>,
 ) {
-    let src_records = src.len() / RECORD_WORDS;
+    let src_spheres = src.len() / SPHERE_WORDS;
     let dst_slots = dst.len();
     let count = params.field_u32::<COUNT_FIELD>();
     if id >= count {
         return;
     }
-    if id >= src_records {
+    if id >= src_spheres {
         return;
     }
-    let base = id * RECORD_WORDS;
-    let m0 = src.load(base);
-    let m1 = src.load(base + 1);
-    let m2 = src.load(base + 2);
-    let m4 = src.load(base + ROW_Y);
-    let m5 = src.load(base + ROW_Y + 1);
-    let m6 = src.load(base + ROW_Y + 2);
-    let m8 = src.load(base + ROW_Z);
-    let m9 = src.load(base + ROW_Z + 1);
-    let m10 = src.load(base + ROW_Z + 2);
-    let m12 = src.load(base + TRANSLATION);
-    let m13 = src.load(base + TRANSLATION + 1);
-    let m14 = src.load(base + TRANSLATION + 2);
-    let rx = length3(m0, m1, m2);
-    let ry = length3(m4, m5, m6);
-    let rz = length3(m8, m9, m10);
-    let rxy = if rx > ry { rx } else { ry };
-    let radius = if rxy > rz { rxy } else { rz };
-    plane_tests!(params, m12, m13, m14, radius);
-    detail_tests!(params, m12, m13, m14, radius);
+    let base = id * SPHERE_WORDS;
+    let cx = src.load(base);
+    let cy = src.load(base + 1);
+    let cz = src.load(base + 2);
+    let radius = src.load(base + RADIUS);
+    plane_tests!(params, cx, cy, cz, radius);
+    detail_tests!(params, cx, cy, cz, radius);
     let slot = args.atomic_add(ARGS_COUNT, 1);
     if slot >= dst_slots {
         return;

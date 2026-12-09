@@ -1,7 +1,9 @@
 //! A/B of the shipped cull/compaction WGSL against the llvm2gpu kernel.
 //!
 //! Four scenes (few, many, all visible, late reject), one dispatch per
-//! sample, GPU timestamps when the adapter exposes them. Reproduce:
+//! sample, GPU timestamps when the adapter exposes them. The legacy oracle
+//! reads the `PerObject` records, the llvm2gpu kernel the `vec4` spheres
+//! the host derives from them (#127). Reproduce:
 //!
 //! ```text
 //! ORNIS_REQUIRE_GPU=1 cargo bench -p ornis-render \
@@ -211,6 +213,7 @@ fn run_scene(
     scene: &Scene,
 ) -> Vec<f64> {
     let records = scene_records(scene);
+    let spheres = scene_spheres(&records);
     let params = pack_params(scene.records as u32);
     let params_buffer = gpu_buffer(
         &device.device,
@@ -227,6 +230,14 @@ fn run_scene(
     device
         .queue
         .write_buffer(&src, 0, bytemuck::cast_slice(&records));
+    let sphere_src = storage_buffer(
+        &device.device,
+        "cull-spheres",
+        std::mem::size_of_val(spheres.as_slice()) as u64,
+    );
+    device
+        .queue
+        .write_buffer(&sphere_src, 0, bytemuck::cast_slice(&spheres));
     let dst = storage_buffer(
         &device.device,
         "cull-dst",
@@ -237,25 +248,31 @@ fn run_scene(
         "cull-args",
         (ARGS_WORDS * std::mem::size_of::<u32>()) as u64,
     );
-    let bind = device.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("cull ab"),
-        layout: bgl,
-        entries: &[
-            entry(0, &params_buffer),
-            entry(1, &src),
-            entry(2, &dst),
-            entry(3, &args),
-            entry(4, &src),
-        ],
-    });
+    let bind_over = |source: &wgpu::Buffer| {
+        device.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cull ab"),
+            layout: bgl,
+            entries: &[
+                entry(0, &params_buffer),
+                entry(1, source),
+                entry(2, &dst),
+                entry(3, &args),
+                entry(4, &src),
+            ],
+        })
+    };
+    let binds = [bind_over(&src), bind_over(&sphere_src)];
+    let runs: Vec<Run<'_>> = pipelines.iter().copied().zip(&binds).collect();
     let groups = (records.len() as u32).div_ceil(CULL_WORKGROUP_SIZE);
-    measure_set(device, pipelines, &bind, &args, groups, scene.visible)
+    measure_set(device, &runs, &args, groups, scene.visible)
 }
+
+/// One side of the A/B: a pipeline and the bind group over its source.
+type Run<'a> = (&'a wgpu::ComputePipeline, &'a wgpu::BindGroup);
 
 fn encode_run(
     encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    bind: &wgpu::BindGroup,
+    (pipeline, bind): Run<'_>,
     args: &wgpu::Buffer,
     groups: u32,
     stamps: Option<&wgpu::QuerySet>,
@@ -282,8 +299,7 @@ fn encode_run(
 
 fn measure_set(
     device: &Device,
-    pipelines: &[&wgpu::ComputePipeline],
-    bind: &wgpu::BindGroup,
+    pipelines: &[Run<'_>],
     args: &wgpu::Buffer,
     groups: u32,
     visible: usize,
@@ -297,7 +313,7 @@ fn measure_set(
             });
         for order in 0..count {
             let pipeline = pipelines[(warmup + order) % count];
-            encode_run(&mut encoder, pipeline, bind, args, groups, None, 0);
+            encode_run(&mut encoder, pipeline, args, groups, None, 0);
         }
         device.queue.submit([encoder.finish()]);
     }
@@ -306,11 +322,11 @@ fn measure_set(
         timeout: None,
     });
     let times = if device.timestamps {
-        measure_set_gpu(device, pipelines, bind, args, groups)
+        measure_set_gpu(device, pipelines, args, groups)
     } else {
         pipelines
             .iter()
-            .map(|pipeline| measure_wall(device, pipeline, bind, args, groups))
+            .map(|&pipeline| measure_wall(device, pipeline, args, groups))
             .collect()
     };
     let count = read_count(device, args);
@@ -326,8 +342,7 @@ fn measure_set(
 /// reset outside the measured window.
 fn measure_set_gpu(
     device: &Device,
-    pipelines: &[&wgpu::ComputePipeline],
-    bind: &wgpu::BindGroup,
+    pipelines: &[Run<'_>],
     args: &wgpu::Buffer,
     groups: u32,
 ) -> Vec<f64> {
@@ -360,15 +375,7 @@ fn measure_set_gpu(
         for order in 0..count {
             let pipeline = pipelines[(run + order) % count];
             let stamp = (2 * count * run + 2 * order) as u32;
-            encode_run(
-                &mut encoder,
-                pipeline,
-                bind,
-                args,
-                groups,
-                Some(&queries),
-                stamp,
-            );
+            encode_run(&mut encoder, pipeline, args, groups, Some(&queries), stamp);
         }
     }
     encoder.resolve_query_set(&queries, 0..slots as u32, &resolve, 0);
@@ -404,20 +411,14 @@ fn median(samples: &mut Vec<f64>) -> f64 {
     samples.get(samples.len() / 2).copied().unwrap_or_default()
 }
 
-fn measure_wall(
-    device: &Device,
-    pipeline: &wgpu::ComputePipeline,
-    bind: &wgpu::BindGroup,
-    args: &wgpu::Buffer,
-    groups: u32,
-) -> f64 {
+fn measure_wall(device: &Device, pipeline: Run<'_>, args: &wgpu::Buffer, groups: u32) -> f64 {
     let mut encoder = device
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("cull wall"),
         });
     for _ in 0..RUNS {
-        encode_run(&mut encoder, pipeline, bind, args, groups, None, 0);
+        encode_run(&mut encoder, pipeline, args, groups, None, 0);
     }
     let started = Instant::now();
     device.queue.submit([encoder.finish()]);
@@ -471,6 +472,18 @@ fn scene_records(scene: &Scene) -> Vec<PerObjectGpu> {
             }
             record.material_index = MaterialIdx::from_raw(index as u32);
             record
+        })
+        .collect()
+}
+
+/// The `vec4` sphere (center, radius) of every record: the translation and
+/// the longest model axis — the scene's matrices are unscaled, so `1`.
+fn scene_spheres(records: &[PerObjectGpu]) -> Vec<[f32; 4]> {
+    records
+        .iter()
+        .map(|record| {
+            let [x, y, z, _] = record.model[3];
+            [x, y, z, 1.0]
         })
         .collect()
 }

@@ -461,9 +461,11 @@ pub fn cull_workgroup_count(instance_count: u32) -> u32 {
 /// `crates/gpu-shaders` through stable rustc LLVM IR and
 /// `ornis-llvm2gpu`.
 ///
-/// One invocation per source record: the sphere-vs-six-planes test runs
-/// against the record, the indirect-args atomic reserves a dense slot,
-/// and the slot stores the source index (`u32`). The vertex stage
+/// One invocation per source instance: the sphere-vs-six-planes test runs
+/// against the instance's 16-byte bounding sphere (center, radius — the
+/// culler derives it from the record when it writes the record, #127),
+/// the indirect-args atomic reserves a dense slot, and the slot stores the
+/// source index (`u32`). The vertex stage
 /// resolves `per_objects[visible_indices[instance_index]]`.
 ///
 /// `cargo xtask build-shaders --artifact <this file>` regenerates the

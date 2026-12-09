@@ -4,9 +4,11 @@
 //! is resident (#127): it reads the records in place from the per-object
 //! buffer, so the staged batch is only the camera and the record count.
 use super::Culler;
+use super::PerObjectGpu;
 use super::Renderer3D;
 use super::read_lock;
 use super::write_lock;
+use crate::gpu_culling::DirtyRange;
 use glam::Mat4;
 
 impl Renderer3D {
@@ -18,7 +20,8 @@ impl Renderer3D {
     /// [`crate::render_backend::RenderBackendConfig::indirect_draw`].
     /// The resident culler reads the per-object buffer the frames write
     /// whatever the flag, so switching it back on finds every record
-    /// current (#362).
+    /// current (#362); its spheres, written only while the flag is on,
+    /// are rewritten in full by the first prepare that finds them stale.
     pub fn set_indirect_draw(&self, enabled: bool) {
         self.indirect_draw
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -110,6 +113,7 @@ impl Renderer3D {
             return;
         };
         self.ensure_culler_capacity(device, count as usize);
+        self.refresh_cull_spheres(queue);
         let detail = self.detail_culling();
         let ready = read_lock(&self.culler).as_ref().is_some_and(|culler| {
             culler.set_detail_culling(detail);
@@ -134,6 +138,33 @@ impl Renderer3D {
     /// buffer holds every frame's writes either way).
     pub(crate) fn stage_batch_inputs(&self, view_proj: Mat4, count: usize) {
         *write_lock(&self.staged_batch) = Some((view_proj, record_count(count)));
+    }
+
+    /// Writes the spheres of the record runs `dirty` an upload just wrote
+    /// into the per-object buffer (see [`Culler::sync_spheres`]): a culler
+    /// with the compaction on writes them, one with it off marks its
+    /// spheres stale, no culler writes nothing (a new culler starts
+    /// stale).
+    pub(super) fn write_cull_spheres(
+        &self,
+        queue: &wgpu::Queue,
+        records: &[PerObjectGpu],
+        dirty: &[DirtyRange],
+    ) {
+        let live = self.indirect_draw();
+        read_lock(&self.culler)
+            .iter()
+            .for_each(|culler| culler.sync_spheres(queue, records, dirty, live));
+    }
+
+    /// Rewrites every sphere of the culler from the record cache when they
+    /// are stale (a new culler, or frames written with the compaction off),
+    /// nothing otherwise — so a prepare always compacts current spheres.
+    fn refresh_cull_spheres(&self, queue: &wgpu::Queue) {
+        let cache = read_lock(&self.record_cache);
+        read_lock(&self.culler)
+            .iter()
+            .for_each(|culler| culler.sync_spheres(queue, cache.records(), &[], true));
     }
 
     /// Whether the last [`prepare_indirect_batch`](Self::prepare_indirect_batch)

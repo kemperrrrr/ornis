@@ -111,6 +111,14 @@ pub(crate) struct RecordCache {
     pub(super) test_writes: test_hooks::TestWrites,
 }
 
+impl RecordCache {
+    /// The records of the last build — what the per-object buffer holds
+    /// once that build's dirty runs are written.
+    pub(crate) fn records(&self) -> &[PerObjectGpu] {
+        &self.records
+    }
+}
+
 impl Renderer3D {
     /// One frame's instance upload: build the records into the cache
     /// (patching only what `changed` names when the cache can be trusted,
@@ -144,6 +152,7 @@ impl Renderer3D {
         let full = false;
         let ranges = upload_ranges(cache.records.len(), Some(&dirty), full);
         self.write_record_ranges(queue, &cache.records, &ranges);
+        self.write_cull_spheres(queue, &cache.records, &ranges);
         self.sync_frame_cull(queue, &cache.records, changed.map(|_| dirty.as_slice()));
         dirty
     }

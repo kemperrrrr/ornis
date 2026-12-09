@@ -3,11 +3,13 @@
 //! [`CULL_COMPUTE_WGSL`] is the production artifact generated at build
 //! time from `crates/gpu-shaders`; [`LEGACY_CULL_COMPUTE_WGSL`] is the
 //! hand-written oracle kept test-only until the gates pass. Both read the
-//! same frustum and the same eight spheres encoded as `PerObject` model
-//! matrices, so `instance_sphere` reads the center from column 3 and the
-//! radius from the column lengths. Compaction order is scheduler
-//! dependent, so the contract is a sorted set of `material_index` values
-//! plus the atomic count, not byte order.
+//! same frustum and the same eight spheres: the oracle encoded as
+//! `PerObject` model matrices (its `instance_sphere` reads the center from
+//! column 3 and the radius from the column lengths), the production kernel
+//! as the `vec4` spheres the host derives from those records (#127).
+//! Compaction order is scheduler dependent, so the contract is a sorted
+//! set of slot ids (the oracle's `material_index`, the kernel's source
+//! index) plus the atomic count, not byte order.
 
 use ornis_render::gpu_culling::{
     CULL_COMPUTE_WGSL, CULL_PARAMS_BYTE_SIZE, INSTANCE_COUNT_WORD, LEGACY_CULL_COMPUTE_WGSL,
@@ -88,11 +90,11 @@ fn run_cull(
     });
     let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
     let params = gpu_buffer(device, "prod-cull-params", CULL_PARAMS_BYTE_SIZE, uniform);
-    let src = storage_buffer(
-        device,
-        "prod-cull-src",
-        (SPHERES.len() * OBJECT_BYTES) as u64,
-    );
+    let source = match output {
+        CullOutput::Record => pack_prod_objects(),
+        CullOutput::Index => bytemuck::cast_slice(&SPHERES).to_vec(),
+    };
+    let src = storage_buffer(device, "prod-cull-src", source.len() as u64);
     let dst = storage_buffer(
         device,
         "prod-cull-dst",
@@ -100,7 +102,7 @@ fn run_cull(
     );
     let args = storage_buffer(device, "prod-cull-args", (ARGS_WORDS * 4) as u64);
     queue.write_buffer(&params, 0, &pack_prod_params());
-    queue.write_buffer(&src, 0, &pack_prod_objects());
+    queue.write_buffer(&src, 0, &source);
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("production cull"),
         layout: &bgl,
@@ -148,25 +150,11 @@ fn run_cull(
         }
         CullOutput::Index => {
             let bytes = read_bytes(device, queue, &dst, count as u64 * 4);
-            let source = pack_prod_objects();
-            let mut entry = 0u32;
-            while entry < count {
-                let word = entry as usize * 4;
-                let index = u32::from_le_bytes([
-                    bytes[word],
-                    bytes[word + 1],
-                    bytes[word + 2],
-                    bytes[word + 3],
-                ]) as usize;
-                let at = index * OBJECT_BYTES + MATERIAL_OFFSET;
-                visible.push(u32::from_le_bytes([
-                    source[at],
-                    source[at + 1],
-                    source[at + 2],
-                    source[at + 3],
-                ]));
-                entry += 1;
-            }
+            visible.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]])),
+            );
         }
     }
     visible.sort_unstable();
