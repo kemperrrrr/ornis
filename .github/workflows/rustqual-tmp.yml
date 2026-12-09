@@ -1,6 +1,6 @@
 # TEMPORARY (#362): lists the rustqual findings of this branch that
 # the merge base lacks, as a PR comment (the job logs are not reachable
-# from the agent sandbox). Removed in the next commit.
+# from the agent sandbox). Removed before merge (re-run 2).
 name: rustqual findings (temporary)
 on:
   push:

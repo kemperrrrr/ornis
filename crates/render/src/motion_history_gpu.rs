@@ -131,6 +131,21 @@ fn history_engine(
     (engine, moved, still)
 }
 
+/// [`history_engine`] past two armed, compacted frames: the first
+/// appearance settles one frame later (its history), so the next frame
+/// of a still scene has no dirty run.
+fn settled_engine(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> (ornis_core::Engine, Entity, Entity) {
+    let settled = history_engine(device, queue);
+    for _ in 0..2 {
+        submit_and_share(&settled.0);
+        compact_indirect_batch(&settled.0, device, queue);
+    }
+    settled
+}
+
 /// Moves an entity to `position` (the transform lane is replaced, so the
 /// next frame extracts a different world transform).
 fn move_entity(engine: &mut ornis_core::Engine, entity: Entity, position: [f32; 3]) {
@@ -340,12 +355,7 @@ fn static_indirect_frames_share_the_cached_records() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
-    let (mut engine, moved, _) = history_engine(&device, &queue);
-    // The first appearance settles one frame later (its history).
-    for _ in 0..2 {
-        submit_and_share(&engine);
-        compact_indirect_batch(&engine, &device, &queue);
-    }
+    let (mut engine, moved, _) = settled_engine(&device, &queue);
     let (held, _) = submit_and_share(&engine);
     let (shared, dirty) = submit_and_share(&engine);
     assert_eq!(
@@ -387,11 +397,7 @@ fn skipped_presents_fold_their_runs_and_copy_no_records() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
-    let (mut engine, moved, still) = history_engine(&device, &queue);
-    for _ in 0..2 {
-        submit_and_share(&engine);
-        compact_indirect_batch(&engine, &device, &queue);
-    }
+    let (mut engine, moved, still) = settled_engine(&device, &queue);
     let settled = submit_and_share(&engine).0.as_ptr();
     compact_indirect_batch(&engine, &device, &queue);
     move_entity(&mut engine, moved, MOVED_TO);
@@ -432,11 +438,7 @@ fn opting_back_into_indirect_uploads_what_changed_while_out() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
-    let (mut engine, moved, _) = history_engine(&device, &queue);
-    for _ in 0..2 {
-        submit_and_share(&engine);
-        compact_indirect_batch(&engine, &device, &queue);
-    }
+    let (mut engine, moved, _) = settled_engine(&device, &queue);
     with_renderer(&engine, |renderer| renderer.set_indirect_draw(false));
     move_entity(&mut engine, moved, MOVED_TO);
     for _ in 0..2 {
