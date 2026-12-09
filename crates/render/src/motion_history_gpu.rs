@@ -24,6 +24,8 @@ const MOVED_FROM: [f32; 3] = [0.0, 0.0, 0.0];
 const MOVED_TO: [f32; 3] = [0.6, 0.0, 0.2];
 /// World position of the sphere that never moves.
 const STATIC_AT: [f32; 3] = [2.5, 0.5, -1.0];
+/// Where the otherwise static sphere moves in the skipped-present frames.
+const STATIC_TO: [f32; 3] = [2.1, 0.4, -0.6];
 /// Tolerance of the world-position comparison (float round-trip).
 const POSITION_EPSILON: f32 = 1e-5;
 /// Index count of the indirect submit (the culler only rewrites the
@@ -77,14 +79,17 @@ fn insert_sphere(store: &mut SmartStore, position: [f32; 3]) -> Entity {
 }
 
 /// The engine with the two-sphere scene and an armed indirect renderer;
-/// returns it together with the entity that moves between the frames.
-fn history_engine(device: &wgpu::Device, queue: &wgpu::Queue) -> (ornis_core::Engine, Entity) {
+/// returns it together with the entity that moves between the frames and
+/// the one standing at [`STATIC_AT`].
+fn history_engine(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> (ornis_core::Engine, Entity, Entity) {
     let mut engine = ornis_core::Engine::new();
-    let moved = {
+    let (moved, still) = {
         let store = engine.world_mut().store_mut().expect("scene store");
         let moved = insert_sphere(store, MOVED_FROM);
-        insert_sphere(store, STATIC_AT);
-        moved
+        (moved, insert_sphere(store, STATIC_AT))
     };
     let surface = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -121,7 +126,7 @@ fn history_engine(device: &wgpu::Device, queue: &wgpu::Queue) -> (ornis_core::En
         ),
     }));
     world.insert(GpuCustomMeshes::default());
-    (engine, moved)
+    (engine, moved, still)
 }
 
 /// Moves an entity to `position` (the transform lane is replaced, so the
@@ -248,7 +253,7 @@ fn record_at(records: &[PerObjectGpu], position: [f32; 3]) -> PerObjectGpu {
 /// first time, the second one finds it moved, and the second frame is
 /// compacted on the GPU.
 fn run_history_probe(device: &wgpu::Device, queue: &wgpu::Queue) -> HistoryProbe {
-    let (mut engine, moved) = history_engine(device, queue);
+    let (mut engine, moved, _) = history_engine(device, queue);
     let staged_first = submit_and_stage(&engine);
     move_entity(&mut engine, moved, MOVED_TO);
     let staged_second = submit_and_stage(&engine);
@@ -334,7 +339,7 @@ fn static_indirect_frames_share_the_cached_records() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
-    let (mut engine, moved) = history_engine(&device, &queue);
+    let (mut engine, moved, _) = history_engine(&device, &queue);
     // The first appearance settles one frame later (its history).
     for _ in 0..2 {
         submit_and_share(&engine);
@@ -365,4 +370,51 @@ fn static_indirect_frames_share_the_cached_records() {
     let compacted = compact_indirect_batch(&engine, &device, &queue);
     record_at(&compacted, MOVED_TO);
     record_at(&compacted, STATIC_AT);
+}
+
+/// #345 review: frames whose present was skipped neither copy the records
+/// nor lose their dirty runs. Sphere A moves, the frame is staged and never
+/// compacted; sphere B moves in the next one, also never compacted; two
+/// more uncompacted frames settle both histories, so the last batch has no
+/// run of its own. The records stay one allocation throughout (the
+/// consumed batch and each skipped one leave the cache unique, so every
+/// build writes in place), and the compaction of the last batch carries
+/// both moves only because the unconsumed runs folded into it — without
+/// the fold the culler keeps both spheres where they stood.
+#[test]
+fn skipped_presents_fold_their_runs_and_copy_no_records() {
+    let Some((device, queue)) = test_util::try_device() else {
+        return;
+    };
+    let (mut engine, moved, still) = history_engine(&device, &queue);
+    for _ in 0..2 {
+        submit_and_share(&engine);
+        compact_indirect_batch(&engine, &device, &queue);
+    }
+    let settled = submit_and_share(&engine).0.as_ptr();
+    compact_indirect_batch(&engine, &device, &queue);
+    move_entity(&mut engine, moved, MOVED_TO);
+    let after_move = submit_and_share(&engine).0.as_ptr();
+    assert_eq!(
+        after_move, settled,
+        "a consumed batch must leave the records to the next build"
+    );
+    move_entity(&mut engine, still, STATIC_TO);
+    // Only the address and the runs are kept: a held batch would pin the
+    // records and force the very copy this asserts away.
+    let skipped = [(); 3].map(|()| {
+        let (records, runs) = submit_and_share(&engine);
+        (records.as_ptr(), runs)
+    });
+    for (records, _) in &skipped {
+        assert_eq!(
+            *records, settled,
+            "a skipped present must not make the next build copy the records"
+        );
+    }
+    let folded: u32 = skipped[2].1.iter().map(|run| run.count).sum();
+    assert_eq!(folded, 2, "both moved records reach the last batch");
+    let compacted = compact_indirect_batch(&engine, &device, &queue);
+    record_at(&compacted, MOVED_TO);
+    record_at(&compacted, STATIC_TO);
 }

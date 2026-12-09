@@ -1460,13 +1460,15 @@ fn level1(stages: &mut StageList<'_>) {
     // gates (#239, #337, #233) ride along: every one is named `gpu_parity_*`, so the filter
     // after `--` selects them in their integration-test binaries (and the
     // GPU compaction parity in the lib) and a renamed gate keeps the prefix
-    // (#337 review R11).
+    // (#337 review R11). `motion_history_gpu::` adds the lib gates of the
+    // indirect staging (temporal history, shared records and the fold of
+    // skipped presents, #345), which only an adapter can run.
     stages.run(
         "test-render-gpu",
         "test (render gpu)",
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
          --test frame_cull_parity --test detail_cull_parity --test occlusion_parity \
-         -- --test-threads=1 auto_exposure:: gpu_parity_",
+         -- --test-threads=1 auto_exposure:: gpu_parity_ motion_history_gpu::",
         stages.cargo(&[
             "test",
             "-p",
@@ -1486,6 +1488,7 @@ fn level1(stages: &mut StageList<'_>) {
             "--test-threads=1",
             "auto_exposure::",
             "gpu_parity_",
+            "motion_history_gpu::",
         ]),
         false,
     );

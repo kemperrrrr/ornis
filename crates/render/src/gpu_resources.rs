@@ -892,6 +892,9 @@ impl System for RenderSubmit {
         instance_entities.extend(staged.iter().map(|entry| entry.entity));
         // Convert once: the merged records feed the direct upload, and the
         // sphere prefix (customs never indirect) stages the shared batch.
+        // An unconsumed batch (no present) gives its records up first, so
+        // the build below patches them in place (#345).
+        fs.renderer.release_staged_records();
         let mut dirty = fs.renderer.upload_instances_with_changes(
             &device.0,
             &queue.0,

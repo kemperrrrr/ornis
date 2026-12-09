@@ -73,6 +73,8 @@ impl Renderer3D {
     /// full conversion). Returns a copy of the built records and owes
     /// their write ([`Self::write_instance_records`], or the next
     /// production upload writes the whole frame), see [`RecordCache`](super::RecordCache).
+    /// The copy is the test's own (the production staging shares the
+    /// records instead, #345).
     pub(in super::super) fn stage_instance_records(
         &self,
         device: &wgpu::Device,

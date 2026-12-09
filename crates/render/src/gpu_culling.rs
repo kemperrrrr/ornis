@@ -1279,6 +1279,28 @@ mod tests {
         assert_eq!(merge_close_ranges(&one), one, "a single run passes through");
     }
 
+    /// [`merge_ranges_within`] keeps a run that contains the next one whole
+    /// (#345 review): the old `start + count - last.start` shrank `(0, 10)`
+    /// followed by `(2, 3)` to five records, at any gap bound.
+    #[test]
+    fn merge_ranges_within_keeps_a_containing_run_whole() {
+        use super::{DirtyRange, merge_ranges_within};
+        let run = |start, count| DirtyRange { start, count };
+        assert_eq!(
+            merge_ranges_within(&[run(0, 10), run(2, 3)], 0),
+            vec![run(0, 10)]
+        );
+        assert_eq!(
+            merge_ranges_within(&[run(0, 10), run(2, 3), run(12, 2)], 2),
+            vec![run(0, 14)],
+            "the gap after the containing run still counts from its end"
+        );
+        assert_eq!(
+            merge_ranges_within(&[run(0, 10), run(9, 1), run(20, 1)], 3),
+            vec![run(0, 10), run(20, 1)]
+        );
+    }
+
     /// [`ranges_from_sorted_indices`] groups consecutive indices into
     /// runs, keeps gaps as run boundaries, and ignores duplicates; the
     /// empty and single-index inputs are the degenerate cases.

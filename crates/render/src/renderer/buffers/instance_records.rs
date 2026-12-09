@@ -212,9 +212,7 @@ impl Renderer3D {
         let previous_by_entity = read_lock(&self.previous_instance_models);
         let mut next_by_entity = HashMap::with_capacity(count);
         let mut without_history: Vec<u32> = Vec::new();
-        // A staged batch still sharing the records keeps them; the rebuild
-        // starts from an empty buffer instead of copying them.
-        let mut records = Arc::try_unwrap(std::mem::take(&mut cache.records)).unwrap_or_default();
+        let records = exclusive_records(&mut cache.records);
         records.clear();
         records.reserve(staging_capacity_for_instances(count));
         for (index, inst) in instances.iter().take(count).enumerate() {
@@ -259,7 +257,6 @@ impl Renderer3D {
             );
         }
         cache.pending = without_history;
-        cache.records = Arc::new(records);
         cache.motion_valid.clear();
         cache
             .motion_valid
@@ -365,6 +362,17 @@ impl Renderer3D {
 /// feed is a sort of a million `u32`s, a rebuild is one linear pass).
 fn names_most_of_the_frame(changed: &ComponentChanges, count: usize) -> bool {
     changed.ids.len().saturating_mul(2) >= count
+}
+
+/// The cached records for a full rebuild, written in place when no staged
+/// batch shares them. A batch still holding them keeps them, and the cache
+/// moves on to a fresh buffer instead of copying records the rebuild
+/// overwrites anyway (#345).
+fn exclusive_records(records: &mut Arc<Vec<PerObjectGpu>>) -> &mut Vec<PerObjectGpu> {
+    if Arc::get_mut(records).is_none() {
+        *records = Arc::default();
+    }
+    Arc::make_mut(records)
 }
 
 /// The record indices whose requested motion validity (`frame`) differs
