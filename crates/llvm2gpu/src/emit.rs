@@ -69,14 +69,17 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
     capabilities
 }
 
-// qual:allow(iosp) reason: "one pass sorts a declaration block or leaves an initializer in source order"
-/// Sorts a run of `var` declarations by variable name.
+// qual:allow(iosp) reason: "one pass sorts a declaration block or leaves a cycle in source order"
+/// Sorts runs of `var` declarations into a host-independent order.
 ///
 /// LLVM's SROA pass names those locals the same way on every platform and
 /// then emits them in an order that depends on the host. WGSL uses the
-/// names. A run containing an initializer stays in source order, because
-/// sorting it could put `var b = a` above `var a`. SPIR-V is emitted from
-/// the naga module, not from this text. Line endings become `\n`.
+/// names. Each run of consecutive declarations is ordered by name, except
+/// that a declaration whose initializer mentions another name of the run
+/// stays after it: the order is a topological order with the name as the
+/// tie-breaker. A run with a dependency cycle keeps its source order.
+/// SPIR-V is emitted from the naga module, not from this text. Line endings
+/// become `\n`.
 ///
 /// Not a stable API: `xtask` uses it to compare checked-in shader artifacts
 /// with freshly generated WGSL.
@@ -99,6 +102,63 @@ pub fn canonical_wgsl(wgsl: &str) -> String {
             .unwrap_or(rest.len());
         &rest[..end]
     }
+    /// Identifiers on the right-hand side of a declaration's initializer.
+    fn initializer_identifiers(line: &str) -> impl Iterator<Item = &str> {
+        line.split_once('=')
+            .map(|(_, value)| value)
+            .unwrap_or("")
+            .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+            .filter(|token| {
+                token
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first.is_alphabetic() || first == '_')
+            })
+    }
+    /// Deterministic topological order of the declarations, name-first.
+    ///
+    /// Returns fewer entries than declarations when the dependencies form a
+    /// cycle, which lets the caller keep the source order.
+    fn sorted_order(names: &[&str], dependencies: &[Vec<usize>]) -> Vec<usize> {
+        let mut emitted = vec![false; names.len()];
+        let mut order = Vec::with_capacity(names.len());
+        while order.len() < names.len() {
+            let next = (0..names.len())
+                .filter(|&index| {
+                    !emitted[index] && dependencies[index].iter().all(|&dep| emitted[dep])
+                })
+                .min_by(|&left, &right| names[left].cmp(names[right]).then(left.cmp(&right)));
+            let Some(next) = next else {
+                break;
+            };
+            emitted[next] = true;
+            order.push(next);
+        }
+        order
+    }
+    fn sort_var_block(block: &mut Vec<String>) {
+        let order = {
+            let names: Vec<&str> = block.iter().map(|line| var_name(line)).collect();
+            let mut dependencies = vec![Vec::new(); block.len()];
+            for (index, line) in block.iter().enumerate() {
+                for identifier in initializer_identifiers(line) {
+                    for (other, name) in names.iter().enumerate() {
+                        if other != index && *name == identifier {
+                            dependencies[index].push(other);
+                        }
+                    }
+                }
+            }
+            sorted_order(&names, &dependencies)
+        };
+        if order.len() == block.len() {
+            let sorted: Vec<String> = order
+                .into_iter()
+                .map(|index| block[index].clone())
+                .collect();
+            *block = sorted;
+        }
+    }
     let mut output = String::with_capacity(wgsl.len());
     let mut lines = wgsl.lines().peekable();
     while let Some(line) = lines.next() {
@@ -117,9 +177,7 @@ pub fn canonical_wgsl(wgsl: &str) -> String {
             };
             block.push(declaration.to_owned());
         }
-        if block.iter().all(|declaration| !declaration.contains('=')) {
-            block.sort_by(|left, right| var_name(left).cmp(var_name(right)));
-        }
+        sort_var_block(&mut block);
         for declaration in block {
             output.push_str(&declaration);
             output.push('\n');
@@ -306,8 +364,24 @@ mod tests {
     }
 
     #[test]
-    fn an_initializer_keeps_declaration_order() {
-        let source = "var b = a;\nvar a: i32;\n";
+    fn independent_initialized_vars_sort_by_name() {
+        let source = "var b = 1;\nvar a = 2;\n";
+        assert_eq!(canonical_wgsl(source), "var a = 2;\nvar b = 1;\n");
+    }
+
+    #[test]
+    fn a_reader_stays_after_the_declaration_it_reads() {
+        let source = "var c = a;\nvar a: i32;\nvar b = 1;\n";
+        // `c` depends on `a`; the independent `b` still sorts before `c`.
+        assert_eq!(
+            canonical_wgsl(source),
+            "var a: i32;\nvar b = 1;\nvar c = a;\n"
+        );
+    }
+
+    #[test]
+    fn a_dependency_cycle_keeps_source_order() {
+        let source = "var b = a;\nvar a = b;\n";
         assert_eq!(canonical_wgsl(source), source);
     }
 
