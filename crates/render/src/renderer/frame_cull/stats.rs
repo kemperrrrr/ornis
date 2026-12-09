@@ -2,6 +2,7 @@
 //! stays disengaged.
 
 use crate::cull_bvh::CullSyncStats;
+use crate::lod::MAX_LOD_LEVELS;
 
 /// Why a draw of the shared batch drew every slot although a culling mode
 /// is selected (see [`FrameCullStats::disengaged`]).
@@ -61,6 +62,10 @@ pub struct FrameCullStats {
     /// Slots of the camera list the distance and screen-size test dropped
     /// after the frustum scan (#233), included in [`Self::culled`].
     pub detail_culled: usize,
+    /// Camera-listed slots per mesh level (#126), finest first; all zero
+    /// while the camera list is not split
+    /// ([`Renderer3D::set_lod_selection`](crate::Renderer3D::set_lod_selection)).
+    pub lod_listed: [usize; MAX_LOD_LEVELS],
     /// BVH sync of the upload; `None` while the BVH sits idle.
     pub sync: Option<CullSyncStats>,
     /// Query volumes the upload's step of the periodic audit compared
@@ -104,6 +109,13 @@ impl FrameCullStats {
             listed,
             culled,
         );
+    }
+
+    /// Adds the per-level `counts` of a split camera list (#126).
+    pub(crate) fn count_levels(&mut self, counts: Option<[u32; MAX_LOD_LEVELS]>) {
+        for (listed, count) in self.lod_listed.iter_mut().zip(counts.unwrap_or_default()) {
+            *listed += count as usize;
+        }
     }
 
     /// The counters of the `camera` views or of the shadow views.

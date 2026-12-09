@@ -40,6 +40,7 @@ use super::PerObjectGpu;
 use crate::camera::Frustum;
 use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats, ScanParts, SphereLanes};
 use crate::detail_cull::{DetailCulling, DetailView};
+use crate::lod::{LodSelection, LodView, MAX_LOD_LEVELS};
 
 pub(crate) use lists::ListedBatch;
 use shadow::{ShadowCull, ShadowVps, ordered_vps};
@@ -255,6 +256,82 @@ pub(crate) struct FrameCull {
     /// Distance and screen-size thresholds of the camera list (#233);
     /// set through `Renderer3D::set_detail_culling`.
     pub(crate) detail: DetailCulling,
+    /// Mesh LOD selection of the camera list (#126) and its per-slot state.
+    pub(crate) lod: LodState,
+}
+
+/// Mesh LOD of the camera list (#126): the selection, the level every
+/// slot drew with in its latest camera list (the hysteresis state), and
+/// the split of the camera list being listed.
+#[derive(Debug, Default)]
+pub(crate) struct LodState {
+    /// Boundaries of the camera view; set through
+    /// `Renderer3D::set_lod_selection`.
+    pub(crate) selection: LodSelection,
+    /// Levels of the mesh the next camera list draws with (`0` or `1`:
+    /// nothing to split).
+    pub(crate) mesh_levels: usize,
+    /// Level of every slot in its latest camera list; `0` for slots never
+    /// listed. A reordered instance list keeps the old slots' levels for
+    /// a frame, which only shifts their hysteresis band.
+    levels: Vec<u8>,
+    /// Per-level slot counts of the latest split camera list.
+    pub(crate) counts: Option<[u32; MAX_LOD_LEVELS]>,
+    /// Level of each listed slot, then the reordered list (reused).
+    picked: Vec<u8>,
+    sorted: Vec<u32>,
+}
+
+impl LodState {
+    /// Drops the per-slot levels: after a reshape the slots name other
+    /// instances, and an idle culler keeps no state.
+    fn forget_levels(&mut self) {
+        self.levels.clear();
+        self.counts = None;
+    }
+
+    /// Orders the camera list `out` of the view `view_proj` by level
+    /// (ascending slots within a level), updates the levels of its slots
+    /// from their `spheres`, and keeps the per-level counts in
+    /// [`Self::counts`]. Leaves `out` and the counts alone when the
+    /// selection is off, the view has no eye, or the mesh has one level.
+    fn split(&mut self, view_proj: &Mat4, spheres: &[(Vec3, f32)], out: &mut Vec<u32>) {
+        self.counts = None;
+        let levels = self.mesh_levels.min(MAX_LOD_LEVELS);
+        if levels < 2 {
+            return;
+        }
+        let Some(view) = LodView::of(self.selection, view_proj) else {
+            return;
+        };
+        let top = (levels.min(view.levels()) - 1) as u8;
+        self.levels.resize(spheres.len(), 0);
+        self.picked.clear();
+        let mut counts = [0u32; MAX_LOD_LEVELS];
+        for &slot in out.iter() {
+            let (center, radius) = spheres[slot as usize];
+            let state = &mut self.levels[slot as usize];
+            let level = view.level(center, radius, *state).min(top);
+            *state = level;
+            counts[usize::from(level)] += 1;
+            self.picked.push(level);
+        }
+        let mut next = [0u32; MAX_LOD_LEVELS];
+        let mut running = 0;
+        for (start, count) in next.iter_mut().zip(counts) {
+            *start = running;
+            running += count;
+        }
+        self.sorted.clear();
+        self.sorted.resize(out.len(), 0);
+        for (&slot, &level) in out.iter().zip(&self.picked) {
+            let at = &mut next[usize::from(level)];
+            self.sorted[*at as usize] = slot;
+            *at += 1;
+        }
+        std::mem::swap(out, &mut self.sorted);
+        self.counts = Some(counts);
+    }
 }
 
 impl FrameCull {
@@ -310,11 +387,15 @@ impl FrameCull {
         self.mirrored = false;
         self.bvh_epoch = None;
         self.stats = FrameCullStats::default();
+        self.lod.forget_levels();
     }
 
     /// [`Self::sync_records`] for an active mode.
     fn sync_active(&mut self, records: &[PerObjectGpu], dirty: Option<&[u32]>) {
         let reshaped = self.mirror(records, dirty);
+        if reshaped {
+            self.lod.forget_levels();
+        }
         let moved = moved_records(reshaped, self.spheres.len(), self.changed.len());
         let bvh = uses_bvh(self.mode, self.notes.quarantined);
         self.stats = FrameCullStats {
@@ -496,6 +577,10 @@ impl FrameCull {
         let detail = camera.then(|| DetailView::of(self.detail, view_proj));
         self.stats.detail_culled += drop_details(detail.flatten(), &self.spheres, out);
         self.stats.count_view(camera, out.len(), limit - out.len());
+        if camera {
+            self.lod.split(view_proj, &self.spheres, out);
+            self.stats.count_levels(self.lod.counts);
+        }
     }
 }
 

@@ -11,6 +11,7 @@ use super::lists::{ListedBatch, pack_lists};
 use super::shadow::{ListedShadowPipelines, ShadowCasterLists, ShadowViewSet};
 use super::{CullDisengaged, FrameCull, FrameCullStats, FrameCulling, ordered_vps};
 use crate::detail_cull::DetailCulling;
+use crate::lod::LodSelection;
 use crate::mesh::Mesh;
 use crate::renderer::{PerObjectGpu, Renderer3D, read_lock};
 
@@ -86,6 +87,28 @@ impl Renderer3D {
     /// [`Self::set_detail_culling`]).
     pub fn detail_culling(&self) -> DetailCulling {
         self.frame_cull_state().detail
+    }
+
+    /// Mesh LOD selection of the camera view (#126): with a shared-batch
+    /// mesh that carries coarser levels ([`Mesh::lods`], e.g.
+    /// [`create_sphere_lods`](crate::create_sphere_lods)), the camera list
+    /// is ordered by level and the g-buffer and the forward pass of the
+    /// same frame draw each level's index range over its run of the list.
+    /// A level holds while the instance stays inside the hysteresis band
+    /// of its boundary. The shadow views draw level 0 (#373), and so do
+    /// the unlisted draws: [`FrameCulling::Off`] and, until #126 step 2,
+    /// the GPU indirect submission. [`LodSelection::OFF`] (the default)
+    /// draws every instance with level 0.
+    pub fn set_lod_selection(&self, selection: LodSelection) {
+        let mut cull = self.frame_cull_state();
+        cull.lod.selection = selection;
+        cull.lists.forget_camera();
+    }
+
+    /// Mesh LOD selection of the camera view (see
+    /// [`Self::set_lod_selection`]).
+    pub fn lod_selection(&self) -> LodSelection {
+        self.frame_cull_state().lod.selection
     }
 
     /// Selected CPU culling mode (see [`Self::set_frame_culling`]).
@@ -196,10 +219,15 @@ impl Renderer3D {
         let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
         let layout = &self.gbuffer_indices_bind_group_layout;
         let views = [Some(view_proj)];
+        cull.lod.mesh_levels = mesh.lods.len();
         let list = Self::cull_engages(cull, device, (mesh, instance_count), true)
             .then(|| pack_lists(cull, device, layout, (&views, instance_count, true)))
             .flatten()
-            .and_then(|mut lists| lists.pop());
+            .and_then(|mut lists| lists.pop())
+            .map(|listed| ListedBatch {
+                levels: cull.lod.counts.take(),
+                ..listed
+            });
         list.inspect(|listed| {
             cull.note_camera(view_proj);
             cull.lists.keep_camera(view_proj, instance_count, listed);

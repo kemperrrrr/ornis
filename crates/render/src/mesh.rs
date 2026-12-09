@@ -55,6 +55,61 @@ pub struct Mesh {
     /// Largest distance of a vertex from the object origin: CPU frame
     /// culling (#337) lists only shared batches of unit-bounded meshes.
     pub bounding_radius: f32,
+    /// Detail levels of a shared-batch mesh (#126), finest first: level 0
+    /// is `0..num_indices` at base vertex 0, so every draw that ignores
+    /// the levels draws the full mesh. Empty for a mesh without coarser
+    /// levels; [`create_sphere_lods`] builds a chain.
+    pub lods: Vec<LodLevel>,
+}
+
+/// One detail level of a [`Mesh`] (#126): a range of its index buffer and
+/// the vertex its indices count from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LodLevel {
+    /// First index of the level in the index buffer.
+    pub first_index: u32,
+    /// Indices of the level.
+    pub index_count: u32,
+    /// Added to every index of the level (`draw_indexed`'s `base_vertex`).
+    pub base_vertex: i32,
+}
+
+impl LodLevel {
+    /// The level's index range, as `draw_indexed` takes it.
+    #[must_use]
+    pub const fn indices(&self) -> std::ops::Range<u32> {
+        self.first_index..self.first_index + self.index_count
+    }
+
+    /// Triangles of the level.
+    #[must_use]
+    pub const fn triangles(&self) -> u32 {
+        self.index_count / 3
+    }
+}
+
+impl Mesh {
+    /// Detail level `level` (#126): the level itself, the coarsest one past
+    /// the end of [`Self::lods`], and the full mesh when there are none.
+    #[must_use]
+    pub fn lod(&self, level: usize) -> LodLevel {
+        let full = LodLevel {
+            first_index: 0,
+            index_count: self.num_indices,
+            base_vertex: 0,
+        };
+        self.lods
+            .get(level)
+            .or(self.lods.last())
+            .copied()
+            .unwrap_or(full)
+    }
+
+    /// Detail levels the mesh draws with: [`Self::lods`], at least one.
+    #[must_use]
+    pub fn lod_levels(&self) -> usize {
+        self.lods.len().max(1)
+    }
 }
 
 /// Largest distance of any vertex from the object origin (`0` when empty).
@@ -220,6 +275,78 @@ impl SkinnedVertex {
 /// it to `device`. `sectors`/`stacks` are clamped to at least 3/2 so degenerate
 /// arguments still produce valid geometry.
 pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u32) -> Mesh {
+    let (vertices, indices) = sphere_geometry(radius, sectors, stacks);
+    upload_vertices(
+        device,
+        "sphere vertex buffer",
+        "sphere index buffer",
+        &vertices,
+        &indices,
+    )
+}
+
+/// Coarsest `(sectors, stacks)` [`sphere_lod_chain`] halves down to.
+const COARSEST_LOD_SPHERE: (u32, u32) = (4, 3);
+
+/// The detail levels of a `(sectors, stacks)` sphere for
+/// [`create_sphere_lods`] (#126): the sphere itself, then halved sectors
+/// and stacks while both stay at or above 4 × 3, at most
+/// [`MAX_LOD_LEVELS`](crate::lod::MAX_LOD_LEVELS) levels. A 32 × 24 sphere
+/// gets 32 × 24, 16 × 12, 8 × 6, and 4 × 3.
+#[must_use]
+pub fn sphere_lod_chain(tessellation: (u32, u32)) -> Vec<(u32, u32)> {
+    let (min_sectors, min_stacks) = COARSEST_LOD_SPHERE;
+    let mut chain = vec![tessellation];
+    let mut level = tessellation;
+    while chain.len() < crate::lod::MAX_LOD_LEVELS
+        && level.0 / 2 >= min_sectors
+        && level.1 / 2 >= min_stacks
+    {
+        level = (level.0 / 2, level.1 / 2);
+        chain.push(level);
+    }
+    chain
+}
+
+/// A UV sphere with one detail level per `(sectors, stacks)` of `chain`,
+/// finest first (#126): the levels' vertices and indices follow each other
+/// in one buffer pair, each level counting its indices from its own first
+/// vertex ([`LodLevel::base_vertex`]). Level 0 is the first index range at
+/// base vertex 0, so a draw of `0..num_indices` draws exactly
+/// `create_sphere(device, radius, chain[0].0, chain[0].1)`. An empty
+/// `chain` builds a sphere of the minimum tessellation.
+pub fn create_sphere_lods(device: &wgpu::Device, radius: f32, chain: &[(u32, u32)]) -> Mesh {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut lods = Vec::with_capacity(chain.len());
+    for &(sectors, stacks) in chain {
+        let (level_vertices, level_indices) = sphere_geometry(radius, sectors, stacks);
+        lods.push(LodLevel {
+            first_index: indices.len() as u32,
+            index_count: level_indices.len() as u32,
+            base_vertex: vertices.len() as i32,
+        });
+        vertices.extend(level_vertices);
+        indices.extend(level_indices);
+    }
+    if lods.is_empty() {
+        return create_sphere(device, radius, 0, 0);
+    }
+    let mut mesh = upload_vertices(
+        device,
+        "sphere lod vertex buffer",
+        "sphere lod index buffer",
+        &vertices,
+        &indices,
+    );
+    mesh.num_indices = lods[0].index_count;
+    mesh.lods = lods;
+    mesh
+}
+
+/// Vertices (positions, normals, UVs, tangents) and indices of a UV sphere;
+/// `sectors`/`stacks` are clamped to at least 3/2.
+fn sphere_geometry(radius: f32, sectors: u32, stacks: u32) -> (Vec<Vertex>, Vec<u32>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
 
@@ -276,26 +403,7 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
         }
     }
     assign_legacy_tangents(&mut vertices, &indices);
-
-    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("sphere vertex buffer"),
-        contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-
-    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("sphere index buffer"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    });
-
-    Mesh {
-        vertex_buffer,
-        index_buffer,
-        num_indices: indices.len() as u32,
-        vertex_count: vertices.len() as u32,
-        bounding_radius: vertex_radius(&vertices),
-    }
+    (vertices, indices)
 }
 
 /// CPU-side geometry of an axis-aligned box: 24 vertices (4 per face)
@@ -664,6 +772,7 @@ fn upload_vertices(
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
         bounding_radius: vertex_radius(vertices),
+        lods: Vec::new(),
     }
 }
 

@@ -6,6 +6,7 @@
 //! factory [`create_render_backend`] returns the production implementation.
 use crate::detail_cull::DetailCulling;
 use crate::flags::AnisotropyLevel;
+use crate::lod::LodSelection;
 use crate::mesh::Mesh;
 use crate::renderer::{FrameCulling, InstanceData};
 use crate::textures::{MaterialTextureSet, TextureCache};
@@ -147,6 +148,29 @@ pub fn detail_culling_for(value: Option<&str>) -> DetailCulling {
 #[must_use]
 pub fn detail_culling_from_env() -> DetailCulling {
     detail_culling_for(std::env::var(DETAIL_CULLING_ENV).ok().as_deref())
+}
+
+/// Environment variable selecting the mesh LOD of the camera view (#126):
+/// `off`, or up to three descending projected sizes `A,B,C`
+/// ([`LodSelection::from_spec`]). Unset or unknown keeps
+/// [`LodSelection::OFF`].
+pub const LOD_ENV: &str = "ORNIS_LOD";
+
+/// LOD selection for a given [`LOD_ENV`] value:
+/// [`LodSelection::from_spec`], [`LodSelection::OFF`] when unset or
+/// unknown.
+#[must_use]
+pub fn lod_selection_for(value: Option<&str>) -> LodSelection {
+    value
+        .and_then(LodSelection::from_spec)
+        .unwrap_or(LodSelection::OFF)
+}
+
+/// LOD selection every host applies at renderer construction: the
+/// [`LOD_ENV`] choice, [`LodSelection::OFF`] otherwise.
+#[must_use]
+pub fn lod_selection_from_env() -> LodSelection {
+    lod_selection_for(std::env::var(LOD_ENV).ok().as_deref())
 }
 
 /// Environment variable that turns the culling debug overlay on (#241;

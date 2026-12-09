@@ -171,6 +171,7 @@ pub fn upload_mesh_data(
         num_indices: indices.len() as u32,
         vertex_count: vertices.len() as u32,
         bounding_radius: crate::mesh::vertex_radius(&vertices),
+        lods: Vec::new(),
     })
 }
 

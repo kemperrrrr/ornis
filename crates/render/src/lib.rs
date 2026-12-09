@@ -51,6 +51,8 @@ pub mod ibl;
 mod legacy_tangent;
 /// Typed directional light spawned into a world light rig.
 pub mod light;
+/// Mesh LOD selection of the camera view (#126).
+pub mod lod;
 /// Device-local cache for extracted material images.
 pub mod material_images;
 /// GPU mesh representation and primitive generation.
@@ -308,7 +310,11 @@ pub use ibl::{
     convolve_specular, integrate_brdf,
 };
 pub use light::{DirectionalLight, StudioLights};
-pub use mesh::{Mesh, SkinnedVertex, Vertex, create_box, create_sphere};
+pub use lod::{DEFAULT_LOD_HYSTERESIS, LOD_BOUNDARIES, LodSelection, LodView, MAX_LOD_LEVELS};
+pub use mesh::{
+    LodLevel, Mesh, SkinnedVertex, Vertex, create_box, create_sphere, create_sphere_lods,
+    sphere_lod_chain,
+};
 pub use mesh_upload::{
     ConvertedSoup, SoupCache, SoupHash, UploadCache, UploadError, to_vertices, upload_mesh_data,
 };
@@ -319,10 +325,10 @@ pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBR
 pub use ornis_schedule::OrderError;
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
-    CULL_DEBUG_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, NO_VSYNC_ENV, RenderBackend,
+    CULL_DEBUG_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, LOD_ENV, NO_VSYNC_ENV, RenderBackend,
     RenderBackendConfig, RenderContext, create_render_backend, cull_debug_for, cull_debug_from_env,
     detail_culling_for, detail_culling_from_env, frame_culling_for, frame_culling_from_env,
-    present_mode_for, surface_present_mode,
+    lod_selection_for, lod_selection_from_env, present_mode_for, surface_present_mode,
 };
 pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,

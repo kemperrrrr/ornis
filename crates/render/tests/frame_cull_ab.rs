@@ -33,7 +33,11 @@
 //! reference of the dirty-run upload — and `indirect`: `auto` with the
 //! camera draw compacted on the GPU (#233), and `occlusion`: `indirect`
 //! with the two-phase Hi-Z test on (its `armed` line adds the last
-//! frame's early / deferred / late / culled counts). The first `WARM_FRAMES` of each block (the dense re-mirror after the mode
+//! frame's early / deferred / late / culled counts), and `lod`: `linear`
+//! with the camera list split by mesh level (#126; the scene's sphere
+//! carries halved levels, see `sphere_lod_chain`, and the `triangles` lines of
+//! `linear` and `lod` give the camera triangles of a block's last
+//! frame). The first `WARM_FRAMES` of each block (the dense re-mirror after the mode
 //! switch, the BVH bulk build) are left out. On the `cpu` scene one extra
 //! `bvh_audit` block runs the BVH past its first periodic audit round, so
 //! its p99 carries the audit.
@@ -66,12 +70,12 @@ mod stamps;
 
 use std::time::{Duration, Instant};
 
-use arms::{ARMS, Arm, BVH, round_order};
+use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order};
 use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
 use ornis_render::{
-    CullDisengaged, FrameCullStats, FrameCulling, InstanceData, Mesh, OpenPBRMaterial, Renderer3D,
-    create_sphere,
+    CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, Mesh,
+    OpenPBRMaterial, Renderer3D, create_sphere_lods, sphere_lod_chain,
 };
 use report::{Sample, Series, Writes, report};
 use scene::{
@@ -128,11 +132,10 @@ impl Bench {
         let view_proj = camera(spec.far);
         renderer.set_camera(&queue, &view_proj.to_cols_array_2d(), EYE);
         renderer.set_lights(&queue, [0.05, 0.05, 0.08], &lights(spec.all_lights));
-        let (segments, rings) = spec.tessellation;
         let mut instances = grid(spec.count);
         instances.extend(spec.occluded.then(occluder));
         Self {
-            mesh: create_sphere(&device, 1.0, segments, rings),
+            mesh: create_sphere_lods(&device, 1.0, &sphere_lod_chain(spec.tessellation)),
             entities: (0..instances.len() as u32).map(Entity::new).collect(),
             instances,
             stamps: Stamps::new(&device, &queue),
@@ -229,6 +232,12 @@ impl Bench {
         self.renderer.profile_force_full_upload(arm.full_upload);
         self.renderer.set_indirect_draw(arm.indirect);
         self.renderer.set_occlusion_culling(arm.occlusion);
+        let lod = if arm.lod {
+            BENCH_LOD
+        } else {
+            LodSelection::OFF
+        };
+        self.renderer.set_lod_selection(lod);
         self.armed = 0;
         for index in 0..frames {
             let sample = self.frame();
@@ -280,6 +289,28 @@ fn assert_engaged(spec: SceneSpec, arm: Arm, stats: FrameCullStats) {
         "{} {mode:?}",
         spec.label
     );
+    // The `lod` arm splits the whole camera list; the others never do.
+    let split: usize = stats.lod_listed.iter().sum();
+    let expected = if arm.lod { stats.camera.listed } else { 0 };
+    assert!(
+        split == expected && (!arm.lod || split > 0),
+        "{} {}: {stats:?}",
+        spec.label,
+        arm.name
+    );
+}
+
+/// Camera triangles of the last frame of a block (#126): each camera
+/// level's listed slots times its triangles, or the camera list times the
+/// full mesh when the list was not split.
+fn camera_triangles(mesh: &Mesh, stats: &FrameCullStats) -> usize {
+    if stats.lod_listed.iter().all(|&count| count == 0) {
+        return stats.camera.listed * mesh.lod(0).triangles() as usize;
+    }
+    let levels = stats.lod_listed.iter().enumerate();
+    levels
+        .map(|(level, &count)| count * mesh.lod(level).triangles() as usize)
+        .sum()
 }
 
 /// Runs every mode of `spec` and prints one line per mode.
@@ -302,6 +333,18 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     );
     for (arm, series) in ARMS.iter().zip(&series) {
         println!("{}", report(spec.label, arm.name, series));
+    }
+    for (arm, series) in ARMS.iter().zip(&series) {
+        if arm.mode == FrameCulling::Linear {
+            let stats = &series.stats;
+            println!(
+                "frame ab {} {} triangles: camera {} levels {:?}",
+                spec.label,
+                arm.name,
+                camera_triangles(&bench.mesh, stats),
+                stats.lod_listed
+            );
+        }
     }
     let frames = ROUNDS * BLOCK_FRAMES;
     for ((arm, armed), series) in ARMS.iter().zip(armed).zip(&series) {

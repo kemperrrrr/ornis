@@ -37,10 +37,12 @@ renderer (absolute times of a shared runner are reference only):
   of the written bytes happens at submit (inside `gbuffer` wall), so the
   frame must not lose what the upload column wins.
 
-`write cost` lines (`tests/write_buffer_cost.rs`) and the `armed` lines of
+`write cost` lines (`tests/write_buffer_cost.rs`), the `armed` lines of
 the `indirect` and `occlusion` arms (the latter with the Hi-Z
-early/deferred/late/culled counts, #233) are copied into the summary as
-they are; `indirect` and `occlusion` themselves are reported, not gated.
+early/deferred/late/culled counts, #233), and the `triangles` lines of
+`linear` and `lod` (camera triangles per mesh level, #126) are copied into
+the summary as they are; `indirect`, `occlusion`, and `lod` themselves are
+reported, not gated.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -68,7 +70,7 @@ LINE = re.compile(
     r"writes (\d+) (\d+) bytes (\d+) (\d+)"
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
-WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ armed: .*)")
+WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles): .*)")
 
 # Timing columns of a parsed row (p50 at the index, p99 right after it).
 CPU, UPLOAD, GBUFFER, SHADOWS, GBUFFER_GPU, SHADOWS_GPU = 0, 2, 4, 6, 8, 10
