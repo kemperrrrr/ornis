@@ -83,6 +83,62 @@ pub enum GpuContactSceneError {
     /// Packed words or the point-region offset do not fit the `u32` shader ABI.
     #[error("packed scene word offset {0} does not fit the u32 shader ABI")]
     WordOffsetOverflow(usize),
+    /// A host-side body index or element count does not fit the `u32` shader ABI.
+    #[error("{field} value {value} does not fit the u32 shader ABI")]
+    IndexOverflow {
+        /// Name of the invalid index or count.
+        field: &'static str,
+        /// Invalid value.
+        value: usize,
+    },
+    /// A packed pair record is truncated or contains a non-integer endpoint.
+    #[error("packed pair record {pair} is malformed")]
+    MalformedPair {
+        /// Pair incidence record index.
+        pair: usize,
+    },
+    /// A contact endpoint is outside the staged body roster.
+    #[error("pair {pair} endpoints ({a}, {b}) exceed the staged body count {bodies}")]
+    BodyIndexOutOfBounds {
+        /// Pair incidence record index.
+        pair: usize,
+        /// Body A index.
+        a: u32,
+        /// Body B index.
+        b: u32,
+        /// Number of staged systems.
+        bodies: usize,
+    },
+    /// A body's CSR range is not an exact non-negative `f32` integer range.
+    #[error("body {body} has a non-integer or negative pair range")]
+    PairRangeNotExact {
+        /// Body whose range is malformed.
+        body: usize,
+    },
+    /// A body's CSR range exceeds the packed pair region.
+    #[error("body {body} pair range starting at {start} with count {count} exceeds 0..{pairs}")]
+    PairRangeOutOfBounds {
+        /// Body whose range is invalid.
+        body: usize,
+        /// First pair incidence record.
+        start: u32,
+        /// Number of records.
+        count: u32,
+        /// Available incidence records.
+        pairs: usize,
+    },
+    /// A body's CSR range names a pair that does not contain that body.
+    #[error("body {body} owns pair {pair} with endpoints ({a}, {b})")]
+    PairBodyMismatch {
+        /// Body whose CSR range is invalid.
+        body: usize,
+        /// Pair incidence record index.
+        pair: usize,
+        /// Body A index.
+        a: u32,
+        /// Body B index.
+        b: u32,
+    },
     /// A contact would constrain a body against itself.
     #[error("self-contact on body {body} is not supported")]
     SelfContact {
@@ -125,7 +181,7 @@ pub struct GpuContactPair {
     pub a: u32,
     /// Body B index.
     pub b: u32,
-    /// Contact normal (A → B, unit).
+    /// Contact normal (B → A, unit); the primal push on B is `-n`.
     pub n: [f32; 3],
     /// Coulomb coefficients along the tangent frame.
     pub mu: [f32; 2],

@@ -33,6 +33,16 @@ pub struct WgpuContext {
     pub queue: wgpu::Queue,
 }
 
+#[cfg(feature = "test-util")]
+fn gpu_tests_required(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("1")
+            || value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("yes")
+    })
+}
+
 impl WgpuContext {
     /// Blocking wrapper around [`new`](Self::new) for synchronous call sites.
     ///
@@ -100,9 +110,11 @@ impl WgpuContext {
     /// Initialize a test device, or report why the test is skipped.
     ///
     /// This is shared test infrastructure, not a production fallback policy.
-    /// Without `ORNIS_REQUIRE_GPU`, initialization failure prints the cause and
-    /// returns `None`. With the variable set, the same failure panics so CI
-    /// cannot report a GPU test as passing without executing it.
+    /// Without `ORNIS_REQUIRE_GPU=1|true|yes` (ASCII case-insensitive),
+    /// initialization failure prints the cause and returns `None`. With one of
+    /// those values, the same failure panics so CI cannot report a GPU test as
+    /// passing without executing it. Values such as `0`, `false` and the empty
+    /// string explicitly retain the skip policy.
     #[cfg(feature = "test-util")]
     #[doc(hidden)]
     #[must_use]
@@ -111,13 +123,35 @@ impl WgpuContext {
     pub fn for_tests_or_skip(required_limits: wgpu::Limits) -> Option<Self> {
         match pollster::block_on(Self::try_new_with_limits(required_limits)) {
             Ok(context) => Some(context),
-            Err(error) if std::env::var_os("ORNIS_REQUIRE_GPU").is_some() => {
-                panic!("ORNIS_REQUIRE_GPU is set, but GPU initialization failed: {error}")
+            Err(error)
+                if gpu_tests_required(std::env::var("ORNIS_REQUIRE_GPU").as_deref().ok()) =>
+            {
+                panic!("ORNIS_REQUIRE_GPU is enabled, but GPU initialization failed: {error}")
             }
             Err(error) => {
                 eprintln!("skipped GPU test: {error}");
                 None
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    #[test]
+    fn require_gpu_flag_has_explicit_truthy_values() {
+        for value in ["1", "true", "TRUE", "yes", " Yes "] {
+            assert!(super::gpu_tests_required(Some(value)), "{value:?}");
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("2"),
+        ] {
+            assert!(!super::gpu_tests_required(value), "{value:?}");
         }
     }
 }

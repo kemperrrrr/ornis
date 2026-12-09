@@ -235,6 +235,7 @@ const POSE_STRIDE: u32 = 8;
 const POSE_ROT_OFFSET: u32 = 4;
 /// Orientation lanes in a pose record.
 const ROT_LANES: u32 = 4;
+const QUAT_W: u32 = 3;
 /// One half, for the half-angle exponential.
 const HALF: f32 = 0.5;
 /// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
@@ -360,7 +361,7 @@ fn load_quat<const G: u32, const B: u32, A: StorageAccess>(
         storage.load(base),
         storage.load(base + 1),
         storage.load(base + 2),
-        storage.load(base + ROT_LANES - 1),
+        storage.load(base + QUAT_W),
     ]
 }
 
@@ -483,8 +484,9 @@ fn world_inertia_apply(inertia: [f32; 3], rot: [f32; ROT_LANES as usize], v: [f3
 /// World-space contact lever for one body side.
 ///
 /// Material anchor rotated by the live orientation, except a sphere, whose
-/// normal force acts at the geometric pole: `-n·radius` on side A and
-/// `+n·radius` on side B. Mirrors the CPU `contact_levers`.
+/// normal force acts at the geometric pole. With the canonical normal pointing
+/// B → A, that is `-n·radius` on side A and `+n·radius` on side B. Mirrors the
+/// CPU `contact_levers`.
 #[inline(always)]
 fn contact_lever(
     is_a: bool,
@@ -1015,11 +1017,10 @@ pub fn cs_main_multi(
     let pos0 = load_vec3(&systems, base + SYS_POS0_WORD);
     let q0 = load_quat(&systems, base + SYS_ROT0_WORD);
     // Pairs start at word 0; only the point region needs a variable offset.
-    let scene_pairs_off = 0;
     let scene_points_off = count.field_u32::<2>();
     let mut pair_index = 0u32;
     while pair_index < pair_count {
-        let pair_base = scene_pairs_off + (pair_start + pair_index) * SCENE_PAIR_WORDS;
+        let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
         let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
         let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
         let is_a = a_body == index;

@@ -1183,9 +1183,13 @@ const MULTI_BINDING_SCENE: u32 = 7;
 /// Storage buffers the multi-row shader requires in one shader stage.
 pub const MULTI_REQUIRED_STORAGE_BUFFERS: u32 = 6;
 
-/// Identity and point-region offset of one uploaded scene snapshot.
+/// Opaque identity of one scene snapshot uploaded to a multi-row solver.
+///
+/// Staged sweeps consume this token instead of re-hashing the scene. A token
+/// from an earlier upload is rejected after the solver's scene buffer changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StagedScene {
+pub struct GpuAvbdSceneId {
+    generation: u64,
     points_off: u32,
     words: usize,
     pairs: usize,
@@ -1193,8 +1197,15 @@ struct StagedScene {
     fingerprint: u64,
 }
 
+/// Validated identity and endpoint index of one uploaded scene snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagedScene {
+    id: GpuAvbdSceneId,
+    endpoints: Vec<(u32, u32)>,
+}
+
 impl StagedScene {
-    fn new(scene: &crate::gpu::GpuContactScene) -> Result<Self, GpuDispatchError> {
+    fn new(scene: &crate::gpu::GpuContactScene, generation: u64) -> Result<Self, GpuDispatchError> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         scene.points_off.hash(&mut hasher);
@@ -1203,14 +1214,66 @@ impl StagedScene {
         for word in &scene.words {
             word.to_bits().hash(&mut hasher);
         }
+        let mut endpoints = Vec::with_capacity(scene.pairs);
+        for pair in 0..scene.pairs {
+            let malformed = || {
+                GpuDispatchError::SceneLayout(crate::gpu::GpuContactSceneError::MalformedPair {
+                    pair,
+                })
+            };
+            let base = pair
+                .checked_mul(crate::gpu::PAIR_WORDS)
+                .ok_or_else(&malformed)?;
+            let a = scene
+                .words
+                .get(base + crate::gpu::PAIR_A)
+                .copied()
+                .ok_or_else(&malformed)?;
+            let b = scene
+                .words
+                .get(base + crate::gpu::PAIR_B)
+                .copied()
+                .ok_or_else(&malformed)?;
+            let exact = |word: f32| {
+                (word.is_finite()
+                    && word >= 0.0
+                    && word <= crate::gpu::F32_EXACT_MAX as f32
+                    && word.fract() == 0.0)
+                    .then_some(word as u32)
+            };
+            endpoints.push((
+                exact(a).ok_or_else(&malformed)?,
+                exact(b).ok_or_else(&malformed)?,
+            ));
+        }
         Ok(Self {
-            points_off: scene.points_off_u32()?,
-            words: scene.words.len(),
-            pairs: scene.pairs,
-            points: scene.points,
-            fingerprint: hasher.finish(),
+            id: GpuAvbdSceneId {
+                generation,
+                points_off: scene.points_off_u32()?,
+                words: scene.words.len(),
+                pairs: scene.pairs,
+                points: scene.points,
+                fingerprint: hasher.finish(),
+            },
+            endpoints,
         })
     }
+}
+
+/// The scene-facing metadata retained from the latest systems upload.
+#[derive(Clone, Copy, Debug, Default)]
+struct StagedSystem {
+    pair_start: f32,
+    pair_count: f32,
+}
+
+/// One coherent owner for systems and scene staging metadata.
+#[derive(Default)]
+struct StagedState {
+    systems: Vec<StagedSystem>,
+    scene_pairs_staged: bool,
+    scene: Option<StagedScene>,
+    next_generation: u64,
 }
 
 /// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
@@ -1247,10 +1310,8 @@ pub struct WgpuAvbdMultiSolver {
     scene_buf: wgpu::Buffer,
     /// Bytes reserved in `scene_buf`.
     scene_cap: u64,
-    /// Whether the last uploaded systems reference a packed contact scene.
-    scene_pairs_staged: std::sync::atomic::AtomicBool,
-    /// Identity of the scene currently stored in `scene_buf`.
-    staged_scene: std::sync::Mutex<Option<StagedScene>>,
+    /// Coherent systems/scene metadata for the buffers currently staged.
+    staged_state: std::sync::Mutex<StagedState>,
     count_buf: wgpu::Buffer,
     dt_buf: wgpu::Buffer,
     readback_delta: wgpu::Buffer,
@@ -1287,6 +1348,87 @@ fn checked_pow2(value: usize, resource: &'static str) -> Result<usize, GpuDispat
             needed: value as u64,
             capacity: usize::MAX as u64,
         })
+}
+
+fn scene_bytes(words: usize, buffer_limit: u64) -> Result<u64, GpuDispatchError> {
+    (words as u64)
+        .checked_mul(F32_BYTES)
+        .ok_or(GpuDispatchError::CapacityExceeded {
+            resource: "scene buffer bytes",
+            needed: u64::MAX,
+            capacity: buffer_limit,
+        })
+}
+
+fn scene_buffer_cap(scene_words: usize, buffer_limit: u64) -> Result<u64, GpuDispatchError> {
+    let requested = scene_bytes(scene_words.max(MIN_BUFFER_CAP), buffer_limit)?;
+    if requested > buffer_limit {
+        return Err(GpuDispatchError::CapacityExceeded {
+            resource: "scene buffer bytes",
+            needed: requested,
+            capacity: buffer_limit,
+        });
+    }
+    let rounded = scene_bytes(
+        checked_pow2(scene_words, "scene_words")?.max(MIN_BUFFER_CAP),
+        buffer_limit,
+    )?;
+    Ok(rounded.min(buffer_limit))
+}
+
+fn validate_staged_systems(
+    systems: &[StagedSystem],
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    for (pair, &(a, b)) in scene.endpoints.iter().enumerate() {
+        if a as usize >= systems.len() || b as usize >= systems.len() {
+            return Err(crate::gpu::GpuContactSceneError::BodyIndexOutOfBounds {
+                pair,
+                a,
+                b,
+                bodies: systems.len(),
+            }
+            .into());
+        }
+    }
+    for (body, system) in systems.iter().enumerate() {
+        let exact = |word: f32| {
+            (word.is_finite()
+                && word >= 0.0
+                && word <= crate::gpu::F32_EXACT_MAX as f32
+                && word.fract() == 0.0)
+                .then_some(word as u32)
+        };
+        let (Some(start), Some(count)) = (exact(system.pair_start), exact(system.pair_count))
+        else {
+            return Err(crate::gpu::GpuContactSceneError::PairRangeNotExact { body }.into());
+        };
+        let end = (start as usize)
+            .checked_add(count as usize)
+            .filter(|end| *end <= scene.id.pairs);
+        let Some(end) = end else {
+            return Err(crate::gpu::GpuContactSceneError::PairRangeOutOfBounds {
+                body,
+                start,
+                count,
+                pairs: scene.id.pairs,
+            }
+            .into());
+        };
+        for pair in start as usize..end {
+            let (a, b) = scene.endpoints[pair];
+            if a as usize != body && b as usize != body {
+                return Err(crate::gpu::GpuContactSceneError::PairBodyMismatch {
+                    body,
+                    pair,
+                    a,
+                    b,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 impl WgpuAvbdMultiSolver {
@@ -1330,25 +1472,14 @@ impl WgpuAvbdMultiSolver {
                 actual,
             });
         }
-        let scene_words = checked_pow2(scene_words, "scene_words")?;
-        let scene_cap = (scene_words.max(MIN_BUFFER_CAP) as u64)
-            .checked_mul(F32_BYTES)
-            .ok_or(GpuDispatchError::CapacityExceeded {
-                resource: "scene buffer bytes",
-                needed: u64::MAX,
-                capacity: u64::MAX,
-            })?;
         let limits = device.limits();
         let buffer_limit = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
-        if scene_cap > buffer_limit {
-            return Err(GpuDispatchError::CapacityExceeded {
-                resource: "scene buffer bytes",
-                needed: scene_cap,
-                capacity: buffer_limit,
-            });
-        }
+        // Check the requested bytes before rounding. A scene that fits the
+        // device must not become invalid merely because its power-of-two
+        // allocation would cross the limit; clamp only that spare rounding.
+        let scene_cap = scene_buffer_cap(scene_words, buffer_limit)?;
         let source = avbd_multi_wgsl();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("physics_avbd_multi"),
@@ -1507,8 +1638,7 @@ impl WgpuAvbdMultiSolver {
             pose_buf,
             scene_buf,
             scene_cap,
-            scene_pairs_staged: std::sync::atomic::AtomicBool::new(false),
-            staged_scene: std::sync::Mutex::new(None),
+            staged_state: std::sync::Mutex::new(StagedState::default()),
             count_buf,
             dt_buf,
             readback_delta,
@@ -1563,16 +1693,24 @@ impl WgpuAvbdMultiSolver {
         if rows.len() > self.max_rows {
             return Err(capacity_error("rows", rows.len(), self.max_rows));
         }
-        if systems
-            .iter()
-            .any(|system| system.pair_count > 0.0 && system.flags[1] != 1.0)
-        {
+        let scene_pairs_staged = systems.iter().any(|system| system.pair_count != 0.0);
+        // A colour can clear pair_count on out-of-colour neighbours even though
+        // the kernel reads their velocities. If any body owns scene pairs, every
+        // record in the roster must therefore carry body-state velocities.
+        if scene_pairs_staged && systems.iter().any(|system| system.flags[1] != 1.0) {
             return Err(GpuDispatchError::StateKindMismatch);
         }
-        self.scene_pairs_staged.store(
-            systems.iter().any(|system| system.pair_count > 0.0),
-            std::sync::atomic::Ordering::Release,
-        );
+        let metadata: Vec<_> = systems
+            .iter()
+            .map(|system| StagedSystem {
+                pair_start: system.pair_start,
+                pair_count: system.pair_count,
+            })
+            .collect();
+        let mut staged = self
+            .staged_state
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
         if !systems.is_empty() {
             self.queue
                 .write_buffer(&self.sys_buf, 0, bytemuck::cast_slice(systems));
@@ -1581,6 +1719,8 @@ impl WgpuAvbdMultiSolver {
             self.queue
                 .write_buffer(&self.row_buf, 0, bytemuck::cast_slice(rows));
         }
+        staged.systems = metadata;
+        staged.scene_pairs_staged = scene_pairs_staged;
         Ok(())
     }
 
@@ -1600,10 +1740,11 @@ impl WgpuAvbdMultiSolver {
     }
 
     fn ensure_host_rows_only(&self) -> Result<(), GpuDispatchError> {
-        if self
-            .scene_pairs_staged
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        let staged = self
+            .staged_state
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+        if staged.scene_pairs_staged {
             return Err(GpuDispatchError::SceneRequired);
         }
         Ok(())
@@ -1619,8 +1760,8 @@ impl WgpuAvbdMultiSolver {
         scene: &crate::gpu::GpuContactScene,
         dt: f32,
     ) -> Result<(), GpuDispatchError> {
-        self.upload_scene(scene)?;
-        let points_off = self.validate_staged_scene(scene)?;
+        let scene_id = self.upload_scene(scene)?;
+        let points_off = self.validate_staged_scene(scene_id)?;
         self.solve_with_points_off(count, points_off, dt);
         Ok(())
     }
@@ -1711,55 +1852,56 @@ impl WgpuAvbdMultiSolver {
         Ok(out)
     }
 
-    fn validate_staged_scene(
-        &self,
-        scene: &crate::gpu::GpuContactScene,
-    ) -> Result<u32, GpuDispatchError> {
-        let expected = StagedScene::new(scene)?;
+    fn validate_staged_scene(&self, scene_id: GpuAvbdSceneId) -> Result<u32, GpuDispatchError> {
         let staged = self
-            .staged_scene
+            .staged_state
             .lock()
             .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
-        let Some(staged) = staged.as_ref() else {
+        let Some(scene) = staged.scene.as_ref() else {
             return Err(GpuDispatchError::SceneRequired);
         };
-        if *staged != expected {
+        if scene.id != scene_id {
             return Err(GpuDispatchError::SceneSnapshotMismatch);
         }
-        Ok(staged.points_off)
-    }
-
-    fn store_staged_scene(&self, staged: StagedScene) -> Result<(), GpuDispatchError> {
-        let mut current = self
-            .staged_scene
-            .lock()
-            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
-        *current = Some(staged);
-        Ok(())
+        validate_staged_systems(&staged.systems, scene)?;
+        Ok(scene.id.points_off)
     }
 
     /// Upload the packed contact scene (pairs then points) once for later sweeps.
     ///
+    /// The returned token identifies this exact upload without re-hashing the
+    /// scene for each colour. Scene endpoints and systems' CSR ranges are
+    /// validated together when a sweep binds systems to this token.
+    ///
     /// # Errors
     /// Returns [`GpuDispatchError::SceneTooLarge`] when the scene exceeds the
     /// allocated capacity or [`GpuDispatchError::SceneLayout`] for an invalid
-    /// point-region offset.
+    /// point-region offset or packed pair record.
     pub fn upload_scene(
         &self,
         scene: &crate::gpu::GpuContactScene,
-    ) -> Result<(), GpuDispatchError> {
+    ) -> Result<GpuAvbdSceneId, GpuDispatchError> {
         if !self.can_stage_scene(scene) {
             return Err(GpuDispatchError::SceneTooLarge {
                 words: scene.words.len(),
                 capacity_words: usize::try_from(self.scene_cap / F32_BYTES).unwrap_or(usize::MAX),
             });
         }
-        let staged = StagedScene::new(scene)?;
+        let mut staged = self
+            .staged_state
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+        staged.next_generation = staged.next_generation.wrapping_add(1);
+        let snapshot = StagedScene::new(scene, staged.next_generation)?;
         if !scene.words.is_empty() {
             self.queue
                 .write_buffer(&self.scene_buf, 0, bytemuck::cast_slice(&scene.words));
         }
-        self.store_staged_scene(staged)
+        let scene_id = snapshot.id;
+        // The upload and its token are one state transition; no atomic flag can
+        // race the snapshot stored alongside it.
+        staged.scene = Some(snapshot);
+        Ok(scene_id)
     }
 
     /// Write the two uniforms the kernel reads.
@@ -1804,25 +1946,26 @@ impl WgpuAvbdMultiSolver {
         scene: &crate::gpu::GpuContactScene,
         dt: f32,
     ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
-        self.sweep_round_trip_impl(systems, rows, poses, scene, dt, true)
+        self.sweep_round_trip_impl(systems, rows, poses, Some(scene), dt, None)
     }
 
     /// Sweep with a scene already staged by [`Self::upload_scene`].
     ///
-    /// The `scene` argument still supplies the coherent point-region offset;
-    /// only its buffer upload is skipped.
+    /// `scene_id` proves which upload owns the point-region offset; no scene
+    /// words are hashed again for this colour.
     ///
     /// # Errors
-    /// [`GpuDispatchError`] when the offset is invalid or readback cannot be mapped.
+    /// [`GpuDispatchError`] when the token is stale, systems do not match the
+    /// scene, or readback cannot be mapped.
     pub fn sweep_round_trip_staged_scene(
         &self,
         systems: &[GpuAvbdMultiSystem],
         rows: &[GpuAvbdRow],
         poses: &[GpuAvbdPose],
-        scene: &crate::gpu::GpuContactScene,
+        scene_id: GpuAvbdSceneId,
         dt: f32,
     ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
-        self.sweep_round_trip_impl(systems, rows, poses, scene, dt, false)
+        self.sweep_round_trip_impl(systems, rows, poses, None, dt, Some(scene_id))
     }
 
     fn sweep_round_trip_impl(
@@ -1830,9 +1973,9 @@ impl WgpuAvbdMultiSolver {
         systems: &[GpuAvbdMultiSystem],
         rows: &[GpuAvbdRow],
         poses: &[GpuAvbdPose],
-        scene: &crate::gpu::GpuContactScene,
+        scene: Option<&crate::gpu::GpuContactScene>,
         dt: f32,
-        upload_scene: bool,
+        staged_scene: Option<GpuAvbdSceneId>,
     ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
         let count = systems.len();
         if count == 0 {
@@ -1840,10 +1983,11 @@ impl WgpuAvbdMultiSolver {
         }
         self.upload(systems, rows)?;
         self.upload_poses(poses);
-        if upload_scene {
-            self.upload_scene(scene)?;
-        }
-        let points_off = self.validate_staged_scene(scene)?;
+        let scene_id = match staged_scene {
+            Some(scene_id) => scene_id,
+            None => self.upload_scene(scene.ok_or(GpuDispatchError::SceneRequired)?)?,
+        };
+        let points_off = self.validate_staged_scene(scene_id)?;
         self.write_params(count as u32, points_off, dt);
         let live = count as u64;
         let mut encoder = self
@@ -1996,8 +2140,8 @@ impl WgpuAvbdMultiSolver {
         iters: u32,
         scene: &crate::gpu::GpuContactScene,
     ) -> Result<(), GpuDispatchError> {
-        self.upload_scene(scene)?;
-        let points_off = self.validate_staged_scene(scene)?;
+        let scene_id = self.upload_scene(scene)?;
+        let points_off = self.validate_staged_scene(scene_id)?;
         self.solve_iterations_with_points_off(count, dt, iters, points_off);
         Ok(())
     }
@@ -2062,7 +2206,7 @@ impl WgpuAvbdMultiSolver {
         active: &[bool],
         dt: f32,
     ) -> Result<usize, GpuDispatchError> {
-        self.sweep_body_deltas_impl(bodies, input, active, dt, true)
+        self.sweep_body_deltas_impl(bodies, input, active, dt, None)
     }
 
     /// Apply one sweep using a scene already staged by [`Self::upload_scene`].
@@ -2076,10 +2220,11 @@ impl WgpuAvbdMultiSolver {
         &self,
         bodies: &mut [RigidBody],
         input: GpuAvbdSceneInput<'_>,
+        scene_id: GpuAvbdSceneId,
         active: &[bool],
         dt: f32,
     ) -> Result<usize, GpuDispatchError> {
-        self.sweep_body_deltas_impl(bodies, input, active, dt, false)
+        self.sweep_body_deltas_impl(bodies, input, active, dt, Some(scene_id))
     }
 
     fn sweep_body_deltas_impl(
@@ -2088,7 +2233,7 @@ impl WgpuAvbdMultiSolver {
         input: GpuAvbdSceneInput<'_>,
         active: &[bool],
         dt: f32,
-        upload_scene: bool,
+        staged_scene: Option<GpuAvbdSceneId>,
     ) -> Result<usize, GpuDispatchError> {
         if input.systems.is_empty() {
             return Ok(0);
@@ -2096,16 +2241,16 @@ impl WgpuAvbdMultiSolver {
         // One submission for upload + dispatch + readback (see
         // `sweep_round_trip`): the colour loop pays this per colour, so a
         // second submission here doubles the fixed latency per sweep.
-        let (_deltas, oks) = if upload_scene {
-            self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?
-        } else {
+        let (_deltas, oks) = if let Some(scene_id) = staged_scene {
             self.sweep_round_trip_staged_scene(
                 input.systems,
                 input.rows,
                 input.poses,
-                input.scene,
+                scene_id,
                 dt,
             )?
+        } else {
+            self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?
         };
         // The kernel already integrated the pose; adopt it instead of
         // re-applying the delta on the host. That is what lets a device loop
@@ -2134,5 +2279,16 @@ impl WgpuAvbdMultiSolver {
             updated += 1;
         }
         Ok(updated)
+    }
+}
+
+#[cfg(test)]
+mod scene_capacity_tests {
+    #[test]
+    fn rounding_is_clamped_to_the_device_limit() {
+        let cap = super::scene_buffer_cap(200, 200 * super::F32_BYTES)
+            .expect("the unrounded scene fits exactly");
+        assert_eq!(cap, 200 * super::F32_BYTES);
+        assert!(super::scene_buffer_cap(201, 200 * super::F32_BYTES).is_err());
     }
 }

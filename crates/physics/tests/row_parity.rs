@@ -1,89 +1,14 @@
-//! Parity gates for the row primitives ported into the kernel.
+//! Parity gates for tangent frames and the staged system-record layout.
 //!
-//! Each CPU helper the device staging needs is ported one at a time, and each
-//! one is pinned here before the next is written. That ordering matters: a
-//! silent divergence in `contact_force` or `tangent_basis` only surfaces much
-//! later as trajectory drift.
-//!
-//! The device-side copies are exercised end-to-end by `gpu_batches`; these
-//! tests pin the properties the kernel copy has to reproduce, so a future
-//! change to either side has a reference that is not the other side.
+//! Production CPU/kernel `contact_force` parity lives in AVBD's internal
+//! `contact_scene_tests`, where the private production function is directly
+//! callable. Translated-WGSL behaviour is exercised end-to-end by
+//! `gpu_batches`; this integration test pins the public layout and tangent
+//! contract without exporting test-only helpers from the physics crate.
 
 #![cfg(feature = "gpu")]
 
 use glam::Vec3;
-
-type ForceCase = ([f32; 3], [f32; 3], [f32; 2], [f32; 2]);
-
-/// `contact_force` invariants: push-only normal, and each tangential
-/// component stays inside its own Coulomb bound.
-///
-/// The kernel copy must satisfy the same properties; the numeric comparison
-/// against the device runs through `gpu_batches` once the staging uses it.
-#[test]
-fn contact_force_invariants_hold() {
-    // (pen, lam, ct, mu)
-    let cases: [ForceCase; 8] = [
-        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0], [0.5, 0.5]),
-        (
-            [100.0, 10.0, 10.0],
-            [-1.0, 0.2, -0.2],
-            [0.01, 0.01],
-            [0.5, 0.5],
-        ),
-        (
-            [100.0, 10.0, 10.0],
-            [-1.0, 5.0, 5.0],
-            [0.5, 0.5],
-            [0.5, 0.5],
-        ),
-        ([50.0, 0.0, 10.0], [-2.0, 1.0, 1.0], [0.1, 0.1], [0.4, 0.6]),
-        ([50.0, 10.0, 0.0], [-2.0, 1.0, 1.0], [0.1, 0.1], [0.4, 0.6]),
-        ([80.0, 10.0, 10.0], [0.5, 0.0, 0.0], [0.0, 0.0], [0.0, 0.0]),
-        ([10.0, 10.0, 10.0], [1.0, 1.0, 1.0], [1.0, 1.0], [0.3, 0.3]),
-        (
-            [-30.0, 7.0, 3.0],
-            [-0.5, -0.9, 0.4],
-            [0.2, -0.1],
-            [0.7, 0.2],
-        ),
-    ];
-    for (i, (pen, lam, ct, mu)) in cases.iter().enumerate() {
-        let cn = if i % 2 == 0 { -0.02 } else { 0.015 };
-        let expected = ornis_physics::avbd::contact_force_for_test(cn, *pen, *lam, *ct, *mu);
-        let f = ornis_gpu_avbd::contact_force(cn, *pen, *lam, *ct, *mu);
-        for axis in 0..3 {
-            let tolerance = 1e-4 + 1e-5 * expected[axis].abs().max(f[axis].abs());
-            assert!(
-                (f[axis] - expected[axis]).abs() <= tolerance,
-                "case {i}, axis {axis}: kernel {} vs CPU {} (tol {tolerance})",
-                f[axis],
-                expected[axis]
-            );
-        }
-        assert!(
-            f[0] <= 0.0,
-            "case {i}: normal force {} is not push-only",
-            f[0]
-        );
-        let b1 = f[0].abs() * mu[0];
-        let b2 = f[0].abs() * mu[1];
-        if b1 > 0.0 {
-            assert!(
-                f[1].abs() <= b1 + 1e-4,
-                "case {i}: t1 {} > bound {b1}",
-                f[1]
-            );
-        }
-        if b2 > 0.0 {
-            assert!(
-                f[2].abs() <= b2 + 1e-4,
-                "case {i}: t2 {} > bound {b2}",
-                f[2]
-            );
-        }
-    }
-}
 
 /// `tangent_basis` must return an orthonormal pair perpendicular to `n`,
 /// including on both sides of its reference-axis threshold.

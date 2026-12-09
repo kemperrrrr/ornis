@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "quality_score": 0.7819715569212248,
-  "iosp_score": 0.9732992327365729,
+  "quality_score": 0.7822747873604743,
+  "iosp_score": 0.973334695545566,
   "violations": 261,
-  "total": 14922,
+  "total": 14943,
   "complexity_warnings": 75,
   "magic_number_warnings": 207,
   "nesting_depth_warnings": 21,
@@ -733,42 +733,42 @@
     {
       "name": "AvbdEngine::gpu_colored_sweep",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 920
+      "line": 909
     },
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1024
+      "line": 1017
     },
     {
       "name": "AvbdEngine::gpu_avbd_contact_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1629
+      "line": 1637
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1742
+      "line": 1750
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1870
+      "line": 1878
     },
     {
       "name": "AvbdEngine::gpu_avbd_colored_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1953
+      "line": 1961
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2107
+      "line": 2115
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2405
+      "line": 2413
     },
     {
       "name": "quat_integrate",
@@ -1328,7 +1328,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2714
+      "line": 2717
     },
     {
       "name": "showcase_engine",

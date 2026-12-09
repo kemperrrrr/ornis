@@ -14,11 +14,12 @@ use ornis_physics::gpu::{
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
     GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
     GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState,
-    GpuContactPair, GpuContactScene, GpuDispatchError, GpuSequentialImpulse, LaneInput,
-    SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
-    avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
-    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu,
-    avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
+    GpuContactPair, GpuContactScene, GpuContactSceneError, GpuDispatchError, GpuSequentialImpulse,
+    LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver,
+    avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu,
+    avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
+    avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches,
+    solve_params_bool,
 };
 use std::sync::Arc;
 
@@ -196,6 +197,16 @@ fn create_test_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
         ornis_physics::gpu::MULTI_REQUIRED_STORAGE_BUFFERS;
     let context = ornis_wgpu_backend::WgpuContext::for_tests_or_skip(limits)?;
     Some((Arc::new(context.device), Arc::new(context.queue)))
+}
+
+fn multi_scene_contract_fixture() -> Option<(WgpuAvbdMultiSolver, GpuAvbdMass)> {
+    let (device, queue) = create_test_device()?;
+    let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8).expect("multi solver");
+    let mass = GpuAvbdMass {
+        inertia: [1.0; 3],
+        inv_mass: 1.0,
+    };
+    Some((solver, mass))
 }
 
 /// Direct solver-level check: a sphere falling onto a static sphere must
@@ -1563,18 +1574,23 @@ fn avbd_multi_constructor_reports_storage_buffer_limit() {
 
 #[test]
 fn avbd_multi_scene_capacity_and_host_row_contracts_are_typed_errors() {
-    let Some((device, queue)) = create_test_device() else {
+    let Some((solver, mass)) = multi_scene_contract_fixture() else {
         return;
-    };
-    let solver = WgpuAvbdMultiSolver::new(device, queue, 8, 8).expect("multi solver");
-    let mass = GpuAvbdMass {
-        inertia: [1.0; 3],
-        inv_mass: 1.0,
     };
     let mut system = GpuAvbdMultiSystem::from_residual(mass, [0.0; 6], 0, 0);
     system.pair_count = 1.0;
     assert!(matches!(
         solver.upload(&[system], &[]),
+        Err(GpuDispatchError::StateKindMismatch)
+    ));
+    // Out-of-colour neighbours can have pair_count cleared while the kernel
+    // still reads their state. One scene-enabled record therefore requires
+    // body-state tags on the whole roster, not only on pair owners.
+    let mut pair_owner = system;
+    pair_owner.flags[1] = 1.0;
+    let residual_neighbour = GpuAvbdMultiSystem::from_residual(mass, [0.0; 6], 0, 0);
+    assert!(matches!(
+        solver.upload(&[residual_neighbour, pair_owner], &[]),
         Err(GpuDispatchError::StateKindMismatch)
     ));
     system.flags[1] = 1.0;
@@ -1600,7 +1616,7 @@ fn avbd_multi_scene_capacity_and_host_row_contracts_are_typed_errors() {
         })
     ));
 
-    solver
+    let empty_scene = solver
         .upload_scene(&GpuContactScene::default())
         .expect("empty scene");
     let other = GpuContactScene::pack(
@@ -1616,9 +1632,86 @@ fn avbd_multi_scene_capacity_and_host_row_contracts_are_typed_errors() {
         &[],
     )
     .expect("other scene");
+    solver.upload_scene(&other).expect("other scene upload");
     assert!(matches!(
-        solver.sweep_round_trip_staged_scene(&[system], &[], &[], &other, 1.0 / 60.0),
+        solver.sweep_round_trip_staged_scene(&[system], &[], &[], empty_scene, 1.0 / 60.0),
         Err(GpuDispatchError::SceneSnapshotMismatch)
+    ));
+}
+
+#[test]
+fn avbd_multi_scene_rejects_out_of_roster_endpoints_and_pair_ranges() {
+    let Some((solver, mass)) = multi_scene_contract_fixture() else {
+        return;
+    };
+    let mut systems = [
+        GpuAvbdMultiSystem::from_residual(mass, [0.0; 6], 0, 0),
+        GpuAvbdMultiSystem::from_residual(mass, [0.0; 6], 0, 0),
+    ];
+    for system in &mut systems {
+        system.flags[1] = 1.0;
+    }
+    systems[0].pair_count = 1.0;
+    let pair = |b| GpuContactPair {
+        a: 0,
+        b,
+        n: [0.0, 1.0, 0.0],
+        mu: [0.5, 0.5],
+        gap: 0.0,
+        point_start: 0,
+        point_count: 0,
+    };
+    let out_of_roster = GpuContactScene::pack(&[pair(2)], &[]).expect("packed scene");
+    assert!(matches!(
+        solver.sweep_round_trip(&systems, &[], &[], &out_of_roster, 1.0 / 60.0),
+        Err(GpuDispatchError::SceneLayout(
+            GpuContactSceneError::BodyIndexOutOfBounds {
+                pair: 0,
+                a: 0,
+                b: 2,
+                bodies: 2,
+            }
+        ))
+    ));
+
+    systems[0].pair_count = 2.0;
+    let one_pair = GpuContactScene::pack(&[pair(1)], &[]).expect("packed scene");
+    assert!(matches!(
+        solver.sweep_round_trip(&systems, &[], &[], &one_pair, 1.0 / 60.0),
+        Err(GpuDispatchError::SceneLayout(
+            GpuContactSceneError::PairRangeOutOfBounds {
+                body: 0,
+                start: 0,
+                count: 2,
+                pairs: 1,
+            }
+        ))
+    ));
+
+    let mut three = [systems[0], systems[0], systems[0]];
+    for system in &mut three {
+        system.pair_count = 0.0;
+    }
+    three[0].pair_count = 1.0;
+    let wrong_owner = GpuContactScene::pack(
+        &[GpuContactPair {
+            a: 1,
+            b: 2,
+            ..pair(0)
+        }],
+        &[],
+    )
+    .expect("packed scene");
+    assert!(matches!(
+        solver.sweep_round_trip(&three, &[], &[], &wrong_owner, 1.0 / 60.0),
+        Err(GpuDispatchError::SceneLayout(
+            GpuContactSceneError::PairBodyMismatch {
+                body: 0,
+                pair: 0,
+                a: 1,
+                b: 2,
+            }
+        ))
     ));
 }
 

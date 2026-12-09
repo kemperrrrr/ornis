@@ -118,17 +118,6 @@ mod contact_tests;
 #[cfg(test)]
 mod joint_tests;
 
-#[doc(hidden)]
-// qual:api — public counterpart for cross-crate contact-force parity tests.
-pub fn contact_force_for_test(
-    cn: f32,
-    pens: [f32; 3],
-    lam: [f32; 3],
-    ct: [f32; 2],
-    mu: [f32; 2],
-) -> [f32; 3] {
-    AvbdEngine::contact_force(cn, pens, lam, ct, mu)
-}
 pub use assembly::solve_6x6;
 
 /// Spatial degrees of freedom per rigid body (3 linear + 3 angular):
@@ -942,10 +931,13 @@ impl AvbdEngine {
                 return false;
             }
         };
-        if solver.upload_scene(&scene).is_err() {
-            self.gpu_last_fallback_reason = Some(GpuFallbackReason::Capacity);
-            return false;
-        }
+        let scene_id = match solver.upload_scene(&scene) {
+            Ok(scene_id) => scene_id,
+            Err(_) => {
+                self.gpu_last_fallback_reason = Some(GpuFallbackReason::Capacity);
+                return false;
+            }
+        };
         let color_of = coloring.colors().to_vec();
         for color in 0..colors {
             let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
@@ -973,6 +965,7 @@ impl AvbdEngine {
             match solver.sweep_body_deltas_staged_scene(
                 &mut self.bodies,
                 crate::gpu::GpuAvbdSceneInput::new(&systems, &rows, &poses, &scene),
+                scene_id,
                 &active,
                 DT_STEP,
             ) {
@@ -1577,8 +1570,12 @@ impl AvbdEngine {
         let mut points = Vec::new();
         let mut pairs = Vec::with_capacity(self.pairs.len());
         for pair in &self.pairs {
-            let point_start = u32::try_from(points.len())
-                .map_err(|_| crate::gpu::GpuContactSceneError::WordOffsetOverflow(points.len()))?;
+            let point_start = u32::try_from(points.len()).map_err(|_| {
+                crate::gpu::GpuContactSceneError::IndexOverflow {
+                    field: "point_start",
+                    value: points.len(),
+                }
+            })?;
             for pt in &pair.points {
                 points.push(GpuContactPoint {
                     ra: pt.ra.to_array(),
@@ -1590,16 +1587,27 @@ impl AvbdEngine {
                 });
             }
             pairs.push(GpuContactPair {
-                a: u32::try_from(pair.a)
-                    .map_err(|_| crate::gpu::GpuContactSceneError::WordOffsetOverflow(pair.a))?,
-                b: u32::try_from(pair.b)
-                    .map_err(|_| crate::gpu::GpuContactSceneError::WordOffsetOverflow(pair.b))?,
+                a: u32::try_from(pair.a).map_err(|_| {
+                    crate::gpu::GpuContactSceneError::IndexOverflow {
+                        field: "pair.a",
+                        value: pair.a,
+                    }
+                })?,
+                b: u32::try_from(pair.b).map_err(|_| {
+                    crate::gpu::GpuContactSceneError::IndexOverflow {
+                        field: "pair.b",
+                        value: pair.b,
+                    }
+                })?,
                 n: pair.n.to_array(),
                 mu: pair.mu,
                 gap: pair.gap,
                 point_start,
                 point_count: u32::try_from(pair.points.len()).map_err(|_| {
-                    crate::gpu::GpuContactSceneError::WordOffsetOverflow(pair.points.len())
+                    crate::gpu::GpuContactSceneError::IndexOverflow {
+                        field: "pair.point_count",
+                        value: pair.points.len(),
+                    }
                 })?,
             });
         }
@@ -2645,7 +2653,7 @@ mod contact_scene_tests {
     }
 
     #[test]
-    fn kernel_constants_and_force_match_cpu_contact_math() {
+    fn kernel_constants_and_contact_force_match_cpu_and_stay_in_cone() {
         assert_eq!(super::ALPHA, ornis_gpu_avbd::ALPHA);
         assert_eq!(super::MARGIN, ornis_gpu_avbd::MARGIN);
         assert_eq!(super::C_EPS, ornis_gpu_avbd::C_EPS);
@@ -2654,16 +2662,48 @@ mod contact_scene_tests {
             crate::math::TANGENT_REF_AXIS_DOT,
             ornis_gpu_avbd::TANGENT_REF_DOT
         );
-        let args = (
-            -0.02,
-            [50.0, 10.0, 10.0],
-            [-1.0, 0.2, -0.2],
-            [0.1, -0.1],
-            [0.4, 0.6],
-        );
-        let expected = super::contact_force_for_test(args.0, args.1, args.2, args.3, args.4);
-        let actual = ornis_gpu_avbd::contact_force(args.0, args.1, args.2, args.3, args.4);
-        assert_eq!(actual, expected);
+        let cases = [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0], [0.5, 0.5]),
+            (
+                [100.0, 10.0, 10.0],
+                [-1.0, 0.2, -0.2],
+                [0.01, 0.01],
+                [0.5, 0.5],
+            ),
+            (
+                [100.0, 10.0, 10.0],
+                [-1.0, 5.0, 5.0],
+                [0.5, 0.5],
+                [0.5, 0.5],
+            ),
+            ([50.0, 0.0, 10.0], [-2.0, 1.0, 1.0], [0.1, 0.1], [0.4, 0.6]),
+            ([50.0, 10.0, 0.0], [-2.0, 1.0, 1.0], [0.1, 0.1], [0.4, 0.6]),
+            ([80.0, 10.0, 10.0], [0.5, 0.0, 0.0], [0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 10.0, 10.0], [1.0, 1.0, 1.0], [1.0, 1.0], [0.3, 0.3]),
+            (
+                [-30.0, 7.0, 3.0],
+                [-0.5, -0.9, 0.4],
+                [0.2, -0.1],
+                [0.7, 0.2],
+            ),
+        ];
+        for (i, (pens, lam, ct, mu)) in cases.iter().enumerate() {
+            let cn = if i % 2 == 0 { -0.02 } else { 0.015 };
+            let expected = AvbdEngine::contact_force(cn, *pens, *lam, *ct, *mu);
+            let actual = ornis_gpu_avbd::contact_force(cn, *pens, *lam, *ct, *mu);
+            for axis in 0..3 {
+                let tolerance = 1e-4 + 1e-5 * expected[axis].abs().max(actual[axis].abs());
+                assert!(
+                    (actual[axis] - expected[axis]).abs() <= tolerance,
+                    "case {i}, axis {axis}: kernel {} vs CPU {} (tol {tolerance})",
+                    actual[axis],
+                    expected[axis]
+                );
+            }
+            assert!(actual[0] <= 0.0, "case {i}: normal force is not push-only");
+            assert!(actual[1].abs() <= actual[0].abs() * mu[0] + 1e-4);
+            assert!(actual[2].abs() <= actual[0].abs() * mu[1] + 1e-4);
+        }
     }
 
     #[test]
