@@ -8,6 +8,7 @@ on:
     paths: [".github/workflows/shadergen-tmp.yml", "crates/gpu-shaders/**"]
 permissions:
   contents: write
+  pull-requests: write
 jobs:
   wgsl:
     runs-on: ubuntu-latest
@@ -17,7 +18,23 @@ jobs:
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - name: Generate the cull WGSL
-        run: cargo xtask build-shaders --artifact crates/render/src/gpu_culling/cull_generated.wgsl
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo xtask build-shaders --artifact crates/render/src/gpu_culling/cull_generated.wgsl 2>&1 | tee "$RUNNER_TEMP/gen.txt"
+      - name: Report a generation failure
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo '<!--shadergen-log-->'
+            echo '```'
+            grep -v '^ *Compiling\|^ *Downloaded\|^ *Downloading' "$RUNNER_TEMP/gen.txt" | tail -c 20000
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          gh pr comment 367 --body-file "$RUNNER_TEMP/body.md"
       - name: Clippy the kernel crate
         run: cargo clippy -p ornis-gpu-shaders --all-targets -- -D warnings
       - name: Commit the artifacts
