@@ -17,7 +17,19 @@ jobs:
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
       - name: Generate the cull WGSL
-        run: cargo xtask build-shaders --artifact crates/render/src/gpu_culling/cull_generated.wgsl
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo xtask build-shaders --artifact crates/render/src/gpu_culling/cull_generated.wgsl 2>&1 | tee "$RUNNER_TEMP/gen.txt"
+      - name: Report a generation failure
+        if: failure()
+        shell: bash
+        run: |
+          body=$(grep -v '^ *Compiling\|^ *Downloaded\|^ *Downloading\|^ *Checking' "$RUNNER_TEMP/gen.txt" | tail -c 6000)
+          body="${body//'%'/'%25'}"
+          body="${body//$'\n'/'%0A'}"
+          body="${body//$'\r'/'%0D'}"
+          echo "::error title=shadergen::${body}"
       - name: Clippy the kernel crate
         run: cargo clippy -p ornis-gpu-shaders --all-targets -- -D warnings
       - name: Commit the artifacts
