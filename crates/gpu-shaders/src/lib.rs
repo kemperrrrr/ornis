@@ -166,11 +166,12 @@ macro_rules! detail_tests {
 /// the same products in the same order.
 macro_rules! lod_boundary {
     ($params:expr, $lane:literal, $previous:expr, $squared:expr, $radius:expr, $level:ident) => {{
-        let scale = if $previous > $lane {
-            $params.vec4_lane::<LOD_NEAR_FIELD, $lane>()
-        } else {
-            $params.vec4_lane::<LOD_FAR_FIELD, $lane>()
-        };
+        // Both limits load unconditionally: a load per branch would let
+        // LLVM sink the two uniform reads into one call over a selected
+        // field index, which the translator cannot lower.
+        let near = $params.vec4_lane::<LOD_NEAR_FIELD, $lane>();
+        let far = $params.vec4_lane::<LOD_FAR_FIELD, $lane>();
+        let scale = if $previous > $lane { near } else { far };
         let limit = scale * $radius;
         if $squared > limit * limit {
             $level += 1;
