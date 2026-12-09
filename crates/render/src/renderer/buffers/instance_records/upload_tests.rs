@@ -336,3 +336,45 @@ fn staging_hooks_owe_their_write() {
     );
     rig.assert_resident("production upload after an unwritten build");
 }
+
+/// The write tally (#361) counts exactly the runs each upload writes: one
+/// call over the frame for the first upload and under the reference
+/// switch, the merged dirty runs for a sparse move, nothing for a static
+/// frame.
+#[test]
+fn write_tally_counts_the_runs_of_every_upload() {
+    let len = 4096;
+    let Some(mut rig) = Rig::new(len) else {
+        return;
+    };
+    let tally = |rig: &Rig| {
+        let tally = read_lock(&rig.renderer.record_cache).test_writes.tally;
+        (tally.calls, tally.bytes)
+    };
+    let frame_bytes = (len * RECORD_BYTES) as u64;
+    let _ = rig.upload_moved(&[], true);
+    assert_eq!(tally(&rig), (1, frame_bytes), "first frame");
+    let before = tally(&rig);
+    let dirty = rig.upload_moved(&[10, 20, 3000], false);
+    let runs = upload_ranges(len, Some(&dirty), false);
+    let records: u64 = runs.iter().map(|range| u64::from(range.count)).sum();
+    assert_eq!(runs.len(), 2, "10 and 20 merge, 3000 stays apart");
+    assert_eq!(
+        tally(&rig),
+        (before.0 + 2, before.1 + records * RECORD_BYTES as u64),
+        "sparse move"
+    );
+    while !rig.upload_moved(&[], false).is_empty() {}
+    let settled = tally(&rig);
+    assert!(rig.upload_moved(&[], false).is_empty(), "static frame");
+    assert_eq!(tally(&rig), settled, "a static frame writes nothing");
+    write_lock(&rig.renderer.record_cache)
+        .test_writes
+        .force_full = true;
+    let _ = rig.upload_moved(&[], false);
+    assert_eq!(
+        tally(&rig),
+        (settled.0 + 1, settled.1 + frame_bytes),
+        "forced full write"
+    );
+}

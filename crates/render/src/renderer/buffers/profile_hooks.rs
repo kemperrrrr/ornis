@@ -2,7 +2,7 @@
 //! the change-feed upload, and the record write reached on their own by
 //! the culling bench and the frame-culling A/B (separate crate roots).
 
-use super::super::{Renderer3D, write_lock};
+use super::super::{Renderer3D, read_lock, write_lock};
 use super::{Entity, InstanceData, InstanceFrame, MotionValidity, PerObjectGpu};
 
 impl Renderer3D {
@@ -101,6 +101,18 @@ impl Renderer3D {
     #[doc(hidden)]
     pub fn profile_force_full_upload(&self, full: bool) {
         write_lock(&self.record_cache).test_writes.force_full = full;
+    }
+
+    /// Test-only counters (#361): `(calls, bytes)` of every
+    /// `queue.write_buffer` into the per-object buffer since the renderer
+    /// was created, production uploads and hook writes alike. The frame
+    /// A/B takes the difference around one upload, so its sparse-upload
+    /// gate counts bytes instead of timing a shared runner.
+    // qual:api — external consumer is the frame-culling A/B test (separate crate root), invisible to the in-crate call graph.
+    #[doc(hidden)]
+    pub fn profile_record_writes(&self) -> (u64, u64) {
+        let tally = read_lock(&self.record_cache).test_writes.tally;
+        (tally.calls, tally.bytes)
     }
 
     /// Test-only profiling hook: the instance write

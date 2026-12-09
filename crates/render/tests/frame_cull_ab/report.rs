@@ -14,10 +14,20 @@ pub(super) struct Sample {
     pub(super) cpu: Duration,
     /// The instance upload inside `cpu`.
     pub(super) upload: Duration,
+    /// What that upload wrote into the per-object buffer.
+    pub(super) writes: Writes,
     pub(super) gbuffer: Duration,
     pub(super) shadows: Duration,
     /// GPU timestamps of the g-buffer and shadow passes, when measured.
     pub(super) gpu: Option<(Duration, Duration)>,
+}
+
+/// `queue.write_buffer` calls and bytes of one frame's instance upload
+/// (#361): deterministic for a scene, unlike its time.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Writes {
+    pub(super) calls: u64,
+    pub(super) bytes: u64,
 }
 
 /// Samples and the latest report of one mode.
@@ -42,6 +52,18 @@ fn column(samples: impl Iterator<Item = Duration>) -> String {
     format!("{p50:.3} {p99:.3}")
 }
 
+/// `p50 max` of one counter column.
+fn counts(samples: impl Iterator<Item = u64>) -> String {
+    let mut counts: Vec<u64> = samples.collect();
+    counts.sort_unstable();
+    let p50 = counts
+        .get((counts.len().max(1) - 1) / 2)
+        .copied()
+        .unwrap_or(0);
+    let max = counts.last().copied().unwrap_or(0);
+    format!("{p50} {max}")
+}
+
 /// `p50 p99` of both GPU columns, or `unmeasured` when any frame lacks
 /// its timestamps.
 fn gpu_columns(samples: &[Sample]) -> String {
@@ -62,7 +84,7 @@ pub(super) fn report(scene: &str, mode: &str, series: &Series) -> String {
     let stats = series.stats;
     format!(
         "frame ab {scene} {mode}: cpu {} upload {} gbuffer {} shadows {} {} samples {} views {} \
-         listed {} culled {} slots {} disengaged {:?}",
+         listed {} culled {} writes {} bytes {} slots {} disengaged {:?}",
         column(samples.iter().map(|s| s.cpu)),
         column(samples.iter().map(|s| s.upload)),
         column(samples.iter().map(|s| s.gbuffer)),
@@ -72,6 +94,8 @@ pub(super) fn report(scene: &str, mode: &str, series: &Series) -> String {
         stats.views,
         stats.listed,
         stats.culled,
+        counts(samples.iter().map(|s| s.writes.calls)),
+        counts(samples.iter().map(|s| s.writes.bytes)),
         stats.slots,
         stats.disengaged,
     )
