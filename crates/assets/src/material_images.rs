@@ -75,7 +75,7 @@ impl ImageShare {
     }
 
     fn share_ktx2(&mut self, image: Ktx2Image) -> Ktx2Image {
-        let bucket = self.ktx2.entry(image.content_id).or_default();
+        let bucket = self.ktx2.entry(image.content_id()).or_default();
         if let Some(existing) = bucket.iter().find(|known| *known == &image) {
             return existing.clone();
         }
@@ -144,8 +144,8 @@ fn expand_luma_alpha_normal(image: Option<TextureImage>) -> Option<TextureImage>
     }
     // `image` expands gray+alpha to (L, L, L, A). The second authored channel
     // is alpha, and a two-channel normal decode reads Y from green.
-    let mut pixels = Vec::with_capacity(cpu.pixels.len());
-    for texel in cpu.pixels.chunks_exact(4) {
+    let mut pixels = Vec::with_capacity(cpu.pixels().len());
+    for texel in cpu.pixels().chunks_exact(4) {
         pixels.extend_from_slice(&[texel[0], texel[3], 0, 255]);
     }
     Some(TextureImage::Rgba8(
@@ -170,6 +170,20 @@ mod image {
     use super::{CpuImage, Ktx2Image, TextureImage};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+    fn rgba_channels() -> u8 {
+        4
+    }
+
+    fn stored_channels(channels: u8) -> u8 {
+        const MIN_SOURCE_CHANNELS: u8 = 1;
+        const MAX_SOURCE_CHANNELS: u8 = 4;
+        if (MIN_SOURCE_CHANNELS..=MAX_SOURCE_CHANNELS).contains(&channels) {
+            channels
+        } else {
+            MAX_SOURCE_CHANNELS
+        }
+    }
+
     #[derive(Serialize)]
     enum ImageRef<'a> {
         Rgba8 {
@@ -177,6 +191,7 @@ mod image {
             height: u32,
             #[serde(serialize_with = "pixels_b64")]
             pixels: &'a [u8],
+            source_channels: u8,
         },
         Ktx2(#[serde(serialize_with = "pixels_b64")] &'a [u8]),
     }
@@ -188,6 +203,8 @@ mod image {
             height: u32,
             #[serde(deserialize_with = "pixels_any")]
             pixels: Vec<u8>,
+            #[serde(default = "rgba_channels")]
+            source_channels: u8,
         },
         Ktx2(#[serde(deserialize_with = "pixels_any")] Vec<u8>),
     }
@@ -198,7 +215,7 @@ mod image {
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         if let Some(TextureImage::Rgba8(image)) = value
-            && image.pixels.len() > ornis_texture::MAX_STORED_RGBA_BYTES
+            && image.pixels().len() > ornis_texture::MAX_STORED_RGBA_BYTES
         {
             return Err(serde::ser::Error::custom(
                 "image exceeds the stored texture budget",
@@ -208,7 +225,8 @@ mod image {
             TextureImage::Rgba8(image) => ImageRef::Rgba8 {
                 width: image.width,
                 height: image.height,
-                pixels: &image.pixels,
+                pixels: image.pixels(),
+                source_channels: image.source_channels,
             },
             TextureImage::Ktx2(image) => ImageRef::Ktx2(image.bytes()),
         });
@@ -226,7 +244,10 @@ mod image {
                     width,
                     height,
                     pixels,
-                } => CpuImage::from_stored(width, height, pixels).map(TextureImage::Rgba8),
+                    source_channels,
+                } => CpuImage::from_stored(width, height, pixels)
+                    .map(|image| image.with_source_channels(stored_channels(source_channels)))
+                    .map(TextureImage::Rgba8),
                 ImageOwned::Ktx2(bytes) => Ktx2Image::from_bytes(bytes).map(TextureImage::Ktx2),
             })
             .transpose()
@@ -323,7 +344,6 @@ mod tests {
 
     #[test]
     fn a_loaded_scene_shares_one_buffer_for_equal_images() {
-        use std::sync::Arc;
         let images = MaterialImages {
             base_color: Some(TextureImage::Rgba8(
                 CpuImage::from_rgba8(2, 2, vec![7; 16]).unwrap(),
@@ -333,17 +353,35 @@ mod tests {
         let json = serde_json::to_string(&images).unwrap();
         let mut first: MaterialImages = serde_json::from_str(&json).unwrap();
         let mut second: MaterialImages = serde_json::from_str(&json).unwrap();
-        let first_pixels = Arc::as_ptr(&first.base_color.as_ref().unwrap().rgba8().unwrap().pixels);
-        let second_pixels =
-            Arc::as_ptr(&second.base_color.as_ref().unwrap().rgba8().unwrap().pixels);
+        let first_pixels = first
+            .base_color
+            .as_ref()
+            .unwrap()
+            .rgba8()
+            .unwrap()
+            .pixels()
+            .as_ptr();
+        let second_pixels = second
+            .base_color
+            .as_ref()
+            .unwrap()
+            .rgba8()
+            .unwrap()
+            .pixels()
+            .as_ptr();
         assert_ne!(first_pixels, second_pixels);
         let mut share = ImageShare::default();
         first.share_with(&mut share);
         second.share_with(&mut share);
-        assert!(Arc::ptr_eq(
-            &first.base_color.as_ref().unwrap().rgba8().unwrap().pixels,
-            &second.base_color.as_ref().unwrap().rgba8().unwrap().pixels
-        ));
+        assert!(
+            first
+                .base_color
+                .as_ref()
+                .unwrap()
+                .rgba8()
+                .unwrap()
+                .same_buffer(second.base_color.as_ref().unwrap().rgba8().unwrap())
+        );
         let mut scene = crate::scene::Scene {
             name: "shared".into(),
             entities: vec![loaded_entity("a", first), loaded_entity("b", second)],
@@ -378,7 +416,7 @@ mod tests {
             .unwrap()
             .rgba8()
             .unwrap();
-        assert!(Arc::ptr_eq(&shared.pixels, &other.pixels));
+        assert!(shared.same_buffer(other));
     }
 
     fn loaded_entity(name: &str, images: MaterialImages) -> crate::scene::EntityDesc {
@@ -414,9 +452,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn source_channels_round_trip_and_out_of_range_becomes_rgba() {
+        let images = MaterialImages {
+            base_color: Some(TextureImage::Rgba8(
+                CpuImage::new(1, 1, vec![1, 2, 3, 4]).with_source_channels(2),
+            )),
+            ..Default::default()
+        };
+        let decoded: MaterialImages =
+            serde_json::from_str(&serde_json::to_string(&images).unwrap()).unwrap();
+        let TextureImage::Rgba8(image) = decoded.base_color.unwrap() else {
+            panic!("rgba");
+        };
+        assert_eq!(image.source_channels, 2);
+        let odd = r#"{"base_color":{"Rgba8":{"width":1,"height":1,"pixels":[1,2,3,4],"source_channels":9}}}"#;
+        let decoded: MaterialImages = serde_json::from_str(odd).unwrap();
+        let TextureImage::Rgba8(image) = decoded.base_color.unwrap() else {
+            panic!("rgba");
+        };
+        assert_eq!(image.source_channels, 4);
+    }
+
     #[cfg(feature = "gltf")]
     #[test]
-    // qual:allow(complexity, magic_numbers) reason: "the fixture is one LA texel and its swizzled RGBA"
     fn luma_alpha_png_normal_moves_the_second_channel_into_green() {
         // `to_rgba8` of a gray+alpha texel is (L, L, L, A). The import test
         // in `ornis-gltf` checks that a real LA PNG arrives in this shape.
@@ -438,6 +497,6 @@ mod tests {
         let TextureImage::Rgba8(normal) = images.normal.as_ref().expect("normal") else {
             panic!("rgba normal");
         };
-        assert_eq!(normal.pixels.as_ref(), &[10, 200, 0, 255]);
+        assert_eq!(normal.pixels(), &[10, 200, 0, 255]);
     }
 }

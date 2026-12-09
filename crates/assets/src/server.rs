@@ -934,7 +934,7 @@ mod tests {
             .expect("loads");
         let image = albedo(&server, id).rgba8().expect("decoded pixels");
         assert_eq!((image.width, image.height), (8, 8));
-        assert_eq!(image.pixels.as_ref(), png_pixels().as_slice());
+        assert_eq!(image.pixels(), png_pixels().as_slice());
     }
 
     #[cfg(feature = "gltf")]
@@ -972,11 +972,11 @@ mod tests {
             .prepare(TextureRole::BaseColor, TextureEncoding::Bc7)
             .expect("loads");
         assert_eq!(levels.levels().len(), 4, "8x8 authored chain is complete");
-        assert_eq!(levels.levels()[0].as_slice(), source.pixels.as_ref());
+        assert_eq!(levels.levels()[0].as_slice(), source.pixels());
         let expected: Vec<_> = generate_mipmaps(&source, TextureRole::BaseColor)
             .expect("chain")
             .into_iter()
-            .map(|level| level.pixels.to_vec())
+            .map(|level| level.pixels().to_vec())
             .collect();
         assert_eq!(levels.levels(), expected.as_slice());
     }

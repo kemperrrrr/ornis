@@ -193,21 +193,27 @@ fn mixed_draws_share_depth_and_clear_ao_once() {
         previous_depth: None,
     };
     let mut encoder = device.create_command_encoder(&Default::default());
-    renderer.render_gbuffer_mixed(
-        &device,
-        &mut encoder,
-        &g,
-        &ao_view,
-        &mesh,
-        2,
-        &customs,
-        &draws,
-    );
-    renderer.render_lighting_textured(&device, &mut encoder, &g, &color_view, Some(&ao_view));
+    renderer
+        .render_gbuffer_mixed(
+            &device,
+            &mut encoder,
+            &g,
+            &ao_view,
+            &mesh,
+            2,
+            &customs,
+            &draws,
+        )
+        .unwrap();
+    renderer
+        .render_lighting_textured(&device, &mut encoder, &g, &color_view, Some(&ao_view))
+        .unwrap();
     let ao_result = copy(&device, &mut encoder, &ao);
     let color_result = copy(&device, &mut encoder, &color);
     // The next frame has no textured geometry: stale AO must not survive.
-    renderer.render_gbuffer_mixed(&device, &mut encoder, &g, &ao_view, &mesh, 2, &customs, &[]);
+    renderer
+        .render_gbuffer_mixed(&device, &mut encoder, &g, &ao_view, &mesh, 2, &customs, &[])
+        .unwrap();
     let reset_result = copy(&device, &mut encoder, &ao);
     queue.submit([encoder.finish()]);
     let ao_bytes = bytes(&device, &ao_result);

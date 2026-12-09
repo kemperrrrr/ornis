@@ -1164,11 +1164,14 @@ impl Renderer3D {
     /// consumers must reconstruct position from depth and obtain IOR from the
     /// material table.
     ///
+    /// # Errors
+    /// Returns an error if the textured pipeline was not initialized.
+    ///
     /// # Panics
-    /// Panics if the textured pipeline was not initialized. `occlusion` must
-    /// be `Rg8Unorm`, multisampled exactly like the renderer, and renderable.
-    /// At 4× it resolves into the renderer's occlusion view. Motion targets
-    /// remain unsupported: they do not fit beside the occlusion attachment.
+    /// Panics unless `occlusion` is `Rg8Unorm`, multisampled exactly like the
+    /// renderer, and renderable. At 4× it resolves into the renderer's
+    /// occlusion view. Motion targets remain unsupported: they do not fit
+    /// beside the occlusion attachment.
     #[allow(clippy::too_many_arguments)]
     // qual:allow(srp, max_parameters=8) reason: "legacy custom draws and textured draws share one depth target"
     pub fn render_gbuffer_mixed(
@@ -1181,10 +1184,10 @@ impl Renderer3D {
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
         textured: &[TexturedGbufferDraw<'_>],
-    ) {
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
         self.assert_textured_gbuffer_supported(g);
         self.render_gbuffer_with_custom(device, encoder, g, mesh, instance_count, customs);
-        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, textured, true);
+        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, textured, true)
     }
 
     // qual:allow(srp, slm) reason: "the check only reads the renderer sample count and the motion targets"
@@ -1196,10 +1199,6 @@ impl Renderer3D {
         assert!(
             g.motion.is_none() && g.previous_depth.is_none(),
             "textured g-buffer does not write motion"
-        );
-        assert!(
-            self.textured_gbuffer.is_some(),
-            "initialize the textured g-buffer before drawing"
         );
     }
 
@@ -1343,9 +1342,11 @@ impl Renderer3D {
     /// fit: the five shared targets already cost 26 of the 32 bytes per
     /// sample in the WebGPU pixel-byte-cost table (`Rgba8Unorm` counts as 8).
     ///
+    /// # Errors
+    /// Returns an error when the textured pipeline was not initialized.
+    ///
     /// # Panics
-    /// Panics if the textured pipeline is uninitialized, multisampling is
-    /// enabled, or either motion target is present.
+    /// Panics if multisampling is not 1× or 4×, or either motion target is present.
     // qual:test_helper
     pub fn render_gbuffer_textured(
         &self,
@@ -1354,15 +1355,14 @@ impl Renderer3D {
         g: &GbufferTargets<'_>,
         occlusion: &wgpu::TextureView,
         draws: &[TexturedGbufferDraw<'_>],
-    ) {
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
         self.assert_textured_gbuffer_supported(g);
-        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, draws, false);
+        self.render_gbuffer_textured_impl(device, encoder, g, occlusion, draws, false)
     }
 
     #[allow(clippy::too_many_arguments)]
     // qual:allow(complexity, max_function_lines=152) reason: "one pass builds a bind group per material and then the attachments"
     // qual:allow(srp, max_parameters=6) reason: "the device, the encoder, the targets, the occlusion view and the draws"
-    // qual:allow(complexity, error_handling) reason: "the textured pipeline is created by ensure_textured_gbuffer before this pass"
     fn render_gbuffer_textured_impl(
         &self,
         device: &wgpu::Device,
@@ -1371,11 +1371,10 @@ impl Renderer3D {
         occlusion: &wgpu::TextureView,
         draws: &[TexturedGbufferDraw<'_>],
         load_shared: bool,
-    ) {
-        let pass = self
-            .textured_gbuffer
-            .as_ref()
-            .expect("textured g-buffer initialized");
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
+        let Some(pass) = self.textured_gbuffer.as_ref() else {
+            return Err(crate::frame_exec::TexturedFrameError::PipelineNotInitialized);
+        };
         if load_shared {
             render_emissive_identity(encoder, g, &pass.emissive_identity_pipeline);
         }
@@ -1509,9 +1508,71 @@ impl Renderer3D {
             let end = offset + count;
             rpass.draw_indexed(0..mesh.num_indices, 0, *offset..end);
         }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 #[path = "gbuffer_mixed_gpu.rs"]
 mod mixed_gpu;
+
+#[cfg(test)]
+mod textured_gbuffer_tests {
+    use super::GbufferTargets;
+
+    #[test]
+    fn a_missing_textured_pipeline_is_an_error_not_a_panic() {
+        let Some((device, _queue)) = crate::try_headless_device() else {
+            return;
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 4,
+            height: 4,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let mut renderer = super::Renderer3D::new(&device, &config, 1);
+        renderer.textured_gbuffer = None;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("textured gbuffer probe"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let g = GbufferTargets {
+            albedo: &view,
+            normal: &view,
+            material_id: &view,
+            world_position: &view,
+            material_params: &view,
+            depth: &view,
+            motion: None,
+            previous_depth: None,
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("missing textured gbuffer"),
+        });
+        let error = renderer
+            .render_gbuffer_textured(&device, &mut encoder, &g, &view, &[])
+            .expect_err("the pipeline was never initialized");
+        assert!(matches!(
+            error,
+            crate::frame_exec::TexturedFrameError::PipelineNotInitialized
+        ));
+    }
+}

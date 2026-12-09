@@ -116,6 +116,8 @@ pub struct NativeOptions {
     pub show_help: bool,
     /// Open the debug stats window (`--stats` or `ORNIS_STATS=1`).
     pub stats: bool,
+    /// A rejected `--aa` or `--frames` value. `None` means the flags parsed.
+    pub argument_error: Option<String>,
     /// CPU culling of the shared instance batch (#337):
     /// `--frame-culling off|linear|bvh|auto`, else
     /// [`ornis_render::FRAME_CULLING_ENV`], else auto (#233).
@@ -140,8 +142,6 @@ impl NativeOptions {
         Self::from_args(title, &argv, stats_env.as_deref())
     }
 
-    // qual:allow(complexity, max_cognitive=66) reason: "each flag is one match arm; a table would hide the incompatible pairs"
-    // qual:allow(complexity, max_nesting_depth=9) reason: "flag pairs nest only while the parser checks textured mode against AA and AO"
     fn from_args(title: impl Into<String>, argv: &[String], stats_env: Option<&str>) -> Self {
         let stats = stats::stats_requested(argv, stats_env);
         let mut args = argv.iter().peekable();
@@ -154,6 +154,8 @@ impl NativeOptions {
         let mut textured_forward = false;
         let mut ambient_occlusion = Ok(None);
         let mut show_help = false;
+        let mut aa_explicit = false;
+        let mut argument_error = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--remote-editor" => remote_editor = true,
@@ -165,27 +167,43 @@ impl NativeOptions {
                 "--help" | "-h" => show_help = true,
                 "--ao" => keep_first_ao(&mut ambient_occlusion, next_option_value(&mut args)),
                 "--frames" => {
-                    frames = next_option_value(&mut args).and_then(|n| n.parse().ok());
+                    assign_frames(
+                        &mut frames,
+                        &mut argument_error,
+                        next_option_value(&mut args),
+                    );
                 }
                 "--aa" => {
-                    anti_alias = next_option_value(&mut args)
-                        .and_then(anti_alias_by_name)
-                        .unwrap_or(AntiAliasMode::Msaa);
+                    aa_explicit = true;
+                    assign_aa(
+                        &mut anti_alias,
+                        &mut argument_error,
+                        next_option_value(&mut args),
+                    );
                 }
                 "--detail-culling" => {
                     detail_culling = next_option_value(&mut args).map(known_detail_culling);
                 }
-                "--frame-culling" => {
-                    if let Some(name) = next_option_value(&mut args) {
-                        frame_culling = known_frame_culling(FrameCulling::from_name(name), name);
-                    }
-                }
-                other => {
-                    if let Some(value) = other.strip_prefix("--ao=") {
-                        keep_first_ao(&mut ambient_occlusion, (!value.is_empty()).then_some(value));
-                    }
-                }
+                "--frame-culling" => assign_frame_culling(
+                    &mut frame_culling,
+                    &mut argument_error,
+                    next_option_value(&mut args),
+                ),
+                other => assign_equals_options(
+                    other,
+                    &mut EqualsOptions {
+                        ambient_occlusion: &mut ambient_occlusion,
+                        aa_explicit: &mut aa_explicit,
+                        anti_alias: &mut anti_alias,
+                        argument_error: &mut argument_error,
+                        frame_culling: &mut frame_culling,
+                        frames: &mut frames,
+                    },
+                ),
             }
+        }
+        if textured_forward && !aa_explicit {
+            anti_alias = AntiAliasMode::Off;
         }
         Self {
             title: title.into(),
@@ -197,10 +215,84 @@ impl NativeOptions {
             ambient_occlusion,
             show_help,
             stats,
+            argument_error,
             frame_culling: frame_culling.unwrap_or_else(ornis_render::frame_culling_from_env),
             detail_culling: detail_culling
                 .flatten()
                 .unwrap_or_else(ornis_render::detail_culling_from_env),
+        }
+    }
+}
+
+struct EqualsOptions<'a> {
+    ambient_occlusion: &'a mut Result<Option<AoSettings>, NativeAoError>,
+    aa_explicit: &'a mut bool,
+    anti_alias: &'a mut AntiAliasMode,
+    argument_error: &'a mut Option<String>,
+    frame_culling: &'a mut Option<FrameCulling>,
+    frames: &'a mut Option<u64>,
+}
+
+fn assign_equals_options(arg: &str, options: &mut EqualsOptions<'_>) {
+    if let Some(value) = arg.strip_prefix("--ao=") {
+        keep_first_ao(
+            options.ambient_occlusion,
+            (!value.is_empty()).then_some(value),
+        );
+    } else if let Some(value) = arg.strip_prefix("--aa=") {
+        *options.aa_explicit = true;
+        assign_aa(
+            options.anti_alias,
+            options.argument_error,
+            (!value.is_empty()).then_some(value),
+        );
+    } else if let Some(value) = arg.strip_prefix("--frame-culling=") {
+        assign_frame_culling(
+            options.frame_culling,
+            options.argument_error,
+            (!value.is_empty()).then_some(value),
+        );
+    } else if let Some(value) = arg.strip_prefix("--frames=") {
+        assign_frames(
+            options.frames,
+            options.argument_error,
+            (!value.is_empty()).then_some(value),
+        );
+    }
+}
+
+fn assign_aa(slot: &mut AntiAliasMode, error: &mut Option<String>, value: Option<&str>) {
+    let Some(name) = value.filter(|name| !name.is_empty()) else {
+        error.get_or_insert_with(|| "--aa requires a value".to_owned());
+        return;
+    };
+    match anti_alias_by_name(name) {
+        Some(mode) => *slot = mode,
+        None => {
+            error.get_or_insert_with(|| {
+                format!("unknown --aa mode {name}; expected off, msaa, taa, fxaa or smaa")
+            });
+        }
+    }
+}
+
+fn assign_frame_culling(
+    slot: &mut Option<FrameCulling>,
+    error: &mut Option<String>,
+    value: Option<&str>,
+) {
+    let Some(name) = value.filter(|name| !name.is_empty()) else {
+        error.get_or_insert_with(|| "--frame-culling requires a value".to_owned());
+        return;
+    };
+    *slot = known_frame_culling(FrameCulling::from_name(name), name);
+}
+
+fn assign_frames(slot: &mut Option<u64>, error: &mut Option<String>, value: Option<&str>) {
+    match value.map(str::parse::<u64>) {
+        Some(Ok(parsed)) => *slot = Some(parsed),
+        Some(Err(_)) | None => {
+            error.get_or_insert_with(|| "--frames requires an integer".to_owned());
         }
     }
 }
@@ -365,6 +457,9 @@ pub fn run_native(
     if options.show_help {
         println!("{NATIVE_USAGE}");
         return Ok(());
+    }
+    if let Some(error) = &options.argument_error {
+        return Err(error.clone().into());
     }
     validate_textured_options(
         options.textured_materials,
@@ -1172,6 +1267,43 @@ mod tests {
             Err(NativeAoError::UnknownValue("bad".into()))
         );
         assert!(options(&["--help"]).show_help);
+        let equal = options(&["--textured-forward", "--aa=off", "--frames=3"]);
+        assert_eq!(equal.anti_alias, AntiAliasMode::Off);
+        assert_eq!(equal.frames, Some(3));
+        assert!(equal.argument_error.is_none());
+        assert!(
+            options(&["--aa", "nope"])
+                .argument_error
+                .unwrap()
+                .contains("unknown --aa mode")
+        );
+        assert!(
+            options(&["--aa"])
+                .argument_error
+                .unwrap()
+                .contains("requires a value")
+        );
+        assert!(
+            options(&["--frame-culling"])
+                .argument_error
+                .unwrap()
+                .contains("requires a value")
+        );
+        assert!(
+            options(&["--frame-culling="])
+                .argument_error
+                .unwrap()
+                .contains("requires a value")
+        );
+        assert_eq!(
+            options(&["--frame-culling=off"]).frame_culling,
+            FrameCulling::Off
+        );
+        assert!(options(&["--frames", "nope"]).argument_error.is_some());
+        assert_eq!(
+            options(&["--textured-forward"]).anti_alias,
+            AntiAliasMode::Off
+        );
         assert!(NATIVE_USAGE.contains("--ao off|ssao|gtao"));
     }
 

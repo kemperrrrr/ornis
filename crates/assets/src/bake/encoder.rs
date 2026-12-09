@@ -359,7 +359,7 @@ fn tga_header(image: &CpuImage) -> Vec<u8> {
 fn tga_pixels(image: &CpuImage) -> Vec<u8> {
     let stride = image.width as usize * RGBA_CHANNELS;
     let mut pixels: Vec<u8> = image
-        .pixels
+        .pixels()
         .chunks(stride)
         .rev()
         .flatten()

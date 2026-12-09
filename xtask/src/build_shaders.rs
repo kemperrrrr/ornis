@@ -356,11 +356,13 @@ fn check_or_write_artifact(
     }
     let current =
         std::fs::read_to_string(&artifact).map_err(|error| io_error("read", &artifact, &error))?;
+    let current = ornis_llvm2gpu::canonical_wgsl(&current);
+    let fresh = ornis_llvm2gpu::canonical_wgsl(fresh);
     if current != fresh {
         return Err(format!(
             "artifact {} is stale ({}); run `{}`",
             artifact.display(),
-            drift(&current, fresh),
+            drift(&current, &fresh),
             rebuild_command(args, &artifact)
         ));
     }

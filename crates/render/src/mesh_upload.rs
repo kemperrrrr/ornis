@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=330) reason: "tangent acceptance and the soup cache are the upload bridge"
 //! Upload [`ornis_mesh_editor::MeshData`] to the GPU as a [`Mesh`].
 //!
 //! Adapter direction is one-way: `ornis-render` depends on
@@ -19,6 +20,20 @@ const VEC3_COMPONENTS: usize = 3;
 const HALF: f32 = 0.5;
 /// Squared length below which an authored normal or tangent is rejected.
 const MIN_SHADING_LEN2: f32 = 1e-12;
+/// How far a tangent sign may sit from ±1 and still be accepted.
+const TANGENT_SIGN_EPSILON: f32 = 1e-3;
+/// Squared-length distance from 1 at which an authored normal is already unit.
+const UNIT_NORMAL_LEN2_EPSILON: f32 = 1e-6;
+
+fn tangent_sign(handedness: f32) -> Option<f32> {
+    if (handedness - 1.0).abs() <= TANGENT_SIGN_EPSILON {
+        Some(1.0)
+    } else if (handedness + 1.0).abs() <= TANGENT_SIGN_EPSILON {
+        Some(-1.0)
+    } else {
+        None
+    }
+}
 
 /// Upload of [`ornis_mesh_editor::MeshData`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -238,7 +253,20 @@ pub fn custom_vertices_with_attributes(
                     && glam::Vec3::from_array(*n).length_squared() > MIN_SHADING_LEN2
             })
     }) {
-        mesh.normals.clone_from(normals);
+        mesh.normals = normals
+            .iter()
+            .map(|normal| {
+                let vector = glam::Vec3::from_array(*normal);
+                // Already-unit authored frames keep their bits. Renormalizing
+                // them moves the last ulps and splits a seam copy from the
+                // legacy geometric normal.
+                if (vector.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON {
+                    vector.to_array()
+                } else {
+                    vector.normalize().to_array()
+                }
+            })
+            .collect();
         // The UV fallback depends on the resolved normals.
         apply_box_project_uvs(&mut mesh);
     }
@@ -254,7 +282,7 @@ pub fn custom_vertices_with_attributes(
             && v.iter().all(|t| {
                 t.iter().all(|x| x.is_finite())
                     && glam::Vec3::new(t[0], t[1], t[2]).length_squared() > MIN_SHADING_LEN2
-                    && (t[3] == -1.0 || t[3] == 1.0)
+                    && tangent_sign(t[3]).is_some()
             })
     }) {
         let vertices = mesh
@@ -268,7 +296,7 @@ pub fn custom_vertices_with_attributes(
                 normal,
                 uv,
                 tangent: [tangent[0], tangent[1], tangent[2]],
-                handedness: [tangent[3], 0.0],
+                handedness: [tangent_sign(tangent[3]).unwrap_or(1.0), 0.0],
             })
             .collect();
         return Ok((vertices, mesh.indices));
@@ -572,6 +600,38 @@ mod tests {
         let (resolved, _) =
             custom_vertices_with_attributes(&positions, &indices, &mirrored).unwrap();
         assert!(resolved.iter().all(|v| v.handedness[0] == -1.0));
+    }
+
+    #[test]
+    fn tangent_sign_snaps_near_one_and_rejects_the_rest() {
+        assert_eq!(tangent_sign(1.0005), Some(1.0));
+        assert_eq!(tangent_sign(-1.0005), Some(-1.0));
+        assert_eq!(tangent_sign(0.99), None);
+        assert_eq!(tangent_sign(1.01), None);
+    }
+
+    #[test]
+    fn a_unit_normal_keeps_its_bits_and_a_long_one_is_normalized() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let indices = [0, 1, 2];
+        let raw = [0.371_389_54, 0.557_086, 0.742_781_3];
+        let authored = glam::Vec3::from_array(raw);
+        assert!((authored.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON);
+        assert_ne!(raw, authored.normalize().to_array());
+        let kept = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![raw; 3]),
+            uvs: Some(vec![[0.0, 0.0]; 3]),
+            tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 3]),
+            mesh_views: None,
+        };
+        let (vertices, _) = custom_vertices_with_attributes(&positions, &indices, &kept).unwrap();
+        assert_eq!(vertices[0].normal, raw);
+        let long = ornis_assets::scene::MeshAttributes {
+            normals: Some(vec![[0.0, 2.0, 0.0]; 3]),
+            ..kept
+        };
+        let (vertices, _) = custom_vertices_with_attributes(&positions, &indices, &long).unwrap();
+        assert_eq!(vertices[0].normal, [0.0, 1.0, 0.0]);
     }
 
     #[test]

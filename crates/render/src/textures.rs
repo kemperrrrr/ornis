@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=330) reason: "upload, reuse and eviction are one GPU image cache"
 //! GPU upload of glTF texture images (`LoadedImage` → `wgpu` texture).
 //!
 //! CPU images and material roles are shared with glTF through `ornis-texture`.
@@ -49,7 +50,7 @@
 //! `KHR_texture_transform` and WebP stay out of scope (the import rejects
 //! WebP before decode).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use crate::flags::{AnisotropyLevel, SamplerKind};
@@ -265,6 +266,8 @@ pub struct TextureCache {
     entries: Vec<GpuTexture>,
     /// Content key ([`texture_cache_key`]) to entry index.
     index: HashMap<u64, TextureHandle>,
+    /// Keys requested since [`Self::begin_use`].
+    used: HashSet<u64>,
 }
 
 impl TextureCache {
@@ -273,7 +276,55 @@ impl TextureCache {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
+            used: HashSet::new(),
         }
+    }
+
+    /// Starts a frame's set of live images. Call [`Self::evict_unused`] after uploads.
+    ///
+    /// Crate-internal: [`Self::evict_unused`] renumbers handles, so an
+    /// external holder of a [`TextureHandle`] could resolve a stale index to
+    /// a different image.
+    pub(crate) fn begin_use(&mut self) {
+        self.used.clear();
+    }
+
+    /// Drops GPU images that this frame did not request.
+    ///
+    /// Returns whether handles were renumbered. Survivors keep their relative
+    /// order, so the new indices do not depend on `HashMap` iteration.
+    /// A key is live only after a successful upload, so a failed upload cannot
+    /// hide an unused entry by padding the used-set length. There is no
+    /// hysteresis: an image that disappears for one frame is dropped and
+    /// re-uploaded when it returns.
+    pub(crate) fn evict_unused(&mut self) -> bool {
+        if self.index.keys().all(|key| self.used.contains(key)) {
+            return false;
+        }
+        let old = std::mem::take(&mut self.entries);
+        let old_index = std::mem::take(&mut self.index);
+        let mut slots: Vec<Option<GpuTexture>> = old.into_iter().map(Some).collect();
+        let mut kept = Vec::new();
+        for (key, handle) in old_index {
+            if !self.used.contains(&key) {
+                continue;
+            }
+            let Some(entry) = slots.get_mut(handle.index()).and_then(Option::take) else {
+                continue;
+            };
+            kept.push((handle.index(), key, entry));
+        }
+        kept.sort_by_key(|(index, _, _)| *index);
+        let mut entries = Vec::new();
+        let mut index = HashMap::new();
+        for (_, key, entry) in kept {
+            let new_handle = TextureHandle::from(entries.len());
+            entries.push(entry);
+            index.insert(key, new_handle);
+        }
+        self.entries = entries;
+        self.index = index;
+        true
     }
 
     /// Number of uploaded entries.
@@ -312,12 +363,14 @@ impl TextureCache {
         image.validate()?;
         let key = texture_cache_key(image, role);
         if let Some(handle) = self.index.get(&key) {
+            self.used.insert(key);
             return Ok(*handle);
         }
         let entry = upload_texture(device, queue, image, role)?;
         let handle = TextureHandle::from(self.entries.len());
         self.entries.push(entry);
         self.index.insert(key, handle);
+        self.used.insert(key);
         Ok(handle)
     }
 
@@ -344,29 +397,42 @@ impl TextureCache {
         image.hash(&mut hasher);
         let key = hasher.finish();
         if let Some(handle) = self.index.get(&key) {
+            self.used.insert(key);
             return Ok(*handle);
         }
         let entry = crate::texture_upload::upload_image(device, queue, image, role)?;
         let handle = TextureHandle::from(self.entries.len());
         self.entries.push(entry);
         self.index.insert(key, handle);
+        self.used.insert(key);
         Ok(handle)
     }
 }
 
-/// Encoding of a tangent-space normal map.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NormalMapFormat {
-    /// Three encoded components, including signed Z; the glTF default.
-    #[default]
-    Rgb,
-    /// Encoded X and Y, with Z reconstructed in the positive hemisphere.
-    ///
-    /// An RGBA8 image is expanded to a unit RGB normal before mip generation
-    /// and then sampled as [`Self::Rgb`]. A KTX2 image keeps this format and
-    /// uses the container's own mip chain. Basis containers are not classified
-    /// as two-channel; there is no RG fixture for that path.
-    TwoChannel,
+/// Tangent-space normal layout. One definition, shared with scene files.
+pub use ornis_assets::material_images::NormalMapFormat;
+
+/// Decodes a linear sampled texel using the same scale and format as the shaders.
+// qual:api — CPU reference for the shader; the normal-map tests are the gate
+pub fn decode_normal_format(
+    format: NormalMapFormat,
+    texel: [f32; 3],
+    normal_scale: f32,
+) -> [f32; 3] {
+    if format == NormalMapFormat::TwoChannel {
+        let x = texel[0] * 2.0 - 1.0;
+        let y = texel[1] * 2.0 - 1.0;
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        return normalize_tangent([x * normal_scale, y * normal_scale, z]);
+    }
+    ornis_texture::decode_normal_map(texel, normal_scale)
+}
+
+fn normal_shader_flag(format: NormalMapFormat) -> f32 {
+    match format {
+        NormalMapFormat::Rgb => 0.0,
+        NormalMapFormat::TwoChannel => 1.0,
+    }
 }
 
 /// Writes reconstructed Z into an RGBA8 two-channel normal before RGB mips.
@@ -376,7 +442,7 @@ pub(crate) fn expand_two_channel_normal(
     const BYTE_MAX: f32 = 255.0;
     const RGBA_BYTES: usize = 4;
     const UNORM_HALF: f32 = 0.5;
-    let mut pixels = image.pixels.to_vec();
+    let mut pixels = image.pixels().to_vec();
     for texel in pixels.chunks_exact_mut(RGBA_BYTES) {
         let x = texel[0] as f32 / BYTE_MAX * 2.0 - 1.0;
         let y = texel[1] as f32 / BYTE_MAX * 2.0 - 1.0;
@@ -394,26 +460,6 @@ fn normalize_tangent(value: [f32; 3]) -> [f32; 3] {
         return [0.0, 0.0, 1.0];
     }
     [value[0] / len, value[1] / len, value[2] / len]
-}
-
-impl NormalMapFormat {
-    /// Decodes a linear sampled texel using the same scale and format as the shaders.
-    pub fn decode(self, texel: [f32; 3], normal_scale: f32) -> [f32; 3] {
-        if self == Self::TwoChannel {
-            let x = texel[0] * 2.0 - 1.0;
-            let y = texel[1] * 2.0 - 1.0;
-            let z = (1.0 - x * x - y * y).max(0.0).sqrt();
-            return normalize_tangent([x * normal_scale, y * normal_scale, z]);
-        }
-        ornis_texture::decode_normal_map(texel, normal_scale)
-    }
-
-    fn shader_flag(self) -> f32 {
-        match self {
-            Self::Rgb => 0.0,
-            Self::TwoChannel => 1.0,
-        }
-    }
 }
 
 /// Per-material texture bind: optional cache handle per [`TextureRole`].
@@ -498,7 +544,7 @@ impl MaterialTextureSet {
                 0.0
             },
             if live(TextureRole::Normal) {
-                self.normal_format.shader_flag()
+                normal_shader_flag(self.normal_format)
             } else {
                 0.0
             },
@@ -809,21 +855,21 @@ mod tests {
     fn normal_formats_decode_explicitly() {
         assert_eq!(NormalMapFormat::default(), NormalMapFormat::Rgb);
         assert_eq!(
-            NormalMapFormat::Rgb.decode([0.5, 0.5, 0.0], 1.0),
+            decode_normal_format(NormalMapFormat::Rgb, [0.5, 0.5, 0.0], 1.0),
             [0.0, 0.0, -1.0]
         );
         assert_eq!(
-            NormalMapFormat::TwoChannel.decode([0.5, 0.5, 0.0], 1.0),
+            decode_normal_format(NormalMapFormat::TwoChannel, [0.5, 0.5, 0.0], 1.0),
             [0.0, 0.0, 1.0]
         );
-        let xy = NormalMapFormat::TwoChannel.decode([0.8, 0.5, 1.0], 1.0);
+        let xy = decode_normal_format(NormalMapFormat::TwoChannel, [0.8, 0.5, 1.0], 1.0);
         assert!((xy[0] - 0.6).abs() < 1e-6 && (xy[2] - 0.8).abs() < 1e-6);
         assert_eq!(
-            NormalMapFormat::TwoChannel.decode([1.0, 0.5, 0.0], 0.0),
+            decode_normal_format(NormalMapFormat::TwoChannel, [1.0, 0.5, 0.0], 0.0),
             [0.0, 0.0, 1.0]
         );
         assert_eq!(
-            NormalMapFormat::Rgb.decode([1.0, 1.0, 1.0], 0.0),
+            decode_normal_format(NormalMapFormat::Rgb, [1.0, 1.0, 1.0], 0.0),
             [0.0, 0.0, 1.0]
         );
     }
@@ -912,6 +958,51 @@ mod tests {
         let failed = cache.upload_cached(&device, &queue, &bad, TextureRole::BaseColor);
         assert!(failed.is_err());
         assert_eq!(cache.len(), 4, "failures are not cached");
+    }
+
+    #[test]
+    fn gpu_eviction_drops_unused_images_and_keeps_survivors() {
+        let Some((device, queue)) = try_device() else {
+            eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
+            return;
+        };
+        let mut cache = TextureCache::new();
+        let a = solid_image(2, 2, [1, 2, 3, 255]);
+        let b = solid_image(3, 1, [4, 5, 6, 255]);
+        let c = solid_image(1, 3, [7, 8, 9, 255]);
+        let upload = |cache: &mut TextureCache, image: &CpuImage| {
+            cache
+                .upload_cached(&device, &queue, image, TextureRole::BaseColor)
+                .expect("valid image uploads")
+        };
+        assert_eq!(upload(&mut cache, &a), TextureHandle::from_raw(0));
+        assert_eq!(upload(&mut cache, &b), TextureHandle::from_raw(1));
+        assert_eq!(upload(&mut cache, &c), TextureHandle::from_raw(2));
+
+        // Second frame: only `a` and `c` are requested, `b` drops out.
+        cache.begin_use();
+        let _ = upload(&mut cache, &a);
+        let _ = upload(&mut cache, &c);
+        assert!(cache.evict_unused());
+        assert_eq!(cache.len(), 2);
+
+        // Handles taken before eviction are stale: survivors were
+        // renumbered in their old relative order. Resolving again through
+        // the content key returns the live indices.
+        assert_eq!(upload(&mut cache, &a), TextureHandle::from_raw(0));
+        assert_eq!(upload(&mut cache, &c), TextureHandle::from_raw(1));
+        let survivor = |handle| {
+            let entry = cache.get(handle).expect("survivor resolves");
+            (entry.width, entry.height)
+        };
+        assert_eq!(survivor(TextureHandle::from_raw(0)), (2, 2), "a survived");
+        assert_eq!(survivor(TextureHandle::from_raw(1)), (1, 3), "c survived");
+
+        // Nothing dropped: eviction reports no renumbering.
+        cache.begin_use();
+        let _ = upload(&mut cache, &a);
+        let _ = upload(&mut cache, &c);
+        assert!(!cache.evict_unused());
     }
 
     /// Adapter handle, or `None` on headless hosts without a GPU — the

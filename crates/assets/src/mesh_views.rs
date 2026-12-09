@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=380) reason: "the source view, the split view and the origin remap are one serializable mesh"
 //! Serializable imported mesh views and validation against their source.
 //!
 //! The original view is authoritative; a generated textured view may have a
@@ -11,6 +12,9 @@ use crate::scene::Scene;
 const TRIANGLE_CORNERS: usize = 3;
 /// How far a shading normal may drift from unit length.
 const UNIT_NORMAL_EPSILON: f32 = 1e-3;
+/// Authored and resolved copies of one normal after the import bake.
+#[cfg(feature = "gltf")]
+const NORMAL_COPY_EPSILON: f32 = 1.0e-5;
 /// Squared length below which a tangent is treated as zero.
 const MIN_TANGENT_LEN2: f32 = 1e-12;
 
@@ -57,6 +61,15 @@ pub struct ImportedMeshView {
     pub morph_weights: Vec<f32>,
     /// Diagnostic morph target names.
     pub target_names: Vec<String>,
+    /// Source vertex of each split vertex. Empty means `positions` is stored.
+    ///
+    /// When this is set and `positions` is empty, the lanes that are a pure
+    /// remap of the original view are rebuilt from that view. Tangents,
+    /// indices and morph deltas stay here. Normal lanes are omitted only
+    /// when every component matches the source within `1e-5`, so rebuilding
+    /// them from the source is lossy at that scale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<u32>,
 }
 
 /// One morph target in the corresponding mesh view's vertex order.
@@ -104,7 +117,7 @@ impl ImportedMeshViews {
         positions: &[[f32; 3]],
         indices: &[u32],
         attributes: &crate::scene::MeshAttributes,
-    ) -> Option<&ImportedMeshView> {
+    ) -> Option<std::borrow::Cow<'_, ImportedMeshView>> {
         let source = &self.original;
         if source.positions != positions
             || source.indices != indices
@@ -117,6 +130,12 @@ impl ImportedMeshViews {
         let TexturedView::Ready(view) = &self.textured else {
             return None;
         };
+        let view_cow = if view.positions.is_empty() && !view.origins.is_empty() {
+            std::borrow::Cow::Owned(view.expand(source)?)
+        } else {
+            std::borrow::Cow::Borrowed(view.as_ref())
+        };
+        let view = view_cow.as_ref();
         let origins = view_origins(source, view)?;
         if !valid_source_lanes(source)
             || !valid_shading(view)
@@ -141,8 +160,49 @@ impl ImportedMeshViews {
         {
             return None;
         }
-        Some(view)
+        Some(view_cow)
     }
+}
+
+impl ImportedMeshView {
+    fn expand(&self, source: &ImportedMeshView) -> Option<Self> {
+        Some(Self {
+            positions: remap_from(&self.origins, &source.positions)?,
+            indices: self.indices.clone(),
+            normals: self
+                .normals
+                .clone()
+                .or_else(|| remap_lane(&self.origins, &source.normals)),
+            uvs: self
+                .uvs
+                .clone()
+                .or_else(|| remap_lane(&self.origins, &source.uvs)),
+            tangents: self.tangents.clone(),
+            joints: self
+                .joints
+                .clone()
+                .or_else(|| remap_lane(&self.origins, &source.joints)),
+            weights: self
+                .weights
+                .clone()
+                .or_else(|| remap_lane(&self.origins, &source.weights)),
+            morph_targets: self.morph_targets.clone(),
+            morph_weights: self.morph_weights.clone(),
+            target_names: self.target_names.clone(),
+            origins: Vec::new(),
+        })
+    }
+}
+
+fn remap_lane<T: Copy>(origins: &[u32], lane: &Option<Vec<T>>) -> Option<Vec<T>> {
+    remap_from(origins, lane.as_ref()?)
+}
+
+fn remap_from<T: Copy>(origins: &[u32], values: &[T]) -> Option<Vec<T>> {
+    origins
+        .iter()
+        .map(|origin| values.get(*origin as usize).copied())
+        .collect()
 }
 
 fn valid_source_lanes(source: &ImportedMeshView) -> bool {
@@ -281,7 +341,97 @@ impl From<&ornis_gltf::LoadedMesh> for ImportedMeshView {
                 .collect(),
             morph_weights: mesh.morph_weights.clone(),
             target_names: mesh.target_names.clone(),
+            origins: Vec::new(),
         }
+    }
+}
+
+#[cfg(feature = "gltf")]
+fn compact_split(source: &ornis_gltf::LoadedMesh, mut view: ImportedMeshView) -> ImportedMeshView {
+    if view.positions.len() <= source.positions.len() {
+        return view;
+    }
+    let source_count = source.positions.len();
+    if view.positions.get(..source_count) != Some(source.positions.as_slice()) {
+        return view;
+    }
+    let mut first_index = std::collections::HashMap::new();
+    let mut shared_position = std::collections::HashSet::new();
+    for (index, position) in source.positions.iter().enumerate() {
+        let key = position.map(f32::to_bits);
+        if first_index.insert(key, index as u32).is_some() {
+            shared_position.insert(key);
+        }
+    }
+    let mut origins: Vec<u32> = (0..source_count as u32).collect();
+    for position in &view.positions[source_count..] {
+        let key = position.map(f32::to_bits);
+        if shared_position.contains(&key) {
+            return view;
+        }
+        let Some(&origin) = first_index.get(&key) else {
+            return view;
+        };
+        origins.push(origin);
+    }
+    view.origins = origins.clone();
+    view.positions.clear();
+    if float_lane_matches(source.normals.as_deref(), view.normals.as_deref(), &origins) {
+        view.normals = None;
+    }
+    if lane_is_remap(&source.uvs, &view.uvs, &origins) {
+        view.uvs = None;
+    }
+    if lane_is_remap(&source.joints, &view.joints, &origins) {
+        view.joints = None;
+    }
+    if lane_is_remap(&source.weights, &view.weights, &origins) {
+        view.weights = None;
+    }
+    view
+}
+
+#[cfg(feature = "gltf")]
+fn lane_is_remap<T: PartialEq>(
+    source: &Option<Vec<T>>,
+    view: &Option<Vec<T>>,
+    origins: &[u32],
+) -> bool {
+    match (source, view) {
+        (None, None) => true,
+        (Some(source), Some(view)) => {
+            view.len() == origins.len()
+                && view
+                    .iter()
+                    .zip(origins)
+                    .all(|(value, origin)| source.get(*origin as usize) == Some(value))
+        }
+        _ => false,
+    }
+}
+
+/// Authored and resolved copies of one normal differ by a few ulps after the
+/// import bake. A seam frame differs by far more than this.
+#[cfg(feature = "gltf")]
+fn float_lane_matches(
+    source: Option<&[[f32; 3]]>,
+    view: Option<&[[f32; 3]]>,
+    origins: &[u32],
+) -> bool {
+    match (source, view) {
+        (None, None) => true,
+        (Some(source), Some(view)) => {
+            view.len() == origins.len()
+                && view.iter().zip(origins).all(|(value, origin)| {
+                    source.get(*origin as usize).is_some_and(|candidate| {
+                        value
+                            .iter()
+                            .zip(candidate)
+                            .all(|(left, right)| (left - right).abs() <= NORMAL_COPY_EPSILON)
+                    })
+                })
+        }
+        _ => false,
     }
 }
 
@@ -291,7 +441,7 @@ impl From<&ornis_gltf::LoadedMesh> for ImportedMeshViews {
         let textured = match &mesh.textured_view {
             ornis_gltf::TexturedView::NotRequired => TexturedView::NotRequired,
             ornis_gltf::TexturedView::Ready(view) => {
-                TexturedView::Ready(Box::new(view.as_ref().into()))
+                TexturedView::Ready(Box::new(compact_split(mesh, view.as_ref().into())))
             }
             ornis_gltf::TexturedView::Failed(error) => TexturedView::Failed(match error {
                 ornis_texture::TangentError::InvalidMesh => TangentBakeError::InvalidMesh,
@@ -304,5 +454,98 @@ impl From<&ornis_gltf::LoadedMesh> for ImportedMeshViews {
             original: mesh.into(),
             textured,
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "gltf")]
+mod tests {
+    use super::ImportedMeshView;
+    use super::compact_split;
+
+    fn source_mesh() -> ornis_gltf::LoadedMesh {
+        ornis_gltf::LoadedMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            indices: vec![0, 1, 2],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
+            uvs: Some(vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+            joints: None,
+            weights: None,
+            morph_targets: Vec::new(),
+            morph_weights: Vec::new(),
+            target_names: Vec::new(),
+            tangents: None,
+            textured_view: ornis_gltf::TexturedView::NotRequired,
+        }
+    }
+
+    #[test]
+    fn compact_then_expand_restores_the_split_view() {
+        let source = source_mesh();
+        let mut view = ImportedMeshView::from(&source);
+        // A hard-edge split: the same position as vertex 1 with another
+        // normal. The normal lane must not be dropped as a pure remap.
+        view.positions.push(source.positions[1]);
+        view.normals
+            .as_mut()
+            .expect("normals")
+            .push([1.0, 0.0, 0.0]);
+        view.uvs
+            .as_mut()
+            .expect("uvs")
+            .push(source.uvs.as_ref().expect("uvs")[1]);
+
+        let compact = compact_split(&source, view.clone());
+        assert_eq!(compact.origins, vec![0, 1, 2, 1]);
+        assert!(
+            compact.positions.is_empty(),
+            "positions are rebuilt from the origins"
+        );
+
+        let expanded = compact
+            .expand(&ImportedMeshView::from(&source))
+            .expect("every origin points into the source");
+        assert_eq!(expanded.positions, view.positions);
+        assert_eq!(expanded.normals, view.normals, "the seam normal survives");
+        assert_eq!(expanded.uvs, view.uvs);
+        assert_eq!(expanded.indices, view.indices);
+        assert!(expanded.origins.is_empty());
+    }
+
+    #[test]
+    fn a_position_shared_in_the_source_keeps_the_full_view() {
+        let mut source = source_mesh();
+        source.positions[2] = source.positions[0];
+        let mut view = ImportedMeshView::from(&source);
+        view.positions.push(source.positions[0]);
+
+        let compact = compact_split(&source, view.clone());
+        assert!(
+            compact.origins.is_empty(),
+            "an ambiguous origin must not be guessed"
+        );
+        assert_eq!(compact.positions, view.positions);
+    }
+
+    #[test]
+    fn an_origin_outside_the_source_does_not_expand() {
+        let source = ImportedMeshView::from(&source_mesh());
+        let mut view = source.clone();
+        view.origins = vec![0, 1, 2, 99];
+        view.positions.clear();
+
+        assert!(view.expand(&source).is_none());
+    }
+
+    #[test]
+    fn origins_survive_a_json_round_trip() {
+        let mut view = ImportedMeshView::from(&source_mesh());
+        view.origins = vec![0, 1, 2, 1];
+        view.positions.clear();
+
+        let json = serde_json::to_string(&view).expect("origins serialize");
+        let back: ImportedMeshView = serde_json::from_str(&json).expect("origins deserialize");
+        assert_eq!(back, view);
+        assert_eq!(back.origins, vec![0, 1, 2, 1]);
     }
 }

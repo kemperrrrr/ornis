@@ -8,7 +8,7 @@ use ornis_core::OpenPBRMaterial;
 use ornis_core::material::ShadingMode;
 use ornis_core::units::LinearRgb;
 
-type MaterialKey<'a> = (
+pub(super) type MaterialKey<'a> = (
     &'a MaterialDesc,
     Option<ornis_core::Surface>,
     Option<&'a MaterialImages>,

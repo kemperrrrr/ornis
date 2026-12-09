@@ -69,6 +69,69 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
     capabilities
 }
 
+// qual:allow(iosp) reason: "one pass sorts a declaration block or leaves an initializer in source order"
+/// Sorts a run of `var` declarations by variable name.
+///
+/// LLVM's SROA pass names those locals the same way on every platform and
+/// then emits them in an order that depends on the host. WGSL uses the
+/// names. A run containing an initializer stays in source order, because
+/// sorting it could put `var b = a` above `var a`. SPIR-V is emitted from
+/// the naga module, not from this text. Line endings become `\n`.
+///
+/// Not a stable API: `xtask` uses it to compare checked-in shader artifacts
+/// with freshly generated WGSL.
+#[doc(hidden)]
+pub fn canonical_wgsl(wgsl: &str) -> String {
+    fn is_var_declaration(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("var ") || trimmed.starts_with("var<")
+    }
+    fn var_name(line: &str) -> &str {
+        let rest = line.trim_start().trim_start_matches("var").trim_start();
+        let rest = if let Some(rest) = rest.strip_prefix('<') {
+            rest.split_once('>').map(|(_, name)| name).unwrap_or(rest)
+        } else {
+            rest
+        };
+        let rest = rest.trim_start();
+        let end = rest
+            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+    let mut output = String::with_capacity(wgsl.len());
+    let mut lines = wgsl.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !is_var_declaration(line) {
+            output.push_str(line);
+            output.push('\n');
+            continue;
+        }
+        let mut block = vec![line.to_owned()];
+        while let Some(next) = lines.peek() {
+            if !is_var_declaration(next) {
+                break;
+            }
+            let Some(declaration) = lines.next() else {
+                break;
+            };
+            block.push(declaration.to_owned());
+        }
+        if block.iter().all(|declaration| !declaration.contains('=')) {
+            block.sort_by(|left, right| var_name(left).cmp(var_name(right)));
+        }
+        for declaration in block {
+            output.push_str(&declaration);
+            output.push('\n');
+        }
+    }
+    if !wgsl.is_empty() && !wgsl.ends_with('\n') {
+        output.pop();
+    }
+    output
+}
+
+// qual:allow(iosp) reason: "validation, canonical WGSL and SPIR-V are one translation of the same module"
 /// Validate `module`, print WGSL, and emit the SPIR-V for it.
 ///
 /// The SPIR-V is the same module the WGSL is printed from, so it covers every
@@ -88,9 +151,10 @@ pub(super) fn emit(mut module: naga::Module) -> Result<Translated, TranslateErro
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&module))
             .validate(&module)
             .map_err(|err| entry_context(&entries, naga_chain(&err)))?;
-    let wgsl =
-        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|err| entry_context(&entries, err.to_string()))?;
+    let wgsl = canonical_wgsl(
+        &naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+            .map_err(|err| entry_context(&entries, err.to_string()))?,
+    );
     let parsed = naga::front::wgsl::parse_str(&wgsl)
         .map_err(|err| entry_context(&entries, err.emit_to_string(&wgsl)))?;
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&parsed))
@@ -227,4 +291,42 @@ fn reparse_spirv(words: &[u32]) -> Result<(), TranslateError> {
         .validate(&parsed)
         .map_err(|err| TranslateError::Naga(naga_chain(&err)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_wgsl;
+
+    #[test]
+    fn leading_var_declarations_sort_by_name() {
+        let swapped = "fn main() {\n    var b: i32;\n    var a: i32;\n    let x = a;\n}\n";
+        let sorted = "fn main() {\n    var a: i32;\n    var b: i32;\n    let x = a;\n}\n";
+        assert_eq!(canonical_wgsl(swapped), sorted);
+        assert_eq!(canonical_wgsl(sorted), sorted);
+    }
+
+    #[test]
+    fn an_initializer_keeps_declaration_order() {
+        let source = "var b = a;\nvar a: i32;\n";
+        assert_eq!(canonical_wgsl(source), source);
+    }
+
+    #[test]
+    fn private_vars_sort_by_name_and_crlf_becomes_lf() {
+        let source = "var<private> b: i32;\r\nvar<private> a: i32;\r\n";
+        assert_eq!(
+            canonical_wgsl(source),
+            "var<private> a: i32;\nvar<private> b: i32;\n"
+        );
+        assert_eq!(canonical_wgsl(""), "");
+    }
+
+    #[test]
+    fn canonicalization_is_idempotent_on_a_generated_artifact() {
+        // The checked-in cross-crate artifact is real generator output:
+        // sorting it twice must not move lines.
+        let artifact = include_str!("../../gpu-shaders-cross-crate/src/cross_crate_generated.wgsl");
+        let once = canonical_wgsl(artifact);
+        assert_eq!(canonical_wgsl(&once), once);
+    }
 }

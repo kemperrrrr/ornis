@@ -907,10 +907,10 @@ impl Renderer3D {
     /// When atlas caching is enabled the caller's caster stamp must also
     /// change when textured casters or their transforms change.
     ///
-    /// # Panics
-    /// Panics if a textured instance range overflows `u32`.
+    /// # Errors
+    /// Returns the first textured range that overflows `u32`. The shared
+    /// batch, the custom casters and the other textured casters are still drawn.
     #[allow(clippy::too_many_arguments)]
-    // qual:allow(complexity, error_handling) reason: "an instance range that does not fit in u32 is a caller bug"
     // qual:allow(srp, max_parameters=6) reason: "the shared mesh, the custom casters and the textured casters share one shadow pass"
     pub fn render_shadows_with_textured(
         &self,
@@ -920,28 +920,35 @@ impl Renderer3D {
         instance_count: u32,
         customs: &[CustomGbufferDraw<'_>],
         textured: &[TexturedGbufferDraw<'_>],
-    ) {
+    ) -> Result<(), crate::frame_exec::TexturedFrameError> {
         if textured.is_empty() {
             self.render_shadows_with_custom(device, encoder, mesh, instance_count, customs);
-            return;
+            return Ok(());
         }
+        let (ranges, error) = textured_shadow_ranges(
+            &textured
+                .iter()
+                .map(|draw| (draw.instance_offset, draw.instance_count))
+                .collect::<Vec<_>>(),
+        );
         let mut draws = customs.to_vec();
-        for draw in textured {
-            let end = draw
-                .instance_offset
-                .checked_add(draw.instance_count)
-                .expect("textured shadow instance range overflow");
-            draws.extend(
-                (draw.instance_offset..end).map(|instance_slot| CustomGbufferDraw {
-                    mesh: draw.mesh,
-                    instance_slot,
-                    draw: SkinnedDraw::Cpu,
-                    shadow: SkinnedDraw::Cpu,
-                    morph: None,
-                }),
-            );
+        for (draw, range) in textured.iter().zip(ranges) {
+            let Some(range) = range else {
+                continue;
+            };
+            draws.extend(range.map(|instance_slot| CustomGbufferDraw {
+                mesh: draw.mesh,
+                instance_slot,
+                draw: SkinnedDraw::Cpu,
+                shadow: SkinnedDraw::Cpu,
+                morph: None,
+            }));
         }
         self.render_shadows_batch(device, encoder, mesh, instance_count, &draws);
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Layer/cube loop of the depth pre-pass over the staged range.
@@ -1558,6 +1565,42 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     }
 }
 
+/// One slot range per textured caster. `None` is an overflow of the `u32`
+/// range arithmetic; the other casters are still drawn.
+fn textured_shadow_ranges(
+    ranges: &[(u32, u32)],
+) -> (
+    Vec<Option<std::ops::Range<u32>>>,
+    Option<crate::frame_exec::TexturedFrameError>,
+) {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut error = None;
+    for &(offset, count) in ranges {
+        match offset.checked_add(count) {
+            Some(end) => out.push(Some(offset..end)),
+            None => {
+                error.get_or_insert(crate::frame_exec::TexturedFrameError::InstanceRange);
+                out.push(None);
+            }
+        }
+    }
+    (out, error)
+}
+
+#[cfg(test)]
+mod textured_shadow_range_tests {
+    use super::textured_shadow_ranges;
+    use crate::frame_exec::TexturedFrameError;
+
+    #[test]
+    fn one_overflowing_range_keeps_the_other_casters() {
+        let (ranges, error) = textured_shadow_ranges(&[(u32::MAX, 1), (1, 2)]);
+        assert_eq!(error, Some(TexturedFrameError::InstanceRange));
+        assert!(ranges[0].is_none());
+        assert_eq!(ranges[1].clone().unwrap().collect::<Vec<_>>(), vec![1, 2]);
+    }
+}
+
 /// Rectangle to lift out of a square depth image.
 #[cfg(test)]
 struct AtlasRectRead {
@@ -1958,31 +2001,37 @@ mod tests {
         // with receiver self-shadowing.
         let shade = |include_textured: bool| {
             let mut encoder = device.create_command_encoder(&Default::default());
-            renderer.render_gbuffer_mixed(
-                &device,
-                &mut encoder,
-                &g,
-                &ao_view,
-                &mesh,
-                1,
-                &customs,
-                &textured,
-            );
-            renderer.render_shadows_with_textured(
-                &device,
-                &mut encoder,
-                &mesh,
-                1,
-                &customs,
-                if include_textured { &textured } else { &[] },
-            );
-            renderer.render_lighting_textured(
-                &device,
-                &mut encoder,
-                &g,
-                &renderer.pbr_texture_view,
-                Some(&ao_view),
-            );
+            renderer
+                .render_gbuffer_mixed(
+                    &device,
+                    &mut encoder,
+                    &g,
+                    &ao_view,
+                    &mesh,
+                    1,
+                    &customs,
+                    &textured,
+                )
+                .unwrap();
+            renderer
+                .render_shadows_with_textured(
+                    &device,
+                    &mut encoder,
+                    &mesh,
+                    1,
+                    &customs,
+                    if include_textured { &textured } else { &[] },
+                )
+                .unwrap();
+            renderer
+                .render_lighting_textured(
+                    &device,
+                    &mut encoder,
+                    &g,
+                    &renderer.pbr_texture_view,
+                    Some(&ao_view),
+                )
+                .unwrap();
             renderer.render_composite(
                 &device,
                 &queue,

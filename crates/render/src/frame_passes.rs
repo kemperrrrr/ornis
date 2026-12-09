@@ -301,7 +301,7 @@ impl FramePass for GbufferMixedPass {
             motion: None,
             previous_depth: None,
         };
-        frame.renderer.render_gbuffer_mixed(
+        let draw = frame.renderer.render_gbuffer_mixed(
             frame.device,
             frame.encoder,
             &g,
@@ -311,6 +311,7 @@ impl FramePass for GbufferMixedPass {
             frame.customs,
             frame.textured,
         );
+        frame.renderer.record_skipped_textured_draw(draw);
     }
 }
 
@@ -463,7 +464,7 @@ impl FramePass for LightingTexturedPass {
             motion: None,
             previous_depth: None,
         };
-        frame.renderer.render_shadows_with_textured(
+        let shadows = frame.renderer.render_shadows_with_textured(
             frame.device,
             frame.encoder,
             frame.mesh,
@@ -471,9 +472,12 @@ impl FramePass for LightingTexturedPass {
             frame.customs,
             frame.textured,
         );
-        frame
-            .renderer
-            .render_lighting_textured(frame.device, frame.encoder, &g, hdr, Some(ao));
+        frame.renderer.record_skipped_textured_draw(shadows);
+        let lighting =
+            frame
+                .renderer
+                .render_lighting_textured(frame.device, frame.encoder, &g, hdr, Some(ao));
+        frame.renderer.record_skipped_textured_draw(lighting);
     }
 }
 
@@ -520,7 +524,7 @@ impl FramePass for LightingTexturedAoPass {
             motion: None,
             previous_depth: None,
         };
-        frame.renderer.render_shadows_with_textured(
+        let shadows = frame.renderer.render_shadows_with_textured(
             frame.device,
             frame.encoder,
             frame.mesh,
@@ -528,7 +532,8 @@ impl FramePass for LightingTexturedAoPass {
             frame.customs,
             frame.textured,
         );
-        frame.renderer.render_lighting_textured_with_ao(
+        frame.renderer.record_skipped_textured_draw(shadows);
+        let lighting = frame.renderer.render_lighting_textured_with_ao(
             frame.device,
             frame.encoder,
             &g,
@@ -536,6 +541,7 @@ impl FramePass for LightingTexturedAoPass {
             Some(material_ao),
             Some(screen_ao),
         );
+        frame.renderer.record_skipped_textured_draw(lighting);
     }
 }
 

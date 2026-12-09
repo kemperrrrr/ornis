@@ -91,7 +91,7 @@ pub struct CpuImage {
     /// Height in pixels.
     pub height: u32,
     /// RGBA8 bytes, row-major from the top row.
-    pub pixels: std::sync::Arc<[u8]>,
+    pixel_bytes: std::sync::Arc<[u8]>,
     fingerprint: u64,
     /// Channel count of the source image before expansion to RGBA.
     ///
@@ -106,9 +106,9 @@ impl PartialEq for CpuImage {
         self.width == other.width
             && self.height == other.height
             && self.source_channels == other.source_channels
-            && (std::sync::Arc::ptr_eq(&self.pixels, &other.pixels)
+            && (std::sync::Arc::ptr_eq(&self.pixel_bytes, &other.pixel_bytes)
                 || (self.fingerprint == other.fingerprint
-                    && self.pixels.as_ref() == other.pixels.as_ref()))
+                    && self.pixel_bytes.as_ref() == other.pixel_bytes.as_ref()))
     }
 }
 
@@ -152,7 +152,7 @@ impl CpuImage {
         Self {
             width,
             height,
-            pixels,
+            pixel_bytes: pixels,
             fingerprint,
             source_channels: RGBA_SOURCE_CHANNELS,
         }
@@ -167,6 +167,17 @@ impl CpuImage {
     /// Fingerprint of the pixel bytes, computed when the image was built.
     pub fn content_id(&self) -> u64 {
         self.fingerprint
+    }
+
+    /// RGBA8 bytes, row-major from the top row.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixel_bytes
+    }
+
+    /// Whether both images share one pixel allocation.
+    // qual:api — equality of the allocation is the dedup check; the share test is the gate
+    pub fn same_buffer(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.pixel_bytes, &other.pixel_bytes)
     }
 
     /// Builds an image that may exceed [`MAX_TEXTURE_EDGE`].
@@ -208,10 +219,10 @@ impl CpuImage {
             });
         }
         let expected = self.width as u64 * self.height as u64 * RGBA8_BYTES as u64;
-        if self.pixels.len() as u64 != expected {
+        if self.pixel_bytes.len() as u64 != expected {
             return Err(TextureUploadError::PixelLengthMismatch {
                 expected,
-                actual: self.pixels.len() as u64,
+                actual: self.pixel_bytes.len() as u64,
             });
         }
         Ok(())
@@ -226,7 +237,7 @@ impl CpuImage {
             return None;
         }
         let offset = (y as usize * self.width as usize + x as usize) * RGBA8_BYTES;
-        let slice = self.pixels.get(offset..offset + RGBA8_BYTES)?;
+        let slice = self.pixel_bytes.get(offset..offset + RGBA8_BYTES)?;
         Some([slice[0], slice[1], slice[2], slice[3]])
     }
 }

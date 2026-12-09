@@ -245,7 +245,7 @@ fn skinned_extraction_keeps_the_original_topology() {
         extract_render_data(store).custom_meshes[0].indices,
         source.indices
     );
-    let (textured, stats) = extract_with_stats(store, true);
+    let (textured, stats) = extract_with_stats(store, true, None);
     assert_eq!(textured.custom_meshes[0].indices, source.indices);
     assert_eq!(stats.skipped_bad_skin, 0);
 }
