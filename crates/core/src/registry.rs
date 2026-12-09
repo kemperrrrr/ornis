@@ -863,6 +863,16 @@ impl ComponentRegistry {
     where
         T: 'static + Clone + Send + Sync + Serialize + DeserializeOwned,
     {
+        self.register_inner::<T>(name, true)
+    }
+
+    /// Shared body of [`ComponentRegistry::register`] and
+    /// [`ComponentRegistry::register_transient`]: only the persistence flag
+    /// differs.
+    fn register_inner<T>(&mut self, name: &'static str, persist: bool) -> &mut Self
+    where
+        T: 'static + Clone + Send + Sync + Serialize + DeserializeOwned,
+    {
         let type_id = TypeId::of::<T>();
         let key = ComponentName::from_static(name);
         assert!(
@@ -884,7 +894,7 @@ impl ComponentRegistry {
             fields: &[],
             variants: &[],
             default_json: None,
-            persist: true,
+            persist,
             visit: visit_thunk::<T>,
             register_lane: register_lane_thunk::<T>,
             insert_any: insert_any_thunk::<T>,

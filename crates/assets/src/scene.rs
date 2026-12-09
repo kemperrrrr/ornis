@@ -13,7 +13,7 @@
 //! error (see `crate::wire`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use glam::{Quat, Vec3};
 use ornis_macros::RegisterComponent;
@@ -193,7 +193,10 @@ impl Default for Scene {
             lights: Vec::new(),
             camera: CameraDesc::default(),
             ambient: [0.1, 0.1, 0.15],
-            format: SCENE_FORMAT_V1,
+            // Legacy by default: a struct literal starts from the four render
+            // fields. Writing still flips to format 1 when entities carry a
+            // component map or the scene was promoted.
+            format: SCENE_FORMAT_LEGACY,
             resources: Vec::new(),
         }
     }
@@ -1261,35 +1264,6 @@ impl CameraDesc {
     }
 }
 
-/// Serde helper for additive legacy fields: absent reads as `None`, a
-/// present value reads as `Some(bare value)` (RON has no implicit `Some`),
-/// and `None` stays off the wire.
-mod present {
-    use super::{Deserialize, Deserializer, Serialize, Serializer};
-
-    /// Reads a bare value into `Some`.
-    pub(super) fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de>,
-    {
-        T::deserialize(deserializer).map(Some)
-    }
-
-    /// Writes the bare inner value; `None` never reaches here because the
-    /// fields skip serialization when empty (the fallback keeps it total).
-    pub(super) fn serialize<S, T>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        T: Serialize,
-    {
-        match value {
-            Some(inner) => inner.serialize(serializer),
-            None => serializer.serialize_none(),
-        }
-    }
-}
-
 /// On-disk shape of a scene. Both format 0 (bare four-field entities) and
 /// format 1 (id + components) deserialize into this type; the `Scene` loader
 /// normalizes them so consumers see one representation.
@@ -1308,7 +1282,7 @@ struct SceneFile {
     entities: Vec<EntityFile>,
     #[serde(default)]
     lights: Vec<LightDesc>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     camera: Option<CameraDesc>,
     ambient: [f32; 3],
 }
@@ -1324,7 +1298,7 @@ struct SceneOut<'a> {
     resources: &'a [ResourceDesc],
     entities: Vec<EntityOut<'a>>,
     lights: &'a [LightDesc],
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     camera: Option<&'a CameraDesc>,
     ambient: [f32; 3],
 }
@@ -1334,23 +1308,23 @@ struct SceneOut<'a> {
 #[derive(Serialize)]
 struct EntityOut<'a> {
     name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     parent: Option<&'a str>,
     #[serde(skip_serializing_if = "CanonicalComponents::is_empty")]
     components: CanonicalComponents<'a>,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     instance: Option<&'a InstanceDesc>,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     transform: Option<&'a TransformDesc>,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     mesh: Option<&'a MeshDesc>,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     material: Option<&'a MaterialDesc>,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     mesh_attributes: Option<&'a MeshAttributes>,
-    #[serde(skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     material_images: Option<&'a crate::material_images::MaterialImages>,
 }
 
@@ -1358,33 +1332,39 @@ struct EntityOut<'a> {
 /// format-1 file can carry only the component map.
 #[derive(Serialize, Deserialize)]
 struct EntityFile {
-    /// Display name. Optional in format 1 (derived from the `Name`
-    /// component when absent), required by format 0.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
-    name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    /// Display name. Empty is "absent": format 1 falls back to the `Name`
+    /// component, format 0 requires it. A plain string (not `Option`) so
+    /// files also parse with a plain RON deserializer.
+    #[serde(default)]
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     components: BTreeMap<String, JsonValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     instance: Option<InstanceDesc>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     transform: Option<TransformDesc>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh: Option<MeshDesc>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     material: Option<MaterialDesc>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh_attributes: Option<MeshAttributes>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     material_images: Option<crate::material_images::MaterialImages>,
 }
 
-/// Stable scene id derived from a display name: ASCII lowercase, every
-/// character outside `[a-z0-9_-]` becomes `-`, empty names fall back to
-/// `entity`. Uniqueness is the caller's job (`-2`, `-3`, ... suffixes).
+/// Stable scene id derived from a display name: Unicode letters and digits
+/// are lowercased and kept, `_` is kept, any other run becomes one `-`
+/// (trimmed at the edges), empty names fall back to `entity`.
+/// Uniqueness is the caller's job (`-2`, `-3`, ... suffixes).
+///
+/// The result follows the runtime's Unicode tables, so a Rust upgrade may
+/// change an id derived from exotic scripts; ids already written in a file
+/// are explicit and never re-derived.
 pub fn scene_id_from_name(name: &str) -> String {
     let mut id = String::with_capacity(name.len());
     for c in name.chars() {
@@ -1469,11 +1449,20 @@ fn component_value<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
+/// RON options shared by reading and writing scenes.
+///
+/// `implicit_some` writes optional fields bare (`parent: "id"`, no `Some(...)`
+/// wrapper) and accepts both forms on read, so hand-edited files and files
+/// written by the pre-component serializer keep parsing.
+fn scene_ron_options() -> ron::Options {
+    ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+}
+
 impl Scene {
     /// Load a scene from a RON file. Syntax errors and format violations are
     /// typed; no partially loaded scene is ever returned.
     pub fn from_ron(ron_str: &str) -> Result<Self, SceneError> {
-        let file: SceneFile = ron::de::from_str(ron_str)?;
+        let file: SceneFile = scene_ron_options().from_str(ron_str)?;
         let mut scene = Self::from_file(file)?;
         scene.share_material_images();
         Ok(scene)
@@ -1578,15 +1567,48 @@ impl Scene {
         }
     }
 
+    /// Format actually written: format 1 when the scene was loaded/promoted
+    /// as 1 or an entity carries data only format 1 can represent (ids,
+    /// parents, instances or components beyond the canonical render set).
+    /// Plain legacy scenes stay legacy so old fixtures round-trip
+    /// byte-stably, and programmatic component scenes never lose their map.
+    fn write_format(&self) -> u32 {
+        if self.format == SCENE_FORMAT_V1 || self.carries_v1_only_data() {
+            SCENE_FORMAT_V1
+        } else {
+            SCENE_FORMAT_LEGACY
+        }
+    }
+
+    /// Whether any entity holds data the legacy entity shape cannot write.
+    fn carries_v1_only_data(&self) -> bool {
+        self.entities.iter().any(|entity| {
+            entity.instance.is_some()
+                || entity.parent.is_some()
+                || entity.components.keys().any(|name| {
+                    !matches!(
+                        name.as_str(),
+                        "Name"
+                            | "Transform"
+                            | "Mesh"
+                            | "Material"
+                            | "MeshAttributes"
+                            | "MaterialImages"
+                    )
+                })
+        })
+    }
+
     /// Whether writing as format 1 would drop entities without ids.
     fn needs_id_normalization(&self) -> bool {
-        self.format == SCENE_FORMAT_V1 && self.entities.iter().any(|entity| entity.id.is_none())
+        self.write_format() == SCENE_FORMAT_V1
+            && self.entities.iter().any(|entity| entity.id.is_none())
     }
 
     /// Borrowed on-disk view. A legacy scene stays legacy (so old fixtures
     /// round-trip byte-stably); editor saves promote to format 1.
     fn out(&self) -> SceneOut<'_> {
-        let format = self.format;
+        let format = self.write_format();
         SceneOut {
             format,
             name: &self.name,
@@ -1630,7 +1652,7 @@ impl Scene {
             normalized.promote_to_v1();
             return normalized.to_ron();
         }
-        Ok(ron::ser::to_string_pretty(&self.out(), Default::default())?)
+        Ok(scene_ron_options().to_string_pretty(&self.out(), Default::default())?)
     }
 
     /// Ambient multiplier as [`LinearRgb`].
@@ -1648,6 +1670,9 @@ fn entity_label(entity: &EntityDesc) -> &str {
 /// Reject dangling parents, self-parents and cycles against the resolved id
 /// table (`ids[i]` belongs to `entities[i]`), before any link reaches the
 /// live world.
+///
+/// Each parent chain is walked once (memoized coloring): a file is external
+/// input and a deep chain must stay linear.
 fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), SceneError> {
     let parents: BTreeMap<&str, Option<&str>> = entities
         .iter()
@@ -1659,16 +1684,24 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
             )
         })
         .collect();
+    // 1 = on the current chain, 2 = finished.
+    let mut state: HashMap<&str, u8> = HashMap::with_capacity(parents.len());
     for id in ids {
-        let mut walked = BTreeSet::new();
+        let mut chain = Vec::new();
         let mut current = Some(id.as_str());
         while let Some(node) = current {
-            if !walked.insert(node) {
-                return Err(SceneError::InvalidEntity {
-                    entity: id.clone(),
-                    message: format!("parent cycle through '{node}'"),
-                });
+            match state.get(node).copied() {
+                Some(2) => break,
+                Some(_) => {
+                    return Err(SceneError::InvalidEntity {
+                        entity: id.clone(),
+                        message: format!("parent cycle through '{node}'"),
+                    });
+                }
+                None => {}
             }
+            state.insert(node, 1);
+            chain.push(node);
             let Some(parent) = parents.get(node) else {
                 return Err(SceneError::InvalidEntity {
                     entity: id.clone(),
@@ -1682,6 +1715,9 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
                 });
             }
             current = *parent;
+        }
+        for node in chain {
+            state.insert(node, 2);
         }
     }
     Ok(())
@@ -1708,6 +1744,7 @@ impl EntityDesc {
             material_images,
         } = raw;
         let legacy = format == SCENE_FORMAT_LEGACY;
+        let name = (!name.is_empty()).then_some(name);
         let label = id
             .clone()
             .or_else(|| name.clone())
@@ -1734,22 +1771,15 @@ impl EntityDesc {
             });
         }
 
-        // Display name: the `name` field or the `Name` component; when both
-        // exist they must agree.
+        // Display name: the `name` field or the `Name` component. The
+        // component is the canonical value; a stale `name` hint is ignored
+        // (and rewritten on the next save) instead of rejecting the file.
         let name = match (
             name,
             component_value::<String>(components.get("Name"), &label, "Name")?,
         ) {
-            (Some(field), Some(component)) if field != component => {
-                return Err(SceneError::InvalidEntity {
-                    entity: label,
-                    message: format!(
-                        "`Name` component '{component}' disagrees with name '{field}'"
-                    ),
-                });
-            }
-            (Some(field), _) => field,
-            (None, Some(component)) => component,
+            (_, Some(component)) => component,
+            (Some(field), None) => field,
             (None, None) => {
                 return Err(SceneError::InvalidEntity {
                     entity: label,
@@ -1946,7 +1976,10 @@ impl Serialize for CanonicalJson<'_> {
             JsonValue::Number(number) if number.is_f64() => {
                 let value = number.as_f64().unwrap_or_default();
                 let narrowed = value as f32;
+                // Only numbers that are exactly an `f32` are canonicalized:
+                // a genuine `f64` payload keeps full precision.
                 if narrowed.is_finite()
+                    && f64::from(narrowed) == value
                     && let Ok(shortest) = narrowed.to_string().parse::<f64>()
                 {
                     return serializer.serialize_f64(shortest);
@@ -3276,9 +3309,12 @@ Scene(
         let ron = V1_SCENE_RON.replacen("            name: \"Weapon\",\n", "", 1);
         let scene = Scene::from_ron(&ron).expect("name from the Name component");
         assert_eq!(scene.entities[1].name, "Weapon");
-        // When both exist they must agree.
+        // The component is canonical: a stale `name` hint is ignored, not a
+        // load error, and the next save rewrites it.
         let disagreeing = V1_SCENE_RON.replace("name: \"Weapon\",", "name: \"Other\",");
-        assert!(Scene::from_ron(&disagreeing).is_err());
+        let scene = Scene::from_ron(&disagreeing).expect("stale hint is tolerated");
+        assert_eq!(scene.entities[1].name, "Weapon");
+        assert!(!scene.to_ron().unwrap().contains("name: \"Other\""));
     }
 
     #[test]
