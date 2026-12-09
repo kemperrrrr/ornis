@@ -18,6 +18,8 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Generate the cull WGSL
         shell: bash
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           cargo xtask build-shaders --artifact crates/render/src/gpu_culling/cull_generated.wgsl 2>&1 | tee "$RUNNER_TEMP/gen.txt"
@@ -25,7 +27,7 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          body=$(grep -v '^ *Compiling\|^ *Downloaded\|^ *Downloading\|^ *Checking' "$RUNNER_TEMP/gen.txt" | tail -c 6000)
+          body=$(grep -v '^ *Compiling\|^ *Downloaded\|^ *Downloading\|^ *Checking' "$RUNNER_TEMP/gen.txt" | tail -c 3500)
           body="${body//'%'/'%25'}"
           body="${body//$'\n'/'%0A'}"
           body="${body//$'\r'/'%0D'}"
