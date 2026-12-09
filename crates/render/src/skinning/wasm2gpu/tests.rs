@@ -31,8 +31,8 @@ const OUT_OF_RANGE_JOINT: u16 = 999;
 fn bind_entry(vertices: Vec<Vertex>, influences: SkinInfluences) -> CustomMeshEntry {
     CustomMeshEntry {
         entity: ornis_core::Entity::new(7),
-        vertices,
-        indices: vec![0, 1, 2],
+        vertices: vertices.into(),
+        indices: vec![0, 1, 2].into(),
         instance: InstanceData {
             model_matrix: Mat4::IDENTITY,
             normal_matrix: Mat4::IDENTITY,
@@ -45,7 +45,7 @@ fn bind_entry(vertices: Vec<Vertex>, influences: SkinInfluences) -> CustomMeshEn
             Mat4::from_translation(Vec3::X).to_cols_array_2d(),
         ]),
         pose: MeshPose::Bind(influences),
-        morph_targets: Vec::new(),
+        morph_targets: Vec::new().into(),
         morph_stage: None,
     }
 }

@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use ornis_animation::MorphTarget;
 use ornis_animation::MorphTargets;
@@ -23,12 +24,13 @@ use crate::mesh::Vertex;
 
 /// Borrowed soup handed to [`TexturedGeometryCache::store`].
 pub(super) struct StoredSoup<'a> {
-    /// Converted vertices.
-    pub vertices: &'a [Vertex],
-    /// Triangle indices.
-    pub indices: &'a [u32],
-    /// Morph targets aligned with those vertices.
-    pub morph_targets: &'a [MorphTarget],
+    /// Converted vertices, shared with the frame output.
+    pub vertices: &'a Arc<[Vertex]>,
+    /// Triangle indices, shared with the frame output.
+    pub indices: &'a Arc<[u32]>,
+    /// Morph targets aligned with those vertices, shared with the frame
+    /// output.
+    pub morph_targets: &'a Arc<[MorphTarget]>,
     /// Why the source mesh was drawn, when the textured view was not used.
     pub fallback: Option<TexturedFallbackReason>,
     /// Whether material maps were bound when this soup was converted.
@@ -38,12 +40,22 @@ pub(super) struct StoredSoup<'a> {
     pub had_images: bool,
 }
 
+/// Converted geometry lanes shared between the cache and one frame entry.
+pub(super) struct SharedSoup {
+    /// Converted vertices.
+    pub vertices: Arc<[Vertex]>,
+    /// Triangle indices.
+    pub indices: Arc<[u32]>,
+    /// Morph targets aligned with those vertices.
+    pub morph_targets: Arc<[MorphTarget]>,
+}
+
 /// Converted geometry of one static custom mesh.
 #[derive(Clone, Debug)]
 struct CachedTexturedSoup {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    morph_targets: Vec<MorphTarget>,
+    vertices: Arc<[Vertex]>,
+    indices: Arc<[u32]>,
+    morph_targets: Arc<[MorphTarget]>,
     fallback: Option<TexturedFallbackReason>,
     had_images: bool,
 }
@@ -100,13 +112,14 @@ impl TexturedGeometryCache {
     }
 
     /// Returns the stored soup when this entity is unchanged since the last
-    /// frame, and counts the reuse.
+    /// frame, and counts the reuse. The returned lanes are shared with the
+    /// cache, not copied.
     pub(super) fn reuse(
         &mut self,
         entity: Entity,
         has_images: bool,
         stats: &mut ExtractionStats,
-    ) -> Option<(Vec<Vertex>, Vec<u32>, Vec<MorphTarget>)> {
+    ) -> Option<SharedSoup> {
         if self
             .entries
             .get(&entity)
@@ -121,22 +134,23 @@ impl TexturedGeometryCache {
         }
         stats.geometry_cache_hits = stats.geometry_cache_hits.saturating_add(1);
         self.seen.insert(entity);
-        Some((
-            cached.vertices.clone(),
-            cached.indices.clone(),
-            cached.morph_targets.clone(),
-        ))
+        Some(SharedSoup {
+            vertices: Arc::clone(&cached.vertices),
+            indices: Arc::clone(&cached.indices),
+            morph_targets: Arc::clone(&cached.morph_targets),
+        })
     }
 
-    /// Stores the soup produced for `entity` this frame.
+    /// Stores the soup produced for `entity` this frame. The lanes are
+    /// shared with the frame output instead of copied.
     pub(super) fn store(&mut self, entity: Entity, soup: &StoredSoup<'_>) {
         self.seen.insert(entity);
         self.entries.insert(
             entity,
             CachedTexturedSoup {
-                vertices: soup.vertices.to_vec(),
-                indices: soup.indices.to_vec(),
-                morph_targets: soup.morph_targets.to_vec(),
+                vertices: Arc::clone(soup.vertices),
+                indices: Arc::clone(soup.indices),
+                morph_targets: Arc::clone(soup.morph_targets),
                 fallback: soup.fallback,
                 had_images: soup.had_images,
             },
@@ -211,6 +225,15 @@ mod tests {
             second.custom_meshes[0].indices,
             first.custom_meshes[0].indices
         );
+        // A hit shares the cache's allocations instead of copying them.
+        assert!(std::sync::Arc::ptr_eq(
+            &second.custom_meshes[0].vertices,
+            &first.custom_meshes[0].vertices
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &second.custom_meshes[0].indices,
+            &first.custom_meshes[0].indices
+        ));
 
         let store = engine.world_mut().store_mut().unwrap();
         let mut pose = TransformDesc::IDENTITY;
@@ -292,8 +315,17 @@ mod tests {
         );
         let (_, _, stats) = extract_textured_cached(store, &mut cache);
         assert_eq!(stats.geometry_cache_hits, 0);
-        let (_, _, stats) = extract_textured_cached(store, &mut cache);
+        let (hit_a, _, stats) = extract_textured_cached(store, &mut cache);
         assert_eq!(stats.geometry_cache_hits, 1);
+        let (hit_b, _, stats) = extract_textured_cached(store, &mut cache);
+        assert_eq!(stats.geometry_cache_hits, 1);
+        assert!(
+            std::sync::Arc::ptr_eq(
+                &hit_a.custom_meshes[0].morph_targets,
+                &hit_b.custom_meshes[0].morph_targets
+            ),
+            "hits share the morph deltas instead of copying them"
+        );
 
         let mut targets = store
             .read_cold_lane::<MorphTargets>()
@@ -305,5 +337,51 @@ mod tests {
         store.insert_cold(entity, targets);
         let (_, _, stats) = extract_textured_cached(store, &mut cache);
         assert_eq!(stats.geometry_cache_hits, 0);
+    }
+
+    #[test]
+    #[ignore = "manual extract cost measurement; run with --ignored --nocapture"]
+    fn measure_cached_morph_extraction() {
+        use ornis_animation::MorphTarget;
+        use ornis_animation::MorphTargets;
+
+        const VERTICES: usize = 21_000;
+        const TARGETS: usize = 8;
+        const FRAMES: usize = 200;
+
+        let mut engine = Engine::new();
+        let positions = vec![[0.0f32, 0.0, 0.0]; VERTICES];
+        let indices: Vec<u32> = (0..VERTICES as u32).collect();
+        push_test_entity(
+            &mut engine,
+            Some(MeshDesc::Custom { positions, indices }),
+            Some(test_material()),
+        );
+        let mut cache = TexturedGeometryCache::default();
+        let entity = {
+            let store = engine.world().store().unwrap();
+            extract_textured_cached(store, &mut cache).0.custom_meshes[0].entity
+        };
+        let targets = (0..TARGETS)
+            .map(|_| MorphTarget::positions(vec![[0.1, 0.0, 0.0]; VERTICES]))
+            .collect();
+        engine
+            .world_mut()
+            .store_mut()
+            .unwrap()
+            .insert_cold(entity, MorphTargets::new(targets));
+        let store = engine.world().store().unwrap();
+        // Warm up: the cold insert misses once.
+        let _ = extract_textured_cached(store, &mut cache);
+        let start = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            let (upload, _, stats) = extract_textured_cached(store, &mut cache);
+            assert_eq!(stats.geometry_cache_hits, 1);
+            assert_eq!(upload.custom_meshes.len(), 1);
+        }
+        eprintln!(
+            "extract cached morph mesh: {:.1} us/frame ({VERTICES} vertices, {TARGETS} targets)",
+            start.elapsed().as_secs_f64() * 1e6 / FRAMES as f64
+        );
     }
 }

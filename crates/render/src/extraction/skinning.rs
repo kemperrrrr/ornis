@@ -22,6 +22,7 @@ use ornis_animation::SkinningResources;
 use ornis_animation::canonical_staged_weights;
 use ornis_animation::skinning_matrices;
 use ornis_core::SmartStore;
+use std::sync::Arc;
 
 /// One valid `MeshDesc::Custom` entity: its CPU-side geometry plus the
 /// instance pointing at the merged [`FrameUpload::materials`](super::FrameUpload) table.
@@ -37,9 +38,12 @@ pub struct CustomMeshEntry {
     /// bind-pose rows for [`MeshPose::Bind`] entries (GPU blend — the
     /// skinned vertex stage reads these plus the influences in
     /// [`CustomMeshEntry::pose`]).
-    pub vertices: Vec<Vertex>,
+    ///
+    /// Shared with [`TexturedGeometryCache`](super::TexturedGeometryCache):
+    /// a cache hit hands over the same allocation instead of copying it.
+    pub vertices: Arc<[Vertex]>,
     /// Triangle index list (`u32`, triples, CCW from outside).
-    pub indices: Vec<u32>,
+    pub indices: Arc<[u32]>,
     /// Model/normal matrices and the index into `FrameUpload::materials`.
     pub instance: InstanceData,
     /// Whether the previous vertex position can be reconstructed for
@@ -79,8 +83,9 @@ pub struct CustomMeshEntry {
     ///
     /// The per-entity weights live in the ECS `MorphWeights` lane; extraction
     /// resolves them into [`CustomMeshEntry::morph_stage`] so the renderer
-    /// never reads the world.
-    pub morph_targets: Vec<MorphTarget>,
+    /// never reads the world. Shared with the geometry cache like the vertex
+    /// and index lanes.
+    pub morph_targets: Arc<[MorphTarget]>,
     /// Staged morph record for [`CustomMeshEntry::morph_targets`]: the
     /// pre-pass input, already reduced to the top-`MAX_ACTIVE_MORPHS`
     /// targets by weight.

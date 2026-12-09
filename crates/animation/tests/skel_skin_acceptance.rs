@@ -248,14 +248,14 @@ fn skinned_primitive_extracts_world_vertices_with_identity() {
         );
     }
     // Normals survive the Z spin; uvs/indices pass through untouched.
-    for vertex in vertices {
+    for vertex in vertices.iter() {
         assert!(close(vertex.normal, Vec3::Z));
     }
     assert_eq!(
         vertices.iter().map(|vertex| vertex.uv).collect::<Vec<_>>(),
         vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
     );
-    assert_eq!(entry.indices, vec![0, 1, 2]);
+    assert_eq!(entry.indices.as_ref(), [0, 1, 2]);
 }
 
 #[test]
