@@ -43,7 +43,7 @@ const MERGE_GAP_SPHERES: u32 =
 /// propagates the same way, and the kernel's NaN radius still fails open.
 pub(crate) fn cull_sphere(record: &PerObjectGpu) -> CullSphere {
     let [x, y, z, translation] = record.model;
-    let axis = |column: [f32; 4]| Vec4::from_array(column).length();
+    let axis = |column| Vec4::from_array(column).length();
     let (rx, ry, rz) = (axis(x), axis(y), axis(z));
     let rxy = if rx > ry { rx } else { ry };
     let radius = if rxy > rz { rxy } else { rz };
@@ -146,7 +146,7 @@ mod tests {
 
     /// A record whose model scales the axes by `scale` and translates by
     /// `center`.
-    fn record(scale: [f32; 3], center: [f32; 3]) -> PerObjectGpu {
+    fn scaled_record(scale: [f32; 3], center: [f32; 3]) -> PerObjectGpu {
         let model = glam::Mat4::from_scale_rotation_translation(
             glam::Vec3::from(scale),
             glam::Quat::from_rotation_y(0.7),
@@ -164,7 +164,7 @@ mod tests {
             ([0.5, 3.0, 2.0], [4.0, -2.0, 7.5]),
             ([2.0, 0.25, 0.25], [-100.0, 3.0, 0.5]),
         ] {
-            let record = record(scale, center);
+            let record = scaled_record(scale, center);
             let instance = crate::renderer::InstanceData {
                 model_matrix: glam::Mat4::from_cols_array_2d(&record.model),
                 normal_matrix: glam::Mat4::IDENTITY,
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn cull_sphere_keeps_a_nan_axis_as_a_nan_radius() {
-        let mut nan = record([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]);
+        let mut nan = scaled_record([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]);
         nan.model[2][0] = f32::NAN;
         assert!(
             cull_sphere(&nan)[3].is_nan(),
