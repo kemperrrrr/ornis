@@ -39,10 +39,8 @@ fn stage_and_prepare(
     staged: (glam::Mat4, &[InstanceData]),
 ) {
     let (view_proj, instances) = staged;
-    let mut converted = Vec::with_capacity(instances.len());
-    crate::gpu_culling::convert_instances(&mut converted, instances);
     renderer.set_indirect_draw(true);
-    renderer.stage_batch_inputs(view_proj, converted);
+    renderer.stage_batch_inputs(view_proj, instances.len());
     renderer.prepare_indirect_batch(device, queue, mesh.num_indices);
     assert!(
         renderer.indirect_batch_ready(),

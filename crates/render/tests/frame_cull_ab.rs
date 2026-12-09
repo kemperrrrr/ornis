@@ -177,10 +177,10 @@ impl Bench {
         let clock = Instant::now();
         let frame = (self.instances.as_slice(), self.entities.as_slice());
         let upload_clock = Instant::now();
-        let dirty = renderer.profile_upload_changed(device, queue, frame, &changes);
+        renderer.profile_upload_changed(device, queue, frame, &changes);
         let upload = upload_clock.elapsed();
         renderer.set_camera(queue, &self.view_proj.to_cols_array_2d(), EYE);
-        let indirect = (dirty.as_slice(), self.mesh.num_indices);
+        let indirect = (self.instances.len(), self.mesh.num_indices);
         let armed = renderer.profile_prepare_indirect(device, queue, self.view_proj, indirect);
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();

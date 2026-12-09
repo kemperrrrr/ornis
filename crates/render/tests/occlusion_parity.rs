@@ -117,8 +117,7 @@ fn frame(
     renderer.upload_instances(device, queue, &instances);
     renderer.set_camera(queue, &camera_vp().to_cols_array_2d(), EYE);
     renderer.set_lights(queue, AMBIENT, &lights());
-    let dirty: Vec<u32> = (0..count).collect();
-    let indirect = (dirty.as_slice(), mesh.num_indices);
+    let indirect = (instances.len(), mesh.num_indices);
     let armed = renderer.profile_prepare_indirect(device, queue, camera_vp(), indirect);
     assert!(armed, "the compaction is armed");
     render_and_readback(device, queue, &frame_spec(), |encoder, target| {

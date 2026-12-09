@@ -1,15 +1,15 @@
 //! Temporal-history gate for the indirect path (review #100): the
-//! records staged for the GPU culler must carry the previous frame's
+//! records the GPU culler compacts must carry the previous frame's
 //! transform and the per-instance motion-validity flag, so the g-buffer
 //! motion vectors stay meaningful. The gate drives the real submit
 //! system over two frames with a moved entity and inspects both the
-//! staged records and the compacted GPU batch. The staging gates of
-//! #345 and #362 (shared records, skipped presents, an indirect opt-out)
-//! drive the same scene.
+//! built records and the compacted GPU batch. The gates of the resident
+//! culler (#127: the records read in place, skipped presents, a
+//! per-object buffer growth) and of an indirect opt-out (#362) drive the
+//! same scene.
 #![cfg(test)]
-use super::culling::SharedRecords;
 use super::{read_lock, test_util};
-use crate::gpu_culling::{Culler, DirtyRange, INDIRECT_ARGS_WORD_COUNT};
+use crate::gpu_culling::{Culler, INDIRECT_ARGS_WORD_COUNT};
 use crate::gpu_resources::{
     GpuCustomMeshes, GpuDevice, GpuFrameState, GpuQueue, GpuSurfaceState, RenderSubmit,
 };
@@ -34,13 +34,19 @@ const POSITION_EPSILON: f32 = 1e-5;
 /// instance count).
 const INDEX_COUNT: u32 = 42;
 
-/// The records of the two-frame scene: the batch staged for the culler
-/// in each frame and the compacted GPU batch of the second one.
+/// Spheres added behind the camera to grow the per-object buffer past its
+/// initial 256 records.
+const GROWTH_SPHERES: usize = 300;
+/// Depth of the growth row: behind the camera, so the compaction culls it.
+const GROWTH_Z: f32 = 40.0;
+
+/// The records of the two-frame scene: the records built in each frame
+/// and the compacted GPU batch of the second one.
 struct HistoryProbe {
-    /// Records staged in the first frame (the entity is seen for the
+    /// Records built in the first frame (the entity is seen for the
     /// first time — no history yet).
     staged_first: Vec<PerObjectGpu>,
-    /// Records staged in the second frame (the sphere moved).
+    /// Records built in the second frame (the sphere moved).
     staged_second: Vec<PerObjectGpu>,
     /// Records of the compacted GPU batch of the second frame.
     compacted: Vec<PerObjectGpu>,
@@ -140,7 +146,7 @@ fn settled_engine(
 ) -> (ornis_core::Engine, Entity, Entity) {
     let settled = history_engine(device, queue);
     for _ in 0..2 {
-        submit_and_share(&settled.0);
+        submit_and_stage(&settled.0);
         compact_indirect_batch(&settled.0, device, queue);
     }
     settled
@@ -166,21 +172,30 @@ fn with_renderer<R>(engine: &ornis_core::Engine, f: impl FnOnce(&Renderer3D) -> 
     f(&frame.renderer)
 }
 
-/// Runs the real submit system and returns the batch it staged for the
-/// indirect culler: the shared records and the dirty runs.
-fn submit_and_share(engine: &ornis_core::Engine) -> (SharedRecords, Vec<DirtyRange>) {
+/// Runs the real submit system and returns a copy of the records it built
+/// (and wrote into the per-object buffer the culler reads), after checking
+/// that it staged the indirect batch over all of them.
+fn submit_and_stage(engine: &ornis_core::Engine) -> Vec<PerObjectGpu> {
     RenderSubmit.run(engine.world().resources());
     with_renderer(engine, |renderer| {
+        let records = renderer.cached_records(usize::MAX);
         let staged = read_lock(&renderer.staged_batch);
-        let (_, records, dirty) = staged.as_ref().expect("batch staged while armed");
-        (records.clone(), dirty.clone())
+        let (_, count) = staged.as_ref().expect("batch staged by the submit");
+        assert_eq!(*count as usize, records.len(), "every record is a sphere");
+        records
     })
 }
 
-/// Runs the real submit system and returns a copy of the records it
-/// staged for the indirect culler.
-fn submit_and_stage(engine: &ornis_core::Engine) -> Vec<PerObjectGpu> {
-    submit_and_share(engine).0.to_vec()
+/// Panics unless the renderer's culler reads the live per-object buffer.
+fn assert_culler_reads_the_records(engine: &ornis_core::Engine) {
+    with_renderer(engine, |renderer| {
+        let culler = read_lock(&renderer.culler);
+        let culler = culler.as_ref().expect("culler built");
+        assert!(
+            culler.src_buffer == *read_lock(&renderer.per_object_buffer),
+            "the culler must read the per-object buffer, not a copy"
+        );
+    });
 }
 
 /// Prepares the staged batch, dispatches the compaction and returns the
@@ -237,13 +252,9 @@ fn compacted_records(
         .chunks_exact(std::mem::size_of::<u32>())
         .map(|word| u32::from_le_bytes(word.try_into().expect("four-byte index")))
         .collect();
-    let source = crate::read_bytes_back(
-        device,
-        queue,
-        &culler.src_buffer,
-        u64::from(culler.capacity) * std::mem::size_of::<PerObjectGpu>() as u64,
-    )
-    .expect("source readback");
+    let source =
+        crate::read_bytes_back(device, queue, &culler.src_buffer, culler.src_buffer.size())
+            .expect("source readback");
     let records: &[PerObjectGpu] = bytemuck::cast_slice(&source);
     indices
         .iter()
@@ -344,95 +355,65 @@ fn indirect_staging_keeps_the_temporal_history() {
     );
 }
 
-/// #345: the indirect staging shares the record cache instead of copying
-/// it. Two static frames stage the very same allocation (the old per-frame
-/// prefix copy could never alias a batch still held), with no dirty runs.
-/// A change while a batch is still alive copies on write: the held batch
-/// keeps its records, the new one carries the move, and the unconsumed
-/// batches' runs fold into the one the culler compacts.
+/// #127: the culler compacts the per-object buffer in place, so a move
+/// reaches the compaction through the record build's own write — and so
+/// do the moves of frames whose present was skipped (staged, never
+/// compacted): the buffer holds every frame's writes, nothing has to fold
+/// them into the next batch. Without the shared buffer the culler would
+/// keep both spheres where they stood.
 #[test]
-fn static_indirect_frames_share_the_cached_records() {
-    let Some((device, queue)) = test_util::try_device() else {
-        return;
-    };
-    let (mut engine, moved, _) = settled_engine(&device, &queue);
-    let (held, _) = submit_and_share(&engine);
-    let (shared, dirty) = submit_and_share(&engine);
-    assert_eq!(
-        shared.as_ptr(),
-        held.as_ptr(),
-        "a static frame must stage the cached records, not a copy"
-    );
-    assert_eq!(
-        dirty,
-        Vec::<DirtyRange>::new(),
-        "a static frame uploads nothing"
-    );
-    move_entity(&mut engine, moved, MOVED_TO);
-    let (written, dirty) = submit_and_share(&engine);
-    assert_ne!(
-        written.as_ptr(),
-        held.as_ptr(),
-        "a change under a live batch must copy on write"
-    );
-    record_at(&held, MOVED_FROM);
-    record_at(&written, MOVED_TO);
-    assert!(!dirty.is_empty(), "the move is a dirty run");
-    let compacted = compact_indirect_batch(&engine, &device, &queue);
-    record_at(&compacted, MOVED_TO);
-    record_at(&compacted, STATIC_AT);
-}
-
-/// #345 review: frames whose present was skipped neither copy the records
-/// nor lose their dirty runs. Sphere A moves, the frame is staged and never
-/// compacted; sphere B moves in the next one, also never compacted; two
-/// more uncompacted frames settle both histories, so the last batch has no
-/// run of its own. The records stay one allocation throughout (the
-/// consumed batch and each skipped one leave the cache unique, so every
-/// build writes in place), and the compaction of the last batch carries
-/// both moves only because the unconsumed runs folded into it — without
-/// the fold the culler keeps both spheres where they stood.
-#[test]
-fn skipped_presents_fold_their_runs_and_copy_no_records() {
+fn the_resident_culler_compacts_the_written_records() {
     let Some((device, queue)) = test_util::try_device() else {
         return;
     };
     let (mut engine, moved, still) = settled_engine(&device, &queue);
-    let settled = submit_and_share(&engine).0.as_ptr();
-    compact_indirect_batch(&engine, &device, &queue);
+    assert_culler_reads_the_records(&engine);
     move_entity(&mut engine, moved, MOVED_TO);
-    let after_move = submit_and_share(&engine).0.as_ptr();
-    assert_eq!(
-        after_move, settled,
-        "a consumed batch must leave the records to the next build"
-    );
+    submit_and_stage(&engine);
+    let compacted = compact_indirect_batch(&engine, &device, &queue);
+    record_at(&compacted, MOVED_TO);
+    record_at(&compacted, STATIC_AT);
     move_entity(&mut engine, still, STATIC_TO);
-    // Only the address and the runs are kept: a held batch would pin the
-    // records and force the very copy this asserts away.
-    let skipped = [(); 3].map(|()| {
-        let (records, runs) = submit_and_share(&engine);
-        (records.as_ptr(), runs)
-    });
-    for (records, _) in &skipped {
-        assert_eq!(
-            *records, settled,
-            "a skipped present must not make the next build copy the records"
-        );
+    for _ in 0..3 {
+        submit_and_stage(&engine);
     }
-    let folded: u32 = skipped[2].1.iter().map(|run| run.count).sum();
-    assert_eq!(folded, 2, "both moved records reach the last batch");
     let compacted = compact_indirect_batch(&engine, &device, &queue);
     record_at(&compacted, MOVED_TO);
     record_at(&compacted, STATIC_TO);
 }
 
-/// #362: frames drawn with indirect opted out never reach the culler, so
-/// opting back in must not trust its upload. The sphere moves while
+/// #127: a growth of the per-object buffer replaces the buffer the culler
+/// reads, so it must take the culler with it: the next prepare builds a
+/// culler over the new buffer, whose compaction finds the sphere moved in
+/// the growth frame. A culler kept over the old (destroyed) buffer would
+/// fail the bind or compact stale records.
+#[test]
+fn a_per_object_growth_rebuilds_the_culler_over_the_new_buffer() {
+    let Some((device, queue)) = test_util::try_device() else {
+        return;
+    };
+    let (mut engine, moved, _) = settled_engine(&device, &queue);
+    {
+        let store = engine.world_mut().store_mut().expect("scene store");
+        for index in 0..GROWTH_SPHERES {
+            insert_sphere(store, [index as f32, 0.0, GROWTH_Z]);
+        }
+    }
+    move_entity(&mut engine, moved, MOVED_TO);
+    let records = submit_and_stage(&engine);
+    assert_eq!(records.len(), GROWTH_SPHERES + 2);
+    let compacted = compact_indirect_batch(&engine, &device, &queue);
+    assert_culler_reads_the_records(&engine);
+    record_at(&compacted, MOVED_TO);
+    record_at(&compacted, STATIC_AT);
+}
+
+/// #362: frames drawn with indirect opted out never stage a batch, yet
+/// opting back in must find what they changed. The sphere moves while
 /// indirect is off; two frames settle its record (the move, then the
-/// history refresh) with nothing staged. Back on, the first frame is
-/// static — no dirty run of its own — and its compaction must still find
-/// the sphere where it moved. Without the invalidation the culler keeps
-/// the record of the last armed frame and draws the sphere where it stood.
+/// history refresh). Back on, the first frame is static, and its
+/// compaction must still find the sphere where it moved — the culler
+/// reads the per-object buffer those frames wrote.
 #[test]
 fn opting_back_into_indirect_uploads_what_changed_while_out() {
     let Some((device, queue)) = test_util::try_device() else {
@@ -448,12 +429,7 @@ fn opting_back_into_indirect_uploads_what_changed_while_out() {
         });
     }
     with_renderer(&engine, |renderer| renderer.set_indirect_draw(true));
-    let (_, dirty) = submit_and_share(&engine);
-    assert_eq!(
-        dirty,
-        Vec::<DirtyRange>::new(),
-        "the first frame back is static"
-    );
+    submit_and_stage(&engine);
     let compacted = compact_indirect_batch(&engine, &device, &queue);
     record_at(&compacted, MOVED_TO);
     record_at(&compacted, STATIC_AT);

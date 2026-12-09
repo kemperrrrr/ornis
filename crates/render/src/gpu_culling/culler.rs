@@ -22,6 +22,8 @@ use crate::detail_cull::DetailCulling;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
 
+mod resident;
+
 /// Binding slot of the `CullParams` uniform in [`CULL_COMPUTE_WGSL`].
 const PARAMS_BINDING: u32 = 0;
 /// Binding slot of the source `PerObject` array.
@@ -76,6 +78,9 @@ pub struct Culler {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     params_buffer: wgpu::Buffer,
+    /// The source records the pass reads: the culler's own upload buffer,
+    /// or the renderer's per-object buffer for a resident culler (#127,
+    /// see [`Culler::try_new_over`]).
     pub(crate) src_buffer: wgpu::Buffer,
     /// Resident CPU-side staging: `prev` is the last uploaded frame,
     /// `next` is reused across frames (no per-frame allocation), so a
@@ -88,7 +93,7 @@ pub struct Culler {
     /// Whether the source buffer holds a complete upload of
     /// [`Self::upload_count`] records — false until the first
     /// [`Culler::compact_changed`], whose fresh culler (or one
-    /// re-created by a capacity growth, with the renderer's change
+    /// re-created by a capacity growth, with the caller's change
     /// history still intact) must upload everything before any run can
     /// patch.
     upload_valid: std::sync::atomic::AtomicBool,
@@ -140,18 +145,20 @@ fn cull_storage_buffer(
     })
 }
 
-/// Src/dst/args/params buffers for a [`Culler`] of `capacity` instances.
+/// The culler's own source buffer of `capacity` records (the upload
+/// entry points write it).
+fn own_src_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
+    let bytes = std::mem::size_of::<PerObjectGpu>() as u64 * u64::from(capacity);
+    let usage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+    cull_storage_buffer(device, "culler src", bytes, usage)
+}
+
+/// Dst/args/params buffers for a [`Culler`] of `capacity` instances.
 fn culler_buffers(
     device: &wgpu::Device,
     capacity: u32,
-) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
-    let record_bytes = std::mem::size_of::<PerObjectGpu>() as u64 * u64::from(capacity);
-    let src_buffer = cull_storage_buffer(
-        device,
-        "culler src",
-        record_bytes,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-    );
+) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
     let dst_buffer = cull_storage_buffer(
         device,
         "culler dst",
@@ -173,7 +180,7 @@ fn culler_buffers(
         CULL_PARAMS_BYTE_SIZE,
         wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     );
-    (src_buffer, dst_buffer, args_buffer, params_buffer)
+    (dst_buffer, args_buffer, params_buffer)
 }
 
 impl Culler {
@@ -184,10 +191,15 @@ impl Culler {
     ///
     /// Returns [`CullerError::EmptyCapacity`] when `capacity` is zero.
     pub fn try_new(device: &wgpu::Device, capacity: u32) -> Result<Self, CullerError> {
-        if capacity == 0 {
-            return Err(CullerError::EmptyCapacity);
-        }
-        let (src_buffer, dst_buffer, args_buffer, params_buffer) = culler_buffers(device, capacity);
+        (capacity > 0)
+            .then(|| Self::over(device, capacity, own_src_buffer(device, capacity)))
+            .ok_or(CullerError::EmptyCapacity)
+    }
+
+    /// The culler of `capacity` (non-zero) instances over `src_buffer`:
+    /// the pipeline, the per-frame buffers and the bind group.
+    fn over(device: &wgpu::Device, capacity: u32, src_buffer: wgpu::Buffer) -> Self {
+        let (dst_buffer, args_buffer, params_buffer) = culler_buffers(device, capacity);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("culler shader"),
             source: wgpu::ShaderSource::Wgsl(CULL_COMPUTE_WGSL.into()),
@@ -245,7 +257,7 @@ impl Culler {
                 },
             ],
         });
-        Ok(Self {
+        Self {
             visible_indices: dst_buffer,
             args_buffer,
             capacity,
@@ -258,7 +270,7 @@ impl Culler {
             upload_valid: std::sync::atomic::AtomicBool::new(false),
             upload_count: std::sync::atomic::AtomicU32::new(0),
             detail: std::sync::Mutex::new(DetailCulling::OFF),
-        })
+        }
     }
 
     /// Sets the distance and screen-size culling (#233) the next staged
@@ -450,14 +462,6 @@ impl Culler {
         self.upload_count.store(count, Relaxed);
         self.prewrite_frame(queue, view_proj, index_count, count);
         Ok(())
-    }
-
-    /// Forgets the source buffer's upload, so the next
-    /// [`Culler::compact_changed`] writes every record again: frames drawn
-    /// without the culler (indirect opted out) never sent it their dirty
-    /// runs (#362).
-    pub(crate) fn invalidate_upload(&self) {
-        self.upload_valid.store(false, Relaxed);
     }
 
     /// Records the compaction dispatch into the caller's encoder (no

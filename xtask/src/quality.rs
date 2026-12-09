@@ -1461,8 +1461,9 @@ fn level1(stages: &mut StageList<'_>) {
     // after `--` selects them in their integration-test binaries (and the
     // GPU compaction parity in the lib) and a renamed gate keeps the prefix
     // (#337 review R11). `motion_history_gpu::` adds the lib gates of the
-    // indirect staging (temporal history, shared records and the fold of
-    // skipped presents, #345), which only an adapter can run.
+    // indirect path (temporal history, the culler reading the per-object
+    // buffer in place across skipped presents, a buffer growth and an
+    // opt-out, #127/#362), which only an adapter can run.
     stages.run(
         "test-render-gpu",
         "test (render gpu)",

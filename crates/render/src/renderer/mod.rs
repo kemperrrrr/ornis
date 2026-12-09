@@ -339,15 +339,11 @@ struct CoreBuffers {
     lighting: wgpu::Buffer,
 }
 
-/// One frame's staged indirect-batch inputs: the projection, the
-/// pre-converted records in instance order (shared with the record cache,
-/// never copied — #345), and the dirty record runs
-/// [`prepare_indirect_batch`](Renderer3D::prepare_indirect_batch) uploads.
-pub(crate) type StagedBatch = (
-    glam::Mat4,
-    culling::SharedRecords,
-    Vec<crate::gpu_culling::DirtyRange>,
-);
+/// One frame's staged indirect-batch inputs: the projection and the
+/// number of shared-batch records at the front of the per-object buffer,
+/// which [`prepare_indirect_batch`](Renderer3D::prepare_indirect_batch)
+/// compacts in place (#127: the culler uploads no records of its own).
+pub(crate) type StagedBatch = (glam::Mat4, u32);
 
 /// The deferred 3D renderer: owns GPU buffers, pipelines and persistent
 /// targets; drives the hybrid deferred+forward+bloom frame via its
@@ -462,8 +458,10 @@ pub struct Renderer3D {
     /// (exact no-op, never an out-of-bounds bind).
     palette_count: std::sync::atomic::AtomicU32,
     /// Culler owning the indirect-batch dispatch buffers, created lazily
-    /// by [`prepare_indirect_batch`](Self::prepare_indirect_batch) and
-    /// grown (doubling) when a frame stages more instances.
+    /// by [`prepare_indirect_batch`](Self::prepare_indirect_batch) over
+    /// the per-object buffer (resident: it reads the records in place,
+    /// #127), grown (doubling) when a frame stages more instances and
+    /// dropped when the per-object buffer is replaced.
     culler: std::sync::RwLock<Option<Culler>>,
     /// Opt-in switch for indirect submission of the shared mesh batch
     /// (see [`set_indirect_draw`](Self::set_indirect_draw)); default off.
@@ -473,8 +471,7 @@ pub struct Renderer3D {
     /// fallback to the direct path.
     indirect_ready: std::sync::atomic::AtomicBool,
     /// Staged shared-batch inputs for a possible indirect submit:
-    /// `(view_proj, pre-converted records, dirty record runs)` moved here
-    /// by `RenderSubmit` and taken by
+    /// `(view_proj, record count)` set by `RenderSubmit` and taken by
     /// [`prepare_indirect_batch`](Self::prepare_indirect_batch) on the
     /// record path. Never consumed without the opt-in flag.
     staged_batch: std::sync::RwLock<Option<StagedBatch>>,

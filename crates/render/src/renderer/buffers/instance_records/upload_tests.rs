@@ -184,8 +184,8 @@ impl Rig {
     /// checking them against the reference's full rebuild.
     fn expected(&self, label: &str) -> Vec<u8> {
         let n = self.instances.len();
-        let records = self.renderer.staged_record_prefix(n);
-        let reference = self.reference.staged_record_prefix(n);
+        let records = self.renderer.cached_records(n);
+        let reference = self.reference.cached_records(n);
         assert_eq!(records.len(), n, "{label}: cache size");
         let records: &[u8] = bytemuck::cast_slice(&records);
         assert!(
