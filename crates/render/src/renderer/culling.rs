@@ -100,7 +100,7 @@ impl Renderer3D {
         {
             self.indirect_ready
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            drop(write_lock(&self.staged_batch).take());
+            *write_lock(&self.staged_batch) = None;
             return;
         }
         let staged = write_lock(&self.staged_batch).take();
