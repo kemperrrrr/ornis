@@ -5,6 +5,8 @@
 use super::*;
 use crate::lod::LodSelection;
 
+mod gpu;
+
 /// Boundaries of the test selection: with the 60° projection scale `√3`
 /// they sit at eye distances of about 17.3, 43.3, and 115.5 radii.
 const SIZES: [f32; 3] = [0.1, 0.04, 0.015];

@@ -4,10 +4,15 @@
 //! checks against the CPU reference (#160).
 
 use super::super::Renderer3D;
+use super::super::read_lock;
 use super::layout::{HIDDEN_COUNT_WORD, KEPT_COUNT_WORD, PHASE_ARGS_BYTES};
+use crate::gpu_culling::lod::{LEVEL_ARGS_BYTES, level_args_offset};
 
 /// Bytes of one `u32` / `f32` word.
 const WORD: usize = std::mem::size_of::<u32>();
+/// Occlusion phases: the drawn lists are the early ones, then the late
+/// ones, one per LOD level each.
+const PHASES: usize = 2;
 
 /// One frame's occlusion list lengths, read back from the GPU.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -104,39 +109,64 @@ fn read_depth(
 
 impl Renderer3D {
     /// Test-only readback of the last frame's occlusion counts: the early,
-    /// deferred, late, and culled list lengths; `None` when the last frame
-    /// did not run the two phases (switched off, not armed) or when the
-    /// readback fails, so a frame without the test never reports the
-    /// counts an earlier one left in the args buffers.
+    /// deferred, late, and culled list lengths, summed over the LOD levels
+    /// (#126); `None` when the last frame did not run the two phases
+    /// (switched off, not armed) or when the readback fails, so a frame
+    /// without the test never reports the counts an earlier one left in the
+    /// args buffers.
     #[doc(hidden)]
     pub fn read_occlusion_counts(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<OcclusionCounts> {
+        let levels = self.read_level_counts(device, queue)?;
+        Some(
+            levels
+                .iter()
+                .fold(OcclusionCounts::default(), |sum, level| OcclusionCounts {
+                    early: sum.early + level.early,
+                    deferred: sum.deferred + level.deferred,
+                    late: sum.late + level.late,
+                    culled: sum.culled + level.culled,
+                }),
+        )
+    }
+
+    /// The occlusion counts of every level the last frame drew (one
+    /// without LOD), read from the phase args at the level stride.
+    fn read_level_counts(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<Vec<OcclusionCounts>> {
         let state = self.occlusion_state();
-        state.drawn.as_ref()?;
+        let levels = state.drawn.as_ref()?.len() / PHASES;
         let [.., first, second] = state.gpu.as_ref()?.readback_lists()?;
-        let args_words = PHASE_ARGS_BYTES as u32 / WORD as u32;
-        let read = |buffer| {
-            let args = read_u32s((device, queue), buffer, args_words)?;
-            let count = |word: u32| args.get(word as usize).copied();
-            Some((count(KEPT_COUNT_WORD)?, count(HIDDEN_COUNT_WORD)?))
-        };
-        let (early, deferred) = read(first)?;
-        let (late, culled) = read(second)?;
-        Some(OcclusionCounts {
-            early,
-            deferred,
-            late,
-            culled,
-        })
+        let args_words =
+            (level_args_offset(levels.saturating_sub(1) as u32) + PHASE_ARGS_BYTES) / WORD as u64;
+        let first = read_u32s((device, queue), first, args_words as u32)?;
+        let second = read_u32s((device, queue), second, args_words as u32)?;
+        let stride = (LEVEL_ARGS_BYTES / WORD as u64) as usize;
+        (0..levels.max(1))
+            .map(|level| {
+                let count =
+                    |args: &[u32], word: u32| args.get(level * stride + word as usize).copied();
+                Some(OcclusionCounts {
+                    early: count(&first, KEPT_COUNT_WORD)?,
+                    deferred: count(&first, HIDDEN_COUNT_WORD)?,
+                    late: count(&second, KEPT_COUNT_WORD)?,
+                    culled: count(&second, HIDDEN_COUNT_WORD)?,
+                })
+            })
+            .collect()
     }
 
     /// Test-only snapshot of the last frame's Hi-Z state: the depth, the
-    /// pyramid, and the four lists (in the GPU's nondeterministic order);
-    /// `None` when [`read_occlusion_counts`](Self::read_occlusion_counts)
-    /// is, or when a readback fails.
+    /// pyramid, and the four lists (in the GPU's nondeterministic order,
+    /// the LOD levels' regions one after the other, #126); `None` when
+    /// [`read_occlusion_counts`](Self::read_occlusion_counts) is, or when a
+    /// readback fails.
     // qual:api — external consumer is the occlusion parity test (separate crate root), invisible to the in-crate call graph.
     #[doc(hidden)]
     pub fn read_occlusion_snapshot(
@@ -144,21 +174,35 @@ impl Renderer3D {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<OcclusionSnapshot> {
-        let counts = self.read_occlusion_counts(device, queue)?;
+        let counts = self.read_level_counts(device, queue)?;
+        let region = read_lock(&self.culler).as_ref()?.region() as usize;
         let state = self.occlusion_state();
         let gpu = state.gpu.as_ref()?;
         let [early, deferred, late, hidden, ..] = gpu.readback_lists()?;
         let (pyramid, size) = gpu.readback_pyramid()?;
-        let list = |buffer, count| read_u32s((device, queue), buffer, count);
+        let list = |buffer: &wgpu::Buffer, count: fn(&OcclusionCounts) -> u32| {
+            let slots = read_u32s(
+                (device, queue),
+                buffer,
+                (buffer.size() / WORD as u64) as u32,
+            )?;
+            let levels = counts.iter().enumerate();
+            let kept = levels.map(|(level, counts)| {
+                let start = level * region;
+                slots.get(start..start + count(counts) as usize)
+            });
+            kept.collect::<Option<Vec<_>>>()
+                .map(|levels| levels.concat())
+        };
         let pyramid = crate::read_bytes_back(device, queue, pyramid, pyramid.size())?;
         Some(OcclusionSnapshot {
             size,
             depth: read_depth((device, queue), state.depth.as_ref()?)?,
             pyramid: words(&pyramid, f32::from_ne_bytes),
-            early: list(early, counts.early)?,
-            deferred: list(deferred, counts.deferred)?,
-            late: list(late, counts.late)?,
-            hidden: list(hidden, counts.culled)?,
+            early: list(early, |counts| counts.early)?,
+            deferred: list(deferred, |counts| counts.deferred)?,
+            late: list(late, |counts| counts.late)?,
+            hidden: list(hidden, |counts| counts.culled)?,
         })
     }
 }

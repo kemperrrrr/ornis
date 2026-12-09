@@ -12,7 +12,8 @@
 //! index) plus the atomic count, not byte order.
 
 use ornis_render::gpu_culling::{
-    CULL_COMPUTE_WGSL, CULL_PARAMS_BYTE_SIZE, INSTANCE_COUNT_WORD, LEGACY_CULL_COMPUTE_WGSL,
+    CULL_COMPUTE_WGSL, CULL_PARAMS_BYTE_SIZE, CullParams, INSTANCE_COUNT_WORD,
+    LEGACY_CULL_COMPUTE_WGSL,
 };
 use ornis_render::renderer::PerObjectGpu;
 use ornis_wasm2gpu_testkit::cull::{ACTIVE_COUNT, EXPECTED, PLANES, SPHERES, buffer_entry};
@@ -38,6 +39,8 @@ const RADIUS_Z_OFFSET: u32 = MODEL_OFFSET + 2 * MODEL_COLUMN_BYTES + 2 * F32_BYT
 const TRANSLATION_OFFSET: u32 = MODEL_OFFSET + 3 * MODEL_COLUMN_BYTES;
 /// `args` holds `array<atomic<u32>, 5>`; word 1 is the compacted count.
 const ARGS_WORDS: usize = 5;
+/// Byte offset of the region size (#126) in `CullParams`.
+const REGION_OFFSET: u32 = std::mem::offset_of!(CullParams, region) as u32;
 
 #[derive(Clone, Copy)]
 enum CullOutput {
@@ -101,6 +104,8 @@ fn run_cull(
         (ACTIVE_COUNT * OBJECT_BYTES) as u64,
     );
     let args = storage_buffer(device, "prod-cull-args", (ARGS_WORDS * 4) as u64);
+    // The per-instance LOD levels (#126): bound, never touched with one level.
+    let levels = storage_buffer(device, "prod-cull-levels", 4);
     queue.write_buffer(&params, 0, &pack_prod_params());
     queue.write_buffer(&src, 0, &source);
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -111,6 +116,7 @@ fn run_cull(
             entry(1, &src),
             entry(2, &dst),
             entry(3, &args),
+            entry(4, &levels),
         ],
     });
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -161,9 +167,10 @@ fn run_cull(
     (visible, count)
 }
 
-/// The production module's four bindings: the params uniform, the
-/// read-only object source, the compacted destination, and the atomic
-/// args word.
+/// The production module's five bindings: the params uniform, the
+/// read-only object source, the compacted destination, the atomic args
+/// words, and the per-instance LOD levels (#126; the legacy oracle leaves
+/// the last one unused).
 fn production_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let mutable = wgpu::BufferBindingType::Storage { read_only: false };
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -173,12 +180,14 @@ fn production_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             buffer_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
             buffer_entry(2, mutable),
             buffer_entry(3, mutable),
+            buffer_entry(4, mutable),
         ],
     })
 }
 
 /// `CullParams`: the six planes as real `vec4`s (stride 16), then the
-/// count word at its struct offset.
+/// count word at its struct offset, one LOD level, and a region of every
+/// active slot.
 fn pack_prod_params() -> Vec<u8> {
     let mut bytes = vec![0u8; CULL_PARAMS_BYTE_SIZE as usize];
     let mut plane = 0usize;
@@ -192,6 +201,7 @@ fn pack_prod_params() -> Vec<u8> {
         plane += 1;
     }
     put_u32(&mut bytes, (PLANES.len() * 16) as u32, ACTIVE_COUNT as u32);
+    put_u32(&mut bytes, REGION_OFFSET, ACTIVE_COUNT as u32);
     bytes
 }
 
