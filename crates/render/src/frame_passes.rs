@@ -315,6 +315,36 @@ impl FramePass for GbufferMixedPass {
     }
 }
 
+/// Decal pass: projects decal boxes into the g-buffer before lighting.
+///
+/// Reads the depth the geometry pass wrote and blends into the albedo and
+/// material-parameter layers. An empty decal list records nothing.
+pub struct DecalPass;
+impl FramePass for DecalPass {
+    type Reads = (Read<Depth>,);
+    type Writes = (Write<Albedo>, Write<MaterialParams>);
+    fn name(&self) -> &'static str {
+        "decals"
+    }
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        let (Some(depth), Some(albedo), Some(material_params)) =
+            (views.reads.0, views.writes.0, views.writes.1)
+        else {
+            return;
+        };
+        frame.renderer.render_decals(
+            frame.device,
+            frame.queue,
+            frame.encoder,
+            crate::renderer::DecalTargets {
+                depth,
+                albedo,
+                material_params,
+            },
+        );
+    }
+}
+
 /// Motion-aware g-buffer pass used by TAA: writes the lighting layers,
 /// reprojection vector, and packed previous-frame depth/validity.
 ///

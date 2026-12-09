@@ -1,15 +1,20 @@
 //! Projected decals: oriented boxes that paint into the deferred g-buffer.
 //!
-//! [`Decal`] is the ECS component: half extents in the entity's local space
-//! plus the material the box paints. Extraction places it with the entity's
-//! world transform and packs [`DecalInstance`] values for the frame.
+//! [`Decal`](crate::decal::Decal) is the ECS component: half extents in the
+//! entity's local space plus the material the box paints. Extraction places
+//! it with the entity's world transform and packs
+//! [`DecalInstance`](crate::decal::DecalInstance) values for the frame.
 //!
-//! [`DecalInstance`] carries the CPU reference the GPU shader mirrors: the
-//! world-to-local transform, the box test, the footprint UV and the material
-//! mask. The pixel tests compare GPU output against it.
+//! [`DecalInstance`](crate::decal::DecalInstance) carries the CPU reference the
+//! GPU shader mirrors: the world-to-local transform, the box test, the
+//! footprint UV and the material mask. The pixel tests compare GPU output
+//! against it.
 //!
-//! Only the deferred technique applies decals. The forward path has no
-//! clustered decal list yet and ignores the component.
+//! Only the textured deferred path shows decals: it is the path whose
+//! lighting reads the g-buffer albedo and material parameters this pass
+//! writes. The untextured deferred lighting shades from the material table,
+//! and the forward path has no clustered decal list, so both ignore the
+//! component.
 
 use glam::Mat4;
 use glam::Quat;
@@ -22,6 +27,16 @@ pub const MAX_DECALS: usize = 64;
 
 /// Width of the mask fade at the box walls, in local units of `[-1, 1]`.
 const EDGE_FADE: f32 = 0.15;
+/// Maps decal-local `[-1, 1]` to footprint UV `[0, 1]`.
+const LOCAL_TO_UV: f32 = 0.5;
+/// Default half extents of a decal box.
+const DEFAULT_HALF_EXTENTS: f32 = 0.5;
+/// Default surface roughness of a decal material.
+const DEFAULT_ROUGHNESS: f32 = 0.5;
+/// Cubic coefficient of the Hermite fade.
+const FADE_CUBIC: f32 = 3.0;
+/// Quadratic coefficient of the Hermite fade.
+const FADE_QUADRATIC: f32 = 2.0;
 
 /// One projected decal in the ECS.
 ///
@@ -29,6 +44,10 @@ const EDGE_FADE: f32 = 0.15;
 /// [`Self::half_extents`] and rotated. The mesh, material and other render
 /// components of the entity are irrelevant; decals are collected on their
 /// own lane.
+///
+/// Applied by the textured deferred path only: untextured deferred lighting
+/// shades from the material table and the forward path has no decal list,
+/// so both ignore it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decal {
     /// Half extents of the projection box along its local axes.
@@ -52,9 +71,9 @@ pub struct Decal {
 impl Default for Decal {
     fn default() -> Self {
         Self {
-            half_extents: Vec3::splat(0.5),
+            half_extents: Vec3::splat(DEFAULT_HALF_EXTENTS),
             base_color: Vec4::ONE,
-            roughness: 0.5,
+            roughness: DEFAULT_ROUGHNESS,
             metallic: 0.0,
             normal_cutoff: std::f32::consts::FRAC_PI_2,
             priority: 0,
@@ -93,6 +112,19 @@ impl DecalInstance {
         }
     }
 
+    /// Number of `f32` words one instance occupies in the GPU buffer.
+    ///
+    /// `mat4` inverse model, `vec4` base color, `vec4` parameters. The
+    /// shader reads the same offsets ([`crate::shaders::decal_generated`]).
+    pub const WORDS: usize = 16 + 4 + 4;
+
+    /// Appends this instance's GPU words to `words`.
+    pub fn pack_into(&self, words: &mut Vec<f32>) {
+        words.extend_from_slice(&self.inverse_model.to_cols_array());
+        words.extend_from_slice(&self.base_color.to_array());
+        words.extend_from_slice(&self.params.to_array());
+    }
+
     /// World direction of the box's local Z axis.
     pub fn axis(&self) -> Vec3 {
         let row = self.inverse_model.row(2);
@@ -104,14 +136,14 @@ impl DecalInstance {
         self.inverse_model.transform_point3(world)
     }
 
-    /// Footprint UV (`[0, 1]` across the box) and local depth of a world
-    /// point, `None` outside the box.
-    pub fn footprint(&self, world: Vec3) -> Option<(Vec2, f32)> {
+    /// Footprint UV (`[0, 1]` across the box) and decal-local coordinates of
+    /// a world point, `None` outside the box.
+    pub fn footprint(&self, world: Vec3) -> Option<(Vec2, Vec3)> {
         let local = self.local(world);
         (local.abs().max_element() <= 1.0).then(|| {
             (
-                Vec2::new(local.x, local.y) * 0.5 + Vec2::splat(0.5),
-                local.z,
+                Vec2::new(local.x, local.y) * LOCAL_TO_UV + Vec2::splat(LOCAL_TO_UV),
+                local,
             )
         })
     }
@@ -119,21 +151,21 @@ impl DecalInstance {
     /// Mask of the decal at a world point with surface `normal`.
     ///
     /// `0` outside the box, when the normal is outside
-    /// [`Decal::normal_cutoff`], or when the material is fully transparent.
+    /// [`Decal::normal_cutoff`](crate::decal::Decal::normal_cutoff), or when
+    /// the material is fully transparent.
     /// Fades toward the box walls so a decal does not smear along a
     /// silhouette.
     pub fn mask(&self, world: Vec3, normal: Vec3) -> f32 {
-        let local = self.local(world);
-        let extent = local.abs().max_element();
-        if extent > 1.0 {
+        let Some((_, local)) = self.footprint(world) else {
             return 0.0;
-        }
+        };
+        let extent = local.abs().max_element();
         let alignment = normal.normalize_or_zero().dot(self.axis()).abs();
         if alignment < self.params.z {
             return 0.0;
         }
         let t = ((1.0 - extent) / EDGE_FADE).clamp(0.0, 1.0);
-        let fade = t * t * (3.0 - 2.0 * t);
+        let fade = t * t * (FADE_CUBIC - FADE_QUADRATIC * t);
         self.base_color.w * fade
     }
 }
@@ -142,6 +174,7 @@ impl DecalInstance {
 mod tests {
     use super::Decal;
     use super::DecalInstance;
+    use super::LOCAL_TO_UV;
     use glam::Quat;
     use glam::Vec3;
     use glam::Vec4;
@@ -166,10 +199,10 @@ mod tests {
     fn a_world_point_projects_to_the_box_uv() {
         let decal = floor_decal();
         // Local X maps to world X, local Y to world -Z, local Z to world Y.
-        let (uv, depth) = decal.footprint(Vec3::new(1.0, 0.0, 0.0)).expect("inside");
+        let (uv, local) = decal.footprint(Vec3::new(1.0, 0.0, 0.0)).expect("inside");
         assert!((uv.x - 0.75).abs() < 1e-5, "{uv:?}");
-        assert!((uv.y - 0.5).abs() < 1e-5, "{uv:?}");
-        assert!(depth.abs() < 1e-5, "{depth}");
+        assert!((uv.y - LOCAL_TO_UV).abs() < 1e-5, "{uv:?}");
+        assert!(local.z.abs() < 1e-5, "{local:?}");
         assert!(decal.footprint(Vec3::new(3.0, 0.0, 0.0)).is_none());
         assert!(decal.footprint(Vec3::new(0.0, 1.5, 0.0)).is_none());
     }
@@ -210,5 +243,16 @@ mod tests {
             Quat::IDENTITY,
         );
         assert_eq!(transparent.mask(Vec3::ZERO, Vec3::Y), 0.0);
+    }
+
+    #[test]
+    fn packing_keeps_the_shader_word_offsets() {
+        let instance = floor_decal();
+        let mut words = Vec::new();
+        instance.pack_into(&mut words);
+        assert_eq!(words.len(), DecalInstance::WORDS);
+        assert_eq!(&words[..16], &instance.inverse_model.to_cols_array());
+        assert_eq!(&words[16..20], &instance.base_color.to_array());
+        assert_eq!(&words[20..], &instance.params.to_array());
     }
 }

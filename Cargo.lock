@@ -4143,6 +4143,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-decal"
+version = "0.1.0"
+dependencies = [
+ "ornis-gpu-shader",
+]
+
+[[package]]
 name = "ornis-gpu-fog"
 version = "0.1.0"
 dependencies = [

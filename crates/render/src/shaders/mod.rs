@@ -10,6 +10,7 @@ pub mod aa_taa_generated;
 pub mod ao_generated;
 pub mod bloom_generated;
 pub mod composite_generated;
+pub mod decal_generated;
 pub mod fog_generated;
 pub mod gbuffer_generated;
 pub mod hdr_composite_generated;

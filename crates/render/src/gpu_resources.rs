@@ -857,6 +857,10 @@ impl System for RenderSubmit {
         let mut geometry_cache = take_geometry_cache(textured);
         let (mut extracted, mut changes, stats) =
             extract_frame(store, geometry_cache.as_mut(), &fs.renderer);
+        // Decals are not part of the per-object records: the decal pass reads
+        // them from the renderer after this submit.
+        let decals = std::mem::take(&mut extracted.decals);
+        fs.renderer.set_decals(&decals);
         let mut degrade_line = None;
         let mut skip_textured_frame = false;
         if let Some(textured) = textured {

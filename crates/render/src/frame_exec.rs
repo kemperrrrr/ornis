@@ -16,9 +16,9 @@ use crate::frame_passes::{
     Albedo, Ao, AoBlurPass, AoRaw, AoRawPass, Bloom0, Bloom1, Bloom2, BloomBright, BloomDown1Pass,
     BloomDown2Pass, BloomUp0Pass, BloomUp1Pass, Composite, CompositeDeferred,
     CompositeDeferredBloom, CompositeForward, CompositeForwardBloom, CompositeHybrid,
-    CompositeHybridBloom, Depth, EdgeFilterPass, FogPass, FogPlacement, FogWiring, Forward,
-    FromDeferred, FromForward, GbufferMixedPass, GbufferMotionPass, GbufferPass, Hdr, HdrFwd,
-    LdrLayer, LightingAoPass, LightingPass, LightingTexturedAoPass, LightingTexturedPass,
+    CompositeHybridBloom, DecalPass, Depth, EdgeFilterPass, FogPass, FogPlacement, FogWiring,
+    Forward, FromDeferred, FromForward, GbufferMixedPass, GbufferMotionPass, GbufferPass, Hdr,
+    HdrFwd, LdrLayer, LightingAoPass, LightingPass, LightingTexturedAoPass, LightingTexturedPass,
     MaterialAo, MaterialId, MaterialParams, Motion, Normal, OutlineState, OwnsDepth, PreviousDepth,
     SharedDepth, TaaPass, Target, WorldPosition,
 };
@@ -1476,6 +1476,10 @@ impl RenderFrame3D {
             if textured {
                 systems.register_resource::<MaterialAo>(surface_format);
                 systems.add_system(GbufferMixedPass);
+                // Decals write the g-buffer, and only the textured lighting
+                // reads that albedo back: the untextured path shades from the
+                // material table and would draw them invisibly.
+                systems.add_system(DecalPass);
             } else if taa {
                 systems.add_system(GbufferMotionPass);
             } else {
@@ -2181,13 +2185,13 @@ mod tests {
             assert_eq!(ao.spec.format, wgpu::TextureFormat::Rg8Unorm);
             assert_eq!(ao.spec.size, SizePolicy::MatchSurface);
             assert_eq!(ao.spec.samples, 1);
-            assert_eq!((ao.first_use, ao.last_use), (0, 1));
+            assert_eq!((ao.first_use, ao.last_use), (0, 2));
             assert!(
                 layout.passes[0]
                     .writes
                     .contains(&(ao.id, Some(wgpu::Color::WHITE)))
             );
-            assert!(layout.passes[1].reads.contains(&ao.id));
+            assert!(layout.passes[2].reads.contains(&ao.id));
             assert!(
                 !layout
                     .resources
@@ -2217,9 +2221,16 @@ mod tests {
             let passes: Vec<_> = layout.passes.iter().map(|p| p.name.as_str()).collect();
             assert_eq!(
                 passes,
-                ["gbuffer", "ao_raw", "ao_blur", "lighting", "composite"]
+                [
+                    "gbuffer",
+                    "decals",
+                    "ao_raw",
+                    "ao_blur",
+                    "lighting",
+                    "composite"
+                ]
             );
-            let lighting = &layout.passes[3];
+            let lighting = &layout.passes[4];
             for name in ["material_ao", "ao"] {
                 let resource = layout.resources.iter().find(|r| r.name == name).unwrap();
                 assert!(lighting.reads.contains(&resource.id), "missing {name}");
@@ -3247,8 +3258,8 @@ mod tests {
         // Hybrid+bloom levels (pass indices in registration order):
         // gbuffer → {lighting, forward} — deferred layers and the forward path
         // share NO resources, the first real pipeline parallelism —
-        // then the bloom chain and composite. The initial "strict
-        // chain" expectation is refuted by the test itself: lighting ∥ forward.
+        // then the bloom chain and composite. Decals are textured-only and do
+        // not appear in this plan.
         let mut g3 = RenderFrame3D::new_with(
             wgpu::TextureFormat::Rgba8Unorm,
             (1280, 720),
@@ -3267,6 +3278,38 @@ mod tests {
         for (expected_level, pass) in levels.iter().skip(2).zip(3..9) {
             assert_eq!(*expected_level, vec![pass], "bloom chain + composite");
         }
+    }
+
+    #[test]
+    fn the_textured_plan_runs_decals_between_gbuffer_and_lighting() {
+        let mut g3 =
+            RenderFrame3D::new_textured(wgpu::TextureFormat::Rgba8Unorm, (1280, 720), Bloom::Off);
+        let layout = g3.systems.layout();
+        let levels = layout.levels();
+        let index = |name: &str| {
+            layout
+                .passes
+                .iter()
+                .position(|pass| pass.name == name)
+                .unwrap_or_else(|| panic!("pass {name} is wired"))
+        };
+        let level_of = |pass: usize| {
+            levels
+                .iter()
+                .position(|level| level.contains(&pass))
+                .expect("every pass has a level")
+        };
+        let gbuffer = index("gbuffer");
+        let decals = index("decals");
+        let lighting = index("lighting");
+        assert!(
+            level_of(gbuffer) < level_of(decals),
+            "decals read the g-buffer depth"
+        );
+        assert!(
+            level_of(decals) < level_of(lighting),
+            "lighting reads the decal writes"
+        );
     }
 
     #[test]

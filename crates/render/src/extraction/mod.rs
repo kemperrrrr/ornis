@@ -355,7 +355,7 @@ fn extract_decals(store: &SmartStore) -> Vec<DecalInstance> {
         })
         .collect();
     // Stable: equal priorities keep the lane order.
-    placed.sort_by(|left, right| right.0.cmp(&left.0));
+    placed.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     placed.truncate(MAX_DECALS);
     placed.into_iter().map(|(_, instance)| instance).collect()
 }

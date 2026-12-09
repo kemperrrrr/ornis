@@ -2529,6 +2529,20 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-decal"),
+        Some("all"),
+        "crates/render/src/shaders/decal_generated.wgsl",
+        "cargo xtask build-shaders --check (decal WGSL drift)",
+    );
+    check_shader_artifact_multisampled(
+        stages,
+        Some("ornis-gpu-decal"),
+        Some("all"),
+        "crates/render/src/shaders/decal_msaa_generated.wgsl",
+        "cargo xtask build-shaders --check (decal 4x WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-blur"),
         Some("fs_main"),
         "crates/render/src/shaders/ao_blur_generated.wgsl",
