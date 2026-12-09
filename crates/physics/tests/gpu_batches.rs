@@ -1952,6 +1952,7 @@ fn avbd_gpu_unsupported_contact_modes_match_cpu_with_real_contacts() {
 /// engine's untouched `solve_body` as the reference instead, so the pair
 /// cannot agree on a wrong answer.
 #[test]
+#[allow(deprecated)] // host-row-only parity deliberately exercises the compatibility API
 fn avbd_multi_sweep_matches_solve_body_delta() {
     let Some((device, queue)) = create_test_device() else {
         eprintln!("avbd_multi_sweep_matches_solve_body_delta: no adapter — skipped");

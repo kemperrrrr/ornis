@@ -585,6 +585,35 @@ impl<'a> GpuAvbdSceneInput<'a> {
     }
 }
 
+/// Borrowed systems and poses for a sweep using an already uploaded scene.
+///
+/// This input deliberately has no second `scene` reference: the uploaded
+/// [`GpuAvbdSceneId`] is the sole scene identity used by the staged path.
+pub struct GpuAvbdStagedInput<'a> {
+    /// Per-body mass, metadata, solve gate and CSR ranges.
+    pub systems: &'a [GpuAvbdMultiSystem],
+    /// Host-stamped joint rows; contact rows come from the uploaded scene.
+    pub rows: &'a [GpuAvbdRow],
+    /// Live body poses integrated by the kernel.
+    pub poses: &'a [GpuAvbdPose],
+}
+
+impl<'a> GpuAvbdStagedInput<'a> {
+    /// Bundle systems and poses for one staged scene token.
+    #[must_use]
+    pub fn new(
+        systems: &'a [GpuAvbdMultiSystem],
+        rows: &'a [GpuAvbdRow],
+        poses: &'a [GpuAvbdPose],
+    ) -> Self {
+        Self {
+            systems,
+            rows,
+            poses,
+        }
+    }
+}
+
 /// Outer product of two 3-arrays (row-major): the same op
 /// [`AvbdEngine::solve_body`] builds via `outer` before stamping.
 fn outer3(a: [f32; 3], b: [f32; 3]) -> [[f32; 3]; 3] {
@@ -1185,16 +1214,15 @@ pub const MULTI_REQUIRED_STORAGE_BUFFERS: u32 = 6;
 
 /// Opaque identity of one scene snapshot uploaded to a multi-row solver.
 ///
-/// Staged sweeps consume this token instead of re-hashing the scene. A token
-/// from an earlier upload is rejected after the solver's scene buffer changes.
+/// Staged sweeps consume this `(solver, generation)` token instead of
+/// re-hashing scene words. A token from another solver or an earlier upload is
+/// rejected before dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuAvbdSceneId {
+    solver: u64,
     generation: u64,
     points_off: u32,
-    words: usize,
     pairs: usize,
-    points: usize,
-    fingerprint: u64,
 }
 
 /// Validated identity and endpoint index of one uploaded scene snapshot.
@@ -1205,15 +1233,11 @@ struct StagedScene {
 }
 
 impl StagedScene {
-    fn new(scene: &crate::gpu::GpuContactScene, generation: u64) -> Result<Self, GpuDispatchError> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        scene.points_off.hash(&mut hasher);
-        scene.pairs.hash(&mut hasher);
-        scene.points.hash(&mut hasher);
-        for word in &scene.words {
-            word.to_bits().hash(&mut hasher);
-        }
+    fn new(
+        scene: &crate::gpu::GpuContactScene,
+        solver: u64,
+        generation: u64,
+    ) -> Result<Self, GpuDispatchError> {
         let mut endpoints = Vec::with_capacity(scene.pairs);
         for pair in 0..scene.pairs {
             let malformed = || {
@@ -1234,26 +1258,17 @@ impl StagedScene {
                 .get(base + crate::gpu::PAIR_B)
                 .copied()
                 .ok_or_else(&malformed)?;
-            let exact = |word: f32| {
-                (word.is_finite()
-                    && word >= 0.0
-                    && word <= crate::gpu::F32_EXACT_MAX as f32
-                    && word.fract() == 0.0)
-                    .then_some(word as u32)
-            };
             endpoints.push((
-                exact(a).ok_or_else(&malformed)?,
-                exact(b).ok_or_else(&malformed)?,
+                super::avbd_scene::exact_u32(a).ok_or_else(&malformed)?,
+                super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
             ));
         }
         Ok(Self {
             id: GpuAvbdSceneId {
+                solver,
                 generation,
                 points_off: scene.points_off_u32()?,
-                words: scene.words.len(),
                 pairs: scene.pairs,
-                points: scene.points,
-                fingerprint: hasher.finish(),
             },
             endpoints,
         })
@@ -1276,6 +1291,8 @@ struct StagedState {
     next_generation: u64,
 }
 
+static NEXT_SCENE_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
 /// [`GpuAvbdMultiSystem`] records, host-stamped joint rows and a packed contact
 /// scene whose rows are rebuilt from live device poses.
@@ -1283,6 +1300,12 @@ struct StagedState {
 /// Discovery, graph coloring and dual-update remain on the host. Use
 /// [`avbd_stage_multi_solve`] as the host-row CPU reference and the engine-level
 /// parity tests for the device-scene path.
+///
+/// # Concurrency
+/// The solver is not reentrant: the full sequence from any upload through
+/// dispatch and readback must be externally serialised. This also applies to
+/// engine clones sharing one `Arc<Self>`; see `_staging_note` for the ownership
+/// rationale.
 pub struct WgpuAvbdMultiSolver {
     device: std::sync::Arc<wgpu::Device>,
     queue: std::sync::Arc<wgpu::Queue>,
@@ -1310,6 +1333,8 @@ pub struct WgpuAvbdMultiSolver {
     scene_buf: wgpu::Buffer,
     /// Bytes reserved in `scene_buf`.
     scene_cap: u64,
+    /// Process-local identity embedded in scene tokens.
+    scene_owner: u64,
     /// Coherent systems/scene metadata for the buffers currently staged.
     staged_state: std::sync::Mutex<StagedState>,
     count_buf: wgpu::Buffer,
@@ -1392,15 +1417,10 @@ fn validate_staged_systems(
         }
     }
     for (body, system) in systems.iter().enumerate() {
-        let exact = |word: f32| {
-            (word.is_finite()
-                && word >= 0.0
-                && word <= crate::gpu::F32_EXACT_MAX as f32
-                && word.fract() == 0.0)
-                .then_some(word as u32)
-        };
-        let (Some(start), Some(count)) = (exact(system.pair_start), exact(system.pair_count))
-        else {
+        let (Some(start), Some(count)) = (
+            super::avbd_scene::exact_u32(system.pair_start),
+            super::avbd_scene::exact_u32(system.pair_count),
+        ) else {
             return Err(crate::gpu::GpuContactSceneError::PairRangeNotExact { body }.into());
         };
         let end = (start as usize)
@@ -1638,6 +1658,7 @@ impl WgpuAvbdMultiSolver {
             pose_buf,
             scene_buf,
             scene_cap,
+            scene_owner: NEXT_SCENE_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             staged_state: std::sync::Mutex::new(StagedState::default()),
             count_buf,
             dt_buf,
@@ -1892,7 +1913,7 @@ impl WgpuAvbdMultiSolver {
             .lock()
             .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
         staged.next_generation = staged.next_generation.wrapping_add(1);
-        let snapshot = StagedScene::new(scene, staged.next_generation)?;
+        let snapshot = StagedScene::new(scene, self.scene_owner, staged.next_generation)?;
         if !scene.words.is_empty() {
             self.queue
                 .write_buffer(&self.scene_buf, 0, bytemuck::cast_slice(&scene.words));
@@ -2206,7 +2227,7 @@ impl WgpuAvbdMultiSolver {
         active: &[bool],
         dt: f32,
     ) -> Result<usize, GpuDispatchError> {
-        self.sweep_body_deltas_impl(bodies, input, active, dt, None)
+        self.sweep_body_deltas_impl(bodies, input, active, dt)
     }
 
     /// Apply one sweep using a scene already staged by [`Self::upload_scene`].
@@ -2219,12 +2240,22 @@ impl WgpuAvbdMultiSolver {
     pub fn sweep_body_deltas_staged_scene(
         &self,
         bodies: &mut [RigidBody],
-        input: GpuAvbdSceneInput<'_>,
+        input: GpuAvbdStagedInput<'_>,
         scene_id: GpuAvbdSceneId,
         active: &[bool],
         dt: f32,
     ) -> Result<usize, GpuDispatchError> {
-        self.sweep_body_deltas_impl(bodies, input, active, dt, Some(scene_id))
+        if input.systems.is_empty() {
+            return Ok(0);
+        }
+        let (_deltas, oks) = self.sweep_round_trip_staged_scene(
+            input.systems,
+            input.rows,
+            input.poses,
+            scene_id,
+            dt,
+        )?;
+        self.apply_device_poses(bodies, input.systems.len(), &oks, active)
     }
 
     fn sweep_body_deltas_impl(
@@ -2233,7 +2264,6 @@ impl WgpuAvbdMultiSolver {
         input: GpuAvbdSceneInput<'_>,
         active: &[bool],
         dt: f32,
-        staged_scene: Option<GpuAvbdSceneId>,
     ) -> Result<usize, GpuDispatchError> {
         if input.systems.is_empty() {
             return Ok(0);
@@ -2241,23 +2271,24 @@ impl WgpuAvbdMultiSolver {
         // One submission for upload + dispatch + readback (see
         // `sweep_round_trip`): the colour loop pays this per colour, so a
         // second submission here doubles the fixed latency per sweep.
-        let (_deltas, oks) = if let Some(scene_id) = staged_scene {
-            self.sweep_round_trip_staged_scene(
-                input.systems,
-                input.rows,
-                input.poses,
-                scene_id,
-                dt,
-            )?
-        } else {
-            self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?
-        };
+        let (_deltas, oks) =
+            self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?;
+        self.apply_device_poses(bodies, input.systems.len(), &oks, active)
+    }
+
+    fn apply_device_poses(
+        &self,
+        bodies: &mut [RigidBody],
+        count: usize,
+        oks: &[f32],
+        active: &[bool],
+    ) -> Result<usize, GpuDispatchError> {
         // The kernel already integrated the pose; adopt it instead of
         // re-applying the delta on the host. That is what lets a device loop
         // run several sweeps without returning in between.
-        let device_poses = self.read_poses(input.systems.len())?;
+        let device_poses = self.read_poses(count)?;
         let mut updated = 0usize;
-        for (h, ok) in oks.iter().take(input.systems.len()).enumerate() {
+        for (h, ok) in oks.iter().take(count).enumerate() {
             if *ok <= 0.5 {
                 // Device breakdown: the CPU sweep leaves the pose untouched.
                 continue;

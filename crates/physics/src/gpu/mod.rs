@@ -70,10 +70,10 @@ mod si_batches;
 pub use avbd::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, GPU_AVBD_MULTI_SYSTEM_STRIDE,
     GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GpuAvbdDispatch, GpuAvbdMass, GpuAvbdMultiSystem,
-    GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem,
-    MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu,
-    avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
-    avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_angular_row_cpu,
+    GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId, GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdStub,
+    GpuAvbdSystem, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver,
+    avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
+    avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_angular_row_cpu,
     avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
@@ -81,11 +81,8 @@ pub use avbd_dual::{
     AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
     avbd_dual_update_scalar, avbd_dual_wgsl,
 };
-pub use avbd_scene::{
-    F32_EXACT_MAX, GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError, PAIR_A,
-    PAIR_B, PAIR_GAP, PAIR_MU, PAIR_N, PAIR_POINT_COUNT, PAIR_POINT_START, PAIR_WORDS, POINT_LAM,
-    POINT_PEN, POINT_RA, POINT_RB, POINT_ROLL_LAM, POINT_STUCK, POINT_WORDS,
-};
+pub use avbd_scene::{GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError};
+pub(crate) use avbd_scene::{PAIR_A, PAIR_B, PAIR_WORDS};
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
     write_back_acc,

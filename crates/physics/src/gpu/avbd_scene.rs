@@ -26,38 +26,44 @@
 //! so a body touches only its own pairs instead of scanning the scene.
 
 /// Largest integer exactly representable in an `f32` index lane.
-pub const F32_EXACT_MAX: usize = 1 << 24;
+pub(crate) const F32_EXACT_MAX: usize = 1 << 24;
+
+/// Decode one exact non-negative integer from an `f32` ABI lane.
+pub(crate) fn exact_u32(word: f32) -> Option<u32> {
+    (word.is_finite() && word >= 0.0 && word <= F32_EXACT_MAX as f32 && word.fract() == 0.0)
+        .then_some(word as u32)
+}
 
 /// Words per packed contact pair.
-pub const PAIR_WORDS: usize = ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
+pub(crate) const PAIR_WORDS: usize = ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
 /// Offset of body A's index.
-pub const PAIR_A: usize = ornis_gpu_avbd::SCENE_PAIR_A as usize;
+pub(crate) const PAIR_A: usize = ornis_gpu_avbd::SCENE_PAIR_A as usize;
 /// Offset of body B's index.
-pub const PAIR_B: usize = ornis_gpu_avbd::SCENE_PAIR_B as usize;
+pub(crate) const PAIR_B: usize = ornis_gpu_avbd::SCENE_PAIR_B as usize;
 /// Offset of the contact normal.
-pub const PAIR_N: usize = ornis_gpu_avbd::SCENE_PAIR_N as usize;
+pub(crate) const PAIR_N: usize = ornis_gpu_avbd::SCENE_PAIR_N as usize;
 /// Offset of the tangent-frame friction coefficients `[mu1, mu2]`.
-pub const PAIR_MU: usize = ornis_gpu_avbd::SCENE_PAIR_MU as usize;
+pub(crate) const PAIR_MU: usize = ornis_gpu_avbd::SCENE_PAIR_MU as usize;
 /// Offset of the signed witness gap.
-pub const PAIR_GAP: usize = ornis_gpu_avbd::SCENE_PAIR_GAP as usize;
+pub(crate) const PAIR_GAP: usize = ornis_gpu_avbd::SCENE_PAIR_GAP as usize;
 /// Offset of the first point of this pair inside `points`.
-pub const PAIR_POINT_START: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize;
+pub(crate) const PAIR_POINT_START: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize;
 /// Offset of this pair's point count.
-pub const PAIR_POINT_COUNT: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize;
+pub(crate) const PAIR_POINT_COUNT: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize;
 /// Words per packed contact point.
-pub const POINT_WORDS: usize = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
+pub(crate) const POINT_WORDS: usize = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
 /// Offset of the A-side material anchor.
-pub const POINT_RA: usize = ornis_gpu_avbd::SCENE_POINT_RA as usize;
+pub(crate) const POINT_RA: usize = ornis_gpu_avbd::SCENE_POINT_RA as usize;
 /// Offset of the B-side material anchor.
-pub const POINT_RB: usize = ornis_gpu_avbd::SCENE_POINT_RB as usize;
+pub(crate) const POINT_RB: usize = ornis_gpu_avbd::SCENE_POINT_RB as usize;
 /// Offset of the normal dual `lambda`.
-pub const POINT_LAM: usize = ornis_gpu_avbd::SCENE_POINT_LAM as usize;
+pub(crate) const POINT_LAM: usize = ornis_gpu_avbd::SCENE_POINT_LAM as usize;
 /// Offset of the per-axis penalty.
-pub const POINT_PEN: usize = ornis_gpu_avbd::SCENE_POINT_PEN as usize;
+pub(crate) const POINT_PEN: usize = ornis_gpu_avbd::SCENE_POINT_PEN as usize;
 /// Reserved offset of the static-grip flag for device-side dual updates.
-pub const POINT_STUCK: usize = ornis_gpu_avbd::SCENE_POINT_STUCK as usize;
+pub(crate) const POINT_STUCK: usize = ornis_gpu_avbd::SCENE_POINT_STUCK as usize;
 /// Reserved offset of rolling/torsion dual memory for device-side dual updates.
-pub const POINT_ROLL_LAM: usize = ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize;
+pub(crate) const POINT_ROLL_LAM: usize = ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize;
 
 /// Why a contact scene cannot cross the packed `f32`/`u32` device ABI.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

@@ -428,8 +428,29 @@ pub enum GpuFallbackReason {
     SceneLayout,
     /// Systems, rows, or packed scene exceed their allocated capacity.
     Capacity,
+    /// Host staging violated a scene/state invariant.
+    Invariant,
+    /// The device does not expose a required limit.
+    DeviceLimit,
     /// Device dispatch or readback failed.
     Dispatch,
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_dispatch_fallback_reason(error: &crate::gpu::GpuDispatchError) -> GpuFallbackReason {
+    use crate::gpu::GpuDispatchError as Error;
+    match error {
+        Error::SceneTooLarge { .. } | Error::CapacityExceeded { .. } => GpuFallbackReason::Capacity,
+        Error::SceneLayout(_)
+        | Error::SceneRequired
+        | Error::StateKindMismatch
+        | Error::SceneSnapshotMismatch
+        | Error::SceneStatePoisoned => GpuFallbackReason::Invariant,
+        Error::StorageBufferLimit { .. } => GpuFallbackReason::DeviceLimit,
+        Error::MapFailed(_) | Error::RangeUnavailable(_) | Error::CallbackLost => {
+            GpuFallbackReason::Dispatch
+        }
+    }
 }
 
 /// AVBD rigid-body engine; see the module docs for formulation and scope.
@@ -494,6 +515,9 @@ pub struct AvbdEngine {
     /// Last reason the device sweep declined work, for diagnostics only.
     #[cfg(feature = "gpu")]
     gpu_last_fallback_reason: Option<GpuFallbackReason>,
+    /// Original staging/device error associated with the last fallback.
+    #[cfg(feature = "gpu")]
+    gpu_last_fallback_error: Option<String>,
     /// Set by `step_inner` when any iteration of the current step ran on the
     /// CPU because the device path was unavailable; consumed (and reset) by
     /// `step_cpu` so the fallback counter is per completed step.
@@ -901,11 +925,12 @@ impl AvbdEngine {
     /// so a scene with many colours pays more round trips — which is exactly
     /// what the device-resident loop would remove.
     ///
-    /// If a later colour fails after earlier colours succeeded, their pose
-    /// updates remain in `bodies`; the CPU fallback continues from those current
-    /// poses rather than restarting at the step-start pose. This mixed fallback
-    /// is intentional and is counted once in `gpu_fallback_steps`.
+    /// If any colour fails after earlier colours succeeded, the sweep restores
+    /// the iteration-start poses and velocities before returning `false`. The
+    /// subsequent CPU sweep is therefore reproducible and independent of which
+    /// colour failed; the fallback is counted once in `gpu_fallback_steps`.
     #[cfg(feature = "gpu")]
+    #[allow(deprecated)] // engine intentionally uses its joint-only compatibility staging
     fn gpu_colored_sweep(&mut self) -> bool {
         let Some(solver) = self.gpu_multi_solver.clone() else {
             return false;
@@ -926,55 +951,92 @@ impl AvbdEngine {
         // and upload them once per iteration; only systems and poses refresh.
         let (scene, ranges) = match self.gpu_contact_scene() {
             Ok(staged) => staged,
-            Err(_) => {
-                self.gpu_last_fallback_reason = Some(GpuFallbackReason::SceneLayout);
+            Err(error) => {
+                self.gpu_record_fallback(GpuFallbackReason::SceneLayout, error.to_string());
                 return false;
             }
         };
         let scene_id = match solver.upload_scene(&scene) {
             Ok(scene_id) => scene_id,
-            Err(_) => {
-                self.gpu_last_fallback_reason = Some(GpuFallbackReason::Capacity);
+            Err(error) => {
+                let reason = gpu_dispatch_fallback_reason(&error);
+                self.gpu_record_fallback(reason, error.to_string());
                 return false;
             }
         };
+        // A failure after one or more successful colours must not leak their
+        // device poses into the authoritative CPU sweep. Keep velocities too:
+        // they are part of the next separated-damper snapshot even though the
+        // current primal kernel does not write them directly.
+        let rollback: Vec<_> = self
+            .bodies
+            .iter()
+            .map(|body| {
+                (
+                    body.position,
+                    body.orientation,
+                    body.velocity,
+                    body.angular_velocity,
+                )
+            })
+            .collect();
         let color_of = coloring.colors().to_vec();
-        for color in 0..colors {
-            let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
-            if !in_color.iter().any(|c| *c) {
-                continue;
-            }
-            let (systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
-            if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
-                self.gpu_last_fallback_reason = Some(GpuFallbackReason::Capacity);
-                return false;
-            }
-            // Stage each body's live pose; the kernel integrates the solved
-            // delta into it and the sweep adopts the result.
-            let poses: Vec<crate::gpu::GpuAvbdPose> = self
-                .bodies
-                .iter()
-                .map(|b| {
-                    crate::gpu::GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array())
-                })
-                .collect();
-            // Stamp the CSR pair range onto the systems so the kernel reads
-            // only this body's own constraints.
-            let mut systems = systems;
-            attach_pair_ranges(&mut systems, &ranges, Some(&in_color));
-            match solver.sweep_body_deltas_staged_scene(
-                &mut self.bodies,
-                crate::gpu::GpuAvbdSceneInput::new(&systems, &rows, &poses, &scene),
-                scene_id,
-                &active,
-                DT_STEP,
-            ) {
-                Ok(_) => {}
-                Err(_) => {
-                    self.gpu_last_fallback_reason = Some(GpuFallbackReason::Dispatch);
-                    return false;
+        let result = (|| -> Result<(), (GpuFallbackReason, String)> {
+            for color in 0..colors {
+                let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
+                if !in_color.iter().any(|c| *c) {
+                    continue;
+                }
+                let (systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
+                if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
+                    return Err((
+                        GpuFallbackReason::Capacity,
+                        format!(
+                            "colour {color}: {} systems and {} rows exceed allocated capacity",
+                            systems.len(),
+                            rows.len()
+                        ),
+                    ));
+                }
+                // Stage each body's live pose; the kernel integrates the solved
+                // delta into it and the sweep adopts the result.
+                let poses: Vec<crate::gpu::GpuAvbdPose> = self
+                    .bodies
+                    .iter()
+                    .map(|b| {
+                        crate::gpu::GpuAvbdPose::new(
+                            b.position.to_array(),
+                            b.orientation.to_array(),
+                        )
+                    })
+                    .collect();
+                // Stamp the CSR pair range onto the systems so the kernel reads
+                // only this body's own constraints.
+                let mut systems = systems;
+                attach_pair_ranges(&mut systems, &ranges, Some(&in_color));
+                if let Err(error) = solver.sweep_body_deltas_staged_scene(
+                    &mut self.bodies,
+                    crate::gpu::GpuAvbdStagedInput::new(&systems, &rows, &poses),
+                    scene_id,
+                    &active,
+                    DT_STEP,
+                ) {
+                    return Err((gpu_dispatch_fallback_reason(&error), error.to_string()));
                 }
             }
+            Ok(())
+        })();
+        if let Err((reason, error)) = result {
+            for (body, &(position, orientation, velocity, angular_velocity)) in
+                self.bodies.iter_mut().zip(&rollback)
+            {
+                body.position = position;
+                body.orientation = orientation;
+                body.velocity = velocity;
+                body.angular_velocity = angular_velocity;
+            }
+            self.gpu_record_fallback(reason, error);
+            return false;
         }
         true
     }
@@ -1020,6 +1082,7 @@ impl AvbdEngine {
         {
             self.gpu_support_cache = None;
             self.gpu_last_fallback_reason = None;
+            self.gpu_last_fallback_error = None;
         }
         self.wake_joint_motion();
         self.update_gear_mem();
@@ -1379,6 +1442,8 @@ impl AvbdEngine {
             #[cfg(feature = "gpu")]
             gpu_last_fallback_reason: None,
             #[cfg(feature = "gpu")]
+            gpu_last_fallback_error: None,
+            #[cfg(feature = "gpu")]
             gpu_step_fell_back: false,
             #[cfg(feature = "gpu")]
             gpu_fallback_steps: 0,
@@ -1465,9 +1530,23 @@ impl AvbdEngine {
         let supported = self.gpu_scene_supported();
         self.gpu_support_cache = Some(supported);
         if !supported {
-            self.gpu_last_fallback_reason = Some(GpuFallbackReason::UnsupportedScene);
+            self.gpu_record_fallback(
+                GpuFallbackReason::UnsupportedScene,
+                "joint or contact mode is not represented by the device scene",
+            );
         }
         supported
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_record_fallback(&mut self, reason: GpuFallbackReason, error: impl Into<String>) {
+        self.gpu_last_fallback_reason = Some(reason);
+        self.gpu_last_fallback_error = Some(error.into());
+        if reason == GpuFallbackReason::Invariant
+            && let Some(error) = self.gpu_last_fallback_error.as_deref()
+        {
+            debug_assert!(false, "GPU staging invariant failed: {error}");
+        }
     }
 
     /// Last reason the device sweep declined work, if any. Reset each substep.
@@ -1476,6 +1555,14 @@ impl AvbdEngine {
     #[cfg(feature = "gpu")]
     pub fn gpu_last_fallback_reason(&self) -> Option<GpuFallbackReason> {
         self.gpu_last_fallback_reason
+    }
+
+    /// Original error for the last device fallback, preserved for diagnostics.
+    // qual:api — public original-error diagnostic for low-level device callers.
+    // qual:allow(dry, boilerplate) reason: "intentional zero-cost diagnostic getter for the documented fallback error API"
+    #[cfg(feature = "gpu")]
+    pub fn gpu_last_fallback_error(&self) -> Option<&str> {
+        self.gpu_last_fallback_error.as_deref()
     }
 
     /// Per-body flag: whether the device sweep may solve and write back this
@@ -1628,115 +1715,6 @@ impl AvbdEngine {
         Ok((scene, ranges))
     }
 
-    /// Contact scalar rows per body for host-stamped GPU multi-row staging.
-    ///
-    /// Mirrors `solve_body` including rolling/torsion rows. New device-scene
-    /// callers must leave these rows empty to avoid stamping contacts twice.
-    #[cfg(feature = "gpu")]
-    // qual:api — public host-row staging retained for low-level solver callers.
-    pub fn gpu_avbd_contact_rows_by_body(&self) -> Vec<Vec<crate::gpu::GpuAvbdRow>> {
-        let mut per_body = vec![Vec::new(); self.bodies.len()];
-        for (pi, pair) in self.pairs.iter().enumerate() {
-            let (n, mu) = (pair.n, pair.mu);
-            let (t1, _, _) = rows::friction_frame(&self.bodies[pair.a], &self.bodies[pair.b], n);
-            let t2 = t1.cross(n);
-            for (qi, pt) in pair.points.iter().enumerate() {
-                let touching = pair.gap <= 0.0;
-                let c0 = if touching { self.gap_c0(pi, qi) } else { 0.0 };
-                let (cn, r_up, r_lo) = self.row_c(pair, pt, n, c0);
-                if !touching {
-                    // Separated damper, same gate as CPU `solve_body`.
-                    let a_vel = self.bodies[pair.a].velocity;
-                    let b_vel = self.bodies[pair.b].velocity;
-                    let approach = (b_vel - a_vel).dot(n).max(0.0);
-                    if pair.gap - approach * DT_STEP > 0.0 {
-                        continue;
-                    }
-                    if cn.abs() >= C_EPS {
-                        let npts = pair.points.len().max(1) as f32;
-                        let ka = rows::eff_inv_mass(&self.bodies[pair.a]);
-                        let kb = rows::eff_inv_mass(&self.bodies[pair.b]);
-                        let m_red = if ka + kb > crate::constants::NEAR_ZERO {
-                            1.0 / (ka + kb)
-                        } else {
-                            0.0
-                        };
-                        if m_red > 0.0 {
-                            let pen_d = (2.0 * m_red / (DT_STEP * DT_STEP) / npts).min(PENALTY_MAX);
-                            let f_d = (pen_d * cn).min(0.0);
-                            for side in [pair.a, pair.b] {
-                                let sign = if side == pair.a { 1.0 } else { -1.0 };
-                                let r_side = if side == pair.a { r_up } else { r_lo };
-                                if let Some(rows_for_side) = per_body.get_mut(side) {
-                                    rows_for_side.push(crate::gpu::GpuAvbdRow::new(
-                                        n, pen_d, r_side, f_d, sign,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let (ra_f, rb_f) =
-                    Self::friction_levers(&self.bodies[pair.a], &self.bodies[pair.b], n, pt);
-                let (ct1, _, _) = self.row_c_levers(pair, t1, 0.0, ra_f, rb_f);
-                let (ct2, _, _) = self.row_c_levers(pair, t2, 0.0, ra_f, rb_f);
-                let f = Self::contact_force(cn, pt.pen, pt.lam, [ct1, ct2], mu);
-                let mu_roll = self.bodies[pair.a]
-                    .rolling_friction
-                    .max(self.bodies[pair.b].rolling_friction);
-                let mu_spin = self.bodies[pair.a]
-                    .torsion_friction
-                    .max(self.bodies[pair.b].torsion_friction);
-                let drot_a = rows::quat_diff_vec(
-                    self.bodies[pair.a].orientation,
-                    self.rot0
-                        .get(pair.a)
-                        .copied()
-                        .unwrap_or(self.bodies[pair.a].orientation),
-                );
-                let drot_b = rows::quat_diff_vec(
-                    self.bodies[pair.b].orientation,
-                    self.rot0
-                        .get(pair.b)
-                        .copied()
-                        .unwrap_or(self.bodies[pair.b].orientation),
-                );
-                let wrel = drot_a - drot_b;
-                for side in [pair.a, pair.b] {
-                    let is_a = side == pair.a;
-                    let sign = if is_a { 1.0 } else { -1.0 };
-                    let r_side = if is_a { r_up } else { r_lo };
-                    let r_side_f = if is_a { ra_f } else { rb_f };
-                    if let Some(rows_for_side) = per_body.get_mut(side) {
-                        for (axis, cv, fv, r, pen) in [
-                            (n, cn, f[0], r_side, pt.pen[0]),
-                            (t1, ct1, f[1], r_side_f, pt.pen[1]),
-                            (t2, ct2, f[2], r_side_f, pt.pen[2]),
-                        ] {
-                            if rows::row_live(cv, fv) {
-                                rows_for_side
-                                    .push(crate::gpu::GpuAvbdRow::new(axis, pen, r, fv, sign));
-                            }
-                        }
-                        for (ax, li, mur) in [(t1, 0, mu_roll), (t2, 1, mu_roll), (n, 2, mu_spin)] {
-                            if mur <= 0.0 {
-                                continue;
-                            }
-                            let c = wrel.dot(ax);
-                            let cap = mur * f[0].abs();
-                            let roll_lam = pt.roll_lam.get(li).copied().unwrap_or(0.0);
-                            let fr = (ROLL_PEN * c + roll_lam).clamp(-cap, cap);
-                            let g = if is_a { ax } else { -ax };
-                            rows_for_side.push(crate::gpu::GpuAvbdRow::angular(g, ROLL_PEN, fr));
-                        }
-                    }
-                }
-            }
-        }
-        per_body
-    }
-
     /// Basic joint scalar rows per body for GPU multi-row staging.
     ///
     /// Currently emits `Ball` and `Fixed` linear + angular equality rows with
@@ -1875,6 +1853,8 @@ impl AvbdEngine {
     /// exact only up to 2^24; past that the index would be silently rounded,
     /// so the bound is asserted here rather than trusted.
     #[cfg(feature = "gpu")]
+    #[deprecated(note = "joint rows only; use gpu_avbd_multi_scene_systems for contact scenes")]
+    #[must_use]
     pub fn gpu_avbd_multi_systems(
         &self,
         dt: f32,
@@ -1915,6 +1895,7 @@ impl AvbdEngine {
     /// # Errors
     /// Returns an error when contact indices cannot cross the packed device ABI.
     #[cfg(feature = "gpu")]
+    #[allow(deprecated)] // coherent scene API deliberately reuses the joint-only staging half
     pub fn gpu_avbd_multi_scene_systems(
         &self,
         dt: f32,
@@ -1958,6 +1939,8 @@ impl AvbdEngine {
     /// the colour retain real mass, shape and pose for their neighbours, but
     /// their independent solve gate is disabled.
     #[cfg(feature = "gpu")]
+    #[deprecated(note = "joint rows only; pair ranges require the device-scene API")]
+    #[must_use]
     pub fn gpu_avbd_colored_systems(
         &self,
         dt: f32,
@@ -2603,6 +2586,120 @@ mod contact_scene_tests {
             .unwrap();
         assert_eq!(engine.joints.len(), 2);
         assert_eq!(engine.gpu_coloring_cached().colors(), &[0, 1, 1]);
+    }
+
+    #[test]
+    #[allow(deprecated)] // the fixture measures the compatibility staging's capacity contract
+    fn second_colour_capacity_failure_restores_the_cpu_step() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut engine = AvbdEngine::new(glam::Vec3::ZERO);
+        for index in 0..3 {
+            let mut body = crate::body::RigidBody::new_box(
+                glam::Vec3::new(index as f32 * 2.0, 0.0, 0.0),
+                glam::Vec3::splat(0.2),
+                1.0,
+            );
+            body.velocity = glam::Vec3::new(0.05 * (index + 1) as f32, 0.0, 0.0);
+            body.angular_velocity = glam::Vec3::new(0.0, 0.03 * (index + 1) as f32, 0.0);
+            engine.add_body(body);
+        }
+        for (a, b, count) in [(0usize, 1usize, 1usize), (0, 2, 1), (1, 2, 20)] {
+            for _ in 0..count {
+                engine
+                    .add_joint(
+                        crate::body::BodyHandle::from_raw(a as u32),
+                        crate::body::BodyHandle::from_raw(b as u32),
+                        crate::joint::JointKind::Fixed {
+                            local_anchor_a: glam::Vec3::ZERO,
+                            local_anchor_b: glam::Vec3::ZERO,
+                        },
+                    )
+                    .expect("fixed joint");
+            }
+        }
+        // Force one live linear row per joint without changing the topology or
+        // injecting a device-only failure. Colour 0 fits max_rows=64; colour 1
+        // exceeds it after colour 0 has already completed a real dispatch.
+        for joint in &mut engine.joints {
+            joint.lam_l = [-1.0, -1.0, -1.0];
+        }
+        assert_eq!(engine.gpu_avbd_coloring().colors(), &[0, 1, 2]);
+        let row_counts: Vec<_> = (0..3)
+            .map(|color| {
+                let mask: Vec<_> = (0..3).map(|body| body == color).collect();
+                engine
+                    .gpu_avbd_colored_systems(super::DT_STEP, &mask)
+                    .1
+                    .len()
+            })
+            .collect();
+        assert!(row_counts[0] <= 64, "fixture rows: {row_counts:?}");
+        assert!(row_counts[1] > 64, "fixture rows: {row_counts:?}");
+
+        let mut cpu = engine.clone();
+        let mut gpu = engine;
+        gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 64)
+                .expect("multi solver"),
+        )));
+        cpu.step(super::DT_STEP);
+        gpu.step(super::DT_STEP);
+
+        assert_eq!(gpu.gpu_fallback_steps(), 1);
+        assert_eq!(
+            gpu.gpu_last_fallback_reason(),
+            Some(super::GpuFallbackReason::Capacity)
+        );
+        assert!(
+            gpu.gpu_last_fallback_error()
+                .is_some_and(|error| error.contains("colour 1")),
+            "fallback must happen after colour 0, got {:?}",
+            gpu.gpu_last_fallback_error()
+        );
+        for handle in 0..cpu.body_count() {
+            let handle = crate::body::BodyHandle::from_raw(handle as u32);
+            let expected = cpu.get_body(handle).expect("CPU body");
+            let actual = gpu.get_body(handle).expect("GPU body");
+            assert_eq!(actual.position.to_array(), expected.position.to_array());
+            assert_eq!(
+                actual.orientation.to_array(),
+                expected.orientation.to_array()
+            );
+            assert_eq!(actual.velocity.to_array(), expected.velocity.to_array());
+            assert_eq!(
+                actual.angular_velocity.to_array(),
+                expected.angular_velocity.to_array()
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_reason_maps_invariants_and_device_limits() {
+        assert_eq!(
+            super::gpu_dispatch_fallback_reason(&crate::gpu::GpuDispatchError::StateKindMismatch),
+            super::GpuFallbackReason::Invariant
+        );
+        assert_eq!(
+            super::gpu_dispatch_fallback_reason(
+                &crate::gpu::GpuDispatchError::SceneSnapshotMismatch
+            ),
+            super::GpuFallbackReason::Invariant
+        );
+        assert_eq!(
+            super::gpu_dispatch_fallback_reason(
+                &crate::gpu::GpuDispatchError::StorageBufferLimit {
+                    required: crate::gpu::MULTI_REQUIRED_STORAGE_BUFFERS,
+                    actual: crate::gpu::MULTI_REQUIRED_STORAGE_BUFFERS - 1,
+                }
+            ),
+            super::GpuFallbackReason::DeviceLimit
+        );
+        assert_eq!(
+            super::gpu_dispatch_fallback_reason(&crate::gpu::GpuDispatchError::CallbackLost),
+            super::GpuFallbackReason::Dispatch
+        );
     }
 
     /// CSR staging gives every body a contiguous range of the pairs naming it,

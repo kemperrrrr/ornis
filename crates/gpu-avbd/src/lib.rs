@@ -1018,6 +1018,8 @@ pub fn cs_main_multi(
     let q0 = load_quat(&systems, base + SYS_ROT0_WORD);
     // Pairs start at word 0; only the point region needs a variable offset.
     let scene_points_off = count.field_u32::<2>();
+    let my_vel = load_vec3(&systems, base + STATE_WORD);
+    let inv_mass = systems.load(base + INV_MASS_WORD);
     let mut pair_index = 0u32;
     while pair_index < pair_count {
         let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
@@ -1062,7 +1064,6 @@ pub fn cs_main_multi(
             let other_is_sphere = systems.load(other_base + SYS_SHAPE_WORD) > FLAG_BIAS;
             let other_radius = systems.load(other_base + SYS_SHAPE_WORD + 1);
             let other_vel = load_vec3(&systems, other_base + STATE_WORD);
-            let my_vel = load_vec3(&systems, base + STATE_WORD);
             let (vel_a, vel_b) = if is_a {
                 (my_vel, other_vel)
             } else {
@@ -1075,8 +1076,7 @@ pub fn cs_main_multi(
                 vel_b,
                 dt,
                 point_count,
-                inv_mass_sum: systems.load(base + INV_MASS_WORD)
-                    + systems.load(other_base + INV_MASS_WORD),
+                inv_mass_sum: inv_mass + systems.load(other_base + INV_MASS_WORD),
             };
             let basis = tangent_basis(n);
             let mut point_index = 0u32;
