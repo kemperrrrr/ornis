@@ -151,16 +151,15 @@ fn sphere_kept(
 }
 
 /// Reserves the group's dense slots: invocation `0` adds the group's kept
-/// count to the indirect-args counter (one global atomic per workgroup)
-/// and publishes the first reserved slot to the group.
+/// count to the indirect-args counter (one global atomic per workgroup,
+/// adding `0` when the group keeps nothing) and publishes the first
+/// reserved slot to the group. One plain `if`: a nested branch would leave
+/// the next barrier behind a merge the translator cannot prove uniform.
 #[inline(always)]
 fn reserve_group_slots(lane: u32, args: Storage<AtomicU32, 0, 3, ReadWrite>) {
     if lane == 0 {
         let kept = WorkgroupAtomicU32::load(GROUP_KEPT);
-        let mut first = 0;
-        if kept > 0 {
-            first = args.atomic_add(ARGS_COUNT, kept);
-        }
+        let first = args.atomic_add(ARGS_COUNT, kept);
         WorkgroupU32::store(GROUP_FIRST, first);
     }
 }
