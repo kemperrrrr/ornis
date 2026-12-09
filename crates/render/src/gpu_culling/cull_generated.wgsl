@@ -10,85 +10,115 @@ struct UniformStruct0_ {
     f8_: vec4<f32>,
 }
 
-var<workgroup> workgroup_atomics: array<atomic<u32>, 256>;
-@group(0) @binding(0)
-var<uniform> uniform_struct_0_0_: UniformStruct0_;
 @group(0) @binding(1)
 var<storage> storage_0_1_: array<f32>;
-var<workgroup> workgroup_scratch: array<u32, 256>;
-@group(0) @binding(3)
-var<storage, read_write> atomic_storage_0_3_: array<atomic<u32>>;
 @group(0) @binding(2)
 var<storage, read_write> storage_0_2_: array<u32>;
+@group(0) @binding(0)
+var<uniform> uniform_struct_0_0_: UniformStruct0_;
+@group(0) @binding(3)
+var<storage, read_write> atomic_storage_0_3_: array<atomic<u32>>;
 
 @compute @workgroup_size(64, 1, 1)
-fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>, @builtin(local_invocation_index) local_invocation_index: u32) {
-    var kept_u002e_sroa_u002e_0_u002e_0_: u32;
-    var rank_u002e_sroa_u002e_0_u002e_0_: u32;
-
-    let _e4 = (local_invocation_index == 0u);
-    if _e4 {
-        atomicStore((&workgroup_atomics[0u]), 0u);
-    }
-    workgroupBarrier();
-    let _e11 = uniform_struct_0_0_.f6_;
-    let _e18 = ((global_invocation_id.x < _e11) & (global_invocation_id.x < (arrayLength((&storage_0_1_)) >> 2u)));
-    let _e21 = select(0u, 1u, _e18);
-    let _e25 = select(0u, (global_invocation_id.x << 2u), _e18);
-    let _e28 = storage_0_1_[_e25];
-    let _e33 = storage_0_1_[(_e25 | 1u)];
-    let _e38 = storage_0_1_[(_e25 | 2u)];
-    let _e43 = storage_0_1_[(_e25 | 3u)];
-    let _e46 = uniform_struct_0_0_.f0_;
-    let _e52 = uniform_struct_0_0_.f1_;
-    let _e58 = uniform_struct_0_0_.f2_;
-    let _e64 = uniform_struct_0_0_.f3_;
-    let _e70 = uniform_struct_0_0_.f4_;
-    let _e76 = uniform_struct_0_0_.f5_;
-    let _e83 = uniform_struct_0_0_.f7_.x;
-    let _e87 = uniform_struct_0_0_.f7_.y;
-    let _e91 = uniform_struct_0_0_.f7_.z;
-    let _e95 = uniform_struct_0_0_.f8_.x;
-    let _e99 = uniform_struct_0_0_.f8_.y;
-    if !((_e43 >= 0f)) {
-        kept_u002e_sroa_u002e_0_u002e_0_ = _e21;
-    } else {
-        let _e104 = (_e43 * _e99);
-        let _e105 = (_e43 + _e95);
-        let _e106 = (_e28 - _e83);
-        let _e108 = (_e33 - _e87);
-        let _e111 = (_e38 - _e91);
-        let _e113 = (((_e106 * _e106) + (_e108 * _e108)) + (_e111 * _e111));
-        let _e114 = -(_e43);
-        kept_u002e_sroa_u002e_0_u002e_0_ = select(_e21, 0u, ((((((dot(vec4<f32>(_e28, _e33, _e38, 1f), _e46) < _e114) | (dot(vec4<f32>(_e28, _e33, _e38, 1f), _e52) < _e114)) | (dot(vec4<f32>(_e28, _e33, _e38, 1f), _e58) < _e114)) | (((dot(vec4<f32>(_e28, _e33, _e38, 1f), _e64) < _e114) | (dot(vec4<f32>(_e28, _e33, _e38, 1f), _e70) < _e114)) | (dot(vec4<f32>(_e28, _e33, _e38, 1f), _e76) < _e114))) | ((_e95 > 0f) & (_e113 > (_e105 * _e105)))) | ((_e99 > 0f) & (_e113 > (_e104 * _e104)))));
-    }
-    let _e142 = kept_u002e_sroa_u002e_0_u002e_0_;
-    if (_e142 == 0u) {
-        rank_u002e_sroa_u002e_0_u002e_0_ = 4294967295u;
-    } else {
-        let _e151 = atomicAdd((&workgroup_atomics[0u]), 1u);
-        rank_u002e_sroa_u002e_0_u002e_0_ = _e151;
-    }
-    let _e154 = rank_u002e_sroa_u002e_0_u002e_0_;
-    let _e156 = (local_invocation_index + 1u);
-    workgroup_scratch[_e156] = _e154;
-    workgroupBarrier();
-    if _e4 {
-        let _e162 = atomicLoad((&workgroup_atomics[0u]));
-        let _e166 = atomicAdd((&atomic_storage_0_3_[1u]), _e162);
-        workgroup_scratch[0u] = _e166;
-    }
-    workgroupBarrier();
-    let _e172 = workgroup_scratch[_e156];
-    if (_e172 == 4294967295u) {
+fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
+    let _e7 = arrayLength((&storage_0_2_));
+    let _e10 = uniform_struct_0_0_.f6_;
+    if ((global_invocation_id.x >= (arrayLength((&storage_0_1_)) >> 2u)) | (global_invocation_id.x >= _e10)) {
         return;
     }
-    let _e178 = workgroup_scratch[0u];
-    let _e179 = (_e178 + _e172);
-    if (_e179 < arrayLength((&storage_0_2_))) {
+    let _e15 = (global_invocation_id.x << 2u);
+    let _e18 = storage_0_1_[_e15];
+    let _e23 = storage_0_1_[(_e15 | 1u)];
+    let _e28 = storage_0_1_[(_e15 | 2u)];
+    let _e33 = storage_0_1_[(_e15 | 3u)];
+    if !((_e33 >= 0f)) {
+        let _e41 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+        if (_e41 < _e7) {
+        } else {
+            return;
+        }
+        storage_0_2_[_e41] = global_invocation_id.x;
     } else {
-        return;
+        let _e47 = uniform_struct_0_0_.f0_;
+        let _e51 = -(_e33);
+        if (dot(vec4<f32>(_e18, _e23, _e28, 1f), _e47) < _e51) {
+            return;
+        }
+        let _e55 = uniform_struct_0_0_.f1_;
+        if (dot(vec4<f32>(_e18, _e23, _e28, 1f), _e55) < _e51) {
+            return;
+        }
+        let _e62 = uniform_struct_0_0_.f2_;
+        if (dot(vec4<f32>(_e18, _e23, _e28, 1f), _e62) < _e51) {
+            return;
+        }
+        let _e69 = uniform_struct_0_0_.f3_;
+        if (dot(vec4<f32>(_e18, _e23, _e28, 1f), _e69) < _e51) {
+            return;
+        }
+        let _e76 = uniform_struct_0_0_.f4_;
+        if (dot(vec4<f32>(_e18, _e23, _e28, 1f), _e76) < _e51) {
+            return;
+        }
+        let _e83 = uniform_struct_0_0_.f5_;
+        if (dot(vec4<f32>(_e18, _e23, _e28, 1f), _e83) < _e51) {
+            return;
+        }
+        let _e91 = uniform_struct_0_0_.f7_.x;
+        let _e92 = (_e18 - _e91);
+        let _e96 = uniform_struct_0_0_.f7_.y;
+        let _e97 = (_e23 - _e96);
+        let _e101 = uniform_struct_0_0_.f7_.z;
+        let _e102 = (_e28 - _e101);
+        let _e107 = (((_e92 * _e92) + (_e97 * _e97)) + (_e102 * _e102));
+        let _e111 = uniform_struct_0_0_.f8_.x;
+        if (_e111 > 0f) {
+            let _e114 = (_e33 + _e111);
+            if (_e107 > (_e114 * _e114)) {
+                return;
+            }
+            let _e120 = uniform_struct_0_0_.f8_.y;
+            if (_e120 > 0f) {
+                let _e123 = (_e33 * _e120);
+                if (_e107 > (_e123 * _e123)) {
+                    return;
+                }
+                let _e130 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e130 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e130] = global_invocation_id.x;
+            } else {
+                let _e138 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e138 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e138] = global_invocation_id.x;
+            }
+        } else {
+            let _e145 = uniform_struct_0_0_.f8_.y;
+            if (_e145 > 0f) {
+                let _e148 = (_e33 * _e145);
+                if (_e107 > (_e148 * _e148)) {
+                    return;
+                }
+                let _e155 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e155 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e155] = global_invocation_id.x;
+            } else {
+                let _e163 = atomicAdd((&atomic_storage_0_3_[1u]), 1u);
+                if (_e163 < _e7) {
+                } else {
+                    return;
+                }
+                storage_0_2_[_e163] = global_invocation_id.x;
+            }
+        }
     }
-    storage_0_2_[_e179] = global_invocation_id.x;
     return;
 }
