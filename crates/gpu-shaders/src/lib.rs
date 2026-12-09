@@ -80,88 +80,74 @@ impl GpuStruct for CullParams {
     ];
 }
 
-/// One plane test; `$plane` is a literal field index, so the uniform access is
-/// a constant and the tag check happens at compile time.
-macro_rules! plane_test {
-    ($params:expr, $plane:literal, $cx:expr, $cy:expr, $cz:expr, $radius:expr) => {{
-        if $radius >= 0.0 {
-            if $params.plane_distance::<$plane>($cx, $cy, $cz) < -$radius {
-                return 0;
-            }
+/// `0` when the sphere `(cx, cy, cz, radius)` lies fully outside one of the
+/// six planes, or (#233) when its surface lies beyond the draw distance
+/// (`d² > (max + r)²`) or it projects smaller than the minimum screen size
+/// (`d² > (scale · r)²`); `kept` otherwise. A zero detail limit switches its
+/// test off, and a negative or NaN radius skips every test (fails open). The
+/// host reference (`DetailView::keeps`, `Frustum::sphere_visible`) evaluates
+/// the same products in the same order.
+///
+/// Branch-free on purpose: every uniform read happens up front and the tests
+/// only pick between `kept` and `0`, so the optimizer lowers them to selects
+/// and the entry's barriers stay in uniform control flow (the translator
+/// rejects a barrier behind a divergent merge).
+#[inline(always)]
+fn sphere_tests(
+    kept: u32,
+    params: Uniform<CullParams, 0, 0>,
+    (cx, cy, cz): (f32, f32, f32),
+    radius: f32,
+) -> u32 {
+    let d0 = params.plane_distance::<0>(cx, cy, cz);
+    let d1 = params.plane_distance::<1>(cx, cy, cz);
+    let d2 = params.plane_distance::<2>(cx, cy, cz);
+    let d3 = params.plane_distance::<3>(cx, cy, cz);
+    let d4 = params.plane_distance::<4>(cx, cy, cz);
+    let d5 = params.plane_distance::<5>(cx, cy, cz);
+    let dx = cx - params.vec4_lane::<EYE_FIELD, 0>();
+    let dy = cy - params.vec4_lane::<EYE_FIELD, 1>();
+    let dz = cz - params.vec4_lane::<EYE_FIELD, 2>();
+    let squared = dx * dx + dy * dy + dz * dz;
+    let max_distance = params.vec4_lane::<DETAIL_FIELD, 0>();
+    let size_scale = params.vec4_lane::<DETAIL_FIELD, 1>();
+    let far = max_distance + radius;
+    let near = size_scale * radius;
+    let mut result = kept;
+    if radius >= 0.0 {
+        let reach = -radius;
+        let outside_lo = (d0 < reach) | (d1 < reach) | (d2 < reach);
+        let outside_hi = (d3 < reach) | (d4 < reach) | (d5 < reach);
+        let too_far = (max_distance > 0.0) & (squared > far * far);
+        let too_small = (size_scale > 0.0) & (squared > near * near);
+        if outside_lo | outside_hi | too_far | too_small {
+            result = 0;
         }
-    }};
-}
-
-/// Six unrolled plane tests; each culled plane returns `0` from
-/// [`sphere_kept`].
-macro_rules! plane_tests {
-    ($params:expr, $cx:expr, $cy:expr, $cz:expr, $radius:expr) => {{
-        plane_test!($params, 0, $cx, $cy, $cz, $radius);
-        plane_test!($params, 1, $cx, $cy, $cz, $radius);
-        plane_test!($params, 2, $cx, $cy, $cz, $radius);
-        plane_test!($params, 3, $cx, $cy, $cz, $radius);
-        plane_test!($params, 4, $cx, $cy, $cz, $radius);
-        plane_test!($params, 5, $cx, $cy, $cz, $radius);
-    }};
-}
-
-/// Distance and screen-size test (#233) of a sphere that passed the planes:
-/// returns `0` from [`sphere_kept`] when its surface lies beyond the draw
-/// distance
-/// (`d² > (max + r)²`) or when it projects smaller than the minimum screen
-/// size (`d² > (scale · r)²`). A zero limit switches its test off, and a
-/// negative or NaN radius skips both, like the plane tests. The host
-/// reference (`DetailView::keeps`) evaluates the same products in the same
-/// order.
-macro_rules! detail_tests {
-    ($params:expr, $cx:expr, $cy:expr, $cz:expr, $radius:expr) => {{
-        if $radius >= 0.0 {
-            let dx = $cx - $params.vec4_lane::<EYE_FIELD, 0>();
-            let dy = $cy - $params.vec4_lane::<EYE_FIELD, 1>();
-            let dz = $cz - $params.vec4_lane::<EYE_FIELD, 2>();
-            let squared = dx * dx + dy * dy + dz * dz;
-            let max_distance = $params.vec4_lane::<DETAIL_FIELD, 0>();
-            if max_distance > 0.0 {
-                let far = max_distance + $radius;
-                if squared > far * far {
-                    return 0;
-                }
-            }
-            let size_scale = $params.vec4_lane::<DETAIL_FIELD, 1>();
-            if size_scale > 0.0 {
-                let near = size_scale * $radius;
-                if squared > near * near {
-                    return 0;
-                }
-            }
-        }
-    }};
+    }
+    result
 }
 
 /// `1` when source instance `id` is one of the `count` staged instances,
-/// has a sphere in `src`, and passes the plane and detail tests; `0`
-/// otherwise. Invocations past the staged count still reach the entry's
-/// barriers, so the tests return a flag instead of leaving the entry.
+/// has a sphere in `src`, and passes [`sphere_tests`]; `0` otherwise.
+/// Invocations past the staged count still reach the entry's barriers, so
+/// they read sphere `0` (a valid index) and drop the result instead of
+/// leaving the entry.
 #[inline(always)]
 fn sphere_kept(
     id: u32,
     params: Uniform<CullParams, 0, 0>,
     src: Storage<f32, 0, 1, ReadOnly>,
 ) -> u32 {
+    let mut kept = 1;
     if id >= params.field_u32::<COUNT_FIELD>() {
-        return 0;
+        kept = 0;
     }
     if id >= src.len() / SPHERE_WORDS {
-        return 0;
+        kept = 0;
     }
-    let base = id * SPHERE_WORDS;
-    let cx = src.load(base);
-    let cy = src.load(base + 1);
-    let cz = src.load(base + 2);
-    let radius = src.load(base + RADIUS);
-    plane_tests!(params, cx, cy, cz, radius);
-    detail_tests!(params, cx, cy, cz, radius);
-    1
+    let base = kept * id * SPHERE_WORDS;
+    let center = (src.load(base), src.load(base + 1), src.load(base + 2));
+    sphere_tests(kept, params, center, src.load(base + RADIUS))
 }
 
 /// Reserves the group's dense slots: invocation `0` adds the group's kept
