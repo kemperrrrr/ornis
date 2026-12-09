@@ -327,9 +327,12 @@ indirect/auto внутри одного прогона исчез: был ×1.8 
   `RecordCache::records()`. Так #362 не возвращается.
 - Записи для отрисовки (`src_buffer`) остались `per_object_buffer`.
 
-Кадровый A/B, ubuntu-latest (lavapipe, timestamps), GPU-время
-`gbuffer`, мс: разница indirect − linear на сцене `cluster` до шага была
-~1.1 ms, после шага стала **+0.32** (8.431 → 8.754).
+Кадровый A/B после шага (`7ae460f7`), `gbuffer`, мс:
+
+- ubuntu-latest (lavapipe, GPU timestamps), сцена `cluster`: linear 8.431,
+  indirect 8.754, то есть **+0.32**;
+- macos-latest (без timestamps, CPU-время), сцена `vertex`: linear 4.47,
+  indirect 5.24. До шага на этой сцене было 4.2 и 6.8.
 
 ### Проверено и отклонено: компакция через workgroup-атомики
 
