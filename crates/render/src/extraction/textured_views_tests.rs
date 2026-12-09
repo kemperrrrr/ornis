@@ -93,7 +93,7 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     let store = engine.world().store().unwrap();
     let disabled = extract_render_data(store);
     let original = &disabled.custom_meshes[0];
-    assert_eq!(original.indices, baseline.1);
+    assert_eq!(original.indices.as_ref(), baseline.1.as_slice());
     for (a, b) in original.vertices.iter().zip(&baseline.0) {
         assert_eq!(
             (a.position, a.normal, a.uv, a.tangent, a.handedness),
@@ -103,7 +103,7 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     let textured = extract_textured_with_changes(store).0;
     let split = &textured.custom_meshes[0];
     assert_eq!(split.vertices.len(), 6);
-    assert_eq!(split.indices, [0, 1, 2, 4, 5, 3]);
+    assert_eq!(split.indices.as_ref(), [0, 1, 2, 4, 5, 3]);
     assert_eq!(split.vertices[4].position, original.vertices[0].position);
     assert_eq!(split.vertices[4].normal, original.vertices[0].normal);
     assert_ne!(split.vertices[4].handedness, split.vertices[0].handedness);
@@ -118,12 +118,15 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     let store = engine.world_mut().store_mut().unwrap();
     store.insert(entity, corrupt);
     let (textured, _, stats) = extract_textured_with_changes(store);
-    assert_eq!(textured.custom_meshes[0].indices, baseline.1);
+    assert_eq!(
+        textured.custom_meshes[0].indices.as_ref(),
+        baseline.1.as_slice()
+    );
     assert_eq!(stats.textured_fallbacks, 1);
     assert_eq!(stats.fallback_reasons.stale_view, 1);
     assert_eq!(
-        extract_render_data(store).custom_meshes[0].indices,
-        baseline.1
+        extract_render_data(store).custom_meshes[0].indices.as_ref(),
+        baseline.1.as_slice()
     );
     store.insert(entity, desc.mesh_attributes.clone().unwrap());
     let mut edited = desc.mesh.clone();
@@ -132,13 +135,16 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     }
     store.insert(entity, edited);
     let (textured, _, stats) = extract_textured_with_changes(store);
-    assert_eq!(textured.custom_meshes[0].indices, baseline.1);
+    assert_eq!(
+        textured.custom_meshes[0].indices.as_ref(),
+        baseline.1.as_slice()
+    );
     assert_eq!(textured.custom_meshes[0].vertices[0].position[0], 0.25);
     assert_eq!(stats.textured_fallbacks, 1);
     assert_eq!(stats.fallback_reasons.stale_view, 1);
     assert_eq!(
-        extract_render_data(store).custom_meshes[0].indices,
-        baseline.1
+        extract_render_data(store).custom_meshes[0].indices.as_ref(),
+        baseline.1.as_slice()
     );
 }
 
@@ -242,10 +248,13 @@ fn skinned_extraction_keeps_the_original_topology() {
         ),
     );
     assert_eq!(
-        extract_render_data(store).custom_meshes[0].indices,
-        source.indices
+        extract_render_data(store).custom_meshes[0].indices.as_ref(),
+        source.indices.as_slice()
     );
     let (textured, stats) = extract_with_stats(store, true, None);
-    assert_eq!(textured.custom_meshes[0].indices, source.indices);
+    assert_eq!(
+        textured.custom_meshes[0].indices.as_ref(),
+        source.indices.as_slice()
+    );
     assert_eq!(stats.skipped_bad_skin, 0);
 }

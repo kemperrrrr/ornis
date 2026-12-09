@@ -224,12 +224,14 @@ mod tests {
         let (positions, indices) = quad.as_custom().expect("quad is custom");
         let (vertices, soup_indices) =
             crate::mesh_upload::custom_vertices(positions, indices).expect("quad valid");
+        let vertices: std::sync::Arc<[crate::mesh::Vertex]> = vertices.into();
+        let soup_indices: std::sync::Arc<[u32]> = soup_indices.into();
         for (index, x) in [0.0, 100.0].into_iter().enumerate() {
             let model = Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
             upload.custom_meshes.push(CustomMeshEntry {
                 entity: ornis_core::Entity::new(index as u32),
-                vertices: vertices.clone(),
-                indices: soup_indices.clone(),
+                vertices: std::sync::Arc::clone(&vertices),
+                indices: std::sync::Arc::clone(&soup_indices),
                 instance: InstanceData {
                     model_matrix: model,
                     normal_matrix: model.inverse().transpose(),
@@ -239,7 +241,7 @@ mod tests {
                 skinning: SkinningMode::Cpu,
                 joint_palette: None,
                 pose: MeshPose::Skinned,
-                morph_targets: Vec::new(),
+                morph_targets: Vec::new().into(),
                 morph_stage: None,
             });
         }

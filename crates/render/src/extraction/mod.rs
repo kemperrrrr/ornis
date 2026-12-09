@@ -624,13 +624,13 @@ fn extract_with_stats(
             // CPU-blended skin path already had the morphs applied by
             // `skel_skin_cpu` (the skin system reads the same lane), and
             // morphing those world-space rows again would double the delta.
-            let morph_targets = skin.morph_targets.clone();
+            let morph_targets: std::sync::Arc<[MorphTarget]> = skin.morph_targets.clone().into();
             let morph_stage =
                 skinned_morph_stage(store, entity, &morph_targets, skinning, vertices.len());
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
-                vertices,
-                indices,
+                vertices: vertices.into(),
+                indices: indices.into(),
                 instance: InstanceData {
                     model_matrix: Mat4::IDENTITY,
                     normal_matrix: Mat4::IDENTITY,
@@ -669,8 +669,7 @@ fn extract_with_stats(
                 .and_then(|lane| lane.get(entity))
                 .is_some_and(images_have_textures);
             if let Some(cache) = geometry.as_mut()
-                && let Some((vertices, soup_indices, morph_targets)) =
-                    cache.reuse(entity, has_images, &mut stats)
+                && let Some(soup) = cache.reuse(entity, has_images, &mut stats)
             {
                 push_static_custom(
                     &mut extracted,
@@ -684,9 +683,9 @@ fn extract_with_stats(
                     translation,
                     rotation,
                     scale,
-                    vertices,
-                    soup_indices,
-                    morph_targets,
+                    soup.vertices,
+                    soup.indices,
+                    soup.morph_targets,
                 );
                 continue;
             }
@@ -774,6 +773,9 @@ fn extract_with_stats(
                     stats.custom_cache_misses = stats.custom_cache_misses.saturating_add(1);
                 }
             }
+            let vertices: std::sync::Arc<[crate::mesh::Vertex]> = vertices.into();
+            let soup_indices: std::sync::Arc<[u32]> = soup_indices.into();
+            let morph_targets: std::sync::Arc<[MorphTarget]> = morph_targets.into();
             if let Some(cache) = geometry.as_mut() {
                 cache.store(
                     entity,
@@ -870,9 +872,9 @@ fn push_static_custom<'a>(
     translation: Vec3,
     rotation: glam::Quat,
     scale: Vec3,
-    vertices: Vec<crate::mesh::Vertex>,
-    indices: Vec<u32>,
-    morph_targets: Vec<MorphTarget>,
+    vertices: std::sync::Arc<[crate::mesh::Vertex]>,
+    indices: std::sync::Arc<[u32]>,
+    morph_targets: std::sync::Arc<[MorphTarget]>,
 ) {
     let model = Mat4::from_scale_rotation_translation(scale, rotation, translation);
     let material_index = deduped_material_index(extracted, seen, material, surface, images, stats);
@@ -1383,7 +1385,7 @@ mod tests {
         let entry = &extracted.custom_meshes[0];
         assert_eq!(entry.motion_valid, MotionValidity::Valid);
         assert_eq!(entry.vertices.len(), 4);
-        assert_eq!(entry.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(entry.indices.as_ref(), [0, 1, 2, 0, 2, 3]);
         assert_eq!(
             entry.instance.material_index,
             crate::renderer::MaterialIdx::from_raw(0)
@@ -1484,7 +1486,7 @@ mod tests {
         let (first, second) = (&extracted.custom_meshes[0], &extracted.custom_meshes[1]);
         assert_eq!(first.indices, second.indices);
         assert_eq!(first.vertices.len(), second.vertices.len());
-        for (a, b) in first.vertices.iter().zip(&second.vertices) {
+        for (a, b) in first.vertices.iter().zip(second.vertices.iter()) {
             assert_eq!(a.position, b.position);
             assert_eq!(a.normal, b.normal);
         }
