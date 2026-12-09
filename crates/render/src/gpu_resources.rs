@@ -753,7 +753,7 @@ impl System for RenderSubmit {
             .reads::<GpuSurfaceState>()
     }
 
-    // qual:allow(complexity, max_cognitive=31) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
     // qual:allow(complexity, max_nesting_depth=5) reason: "the textured branch checks the host, then the mesh, then the images"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {

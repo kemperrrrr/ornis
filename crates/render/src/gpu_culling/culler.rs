@@ -428,6 +428,7 @@ impl Culler {
     ///
     /// Returns [`CullerError::CapacityExceeded`] when `records.len()`
     /// exceeds [`Self::capacity`].
+    // qual:api — public entry for a host with its own change feed and no per-object buffer to share; the renderer's culler reads its buffer in place instead (#127), the gpu_culling gates cover it.
     pub fn compact_changed(
         &self,
         queue: &wgpu::Queue,

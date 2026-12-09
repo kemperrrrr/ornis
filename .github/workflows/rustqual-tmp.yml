@@ -1,4 +1,4 @@
-# TEMPORARY (#127): lists the rustqual findings of this branch that
+# TEMPORARY (#127, run 2): lists the rustqual findings of this branch that
 # the merge base lacks, as a PR comment (the job logs are not reachable
 # from the agent sandbox). Removed in the next commit.
 name: rustqual findings (temporary)
