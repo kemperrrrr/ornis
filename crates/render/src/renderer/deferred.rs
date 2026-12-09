@@ -34,6 +34,15 @@ enum LightingAo<'a> {
         screen: Option<&'a wgpu::TextureView>,
     },
 }
+
+/// The lighting pipeline and the bind-group layout it was created with.
+///
+/// Passed as one value so a call site cannot pair a pipeline with the other
+/// variant's layout.
+struct LightingPipeline<'a> {
+    pipeline: &'a wgpu::RenderPipeline,
+    layout: &'a wgpu::BindGroupLayout,
+}
 /// Full-screen deferred lighting pass: reads the five g-buffer targets +
 /// depth, evaluates the PBR BRDF, writes the HDR color image.
 pub struct LightingPass {
@@ -231,8 +240,10 @@ impl Renderer3D {
             g,
             output,
             LightingAo::Legacy(ao),
-            &self.lighting_pass.pipeline,
-            &self.lighting_pass.bind_group_layout,
+            LightingPipeline {
+                pipeline: &self.lighting_pass.pipeline,
+                layout: &self.lighting_pass.bind_group_layout,
+            },
         );
     }
 
@@ -281,10 +292,12 @@ impl Renderer3D {
         material_ao: Option<&wgpu::TextureView>,
         screen_ao: Option<&wgpu::TextureView>,
     ) -> Result<(), crate::frame_exec::TexturedFrameError> {
-        let (Some(pipeline), Some(layout)) = (
-            self.lighting_pass.textured_pipeline.as_ref(),
-            self.lighting_pass.textured_bind_group_layout.as_ref(),
-        ) else {
+        let Some((pipeline, layout)) = self
+            .lighting_pass
+            .textured_pipeline
+            .as_ref()
+            .zip(self.lighting_pass.textured_bind_group_layout.as_ref())
+        else {
             clear_hdr_target(encoder, output);
             return Err(crate::frame_exec::TexturedFrameError::PipelineNotInitialized);
         };
@@ -297,15 +310,14 @@ impl Renderer3D {
                 material: material_ao,
                 screen: screen_ao,
             },
-            pipeline,
-            layout,
+            LightingPipeline { pipeline, layout },
         );
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     // qual:allow(complexity, max_function_lines=123) reason: "two binding tables and one render pass"
-    // qual:allow(srp, max_parameters=7) reason: "pass resources plus the pipeline and its layout"
+    // qual:allow(srp, max_parameters=6) reason: "pass resources plus the pipeline and its layout"
     fn render_lighting_impl(
         &self,
         device: &wgpu::Device,
@@ -313,8 +325,7 @@ impl Renderer3D {
         g: &GbufferTargets<'_>,
         output: &wgpu::TextureView,
         ao: LightingAo<'_>,
-        pipeline: &wgpu::RenderPipeline,
-        layout: &wgpu::BindGroupLayout,
+        pipeline: LightingPipeline<'_>,
     ) {
         // The bind group is rebuilt per frame: gbuffer views come from the
         // render-plan pool (transient) or from persistent textures, and the
@@ -338,11 +349,7 @@ impl Renderer3D {
                 screen,
             ),
             LightingAo::Textured { material, screen } => {
-                let resolved = self
-                    .gbuffer
-                    .resolves
-                    .as_ref()
-                    .map(|resolves| &resolves.occlusion_view);
+                let resolved = resolves.map(|resolves| &resolves.occlusion_view);
                 (
                     resolved.unwrap_or_else(|| material.unwrap_or_else(|| self.ao_white_view())),
                     screen,
@@ -356,7 +363,7 @@ impl Renderer3D {
         }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lighting bind group (frame)"),
-            layout,
+            layout: pipeline.layout,
             entries: &shaders::bind_group_entries(&resources, |r| match r.name {
                 "camera" => Some(self.camera_buffer.as_entire_binding()),
                 "lighting" => Some(self.lighting_buffer.as_entire_binding()),
@@ -417,7 +424,7 @@ impl Renderer3D {
             multiview_mask: None,
         });
 
-        rpass.set_pipeline(pipeline);
+        rpass.set_pipeline(pipeline.pipeline);
         rpass.set_bind_group(0, &bind_group, &[]);
         rpass.draw(0..FULLSCREEN_QUAD_VERTS, 0..1);
     }

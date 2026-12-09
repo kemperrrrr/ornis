@@ -281,7 +281,11 @@ impl TextureCache {
     }
 
     /// Starts a frame's set of live images. Call [`Self::evict_unused`] after uploads.
-    pub fn begin_use(&mut self) {
+    ///
+    /// Crate-internal: [`Self::evict_unused`] renumbers handles, so an
+    /// external holder of a [`TextureHandle`] could resolve a stale index to
+    /// a different image.
+    pub(crate) fn begin_use(&mut self) {
         self.used.clear();
     }
 
@@ -290,8 +294,10 @@ impl TextureCache {
     /// Returns whether handles were renumbered. Survivors keep their relative
     /// order, so the new indices do not depend on `HashMap` iteration.
     /// A key is live only after a successful upload, so a failed upload cannot
-    /// hide an unused entry by padding the used-set length.
-    pub fn evict_unused(&mut self) -> bool {
+    /// hide an unused entry by padding the used-set length. There is no
+    /// hysteresis: an image that disappears for one frame is dropped and
+    /// re-uploaded when it returns.
+    pub(crate) fn evict_unused(&mut self) -> bool {
         if self.index.keys().all(|key| self.used.contains(key)) {
             return false;
         }
@@ -952,6 +958,51 @@ mod tests {
         let failed = cache.upload_cached(&device, &queue, &bad, TextureRole::BaseColor);
         assert!(failed.is_err());
         assert_eq!(cache.len(), 4, "failures are not cached");
+    }
+
+    #[test]
+    fn gpu_eviction_drops_unused_images_and_keeps_survivors() {
+        let Some((device, queue)) = try_device() else {
+            eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
+            return;
+        };
+        let mut cache = TextureCache::new();
+        let a = solid_image(2, 2, [1, 2, 3, 255]);
+        let b = solid_image(3, 1, [4, 5, 6, 255]);
+        let c = solid_image(1, 3, [7, 8, 9, 255]);
+        let upload = |cache: &mut TextureCache, image: &CpuImage| {
+            cache
+                .upload_cached(&device, &queue, image, TextureRole::BaseColor)
+                .expect("valid image uploads")
+        };
+        assert_eq!(upload(&mut cache, &a), TextureHandle::from_raw(0));
+        assert_eq!(upload(&mut cache, &b), TextureHandle::from_raw(1));
+        assert_eq!(upload(&mut cache, &c), TextureHandle::from_raw(2));
+
+        // Second frame: only `a` and `c` are requested, `b` drops out.
+        cache.begin_use();
+        let _ = upload(&mut cache, &a);
+        let _ = upload(&mut cache, &c);
+        assert!(cache.evict_unused());
+        assert_eq!(cache.len(), 2);
+
+        // Handles taken before eviction are stale: survivors were
+        // renumbered in their old relative order. Resolving again through
+        // the content key returns the live indices.
+        assert_eq!(upload(&mut cache, &a), TextureHandle::from_raw(0));
+        assert_eq!(upload(&mut cache, &c), TextureHandle::from_raw(1));
+        let survivor = |handle| {
+            let entry = cache.get(handle).expect("survivor resolves");
+            (entry.width, entry.height)
+        };
+        assert_eq!(survivor(TextureHandle::from_raw(0)), (2, 2), "a survived");
+        assert_eq!(survivor(TextureHandle::from_raw(1)), (1, 3), "c survived");
+
+        // Nothing dropped: eviction reports no renumbering.
+        cache.begin_use();
+        let _ = upload(&mut cache, &a);
+        let _ = upload(&mut cache, &c);
+        assert!(!cache.evict_unused());
     }
 
     /// Adapter handle, or `None` on headless hosts without a GPU — the

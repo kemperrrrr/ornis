@@ -1112,6 +1112,7 @@ impl System for RenderPresent {
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("native textured frame"),
                         });
+                renderer.clear_textured_draw_error();
                 let result = frame3d.render_textured(
                     crate::render_backend::RenderContext {
                         device: &device.0,
@@ -1125,6 +1126,7 @@ impl System for RenderPresent {
                     &customs,
                     &textured_draws,
                 );
+                renderer.finish_textured_draw_present();
                 if let Err(error) = result {
                     note_present_error(&mut state, &error.to_string());
                     return;
@@ -1153,7 +1155,6 @@ impl System for RenderPresent {
                     // otherwise); the gbuffer node submits the armed batch
                     // indirectly, shadows stay direct, and a
                     // `CapacityExceeded` compact falls back to direct.
-                    (*renderer).clear_textured_draw_error();
                     (*renderer).prepare_indirect_batch(
                         &device.0,
                         &queue.0,
@@ -1173,7 +1174,6 @@ impl System for RenderPresent {
                         customs: &all_customs,
                     };
                     let _ = (*frame3d).render_to_buffers(context);
-                    (*renderer).finish_textured_draw_present();
                 }
             }
         }

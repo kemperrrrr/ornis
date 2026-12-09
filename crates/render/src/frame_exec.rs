@@ -783,8 +783,8 @@ pub enum TexturedFrameError {
     /// The host built a textured plan but did not create the pipeline.
     #[error("textured pipeline was not initialized")]
     PipelineNotInitialized,
-    /// A textured draw range does not fit in the instance buffer.
-    #[error("textured instance range overflows")]
+    /// A textured draw's instance range overflows `u32`.
+    #[error("textured instance range overflows u32")]
     InstanceRange,
 }
 
@@ -806,19 +806,25 @@ impl TexturedDrawFault {
         self.current = None;
     }
 
-    /// Keeps the first skipped draw of this present.
-    pub(crate) fn note(&mut self, result: Result<(), TexturedFrameError>) {
+    /// Keeps the first skipped draw of this present and reports whether it
+    /// was written to stderr now.
+    ///
+    /// A repeated error returns `false`: it stays in [`Self::current`] but is
+    /// not printed again until a clean present forgets the announcement.
+    pub(crate) fn note(&mut self, result: Result<(), TexturedFrameError>) -> bool {
         let Err(error) = result else {
-            return;
+            return false;
         };
         if self.current.is_some() {
-            return;
+            return false;
         }
         self.current = Some(error);
-        if self.announced != Some(error) {
-            eprintln!("ornis: textured draw skipped: {error}");
-            self.announced = Some(error);
+        if self.announced == Some(error) {
+            return false;
         }
+        eprintln!("ornis: textured draw skipped: {error}");
+        self.announced = Some(error);
+        true
     }
 
     /// Forgets the announcement when this present skipped nothing.
@@ -858,17 +864,91 @@ mod textured_draw_error_tests {
     #[test]
     fn the_same_error_is_announced_once_until_a_clean_present() {
         let mut fault = TexturedDrawFault::default();
-        fault.note(Err(TexturedFrameError::PipelineNotInitialized));
+        assert!(
+            fault.note(Err(TexturedFrameError::PipelineNotInitialized)),
+            "the first error is announced"
+        );
         fault.begin_present();
-        fault.note(Err(TexturedFrameError::PipelineNotInitialized));
+        assert!(
+            !fault.note(Err(TexturedFrameError::PipelineNotInitialized)),
+            "the same error in the next present is not announced again"
+        );
         assert_eq!(
             fault.current(),
             Some(TexturedFrameError::PipelineNotInitialized)
         );
         fault.begin_present();
         fault.finish_present();
-        fault.note(Err(TexturedFrameError::InstanceRange));
+        assert!(
+            fault.note(Err(TexturedFrameError::PipelineNotInitialized)),
+            "a clean present re-arms the announcement"
+        );
+        assert_eq!(
+            fault.current(),
+            Some(TexturedFrameError::PipelineNotInitialized)
+        );
+    }
+
+    #[test]
+    fn a_different_error_is_announced_after_the_present_boundary() {
+        let mut fault = TexturedDrawFault::default();
+        assert!(fault.note(Err(TexturedFrameError::PipelineNotInitialized)));
+        fault.begin_present();
+        assert!(
+            fault.note(Err(TexturedFrameError::InstanceRange)),
+            "a different error is announced"
+        );
         assert_eq!(fault.current(), Some(TexturedFrameError::InstanceRange));
+        assert!(
+            !fault.note(Err(TexturedFrameError::PipelineNotInitialized)),
+            "the first error of the present wins"
+        );
+        assert_eq!(fault.current(), Some(TexturedFrameError::InstanceRange));
+    }
+
+    #[test]
+    fn the_renderer_keeps_one_error_per_present_and_rearms_after_a_clean_one() {
+        let Some((device, _queue)) = crate::try_headless_device() else {
+            return;
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 4,
+            height: 4,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let renderer = crate::Renderer3D::new(&device, &config, 1);
+
+        renderer.clear_textured_draw_error();
+        assert!(
+            renderer.record_skipped_textured_draw(Err(TexturedFrameError::PipelineNotInitialized))
+        );
+        assert!(
+            !renderer.record_skipped_textured_draw(Err(TexturedFrameError::InstanceRange)),
+            "the second skip of the present is kept silently"
+        );
+        renderer.finish_textured_draw_present();
+        assert_eq!(
+            renderer.textured_draw_error(),
+            Some(TexturedFrameError::PipelineNotInitialized)
+        );
+
+        // A present with no skip clears the current error.
+        renderer.clear_textured_draw_error();
+        renderer.finish_textured_draw_present();
+        assert_eq!(renderer.textured_draw_error(), None);
+
+        // The same error after a clean present is announced again.
+        renderer.clear_textured_draw_error();
+        assert!(
+            renderer.record_skipped_textured_draw(Err(TexturedFrameError::PipelineNotInitialized))
+        );
+        renderer.finish_textured_draw_present();
     }
 }
 

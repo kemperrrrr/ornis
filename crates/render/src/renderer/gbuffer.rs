@@ -1200,10 +1200,6 @@ impl Renderer3D {
             g.motion.is_none() && g.previous_depth.is_none(),
             "textured g-buffer does not write motion"
         );
-        assert!(
-            self.textured_gbuffer.is_some(),
-            "initialize the textured g-buffer before drawing"
-        );
     }
 
     /// Build the textured g-buffer pipeline and its white fallbacks.
@@ -1519,3 +1515,64 @@ impl Renderer3D {
 #[cfg(test)]
 #[path = "gbuffer_mixed_gpu.rs"]
 mod mixed_gpu;
+
+#[cfg(test)]
+mod textured_gbuffer_tests {
+    use super::GbufferTargets;
+
+    #[test]
+    fn a_missing_textured_pipeline_is_an_error_not_a_panic() {
+        let Some((device, _queue)) = crate::try_headless_device() else {
+            return;
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 4,
+            height: 4,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let mut renderer = super::Renderer3D::new(&device, &config, 1);
+        renderer.textured_gbuffer = None;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("textured gbuffer probe"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let g = GbufferTargets {
+            albedo: &view,
+            normal: &view,
+            material_id: &view,
+            world_position: &view,
+            material_params: &view,
+            depth: &view,
+            motion: None,
+            previous_depth: None,
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("missing textured gbuffer"),
+        });
+        let error = renderer
+            .render_gbuffer_textured(&device, &mut encoder, &g, &view, &[])
+            .expect_err("the pipeline was never initialized");
+        assert!(matches!(
+            error,
+            crate::frame_exec::TexturedFrameError::PipelineNotInitialized
+        ));
+    }
+}

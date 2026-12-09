@@ -107,7 +107,9 @@ mod site;
 mod symbol;
 
 pub use closure::needs_dependency_closure;
-pub use emit::{EntryFailure, Translated, canonical_wgsl};
+#[doc(hidden)]
+pub use emit::canonical_wgsl;
+pub use emit::{EntryFailure, Translated};
 pub use error::TranslateError;
 pub use libm::fmod_reference;
 pub use meta::{

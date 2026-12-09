@@ -74,9 +74,13 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
 ///
 /// LLVM's SROA pass names those locals the same way on every platform and
 /// then emits them in an order that depends on the host. WGSL uses the
-/// names. A declaration with an initializer stays in source order, because
+/// names. A run containing an initializer stays in source order, because
 /// sorting it could put `var b = a` above `var a`. SPIR-V is emitted from
 /// the naga module, not from this text. Line endings become `\n`.
+///
+/// Not a stable API: `xtask` uses it to compare checked-in shader artifacts
+/// with freshly generated WGSL.
+#[doc(hidden)]
 pub fn canonical_wgsl(wgsl: &str) -> String {
     fn is_var_declaration(line: &str) -> bool {
         let trimmed = line.trim_start();
@@ -315,5 +319,14 @@ mod tests {
             "var<private> a: i32;\nvar<private> b: i32;\n"
         );
         assert_eq!(canonical_wgsl(""), "");
+    }
+
+    #[test]
+    fn canonicalization_is_idempotent_on_a_generated_artifact() {
+        // The checked-in cross-crate artifact is real generator output:
+        // sorting it twice must not move lines.
+        let artifact = include_str!("../../gpu-shaders-cross-crate/src/cross_crate_generated.wgsl");
+        let once = canonical_wgsl(artifact);
+        assert_eq!(canonical_wgsl(&once), once);
     }
 }

@@ -5,7 +5,7 @@
 //! separate store keeps hot archetype/smart stores dense and cache
 //! friendly while still offering full CRUD access.
 
-use crate::component_store::ComponentStore;
+use crate::component_store::{ComponentChanges, ComponentStore};
 use crate::entity::Entity;
 
 /// A [`ComponentStore`] dedicated to cold (rarely touched) components of
@@ -80,6 +80,25 @@ impl<T> ColdComponentStore<T> {
     /// Returns `true` if no components are stored.
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+
+    /// Starts logging mutations of this store for change detection.
+    ///
+    /// Idempotent; mirrors
+    /// [`ComponentStore::enable_change_tracking`](crate::component_store::ComponentStore::enable_change_tracking):
+    /// the first call marks the log exhaustive, so writes made before
+    /// tracking began count as changes of every entity.
+    pub fn enable_change_tracking(&self) {
+        self.inner.enable_change_tracking();
+    }
+
+    /// Drains the mutation log accumulated since the previous call.
+    ///
+    /// [`ComponentChanges::exhaustive`] `true` means the consumer must treat
+    /// every entity as changed; see
+    /// [`ComponentStore::take_changes`](crate::component_store::ComponentStore::take_changes).
+    pub fn take_changes(&self) -> ComponentChanges {
+        self.inner.take_changes()
     }
 }
 

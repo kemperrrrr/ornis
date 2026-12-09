@@ -6,8 +6,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::hash::Hash;
-use std::hash::Hasher;
 
 use ornis_animation::MorphTarget;
 use ornis_animation::MorphTargets;
@@ -47,7 +45,6 @@ struct CachedTexturedSoup {
     indices: Vec<u32>,
     morph_targets: Vec<MorphTarget>,
     fallback: Option<TexturedFallbackReason>,
-    morph_stamp: u64,
     had_images: bool,
 }
 
@@ -55,8 +52,9 @@ struct CachedTexturedSoup {
 ///
 /// The first frame after change tracking starts rebuilds every entry. Later
 /// frames rebuild an entity only when its mesh, imported attributes, morph
-/// deltas, or the presence of material maps change. Pose edits do not drop
-/// the converted soup.
+/// deltas, or the presence of material maps change. Morph deltas come from a
+/// cold lane and are detected through its change log, so unchanged deltas
+/// cost nothing per frame. Pose edits do not drop the converted soup.
 #[derive(Debug, Default)]
 pub struct TexturedGeometryCache {
     entries: HashMap<Entity, CachedTexturedSoup>,
@@ -67,16 +65,25 @@ impl TexturedGeometryCache {
     /// Drops geometry whose mesh lanes changed and reports whether those
     /// lanes changed at all.
     ///
-    /// The three lanes are drained here, so the caller must not take them
-    /// again when building the record feed.
+    /// The mesh, attributes, attribute-marker and morph-target lanes are
+    /// drained here, so the caller must not take them again when building
+    /// the record feed. Morph targets are cold-lane data: their change log
+    /// replaces a per-frame content hash.
     pub(super) fn begin_frame(&mut self, store: &SmartStore) -> bool {
         self.seen.clear();
         let mesh = drain_lane::<MeshDesc>(store);
         let attributes = drain_lane::<MeshAttributes>(store);
         let use_attributes = drain_lane::<UseMeshAttributes>(store);
-        let touched =
-            lane_touched(&mesh) || lane_touched(&attributes) || lane_touched(&use_attributes);
-        if mesh.exhaustive || attributes.exhaustive || use_attributes.exhaustive {
+        let morphs = drain_cold_lane::<MorphTargets>(store);
+        let touched = lane_touched(&mesh)
+            || lane_touched(&attributes)
+            || lane_touched(&use_attributes)
+            || lane_touched(&morphs);
+        if mesh.exhaustive
+            || attributes.exhaustive
+            || use_attributes.exhaustive
+            || morphs.exhaustive
+        {
             self.entries.clear();
         } else {
             for entity in mesh
@@ -84,6 +91,7 @@ impl TexturedGeometryCache {
                 .iter()
                 .chain(&attributes.ids)
                 .chain(&use_attributes.ids)
+                .chain(&morphs.ids)
             {
                 self.entries.remove(entity);
             }
@@ -95,16 +103,14 @@ impl TexturedGeometryCache {
     /// frame, and counts the reuse.
     pub(super) fn reuse(
         &mut self,
-        store: &SmartStore,
         entity: Entity,
         has_images: bool,
         stats: &mut ExtractionStats,
     ) -> Option<(Vec<Vertex>, Vec<u32>, Vec<MorphTarget>)> {
-        let stamp = morph_stamp(store, entity);
         if self
             .entries
             .get(&entity)
-            .is_some_and(|cached| cached.morph_stamp != stamp || cached.had_images != has_images)
+            .is_some_and(|cached| cached.had_images != has_images)
         {
             self.entries.remove(&entity);
             return None;
@@ -123,7 +129,7 @@ impl TexturedGeometryCache {
     }
 
     /// Stores the soup produced for `entity` this frame.
-    pub(super) fn store(&mut self, store: &SmartStore, entity: Entity, soup: &StoredSoup<'_>) {
+    pub(super) fn store(&mut self, entity: Entity, soup: &StoredSoup<'_>) {
         self.seen.insert(entity);
         self.entries.insert(
             entity,
@@ -132,7 +138,6 @@ impl TexturedGeometryCache {
                 indices: soup.indices.to_vec(),
                 morph_targets: soup.morph_targets.to_vec(),
                 fallback: soup.fallback,
-                morph_stamp: morph_stamp(store, entity),
                 had_images: soup.had_images,
             },
         );
@@ -156,40 +161,22 @@ fn drain_lane<T: 'static + Send + Sync>(store: &SmartStore) -> ComponentChanges 
     lane.take_changes()
 }
 
+/// Drains the change log of a cold lane. Cold components are stored in a
+/// [`ColdComponentStore`](ornis_core::ColdComponentStore), which wraps the
+/// same tracked store as a hot lane.
+fn drain_cold_lane<T: 'static + Send + Sync>(store: &SmartStore) -> ComponentChanges {
+    let Some(lane) = store.read_cold_lane::<T>() else {
+        return ComponentChanges {
+            ids: Vec::new(),
+            exhaustive: false,
+        };
+    };
+    lane.enable_change_tracking();
+    lane.take_changes()
+}
+
 fn lane_touched(changes: &ComponentChanges) -> bool {
     changes.exhaustive || !changes.ids.is_empty()
-}
-
-/// Identity of the cold morph deltas. Weights are staged every frame and
-/// are not part of the stamp.
-///
-/// Every component is hashed. An allocation address is not an identity: the
-/// allocator can hand the same pointer to a different buffer after the old
-/// one is freed.
-fn morph_stamp(store: &SmartStore, entity: Entity) -> u64 {
-    let Some(lane) = store.read_cold_lane::<MorphTargets>() else {
-        return 0;
-    };
-    let Some(component) = lane.get(entity) else {
-        return 0;
-    };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    component.targets.len().hash(&mut hasher);
-    for target in &component.targets {
-        hash_lane(&target.positions, &mut hasher);
-        hash_lane(target.normals.as_deref().unwrap_or(&[]), &mut hasher);
-        hash_lane(target.tangents.as_deref().unwrap_or(&[]), &mut hasher);
-    }
-    hasher.finish()
-}
-
-fn hash_lane(rows: &[[f32; 3]], hasher: &mut impl Hasher) {
-    rows.len().hash(hasher);
-    for row in rows {
-        for component in row {
-            component.to_bits().hash(hasher);
-        }
-    }
 }
 
 #[cfg(test)]

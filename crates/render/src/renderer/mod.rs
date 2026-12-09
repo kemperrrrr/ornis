@@ -669,15 +669,16 @@ impl Renderer3D {
         self.sample_count
     }
 
-    /// Records the first skipped textured draw of this present.
+    /// Records the first skipped textured draw of this present and reports
+    /// whether it was announced on stderr.
     pub(crate) fn record_skipped_textured_draw(
         &self,
         result: Result<(), crate::frame_exec::TexturedFrameError>,
-    ) {
+    ) -> bool {
         self.textured_draw_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .note(result);
+            .note(result)
     }
 
     /// Starts a present. The last logged error stays, so a repeated skip

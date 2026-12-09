@@ -1565,8 +1565,8 @@ fn vs_clear(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     }
 }
 
-/// One slot range per textured caster. `None` is an overflow; the other
-/// casters are still drawn.
+/// One slot range per textured caster. `None` is an overflow of the `u32`
+/// range arithmetic; the other casters are still drawn.
 fn textured_shadow_ranges(
     ranges: &[(u32, u32)],
 ) -> (

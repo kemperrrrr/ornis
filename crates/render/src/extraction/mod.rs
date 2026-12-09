@@ -670,7 +670,7 @@ fn extract_with_stats(
                 .is_some_and(images_have_textures);
             if let Some(cache) = geometry.as_mut()
                 && let Some((vertices, soup_indices, morph_targets)) =
-                    cache.reuse(store, entity, has_images, &mut stats)
+                    cache.reuse(entity, has_images, &mut stats)
             {
                 push_static_custom(
                     &mut extracted,
@@ -776,7 +776,6 @@ fn extract_with_stats(
             }
             if let Some(cache) = geometry.as_mut() {
                 cache.store(
-                    store,
                     entity,
                     &geometry_cache::StoredSoup {
                         vertices: &vertices,
