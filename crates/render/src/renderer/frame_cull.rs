@@ -45,6 +45,7 @@ use crate::lod::{LodSelection, LodView, MAX_LOD_LEVELS};
 pub(crate) use lists::ListedBatch;
 use shadow::{ShadowCull, ShadowVps, ordered_vps};
 pub(crate) use shadow::{ShadowDraw, ShadowView, ShadowViewSet};
+use stats::count_levels;
 pub use stats::{CullDisengaged, FrameCullStats, ViewCullCounts};
 pub(crate) use verdicts::Verdict;
 
@@ -579,7 +580,7 @@ impl FrameCull {
         self.stats.count_view(camera, out.len(), limit - out.len());
         if camera {
             self.lod.split(view_proj, &self.spheres, out);
-            self.stats.count_levels(self.lod.counts);
+            count_levels(&mut self.stats.lod_listed, self.lod.counts);
         }
     }
 }

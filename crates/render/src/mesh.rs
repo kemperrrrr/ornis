@@ -62,6 +62,9 @@ pub struct Mesh {
     pub lods: Vec<LodLevel>,
 }
 
+/// Indices of one triangle of a triangle-list index buffer.
+const INDICES_PER_TRIANGLE: u32 = 3;
+
 /// One detail level of a [`Mesh`] (#126): a range of its index buffer and
 /// the vertex its indices count from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +87,7 @@ impl LodLevel {
     /// Triangles of the level.
     #[must_use]
     pub const fn triangles(&self) -> u32 {
-        self.index_count / 3
+        self.index_count / INDICES_PER_TRIANGLE
     }
 }
 
@@ -103,12 +106,6 @@ impl Mesh {
             .or(self.lods.last())
             .copied()
             .unwrap_or(full)
-    }
-
-    /// Detail levels the mesh draws with: [`Self::lods`], at least one.
-    #[must_use]
-    pub fn lod_levels(&self) -> usize {
-        self.lods.len().max(1)
     }
 }
 

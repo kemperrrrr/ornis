@@ -105,12 +105,6 @@ impl Renderer3D {
         cull.lists.forget_camera();
     }
 
-    /// Mesh LOD selection of the camera view (see
-    /// [`Self::set_lod_selection`]).
-    pub fn lod_selection(&self) -> LodSelection {
-        self.frame_cull_state().lod.selection
-    }
-
     /// Selected CPU culling mode (see [`Self::set_frame_culling`]).
     pub fn frame_culling(&self) -> FrameCulling {
         self.frame_cull_state().mode()

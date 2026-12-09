@@ -111,18 +111,22 @@ impl FrameCullStats {
         );
     }
 
-    /// Adds the per-level `counts` of a split camera list (#126).
-    pub(crate) fn count_levels(&mut self, counts: Option<[u32; MAX_LOD_LEVELS]>) {
-        for (listed, count) in self.lod_listed.iter_mut().zip(counts.unwrap_or_default()) {
-            *listed += count as usize;
-        }
-    }
-
     /// The counters of the `camera` views or of the shadow views.
     fn kind_mut(&mut self, camera: bool) -> &mut ViewCullCounts {
         match camera {
             true => &mut self.camera,
             false => &mut self.shadow,
         }
+    }
+}
+
+/// Adds the per-level `counts` of a split camera list (#126) to the
+/// [`FrameCullStats::lod_listed`] tally `listed`.
+pub(crate) fn count_levels(
+    listed: &mut [usize; MAX_LOD_LEVELS],
+    counts: Option<[u32; MAX_LOD_LEVELS]>,
+) {
+    for (listed, count) in listed.iter_mut().zip(counts.unwrap_or_default()) {
+        *listed += count as usize;
     }
 }
