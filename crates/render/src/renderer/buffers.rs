@@ -298,7 +298,9 @@ impl Renderer3D {
     /// rebinding when it does not. The lighting frame bind group is built
     /// per frame from the live buffer, so it needs no rebuild here.
     /// Returns whether the buffer was replaced (its contents are gone, so
-    /// the next write must cover the whole frame).
+    /// the next write must cover the whole frame). A replacement drops the
+    /// resident culler too: it reads the records from the old buffer
+    /// (#127), and the next indirect prepare builds it over the new one.
     fn ensure_instance_capacity(&self, device: &wgpu::Device, needed: usize) -> bool {
         let grown = {
             let old = read_lock(&self.per_object_buffer);
@@ -314,6 +316,7 @@ impl Renderer3D {
         let replaced = grown.is_some();
         if let Some(buffer) = grown {
             *write_lock(&self.per_object_buffer) = buffer;
+            *write_lock(&self.culler) = None;
             self.rebind_storage_buffers(device);
         }
         replaced
@@ -407,11 +410,9 @@ impl Renderer3D {
 
     /// Upload instances with an ECS change feed: the record build rebuilds
     /// only the records the feed names, and only their runs reach the
-    /// per-object buffer (a static frame writes nothing, #337). Returns
-    /// the ascending dirty record indices, which the indirect-batch
-    /// staging turns into upload runs
-    /// ([`staged_record_prefix`](Self::staged_record_prefix) gives it the
-    /// records).
+    /// per-object buffer (a static frame writes nothing, #337). The
+    /// resident culler reads the records from there in place (#127).
+    /// Returns the ascending dirty record indices.
     pub(crate) fn upload_instances_with_changes(
         &self,
         device: &wgpu::Device,

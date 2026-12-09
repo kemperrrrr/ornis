@@ -455,8 +455,8 @@ fn submit_stages_spheres_only_for_indirect() {
     // lock below (same-thread RwLock read+write deadlocks).
     {
         let staged = super::read_lock(&fs.renderer.staged_batch);
-        let (_, staged_instances, _) = staged.as_ref().expect("batch staged while armed");
-        assert_eq!(staged_instances.len(), 2);
+        let (_, staged_count) = staged.as_ref().expect("batch staged while armed");
+        assert_eq!(*staged_count, 2);
     }
     // Premise pin: the custom center is truly visible, so staging it
     // would wrongly put it in the camera-compacted set (vacuity guard).
@@ -514,9 +514,7 @@ fn armed_with_custom_matches_direct_and_indirect() {
     let (mesh, instances, view_proj) = setup_scene(&device, &queue, &renderer, true, true);
     let staged = instances.len() as u32;
     renderer.set_indirect_draw(true);
-    let mut converted = Vec::with_capacity(instances.len());
-    crate::gpu_culling::convert_instances(&mut converted, &instances);
-    renderer.stage_batch_inputs(view_proj, converted);
+    renderer.stage_batch_inputs(view_proj, instances.len());
     renderer.prepare_indirect_batch(&device, &queue, mesh.num_indices);
     assert!(renderer.indirect_batch_ready());
     let routed = offscreen_frame(&device, &queue, &renderer, |encoder, g| {

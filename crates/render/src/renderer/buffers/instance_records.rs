@@ -8,8 +8,8 @@
 //! refills the cached records in place, the write reads them from there,
 //! and the frame-cull mirror syncs from the same slice, all under one
 //! cache lock ([`Renderer3D::upload_records`]). No frame copies the record
-//! list: the indirect batch shares the records behind their `Arc` (#345),
-//! and a build copies them only while a staged batch still holds them.
+//! list: the indirect culler reads the written records in place from the
+//! per-object buffer (#127).
 //! The test-util staging hooks reach the two halves apart so the
 //! culling profile bench can time the conversion and `upload_per_objects`
 //! on their own.
@@ -21,11 +21,9 @@
 //! different entity list, an exhaustive change set (late enable, log
 //! overflow), or no change feed at all.
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use ornis_core::ComponentChanges;
 
-use super::super::culling::SharedRecords;
 use super::super::{Renderer3D, read_lock, write_lock};
 use super::Entity;
 use super::InstanceData;
@@ -87,10 +85,9 @@ pub(crate) struct RecordCache {
     /// Entity identities the cached records were built from, in record
     /// order. A mismatch with the frame's list forces a full rebuild.
     entities: Vec<Entity>,
-    /// Cached records, one per entry of [`Self::entities`], shared with the
-    /// staged indirect batch (#345): a build writes in place while no batch
-    /// holds them, and copies on write otherwise.
-    records: Arc<Vec<PerObjectGpu>>,
+    /// Cached records, one per entry of [`Self::entities`], patched or
+    /// refilled in place by every build.
+    records: Vec<PerObjectGpu>,
     /// Entity → record index; only the change feed and the settling
     /// refresh resolve through it, so a frame without changes touches no
     /// entry.
@@ -126,8 +123,8 @@ impl Renderer3D {
     /// The cache write lock spans the whole upload: buffer growth and
     /// rebind, the queue writes, and the frame-cull sync (on a 1M scene
     /// that can be a BVH build or an O(N) audit). Nothing else takes the
-    /// lock today (`staged_record_prefix` and the test hooks run on the
-    /// same thread, after the upload); a reader added later waits for the
+    /// lock today (the test hooks run on the same thread, after the
+    /// upload); a reader added later waits for the
     /// sync, by design — releasing it early would let the mirror sync
     /// from records another build already replaced.
     pub(super) fn upload_records(
@@ -151,12 +148,12 @@ impl Renderer3D {
         dirty
     }
 
-    /// The first `count` records of the last build, shared rather than
-    /// copied (the indirect batch stages the sphere prefix from them; a
-    /// static frame copies nothing, #345).
-    pub(crate) fn staged_record_prefix(&self, count: usize) -> SharedRecords {
+    /// A copy of the first `count` records of the last build (clipped to
+    /// the build), for the gates that compare them.
+    #[cfg(test)]
+    pub(crate) fn cached_records(&self, count: usize) -> Vec<PerObjectGpu> {
         let cache = read_lock(&self.record_cache);
-        SharedRecords::new(Arc::clone(&cache.records), count)
+        cache.records[..count.min(cache.records.len())].to_vec()
     }
 
     /// The single record build every entry point shares: buffer growth,
@@ -212,7 +209,7 @@ impl Renderer3D {
         let previous_by_entity = read_lock(&self.previous_instance_models);
         let mut next_by_entity = HashMap::with_capacity(count);
         let mut without_history: Vec<u32> = Vec::new();
-        let records = exclusive_records(&mut cache.records);
+        let records = &mut cache.records;
         records.clear();
         records.reserve(staging_capacity_for_instances(count));
         for (index, inst) in instances.iter().take(count).enumerate() {
@@ -301,7 +298,7 @@ impl Renderer3D {
         }
         let previous_by_entity = read_lock(&self.previous_instance_models);
         let mut next_by_entity = HashMap::with_capacity(dirty.len());
-        let records = Arc::make_mut(&mut cache.records);
+        let records = &mut cache.records;
         for &index in &dirty {
             let inst = &instances[index as usize];
             let entity = entities[index as usize];
@@ -362,17 +359,6 @@ impl Renderer3D {
 /// feed is a sort of a million `u32`s, a rebuild is one linear pass).
 fn names_most_of_the_frame(changed: &ComponentChanges, count: usize) -> bool {
     changed.ids.len().saturating_mul(2) >= count
-}
-
-/// The cached records for a full rebuild, written in place when no staged
-/// batch shares them. A batch still holding them keeps them, and the cache
-/// moves on to a fresh buffer instead of copying records the rebuild
-/// overwrites anyway (#345).
-fn exclusive_records(records: &mut Arc<Vec<PerObjectGpu>>) -> &mut Vec<PerObjectGpu> {
-    if Arc::get_mut(records).is_none() {
-        *records = Arc::default();
-    }
-    Arc::make_mut(records)
 }
 
 /// The record indices whose requested motion validity (`frame`) differs

@@ -753,7 +753,7 @@ impl System for RenderSubmit {
             .reads::<GpuSurfaceState>()
     }
 
-    // qual:allow(complexity, max_cognitive=31) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
     // qual:allow(complexity, max_nesting_depth=5) reason: "the textured branch checks the host, then the mesh, then the images"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
@@ -890,26 +890,17 @@ impl System for RenderSubmit {
         motion_valid.extend(staged.iter().map(|entry| entry.motion_valid));
         let mut instance_entities = extracted.instance_entities;
         instance_entities.extend(staged.iter().map(|entry| entry.entity));
-        // Convert once: the merged records feed the direct upload, and the
-        // sphere prefix (customs never indirect) stages the shared batch.
-        // An unconsumed batch (no present) gives its records up first, so
-        // the build below patches them in place (#345).
-        fs.renderer.release_staged_records();
-        let mut dirty = fs.renderer.upload_instances_with_changes(
+        // Convert once: the merged records feed the per-object buffer, and
+        // the indirect culler reads their sphere prefix in place from there
+        // (#127; custom meshes follow it and never indirect).
+        fs.renderer.upload_instances_with_changes(
             &device.0,
             &queue.0,
             InstanceFrame::new(&instances, &motion_valid, &instance_entities),
             &changes,
         );
-        if fs.renderer.indirect_draw() {
-            // The shared batch is the sphere prefix; custom meshes follow
-            // it and never indirect, so their dirty indices are dropped.
-            let record_count = extracted.instances.len();
-            let converted = fs.renderer.staged_record_prefix(record_count);
-            dirty.truncate(dirty.partition_point(|&index| (index as usize) < record_count));
-            fs.renderer
-                .stage_batch_inputs_changed(view_proj, converted, &dirty);
-        }
+        fs.renderer
+            .stage_batch_inputs(view_proj, extracted.instances.len());
         report_frame_cull(&fs.renderer);
         *custom_meshes
             .0

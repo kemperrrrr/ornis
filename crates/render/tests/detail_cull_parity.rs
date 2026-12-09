@@ -184,8 +184,7 @@ fn gpu_parity_detail_compaction_renders_the_scene_without_the_far_and_tiny_spher
     renderer.set_indirect_draw(true);
     let instances = scene(Spheres::All);
     renderer.upload_instances(&device, &queue, &instances);
-    let dirty: Vec<u32> = (0..instances.len() as u32).collect();
-    let indirect = (dirty.as_slice(), mesh.num_indices);
+    let indirect = (instances.len(), mesh.num_indices);
     let armed = renderer.profile_prepare_indirect(
         &device,
         &queue,
