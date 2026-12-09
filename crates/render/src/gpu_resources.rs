@@ -53,13 +53,14 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use glam::Vec3;
-use ornis_core::{Resources, SmartStore, System, SystemAccess};
+use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 
 use crate::antialias::MotionValidity;
 use crate::camera::camera_view_projection;
 use crate::extraction::{
-    RenderLights, extract_render_data, extract_render_data_with_changes, extract_textured_cached,
-    images_have_textures, max_mesh_params,
+    ExtractionStats, FrameUpload, RenderLights, extract_render_data,
+    extract_render_data_with_changes, extract_textured_cached, images_have_textures,
+    max_mesh_params,
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
@@ -734,6 +735,57 @@ fn fold_spheres(spheres: impl Iterator<Item = (Vec3, f32)>) -> Option<([f32; 3],
 /// a real submit (sphere + custom lanes) instead of restaging by hand.
 pub(crate) struct RenderSubmit;
 
+/// Takes the textured geometry cache out of its state so extraction does
+/// not hold the lock.
+///
+/// `RenderSubmit` stores it back before the record build; it is the only
+/// caller and runs on one thread, so a second submit during extraction
+/// would just see an empty cache.
+fn take_geometry_cache(
+    textured: Option<&GpuTexturedMaterials>,
+) -> Option<crate::extraction::TexturedGeometryCache> {
+    textured.map(|textured| {
+        std::mem::take(
+            &mut textured
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .geometry,
+        )
+    })
+}
+
+/// Extracts one frame, reusing converted geometry when the cache exists.
+fn extract_frame(
+    store: &SmartStore,
+    cache: Option<&mut crate::extraction::TexturedGeometryCache>,
+) -> (FrameUpload, ComponentChanges, ExtractionStats) {
+    let Some(cache) = cache else {
+        let (upload, changes) = extract_render_data_with_changes(store);
+        return (upload, changes, ExtractionStats::default());
+    };
+    extract_textured_cached(store, cache)
+}
+
+/// Why the textured frame cannot run on this host, if it cannot.
+fn textured_compatibility_error(fs: &GpuFrameState) -> Option<String> {
+    if !textured_host_compatible(fs) {
+        Some(
+            "textured frames require matching 1x/4x plans and Off or MSAA, without TAA".to_string(),
+        )
+    } else if fs.renderer.indirect_draw() {
+        Some("indirect drawing is not supported by the native textured host".to_string())
+    } else if fs.frame3d.parallel_recording() {
+        Some("parallel recording is not supported by the native textured host".to_string())
+    } else if fs.frame3d.technique() == crate::frame_exec::Technique::Forward
+        && fs.renderer.transparency().sorted_alpha()
+    {
+        Some("native textured forward supports opaque pipelines only".to_string())
+    } else {
+        None
+    }
+}
+
 impl System for RenderSubmit {
     fn name(&self) -> &'static str {
         "render_submit"
@@ -801,29 +853,8 @@ impl System for RenderSubmit {
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
-        // Taken out of the mutex so extraction does not hold the lock.
-        // RenderSubmit is the only caller and runs on one thread; the cache
-        // is stored back before any later pass reads it. A second submit
-        // during extract would see an empty cache.
-        let mut geometry_cache = textured.as_ref().map(|textured| {
-            std::mem::take(
-                &mut textured
-                    .0
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .geometry,
-            )
-        });
-        let (mut extracted, mut changes, stats) = if let Some(cache) = geometry_cache.as_mut() {
-            extract_textured_cached(store, cache)
-        } else {
-            let (upload, changes) = extract_render_data_with_changes(store);
-            (
-                upload,
-                changes,
-                crate::extraction::ExtractionStats::default(),
-            )
-        };
+        let mut geometry_cache = take_geometry_cache(textured);
+        let (mut extracted, mut changes, stats) = extract_frame(store, geometry_cache.as_mut());
         let mut degrade_line = None;
         let mut skip_textured_frame = false;
         if let Some(textured) = textured {
@@ -834,22 +865,7 @@ impl System for RenderSubmit {
             // Failed frames drain the change feed without updating GPU records.
             // Rebuild all records on recovery, including intervening pose edits.
             changes.exhaustive |= state.error.is_some();
-            let compatibility_error = if !textured_host_compatible(&fs) {
-                Some(
-                    "textured frames require matching 1x/4x plans and Off or MSAA, without TAA"
-                        .to_string(),
-                )
-            } else if fs.renderer.indirect_draw() {
-                Some("indirect drawing is not supported by the native textured host".to_string())
-            } else if fs.frame3d.parallel_recording() {
-                Some("parallel recording is not supported by the native textured host".to_string())
-            } else if fs.frame3d.technique() == crate::frame_exec::Technique::Forward
-                && fs.renderer.transparency().sorted_alpha()
-            {
-                Some("native textured forward supports opaque pipelines only".to_string())
-            } else {
-                None
-            };
+            let compatibility_error = textured_compatibility_error(&fs);
             if compatibility_error.is_none() {
                 let mut counts = degrade_unsupported_textured(
                     store,
