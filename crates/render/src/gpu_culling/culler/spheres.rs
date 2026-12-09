@@ -152,10 +152,9 @@ mod tests {
             glam::Quat::from_rotation_y(0.7),
             glam::Vec3::from(center),
         );
-        PerObjectGpu {
-            model: model.to_cols_array_2d(),
-            ..PerObjectGpu::default()
-        }
+        let mut record = PerObjectGpu::default();
+        record.model = model.to_cols_array_2d();
+        record
     }
 
     #[test]
