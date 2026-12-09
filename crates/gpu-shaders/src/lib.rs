@@ -97,6 +97,7 @@ impl GpuStruct for CullParams {
 /// only pick between `kept` and `0`, so the optimizer lowers them to selects
 /// and the entry's barriers stay in uniform control flow (the translator
 /// rejects a barrier behind a divergent merge).
+// qual:allow(magic_numbers) reason: "`0`..`5` are the six frustum-plane fields of `CullParams`"
 #[inline(always)]
 fn sphere_tests(
     kept: u32,
@@ -178,7 +179,7 @@ fn reserve_group_slots(lane: u32, args: Storage<AtomicU32, 0, 3, ReadWrite>) {
 ///
 /// Every invocation reaches the three barriers: the group's kept count
 /// starts at zero, the kept instances take their ranks (published in
-/// workgroup memory, [`CULLED`] for the others), invocation `0` reserves
+/// workgroup memory, `u32::MAX` for the others), invocation `0` reserves
 /// the group's slots, and the kept instances store their index.
 /// The compacted order stays dispatch order across groups and rank order
 /// within one — nondeterministic, as before.
