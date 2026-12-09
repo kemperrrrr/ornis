@@ -348,14 +348,22 @@ impl EditorState {
                     let tag = cmd_type.as_str();
                     let data = &json_data;
                     match tag {
-                        "scene_saved" => self.log(
-                            format!(
-                                "saved {} (v{})",
-                                data["path"].as_str().unwrap_or("scene"),
-                                data["version"]
-                            ),
-                            false,
-                        ),
+                        "scene_saved" => {
+                            let migrated = data["migrated"].as_bool().unwrap_or(false);
+                            let note = if migrated {
+                                " — migrated to scene format 1"
+                            } else {
+                                ""
+                            };
+                            self.log(
+                                format!(
+                                    "saved {} (v{}){note}",
+                                    data["path"].as_str().unwrap_or("scene"),
+                                    data["version"]
+                                ),
+                                false,
+                            );
+                        }
                         "scene_loaded" => {
                             self.log(
                                 format!(

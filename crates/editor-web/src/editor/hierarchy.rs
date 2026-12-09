@@ -9,6 +9,11 @@ use crate::state::{Store, component_icon, entity_icon, send_command};
 use editor_protocol::{EditorCommand, EntitySnapshot};
 use serde_json::json;
 
+/// Left padding of a top-level tree row, in px.
+const ROW_PADDING: usize = 6;
+/// Extra padding per hierarchy level, in px.
+const INDENT_STEP: usize = 14;
+
 /// One visible row: the entity and its depth in the `ChildOf` tree.
 struct TreeRowData {
     entity: EntitySnapshot,
@@ -17,7 +22,10 @@ struct TreeRowData {
 
 /// Build the visible tree. A filtered child keeps its ancestors so the
 /// hierarchy stays readable; chrome and non-matching subtrees are hidden.
+/// The filter is matched case-insensitively (normalized here, not by the
+/// caller).
 fn tree_rows(entities: &[EntitySnapshot], filter: &str) -> Vec<TreeRowData> {
+    let filter = filter.trim().to_lowercase();
     let visible: Vec<&EntitySnapshot> = entities
         .iter()
         .filter(|entity| !entity.editor.is_some_and(|marks| marks.editor_only))
@@ -29,7 +37,7 @@ fn tree_rows(entities: &[EntitySnapshot], filter: &str) -> Vec<TreeRowData> {
         .collect();
     let mut matched: HashSet<u32> = visible
         .iter()
-        .filter(|entity| filter.is_empty() || entity.label().to_lowercase().contains(filter))
+        .filter(|entity| filter.is_empty() || entity.label().to_lowercase().contains(&filter))
         .map(|entity| entity.id)
         .collect();
     // Keep the path to every match, otherwise a found child looks like a root.
@@ -99,11 +107,10 @@ fn tree_rows(entities: &[EntitySnapshot], filter: &str) -> Vec<TreeRowData> {
 pub fn Hierarchy() -> Element {
     let mut store = use_context::<Store>();
     let state = store.read();
-    let filter = state.filter.trim().to_lowercase();
+    let filter = state.filter.clone();
     let selected = state.selected.clone();
     let collapsed = state.collapsed.clone();
     let scene = state.scene.clone();
-    let filter_value = state.filter.clone();
     drop(state);
 
     let rows: Vec<_> = scene
@@ -129,7 +136,7 @@ pub fn Hierarchy() -> Element {
                         id: "tree-filter",
                         r#type: "text",
                         placeholder: "Filter",
-                        value: "{filter_value}",
+                        value: "{filter}",
                         oninput: move |event| store.write().filter = event.value(),
                     }
                 }
@@ -185,7 +192,7 @@ fn TreeRow(entity: EntitySnapshot, depth: usize, selected: bool, collapsed: bool
     } else {
         "tree-row"
     };
-    let row_style = format!("padding-left: {}px", 6 + depth * 14);
+    let row_style = format!("padding-left: {}px", ROW_PADDING + depth * INDENT_STEP);
 
     rsx! {
         button {
@@ -262,7 +269,8 @@ mod tests {
             entity(2, "child", Some(1)),
             entity(3, "unrelated", None),
         ];
-        let ids: Vec<u32> = tree_rows(&entities, "child")
+        // The filter is case-insensitive and trimmed inside the function.
+        let ids: Vec<u32> = tree_rows(&entities, "  CHILD ")
             .iter()
             .map(|row| row.entity.id)
             .collect();
