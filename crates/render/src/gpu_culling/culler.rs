@@ -22,11 +22,14 @@ use crate::detail_cull::DetailCulling;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
 
+#[cfg(feature = "test-util")]
+mod profile;
 mod resident;
+mod spheres;
 
 /// Binding slot of the `CullParams` uniform in [`CULL_COMPUTE_WGSL`].
 const PARAMS_BINDING: u32 = 0;
-/// Binding slot of the source `PerObject` array.
+/// Binding slot of the source spheres (see the `spheres` submodule).
 const SRC_BINDING: u32 = 1;
 /// Binding slot of the dense destination array.
 const DST_BINDING: u32 = 2;
@@ -78,10 +81,18 @@ pub struct Culler {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     params_buffer: wgpu::Buffer,
-    /// The source records the pass reads: the culler's own upload buffer,
-    /// or the renderer's per-object buffer for a resident culler (#127,
-    /// see [`Culler::try_new_over`]).
+    /// The source records the indirect draws bind: the culler's own
+    /// upload buffer, or the renderer's per-object buffer for a resident
+    /// culler (#127, see [`Culler::try_new_over`]). The pass itself reads
+    /// [`Self::spheres`].
     pub(crate) src_buffer: wgpu::Buffer,
+    /// One bounding sphere per source record, the only input of the
+    /// pass (16 bytes against the record's 208, #127).
+    spheres: wgpu::Buffer,
+    /// Whether [`Self::spheres`] matches the source records — always
+    /// for an owning culler, which writes both together; for a resident
+    /// one see [`Culler::sync_spheres`].
+    spheres_current: std::sync::atomic::AtomicBool,
     /// Resident CPU-side staging: `prev` is the last uploaded frame,
     /// `next` is reused across frames (no per-frame allocation), so a
     /// static scene re-uploads nothing — only the dirty runs tracked
@@ -200,6 +211,7 @@ impl Culler {
     /// the pipeline, the per-frame buffers and the bind group.
     fn over(device: &wgpu::Device, capacity: u32, src_buffer: wgpu::Buffer) -> Self {
         let (dst_buffer, args_buffer, params_buffer) = culler_buffers(device, capacity);
+        let spheres = spheres::sphere_buffer(device, capacity);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("culler shader"),
             source: wgpu::ShaderSource::Wgsl(CULL_COMPUTE_WGSL.into()),
@@ -245,7 +257,7 @@ impl Culler {
                 },
                 wgpu::BindGroupEntry {
                     binding: SRC_BINDING,
-                    resource: src_buffer.as_entire_binding(),
+                    resource: spheres.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: DST_BINDING,
@@ -265,6 +277,8 @@ impl Culler {
             bind_group,
             params_buffer,
             src_buffer,
+            spheres,
+            spheres_current: std::sync::atomic::AtomicBool::new(false),
             staging: std::sync::Mutex::new(CullerStaging::default()),
             staged_count: std::sync::atomic::AtomicU32::new(0),
             upload_valid: std::sync::atomic::AtomicBool::new(false),
@@ -282,7 +296,8 @@ impl Culler {
     }
 
     /// One write of the staged records' dirty runs into the source
-    /// buffer — the single dirty-fill implementation
+    /// buffer, and of their spheres into the sphere buffer — the single
+    /// dirty-fill implementation
     /// [`Culler::compact`], [`Culler::compact_changed`] and the profile
     /// hook all share (one copy of the offset/size/write loop). Runs whose clean gap is
     /// small merge into one write first (see [`merge_close_ranges`]).
@@ -302,6 +317,7 @@ impl Culler {
                 bytemuck::cast_slice(&records[start..start + range.count as usize]),
             );
         }
+        self.write_sphere_runs(queue, records, ranges);
     }
 
     /// One staging transition under the resident lock: `build` fills the
@@ -354,43 +370,6 @@ impl Culler {
         });
         self.prewrite_frame(queue, view_proj, index_count, instances.len() as u32);
         Ok(())
-    }
-
-    // qual:allow(test_quality, untested) reason: "test-util profiling hook reached only by the criterion culling bench (a separate crate), never under libtest"
-    /// Test-only profiling hook: the per-frame uniform and indirect-args
-    /// pre-write of [`Culler::prewrite_frame`], timed on its own by the
-    /// culling bench (the production entry points still call the private
-    /// method inline).
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn profile_prewrite(
-        &self,
-        queue: &wgpu::Queue,
-        view_proj: &Mat4,
-        index_count: u32,
-        count: u32,
-    ) {
-        self.prewrite_frame(queue, view_proj, index_count, count);
-    }
-
-    // qual:allow(test_quality, untested) reason: "test-util profiling hook reached only by the criterion culling bench (a separate crate), never under libtest"
-    /// Test-only profiling hook: the dirty-fill writes of one frame over
-    /// bench-owned records and `(start, count)` runs — the same
-    /// [`Culler::write_dirty`] the staging entry points use, so the
-    /// bench times production write code against its own diff history.
-    #[cfg(feature = "test-util")]
-    #[doc(hidden)]
-    pub fn profile_write_dirty(
-        &self,
-        queue: &wgpu::Queue,
-        records: &[PerObjectGpu],
-        ranges: &[(u32, u32)],
-    ) {
-        let runs: Vec<DirtyRange> = ranges
-            .iter()
-            .map(|&(start, count)| DirtyRange { start, count })
-            .collect();
-        self.write_dirty(queue, records, &runs);
     }
 
     /// Pre-writes the per-frame uniform (with the detail thresholds of

@@ -118,5 +118,6 @@ impl Renderer3D {
             WriteDebt::Whole => upload_ranges(len, None, full),
         };
         self.write_record_ranges(queue, &cache.records, &ranges);
+        self.write_cull_spheres(queue, &cache.records, &ranges);
     }
 }
