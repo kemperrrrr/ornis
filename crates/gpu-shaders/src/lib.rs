@@ -97,8 +97,8 @@ impl GpuStruct for CullParams {
 /// only pick between `kept` and `0`, so the optimizer lowers them to selects
 /// and the entry's barriers stay in uniform control flow (the translator
 /// rejects a barrier behind a divergent merge).
-// qual:allow(magic_numbers) reason: "`0`..`5` are the six frustum-plane fields of `CullParams`"
 #[inline(always)]
+// qual:allow(complexity, magic_numbers) reason: "`0`..`5` are the six frustum-plane fields of `CullParams`"
 fn sphere_tests(
     kept: u32,
     params: Uniform<CullParams, 0, 0>,
