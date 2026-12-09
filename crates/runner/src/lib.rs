@@ -18,7 +18,9 @@ use crossbeam_channel::{Receiver, Sender};
 use ornis_app::GameWorld;
 use ornis_app::session::clamp_frame_dt;
 use ornis_core::InputState;
-use ornis_render::{AntiAliasMode, AoMethod, AoSettings, AoWiring, DetailCulling, FrameCulling};
+use ornis_render::{
+    AntiAliasMode, AoMethod, AoSettings, AoWiring, DetailCulling, FrameCulling, LodSelection,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -51,6 +53,7 @@ pub const NATIVE_USAGE: &str = "Native rendering options:\n\
   --frames N                     stop after N frames\n\
   --frame-culling MODE           off|linear|bvh|auto (default: auto)\n\
   --detail-culling SPEC          off|DIST|DIST,SIZE camera distance/size culling\n\
+  --lod SPEC                     off|A,B,C mesh LOD screen sizes (default: off)\n\
   --cull-debug                   draw what culling dropped (or ORNIS_CULL_DEBUG=1)\n\
   --stats                        show frame statistics\n\
   --help, -h                     show these options";
@@ -95,7 +98,7 @@ pub type BuildWorld = Box<dyn FnOnce() -> (GameWorld, u32)>;
 
 /// Native run options: window title plus the CLI conventions
 /// (`--remote-editor`, `--frames N`, `--aa MODE`, `--frame-culling MODE`,
-/// `--detail-culling SPEC`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`); see
+/// `--detail-culling SPEC`, `--lod SPEC`, `--textured-materials`, `--textured-forward`, `--ao MODE`, `--stats`); see
 /// [`NativeOptions::from_env`].
 pub struct NativeOptions {
     /// Window title.
@@ -126,6 +129,9 @@ pub struct NativeOptions {
     /// `--detail-culling off|DIST|DIST,SIZE`, else
     /// [`ornis_render::DETAIL_CULLING_ENV`], else off.
     pub detail_culling: DetailCulling,
+    /// Mesh LOD selection of the camera view (#126): `--lod off|A,B,C`,
+    /// else [`ornis_render::LOD_ENV`], else off.
+    pub lod: LodSelection,
 }
 
 impl NativeOptions {
@@ -150,6 +156,7 @@ impl NativeOptions {
         let mut anti_alias = AntiAliasMode::Msaa;
         let mut frame_culling = None;
         let mut detail_culling = None;
+        let mut lod = None;
         let mut textured_materials = false;
         let mut textured_forward = false;
         let mut ambient_occlusion = Ok(None);
@@ -184,6 +191,7 @@ impl NativeOptions {
                 "--detail-culling" => {
                     detail_culling = next_option_value(&mut args).map(known_detail_culling);
                 }
+                "--lod" => lod = next_option_value(&mut args).map(known_lod),
                 "--frame-culling" => assign_frame_culling(
                     &mut frame_culling,
                     &mut argument_error,
@@ -220,6 +228,9 @@ impl NativeOptions {
             detail_culling: detail_culling
                 .flatten()
                 .unwrap_or_else(ornis_render::detail_culling_from_env),
+            lod: lod
+                .flatten()
+                .unwrap_or_else(ornis_render::lod_selection_from_env),
         }
     }
 }
@@ -374,6 +385,20 @@ fn known_detail_culling(spec: &str) -> Option<DetailCulling> {
     thresholds
 }
 
+/// The selection of the `--lod` value `spec`; an unknown spelling warns on
+/// stderr and yields `None` (the environment or off).
+fn known_lod(spec: &str) -> Option<LodSelection> {
+    let selection = LodSelection::from_spec(spec);
+    if selection.is_none() {
+        eprintln!(
+            "[ornis-runner] unknown --lod value `{spec}` (expected off or up to three sizes \
+             A,B,C); using {} or off",
+            ornis_render::LOD_ENV
+        );
+    }
+    selection
+}
+
 /// Whether the culling debug overlay is on: `--cull-debug` in `argv`, else
 /// the [`ornis_render::CULL_DEBUG_ENV`] switch `env`.
 fn cull_debug_requested(argv: impl IntoIterator<Item = String>, env: bool) -> bool {
@@ -389,6 +414,8 @@ struct RenderOptions {
     frame_culling: FrameCulling,
     /// Distance and screen-size culling of the camera view.
     detail_culling: DetailCulling,
+    /// Mesh LOD selection of the camera view.
+    lod: LodSelection,
     /// Textured deferred materials are active.
     textured_materials: bool,
     /// Textured forward replaces textured deferred.
@@ -579,6 +606,7 @@ impl GameApp {
             anti_alias,
             frame_culling,
             detail_culling,
+            lod,
             textured_materials,
             textured_forward,
             ambient_occlusion,
@@ -689,6 +717,7 @@ impl GameApp {
         renderer3d.set_anti_alias(anti_alias);
         renderer3d.set_frame_culling(frame_culling);
         renderer3d.set_detail_culling(detail_culling);
+        renderer3d.set_lod_selection(lod);
         renderer3d.set_cull_debug(cull_debug_requested(
             std::env::args(),
             ornis_render::cull_debug_from_env(),
@@ -728,11 +757,12 @@ impl GameApp {
                 sample_count,
             )
         };
-        let sphere_mesh = ornis_render::create_sphere(
+        // #126: the shared sphere carries its coarser levels; level 0 is
+        // the sphere drawn while LOD selection is off.
+        let sphere_mesh = ornis_render::create_sphere_lods(
             &device,
             1.0,
-            DEFAULT_SPHERE_SEGMENTS,
-            DEFAULT_SPHERE_RINGS,
+            &ornis_render::sphere_lod_chain((DEFAULT_SPHERE_SEGMENTS, DEFAULT_SPHERE_RINGS)),
         );
 
         let (mut runtime, entity_count) = build();
@@ -964,6 +994,7 @@ impl ApplicationHandler for GameApp {
                 anti_alias: self.options.anti_alias,
                 frame_culling: self.options.frame_culling,
                 detail_culling: self.options.detail_culling,
+                lod: self.options.lod,
                 textured_materials: self.options.textured_materials,
                 textured_forward: self.options.textured_forward,
                 ambient_occlusion: self.ambient_occlusion,
@@ -1179,10 +1210,10 @@ impl ApplicationHandler for GameApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        AntiAliasMode, AoMethod, AoSettings, DetailCulling, FrameCulling, NATIVE_USAGE,
-        NativeAoError, NativeOptions, anti_alias_by_name, cull_debug_requested,
-        known_detail_culling, known_frame_culling, textured_deferred_plan, validate_ao_options,
-        validate_textured_options,
+        AntiAliasMode, AoMethod, AoSettings, DetailCulling, FrameCulling, LodSelection,
+        NATIVE_USAGE, NativeAoError, NativeOptions, anti_alias_by_name, cull_debug_requested,
+        known_detail_culling, known_frame_culling, known_lod, textured_deferred_plan,
+        validate_ao_options, validate_textured_options,
     };
 
     fn options(args: &[&str]) -> NativeOptions {
@@ -1389,5 +1420,17 @@ mod tests {
         assert!(!parsed.is_off());
         assert_eq!(known_detail_culling("off"), Some(DetailCulling::OFF));
         assert_eq!(known_detail_culling("far"), None, "a typo falls back");
+    }
+
+    #[test]
+    fn native_cli_reads_the_lod_selection_and_rejects_typos() {
+        let parsed = options(&["--lod", "0.1,0.04"]).lod;
+        assert_eq!(
+            parsed,
+            LodSelection::from_spec("0.1,0.04").unwrap_or_default()
+        );
+        assert!(!parsed.is_off());
+        assert_eq!(known_lod("off"), Some(LodSelection::OFF));
+        assert_eq!(known_lod("near"), None, "a typo falls back");
     }
 }

@@ -661,7 +661,7 @@ impl Renderer3D {
         };
         rpass.set_pipeline(&self.forward_pass.listed_pipeline);
         rpass.set_bind_group(1, indices, &[]);
-        rpass.draw_indexed(0..mesh.num_indices, 0, listed.instances());
+        listed.draw(rpass, mesh);
         rpass.set_pipeline(&self.forward_pass.pipeline);
     }
 

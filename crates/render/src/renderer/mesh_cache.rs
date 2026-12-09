@@ -390,6 +390,7 @@ impl CustomMeshCache {
                 vertex_count,
                 // Never in the culled shared batch (#337): unbounded.
                 bounding_radius: f32::INFINITY,
+                lods: Vec::new(),
             },
             morph: morph_draw,
         }

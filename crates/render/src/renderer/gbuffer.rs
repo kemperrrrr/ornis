@@ -893,7 +893,7 @@ impl Renderer3D {
         rpass.set_bind_group(1, indices, &[]);
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed(0..mesh.num_indices, 0, listed.instances());
+        listed.draw(rpass, mesh);
     }
 
     fn draw_shared_batch(

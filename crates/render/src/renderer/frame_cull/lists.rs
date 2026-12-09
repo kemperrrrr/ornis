@@ -13,6 +13,8 @@ use std::ops::Range;
 use glam::Mat4;
 
 use super::FrameCull;
+use crate::lod::MAX_LOD_LEVELS;
+use crate::mesh::Mesh;
 
 /// Bytes per packed slot index.
 const INDEX_BYTES: usize = std::mem::size_of::<u32>();
@@ -27,6 +29,10 @@ pub(crate) struct ListedBatch {
     pub(crate) first: u32,
     /// Listed slots.
     pub(crate) count: u32,
+    /// Slots per mesh level when the camera list is ordered by level
+    /// (#126): the first `levels[0]` slots draw level 0, the next
+    /// `levels[1]` level 1, and so on. `None` draws the full mesh.
+    pub(crate) levels: Option<[u32; MAX_LOD_LEVELS]>,
 }
 
 impl ListedBatch {
@@ -34,6 +40,25 @@ impl ListedBatch {
     /// words of the bound buffer.
     pub(crate) const fn instances(&self) -> Range<u32> {
         self.first..self.first + self.count
+    }
+
+    /// Records the listed draw of `mesh` with its pipeline and bindings in
+    /// place: one draw of the full mesh over the list, or one draw per
+    /// non-empty level over that level's index range and run of the list
+    /// (#126).
+    pub(crate) fn draw(&self, rpass: &mut wgpu::RenderPass<'_>, mesh: &Mesh) {
+        let Some(levels) = self.levels.filter(|_| !mesh.lods.is_empty()) else {
+            rpass.draw_indexed(0..mesh.num_indices, 0, self.instances());
+            return;
+        };
+        let mut first = self.first;
+        for (level, count) in levels.into_iter().enumerate() {
+            if count > 0 {
+                let lod = mesh.lod(level);
+                rpass.draw_indexed(lod.indices(), lod.base_vertex, first..first + count);
+            }
+            first += count;
+        }
     }
 }
 
@@ -223,6 +248,7 @@ pub(super) fn pack_lists(
                 .map(|(group, _)| group.clone()),
             first: base + start,
             count,
+            levels: None,
         })
         .collect();
     Some(lists)

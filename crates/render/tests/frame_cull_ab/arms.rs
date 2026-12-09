@@ -1,12 +1,13 @@
 //! The interleaved arms of the frame A/B and their block order.
 
-use ornis_render::FrameCulling;
+use ornis_render::{FrameCulling, LodSelection};
 
 /// One interleaved block kind: a culling mode, whether the instance
 /// upload writes the whole frame as before the dirty runs (`off_full`,
 /// the in-run reference of the upload), and whether the camera draw goes
 /// through the GPU compaction and `draw_indexed_indirect` (`indirect`),
-/// there split by the two-phase Hi-Z test (`occlusion`).
+/// there split by the two-phase Hi-Z test (`occlusion`), and whether the
+/// camera list is split by mesh level (`lod`, [`BENCH_LOD`]).
 #[derive(Clone, Copy)]
 pub(super) struct Arm {
     pub(super) name: &'static str,
@@ -14,7 +15,16 @@ pub(super) struct Arm {
     pub(super) full_upload: bool,
     pub(super) indirect: bool,
     pub(super) occlusion: bool,
+    pub(super) lod: bool,
 }
+
+/// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
+/// 0.5 under the 60° camera switch level about 29, 72, and 173 m from
+/// the eye, so the `vertex` view draws all four levels.
+pub(super) const BENCH_LOD: LodSelection = LodSelection {
+    screen_sizes: [0.03, 0.012, 0.005],
+    hysteresis: 0.1,
+};
 
 const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
     Arm {
@@ -23,6 +33,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         full_upload,
         indirect: false,
         occlusion: false,
+        lod: false,
     }
 }
 
@@ -39,6 +50,7 @@ const INDIRECT: Arm = Arm {
     full_upload: false,
     indirect: true,
     occlusion: false,
+    lod: false,
 };
 
 /// [`INDIRECT`] plus the two-phase Hi-Z occlusion test (#233 M1): the
@@ -50,13 +62,23 @@ const OCCLUSION: Arm = Arm {
     ..INDIRECT
 };
 
+/// `linear` with the camera list split by mesh level (#126, [`BENCH_LOD`]):
+/// the g-buffer draws each level's index range. Reported next to
+/// `linear` with the camera triangles of both, not gated.
+const LOD: Arm = Arm {
+    name: "lod",
+    lod: true,
+    ..arm("linear", FrameCulling::Linear, false)
+};
+
 /// The interleaved arms, in report order. Each compared pair (`off` /
-/// `off_full`, `linear` / `auto`, `auto` / `indirect`, `indirect` /
-/// `occlusion`) sits side by side, so it runs back to back in every round
-/// ([`round_order`]).
-pub(super) const ARMS: [Arm; 7] = [
+/// `off_full`, `lod` / `linear`, `linear` / `auto`, `auto` / `indirect`,
+/// `indirect` / `occlusion`) sits side by side, so it runs back to back
+/// in every round ([`round_order`]).
+pub(super) const ARMS: [Arm; 8] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
+    LOD,
     arm("linear", FrameCulling::Linear, false),
     arm("auto", FrameCulling::Auto, false),
     INDIRECT,

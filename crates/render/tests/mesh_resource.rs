@@ -18,7 +18,7 @@ use ornis_assets::scene::{
 use ornis_core::units::{Clamped01, PositiveF32};
 use ornis_render::RenderWorld;
 use ornis_render::gpu_resources::{GpuDevice, GpuMesh, install_render_mesh};
-use ornis_render::mesh::create_sphere;
+use ornis_render::mesh::{create_sphere, create_sphere_lods, sphere_lod_chain};
 
 /// A probe scene with one dielectric sphere per requested tessellation.
 fn probe_scene(tessellations: &[(u32, u32)]) -> Scene {
@@ -95,9 +95,10 @@ fn mesh_resource_follows_tessellation_lane() {
 
         let (segments, rings, vertices, indices) = mesh_state(&world);
         assert_eq!((segments, rings), (48, 32), "X2: params follow the lane");
-        let reference = create_sphere(device, 1.0, 48, 32);
+        // #126: the mesh carries its LOD chain; level 0 is the plain sphere.
+        let reference = create_sphere_lods(device, 1.0, &sphere_lod_chain((48, 32)));
         assert_eq!(vertices, reference.vertex_count);
-        assert_eq!(indices, reference.num_indices);
+        assert_eq!(indices, create_sphere(device, 1.0, 48, 32).num_indices);
 
         // A coarser scene joins — the max (and the mesh) stays.
         world.replace_scene(&probe_scene(&[(48, 32), (16, 12)]));
@@ -109,8 +110,9 @@ fn mesh_resource_follows_tessellation_lane() {
         world.run_frame(0.0);
         let (segments, rings, vertices, indices) = mesh_state(&world);
         assert_eq!((segments, rings), (64, 40));
-        let reference = create_sphere(device, 1.0, 64, 40);
+        // #126: the mesh carries its LOD chain; level 0 is the plain sphere.
+        let reference = create_sphere_lods(device, 1.0, &sphere_lod_chain((64, 40)));
         assert_eq!(vertices, reference.vertex_count);
-        assert_eq!(indices, reference.num_indices);
+        assert_eq!(indices, create_sphere(device, 1.0, 64, 40).num_indices);
     });
 }

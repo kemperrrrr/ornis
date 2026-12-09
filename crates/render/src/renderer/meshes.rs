@@ -48,6 +48,7 @@ pub fn upload_custom_mesh(
         vertex_count: vertices.len() as u32,
         // Never in the culled shared batch (#337): unbounded.
         bounding_radius: f32::INFINITY,
+        lods: Vec::new(),
     })
 }
 
@@ -120,6 +121,7 @@ pub fn upload_skinned_mesh(
         vertex_count: vertices.len() as u32,
         // Never in the culled shared batch (#337): unbounded.
         bounding_radius: f32::INFINITY,
+        lods: Vec::new(),
     })
 }
 
@@ -162,6 +164,7 @@ pub fn upload_vertex_rows(
         vertex_count: vertices.len() as u32,
         // Never in the culled shared batch (#337): unbounded.
         bounding_radius: f32::INFINITY,
+        lods: Vec::new(),
     })
 }
 

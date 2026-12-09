@@ -587,7 +587,8 @@ impl System for RenderMesh {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if params != mesh_state.params {
-            mesh_state.mesh = crate::mesh::create_sphere(&device.0, 1.0, params.0, params.1);
+            let chain = crate::mesh::sphere_lod_chain(params);
+            mesh_state.mesh = crate::mesh::create_sphere_lods(&device.0, 1.0, &chain);
             mesh_state.params = params;
         }
     }

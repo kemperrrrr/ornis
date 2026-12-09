@@ -157,7 +157,7 @@ impl DetailView {
 /// `DetailView::size_scale` for the vertical projection scale `scale`
 /// and the [`threshold`] `min`; `0` when the threshold is off or the
 /// quotient leaves `f32`.
-fn size_scale(scale: f64, min: f32) -> f32 {
+pub(crate) fn size_scale(scale: f64, min: f32) -> f32 {
     let quotient = (scale / f64::from(min)) as f32;
     match min > 0.0 && quotient.is_finite() {
         true => quotient,
@@ -174,7 +174,7 @@ fn size_scale(scale: f64, min: f32) -> f32 {
 /// The scale is the clip-`y` row with its component along the clip-`w`
 /// row removed (so it ignores TAA jitter), divided by the length of the
 /// clip-`w` row (so it ignores scale in the view matrix).
-fn perspective(view_proj: &Mat4) -> Option<(Vec3, f64)> {
+pub(crate) fn perspective(view_proj: &Mat4) -> Option<(Vec3, f64)> {
     /// Homogeneous (clip-w) row of a 4×4 view-projection matrix.
     const CLIP_W_ROW: usize = 3;
     let matrix = view_proj.as_dmat4();

@@ -371,6 +371,7 @@ fn only_cube_faces_flip_the_shadow_winding() {
     assert!(!ShadowView::Cascade(1).mirrored());
 }
 
+mod lod;
 mod repair;
 
 #[test]
