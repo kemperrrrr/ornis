@@ -354,8 +354,12 @@ fn write_tally_counts_the_runs_of_every_upload() {
     let frame_bytes = (len * RECORD_BYTES) as u64;
     let _ = rig.upload_moved(&[], true);
     assert_eq!(tally(&rig), (1, frame_bytes), "first frame");
+    // The first frame's records settle on the next one (a rebuild of
+    // every record); the sparse move must come after that.
+    while !rig.upload_moved(&[], false).is_empty() {}
     let before = tally(&rig);
     let dirty = rig.upload_moved(&[10, 20, 3000], false);
+    assert_eq!(dirty, vec![10, 20, 3000], "sparse move");
     let runs = upload_ranges(len, Some(&dirty), false);
     let records: u64 = runs.iter().map(|range| u64::from(range.count)).sum();
     assert_eq!(runs.len(), 2, "10 and 20 merge, 3000 stays apart");
