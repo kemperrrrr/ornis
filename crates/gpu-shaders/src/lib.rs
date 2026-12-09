@@ -51,6 +51,11 @@ const ARGS_COUNT: u32 = 1;
 const GROUP_KEPT: u32 = 0;
 /// Word of the workgroup array holding the group's first dense slot.
 const GROUP_FIRST: u32 = 0;
+/// First word of the per-invocation ranks in the workgroup array (one word
+/// per invocation of the 64-wide group, after [`GROUP_FIRST`]).
+const GROUP_RANKS: u32 = 1;
+/// Rank word of an invocation whose instance is culled.
+const CULLED: u32 = u32::MAX;
 
 /// Field tag of a `vec4<f32>` in `ornis_gpu.types`.
 const TAG_VEC4: u8 = ornis_gpu_shader::TYPE_TAG_VEC4;
@@ -172,8 +177,9 @@ fn reserve_group_slots(lane: u32, args: Storage<AtomicU32, 0, 3, ReadWrite>) {
 /// word 1.
 ///
 /// Every invocation reaches the three barriers: the group's kept count
-/// starts at zero, the kept instances take their ranks, invocation `0`
-/// reserves the group's slots, and the kept instances store their index.
+/// starts at zero, the kept instances take their ranks (published in
+/// workgroup memory, [`CULLED`] for the others), invocation `0` reserves
+/// the group's slots, and the kept instances store their index.
 /// The compacted order stays dispatch order across groups and rank order
 /// within one — nondeterministic, as before.
 ///
@@ -194,15 +200,20 @@ pub fn cs_main(
         WorkgroupAtomicU32::store(GROUP_KEPT, 0);
     }
     workgroup_barrier();
-    let kept = sphere_kept(id, params, src);
-    let mut rank = 0;
-    if kept != 0 {
+    let mut rank = CULLED;
+    if sphere_kept(id, params, src) != 0 {
         rank = WorkgroupAtomicU32::add(GROUP_KEPT, 1);
     }
+    // The rank goes through workgroup memory rather than staying in a
+    // register: the store after the barriers then tests a value the
+    // optimizer cannot correlate with the branch above, so it never
+    // duplicates the barriers into the two arms of that branch.
+    WorkgroupU32::store(GROUP_RANKS + lane, rank);
     workgroup_barrier();
     reserve_group_slots(lane, args);
     workgroup_barrier();
-    if kept != 0 {
+    let rank = WorkgroupU32::load(GROUP_RANKS + lane);
+    if rank != CULLED {
         let slot = WorkgroupU32::load(GROUP_FIRST) + rank;
         if slot < dst.len() {
             dst.store(slot, id);

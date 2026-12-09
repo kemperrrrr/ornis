@@ -31,7 +31,10 @@ jobs:
           {
             echo '<!--shadergen-log-->'
             echo '```'
-            grep -v '^ *Compiling\|^ *Downloaded\|^ *Downloading' "$RUNNER_TEMP/gen.txt" | tail -c 20000
+            grep -v 'Compiling\|Downloaded\|Downloading' "$RUNNER_TEMP/gen.txt" | tail -c 4000
+            echo '```'
+            echo '```llvm'
+            for ll in $(find target/shaders -name '*.ll'); do echo "; $ll"; awk '/^define .*cs_main/,/^}/' "$ll"; done | head -c 40000
             echo '```'
           } > "$RUNNER_TEMP/body.md"
           gh pr comment 367 --body-file "$RUNNER_TEMP/body.md"
