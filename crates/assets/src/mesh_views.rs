@@ -501,6 +501,14 @@ mod tests {
             compact.positions.is_empty(),
             "positions are rebuilt from the origins"
         );
+        let full_len = serde_json::to_string(&view).expect("view serializes").len();
+        let compact_len = serde_json::to_string(&compact)
+            .expect("view serializes")
+            .len();
+        assert!(
+            compact_len < full_len,
+            "the compact view is smaller: {compact_len} < {full_len}"
+        );
 
         let expanded = compact
             .expand(&ImportedMeshView::from(&source))

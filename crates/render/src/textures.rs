@@ -780,6 +780,21 @@ mod tests {
     }
 
     #[test]
+    fn source_channels_does_not_split_identical_uploads() {
+        // The cache stores uploaded RGBA bytes; a two-channel source that
+        // expanded to the same RGBA is the same GPU texture. `source_channels`
+        // only selects the normal decode format in `MaterialTextureSet`, so it
+        // must not create a second cache entry.
+        let rgba = solid_image(2, 2, [10, 20, 30, 40]);
+        let two_channel = rgba.clone().with_source_channels(2);
+        assert_ne!(rgba, two_channel, "the metadata still distinguishes them");
+        assert_eq!(
+            texture_cache_key(&rgba, TextureRole::Normal),
+            texture_cache_key(&two_channel, TextureRole::Normal)
+        );
+    }
+
+    #[test]
     fn cache_key_is_stable_and_role_sensitive() {
         let image = solid_image(2, 2, [10, 20, 30, 40]);
         let role = TextureRole::BaseColor;
