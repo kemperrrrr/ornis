@@ -34,6 +34,9 @@ use ornis_core::SmartStore;
 use ornis_core::units::PositiveF32;
 
 use crate::antialias::MotionValidity;
+use crate::decal::Decal;
+use crate::decal::DecalInstance;
+use crate::decal::MAX_DECALS;
 use crate::mesh_upload::SoupCache;
 use crate::mesh_upload::UploadCache;
 use crate::renderer::InstanceData;
@@ -115,6 +118,10 @@ pub struct FrameUpload {
     /// Per-entity custom geometry (one entry per valid `MeshDesc::Custom`
     /// entity — drawn with its own uploaded mesh, never the sphere).
     pub custom_meshes: Vec<CustomMeshEntry>,
+    /// Projected decals of this frame, highest priority first and capped at
+    /// [`MAX_DECALS`]. Empty when the scene has none, which keeps the decal
+    /// pass a no-op.
+    pub decals: Vec<DecalInstance>,
 }
 /// Tessellation floor when no complete renderable entity asks for more
 /// (the `FrameUpload::default` `mesh_params`).
@@ -129,6 +136,7 @@ impl Default for FrameUpload {
             instances: Vec::new(),
             instance_entities: Vec::new(),
             custom_meshes: Vec::new(),
+            decals: Vec::new(),
         }
     }
 }
@@ -320,6 +328,36 @@ fn world_trs(
     } else {
         desc.map(|desc| (desc.translation, desc.rotation.get(), desc.scale))
     }
+}
+
+/// Places every decal on its entity transform, highest priority first.
+///
+/// Ties keep lane order; entries past [`MAX_DECALS`] are dropped.
+fn extract_decals(store: &SmartStore) -> Vec<DecalInstance> {
+    let Some(decals) = store.read_lane::<Decal>() else {
+        return Vec::new();
+    };
+    let globals = store.read_lane::<GlobalTransform>();
+    let transforms = store.read_lane::<TransformDesc>();
+    let mut placed: Vec<(i32, DecalInstance)> = decals
+        .entities
+        .iter()
+        .zip(decals.iter())
+        .filter_map(|(&entity, decal)| {
+            let (translation, rotation, _scale) = world_trs(
+                globals.as_ref().and_then(|lane| lane.get(entity)),
+                transforms.as_ref().and_then(|lane| lane.get(entity)),
+            )?;
+            Some((
+                decal.priority,
+                DecalInstance::new(decal, translation, rotation),
+            ))
+        })
+        .collect();
+    // Stable: equal priorities keep the lane order.
+    placed.sort_by(|left, right| right.0.cmp(&left.0));
+    placed.truncate(MAX_DECALS);
+    placed.into_iter().map(|(_, instance)| instance).collect()
 }
 fn skin_motion_validity(skinning: SkinningMode) -> MotionValidity {
     match skinning {
@@ -564,6 +602,7 @@ fn extract_with_stats(
     if order.is_empty() {
         return end_frame(extracted, stats, geometry);
     }
+    extracted.decals = extract_decals(store);
     let transforms = store.read_lane::<TransformDesc>();
     let globals = store.read_lane::<GlobalTransform>();
     let Some(meshes) = store.read_lane::<MeshDesc>() else {
@@ -1839,5 +1878,49 @@ mod tests {
         let (first, second) = (&extracted.custom_meshes[0], &extracted.custom_meshes[1]);
         assert_eq!(first.indices, second.indices);
         assert_eq!(first.vertices.len(), second.vertices.len());
+    }
+
+    #[test]
+    fn decals_are_placed_sorted_by_priority_and_capped() {
+        use crate::decal::Decal;
+        use crate::decal::MAX_DECALS;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        for (index, priority) in [1, 3, 2].into_iter().enumerate() {
+            let handle = store.create_entity();
+            let mut transform = TransformDesc::IDENTITY;
+            transform.translation = glam::Vec3::new(index as f32, 0.0, 0.0);
+            store.insert(handle, transform);
+            store.insert(
+                handle,
+                Decal {
+                    priority,
+                    ..Default::default()
+                },
+            );
+        }
+        let upload = extract_render_data(store);
+        let centers: Vec<_> = upload
+            .decals
+            .iter()
+            .map(|decal| decal.inverse_model.inverse().w_axis.truncate())
+            .collect();
+        assert_eq!(
+            centers,
+            vec![
+                glam::Vec3::new(1.0, 0.0, 0.0),
+                glam::Vec3::new(2.0, 0.0, 0.0),
+                glam::Vec3::ZERO,
+            ],
+            "priority 3, then 2, then 1"
+        );
+
+        for _ in 0..MAX_DECALS {
+            let handle = store.create_entity();
+            store.insert(handle, TransformDesc::IDENTITY);
+            store.insert(handle, Decal::default());
+        }
+        assert_eq!(extract_render_data(store).decals.len(), MAX_DECALS);
     }
 }
