@@ -249,7 +249,8 @@ fn run_scene(
         (ARGS_WORDS * std::mem::size_of::<u32>()) as u64,
     );
     // The per-instance LOD levels (#126): bound, never touched with one level.
-    let levels = storage_buffer(&device.device, "cull-levels", 4);
+    let word = std::mem::size_of::<u32>() as u64;
+    let levels = storage_buffer(&device.device, "cull-levels", word);
     let bind_over = |source: &wgpu::Buffer| {
         device.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cull ab"),
@@ -502,6 +503,7 @@ fn pack_params(count: u32) -> Vec<u8> {
     bytes[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
     // One LOD level (#126) whose region holds every record.
     let region_at = std::mem::offset_of!(CullParams, region);
-    bytes[region_at..region_at + 4].copy_from_slice(&count.to_le_bytes());
+    let region = count.to_le_bytes();
+    bytes[region_at..region_at + region.len()].copy_from_slice(&region);
     bytes
 }

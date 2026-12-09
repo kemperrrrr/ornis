@@ -29,6 +29,7 @@
 mod bind;
 mod gpu;
 mod layout;
+mod lists;
 mod pass;
 #[cfg(feature = "test-util")]
 mod readback;
@@ -41,7 +42,7 @@ mod tests;
 
 use glam::Mat4;
 
-use gpu::OcclusionList;
+use lists::OcclusionList;
 pub(crate) use pass::OcclusionPass;
 #[cfg(feature = "test-util")]
 pub use readback::{OcclusionCounts, OcclusionSnapshot};
@@ -118,7 +119,7 @@ impl Renderer3D {
     ) {
         let staged = read_lock(&self.culler)
             .as_ref()
-            .map(|culler| (gpu::region_layout(culler), culler.staged_levels()));
+            .map(|culler| (lists::region_layout(culler), culler.staged_levels()));
         let mut state = self.occlusion_state();
         let Some((layout, levels)) = staged.filter(|_| state.enabled) else {
             return;

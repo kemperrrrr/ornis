@@ -15,7 +15,7 @@ use super::cull_storage_buffer;
 use super::own_src_buffer;
 use crate::gpu_culling::CullParams;
 use crate::gpu_culling::lod::{
-    LevelRanges, level_args_bytes, level_args_offset, region_slots, with_lod,
+    LevelRanges, level_args_bytes, level_record, region_slots, with_lod,
 };
 use crate::lod::{LodSelection, MAX_LOD_LEVELS};
 
@@ -188,11 +188,7 @@ impl Culler {
     /// Level `level`'s args record of [`Culler::args_buffer`], as a storage
     /// binding (the occlusion test reads its instance count).
     pub(crate) fn level_args(&self, level: u32) -> wgpu::BufferBinding<'_> {
-        wgpu::BufferBinding {
-            buffer: &self.args_buffer,
-            offset: level_args_offset(level),
-            size: NonZeroU64::new(RECORD_BYTES),
-        }
+        level_record(&self.args_buffer, level, RECORD_BYTES)
     }
 }
 

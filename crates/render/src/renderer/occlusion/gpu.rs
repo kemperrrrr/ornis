@@ -11,16 +11,14 @@
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
-use super::bind::{
-    binding_group, buffer, buffer_type, compute_entry, compute_pipeline, reduce_group, storage,
-};
+use super::bind::{buffer, buffer_type, compute_entry, compute_pipeline, reduce_group, storage};
 use super::layout::{
-    ARGS_WORDS, HIDDEN_COUNT_WORD, KEPT_COUNT_WORD, OcclusionParams, PHASE_ARGS_BYTES,
-    PyramidLevel, pyramid_levels, pyramid_params,
+    HIDDEN_COUNT_WORD, KEPT_COUNT_WORD, OcclusionParams, PyramidLevel, pyramid_levels,
+    pyramid_params,
 };
+use super::lists::{Lists, RegionLayout, phase_args, region_layout};
 use super::pass::OcclusionPass;
-use crate::gpu_culling::lod::{LEVEL_ARGS_BYTES, level_args_offset};
-use crate::gpu_culling::{Culler, LevelRanges, region_binding};
+use crate::gpu_culling::{Culler, LevelRanges};
 
 /// Generated from `crates/gpu-hiz` (`cs_main_pyramid`) by
 /// `cargo xtask build-shaders`; CI checks it for drift.
@@ -30,98 +28,6 @@ const TEST_WGSL: &str = include_str!("test_generated.wgsl");
 
 /// Invocations per workgroup of the test kernel.
 const TEST_WORKGROUP: u32 = 64;
-/// `u32` words of one level's phase args: the kept and the hidden record.
-const PHASE_ARGS_WORDS: usize = (PHASE_ARGS_BYTES / std::mem::size_of::<u32>() as u64) as usize;
-/// `u32` words between the phase args of consecutive levels.
-const LEVEL_ARGS_WORDS: usize = (LEVEL_ARGS_BYTES / std::mem::size_of::<u32>() as u64) as usize;
-
-/// One list a phase draws: its vertex-stage indices group and its args.
-#[derive(Debug, Clone)]
-pub(crate) struct OcclusionList {
-    /// Group 1 of the indirect vertex entry over the list's indices (one
-    /// level's region of them).
-    pub(crate) indices: wgpu::BindGroup,
-    /// The phase's args buffer; the kept record at [`Self::offset`] draws
-    /// the list.
-    pub(crate) args: wgpu::Buffer,
-    /// Byte offset of the list's args record (its level's, #126).
-    pub(crate) offset: u64,
-}
-
-/// Region layout of a culler's candidates: LOD regions and slots per
-/// region (see [`Culler::regions`] and [`Culler::region`]).
-pub(crate) type RegionLayout = (u32, u32);
-
-/// The region layout of `culler`.
-pub(crate) fn region_layout(culler: &Culler) -> RegionLayout {
-    (culler.regions(), culler.region())
-}
-
-/// The lists and args of one culler region layout.
-struct Lists {
-    layout: RegionLayout,
-    deferred: wgpu::Buffer,
-    late: wgpu::Buffer,
-    early: wgpu::Buffer,
-    hidden: wgpu::Buffer,
-    first_args: wgpu::Buffer,
-    second_args: wgpu::Buffer,
-    first_params: wgpu::Buffer,
-    second_params: wgpu::Buffer,
-    early_lists: Vec<OcclusionList>,
-    late_lists: Vec<OcclusionList>,
-}
-
-impl Lists {
-    /// Lists for candidates in the region `layout`; the drawn lists bind
-    /// one region each through the g-buffer's `indices` layout.
-    fn new(device: &wgpu::Device, layout: RegionLayout, indices: &wgpu::BindGroupLayout) -> Self {
-        let (regions, region) = layout;
-        let slots = u64::from(regions) * u64::from(region);
-        let list_bytes = slots * std::mem::size_of::<u32>() as u64;
-        // COPY_SRC: the test-util snapshot reads the lists back.
-        let list_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let list = |label| buffer(device, label, list_bytes, list_usage);
-        let args_usage = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::INDIRECT
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC;
-        let args_bytes = level_args_offset(regions.saturating_sub(1)) + PHASE_ARGS_BYTES;
-        let args = |label| buffer(device, label, args_bytes, args_usage);
-        let params_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
-        let params_bytes = std::mem::size_of::<OcclusionParams>() as u64;
-        let params = |label| buffer(device, label, params_bytes, params_usage);
-        let (early, late) = (list("occlusion early list"), list("occlusion late list"));
-        let (first_args, second_args) =
-            (args("occlusion first args"), args("occlusion second args"));
-        let lists = |list: &wgpu::Buffer, args: &wgpu::Buffer| -> Vec<OcclusionList> {
-            (0..regions)
-                .map(|level| OcclusionList {
-                    indices: binding_group(
-                        device,
-                        indices,
-                        vec![region_binding(list, layout, level)],
-                    ),
-                    args: args.clone(),
-                    offset: level_args_offset(level),
-                })
-                .collect()
-        };
-        Self {
-            layout,
-            deferred: list("occlusion deferred list"),
-            hidden: list("occlusion hidden list"),
-            early_lists: lists(&early, &first_args),
-            late_lists: lists(&late, &second_args),
-            early,
-            late,
-            first_args,
-            second_args,
-            first_params: params("occlusion first params"),
-            second_params: params("occlusion second params"),
-        }
-    }
-}
 
 /// The pyramid of one depth size: the level buffer and its reduction
 /// uniforms.
@@ -236,8 +142,8 @@ impl OcclusionGpu {
             return;
         };
         let args = phase_args(levels.min(layout.0), &ranges);
-        queue.write_buffer(&lists.first_args, 0, bytemuck::cast_slice(&args));
-        queue.write_buffer(&lists.second_args, 0, bytemuck::cast_slice(&args));
+        queue.write_buffer(&lists.first_args, 0, &args);
+        queue.write_buffer(&lists.second_args, 0, &args);
         let params = |levels, count_word| OcclusionParams {
             view_proj: view_proj.to_cols_array_2d(),
             width: size.0,
@@ -276,36 +182,7 @@ impl OcclusionGpu {
         let (test, test_layout) = &self.test;
         let (reduce, reduce_layout) = &self.reduce;
         let drawn = culler.drawn_levels().min(layout.0);
-        let first = (0..drawn)
-            .map(|level| {
-                let bindings = vec![
-                    lists.first_params.as_entire_buffer_binding(),
-                    culler.src_buffer.as_entire_buffer_binding(),
-                    culler.level_indices(level),
-                    culler.level_args(level),
-                    pyramid.buffer.as_entire_buffer_binding(),
-                    region_binding(&lists.early, layout, level),
-                    region_binding(&lists.deferred, layout, level),
-                    phase_args_binding(&lists.first_args, level),
-                ];
-                binding_group(device, test_layout, bindings)
-            })
-            .collect();
-        let second = (0..drawn)
-            .map(|level| {
-                let bindings = vec![
-                    lists.second_params.as_entire_buffer_binding(),
-                    culler.src_buffer.as_entire_buffer_binding(),
-                    region_binding(&lists.deferred, layout, level),
-                    phase_args_binding(&lists.first_args, level),
-                    pyramid.buffer.as_entire_buffer_binding(),
-                    region_binding(&lists.late, layout, level),
-                    region_binding(&lists.hidden, layout, level),
-                    phase_args_binding(&lists.second_args, level),
-                ];
-                binding_group(device, test_layout, bindings)
-            })
-            .collect();
+        let [first, second] = lists.test_groups(device, test_layout, culler, &pyramid.buffer);
         let levels = pyramid
             .params
             .iter()
@@ -366,36 +243,5 @@ impl OcclusionGpu {
         self.pyramid
             .as_ref()
             .map(|pyramid| (&pyramid.buffer, pyramid.size))
-    }
-}
-
-/// The phase args words of `levels` levels (at least one): per level, at
-/// [`LEVEL_ARGS_BYTES`] steps, the kept and the hidden record, each with
-/// the level's index range of `ranges` and a zero instance count.
-fn phase_args(levels: u32, ranges: &LevelRanges) -> Vec<u32> {
-    let levels = levels.max(1) as usize;
-    let mut words = vec![0_u32; (levels - 1) * LEVEL_ARGS_WORDS + PHASE_ARGS_WORDS];
-    for level in 0..levels {
-        let range = ranges.level(level);
-        let record = [
-            range.index_count,
-            0,
-            range.first_index,
-            range.base_vertex.cast_unsigned(),
-            0,
-        ];
-        let at = level * LEVEL_ARGS_WORDS;
-        words[at..at + ARGS_WORDS].copy_from_slice(&record);
-        words[at + ARGS_WORDS..at + PHASE_ARGS_WORDS].copy_from_slice(&record);
-    }
-    words
-}
-
-/// Level `level`'s two records of a phase args buffer, as a storage binding.
-fn phase_args_binding(args: &wgpu::Buffer, level: u32) -> wgpu::BufferBinding<'_> {
-    wgpu::BufferBinding {
-        buffer: args,
-        offset: level_args_offset(level),
-        size: std::num::NonZeroU64::new(PHASE_ARGS_BYTES),
     }
 }

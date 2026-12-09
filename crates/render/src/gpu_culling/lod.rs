@@ -125,6 +125,21 @@ pub(crate) const fn level_args_bytes(regions: u32) -> u64 {
     level_args_offset(regions.saturating_sub(1)) + ARGS_RECORD_BYTES
 }
 
+/// Level `level`'s `bytes`-long record of a per-level args `buffer`
+/// (records [`LEVEL_ARGS_BYTES`] apart), as a storage binding.
+#[must_use]
+pub(crate) fn level_record(
+    buffer: &wgpu::Buffer,
+    level: u32,
+    bytes: u64,
+) -> wgpu::BufferBinding<'_> {
+    wgpu::BufferBinding {
+        buffer,
+        offset: level_args_offset(level),
+        size: std::num::NonZeroU64::new(bytes),
+    }
+}
+
 /// `params` with the LOD selection `selection` in `view_proj` over at most
 /// `levels` levels (the culler's regions and the batch's ranges): the level
 /// count is the smallest of `levels` and the view's levels, the eye and the
@@ -162,11 +177,9 @@ pub(crate) fn level_args(ranges: &LevelRanges, levels: u32) -> Vec<u8> {
     for level in 0..levels.max(1) {
         let range = ranges.level(level as usize);
         let args = DrawIndexedIndirectArgs {
-            index_count: range.index_count,
-            instance_count: 0,
             first_index: range.first_index,
             base_vertex: range.base_vertex,
-            first_instance: 0,
+            ..DrawIndexedIndirectArgs::compacted(range.index_count, 0)
         };
         let at = level_args_offset(level) as usize;
         bytes[at..at + ARGS_RECORD_BYTES as usize].copy_from_slice(bytemuck::bytes_of(&args));

@@ -3,8 +3,8 @@
 //! built, and the two lists the g-buffer passes draw — one group and one
 //! list per LOD level (#126).
 
-use super::gpu::OcclusionList;
 use super::layout::PyramidLevel;
+use super::lists::OcclusionList;
 
 /// Invocations per workgroup axis of the pyramid kernel.
 const PYRAMID_WORKGROUP: u32 = 8;

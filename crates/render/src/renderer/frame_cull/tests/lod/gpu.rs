@@ -35,14 +35,6 @@ const LEVELS: [LodLevel; 4] = [
 /// `u32` words between two levels' args records.
 const LEVEL_WORDS: usize = (level_args_offset(1) / 4) as usize;
 
-/// Little-endian `u32` words of read-back `bytes`.
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
-        .collect()
-}
-
 /// The levels of the CPU camera list of `cull`: its slots split by the
 /// per-level counts (ascending within a level, as the list orders them).
 fn cpu_levels(cull: &mut FrameCull) -> Vec<Vec<u32>> {
@@ -77,14 +69,14 @@ fn gpu_levels(
     culler.record_compact(&mut encoder);
     queue.submit([encoder.finish()]);
     let args_bytes = level_args_bytes(culler.regions());
-    let args = words(&crate::read_bytes_back(
+    let args: Vec<u32> = bytemuck::pod_collect_to_vec(&crate::read_bytes_back(
         device,
         queue,
         &culler.args_buffer,
         args_bytes,
     )?);
     let slots_bytes = culler.visible_indices.size();
-    let slots = words(&crate::read_bytes_back(
+    let slots: Vec<u32> = bytemuck::pod_collect_to_vec(&crate::read_bytes_back(
         device,
         queue,
         &culler.visible_indices,
