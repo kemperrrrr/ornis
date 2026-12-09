@@ -455,6 +455,15 @@ impl Culler {
         Ok(())
     }
 
+    /// Forgets the source buffer's upload, so the next
+    /// [`Culler::compact_changed`] writes every record again: frames drawn
+    /// without the culler (indirect opted out) never sent it their dirty
+    /// runs (#362).
+    pub(crate) fn invalidate_upload(&self) {
+        self.upload_valid
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Records the compaction dispatch into the caller's encoder (no
     /// submit — the frame submits once, downstream): one compute pass
     /// over the [`Culler::compact`] staging, compacting the visible

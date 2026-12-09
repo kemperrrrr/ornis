@@ -3,7 +3,9 @@
 //! transform and the per-instance motion-validity flag, so the g-buffer
 //! motion vectors stay meaningful. The gate drives the real submit
 //! system over two frames with a moved entity and inspects both the
-//! staged records and the compacted GPU batch.
+//! staged records and the compacted GPU batch. The staging gates of
+//! #345 and #362 (shared records, skipped presents, an indirect opt-out)
+//! drive the same scene.
 #![cfg(test)]
 use super::culling::SharedRecords;
 use super::{read_lock, test_util};
@@ -136,10 +138,8 @@ fn move_entity(engine: &mut ornis_core::Engine, entity: Entity, position: [f32; 
     store.insert(entity, transform_of(position));
 }
 
-/// Runs the real submit system and returns the batch it staged for the
-/// indirect culler: the shared records and the dirty runs.
-fn submit_and_share(engine: &ornis_core::Engine) -> (SharedRecords, Vec<DirtyRange>) {
-    RenderSubmit.run(engine.world().resources());
+/// Runs `f` on the engine's renderer (under the frame-state lock).
+fn with_renderer<R>(engine: &ornis_core::Engine, f: impl FnOnce(&Renderer3D) -> R) -> R {
     let frame = engine
         .world()
         .resources()
@@ -148,9 +148,18 @@ fn submit_and_share(engine: &ornis_core::Engine) -> (SharedRecords, Vec<DirtyRan
     let frame = frame
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let staged = read_lock(&frame.renderer.staged_batch);
-    let (_, records, dirty) = staged.as_ref().expect("batch staged while armed");
-    (records.clone(), dirty.clone())
+    f(&frame.renderer)
+}
+
+/// Runs the real submit system and returns the batch it staged for the
+/// indirect culler: the shared records and the dirty runs.
+fn submit_and_share(engine: &ornis_core::Engine) -> (SharedRecords, Vec<DirtyRange>) {
+    RenderSubmit.run(engine.world().resources());
+    with_renderer(engine, |renderer| {
+        let staged = read_lock(&renderer.staged_batch);
+        let (_, records, dirty) = staged.as_ref().expect("batch staged while armed");
+        (records.clone(), dirty.clone())
+    })
 }
 
 /// Runs the real submit system and returns a copy of the records it
@@ -166,26 +175,18 @@ fn compact_indirect_batch(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Vec<PerObjectGpu> {
-    let frame = engine
-        .world()
-        .resources()
-        .get::<std::sync::Mutex<GpuFrameState>>()
-        .expect("frame state resource");
-    let frame = frame
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    frame
-        .renderer
-        .prepare_indirect_batch(device, queue, INDEX_COUNT);
-    assert!(
-        frame.renderer.indirect_batch_ready(),
-        "the indirect batch must be armed after the prepare"
-    );
-    let culler = read_lock(&frame.renderer.culler);
-    let culler = culler.as_ref().expect("culler built");
-    test_util::dispatch_culler(device, queue, culler);
-    let visible = args_words(device, queue, culler)[1] as usize;
-    compacted_records(device, queue, culler, visible)
+    with_renderer(engine, |renderer| {
+        renderer.prepare_indirect_batch(device, queue, INDEX_COUNT);
+        assert!(
+            renderer.indirect_batch_ready(),
+            "the indirect batch must be armed after the prepare"
+        );
+        let culler = read_lock(&renderer.culler);
+        let culler = culler.as_ref().expect("culler built");
+        test_util::dispatch_culler(device, queue, culler);
+        let visible = args_words(device, queue, culler)[1] as usize;
+        compacted_records(device, queue, culler, visible)
+    })
 }
 
 /// The indirect-args words of the culler (index count, instance count,
@@ -417,4 +418,41 @@ fn skipped_presents_fold_their_runs_and_copy_no_records() {
     let compacted = compact_indirect_batch(&engine, &device, &queue);
     record_at(&compacted, MOVED_TO);
     record_at(&compacted, STATIC_TO);
+}
+
+/// #362: frames drawn with indirect opted out never reach the culler, so
+/// opting back in must not trust its upload. The sphere moves while
+/// indirect is off; two frames settle its record (the move, then the
+/// history refresh) with nothing staged. Back on, the first frame is
+/// static — no dirty run of its own — and its compaction must still find
+/// the sphere where it moved. Without the invalidation the culler keeps
+/// the record of the last armed frame and draws the sphere where it stood.
+#[test]
+fn opting_back_into_indirect_uploads_what_changed_while_out() {
+    let Some((device, queue)) = test_util::try_device() else {
+        return;
+    };
+    let (mut engine, moved, _) = history_engine(&device, &queue);
+    for _ in 0..2 {
+        submit_and_share(&engine);
+        compact_indirect_batch(&engine, &device, &queue);
+    }
+    with_renderer(&engine, |renderer| renderer.set_indirect_draw(false));
+    move_entity(&mut engine, moved, MOVED_TO);
+    for _ in 0..2 {
+        RenderSubmit.run(engine.world().resources());
+        with_renderer(&engine, |renderer| {
+            renderer.prepare_indirect_batch(&device, &queue, INDEX_COUNT);
+        });
+    }
+    with_renderer(&engine, |renderer| renderer.set_indirect_draw(true));
+    let (_, dirty) = submit_and_share(&engine);
+    assert_eq!(
+        dirty,
+        Vec::<DirtyRange>::new(),
+        "the first frame back is static"
+    );
+    let compacted = compact_indirect_batch(&engine, &device, &queue);
+    record_at(&compacted, MOVED_TO);
+    record_at(&compacted, STATIC_AT);
 }
