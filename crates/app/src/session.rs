@@ -882,9 +882,8 @@ impl EditorSession {
     ///
     /// # Errors
     ///
-    /// [`SceneLoadError`](ornis_assets::SceneLoadError) for a cycle, a
-    /// dangling parent, an unknown component or a value that does not match
-    /// the registered schema.
+    /// [`SceneLoadError`] for a cycle, a dangling parent, an unknown
+    /// component or a value that does not match the registered schema.
     pub fn load_scene_checked(&mut self, scene: Scene) -> Result<usize, SceneLoadError> {
         if let Some(entity) = scene
             .entities
@@ -981,8 +980,8 @@ impl EditorSession {
     ///
     /// # Errors
     ///
-    /// [`SceneLoadError`](ornis_assets::SceneLoadError) when the text is
-    /// not a valid scene; the world is untouched.
+    /// [`SceneLoadError`] when the text is not a valid scene; the world is
+    /// untouched.
     pub fn load_scene_ron(&mut self, ron_str: &str) -> Result<usize, ornis_assets::SceneLoadError> {
         let id = self.world.assets_mut().load_scene_ron(ron_str)?;
         let Some(scene) = self.world.assets().get_scene(id).cloned() else {
