@@ -151,6 +151,10 @@ pub struct Scene {
 /// kept in sync with the corresponding entries of `components` by the scene
 /// loader and by the editor's save path. Consumers that only render a scene
 /// can keep using them without knowing about the registry.
+///
+/// The derived serde impl is the legacy transport shape of one entity; the
+/// scene file itself is read and written through the internal `EntityFile` /
+/// `EntityOut` views, which add ids, parents and strict format checks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntityDesc {
     /// Display name; the editor uses it as the default `Name` component.
@@ -1334,8 +1338,8 @@ struct EntityOut<'a> {
     id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none", with = "present")]
     parent: Option<&'a str>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    components: Cow<'a, BTreeMap<String, JsonValue>>,
+    #[serde(skip_serializing_if = "CanonicalComponents::is_empty")]
+    components: CanonicalComponents<'a>,
     #[serde(skip_serializing_if = "Option::is_none", with = "present")]
     instance: Option<&'a InstanceDesc>,
     #[serde(skip_serializing_if = "Option::is_none", with = "present")]
@@ -1354,7 +1358,10 @@ struct EntityOut<'a> {
 /// format-1 file can carry only the component map.
 #[derive(Serialize, Deserialize)]
 struct EntityFile {
-    name: String,
+    /// Display name. Optional in format 1 (derived from the `Name`
+    /// component when absent), required by format 0.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
+    name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
@@ -1379,20 +1386,23 @@ struct EntityFile {
 /// character outside `[a-z0-9_-]` becomes `-`, empty names fall back to
 /// `entity`. Uniqueness is the caller's job (`-2`, `-3`, ... suffixes).
 pub fn scene_id_from_name(name: &str) -> String {
-    let base: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if base.is_empty() {
+    let mut id = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            // Unicode letters survive (`Игрок` → `игрок`): the repo and its
+            // scenes are not ASCII-only.
+            id.extend(c.to_lowercase());
+        } else if c == '_' {
+            id.push('_');
+        } else if !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let id = id.trim_matches('-');
+    if id.is_empty() {
         "entity".to_owned()
     } else {
-        base
+        id.to_owned()
     }
 }
 
@@ -1407,6 +1417,30 @@ fn derived_id(name: &str, used: &mut BTreeSet<String>) -> String {
         suffix += 1;
     }
     id
+}
+
+/// Stable id of every entity in order: explicit ids must be unique, missing
+/// ones derive from the name (numeric suffix on collision). The single
+/// resolution shared by hierarchy validation and the live loader.
+fn resolve_ids(entities: &[EntityDesc]) -> Result<Vec<String>, SceneError> {
+    let mut used = BTreeSet::new();
+    for entity in entities {
+        if let Some(id) = &entity.id
+            && !used.insert(id.clone())
+        {
+            return Err(SceneError::InvalidEntity {
+                entity: id.clone(),
+                message: "duplicate entity id".to_owned(),
+            });
+        }
+    }
+    Ok(entities
+        .iter()
+        .map(|entity| match &entity.id {
+            Some(id) => id.clone(),
+            None => derived_id(&entity.name, &mut used),
+        })
+        .collect())
 }
 
 fn component_json<T: Serialize>(
@@ -1457,39 +1491,41 @@ impl Scene {
         for raw in file.entities {
             entities.push(EntityDesc::from_file(raw, file.format, &mut used)?);
         }
-        validate_parents(&entities)?;
+        let ids = resolve_ids(&entities)?;
+        validate_parents(&entities, &ids)?;
 
-        let mut lights = file.lights;
-        if lights.is_empty() {
-            for entity in &entities {
-                if let Some(light) = component_value::<LightDesc>(
-                    entity.components.get("Light"),
-                    entity_label(entity),
-                    "Light",
-                )? {
-                    lights.push(light);
-                }
+        // One source of truth for the environment: `Light`/`Camera`
+        // components win when present, the root lists stay as the
+        // compatibility mirror for format-0 files.
+        let mut component_lights = Vec::new();
+        let mut component_camera = None;
+        for entity in &entities {
+            let label = entity_label(entity);
+            if let Some(light) =
+                component_value::<LightDesc>(entity.components.get("Light"), label, "Light")?
+            {
+                component_lights.push(light);
+            }
+            if component_camera.is_none() {
+                component_camera = component_value::<CameraDesc>(
+                    entity.components.get("Camera"),
+                    label,
+                    "Camera",
+                )?;
             }
         }
-        let camera = match file.camera {
-            Some(camera) => camera,
-            None if file.format == SCENE_FORMAT_LEGACY => {
+        let lights = if component_lights.is_empty() {
+            file.lights
+        } else {
+            component_lights
+        };
+        let camera = match (component_camera, file.camera) {
+            (Some(camera), _) => camera,
+            (None, Some(camera)) => camera,
+            (None, None) if file.format == SCENE_FORMAT_LEGACY => {
                 return Err(SceneError::MissingField("camera"));
             }
-            None => {
-                let mut found = None;
-                for entity in &entities {
-                    if let Some(camera) = component_value::<CameraDesc>(
-                        entity.components.get("Camera"),
-                        entity_label(entity),
-                        "Camera",
-                    )? {
-                        found = Some(camera);
-                        break;
-                    }
-                }
-                found.unwrap_or_default()
-            }
+            (None, None) => CameraDesc::default(),
         };
         Ok(Self {
             name: file.name,
@@ -1502,14 +1538,26 @@ impl Scene {
         })
     }
 
-    /// Validate parent links of a programmatically built scene with the same
-    /// rules as the loader (dangling ids, self-parents and cycles).
+    /// Stable id of every entity in file order (see the shared resolution:
+    /// explicit ids must be unique, missing ones derive from the name).
+    ///
+    /// # Errors
+    ///
+    /// [`SceneError::InvalidEntity`] on duplicate explicit ids.
+    pub fn resolved_ids(&self) -> Result<Vec<String>, SceneError> {
+        resolve_ids(&self.entities)
+    }
+
+    /// Validate ids and parent links of a programmatically built scene with
+    /// the same rules as the loader (duplicate ids, dangling ids,
+    /// self-parents and cycles).
     ///
     /// # Errors
     ///
     /// [`SceneError::InvalidEntity`] for the first violating entity.
     pub fn validate_hierarchy(&self) -> Result<(), SceneError> {
-        validate_parents(&self.entities)
+        let ids = self.resolved_ids()?;
+        validate_parents(&self.entities, &ids)
     }
 
     /// Mark this scene as format 1 so the next save writes the component map.
@@ -1530,17 +1578,23 @@ impl Scene {
         }
     }
 
+    /// Whether writing as format 1 would drop entities without ids.
+    fn needs_id_normalization(&self) -> bool {
+        self.format == SCENE_FORMAT_V1 && self.entities.iter().any(|entity| entity.id.is_none())
+    }
+
     /// Borrowed on-disk view. A legacy scene stays legacy (so old fixtures
     /// round-trip byte-stably); editor saves promote to format 1.
     fn out(&self) -> SceneOut<'_> {
+        let format = self.format;
         SceneOut {
-            format: self.format,
+            format,
             name: &self.name,
             resources: &self.resources,
             entities: self
                 .entities
                 .iter()
-                .map(|entity| entity.out(self.format))
+                .map(|entity| entity.out(format))
                 .collect(),
             lights: &self.lights,
             camera: Some(&self.camera),
@@ -1568,6 +1622,14 @@ impl Scene {
     /// [`SceneError::Serialize`] when the scene cannot be written as RON
     /// (unreachable for the plain data types used here, kept typed).
     pub fn to_ron(&self) -> Result<String, SceneError> {
+        if self.needs_id_normalization() {
+            // Entity without an id cannot be read back in format 1: derive
+            // them exactly like `promote_to_v1` instead of writing a broken
+            // file.
+            let mut normalized = self.clone();
+            normalized.promote_to_v1();
+            return normalized.to_ron();
+        }
         Ok(ron::ser::to_string_pretty(&self.out(), Default::default())?)
     }
 
@@ -1577,52 +1639,49 @@ impl Scene {
     }
 }
 
+/// Display label for error messages: the stable id, or the name before ids
+/// are resolved.
 fn entity_label(entity: &EntityDesc) -> &str {
     entity.id.as_deref().unwrap_or(&entity.name)
 }
 
-/// Reject dangling parents, self-parents and cycles before any of the links
-/// reaches the live world.
-fn validate_parents(entities: &[EntityDesc]) -> Result<(), SceneError> {
+/// Reject dangling parents, self-parents and cycles against the resolved id
+/// table (`ids[i]` belongs to `entities[i]`), before any link reaches the
+/// live world.
+fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), SceneError> {
     let parents: BTreeMap<&str, Option<&str>> = entities
         .iter()
-        .map(|entity| {
+        .zip(ids)
+        .map(|(entity, id)| {
             (
-                entity_label(entity),
-                entity.parent.as_deref().filter(|id| !id.is_empty()),
+                id.as_str(),
+                entity.parent.as_deref().filter(|parent| !parent.is_empty()),
             )
         })
         .collect();
-    for entity in entities {
-        let id = entity_label(entity);
+    for id in ids {
         let mut walked = BTreeSet::new();
-        let mut current = Some(id);
+        let mut current = Some(id.as_str());
         while let Some(node) = current {
             if !walked.insert(node) {
                 return Err(SceneError::InvalidEntity {
-                    entity: id.to_owned(),
+                    entity: id.clone(),
                     message: format!("parent cycle through '{node}'"),
                 });
             }
             let Some(parent) = parents.get(node) else {
                 return Err(SceneError::InvalidEntity {
-                    entity: id.to_owned(),
+                    entity: id.clone(),
                     message: format!("dangling parent '{node}'"),
                 });
             };
-            current = *parent;
-            if current == Some(id) {
+            if *parent == Some(id.as_str()) {
                 return Err(SceneError::InvalidEntity {
-                    entity: id.to_owned(),
+                    entity: id.clone(),
                     message: "entity is its own parent".to_owned(),
                 });
             }
-            if walked.len() > parents.len() {
-                return Err(SceneError::InvalidEntity {
-                    entity: id.to_owned(),
-                    message: "parent chain is too deep".to_owned(),
-                });
-            }
+            current = *parent;
         }
     }
     Ok(())
@@ -1648,8 +1707,58 @@ impl EntityDesc {
             mesh_attributes,
             material_images,
         } = raw;
-        let label = id.clone().unwrap_or_else(|| name.clone());
-        let (transform, mesh, material) = if format == SCENE_FORMAT_LEGACY {
+        let legacy = format == SCENE_FORMAT_LEGACY;
+        let label = id
+            .clone()
+            .or_else(|| name.clone())
+            .unwrap_or_else(|| "entity".to_owned());
+        // Fields of the other format are rejected, not dropped on the next
+        // save (a legacy file would otherwise lose its component map).
+        if legacy {
+            if id.is_some() || parent.is_some() || !components.is_empty() || instance.is_some() {
+                return Err(SceneError::InvalidEntity {
+                    entity: label,
+                    message: "legacy format cannot carry `id`/`parent`/`components`/`instance`; write `format: 1`".to_owned(),
+                });
+            }
+        } else if transform.is_some()
+            || mesh.is_some()
+            || material.is_some()
+            || mesh_attributes.is_some()
+            || material_images.is_some()
+        {
+            return Err(SceneError::InvalidEntity {
+                entity: label,
+                message: "format 1 entities carry `components`, not the legacy render fields"
+                    .to_owned(),
+            });
+        }
+
+        // Display name: the `name` field or the `Name` component; when both
+        // exist they must agree.
+        let name = match (
+            name,
+            component_value::<String>(components.get("Name"), &label, "Name")?,
+        ) {
+            (Some(field), Some(component)) if field != component => {
+                return Err(SceneError::InvalidEntity {
+                    entity: label,
+                    message: format!(
+                        "`Name` component '{component}' disagrees with name '{field}'"
+                    ),
+                });
+            }
+            (Some(field), _) => field,
+            (None, Some(component)) => component,
+            (None, None) => {
+                return Err(SceneError::InvalidEntity {
+                    entity: label,
+                    message: "entity needs a `name` or a `Name` component".to_owned(),
+                });
+            }
+        };
+
+        let (transform, mesh, material) = if legacy {
             let transform = transform.ok_or_else(|| SceneError::InvalidEntity {
                 entity: label.clone(),
                 message: "legacy entity is missing `transform`".to_owned(),
@@ -1679,55 +1788,42 @@ impl EntityDesc {
             let mesh = component_value(components.get("Mesh"), &label, "Mesh")?.unwrap_or_default();
             let material = component_value(components.get("Material"), &label, "Material")?
                 .unwrap_or_default();
+            if !components.contains_key("Name") {
+                components.insert("Name".to_owned(), component_json(&name, &label, "Name")?);
+            }
             (transform, mesh, material)
         };
 
-        let id = match (format, id) {
-            (SCENE_FORMAT_LEGACY, _) => Some(derived_id(&name, used)),
-            (_, Some(id)) if !id.is_empty() => {
+        let id = match (legacy, id) {
+            (true, _) => Some(derived_id(&name, used)),
+            (false, Some(id)) if !id.is_empty() => {
                 if !used.insert(id.clone()) {
                     return Err(SceneError::InvalidEntity {
-                        entity: id.clone(),
+                        entity: id,
                         message: "duplicate entity id".to_owned(),
                     });
                 }
                 Some(id)
             }
-            _ => {
+            (false, _) => {
                 return Err(SceneError::InvalidEntity {
                     entity: label,
                     message: "format-1 entity is missing a non-empty `id`".to_owned(),
                 });
             }
         };
-        let canonical_name =
-            match component_value::<String>(components.get("Name"), &label, "Name")? {
-                Some(name) => name,
-                None => {
-                    components.insert("Name".to_owned(), component_json(&name, &label, "Name")?);
-                    name.clone()
-                }
-            };
-        if canonical_name != name {
-            return Err(SceneError::InvalidEntity {
-                entity: label,
-                message: format!(
-                    "`Name` component '{canonical_name}' disagrees with name '{name}'"
-                ),
-            });
-        }
-        let mesh_attributes = if format == SCENE_FORMAT_LEGACY {
+        let mesh_attributes = if legacy {
             mesh_attributes
         } else {
             component_value(components.get("MeshAttributes"), &label, "MeshAttributes")?
         };
-        let material_images = if format == SCENE_FORMAT_LEGACY {
+        let material_images = if legacy {
             material_images
         } else {
             component_value(components.get("MaterialImages"), &label, "MaterialImages")?
         };
         Ok(Self {
-            name: canonical_name,
+            name,
             transform,
             mesh,
             material,
@@ -1776,7 +1872,7 @@ impl EntityDesc {
             name: &self.name,
             id: if legacy { None } else { self.id.as_deref() },
             parent: self.parent.as_deref(),
-            components,
+            components: CanonicalComponents(components),
             instance: self.instance.as_ref(),
             transform: legacy.then_some(&self.transform),
             mesh: legacy.then_some(&self.mesh),
@@ -1813,8 +1909,76 @@ fn mirror_if_absent<T: Serialize>(
     }
 }
 
+/// Component map written with canonical `f32` decimals ([`CanonicalJson`]).
+struct CanonicalComponents<'a>(Cow<'a, BTreeMap<String, JsonValue>>);
+
+impl CanonicalComponents<'_> {
+    /// `skip_serializing_if` predicate.
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for CanonicalComponents<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in self.0.iter() {
+            map.serialize_entry(name, &CanonicalJson(value))?;
+        }
+        map.end()
+    }
+}
+
+/// JSON value whose float numbers write as the shortest decimal that still
+/// round-trips through `f32`.
+///
+/// Component values are engine `f32` data stored in `serde_json::Value`,
+/// whose numbers are `f64`: a naive cast writes `0.800000011920929` into the
+/// scene file. The canonical form keeps diffs readable and parses back to
+/// the same `f32`. Integers are untouched.
+struct CanonicalJson<'a>(&'a JsonValue);
+
+impl Serialize for CanonicalJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            JsonValue::Number(number) if number.is_f64() => {
+                let value = number.as_f64().unwrap_or_default();
+                let narrowed = value as f32;
+                if narrowed.is_finite()
+                    && let Ok(shortest) = narrowed.to_string().parse::<f64>()
+                {
+                    return serializer.serialize_f64(shortest);
+                }
+                number.serialize(serializer)
+            }
+            JsonValue::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&CanonicalJson(item))?;
+                }
+                seq.end()
+            }
+            JsonValue::Object(map) => {
+                let mut out = serializer.serialize_map(Some(map.len()))?;
+                for (key, value) in map {
+                    out.serialize_entry(key, &CanonicalJson(value))?;
+                }
+                out.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
 impl Serialize for Scene {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.needs_id_normalization() {
+            let mut normalized = self.clone();
+            normalized.promote_to_v1();
+            return normalized.out().serialize(serializer);
+        }
         self.out().serialize(serializer)
     }
 }
@@ -2899,7 +3063,21 @@ Scene(
         promoted.promote_to_v1();
         let ron = promoted.to_ron().expect("promoted serialization");
         let parsed = Scene::from_ron(&ron).expect("promoted parse");
-        assert_eq!(parsed, promoted);
+        // The first write normalizes `f32` decimals (0.9 → "0.9"), so the
+        // reparse is compared by render fields and by write stability, not
+        // by raw component bytes.
+        for (before, after) in promoted.entities.iter().zip(&parsed.entities) {
+            assert_eq!(before.name, after.name);
+            assert_eq!(before.transform, after.transform);
+            assert_eq!(before.mesh, after.mesh);
+            assert_eq!(before.material, after.material);
+        }
+        assert_eq!(parsed.lights.len(), promoted.lights.len());
+        assert_eq!(
+            parsed.to_ron().expect("re-serialize"),
+            ron,
+            "promoted serialization is stable"
+        );
         assert_eq!(parsed.entities[0].id.as_deref(), Some("dielectric"));
     }
 
@@ -2965,6 +3143,142 @@ Scene(
         assert!(instance.overrides.contains_key("Transform"));
         let reparsed = Scene::from_ron(&scene.to_ron().unwrap()).expect("round trip");
         assert_eq!(reparsed, scene);
+    }
+
+    #[test]
+    fn programmatic_scene_without_ids_still_round_trips() {
+        let scene = Scene {
+            name: "built".into(),
+            entities: vec![EntityDesc {
+                name: "Box".into(),
+                ..EntityDesc::default()
+            }],
+            ..Scene::default()
+        };
+        let ron = scene.to_ron().expect("serialize");
+        let parsed = Scene::from_ron(&ron).expect("serialized scene must be readable");
+        assert_eq!(parsed.entities[0].name, "Box");
+        assert_eq!(parsed.entities[0].id.as_deref(), Some("box"));
+        let json = serde_json::to_string(&scene).expect("json");
+        let decoded: Scene = serde_json::from_str(&json).expect("json back");
+        assert_eq!(decoded.entities[0].id.as_deref(), Some("box"));
+        // An empty scene is trivially fine too.
+        assert!(Scene::from_ron(&Scene::default().to_ron().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn mixed_format_fields_are_rejected() {
+        // A legacy entity cannot carry the component map: re-saving would
+        // silently drop it.
+        let legacy_with_components = FULL_SCENE_RON.replacen(
+            "name: \"dielectric\",",
+            "name: \"dielectric\",\n            components: {\"Name\": \"dielectric\"},",
+            1,
+        );
+        assert!(Scene::from_ron(&legacy_with_components).is_err());
+
+        // A format-1 entity cannot carry the legacy render fields either.
+        let v1_with_legacy = V1_SCENE_RON.replacen(
+            "id: \"player\",",
+            "id: \"player\",\n            mesh: Sphere(radius: 1.0, segments: 8, rings: 4),",
+            1,
+        );
+        assert!(Scene::from_ron(&v1_with_legacy).is_err());
+    }
+
+    #[test]
+    fn scene_ids_keep_unicode_names_readable() {
+        assert_eq!(scene_id_from_name("Игрок"), "игрок");
+        assert_eq!(scene_id_from_name("Враг"), "враг");
+        assert_eq!(scene_id_from_name("Big  Boss!"), "big-boss");
+        assert_eq!(scene_id_from_name("---"), "entity");
+    }
+
+    #[test]
+    fn duplicate_ids_fail_validation_and_derived_ids_resolve_parents() {
+        let scene = Scene {
+            entities: vec![
+                EntityDesc {
+                    id: Some("a".into()),
+                    name: "A".into(),
+                    ..EntityDesc::default()
+                },
+                EntityDesc {
+                    id: Some("a".into()),
+                    name: "B".into(),
+                    ..EntityDesc::default()
+                },
+            ],
+            ..Scene::default()
+        };
+        assert!(matches!(
+            scene.validate_hierarchy(),
+            Err(SceneError::InvalidEntity { .. })
+        ));
+
+        // A parent may reference a name-derived id: validation and the
+        // loader share one resolution.
+        let scene = Scene {
+            entities: vec![
+                EntityDesc {
+                    name: "child".into(),
+                    parent: Some("parent".into()),
+                    ..EntityDesc::default()
+                },
+                EntityDesc {
+                    name: "parent".into(),
+                    ..EntityDesc::default()
+                },
+            ],
+            ..Scene::default()
+        };
+        assert_eq!(
+            scene.resolved_ids().expect("ids"),
+            vec!["child".to_owned(), "parent".to_owned()]
+        );
+        scene.validate_hierarchy().expect("valid hierarchy");
+    }
+
+    #[test]
+    fn light_components_win_over_the_root_list() {
+        let component = r#""Light": {"Directional": (direction: (0.0, 1.0, 0.0), intensity: 2.0, color: (1.0, 0.0, 0.0))},"#;
+        let with_both = V1_SCENE_RON
+            .replace("\"Velocity\": [1.0, 2.0, 3.0],", component)
+            .replace(
+                "lights: [],",
+                "lights: [Directional(direction: (1.0, 1.0, 1.0), intensity: 0.6, color: (1.0, 1.0, 1.0))],",
+            );
+        let scene = Scene::from_ron(&with_both).expect("both sources parse");
+        assert_eq!(scene.lights.len(), 1);
+        assert!(
+            matches!(&scene.lights[0], LightDesc::Directional { intensity, .. } if *intensity == 2.0),
+            "the component is authoritative: {:?}",
+            scene.lights
+        );
+        // Removing the root list changes nothing while the component exists.
+        let component_only = with_both.replace(
+            "lights: [Directional(direction: (1.0, 1.0, 1.0), intensity: 0.6, color: (1.0, 1.0, 1.0))],",
+            "lights: [],",
+        );
+        let again = Scene::from_ron(&component_only).expect("component only");
+        assert_eq!(again.lights, scene.lights);
+        // Without the component the root list is still the fallback.
+        let roots_only = with_both.replace(component, "\"Velocity\": [1.0, 2.0, 3.0],");
+        let legacy = Scene::from_ron(&roots_only).expect("roots only");
+        assert_eq!(legacy.lights.len(), 1);
+        assert!(
+            matches!(&legacy.lights[0], LightDesc::Directional { intensity, .. } if *intensity == 0.6)
+        );
+    }
+
+    #[test]
+    fn format_1_takes_the_name_from_the_component() {
+        let ron = V1_SCENE_RON.replacen("            name: \"Weapon\",\n", "", 1);
+        let scene = Scene::from_ron(&ron).expect("name from the Name component");
+        assert_eq!(scene.entities[1].name, "Weapon");
+        // When both exist they must agree.
+        let disagreeing = V1_SCENE_RON.replace("name: \"Weapon\",", "name: \"Other\",");
+        assert!(Scene::from_ron(&disagreeing).is_err());
     }
 
     #[test]
