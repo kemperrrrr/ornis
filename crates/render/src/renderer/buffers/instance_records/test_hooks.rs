@@ -73,6 +73,8 @@ impl Renderer3D {
     /// full conversion). Returns a copy of the built records and owes
     /// their write ([`Self::write_instance_records`], or the next
     /// production upload writes the whole frame), see [`RecordCache`](super::RecordCache).
+    /// The copy is the test's own (the production staging shares the
+    /// records instead, #345).
     pub(in super::super) fn stage_instance_records(
         &self,
         device: &wgpu::Device,
@@ -81,7 +83,7 @@ impl Renderer3D {
         let mut cache = write_lock(&self.record_cache);
         let dirty = self.stage_records(&mut cache, device, frame, None);
         cache.test_writes.owe(&dirty);
-        cache.records.clone()
+        cache.records.to_vec()
     }
 
     /// Test-util hook: [`Self::stage_instance_records`] driven by an ECS
@@ -97,7 +99,7 @@ impl Renderer3D {
         let dirty = self.stage_records(&mut cache, device, frame, Some(changed));
         cache.test_writes.owe(&dirty);
         StagedRecords {
-            records: cache.records.clone(),
+            records: cache.records.to_vec(),
             dirty,
         }
     }

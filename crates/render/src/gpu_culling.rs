@@ -322,7 +322,8 @@ pub(crate) fn merge_ranges_within(ranges: &[DirtyRange], max_gap: u32) -> Vec<Di
         if let Some(last) = merged.last_mut() {
             let gap = range.start.saturating_sub(last.start + last.count);
             if gap <= max_gap {
-                last.count = range.start + range.count - last.start;
+                // `max`: a run inside the last one must not shrink it.
+                last.count = last.count.max(range.start + range.count - last.start);
                 continue;
             }
         }
@@ -1276,6 +1277,28 @@ mod tests {
         assert_eq!(merge_close_ranges(&[]), Vec::<DirtyRange>::new());
         let one = [DirtyRange { start: 7, count: 3 }];
         assert_eq!(merge_close_ranges(&one), one, "a single run passes through");
+    }
+
+    /// [`merge_ranges_within`] keeps a run that contains the next one whole
+    /// (#345 review): the old `start + count - last.start` shrank `(0, 10)`
+    /// followed by `(2, 3)` to five records, at any gap bound.
+    #[test]
+    fn merge_ranges_within_keeps_a_containing_run_whole() {
+        use super::{DirtyRange, merge_ranges_within};
+        let run = |start, count| DirtyRange { start, count };
+        assert_eq!(
+            merge_ranges_within(&[run(0, 10), run(2, 3)], 0),
+            vec![run(0, 10)]
+        );
+        assert_eq!(
+            merge_ranges_within(&[run(0, 10), run(2, 3), run(12, 2)], 2),
+            vec![run(0, 14)],
+            "the gap after the containing run still counts from its end"
+        );
+        assert_eq!(
+            merge_ranges_within(&[run(0, 10), run(9, 1), run(20, 1)], 3),
+            vec![run(0, 10), run(20, 1)]
+        );
     }
 
     /// [`ranges_from_sorted_indices`] groups consecutive indices into
