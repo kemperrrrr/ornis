@@ -1,0 +1,38 @@
+name: Deps probe (temporary)
+
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths: [.github/workflows/deps-probe-tmp.yml]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-outdated@0.19.0
+      - name: Probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          r=/tmp/report.md
+          sec() { printf '\n### %s\n```\n' "$1" >> $r; shift; "$@" >> $r 2>&1; printf '```\n' >> $r; }
+          echo "## deps probe $(git rev-parse --short HEAD)" > $r
+          sec "rustc" rustc -V
+          sec "cargo info trybuild@1.0.127" cargo info trybuild@1.0.127
+          sec "cargo info manifold-rust@0.19.8" cargo info manifold-rust@0.19.8
+          sec "tree -i syn@2" cargo tree --workspace --target all -e normal,build,dev -i syn@2.0.119
+          sec "tree -i clipper2-rust" cargo tree --workspace --target all -i clipper2-rust
+          sec "update trybuild precise" cargo update -p trybuild --precise 1.0.127 --dry-run
+          sec "update manifold precise" cargo update -p manifold-rust --precise 0.19.8 --dry-run
+          sec "update dry-run" cargo update --dry-run
+          sec "outdated" cargo outdated --workspace
+          gh pr comment 376 --repo "$GITHUB_REPOSITORY" --body-file $r
