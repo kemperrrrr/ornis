@@ -16,7 +16,7 @@
 //! the previous one by at least [`MIN_REDUCTION`](crate::mesh_lod::MIN_REDUCTION) is left out, and the chain
 //! ends early on a mesh the simplifier cannot reduce any further.
 //!
-//! Authored levels (glTF `MSFT_lod`) arrive instead as [`AuthoredLods`]
+//! Authored levels (glTF `MSFT_lod`) arrive instead as [`AuthoredLods`](crate::mesh_lod::AuthoredLods)
 //! (`MeshAttributes::lods`): separate soups a renderer prefers over
 //! generated levels.
 
