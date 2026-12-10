@@ -180,16 +180,23 @@ fn pipeline(
 }
 
 fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    // The params uniform, the read-only records, then the destination, the
+    // args and the LOD levels (#126), in binding order.
     let mutable = wgpu::BufferBindingType::Storage { read_only: false };
+    let kinds = [
+        wgpu::BufferBindingType::Uniform,
+        wgpu::BufferBindingType::Storage { read_only: true },
+        mutable,
+        mutable,
+        mutable,
+    ];
+    let entries: Vec<_> = (0_u32..)
+        .zip(kinds)
+        .map(|(binding, ty)| buffer_entry(binding, ty))
+        .collect();
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("llvm2gpu cull ab"),
-        entries: &[
-            buffer_entry(0, wgpu::BufferBindingType::Uniform),
-            buffer_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer_entry(2, mutable),
-            buffer_entry(3, mutable),
-            buffer_entry(4, mutable),
-        ],
+        entries: &entries,
     })
 }
 
