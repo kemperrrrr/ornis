@@ -26,7 +26,7 @@ pub mod import;
 pub mod importer;
 /// CPU material images and their scene transport.
 pub mod material_images;
-/// Generated mesh detail levels (`meshopt` simplification, #126).
+/// Mesh detail levels: generated (`meshopt` simplification) and authored (#126).
 pub mod mesh_lod;
 /// Serializable original and textured imported mesh views.
 pub mod mesh_views;

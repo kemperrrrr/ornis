@@ -15,11 +15,12 @@
 //! meshes of one staging call must be submitted before the next call
 //! rewrites the same buffers (the once-per-frame contract of the caller).
 //!
-//! With mesh LOD selection on, rigid entries also carry their generated
-//! detail levels after the source indices (see [`super::custom_lod`]).
+//! With mesh LOD selection on, static entries also carry their detail
+//! levels after the source indices, and authored levels their own rows
+//! after the source rows (see [`super::custom_lod`]).
 
 use super::custom_lod::LodCache;
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, Vertex};
 use crate::morph::MorphDraw;
 use ornis_core::Entity;
 use std::collections::HashMap;
@@ -228,15 +229,15 @@ pub(crate) struct CustomMeshCache {
     meshes: HashMap<Entity, CachedMesh>,
     frame: u64,
     counters: Counters,
-    /// Detail levels of the rigid entries (#126).
+    /// Detail levels of the static entries (#126).
     lods: LodCache,
-    /// Whether this staging pass gives rigid entries their levels.
+    /// Whether this staging pass gives static entries their levels.
     generate_lods: bool,
 }
 
 impl CustomMeshCache {
     /// Starts a staging pass (one per frame); `generate_lods` (mesh LOD
-    /// selection on) stages rigid entries with their detail levels.
+    /// selection on) stages static entries with their detail levels.
     pub(crate) fn begin_frame(&mut self, generate_lods: bool) {
         self.frame += 1;
         self.generate_lods = generate_lods;
@@ -276,8 +277,9 @@ impl CustomMeshCache {
     /// rows; `Some(Err)` when the rows fail the `upload_*` validation
     /// (nothing is cached then).
     ///
-    /// A rigid classic entry staged with levels gets an index buffer
-    /// holding them after its source indices, and a mesh carrying them
+    /// A static classic entry staged with levels gets an index buffer
+    /// holding them after its source indices (authored levels also their
+    /// rows after the source rows), and a mesh carrying them
     /// ([`super::custom_lod::CustomLods::apply`]).
     ///
     /// The returned mesh is what the draw binds. For an entry with active
@@ -296,21 +298,26 @@ impl CustomMeshCache {
     ) -> Option<Result<StagedEntry, crate::mesh_upload::UploadError>> {
         let indices = &entry.indices;
         if !gpu_draw {
-            let lods =
-                (self.generate_lods && entry.rigid).then(|| self.lods.lods(self.frame, entry));
+            let leveled = !matches!(entry.lod, crate::extraction::CustomLod::Off);
+            let lods = (self.generate_lods && leveled).then(|| self.lods.lods(self.frame, entry));
             let staged_indices: &[u32] = lods
                 .as_deref()
                 .map_or(&indices[..], |lods| lods.indices.as_slice());
-            // The generated levels index only rows the source indexes
-            // (`generate_lod_chain`), so the source alone is validated:
-            // per-frame staging scans no more indices than without levels.
+            let staged_rows: &[Vertex] = lods
+                .as_deref()
+                .and_then(|lods| lods.vertices.as_deref())
+                .unwrap_or(&entry.vertices);
+            // Generated levels index only rows the source indexes
+            // (`generate_lod_chain`), and authored ones were validated by
+            // their conversion, so the source alone is validated: per-frame
+            // staging scans no more indices than without levels.
             return Some(
                 super::meshes::validate_rows(entry.vertices.len(), indices).map(|()| {
                     let mut staged = self.stage(
                         device,
                         queue,
                         entry.entity,
-                        &entry.vertices,
+                        staged_rows,
                         staged_indices,
                         morph,
                         crate::morph::VERTEX_WORDS,

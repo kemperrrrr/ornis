@@ -1,14 +1,16 @@
 //! Tests of the custom-mesh LOD (#126, step 3): the level choice against
-//! the shared view's, the level cache's generation and sharing, and the
-//! staged levels of the production staging path.
+//! the shared view's, the level cache's generation and sharing, authored
+//! levels, and the staged levels of the production staging path.
 
 use super::*;
 use crate::antialias::MotionValidity;
 use crate::extraction::MeshPose;
 use crate::lod::LodSelection;
+use crate::mesh_upload::custom_vertices;
 use crate::renderer::{MaterialIdx, custom_draw_items};
 use glam::{Mat4, Quat, Vec3};
 use ornis_animation::SkinningMode;
+use ornis_assets::mesh_lod::{AuthoredLod, AuthoredLods};
 
 /// Boundaries of the test selection: with the 60° projection scale `√3`
 /// they sit at eye distances of about 17.3, 43.3, and 115.5 radii.
@@ -51,8 +53,7 @@ fn rigid_entry(
     soup: &(Vec<[f32; 3]>, Vec<u32>),
     instance: InstanceData,
 ) -> CustomMeshEntry {
-    let (vertices, indices) =
-        crate::mesh_upload::custom_vertices(&soup.0, &soup.1).unwrap_or_default();
+    let (vertices, indices) = custom_vertices(&soup.0, &soup.1).unwrap_or_default();
     CustomMeshEntry {
         entity: Entity::new(entity),
         vertices: vertices.into(),
@@ -64,7 +65,7 @@ fn rigid_entry(
         pose: MeshPose::Skinned,
         morph_targets: Vec::new().into(),
         morph_stage: None,
-        rigid: true,
+        lod: CustomLod::Generate,
     }
 }
 
@@ -134,6 +135,67 @@ fn levels_are_generated_once_per_contents() {
     assert!(cache.by_entity.is_empty() && cache.by_content.is_empty());
 }
 
+/// Authored levels holding `soups`.
+fn authored(soups: &[(Vec<[f32; 3]>, Vec<u32>)]) -> CustomLod {
+    let levels = soups
+        .iter()
+        .map(|(positions, indices)| AuthoredLod {
+            positions: positions.clone(),
+            indices: indices.clone(),
+            ..AuthoredLod::default()
+        })
+        .collect();
+    AuthoredLods::new(levels).map_or(CustomLod::Generate, CustomLod::Authored)
+}
+
+#[test]
+fn authored_levels_replace_generation_with_their_own_rows() {
+    let sphere = soup(TESSELLATION);
+    let coarse = [soup((16, 12)), soup((8, 6)), soup((6, 4)), soup((4, 3))];
+    let mut entry = rigid_entry(1, &sphere, placed(5.0, 1.0));
+    entry.lod = authored(&coarse);
+    let mut cache = LodCache::default();
+    let lods = cache.lods(1, &entry);
+    // The source, then the first three authored levels with their rows.
+    assert_eq!(lods.levels.len(), MAX_LOD_LEVELS);
+    let rows = lods.vertices.as_deref().unwrap_or_default();
+    let source_rows = entry.vertices.len();
+    let bytes = bytemuck::cast_slice::<Vertex, u8>;
+    assert_eq!(bytes(&rows[..source_rows]), bytes(&entry.vertices));
+    assert_eq!(&lods.indices[..entry.indices.len()], &entry.indices[..]);
+    let mut base = source_rows;
+    for (level, (positions, indices)) in lods.levels[1..].iter().zip(&coarse) {
+        let (level_rows, level_indices) = custom_vertices(positions, indices).unwrap_or_default();
+        assert_eq!(level.base_vertex as usize, base);
+        assert_eq!(level.indices().len(), level_indices.len());
+        let staged = &lods.indices[level.first_index as usize..][..level_indices.len()];
+        assert_eq!(staged, &level_indices[..]);
+        assert_eq!(bytes(&rows[base..][..level_rows.len()]), bytes(&level_rows));
+        base += level_rows.len();
+    }
+    assert_eq!(rows.len(), base);
+    // The same levels share; the generated entry of the same rows does not.
+    let twin = cache.lods(
+        1,
+        &CustomMeshEntry {
+            entity: Entity::new(2),
+            ..entry.clone()
+        },
+    );
+    assert!(Arc::ptr_eq(&lods, &twin));
+    let generated = cache.lods(1, &rigid_entry(3, &sphere, placed(5.0, 1.0)));
+    assert!(generated.vertices.is_none());
+    assert!(!Arc::ptr_eq(&lods, &generated));
+    // New authored levels on the same entity rebuild.
+    entry.lod = authored(&coarse[..1]);
+    assert_eq!(cache.lods(2, &entry).levels.len(), 2);
+    // No level converts: generated levels instead.
+    let broken = (coarse[0].0.clone(), vec![0, 1, u32::MAX]);
+    entry.lod = authored(&[broken]);
+    let fallback = cache.lods(3, &entry);
+    assert!(fallback.vertices.is_none() && fallback.levels.len() > 1);
+}
+
 #[test]
 fn staged_rigid_customs_carry_and_select_their_levels() {
     let Some((device, queue)) = super::super::test_util::try_device() else {
@@ -146,7 +208,7 @@ fn staged_rigid_customs_carry_and_select_their_levels() {
     );
     let sphere = soup(TESSELLATION);
     let mut skinned = rigid_entry(3, &sphere, placed(200.0, 1.0));
-    skinned.rigid = false;
+    skinned.lod = CustomLod::Off;
     let entries = [
         rigid_entry(1, &sphere, placed(5.0, 1.0)),
         rigid_entry(2, &sphere, placed(200.0, 1.0)),

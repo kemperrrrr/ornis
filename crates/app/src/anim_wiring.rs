@@ -1393,6 +1393,7 @@ mod tests {
             node,
             mesh: bare_mesh(),
             material: bare_material(),
+            lods: Vec::new(),
         }
     }
 

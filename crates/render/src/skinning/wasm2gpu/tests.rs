@@ -47,7 +47,7 @@ fn bind_entry(vertices: Vec<Vertex>, influences: SkinInfluences) -> CustomMeshEn
         pose: MeshPose::Bind(influences),
         morph_targets: Vec::new().into(),
         morph_stage: None,
-        rigid: false,
+        lod: crate::extraction::CustomLod::Off,
     }
 }
 

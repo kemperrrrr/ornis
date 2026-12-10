@@ -283,6 +283,7 @@ pub(crate) fn short_head(uri: &str) -> String {
     uri.chars().take(48).collect()
 }
 
+mod msft_lod;
 /// Traverses the picked scene and keeps the node tree (local TRS, parents,
 /// mesh-less nodes included).
 fn import_gltf(
@@ -295,7 +296,7 @@ fn import_gltf(
         .default_scene()
         .or_else(|| document.scenes().next())
         .ok_or(ImportError::NoScene)?;
-    let mut import = Import::new(buffers, images, parent_map(document));
+    let mut import = Import::new(document, buffers, images, parent_map(document));
     for node in scene.nodes() {
         import.visit_node(&node, None);
     }
@@ -340,6 +341,8 @@ fn parent_map(document: &Document) -> HashMap<usize, usize> {
 
 /// Traversal state: node tree, primitives, and counters.
 struct Import<'a> {
+    /// The document (the `MSFT_lod` levels name nodes outside the scene).
+    document: &'a Document,
     /// Resolved buffer bytes indexed by document buffer index.
     buffers: &'a [Vec<u8>],
     /// Resolved image pixels indexed by document image index.
@@ -371,11 +374,13 @@ struct Import<'a> {
 impl<'a> Import<'a> {
     /// Borrows resolved buffers and images for one traversal.
     fn new(
+        document: &'a Document,
         buffers: &'a [Vec<u8>],
         images: &'a [LoadedImage],
         parents: HashMap<usize, usize>,
     ) -> Self {
         Self {
+            document,
             buffers,
             images,
             nodes: Vec::new(),
@@ -418,21 +423,25 @@ impl<'a> Import<'a> {
             // Per-mesh morph defaults + target names shared by all primitives.
             let mesh_weights = mesh.weights().unwrap_or(&[]);
             let target_names = read_target_names(&mesh);
+            // Model primitive of each mesh primitive, for `MSFT_lod`.
+            let mut imported = Vec::new();
             for primitive in mesh.primitives() {
                 self.stats.primitives_total += 1;
-                if let Some((loaded_mesh, material)) =
-                    self.import_primitive(&primitive, mesh_weights, &target_names)
-                {
+                let loaded = self.import_primitive(&primitive, mesh_weights, &target_names);
+                imported.push(loaded.map(|(loaded_mesh, material)| {
                     self.stats.entities += 1;
                     let primitive_index = self.primitives.len();
                     self.primitives.push(ModelPrimitive {
                         node: index,
                         mesh: loaded_mesh,
                         material,
+                        lods: Vec::new(),
                     });
                     self.nodes[index.index()].primitives.push(primitive_index);
-                }
+                    primitive_index
+                }));
             }
+            self.attach_lods(node, &imported);
         }
         for child in node.children() {
             self.visit_node(&child, Some(index));

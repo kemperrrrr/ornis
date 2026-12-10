@@ -15,8 +15,16 @@
 //! for the boundaries the render benches use. A level that does not reduce
 //! the previous one by at least [`MIN_REDUCTION`](crate::mesh_lod::MIN_REDUCTION) is left out, and the chain
 //! ends early on a mesh the simplifier cannot reduce any further.
+//!
+//! Authored levels (glTF `MSFT_lod`) arrive instead as [`AuthoredLods`]
+//! (`MeshAttributes::lods`): separate soups a renderer prefers over
+//! generated levels.
 
 use std::ops::Range;
+
+mod authored;
+
+pub use authored::{AuthoredLod, AuthoredLods};
 
 /// Corners in one triangle.
 const TRIANGLE_CORNERS: usize = 3;

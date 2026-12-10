@@ -58,6 +58,7 @@ pub use cull::sort_by_depth_timed;
 pub use geometry_cache::TexturedGeometryCache;
 pub use lights::RenderLights;
 pub use materials::unlit_material;
+pub use skinning::CustomLod;
 pub use skinning::CustomMeshEntry;
 pub use skinning::MeshPose;
 pub use skinning::SkinInfluences;
@@ -642,7 +643,7 @@ fn extract_with_stats(
                 pose,
                 morph_targets,
                 morph_stage,
-                rigid: false,
+                lod: CustomLod::Off,
             });
             continue;
         }
@@ -740,6 +741,7 @@ fn extract_with_stats(
                                 uvs: view.uvs.clone(),
                                 tangents: view.tangents.clone(),
                                 mesh_views: None,
+                                lods: None,
                             });
                         }
                         None => {
@@ -877,6 +879,20 @@ struct StaticCustom<'a> {
     morph_targets: std::sync::Arc<[MorphTarget]>,
 }
 
+/// The authored detail levels of `entity`'s mesh (`MeshAttributes::lods`):
+/// a clone of the shared handle, not of the soups.
+fn authored_lods(
+    store: &SmartStore,
+    entity: Entity,
+) -> Option<ornis_assets::mesh_lod::AuthoredLods> {
+    store
+        .read_lane::<ornis_assets::scene::MeshAttributes>()
+        .and_then(|lane| {
+            lane.get(entity)
+                .and_then(|attributes| attributes.lods.clone())
+        })
+}
+
 fn push_static_custom<'a>(
     extracted: &mut FrameUpload,
     seen: &mut Vec<materials::MaterialKey<'a>>,
@@ -899,6 +915,10 @@ fn push_static_custom<'a>(
     let model = Mat4::from_scale_rotation_translation(scale, rotation, translation);
     let material_index = deduped_material_index(extracted, seen, material, surface, images, stats);
     let morph_stage = stage_morphs(store, entity, &morph_targets, vertices.len());
+    let lod = match authored_lods(store, entity) {
+        Some(lods) if morph_targets.is_empty() => CustomLod::Authored(lods),
+        _ => CustomLod::Generate,
+    };
     extracted.custom_meshes.push(CustomMeshEntry {
         entity,
         vertices,
@@ -916,7 +936,7 @@ fn push_static_custom<'a>(
         pose: MeshPose::Skinned,
         morph_targets,
         morph_stage,
-        rigid: true,
+        lod,
     });
 }
 
@@ -1267,6 +1287,7 @@ mod tests {
                     uvs: Some(vec![[0.2, 0.3], [0.8, 0.3], [0.2, 0.9]]),
                     tangents: Some(vec![[1.0, 0.0, 0.0, sign]; 3]),
                     mesh_views: None,
+                    lods: None,
                 },
             );
         }
@@ -1299,6 +1320,7 @@ mod tests {
                 uvs: Some(vec![[0.2, 0.3]; 3]),
                 tangents: Some(vec![[1.0, 0.0, 0.0, -1.0]; 3]),
                 mesh_views: None,
+                lods: None,
             },
         );
         let upload = extract_render_data(&store);
@@ -1321,6 +1343,7 @@ mod tests {
                 uvs: Some(vec![[0.2, 0.3]; 4]),
                 tangents: Some(vec![[1.0, 0.0, 0.0, -1.0]; 4]),
                 mesh_views: None,
+                lods: None,
             },
         );
         store.insert(entity, MaterialImages::default());

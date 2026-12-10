@@ -21,7 +21,7 @@ use std::time::Instant;
 use ornis_animation::SkinningMode;
 use ornis_core::Entity;
 use ornis_render::antialias::MotionValidity;
-use ornis_render::extraction::{CustomMeshEntry, MeshPose};
+use ornis_render::extraction::{CustomLod, CustomMeshEntry, MeshPose};
 use ornis_render::mesh_upload::custom_vertices;
 use ornis_render::{
     FrameCulling, LodSelection, MAX_LOD_LEVELS, Mesh, Renderer3D, StagedCustomMesh, create_sphere,
@@ -79,7 +79,7 @@ fn custom_entries() -> Vec<CustomMeshEntry> {
             pose: MeshPose::Skinned,
             morph_targets: Vec::new().into(),
             morph_stage: None,
-            rigid: true,
+            lod: CustomLod::Generate,
         })
         .collect()
 }

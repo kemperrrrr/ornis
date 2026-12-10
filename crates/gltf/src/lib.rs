@@ -58,7 +58,9 @@
 //! | `mesh.weights`, `mesh.extras.targetNames` | [`LoadedMesh::morph_weights`], [`LoadedMesh::target_names`] | `MorphWeights`, render `morph` staging |
 //! | `primitive.targets[]` (`POSITION`/`NORMAL`/`TANGENT` deltas) | [`LoadedMesh::morph_targets`] ([`LoadedMorphTarget`]) | `MorphTarget`, applied **before** skinning |
 //! | `animations[]` `weights` channel (`LINEAR`/`STEP`/`CUBICSPLINE`) | [`LoadedAnimTrack::morph_weights`] on object tracks; [`LoadedAnimTrack::rest_morph_weights`] | `AnimTrack::morph_weights` + `MorphSampleSystem` → `MorphWeights` |
-//! | cameras, lights, extensions other than `KHR_texture_basisu`, samplers | ignored | — (documented here) |
+//! | node `MSFT_lod` (`ids` of lower-detail nodes) | the primitive at the same index of each listed node's mesh → [`ModelPrimitive::lods`], finest first (a listed node outside the scene is not imported as a node); `MSFT_screencoverage` is ignored (the renderer picks levels by its own screen sizes) | [`ImportStats::lod_levels`] |
+//! | `MSFT_lod` id naming no node, a node without a mesh, no primitive at that index, or a skipped primitive | that level left out of that primitive | [`ImportStats::skipped_lods`] |
+//! | cameras, lights, extensions other than `KHR_texture_basisu` and `MSFT_lod`, samplers | ignored | — (documented here) |
 //! | node without a mesh | kept in [`Model::nodes`] with an empty primitive list | — |
 //! | external buffer URI under [`load_slice`] | `Err(ExternalBuffer)` — use [`load_path`] | — |
 //!
@@ -529,6 +531,13 @@ pub struct ImportStats {
     pub skipped_empty: u32,
     /// Primitives with out-of-range indices or a malformed count.
     pub skipped_bad_index: u32,
+    /// `MSFT_lod` levels attached to imported primitives
+    /// ([`ModelPrimitive::lods`]).
+    pub lod_levels: u32,
+    /// `MSFT_lod` levels left out, one per imported primitive and listed
+    /// node: an id naming no node, a node without a mesh, no primitive at
+    /// the same index, or a primitive that would be skipped on its own.
+    pub skipped_lods: u32,
 }
 
 impl ImportStats {
@@ -541,6 +550,7 @@ impl ImportStats {
             && self.skipped_cubicspline == 0
             && self.skipped_empty == 0
             && self.skipped_bad_index == 0
+            && self.skipped_lods == 0
     }
 }
 

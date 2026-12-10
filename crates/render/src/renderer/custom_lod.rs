@@ -1,4 +1,4 @@
-//! Detail levels of rigid custom meshes (#126, step 3).
+//! Detail levels of static custom meshes (#126, step 3).
 //!
 //! Custom meshes (loaded `.glb` primitives, sculpted soups) never join the
 //! culled shared batch, so their levels are chosen per draw on the CPU.
@@ -10,6 +10,13 @@
 //! then holds every level back to back ([`CustomLods::indices`]), with the
 //! source list first, so a draw of `0..num_indices` — the shadow views
 //! (#373) — still draws level 0.
+//!
+//! An entry with authored levels ([`CustomLod::Authored`], glTF
+//! `MSFT_lod`) gets those instead of generated ones. They are separate
+//! soups, so each level's converted rows follow the source rows in the
+//! staged vertex buffer ([`CustomLods::vertices`]) and its range draws with
+//! that offset as `base_vertex`; the first three valid levels are kept, and
+//! an entry none of whose levels converts falls back to generation.
 //!
 //! [`custom_level`] picks the level of one staged entry with the same
 //! [`LodView::level`] the shared batch uses — the products the GPU culling
@@ -23,7 +30,7 @@ use std::sync::{Arc, Weak};
 use ornis_assets::mesh_lod::{MAX_GENERATED_LEVELS, generate_lod_chain};
 use ornis_core::Entity;
 
-use crate::extraction::{CustomMeshEntry, instance_sphere};
+use crate::extraction::{CustomLod, CustomMeshEntry, instance_sphere};
 use crate::lod::{LodView, MAX_LOD_LEVELS};
 use crate::mesh::{LodLevel, Mesh, Vertex, vertex_radius};
 use crate::renderer::{InstanceData, StagedCustomMesh};
@@ -43,9 +50,23 @@ pub(crate) struct CustomLods {
     pub(crate) levels: Vec<LodLevel>,
     /// Largest distance of a row from the object origin.
     pub(crate) radius: f32,
+    /// Rows to stage instead of the entry's: its own rows, then each
+    /// authored level's (`None` for generated levels, which index the
+    /// entry's rows).
+    pub(crate) vertices: Option<Vec<Vertex>>,
 }
 
 impl CustomLods {
+    /// The levels of `entry`: its authored ones when any converts, else
+    /// generated from its rows.
+    fn of(entry: &CustomMeshEntry) -> Self {
+        let authored = match &entry.lod {
+            CustomLod::Authored(lods) => authored::levels(&entry.vertices, &entry.indices, lods),
+            CustomLod::Off | CustomLod::Generate => None,
+        };
+        authored.unwrap_or_else(|| Self::generate(&entry.vertices, &entry.indices))
+    }
+
     /// Simplifies `indices` over the positions of `vertices`.
     fn generate(vertices: &[Vertex], indices: &[u32]) -> Self {
         let positions: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.position).collect();
@@ -63,6 +84,7 @@ impl CustomLods {
             indices: chain.indices,
             levels,
             radius: vertex_radius(vertices),
+            vertices: None,
         }
     }
 
@@ -85,6 +107,7 @@ impl CustomLods {
 struct Source {
     vertices: Arc<[Vertex]>,
     indices: Arc<[u32]>,
+    lod: CustomLod,
     lods: Arc<CustomLods>,
     /// Hysteresis state of [`custom_level`].
     level: u8,
@@ -99,7 +122,18 @@ impl Source {
         let vertices = Arc::ptr_eq(&self.vertices, &entry.vertices)
             || bytemuck::cast_slice::<Vertex, u8>(&self.vertices)
                 == bytemuck::cast_slice::<Vertex, u8>(&entry.vertices);
-        indices && vertices
+        indices && vertices && same_lod(&self.lod, &entry.lod)
+    }
+}
+
+/// Whether two entries' level sources match: the same kind, and for
+/// authored levels the same handle or equal levels.
+fn same_lod(held: &CustomLod, entry: &CustomLod) -> bool {
+    match (held, entry) {
+        (CustomLod::Authored(held), CustomLod::Authored(entry)) => {
+            held.same(entry) || held == entry
+        }
+        (held, entry) => std::mem::discriminant(held) == std::mem::discriminant(entry),
     }
 }
 
@@ -108,10 +142,15 @@ impl Source {
 /// its rows.
 type ContentKey = (u64, usize, usize);
 
-fn content_key(vertices: &[Vertex], indices: &[u32]) -> ContentKey {
+fn content_key(entry: &CustomMeshEntry) -> ContentKey {
+    let (vertices, indices) = (&entry.vertices, &entry.indices);
     let mut hasher = DefaultHasher::new();
     bytemuck::cast_slice::<Vertex, u8>(vertices).hash(&mut hasher);
     indices.hash(&mut hasher);
+    std::mem::discriminant(&entry.lod).hash(&mut hasher);
+    if let CustomLod::Authored(lods) = &entry.lod {
+        authored::hash(lods, &mut hasher);
+    }
     (hasher.finish(), vertices.len(), indices.len())
 }
 
@@ -121,7 +160,8 @@ fn content_key(vertices: &[Vertex], indices: &[u32]) -> ContentKey {
 pub(crate) struct LodCache {
     by_entity: HashMap<Entity, Source>,
     by_content: HashMap<ContentKey, Weak<CustomLods>>,
-    /// Simplifier runs since the cache was built (tests).
+    /// Level builds (generated or authored) since the cache was built
+    /// (tests).
     generated: u64,
 }
 
@@ -137,13 +177,13 @@ impl LodCache {
             source.seen = frame;
             return Arc::clone(&source.lods);
         }
-        let key = content_key(&entry.vertices, &entry.indices);
+        let key = content_key(entry);
         let shared = self.by_content.get(&key).and_then(Weak::upgrade);
         let lods = match shared {
             Some(lods) => lods,
             None => {
                 self.generated += 1;
-                let lods = Arc::new(CustomLods::generate(&entry.vertices, &entry.indices));
+                let lods = Arc::new(CustomLods::of(entry));
                 self.by_content.insert(key, Arc::downgrade(&lods));
                 lods
             }
@@ -151,6 +191,7 @@ impl LodCache {
         let source = Source {
             vertices: Arc::clone(&entry.vertices),
             indices: Arc::clone(&entry.indices),
+            lod: entry.lod.clone(),
             lods: Arc::clone(&lods),
             level: 0,
             seen: frame,
@@ -184,7 +225,7 @@ impl LodCache {
         source.level
     }
 
-    /// Simplifier runs since the cache was built.
+    /// Level builds since the cache was built.
     #[cfg(test)]
     pub(crate) fn generated(&self) -> u64 {
         self.generated
@@ -218,8 +259,9 @@ impl super::Renderer3D {
     /// `view_proj` (#126, step 3), into [`StagedCustomMesh::lod`].
     ///
     /// With [`Self::set_lod_selection`] on, [`Self::stage_custom_meshes`]
-    /// stages each rigid entry (static custom geometry; skinned entries
-    /// never) with levels generated once per mesh contents, and this
+    /// stages each static entry (skinned entries never) with its levels,
+    /// authored (glTF `MSFT_lod`) or generated, built once per mesh
+    /// contents, and this
     /// chooses one per entry with the shared batch's boundaries and
     /// hysteresis ([`LodView::level`] over the bounding sphere at the
     /// instance origin: the mesh radius times the longest model axis); each
@@ -240,6 +282,9 @@ impl super::Renderer3D {
         }
     }
 }
+
+#[path = "custom_lod/authored.rs"]
+mod authored;
 
 #[cfg(test)]
 #[path = "custom_lod/tests.rs"]

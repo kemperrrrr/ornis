@@ -59,6 +59,12 @@ pub struct ModelPrimitive {
     pub mesh: LoadedMesh,
     /// Scalar PBR factors plus decoded texture slots.
     pub material: LoadedMaterial,
+    /// Authored coarser levels of this primitive (`MSFT_lod`, #126): the
+    /// primitive at the same index of each lower-detail node the owning
+    /// node lists, finest first. Each level is its own soup (own vertices
+    /// and attributes) imported like a primitive; materials stay those of
+    /// this primitive. Empty without the extension.
+    pub lods: Vec<LoadedMesh>,
 }
 
 /// Imported glTF scene: node tree, primitives, skins, and clips.

@@ -97,6 +97,10 @@ pub struct MeshAttributes {
     /// attributes no longer match the original view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_views: Option<crate::mesh_views::ImportedMeshViews>,
+    /// Authored coarser levels of the mesh (glTF `MSFT_lod`, #126),
+    /// finest first; a renderer draws them in place of generated levels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lods: Option<crate::mesh_lod::AuthoredLods>,
 }
 
 /// Placement of an entity in world space.
