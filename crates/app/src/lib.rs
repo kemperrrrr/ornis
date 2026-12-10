@@ -15,7 +15,7 @@ use ornis_animation::{
 };
 use ornis_assets::scene::TransformDesc;
 use ornis_core::{
-    Engine, Entity, FixedTime, GlobalTransform, InputState, Resources, SmartStore, System,
+    ChildOf, Engine, Entity, FixedTime, GlobalTransform, InputState, Resources, SmartStore, System,
     SystemAccess, Transform, World,
 };
 use ornis_physics::RigidBody;
@@ -24,6 +24,7 @@ pub use ornis_gameplay::{GameplayPlugin, Position, Velocity, install_gameplay};
 
 /// Pure `ornis-gltf` mirror → `ornis-animation` converters.
 pub mod anim_wiring;
+mod components;
 pub mod game_world;
 /// Play/edit system-set gating off [`ornis_editor::EditorMode`] (E4).
 pub mod mode_gating;
@@ -269,6 +270,7 @@ impl System for BodyToTransformSystem {
         SystemAccess::new()
             .reads::<SmartStore>()
             .reads_lane::<RigidBody>()
+            .reads_lane::<ChildOf>()
             .writes_lane::<Position>()
             .writes_lane::<TransformDesc>()
     }
@@ -296,8 +298,19 @@ impl System for BodyToTransformSystem {
                 }
             }
         }
+        // `TransformDesc` is the parent-relative scene pose. A child's is
+        // maintained by the physics sync-out (which converts the solver's
+        // world pose back through the parent); overwriting it here with the
+        // world pose would apply the parent twice on the next load/save.
+        let parented: Vec<ornis_core::Entity> = store
+            .read_lane::<ChildOf>()
+            .map(|lane| lane.entities.clone())
+            .unwrap_or_default();
         if let Some(mut desc_lane) = store.write_lane::<TransformDesc>() {
             for (entity, position, orientation) in snapshot {
+                if parented.contains(&entity) {
+                    continue;
+                }
                 if let Some(desc) = desc_lane.get_mut(entity) {
                     desc.translation = position;
                     if let Some(rotation) = ornis_core::units::UnitQuat::normalize(orientation) {

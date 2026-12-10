@@ -10,6 +10,7 @@
 //! intent and physics at the fixed step, `PostFrame` runs the variable
 //! script tick, propagates poses and extracts audio/render views.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use ornis_animation::{
@@ -114,19 +115,13 @@ impl GameWorld {
         store.register::<ornis_assets::scene::MeshDesc>();
         store.register::<ornis_assets::scene::MaterialDesc>();
         let root = store.create_entity();
-        for desc in &scene.entities {
-            let entity = store.create_entity();
-            store.insert(entity, desc.transform.clone());
-            crate::insert_flat_pose(store, entity, &desc.transform);
-            store.insert(entity, desc.mesh.clone());
-            store.insert(entity, desc.material.clone());
-            if let Some(attributes) = &desc.mesh_attributes {
-                store.insert(entity, attributes.clone());
-            }
-            if let Some(images) = &desc.material_images {
-                store.insert(entity, images.clone());
+        let entities = insert_scene_entities_in(store, &scene.entities);
+        for entity in entities {
+            if let Err(error) = ornis_core::set_parent(store, entity, root) {
+                eprintln!("spawn_scene: {error}");
             }
         }
+        ornis_core::hierarchy::propagate_transforms(store);
         Ok(root)
     }
 
@@ -572,6 +567,18 @@ fn insert_scene_entities(engine: &mut Engine, entities: &[EntityDesc]) -> Vec<En
     let Some(store) = engine.world_mut().store_mut() else {
         return Vec::new();
     };
+    insert_scene_entities_in(store, entities)
+}
+
+/// Inserts `entities` into `store`: render lanes, every registry component,
+/// parent links (after all entities exist) and the derived solver bodies at
+/// the propagated world pose.
+///
+/// This is the runtime counterpart of the editor's scene loader, so the
+/// native showcase and the WASM replica read the same format-1 files as the
+/// editor. Unknown or malformed components are logged and skipped here (the
+/// editor rejects them earlier); a parent that does not resolve is logged.
+fn insert_scene_entities_in(store: &mut SmartStore, entities: &[EntityDesc]) -> Vec<Entity> {
     let mut handles = Vec::with_capacity(entities.len());
     for entity in entities {
         let handle = store.create_entity();
@@ -585,8 +592,36 @@ fn insert_scene_entities(engine: &mut Engine, entities: &[EntityDesc]) -> Vec<En
         if let Some(images) = &entity.material_images {
             store.insert(handle, images.clone());
         }
+        let rejected =
+            crate::components::insert_scene_components(store, handle, &entity.components);
+        if !rejected.is_empty() {
+            eprintln!(
+                "scene: entity '{}' skipped components {rejected:?}",
+                entity.id.as_deref().unwrap_or(&entity.name)
+            );
+        }
         handles.push(handle);
     }
+    let by_id: HashMap<&str, Entity> = entities
+        .iter()
+        .zip(&handles)
+        .filter_map(|(desc, entity)| desc.id.as_deref().map(|id| (id, *entity)))
+        .collect();
+    for (desc, entity) in entities.iter().zip(&handles) {
+        let Some(parent) = desc.parent.as_deref().and_then(|id| by_id.get(id)).copied() else {
+            continue;
+        };
+        if let Err(error) = ornis_core::set_parent(store, *entity, parent) {
+            eprintln!(
+                "scene: entity '{}' parent: {error}",
+                desc.id.as_deref().unwrap_or(&desc.name)
+            );
+        }
+    }
+    ornis_core::hierarchy::propagate_transforms(store);
+    // Solver bodies are not built here: the native showcase authors them in
+    // its physics layer and the editor session does the same on its own
+    // load path. This loader only hydrates the scene's component lanes.
     handles
 }
 
@@ -1348,6 +1383,36 @@ mod tests {
         world.replace_scene(&empty);
         assert_eq!(world.entity_count(), 0);
         assert!(world.frame(0.0).instances.is_empty());
+    }
+
+    #[test]
+    fn replace_scene_applies_parent_links_and_world_poses() {
+        let mut scene = two_sphere_scene();
+        scene.format = ornis_assets::SCENE_FORMAT_V1;
+        scene.entities[0].id = Some("parent".into());
+        scene.entities[0].transform = TransformDesc::from_translation(Vec3::new(5.0, 0.0, 0.0));
+        scene.entities[1].id = Some("child".into());
+        scene.entities[1].parent = Some("parent".into());
+        scene.entities[1].transform = TransformDesc::from_translation(Vec3::new(1.0, 0.0, 0.0));
+        let mut world = GameWorld::from_scene(&scene);
+        world.frame(0.0);
+        let child = world.entities()[1];
+        let store = world.engine().world().store().expect("store");
+        let global = store
+            .read_lane::<ornis_core::GlobalTransform>()
+            .and_then(|lane| lane.get(child).copied())
+            .expect("child global pose");
+        assert_eq!(
+            global.translation,
+            Vec3::new(6.0, 0.0, 0.0),
+            "the runtime loader composes the parent chain"
+        );
+        assert!(
+            store
+                .read_lane::<ornis_core::ChildOf>()
+                .is_some_and(|lane| lane.contains(child)),
+            "the parent link reached the runtime world"
+        );
     }
 
     #[test]

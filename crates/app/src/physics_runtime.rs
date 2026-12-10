@@ -356,44 +356,21 @@ impl PhysicsRuntime {
                 }
             }
         }
+        // The solver works in world space; the scene lanes of a child are
+        // local to its parent. Compute the local pose once and write both.
+        let local_poses = local_body_poses(&poses, &parents, &globals, &locals);
         if let Some(mut transforms) = store.write_lane::<TransformDesc>() {
-            for (entity, body) in &poses {
+            for (entity, local) in &local_poses {
                 if let Some(destination) = transforms.get_mut(*entity) {
-                    destination.translation = body.position;
-                    if let Some(rotation) = UnitQuat::normalize(body.orientation) {
-                        destination.rotation = rotation;
-                    }
+                    destination.translation = local.translation;
+                    destination.rotation = local.rotation;
                 }
             }
         }
         if let Some(mut lane) = store.write_lane::<Transform>() {
-            for (entity, body) in &poses {
-                let Some(previous) = locals
-                    .iter()
-                    .find_map(|(candidate, pose)| (*candidate == *entity).then_some(*pose))
-                else {
-                    continue;
-                };
-                let world_rotation =
-                    UnitQuat::normalize(body.orientation).unwrap_or(previous.rotation);
-                let parent_global = parents
-                    .iter()
-                    .find_map(|(child, parent)| (*child == *entity).then_some(*parent))
-                    .and_then(|parent| {
-                        globals
-                            .iter()
-                            .find_map(|(candidate, pose)| (*candidate == parent).then_some(*pose))
-                    });
-                let local = match parent_global {
-                    Some(parent) => parent.to_local(body.position, world_rotation, previous),
-                    None => Transform {
-                        translation: body.position,
-                        rotation: world_rotation,
-                        scale: previous.scale,
-                    },
-                };
+            for (entity, local) in &local_poses {
                 if let Some(destination) = lane.get_mut(*entity) {
-                    *destination = local;
+                    *destination = *local;
                 }
             }
         }
@@ -738,6 +715,51 @@ impl System for SoftSyncOut {
     }
 }
 
+/// Parent-relative pose of every bound body: the solver pose converted back
+/// through the parent's [`GlobalTransform`] (identity for roots).
+///
+/// The scene lanes are local under a parent, while the solver is world-space;
+/// writing the world pose into them would apply the parent twice on the next
+/// propagation or reload.
+fn local_body_poses(
+    poses: &[(Entity, RigidBody)],
+    parents: &[(Entity, Entity)],
+    globals: &[(Entity, GlobalTransform)],
+    locals: &[(Entity, Transform)],
+) -> Vec<(Entity, Transform)> {
+    poses
+        .iter()
+        .map(|(entity, body)| {
+            let previous = locals
+                .iter()
+                .find_map(|(candidate, pose)| (*candidate == *entity).then_some(*pose))
+                .unwrap_or(Transform {
+                    translation: body.position,
+                    rotation: UnitQuat::IDENTITY,
+                    scale: Vec3::ONE,
+                });
+            let world_rotation = UnitQuat::normalize(body.orientation).unwrap_or(previous.rotation);
+            let parent_global = parents
+                .iter()
+                .find_map(|(child, parent)| (*child == *entity).then_some(*parent))
+                .and_then(|parent| {
+                    globals
+                        .iter()
+                        .find_map(|(candidate, pose)| (*candidate == parent).then_some(*pose))
+                });
+            let local = match parent_global {
+                Some(parent) => parent.to_local(body.position, world_rotation, previous),
+                None => Transform {
+                    translation: body.position,
+                    rotation: world_rotation,
+                    ..previous
+                },
+            };
+            (*entity, local)
+        })
+        .collect()
+}
+
 /// World pose for physics sync-in.
 ///
 /// [`GlobalTransform`] wins. Entities that have not been propagated yet
@@ -914,7 +936,7 @@ mod tests {
         engine.run_frame(1.0 / 60.0);
 
         let store = engine.world().store().expect("store");
-        let world = store
+        let desc = store
             .read_lane::<TransformDesc>()
             .expect("desc")
             .get(child)
@@ -926,9 +948,11 @@ mod tests {
             .get(child)
             .expect("child local")
             .translation;
+        // Both scene lanes are parent-relative: the file stores the local
+        // pose under `parent` and the inspector edits the same value.
         assert!(
-            (world.x - 8.0).abs() < 1e-3,
-            "sync-in must read the propagated world pose, got {world:?}"
+            desc.x.abs() < 1e-3,
+            "sync-out must write the parent-relative pose into TransformDesc, got {desc:?}"
         );
         assert!(
             local.x.abs() < 1e-3,
@@ -940,7 +964,10 @@ mod tests {
             .get(child)
             .expect("child global")
             .translation;
-        assert!((global.x - 8.0).abs() < 1e-3);
+        assert!(
+            (global.x - 8.0).abs() < 1e-3,
+            "the propagated world pose is 8, got {global:?}"
+        );
     }
 
     #[test]

@@ -77,7 +77,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -93,14 +93,14 @@ use ornis_core::mutation::{
 };
 use ornis_core::units::{Clamped01, PositiveF32};
 use ornis_core::{
-    ComponentMeta, ComponentRegistry, Entity, FieldMeta, FieldPath, FixedTime, InputState,
-    SceneVersion, Seconds, SmartStore, Time, VariantMeta, World,
+    ComponentMeta, Entity, FieldMeta, FieldPath, FixedTime, InputState, SceneVersion, Seconds,
+    SmartStore, Time, VariantMeta, World,
 };
 use ornis_editor::{
     EditorMarks, EditorMode, EditorOnly, GizmoAxis, GizmoHandle, Selected, install_editor,
     install_gizmo_authoring, is_editor_only, set_selection,
 };
-use ornis_gameplay::{Position, Velocity, install_gameplay};
+use ornis_gameplay::install_gameplay;
 use ornis_physics::RigidBody;
 
 use crate::anim_wiring::{GltfSpawn, wire_loaded_animation};
@@ -128,35 +128,7 @@ use editor_protocol::{
 /// asset nodes share one type; its JSON form is still a plain string.
 pub use ornis_core::Name;
 
-/// Components editable through the generic protocol (F0; audit §10 D2).
-/// Built once: registry ops cover `set_component`, scene snapshots and
-/// `create_entity` overrides — no per-type command code in the engine.
-/// Registration order is the snapshot order; treat it as protocol.
-///
-/// The scene descriptors carry a generated field schema
-/// (`#[derive(RegisterComponent)]`), so the editor can render and edit
-/// them without frontend code; the plain tuple components (`Velocity`,
-/// `Position`) and the editor chrome (`GizmoHandle`) have no addressable
-/// fields of their own.
-static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
-    let mut registry = ComponentRegistry::new();
-    registry.register::<Name>("Name");
-    registry.register_default_component::<TransformDesc>();
-    registry.register_default_component::<MeshDesc>();
-    registry.register_default_component::<MaterialDesc>();
-    registry.register::<ornis_assets::scene::MeshAttributes>("MeshAttributes");
-    registry.register::<ornis_assets::material_images::MaterialImages>("MaterialImages");
-    registry.register_default_component::<ColliderDesc>();
-    registry.register_default_component::<BodyDesc>();
-    registry.register_default_component::<LightDesc>();
-    registry.register_default_component::<CameraDesc>();
-    registry.register_component::<Velocity>();
-    registry.register_component::<Position>();
-    // Editor chrome: visible in snapshots and editable, but never persisted
-    // to a scene file (and rejected when a file tries to load it).
-    registry.register_transient::<GizmoHandle>("GizmoHandle");
-    registry
-});
+use crate::components::{REGISTRY, build_scene_body, component_from_json};
 
 /// Idle cadence of the editor-world loop: when no command arrives within
 /// this window the loop wakes anyway so the simulation and the scene-file
@@ -853,6 +825,9 @@ impl EditorSession {
         let alive: HashSet<Entity> = self.alive.iter().copied().collect();
         self.scene_ids.retain(|entity, _| alive.contains(entity));
         self.id_entities.retain(|_, entity| alive.contains(entity));
+        // A despawned light/camera must leave the environment too, or the
+        // next load resurrects it from the root list.
+        refresh_environment_from_components(self);
         self.version.bump();
         Some(entity)
     }
@@ -899,6 +874,9 @@ impl EditorSession {
             .find(|entity| entity.instance.is_some())
         {
             let id = entity.id.as_deref().unwrap_or(&entity.name);
+            // TODO(#340 S4): when instances are expanded, `instance.scene`
+            // must go through the same `ScenePath` sandbox as `resources`
+            // before any file is read.
             return Err(SceneLoadError::new(format!(
                 "entity '{id}': nested scene instances are not supported yet"
             )));
@@ -925,7 +903,7 @@ impl EditorSession {
                         "entity '{id}': unknown component '{name}'"
                     )));
                 };
-                if !meta.persists() {
+                if !REGISTRY.persists(meta.name()) {
                     return Err(SceneLoadError::new(format!(
                         "entity '{id}': component '{name}' is runtime-only and cannot be loaded from a scene"
                     )));
@@ -1138,9 +1116,13 @@ impl EditorSession {
         let prepared = self
             .prepare_scene(&scene)
             .map_err(|e| SceneFileError::Parse(e.to_string()))?;
-        self.world.assets_mut().load_scene(scene.clone(), Some(ron));
-        self.apply_scene(scene, prepared)
-            .map_err(|e| SceneFileError::Parse(e.to_string()))
+        let count = self
+            .apply_scene(scene.clone(), prepared)
+            .map_err(|e| SceneFileError::Parse(e.to_string()))?;
+        // Register only after the world accepted the scene: a failed apply
+        // never leaves a stale asset-server entry behind.
+        self.world.assets_mut().load_scene(scene, Some(ron));
+        Ok(count)
     }
 
     /// Wires animation from a retained glTF [`Model`](ornis_gltf::Model) into
@@ -1271,18 +1253,29 @@ fn to_scene(world: &EditorSession) -> Scene {
         .entities
         .iter()
         .filter_map(|entity| entity.components.get("Light").cloned())
-        .filter_map(|value| serde_json::from_value(value).ok())
+        .filter_map(|value| match serde_json::from_value(value) {
+            Ok(light) => Some(light),
+            Err(error) => {
+                // Never drop a light silently: the map stays on disk, the
+                // root list keeps the previous environment, and the cause
+                // is visible in the log.
+                eprintln!("scene: Light component has no typed form: {error}");
+                None
+            }
+        })
         .collect();
     if !component_lights.is_empty() {
         scene.lights = component_lights;
     }
-    if let Some(camera) = scene
+    if let Some(value) = scene
         .entities
         .iter()
         .find_map(|entity| entity.components.get("Camera").cloned())
-        .and_then(|value| serde_json::from_value(value).ok())
     {
-        scene.camera = camera;
+        match serde_json::from_value::<CameraDesc>(value) {
+            Ok(camera) => scene.camera = camera,
+            Err(error) => eprintln!("scene: Camera component has no typed form: {error}"),
+        }
     }
     scene
 }
@@ -1398,48 +1391,6 @@ fn spawn_scene_entity(
     Ok(entity)
 }
 
-/// Builds the solver body of one loaded entity from its **world** pose
-/// (`GlobalTransform` after propagation) and its authored recipe.
-///
-/// `Collider::None` means "no body", not "auto recipe". A broken collider or
-/// a mesh without an exact recipe leaves the entity without a body, like the
-/// live projection.
-fn build_scene_body(store: &mut SmartStore, entity: Entity) {
-    let collider = store
-        .read_lane::<ColliderDesc>()
-        .and_then(|lane| lane.get(entity).cloned());
-    if matches!(collider, Some(ColliderDesc::None)) {
-        return;
-    }
-    let Some(global) = store
-        .read_lane::<ornis_core::GlobalTransform>()
-        .and_then(|lane| lane.get(entity).copied())
-    else {
-        return;
-    };
-    let transform = TransformDesc {
-        translation: global.translation,
-        rotation: global.rotation,
-        scale: global.scale,
-    };
-    let mesh = store
-        .read_lane::<MeshDesc>()
-        .and_then(|lane| lane.get(entity).cloned())
-        .unwrap_or_else(default_mesh);
-    let mass = match store
-        .read_lane::<BodyDesc>()
-        .and_then(|lane| lane.get(entity).copied())
-    {
-        Some(BodyDesc::Dynamic { mass }) => mass.get(),
-        _ => 0.0,
-    };
-    if let Ok(Some(body)) =
-        ornis_physics::colliders::body_for(&transform, &mesh, collider.as_ref(), mass)
-    {
-        store.insert(entity, body);
-    }
-}
-
 /// Fallback display name for an entity with no [`Name`] component.
 fn default_entity_name(entity: Entity) -> String {
     format!("Entity {}", entity.id())
@@ -1538,7 +1489,7 @@ fn entity_desc_from(
     for meta in REGISTRY.iter() {
         // Runtime-only components (editor chrome) never reach the file;
         // `to_scene` additionally filters chrome entities entirely.
-        if !meta.persists() {
+        if !REGISTRY.persists(meta.name()) {
             continue;
         }
         if let Ok(Some(value)) = meta.get_json(store, entity) {
@@ -1580,23 +1531,6 @@ fn entity_desc_from(
         parent,
         components,
         instance: None,
-    }
-}
-
-/// Typed view of one registry component from a scene's JSON payloads.
-fn component_from_json<T: serde::de::DeserializeOwned>(
-    components: &BTreeMap<String, Value>,
-    name: &str,
-) -> Option<T> {
-    let value = components.get(name)?.clone();
-    match serde_json::from_value(value) {
-        Ok(typed) => Some(typed),
-        Err(error) => {
-            // The map stays authoritative; only the typed convenience view
-            // falls back. A failure here is a bug in the writer.
-            eprintln!("scene: component '{name}' has no typed view: {error}");
-            None
-        }
     }
 }
 
@@ -2216,6 +2150,48 @@ fn after_component_write(world: &mut EditorSession, entity: Entity, type_name: &
     }
     if type_name == "Transform" {
         teleport_edited_body(world, entity);
+    }
+    if matches!(type_name, "Light" | "Camera") {
+        refresh_environment_from_components(world);
+    }
+}
+
+/// Re-derives the environment from `Light`/`Camera` components.
+///
+/// Once such a component exists it is the editable source of truth; the
+/// root `lights`/`camera` lists are only a compatibility mirror. Called
+/// after a component write or a despawn. It only acts when the component
+/// lanes exist, so a legacy root-list world is untouched; an emptied light
+/// list clears the environment instead of resurrecting the old root list.
+fn refresh_environment_from_components(world: &mut EditorSession) {
+    let Some(store) = world.store() else {
+        return;
+    };
+    let lights_lane = store.read_lane::<LightDesc>();
+    let camera_lane = store.read_lane::<CameraDesc>();
+    if lights_lane.is_none() && camera_lane.is_none() {
+        return;
+    }
+    let mut lights = Vec::new();
+    let mut camera = None;
+    for entity in &world.alive {
+        if let Some(light) = lights_lane.as_ref().and_then(|lane| lane.get(*entity)) {
+            lights.push(light.clone());
+        }
+        if camera.is_none() {
+            camera = camera_lane
+                .as_ref()
+                .and_then(|lane| lane.get(*entity))
+                .cloned();
+        }
+    }
+    drop(lights_lane);
+    drop(camera_lane);
+    if let Some(env) = world.environment_mut() {
+        env.lights = lights;
+        if let Some(camera) = camera {
+            env.camera = camera;
+        }
     }
 }
 
@@ -2973,6 +2949,7 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
 mod tests {
     use super::*;
     use crossbeam_channel::unbounded;
+    use ornis_gameplay::{Position, Velocity};
 
     fn world_and_events() -> (EditorSession, Sender<GameEvent>, Receiver<GameEvent>) {
         let (ev_tx, ev_rx) = unbounded();
@@ -4776,6 +4753,54 @@ mod tests {
         let on_disk = Scene::from_ron(&fs::read_to_string(sandbox.path.as_path()).unwrap())
             .expect("valid RON");
         assert_eq!(on_disk.lights.len(), 1);
+        let _ = fs::remove_dir_all(&sandbox.dir);
+    }
+
+    #[test]
+    fn light_component_edit_updates_the_wire_environment() {
+        let mut world = EditorSession::new();
+        let entity = world.spawn(Some("Lamp".into()));
+        let (id, generation) = (entity.id(), entity.generation());
+        let (ev_tx, _ev_rx) = unbounded();
+        world.handle_command(
+            &set_component(
+                id,
+                Some(generation),
+                "Light",
+                r#"{"Directional": {"direction": [0.0, 1.0, 0.0], "intensity": 2.0, "color": [1.0, 0.0, 0.0]}}"#,
+            ),
+            &ev_tx,
+        );
+        // One source of truth: the component write refreshes the environment
+        // that `/api/scene` and the renderer read.
+        assert_eq!(world.environment().expect("env").lights.len(), 1);
+        let scene = scene_of(&world);
+        assert_eq!(scene["lights"].as_array().expect("lights").len(), 1);
+    }
+
+    #[test]
+    fn despawned_light_does_not_resurrect_after_reload() {
+        let mut sandbox = spawn_in_sandbox("light-despawn", "Lamp");
+        sandbox.set_component(
+            "Light",
+            r#"{"Directional": {"direction": [0.0, 1.0, 0.0], "intensity": 2.0, "color": [1.0, 0.0, 0.0]}}"#,
+        );
+        let entity = sandbox.entity;
+        sandbox
+            .world
+            .despawn(entity.id(), entity.generation())
+            .expect("light entity alive");
+        assert!(
+            sandbox.world.environment().expect("env").lights.is_empty(),
+            "the despawn clears the environment"
+        );
+        sandbox.world.save_scene_file(&sandbox.path).expect("save");
+        let mut restored = EditorSession::with_roots(SceneRoots::new(&sandbox.dir));
+        restored.load_scene_file(&sandbox.path).expect("load");
+        assert!(
+            restored.environment().expect("env").lights.is_empty(),
+            "the old root list must not resurrect the light"
+        );
         let _ = fs::remove_dir_all(&sandbox.dir);
     }
 
