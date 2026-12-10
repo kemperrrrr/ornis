@@ -6,7 +6,7 @@ on:
     paths: [.github/workflows/deps-probe-tmp.yml]
 
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
 
 jobs:
@@ -25,14 +25,18 @@ jobs:
           set +e
           r=/tmp/report.md
           sec() { printf '\n### %s\n```\n' "$1" >> $r; shift; "$@" >> $r 2>&1; printf '```\n' >> $r; }
-          echo "## deps probe $(git rev-parse --short HEAD)" > $r
-          sec "rustc" rustc -V
-          sec "cargo info trybuild@1.0.127" cargo info trybuild@1.0.127
-          sec "cargo info manifold-rust@0.19.8" cargo info manifold-rust@0.19.8
-          sec "tree -i syn@2" cargo tree --workspace --target all -e normal,build,dev -i syn@2.0.119
-          sec "tree -i clipper2-rust" cargo tree --workspace --target all -i clipper2-rust
-          sec "update trybuild precise" cargo update -p trybuild --precise 1.0.127 --dry-run
-          sec "update manifold precise" cargo update -p manifold-rust --precise 0.19.8 --dry-run
-          sec "update dry-run" cargo update --dry-run
-          sec "outdated" cargo outdated --workspace
+          export CARGO_TERM_COLOR=never
+          echo "## deps probe 2 $(git rev-parse --short HEAD)" > $r
+          sec "update" cargo update --verbose
+          sec "git diff --stat" git diff --stat
+          sec "outdated after update" cargo outdated --workspace
+          sec "outdated shell verbose" cargo outdated -p ornis-shell --verbose
+          sec "outdated shell json" cargo outdated -p ornis-shell --format json
+          sec "tree -i syn@3 shell" cargo tree -p ornis-shell --target all -i syn@3.0.10
           gh pr comment 376 --repo "$GITHUB_REPOSITORY" --body-file $r
+          if ! git diff --quiet Cargo.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "chore(deps): cargo update (trybuild 1.0.127, manifold-rust 0.19.8, clipper2-rust 2.0.2)"
+            git push origin HEAD:arena/ef74dd4a-ornis
+          fi

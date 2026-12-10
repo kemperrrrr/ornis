@@ -16,7 +16,7 @@ quote = "1"
 proc-macro2 = "1"
 
 [dev-dependencies]
-trybuild = "1.0.126"
+trybuild = "1.0.127"
 
 [lints]
 workspace = true
