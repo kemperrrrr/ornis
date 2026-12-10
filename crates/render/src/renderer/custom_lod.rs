@@ -69,7 +69,7 @@ impl CustomLods {
 
     /// Simplifies `indices` over the positions of `vertices`.
     fn generate(vertices: &[Vertex], indices: &[u32]) -> Self {
-        let positions: Vec<[f32; 3]> = vertices.iter().map(|vertex| vertex.position).collect();
+        let positions: Vec<_> = vertices.iter().map(|vertex| vertex.position).collect();
         let chain = generate_lod_chain(&positions, indices);
         let levels = chain
             .levels
