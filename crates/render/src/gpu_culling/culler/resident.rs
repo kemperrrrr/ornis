@@ -12,7 +12,8 @@ use super::Culler;
 use super::CullerError;
 
 impl Culler {
-    /// Builds a culler with room for `capacity` instances per frame whose
+    /// Builds a culler with room for `capacity` instances per frame in
+    /// `regions` LOD levels (see [`Culler::try_new_lod`]) whose
     /// source is `records`, the renderer's per-object buffer (shared, not
     /// copied: the culler keeps a handle to the same buffer). Stage its
     /// frames with [`Culler::compact_resident`] only — the upload entry
@@ -26,11 +27,11 @@ impl Culler {
     /// Returns [`CullerError::EmptyCapacity`] when `capacity` is zero.
     pub(crate) fn try_new_over(
         device: &wgpu::Device,
-        capacity: u32,
+        (capacity, regions): (u32, u32),
         records: &wgpu::Buffer,
     ) -> Result<Self, CullerError> {
         (capacity > 0)
-            .then(|| Self::over(device, capacity, records.clone()))
+            .then(|| Self::over(device, (capacity, regions), records.clone()))
             .ok_or(CullerError::EmptyCapacity)
     }
 

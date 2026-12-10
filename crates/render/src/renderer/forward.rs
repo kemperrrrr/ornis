@@ -628,7 +628,7 @@ impl Renderer3D {
             rpass.set_pipeline(&self.forward_pass.listed_pipeline);
             for list in &lists {
                 rpass.set_bind_group(1, &list.indices, &[]);
-                rpass.draw_indexed_indirect(&list.args, 0);
+                rpass.draw_indexed_indirect(&list.args, list.offset);
             }
             rpass.set_pipeline(&self.forward_pass.pipeline);
             return;
@@ -637,11 +637,10 @@ impl Renderer3D {
         let indices = read_lock(&self.indirect_indices_bind_group);
         let batch =
             select_shared_batch(self.indirect_batch_ready(), culler.as_ref(), instance_count);
-        match (batch, indices.as_ref()) {
-            (BatchDraw::Indirect { culler }, Some(indices)) => {
+        match (batch, indices.is_empty()) {
+            (BatchDraw::Indirect { culler }, false) => {
                 rpass.set_pipeline(&self.forward_pass.listed_pipeline);
-                rpass.set_bind_group(1, indices, &[]);
-                rpass.draw_indexed_indirect(&culler.args_buffer, 0);
+                draw_culled_levels(rpass, culler, &indices);
                 rpass.set_pipeline(&self.forward_pass.pipeline);
             }
             _ => rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count),

@@ -188,22 +188,43 @@ impl LodView {
         self.boundaries + 1
     }
 
+    /// World-space eye of the view.
+    #[must_use]
+    pub const fn eye(&self) -> Vec3 {
+        self.eye
+    }
+
+    /// The near and the far limit of every boundary as the GPU culling
+    /// uniform packs them (#126, step 2): one lane per boundary, `+inf`
+    /// past the usable boundaries and in the last lane, so the kernel's
+    /// unrolled comparisons never pass an unused boundary.
+    #[must_use]
+    pub fn limits(&self) -> ([f32; MAX_LOD_LEVELS], [f32; MAX_LOD_LEVELS]) {
+        let mut near = [f32::INFINITY; MAX_LOD_LEVELS];
+        let mut far = [f32::INFINITY; MAX_LOD_LEVELS];
+        near[..self.boundaries].copy_from_slice(&self.near[..self.boundaries]);
+        far[..self.boundaries].copy_from_slice(&self.far[..self.boundaries]);
+        (near, far)
+    }
+
     /// Level of the sphere at `center` with `radius` that drew with level
     /// `previous` in the last frame: the boundaries it lies beyond, each
     /// compared at `near` when `previous` is coarser than the boundary and
-    /// at `far` otherwise, with the eye distance compared squared. A
-    /// non-finite center or radius, or a negative radius, gets level 0
-    /// (full detail), as such spheres are never culled either.
+    /// at `far` otherwise, with the eye distance compared squared. A NaN
+    /// or negative radius, and a center whose squared eye distance is not
+    /// finite (a non-finite center, or one beyond the `f32` range), get
+    /// level 0 (full detail), as such spheres are never culled either; an
+    /// infinite radius passes no boundary.
     ///
-    /// The GPU path (#126, step 2) evaluates the same products in the same
-    /// order.
+    /// The GPU culling kernel evaluates the same products in the same
+    /// order over [`Self::limits`].
     #[must_use]
     pub fn level(&self, center: Vec3, radius: f32, previous: u8) -> u8 {
-        if !(center.is_finite() && radius.is_finite() && radius >= 0.0) {
-            return 0;
-        }
         let offset = center - self.eye;
         let squared = offset.x * offset.x + offset.y * offset.y + offset.z * offset.z;
+        if !(radius >= 0.0 && squared < f32::INFINITY) {
+            return 0;
+        }
         let mut level = 0;
         for boundary in 0..self.boundaries {
             let scale = match usize::from(previous) > boundary {

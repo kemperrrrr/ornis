@@ -75,7 +75,8 @@ impl Renderer3D {
     /// what `RenderSubmit` stages (the first `record_count` records of
     /// the per-object buffer, every record being part of the shared batch
     /// here) and what `RenderPresent` dispatches (the culler compaction
-    /// in place under `view_proj` for a mesh of `index_count` indices);
+    /// in place under `view_proj` for a mesh of the index `ranges` — a
+    /// bare index count, or its LOD levels, #126);
     /// with it off, only the reset to the direct batch. Returns whether the
     /// indirect batch is armed, so the frame A/B times the GPU-culled
     /// camera path against the CPU lists through
@@ -87,10 +88,10 @@ impl Renderer3D {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view_proj: glam::Mat4,
-        (record_count, index_count): (usize, u32),
+        (record_count, ranges): (usize, impl Into<crate::gpu_culling::LevelRanges>),
     ) -> bool {
         self.stage_batch_inputs(view_proj, record_count);
-        self.prepare_indirect_batch(device, queue, index_count);
+        self.prepare_indirect_batch(device, queue, ranges);
         self.indirect_batch_ready()
     }
 

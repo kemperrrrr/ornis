@@ -95,14 +95,22 @@ impl Renderer3D {
     /// is ordered by level and the g-buffer and the forward pass of the
     /// same frame draw each level's index range over its run of the list.
     /// A level holds while the instance stays inside the hysteresis band
-    /// of its boundary. The shadow views draw level 0 (#373), and so do
-    /// the unlisted draws: [`FrameCulling::Off`] and, until #126 step 2,
-    /// the GPU indirect submission. [`LodSelection::OFF`] (the default)
-    /// draws every instance with level 0.
+    /// of its boundary. The GPU indirect submission makes the same choice
+    /// in its culling pass and draws one indirect range per level (#126),
+    /// its occlusion phases included. The shadow views draw level 0
+    /// (#373), and so do the unlisted direct draws of
+    /// [`FrameCulling::Off`]. [`LodSelection::OFF`] (the default) draws
+    /// every instance with level 0.
     pub fn set_lod_selection(&self, selection: LodSelection) {
         let mut cull = self.frame_cull_state();
         cull.lod.selection = selection;
         cull.lists.forget_camera();
+    }
+
+    /// Mesh LOD selection of the camera view (see
+    /// [`Self::set_lod_selection`]).
+    pub fn lod_selection(&self) -> LodSelection {
+        self.frame_cull_state().lod.selection
     }
 
     /// Selected CPU culling mode (see [`Self::set_frame_culling`]).

@@ -29,6 +29,7 @@
 mod bind;
 mod gpu;
 mod layout;
+mod lists;
 mod pass;
 #[cfg(feature = "test-util")]
 mod readback;
@@ -41,7 +42,7 @@ mod tests;
 
 use glam::Mat4;
 
-use gpu::OcclusionList;
+use lists::OcclusionList;
 pub(crate) use pass::OcclusionPass;
 #[cfg(feature = "test-util")]
 pub use readback::{OcclusionCounts, OcclusionSnapshot};
@@ -71,8 +72,9 @@ pub(crate) struct Occlusion {
     gpu: Option<gpu::OcclusionGpu>,
     /// The frame's args and uniforms are written ([`Renderer3D::prepare_occlusion`]).
     armed: bool,
-    /// The g-buffer recorded both phases; the forward pass draws their lists.
-    drawn: Option<[OcclusionList; 2]>,
+    /// The g-buffer recorded both phases; the forward pass draws their
+    /// lists (the early ones, then the late ones, one per LOD level).
+    drawn: Option<Vec<OcclusionList>>,
     /// The depth the last pyramid was built from (for the test snapshot).
     #[cfg(feature = "test-util")]
     depth: Option<wgpu::Texture>,
@@ -107,19 +109,19 @@ impl Renderer3D {
     }
 
     /// Writes this frame's occlusion args and uniforms for the compaction
-    /// just staged under `view_proj` with `index_count` indices; a no-op
-    /// while switched off or without a culler.
+    /// just staged under `view_proj`, with the culler's region layout and
+    /// the levels and index ranges it staged (#126); a no-op while switched
+    /// off or without a culler.
     pub(crate) fn prepare_occlusion(
         &self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         view_proj: &Mat4,
-        index_count: u32,
     ) {
-        let capacity = read_lock(&self.culler)
+        let staged = read_lock(&self.culler)
             .as_ref()
-            .map(|culler| culler.capacity);
+            .map(|culler| (lists::region_layout(culler), culler.staged_levels()));
         let mut state = self.occlusion_state();
-        let Some(capacity) = capacity.filter(|_| state.enabled) else {
+        let Some((layout, levels)) = staged.filter(|_| state.enabled) else {
             return;
         };
         let indices = &self.gbuffer_indices_bind_group_layout;
@@ -128,8 +130,8 @@ impl Renderer3D {
             .get_or_insert_with(|| gpu::OcclusionGpu::new(device))
             .write_frame(
                 (device, queue),
-                (capacity, indices),
-                (view_proj, index_count),
+                (layout, indices),
+                (view_proj, levels),
                 (self.width, self.height),
             );
         state.armed = true;
@@ -155,7 +157,7 @@ impl Renderer3D {
         }
         let pass = state.gpu.as_mut()?.pass(device, depth, culler)?;
         state.armed = false;
-        state.drawn = Some([pass.early.clone(), pass.late.clone()]);
+        state.drawn = Some([pass.early.as_slice(), pass.late.as_slice()].concat());
         #[cfg(feature = "test-util")]
         {
             state.depth = Some(texture.clone());
@@ -163,9 +165,9 @@ impl Renderer3D {
         Some(pass)
     }
 
-    /// The early and the late list the g-buffer drew this frame, for the
+    /// The early and the late lists the g-buffer drew this frame, for the
     /// forward pass; `None` when occlusion culling did not run.
-    pub(crate) fn occlusion_draws(&self) -> Option<[OcclusionList; 2]> {
+    pub(crate) fn occlusion_draws(&self) -> Option<Vec<OcclusionList>> {
         self.occlusion_state().drawn.clone()
     }
 
@@ -193,13 +195,14 @@ impl Renderer3D {
         group
     }
 
-    /// Draws one occlusion list of the shared `mesh` batch through the
-    /// indirect g-buffer pipeline over the culler's records (`source`).
-    pub(crate) fn draw_occlusion_list(
+    /// Draws the occlusion lists of one phase of the shared `mesh` batch
+    /// (one per LOD level) through the indirect g-buffer pipeline over the
+    /// culler's records (`source`).
+    pub(crate) fn draw_occlusion_lists(
         &self,
         rpass: &mut wgpu::RenderPass<'_>,
         (mesh, source): (&Mesh, &wgpu::BindGroup),
-        list: &OcclusionList,
+        lists: &[OcclusionList],
         motion: bool,
     ) {
         rpass.set_pipeline(match motion {
@@ -207,9 +210,11 @@ impl Renderer3D {
             false => &self.gbuffer_indirect_pipeline,
         });
         rpass.set_bind_group(0, source, &[]);
-        rpass.set_bind_group(1, &list.indices, &[]);
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed_indirect(&list.args, 0);
+        for list in lists {
+            rpass.set_bind_group(1, &list.indices, &[]);
+            rpass.draw_indexed_indirect(&list.args, list.offset);
+        }
     }
 }

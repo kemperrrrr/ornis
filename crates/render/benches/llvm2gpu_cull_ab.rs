@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use ornis_render::gpu_culling::{
-    CULL_COMPUTE_WGSL, CULL_PARAMS_BYTE_SIZE, CULL_WORKGROUP_SIZE, INSTANCE_COUNT_WORD,
+    CULL_COMPUTE_WGSL, CULL_PARAMS_BYTE_SIZE, CULL_WORKGROUP_SIZE, CullParams, INSTANCE_COUNT_WORD,
     LEGACY_CULL_COMPUTE_WGSL,
 };
 use ornis_render::renderer::{MaterialIdx, PerObjectGpu};
@@ -180,16 +180,23 @@ fn pipeline(
 }
 
 fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    // The params uniform, the read-only records, then the destination, the
+    // args and the LOD levels (#126), in binding order.
     let mutable = wgpu::BufferBindingType::Storage { read_only: false };
+    let kinds = [
+        wgpu::BufferBindingType::Uniform,
+        wgpu::BufferBindingType::Storage { read_only: true },
+        mutable,
+        mutable,
+        mutable,
+    ];
+    let entries: Vec<_> = (0_u32..)
+        .zip(kinds)
+        .map(|(binding, ty)| buffer_entry(binding, ty))
+        .collect();
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("llvm2gpu cull ab"),
-        entries: &[
-            buffer_entry(0, wgpu::BufferBindingType::Uniform),
-            buffer_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
-            buffer_entry(2, mutable),
-            buffer_entry(3, mutable),
-            buffer_entry(4, wgpu::BufferBindingType::Storage { read_only: true }),
-        ],
+        entries: &entries,
     })
 }
 
@@ -248,6 +255,9 @@ fn run_scene(
         "cull-args",
         (ARGS_WORDS * std::mem::size_of::<u32>()) as u64,
     );
+    // The per-instance LOD levels (#126): bound, never touched with one level.
+    let word = std::mem::size_of::<u32>() as u64;
+    let levels = storage_buffer(&device.device, "cull-levels", word);
     let bind_over = |source: &wgpu::Buffer| {
         device.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cull ab"),
@@ -257,7 +267,7 @@ fn run_scene(
                 entry(1, source),
                 entry(2, &dst),
                 entry(3, &args),
-                entry(4, &src),
+                entry(4, &levels),
             ],
         })
     };
@@ -498,5 +508,9 @@ fn pack_params(count: u32) -> Vec<u8> {
     }
     let count_at = PLANES.len() * 16;
     bytes[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    // One LOD level (#126) whose region holds every record.
+    let region_at = std::mem::offset_of!(CullParams, region);
+    let region = count.to_le_bytes();
+    bytes[region_at..region_at + region.len()].copy_from_slice(&region);
     bytes
 }

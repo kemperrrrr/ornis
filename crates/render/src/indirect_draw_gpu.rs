@@ -31,7 +31,7 @@ const MIN_SHADOW_PIXELS: usize = 200;
 /// probe in `render_backend/tests/shadows_dir.rs`).
 const PIXEL_SWING: i16 = 12;
 
-fn surface_config() -> wgpu::SurfaceConfiguration {
+pub(super) fn surface_config() -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -49,7 +49,7 @@ fn surface_config() -> wgpu::SurfaceConfiguration {
 /// and the instances (two on-screen plus the off-frame caster on the
 /// light axis — culled from the camera image, but its shadow reaches
 /// the frame, so the shadow pre-pass must keep it).
-fn setup_scene(
+pub(super) fn setup_scene(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &Renderer3D,
@@ -108,7 +108,7 @@ fn setup_scene(
 /// offscreen target, encoder and [`GbufferTargets`], runs the caller's
 /// gbuffer draw (+ shadows), then the shared lighting → composite →
 /// submit → readback tail; returns the composite pixels.
-fn offscreen_frame(
+pub(super) fn offscreen_frame(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer: &Renderer3D,
