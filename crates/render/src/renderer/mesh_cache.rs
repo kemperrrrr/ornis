@@ -261,12 +261,6 @@ impl CustomMeshCache {
             .select(view, entry.entity, &entry.mesh, &entry.instance)
     }
 
-    /// The level cache (tests).
-    #[cfg(test)]
-    pub(crate) fn lod_cache(&self) -> &LodCache {
-        &self.lods
-    }
-
     /// Current counters.
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CustomMeshBufferStats {
@@ -302,8 +296,11 @@ impl CustomMeshCache {
     ) -> Option<Result<StagedEntry, crate::mesh_upload::UploadError>> {
         let indices = &entry.indices;
         if !gpu_draw {
-            let lods = (self.generate_lods && entry.rigid).then(|| self.lods.lods(self.frame, entry));
-            let staged_indices: &[u32] = lods.as_deref().map_or(&indices[..], |lods| lods.indices.as_slice());
+            let lods =
+                (self.generate_lods && entry.rigid).then(|| self.lods.lods(self.frame, entry));
+            let staged_indices: &[u32] = lods
+                .as_deref()
+                .map_or(&indices[..], |lods| lods.indices.as_slice());
             return Some(
                 super::meshes::validate_rows(entry.vertices.len(), staged_indices).map(|()| {
                     let mut staged = self.stage(

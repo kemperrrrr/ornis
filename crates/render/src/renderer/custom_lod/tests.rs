@@ -36,7 +36,8 @@ fn view_proj() -> Mat4 {
 /// An instance scaled by `scale`, `distance` units in front of [`EYE`].
 fn placed(distance: f32, scale: f32) -> InstanceData {
     let translation = EYE - Vec3::Z * distance;
-    let model = Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, translation);
+    let model =
+        Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::IDENTITY, translation);
     InstanceData {
         model_matrix: model,
         normal_matrix: model.inverse().transpose(),
@@ -45,7 +46,11 @@ fn placed(distance: f32, scale: f32) -> InstanceData {
 }
 
 /// A rigid entry of `entity` holding the converted `soup` (fresh lanes).
-fn rigid_entry(entity: u32, soup: &(Vec<[f32; 3]>, Vec<u32>), instance: InstanceData) -> CustomMeshEntry {
+fn rigid_entry(
+    entity: u32,
+    soup: &(Vec<[f32; 3]>, Vec<u32>),
+    instance: InstanceData,
+) -> CustomMeshEntry {
     let (vertices, indices) =
         crate::mesh_upload::custom_vertices(&soup.0, &soup.1).unwrap_or_default();
     CustomMeshEntry {
@@ -67,8 +72,12 @@ fn rigid_entry(entity: u32, soup: &(Vec<[f32; 3]>, Vec<u32>), instance: Instance
 fn custom_levels_follow_the_shared_view() {
     let view = LodView::of(SELECTION, &view_proj());
     let view = view.as_ref();
-    let level = |distance, scale, levels| custom_level(view, levels, 1.0, &placed(distance, scale), 0);
-    assert_eq!([5.0, 30.0, 80.0, 200.0].map(|distance| level(distance, 1.0, 4)), [0, 1, 2, 3]);
+    let level =
+        |distance, scale, levels| custom_level(view, levels, 1.0, &placed(distance, scale), 0);
+    assert_eq!(
+        [5.0, 30.0, 80.0, 200.0].map(|distance| level(distance, 1.0, 4)),
+        [0, 1, 2, 3]
+    );
     // The longest model axis scales the sphere: twice the radius moves
     // every boundary twice as far.
     assert_eq!(level(30.0, 2.0, 4), 0);
@@ -101,7 +110,11 @@ fn levels_are_generated_once_per_contents() {
     assert!(lods.levels.len() > 1, "{:?}", lods.levels);
     assert_eq!(lods.levels[0].index_count as usize, first.indices.len());
     assert_eq!(&lods.indices[..first.indices.len()], &first.indices[..]);
-    assert!(lods.levels.windows(2).all(|pair| pair[1].index_count < pair[0].index_count));
+    assert!(
+        lods.levels
+            .windows(2)
+            .all(|pair| pair[1].index_count < pair[0].index_count)
+    );
     // A second entity with the same contents shares the generation.
     let twin = cache.lods(1, &rigid_entry(2, &sphere, placed(9.0, 1.0)));
     assert!(Arc::ptr_eq(&lods, &twin));
@@ -148,17 +161,30 @@ fn staged_rigid_customs_carry_and_select_their_levels() {
         assert_eq!(entry.mesh.num_indices, source, "shadows draw level 0");
         assert!((entry.mesh.bounding_radius - 1.0).abs() < 1e-3);
     }
-    assert!(staged[2].mesh.lods.is_empty(), "skinned entries get no levels");
+    assert!(
+        staged[2].mesh.lods.is_empty(),
+        "skinned entries get no levels"
+    );
     renderer.select_custom_lods(&view_proj(), &mut staged);
     let top = (staged[1].mesh.lods.len() - 1) as u8;
-    assert_eq!(staged.iter().map(|entry| entry.lod).collect::<Vec<_>>(), [0, top, 0]);
+    assert_eq!(
+        staged.iter().map(|entry| entry.lod).collect::<Vec<_>>(),
+        [0, top, 0]
+    );
     let items = custom_draw_items(&staged, 0);
-    assert_eq!(items[1].color_level(), staged[1].mesh.lods[usize::from(top)]);
+    assert_eq!(
+        items[1].color_level(),
+        staged[1].mesh.lods[usize::from(top)]
+    );
     assert_eq!(items[1].color_level(), staged[1].color_level());
     assert_eq!(items[0].color_level().indices(), 0..source);
     // Selection off: staged without levels, everything at level 0.
     renderer.set_lod_selection(LodSelection::OFF);
     let mut staged = renderer.stage_custom_meshes(&device, &queue, &entries);
     renderer.select_custom_lods(&view_proj(), &mut staged);
-    assert!(staged.iter().all(|entry| entry.mesh.lods.is_empty() && entry.lod == 0));
+    assert!(
+        staged
+            .iter()
+            .all(|entry| entry.mesh.lods.is_empty() && entry.lod == 0)
+    );
 }

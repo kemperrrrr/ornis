@@ -1,19 +1,19 @@
 //! Generated detail levels of a triangle mesh (#126, step 3).
 //!
-//! [`generate_lod_chain`] simplifies one indexed triangle mesh into up to
-//! [`MAX_GENERATED_LEVELS`] coarser index lists with the pure-Rust
+//! [`generate_lod_chain`](crate::mesh_lod::generate_lod_chain) simplifies one indexed triangle mesh into up to
+//! [`MAX_GENERATED_LEVELS`](crate::mesh_lod::MAX_GENERATED_LEVELS) coarser index lists with the pure-Rust
 //! meshoptimizer port (`meshopt-rs`). Every level indexes the **same**
 //! vertices as the source, so a renderer keeps one vertex buffer and draws a
 //! level as an index range of one buffer holding all levels back to back
-//! ([`LodChain::indices`], [`LodChain::levels`]).
+//! ([`LodChain::indices`](crate::mesh_lod::LodChain::indices), [`LodChain::levels`](crate::mesh_lod::LodChain::levels)).
 //!
-//! Each level is simplified from the source towards [`LEVEL_RATIO`] of the
-//! previous target, bounded by its own error ([`LEVEL_ERRORS`], relative to
+//! Each level is simplified from the source towards [`LEVEL_RATIO`](crate::mesh_lod::LEVEL_RATIO) of the
+//! previous target, bounded by its own error ([`LEVEL_ERRORS`](crate::mesh_lod::LEVEL_ERRORS), relative to
 //! the mesh extent). The bounds grow as the screen sizes at which a renderer
 //! switches to that level shrink (see `ornis_render::LodSelection`), so the
 //! on-screen error of every level stays about the same: well under a pixel
 //! for the boundaries the render benches use. A level that does not reduce
-//! the previous one by at least [`MIN_REDUCTION`] is left out, and the chain
+//! the previous one by at least [`MIN_REDUCTION`](crate::mesh_lod::MIN_REDUCTION) is left out, and the chain
 //! ends early on a mesh the simplifier cannot reduce any further.
 
 use std::ops::Range;
@@ -57,7 +57,7 @@ impl LodChain {
     pub fn source(indices: &[u32]) -> Self {
         Self {
             indices: indices.to_vec(),
-            levels: vec![0..indices.len() as u32],
+            levels: std::iter::once(0..indices.len() as u32).collect(),
         }
     }
 

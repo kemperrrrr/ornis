@@ -131,7 +131,14 @@ impl CustomBench {
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();
         timed_passes(stamps, &mut gbuffer, 0, |encoder| {
-            renderer.render_gbuffer_with_custom(device, encoder, &targets, &self.batch, 0, &customs);
+            renderer.render_gbuffer_with_custom(
+                device,
+                encoder,
+                &targets,
+                &self.batch,
+                0,
+                &customs,
+            );
         });
         let mut shadows = device.create_command_encoder(&Default::default());
         timed_passes(stamps, &mut shadows, 1, |encoder| {
@@ -185,8 +192,14 @@ pub(super) fn run_custom(device: wgpu::Device, queue: wgpu::Queue) {
         }
     }
     let [(off, off_levels), (lod, lod_levels)] = last;
-    assert_eq!(off_levels[0], CUSTOM_COUNT, "off draws every custom at level 0");
-    assert!(lod < off && lod_levels[0] < CUSTOM_COUNT, "lod coarsens: {lod_levels:?}");
+    assert_eq!(
+        off_levels[0], CUSTOM_COUNT,
+        "off draws every custom at level 0"
+    );
+    assert!(
+        lod < off && lod_levels[0] < CUSTOM_COUNT,
+        "lod coarsens: {lod_levels:?}"
+    );
     for (&(name, _), series) in CUSTOM_ARMS.iter().zip(&series) {
         assert!(series.occlusion.is_none());
         println!("{}", report("custom", name, series));

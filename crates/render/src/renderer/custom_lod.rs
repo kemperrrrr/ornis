@@ -95,8 +95,7 @@ struct Source {
 impl Source {
     /// Whether `entry` still holds the rows and indices of this source.
     fn holds(&self, entry: &CustomMeshEntry) -> bool {
-        let indices =
-            Arc::ptr_eq(&self.indices, &entry.indices) || *self.indices == *entry.indices;
+        let indices = Arc::ptr_eq(&self.indices, &entry.indices) || *self.indices == *entry.indices;
         let vertices = Arc::ptr_eq(&self.vertices, &entry.vertices)
             || bytemuck::cast_slice::<Vertex, u8>(&self.vertices)
                 == bytemuck::cast_slice::<Vertex, u8>(&entry.vertices);
