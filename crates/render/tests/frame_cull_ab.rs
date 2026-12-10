@@ -54,13 +54,19 @@
 //!     -- --include-ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, a comma list)
-//! runs those scenes only.
+//! A separate test runs the `custom` scene (#126, step 3, see the
+//! `custom` module): rigid custom meshes through the production staging,
+//! drawn at their source mesh (`off`) and at their per-entity LOD (`lod`).
+//!
+//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `custom`, a comma
+//! list) runs those scenes only.
 
 #![cfg(feature = "test-util")]
 
 #[path = "frame_cull_ab/arms.rs"]
 mod arms;
+#[path = "frame_cull_ab/custom.rs"]
+mod custom;
 #[path = "frame_cull_ab/report.rs"]
 mod report;
 #[path = "frame_cull_ab/scene.rs"]
@@ -74,12 +80,12 @@ use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order};
 use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
 use ornis_render::{
-    CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, Mesh,
-    OpenPBRMaterial, Renderer3D, create_sphere_lods, sphere_lod_chain,
+    CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, Mesh, Renderer3D,
+    create_sphere_lods, sphere_lod_chain,
 };
 use report::{Sample, Series, Writes, report};
 use scene::{
-    EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, movers, occluder, surface_config,
+    EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, lit_renderer, movers, occluder,
 };
 use stamps::{Stamps, timed_passes};
 
@@ -125,13 +131,7 @@ fn submit_and_wait(
 impl Bench {
     /// The scene of `spec` on a fresh renderer, lights and camera uploaded.
     fn new(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) -> Self {
-        let renderer = Renderer3D::new(&device, &surface_config(), 1);
-        let mut gray = OpenPBRMaterial::dielectric();
-        gray.base.color_rgb([0.8, 0.8, 0.8]);
-        renderer.upload_materials(&device, &queue, &[gray]);
-        let view_proj = camera(spec.far);
-        renderer.set_camera(&queue, &view_proj.to_cols_array_2d(), EYE);
-        renderer.set_lights(&queue, [0.05, 0.05, 0.08], &lights(spec.all_lights));
+        let (renderer, view_proj) = lit_renderer(&device, &queue, spec.far, spec.all_lights);
         let mut instances = grid(spec.count);
         instances.extend(spec.occluded.then(occluder));
         Self {
@@ -401,6 +401,21 @@ fn frame_ab_reports_every_culling_mode() {
         }
         run_scene(device, queue, spec);
     }
+}
+
+#[test]
+#[ignore = "frame A/B on a GPU; run with --release --features test-util --ignored --nocapture"]
+fn frame_ab_reports_the_custom_mesh_lod() {
+    let filter = std::env::var(SCENES_ENV).unwrap_or_default();
+    if !filter.is_empty() && !filter.split(',').any(|name| name == "custom") {
+        println!("frame ab custom: skipped by {SCENES_ENV}={filter}");
+        return;
+    }
+    let Some((device, queue)) = ornis_render::try_profile_headless_device() else {
+        println!("SKIP frame ab custom: no wgpu adapter");
+        return;
+    };
+    custom::run_custom(device, queue);
 }
 
 #[test]

@@ -243,6 +243,7 @@ mod tests {
                 pose: MeshPose::Skinned,
                 morph_targets: Vec::new().into(),
                 morph_stage: None,
+                rigid: true,
             });
         }
         let view = perspective_view();

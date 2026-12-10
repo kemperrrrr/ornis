@@ -925,9 +925,11 @@ impl System for RenderSubmit {
         // stage per-entity meshes + palettes, then upload sphere and custom
         // instances contiguously — spheres occupy `0..n`, customs follow in
         // dense lane order, so `RenderPresent` draws slot ranges.
-        let staged = fs
+        let mut staged = fs
             .renderer
             .stage_custom_meshes(&device.0, &queue.0, &extracted.custom_meshes);
+        // Mesh LOD of the rigid customs (#126): one color level per entry.
+        fs.renderer.select_custom_lods(&view_proj, &mut staged);
         let mut instances = Vec::with_capacity(extracted.instances.len() + staged.len());
         instances.extend_from_slice(&extracted.instances);
         instances.extend(staged.iter().map(|entry| entry.instance));

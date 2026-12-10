@@ -14,7 +14,11 @@
 //! lands before the commands of the next `queue.submit`, so the staged
 //! meshes of one staging call must be submitted before the next call
 //! rewrites the same buffers (the once-per-frame contract of the caller).
+//!
+//! With mesh LOD selection on, rigid entries also carry their generated
+//! detail levels after the source indices (see [`super::custom_lod`]).
 
+use super::custom_lod::LodCache;
 use crate::mesh::Mesh;
 use crate::morph::MorphDraw;
 use ornis_core::Entity;
@@ -224,18 +228,43 @@ pub(crate) struct CustomMeshCache {
     meshes: HashMap<Entity, CachedMesh>,
     frame: u64,
     counters: Counters,
+    /// Detail levels of the rigid entries (#126).
+    lods: LodCache,
+    /// Whether this staging pass gives rigid entries their levels.
+    generate_lods: bool,
 }
 
 impl CustomMeshCache {
-    /// Starts a staging pass (one per frame).
-    pub(crate) fn begin_frame(&mut self) {
+    /// Starts a staging pass (one per frame); `generate_lods` (mesh LOD
+    /// selection on) stages rigid entries with their detail levels.
+    pub(crate) fn begin_frame(&mut self, generate_lods: bool) {
         self.frame += 1;
+        self.generate_lods = generate_lods;
     }
 
-    /// Drops the buffers of entities not staged since [`Self::begin_frame`].
+    /// Drops the buffers and levels of entities not staged since
+    /// [`Self::begin_frame`].
     pub(crate) fn end_frame(&mut self) {
         let frame = self.frame;
         self.meshes.retain(|_, m| m.seen_frame == frame);
+        self.lods.end_frame(frame);
+    }
+
+    /// Color level of the staged `entry` in `view` (see
+    /// [`LodCache::select`]).
+    pub(crate) fn select_lod(
+        &mut self,
+        view: Option<&crate::lod::LodView>,
+        entry: &super::StagedCustomMesh,
+    ) -> u8 {
+        self.lods
+            .select(view, entry.entity, &entry.mesh, &entry.instance)
+    }
+
+    /// The level cache (tests).
+    #[cfg(test)]
+    pub(crate) fn lod_cache(&self) -> &LodCache {
+        &self.lods
     }
 
     /// Current counters.
@@ -253,6 +282,10 @@ impl CustomMeshCache {
     /// rows; `Some(Err)` when the rows fail the `upload_*` validation
     /// (nothing is cached then).
     ///
+    /// A rigid classic entry staged with levels gets an index buffer
+    /// holding them after its source indices, and a mesh carrying them
+    /// ([`super::custom_lod::CustomLods::apply`]).
+    ///
     /// The returned mesh is what the draw binds. For an entry with active
     /// morphs the bind-pose rows are kept in the cache as the pre-pass input
     /// and the mesh's `vertex_buffer` is the morphed output slot, which
@@ -269,17 +302,23 @@ impl CustomMeshCache {
     ) -> Option<Result<StagedEntry, crate::mesh_upload::UploadError>> {
         let indices = &entry.indices;
         if !gpu_draw {
+            let lods = (self.generate_lods && entry.rigid).then(|| self.lods.lods(self.frame, entry));
+            let staged_indices: &[u32] = lods.as_deref().map_or(&indices[..], |lods| lods.indices.as_slice());
             return Some(
-                super::meshes::validate_rows(entry.vertices.len(), indices).map(|()| {
-                    self.stage(
+                super::meshes::validate_rows(entry.vertices.len(), staged_indices).map(|()| {
+                    let mut staged = self.stage(
                         device,
                         queue,
                         entry.entity,
                         &entry.vertices,
-                        indices,
+                        staged_indices,
                         morph,
                         crate::morph::VERTEX_WORDS,
-                    )
+                    );
+                    if let Some(lods) = &lods {
+                        lods.apply(&mut staged.mesh);
+                    }
+                    staged
                 }),
             );
         }
@@ -484,7 +523,7 @@ mod tests {
         queue: &wgpu::Queue,
         meshes: &[(Entity, &[[f32; 4]])],
     ) -> Vec<Mesh> {
-        cache.begin_frame();
+        cache.begin_frame(false);
         let staged = meshes
             .iter()
             .map(|(entity, bytes)| {

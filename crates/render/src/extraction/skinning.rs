@@ -94,6 +94,13 @@ pub struct CustomMeshEntry {
     /// the draw then binds the base rows and records no pre-pass at all, which
     /// is the bit-for-bit "no morph" path.
     pub morph_stage: Option<StagedMorph>,
+    /// Whether [`CustomMeshEntry::vertices`] are the entity's object-space
+    /// mesh, unchanged between frames while its mesh lanes are (the classic
+    /// static path, morphs included: they deform the same rows). Only
+    /// rigid entries get generated detail levels (#126, see
+    /// [`Renderer3D::select_custom_lods`](crate::Renderer3D::select_custom_lods));
+    /// skinned entries, whose rows or pose change every frame, never do.
+    pub rigid: bool,
 }
 
 impl CustomMeshEntry {

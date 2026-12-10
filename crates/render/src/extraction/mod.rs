@@ -642,6 +642,7 @@ fn extract_with_stats(
                 pose,
                 morph_targets,
                 morph_stage,
+                rigid: false,
             });
             continue;
         }
@@ -915,6 +916,7 @@ fn push_static_custom<'a>(
         pose: MeshPose::Skinned,
         morph_targets,
         morph_stage,
+        rigid: true,
     });
 }
 

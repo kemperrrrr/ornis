@@ -196,6 +196,19 @@ pub struct StagedCustomMesh {
     pub draw: SkinnedDraw,
     /// Depth-pre-pass decision (same rule, shadow failure variant).
     pub shadow: SkinnedDraw,
+    /// Detail level the color passes draw (#126): `0` when staged, set by
+    /// [`Renderer3D::select_custom_lods`]. The shadow views draw level 0
+    /// (#373).
+    pub lod: u8,
+}
+
+impl StagedCustomMesh {
+    /// Index range the color passes draw ([`Mesh::lod`] of
+    /// [`Self::lod`]; the whole mesh when it has no levels).
+    #[must_use]
+    pub fn color_level(&self) -> crate::mesh::LodLevel {
+        self.mesh.lod(usize::from(self.lod))
+    }
 }
 
 /// One custom draw inside a shared g-buffer/shadow/forward pass: the staged
@@ -223,6 +236,17 @@ pub struct CustomGbufferDraw<'a> {
     /// [`Renderer3D::render_morph_prepass`]), so every pass of the frame —
     /// shadow, g-buffer, forward — reads the same morphed rows.
     pub morph: Option<&'a crate::morph::MorphDraw>,
+    /// Detail level the g-buffer and forward passes draw (see
+    /// [`StagedCustomMesh::lod`]); the shadow views draw level 0.
+    pub lod: u8,
+}
+
+impl CustomGbufferDraw<'_> {
+    /// Index range of the color draws ([`Mesh::lod`] of [`Self::lod`]).
+    #[must_use]
+    pub fn color_level(&self) -> crate::mesh::LodLevel {
+        self.mesh.lod(usize::from(self.lod))
+    }
 }
 
 /// Draw items for `staged` entries whose instances were uploaded at
@@ -241,6 +265,7 @@ pub fn custom_draw_items(
             draw: entry.draw,
             shadow: entry.shadow,
             morph: entry.morph.as_ref(),
+            lod: entry.lod,
         })
         .collect()
 }
@@ -603,7 +628,7 @@ impl Renderer3D {
         let mut palette_cursor = 0usize;
         let mut staged = Vec::with_capacity(entries.len());
         let mut cache = write_lock(&self.custom_mesh_cache);
-        cache.begin_frame();
+        cache.begin_frame(!self.lod_selection().is_off());
         for (entry, bytes) in entries.iter().zip(&palette_bytes) {
             let (handle, palette_motion_valid) = match bytes {
                 Some(_) => {
@@ -649,6 +674,7 @@ impl Renderer3D {
                 motion_valid,
                 draw,
                 shadow,
+                lod: 0,
             });
         }
         cache.end_frame();
