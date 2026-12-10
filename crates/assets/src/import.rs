@@ -117,13 +117,19 @@ fn authored_lods(levels: &[ornis_gltf::LoadedMesh]) -> Option<AuthoredLods> {
     let levels = levels
         .iter()
         .map(|level| {
-            let (positions, indices) = level.clone().into_custom();
+            let mut level = level.clone();
+            let (normals, uvs, tangents) = (
+                level.normals.take(),
+                level.uvs.take(),
+                level.tangents.take(),
+            );
+            let (positions, indices) = level.into_custom();
             AuthoredLod {
                 positions,
                 indices,
-                normals: level.normals.clone(),
-                uvs: level.uvs.clone(),
-                tangents: level.tangents.clone(),
+                normals,
+                uvs,
+                tangents,
             }
         })
         .collect();

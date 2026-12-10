@@ -48,34 +48,32 @@ pub(super) fn levels(
 /// One level's rows and indices, or `None` for a soup the custom
 /// conversion rejects.
 fn convert(level: &AuthoredLod) -> Option<(Vec<Vertex>, Vec<u32>)> {
-    let attributes = MeshAttributes {
-        normals: level.normals.clone(),
-        uvs: level.uvs.clone(),
-        tangents: level.tangents.clone(),
-        ..MeshAttributes::default()
-    };
+    let mut attributes = MeshAttributes::default();
+    attributes.normals.clone_from(&level.normals);
+    attributes.uvs.clone_from(&level.uvs);
+    attributes.tangents.clone_from(&level.tangents);
     custom_vertices_with_attributes(&level.positions, &level.indices, &attributes).ok()
 }
 
 /// Feeds every level's soup and attributes to `hasher`.
 pub(super) fn hash(lods: &AuthoredLods, hasher: &mut impl Hasher) {
     for level in lods.levels() {
-        bytemuck::cast_slice::<[f32; 3], u8>(&level.positions).hash(hasher);
+        bytemuck::cast_slice::<_, u8>(&level.positions).hash(hasher);
         level.indices.hash(hasher);
         level
             .normals
             .as_deref()
-            .map(bytemuck::cast_slice::<[f32; 3], u8>)
+            .map(bytemuck::cast_slice::<_, u8>)
             .hash(hasher);
         level
             .uvs
             .as_deref()
-            .map(bytemuck::cast_slice::<[f32; 2], u8>)
+            .map(bytemuck::cast_slice::<_, u8>)
             .hash(hasher);
         level
             .tangents
             .as_deref()
-            .map(bytemuck::cast_slice::<[f32; 4], u8>)
+            .map(bytemuck::cast_slice::<_, u8>)
             .hash(hasher);
     }
 }
