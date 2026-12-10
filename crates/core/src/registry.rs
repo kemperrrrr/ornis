@@ -692,12 +692,6 @@ impl ComponentMeta {
         &self.name
     }
 
-    /// Whether the component belongs in persisted scene files (see
-    /// [`ComponentRegistry::register_transient`]).
-    pub fn persists(&self) -> bool {
-        self.persist
-    }
-
     /// Full Rust type path (diagnostics, not a protocol key).
     pub fn type_name(&self) -> &'static str {
         self.type_name
@@ -923,11 +917,7 @@ impl ComponentRegistry {
     where
         T: 'static + Clone + Send + Sync + Serialize + DeserializeOwned,
     {
-        self.register::<T>(name);
-        if let Some(meta) = self.entries.last_mut() {
-            meta.persist = false;
-        }
-        self
+        self.register_inner::<T>(name, false)
     }
 
     /// Registers a component type with an explicit field schema (for
@@ -1084,6 +1074,12 @@ impl ComponentRegistry {
         self.entries.get(lane_id.as_usize())
     }
 
+    /// Whether the component registered under `name` belongs in persisted
+    /// scene files. Unknown names are not persistable.
+    pub fn persists(&self, name: &str) -> bool {
+        self.by_name(name).is_some_and(|meta| meta.persist)
+    }
+
     /// All entries in registration order.
     pub fn iter(&self) -> std::slice::Iter<'_, ComponentMeta> {
         self.entries.iter()
@@ -1155,8 +1151,9 @@ mod tests {
         registry.register_transient::<Position>("chrome");
         let mut store = SmartStore::new();
         let chrome = registry.by_name("chrome").expect("chrome");
-        assert!(!chrome.persists());
-        assert!(registry.by_name("health").expect("health").persists());
+        assert!(!registry.persists("chrome"));
+        assert!(registry.persists("health"));
+        assert!(!registry.persists("unknown"));
         // Transient entries are ordinary registry members otherwise.
         chrome.register_lane(&mut store);
         let entity = store.create_entity();

@@ -1303,11 +1303,34 @@ struct SceneOut<'a> {
     ambient: [f32; 3],
 }
 
+/// Display name written as the bare string (legacy output only).
+struct BareName<'a>(Option<&'a str>);
+
+impl BareName<'_> {
+    /// `skip_serializing_if` predicate.
+    fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl Serialize for BareName<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Some(name) => serializer.serialize_str(name),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
 /// Borrowed on-disk view of one entity; legacy render fields are `Some`
 /// only for format-0 output.
 #[derive(Serialize)]
 struct EntityOut<'a> {
-    name: &'a str,
+    /// Only written for legacy output: format 1 keeps the identity in the
+    /// `Name` component alone (one place to rename by hand). Bare string, not
+    /// `Some(...)`, so a plain RON deserializer can read it.
+    #[serde(skip_serializing_if = "BareName::is_none")]
+    name: BareName<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1355,6 +1378,172 @@ struct EntityFile {
     mesh_attributes: Option<MeshAttributes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     material_images: Option<crate::material_images::MaterialImages>,
+}
+
+impl EntityFile {
+    /// Display label for errors before ids are resolved.
+    fn label(&self) -> String {
+        self.id
+            .clone()
+            .or_else(|| (!self.name.is_empty()).then(|| self.name.clone()))
+            .unwrap_or_else(|| "entity".to_owned())
+    }
+
+    /// Fields of the other format are rejected, not dropped on the next
+    /// save (a legacy file would otherwise lose its component map).
+    fn validate_format_fields(&self, format: u32) -> Result<(), SceneError> {
+        let label = self.label();
+        if format == SCENE_FORMAT_LEGACY {
+            if self.id.is_some()
+                || self.parent.is_some()
+                || !self.components.is_empty()
+                || self.instance.is_some()
+            {
+                return Err(SceneError::InvalidEntity {
+                    entity: label,
+                    message: "legacy format cannot carry `id`/`parent`/`components`/`instance`; write `format: 1`".to_owned(),
+                });
+            }
+        } else if self.transform.is_some()
+            || self.mesh.is_some()
+            || self.material.is_some()
+            || self.mesh_attributes.is_some()
+            || self.material_images.is_some()
+        {
+            return Err(SceneError::InvalidEntity {
+                entity: label,
+                message: "format 1 entities carry `components`, not the legacy render fields"
+                    .to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Display name: the `Name` component is canonical, the `name` field is
+    /// the fallback (legacy always carries it, the empty string included).
+    fn resolve_name(&self, legacy: bool, label: &str) -> Result<String, SceneError> {
+        if let Some(component) =
+            component_value::<String>(self.components.get("Name"), label, "Name")?
+        {
+            return Ok(component);
+        }
+        if legacy || !self.name.is_empty() {
+            return Ok(self.name.clone());
+        }
+        Err(SceneError::InvalidEntity {
+            entity: label.to_owned(),
+            message: "entity needs a `name` or a `Name` component".to_owned(),
+        })
+    }
+
+    /// Stable id: derived from the name in legacy format, required (and
+    /// unique) in format 1.
+    fn resolve_id(
+        &mut self,
+        legacy: bool,
+        name: &str,
+        used: &mut BTreeSet<String>,
+    ) -> Result<(), SceneError> {
+        let label = self.label();
+        let id = self.id.take();
+        self.id = match (legacy, id) {
+            (true, _) => Some(derived_id(name, used)),
+            (false, Some(id)) if !id.is_empty() => {
+                if !used.insert(id.clone()) {
+                    return Err(SceneError::InvalidEntity {
+                        entity: id,
+                        message: "duplicate entity id".to_owned(),
+                    });
+                }
+                Some(id)
+            }
+            (false, _) => {
+                return Err(SceneError::InvalidEntity {
+                    entity: label,
+                    message: "format-1 entity is missing a non-empty `id`".to_owned(),
+                });
+            }
+        };
+        Ok(())
+    }
+
+    /// Render view from either the legacy fields or the component map. The
+    /// map is filled for format 0 so both formats normalize identically.
+    fn normalize_render_view(
+        &mut self,
+        legacy: bool,
+        name: &str,
+        label: &str,
+    ) -> Result<(TransformDesc, MeshDesc, MaterialDesc), SceneError> {
+        if legacy {
+            let transform = self
+                .transform
+                .take()
+                .ok_or_else(|| SceneError::InvalidEntity {
+                    entity: label.to_owned(),
+                    message: "legacy entity is missing `transform`".to_owned(),
+                })?;
+            let mesh = self.mesh.take().ok_or_else(|| SceneError::InvalidEntity {
+                entity: label.to_owned(),
+                message: "legacy entity is missing `mesh`".to_owned(),
+            })?;
+            let material = self
+                .material
+                .take()
+                .ok_or_else(|| SceneError::InvalidEntity {
+                    entity: label.to_owned(),
+                    message: "legacy entity is missing `material`".to_owned(),
+                })?;
+            for (component, value) in [
+                ("Name", component_json(&name, label, "Name")?),
+                ("Transform", component_json(&transform, label, "Transform")?),
+                ("Mesh", component_json(&mesh, label, "Mesh")?),
+                ("Material", component_json(&material, label, "Material")?),
+            ] {
+                self.components.insert(component.to_owned(), value);
+            }
+            return Ok((transform, mesh, material));
+        }
+        let transform = component_value(self.components.get("Transform"), label, "Transform")?
+            .unwrap_or_default();
+        let mesh = component_value(self.components.get("Mesh"), label, "Mesh")?.unwrap_or_default();
+        let material = component_value(self.components.get("Material"), label, "Material")?
+            .unwrap_or_default();
+        if !self.components.contains_key("Name") {
+            self.components
+                .insert("Name".to_owned(), component_json(&name, label, "Name")?);
+        }
+        Ok((transform, mesh, material))
+    }
+
+    /// Optional attribute bundles: legacy fields or registry components.
+    fn take_attributes(
+        &mut self,
+        legacy: bool,
+        label: &str,
+    ) -> Result<
+        (
+            Option<MeshAttributes>,
+            Option<crate::material_images::MaterialImages>,
+        ),
+        SceneError,
+    > {
+        if legacy {
+            return Ok((self.mesh_attributes.take(), self.material_images.take()));
+        }
+        Ok((
+            component_value(
+                self.components.get("MeshAttributes"),
+                label,
+                "MeshAttributes",
+            )?,
+            component_value(
+                self.components.get("MaterialImages"),
+                label,
+                "MaterialImages",
+            )?,
+        ))
+    }
 }
 
 /// Stable scene id derived from a display name: Unicode letters and digits
@@ -1405,13 +1594,19 @@ fn derived_id(name: &str, used: &mut BTreeSet<String>) -> String {
 fn resolve_ids(entities: &[EntityDesc]) -> Result<Vec<String>, SceneError> {
     let mut used = BTreeSet::new();
     for entity in entities {
-        if let Some(id) = &entity.id
-            && !used.insert(id.clone())
-        {
-            return Err(SceneError::InvalidEntity {
-                entity: id.clone(),
-                message: "duplicate entity id".to_owned(),
-            });
+        if let Some(id) = &entity.id {
+            if id.is_empty() {
+                return Err(SceneError::InvalidEntity {
+                    entity: "<empty>".to_owned(),
+                    message: "entity id must not be empty".to_owned(),
+                });
+            }
+            if !used.insert(id.clone()) {
+                return Err(SceneError::InvalidEntity {
+                    entity: id.clone(),
+                    message: "duplicate entity id".to_owned(),
+                });
+            }
         }
     }
     Ok(entities
@@ -1488,6 +1683,7 @@ impl Scene {
         // compatibility mirror for format-0 files.
         let mut component_lights = Vec::new();
         let mut component_camera = None;
+        let mut camera_count = 0;
         for entity in &entities {
             let label = entity_label(entity);
             if let Some(light) =
@@ -1495,13 +1691,24 @@ impl Scene {
             {
                 component_lights.push(light);
             }
-            if component_camera.is_none() {
-                component_camera = component_value::<CameraDesc>(
-                    entity.components.get("Camera"),
-                    label,
-                    "Camera",
-                )?;
+            if let Some(camera) =
+                component_value::<CameraDesc>(entity.components.get("Camera"), label, "Camera")?
+            {
+                camera_count += 1;
+                if component_camera.is_none() {
+                    component_camera = Some(camera);
+                }
             }
+        }
+        if camera_count > 1 {
+            // Until S5 introduces an explicit active-camera marker, picking
+            // one silently would hide the others.
+            return Err(SceneError::InvalidEntity {
+                entity: "<camera>".to_owned(),
+                message: format!(
+                    "{camera_count} Camera components; only one active camera is supported"
+                ),
+            });
         }
         let lights = if component_lights.is_empty() {
             file.lights
@@ -1727,131 +1934,17 @@ impl EntityDesc {
     /// Normalize one on-disk entity. Format 0 supplies the four legacy
     /// fields; format 1 supplies the component map.
     fn from_file(
-        raw: EntityFile,
+        mut raw: EntityFile,
         format: u32,
         used: &mut BTreeSet<String>,
     ) -> Result<Self, SceneError> {
-        let EntityFile {
-            name,
-            id,
-            parent,
-            mut components,
-            instance,
-            transform,
-            mesh,
-            material,
-            mesh_attributes,
-            material_images,
-        } = raw;
         let legacy = format == SCENE_FORMAT_LEGACY;
-        let name = (!name.is_empty()).then_some(name);
-        let label = id
-            .clone()
-            .or_else(|| name.clone())
-            .unwrap_or_else(|| "entity".to_owned());
-        // Fields of the other format are rejected, not dropped on the next
-        // save (a legacy file would otherwise lose its component map).
-        if legacy {
-            if id.is_some() || parent.is_some() || !components.is_empty() || instance.is_some() {
-                return Err(SceneError::InvalidEntity {
-                    entity: label,
-                    message: "legacy format cannot carry `id`/`parent`/`components`/`instance`; write `format: 1`".to_owned(),
-                });
-            }
-        } else if transform.is_some()
-            || mesh.is_some()
-            || material.is_some()
-            || mesh_attributes.is_some()
-            || material_images.is_some()
-        {
-            return Err(SceneError::InvalidEntity {
-                entity: label,
-                message: "format 1 entities carry `components`, not the legacy render fields"
-                    .to_owned(),
-            });
-        }
-
-        // Display name: the `name` field or the `Name` component. The
-        // component is the canonical value; a stale `name` hint is ignored
-        // (and rewritten on the next save) instead of rejecting the file.
-        let name = match (
-            name,
-            component_value::<String>(components.get("Name"), &label, "Name")?,
-        ) {
-            (_, Some(component)) => component,
-            (Some(field), None) => field,
-            (None, None) => {
-                return Err(SceneError::InvalidEntity {
-                    entity: label,
-                    message: "entity needs a `name` or a `Name` component".to_owned(),
-                });
-            }
-        };
-
-        let (transform, mesh, material) = if legacy {
-            let transform = transform.ok_or_else(|| SceneError::InvalidEntity {
-                entity: label.clone(),
-                message: "legacy entity is missing `transform`".to_owned(),
-            })?;
-            let mesh = mesh.ok_or_else(|| SceneError::InvalidEntity {
-                entity: label.clone(),
-                message: "legacy entity is missing `mesh`".to_owned(),
-            })?;
-            let material = material.ok_or_else(|| SceneError::InvalidEntity {
-                entity: label.clone(),
-                message: "legacy entity is missing `material`".to_owned(),
-            })?;
-            components.insert("Name".to_owned(), component_json(&name, &label, "Name")?);
-            components.insert(
-                "Transform".to_owned(),
-                component_json(&transform, &label, "Transform")?,
-            );
-            components.insert("Mesh".to_owned(), component_json(&mesh, &label, "Mesh")?);
-            components.insert(
-                "Material".to_owned(),
-                component_json(&material, &label, "Material")?,
-            );
-            (transform, mesh, material)
-        } else {
-            let transform = component_value(components.get("Transform"), &label, "Transform")?
-                .unwrap_or_default();
-            let mesh = component_value(components.get("Mesh"), &label, "Mesh")?.unwrap_or_default();
-            let material = component_value(components.get("Material"), &label, "Material")?
-                .unwrap_or_default();
-            if !components.contains_key("Name") {
-                components.insert("Name".to_owned(), component_json(&name, &label, "Name")?);
-            }
-            (transform, mesh, material)
-        };
-
-        let id = match (legacy, id) {
-            (true, _) => Some(derived_id(&name, used)),
-            (false, Some(id)) if !id.is_empty() => {
-                if !used.insert(id.clone()) {
-                    return Err(SceneError::InvalidEntity {
-                        entity: id,
-                        message: "duplicate entity id".to_owned(),
-                    });
-                }
-                Some(id)
-            }
-            (false, _) => {
-                return Err(SceneError::InvalidEntity {
-                    entity: label,
-                    message: "format-1 entity is missing a non-empty `id`".to_owned(),
-                });
-            }
-        };
-        let mesh_attributes = if legacy {
-            mesh_attributes
-        } else {
-            component_value(components.get("MeshAttributes"), &label, "MeshAttributes")?
-        };
-        let material_images = if legacy {
-            material_images
-        } else {
-            component_value(components.get("MaterialImages"), &label, "MaterialImages")?
-        };
+        raw.validate_format_fields(format)?;
+        let label = raw.label();
+        let name = raw.resolve_name(legacy, &label)?;
+        raw.resolve_id(legacy, &name, used)?;
+        let (transform, mesh, material) = raw.normalize_render_view(legacy, &name, &label)?;
+        let (mesh_attributes, material_images) = raw.take_attributes(legacy, &label)?;
         Ok(Self {
             name,
             transform,
@@ -1859,10 +1952,10 @@ impl EntityDesc {
             material,
             mesh_attributes,
             material_images,
-            id,
-            parent: parent.filter(|id| !id.is_empty()),
-            components,
-            instance,
+            id: raw.id.take(),
+            parent: raw.parent.take().filter(|id| !id.is_empty()),
+            components: std::mem::take(&mut raw.components),
+            instance: raw.instance.take(),
         })
     }
 
@@ -1881,7 +1974,9 @@ impl EntityDesc {
             Cow::Borrowed(&self.components)
         };
         if !legacy {
-            mirror_if_absent(&mut components, "Name", &self.name, |name| !name.is_empty());
+            // Format 1 has no `name` field: the `Name` component is the
+            // identity and is always present, even when empty.
+            mirror_if_absent(&mut components, "Name", &self.name, |_| true);
             mirror_if_absent(&mut components, "Transform", &self.transform, |t| {
                 t != &TransformDesc::IDENTITY
             });
@@ -1899,7 +1994,7 @@ impl EntityDesc {
             }
         }
         EntityOut {
-            name: &self.name,
+            name: BareName(legacy.then_some(self.name.as_str())),
             id: if legacy { None } else { self.id.as_deref() },
             parent: self.parent.as_deref(),
             components: CanonicalComponents(components),
@@ -3315,6 +3410,70 @@ Scene(
         let scene = Scene::from_ron(&disagreeing).expect("stale hint is tolerated");
         assert_eq!(scene.entities[1].name, "Weapon");
         assert!(!scene.to_ron().unwrap().contains("name: \"Other\""));
+    }
+
+    #[test]
+    fn legacy_some_wrapped_options_still_parse() {
+        // The pre-component serializer wrote `Some(...)` for optional
+        // bundles; those files must keep loading.
+        let ron = FULL_SCENE_RON.replacen(
+            "material: Dielectric(base_color: (0.5, 0.5, 0.5), roughness: 0.9),",
+            "material: Dielectric(base_color: (0.5, 0.5, 0.5), roughness: 0.9),\n            mesh_attributes: Some((normals: Some([(0.0, 1.0, 0.0)]), uvs: None)),",
+            1,
+        );
+        let scene = Scene::from_ron(&ron).expect("legacy Some(...) form parses");
+        let attributes = scene.entities[0]
+            .mesh_attributes
+            .as_ref()
+            .expect("attributes kept");
+        assert_eq!(attributes.normals.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn legacy_empty_name_still_loads() {
+        let ron = FULL_SCENE_RON.replacen("name: \"dielectric\",", "name: \"\",", 1);
+        let scene = Scene::from_ron(&ron).expect("empty legacy name is valid");
+        assert_eq!(scene.entities[0].name, "");
+        assert_eq!(scene.entities[0].id.as_deref(), Some("entity"));
+    }
+
+    #[test]
+    fn empty_explicit_id_is_rejected() {
+        let scene = Scene {
+            entities: vec![EntityDesc {
+                id: Some(String::new()),
+                name: "A".into(),
+                ..EntityDesc::default()
+            }],
+            ..Scene::default()
+        };
+        assert!(matches!(
+            scene.validate_hierarchy(),
+            Err(SceneError::InvalidEntity { .. })
+        ));
+    }
+
+    #[test]
+    fn more_than_one_camera_component_is_rejected() {
+        let camera = r#""Camera": {"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0},"#;
+        let ron = V1_SCENE_RON
+            .replace(
+                "\"Velocity\": [1.0, 2.0, 3.0],",
+                &format!("{camera} \"Velocity\": [1.0, 2.0, 3.0],"),
+            )
+            .replace(
+                "\"Name\": \"Weapon\",",
+                &format!("\"Name\": \"Weapon\", {camera}"),
+            );
+        let error = Scene::from_ron(&ron).expect_err("two cameras");
+        assert!(error.to_string().contains("Camera"), "{error}");
+        // One camera component is fine and becomes the scene camera.
+        let single = V1_SCENE_RON.replace(
+            "\"Velocity\": [1.0, 2.0, 3.0],",
+            &format!("{camera} \"Velocity\": [1.0, 2.0, 3.0],"),
+        );
+        let scene = Scene::from_ron(&single).expect("one camera");
+        assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));
     }
 
     #[test]
