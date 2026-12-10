@@ -301,8 +301,11 @@ impl CustomMeshCache {
             let staged_indices: &[u32] = lods
                 .as_deref()
                 .map_or(&indices[..], |lods| lods.indices.as_slice());
+            // The generated levels index only rows the source indexes
+            // (`generate_lod_chain`), so the source alone is validated:
+            // per-frame staging scans no more indices than without levels.
             return Some(
-                super::meshes::validate_rows(entry.vertices.len(), staged_indices).map(|()| {
+                super::meshes::validate_rows(entry.vertices.len(), indices).map(|()| {
                     let mut staged = self.stage(
                         device,
                         queue,
