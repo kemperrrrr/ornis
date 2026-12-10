@@ -11,10 +11,12 @@ description = "Sequential-impulse rigid-body physics: dynamics, collision detect
 glam = "0.34"
 ornis-assets = { path = "../assets", version = "0.1.0" }
 ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
+ornis-gpu-avbd = { path = "../gpu-avbd", version = "0.1.0", optional = true }
 # The wide/scalar solvers call the same isotropic contact row the GPU kernel
 # (`cs_main_contact`) is translated from, so the row cannot live on the CPU
 # side: one arithmetic, two consumers (`ornis_gpu_si::row`).
 ornis-gpu-si = { path = "../gpu-si", version = "0.1.0" }
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", optional = true }
 ornis-core = { path = "../core", version = "0.1.0" }
 rayon = "1.12"
 dashmap = "6"
@@ -30,7 +32,7 @@ rustc-hash = "2.1.4"
 
 [features]
 default = []
-gpu = ["dep:bytemuck", "dep:naga"]
+gpu = ["dep:bytemuck", "dep:naga", "dep:ornis-gpu-avbd", "dep:ornis-wgpu-backend"]
 # Shootout backend feature names kept for check-cfg + a later restore.
 # Optional `rapier3d` / `boxddd` deps are temporarily omitted: their lockfile
 # pull of nalgebra convert-glam030/031/032 makes `cargo outdated --workspace`
@@ -40,6 +42,9 @@ rapier = []
 box3d = []
 
 [dev-dependencies]
+# Integration tests and benchmarks opt into the backend's test-only helpers;
+# normal `gpu` builds do not expose them.
+ornis-wgpu-backend = { path = "../wgpu_backend", version = "0.1.0", features = ["test-util"] }
 criterion = { version = "0.8", features = ["rayon"] }
 naga = "31"
 pollster = "1.0"

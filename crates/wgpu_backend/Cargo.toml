@@ -19,5 +19,9 @@ dirs = "7"
 # Typed sync errors (`thiserror::Error` on `CpuSyncError`).
 thiserror = "2.0"
 
+[features]
+# Opt-in helpers shared by integration tests and benchmarks, not production API.
+test-util = []
+
 [lints]
 workspace = true

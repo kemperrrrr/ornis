@@ -23,6 +23,8 @@ pub mod buffer;
 pub mod command_sync;
 /// `wgpu` instance/adapter/device/queue setup.
 pub mod context;
+/// Compressed sparse row adjacency for endpoint-indexed GPU work.
+pub mod csr;
 /// Execution-target policy: CPU, GPU, or an element-count threshold.
 pub mod dispatcher;
 /// Zero-cost executors and dispatch entry points for lanes.
@@ -42,7 +44,8 @@ pub mod smart_buffer;
 
 pub use auto_lane::AutoLane;
 pub use buffer::{create_buffer_from_slice, create_buffer_from_store};
-pub use context::WgpuContext;
+pub use context::{WgpuContext, WgpuContextError};
+pub use csr::{CsrAdjacency, CsrError, CsrRange, endpoint_adjacency};
 pub use dispatcher::{DispatchConfig, ExecutionTarget, Platform, choose_platform};
 pub use execute::{CpuExecutor, ExecuteLane, GpuExecutor, dispatch_lane, dispatch_with};
 pub use gpu_lanes::GpuLanes;

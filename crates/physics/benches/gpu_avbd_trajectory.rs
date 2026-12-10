@@ -80,36 +80,11 @@ mod work {
     }
 
     fn create_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            memory_budget_thresholds: Default::default(),
-            backend_options: Default::default(),
-            display: None,
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("ornis-physics gpu avbd bench"),
-            required_features: wgpu::Features::empty(),
-            required_limits: {
-                // The multi-row kernel binds five storage buffers (systems, rows,
-                // delta, flags, poses); `downlevel_defaults` allows four.
-                let mut limits = wgpu::Limits::downlevel_defaults();
-                limits.max_storage_buffers_per_shader_stage = 8;
-                limits
-            },
-            // `..Default` keeps this building when wgpu grows a descriptor
-            // field (31 added `default_queue`), instead of breaking the bench.
-            ..Default::default()
-        }))
-        .ok()?;
-        Some((Arc::new(device), Arc::new(queue)))
+        let mut limits = wgpu::Limits::downlevel_defaults();
+        limits.max_storage_buffers_per_shader_stage =
+            ornis_physics::gpu::MULTI_REQUIRED_STORAGE_BUFFERS;
+        let context = ornis_wgpu_backend::WgpuContext::for_tests_or_skip(limits)?;
+        Some((Arc::new(context.device), Arc::new(context.queue)))
     }
 
     /// Time `f` over [`STEPS`] calls after [`WARMUP_STEPS`] untimed ones.
@@ -158,12 +133,14 @@ mod work {
     }
 
     /// One staged primal sweep per iteration: the unit the device repeats.
+    // qual:allow(complexity,error_handling) reason: "benchmark-only dispatch: a device failure invalidates the measurement and must stop the run"
     fn measure_sweep(
         cpu: &AvbdEngine,
         solver: &WgpuAvbdMultiSolver,
         n_bodies: usize,
     ) -> (Sample, Sample, Sample) {
-        let (systems, all_rows) = cpu.gpu_avbd_multi_systems(DT);
+        let (systems, all_rows, scene) =
+            cpu.gpu_avbd_multi_scene_systems(DT).expect("device scene");
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let count = systems.len() as u32;
         // Staging is part of what a real iteration pays, so it is inside the
@@ -172,8 +149,8 @@ mod work {
         // `sweep_round_trip`. Both see the same machine noise, so the
         // comparison does not depend on how loaded the host happens to be.
         let two_submit = timed(|| {
-            solver.upload(&systems, &all_rows);
-            solver.solve(count, DT);
+            solver.upload(&systems, &all_rows).expect("systems upload");
+            solver.solve_scene(count, &scene, DT).expect("scene solve");
             let _ = solver.try_download().expect("download must map");
         });
         // Live poses for the sweep; the kernel integrates into them.
@@ -186,15 +163,17 @@ mod work {
             .collect();
         let sweep_ms = timed(|| {
             let _ = solver
-                .sweep_round_trip(&systems, &all_rows, &poses, DT)
+                .sweep_round_trip(&systems, &all_rows, &poses, &scene, DT)
                 .expect("round trip");
         });
         // Batch: the same staged state, `ITERS` dispatches in one submission.
         // This bounds submission cost only — it does not re-stage rows or write
         // poses, so it is NOT the cost of an iteration loop.
         let batch_ms = timed(|| {
-            solver.upload(&systems, &all_rows);
-            solver.solve_iterations(count, DT, ITERS);
+            solver.upload(&systems, &all_rows).expect("systems upload");
+            solver
+                .solve_iterations_scene(count, DT, ITERS, &scene)
+                .expect("scene batch");
             let _ = solver.try_download().expect("download must map");
         });
         (sweep_ms, two_submit, batch_ms)
@@ -202,32 +181,35 @@ mod work {
 
     /// End-to-end: the engine with the rung-3 solver attached, so the number
     /// includes staging, dispatch, readback and the host dual update.
+    // qual:allow(complexity,error_handling) reason: "benchmark-only GPU setup: failure to construct the measured solver must stop the run"
     fn measure_engine(
         stacks: usize,
         per_stack: usize,
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
-        max_rows: usize,
+        capacities: (usize, usize),
     ) -> (Sample, u64) {
+        let (max_rows, scene_words) = capacities;
         let mut engine = build(stacks, per_stack);
         let n = engine.body_count();
-        let solver =
-            WgpuAvbdMultiSolver::new(device, queue, n.next_power_of_two().max(MIN_CAP), max_rows);
+        let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
+            device,
+            queue,
+            n.next_power_of_two().max(MIN_CAP),
+            max_rows,
+            scene_words,
+        )
+        .expect("engine multi solver");
         engine.set_gpu_multi_solver(Some(Arc::new(solver)));
         let ms = timed(|| engine.step(DT));
         (ms, engine.gpu_fallback_steps())
     }
 
+    // qual:allow(complexity,error_handling) reason: "benchmark entry: GPU setup and scene generation are prerequisites, not recoverable measurement inputs"
     pub fn entry() {
         let stacks = env_usize("ORNIS_AVBD_STACKS", DEFAULT_STACKS);
         let per_stack = env_usize("ORNIS_AVBD_PER_STACK", DEFAULT_PER_STACK);
-        let require_gpu = std::env::var("ORNIS_REQUIRE_GPU").is_ok();
-
         let Some((device, queue)) = create_device() else {
-            eprintln!("gpu_avbd_trajectory: no wgpu adapter");
-            if require_gpu {
-                std::process::exit(1);
-            }
             return;
         };
 
@@ -240,20 +222,25 @@ mod work {
         for _ in 0..SETTLE_STEPS {
             layout.step(DT);
         }
-        let (systems, rows) = layout.gpu_avbd_multi_systems(DT);
-        // Row staging is per-iteration state and grows as the stack settles
-        // (more points touch), so leave real headroom above the first count.
+        let (systems, rows, scene) = layout
+            .gpu_avbd_multi_scene_systems(DT)
+            .expect("device scene");
+        // Joint rows and packed pair/point words are independent budgets.
         let max_rows = (rows.len() * 4).max(MIN_CAP);
-        let solver = WgpuAvbdMultiSolver::new(
+        let scene_words = (scene.words.len() * 2).max(MIN_CAP);
+        let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
             device.clone(),
             queue.clone(),
             n_bodies.next_power_of_two().max(MIN_CAP),
             max_rows,
-        );
+            scene_words,
+        )
+        .expect("benchmark multi solver");
         assert!(solver.runs_on_device(), "multi solver must dispatch");
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let (sweep_ms, two_submit_ms, batch_ms) = measure_sweep(&layout, &solver, n_bodies);
-        let (engine_ms, fallbacks) = measure_engine(stacks, per_stack, device, queue, max_rows);
+        let (engine_ms, fallbacks) =
+            measure_engine(stacks, per_stack, device, queue, (max_rows, scene_words));
 
         report(
             stacks,

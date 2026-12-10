@@ -64,12 +64,14 @@
 mod avbd;
 mod avbd_coloring;
 mod avbd_dual;
+mod avbd_scene;
 mod si_batches;
 
 pub use avbd::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, GPU_AVBD_MULTI_SYSTEM_STRIDE,
     GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GpuAvbdDispatch, GpuAvbdMass, GpuAvbdMultiSystem,
-    GpuAvbdPose, GpuAvbdRow, GpuAvbdStub, GpuAvbdSystem, WgpuAvbdMultiSolver, WgpuAvbdSolver,
+    GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId, GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdStub,
+    GpuAvbdSystem, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver,
     avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl,
     avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_angular_row_cpu,
     avbd_stamp_row_cpu, avbd_stub_wgsl,
@@ -79,6 +81,8 @@ pub use avbd_dual::{
     AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
     avbd_dual_update_scalar, avbd_dual_wgsl,
 };
+pub use avbd_scene::{GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError};
+pub(crate) use avbd_scene::{PAIR_A, PAIR_B, PAIR_WORDS};
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
     write_back_acc,
@@ -172,6 +176,47 @@ pub enum GpuDispatchError {
     /// The mapping callback never fired (lost sender — never in practice).
     #[error("GPU mapping callback lost before it fired")]
     CallbackLost,
+    /// Packed contact data does not fit the allocated scene buffer.
+    #[error("packed scene has {words} words but the buffer holds {capacity_words} words")]
+    SceneTooLarge {
+        /// Required scene size in `f32` words.
+        words: usize,
+        /// Allocated scene capacity in `f32` words.
+        capacity_words: usize,
+    },
+    /// Host-rows-only iteration was requested with device-scene pair ranges.
+    #[error("host-rows-only iteration requires every pair_count to be zero")]
+    SceneRequired,
+    /// Packed contact data cannot cross the device ABI.
+    #[error(transparent)]
+    SceneLayout(#[from] avbd_scene::GpuContactSceneError),
+    /// The device does not expose enough storage buffers for the multi-row kernel.
+    #[error("multi-row AVBD requires {required} storage buffers, device exposes {actual}")]
+    StorageBufferLimit {
+        /// Required storage-buffer count.
+        required: u32,
+        /// Device limit.
+        actual: u32,
+    },
+    /// An input exceeds a declared solver or device capacity.
+    #[error("{resource} requires {needed}, capacity is {capacity}")]
+    CapacityExceeded {
+        /// Buffer or roster being measured.
+        resource: &'static str,
+        /// Requested size.
+        needed: u64,
+        /// Available size.
+        capacity: u64,
+    },
+    /// A scene-enabled system carries residual data instead of body velocities.
+    #[error("scene-enabled systems require body-state velocities in the state slot")]
+    StateKindMismatch,
+    /// A staged sweep names a different scene snapshot than the uploaded one.
+    #[error("staged scene snapshot does not match the uploaded scene")]
+    SceneSnapshotMismatch,
+    /// The staged scene lock was poisoned by a previous failure.
+    #[error("staged scene state is unavailable after a poisoned lock")]
+    SceneStatePoisoned,
 }
 
 /// Block until a `map_async(Read)` callback fires and return its outcome.

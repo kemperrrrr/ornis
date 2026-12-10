@@ -30,12 +30,15 @@
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::StorageAccess;
 use ornis_gpu_shader::TYPE_TAG_F32;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
+use ornis_gpu_shader::abs;
 use ornis_gpu_shader::acos;
 use ornis_gpu_shader::cos;
 use ornis_gpu_shader::dot2;
+use ornis_gpu_shader::dot3;
 use ornis_gpu_shader::global_invocation_lane;
 use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::length3;
@@ -48,7 +51,8 @@ pub struct BodyCount;
 impl GpuStruct for BodyCount {
     /// The count uniform is struct 0.
     const ID: u32 = 0;
-    /// One `u32` and the padding the 16-byte uniform block needs.
+    /// `count`, reserved, point-region offset, pad. The point offset is a word
+    /// index into the scene buffer; word 1 is reserved for future scene atlases.
     const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; 4];
 }
 
@@ -231,12 +235,33 @@ const POSE_STRIDE: u32 = 8;
 const POSE_ROT_OFFSET: u32 = 4;
 /// Orientation lanes in a pose record.
 const ROT_LANES: u32 = 4;
+const QUAT_W: u32 = 3;
 /// One half, for the half-angle exponential.
 const HALF: f32 = 0.5;
 /// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
 const VEC_EPS: f32 = 1e-9;
 /// `pi/2`, for the `asin` identity over the SDK's `acos`.
 const PI_HALF: f32 = 1.570_796_4;
+/// Reference-axis dot below which `tangent_basis` picks X instead of Y
+/// (mirrors the CPU `TANGENT_REF_AXIS_DOT`).
+pub const TANGENT_REF_DOT: f32 = 0.9;
+
+/// Contact rows with `|C|` below this carry no fresh violation.
+pub const C_EPS: f32 = 1e-7;
+/// Stabilization: only `(1 - ALPHA)` of the step-start violation enters `C`.
+pub const ALPHA: f32 = 0.99;
+/// Speculative contact margin folded into the normal `C0`.
+pub const MARGIN: f32 = 0.01;
+/// Contact penalty cap (CPU `PENALTY_MAX`).
+pub const PENALTY_MAX: f32 = 1.0e10;
+
+// System-record words the row builder needs.
+/// Word of `pos0.x` inside a rung-3 system record.
+const SYS_POS0_WORD: u32 = 24;
+/// Word of `rot0.x` inside a rung-3 system record.
+const SYS_ROT0_WORD: u32 = 28;
+/// Word of `shape.is_sphere` inside a rung-3 system record.
+const SYS_SHAPE_WORD: u32 = 14;
 /// Entries in the dense `6×6` system.
 const MATRIX_ELEMS: usize = DOF * DOF;
 /// Words per scalar row in the rung-3 flattened row buffer.
@@ -251,14 +276,51 @@ const ROW_FORCE_OFFSET: u32 = 7;
 const ROW_SIGN_OFFSET: u32 = 8;
 /// Word carrying pure-angular kind in scalar-row padding.
 const ROW_KIND_OFFSET: u32 = 9;
-/// Words per rung-3 system record: mass (4) + body state (8) + row range (2) +
-/// pad (2) + inertial pose (4) + inertial rot (4) + step-start pose (4) +
-/// step-start rot (4) = 32 words / 128 bytes.
-const MULTI_SYSTEM_WORDS: u32 = 32;
+/// Words per rung-3 system record: mass/state (12), row range/shape (4),
+/// inertial/step-start poses (16), pair range (2), solve flag/pad (2).
+const MULTI_SYSTEM_WORDS: u32 = 36;
 /// Word of `row_start` inside a rung-3 system record.
 const ROW_START_WORD: u32 = 12;
 /// Word of `row_count` inside a rung-3 system record.
 const ROW_COUNT_WORD: u32 = 13;
+/// Word of `pair_start` inside a rung-3 system record (offset 128).
+const PAIR_START_WORD: u32 = 32;
+/// Word of `pair_count` inside a rung-3 system record.
+const PAIR_COUNT_WORD: u32 = 33;
+/// Word of the independent per-dispatch solve gate.
+const SOLVE_ENABLED_WORD: u32 = 34;
+
+// Contact scene layout: the host reuses these constants for packing.
+/// Words per packed contact pair.
+pub const SCENE_PAIR_WORDS: u32 = 12;
+/// Word of body A's index inside a packed pair.
+pub const SCENE_PAIR_A: u32 = 0;
+/// Word of body B's index inside a packed pair.
+pub const SCENE_PAIR_B: u32 = 1;
+/// First word of the pair normal.
+pub const SCENE_PAIR_N: u32 = 2;
+/// First word of the two friction coefficients.
+pub const SCENE_PAIR_MU: u32 = 5;
+/// Word of the signed contact gap.
+pub const SCENE_PAIR_GAP: u32 = 7;
+/// Word of the pair's first point index.
+pub const SCENE_PAIR_POINT_START: u32 = 8;
+/// Word of the pair's point count.
+pub const SCENE_PAIR_POINT_COUNT: u32 = 9;
+/// Words per packed contact point.
+pub const SCENE_POINT_WORDS: u32 = 16;
+/// First word of body A's material anchor.
+pub const SCENE_POINT_RA: u32 = 0;
+/// First word of body B's material anchor.
+pub const SCENE_POINT_RB: u32 = 3;
+/// First word of the normal/friction multipliers.
+pub const SCENE_POINT_LAM: u32 = 6;
+/// First word of the per-axis penalties.
+pub const SCENE_POINT_PEN: u32 = 9;
+/// Reserved word of the static-grip flag for device-side dual updates.
+pub const SCENE_POINT_STUCK: u32 = 12;
+/// First reserved word of rolling/torsion multipliers for device-side dual updates.
+pub const SCENE_POINT_ROLL_LAM: u32 = 13;
 /// Word of `inertial.x` inside a rung-3 system record (offset 64 bytes).
 const INERTIAL_WORD: u32 = 16;
 /// Word of `inertial_rot.x` inside a rung-3 system record (offset 80).
@@ -274,6 +336,33 @@ fn at(matrix: &[f32; MATRIX_ELEMS], row: u32, col: u32) -> f32 {
 #[inline(always)]
 fn put(matrix: &mut [f32; MATRIX_ELEMS], row: u32, col: u32, value: f32) {
     matrix[(row * DOF as u32 + col) as usize] = value;
+}
+
+// qual:allow(test_quality, untested) reason: "generic Storage reads are exercised end-to-end by GPU parity tests on real device scenes"
+#[inline(always)]
+fn load_vec3<const G: u32, const B: u32, A: StorageAccess>(
+    storage: &Storage<f32, G, B, A>,
+    base: u32,
+) -> [f32; 3] {
+    [
+        storage.load(base),
+        storage.load(base + 1),
+        storage.load(base + 2),
+    ]
+}
+
+// qual:allow(test_quality, untested) reason: "generic Storage reads are exercised end-to-end by GPU parity tests on real device scenes"
+#[inline(always)]
+fn load_quat<const G: u32, const B: u32, A: StorageAccess>(
+    storage: &Storage<f32, G, B, A>,
+    base: u32,
+) -> [f32; ROT_LANES as usize] {
+    [
+        storage.load(base),
+        storage.load(base + 1),
+        storage.load(base + 2),
+        storage.load(base + QUAT_W),
+    ]
 }
 
 /// Negate a 6-vector: `solve_body` solves `h · dx = -rhs`, so the residual
@@ -390,6 +479,70 @@ fn world_inertia_apply(inertia: [f32; 3], rot: [f32; ROT_LANES as usize], v: [f3
         local[2] * inertia[2],
     ];
     quat_apply(rot, scaled)
+}
+
+/// World-space contact lever for one body side.
+///
+/// Material anchor rotated by the live orientation, except a sphere, whose
+/// normal force acts at the geometric pole. With the canonical normal pointing
+/// B → A, that is `-n·radius` on side A and `+n·radius` on side B. Mirrors the
+/// CPU `contact_levers`.
+#[inline(always)]
+fn contact_lever(
+    is_a: bool,
+    is_sphere: bool,
+    radius: f32,
+    n: [f32; 3],
+    r_local: [f32; 3],
+    q: [f32; ROT_LANES as usize],
+) -> [f32; 3] {
+    if is_sphere {
+        let sign = if is_a { -1.0 } else { 1.0 };
+        return [
+            n[0] * radius * sign,
+            n[1] * radius * sign,
+            n[2] * radius * sign,
+        ];
+    }
+    quat_apply(q, r_local)
+}
+
+/// Coincident friction levers: the contact pair with its normal-direction
+/// separation removed.
+///
+/// Normal rows keep the material anchors (per-point depth is the normal
+/// signal), but friction rows must not see the depth offset as a torque arm —
+/// `stamp` builds `t = r × nn`, so a `d·n` offset becomes a phantom torque
+/// that grows with penetration. Mirrors the CPU `friction_levers`.
+#[inline(always)]
+fn friction_levers(
+    ra: [f32; 3],
+    rb: [f32; 3],
+    pos_a: [f32; 3],
+    pos_b: [f32; 3],
+    n: [f32; 3],
+) -> [[f32; 3]; 2] {
+    let sep = dot3(
+        pos_a[0] + ra[0] - (pos_b[0] + rb[0]),
+        pos_a[1] + ra[1] - (pos_b[1] + rb[1]),
+        pos_a[2] + ra[2] - (pos_b[2] + rb[2]),
+        n[0],
+        n[1],
+        n[2],
+    );
+    let shift = sep * HALF;
+    [
+        [
+            ra[0] - n[0] * shift,
+            ra[1] - n[1] * shift,
+            ra[2] - n[2] * shift,
+        ],
+        [
+            rb[0] + n[0] * shift,
+            rb[1] + n[1] * shift,
+            rb[2] + n[2] * shift,
+        ],
+    ]
 }
 
 /// One contact row stamped into the dense 6×6 system, exactly as
@@ -544,15 +697,245 @@ fn solve(h: &[f32; MATRIX_ELEMS], b: &[f32; DOF], out: &mut [f32; DOF]) -> f32 {
     ok
 }
 
-/// Rung-3 kernel: inertial Hessian, any number of stamped rows per body and a
-/// dense `6×6` LDL per body, one invocation per staged system.
+/// Tangent frame for a unit normal `n`: the pair `(t1, t2)` spanning the
+/// plane perpendicular to it. Mirrors the CPU `tangent_basis`.
+#[inline(always)]
+fn tangent_basis(n: [f32; 3]) -> [[f32; 3]; 2] {
+    // Pick the axis least aligned with `n`, then orthonormalize.
+    let axis = if abs(n[0]) < TANGENT_REF_DOT {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let cross = [
+        n[1] * axis[2] - n[2] * axis[1],
+        n[2] * axis[0] - n[0] * axis[2],
+        n[0] * axis[1] - n[1] * axis[0],
+    ];
+    let len = length3(cross[0], cross[1], cross[2]);
+    let mut t1 = [0.0, 0.0, 1.0];
+    if len > VEC_EPS {
+        t1 = [cross[0] / len, cross[1] / len, cross[2] / len];
+    }
+    let t2 = [
+        t1[1] * n[2] - t1[2] * n[1],
+        t1[2] * n[0] - t1[0] * n[2],
+        t1[0] * n[1] - t1[1] * n[0],
+    ];
+    [t1, t2]
+}
+
+/// Clamped contact force triple: push-only normal plus the elliptical Coulomb
+/// cone on the tangents.
 ///
-/// `systems` carries mass + base residual + `row_start`/`row_count`; `rows`
-/// carries all scalar constraint rows flattened in body order. The flag buffer
-/// mirrors `cs_main_row`: `1.0` solved, `0.0` breakdown with a zeroed delta.
+/// Same formulation as the CPU `contact_force`: a zero-`mu` axis is a
+/// degenerate ellipse (that axis locks to zero, the live one clamps to its own
+/// bound), and outside the ellipse the pair scales uniformly.
+#[doc(hidden)]
+// qual:api — public CPU counterpart used by cross-crate parity tests.
+#[inline(always)]
+pub fn contact_force(
+    cn: f32,
+    pens: [f32; 3],
+    lam: [f32; 3],
+    ct: [f32; 2],
+    mu: [f32; 2],
+) -> [f32; 3] {
+    let mut fn_c = pens[0] * cn + lam[0];
+    if fn_c > 0.0 {
+        fn_c = 0.0;
+    }
+    let ft_raw = [pens[1] * ct[0] + lam[1], pens[2] * ct[1] + lam[2]];
+    let b1 = abs(fn_c) * mu[0];
+    let b2 = abs(fn_c) * mu[1];
+    if b1 <= 0.0 || b2 <= 0.0 {
+        let mut t1 = 0.0;
+        if b1 > 0.0 {
+            t1 = ft_raw[0].max(-b1).min(b1);
+        }
+        let mut t2 = 0.0;
+        if b2 > 0.0 {
+            t2 = ft_raw[1].max(-b2).min(b2);
+        }
+        return [fn_c, t1, t2];
+    }
+    let u = ft_raw[0] / b1;
+    let v = ft_raw[1] / b2;
+    let s = u * u + v * v;
+    let mut k = 1.0;
+    if s > 1.0 {
+        k = 1.0 / sqrt(s);
+    }
+    [fn_c, ft_raw[0] * k, ft_raw[1] * k]
+}
+
+/// Whether a row carries a live violation or a live warm force.
+#[inline(always)]
+fn row_live(c: f32, f: f32) -> bool {
+    abs(c) >= C_EPS || f != 0.0
+}
+
+#[derive(Clone, Copy)]
+struct SeparatedContact {
+    gap: f32,
+    n: [f32; 3],
+    vel_a: [f32; 3],
+    vel_b: [f32; 3],
+    dt: f32,
+    point_count: u32,
+    inv_mass_sum: f32,
+}
+
+#[inline(always)]
+fn separated_damper(contact: SeparatedContact, cn: f32) -> (bool, f32, f32) {
+    let dv = [
+        contact.vel_b[0] - contact.vel_a[0],
+        contact.vel_b[1] - contact.vel_a[1],
+        contact.vel_b[2] - contact.vel_a[2],
+    ];
+    let approach = {
+        let d = dot3(
+            dv[0],
+            dv[1],
+            dv[2],
+            contact.n[0],
+            contact.n[1],
+            contact.n[2],
+        );
+        if d > 0.0 { d } else { 0.0 }
+    };
+    if contact.gap - approach * contact.dt > 0.0 || abs(cn) < C_EPS {
+        return (false, 0.0, 0.0);
+    }
+    if contact.inv_mass_sum <= VEC_EPS {
+        return (false, 0.0, 0.0);
+    }
+    let m_red = 1.0 / contact.inv_mass_sum;
+    let mut npts = contact.point_count as f32;
+    if npts < 1.0 {
+        npts = 1.0;
+    }
+    let mut pen = 2.0 * m_red / (contact.dt * contact.dt) / npts;
+    if pen > PENALTY_MAX {
+        pen = PENALTY_MAX;
+    }
+    let mut force = pen * cn;
+    if force > 0.0 {
+        force = 0.0;
+    }
+    (true, pen, force)
+}
+
+/// Stamp one contact row: `nn = sign·axis`, `t = r × nn`, outer-product
+/// Hessian plus the force term. Same ops the CPU `stamp_row` performs.
+#[inline(always)]
+fn stamp_contact_row(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    axis: [f32; 3],
+    lever: [f32; 3],
+    sign: f32,
+    pen: f32,
+    force: f32,
+) {
+    let na = [axis[0] * sign, axis[1] * sign, axis[2] * sign];
+    let ta = [
+        lever[1] * na[2] - lever[2] * na[1],
+        lever[2] * na[0] - lever[0] * na[2],
+        lever[0] * na[1] - lever[1] * na[0],
+    ];
+    stamp(h, b, na, ta, pen, force);
+}
+
+#[derive(Clone, Copy)]
+struct RowSide {
+    pos: [f32; 3],
+    pos0: [f32; 3],
+    spin: [f32; 3],
+}
+
+impl RowSide {
+    #[inline(always)]
+    fn new(
+        pos: [f32; 3],
+        pos0: [f32; 3],
+        q: [f32; ROT_LANES as usize],
+        q0: [f32; ROT_LANES as usize],
+    ) -> Self {
+        let spin = quat_diff(q, q0);
+        Self { pos, pos0, spin }
+    }
+}
+
+/// Row violation `C` at the step-start linearisation point, for direction `u`.
+///
+/// Mirrors the CPU `row_c_levers`: pose delta from `pos0` plus the lever
+/// rotation term `u·((r×u)·rotvec(q, q0))`, blended with `(1-ALPHA)·c0`.
+#[inline(always)]
+fn row_c(a: RowSide, b: RowSide, u: [f32; 3], ra_w: [f32; 3], rb_w: [f32; 3], c0: f32) -> f32 {
+    let spin_a = a.spin;
+    let spin_b = b.spin;
+    let ra_cross = [
+        ra_w[1] * u[2] - ra_w[2] * u[1],
+        ra_w[2] * u[0] - ra_w[0] * u[2],
+        ra_w[0] * u[1] - ra_w[1] * u[0],
+    ];
+    let rb_cross = [
+        rb_w[1] * u[2] - rb_w[2] * u[1],
+        rb_w[2] * u[0] - rb_w[0] * u[2],
+        rb_w[0] * u[1] - rb_w[1] * u[0],
+    ];
+    let term_a = dot3(
+        ra_cross[0],
+        ra_cross[1],
+        ra_cross[2],
+        spin_a[0],
+        spin_a[1],
+        spin_a[2],
+    );
+    let term_b = dot3(
+        rb_cross[0],
+        rb_cross[1],
+        rb_cross[2],
+        spin_b[0],
+        spin_b[1],
+        spin_b[2],
+    );
+    let d_a = [
+        a.pos[0] - a.pos0[0] + u[0] * term_a,
+        a.pos[1] - a.pos0[1] + u[1] * term_a,
+        a.pos[2] - a.pos0[2] + u[2] * term_a,
+    ];
+    let d_b = [
+        b.pos[0] - b.pos0[0] + u[0] * term_b,
+        b.pos[1] - b.pos0[1] + u[1] * term_b,
+        b.pos[2] - b.pos0[2] + u[2] * term_b,
+    ];
+    c0 * (1.0 - ALPHA)
+        + dot3(
+            u[0],
+            u[1],
+            u[2],
+            d_a[0] - d_b[0],
+            d_a[1] - d_b[1],
+            d_a[2] - d_b[2],
+        )
+}
+
+/// Rung-3 kernel: rebuild contact rows from the device scene, add host-stamped
+/// joint rows and solve one dense `6×6` LDL per enabled body.
+///
+/// Contact geometry and residual always use live poses. `solve_enabled = 0`
+/// skips only that body's solve; its mass and geometry remain available to its
+/// neighbours. `ok_flags` is `1.0` on success and `0.0` with a zeroed delta.
+#[gpu_entry(compute(threads(64)))]
+// Eight separate arguments are the fixed wgpu binding ABI, not a Rust data API.
+#[allow(clippy::too_many_arguments)]
+// qual:allow(complexity, max_cyclomatic=36) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
+// qual:allow(complexity, max_cognitive=95) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
+// qual:allow(complexity, max_nesting_depth=5) reason: "pair → point → separated/touching is the physical control flow; vector math and stamping are already helpers"
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_multi")]`.
-#[gpu_entry(compute(threads(64)))]
 pub fn cs_main_multi(
     #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
     #[gpu(storage_buffer, group = 0, binding = 1)] rows: Storage<f32>,
@@ -561,12 +944,26 @@ pub fn cs_main_multi(
     #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
     #[gpu(uniform, group = 0, binding = 5)] dt_uniform: Uniform<Timestep>,
     #[gpu(storage_buffer, group = 0, binding = 6)] poses: Storage<f32, ReadWrite>,
+    // Contact scene: pairs then points, CSR-indexed per body. Host-row-only
+    // dispatches leave every `pair_count` at zero, so this binding stays unread.
+    #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32>,
 ) {
     let index = global_invocation_lane::<0>();
     if index >= count.field_u32::<0>() {
         return;
     }
     let base = index * MULTI_SYSTEM_WORDS;
+    if systems.load(base + SOLVE_ENABLED_WORD) <= FLAG_BIAS {
+        let state = index * STATE_WORDS;
+        delta.store(state, 0.0);
+        delta.store(state + 1, 0.0);
+        delta.store(state + 2, 0.0);
+        delta.store(state + ANGULAR_WORD, 0.0);
+        delta.store(state + ANGULAR_WORD + 1, 0.0);
+        delta.store(state + ANGULAR_WORD + 2, 0.0);
+        ok_flags.store(index, 0.0);
+        return;
+    }
     let dt = dt_uniform.field_f32::<0>();
     let linear = hessian_lin(systems.load(base + INV_MASS_WORD), dt);
     let mut h = [0.0f32; MATRIX_ELEMS];
@@ -587,28 +984,10 @@ pub fn cs_main_multi(
     // this the second iteration solves the same linearisation again, so ten
     // batched dispatches produce exactly the first iteration's answer.
     let pose_base = index * POSE_STRIDE;
-    let pos = [
-        poses.load(pose_base),
-        poses.load(pose_base + 1),
-        poses.load(pose_base + 2),
-    ];
-    let mut q = [0.0f32; ROT_LANES as usize];
-    let mut lane = 0u32;
-    while lane < ROT_LANES {
-        q[lane as usize] = poses.load(pose_base + POSE_ROT_OFFSET + lane);
-        lane += 1;
-    }
-    let inertial = [
-        systems.load(base + INERTIAL_WORD),
-        systems.load(base + INERTIAL_WORD + 1),
-        systems.load(base + INERTIAL_WORD + 2),
-    ];
-    let mut q_inertial = [0.0f32; ROT_LANES as usize];
-    let mut lane = 0u32;
-    while lane < ROT_LANES {
-        q_inertial[lane as usize] = systems.load(base + INERTIAL_ROT_WORD + lane);
-        lane += 1;
-    }
+    let pos = load_vec3(&poses, pose_base);
+    let q = load_quat(&poses, pose_base + POSE_ROT_OFFSET);
+    let inertial = load_vec3(&systems, base + INERTIAL_WORD);
+    let q_inertial = load_quat(&systems, base + INERTIAL_ROT_WORD);
     let mut b = [0.0f32; DOF];
     let mut lane = 0u32;
     while lane < LINEAR_DOFS {
@@ -616,11 +995,7 @@ pub fn cs_main_multi(
         lane += 1;
     }
     let spin = quat_diff(q, q_inertial);
-    let inertia = [
-        systems.load(base),
-        systems.load(base + 1),
-        systems.load(base + 2),
-    ];
+    let inertia = load_vec3(&systems, base);
     let angular = world_inertia_apply(inertia, q, spin);
     let inv_dt2 = 1.0 / (dt * dt);
     let mut lane = 0u32;
@@ -630,6 +1005,159 @@ pub fn cs_main_multi(
     }
     let row_start = systems.load(base + ROW_START_WORD) as u32;
     let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
+    // ---- contact rows rebuilt from the device scene ----
+    //
+    // The scene carries the *inputs* (pairs, points, dual state) rather than
+    // pre-stamped rows, because a row depends on live poses. Stamping here is
+    // what lets the iteration loop stay on the device.
+    let pair_start = systems.load(base + PAIR_START_WORD) as u32;
+    let pair_count = systems.load(base + PAIR_COUNT_WORD) as u32;
+    let is_sphere = systems.load(base + SYS_SHAPE_WORD) > FLAG_BIAS;
+    let radius = systems.load(base + SYS_SHAPE_WORD + 1);
+    let pos0 = load_vec3(&systems, base + SYS_POS0_WORD);
+    let q0 = load_quat(&systems, base + SYS_ROT0_WORD);
+    // Pairs start at word 0; only the point region needs a variable offset.
+    let scene_points_off = count.field_u32::<2>();
+    let my_vel = load_vec3(&systems, base + STATE_WORD);
+    let inv_mass = systems.load(base + INV_MASS_WORD);
+    let mut pair_index = 0u32;
+    while pair_index < pair_count {
+        let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
+        let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
+        let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
+        let is_a = a_body == index;
+        let is_b = b_body == index;
+        if is_a || is_b {
+            let sign = if is_a { 1.0 } else { -1.0 };
+            let n = load_vec3(&scene, pair_base + SCENE_PAIR_N);
+            let mu = [
+                scene.load(pair_base + SCENE_PAIR_MU),
+                scene.load(pair_base + SCENE_PAIR_MU + 1),
+            ];
+            let gap = scene.load(pair_base + SCENE_PAIR_GAP);
+            let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
+            let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
+            // Both endpoints read the *other* body's live pose: the row is a
+            // function of the pair, so the two sides must agree on it.
+            let other = if is_a { b_body } else { a_body };
+            let other_base = other * MULTI_SYSTEM_WORDS;
+            let other_pose = other * POSE_STRIDE;
+            let other_pos = load_vec3(&poses, other_pose);
+            let other_q = load_quat(&poses, other_pose + POSE_ROT_OFFSET);
+            let other_pos0 = load_vec3(&systems, other_base + SYS_POS0_WORD);
+            let other_q0 = load_quat(&systems, other_base + SYS_ROT0_WORD);
+            let (pos_a, pos_b) = if is_a {
+                (pos, other_pos)
+            } else {
+                (other_pos, pos)
+            };
+            let (q_a, q_b) = if is_a { (q, other_q) } else { (other_q, q) };
+            let (pos0_a, pos0_b) = if is_a {
+                (pos0, other_pos0)
+            } else {
+                (other_pos0, pos0)
+            };
+            let (q0_a, q0_b) = if is_a { (q0, other_q0) } else { (other_q0, q0) };
+            let side_a = RowSide::new(pos_a, pos0_a, q_a, q0_a);
+            let side_b = RowSide::new(pos_b, pos0_b, q_b, q0_b);
+            let touching = gap <= 0.0;
+            let other_is_sphere = systems.load(other_base + SYS_SHAPE_WORD) > FLAG_BIAS;
+            let other_radius = systems.load(other_base + SYS_SHAPE_WORD + 1);
+            let other_vel = load_vec3(&systems, other_base + STATE_WORD);
+            let (vel_a, vel_b) = if is_a {
+                (my_vel, other_vel)
+            } else {
+                (other_vel, my_vel)
+            };
+            let separated = SeparatedContact {
+                gap,
+                n,
+                vel_a,
+                vel_b,
+                dt,
+                point_count,
+                inv_mass_sum: inv_mass + systems.load(other_base + INV_MASS_WORD),
+            };
+            let basis = tangent_basis(n);
+            let mut point_index = 0u32;
+            while point_index < point_count {
+                let point_base = scene_points_off + (point_start + point_index) * SCENE_POINT_WORDS;
+                let ra_local = load_vec3(&scene, point_base + SCENE_POINT_RA);
+                let rb_local = load_vec3(&scene, point_base + SCENE_POINT_RB);
+                let lam = load_vec3(&scene, point_base + SCENE_POINT_LAM);
+                let pen = load_vec3(&scene, point_base + SCENE_POINT_PEN);
+                // Levers: this body's material anchor on its own side, the
+                // other body's on the other side (`contact_levers`).
+                let my_local = if is_a { ra_local } else { rb_local };
+                let other_world = contact_lever(
+                    !is_a,
+                    other_is_sphere,
+                    other_radius,
+                    n,
+                    if other == a_body { ra_local } else { rb_local },
+                    other_q,
+                );
+                let my_world = contact_lever(is_a, is_sphere, radius, n, my_local, q);
+                let (ra_w, rb_w) = if is_a {
+                    (my_world, other_world)
+                } else {
+                    (other_world, my_world)
+                };
+                // `C` at the step-start linearisation point.
+                let c0 = if touching {
+                    if is_sphere || other_is_sphere {
+                        gap + MARGIN
+                    } else {
+                        let ra0 = quat_apply(q0_a, ra_local);
+                        let rb0 = quat_apply(q0_b, rb_local);
+                        dot3(
+                            n[0],
+                            n[1],
+                            n[2],
+                            pos0_a[0] + ra0[0] - pos0_b[0] - rb0[0],
+                            pos0_a[1] + ra0[1] - pos0_b[1] - rb0[1],
+                            pos0_a[2] + ra0[2] - pos0_b[2] - rb0[2],
+                        ) + MARGIN
+                    }
+                } else {
+                    0.0
+                };
+                let r_side = if is_a { ra_w } else { rb_w };
+                let cn = row_c(side_a, side_b, n, ra_w, rb_w, c0);
+                if !touching {
+                    // Separated damper with the imminence gate: fire only when
+                    // the pair will touch down within this step.
+                    let (live, pen_d, f_d) = separated_damper(separated, cn);
+                    if live {
+                        stamp_contact_row(&mut h, &mut b, n, r_side, sign, pen_d, f_d);
+                    }
+                } else {
+                    // Touching: normal + two friction rows, with the force
+                    // projection and the elliptical cone gate.
+                    let t1 = basis[0];
+                    let t2 = basis[1];
+                    let fl = friction_levers(ra_w, rb_w, pos_a, pos_b, n);
+                    let ra_f = fl[0];
+                    let rb_f = fl[1];
+                    let r_side_f = if is_a { ra_f } else { rb_f };
+                    let ct1 = row_c(side_a, side_b, t1, ra_f, rb_f, 0.0);
+                    let ct2 = row_c(side_a, side_b, t2, ra_f, rb_f, 0.0);
+                    let f = contact_force(cn, pen, lam, [ct1, ct2], mu);
+                    if row_live(cn, f[0]) {
+                        stamp_contact_row(&mut h, &mut b, n, r_side, sign, pen[0], f[0]);
+                    }
+                    if row_live(ct1, f[1]) {
+                        stamp_contact_row(&mut h, &mut b, t1, r_side_f, sign, pen[1], f[1]);
+                    }
+                    if row_live(ct2, f[2]) {
+                        stamp_contact_row(&mut h, &mut b, t2, r_side_f, sign, pen[2], f[2]);
+                    }
+                }
+                point_index += 1;
+            }
+        }
+        pair_index += 1;
+    }
     let mut row_index = 0u32;
     while row_index < row_count {
         let row_base = (row_start + row_index) * ROW_WORDS;
@@ -793,5 +1321,43 @@ pub fn cs_main_row(
         delta.store(state + ANGULAR_WORD + 1, 0.0);
         delta.store(state + ANGULAR_WORD + 2, 0.0);
         ok_flags.store(index, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    fn separated(gap: f32) -> SeparatedContact {
+        SeparatedContact {
+            gap,
+            n: [0.0, 1.0, 0.0],
+            vel_a: [0.0, -0.1, 0.0],
+            vel_b: [0.0, 0.1, 0.0],
+            dt: DT,
+            point_count: 2,
+            inv_mass_sum: 2.0,
+        }
+    }
+
+    #[test]
+    fn separated_damper_enforces_imminence_and_reduced_mass() {
+        let (live, pen, force) = separated_damper(separated(0.001), -0.01);
+        assert!(live);
+        assert!((pen - 0.5 / (DT * DT)).abs() < 1e-6);
+        assert!(force < 0.0);
+
+        let (live, _, _) = separated_damper(separated(1.0), -0.01);
+        assert!(!live);
+    }
+
+    #[test]
+    fn separated_damper_skips_zero_total_inverse_mass() {
+        let mut contact = separated(0.001);
+        contact.inv_mass_sum = 0.0;
+        let (live, _, _) = separated_damper(contact, -0.01);
+        assert!(!live);
     }
 }
