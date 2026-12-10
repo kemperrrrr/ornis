@@ -1172,10 +1172,12 @@ impl System for RenderPresent {
                     // otherwise); the gbuffer node submits the armed batch
                     // indirectly, shadows stay direct, and a
                     // `CapacityExceeded` compact falls back to direct.
+                    // The mesh's LOD levels (#126) let the compaction
+                    // sort the batch by level when a selection is on.
                     (*renderer).prepare_indirect_batch(
                         &device.0,
                         &queue.0,
-                        mesh_state.mesh.num_indices,
+                        crate::gpu_culling::LevelRanges::of(&mesh_state.mesh),
                     );
                     // E2: encoder context as frame data — per-pass encoders
                     // land in FrameCommandBuffers; submit + present live in

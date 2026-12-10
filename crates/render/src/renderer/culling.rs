@@ -9,6 +9,7 @@ use super::Renderer3D;
 use super::read_lock;
 use super::write_lock;
 use crate::gpu_culling::DirtyRange;
+use crate::gpu_culling::LevelRanges;
 use glam::Mat4;
 
 impl Renderer3D {
@@ -36,13 +37,15 @@ impl Renderer3D {
     /// Grows the culler to `needed` instances (doubling, like the
     /// per-object buffer), creating it on first use over the current
     /// per-object buffer (a growth of that buffer drops the culler, see
-    /// `ensure_instance_capacity`). A re-created culler rebuilds its
-    /// pipeline and bind groups — amortized over frames, like every other
-    /// growable store here.
-    fn ensure_culler_capacity(&self, device: &wgpu::Device, needed: usize) {
-        let fits = read_lock(&self.culler)
-            .as_ref()
-            .is_some_and(|culler| culler.capacity as usize >= needed);
+    /// `ensure_instance_capacity`), and re-creates it at its capacity when
+    /// it holds room for another count of LOD `regions` (#126: one while
+    /// the selection is off, so a batch without LOD keeps the single-list
+    /// buffers). A re-created culler rebuilds its pipeline and bind groups
+    /// — amortized over frames, like every other growable store here.
+    fn ensure_culler_capacity(&self, device: &wgpu::Device, needed: usize, regions: u32) {
+        let fits = read_lock(&self.culler).as_ref().is_some_and(|culler| {
+            culler.capacity as usize >= needed && culler.regions() == regions
+        });
         if fits {
             return;
         }
@@ -62,10 +65,10 @@ impl Renderer3D {
         // held over the swap (per-object, then culler: the growth in
         // `ensure_instance_capacity` takes them in the same order).
         let records = read_lock(&self.per_object_buffer);
-        if let Ok(culler) = Culler::try_new_over(device, grown, &records) {
+        if let Ok(culler) = Culler::try_new_over(device, (grown, regions), &records) {
             *write_lock(&self.culler) = Some(culler);
             *write_lock(&self.indirect_bind_group) = None;
-            *write_lock(&self.indirect_indices_bind_group) = None;
+            write_lock(&self.indirect_indices_bind_group).clear();
         }
     }
 
@@ -90,12 +93,20 @@ impl Renderer3D {
     /// staged frame never lands there in practice. An armed batch also
     /// writes the frame's Hi-Z occlusion args when
     /// [`set_occlusion_culling`](Self::set_occlusion_culling) is on.
+    ///
+    /// `ranges` are the index ranges of the batch mesh's levels
+    /// ([`LevelRanges::of`], or a bare index count for one level): with
+    /// [`set_lod_selection`](Self::set_lod_selection) on and more than one
+    /// level, the compaction sorts the kept instances into levels the
+    /// way the CPU frame culler does (#126), and the g-buffer, forward
+    /// and occlusion draws issue one indirect draw per level.
     pub(crate) fn prepare_indirect_batch(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        index_count: u32,
+        ranges: impl Into<LevelRanges>,
     ) {
+        let ranges = ranges.into();
         self.disarm_occlusion();
         if !self
             .indirect_draw
@@ -112,11 +123,18 @@ impl Renderer3D {
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         };
-        self.ensure_culler_capacity(device, count as usize);
+        let selection = self.lod_selection();
+        let regions = match selection.is_off() {
+            true => 1,
+            false => ranges.levels() as u32,
+        };
+        self.ensure_culler_capacity(device, count as usize, regions);
         self.refresh_cull_spheres(queue);
         let detail = self.detail_culling();
+        let index_count = ranges.level(0).index_count;
         let ready = read_lock(&self.culler).as_ref().is_some_and(|culler| {
             culler.set_detail_culling(detail);
+            culler.set_lod(selection, ranges);
             culler
                 .compact_resident(queue, &view_proj, index_count, count)
                 .is_ok()
@@ -124,7 +142,7 @@ impl Renderer3D {
         self.indirect_ready
             .store(ready, std::sync::atomic::Ordering::Relaxed);
         if ready {
-            self.prepare_occlusion((device, queue), &view_proj, index_count);
+            self.prepare_occlusion((device, queue), &view_proj);
         }
     }
 

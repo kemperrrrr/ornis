@@ -41,7 +41,6 @@
 //! a deterministic GPU prefix-sum pass exists.
 
 use glam::Mat4;
-use glam::Vec4;
 
 use crate::antialias::MotionValidity;
 use crate::camera::Frustum;
@@ -69,15 +68,6 @@ pub const INDIRECT_ARGS_WORD_BYTES: u64 = 4;
 /// [`reset_indirect_instance_count`].
 pub const INSTANCE_COUNT_WORD: usize = 1;
 
-/// Byte size of the [`CullParams`] uniform block: six `vec4` planes, the
-/// instance count padded to a 16-byte stride, and the two detail-culling
-/// `vec4`s (#233).
-pub const CULL_PARAMS_BYTE_SIZE: u64 = 144;
-
-/// Pad words after [`CullParams::count`]: the count is one `u32` inside a
-/// 16-byte uniform stride.
-const CULL_PARAM_PAD_WORDS: usize = 3;
-
 /// `DrawIndexedIndirectArgs` for one
 /// [`draw_indexed_indirect`](wgpu::RenderPass::draw_indexed_indirect)
 /// submit: five 32-bit words (`index_count`, `instance_count`,
@@ -91,9 +81,10 @@ pub struct DrawIndexedIndirectArgs {
     pub index_count: u32,
     /// Visible instances (CPU count, or the compute-pass atomic).
     pub instance_count: u32,
-    /// First index into the index buffer (always `0` here).
+    /// First index into the index buffer (`0`, or the first index of the
+    /// LOD level the record draws, #126).
     pub first_index: u32,
-    /// Vertex-buffer base offset (always `0` here). Signed, as in the
+    /// Vertex-buffer base offset (`0`, or the LOD level's base vertex). Signed, as in the
     /// wgpu arg layout (`base_vertex` may be negative in the spec).
     pub base_vertex: i32,
     /// First instance slot (always `0`: the compacted buffer is dense).
@@ -111,62 +102,6 @@ impl DrawIndexedIndirectArgs {
             base_vertex: 0,
             first_instance: 0,
         }
-    }
-}
-
-/// Uniform block of [`CULL_COMPUTE_WGSL`]: the six normalized frustum
-/// planes, the source instance count padded to a 16-byte stride, and the
-/// distance and screen-size test of [`DetailView`] (#233), `144` bytes in
-/// all (see [`CULL_PARAMS_BYTE_SIZE`]). The first `112` bytes keep the
-/// frustum-only layout.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct CullParams {
-    /// Normalized frustum planes (`vec4`: xyz normal, w distance).
-    pub planes: [[f32; 4]; FRUSTUM_PLANE_COUNT],
-    /// Source instances in the `src` storage buffer.
-    pub count: u32,
-    /// Padding to the 16-byte uniform stride (never read).
-    _pad: [u32; CULL_PARAM_PAD_WORDS],
-    /// World-space eye of the view (`w` unused).
-    pub eye: [f32; 4],
-    /// The draw distance and the size scale of the [`DetailView`] (`0`
-    /// switches a test off), then two unused words.
-    pub detail: [f32; 4],
-}
-
-/// Packs the frame culling uniform from `view_proj`: the same six
-/// normalized planes [`Frustum`] tests on the CPU, so the compute pass
-/// and [`Frustum::sphere_visible`] agree by construction.
-///
-/// Non-finite planes (degenerate `view_proj`, unusable normals) are
-/// replaced with the always-passing `(0, 0, 0, f32::MAX)` so the GPU
-/// fails open exactly like [`Frustum::sphere_visible`], which skips
-/// them on the CPU.
-pub fn cull_params(view_proj: &Mat4, count: u32) -> CullParams {
-    cull_params_with_detail(view_proj, count, DetailCulling::OFF)
-}
-
-/// [`cull_params`] with the distance and screen-size test of `detail` in
-/// `view_proj` ([`DetailView::of`]); an off test packs zeros, which the
-/// kernel skips.
-pub fn cull_params_with_detail(view_proj: &Mat4, count: u32, detail: DetailCulling) -> CullParams {
-    let planes: [Vec4; FRUSTUM_PLANE_COUNT] = Frustum::from_view_proj(view_proj).planes();
-    let detail = DetailView::of(detail, view_proj);
-    CullParams {
-        planes: planes.map(|plane| {
-            if plane.is_finite() {
-                plane.to_array()
-            } else {
-                [0.0, 0.0, 0.0, f32::MAX]
-            }
-        }),
-        count,
-        _pad: [0; CULL_PARAM_PAD_WORDS],
-        eye: detail.map_or_else(Default::default, |view| view.eye.extend(0.0).to_array()),
-        detail: detail.map_or_else(Default::default, |view| {
-            [view.max_distance, view.size_scale, 0.0, 0.0]
-        }),
     }
 }
 
@@ -553,6 +488,8 @@ fn cull_instances(@builtin(global_invocation_id) global_id: vec3<u32>) {
 "#;
 
 mod culler;
+pub mod lod;
+mod params;
 
 /// Bench-only A/B of [`CULL_COMPUTE_WGSL`] against the wasm2gpu `cull` kernel.
 ///
@@ -562,7 +499,10 @@ mod culler;
 #[doc(hidden)]
 pub mod shader_ab;
 
+pub(crate) use culler::region_binding;
 pub use culler::{Culler, CullerError};
+pub use lod::{LEVEL_ARGS_BYTES, LevelRanges};
+pub use params::{CULL_PARAMS_BYTE_SIZE, CullParams, cull_params, cull_params_with_detail};
 
 #[cfg(test)]
 mod tests {

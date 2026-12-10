@@ -1,0 +1,177 @@
+//! The per-layout lists and args of the Hi-Z occlusion pass (#233): the
+//! four candidate lists, both phases' args and uniforms, and the drawn
+//! lists' bind groups, laid out in the culler's LOD regions (#126, see
+//! [`crate::gpu_culling::lod`]).
+
+use super::bind::{binding_group, buffer};
+use super::layout::{ARGS_WORDS, OcclusionParams, PHASE_ARGS_BYTES};
+use crate::gpu_culling::lod::{level_args, level_args_offset, level_record};
+use crate::gpu_culling::{Culler, LevelRanges, region_binding};
+
+/// One list a phase draws: its vertex-stage indices group and its args.
+#[derive(Debug, Clone)]
+pub(crate) struct OcclusionList {
+    /// Group 1 of the indirect vertex entry over the list's indices (one
+    /// level's region of them).
+    pub(crate) indices: wgpu::BindGroup,
+    /// The phase's args buffer; the kept record at [`Self::offset`] draws
+    /// the list.
+    pub(crate) args: wgpu::Buffer,
+    /// Byte offset of the list's args record (its level's, #126).
+    pub(crate) offset: u64,
+}
+
+/// Buffer ranges of `N` consecutive bindings.
+type Bindings<'b, const N: usize> = [wgpu::BufferBinding<'b>; N];
+
+/// Region layout of a culler's candidates: LOD regions and slots per
+/// region (see [`Culler::regions`] and [`Culler::region`]).
+pub(crate) type RegionLayout = (u32, u32);
+
+/// The region layout of `culler`.
+pub(crate) fn region_layout(culler: &Culler) -> RegionLayout {
+    (culler.regions(), culler.region())
+}
+
+/// The lists and args of one culler region layout.
+pub(super) struct Lists {
+    pub(super) layout: RegionLayout,
+    pub(super) deferred: wgpu::Buffer,
+    pub(super) late: wgpu::Buffer,
+    pub(super) early: wgpu::Buffer,
+    pub(super) hidden: wgpu::Buffer,
+    pub(super) first_args: wgpu::Buffer,
+    pub(super) second_args: wgpu::Buffer,
+    pub(super) first_params: wgpu::Buffer,
+    pub(super) second_params: wgpu::Buffer,
+    pub(super) early_lists: Vec<OcclusionList>,
+    pub(super) late_lists: Vec<OcclusionList>,
+}
+
+impl Lists {
+    /// Lists for candidates in the region `layout`; the drawn lists bind
+    /// one region each through the g-buffer's `indices` layout.
+    pub(super) fn new(
+        device: &wgpu::Device,
+        layout: RegionLayout,
+        indices: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let (regions, region) = layout;
+        let slots = u64::from(regions) * u64::from(region);
+        let list_bytes = slots * std::mem::size_of::<u32>() as u64;
+        // COPY_SRC: the test-util snapshot reads the lists back.
+        let list_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let list = |label| buffer(device, label, list_bytes, list_usage);
+        let args_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::INDIRECT
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+        let args_bytes = level_args_offset(regions.saturating_sub(1)) + PHASE_ARGS_BYTES;
+        let args = |label| buffer(device, label, args_bytes, args_usage);
+        let params_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let params_bytes = std::mem::size_of::<OcclusionParams>() as u64;
+        let params = |label| buffer(device, label, params_bytes, params_usage);
+        let (early, late) = (list("occlusion early list"), list("occlusion late list"));
+        let (first_args, second_args) =
+            (args("occlusion first args"), args("occlusion second args"));
+        let lists = |list: &wgpu::Buffer, args: &wgpu::Buffer| -> Vec<OcclusionList> {
+            (0..regions)
+                .map(|level| OcclusionList {
+                    indices: binding_group(
+                        device,
+                        indices,
+                        vec![region_binding(list, layout, level)],
+                    ),
+                    args: args.clone(),
+                    offset: level_args_offset(level),
+                })
+                .collect()
+        };
+        Self {
+            layout,
+            deferred: list("occlusion deferred list"),
+            hidden: list("occlusion hidden list"),
+            early_lists: lists(&early, &first_args),
+            late_lists: lists(&late, &second_args),
+            early,
+            late,
+            first_args,
+            second_args,
+            first_params: params("occlusion first params"),
+            second_params: params("occlusion second params"),
+        }
+    }
+
+    /// The test groups of both phases, one per level `culler` drew: the
+    /// phase uniform, the records, the level's candidates and their count
+    /// (the culler's region and record in the first phase, the deferred
+    /// list's in the second), the `pyramid`, then the kept list, the
+    /// deferred (hidden) list and the phase's args of the level.
+    pub(super) fn test_groups(
+        &self,
+        device: &wgpu::Device,
+        test_layout: &wgpu::BindGroupLayout,
+        culler: &Culler,
+        pyramid: &wgpu::Buffer,
+    ) -> [Vec<wgpu::BindGroup>; 2] {
+        let region = |list, level| region_binding(list, self.layout, level);
+        let phase = |args, level| level_record(args, level, PHASE_ARGS_BYTES);
+        let group = |params: &wgpu::Buffer, input: Bindings<'_, 2>, output: Bindings<'_, 3>| {
+            let [list, count] = input;
+            let [kept, hidden, args] = output;
+            let bindings = vec![
+                params.as_entire_buffer_binding(),
+                culler.src_buffer.as_entire_buffer_binding(),
+                list,
+                count,
+                pyramid.as_entire_buffer_binding(),
+                kept,
+                hidden,
+                args,
+            ];
+            binding_group(device, test_layout, bindings)
+        };
+        let drawn = culler.drawn_levels().min(self.layout.0);
+        let first = (0..drawn).map(|level| {
+            let input = [culler.level_indices(level), culler.level_args(level)];
+            let output = [
+                region(&self.early, level),
+                region(&self.deferred, level),
+                phase(&self.first_args, level),
+            ];
+            group(&self.first_params, input, output)
+        });
+        let second = (0..drawn).map(|level| {
+            let input = [
+                region(&self.deferred, level),
+                phase(&self.first_args, level),
+            ];
+            let output = [
+                region(&self.late, level),
+                region(&self.hidden, level),
+                phase(&self.second_args, level),
+            ];
+            group(&self.second_params, input, output)
+        });
+        [first.collect(), second.collect()]
+    }
+}
+
+/// The phase args of `levels` levels (at least one): per level, at
+/// [`LEVEL_ARGS_BYTES`](crate::gpu_culling::LEVEL_ARGS_BYTES) steps, the
+/// kept and the hidden record, both the culler's record of the level (its
+/// index range of `ranges` with a zero instance count).
+pub(super) fn phase_args(levels: u32, ranges: &LevelRanges) -> Vec<u8> {
+    let levels = levels.max(1);
+    let mut bytes = level_args(ranges, levels);
+    bytes.resize(
+        (level_args_offset(levels - 1) + PHASE_ARGS_BYTES) as usize,
+        0,
+    );
+    let record = ARGS_WORDS * std::mem::size_of::<u32>();
+    for level in 0..levels {
+        let at = level_args_offset(level) as usize;
+        bytes.copy_within(at..at + record, at + record);
+    }
+    bytes
+}

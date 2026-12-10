@@ -11,6 +11,16 @@
 //! A sphere that passes the planes also meets the distance and screen-size
 //! test of the uniform's detail limits (#233), which a zero limit skips.
 //!
+//! Mesh LOD (#126): the args array holds one five-word record per detail
+//! level, [`LEVEL_ARGS_WORDS`] apart, and the dense output one region of the
+//! uniform's region size per level. A kept instance counts the uniform's LOD
+//! boundaries its sphere lies beyond (each compared at its near or far limit
+//! by the level the instance drew with last frame, read from the
+//! per-instance level array), stores the new level there, and appends
+//! itself to its level's region through that level's counter. With fewer
+//! than two levels in the uniform every instance lands in level 0 and the
+//! level array is never touched, the layout without LOD.
+//!
 //! The body touches no raw `ornis_gpu` import: `#[gpu_entry]` binds the
 //! `#[gpu(…)]` parameters to typed [`Storage`]/[`Uniform`] values that carry
 //! their binding in the type, [`CullParams`] publishes its own field tags
@@ -37,8 +47,13 @@ pub const SPHERE_WORDS: u32 = 4;
 
 /// Word offset of the radius inside a sphere.
 const RADIUS: u32 = 3;
-/// Word offset of the source index word inside the indirect-args array.
+/// Word offset of the instance count inside one level's indirect args.
 const ARGS_COUNT: u32 = 1;
+
+/// Words between the indirect args of consecutive detail levels (#126):
+/// 256 bytes, so each level's record and region start at an offset every
+/// adapter accepts for an indirect draw and a storage binding.
+pub const LEVEL_ARGS_WORDS: u32 = 64;
 
 /// Field tag of a `vec4<f32>` in `ornis_gpu.types`.
 const TAG_VEC4: u8 = ornis_gpu_shader::TYPE_TAG_VEC4;
@@ -48,23 +63,43 @@ const TAG_U32: u8 = ornis_gpu_shader::TYPE_TAG_U32;
 /// Field index of the `u32` instance count in [`CullParams`].
 pub const COUNT_FIELD: usize = 6;
 
+/// Field index of the `u32` count of LOD levels the instances sort into in
+/// [`CullParams`] (#126); `0` or `1` puts every instance in level 0.
+pub const LEVELS_FIELD: usize = 7;
+
+/// Field index of the `u32` region size in [`CullParams`] (#126): the dense
+/// output slots of one level, level `L` starting at slot `L · region`.
+pub const REGION_FIELD: usize = 8;
+
 /// Field index of the world-space eye (`vec4`, `w` unused) in [`CullParams`].
-pub const EYE_FIELD: usize = 7;
+pub const EYE_FIELD: usize = 9;
 
 /// Field index of the detail limits in [`CullParams`]: the draw distance in
 /// lane 0 and the size scale in lane 1, `0` switching a test off (#233).
-pub const DETAIL_FIELD: usize = 8;
+pub const DETAIL_FIELD: usize = 10;
+
+/// Field index of the near LOD limits in [`CullParams`] (#126): per boundary
+/// (lanes 0–2), the eye distance per unit of radius within which an instance
+/// that drew coarser than the boundary comes back; `+inf` for no boundary.
+pub const LOD_NEAR_FIELD: usize = 11;
+
+/// Field index of the far LOD limits in [`CullParams`] (#126): per boundary
+/// (lanes 0–2), the eye distance per unit of radius beyond which an instance
+/// that drew finer than the boundary leaves; `+inf` for no boundary.
+pub const LOD_FAR_FIELD: usize = 12;
 
 /// The packed `CullParams` uniform: six normalized frustum planes, the
-/// source instance count (padded to the 16-byte uniform stride), the eye,
-/// and the detail limits, laid out exactly like the host `CullParams`
-/// (`144` bytes).
+/// source instance count, the LOD level count and region size (padded to
+/// the 16-byte uniform stride), the eye, the detail limits, and the near
+/// and far LOD limits, laid out exactly like the host `CullParams` (`176`
+/// bytes).
 pub struct CullParams;
 
 impl GpuStruct for CullParams {
     const ID: u32 = 0;
     const FIELD_TAGS: &'static [u8] = &[
-        TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_U32, TAG_VEC4, TAG_VEC4,
+        TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_U32, TAG_U32, TAG_U32,
+        TAG_VEC4, TAG_VEC4, TAG_VEC4, TAG_VEC4,
     ];
 }
 
@@ -124,27 +159,53 @@ macro_rules! detail_tests {
     }};
 }
 
+/// One LOD boundary (#126): adds one to `$level` when the sphere lies beyond
+/// the boundary's limit (`d² > (scale · r)²`), the near limit when the
+/// instance drew coarser than the boundary last frame (`$previous > $lane`),
+/// the far one otherwise. The host reference (`LodView::level`) evaluates
+/// the same products in the same order.
+macro_rules! lod_boundary {
+    ($params:expr, $lane:literal, $previous:expr, $squared:expr, $radius:expr, $level:ident) => {{
+        // Both limits load unconditionally: a load per branch would let
+        // LLVM sink the two uniform reads into one call over a selected
+        // field index, which the translator cannot lower.
+        let near = $params.vec4_lane::<LOD_NEAR_FIELD, $lane>();
+        let far = $params.vec4_lane::<LOD_FAR_FIELD, $lane>();
+        let scale = if $previous > $lane { near } else { far };
+        let limit = scale * $radius;
+        if $squared > limit * limit {
+            $level += 1;
+        }
+    }};
+}
+
 /// Cull one instance and append its source index to the dense output.
 ///
 /// Bindings: `0` padded `CullParams` uniform, `1` read-only `f32` view of
 /// the instance spheres ([`SPHERE_WORDS`] each), `2` read-write compacted
-/// `u32` indices, `3` five-word indirect args with `instance_count` at
-/// word 1.
+/// `u32` indices (one region per level), `3` five-word indirect args per
+/// level ([`LEVEL_ARGS_WORDS`] apart) with `instance_count` at word 1 of
+/// each, `4` read-write per-instance levels (#126; read and written only
+/// with more than one level).
 ///
 /// A plain safe `fn`: `#[gpu_entry]` attaches the export name, and the resource
 /// parameters are zero-sized, so the compiled entry is still `cs_main(i32)`.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main")]`.
+// qual:allow(srp, max_parameters=6) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main(i32)`"
 pub fn cs_main(
     id: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<CullParams>,
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] src: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 2)] dst: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 3)] args: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 4)] levels: Storage<u32, ReadWrite>,
 ) {
     let src_spheres = src.len() / SPHERE_WORDS;
     let dst_slots = dst.len();
+    let lod_levels = params.field_u32::<LEVELS_FIELD>();
+    let region = params.field_u32::<REGION_FIELD>();
     let count = params.field_u32::<COUNT_FIELD>();
     if id >= count {
         return;
@@ -159,9 +220,32 @@ pub fn cs_main(
     let radius = src.load(base + RADIUS);
     plane_tests!(params, cx, cy, cz, radius);
     detail_tests!(params, cx, cy, cz, radius);
-    let slot = args.atomic_add(ARGS_COUNT, 1);
-    if slot >= dst_slots {
+    let mut level = 0;
+    if lod_levels > 1 && id < levels.len() {
+        let previous = levels.load(id);
+        let dx = cx - params.vec4_lane::<EYE_FIELD, 0>();
+        let dy = cy - params.vec4_lane::<EYE_FIELD, 1>();
+        let dz = cz - params.vec4_lane::<EYE_FIELD, 2>();
+        let squared = dx * dx + dy * dy + dz * dz;
+        // A NaN or negative radius and a non-finite squared distance keep
+        // level 0, like the host reference.
+        if radius >= 0.0 && squared < f32::INFINITY {
+            lod_boundary!(params, 0, previous, squared, radius, level);
+            lod_boundary!(params, 1, previous, squared, radius, level);
+            lod_boundary!(params, 2, previous, squared, radius, level);
+        }
+        if level >= lod_levels {
+            level = lod_levels - 1;
+        }
+        levels.store(id, level);
+    }
+    let slot = args.atomic_add(level * LEVEL_ARGS_WORDS + ARGS_COUNT, 1);
+    if slot >= region {
         return;
     }
-    dst.store(slot, id);
+    let at = level * region + slot;
+    if at >= dst_slots {
+        return;
+    }
+    dst.store(at, id);
 }

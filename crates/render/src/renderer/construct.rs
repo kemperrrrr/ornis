@@ -200,7 +200,7 @@ impl Renderer3D {
             gbuffer_indices_bind_group_layout,
             gbuffer_bind_group: std::sync::RwLock::new(gbuffer_bind_group),
             indirect_bind_group: std::sync::RwLock::new(None),
-            indirect_indices_bind_group: std::sync::RwLock::new(None),
+            indirect_indices_bind_group: std::sync::RwLock::new(Vec::new()),
             skinned_pipeline,
             skinned_motion_pipeline,
             skinned_bind_group_layout,

@@ -7,6 +7,7 @@
 use crate::extraction::CustomMeshEntry;
 use crate::flags::AnisotropyLevel;
 use crate::gpu_culling::Culler;
+use crate::gpu_culling::lod::level_args_offset;
 use crate::mesh::{Mesh, SkinnedVertex, Vertex};
 use crate::shaders;
 use crate::skinning::{
@@ -164,6 +165,22 @@ pub(crate) fn select_shared_batch(
     match (armed, culler) {
         (true, Some(culler)) => BatchDraw::Indirect { culler },
         _ => BatchDraw::Direct { instance_count },
+    }
+}
+
+/// Records the culler's compacted batch: one
+/// [`draw_indexed_indirect`](wgpu::RenderPass::draw_indexed_indirect) per
+/// LOD level of the staged frame (#126; one without LOD), level `L` over
+/// its region's indices group `groups[L]` with its args record. The caller
+/// binds the pipeline, the source group, and the mesh buffers.
+pub(crate) fn draw_culled_levels(
+    rpass: &mut wgpu::RenderPass<'_>,
+    culler: &Culler,
+    groups: &[wgpu::BindGroup],
+) {
+    for (level, group) in (0..culler.drawn_levels()).zip(groups) {
+        rpass.set_bind_group(1, group, &[]);
+        rpass.draw_indexed_indirect(&culler.args_buffer, level_args_offset(level));
     }
 }
 
@@ -416,8 +433,10 @@ pub struct Renderer3D {
     /// frame. Cleared when the culler is (re)created or the material
     /// table grows (see `rebind_storage_buffers`).
     indirect_bind_group: std::sync::RwLock<Option<wgpu::BindGroup>>,
-    /// Group-1 compacted indices for the indirect vertex stage.
-    indirect_indices_bind_group: std::sync::RwLock<Option<wgpu::BindGroup>>,
+    /// Group-1 compacted indices for the indirect vertex stage: one group
+    /// per LOD region of the culler (#126; one without LOD), empty until
+    /// the first indirect draw after a culler (re)creation.
+    indirect_indices_bind_group: std::sync::RwLock<Vec<wgpu::BindGroup>>,
     /// Skinned g-buffer pipeline: [`wgsl_vertex_source_skinned`] vertex
     /// stage (palette blend) with the classic fragment stage and the same
     /// five MRT targets. Draws interleaved [`SkinnedVertex`] buffers; bind
@@ -1187,6 +1206,10 @@ mod msaa_edge_gpu;
 #[cfg(test)]
 #[path = "../indirect_draw_gpu.rs"]
 mod indirect_draw_gpu;
+
+#[cfg(test)]
+#[path = "../indirect_lod_gpu.rs"]
+mod indirect_lod_gpu;
 
 #[cfg(test)]
 #[path = "../motion_history_gpu.rs"]

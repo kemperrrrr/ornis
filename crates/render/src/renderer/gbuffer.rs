@@ -756,7 +756,7 @@ impl Renderer3D {
         {
             let cleared = wgpu::LoadOp::Clear(1.0);
             let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
-            self.draw_occlusion_list(&mut rpass, (mesh, &source), &pass.early, motion);
+            self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.early, motion);
             self.draw_gbuffer_customs(device, &mut rpass, customs, motion);
         }
         pass.record_pyramid(encoder);
@@ -766,7 +766,7 @@ impl Renderer3D {
             .map(|attachment| attachment.as_ref().map(load_attachment))
             .collect();
         let mut rpass = begin_gbuffer_pass(encoder, &loaded, depth, wgpu::LoadOp::Load);
-        self.draw_occlusion_list(&mut rpass, (mesh, &source), &pass.late, motion);
+        self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.late, motion);
     }
 
     /// Records the custom entries of a g-buffer pass in order: CPU-skinned
@@ -853,23 +853,40 @@ impl Renderer3D {
         }
     }
 
-    /// Records the shared mesh batch: classic `draw_indexed` over the
-    /// staged per-object buffer ([`BatchDraw::Direct`]) or one
-    /// [`draw_indexed_indirect`](wgpu::RenderPass::draw_indexed_indirect)
-    /// over the culler's compacted batch ([`BatchDraw::Indirect`]).
-    /// The indirect bind group is cached across frames (rebuilt on miss
-    /// after a culler rebuild or a material-table growth); the
-    /// never-taken miss race below builds uncached rather than failing
-    /// the frame.
-    fn indices_bind_group(&self, device: &wgpu::Device, indices: &wgpu::Buffer) -> wgpu::BindGroup {
+    /// The indices group (group 1 of the indirect pipelines) over one
+    /// compacted index range.
+    fn indices_bind_group(
+        &self,
+        device: &wgpu::Device,
+        indices: wgpu::BufferBinding<'_>,
+    ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gbuffer indices bind group"),
             layout: &self.gbuffer_indices_bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: indices.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(indices),
             }],
         })
+    }
+
+    /// The indices groups of `culler`, one per LOD region (#126), cached
+    /// across frames like the source group: the culler's buffers never
+    /// move without re-creating it, which clears the cache.
+    fn culler_indices_groups(
+        &self,
+        device: &wgpu::Device,
+        culler: &Culler,
+    ) -> Vec<wgpu::BindGroup> {
+        let cached = read_lock(&self.indirect_indices_bind_group).clone();
+        if cached.len() == culler.regions() as usize {
+            return cached;
+        }
+        let groups: Vec<_> = (0..culler.regions())
+            .map(|level| self.indices_bind_group(device, culler.level_indices(level)))
+            .collect();
+        *write_lock(&self.indirect_indices_bind_group) = groups.clone();
+        groups
     }
 
     /// Records the camera-listed direct batch (#337): the indirect vertex
@@ -896,6 +913,13 @@ impl Renderer3D {
         listed.draw(rpass, mesh);
     }
 
+    /// Records the shared mesh batch: classic `draw_indexed` over the
+    /// staged per-object buffer ([`BatchDraw::Direct`]) or one
+    /// [`draw_indexed_indirect`](wgpu::RenderPass::draw_indexed_indirect)
+    /// per drawn LOD level over the culler's compacted batch
+    /// ([`BatchDraw::Indirect`]). The indirect bind groups are cached
+    /// across frames (rebuilt after a culler rebuild or a material-table
+    /// growth).
     fn draw_shared_batch(
         &self,
         device: &wgpu::Device,
@@ -911,59 +935,23 @@ impl Renderer3D {
             (false, true) => &self.gbuffer_indirect_pipeline,
             (false, false) => &self.gbuffer_pipeline,
         });
-        let cached = read_lock(&self.gbuffer_bind_group);
-        let uncached;
-        let cached_indirect;
-        let cached_indices;
-        let uncached_indices;
-        let (bind_group, indices_group) = match batch {
-            BatchDraw::Direct { .. } => (&*cached, None),
-            BatchDraw::Indirect { culler } => {
-                if read_lock(&self.indirect_bind_group).is_none() {
-                    let group = self.gbuffer_bind_group_with(
-                        device,
-                        &self.camera_buffer,
-                        &culler.src_buffer,
-                    );
-                    *write_lock(&self.indirect_bind_group) = Some(group);
-                }
-                cached_indirect = read_lock(&self.indirect_bind_group);
-                let source = if let Some(group) = cached_indirect.as_ref() {
-                    group
-                } else {
-                    uncached = self.gbuffer_bind_group_with(
-                        device,
-                        &self.camera_buffer,
-                        &culler.src_buffer,
-                    );
-                    &uncached
-                };
-                if read_lock(&self.indirect_indices_bind_group).is_none() {
-                    let group = self.indices_bind_group(device, &culler.visible_indices);
-                    *write_lock(&self.indirect_indices_bind_group) = Some(group);
-                }
-                cached_indices = read_lock(&self.indirect_indices_bind_group);
-                let indices = if let Some(group) = cached_indices.as_ref() {
-                    group
-                } else {
-                    uncached_indices = self.indices_bind_group(device, &culler.visible_indices);
-                    &uncached_indices
-                };
-                (source, Some(indices))
-            }
-        };
-        rpass.set_bind_group(0, bind_group, &[]);
-        if let Some(indices) = indices_group {
-            rpass.set_bind_group(1, indices, &[]);
-        }
-        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         match batch {
             BatchDraw::Direct { instance_count } => {
+                {
+                    let bind_group = read_lock(&self.gbuffer_bind_group);
+                    rpass.set_bind_group(0, &*bind_group, &[]);
+                }
+                rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..mesh.num_indices, 0, 0..instance_count);
             }
             BatchDraw::Indirect { culler } => {
-                rpass.draw_indexed_indirect(&culler.args_buffer, 0);
+                let source = self.indirect_source_group(device, culler);
+                let groups = self.culler_indices_groups(device, culler);
+                rpass.set_bind_group(0, &source, &[]);
+                rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                draw_culled_levels(rpass, culler, &groups);
             }
         }
     }

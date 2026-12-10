@@ -58,18 +58,19 @@ pub(super) fn buffer(
     })
 }
 
-/// A bind group of `buffers` at bindings `0..`.
-pub(super) fn buffer_group(
+/// A bind group of the buffer ranges `bindings` at bindings `0..` (whole
+/// buffers, or one LOD level's region of a list, #126).
+pub(super) fn binding_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffers: &[&wgpu::Buffer],
+    bindings: Vec<wgpu::BufferBinding<'_>>,
 ) -> wgpu::BindGroup {
-    let entries: Vec<wgpu::BindGroupEntry<'_>> = buffers
-        .iter()
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = bindings
+        .into_iter()
         .zip(0..)
-        .map(|(buffer, binding)| wgpu::BindGroupEntry {
+        .map(|(range, binding)| wgpu::BindGroupEntry {
             binding,
-            resource: buffer.as_entire_binding(),
+            resource: wgpu::BindingResource::Buffer(range),
         })
         .collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {

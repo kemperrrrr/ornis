@@ -11,21 +11,23 @@ use glam::Mat4;
 use super::CULL_COMPUTE_WGSL;
 use super::CULL_PARAMS_BYTE_SIZE;
 use super::DirtyRange;
-use super::DrawIndexedIndirectArgs;
-use super::INDIRECT_ARGS_WORD_BYTES;
-use super::INDIRECT_ARGS_WORD_COUNT;
 use super::cull_params_with_detail;
 use super::cull_workgroup_count;
+use super::lod::level_args;
 use super::merge_close_ranges;
 use super::stage_next_instances;
 use crate::detail_cull::DetailCulling;
 use crate::renderer::InstanceData;
 use crate::renderer::PerObjectGpu;
 
+mod levels;
 #[cfg(feature = "test-util")]
 mod profile;
 mod resident;
 mod spheres;
+
+use levels::CullerLod;
+pub(crate) use levels::region_binding;
 
 /// Binding slot of the `CullParams` uniform in [`CULL_COMPUTE_WGSL`].
 const PARAMS_BINDING: u32 = 0;
@@ -35,6 +37,9 @@ const SRC_BINDING: u32 = 1;
 const DST_BINDING: u32 = 2;
 /// Binding slot of the indirect-args words.
 const ARGS_BINDING: u32 = 3;
+/// Binding slot of the per-instance LOD levels (#126, see the `levels`
+/// submodule).
+const LEVELS_BINDING: u32 = 4;
 
 /// Errors from [`Culler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -63,7 +68,9 @@ pub enum CullerError {
 /// indices) and
 /// [`Self::args_buffer`] (a
 /// [`draw_indexed_indirect`](wgpu::RenderPass::draw_indexed_indirect)-ready
-/// [`DrawIndexedIndirectArgs`] carrying the caller's `index_count`).
+/// [`DrawIndexedIndirectArgs`](super::DrawIndexedIndirectArgs) carrying the
+/// caller's `index_count`; with LOD one record and one region per level,
+/// see [`Culler::set_lod`]).
 /// The gbuffer pass renders through it when armed (see
 /// `Renderer3D::prepare_indirect_batch`); shadows always draw directly.
 pub struct Culler {
@@ -115,6 +122,9 @@ pub struct Culler {
     /// Distance and screen-size thresholds every staged frame packs
     /// (see [`Culler::set_detail_culling`]).
     detail: std::sync::Mutex<DetailCulling>,
+    /// The LOD regions and the per-instance levels (#126, see
+    /// [`Culler::set_lod`]).
+    lod: CullerLod,
 }
 
 /// Double-buffered reusable staging of [`Culler`]: both vectors keep
@@ -165,21 +175,21 @@ fn own_src_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
     cull_storage_buffer(device, "culler src", bytes, usage)
 }
 
-/// Dst/args/params buffers for a [`Culler`] of `capacity` instances.
+/// Dst/args/params buffers for a [`Culler`] whose LOD regions are `lod`.
 fn culler_buffers(
     device: &wgpu::Device,
-    capacity: u32,
+    lod: &CullerLod,
 ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
     let dst_buffer = cull_storage_buffer(
         device,
         "culler dst",
-        u64::from(capacity) * std::mem::size_of::<u32>() as u64,
+        lod.dst_bytes(),
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
     let args_buffer = cull_storage_buffer(
         device,
         "culler args",
-        INDIRECT_ARGS_WORD_COUNT as u64 * INDIRECT_ARGS_WORD_BYTES,
+        lod.args_bytes(),
         wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::INDIRECT
             | wgpu::BufferUsages::COPY_SRC
@@ -203,19 +213,23 @@ impl Culler {
     /// Returns [`CullerError::EmptyCapacity`] when `capacity` is zero.
     pub fn try_new(device: &wgpu::Device, capacity: u32) -> Result<Self, CullerError> {
         (capacity > 0)
-            .then(|| Self::over(device, capacity, own_src_buffer(device, capacity)))
+            .then(|| Self::over(device, (capacity, 1), own_src_buffer(device, capacity)))
             .ok_or(CullerError::EmptyCapacity)
     }
 
-    /// The culler of `capacity` (non-zero) instances over `src_buffer`:
-    /// the pipeline, the per-frame buffers and the bind group.
-    fn over(device: &wgpu::Device, capacity: u32, src_buffer: wgpu::Buffer) -> Self {
-        let (dst_buffer, args_buffer, params_buffer) = culler_buffers(device, capacity);
+    /// The culler of `shape` — `capacity` (non-zero) instances in `regions`
+    /// LOD regions — over `src_buffer`: the pipeline, the per-frame buffers
+    /// and the bind group.
+    fn over(device: &wgpu::Device, shape: (u32, u32), src_buffer: wgpu::Buffer) -> Self {
+        let (capacity, regions) = shape;
+        let lod = CullerLod::new(device, capacity, regions);
+        let (dst_buffer, args_buffer, params_buffer) = culler_buffers(device, &lod);
         let spheres = spheres::sphere_buffer(device, capacity);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("culler shader"),
             source: wgpu::ShaderSource::Wgsl(CULL_COMPUTE_WGSL.into()),
         });
+        let writable = wgpu::BufferBindingType::Storage { read_only: false };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("culler bind group layout"),
             entries: &[
@@ -224,14 +238,9 @@ impl Culler {
                     SRC_BINDING,
                     wgpu::BufferBindingType::Storage { read_only: true },
                 ),
-                cull_bind_entry(
-                    DST_BINDING,
-                    wgpu::BufferBindingType::Storage { read_only: false },
-                ),
-                cull_bind_entry(
-                    ARGS_BINDING,
-                    wgpu::BufferBindingType::Storage { read_only: false },
-                ),
+                cull_bind_entry(DST_BINDING, writable),
+                cull_bind_entry(ARGS_BINDING, writable),
+                cull_bind_entry(LEVELS_BINDING, writable),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -247,27 +256,21 @@ impl Culler {
             compilation_options: Default::default(),
             cache: None,
         });
+        let buffers = [
+            (PARAMS_BINDING, &params_buffer),
+            (SRC_BINDING, &spheres),
+            (DST_BINDING, &dst_buffer),
+            (ARGS_BINDING, &args_buffer),
+            (LEVELS_BINDING, &lod.levels),
+        ];
+        let entries = buffers.map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding,
+            resource: buffer.as_entire_binding(),
+        });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("culler bind group"),
             layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: PARAMS_BINDING,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: SRC_BINDING,
-                    resource: spheres.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: DST_BINDING,
-                    resource: dst_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: ARGS_BINDING,
-                    resource: args_buffer.as_entire_binding(),
-                },
-            ],
+            entries: &entries,
         });
         Self {
             visible_indices: dst_buffer,
@@ -284,6 +287,7 @@ impl Culler {
             upload_valid: std::sync::atomic::AtomicBool::new(false),
             upload_count: std::sync::atomic::AtomicU32::new(0),
             detail: std::sync::Mutex::new(DetailCulling::OFF),
+            lod,
         }
     }
 
@@ -373,15 +377,18 @@ impl Culler {
     }
 
     /// Pre-writes the per-frame uniform (with the detail thresholds of
-    /// [`Culler::set_detail_culling`]), the indirect args (with a zero
-    /// instance counter, so consecutive frames never accumulate) and the
-    /// staged count shared by every staging entry point.
+    /// [`Culler::set_detail_culling`] and the LOD selection of
+    /// [`Culler::set_lod`]), the indirect args of every drawn level (with
+    /// a zero instance counter, so consecutive frames never accumulate)
+    /// and the staged count shared by every staging entry point. Without
+    /// LOD the one record draws the first `index_count` indices.
     fn prewrite_frame(&self, queue: &wgpu::Queue, view_proj: &Mat4, index_count: u32, count: u32) {
         let detail = *self.detail.lock().unwrap_or_else(PoisonError::into_inner);
         let params = cull_params_with_detail(view_proj, count, detail);
+        let (params, ranges) = self.lod.frame(params, view_proj, index_count);
         queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
-        let args = DrawIndexedIndirectArgs::compacted(index_count, 0);
-        queue.write_buffer(&self.args_buffer, 0, bytemuck::bytes_of(&args));
+        let args = level_args(&ranges, params.lod_levels);
+        queue.write_buffer(&self.args_buffer, 0, &args);
         self.staged_count.store(count, Relaxed);
     }
 
