@@ -283,7 +283,7 @@ pub(crate) fn short_head(uri: &str) -> String {
     uri.chars().take(48).collect()
 }
 
-mod msft_lod;
+pub(crate) mod msft_lod;
 /// Traverses the picked scene and keeps the node tree (local TRS, parents,
 /// mesh-less nodes included).
 fn import_gltf(

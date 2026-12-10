@@ -15,8 +15,9 @@ use gltf::mesh::Mesh;
 use super::Import;
 use crate::LoadedMesh;
 
-/// The extension name.
-const EXTENSION: &str = "MSFT_lod";
+/// The extension name; [`crate::basis_extension::parse`] also strips it
+/// from `extensionsRequired`, since the importer implements it.
+pub(crate) const EXTENSION: &str = "MSFT_lod";
 
 /// Document node indices listed by `node`'s `MSFT_lod.ids`, finest first;
 /// `None` for an entry that is no index (or for a malformed `ids`).
@@ -119,6 +120,14 @@ mod tests {
         assert_eq!(model.stats.skipped_non_triangle, 0);
         assert_eq!((model.stats.primitives_total, model.stats.entities), (1, 1));
         assert!(!model.stats.is_clean());
+    }
+
+    #[test]
+    fn a_required_msft_lod_still_imports() {
+        let mut doc: Value = serde_json::from_slice(&document(json!([1]))).unwrap();
+        doc["extensionsRequired"] = json!(["MSFT_lod"]);
+        let model = crate::load_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(model.primitives[0].lods.len(), 1);
     }
 
     #[test]

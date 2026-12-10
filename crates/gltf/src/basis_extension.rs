@@ -1,4 +1,5 @@
 //! Normalize KHR_texture_basisu before gltf-rs core validation, retaining all other checks.
+//! A required `MSFT_lod`, which the importer implements, is stripped too.
 
 use gltf::{Document, Gltf};
 
@@ -40,7 +41,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Parsed, ImportError> {
         .iter_mut()
         .map(|texture| source_choice(texture, image_count, required, declared))
         .collect::<Result<_, _>>()?;
-    root.extensions_required.retain(|name| name != EXTENSION);
+    root.extensions_required
+        .retain(|name| name != EXTENSION && name != crate::import::msft_lod::EXTENSION);
     validate_attribute_indices(&root)?;
     let document = Document::from_json(root).map_err(parse_error)?;
     Ok(Parsed {
