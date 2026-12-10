@@ -129,15 +129,16 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @
     let _e461 = max(max(abs(((((_e79 * _e383) + (_e102 * _e398)) + (_e125 * _e413)) + _e428)), abs(((((_e79 * _e388) + (_e102 * _e403)) + (_e125 * _e418)) + _e433))), abs(((((_e79 * _e393) + (_e102 * _e408)) + (_e125 * _e423)) + _e438)));
     let _e487 = storage_0_2_[(_e380 + 22u)];
     let _e502 = storage_0_2_[(_e380 + 19u)];
+    let _e506 = (select(0f, 1f, (_e19 < 1f)) * ((select(1f, 0f, !((_e461 <= 1f))) * (smoothstep(0f, 0.15f, (1f - _e461)) * _e502)) * select(1f, 0f, !((abs((((normalize(vec3<f32>(cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).x, cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).y, _e369)).x * normalize(vec3<f32>(_e393, _e408, _e423)).x) + (normalize(vec3<f32>(cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).x, cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).y, _e369)).y * normalize(vec3<f32>(_e393, _e408, _e423)).y)) + (normalize(vec3<f32>(cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).x, cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).y, _e369)).z * normalize(vec3<f32>(_e393, _e408, _e423)).z))) >= _e487)))));
     let _e511 = storage_0_2_[(_e380 + 16u)];
     let _e516 = storage_0_2_[(_e380 + 17u)];
     let _e521 = storage_0_2_[(_e380 + 18u)];
     let _e526 = storage_0_2_[(_e380 + 20u)];
     let _e531 = storage_0_2_[(_e380 + 21u)];
-    fragment_out.o0_ = vec4<f32>(_e511, _e516, _e521, (select(0f, 1f, (_e19 < 1f)) * ((select(1f, 0f, !((_e461 <= 1f))) * (smoothstep(0f, 0.15f, (1f - _e461)) * _e502)) * select(1f, 0f, !((abs((((normalize(vec3<f32>(cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).x, cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).y, _e369)).x * normalize(vec3<f32>(_e393, _e408, _e423)).x) + (normalize(vec3<f32>(cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).x, cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).y, _e369)).y * normalize(vec3<f32>(_e393, _e408, _e423)).y)) + (normalize(vec3<f32>(cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).x, cross(vec3<f32>(_e350, _e351, _e352), vec3<f32>(_e353, _e354, _e355)).y, _e369)).z * normalize(vec3<f32>(_e393, _e408, _e423)).z))) >= _e487))))));
-    fragment_out.o4_ = vec4<f32>(_e526, _e531, 0f, 0f);
-    let _e541 = fragment_out;
-    return _e541;
+    fragment_out.o0_ = vec4<f32>(_e511, _e516, _e521, _e506);
+    fragment_out.o4_ = vec4<f32>(_e526, _e531, 0f, _e506);
+    let _e540 = fragment_out;
+    return _e540;
 }
 
 @vertex

@@ -227,5 +227,7 @@ pub fn fs_main(
     // The albedo alpha (opacity) and the material-params z/w (emissive,
     // coat) are not this pass's: the pipeline masks them out.
     fragment_store_at::<{ ALBEDO_TARGET }>(red, green, blue, alpha);
-    fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metallic, 0.0, 0.0);
+    // The blend factor for material params is this attachment's alpha, even
+    // though the write mask keeps only RG: w must carry the mask.
+    fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metallic, 0.0, alpha);
 }
