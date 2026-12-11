@@ -21,7 +21,8 @@ name: Cull BVH
 #   Hi-Z occlusion test, and Off with the whole-frame instance upload;
 #   the `occluded` scene is the #233 occlusion measurement; the
 #   `custom` scene, reported only, draws rigid custom meshes without and
-#   with their generated LOD, #126) on
+#   with their generated LOD, #126, each also with the per-triangle
+#   culling of #235) on
 #   macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe, CPU-bound
 #   scenes only: the software rasterizer would spend minutes on every
 #   unculled vertex-bound frame), gated by

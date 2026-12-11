@@ -21,7 +21,7 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Install system packages
         run: |
-          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mold \
+          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mold mesa-vulkan-drivers \
             libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
       - name: Generate the triangle-cull WGSL
         shell: bash
@@ -52,21 +52,26 @@ jobs:
         shell: bash
         env:
           CARGO_TERM_COLOR: never
+          ORNIS_REQUIRE_GPU: "1"
         run: |
-          set -o pipefail
-          {
-            cargo clippy --locked -p ornis-gpu-triangle-cull --all-targets -- -D warnings &&
-            cargo clippy --locked -p ornis-render --all-targets --features test-util -- -D warnings &&
-            cargo clippy --locked -p xtask --all-targets -- -D warnings &&
-            cargo test --locked -p ornis-gpu-triangle-cull &&
-            cargo test --locked -p ornis-render --features test-util --lib triangle_cull
-          } 2>&1 | tee "$RUNNER_TEMP/check.txt"
+          fail=0
+          for cmd in \
+            "cargo clippy --locked -p ornis-gpu-triangle-cull --all-targets -- -D warnings" \
+            "cargo clippy --locked -p ornis-render --all-targets --features test-util -- -D warnings" \
+            "cargo clippy --locked -p xtask --all-targets -- -D warnings" \
+            "cargo test --locked -p ornis-gpu-triangle-cull" \
+            "cargo test --locked -p ornis-render --features test-util --lib triangle_cull" \
+            "cargo test --locked -p ornis-render --features test-util --test triangle_cull_parity -- --test-threads=1"; do
+            echo "=== $cmd" >> "$RUNNER_TEMP/check.txt"
+            $cmd >> "$RUNNER_TEMP/check.txt" 2>&1 || { fail=1; echo "FAILED: $cmd" >> "$RUNNER_TEMP/check.txt"; }
+          done
+          exit $fail
       - name: Report a check failure
         if: failure()
         shell: bash
         run: |
           touch "$RUNNER_TEMP/check.txt"
-          grep -B2 -A14 '^error\|^warning\|panicked\|FAILED' "$RUNNER_TEMP/check.txt" | head -c 30000 > "$RUNNER_TEMP/err.txt" || true
+          grep -B2 -A14 '^error\|^warning\|panicked\|FAILED\|^test result' "$RUNNER_TEMP/check.txt" | head -c 30000 > "$RUNNER_TEMP/err.txt" || true
           split -b 3500 "$RUNNER_TEMP/err.txt" "$RUNNER_TEMP/chunk_"
           for chunk in "$RUNNER_TEMP"/chunk_*; do
             body=$(cat "$chunk")

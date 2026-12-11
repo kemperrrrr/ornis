@@ -116,7 +116,7 @@ fn a_triangle_between_pixel_centres_is_dropped_only_single_sampled() {
 
 #[test]
 fn a_triangle_through_the_eye_plane_is_kept() {
-    let projection = Mat4::perspective_rh(1.0, 1.0, 0.1, 10.0);
+    let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 10.0);
     let positions = [[-0.5, 0.0, -1.0], [0.5, 0.0, -1.0], [0.0, 0.5, 1.0]];
     let verdicts = triangle_cull_reference(
         (&positions, 0),

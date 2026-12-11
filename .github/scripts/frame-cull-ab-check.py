@@ -46,7 +46,8 @@ the summary as they are; `indirect`, `occlusion`, `lod_full`, and `lod`
 themselves are reported, not gated. So is the `custom` scene (REPORTED,
 #126 step 3): rigid custom meshes drawn at their source mesh (`off`) and
 at their per-entity LOD (`lod`, and `lod_full` with level 0 shadows,
-#373), with its `triangles` lines; it has no culling modes to gate.
+#373), both also with the per-triangle culling of #235 (`off_tri`,
+`lod_tri`), with its `triangles` lines; it has no culling modes to gate.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """

@@ -273,8 +273,11 @@ fn outside_frustum(a: Clip, b: Clip, c: Clip, (guard_x, guard_y): (f32, f32)) ->
         greater(a.z + abs(a.w) * DEPTH_SLACK, b.z + abs(b.w) * DEPTH_SLACK),
         c.z + abs(c.w) * DEPTH_SLACK,
     );
-    let nearest = greater(greater(left, right), greater(greater(bottom, top), near));
-    nearest < 0.0
+    // Each plane's value is the largest signed distance of the three
+    // vertices: negative when all three lie beyond it. One such plane
+    // suffices, so the triangle is outside when the smallest is negative.
+    let closest = lesser(lesser(left, right), lesser(lesser(bottom, top), near));
+    closest < 0.0
 }
 
 /// Screen position of a vertex in front of the eye, `y` up.
