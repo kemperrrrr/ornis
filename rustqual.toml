@@ -107,6 +107,7 @@ paths = [
     "crates/gpu-histogram/**",
     "crates/gpu-hiz/**",
     "crates/gpu-triangle-cull/**",
+    "crates/gpu-meshlet-cull/**",
     "crates/gpu-cull-debug/**",
     "crates/gpu-adapt/**",
     "crates/gpu-ssao/**",
@@ -184,6 +185,7 @@ ornis_gpu_gtao = "foundation"
 ornis_gpu_histogram = "foundation"
 ornis_gpu_hiz = "foundation"
 ornis_gpu_triangle_cull = "foundation"
+ornis_gpu_meshlet_cull = "foundation"
 ornis_gpu_cull_debug = "foundation"
 ornis_gpu_ssao = "foundation"
 ornis_gpu_shader = "foundation"

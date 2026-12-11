@@ -134,8 +134,9 @@ pub fn generate_lod_chain(positions: &[[f32; 3]], indices: &[u32]) -> LodChain {
 }
 
 /// The non-degenerate triangles of `indices`, or [`None`] when `indices`
-/// or `positions` cannot be simplified at all.
-fn simplifier_input(positions: &[[f32; 3]], indices: &[u32]) -> Option<Vec<u32>> {
+/// or `positions` cannot be simplified at all (also the input of the
+/// meshlet split, `crate::meshlets`).
+pub(crate) fn simplifier_input(positions: &[[f32; 3]], indices: &[u32]) -> Option<Vec<u32>> {
     let whole = indices.len().is_multiple_of(TRIANGLE_CORNERS);
     let in_range = indices
         .iter()
