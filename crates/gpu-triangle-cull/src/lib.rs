@@ -196,7 +196,6 @@ fn lesser(a: f32, b: f32) -> f32 {
 
 /// Row `LANE` of the model matrix of the record at `record` applied to
 /// `(x, y, z, 1)` — the sums of the g-buffer vertex stage, in its order.
-// qual:allow(test_quality, untested) reason: "shader helper; the host parity gates run the generated WGSL, not this Rust function"
 #[inline(always)]
 fn world_lane<const LANE: u32>(
     objects: &Storage<f32, 0, 1, ReadOnly>,
@@ -210,7 +209,6 @@ fn world_lane<const LANE: u32>(
 }
 
 /// Lane `LANE` of `view_proj · (x, y, z, 1)`.
-// qual:allow(test_quality, untested) reason: "reads the camera uniform; the host build has no uniform, and the triangle-cull device gates cover the projection"
 #[inline(always)]
 fn clip_lane<const LANE: usize>(camera: &Uniform<Camera, 0, 0>, (x, y, z): (f32, f32, f32)) -> f32 {
     camera.vec4_lane::<COLUMN_X, LANE>() * x
@@ -221,7 +219,6 @@ fn clip_lane<const LANE: usize>(camera: &Uniform<Camera, 0, 0>, (x, y, z): (f32,
 
 /// Clip position of vertex `index + base_vertex` of the draw (rows of
 /// `stride` words, position first) under the record at `record`.
-// qual:allow(test_quality, untested) reason: "shader helper; the host parity gates run the generated WGSL, not this Rust function"
 #[inline(always)]
 fn project(
     (camera, objects): (&Uniform<Camera, 0, 0>, &Storage<f32, 0, 1, ReadOnly>),

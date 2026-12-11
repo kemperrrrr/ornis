@@ -72,7 +72,6 @@ fn survives(
 /// does; `target` is the target's size and sample count.
 ///
 /// `#[doc(hidden)]`: public only for the device gate, not a stable API.
-// qual:api — external consumer is the triangle-cull device gate (separate crate root).
 #[doc(hidden)]
 pub fn triangle_cull_reference(
     (positions, base_vertex): (&[[f32; 3]], u32),
