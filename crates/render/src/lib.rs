@@ -335,11 +335,11 @@ pub use render_backend::{
 pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,
     CullDisengaged, CustomGbufferDraw, EdgeInputs, FogInputs, ForwardPass, FrameCullStats,
-    FrameCulling, GBufferTextures, GbufferTargets, InstanceData, LightingPass, MSAA_SAMPLE_COUNT,
-    MaterialIdx, PerObjectGpu, Renderer3D, SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh,
-    TaaInputs, TransparencyError, TransparencyOptions, ViewCullCounts, custom_draw_items,
-    forward_blend_state, negotiate_sample_count, normalize_sample_count, sort_by_depth,
-    upload_vertex_rows,
+    FrameCulling, GBufferTextures, GbufferTargets, InstanceData, LightingPass,
+    MIN_CULLED_TRIANGLES, MSAA_SAMPLE_COUNT, MaterialIdx, PerObjectGpu, Renderer3D,
+    SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh, TaaInputs, TransparencyError,
+    TransparencyOptions, TriangleCulling, ViewCullCounts, custom_draw_items, forward_blend_state,
+    negotiate_sample_count, normalize_sample_count, sort_by_depth, upload_vertex_rows,
 };
 /// Test-util readbacks of the Hi-Z occlusion pass (#233) and its CPU
 /// reference (#160).
@@ -348,6 +348,11 @@ pub use renderer::{
 pub use renderer::{
     OcclusionCounts, OcclusionSnapshot, hiz_reference_occluded, hiz_reference_pyramid,
 };
+/// Test-util readback of the triangle culling of custom meshes (#235) and
+/// its CPU reference.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub use renderer::{TriangleCullSnapshot, triangle_cull_reference};
 pub use schedule_bridge::{ProjectionError, try_project_schedule};
 pub use skinning::{
     GBUFFER_SKINNED_RESOURCES, JointPalette, PALETTE_BYTE_SIZE, PaletteHandle, SkinBindError,

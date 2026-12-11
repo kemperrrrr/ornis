@@ -1456,8 +1456,8 @@ fn level1(stages: &mut StageList<'_>) {
     // migrated and whose bin-0/exposure contract used to be asserted on
     // generated identifiers: the parity test compares production
     // histogram + adapt against the wasm guest and the CPU reference. The
-    // BVH, frame-culling, detail-culling, and Hi-Z occlusion pixel-parity
-    // gates (#239, #337, #233) ride along: every one is named `gpu_parity_*`, so the filter
+    // BVH, frame-culling, detail-culling, Hi-Z occlusion, and triangle-culling
+    // pixel-parity gates (#239, #337, #233, #235) ride along: every one is named `gpu_parity_*`, so the filter
     // after `--` selects them in their integration-test binaries (and the
     // GPU compaction parity in the lib) and a renamed gate keeps the prefix
     // (#337 review R11). `motion_history_gpu::` adds the lib gates of the
@@ -1469,6 +1469,7 @@ fn level1(stages: &mut StageList<'_>) {
         "test (render gpu)",
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
          --test frame_cull_parity --test detail_cull_parity --test occlusion_parity \
+         --test triangle_cull_parity \
          -- --test-threads=1 auto_exposure:: gpu_parity_ motion_history_gpu::",
         stages.cargo(&[
             "test",
@@ -1485,6 +1486,8 @@ fn level1(stages: &mut StageList<'_>) {
             "detail_cull_parity",
             "--test",
             "occlusion_parity",
+            "--test",
+            "triangle_cull_parity",
             "--",
             "--test-threads=1",
             "auto_exposure::",
@@ -2488,6 +2491,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("cs_main"),
         "crates/render/src/renderer/occlusion/test_generated.wgsl",
         "cargo xtask build-shaders --check (Hi-Z occlusion test WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-triangle-cull"),
+        Some("cs_main"),
+        "crates/render/src/renderer/triangle_cull/cull_generated.wgsl",
+        "cargo xtask build-shaders --check (triangle cull WGSL drift)",
     );
     check_shader_artifact(
         stages,

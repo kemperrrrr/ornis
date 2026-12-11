@@ -179,7 +179,9 @@ impl SlotKind {
             // `STORAGE` on the base rows too: the morph pre-pass reads them
             // (see `crate::morph`). Classic draws still bind them as `VERTEX`.
             Self::Vertex => wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-            Self::Index => wgpu::BufferUsages::INDEX,
+            // `STORAGE` too: the triangle culling of #235 reads the source
+            // indices (see `renderer::triangle_cull`).
+            Self::Index => wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
             Self::MorphRecord => wgpu::BufferUsages::STORAGE,
             Self::MorphedVertex => wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         }

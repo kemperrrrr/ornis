@@ -39,7 +39,9 @@ pub fn upload_custom_mesh(
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("custom mesh index buffer"),
         contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
+        // `STORAGE` too for the triangle culling of #235 (see
+        // `renderer::triangle_cull`).
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
     });
     Ok(Mesh {
         vertex_buffer,
@@ -112,7 +114,9 @@ pub fn upload_skinned_mesh(
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("skinned mesh index buffer"),
         contents: bytemuck::cast_slice(indices),
-        usage: wgpu::BufferUsages::INDEX,
+        // `STORAGE` too for the triangle culling of #235 (see
+        // `renderer::triangle_cull`).
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
     });
     Ok(Mesh {
         vertex_buffer,
@@ -155,7 +159,9 @@ pub fn upload_vertex_rows(
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("custom mesh index buffer"),
         contents: bytemuck::cast_slice(indices),
-        usage: wgpu::BufferUsages::INDEX,
+        // `STORAGE` too for the triangle culling of #235 (see
+        // `renderer::triangle_cull`).
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
     });
     Ok(Mesh {
         vertex_buffer,

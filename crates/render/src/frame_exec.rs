@@ -1892,10 +1892,10 @@ impl RenderFrame3D {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("morph pre-pass"),
                 });
-            renderer.render_morph_prepass(device, &mut morph_encoder, customs);
+            renderer.render_custom_prepasses(device, &mut morph_encoder, customs);
             queue.submit(Some(morph_encoder.finish()));
         } else {
-            renderer.render_morph_prepass(device, encoder, customs);
+            renderer.render_custom_prepasses(device, encoder, customs);
         }
         let dispatch = PassDispatch {
             systems,
@@ -2042,9 +2042,11 @@ impl RenderFrame3D {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("morph pre-pass"),
                 });
-        context
-            .renderer
-            .render_morph_prepass(context.device, &mut morph_encoder, context.customs);
+        context.renderer.render_custom_prepasses(
+            context.device,
+            &mut morph_encoder,
+            context.customs,
+        );
         context
             .buffers
             .0
