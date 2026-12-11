@@ -306,6 +306,8 @@ impl Renderer3D {
     /// Opt-in triangle culling of custom meshes in the camera passes (see
     /// the module docs); default [`TriangleCulling::Off`]. Switching drops
     /// the current frame's copies.
+    // qual:api — host-facing triangle-cull switch (#235); in-tree callers are
+    // the parity gate and the frame A/B.
     pub fn set_triangle_culling(&self, mode: TriangleCulling) {
         let mut state = self.triangle_cull_state();
         state.mode = mode;
@@ -313,6 +315,7 @@ impl Renderer3D {
     }
 
     /// The mode set by [`set_triangle_culling`](Self::set_triangle_culling).
+    // qual:api — host-facing getter of the switch above.
     pub fn triangle_culling(&self) -> TriangleCulling {
         self.triangle_cull_state().mode
     }

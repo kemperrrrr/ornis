@@ -3,7 +3,7 @@
 //! verdicts on hand-built triangles. The kernel itself is pinned by
 //! `tests/triangle_cull_parity.rs`.
 
-use std::mem::{offset_of, size_of};
+use std::mem::size_of;
 
 use glam::Mat4;
 use ornis_gpu_triangle_cull as kernel;
@@ -33,35 +33,43 @@ fn verdict(positions: [[f32; 3]; 3], target: ((u32, u32), u32)) -> bool {
 
 #[test]
 fn the_dispatch_record_matches_the_kernel_layout() {
-    assert_eq!(size_of::<CullParams>(), 12 * WORD);
-    assert_eq!(
-        offset_of!(CullParams, first_index),
-        kernel::FIRST_INDEX_FIELD * WORD
-    );
-    assert_eq!(
-        offset_of!(CullParams, triangles),
-        kernel::TRIANGLES_FIELD * WORD
-    );
-    assert_eq!(offset_of!(CullParams, output), kernel::OUTPUT_FIELD * WORD);
-    assert_eq!(offset_of!(CullParams, slot), kernel::SLOT_FIELD * WORD);
-    assert_eq!(offset_of!(CullParams, stride), kernel::STRIDE_FIELD * WORD);
-    assert_eq!(
-        offset_of!(CullParams, base_vertex),
-        kernel::BASE_VERTEX_FIELD * WORD
-    );
-    assert_eq!(offset_of!(CullParams, width), kernel::WIDTH_FIELD * WORD);
-    assert_eq!(offset_of!(CullParams, height), kernel::HEIGHT_FIELD * WORD);
-    assert_eq!(
-        offset_of!(CullParams, subpixel),
-        kernel::SUBPIXEL_FIELD * WORD
-    );
+    // Distinct values per field, read back at the kernel's word indices.
+    let params = CullParams {
+        first_index: 11,
+        triangles: 12,
+        output: 13,
+        slot: 14,
+        stride: 15,
+        base_vertex: 16,
+        width: 17,
+        height: 18,
+        subpixel: 19,
+        ..CullParams::default()
+    };
+    let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(&params));
+    assert_eq!(words.len(), 12, "48-byte record");
+    let fields = [
+        (kernel::FIRST_INDEX_FIELD, params.first_index),
+        (kernel::TRIANGLES_FIELD, params.triangles),
+        (kernel::OUTPUT_FIELD, params.output),
+        (kernel::SLOT_FIELD, params.slot),
+        (kernel::STRIDE_FIELD, params.stride),
+        (kernel::BASE_VERTEX_FIELD, params.base_vertex),
+        (kernel::WIDTH_FIELD, params.width),
+        (kernel::HEIGHT_FIELD, params.height),
+        (kernel::SUBPIXEL_FIELD, params.subpixel),
+    ];
+    for (field, value) in fields {
+        assert_eq!(words[field], value, "field {field}");
+    }
 }
 
 #[test]
 fn the_kernel_reads_the_host_records_and_rows() {
+    let record = PerObjectGpu::default();
     assert_eq!(
         kernel::RECORD_WORDS as usize * WORD,
-        size_of::<PerObjectGpu>()
+        bytemuck::bytes_of(&record).len()
     );
     assert_eq!(kernel::TRIANGLE_INDICES, TRIANGLE_INDICES);
     assert_eq!(kernel::SNAP_SLACK, reference::SNAP_SLACK);
