@@ -84,7 +84,7 @@ jobs:
                   if isinstance(node, dict):
                       f = node.get("file") or node.get("path")
                       text = json.dumps(strip(node), sort_keys=True)
-                      if isinstance(f, str) and "xtask" not in f and any(f.endswith(c) or c.endswith(f) for c in changed) and ("iolation" in text or "magic" in text.lower()) and len(text) < 4000:
+                      if isinstance(f, str) and "xtask" not in f and any(f.endswith(c) or c.endswith(f) for c in changed) and '"classification": "violation"' in text and len(text) < 4000:
                           out[text[:900]] += 1
                       for v in node.values():
                           walk(v)

@@ -106,6 +106,16 @@ fn record_stride(limits: &wgpu::Limits) -> u64 {
     PARAMS_BYTES.next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment))
 }
 
+/// Bytes of the level records, `stride` apart: one per LOD level.
+fn records_bytes(stride: u64) -> u64 {
+    stride * MAX_LOD_LEVELS as u64
+}
+
+/// Bytes of an output of `capacity` slots.
+fn output_bytes(capacity: u32) -> u64 {
+    SLOT_BYTES * u64::from(capacity)
+}
+
 /// A compute buffer binding at `binding`, read-only unless `written`.
 fn storage_entry(binding: u32, written: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -194,8 +204,8 @@ impl MeshletCull {
         let capacity = fitting_capacity(&limits, capacity);
         let stride = record_stride(&limits);
         let layout = Self::layout(device);
-        let params_bytes = stride * MAX_LOD_LEVELS as u64;
-        let output_bytes = SLOT_BYTES * u64::from(capacity);
+        let params_bytes = records_bytes(stride);
+        let output_bytes = output_bytes(capacity);
         Self {
             pipeline: Self::pipeline(device, &layout),
             layout,

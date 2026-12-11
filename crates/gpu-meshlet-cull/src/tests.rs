@@ -1,6 +1,7 @@
 use ornis_gpu_shader::abs;
 
-use super::{Bounds, CONE_SLACK, Model, ROUNDING, SPHERE_SLACK, cone_margin, world_sphere};
+use crate::geometry::{Bounds, Model, cone_margin, world_sphere};
+use crate::{CONE_SLACK, ROUNDING, SPHERE_SLACK};
 
 /// A model scaling by `scale` per axis, then moving by `w`.
 fn scaled(scale: (f32, f32, f32), w: (f32, f32, f32)) -> Model {

@@ -62,10 +62,12 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
-use ornis_gpu_shader::abs;
 use ornis_gpu_shader::global_invocation_lane;
 use ornis_gpu_shader::gpu_entry;
-use ornis_gpu_shader::sqrt;
+
+mod geometry;
+
+use geometry::{Bounds, Model, cone_margin, outside_frustum};
 
 /// One level's dispatch record (`160` bytes, laid out like the host struct):
 /// six frustum planes and the eye as `vec4`s, then [`PARAMS_WORDS`] `u32`s.
@@ -192,70 +194,6 @@ pub const ROUNDING: f32 = 1.0 / 1_048_576.0;
 /// Margin of the cone test, relative to the eye's distance plus the radius.
 pub const CONE_SLACK: f32 = 1.0 / 128.0;
 
-/// The upper 3×4 of a model matrix, column-major.
-#[derive(Clone, Copy)]
-struct Model {
-    /// First column (`x` axis).
-    x: (f32, f32, f32),
-    /// Second column.
-    y: (f32, f32, f32),
-    /// Third column.
-    z: (f32, f32, f32),
-    /// Translation.
-    w: (f32, f32, f32),
-}
-
-/// A meshlet's bounds in object space.
-#[derive(Clone, Copy)]
-struct Bounds {
-    /// Sphere centre.
-    center: (f32, f32, f32),
-    /// Sphere radius.
-    radius: f32,
-    /// Normal cone axis.
-    axis: (f32, f32, f32),
-    /// Cone cutoff (`1` disables the test).
-    cutoff: f32,
-}
-
-/// A world-space sphere grown by its rounding bound.
-#[derive(Clone, Copy)]
-struct Sphere {
-    /// Centre `x`.
-    x: f32,
-    /// Centre `y`.
-    y: f32,
-    /// Centre `z`.
-    z: f32,
-    /// Radius plus slack: the distance beyond a plane past which the
-    /// sphere surely lies outside.
-    reach: f32,
-}
-
-/// The larger of two values.
-#[inline(always)]
-fn greater(a: f32, b: f32) -> f32 {
-    if b > a { b } else { a }
-}
-
-/// The smaller of two values.
-#[inline(always)]
-fn lesser(a: f32, b: f32) -> f32 {
-    if b < a { b } else { a }
-}
-
-/// `dot(a, b)` of two triples, summed left to right.
-#[inline(always)]
-fn dot((ax, ay, az): (f32, f32, f32), (bx, by, bz): (f32, f32, f32)) -> f32 {
-    ax * bx + ay * by + az * bz
-}
-
-/// `a × b`.
-#[inline(always)]
-fn cross((ax, ay, az): (f32, f32, f32), (bx, by, bz): (f32, f32, f32)) -> (f32, f32, f32) {
-    (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
-}
-
 /// The model matrix of the record at word `record`.
 // qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/meshlet_cull_parity.rs` runs it"
 #[inline(always)]
@@ -283,108 +221,6 @@ fn load_bounds(bounds: &Storage<f32, 0, 5, ReadOnly>, base: u32) -> Bounds {
         axis: triple(base + AXIS_WORD),
         cutoff: bounds.load(base + CUTOFF_WORD),
     }
-}
-
-/// Row `(rx, ry, rz, rw)` of the model matrix applied to `point`, and the
-/// sum of the terms' magnitudes.
-#[inline(always)]
-fn row_with_bound(
-    (rx, ry, rz, rw): (f32, f32, f32, f32),
-    (px, py, pz): (f32, f32, f32),
-) -> (f32, f32) {
-    let (a, b, c) = (rx * px, ry * py, rz * pz);
-    (a + b + c + rw, abs(a) + abs(b) + abs(c) + abs(rw))
-}
-
-/// The meshlet's sphere in the world: centre `model · c`, radius `r`
-/// times the largest column length, grown by [`SPHERE_SLACK`] and by
-/// [`ROUNDING`] times the magnitudes of the centre's terms.
-#[inline(always)]
-fn world_sphere(model: Model, bounds: Bounds) -> Sphere {
-    let ((x, size_x), (y, size_y), (z, size_z)) = (
-        row_with_bound((model.x.0, model.y.0, model.z.0, model.w.0), bounds.center),
-        row_with_bound((model.x.1, model.y.1, model.z.1, model.w.1), bounds.center),
-        row_with_bound((model.x.2, model.y.2, model.z.2, model.w.2), bounds.center),
-    );
-    let scale = greater(
-        greater(dot(model.x, model.x), dot(model.y, model.y)),
-        dot(model.z, model.z),
-    );
-    let radius = bounds.radius * sqrt(scale);
-    Sphere {
-        x,
-        y,
-        z,
-        reach: radius + radius * SPHERE_SLACK + ROUNDING * (size_x + size_y + size_z),
-    }
-}
-
-/// How far the eye `eye` sees past the meshlet's normal cone: positive when
-/// every triangle faces away by more than the margin, never positive for a
-/// mirrored or singular model (whose winding the rasterizer sees flipped)
-/// nor for a NaN.
-///
-/// The eye moves into object space through the inverse of the model's
-/// upper 3×3 — the cofactor rows over the determinant — where the cone is
-/// exact under any affine model.
-#[inline(always)]
-fn cone_margin(model: Model, bounds: Bounds, eye: (f32, f32, f32)) -> f32 {
-    let from = (eye.0 - model.w.0, eye.1 - model.w.1, eye.2 - model.w.2);
-    let (row_x, row_y, row_z) = (
-        cross(model.y, model.z),
-        cross(model.z, model.x),
-        cross(model.x, model.y),
-    );
-    let determinant = dot(model.x, row_x);
-    let upright = if determinant > 0.0 { 1.0 } else { 0.0 };
-    // A mirrored or singular model scales the eye to the origin: finite
-    // values, which the gate below then zeroes.
-    let scale = upright / greater(determinant, f32::MIN_POSITIVE);
-    let to_centre = (
-        bounds.center.0 - dot(row_x, from) * scale,
-        bounds.center.1 - dot(row_y, from) * scale,
-        bounds.center.2 - dot(row_z, from) * scale,
-    );
-    let distance = sqrt(dot(to_centre, to_centre));
-    let along = dot(to_centre, bounds.axis);
-    let needed = bounds.cutoff * distance + bounds.radius;
-    let margin = along - needed - CONE_SLACK * (distance + bounds.radius);
-    lesser(margin * upright, margin)
-}
-
-/// Whether the meshlet's world sphere ([`world_sphere`]) lies wholly
-/// beyond one of the six planes. Every plane is read unconditionally and
-/// the six distances fold into one minimum: no boolean crosses a branch.
-#[inline(always)]
-fn outside_frustum(params: &Uniform<MeshletParams, 0, 0>, model: Model, bounds: Bounds) -> bool {
-    let sphere = world_sphere(model, bounds);
-    let at = |distance: f32, offset: f32| distance + sphere.reach + ROUNDING * abs(offset);
-    let (x, y, z) = (sphere.x, sphere.y, sphere.z);
-    let p0 = at(
-        params.plane_distance::<0>(x, y, z),
-        params.vec4_lane::<0, 3>(),
-    );
-    let p1 = at(
-        params.plane_distance::<1>(x, y, z),
-        params.vec4_lane::<1, 3>(),
-    );
-    let p2 = at(
-        params.plane_distance::<2>(x, y, z),
-        params.vec4_lane::<2, 3>(),
-    );
-    let p3 = at(
-        params.plane_distance::<3>(x, y, z),
-        params.vec4_lane::<3, 3>(),
-    );
-    let p4 = at(
-        params.plane_distance::<4>(x, y, z),
-        params.vec4_lane::<4, 3>(),
-    );
-    let p5 = at(
-        params.plane_distance::<5>(x, y, z),
-        params.vec4_lane::<5, 3>(),
-    );
-    lesser(lesser(lesser(p0, p1), lesser(p2, p3)), lesser(p4, p5)) < 0.0
 }
 
 /// Write the index block of the meshlet whose record starts at word `meta`
