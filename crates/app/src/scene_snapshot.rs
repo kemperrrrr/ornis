@@ -158,6 +158,8 @@ impl ApiScene {
                 // The wire addresses entities by live id; scene-level links
                 // use the stable string form so the replica loader can match
                 // them after spawning (same convention for id and parent).
+                // Ids are unique within one snapshot; the generation is not
+                // encoded, so these strings are not stable across snapshots.
                 id: id.map(|id| format!("e{id}")),
                 parent: parent.map(|parent| format!("e{parent}")),
                 ..EntityDesc::default()

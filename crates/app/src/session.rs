@@ -297,6 +297,8 @@ struct PlaySnapshot {
     scene_name: String,
     /// Lights/camera/ambient at Play start.
     environment: SceneEnvironment,
+    /// Whether the environment lights were component-backed at Play start.
+    lights_from_components: bool,
     /// Stable scene ids at Play start; ids created during Play are dropped on Stop.
     scene_ids: HashMap<Entity, String>,
     /// Reverse id map at Play start.
@@ -329,6 +331,12 @@ pub struct EditorSession {
     /// flag of `scene_saved`: a legacy file is rewritten as format 1 by its
     /// first save, later saves report no migration.
     loaded_format: u32,
+    /// Path of that file (`None` for text loads without a path).
+    loaded_path: Option<PathBuf>,
+    /// Whether `env.lights` is owned by `Light` components. Once a light
+    /// component exists, component writes/despawns own the environment; a
+    /// legacy root-list world stays untouched until then.
+    lights_from_components: bool,
     /// Monotonic scene-mutation counter: bumped by every entity or scene
     /// mutation, never by frame execution alone. Serializes as the plain
     /// underlying number, so `/api/status` and `/api/scene` payloads keep
@@ -417,6 +425,8 @@ impl Default for EditorSession {
             scene_name: "scene".into(),
             // No file behind a fresh session: a save is not a migration.
             loaded_format: ornis_assets::SCENE_FORMAT_V1,
+            loaded_path: None,
+            lights_from_components: false,
             version: SceneVersion::ZERO,
             last_saved: None,
             scene_roots: SceneRoots::workspace_defaults(),
@@ -509,6 +519,7 @@ impl EditorSession {
                 alive: self.alive.clone(),
                 scene_name: self.scene_name.clone(),
                 environment: self.environment().cloned().unwrap_or_default(),
+                lights_from_components: self.lights_from_components,
                 scene_ids: self.scene_ids.clone(),
                 id_entities: self.id_entities.clone(),
                 time: resources.get::<Time>().copied().unwrap_or_default(),
@@ -903,33 +914,7 @@ impl EditorSession {
                 SceneLoadError::new(format!("resource '{}': {error}", resource.id))
             })?;
         }
-        scene
-            .validate_hierarchy()
-            .map_err(|error| SceneLoadError::new(error.to_string()))?;
-        let ids = scene
-            .resolved_ids()
-            .map_err(|error| SceneLoadError::new(error.to_string()))?;
-        let mut components = Vec::with_capacity(scene.entities.len());
-        for (desc, id) in scene.entities.iter().zip(&ids) {
-            let mut parsed = Vec::with_capacity(desc.components.len());
-            for (name, value) in &desc.components {
-                let Some(meta) = REGISTRY.by_name(name) else {
-                    return Err(SceneLoadError::new(format!(
-                        "entity '{id}': unknown component '{name}'"
-                    )));
-                };
-                if !REGISTRY.persists(meta.name()) {
-                    return Err(SceneLoadError::new(format!(
-                        "entity '{id}': component '{name}' is runtime-only and cannot be loaded from a scene"
-                    )));
-                }
-                let boxed = meta.parse_json(value).map_err(|error| {
-                    SceneLoadError::new(format!("entity '{id}' component '{name}': {error}"))
-                })?;
-                parsed.push((name.clone(), boxed));
-            }
-            components.push(parsed);
-        }
+        let (ids, components) = crate::components::prepare_scene_components(scene)?;
         Ok(PreparedScene { ids, components })
     }
 
@@ -989,6 +974,10 @@ impl EditorSession {
                 build_scene_body(store, *entity);
             }
         }
+        let lights_from_components = scene
+            .entities
+            .iter()
+            .any(|entity| entity.components.contains_key("Light"));
         if let Some(env) = fresh.environment_mut() {
             *env = SceneEnvironment {
                 lights: scene.lights,
@@ -997,6 +986,8 @@ impl EditorSession {
             };
         }
         fresh.loaded_format = scene.format;
+        fresh.loaded_path = None;
+        fresh.lights_from_components = lights_from_components;
         fresh.scene_name = scene.name;
         fresh.version = fresh.version.max(self.version.bumped());
         // The asset registry (load history, retained sources) lives on the
@@ -1065,6 +1056,7 @@ impl EditorSession {
     /// backend and `EditorSession::scene_path` resolve user input into it).
     pub fn save_scene_file(&mut self, path: &ScenePath) -> Result<(), SceneFileError> {
         let resolved = path.as_path();
+        let source = self.loaded_path.clone();
         let mut scene = match self.play_snapshot.as_ref() {
             Some(snapshot) if !self.mode().is_edit() => snapshot_to_scene(snapshot),
             _ => self.to_scene(),
@@ -1076,9 +1068,25 @@ impl EditorSession {
             .to_ron()
             .map_err(|e| SceneFileError::Serialize(e.to_string()))?;
         atomic_write(resolved, &ron)?;
-        self.loaded_format = ornis_assets::SCENE_FORMAT_V1;
+        // Rewriting the source (or the first save of a text-loaded scene)
+        // makes format 1 the new on-disk state. A "Save As" elsewhere leaves
+        // the still-legacy source flagged for its own next save.
+        if source.as_deref().is_none_or(|source| source == resolved) {
+            self.loaded_format = ornis_assets::SCENE_FORMAT_V1;
+            self.loaded_path = Some(resolved.to_path_buf());
+        }
         self.last_saved = Some(SavedFingerprint::capture(resolved));
         Ok(())
+    }
+
+    /// Whether saving to `path` would rewrite a legacy file as format 1
+    /// (same source file, or a text-loaded scene with no path).
+    pub fn would_migrate(&self, path: &Path) -> bool {
+        self.loaded_format == ornis_assets::SCENE_FORMAT_LEGACY
+            && self
+                .loaded_path
+                .as_deref()
+                .is_none_or(|source| source == path)
     }
 
     /// Read `path` and replace the world with its scene. `.ron` files go
@@ -1134,6 +1142,9 @@ impl EditorSession {
         let count = self
             .apply_scene(scene.clone(), prepared)
             .map_err(|e| SceneFileError::Parse(e.to_string()))?;
+        // The swap at the end of `apply_scene` is what keeps the old world
+        // intact on failure; this path only runs after it succeeded.
+        self.loaded_path = Some(resolved.to_path_buf());
         // Register only after the world accepted the scene: a failed apply
         // never leaves a stale asset-server entry behind.
         self.world.assets_mut().load_scene(scene, Some(ron));
@@ -1337,15 +1348,11 @@ fn ordered_scene_entities(world: &EditorSession) -> Vec<Entity> {
     ordered
 }
 
-/// One entity's parsed component payloads: registry name plus the
-/// type-erased value `ComponentMeta::parse_json` produced.
-type ParsedComponents = Vec<(String, Box<dyn std::any::Any>)>;
-
 /// A scene that passed every load check: resolved ids in file order and one
 /// parsed component list per entity.
 struct PreparedScene {
     ids: Vec<String>,
-    components: Vec<ParsedComponents>,
+    components: Vec<crate::components::ParsedComponents>,
 }
 
 /// Spawn one entity from a normalized scene description. Components are
@@ -1357,7 +1364,7 @@ fn spawn_scene_entity(
     session: &mut EditorSession,
     desc: &EntityDesc,
     id: &str,
-    components: ParsedComponents,
+    components: crate::components::ParsedComponents,
 ) -> Result<Entity, SceneLoadError> {
     let Some(store) = session.store() else {
         return Err(SceneLoadError::new("editor world has no component store"));
@@ -1390,23 +1397,7 @@ fn spawn_scene_entity(
     if let Some(images) = desc.material_images.clone() {
         store.insert(entity, images);
     }
-    for (name, boxed) in components {
-        // `prepare_scene` already rejected unknown names; the error keeps the
-        // invariant local instead of relying on call order.
-        let Some(meta) = REGISTRY.by_name(&name) else {
-            return Err(SceneLoadError::new(format!(
-                "entity '{id}': unknown component '{name}'"
-            )));
-        };
-        // Checked, not `debug_assert!`: the insert must happen in release
-        // builds too. `parse_json` produced exactly this type, so a mismatch
-        // means the registry changed under us.
-        if !meta.insert_any(store, entity, boxed) {
-            return Err(SceneLoadError::new(format!(
-                "entity '{id}': component '{name}' has an unexpected payload type"
-            )));
-        }
-    }
+    crate::components::insert_parsed_components(store, entity, components)?;
     session.version.bump();
     Ok(entity)
 }
@@ -1623,6 +1614,7 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     world.scene_name = snapshot.scene_name;
     world.scene_ids = snapshot.scene_ids;
     world.id_entities = snapshot.id_entities;
+    world.lights_from_components = snapshot.lights_from_components;
 }
 
 /// JSON snapshot for `GET /api/scene` (see the module docs for the contract).
@@ -2205,20 +2197,23 @@ fn after_component_write(world: &mut EditorSession, entity: Entity, type_name: &
 
 /// Re-derives the environment from `Light`/`Camera` components.
 ///
-/// Once such a component exists it is the editable source of truth; the
-/// root `lights`/`camera` lists are only a compatibility mirror. Called
-/// after a component write or a despawn. It only acts when the component
-/// lanes exist, so a legacy root-list world is untouched; an emptied light
-/// list clears the environment instead of resurrecting the old root list.
+/// Once a light component exists it is the editable source of truth; the
+/// root `lights` list is only a compatibility mirror. Called after a
+/// component write or a despawn.
+///
+/// A legacy root-list world stays untouched until then
+/// ([`EditorSession::lights_from_components`] is false and no component
+/// exists): adding a `Camera` or despawning an unrelated entity must not
+/// erase the root lights. After the first light component the components own
+/// the list, so deleting the last one clears the environment instead of
+/// resurrecting the old root list. The camera is only overwritten when a
+/// component supplies one.
 fn refresh_environment_from_components(world: &mut EditorSession) {
     let Some(store) = world.store() else {
         return;
     };
     let lights_lane = store.read_lane::<LightDesc>();
     let camera_lane = store.read_lane::<CameraDesc>();
-    if lights_lane.is_none() && camera_lane.is_none() {
-        return;
-    }
     let mut lights = Vec::new();
     let mut camera = None;
     for entity in &world.alive {
@@ -2234,8 +2229,12 @@ fn refresh_environment_from_components(world: &mut EditorSession) {
     }
     drop(lights_lane);
     drop(camera_lane);
+    let component_backed = world.lights_from_components || !lights.is_empty();
+    world.lights_from_components = component_backed;
     if let Some(env) = world.environment_mut() {
-        env.lights = lights;
+        if component_backed {
+            env.lights = lights;
+        }
         if let Some(camera) = camera {
             env.camera = camera;
         }
@@ -2337,7 +2336,8 @@ fn handle_custom(
             };
             // The first save of a legacy scene rewrites the whole file in
             // format 1; announce that instead of leaving it a silent diff.
-            let migrated = world.loaded_format == ornis_assets::SCENE_FORMAT_LEGACY;
+            // "Save As" to another path is not a migration of the source.
+            let migrated = world.would_migrate(path.as_path());
             match world.save_scene_file(&path) {
                 Ok(()) => {
                     emit(
@@ -4863,6 +4863,27 @@ mod tests {
     }
 
     #[test]
+    fn camera_write_keeps_legacy_root_lights() {
+        const CAMERA: &str = r#"{"position": [1.0, 2.0, 3.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0}"#;
+        let mut world = EditorSession::new();
+        let ron = fs::read_to_string(scene_file_path()).expect("editor/scene.ron readable");
+        world.load_scene_ron(&ron).expect("legacy scene loads");
+        let before = world.environment().expect("env").lights.clone();
+        assert!(!before.is_empty());
+        let entity = world.spawn(Some("Alt".into()));
+        let (ev_tx, _ev_rx) = unbounded();
+        world.handle_command(
+            &set_component(entity.id(), Some(entity.generation()), "Camera", CAMERA),
+            &ev_tx,
+        );
+        assert_eq!(
+            world.environment().expect("env").lights,
+            before,
+            "a Camera component must not erase the legacy root lights"
+        );
+    }
+
+    #[test]
     fn legacy_lights_survive_an_unrelated_despawn() {
         let mut world = EditorSession::new();
         let ron = fs::read_to_string(scene_file_path()).expect("editor/scene.ron readable");
@@ -5159,6 +5180,28 @@ mod tests {
             .despawn(parent.id(), parent.generation())
             .expect("parent alive");
         assert_eq!(world.entity_count(), 0, "despawn is recursive");
+        assert!(!world.scene_ids.contains_key(&child));
+        assert!(!world.id_entities.contains_key(&child_id));
+    }
+
+    #[test]
+    fn despawn_child_updates_parent_and_prunes_ids() {
+        let mut world = EditorSession::new();
+        let parent = world.spawn(Some("Parent".into()));
+        let child = world.spawn(Some("Child".into()));
+        ornis_core::set_parent(world.world_mut().store_mut().expect("store"), child, parent)
+            .expect("parent");
+        let child_id = world.scene_ids[&child].clone();
+        world
+            .despawn(child.id(), child.generation())
+            .expect("child alive");
+        let store = world.store().expect("store");
+        let children = store
+            .read_lane::<ornis_core::hierarchy::Children>()
+            .and_then(|lane| lane.get(parent).cloned())
+            .expect("parent cache");
+        assert!(children.0.is_empty(), "the parent cache drops the child");
+        assert!(store.is_alive(parent), "the parent survives");
         assert!(!world.scene_ids.contains_key(&child));
         assert!(!world.id_entities.contains_key(&child_id));
     }
