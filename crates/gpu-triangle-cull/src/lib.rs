@@ -81,29 +81,18 @@ impl GpuStruct for Camera {
 }
 
 /// One draw's dispatch record (`48` bytes, laid out like the host struct;
-/// the last three words pad it to a 16-byte multiple).
+/// the last two words pad it to a 16-byte multiple).
 pub struct CullParams;
 
 impl GpuStruct for CullParams {
     /// The per-draw uniform is struct 1.
     const ID: u32 = 1;
-    /// Twelve `u32`s.
-    const FIELD_TAGS: &'static [u8] = &[
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-        TYPE_TAG_U32,
-    ];
+    /// [`PARAMS_WORDS`] `u32`s.
+    const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; PARAMS_WORDS];
 }
 
+/// Words of one dispatch record: ten fields and two of padding.
+pub const PARAMS_WORDS: usize = 12;
 /// Field of the draw's first source index (in indices).
 pub const FIRST_INDEX_FIELD: usize = 0;
 /// Field of the draw's triangle count (the dispatch size).
@@ -220,37 +209,49 @@ fn lesser(a: f32, b: f32) -> f32 {
     if b < a { b } else { a }
 }
 
-/// Row `LANE` of the model matrix of the record at `record` applied to
-/// `(x, y, z, 1)` — the sums of the g-buffer vertex stage, in its order —
+/// `m · (x, y, z, 1)` summed left to right — the vertex stage's order —
 /// and the sum of its terms' magnitudes over `(|x|, |y|, |z|)` = `size`.
 #[inline(always)]
-fn world_lane<const LANE: u32>(
-    objects: &Storage<f32, 0, 1, ReadOnly>,
-    record: u32,
+fn dot_with_bound(
+    (m0, m1, m2, m3): (f32, f32, f32, f32),
     ((x, y, z), (sx, sy, sz)): ((f32, f32, f32), (f32, f32, f32)),
 ) -> (f32, f32) {
-    let m0 = objects.load(record + LANE);
-    let m1 = objects.load(record + COLUMN_WORDS + LANE);
-    let m2 = objects.load(record + THIRD_COLUMN_WORD + LANE);
-    let m3 = objects.load(record + TRANSLATION_WORD + LANE);
     let size = abs(m0) * sx + abs(m1) * sy + abs(m2) * sz + abs(m3);
     (m0 * x + m1 * y + m2 * z + m3, size)
 }
 
-/// Lane `LANE` of `view_proj · (x, y, z, 1)`, and the sum of the
-/// magnitudes of every term behind it, both stages: `|view_proj|` over the
-/// world lanes' magnitude sums `spread`.
+/// Row `LANE` of the model matrix of the record at `record` applied to
+/// `point` (see [`dot_with_bound`]).
+#[inline(always)]
+fn world_lane<const LANE: u32>(
+    objects: &Storage<f32, 0, 1, ReadOnly>,
+    record: u32,
+    point: ((f32, f32, f32), (f32, f32, f32)),
+) -> (f32, f32) {
+    let row = (
+        objects.load(record + LANE),
+        objects.load(record + COLUMN_WORDS + LANE),
+        objects.load(record + THIRD_COLUMN_WORD + LANE),
+        objects.load(record + TRANSLATION_WORD + LANE),
+    );
+    dot_with_bound(row, point)
+}
+
+/// Lane `LANE` of `view_proj` applied to the world `point` (see
+/// [`dot_with_bound`]; the size there is the world lanes' magnitude sums,
+/// so the bound covers every term behind the lane, both stages).
 #[inline(always)]
 fn clip_lane<const LANE: usize>(
     camera: &Uniform<Camera, 0, 0>,
-    ((x, y, z), (sx, sy, sz)): ((f32, f32, f32), (f32, f32, f32)),
+    point: ((f32, f32, f32), (f32, f32, f32)),
 ) -> (f32, f32) {
-    let m0 = camera.vec4_lane::<COLUMN_X, LANE>();
-    let m1 = camera.vec4_lane::<COLUMN_Y, LANE>();
-    let m2 = camera.vec4_lane::<COLUMN_Z, LANE>();
-    let m3 = camera.vec4_lane::<COLUMN_W, LANE>();
-    let spread = abs(m0) * sx + abs(m1) * sy + abs(m2) * sz + abs(m3);
-    (m0 * x + m1 * y + m2 * z + m3, spread)
+    let row = (
+        camera.vec4_lane::<COLUMN_X, LANE>(),
+        camera.vec4_lane::<COLUMN_Y, LANE>(),
+        camera.vec4_lane::<COLUMN_Z, LANE>(),
+        camera.vec4_lane::<COLUMN_W, LANE>(),
+    );
+    dot_with_bound(row, point)
 }
 
 /// Clip position of vertex `index + base_vertex` of the draw (rows of
@@ -359,11 +360,9 @@ fn slack_y(a: Pixel, b: Pixel, c: Pixel) -> f32 {
 #[inline(always)]
 fn facing_margin(a: Pixel, b: Pixel, c: Pixel) -> f32 {
     let (sx, sy) = (slack_x(a, b, c), slack_y(a, b, c));
-    let (ab_x, ab_y) = (b.x - a.x, b.y - a.y);
-    let (ac_x, ac_y) = (c.x - a.x, c.y - a.y);
-    let area = ab_x * ac_y - ab_y * ac_x;
+    let (ab_x, ab_y, ac_x, ac_y) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
     let first = 2.0 * sy * (abs(ab_x) + abs(ac_x)) + 2.0 * sx * (abs(ab_y) + abs(ac_y));
-    area + first + CROSS_SLACK * sx * sy
+    ab_x * ac_y - ab_y * ac_x + first + CROSS_SLACK * sx * sy
 }
 
 /// Whether the span `low..=high`, grown by `slack`, holds no pixel centre

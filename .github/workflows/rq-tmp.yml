@@ -1,5 +1,5 @@
 # Temporary (#235): list the rustqual findings in the files this branch
-# touches (rerun after the kernel trim). Delete after use.
+# touches (rerun after the cluster trim). Delete after use.
 name: rustqual probe (temporary)
 on:
   push:

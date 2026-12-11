@@ -35,6 +35,7 @@ const _: () = {
         "`Camera` is `view_proj`"
     );
     assert!(size_of::<CullParams>() == (kernel::BACKFACE_FIELD + 1 + PAD_WORDS) * WORD);
+    assert!(size_of::<CullParams>() == kernel::PARAMS_WORDS * WORD);
     assert!(
         size_of::<CullParams>().is_multiple_of(16),
         "a uniform record"
