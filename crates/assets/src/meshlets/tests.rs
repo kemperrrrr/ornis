@@ -55,8 +55,11 @@ fn level_triangles(set: &MeshletSet, level: usize) -> Vec<[u32; 3]> {
     triangles
 }
 
+/// The positions and indices of one mesh.
+type Soup = (Vec<[f32; 3]>, Vec<u32>);
+
 /// Two levels of a sphere, the second after the first's vertices.
-fn two_levels() -> (MeshletSet, [(Vec<[f32; 3]>, Vec<u32>); 2]) {
+fn two_levels() -> (MeshletSet, [Soup; 2]) {
     let levels = [sphere(32, 24), sphere(16, 12)];
     let mut set = MeshletSet::default();
     set.push_level(&levels[0].0, &levels[0].1, 0);
@@ -115,6 +118,34 @@ fn bounding_spheres_hold_every_corner() {
                 .sqrt();
             assert!(distance <= meshlet.radius * (1.0 + 1e-4), "{meshlet:?}");
         }
+    }
+}
+
+#[test]
+fn every_meshlet_is_one_connected_patch() {
+    let (set, _) = two_levels();
+    for meshlet in &set.meshlets {
+        // Flood the triangles over shared vertices from the first one.
+        let triangles: Vec<[u32; 3]> = set.corners(meshlet).collect();
+        let mut reached = vec![false; triangles.len()];
+        reached[0] = true;
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for index in 0..triangles.len() {
+                let touches = |other: usize| {
+                    reached[other]
+                        && triangles[other]
+                            .iter()
+                            .any(|v| triangles[index].contains(v))
+                };
+                if !reached[index] && (0..triangles.len()).any(touches) {
+                    reached[index] = true;
+                    grew = true;
+                }
+            }
+        }
+        assert!(reached.iter().all(|&reached| reached), "{meshlet:?}");
     }
 }
 

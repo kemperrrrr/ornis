@@ -140,8 +140,10 @@ const W_COLUMN: u32 = 3;
 /// Words of one meshlet's record at the front of the meshlet words.
 pub const META_WORDS: u32 = 4;
 /// Word of a meshlet record holding the first word of its vertex indices.
+// qual:api — layout the vertex stage of stage 2b reads; the host tests pin it.
 pub const VERTEX_WORD: u32 = 0;
 /// Word of a meshlet record holding its vertex count.
+// qual:api — layout the vertex stage of stage 2b reads; the host tests pin it.
 pub const VERTEX_COUNT_WORD: u32 = 1;
 /// Word of a meshlet record holding the first word of its triangles.
 pub const TRIANGLE_WORD: u32 = 2;
@@ -255,6 +257,7 @@ fn cross((ax, ay, az): (f32, f32, f32), (bx, by, bz): (f32, f32, f32)) -> (f32, 
 }
 
 /// The model matrix of the record at word `record`.
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/meshlet_cull_parity.rs` runs it"
 #[inline(always)]
 fn load_model(objects: &Storage<f32, 0, 1, ReadOnly>, record: u32) -> Model {
     let column = |index: u32| {
@@ -270,6 +273,7 @@ fn load_model(objects: &Storage<f32, 0, 1, ReadOnly>, record: u32) -> Model {
 }
 
 /// The bounds of the meshlet whose bounds start at word `base`.
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/meshlet_cull_parity.rs` runs it"
 #[inline(always)]
 fn load_bounds(bounds: &Storage<f32, 0, 5, ReadOnly>, base: u32) -> Bounds {
     let triple = |at: u32| (bounds.load(at), bounds.load(at + 1), bounds.load(at + 2));
@@ -331,8 +335,9 @@ fn cone_margin(model: Model, bounds: Bounds, eye: (f32, f32, f32)) -> f32 {
     );
     let determinant = dot(model.x, row_x);
     let upright = if determinant > 0.0 { 1.0 } else { 0.0 };
-    // A zero determinant divides into infinities; the gate zeroes them.
-    let scale = 1.0 / greater(determinant, f32::MIN_POSITIVE);
+    // A mirrored or singular model scales the eye to the origin: finite
+    // values, which the gate below then zeroes.
+    let scale = upright / greater(determinant, f32::MIN_POSITIVE);
     let to_centre = (
         bounds.center.0 - dot(row_x, from) * scale,
         bounds.center.1 - dot(row_y, from) * scale,
@@ -345,11 +350,12 @@ fn cone_margin(model: Model, bounds: Bounds, eye: (f32, f32, f32)) -> f32 {
     lesser(margin * upright, margin)
 }
 
-/// Whether `sphere` lies wholly beyond one of the six planes. Every plane
-/// is read unconditionally and the six distances fold into one minimum:
-/// no boolean crosses a branch.
+/// Whether the meshlet's world sphere ([`world_sphere`]) lies wholly
+/// beyond one of the six planes. Every plane is read unconditionally and
+/// the six distances fold into one minimum: no boolean crosses a branch.
 #[inline(always)]
-fn outside_frustum(params: &Uniform<MeshletParams, 0, 0>, sphere: Sphere) -> bool {
+fn outside_frustum(params: &Uniform<MeshletParams, 0, 0>, model: Model, bounds: Bounds) -> bool {
+    let sphere = world_sphere(model, bounds);
     let at = |distance: f32, offset: f32| distance + sphere.reach + ROUNDING * abs(offset);
     let (x, y, z) = (sphere.x, sphere.y, sphere.z);
     let p0 = at(
@@ -383,6 +389,7 @@ fn outside_frustum(params: &Uniform<MeshletParams, 0, 0>, sphere: Sphere) -> boo
 /// from output word `first_index`, numbering its vertices from
 /// `first_vertex`; triangles past the meshlet's count are degenerate on
 /// its first vertex.
+// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gate `tests/meshlet_cull_parity.rs` checks every block"
 #[inline(always)]
 fn write_block(
     meshlets: &Storage<u32, 0, 4, ReadOnly>,
@@ -458,7 +465,7 @@ pub fn cs_main(
     let meshlet = first_meshlet + local;
     let model = load_model(&objects, object * RECORD_WORDS);
     let shape = load_bounds(&bounds, meshlet * BOUNDS_WORDS);
-    if outside_frustum(&params, world_sphere(model, shape)) {
+    if outside_frustum(&params, model, shape) {
         return;
     }
     // The switch scales the margin: `0` (both faces drawn) never drops.

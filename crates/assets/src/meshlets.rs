@@ -1,12 +1,15 @@
 //! Meshlets of a triangle mesh (#235, stage 2): small clusters a renderer
 //! culls one by one instead of the whole mesh.
 //!
-//! [`MeshletSet::push_level`] splits one detail level into meshlets of at
-//! most [`MAX_MESHLET_VERTICES`] vertices and [`MAX_MESHLET_TRIANGLES`]
-//! triangles with the pure-Rust meshoptimizer port (`meshopt-rs`): the
-//! triangles are first sorted along a space-filling curve of their
-//! centroids, so each meshlet is a compact patch rather than a strip, then
-//! cut greedily in that order. Each meshlet keeps
+//! [`MeshletSet::push_level`](crate::meshlets::MeshletSet::push_level)
+//! splits one detail level into meshlets of at most
+//! [`MAX_MESHLET_VERTICES`](crate::meshlets::MAX_MESHLET_VERTICES) vertices
+//! and [`MAX_MESHLET_TRIANGLES`](crate::meshlets::MAX_MESHLET_TRIANGLES)
+//! triangles: the triangles are sorted along a space-filling curve of their
+//! centroids (the pure-Rust meshoptimizer port, `meshopt-rs`), and each
+//! meshlet grows from the first free triangle in that order over its
+//! neighbours (see `build.rs`), so it is one compact, connected patch. Each
+//! meshlet keeps
 //!
 //! * its vertices, as indices into the source vertex list (plus the level's
 //!   base vertex), and its triangles as triples of *local* indices into
@@ -21,17 +24,19 @@
 //!
 //! Degenerate triangles (two equal indices) are left out: they draw no
 //! fragment. The levels of one mesh go back to back
-//! ([`MeshletSet::levels`]), finest first, like the index ranges of a
-//! renderer's detail levels.
+//! ([`MeshletSet::levels`](crate::meshlets::MeshletSet::levels)), finest
+//! first, like the index ranges of a renderer's detail levels.
 
 use std::ops::Range;
 
-use meshopt_rs::cluster::{
-    Meshlet as RawMeshlet, build_meshlets, build_meshlets_bound, compute_meshlet_bounds,
-};
+use meshopt_rs::cluster::compute_cluster_bounds;
 use meshopt_rs::spatial_order::spatial_sort_triangles;
 
 use crate::mesh_lod::simplifier_input;
+
+mod build;
+
+use build::{Grown, grow_meshlets};
 
 /// Corners in one triangle.
 const TRIANGLE_CORNERS: usize = 3;
@@ -87,11 +92,13 @@ impl MeshletSet {
     /// not made of whole triangles, an index past `positions` or a
     /// non-finite position appends an empty level (a renderer draws such a
     /// mesh without meshlets).
+    // qual:api — the renderer's meshlet upload (#235 stage 2b) calls it; until
+    // then the meshlet parity gate (separate crate root) does.
     pub fn push_level(&mut self, positions: &[[f32; 3]], indices: &[u32], base_vertex: u32) {
         let first = self.meshlets.len() as u32;
-        for raw in split(positions, indices) {
-            self.push(&raw, positions, base_vertex);
-        }
+        split(positions, indices)
+            .iter()
+            .for_each(|grown| self.push(grown, positions, base_vertex));
         self.levels.push(first..self.meshlets.len() as u32);
     }
 
@@ -112,50 +119,41 @@ impl MeshletSet {
             .map(move |triangle| triangle.map(|local| vertices[usize::from(local)]))
     }
 
-    /// Appends one meshlet of meshoptimizer's split.
-    fn push(&mut self, raw: &RawMeshlet, positions: &[[f32; 3]], base_vertex: u32) {
-        let bounds = compute_meshlet_bounds(raw, positions);
-        let vertex_count = usize::from(raw.vertex_count);
-        let triangle_count = usize::from(raw.triangle_count);
+    /// Appends one grown meshlet with its bounds.
+    fn push(&mut self, grown: &Grown, positions: &[[f32; 3]], base_vertex: u32) {
+        let indices: Vec<u32> = grown
+            .triangles
+            .iter()
+            .flatten()
+            .map(|&local| grown.vertices[usize::from(local)])
+            .collect();
+        let bounds = compute_cluster_bounds(&indices, positions);
         self.meshlets.push(Meshlet {
             vertex_offset: self.vertices.len() as u32,
-            vertex_count: vertex_count as u32,
+            vertex_count: grown.vertices.len() as u32,
             triangle_offset: self.triangles.len() as u32,
-            triangle_count: triangle_count as u32,
+            triangle_count: grown.triangles.len() as u32,
             center: bounds.center,
             radius: bounds.radius,
             cone_axis: bounds.cone_axis,
             cone_cutoff: bounds.cone_cutoff,
         });
-        self.vertices.extend(
-            raw.vertices[..vertex_count]
-                .iter()
-                .map(|&vertex| vertex.unsigned_abs() + base_vertex),
-        );
-        self.triangles
-            .extend_from_slice(&raw.indices[..triangle_count]);
+        self.vertices
+            .extend(grown.vertices.iter().map(|&vertex| vertex + base_vertex));
+        self.triangles.extend_from_slice(&grown.triangles);
     }
 }
 
-/// meshoptimizer's meshlets of the non-degenerate triangles of `indices`,
-/// in space-filling-curve order; none for input it cannot split.
-fn split(positions: &[[f32; 3]], indices: &[u32]) -> Vec<RawMeshlet> {
-    let Some(input) = simplifier_input(positions, indices) else {
-        return Vec::new();
-    };
-    let mut sorted = vec![0; input.len()];
-    spatial_sort_triangles(&mut sorted, &input, positions);
-    let bound = build_meshlets_bound(sorted.len(), MAX_MESHLET_VERTICES, MAX_MESHLET_TRIANGLES);
-    let mut raw = vec![RawMeshlet::default(); bound];
-    let count = build_meshlets(
-        &mut raw,
-        &sorted,
-        positions.len(),
-        MAX_MESHLET_VERTICES,
-        MAX_MESHLET_TRIANGLES,
-    );
-    raw.truncate(count);
-    raw
+/// The meshlets of the non-degenerate triangles of `indices`, grown in
+/// space-filling-curve order; none for input that cannot be split.
+fn split(positions: &[[f32; 3]], indices: &[u32]) -> Vec<Grown> {
+    simplifier_input(positions, indices)
+        .map(|input| {
+            let mut sorted = vec![0; input.len()];
+            spatial_sort_triangles(&mut sorted, &input, positions);
+            grow_meshlets(positions, &sorted)
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

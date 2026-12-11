@@ -80,8 +80,9 @@ jobs:
           print("GONE", sum((b - h).values()))
           PY
           wc -l "$RUNNER_TEMP/out.txt"
-          head -c 34000 "$RUNNER_TEMP/out.txt" > "$RUNNER_TEMP/err.txt"
-          split -b 3400 "$RUNNER_TEMP/err.txt" "$RUNNER_TEMP/chunk_"
+          grep -v 'xtask/src/quality.rs\|^SUMMARY \(total\|integrations\|operations\|trivial\|iosp_score\|quality_score\)' "$RUNNER_TEMP/out.txt" \
+            | sed -e 's/"suggestion": "[^"]*"//' -e 's/"description": "[^"]*"//' | cut -c1-300 | head -c 30000 > "$RUNNER_TEMP/err.txt"
+          split -b 3300 "$RUNNER_TEMP/err.txt" "$RUNNER_TEMP/chunk_"
           for chunk in "$RUNNER_TEMP"/chunk_*; do
             body=$(cat "$chunk")
             body="${body//'%'/'%25'}"

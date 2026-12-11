@@ -1,7 +1,7 @@
 //! Meshlet culling of the shared mesh batch (#235, stage 2a).
 //!
 //! The instance culler ([`Culler`](crate::gpu_culling::Culler)) leaves each
-//! detail level a region of visible instance slots. [`MeshletCull`] then
+//! detail level a region of visible instance slots. [`MeshletCull`](crate::meshlet_cull::MeshletCull) then
 //! tests every pair of a listed instance and a meshlet of its level against
 //! the frustum and, where the colour pipelines cull back faces, against the
 //! meshlet's normal cone (the `ornis-gpu-meshlet-cull` kernel, see its
@@ -10,13 +10,13 @@
 //!
 //! * a slot record per kept pair — the instance's `PerObject` index and
 //!   the meshlet's index — which the vertex stage of stage 2b reads;
-//! * an index block per kept pair, [`MESHLET_BLOCK_INDICES`] indices
+//! * an index block per kept pair, [`MESHLET_BLOCK_INDICES`](crate::meshlet_cull::MESHLET_BLOCK_INDICES) indices
 //!   `slot · 64 + local` (short meshlets padded with degenerate triangles);
 //! * a `DrawIndexedIndirectArgs` whose index count covers the written
 //!   blocks.
 //!
-//! The meshlets come from [`MeshletSet`] (`ornis-assets`), uploaded once
-//! per mesh as a [`MeshletGeometry`]. [`meshlet_cull_reference`] is the CPU
+//! The meshlets come from [`MeshletSet`](ornis_assets::meshlets::MeshletSet) (`ornis-assets`), uploaded once
+//! per mesh as a [`MeshletGeometry`](crate::meshlet_cull::MeshletGeometry). `meshlet_cull_reference` is the CPU
 //! mirror the parity gate holds the kernel to. Nothing draws the output
 //! yet: stage 2b adds the vertex stage and the frame wiring.
 
@@ -241,12 +241,6 @@ impl MeshletGeometry {
             bounds: storage(device, "meshlet bounds", bytemuck::cast_slice(&bounds)),
             levels: set.levels.clone(),
         })
-    }
-
-    /// Meshlet range of each detail level.
-    #[must_use]
-    pub fn levels(&self) -> &[Range<u32>] {
-        &self.levels
     }
 }
 

@@ -89,11 +89,12 @@ fn view_towards(eye: Vec3, target: Vec3, backface: bool) -> MeshletView {
 /// A set of one level holding `meshlets` (no triangles).
 fn set_of(meshlets: Vec<Meshlet>) -> MeshletSet {
     let count = meshlets.len() as u32;
-    MeshletSet {
+    let mut set = MeshletSet {
         meshlets,
-        levels: vec![0..count],
         ..MeshletSet::default()
-    }
+    };
+    set.levels.push(0..count);
+    set
 }
 
 /// A meshlet of radius `0.5` at `center` facing `axis` within `cutoff`.

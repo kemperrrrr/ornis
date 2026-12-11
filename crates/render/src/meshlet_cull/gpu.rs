@@ -208,26 +208,6 @@ impl MeshletCull {
         }
     }
 
-    /// Output slots (the construction capacity after the binding limit).
-    #[must_use]
-    pub fn capacity(&self) -> u32 {
-        self.capacity
-    }
-
-    /// The draw record: a `DrawIndexedIndirectArgs` at offset `0` over
-    /// [`Self::output`]'s index blocks.
-    #[must_use]
-    pub fn draw_buffer(&self) -> &wgpu::Buffer {
-        &self.draw
-    }
-
-    /// The output: [`Self::capacity`] slot records, then as many index
-    /// blocks (the draw's index buffer from the first block's byte).
-    #[must_use]
-    pub fn output(&self) -> &wgpu::Buffer {
-        &self.output
-    }
-
     /// Records the culling of every level `culler` drew (its compaction
     /// already recorded into `encoder`) against `geometry`'s meshlets: the
     /// staging copies, then one dispatch per level with meshlets.
