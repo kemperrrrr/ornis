@@ -40,7 +40,7 @@ use super::PerObjectGpu;
 use crate::camera::Frustum;
 use crate::cull_bvh::{CullBvh, CullScratch, CullSyncStats, ScanParts, SphereLanes};
 use crate::detail_cull::{DetailCulling, DetailView};
-use crate::lod::{LodSelection, LodView, MAX_LOD_LEVELS};
+use crate::lod::{LodSelection, LodView, MAX_LOD_LEVELS, ShadowLod};
 
 pub(crate) use lists::ListedBatch;
 use shadow::{ShadowCull, ShadowVps, ordered_vps};
@@ -261,22 +261,32 @@ pub(crate) struct FrameCull {
     pub(crate) lod: LodState,
 }
 
-/// Mesh LOD of the camera list (#126): the selection, the level every
-/// slot drew with in its latest camera list (the hysteresis state), and
-/// the split of the camera list being listed.
+/// Mesh LOD of the listed views (#126, #373): the selection, the camera
+/// level every slot got when it was last listed (the hysteresis state),
+/// and the split of the list being listed.
 #[derive(Debug, Default)]
 pub(crate) struct LodState {
     /// Boundaries of the camera view; set through
     /// `Renderer3D::set_lod_selection`.
     pub(crate) selection: LodSelection,
-    /// Levels of the mesh the next camera list draws with (`0` or `1`:
-    /// nothing to split).
+    /// Shadow level of each camera level (#373); set through
+    /// `Renderer3D::set_shadow_lod`.
+    pub(crate) shadow: ShadowLod,
+    /// Camera view the caster lists of the current depth pre-pass select
+    /// levels in (`None`: they draw level 0); set per pre-pass.
+    pub(crate) shadow_view: Option<LodView>,
+    /// Levels of the mesh the next list draws with (`0` or `1`: nothing to
+    /// split).
     pub(crate) mesh_levels: usize,
-    /// Level of every slot in its latest camera list; `0` for slots never
-    /// listed. A reordered instance list keeps the old slots' levels for
-    /// a frame, which only shifts their hysteresis band.
+    /// Camera level of every slot when a camera or caster list last listed
+    /// it; `0` for slots never listed. A caster list stores the slot's
+    /// camera level, not its shadow level, so the camera and the shadow
+    /// views share one hysteresis state ([`LodView::level`] is a fixed
+    /// point of itself: listing a slot twice in a frame changes nothing).
+    /// A reordered instance list keeps the old slots' levels for a frame,
+    /// which only shifts their hysteresis band.
     levels: Vec<u8>,
-    /// Per-level slot counts of the latest split camera list.
+    /// Per-level slot counts of the latest split list.
     pub(crate) counts: Option<[u32; MAX_LOD_LEVELS]>,
     /// Level of each listed slot, then the reordered list (reused).
     picked: Vec<u8>,
@@ -291,18 +301,51 @@ impl LodState {
         self.counts = None;
     }
 
-    /// Orders the camera list `out` of the view `view_proj` by level
-    /// (ascending slots within a level), updates the levels of its slots
-    /// from their `spheres`, and keeps the per-level counts in
-    /// [`Self::counts`]. Leaves `out` and the counts alone when the
-    /// selection is off, the view has no eye, or the mesh has one level.
-    fn split(&mut self, view_proj: &Mat4, spheres: &[(Vec3, f32)], out: &mut Vec<u32>) {
+    /// Readies the caster lists of a depth pre-pass drawing a mesh of
+    /// `mesh_levels` levels (#373): they select levels in the camera view
+    /// `camera` (the uploaded camera matrix), none under
+    /// [`ShadowLod::Full`] or without a usable selection.
+    pub(crate) fn prepare_shadows(&mut self, camera: &Mat4, mesh_levels: usize) {
+        self.mesh_levels = mesh_levels;
+        self.shadow_view = (self.shadow != ShadowLod::Full)
+            .then(|| LodView::of(self.selection, camera))
+            .flatten();
+    }
+
+    /// The camera view the list of `view_proj` selects levels in and the
+    /// policy mapping a camera level to the drawn one: the camera list's
+    /// own view, a caster list the pre-pass's [`Self::shadow_view`].
+    fn view_of(&self, view_proj: &Mat4, camera: bool) -> Option<(LodView, ShadowLod)> {
+        let policy = if camera {
+            ShadowLod::Camera
+        } else {
+            self.shadow
+        };
+        let view = camera
+            .then(|| LodView::of(self.selection, view_proj))
+            .unwrap_or(self.shadow_view);
+        view.map(|view| (view, policy))
+    }
+
+    /// Orders the list `out` of the view `view_proj` (the `camera` view or
+    /// a shadow view) by drawn level (ascending slots within a level),
+    /// updates the camera levels of its slots from their `spheres`, and
+    /// keeps the per-level counts in [`Self::counts`]. A caster list draws
+    /// the [`ShadowLod::level`] of each camera level (#373). Leaves `out`
+    /// and the counts alone when the selection is off, the camera view has
+    /// no eye, or the mesh has one level.
+    fn split(
+        &mut self,
+        (view_proj, camera): (&Mat4, bool),
+        spheres: &[(Vec3, f32)],
+        out: &mut Vec<u32>,
+    ) {
         self.counts = None;
         let levels = self.mesh_levels.min(MAX_LOD_LEVELS);
         if levels < 2 {
             return;
         }
-        let Some(view) = LodView::of(self.selection, view_proj) else {
+        let Some((view, policy)) = self.view_of(view_proj, camera) else {
             return;
         };
         let top = (levels.min(view.levels()) - 1) as u8;
@@ -312,8 +355,8 @@ impl LodState {
         for &slot in out.iter() {
             let (center, radius) = spheres[slot as usize];
             let state = &mut self.levels[slot as usize];
-            let level = view.level(center, radius, *state).min(top);
-            *state = level;
+            *state = view.level(center, radius, *state).min(top);
+            let level = policy.level(*state, top);
             counts[usize::from(level)] += 1;
             self.picked.push(level);
         }
@@ -578,10 +621,12 @@ impl FrameCull {
         let detail = camera.then(|| DetailView::of(self.detail, view_proj));
         self.stats.detail_culled += drop_details(detail.flatten(), &self.spheres, out);
         self.stats.count_view(camera, out.len(), limit - out.len());
-        if camera {
-            self.lod.split(view_proj, &self.spheres, out);
-            count_levels(&mut self.stats.lod_listed, self.lod.counts);
-        }
+        self.lod.split((view_proj, camera), &self.spheres, out);
+        let tally = match camera {
+            true => &mut self.stats.lod_listed,
+            false => &mut self.stats.shadow_lod_listed,
+        };
+        count_levels(tally, self.lod.counts);
     }
 }
 

@@ -29,9 +29,10 @@ pub(crate) struct ListedBatch {
     pub(crate) first: u32,
     /// Listed slots.
     pub(crate) count: u32,
-    /// Slots per mesh level when the camera list is ordered by level
-    /// (#126): the first `levels[0]` slots draw level 0, the next
-    /// `levels[1]` level 1, and so on. `None` draws the full mesh.
+    /// Slots per mesh level when the list is ordered by level (the camera
+    /// list #126, a caster list #373): the first `levels[0]` slots draw
+    /// level 0, the next `levels[1]` level 1, and so on. `None` draws the
+    /// full mesh.
     pub(crate) levels: Option<[u32; MAX_LOD_LEVELS]>,
 }
 
@@ -203,22 +204,27 @@ impl ListBuffers {
 /// distance and screen-size test (#233).
 pub(super) type PackedViews<'a> = (&'a [Option<Mat4>], u32, bool);
 
+/// One view's span of the packed lists: its first word, its slot count,
+/// and its per-level split ([`ListedBatch::levels`]).
+type ViewSpan = (u32, u32, Option<[u32; MAX_LOD_LEVELS]>);
+
 /// Lists every view of `views` back to back into `packed`, returning each
-/// view's `(start, count)` span within it.
+/// view's [`ViewSpan`] within it.
 fn pack_views(
     cull: &mut FrameCull,
     packed: &mut Vec<u32>,
     (vps, limit, camera): PackedViews<'_>,
-) -> Vec<(u32, u32)> {
+) -> Vec<ViewSpan> {
     packed.clear();
     let mut list = Vec::new();
     vps.iter()
         .map(|view_proj| {
             list.clear();
+            cull.lod.counts = None;
             if let Some(view_proj) = view_proj {
                 cull.list_view((view_proj, camera), limit, &mut list);
             }
-            let span = (packed.len() as u32, list.len() as u32);
+            let span = (packed.len() as u32, list.len() as u32, cull.lod.counts);
             packed.extend_from_slice(&list);
             span
         })
@@ -241,14 +247,14 @@ pub(super) fn pack_lists(
     let base = bound.as_ref().map_or(0, |&(_, first)| first);
     let lists = spans
         .into_iter()
-        .map(|(start, count)| ListedBatch {
+        .map(|(start, count, levels)| ListedBatch {
             indices: bound
                 .as_ref()
                 .filter(|_| count > 0)
                 .map(|(group, _)| group.clone()),
             first: base + start,
             count,
-            levels: None,
+            levels,
         })
         .collect();
     Some(lists)

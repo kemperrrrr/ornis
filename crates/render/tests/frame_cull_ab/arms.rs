@@ -1,13 +1,14 @@
 //! The interleaved arms of the frame A/B and their block order.
 
-use ornis_render::{FrameCulling, LodSelection};
+use ornis_render::{FrameCulling, LodSelection, ShadowLod};
 
 /// One interleaved block kind: a culling mode, whether the instance
 /// upload writes the whole frame as before the dirty runs (`off_full`,
 /// the in-run reference of the upload), and whether the camera draw goes
 /// through the GPU compaction and `draw_indexed_indirect` (`indirect`),
 /// there split by the two-phase Hi-Z test (`occlusion`), and whether the
-/// camera list is split by mesh level (`lod`, [`BENCH_LOD`]).
+/// camera list is split by mesh level (`lod`, [`BENCH_LOD`]) and which
+/// level the caster lists draw (`shadow_lod`, #373).
 #[derive(Clone, Copy)]
 pub(super) struct Arm {
     pub(super) name: &'static str,
@@ -16,6 +17,7 @@ pub(super) struct Arm {
     pub(super) indirect: bool,
     pub(super) occlusion: bool,
     pub(super) lod: bool,
+    pub(super) shadow_lod: ShadowLod,
 }
 
 /// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
@@ -34,6 +36,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         indirect: false,
         occlusion: false,
         lod: false,
+        shadow_lod: ShadowLod::Camera,
     }
 }
 
@@ -51,6 +54,7 @@ const INDIRECT: Arm = Arm {
     indirect: true,
     occlusion: false,
     lod: false,
+    shadow_lod: ShadowLod::Camera,
 };
 
 /// [`INDIRECT`] plus the two-phase Hi-Z occlusion test (#233 M1): the
@@ -63,21 +67,32 @@ const OCCLUSION: Arm = Arm {
 };
 
 /// `linear` with the camera list split by mesh level (#126, [`BENCH_LOD`]):
-/// the g-buffer draws each level's index range. Reported next to
-/// `linear` with the camera triangles of both, not gated.
+/// the g-buffer draws each level's index range, and the caster lists draw
+/// each caster's camera level ([`ShadowLod::Camera`], #373). Reported
+/// next to `lod_full` and `linear` with the camera and shadow triangles of
+/// all three, not gated.
 const LOD: Arm = Arm {
     name: "lod",
     lod: true,
     ..arm("linear", FrameCulling::Linear, false)
 };
 
+/// [`LOD`] with the shadow views at level 0 ([`ShadowLod::Full`]): the
+/// frame before #373, the in-run reference of the shadow levels.
+const LOD_FULL: Arm = Arm {
+    name: "lod_full",
+    shadow_lod: ShadowLod::Full,
+    ..LOD
+};
+
 /// The interleaved arms, in report order. Each compared pair (`off` /
-/// `off_full`, `lod` / `linear`, `linear` / `auto`, `auto` / `indirect`,
-/// `indirect` / `occlusion`) sits side by side, so it runs back to back
-/// in every round ([`round_order`]).
-pub(super) const ARMS: [Arm; 8] = [
+/// `off_full`, `lod_full` / `lod`, `lod` / `linear`, `linear` / `auto`,
+/// `auto` / `indirect`, `indirect` / `occlusion`) sits side by side, so it
+/// runs back to back in every round ([`round_order`]).
+pub(super) const ARMS: [Arm; 9] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
+    LOD_FULL,
     LOD,
     arm("linear", FrameCulling::Linear, false),
     arm("auto", FrameCulling::Auto, false),

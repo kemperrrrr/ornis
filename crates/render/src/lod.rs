@@ -6,8 +6,11 @@
 //! holds the projected sizes at which an instance moves to the next coarser
 //! level, and [`LodView::of`] resolves them against the view-projection the
 //! camera pass rasterizes with. The CPU frame culler orders the camera list
-//! by level and the g-buffer and forward passes draw one range per level;
-//! the shadow views keep level 0 (#373).
+//! by level and the g-buffer and forward passes draw one range per level.
+//! The shadow views draw each caster with the level [`ShadowLod`] derives
+//! from the camera's (#373): by default the camera's own, so a surface the
+//! camera sees and the depth it is shadow-tested against come from the
+//! same triangles.
 //!
 //! The projected size is the one of the screen-size test of
 //! [`DetailCulling`](crate::DetailCulling): a sphere of radius `r` at eye
@@ -133,6 +136,49 @@ impl LodSelection {
             screen_sizes,
             hysteresis: DEFAULT_LOD_HYSTERESIS,
         })
+    }
+}
+
+/// Level the shadow views draw each caster with (#373), given the level the
+/// camera selection gives it ([`Renderer3D::set_shadow_lod`]).
+///
+/// The camera level is the one of [`LodView::level`] in the camera view —
+/// a function of the camera eye distance, not of the frustum — so a caster
+/// outside the camera frustum has one too: the projected size of its
+/// shadow on screen follows the distance of the caster from the eye about
+/// as its own size does. A projected size in each light view (texel
+/// density of a cascade, `k · r / d` of a spot or cube face) would let the
+/// shadow map hold other triangles than the surface the camera shades, and
+/// that surface would then shadow itself where the two disagree (acne on
+/// the lit side, light leaking at the silhouette).
+///
+/// [`Renderer3D::set_shadow_lod`]: crate::Renderer3D::set_shadow_lod
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShadowLod {
+    /// Level 0 in every shadow view: the frame before #373. The surface of
+    /// a coarse camera level lies inside its full-detail caster, so it can
+    /// fall into its own shadow.
+    Full,
+    /// The camera level: casters the camera sees draw the triangles it
+    /// shades (the default).
+    #[default]
+    Camera,
+    /// One level coarser than the camera level (at most the coarsest): the
+    /// fewest shadow triangles, with the self-shadowing mismatch of
+    /// [`Self::Full`] in the other direction.
+    Coarser,
+}
+
+impl ShadowLod {
+    /// The shadow level of a caster whose camera level is `camera`, at most
+    /// `top`.
+    #[must_use]
+    pub fn level(self, camera: u8, top: u8) -> u8 {
+        match self {
+            Self::Full => 0,
+            Self::Camera => camera.min(top),
+            Self::Coarser => camera.saturating_add(1).min(top),
+        }
     }
 }
 

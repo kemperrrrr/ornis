@@ -66,6 +66,11 @@ pub struct FrameCullStats {
     /// while the camera list is not split
     /// ([`Renderer3D::set_lod_selection`](crate::Renderer3D::set_lod_selection)).
     pub lod_listed: [usize; MAX_LOD_LEVELS],
+    /// Caster-listed slots per mesh level across the shadow views (#373),
+    /// finest first: the [`ShadowLod`](crate::ShadowLod) level of each
+    /// caster's camera level; all zero while the caster lists draw level
+    /// 0 ([`Renderer3D::set_shadow_lod`](crate::Renderer3D::set_shadow_lod)).
+    pub shadow_lod_listed: [usize; MAX_LOD_LEVELS],
     /// BVH sync of the upload; `None` while the BVH sits idle.
     pub sync: Option<CullSyncStats>,
     /// Query volumes the upload's step of the periodic audit compared
@@ -120,8 +125,9 @@ impl FrameCullStats {
     }
 }
 
-/// Adds the per-level `counts` of a split camera list (#126) to the
-/// [`FrameCullStats::lod_listed`] tally `listed`.
+/// Adds the per-level `counts` of a split list (#126, #373) to the
+/// [`FrameCullStats::lod_listed`] or [`FrameCullStats::shadow_lod_listed`]
+/// tally `listed`.
 pub(crate) fn count_levels(
     listed: &mut [usize; MAX_LOD_LEVELS],
     counts: Option<[u32; MAX_LOD_LEVELS]>,

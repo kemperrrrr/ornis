@@ -197,8 +197,9 @@ pub struct StagedCustomMesh {
     /// Depth-pre-pass decision (same rule, shadow failure variant).
     pub shadow: SkinnedDraw,
     /// Detail level the color passes draw (#126): `0` when staged, set by
-    /// [`Renderer3D::select_custom_lods`]. The shadow views draw level 0
-    /// (#373).
+    /// [`Renderer3D::select_custom_lods`]. The shadow views draw the
+    /// [`ShadowLod`](crate::ShadowLod) level of it (#373,
+    /// [`CustomGbufferDraw::shadow_level`]).
     pub lod: u8,
 }
 
@@ -237,7 +238,8 @@ pub struct CustomGbufferDraw<'a> {
     /// shadow, g-buffer, forward — reads the same morphed rows.
     pub morph: Option<&'a crate::morph::MorphDraw>,
     /// Detail level the g-buffer and forward passes draw (see
-    /// [`StagedCustomMesh::lod`]); the shadow views draw level 0.
+    /// [`StagedCustomMesh::lod`]); the shadow views draw
+    /// [`Self::shadow_level`].
     pub lod: u8,
 }
 
@@ -246,6 +248,16 @@ impl CustomGbufferDraw<'_> {
     #[must_use]
     pub fn color_level(&self) -> crate::mesh::LodLevel {
         self.mesh.lod(usize::from(self.lod))
+    }
+
+    /// Index range of the shadow draws under `shadow` (#373): the
+    /// [`ShadowLod::level`](crate::ShadowLod::level) of [`Self::lod`],
+    /// at most the mesh's coarsest level.
+    #[must_use]
+    pub fn shadow_level(&self, shadow: crate::ShadowLod) -> crate::mesh::LodLevel {
+        let top = self.mesh.lods.len().saturating_sub(1);
+        let top = u8::try_from(top).unwrap_or(u8::MAX);
+        self.mesh.lod(usize::from(shadow.level(self.lod, top)))
     }
 }
 
