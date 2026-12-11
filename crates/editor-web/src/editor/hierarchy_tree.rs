@@ -31,6 +31,9 @@ pub(super) fn tree_rows(
     collapsed: &[String],
 ) -> Vec<TreeRowData> {
     let filter = filter.trim().to_lowercase();
+    // A search must find matches inside collapsed branches: collapsing only
+    // applies while no filter is active.
+    let expand_all = !filter.is_empty();
     let visible: Vec<&EntitySnapshot> = entities
         .iter()
         .filter(|entity| !entity.editor.is_some_and(|marks| marks.editor_only))
@@ -66,7 +69,7 @@ pub(super) fn tree_rows(
             entity: entity.clone(),
             depth,
         });
-        if collapsed.iter().any(|key| key == &entity.key()) {
+        if !expand_all && collapsed.iter().any(|key| key == &entity.key()) {
             hidden.extend(descendants_of(&children, id));
             continue;
         }
@@ -192,6 +195,21 @@ mod tests {
             .map(|row| row.entity.id)
             .collect();
         assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn filter_expands_collapsed_branches() {
+        let entities = vec![
+            entity(1, "root", None),
+            entity(2, "child", Some(1)),
+            entity(3, "grand", Some(2)),
+        ];
+        // Collapsed would hide 2 and 3, but a search must reach the match.
+        let ids: Vec<u32> = tree_rows(&entities, "grand", &["1:0".to_owned()])
+            .iter()
+            .map(|row| row.entity.id)
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3]);
     }
 
     #[test]

@@ -727,26 +727,23 @@ fn local_body_poses(
     globals: &[(Entity, GlobalTransform)],
     locals: &[(Entity, Transform)],
 ) -> Vec<(Entity, Transform)> {
+    // One map per list: the per-body lookups must not rescan them.
+    let locals: std::collections::HashMap<Entity, Transform> = locals.iter().copied().collect();
+    let parents: std::collections::HashMap<Entity, Entity> = parents.iter().copied().collect();
+    let globals: std::collections::HashMap<Entity, GlobalTransform> =
+        globals.iter().copied().collect();
     poses
         .iter()
         .map(|(entity, body)| {
-            let previous = locals
-                .iter()
-                .find_map(|(candidate, pose)| (*candidate == *entity).then_some(*pose))
-                .unwrap_or(Transform {
-                    translation: body.position,
-                    rotation: UnitQuat::IDENTITY,
-                    scale: Vec3::ONE,
-                });
+            let previous = locals.get(entity).copied().unwrap_or(Transform {
+                translation: body.position,
+                rotation: UnitQuat::IDENTITY,
+                scale: Vec3::ONE,
+            });
             let world_rotation = UnitQuat::normalize(body.orientation).unwrap_or(previous.rotation);
             let parent_global = parents
-                .iter()
-                .find_map(|(child, parent)| (*child == *entity).then_some(*parent))
-                .and_then(|parent| {
-                    globals
-                        .iter()
-                        .find_map(|(candidate, pose)| (*candidate == parent).then_some(*pose))
-                });
+                .get(entity)
+                .and_then(|parent| globals.get(parent).copied());
             let local = match parent_global {
                 Some(parent) => parent.to_local(body.position, world_rotation, previous),
                 None => Transform {

@@ -347,6 +347,9 @@ pub struct EditorSession {
     scene_ids: HashMap<Entity, String>,
     /// Reverse of [`Self::scene_ids`], used for parent links and overrides.
     id_entities: HashMap<String, Entity>,
+    /// Errors raised inside a frame (asset reloads): the host loop drains
+    /// them after the tick and forwards them to the editor as events.
+    pending_errors: Vec<String>,
     /// Authoritative world state captured when Play starts (PLAN §i, E4).
     /// Stop restores it in place so simulation mutations never leak back
     /// into Edit. `None` while in Edit; never written to disk.
@@ -419,6 +422,7 @@ impl Default for EditorSession {
             scene_roots: SceneRoots::workspace_defaults(),
             scene_ids: HashMap::new(),
             id_entities: HashMap::new(),
+            pending_errors: Vec::new(),
             play_snapshot: None,
         }
     }
@@ -429,6 +433,12 @@ impl EditorSession {
     /// no lights).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Takes the errors raised inside the last tick (asset reloads) so the
+    /// host can publish them as editor events.
+    pub fn take_pending_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_errors)
     }
 
     /// Test seam: a session resolving scene paths against `roots` instead
@@ -602,7 +612,12 @@ impl EditorSession {
             if let Some(scene) = scene {
                 match self.load_scene_checked(scene) {
                     Ok(_) => changed = true,
-                    Err(error) => eprintln!("asset reload: {error}"),
+                    Err(error) => {
+                        // No event channel on the tick path: queue the cause
+                        // for the host loop to publish.
+                        eprintln!("asset reload: {error}");
+                        self.pending_errors.push(format!("asset reload: {error}"));
+                    }
                 }
             }
         }
@@ -1376,15 +1391,20 @@ fn spawn_scene_entity(
         store.insert(entity, images);
     }
     for (name, boxed) in components {
-        if let Some(meta) = REGISTRY.by_name(&name) {
-            // Checked, not `debug_assert!`: the insert must happen in release
-            // builds too. `parse_json` produced exactly this type, so a
-            // mismatch means the registry changed under us.
-            if !meta.insert_any(store, entity, boxed) {
-                return Err(SceneLoadError::new(format!(
-                    "entity '{id}': component '{name}' has an unexpected payload type"
-                )));
-            }
+        // `prepare_scene` already rejected unknown names; the error keeps the
+        // invariant local instead of relying on call order.
+        let Some(meta) = REGISTRY.by_name(&name) else {
+            return Err(SceneLoadError::new(format!(
+                "entity '{id}': unknown component '{name}'"
+            )));
+        };
+        // Checked, not `debug_assert!`: the insert must happen in release
+        // builds too. `parse_json` produced exactly this type, so a mismatch
+        // means the registry changed under us.
+        if !meta.insert_any(store, entity, boxed) {
+            return Err(SceneLoadError::new(format!(
+                "entity '{id}': component '{name}' has an unexpected payload type"
+            )));
         }
     }
     session.version.bump();
@@ -2041,6 +2061,9 @@ fn set_component(
 ) -> Result<Value, String> {
     let entity = resolve_alive(&world.alive, entity_id, generation)?;
     known_component(type_name)?;
+    if type_name == "Camera" {
+        reject_extra_camera(world, entity)?;
+    }
     let value: Value = serde_json::from_str(json_data).map_err(|e| format!("invalid JSON: {e}"))?;
     let Some(store) = world.store_mut() else {
         return Err("SmartStore not registered".into());
@@ -2128,6 +2151,30 @@ fn field_write_verdict(entry: &AppliedMutation, component: &str, path: &str) -> 
         ));
     }
     Ok(())
+}
+
+/// Whether any entity already carries a `Camera` component.
+fn has_camera(world: &EditorSession) -> bool {
+    world.store().is_some_and(|store| {
+        store
+            .read_lane::<CameraDesc>()
+            .is_some_and(|lane| !lane.entities.is_empty())
+    })
+}
+
+/// A scene has one active camera: a second `Camera` write is rejected with
+/// a clear error instead of producing a file the loader rejects.
+fn reject_extra_camera(world: &EditorSession, entity: Entity) -> Result<(), String> {
+    let taken = world.store().is_some_and(|store| {
+        store
+            .read_lane::<CameraDesc>()
+            .is_some_and(|lane| lane.entities.iter().any(|other| *other != entity))
+    });
+    if taken {
+        Err("only one Camera component is supported".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Registry guard shared by the component writes: an unknown component
@@ -2381,6 +2428,11 @@ fn cmd_create_entity(world: &mut EditorSession, data: &Value) -> Result<String, 
         Some(Value::Object(map)) => parse_overrides(map)?,
         Some(_) => return Err("'components': expected an object".into()),
     };
+    // Same single-camera invariant as `set_component`: reject before the
+    // spawn so the world stays untouched.
+    if overrides.iter().any(|(meta, _)| meta.name() == "Camera") && has_camera(world) {
+        return Err("only one Camera component is supported".into());
+    }
     let entity = world.spawn(name);
     {
         let Some(store) = world.store_mut() else {
@@ -2937,6 +2989,11 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
             .changed()
         {
             publish_after_tick(&world, mode_before, &ev_tx);
+        }
+        // Reload errors happen inside the tick (no event channel there):
+        // forward them to the editor after it.
+        for error in world.take_pending_errors() {
+            emit_error(&ev_tx, "asset_reload", &error);
         }
         last_tick = Instant::now();
         if disconnected {
@@ -4754,6 +4811,73 @@ mod tests {
             .expect("valid RON");
         assert_eq!(on_disk.lights.len(), 1);
         let _ = fs::remove_dir_all(&sandbox.dir);
+    }
+
+    #[test]
+    fn second_camera_write_is_rejected() {
+        const CAMERA: &str = r#"{"position": [1.0, 2.0, 3.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0}"#;
+        let mut world = EditorSession::new();
+        let first = world.spawn(Some("Main".into()));
+        let second = world.spawn(Some("Alt".into()));
+        let (ev_tx, ev_rx) = unbounded();
+        world.handle_command(
+            &set_component(first.id(), Some(first.generation()), "Camera", CAMERA),
+            &ev_tx,
+        );
+        world.handle_command(
+            &set_component(second.id(), Some(second.generation()), "Camera", CAMERA),
+            &ev_tx,
+        );
+        let errors: Vec<String> = ev_rx
+            .try_iter()
+            .filter_map(|event| match event {
+                GameEvent::CustomEvent {
+                    cmd_type,
+                    json_data,
+                } if cmd_type.as_str() == "error" => Some(json_data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors.len(),
+            1,
+            "only the second camera is rejected: {errors:?}"
+        );
+        assert!(errors[0].contains("Camera"), "{errors:?}");
+        let store = world.store().expect("store");
+        assert!(
+            store
+                .read_lane::<CameraDesc>()
+                .is_some_and(|lane| lane.contains(first) && !lane.contains(second)),
+            "the second entity never got a camera"
+        );
+        // Updating the existing camera stays allowed.
+        world.handle_command(
+            &set_component(first.id(), Some(first.generation()), "Camera", CAMERA),
+            &ev_tx,
+        );
+        assert!(ev_rx.try_iter().all(|event| !matches!(
+            event,
+            GameEvent::CustomEvent { ref cmd_type, .. } if cmd_type.as_str() == "error"
+        )));
+    }
+
+    #[test]
+    fn legacy_lights_survive_an_unrelated_despawn() {
+        let mut world = EditorSession::new();
+        let ron = fs::read_to_string(scene_file_path()).expect("editor/scene.ron readable");
+        world.load_scene_ron(&ron).expect("legacy scene loads");
+        let before = world.environment().expect("env").lights.clone();
+        assert!(!before.is_empty());
+        let victim = world.alive[0];
+        world
+            .despawn(victim.id(), victim.generation())
+            .expect("victim alive");
+        assert_eq!(
+            world.environment().expect("env").lights,
+            before,
+            "an entity without Light must not clear the legacy root lights"
+        );
     }
 
     #[test]

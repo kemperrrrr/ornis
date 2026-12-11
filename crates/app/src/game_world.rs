@@ -116,8 +116,12 @@ impl GameWorld {
         store.register::<ornis_assets::scene::MaterialDesc>();
         let root = store.create_entity();
         let entities = insert_scene_entities_in(store, &scene.entities);
-        for entity in entities {
-            if let Err(error) = ornis_core::set_parent(store, entity, root) {
+        // Only the scene roots hang under the synthetic root: children keep
+        // the parent links the file declared (their transforms are local).
+        for (desc, entity) in scene.entities.iter().zip(&entities) {
+            if desc.parent.is_none()
+                && let Err(error) = ornis_core::set_parent(store, *entity, root)
+            {
                 eprintln!("spawn_scene: {error}");
             }
         }
@@ -1906,6 +1910,76 @@ mod tests {
             .expect("starter spawns");
         assert_ne!(again, hero);
         assert_eq!(mesh_entities(&world).len(), meshes.len() * 2);
+    }
+
+    #[test]
+    fn spawn_scene_keeps_the_file_hierarchy_under_root() {
+        let dir = std::env::temp_dir().join(format!("ornis-spawn-scene-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("hierarchy.ron");
+        std::fs::write(
+            &path,
+            r#"
+            Scene(
+                format: 1,
+                name: "hierarchy",
+                entities: [
+                    (id: "parent", components: {
+                        "Name": "Parent",
+                        "Transform": (translation: (5.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+                        "Mesh": {"Sphere": (radius: 1.0, segments: 8, rings: 4)},
+                        "Material": {"Dielectric": (base_color: (1.0, 1.0, 1.0), roughness: 0.5)},
+                    }),
+                    (id: "child", parent: "parent", components: {
+                        "Name": "Child",
+                        "Transform": (translation: (1.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+                        "Mesh": {"Sphere": (radius: 1.0, segments: 8, rings: 4)},
+                        "Material": {"Dielectric": (base_color: (1.0, 1.0, 1.0), roughness: 0.5)},
+                    }),
+                ],
+                lights: [],
+                ambient: (0.1, 0.1, 0.1),
+            )
+            "#,
+        )
+        .expect("write scene");
+        let mut world = GameWorld::new();
+        let handle: ornis_assets::Handle<Scene> =
+            world.assets_mut().load(&path).expect("scene loads");
+        let root = world.spawn_scene(&handle).expect("spawn");
+        let store = world.engine().world().store().expect("store");
+        let pairs: Vec<(Entity, Entity)> = {
+            let links = store.read_lane::<ornis_core::ChildOf>().expect("links");
+            links
+                .entities
+                .iter()
+                .zip(links.data.iter())
+                .map(|(entity, link)| (*entity, link.parent()))
+                .collect()
+        };
+        let scene_parent = pairs
+            .iter()
+            .find_map(|(entity, parent)| (*parent == root).then_some(*entity))
+            .expect("scene root under the synthetic root");
+        assert_eq!(
+            pairs.iter().filter(|(_, parent)| *parent == root).count(),
+            1,
+            "only the scene root is attached to the synthetic root"
+        );
+        let child = pairs
+            .iter()
+            .find_map(|(entity, parent)| (*parent == scene_parent).then_some(*entity))
+            .expect("child under its scene parent");
+        let global = store
+            .read_lane::<ornis_core::GlobalTransform>()
+            .and_then(|lane| lane.get(child).copied())
+            .expect("child global pose");
+        assert_eq!(
+            global.translation,
+            Vec3::new(6.0, 0.0, 0.0),
+            "the child keeps its parent's pose, not the root's"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// RON scenes return one empty root plus their mesh entities and no
