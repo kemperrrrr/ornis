@@ -45,33 +45,46 @@ const PARAMS_USAGE: wgpu::BufferUsages =
 
 /// A grow-only buffer and its capacity in bytes.
 struct Grown {
+    /// The buffer.
     buffer: wgpu::Buffer,
+    /// Its size in bytes.
     bytes: u64,
 }
 
 /// One mesh's group 1, with whether a draw of this frame used it.
 struct MeshGroup {
+    /// The group.
     group: wgpu::BindGroup,
+    /// Whether a draw of this frame bound it.
     used: bool,
 }
 
 /// The cached group 0 and the buffers it binds.
 struct FrameGroup {
+    /// The bound buffers, in binding order.
     buffers: [wgpu::Buffer; FRAME_BINDINGS],
+    /// The group.
     group: wgpu::BindGroup,
 }
 
 /// Pipeline, buffers and bind groups of the kernel, built on first use.
 pub(crate) struct TriangleCullGpu {
+    /// The kernel's pipeline.
     pipeline: wgpu::ComputePipeline,
+    /// Layout of group 0.
     frame_layout: wgpu::BindGroupLayout,
+    /// Layout of group 1.
     mesh_layout: wgpu::BindGroupLayout,
     /// Bytes between two dispatch records: [`PARAMS_BYTES`] rounded up to
     /// the uniform offset alignment.
     stride: u64,
+    /// The copies of every culled draw, back to back.
     output: Option<Grown>,
+    /// The dispatch records, one every [`Self::stride`] bytes.
     params: Option<Grown>,
+    /// The cached group 0.
     frame_group: Option<FrameGroup>,
+    /// Group 1 per mesh, keyed by its vertex and index buffers.
     mesh_groups: HashMap<(wgpu::Buffer, wgpu::Buffer), MeshGroup>,
 }
 

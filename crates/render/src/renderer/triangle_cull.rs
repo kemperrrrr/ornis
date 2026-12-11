@@ -161,9 +161,14 @@ pub(crate) struct CulledFrame {
 /// current frame's copies.
 #[derive(Default)]
 pub(crate) struct TriangleCull {
+    /// The switch.
     mode: TriangleCulling,
+    /// The queue of the latest instance upload (writes the dispatch
+    /// records).
     queue: Option<wgpu::Queue>,
+    /// Pipeline, buffers and bind groups, built on first use.
     gpu: Option<gpu::TriangleCullGpu>,
+    /// The current frame's copies.
     frame: Option<Arc<CulledFrame>>,
 }
 

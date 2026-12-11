@@ -485,7 +485,7 @@ mod tests {
         let (a, b, c) = (px(0.0, 0.0), px(8.0, 0.0), px(0.0, 8.0));
         assert!(!back_facing(a, b, c));
         assert!(back_facing(a, c, b));
-        let sliver = (px(0.0, 0.0), px(0.0, 8.0), px(8.0, 8.0 + SNAP_SLACK / 4.0));
+        let sliver = (px(0.0, 0.0), px(0.0, 8.0), px(SNAP_SLACK / 4.0, 4.0));
         assert!(!back_facing(sliver.0, sliver.1, sliver.2));
     }
 

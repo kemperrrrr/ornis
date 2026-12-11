@@ -52,8 +52,11 @@ const TIE_RATIO: usize = 200;
 
 /// One custom sphere: its rows and indices, and where it stands.
 struct Sphere {
+    /// Object-space rows (unit sphere).
     positions: Vec<[f32; 3]>,
+    /// Triangle list.
     indices: Vec<u32>,
+    /// Placement in the world.
     model: Mat4,
 }
 
@@ -107,7 +110,7 @@ fn spheres() -> [Sphere; 2] {
         large.indices.extend([index, index, index + 1]);
     }
     let far =
-        Mat4::from_translation(on_screen(0.4, 0.2, 60.0)) * Mat4::from_scale(Vec3::splat(0.08));
+        Mat4::from_translation(on_screen(0.4, 0.2, 60.0)) * Mat4::from_scale(Vec3::splat(0.6));
     [large, sphere(SMALL, far)]
 }
 
@@ -303,18 +306,19 @@ fn gpu_parity_triangle_cull_single_sample_matches_the_reference() {
             .all(|&count| count >= MIN_CULLED_TRIANGLES as usize)
     );
     let verdicts = verdicts(&snapshot, &spheres);
-    for ((dropped, ties), count) in verdicts.iter().zip(&triangles) {
+    for ((_, ties), count) in verdicts.iter().zip(&triangles) {
         assert!(*ties <= count / TIE_RATIO, "{verdicts:?} of {triangles:?}");
-        assert!(*dropped < *count, "{verdicts:?} of {triangles:?}");
     }
     let [(large, _), (far, _)] = [verdicts[0], verdicts[1]];
     assert!(
-        large > triangles[0] / 2,
-        "the far half, the off-screen part and the degenerates drop: {verdicts:?}"
+        large > triangles[0] / 2 && large < triangles[0],
+        "the far half, the off-screen part and the degenerates drop, the rest stays: \
+         {verdicts:?}"
     );
     assert!(
-        far > triangles[1] * 3 / 4,
-        "most of the far sphere misses every pixel centre: {verdicts:?}"
+        far > triangles[1] * 3 / 4 && far < triangles[1],
+        "most of the far sphere (about 3.5 px wide) misses every pixel centre, the \
+         triangles over one stay: {verdicts:?}"
     );
 }
 
