@@ -1,0 +1,53 @@
+# Temporary (#235): list the rustqual findings in the files this branch
+# touches. Delete after use.
+name: rustqual probe (temporary)
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths: [.github/workflows/rq-tmp.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - name: Build vendored rustqual
+        run: cargo build --release --manifest-path third_party/rustqual/Cargo.toml
+      - name: Findings in changed files
+        shell: bash
+        run: |
+          git diff --name-only origin/master...HEAD > "$RUNNER_TEMP/changed.txt"
+          ./third_party/rustqual/target/release/rustqual --format json > "$RUNNER_TEMP/rq.json" 2> "$RUNNER_TEMP/rq.err" || true
+          python3 - "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/rq.json" > "$RUNNER_TEMP/out.txt" <<'PY'
+          import json, sys
+          changed = {l.strip() for l in open(sys.argv[1]) if l.strip()}
+          data = json.load(open(sys.argv[2]))
+          if isinstance(data, dict):
+              print("TOP", {k: (v if isinstance(v, (int, float, str)) else type(v).__name__) for k, v in data.items()})
+          def walk(node, path):
+              if isinstance(node, dict):
+                  f = node.get("file") or node.get("path")
+                  if isinstance(f, str) and any(f.endswith(c) or c.endswith(f) for c in changed):
+                      print(path, json.dumps(node)[:600])
+                  for k, v in node.items():
+                      walk(v, path + "/" + str(k))
+              elif isinstance(node, list):
+                  for v in node:
+                      walk(v, path)
+          walk(data, "")
+          PY
+          sort "$RUNNER_TEMP/out.txt" | uniq > "$RUNNER_TEMP/sorted.txt"
+          wc -l "$RUNNER_TEMP/sorted.txt"
+          head -c 60000 "$RUNNER_TEMP/sorted.txt" > "$RUNNER_TEMP/err.txt"
+          split -b 3500 "$RUNNER_TEMP/err.txt" "$RUNNER_TEMP/chunk_"
+          for chunk in "$RUNNER_TEMP"/chunk_*; do
+            body=$(cat "$chunk")
+            body="${body//'%'/'%25'}"
+            body="${body//$'\n'/'%0A'}"
+            body="${body//$'\r'/'%0D'}"
+            echo "::warning title=rq::${body}"
+          done
