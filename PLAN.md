@@ -1737,8 +1737,10 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   плотный 6×6 LDL, round-trip с допуском, opt-in `set_gpu_avbd`);
   волной закрыт только док-долг («rung 1» → «rung 2» в `avbd/mod.rs`).
   Rung 3: CSR-свип, residual и интеграция позы на устройстве ✅, контактные
-  строки из упакованной device scene ✅; остаток — dual-update на устройстве
-  и объединение primal/dual в один submission loop.
+  строки из упакованной device scene ✅, contact dual-update на устройстве ✅;
+  последний colour primal+dual записывается в одну submission ✅. Остаток —
+  joint dual-update на устройстве и device-resident loop всего шага без
+  per-colour host readbacks.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),

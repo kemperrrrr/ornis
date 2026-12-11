@@ -254,6 +254,10 @@ pub const ALPHA: f32 = 0.99;
 pub const MARGIN: f32 = 0.01;
 /// Contact penalty cap (CPU `PENALTY_MAX`).
 pub const PENALTY_MAX: f32 = 1.0e10;
+/// Linear contact penalty growth per unit violation (CPU `BETA`).
+pub const DUAL_BETA: f32 = 10000.0;
+/// Static-friction residual threshold (CPU `STICK_THRESH`).
+pub const STICK_THRESH: f32 = 0.00001;
 
 // System-record words the row builder needs.
 /// Word of `pos0.x` inside a rung-3 system record.
@@ -307,6 +311,8 @@ pub const SCENE_PAIR_GAP: u32 = 7;
 pub const SCENE_PAIR_POINT_START: u32 = 8;
 /// Word of the pair's point count.
 pub const SCENE_PAIR_POINT_COUNT: u32 = 9;
+/// Word marking the one directed pair record that owns dual writes for its point range.
+pub const SCENE_PAIR_DUAL_OWNER: u32 = 10;
 /// Words per packed contact point.
 pub const SCENE_POINT_WORDS: u32 = 16;
 /// First word of body A's material anchor.
@@ -920,6 +926,176 @@ fn row_c(a: RowSide, b: RowSide, u: [f32; 3], ra_w: [f32; 3], rb_w: [f32; 3], c0
             d_a[1] - d_b[1],
             d_a[2] - d_b[2],
         )
+}
+
+#[derive(Clone, Copy)]
+struct ContactDualBody {
+    side: RowSide,
+    q: [f32; ROT_LANES as usize],
+    q0: [f32; ROT_LANES as usize],
+    is_sphere: bool,
+    radius: f32,
+}
+
+impl ContactDualBody {
+    #[inline(always)]
+    fn load<A: StorageAccess>(
+        systems: &Storage<f32, 0, 0, A>,
+        poses: &Storage<f32, 0, 6, ReadWrite>,
+        body: u32,
+    ) -> Self {
+        let system = body * MULTI_SYSTEM_WORDS;
+        let pose = body * POSE_STRIDE;
+        let pos = load_vec3(poses, pose);
+        let pos0 = load_vec3(systems, system + SYS_POS0_WORD);
+        let q = load_quat(poses, pose + POSE_ROT_OFFSET);
+        let q0 = load_quat(systems, system + SYS_ROT0_WORD);
+        Self {
+            side: RowSide::new(pos, pos0, q, q0),
+            q,
+            q0,
+            is_sphere: systems.load(system + SYS_SHAPE_WORD) > FLAG_BIAS,
+            radius: systems.load(system + SYS_SHAPE_WORD + 1),
+        }
+    }
+
+    #[inline(always)]
+    fn lever(&self, is_a: bool, n: [f32; 3], local: [f32; 3]) -> [f32; 3] {
+        contact_lever(is_a, self.is_sphere, self.radius, n, local, self.q)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ContactDual {
+    a: ContactDualBody,
+    b: ContactDualBody,
+    n: [f32; 3],
+    mu: [f32; 2],
+    gap: f32,
+    basis: [[f32; 3]; 2],
+}
+
+impl ContactDual {
+    #[inline(always)]
+    fn initial_violation(&self, ra_local: [f32; 3], rb_local: [f32; 3]) -> f32 {
+        if self.gap > 0.0 {
+            return 0.0;
+        }
+        if self.a.is_sphere || self.b.is_sphere {
+            return self.gap + MARGIN;
+        }
+        let ra0 = quat_apply(self.a.q0, ra_local);
+        let rb0 = quat_apply(self.b.q0, rb_local);
+        dot3(
+            self.n[0],
+            self.n[1],
+            self.n[2],
+            self.a.side.pos0[0] + ra0[0] - self.b.side.pos0[0] - rb0[0],
+            self.a.side.pos0[1] + ra0[1] - self.b.side.pos0[1] - rb0[1],
+            self.a.side.pos0[2] + ra0[2] - self.b.side.pos0[2] - rb0[2],
+        ) + MARGIN
+    }
+
+    #[inline(always)]
+    fn update_point(&self, scene: &Storage<f32, 0, 7, ReadWrite>, point_base: u32) {
+        let ra_local = load_vec3(scene, point_base + SCENE_POINT_RA);
+        let rb_local = load_vec3(scene, point_base + SCENE_POINT_RB);
+        let mut lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
+        let mut pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
+        let ra_w = self.a.lever(true, self.n, ra_local);
+        let rb_w = self.b.lever(false, self.n, rb_local);
+        let c0 = self.initial_violation(ra_local, rb_local);
+        let cn = row_c(self.a.side, self.b.side, self.n, ra_w, rb_w, c0);
+        let fl = friction_levers(ra_w, rb_w, self.a.side.pos, self.b.side.pos, self.n);
+        let ct1 = row_c(self.a.side, self.b.side, self.basis[0], fl[0], fl[1], 0.0);
+        let ct2 = row_c(self.a.side, self.b.side, self.basis[1], fl[0], fl[1], 0.0);
+        let f = contact_force(cn, pen, lam, [ct1, ct2], self.mu);
+        let ft_u = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
+        let mu_max = self.mu[0].max(self.mu[1]);
+        let stuck = sqrt(dot2(ft_u[0], ft_u[0], ft_u[1], ft_u[1])) <= abs(f[0]) * mu_max
+            && sqrt(dot2(ct1, ct1, ct2, ct2)) < STICK_THRESH;
+        scene.store(
+            point_base + SCENE_POINT_STUCK,
+            if stuck { 1.0 } else { 0.0 },
+        );
+
+        let touching = self.gap <= 0.0;
+        if touching && abs(cn) >= C_EPS {
+            lam[0] = f[0];
+            if f[0] < 0.0 {
+                pen[0] = (pen[0] + DUAL_BETA * abs(cn)).min(PENALTY_MAX);
+            }
+        }
+        let b1 = abs(f[0]) * self.mu[0];
+        let b2 = abs(f[0]) * self.mu[1];
+        let within_cone = b1 > 0.0
+            && b2 > 0.0
+            && dot2(ft_u[0] / b1, ft_u[0] / b1, ft_u[1] / b2, ft_u[1] / b2) <= 1.0;
+        if touching {
+            lam[1] = f[1];
+            lam[2] = f[2];
+            if within_cone {
+                if abs(ct1) >= C_EPS {
+                    pen[1] = (pen[1] + DUAL_BETA * abs(ct1)).min(PENALTY_MAX);
+                }
+                if abs(ct2) >= C_EPS {
+                    pen[2] = (pen[2] + DUAL_BETA * abs(ct2)).min(PENALTY_MAX);
+                }
+            }
+        }
+        let mut lane = 0u32;
+        while lane < LINEAR_DOFS {
+            scene.store(point_base + SCENE_POINT_LAM + lane, lam[lane as usize]);
+            scene.store(point_base + SCENE_POINT_PEN + lane, pen[lane as usize]);
+            lane += 1;
+        }
+    }
+}
+
+/// Device contact dual update for isotropic touching and separated contacts.
+///
+/// One invocation owns one directed pair record, but only the record marked by
+/// `SCENE_PAIR_DUAL_OWNER` writes the shared point range. This prevents the two
+/// endpoint-adjacency records from accumulating the same dual state twice.
+#[gpu_entry(compute(threads(64)))]
+// qual:api — wasm export declared by `#[gpu_entry]`.
+pub fn cs_main_contact_dual(
+    #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
+    #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
+    #[gpu(storage_buffer, group = 0, binding = 6)] poses: Storage<f32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32, ReadWrite>,
+) {
+    let index = global_invocation_lane::<0>();
+    if index >= count.field_u32::<0>() {
+        return;
+    }
+    let pair_base = index * SCENE_PAIR_WORDS;
+    if scene.load(pair_base + SCENE_PAIR_DUAL_OWNER) <= FLAG_BIAS {
+        return;
+    }
+    let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
+    let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
+    let n = load_vec3(&scene, pair_base + SCENE_PAIR_N);
+    let dual = ContactDual {
+        a: ContactDualBody::load(&systems, &poses, a_body),
+        b: ContactDualBody::load(&systems, &poses, b_body),
+        n,
+        mu: [
+            scene.load(pair_base + SCENE_PAIR_MU),
+            scene.load(pair_base + SCENE_PAIR_MU + 1),
+        ],
+        gap: scene.load(pair_base + SCENE_PAIR_GAP),
+        basis: tangent_basis(n),
+    };
+    let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
+    let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
+    let points_off = count.field_u32::<2>();
+    let mut point_index = 0u32;
+    while point_index < point_count {
+        let point_base = points_off + (point_start + point_index) * SCENE_POINT_WORDS;
+        dual.update_point(&scene, point_base);
+        point_index += 1;
+    }
 }
 
 /// Rung-3 kernel: rebuild contact rows from the device scene, add host-stamped

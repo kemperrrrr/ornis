@@ -16,6 +16,13 @@ use crate::engine::joints::{hinge_twist, quat_twist};
 /// Repeated per motor kind (revolute/prismatic/wheel) with one shared meaning.
 const MIN_EFFECTIVE_MASS: f32 = 1e-9;
 
+#[derive(Clone, Copy)]
+pub(super) enum DualUpdateDomain {
+    All,
+    #[cfg(feature = "gpu")]
+    Joints,
+}
+
 impl AvbdEngine {
     /// Step-start normal violation of a point (gap + margin).
     pub(super) fn gap_c0(&self, pi: usize, qi: usize) -> f32 {
@@ -461,111 +468,122 @@ impl AvbdEngine {
         }
     }
     /// Dual update for every pair and joint (official dual core).
-    pub(super) fn dual_update(&mut self) {
-        for pi in 0..self.pairs.len() {
-            let (n, mu) = {
-                let p = &self.pairs[pi];
-                (p.n, p.mu)
-            };
-            let (t1, _, _) = {
-                let p = &self.pairs[pi];
-                friction_frame(&self.bodies[p.a], &self.bodies[p.b], p.n)
-            };
-            let t2 = t1.cross(n);
-            for qi in 0..self.pairs[pi].points.len() {
-                // Separated-damper gate (mirror of the primal rule): open
-                // pairs commit no dual memory — support must be earned by
-                // touch, never stored from a hover. The `stuck` update
-                // below still runs (slide detection for the transition).
-                let touching = self.pairs[pi].gap <= 0.0;
-                let c0 = if touching { self.gap_c0(pi, qi) } else { 0.0 };
-                let (cn, _, _) = self.row_c(&self.pairs[pi], &self.pairs[pi].points[qi], n, c0);
-                // Dual friction residuals mirror the primal rows: coincident
-                // levers (see `friction_levers`), or C/J disagree.
-                let (ra_f, rb_f) = {
+    pub(super) fn dual_update(&mut self, domain: DualUpdateDomain) {
+        if matches!(domain, DualUpdateDomain::All) {
+            for pi in 0..self.pairs.len() {
+                let (n, mu) = {
                     let p = &self.pairs[pi];
-                    Self::friction_levers(&self.bodies[p.a], &self.bodies[p.b], p.n, &p.points[qi])
+                    (p.n, p.mu)
                 };
-                let (ct1, _, _) = self.row_c_levers(&self.pairs[pi], t1, 0.0, ra_f, rb_f);
-                let (ct2, _, _) = self.row_c_levers(&self.pairs[pi], t2, 0.0, ra_f, rb_f);
-                let (pen, lam) = {
-                    let pt = &self.pairs[pi].points[qi];
-                    (pt.pen, pt.lam)
+                let (t1, _, _) = {
+                    let p = &self.pairs[pi];
+                    friction_frame(&self.bodies[p.a], &self.bodies[p.b], p.n)
                 };
-                let f = Self::contact_force(cn, pen, lam, [ct1, ct2], mu);
-                // Static-grip flag (official `stick`, manifold.cpp:173):
-                // verbatim port — set while the UNSCALED tangential force
-                // sits inside the cone (`frictionScale <= bounds`), with the
-                // absolute 1e-5 position threshold. No lever scaling: the
-                // whirl limit-cycle (±100m via the prismatic limit row) was
-                // a DUAL-gate bug (the flag was set unconditionally), not a
-                // threshold bug — fixed by gating on the cone state. The
-                // 1%-of-lever scaling tried here re-broke the prismatic
-                // limit test (anchors refreshed every step under gravity
-                // load, support never accumulated).
-                {
-                    let bnd = f[0].abs() * mu[0].max(mu[1]);
+                let t2 = t1.cross(n);
+                for qi in 0..self.pairs[pi].points.len() {
+                    // Separated-damper gate (mirror of the primal rule): open
+                    // pairs commit no dual memory — support must be earned by
+                    // touch, never stored from a hover. The `stuck` update
+                    // below still runs (slide detection for the transition).
+                    let touching = self.pairs[pi].gap <= 0.0;
+                    let c0 = if touching { self.gap_c0(pi, qi) } else { 0.0 };
+                    let (cn, _, _) = self.row_c(&self.pairs[pi], &self.pairs[pi].points[qi], n, c0);
+                    // Dual friction residuals mirror the primal rows: coincident
+                    // levers (see `friction_levers`), or C/J disagree.
+                    let (ra_f, rb_f) = {
+                        let p = &self.pairs[pi];
+                        Self::friction_levers(
+                            &self.bodies[p.a],
+                            &self.bodies[p.b],
+                            p.n,
+                            &p.points[qi],
+                        )
+                    };
+                    let (ct1, _, _) = self.row_c_levers(&self.pairs[pi], t1, 0.0, ra_f, rb_f);
+                    let (ct2, _, _) = self.row_c_levers(&self.pairs[pi], t2, 0.0, ra_f, rb_f);
+                    let (pen, lam) = {
+                        let pt = &self.pairs[pi].points[qi];
+                        (pt.pen, pt.lam)
+                    };
+                    let f = Self::contact_force(cn, pen, lam, [ct1, ct2], mu);
+                    // Static-grip flag (official `stick`, manifold.cpp:173):
+                    // verbatim port — set while the UNSCALED tangential force
+                    // sits inside the cone (`frictionScale <= bounds`), with the
+                    // absolute 1e-5 position threshold. No lever scaling: the
+                    // whirl limit-cycle (±100m via the prismatic limit row) was
+                    // a DUAL-gate bug (the flag was set unconditionally), not a
+                    // threshold bug — fixed by gating on the cone state. The
+                    // 1%-of-lever scaling tried here re-broke the prismatic
+                    // limit test (anchors refreshed every step under gravity
+                    // load, support never accumulated).
+                    {
+                        let bnd = f[0].abs() * mu[0].max(mu[1]);
+                        let ft_u = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
+                        let fs = (ft_u[0] * ft_u[0] + ft_u[1] * ft_u[1]).sqrt();
+                        let stuck_now = fs <= bnd && (ct1 * ct1 + ct2 * ct2).sqrt() < STICK_THRESH;
+                        self.pairs[pi].points[qi].stuck = stuck_now;
+                    }
+                    let pt = &mut self.pairs[pi].points[qi];
+                    if touching && cn.abs() >= C_EPS {
+                        pt.lam[0] = f[0];
+                        if f[0] < 0.0 {
+                            pt.pen[0] = (pt.pen[0] + BETA * cn.abs()).min(PENALTY_MAX);
+                        }
+                    }
+                    // Elliptical within-bounds gate on the UNSCALED tangential
+                    // force (official `frictionScale <= bounds`).
+                    let b1 = f[0].abs() * mu[0];
+                    let b2 = f[0].abs() * mu[1];
                     let ft_u = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
-                    let fs = (ft_u[0] * ft_u[0] + ft_u[1] * ft_u[1]).sqrt();
-                    let stuck_now = fs <= bnd && (ct1 * ct1 + ct2 * ct2).sqrt() < STICK_THRESH;
-                    self.pairs[pi].points[qi].stuck = stuck_now;
-                }
-                let pt = &mut self.pairs[pi].points[qi];
-                if touching && cn.abs() >= C_EPS {
-                    pt.lam[0] = f[0];
-                    if f[0] < 0.0 {
-                        pt.pen[0] = (pt.pen[0] + BETA * cn.abs()).min(PENALTY_MAX);
-                    }
-                }
-                // Elliptical within-bounds gate on the UNSCALED tangential
-                // force (official `frictionScale <= bounds`).
-                let b1 = f[0].abs() * mu[0];
-                let b2 = f[0].abs() * mu[1];
-                let ft_u = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
-                let s_ell = if b1 > 0.0 && b2 > 0.0 {
-                    (ft_u[0] / b1) * (ft_u[0] / b1) + (ft_u[1] / b2) * (ft_u[1] / b2)
-                } else {
-                    f32::INFINITY
-                };
-                // The bounded force commits on every touching step, in-cone
-                // or sliding: freezing `lam` outside the cone drops the
-                // sliding reaction. Only the penalty ramp is gated on the
-                // within-bounds ellipse (official `frictionScale <= bounds`).
-                if touching {
-                    pt.lam[1] = f[1];
-                    pt.lam[2] = f[2];
-                    if s_ell <= 1.0 {
-                        if ct1.abs() >= C_EPS {
-                            pt.pen[1] = (pt.pen[1] + BETA * ct1.abs()).min(PENALTY_MAX);
-                        }
-                        if ct2.abs() >= C_EPS {
-                            pt.pen[2] = (pt.pen[2] + BETA * ct2.abs()).min(PENALTY_MAX);
-                        }
-                    }
-                }
-                // Rolling/torsion dual: same rows, torque cap from the fresh
-                // normal force. No ramp, no deadband (slow rolling needs
-                // small-C response).
-                {
-                    let p = &self.pairs[pi];
-                    let ba = &self.bodies[p.a];
-                    let bb = &self.bodies[p.b];
-                    let mu_roll = ba.rolling_friction.max(bb.rolling_friction);
-                    let mu_spin = ba.torsion_friction.max(bb.torsion_friction);
-                    if touching && (mu_roll > 0.0 || mu_spin > 0.0) {
-                        let drot_a = quat_diff_vec(self.bodies[p.a].orientation, self.rot0[p.a]);
-                        let drot_b = quat_diff_vec(self.bodies[p.b].orientation, self.rot0[p.b]);
-                        let wrel = drot_a - drot_b;
-                        let lam_n = self.pairs[pi].points[qi].lam[0].abs();
-                        let rl = self.pairs[pi].points[qi].roll_lam;
-                        for (ax, li, mur) in [(t1, 0, mu_roll), (t2, 1, mu_roll), (n, 2, mu_spin)] {
-                            if mur <= 0.0 {
-                                continue;
+                    let s_ell = if b1 > 0.0 && b2 > 0.0 {
+                        (ft_u[0] / b1) * (ft_u[0] / b1) + (ft_u[1] / b2) * (ft_u[1] / b2)
+                    } else {
+                        f32::INFINITY
+                    };
+                    // The bounded force commits on every touching step, in-cone
+                    // or sliding: freezing `lam` outside the cone drops the
+                    // sliding reaction. Only the penalty ramp is gated on the
+                    // within-bounds ellipse (official `frictionScale <= bounds`).
+                    if touching {
+                        pt.lam[1] = f[1];
+                        pt.lam[2] = f[2];
+                        if s_ell <= 1.0 {
+                            if ct1.abs() >= C_EPS {
+                                pt.pen[1] = (pt.pen[1] + BETA * ct1.abs()).min(PENALTY_MAX);
                             }
-                            let c = wrel.dot(ax);
-                            let cap = mur * lam_n;
-                            let fr = (ROLL_PEN * c + rl[li]).clamp(-cap, cap);
-                            self.pairs[pi].points[qi].roll_lam[li] = fr;
+                            if ct2.abs() >= C_EPS {
+                                pt.pen[2] = (pt.pen[2] + BETA * ct2.abs()).min(PENALTY_MAX);
+                            }
+                        }
+                    }
+                    // Rolling/torsion dual: same rows, torque cap from the fresh
+                    // normal force. No ramp, no deadband (slow rolling needs
+                    // small-C response).
+                    {
+                        let p = &self.pairs[pi];
+                        let ba = &self.bodies[p.a];
+                        let bb = &self.bodies[p.b];
+                        let mu_roll = ba.rolling_friction.max(bb.rolling_friction);
+                        let mu_spin = ba.torsion_friction.max(bb.torsion_friction);
+                        if touching && (mu_roll > 0.0 || mu_spin > 0.0) {
+                            let drot_a =
+                                quat_diff_vec(self.bodies[p.a].orientation, self.rot0[p.a]);
+                            let drot_b =
+                                quat_diff_vec(self.bodies[p.b].orientation, self.rot0[p.b]);
+                            let wrel = drot_a - drot_b;
+                            let lam_n = self.pairs[pi].points[qi].lam[0].abs();
+                            let rl = self.pairs[pi].points[qi].roll_lam;
+                            for (ax, li, mur) in
+                                [(t1, 0, mu_roll), (t2, 1, mu_roll), (n, 2, mu_spin)]
+                            {
+                                if mur <= 0.0 {
+                                    continue;
+                                }
+                                let c = wrel.dot(ax);
+                                let cap = mur * lam_n;
+                                let fr = (ROLL_PEN * c + rl[li]).clamp(-cap, cap);
+                                self.pairs[pi].points[qi].roll_lam[li] = fr;
+                            }
                         }
                     }
                 }

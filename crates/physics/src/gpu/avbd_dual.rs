@@ -5,8 +5,8 @@
 //! `avbd_dual_generated.wgsl`) with [`WgpuAvbdDualSolver`]. This scalar
 //! reference is **not** a drop-in replacement for the richer
 //! `AvbdEngine::dual_update` (touching/cone/rolling gates, per-component
-//! penalty ramps, joint duals); it pins the common dual core. Wiring the
-//! kernel into `AvbdEngine::dual_update` is part of GPU AVBD rung 3.
+//! penalty ramps, joint duals); it pins the common dual core. Isotropic contact
+//! gates live in `cs_main_contact_dual`; joint duals remain on the host.
 
 /// One scalar dual state.
 #[repr(C)]
