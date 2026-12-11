@@ -206,6 +206,13 @@ pub(crate) struct FrameInputs {
 }
 
 impl TriangleCull {
+    /// A frame with nothing to cull: drops the cached mesh groups (their
+    /// meshes are gone or no longer culled). Always `None`.
+    fn idle<T>(&mut self) -> Option<T> {
+        self.gpu.iter_mut().for_each(gpu::TriangleCullGpu::sweep);
+        None
+    }
+
     /// Plans `customs` and records their dispatches into `encoder`;
     /// `None` while switched off or with no eligible draw (which also
     /// drops the cached mesh groups).
@@ -216,16 +223,11 @@ impl TriangleCull {
         customs: &[CustomGbufferDraw<'_>],
         inputs: FrameInputs,
     ) -> Option<Arc<CulledFrame>> {
-        if self.mode == TriangleCulling::Off {
-            return None;
-        }
+        Some(self.mode).filter(|mode| *mode == TriangleCulling::On)?;
         let (jobs, draws, words) = plan_frame(customs, inputs.target, inputs.max_bytes);
-        if jobs.is_empty() {
-            if let Some(gpu) = self.gpu.as_mut() {
-                gpu.sweep();
-            }
-            return None;
-        }
+        let jobs = Some(jobs)
+            .filter(|jobs| !jobs.is_empty())
+            .or_else(|| self.idle())?;
         let gpu = self
             .gpu
             .get_or_insert_with(|| gpu::TriangleCullGpu::new(device));
