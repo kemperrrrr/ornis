@@ -11,7 +11,7 @@ use super::lists::{ListedBatch, pack_lists};
 use super::shadow::{ListedShadowPipelines, ShadowCasterLists, ShadowViewSet};
 use super::{CullDisengaged, FrameCull, FrameCullStats, FrameCulling, ordered_vps};
 use crate::detail_cull::DetailCulling;
-use crate::lod::LodSelection;
+use crate::lod::{LodSelection, ShadowLod};
 use crate::mesh::Mesh;
 use crate::renderer::{PerObjectGpu, Renderer3D, read_lock};
 
@@ -97,10 +97,11 @@ impl Renderer3D {
     /// A level holds while the instance stays inside the hysteresis band
     /// of its boundary. The GPU indirect submission makes the same choice
     /// in its culling pass and draws one indirect range per level (#126),
-    /// its occlusion phases included. The shadow views draw level 0
-    /// (#373), and so do the unlisted direct draws of
-    /// [`FrameCulling::Off`]. [`LodSelection::OFF`] (the default) draws
-    /// every instance with level 0.
+    /// its occlusion phases included. The caster lists of the shadow views
+    /// draw each caster with a level derived from its camera level
+    /// ([`Self::set_shadow_lod`], #373); the unlisted direct draws of
+    /// [`FrameCulling::Off`] draw level 0. [`LodSelection::OFF`] (the
+    /// default) draws every instance with level 0.
     pub fn set_lod_selection(&self, selection: LodSelection) {
         let mut cull = self.frame_cull_state();
         cull.lod.selection = selection;
@@ -113,6 +114,32 @@ impl Renderer3D {
         self.frame_cull_state().lod.selection
     }
 
+    /// Mesh level of the shadow views (#373): each caster draws the
+    /// [`ShadowLod::level`] of the level the camera selection
+    /// ([`Self::set_lod_selection`]) gives it by its distance from the
+    /// camera eye, whether the camera frustum holds it or not — the camera
+    /// level itself by default ([`ShadowLod::Camera`]). The shared batch's
+    /// caster lists are ordered by that level and each view draws one index
+    /// range per level; custom meshes with levels draw the same mapping of
+    /// their color level ([`CustomGbufferDraw::shadow_level`]). The caster
+    /// lists and the camera list share each slot's hysteresis state; under
+    /// the GPU indirect submission the camera keeps its own on the GPU, so
+    /// inside a hysteresis band the two may differ by one level for a
+    /// while. Needs an active [`FrameCulling`] mode for the shared batch,
+    /// like the camera split.
+    ///
+    /// [`CustomGbufferDraw::shadow_level`]: crate::CustomGbufferDraw::shadow_level
+    // qual:api — host-facing shadow LOD switch (#373); in-tree callers are
+    // the pixel gate and the frame A/B.
+    pub fn set_shadow_lod(&self, shadow: ShadowLod) {
+        self.frame_cull_state().lod.shadow = shadow;
+    }
+
+    /// Mesh level of the shadow views (see [`Self::set_shadow_lod`]).
+    pub fn shadow_lod(&self) -> ShadowLod {
+        self.frame_cull_state().lod.shadow
+    }
+
     /// Selected CPU culling mode (see [`Self::set_frame_culling`]).
     pub fn frame_culling(&self) -> FrameCulling {
         self.frame_cull_state().mode()
@@ -123,6 +150,11 @@ impl Renderer3D {
     /// latest draw stayed unculled.
     pub fn frame_cull_stats(&self) -> FrameCullStats {
         self.frame_cull_state().stats()
+    }
+
+    /// The uploaded camera view-projection (TAA jitter included).
+    fn camera_view_proj(&self) -> Mat4 {
+        Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj)
     }
 
     /// The frame culler, recovering from a poisoned lock.
@@ -218,18 +250,14 @@ impl Renderer3D {
         device: &wgpu::Device,
         (mesh, instance_count): (&Mesh, u32),
     ) -> Option<ListedBatch> {
-        let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
+        let view_proj = self.camera_view_proj();
         let layout = &self.gbuffer_indices_bind_group_layout;
         let views = [Some(view_proj)];
         cull.lod.mesh_levels = mesh.lods.len();
         let list = Self::cull_engages(cull, device, (mesh, instance_count), true)
             .then(|| pack_lists(cull, device, layout, (&views, instance_count, true)))
             .flatten()
-            .and_then(|mut lists| lists.pop())
-            .map(|listed| ListedBatch {
-                levels: cull.lod.counts.take(),
-                ..listed
-            });
+            .and_then(|mut lists| lists.pop());
         list.inspect(|listed| {
             cull.note_camera(view_proj);
             cull.lists.keep_camera(view_proj, instance_count, listed);
@@ -242,7 +270,7 @@ impl Renderer3D {
     /// are the ones it was listed for and no upload rewound the lists, so
     /// both passes drop the same instances.
     pub(crate) fn kept_camera_list(&self, instance_count: u32) -> Option<ListedBatch> {
-        let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
+        let view_proj = self.camera_view_proj();
         self.frame_cull_state()
             .lists
             .camera(&view_proj, instance_count)
@@ -274,6 +302,8 @@ impl Renderer3D {
         views: ShadowViewSet,
     ) -> Option<ShadowCasterLists> {
         let atlas = self.atlas_cull_vps(views.atlas);
+        let camera = self.camera_view_proj();
+        cull.lod.prepare_shadows(&camera, mesh.lods.len());
         Self::cull_engages(cull, device, (mesh, instance_count), false)
             .then(|| self.build_caster_lists(cull, device, views, &atlas, instance_count))
             .flatten()

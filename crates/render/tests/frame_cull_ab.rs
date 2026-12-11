@@ -35,9 +35,11 @@
 //! with the two-phase Hi-Z test on (its `armed` line adds the last
 //! frame's early / deferred / late / culled counts), and `lod`: `linear`
 //! with the camera list split by mesh level (#126; the scene's sphere
-//! carries halved levels, see `sphere_lod_chain`, and the `triangles` lines of
-//! `linear` and `lod` give the camera triangles of a block's last
-//! frame). The first `WARM_FRAMES` of each block (the dense re-mirror after the mode
+//! carries halved levels, see `sphere_lod_chain`, and its caster lists
+//! draw each caster's camera level, #373), and `lod_full`: `lod` with the
+//! shadow views at level 0, the frame before #373 (the `triangles` lines
+//! of `lod_full`, `lod`, and `linear` give the camera and the shadow
+//! triangles of a block's last frame). The first `WARM_FRAMES` of each block (the dense re-mirror after the mode
 //! switch, the BVH bulk build) are left out. On the `cpu` scene one extra
 //! `bvh_audit` block runs the BVH past its first periodic audit round, so
 //! its p99 carries the audit.
@@ -80,8 +82,8 @@ use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order};
 use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
 use ornis_render::{
-    CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, Mesh, Renderer3D,
-    create_sphere_lods, sphere_lod_chain,
+    CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, MAX_LOD_LEVELS, Mesh,
+    Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
 };
 use report::{Sample, Series, Writes, report};
 use scene::{
@@ -238,6 +240,7 @@ impl Bench {
             LodSelection::OFF
         };
         self.renderer.set_lod_selection(lod);
+        self.renderer.set_shadow_lod(arm.shadow_lod);
         self.armed = 0;
         for index in 0..frames {
             let sample = self.frame();
@@ -289,25 +292,32 @@ fn assert_engaged(spec: SceneSpec, arm: Arm, stats: FrameCullStats) {
         "{} {mode:?}",
         spec.label
     );
-    // The `lod` arm splits the whole camera list; the others never do.
+    // The `lod` arms split the whole camera list, and `lod` every caster
+    // list (#373); the others never do.
     let split: usize = stats.lod_listed.iter().sum();
     let expected = if arm.lod { stats.camera.listed } else { 0 };
+    let shadow_split: usize = stats.shadow_lod_listed.iter().sum();
+    let shadows = arm.lod && arm.shadow_lod != ShadowLod::Full;
+    let shadow_expected = if shadows { stats.shadow.listed } else { 0 };
     assert!(
-        split == expected && (!arm.lod || split > 0),
+        split == expected
+            && (!arm.lod || split > 0)
+            && shadow_split == shadow_expected
+            && (!shadows || shadow_split > 0),
         "{} {}: {stats:?}",
         spec.label,
         arm.name
     );
 }
 
-/// Camera triangles of the last frame of a block (#126): each camera
-/// level's listed slots times its triangles, or the camera list times the
-/// full mesh when the list was not split.
-fn camera_triangles(mesh: &Mesh, stats: &FrameCullStats) -> usize {
-    if stats.lod_listed.iter().all(|&count| count == 0) {
-        return stats.camera.listed * mesh.lod(0).triangles() as usize;
+/// Triangles of one kind of view in the last frame of a block (#126,
+/// #373): each level's `levels` slots times its triangles, or the
+/// `listed` slots times the full mesh when the lists were not split.
+fn listed_triangles(mesh: &Mesh, listed: usize, levels: &[usize; MAX_LOD_LEVELS]) -> usize {
+    if levels.iter().all(|&count| count == 0) {
+        return listed * mesh.lod(0).triangles() as usize;
     }
-    let levels = stats.lod_listed.iter().enumerate();
+    let levels = levels.iter().enumerate();
     levels
         .map(|(level, &count)| count * mesh.lod(level).triangles() as usize)
         .sum()
@@ -338,11 +348,13 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
         if arm.mode == FrameCulling::Linear {
             let stats = &series.stats;
             println!(
-                "frame ab {} {} triangles: camera {} levels {:?}",
+                "frame ab {} {} triangles: camera {} levels {:?} shadow {} levels {:?}",
                 spec.label,
                 arm.name,
-                camera_triangles(&bench.mesh, stats),
-                stats.lod_listed
+                listed_triangles(&bench.mesh, stats.camera.listed, &stats.lod_listed),
+                stats.lod_listed,
+                listed_triangles(&bench.mesh, stats.shadow.listed, &stats.shadow_lod_listed),
+                stats.shadow_lod_listed
             );
         }
     }

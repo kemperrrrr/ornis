@@ -10,8 +10,9 @@
 //! the entry's rows and indices stay the same, and entries with identical
 //! contents share one build. The staged index buffer
 //! then holds every level back to back ([`CustomLods::indices`]), with the
-//! source list first, so a draw of `0..num_indices` — the shadow views
-//! (#373) — still draws level 0.
+//! source list first, so a draw of `0..num_indices` still draws level 0.
+//! The shadow views draw the [`ShadowLod`](crate::ShadowLod) level of the
+//! entry's color level (#373).
 //!
 //! An entry with authored levels ([`CustomLod::Authored`], glTF
 //! `MSFT_lod`) gets those instead of generated ones. They are separate
@@ -302,13 +303,16 @@ impl super::Renderer3D {
     /// instance origin: the mesh radius times the longest model axis); each
     /// entity's last level is its hysteresis state. The g-buffer and forward draws of the entries then draw that
     /// level's index range ([`CustomGbufferDraw::color_level`]), the shadow
-    /// views level 0 (#373). Selection off, an orthographic `view_proj`, or
+    /// views its [`Self::set_shadow_lod`]
+    /// mapping ([`CustomGbufferDraw::shadow_level`], #373). Selection off, an
+    /// orthographic `view_proj`, or
     /// an entry without levels leaves level 0.
     ///
     /// Call once per frame after [`Self::stage_custom_meshes`] and before
     /// [`custom_draw_items`](super::custom_draw_items).
     ///
     /// [`CustomGbufferDraw::color_level`]: super::CustomGbufferDraw::color_level
+    /// [`CustomGbufferDraw::shadow_level`]: super::CustomGbufferDraw::shadow_level
     pub fn select_custom_lods(&self, view_proj: &glam::Mat4, staged: &mut [StagedCustomMesh]) {
         let view = LodView::of(self.lod_selection(), view_proj);
         let mut cache = super::write_lock(&self.custom_mesh_cache);

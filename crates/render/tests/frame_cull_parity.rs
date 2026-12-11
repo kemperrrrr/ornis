@@ -6,7 +6,10 @@
 //! temporal series adds the TAA jitter, the motion g-buffer pipeline,
 //! rotated and sheared instances, an instance crossing the frame edge, a
 //! custom mesh drawn next to the shared batch, and mode switches between
-//! frames; one matrix entry renders with MSAA (#337 review R2).
+//! frames; one matrix entry renders with MSAA (#337 review R2). The
+//! shadow LOD gate (#373) renders a two-level sphere whose camera level is
+//! the coarse one: with the caster lists at the camera level the frame is
+//! the frame of the coarse sphere alone, shadow maps included.
 
 #[allow(dead_code)]
 mod common;
@@ -22,9 +25,10 @@ use ornis_core::units::{Clamped01, Degrees, Meters, UnitVec3};
 use ornis_core::{Engine, Metallic};
 use ornis_render::{
     AaWiring, AntiAliasMode, Bloom, CullDisengaged, FrameCullStats, FrameCulling, InstanceData,
-    MSAA_SAMPLE_COUNT, MaterialIdx, Mesh, PARALLEL_SCAN_CHUNK, RenderContext, RenderFrame3D,
-    Renderer3D, SINGLE_SAMPLE_COUNT, StagedCustomMesh, Technique, create_sphere, custom_draw_items,
-    extract_render_data, negotiate_sample_count,
+    LodSelection, MSAA_SAMPLE_COUNT, MaterialIdx, Mesh, PARALLEL_SCAN_CHUNK, RenderContext,
+    RenderFrame3D, Renderer3D, SINGLE_SAMPLE_COUNT, ShadowLod, StagedCustomMesh, Technique,
+    create_sphere, create_sphere_lods, custom_draw_items, extract_render_data,
+    negotiate_sample_count,
 };
 
 const TO_LIGHT: [f32; 3] = [0.42, 0.84, 0.3];
@@ -45,6 +49,16 @@ const TAA_SCHEDULE: [FrameCulling; 8] = [
     FrameCulling::Auto,
     FrameCulling::Auto,
 ];
+
+/// Tessellations of the two-level sphere of the shadow LOD gate (#373);
+/// the reference mesh is the second.
+const LOD_CHAIN: [(u32, u32); 2] = [(24, 16), (6, 4)];
+/// A boundary at a projected size no sphere reaches: every instance gets
+/// camera level 1.
+const COARSE: LodSelection = LodSelection {
+    screen_sizes: [100.0, 0.0, 0.0],
+    hysteresis: 0.0,
+};
 
 /// One shadow setup of the parity matrix.
 #[derive(Debug, Clone, Copy)]
@@ -442,4 +456,69 @@ fn gpu_parity_non_unit_mesh_reports_why_culling_stays_off() {
     let stats = renderer.frame_cull_stats();
     assert_eq!(stats.disengaged, Some(CullDisengaged::NonUnitMesh));
     assert_eq!(stats.views, 0, "{stats:?}");
+}
+
+/// Renders [`scene`] under `setup` through the linear scan with the
+/// two-level [`LOD_CHAIN`] sphere at camera level 1 ([`COARSE`]) and the
+/// shadow levels of `shadow`; `None` renders the coarse sphere alone,
+/// without LOD selection.
+fn render_lod(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    setup: Setup,
+    shadow: Option<ShadowLod>,
+) -> (Vec<u8>, FrameCullStats) {
+    let renderer = Renderer3D::new(device, &frame_spec().surface_config(), 1);
+    renderer.set_frame_culling(FrameCulling::Linear);
+    renderer.set_shadow_atlas(setup.atlas);
+    if setup.csm {
+        let forward = (Vec3::from_array(TARGET) - Vec3::from_array(EYE)).normalize();
+        renderer.set_csm_camera(0.1, 100.0, forward.to_array());
+    }
+    let (sectors, stacks) = LOD_CHAIN[1];
+    let mesh = match shadow {
+        Some(policy) => {
+            renderer.set_lod_selection(COARSE);
+            renderer.set_shadow_lod(policy);
+            create_sphere_lods(device, 1.0, &LOD_CHAIN)
+        }
+        None => create_sphere(device, 1.0, sectors, stacks),
+    };
+    renderer.upload_materials(device, queue, &[gray_material()]);
+    let pixels = render_batch(device, queue, &renderer, (&scene(), &mesh, &lights()));
+    (pixels, renderer.frame_cull_stats())
+}
+
+#[test]
+fn gpu_parity_shadow_lod_draws_the_camera_level_into_every_shadow_view() {
+    let Some((_, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let setups = [(false, false), (true, true)].map(|(csm, atlas)| Setup {
+        csm,
+        atlas,
+        msaa: false,
+        crowd: false,
+    });
+    for setup in setups {
+        let (reference, _) = render_lod(&device, &queue, setup, None);
+        let (camera, stats) = render_lod(&device, &queue, setup, Some(ShadowLod::Camera));
+        assert!(
+            stats.camera.listed > 0 && stats.lod_listed[1] == stats.camera.listed,
+            "every listed instance draws level 1: {setup:?} {stats:?}"
+        );
+        assert!(
+            stats.shadow.listed > 0 && stats.shadow_lod_listed[1] == stats.shadow.listed,
+            "every caster draws level 1: {setup:?} {stats:?}"
+        );
+        assert!(
+            camera == reference,
+            "{setup:?}: camera-level shadows differ"
+        );
+        // Level 0 casters around level 1 surfaces: the surfaces fall into
+        // their own shadow, the mismatch #373 removes.
+        let (full, stats) = render_lod(&device, &queue, setup, Some(ShadowLod::Full));
+        assert_eq!(stats.shadow_lod_listed, [0; 4], "{setup:?}");
+        assert!(full != reference, "{setup:?}: level 0 shadows must differ");
+    }
 }

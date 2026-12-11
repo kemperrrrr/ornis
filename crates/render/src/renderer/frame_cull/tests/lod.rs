@@ -1,9 +1,10 @@
-//! CPU tests of the camera list's mesh LOD split (#126): the order and
-//! per-level counts of the list, the hysteresis state it keeps per slot,
-//! and the cases that leave the list whole.
+//! CPU tests of the mesh LOD split of the listed views (#126, #373): the
+//! order and per-level counts of the camera and caster lists, the
+//! hysteresis state they share per slot, and the cases that leave a list
+//! whole.
 
 use super::*;
-use crate::lod::LodSelection;
+use crate::lod::{LodSelection, ShadowLod};
 
 mod gpu;
 
@@ -83,13 +84,65 @@ fn a_level_holds_inside_the_hysteresis_band() {
     assert_eq!(cull.lod.counts, Some([3, 0, 2, 1]), "past the band");
 }
 
+/// A caster list of `cull` over every slot through `light` (a view that
+/// sees every test sphere), with the camera view of [`camera`] and the
+/// shadow policy `policy`.
+fn caster_list(cull: &mut FrameCull, policy: ShadowLod) -> Vec<u32> {
+    cull.lod.shadow = policy;
+    let levels = cull.lod.mesh_levels;
+    cull.lod.prepare_shadows(&camera(), levels);
+    let light = camera();
+    let mut out = Vec::new();
+    cull.list_view((&light, false), DISTANCES.len() as u32, &mut out);
+    out
+}
+
 #[test]
-fn shadow_views_one_level_meshes_and_no_selection_keep_the_list() {
+fn caster_lists_draw_the_camera_level_or_one_coarser() {
+    let (mut cull, _) = lod_culler(4);
+    assert_eq!(
+        caster_list(&mut cull, ShadowLod::Camera),
+        [0, 4, 1, 2, 5, 3]
+    );
+    assert_eq!(cull.lod.counts, Some([2, 1, 2, 1]));
+    assert_eq!(cull.stats.shadow_lod_listed, [2, 1, 2, 1]);
+    assert_eq!(cull.stats.lod_listed, [0; 4], "no camera list yet");
+    let (mut cull, _) = lod_culler(4);
+    assert_eq!(
+        caster_list(&mut cull, ShadowLod::Coarser),
+        [0, 4, 1, 2, 3, 5]
+    );
+    assert_eq!(cull.lod.counts, Some([0, 2, 1, 3]), "the coarsest absorbs");
+    // The camera list of the same frame keeps the camera levels the
+    // caster list stored.
+    assert_eq!(camera_list(&mut cull), [0, 4, 1, 2, 5, 3]);
+    assert_eq!(cull.lod.counts, Some([2, 1, 2, 1]));
+}
+
+#[test]
+fn caster_and_camera_lists_share_the_hysteresis_state() {
+    let (mut cull, mut records) = lod_culler(4);
+    let _ = camera_list(&mut cull);
+    // Inside the band of the first boundary: slot 1 (level 1) and slot 4
+    // (level 0) keep their sides in the caster list as in the camera's.
+    records[1] = ahead(18.2);
+    records[4] = ahead(18.2);
+    cull.sync_records(&records, Some(&[1, 4]));
+    let _ = caster_list(&mut cull, ShadowLod::Camera);
+    assert_eq!(cull.lod.counts, Some([2, 1, 2, 1]));
+    assert_eq!(camera_list(&mut cull), [0, 4, 1, 2, 5, 3]);
+}
+
+#[test]
+fn full_shadows_one_level_meshes_and_no_selection_keep_the_list() {
     let (mut cull, records) = lod_culler(4);
     let mut out = Vec::new();
     cull.list_view((&camera(), false), records.len() as u32, &mut out);
-    assert_eq!(out, [0, 1, 2, 3, 4, 5], "shadow view");
+    assert_eq!(out, [0, 1, 2, 3, 4, 5], "shadow view without a camera view");
     assert_eq!(cull.lod.counts, None);
+    assert_eq!(caster_list(&mut cull, ShadowLod::Full), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(cull.lod.counts, None, "full shadows draw level 0");
+    assert_eq!(cull.stats.shadow_lod_listed, [0; 4]);
     let (mut cull, _) = lod_culler(1);
     assert_eq!(camera_list(&mut cull), [0, 1, 2, 3, 4, 5], "one level");
     assert_eq!(cull.lod.counts, None);

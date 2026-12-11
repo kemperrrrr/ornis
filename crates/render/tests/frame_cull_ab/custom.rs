@@ -7,13 +7,15 @@
 //! join the culled batch, so every one of them is drawn every frame and
 //! frame culling stays `Off`.
 //!
-//! Two arms interleave in blocks: `off` ([`LodSelection::OFF`], every
-//! custom at its source mesh) and `lod` ([`BENCH_LOD`], levels generated
-//! once per mesh contents and picked per entity). Their `frame ab custom`
-//! lines carry the staging and selection as `upload` inside `cpu`; the
-//! `triangles` lines give the color triangles of a block's last frame
-//! and its custom count per level. The shadow views draw level 0 in both
-//! arms (#373).
+//! Three arms interleave in blocks: `off` ([`LodSelection::OFF`], every
+//! custom at its source mesh), `lod` ([`BENCH_LOD`], levels generated
+//! once per mesh contents and picked per entity, the shadow views at each
+//! entity's color level, #373), and `lod_full` (`lod` with the shadow
+//! views at level 0, [`ShadowLod::Full`]: the frame before #373). Their
+//! `frame ab custom` lines carry the staging and selection as `upload`
+//! inside `cpu`; the `triangles` lines give the color triangles of a
+//! block's last frame, its custom count per level, and the triangles each
+//! shadow view draws.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,8 +26,8 @@ use ornis_render::antialias::MotionValidity;
 use ornis_render::extraction::{CustomLod, CustomMeshEntry, MeshPose};
 use ornis_render::mesh_upload::custom_vertices;
 use ornis_render::{
-    FrameCulling, LodSelection, MAX_LOD_LEVELS, Mesh, Renderer3D, StagedCustomMesh, create_sphere,
-    custom_draw_items, sphere_soup,
+    CustomGbufferDraw, FrameCulling, LodSelection, MAX_LOD_LEVELS, Mesh, Renderer3D, ShadowLod,
+    StagedCustomMesh, create_sphere, custom_draw_items, sphere_soup,
 };
 
 use super::arms::BENCH_LOD;
@@ -41,8 +43,16 @@ const CUSTOM_COUNT: usize = 1024;
 const CUSTOM_TESSELLATION: (u32, u32) = (32, 16);
 /// Camera far plane (m): past the farthest grid corner.
 const CUSTOM_FAR: f32 = 400.0;
-/// The arms: name and selection.
-const CUSTOM_ARMS: [(&str, LodSelection); 2] = [("off", LodSelection::OFF), ("lod", BENCH_LOD)];
+/// The arms: name, selection, and shadow level.
+const CUSTOM_ARMS: [(&str, LodSelection, ShadowLod); 3] = [
+    ("off", LodSelection::OFF, ShadowLod::Camera),
+    ("lod_full", BENCH_LOD, ShadowLod::Full),
+    ("lod", BENCH_LOD, ShadowLod::Camera),
+];
+
+/// Color triangles, customs per level, and triangles per shadow view of a
+/// frame.
+type Triangles = (usize, [usize; MAX_LOD_LEVELS], usize);
 
 /// GPU objects and scene state of the custom A/B.
 struct CustomBench {
@@ -54,9 +64,8 @@ struct CustomBench {
     entries: Vec<CustomMeshEntry>,
     view_proj: glam::Mat4,
     stamps: Option<Stamps>,
-    /// Color triangles and customs per level of the latest frame.
-    triangles: usize,
-    levels: [usize; MAX_LOD_LEVELS],
+    /// Triangles of the latest frame.
+    triangles: Triangles,
 }
 
 /// One rigid entry per grid instance, all sharing the converted sphere.
@@ -84,8 +93,13 @@ fn custom_entries() -> Vec<CustomMeshEntry> {
         .collect()
 }
 
-/// Color triangles of `staged` and its count per level.
-fn color_triangles(staged: &[StagedCustomMesh]) -> (usize, [usize; MAX_LOD_LEVELS]) {
+/// Color triangles of `staged`, its count per level, and the triangles of
+/// its draws `customs` in one shadow view under `shadow`.
+fn frame_triangles(
+    staged: &[StagedCustomMesh],
+    customs: &[CustomGbufferDraw<'_>],
+    shadow: ShadowLod,
+) -> Triangles {
     let mut levels = [0; MAX_LOD_LEVELS];
     for entry in staged {
         levels[usize::from(entry.lod)] += 1;
@@ -94,7 +108,11 @@ fn color_triangles(staged: &[StagedCustomMesh]) -> (usize, [usize; MAX_LOD_LEVEL
         .iter()
         .map(|entry| entry.color_level().triangles() as usize)
         .sum();
-    (triangles, levels)
+    let shadow = customs
+        .iter()
+        .map(|custom| custom.shadow_level(shadow).triangles() as usize)
+        .sum();
+    (triangles, levels, shadow)
 }
 
 impl CustomBench {
@@ -112,8 +130,7 @@ impl CustomBench {
             queue,
             renderer,
             view_proj,
-            triangles: 0,
-            levels: [0; MAX_LOD_LEVELS],
+            triangles: (0, [0; MAX_LOD_LEVELS], 0),
         }
     }
 
@@ -151,7 +168,7 @@ impl CustomBench {
         let gbuffer = submit_and_wait(device, queue, gbuffer);
         let shadows = submit_and_wait(device, queue, shadows);
         let gpu = stamps.and_then(|stamps| stamps.read(device, queue));
-        (self.triangles, self.levels) = color_triangles(&staged);
+        self.triangles = frame_triangles(&staged, &customs, renderer.shadow_lod());
         Sample {
             cpu,
             upload,
@@ -162,10 +179,12 @@ impl CustomBench {
         }
     }
 
-    /// A block of [`BLOCK_FRAMES`] frames under `selection`, the warm-up
-    /// (the levels generated again after an `off` block) left out.
-    fn block(&mut self, selection: LodSelection, series: &mut Series) {
+    /// A block of [`BLOCK_FRAMES`] frames under `selection` and `shadow`,
+    /// the warm-up (the levels generated again after an `off` block) left
+    /// out.
+    fn block(&mut self, (selection, shadow): (LodSelection, ShadowLod), series: &mut Series) {
         self.renderer.set_lod_selection(selection);
+        self.renderer.set_shadow_lod(shadow);
         for index in 0..BLOCK_FRAMES {
             let sample = self.frame();
             if index >= WARM_FRAMES {
@@ -175,36 +194,51 @@ impl CustomBench {
     }
 }
 
-/// Runs both arms of the `custom` scene and prints their lines.
+/// Runs every arm of the `custom` scene and prints their lines.
 pub(super) fn run_custom(device: wgpu::Device, queue: wgpu::Queue) {
     let mut bench = CustomBench::new(device, queue);
     let mut series: [Series; CUSTOM_ARMS.len()] = std::array::from_fn(|_| Series::default());
-    let mut last = [(0, [0; MAX_LOD_LEVELS]); CUSTOM_ARMS.len()];
+    let mut last = [(0, [0; MAX_LOD_LEVELS], 0); CUSTOM_ARMS.len()];
     for round in 0..ROUNDS {
         for slot in 0..CUSTOM_ARMS.len() {
-            // Alternate the order per round: neither arm always runs first.
+            // Alternate the order per round: neither end always runs first.
             let index = match round.is_multiple_of(2) {
                 true => slot,
                 false => CUSTOM_ARMS.len() - 1 - slot,
             };
-            bench.block(CUSTOM_ARMS[index].1, &mut series[index]);
-            last[index] = (bench.triangles, bench.levels);
+            let (_, selection, shadow) = CUSTOM_ARMS[index];
+            bench.block((selection, shadow), &mut series[index]);
+            last[index] = bench.triangles;
         }
     }
-    let [(off, off_levels), (lod, lod_levels)] = last;
-    assert_eq!(
-        off_levels[0], CUSTOM_COUNT,
-        "off draws every custom at level 0"
-    );
-    assert!(
-        lod < off && lod_levels[0] < CUSTOM_COUNT,
-        "lod coarsens: {lod_levels:?}"
-    );
-    for (&(name, _), series) in CUSTOM_ARMS.iter().zip(&series) {
+    assert_triangles(last);
+    for (&(name, ..), series) in CUSTOM_ARMS.iter().zip(&series) {
         assert!(series.occlusion.is_none());
         println!("{}", report("custom", name, series));
     }
-    for (&(name, _), (triangles, levels)) in CUSTOM_ARMS.iter().zip(last) {
-        println!("frame ab custom {name} triangles: camera {triangles} levels {levels:?}");
+    for (&(name, ..), (triangles, levels, shadow)) in CUSTOM_ARMS.iter().zip(last) {
+        println!(
+            "frame ab custom {name} triangles: camera {triangles} levels {levels:?} \
+             shadow per view {shadow}"
+        );
     }
+}
+
+/// Panics unless `off` draws every custom at level 0 everywhere,
+/// `lod_full` coarsens only the color draws, and `lod` the shadow draws
+/// with them (#373).
+fn assert_triangles([off, full, lod]: [Triangles; CUSTOM_ARMS.len()]) {
+    assert!(
+        off.1[0] == CUSTOM_COUNT && off.2 == off.0,
+        "off draws every custom at level 0: {off:?}"
+    );
+    assert!(
+        lod.0 < off.0 && lod.1[0] < CUSTOM_COUNT,
+        "lod coarsens: {lod:?}"
+    );
+    assert!(
+        full.0 == lod.0 && full.2 == off.2,
+        "lod_full keeps level 0 shadows: {full:?}"
+    );
+    assert_eq!(lod.2, lod.0, "lod shadows draw the color levels");
 }

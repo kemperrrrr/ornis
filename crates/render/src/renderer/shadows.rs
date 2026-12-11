@@ -979,6 +979,7 @@ impl Renderer3D {
         let draw = ShadowDraw {
             mesh,
             customs,
+            lod: self.shadow_lod(),
             lists: lists.as_ref(),
             instance_count,
         };
@@ -1064,7 +1065,9 @@ impl Renderer3D {
             ),
             false => (&self.shadow_pipeline, &self.skinned_shadow_pipeline),
         };
-        let ShadowDraw { mesh, customs, .. } = *draw;
+        let ShadowDraw {
+            mesh, customs, lod, ..
+        } = *draw;
         let per_object = read_lock(&self.per_object_buffer);
         let material = read_lock(&self.material_buffer);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1127,9 +1130,10 @@ impl Renderer3D {
                         custom.mesh.index_buffer.slice(..),
                         wgpu::IndexFormat::Uint32,
                     );
+                    let level = custom.shadow_level(lod);
                     pass.draw_indexed(
-                        0..custom.mesh.num_indices,
-                        0,
+                        level.indices(),
+                        level.base_vertex,
                         custom.instance_slot..custom.instance_slot + 1,
                     );
                 }
@@ -1178,9 +1182,10 @@ impl Renderer3D {
                         custom.mesh.index_buffer.slice(..),
                         wgpu::IndexFormat::Uint32,
                     );
+                    let level = custom.shadow_level(lod);
                     pass.draw_indexed(
-                        0..custom.mesh.num_indices,
-                        0,
+                        level.indices(),
+                        level.base_vertex,
                         custom.instance_slot..custom.instance_slot + 1,
                     );
                     pass.set_pipeline(classic_pipeline);

@@ -4,6 +4,7 @@
 use glam::Mat4;
 
 use super::lists::ListedBatch;
+use crate::lod::ShadowLod;
 use crate::mesh::Mesh;
 use crate::renderer::CustomGbufferDraw;
 
@@ -172,6 +173,8 @@ pub(crate) struct ShadowDraw<'a> {
     pub(crate) mesh: &'a Mesh,
     /// Custom entries, always drawn.
     pub(crate) customs: &'a [CustomGbufferDraw<'a>],
+    /// Level of the custom entries per color level (#373).
+    pub(crate) lod: ShadowLod,
     /// Caster lists; `None` draws every slot into every view.
     pub(crate) lists: Option<&'a ShadowCasterLists>,
     /// Staged shared-batch slots.
@@ -209,7 +212,8 @@ pub(crate) enum ShadowBatch<'a> {
 
 impl ShadowBatch<'_> {
     /// Records the draw into `pass` with group 0 `group` (nothing for an
-    /// empty batch).
+    /// empty batch): a listed draw one index range per level of a list
+    /// ordered by level (#373, [`ListedBatch::draw`]).
     pub(crate) fn record(
         self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -217,20 +221,23 @@ impl ShadowBatch<'_> {
         classic: &wgpu::RenderPipeline,
         group: &wgpu::BindGroup,
     ) {
-        let (pipeline, indices, instances) = match self {
+        let (pipeline, listed, instances) = match self {
             Self::All(count) => (classic, None, 0..count),
-            Self::Listed { list, pipeline } => (pipeline, list.indices.as_ref(), list.instances()),
+            Self::Listed { list, pipeline } => (pipeline, Some(list), list.instances()),
         };
         if instances.is_empty() {
             return;
         }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
-        if let Some(indices) = indices {
+        if let Some(indices) = listed.and_then(|list| list.indices.as_ref()) {
             pass.set_bind_group(1, indices, &[]);
         }
         pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..mesh.num_indices, 0, instances);
+        listed.into_iter().for_each(|list| list.draw(pass, mesh));
+        if listed.is_none() {
+            pass.draw_indexed(0..mesh.num_indices, 0, instances);
+        }
     }
 }

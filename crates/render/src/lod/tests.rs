@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec3};
 
-use super::{DEFAULT_LOD_HYSTERESIS, LodSelection, LodView};
+use super::{DEFAULT_LOD_HYSTERESIS, LodSelection, LodView, ShadowLod};
 
 /// Eye of the test views.
 const EYE: Vec3 = Vec3::new(3.0, 2.0, 9.0);
@@ -151,4 +151,17 @@ fn views_without_an_eye_or_boundaries_select_nothing() {
     let ortho = glam::camera::rh::proj::directx::orthographic(-1.0, 1.0, -1.0, 1.0, 0.1, 10.0);
     assert_eq!(LodView::of(selection(0.1), &ortho), None);
     assert_eq!(LodView::of(selection(0.1), &Mat4::ZERO), None);
+}
+
+#[test]
+fn shadow_levels_follow_the_camera_level() {
+    for camera in 0..=3 {
+        assert_eq!(ShadowLod::Full.level(camera, 3), 0);
+        assert_eq!(ShadowLod::Camera.level(camera, 3), camera);
+        assert_eq!(ShadowLod::Coarser.level(camera, 3), (camera + 1).min(3));
+    }
+    // A mesh with fewer levels than the camera picks clamps every policy.
+    assert_eq!(ShadowLod::Camera.level(3, 1), 1);
+    assert_eq!(ShadowLod::Coarser.level(u8::MAX, 2), 2);
+    assert_eq!(ShadowLod::default(), ShadowLod::Camera);
 }
