@@ -316,15 +316,12 @@ impl LodState {
     /// policy mapping a camera level to the drawn one: the camera list's
     /// own view, a caster list the pre-pass's [`Self::shadow_view`].
     fn view_of(&self, view_proj: &Mat4, camera: bool) -> Option<(LodView, ShadowLod)> {
-        let policy = if camera {
-            ShadowLod::Camera
+        let camera_view = || LodView::of(self.selection, view_proj);
+        if camera {
+            camera_view().map(|view| (view, ShadowLod::Camera))
         } else {
-            self.shadow
-        };
-        let view = camera
-            .then(|| LodView::of(self.selection, view_proj))
-            .unwrap_or(self.shadow_view);
-        view.map(|view| (view, policy))
+            self.shadow_view.map(|view| (view, self.shadow))
+        }
     }
 
     /// Orders the list `out` of the view `view_proj` (the `camera` view or

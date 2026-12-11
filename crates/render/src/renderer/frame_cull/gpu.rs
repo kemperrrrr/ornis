@@ -129,6 +129,8 @@ impl Renderer3D {
     /// like the camera split.
     ///
     /// [`CustomGbufferDraw::shadow_level`]: crate::CustomGbufferDraw::shadow_level
+    // qual:api — host-facing shadow LOD switch (#373); in-tree callers are
+    // the pixel gate and the frame A/B.
     pub fn set_shadow_lod(&self, shadow: ShadowLod) {
         self.frame_cull_state().lod.shadow = shadow;
     }
