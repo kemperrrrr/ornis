@@ -210,6 +210,7 @@ impl Renderer3D {
             previous_palette_buffer: std::sync::RwLock::new(previous_palette_buffer),
             previous_skin_palettes: std::sync::RwLock::new(std::collections::HashMap::new()),
             custom_mesh_cache: std::sync::RwLock::new(super::mesh_cache::CustomMeshCache::default()),
+            plain_geometry: std::sync::Mutex::default(),
             morph_compute: crate::morph::MorphCompute::new(device),
             max_palettes: std::sync::atomic::AtomicU32::new(1),
             palette_count: std::sync::atomic::AtomicU32::new(0),

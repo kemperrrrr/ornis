@@ -469,6 +469,10 @@ pub struct Renderer3D {
     /// Cross-frame per-entity GPU buffers for staged custom / skinned
     /// meshes (see `mesh_cache`).
     custom_mesh_cache: std::sync::RwLock<mesh_cache::CustomMeshCache>,
+    /// Converted static custom geometry of the plain (non-textured)
+    /// extraction, kept across frames so unchanged meshes come back as the
+    /// same allocations (#379; see `plain_geometry`).
+    plain_geometry: std::sync::Mutex<crate::extraction::TexturedGeometryCache>,
     /// Morph compute pre-pass (see [`crate::morph`]): morph deltas are applied
     /// once per vertex slot into the staged output buffer, before any pass
     /// reads custom geometry.

@@ -354,6 +354,8 @@ pub fn extract_render_data(store: &SmartStore) -> FrameUpload {
 /// that never reach a renderer pay nothing, and the first frame after the
 /// enable is exhaustive by construction (writes from before it are not
 /// logged). Call this at most once per frame — the feed drains on read.
+/// `RenderSubmit` itself goes through [`extract_render_data_cached`].
+// qual:api — public stateless extraction; in-tree callers are tests since #379.
 pub fn extract_render_data_with_changes(store: &SmartStore) -> (FrameUpload, ComponentChanges) {
     let (upload, changes, _) = extract_with_changes(store, false);
     (upload, changes)
@@ -377,13 +379,36 @@ pub(crate) fn extract_textured_with_changes(
 /// The instance matrix and morph stage are rebuilt every call. Converted
 /// vertices are rebuilt when the mesh, its imported attributes, or its morph
 /// deltas change.
-// qual:allow(iosp) reason: "the cache drain and the remaining lane drain are one textured frame; splitting them would take the mesh log twice"
 pub fn extract_textured_cached(
     store: &SmartStore,
     cache: &mut TexturedGeometryCache,
 ) -> (FrameUpload, ComponentChanges, ExtractionStats) {
+    extract_cached(store, cache, true)
+}
+
+/// [`extract_render_data_with_changes`] reusing `cache` for static custom
+/// meshes, as [`extract_textured_cached`] does for the textured view.
+///
+/// A static mesh's [`CustomMeshEntry::vertices`] and
+/// [`CustomMeshEntry::indices`] stay the same allocations from frame to
+/// frame, so the renderer's per-entity staging recognizes unchanged
+/// contents by handle instead of comparing their bytes (#379).
+pub fn extract_render_data_cached(
+    store: &SmartStore,
+    cache: &mut TexturedGeometryCache,
+) -> (FrameUpload, ComponentChanges, ExtractionStats) {
+    extract_cached(store, cache, false)
+}
+
+/// One frame through `cache`; `textured` chooses the mesh view.
+// qual:allow(iosp) reason: "the cache drain and the remaining lane drain are one frame; splitting them would take the mesh log twice"
+fn extract_cached(
+    store: &SmartStore,
+    cache: &mut TexturedGeometryCache,
+    textured: bool,
+) -> (FrameUpload, ComponentChanges, ExtractionStats) {
     let geometry_changed = cache.begin_frame(store);
-    let (upload, stats) = extract_with_stats(store, true, Some(cache));
+    let (upload, stats) = extract_with_stats(store, textured, Some(cache));
     let mut changes = ComponentChanges {
         ids: Vec::new(),
         exhaustive: false,

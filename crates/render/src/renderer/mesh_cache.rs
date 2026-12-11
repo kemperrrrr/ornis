@@ -5,7 +5,10 @@
 //! keeps one pair per entity alive between frames instead:
 //!
 //! * contents identical to last frame — no upload at all (static index
-//!   lists, GPU-skinned bind-pose rows);
+//!   lists, GPU-skinned bind-pose rows). Contents staged from the same
+//!   shared handle as last frame ([`Shared`]: the entry's `Arc` lanes or its
+//!   detail levels) are known identical without comparing a byte; others
+//!   are compared with the bytes last written;
 //! * new contents that fit — `queue.write_buffer` into the existing buffer;
 //! * new contents that do not fit — the buffer is recreated (the only path
 //!   that allocates; counted by the cache allocation counter).
@@ -19,12 +22,120 @@
 //! levels after the source indices, and authored levels their own rows
 //! after the source rows (see [`super::custom_lod`]).
 
-use super::custom_lod::LodCache;
+use super::custom_lod::{CustomLods, LodCache};
 use crate::mesh::{Mesh, Vertex};
 use crate::morph::MorphDraw;
 use ornis_core::Entity;
 use std::collections::HashMap;
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
+
+/// The shared, immutable contents a slot was filled from (#379). The slot
+/// holds the clone, so the allocation outlives it and pointer identity
+/// means the same bytes: an update from the same handle keeps the buffer
+/// without comparing them.
+#[derive(Clone)]
+enum Shared {
+    /// An entry's converted rows.
+    Rows(Arc<[Vertex]>),
+    /// An entry's triangle indices.
+    Indices(Arc<[u32]>),
+    /// An entry's detail levels: their index list, or their rows when
+    /// they carry their own ([`CustomLods::vertices`]).
+    Levels(Arc<CustomLods>),
+}
+
+impl Shared {
+    /// Whether `self` and `other` are the same allocation.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rows(held), Self::Rows(new)) => Arc::ptr_eq(held, new),
+            (Self::Indices(held), Self::Indices(new)) => Arc::ptr_eq(held, new),
+            (Self::Levels(held), Self::Levels(new)) => Arc::ptr_eq(held, new),
+            _ => false,
+        }
+    }
+}
+
+/// What one staging writes: the rows and indices, and the shared handles
+/// they come from (`None`: compared by bytes).
+pub(crate) struct StagedContents<'a, T> {
+    rows: &'a [T],
+    indices: &'a [u32],
+    rows_from: Option<Shared>,
+    indices_from: Option<Shared>,
+}
+
+impl<'a> StagedContents<'a, Vertex> {
+    /// A CPU-drawn entry's classic rows and indices, or those of its detail
+    /// levels `lods`, with the handles they come from.
+    fn leveled(
+        entry: &'a crate::extraction::CustomMeshEntry,
+        lods: Option<&'a Arc<CustomLods>>,
+    ) -> Self {
+        let level_rows = lods.and_then(|lods| lods.vertices.as_deref());
+        let (rows, rows_from) = match (lods, level_rows) {
+            (Some(lods), Some(rows)) => (rows, Shared::Levels(Arc::clone(lods))),
+            _ => (
+                &entry.vertices[..],
+                Shared::Rows(Arc::clone(&entry.vertices)),
+            ),
+        };
+        let (indices, indices_from) = match lods {
+            Some(lods) => (lods.indices.as_slice(), Shared::Levels(Arc::clone(lods))),
+            None => (
+                &entry.indices[..],
+                Shared::Indices(Arc::clone(&entry.indices)),
+            ),
+        };
+        Self {
+            rows,
+            indices,
+            rows_from: Some(rows_from),
+            indices_from: Some(indices_from),
+        }
+    }
+}
+
+/// One slot's new bytes and the shared handle they come from.
+struct SlotContents<'a> {
+    data: &'a [u8],
+    from: Option<Shared>,
+}
+
+/// [`StagedContents`] as the bytes of the vertex and index slots.
+struct StagedBytes<'a> {
+    rows: SlotContents<'a>,
+    indices: SlotContents<'a>,
+}
+
+impl<'a, T: bytemuck::Pod> StagedContents<'a, T> {
+    /// The rows and indices as slot bytes, with their handles.
+    fn bytes(self) -> StagedBytes<'a> {
+        StagedBytes {
+            rows: SlotContents {
+                data: bytemuck::cast_slice(self.rows),
+                from: self.rows_from,
+            },
+            indices: SlotContents {
+                data: bytemuck::cast_slice(self.indices),
+                from: self.indices_from,
+            },
+        }
+    }
+}
+
+impl<'a, T> StagedContents<'a, T> {
+    /// Contents without shared handles.
+    fn plain(rows: &'a [T], indices: &'a [u32]) -> Self {
+        Self {
+            rows,
+            indices,
+            rows_from: None,
+            indices_from: None,
+        }
+    }
+}
 
 /// Buffer counters of the custom-mesh cache (tests).
 #[cfg(test)]
@@ -34,6 +145,9 @@ pub(crate) struct CustomMeshBufferStats {
     pub(crate) allocations: u64,
     /// `queue.write_buffer` uploads into an existing buffer.
     pub(crate) writes: u64,
+    /// Updates that compared bytes: their contents came from no shared
+    /// handle, or from another one than last time.
+    pub(crate) compares: u64,
     /// Entities currently holding a cached buffer pair.
     pub(crate) cached_entities: usize,
 }
@@ -77,14 +191,17 @@ impl SlotKind {
 struct Counters {
     allocations: u64,
     writes: u64,
+    compares: u64,
 }
 
-/// One GPU buffer plus the bytes last written to it.
+/// One GPU buffer plus the bytes last written to it and the shared handle
+/// they came from.
 struct Slot {
     kind: SlotKind,
     buffer: wgpu::Buffer,
     capacity: u64,
     bytes: Vec<u8>,
+    from: Option<Shared>,
 }
 
 impl Slot {
@@ -99,6 +216,7 @@ impl Slot {
             }),
             capacity: data.len() as u64,
             bytes: data.to_vec(),
+            from: None,
         }
     }
 
@@ -120,7 +238,20 @@ impl Slot {
             }),
             capacity: size.max(4),
             bytes: Vec::new(),
+            from: None,
         }
+    }
+
+    /// A slot holding `contents`, remembering their handle.
+    fn filled(
+        device: &wgpu::Device,
+        kind: SlotKind,
+        contents: &SlotContents<'_>,
+        counters: &mut Counters,
+    ) -> Self {
+        let mut slot = Self::create(device, kind, contents.data, counters);
+        slot.from.clone_from(&contents.from);
+        slot
     }
 
     /// Unchanged — nothing; fits — `write_buffer`; grew — recreate.
@@ -128,11 +259,24 @@ impl Slot {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        data: &[u8],
+        contents: &SlotContents<'_>,
         counters: &mut Counters,
     ) {
-        let action = self.plan(data);
-        action.apply(self, device, queue, data, counters);
+        // The same handle as last time: the same bytes, known without
+        // comparing them.
+        let held = self
+            .from
+            .as_ref()
+            .zip(contents.from.as_ref())
+            .is_some_and(|(held, new)| held.same(new));
+        let action = if held {
+            SlotAction::Keep
+        } else {
+            counters.compares += 1;
+            self.plan(contents.data)
+        };
+        action.apply(self, device, queue, contents.data, counters);
+        self.from.clone_from(&contents.from);
     }
 
     /// Decides what an update with `data` needs; pure, touches no GPU state.
@@ -268,6 +412,7 @@ impl CustomMeshCache {
         CustomMeshBufferStats {
             allocations: self.counters.allocations,
             writes: self.counters.writes,
+            compares: self.counters.compares,
             cached_entities: self.meshes.len(),
         }
     }
@@ -304,25 +449,18 @@ impl CustomMeshCache {
             } else {
                 None
             };
-            let staged_indices: &[u32] = lods
-                .as_deref()
-                .map_or(&indices[..], |lods| lods.indices.as_slice());
-            let staged_rows: &[Vertex] = lods
-                .as_deref()
-                .and_then(|lods| lods.vertices.as_deref())
-                .unwrap_or(&entry.vertices);
             // Generated levels index only rows the source indexes
             // (`generate_lod_chain`), and authored ones were validated by
             // their conversion, so the source alone is validated: per-frame
             // staging scans no more indices than without levels.
             return Some(
                 super::meshes::validate_rows(entry.vertices.len(), indices).map(|()| {
+                    let contents = StagedContents::leveled(entry, lods.as_ref());
                     let mut staged = self.stage(
                         device,
                         queue,
                         entry.entity,
-                        staged_rows,
-                        staged_indices,
+                        contents,
                         morph,
                         crate::morph::VERTEX_WORDS,
                     );
@@ -335,56 +473,55 @@ impl CustomMeshCache {
         }
         let rows = entry.skinned_gpu_vertices()?;
         Some(super::meshes::validate_rows(rows.len(), indices).map(|()| {
+            let mut contents = StagedContents::plain(&rows[..], indices);
+            contents.indices_from = Some(Shared::Indices(Arc::clone(indices)));
             self.stage(
                 device,
                 queue,
                 entry.entity,
-                &rows,
-                indices,
+                contents,
                 morph,
                 crate::morph::SKINNED_VERTEX_WORDS,
             )
         }))
     }
 
-    /// Returns an entry's cached buffers holding `rows` / `indices` (already
-    /// validated by the caller). A second request for the same entity within
-    /// one frame gets fresh, uncached buffers so it cannot overwrite the first
-    /// one before submit.
+    /// Returns an entry's cached buffers holding the rows and indices of
+    /// `contents` (already validated by the caller). A second request for
+    /// the same entity within one frame gets fresh, uncached buffers so it
+    /// cannot overwrite the first one before submit.
     ///
     /// `morph` is the entry's staged record and `words` its row width. With a
     /// record, the returned [`StagedEntry::morph`] carries the pre-pass
     /// buffers and [`StagedEntry::mesh`] binds the morphed output slot, which
     /// the pre-pass fills at record time; without one the mesh binds the base
     /// rows and nothing extra is allocated.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage<T: bytemuck::Pod>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         entity: Entity,
-        rows: &[T],
-        indices: &[u32],
+        contents: StagedContents<'_, T>,
         morph: Option<&crate::morph::StagedMorph>,
         words: u32,
     ) -> StagedEntry {
-        let vertices: &[u8] = bytemuck::cast_slice(rows);
-        let index_bytes: &[u8] = bytemuck::cast_slice(indices);
-        let vertex_count = rows.len() as u32;
+        let vertex_count = contents.rows.len() as u32;
+        let num_indices = contents.indices.len() as u32;
+        let bytes = contents.bytes();
         let frame = self.frame;
         let counters = &mut self.counters;
         let cached = match self.meshes.get_mut(&entity) {
             Some(m) if m.seen_frame == frame => None,
             Some(m) => {
                 m.seen_frame = frame;
-                m.vertex.update(device, queue, vertices, counters);
-                m.index.update(device, queue, index_bytes, counters);
+                m.vertex.update(device, queue, &bytes.rows, counters);
+                m.index.update(device, queue, &bytes.indices, counters);
                 Some(&mut *m)
             }
             None => {
                 let m = CachedMesh {
-                    vertex: Slot::create(device, SlotKind::Vertex, vertices, counters),
-                    index: Slot::create(device, SlotKind::Index, index_bytes, counters),
+                    vertex: Slot::filled(device, SlotKind::Vertex, &bytes.rows, counters),
+                    index: Slot::filled(device, SlotKind::Index, &bytes.indices, counters),
                     morph: None,
                     seen_frame: frame,
                 };
@@ -394,8 +531,8 @@ impl CustomMeshCache {
         let (base_buffer, index_buffer, mesh_slot) = match cached {
             Some(m) => (m.vertex.buffer.clone(), m.index.buffer.clone(), Some(m)),
             None => (
-                Slot::create(device, SlotKind::Vertex, vertices, counters).buffer,
-                Slot::create(device, SlotKind::Index, index_bytes, counters).buffer,
+                Slot::create(device, SlotKind::Vertex, bytes.rows.data, counters).buffer,
+                Slot::create(device, SlotKind::Index, bytes.indices.data, counters).buffer,
                 None,
             ),
         };
@@ -436,7 +573,7 @@ impl CustomMeshCache {
             mesh: Mesh {
                 vertex_buffer,
                 index_buffer,
-                num_indices: indices.len() as u32,
+                num_indices,
                 vertex_count,
                 // Never in the culled shared batch (#337): unbounded.
                 bounding_radius: f32::INFINITY,
@@ -488,8 +625,11 @@ impl MorphSlot {
         base: &wgpu::Buffer,
         counters: &mut Counters,
     ) -> MorphDraw {
-        let record_bytes: &[u8] = bytemuck::cast_slice(&record.words);
-        self.record.update(device, queue, record_bytes, counters);
+        let record_words = SlotContents {
+            data: bytemuck::cast_slice(&record.words),
+            from: None,
+        };
+        self.record.update(device, queue, &record_words, counters);
         let output_bytes = (layout.vertex_count as u64) * (layout.words as u64) * 4;
         if self.vertex_count != layout.vertex_count || self.words != layout.words {
             self.out = Slot::create_with_size(
@@ -543,8 +683,7 @@ mod tests {
                         device,
                         queue,
                         *entity,
-                        bytes,
-                        &TRI,
+                        StagedContents::plain(bytes, &TRI),
                         None,
                         crate::morph::VERTEX_WORDS,
                     )

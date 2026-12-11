@@ -47,6 +47,15 @@ fn placed(distance: f32, scale: f32) -> InstanceData {
     }
 }
 
+/// A renderer of the test surface.
+fn test_renderer(device: &wgpu::Device) -> super::super::Renderer3D {
+    super::super::Renderer3D::new(
+        device,
+        &super::super::indirect_draw_gpu::surface_config(),
+        1,
+    )
+}
+
 /// Levels a test expects built inline.
 fn built(lods: Option<Arc<CustomLods>>) -> Arc<CustomLods> {
     lods.unwrap_or_else(|| unreachable!("a light mesh builds inline"))
@@ -206,11 +215,7 @@ fn staged_rigid_customs_carry_and_select_their_levels() {
     let Some((device, queue)) = super::super::test_util::try_device() else {
         return;
     };
-    let renderer = super::super::Renderer3D::new(
-        &device,
-        &super::super::indirect_draw_gpu::surface_config(),
-        1,
-    );
+    let renderer = test_renderer(&device);
     let sphere = soup(TESSELLATION);
     let mut skinned = rigid_entry(3, &sphere, placed(200.0, 1.0));
     skinned.lod = CustomLod::Off;
@@ -267,6 +272,47 @@ fn staged_rigid_customs_carry_and_select_their_levels() {
         assert_eq!(entry.mesh.num_indices, source);
         assert_eq!(entry.mesh.lods.len(), usize::from(top) + 1);
     }
+}
+
+/// Staging the same allocations as last frame keeps the buffers without
+/// comparing a byte, leveled or not (#379); equal contents in fresh
+/// allocations are compared once, kept without an upload, and then
+/// recognized by their handles too.
+#[test]
+fn unchanged_handles_skip_the_byte_comparison() {
+    let Some((device, queue)) = super::super::test_util::try_device() else {
+        return;
+    };
+    let renderer = test_renderer(&device);
+    let stats = || super::super::read_lock(&renderer.custom_mesh_cache).stats();
+    let sphere = soup(TESSELLATION);
+    let entries = [
+        rigid_entry(1, &sphere, placed(5.0, 1.0)),
+        rigid_entry(2, &sphere, placed(200.0, 1.0)),
+    ];
+    for selection in [SELECTION, LodSelection::OFF] {
+        renderer.set_lod_selection(selection);
+        // Switching selection changes the handles: compared once.
+        renderer.stage_custom_meshes(&device, &queue, &entries);
+        let settled = stats();
+        for _ in 0..3 {
+            renderer.stage_custom_meshes(&device, &queue, &entries);
+        }
+        assert_eq!(stats().compares, settled.compares, "{selection:?}");
+        assert_eq!(stats().writes, settled.writes, "{selection:?}");
+    }
+    let fresh = [
+        rigid_entry(1, &sphere, placed(5.0, 1.0)),
+        rigid_entry(2, &sphere, placed(200.0, 1.0)),
+    ];
+    let before = stats();
+    renderer.stage_custom_meshes(&device, &queue, &fresh);
+    let after = stats();
+    assert_eq!(after.compares, before.compares + 4, "rows and indices each");
+    assert_eq!(after.writes, before.writes);
+    assert_eq!(after.allocations, before.allocations);
+    renderer.stage_custom_meshes(&device, &queue, &fresh);
+    assert_eq!(stats().compares, after.compares);
 }
 
 #[test]
