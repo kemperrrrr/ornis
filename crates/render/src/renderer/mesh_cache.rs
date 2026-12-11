@@ -299,7 +299,11 @@ impl CustomMeshCache {
         let indices = &entry.indices;
         if !gpu_draw {
             let leveled = !matches!(entry.lod, crate::extraction::CustomLod::Off);
-            let lods = (self.generate_lods && leveled).then(|| self.lods.lods(self.frame, entry));
+            let lods = if self.generate_lods && leveled {
+                self.lods.lods(self.frame, entry)
+            } else {
+                None
+            };
             let staged_indices: &[u32] = lods
                 .as_deref()
                 .map_or(&indices[..], |lods| lods.indices.as_slice());

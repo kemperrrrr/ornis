@@ -3,7 +3,10 @@
 //! A node may list lower-detail nodes in `extensions.MSFT_lod.ids`, finest
 //! first. Primitive `p` of the node's mesh gets primitive `p` of each listed
 //! node's mesh as one level ([`ModelPrimitive::lods`](crate::ModelPrimitive::lods)),
-//! imported by the same rules as any primitive. A level that cannot be
+//! read by the same rules as any primitive (geometry and shading lanes
+//! only). At most three levels attach, only to rigid primitives (no skin,
+//! no morph targets), and only from nodes with the same local transform as
+//! the base node: levels are drawn in its place. A level that cannot be
 //! attached is counted in [`ImportStats::skipped_lods`](crate::ImportStats::skipped_lods)
 //! and never in the primitive counters, since the base primitive imported.
 //! `MSFT_screencoverage` (node extras) is ignored: the renderer picks levels
@@ -12,12 +15,16 @@
 use gltf::Node;
 use gltf::mesh::Mesh;
 
-use super::Import;
-use crate::LoadedMesh;
+use super::{Import, read_shading};
+use crate::LoadedLod;
 
 /// The extension name; [`crate::basis_extension::parse`] also strips it
 /// from `extensionsRequired`, since the importer implements it.
 pub(crate) const EXTENSION: &str = "MSFT_lod";
+
+/// Levels kept per primitive: the renderer draws the base and up to three
+/// coarser levels.
+const MAX_LEVELS: usize = 3;
 
 /// Document node indices listed by `node`'s `MSFT_lod.ids`, finest first;
 /// `None` for an entry that is no index (or for a malformed `ids`).
@@ -40,18 +47,27 @@ fn lod_ids(node: &Node<'_>) -> Vec<Option<usize>> {
 impl Import<'_> {
     /// Attaches the `MSFT_lod` levels of `node`, whose mesh primitive `p`
     /// became model primitive `imported[p]` (`None` when it was skipped).
+    /// Levels past [`MAX_LEVELS`], levels whose node is placed differently
+    /// from `node` (local TRS), and every level of a skinned or morphed
+    /// primitive (drawn without levels) are counted as skipped.
     pub(super) fn attach_lods(&mut self, node: &Node<'_>, imported: &[Option<usize>]) {
         let document = self.document;
-        for id in lod_ids(node) {
+        let placement = node.transform().decomposed();
+        for (rank, id) in lod_ids(node).into_iter().enumerate() {
             let mesh = id
+                .filter(|_| rank < MAX_LEVELS)
                 .and_then(|id| document.nodes().nth(id))
+                .filter(|lod_node| lod_node.transform().decomposed() == placement)
                 .and_then(|lod_node| lod_node.mesh());
             for (primitive, model_index) in imported.iter().enumerate() {
                 let Some(model_index) = *model_index else {
                     continue;
                 };
+                let base = &self.primitives[model_index].mesh;
+                let rigid = base.joints.is_none() && base.morph_targets.is_empty();
                 let level = mesh
                     .as_ref()
+                    .filter(|_| rigid)
                     .and_then(|mesh| self.import_level(mesh, primitive));
                 match level {
                     Some(level) => {
@@ -64,15 +80,27 @@ impl Import<'_> {
         }
     }
 
-    /// Primitive `index` of the level `mesh`, imported like a primitive
-    /// without touching the primitive counters (its skips are counted as
-    /// a skipped level by the caller).
-    fn import_level(&mut self, mesh: &Mesh<'_>, index: usize) -> Option<LoadedMesh> {
+    /// Primitive `index` of the level `mesh`: its soup and shading lanes,
+    /// read by the primitive rules without touching the primitive counters
+    /// (its skips are counted as a skipped level by the caller), and
+    /// without the skin, morph targets, material, or tangent bake a level
+    /// never uses.
+    fn import_level(&mut self, mesh: &Mesh<'_>, index: usize) -> Option<LoadedLod> {
         let primitive = mesh.primitives().nth(index)?;
         let stats = self.stats.clone();
-        let level = self.import_primitive(&primitive, &[], &[]);
+        let soup = self.read_soup(&primitive);
         self.stats = stats;
-        level.map(|(level, _material)| level)
+        let (positions, indices) = soup?;
+        let buffers = self.buffers;
+        let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+        let (normals, uvs, tangents) = read_shading(&reader, positions.len());
+        Some(LoadedLod {
+            positions,
+            indices,
+            normals,
+            uvs,
+            tangents,
+        })
     }
 }
 
@@ -100,9 +128,16 @@ mod tests {
         serde_json::to_vec(&doc).unwrap()
     }
 
+    /// `document(ids)` after `edit`.
+    fn edited(ids: Value, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let mut doc: Value = serde_json::from_slice(&document(ids)).unwrap();
+        edit(&mut doc);
+        serde_json::to_vec(&doc).unwrap()
+    }
+
     #[test]
     fn listed_levels_attach_to_the_primitive_and_bad_ones_are_counted() {
-        let model = crate::load_slice(&document(json!([1, 2, 3, 99, 1]))).unwrap();
+        let model = crate::load_slice(&document(json!([1, 2, 1]))).unwrap();
         assert_eq!(
             model.nodes.len(),
             1,
@@ -116,17 +151,48 @@ mod tests {
             assert_eq!(level.indices, primitive.mesh.indices);
         }
         assert_eq!(model.stats.lod_levels, 2);
-        assert_eq!(model.stats.skipped_lods, 3);
+        assert_eq!(model.stats.skipped_lods, 1, "the line primitive");
         assert_eq!(model.stats.skipped_non_triangle, 0);
         assert_eq!((model.stats.primitives_total, model.stats.entities), (1, 1));
         assert!(!model.stats.is_clean());
+        let model = crate::load_slice(&document(json!([3, 99, 1]))).unwrap();
+        assert_eq!(model.primitives[0].lods.len(), 1);
+        assert_eq!(model.stats.skipped_lods, 2, "no mesh, no node");
+    }
+
+    #[test]
+    fn levels_past_three_or_placed_elsewhere_are_skipped() {
+        let model = crate::load_slice(&document(json!([1, 1, 1, 1]))).unwrap();
+        assert_eq!(model.primitives[0].lods.len(), 3);
+        assert_eq!(model.stats.skipped_lods, 1);
+        let moved = edited(json!([4]), |doc| {
+            let node = json!({"name": "lod-moved", "mesh": 0, "translation": [1.0, 0.0, 0.0]});
+            doc["nodes"].as_array_mut().unwrap().push(node);
+        });
+        let model = crate::load_slice(&moved).unwrap();
+        assert!(model.primitives[0].lods.is_empty());
+        assert_eq!(model.stats.skipped_lods, 1);
+    }
+
+    #[test]
+    fn a_morphed_primitive_gets_no_levels() {
+        let morphed = edited(json!([1]), |doc| {
+            let primitive = &mut doc["meshes"][0]["primitives"][0];
+            let positions = primitive["attributes"]["POSITION"].clone();
+            primitive["targets"] = json!([{"POSITION": positions}]);
+        });
+        let model = crate::load_slice(&morphed).unwrap();
+        assert_eq!(model.primitives[0].mesh.morph_targets.len(), 1);
+        assert!(model.primitives[0].lods.is_empty());
+        assert_eq!(model.stats.skipped_lods, 1);
     }
 
     #[test]
     fn a_required_msft_lod_still_imports() {
-        let mut doc: Value = serde_json::from_slice(&document(json!([1]))).unwrap();
-        doc["extensionsRequired"] = json!(["MSFT_lod"]);
-        let model = crate::load_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let required = edited(json!([1]), |doc| {
+            doc["extensionsRequired"] = json!(["MSFT_lod"]);
+        });
+        let model = crate::load_slice(&required).unwrap();
         assert_eq!(model.primitives[0].lods.len(), 1);
     }
 

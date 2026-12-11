@@ -24,14 +24,14 @@ pub(super) fn levels(
     let mut all = indices.to_vec();
     let mut levels = vec![LodLevel {
         first_index: 0,
-        index_count: indices.len() as u32,
+        index_count: u32::try_from(indices.len()).ok()?,
         base_vertex: 0,
     }];
     let converted = lods.levels().iter().filter_map(convert);
     for (level_rows, level_indices) in converted.take(MAX_LOD_LEVELS - 1) {
         levels.push(LodLevel {
-            first_index: all.len() as u32,
-            index_count: level_indices.len() as u32,
+            first_index: u32::try_from(all.len()).ok()?,
+            index_count: u32::try_from(level_indices.len()).ok()?,
             base_vertex: i32::try_from(rows.len()).ok()?,
         });
         rows.extend(level_rows);

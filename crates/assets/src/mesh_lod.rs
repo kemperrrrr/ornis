@@ -7,14 +7,22 @@
 //! level as an index range of one buffer holding all levels back to back
 //! ([`LodChain::indices`](crate::mesh_lod::LodChain::indices), [`LodChain::levels`](crate::mesh_lod::LodChain::levels)).
 //!
-//! Each level is simplified from the source towards [`LEVEL_RATIO`](crate::mesh_lod::LEVEL_RATIO) of the
-//! previous target, bounded by its own error ([`LEVEL_ERRORS`](crate::mesh_lod::LEVEL_ERRORS), relative to
-//! the mesh extent). The bounds grow as the screen sizes at which a renderer
+//! Each level is simplified from the previous one (about twice as fast as
+//! simplifying every level from the source, for the same triangle counts)
+//! towards [`LEVEL_RATIO`](crate::mesh_lod::LEVEL_RATIO) of the previous target. Its error against the
+//! source stays within its bound ([`LEVEL_ERRORS`](crate::mesh_lod::LEVEL_ERRORS), relative to the mesh
+//! extent): each step may only add the difference to the previous bound. The bounds grow as the screen sizes at which a renderer
 //! switches to that level shrink (see `ornis_render::LodSelection`), so the
 //! on-screen error of every level stays about the same: well under a pixel
 //! for the boundaries the render benches use. A level that does not reduce
 //! the previous one by at least [`MIN_REDUCTION`](crate::mesh_lod::MIN_REDUCTION) is left out, and the chain
 //! ends early on a mesh the simplifier cannot reduce any further.
+//!
+//! The simplifier sees positions only, but it finds attribute seams
+//! itself: vertices sharing a position with different attributes (a UV
+//! seam, a hard normal edge) are split wedges, and a seam edge collapses
+//! only along the seam with both sides together, so seams stay closed.
+//! Attribute distortion inside a chart is not weighed.
 //!
 //! Authored levels (glTF `MSFT_lod`) arrive instead as [`AuthoredLods`](crate::mesh_lod::AuthoredLods)
 //! (`MeshAttributes::lods`): separate soups a renderer prefers over
@@ -38,8 +46,9 @@ pub const MAX_GENERATED_LEVELS: usize = 3;
 /// batch.
 pub const LEVEL_RATIO: f32 = 0.25;
 
-/// Simplification error bound of each generated level, relative to the
-/// mesh extent (`meshopt` `target_error`).
+/// Error bound of each generated level against the source, relative to
+/// the mesh extent (`meshopt` `target_error`, spent across the steps from
+/// level to level).
 pub const LEVEL_ERRORS: [f32; MAX_GENERATED_LEVELS] = [0.02, 0.05, 0.12];
 
 /// Share of the previous level's indices a new level has to drop to be kept.
@@ -89,7 +98,8 @@ impl LodChain {
 /// [`MAX_GENERATED_LEVELS`] coarser levels (see the module docs for the
 /// targets and error bounds).
 ///
-/// Deterministic, and never panics on bad input: an index list that is not
+/// Deterministic on one target (another CPU architecture may differ by a
+/// few triangles per level), and never panics on bad input: an index list that is not
 /// made of whole triangles, an index past `positions`, or a non-finite
 /// position returns the source-only chain ([`LodChain::source`]).
 /// Degenerate triangles of the source stay in level 0 and are left out of
@@ -100,20 +110,25 @@ pub fn generate_lod_chain(positions: &[[f32; 3]], indices: &[u32]) -> LodChain {
     let Some(input) = simplifier_input(positions, indices) else {
         return chain;
     };
+    let mut input = input;
     let mut destination = vec![0u32; input.len()];
     let mut target = indices.len();
     let mut previous = indices.len();
+    let mut spent = 0.0;
     for error in LEVEL_ERRORS {
         target = whole_triangles(target as f32 * LEVEL_RATIO);
         if target < MIN_LEVEL_TRIANGLES * TRIANGLE_CORNERS {
             break;
         }
-        let count = simplify(&mut destination, &input, positions, target, error);
+        let count = simplify(&mut destination, &input, positions, target, error - spent);
         if count == 0 || !reduces(previous, count) {
             continue;
         }
         chain.push(&destination[..count]);
+        input.truncate(count);
+        input.copy_from_slice(&destination[..count]);
         previous = count;
+        spent = error;
     }
     chain
 }
@@ -209,6 +224,61 @@ mod tests {
         }
         let vertices = positions.len() as u32;
         assert!(chain.indices.iter().all(|&index| index < vertices));
+    }
+
+    /// [`grid`] with its right half a separate UV chart: the seam column's
+    /// vertices are duplicated for the right half's triangles. Returns the
+    /// index of the first duplicate too.
+    fn split_grid(cells: u32) -> (Vec<[f32; 3]>, Vec<u32>, u32) {
+        let (mut positions, mut indices) = grid(cells);
+        let (side, seam) = (cells + 1, cells / 2);
+        let first_twin = positions.len() as u32;
+        for row in 0..side {
+            positions.push(positions[(row * side + seam) as usize]);
+        }
+        for triangle in indices.chunks_exact_mut(TRIANGLE_CORNERS) {
+            if triangle.iter().any(|&index| index % side > seam) {
+                for index in triangle.iter_mut().filter(|index| **index % side == seam) {
+                    *index = first_twin + *index / side;
+                }
+            }
+        }
+        (positions, indices, first_twin)
+    }
+
+    #[test]
+    fn uv_seams_stay_closed() {
+        let cells = 32;
+        let (positions, indices, first_twin) = split_grid(cells);
+        let on_seam = |index: u32, right: bool| {
+            if right {
+                index >= first_twin
+            } else {
+                index < first_twin && index % (cells + 1) == cells / 2
+            }
+        };
+        let chain = generate_lod_chain(&positions, &indices);
+        assert!(chain.levels.len() > 1, "{:?}", chain.levels);
+        for level in 1..chain.levels.len() {
+            let triangles = chain.level(level).unwrap_or_default();
+            // The seam edges of one chart, as position pairs.
+            let seam_edges = |right: bool| {
+                let mut edges = std::collections::BTreeSet::new();
+                for corners in triangles.chunks_exact(TRIANGLE_CORNERS) {
+                    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                        let (a, b) = (corners[a], corners[b]);
+                        if on_seam(a, right) && on_seam(b, right) {
+                            let key = |index: u32| positions[index as usize].map(f32::to_bits);
+                            edges.insert([key(a), key(b)].min([key(b), key(a)]));
+                        }
+                    }
+                }
+                edges
+            };
+            let left = seam_edges(false);
+            assert!(!left.is_empty(), "level {level}");
+            assert_eq!(left, seam_edges(true), "level {level}: both sides match");
+        }
     }
 
     #[test]

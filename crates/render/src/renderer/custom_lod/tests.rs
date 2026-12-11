@@ -47,6 +47,11 @@ fn placed(distance: f32, scale: f32) -> InstanceData {
     }
 }
 
+/// Levels a test expects built inline.
+fn built(lods: Option<Arc<CustomLods>>) -> Arc<CustomLods> {
+    lods.unwrap_or_else(|| unreachable!("a light mesh builds inline"))
+}
+
 /// A rigid entry of `entity` holding the converted `soup` (fresh lanes).
 fn rigid_entry(
     entity: u32,
@@ -107,7 +112,7 @@ fn levels_are_generated_once_per_contents() {
     let sphere = soup(TESSELLATION);
     let mut cache = LodCache::default();
     let first = rigid_entry(1, &sphere, placed(5.0, 1.0));
-    let lods = cache.lods(1, &first);
+    let lods = built(cache.lods(1, &first));
     assert!(lods.levels.len() > 1, "{:?}", lods.levels);
     assert_eq!(lods.levels[0].index_count as usize, first.indices.len());
     assert_eq!(&lods.indices[..first.indices.len()], &first.indices[..]);
@@ -117,17 +122,17 @@ fn levels_are_generated_once_per_contents() {
             .all(|pair| pair[1].index_count < pair[0].index_count)
     );
     // A second entity with the same contents shares the generation.
-    let twin = cache.lods(1, &rigid_entry(2, &sphere, placed(9.0, 1.0)));
+    let twin = built(cache.lods(1, &rigid_entry(2, &sphere, placed(9.0, 1.0))));
     assert!(Arc::ptr_eq(&lods, &twin));
     assert_eq!(cache.generated(), 1);
     cache.end_frame(1);
     // Unchanged contents in fresh lanes: kept; an entity not staged: dropped.
-    let kept = cache.lods(2, &rigid_entry(1, &sphere, placed(5.0, 1.0)));
+    let kept = built(cache.lods(2, &rigid_entry(1, &sphere, placed(5.0, 1.0))));
     assert!(Arc::ptr_eq(&lods, &kept));
     cache.end_frame(2);
     assert!(!cache.by_entity.contains_key(&Entity::new(2)));
     // Changed contents generate again.
-    let changed = cache.lods(3, &rigid_entry(1, &soup((24, 16)), placed(5.0, 1.0)));
+    let changed = built(cache.lods(3, &rigid_entry(1, &soup((24, 16)), placed(5.0, 1.0))));
     assert!(!Arc::ptr_eq(&lods, &changed));
     assert_eq!(cache.generated(), 2);
     drop((lods, twin, kept, changed));
@@ -155,7 +160,7 @@ fn authored_levels_replace_generation_with_their_own_rows() {
     let mut entry = rigid_entry(1, &sphere, placed(5.0, 1.0));
     entry.lod = authored(&coarse);
     let mut cache = LodCache::default();
-    let lods = cache.lods(1, &entry);
+    let lods = built(cache.lods(1, &entry));
     // The source, then the first three authored levels with their rows.
     assert_eq!(lods.levels.len(), MAX_LOD_LEVELS);
     let rows = lods.vertices.as_deref().unwrap_or_default();
@@ -175,24 +180,24 @@ fn authored_levels_replace_generation_with_their_own_rows() {
     }
     assert_eq!(rows.len(), base);
     // The same levels share; the generated entry of the same rows does not.
-    let twin = cache.lods(
+    let twin = built(cache.lods(
         1,
         &CustomMeshEntry {
             entity: Entity::new(2),
             ..entry.clone()
         },
-    );
+    ));
     assert!(Arc::ptr_eq(&lods, &twin));
-    let generated = cache.lods(1, &rigid_entry(3, &sphere, placed(5.0, 1.0)));
+    let generated = built(cache.lods(1, &rigid_entry(3, &sphere, placed(5.0, 1.0))));
     assert!(generated.vertices.is_none());
     assert!(!Arc::ptr_eq(&lods, &generated));
     // New authored levels on the same entity rebuild.
     entry.lod = authored(&coarse[..1]);
-    assert_eq!(cache.lods(2, &entry).levels.len(), 2);
+    assert_eq!(built(cache.lods(2, &entry)).levels.len(), 2);
     // No level converts: generated levels instead.
     let broken = (coarse[0].0.clone(), vec![0, 1, u32::MAX]);
     entry.lod = authored(&[broken]);
-    let fallback = cache.lods(3, &entry);
+    let fallback = built(cache.lods(3, &entry));
     assert!(fallback.vertices.is_none() && fallback.levels.len() > 1);
 }
 
@@ -249,4 +254,48 @@ fn staged_rigid_customs_carry_and_select_their_levels() {
             .iter()
             .all(|entry| entry.mesh.lods.is_empty() && entry.lod == 0)
     );
+    assert!(staged.iter().all(|entry| entry.mesh.num_indices == source));
+    // On again: the same buffers carry the levels again.
+    renderer.set_lod_selection(SELECTION);
+    let mut staged = renderer.stage_custom_meshes(&device, &queue, &entries);
+    renderer.select_custom_lods(&view_proj(), &mut staged);
+    assert_eq!(
+        staged.iter().map(|entry| entry.lod).collect::<Vec<_>>(),
+        [0, top, 0]
+    );
+    for entry in &staged[..2] {
+        assert_eq!(entry.mesh.num_indices, source);
+        assert_eq!(entry.mesh.lods.len(), usize::from(top) + 1);
+    }
+}
+
+#[test]
+fn heavy_meshes_build_in_the_background_and_draw_level_zero_meanwhile() {
+    let heavy = rigid_entry(1, &soup((128, 96)), placed(5.0, 1.0));
+    assert!(heavy.indices.len() > build::INLINE_INDICES);
+    let mut cache = LodCache::default();
+    assert!(cache.lods(1, &heavy).is_none());
+    assert_eq!(cache.builds.in_flight(), 1);
+    // Not ready: the entity selects level 0. A light mesh still builds
+    // inline in the same frame.
+    let light = rigid_entry(2, &soup(TESSELLATION), placed(5.0, 1.0));
+    built(cache.lods(1, &light));
+    cache.end_frame(1);
+    let mut frame = 1;
+    let lods = loop {
+        frame += 1;
+        if let Some(lods) = cache.lods(frame, &heavy) {
+            break lods;
+        }
+        cache.end_frame(frame);
+        assert!(frame < 20_000, "the background build never finished");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert!(lods.levels.len() > 1);
+    assert_eq!(lods.levels[0].index_count as usize, heavy.indices.len());
+    assert_eq!(cache.builds.in_flight(), 0);
+    assert_eq!(cache.generated(), 2);
+    // Kept like an inline build.
+    let kept = built(cache.lods(frame + 1, &heavy));
+    assert!(Arc::ptr_eq(&lods, &kept));
 }

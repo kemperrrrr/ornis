@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// One authored coarser level of a custom mesh: its own triangle soup and
@@ -33,9 +34,15 @@ pub struct AuthoredLod {
 pub struct AuthoredLods(Arc<[AuthoredLod]>);
 
 impl AuthoredLods {
-    /// The levels `levels`, or `None` when there are none.
+    /// Levels kept at most: a renderer draws the source and up to three
+    /// coarser levels.
+    pub const MAX_LEVELS: usize = super::MAX_GENERATED_LEVELS;
+
+    /// The first [`Self::MAX_LEVELS`] of `levels`, or `None` when there
+    /// are none.
     #[must_use]
-    pub fn new(levels: Vec<AuthoredLod>) -> Option<Self> {
+    pub fn new(mut levels: Vec<AuthoredLod>) -> Option<Self> {
+        levels.truncate(Self::MAX_LEVELS);
         (!levels.is_empty()).then(|| Self(levels.into()))
     }
 
@@ -58,9 +65,12 @@ impl Serialize for AuthoredLods {
     }
 }
 
+/// Read through [`AuthoredLods::new`]: levels past the cap are dropped, and
+/// an empty list is an error (no levels are written as an absent field).
 impl<'de> Deserialize<'de> for AuthoredLods {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<AuthoredLod>::deserialize(deserializer).map(|levels| Self(levels.into()))
+        let levels = Vec::<AuthoredLod>::deserialize(deserializer)?;
+        Self::new(levels).ok_or_else(|| D::Error::custom("authored LODs need at least one level"))
     }
 }
 
@@ -90,5 +100,17 @@ mod tests {
         assert!(!back.same(&lods));
         assert_eq!(back.levels()[1].positions[1], [2.0, 0.0, 0.0]);
         assert!(back.levels()[0].normals.is_none());
+    }
+
+    #[test]
+    fn levels_past_the_cap_are_dropped_and_an_empty_list_is_rejected() {
+        let many = vec![level(1.0); AuthoredLods::MAX_LEVELS + 1];
+        let lods = AuthoredLods::new(many.clone()).unwrap();
+        assert_eq!(lods.levels().len(), AuthoredLods::MAX_LEVELS);
+        let read: AuthoredLods = ron::to_string(&many)
+            .map(|text| ron::from_str(&text).unwrap())
+            .unwrap();
+        assert_eq!(read, lods);
+        assert!(ron::from_str::<AuthoredLods>("[]").is_err());
     }
 }

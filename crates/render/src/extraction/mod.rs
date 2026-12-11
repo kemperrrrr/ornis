@@ -915,9 +915,11 @@ fn push_static_custom<'a>(
     let model = Mat4::from_scale_rotation_translation(scale, rotation, translation);
     let material_index = deduped_material_index(extracted, seen, material, surface, images, stats);
     let morph_stage = stage_morphs(store, entity, &morph_targets, vertices.len());
+    // Morphs move the rows the levels would be simplified from: no levels.
     let lod = match authored_lods(store, entity) {
-        Some(lods) if morph_targets.is_empty() => CustomLod::Authored(lods),
-        _ => CustomLod::Generate,
+        _ if !morph_targets.is_empty() => CustomLod::Off,
+        Some(lods) => CustomLod::Authored(lods),
+        None => CustomLod::Generate,
     };
     extracted.custom_meshes.push(CustomMeshEntry {
         entity,
@@ -1298,6 +1300,64 @@ mod tests {
             assert_eq!(entry.vertices[0].uv, [0.2, 0.3]);
             assert_eq!(entry.vertices[0].handedness[0], sign);
         }
+    }
+
+    #[test]
+    fn custom_level_sources_follow_authored_levels_and_morphs() {
+        let mut store = SmartStore::new();
+        let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let level = ornis_assets::mesh_lod::AuthoredLod {
+            positions: positions.clone(),
+            indices: vec![0, 1, 2],
+            normals: None,
+            uvs: None,
+            tangents: None,
+        };
+        let lods = ornis_assets::mesh_lod::AuthoredLods::new(vec![level]);
+        let mut entities = Vec::new();
+        for (authored, morphed) in [(false, false), (true, false), (true, true)] {
+            let entity = store.create_entity();
+            store.insert(entity, TransformDesc::IDENTITY);
+            store.insert(
+                entity,
+                MeshDesc::Custom {
+                    positions: positions.clone(),
+                    indices: vec![0, 1, 2],
+                },
+            );
+            store.insert(entity, test_material());
+            store.insert(
+                entity,
+                ornis_assets::scene::MeshAttributes {
+                    normals: None,
+                    uvs: None,
+                    tangents: None,
+                    mesh_views: None,
+                    lods: lods.clone().filter(|_| authored),
+                },
+            );
+            if morphed {
+                let target = MorphTarget {
+                    positions: positions.clone(),
+                    normals: None,
+                    tangents: None,
+                    name: None,
+                };
+                store.insert_cold(entity, ornis_animation::MorphTargets::new(vec![target]));
+            }
+            entities.push(entity);
+        }
+        let upload = extract_render_data(&store);
+        let lod = |entity: Entity| {
+            let entry = upload
+                .custom_meshes
+                .iter()
+                .find(|entry| entry.entity == entity);
+            entry.map(|entry| entry.lod.clone())
+        };
+        assert_eq!(lod(entities[0]), Some(CustomLod::Generate));
+        assert!(matches!(lod(entities[1]), Some(CustomLod::Authored(_))));
+        assert_eq!(lod(entities[2]), Some(CustomLod::Off), "morphs: no levels");
     }
 
     #[test]

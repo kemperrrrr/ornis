@@ -58,8 +58,8 @@
 //! | `mesh.weights`, `mesh.extras.targetNames` | [`LoadedMesh::morph_weights`], [`LoadedMesh::target_names`] | `MorphWeights`, render `morph` staging |
 //! | `primitive.targets[]` (`POSITION`/`NORMAL`/`TANGENT` deltas) | [`LoadedMesh::morph_targets`] ([`LoadedMorphTarget`]) | `MorphTarget`, applied **before** skinning |
 //! | `animations[]` `weights` channel (`LINEAR`/`STEP`/`CUBICSPLINE`) | [`LoadedAnimTrack::morph_weights`] on object tracks; [`LoadedAnimTrack::rest_morph_weights`] | `AnimTrack::morph_weights` + `MorphSampleSystem` → `MorphWeights` |
-//! | node `MSFT_lod` (`ids` of lower-detail nodes) | the primitive at the same index of each listed node's mesh → [`ModelPrimitive::lods`], finest first (a listed node outside the scene is not imported as a node); `MSFT_screencoverage` is ignored (the renderer picks levels by its own screen sizes) | [`ImportStats::lod_levels`] |
-//! | `MSFT_lod` id naming no node, a node without a mesh, no primitive at that index, or a skipped primitive | that level left out of that primitive | [`ImportStats::skipped_lods`] |
+//! | node `MSFT_lod` (`ids` of lower-detail nodes) | the primitive at the same index of each listed node's mesh → [`ModelPrimitive::lods`], finest first, geometry and shading lanes only ([`LoadedLod`]; a listed node outside the scene is not imported as a node); `MSFT_screencoverage` is ignored (the renderer picks levels by its own screen sizes) | [`ImportStats::lod_levels`] |
+//! | `MSFT_lod` id naming no node, a node without a mesh or with another local transform than the base node, no primitive at that index, a skipped primitive, a level past the third, or any level of a skinned or morphed primitive | that level left out of that primitive | [`ImportStats::skipped_lods`] |
 //! | cameras, lights, extensions other than `KHR_texture_basisu` and `MSFT_lod`, samplers | ignored | — (documented here) |
 //! | node without a mesh | kept in [`Model::nodes`] with an empty primitive list | — |
 //! | external buffer URI under [`load_slice`] | `Err(ExternalBuffer)` — use [`load_path`] | — |
@@ -221,6 +221,25 @@ pub struct LoadedMesh {
     /// Optional generated topology and its bake status; never changes the
     /// authoritative lanes above.
     pub textured_view: TexturedView,
+}
+
+/// One authored coarser level of a primitive (`MSFT_lod`, #126): its own
+/// triangle soup and shading attributes, read by the primitive rules of
+/// [`LoadedMesh`] without skin, morph targets, material, or tangent bake
+/// (a level draws with its primitive's material, never skinned or
+/// morphed).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadedLod {
+    /// Vertex positions.
+    pub positions: Vec<[f32; 3]>,
+    /// Triangle index list (`u32`, triples).
+    pub indices: Vec<u32>,
+    /// `NORMAL` when present and well-formed.
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// `TEXCOORD_0` (cast to `f32`) when present and well-formed.
+    pub uvs: Option<Vec<[f32; 2]>>,
+    /// Verbatim `TANGENT` when present.
+    pub tangents: Option<Vec<[f32; 4]>>,
 }
 
 /// Result of preparing a separate normal-mapped view during import.
@@ -535,8 +554,10 @@ pub struct ImportStats {
     /// ([`ModelPrimitive::lods`]).
     pub lod_levels: u32,
     /// `MSFT_lod` levels left out, one per imported primitive and listed
-    /// node: an id naming no node, a node without a mesh, no primitive at
-    /// the same index, or a primitive that would be skipped on its own.
+    /// node: an id naming no node, a node without a mesh or placed unlike
+    /// the base node, no primitive at the same index, a primitive that
+    /// would be skipped on its own, a level past the third, or a level of
+    /// a skinned or morphed primitive.
     pub skipped_lods: u32,
 }
 

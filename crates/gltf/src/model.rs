@@ -10,7 +10,9 @@
 use ornis_core::{Transform, UnitQuat};
 
 use crate::geom;
-use crate::{ImportStats, LoadedAnimClip, LoadedMaterial, LoadedMesh, LoadedSkelClip, LoadedSkin};
+use crate::{
+    ImportStats, LoadedAnimClip, LoadedLod, LoadedMaterial, LoadedMesh, LoadedSkelClip, LoadedSkin,
+};
 
 /// Index into [`Model::nodes`].
 ///
@@ -61,10 +63,11 @@ pub struct ModelPrimitive {
     pub material: LoadedMaterial,
     /// Authored coarser levels of this primitive (`MSFT_lod`, #126): the
     /// primitive at the same index of each lower-detail node the owning
-    /// node lists, finest first. Each level is its own soup (own vertices
-    /// and attributes) imported like a primitive; materials stay those of
-    /// this primitive. Empty without the extension.
-    pub lods: Vec<LoadedMesh>,
+    /// node lists, finest first, at most three. Each level is its own soup
+    /// (own vertices and attributes); materials stay those of this
+    /// primitive. Empty without the extension, and for a skinned or
+    /// morphed primitive, which draws no levels.
+    pub lods: Vec<LoadedLod>,
 }
 
 /// Imported glTF scene: node tree, primitives, skins, and clips.

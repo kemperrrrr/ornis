@@ -3,10 +3,12 @@
 //! Custom meshes (loaded `.glb` primitives, sculpted soups) never join the
 //! culled shared batch, so their levels are chosen per draw on the CPU.
 //! [`LodCache`] lives in the per-entity GPU buffer cache: when mesh LOD
-//! selection is on, the first staging of a rigid entry simplifies its rows
-//! once ([`ornis_assets::mesh_lod::generate_lod_chain`]); later frames reuse
-//! the levels while the entry's rows and indices stay the same, and entries
-//! with identical contents share one generation. The staged index buffer
+//! selection is on, the first staging of a static entry simplifies its
+//! rows once ([`ornis_assets::mesh_lod::generate_lod_chain`]): inline
+//! within a per-frame budget, a heavy mesh on a background thread while its
+//! entries draw level 0 ([`build`]). Later frames reuse the levels while
+//! the entry's rows and indices stay the same, and entries with identical
+//! contents share one build. The staged index buffer
 //! then holds every level back to back ([`CustomLods::indices`]), with the
 //! source list first, so a draw of `0..num_indices` — the shadow views
 //! (#373) — still draws level 0.
@@ -57,14 +59,28 @@ pub(crate) struct CustomLods {
 }
 
 impl CustomLods {
-    /// The levels of `entry`: its authored ones when any converts, else
-    /// generated from its rows.
-    fn of(entry: &CustomMeshEntry) -> Self {
-        let authored = match &entry.lod {
-            CustomLod::Authored(lods) => authored::levels(&entry.vertices, &entry.indices, lods),
+    /// The levels of the rows `vertices` and `indices` with level source
+    /// `lod`: the authored ones when any converts, else generated.
+    fn of(vertices: &[Vertex], indices: &[u32], lod: &CustomLod) -> Self {
+        let authored = match lod {
+            CustomLod::Authored(lods) => authored::levels(vertices, indices, lods),
             CustomLod::Off | CustomLod::Generate => None,
         };
-        authored.unwrap_or_else(|| Self::generate(&entry.vertices, &entry.indices))
+        authored.unwrap_or_else(|| Self::generate(vertices, indices))
+    }
+
+    /// The source alone: no levels ([`Self::apply`] leaves the mesh as is).
+    fn unleveled(vertices: &[Vertex], indices: &[u32]) -> Self {
+        Self {
+            indices: indices.to_vec(),
+            levels: vec![LodLevel {
+                first_index: 0,
+                index_count: u32::try_from(indices.len()).unwrap_or(u32::MAX),
+                base_vertex: 0,
+            }],
+            radius: vertex_radius(vertices),
+            vertices: None,
+        }
     }
 
     /// Simplifies `indices` over the positions of `vertices`.
@@ -102,13 +118,15 @@ impl CustomLods {
     }
 }
 
-/// The contents one entity's levels were generated from, the levels, and
-/// the level its latest color draw used.
+/// The contents one entity's levels were built from, their key, the levels
+/// (`None` while a background build runs), and the level its latest color
+/// draw used.
 struct Source {
     vertices: Arc<[Vertex]>,
     indices: Arc<[u32]>,
     lod: CustomLod,
-    lods: Arc<CustomLods>,
+    key: ContentKey,
+    lods: Option<Arc<CustomLods>>,
     /// Hysteresis state of [`custom_level`].
     level: u8,
     /// Staging frame that last asked for these levels.
@@ -137,9 +155,11 @@ fn same_lod(held: &CustomLod, entry: &CustomLod) -> bool {
     }
 }
 
-/// Identity of a mesh's contents: a hash of its rows and indices plus both
-/// lengths, so a hash collision cannot hand a mesh levels that index past
-/// its rows.
+/// Identity of a mesh's contents: a hash of its rows, indices, and level
+/// source plus both lengths, so a hash collision cannot hand a mesh levels
+/// that index past its rows. Hits are not confirmed byte by byte: a 64-bit
+/// collision would draw another mesh's level shapes, accepted as about as
+/// likely as a memory error.
 type ContentKey = (u64, usize, usize);
 
 fn content_key(entry: &CustomMeshEntry) -> ContentKey {
@@ -154,45 +174,42 @@ fn content_key(entry: &CustomMeshEntry) -> ContentKey {
     (hasher.finish(), vertices.len(), indices.len())
 }
 
-/// Generated levels of the rigid custom entries, per entity and shared by
-/// content (see the module docs).
+/// Levels of the static custom entries, per entity and shared by content
+/// (see the module docs), and the builds that make them ([`build`]).
 #[derive(Default)]
 pub(crate) struct LodCache {
     by_entity: HashMap<Entity, Source>,
     by_content: HashMap<ContentKey, Weak<CustomLods>>,
-    /// Level builds (generated or authored) since the cache was built
-    /// (tests).
+    builds: build::Builds,
+    /// Level builds (generated or authored) finished since the cache was
+    /// built (tests).
     generated: u64,
 }
 
 impl LodCache {
     /// The levels of `entry` in staging frame `frame`: the entity's own
     /// while its contents are unchanged, else those of an entry with the
-    /// same contents, else a fresh generation. A changed mesh restarts its
-    /// hysteresis at level 0.
-    pub(crate) fn lods(&mut self, frame: u64, entry: &CustomMeshEntry) -> Arc<CustomLods> {
-        if let Some(source) = self.by_entity.get_mut(&entry.entity)
-            && source.holds(entry)
-        {
-            source.seen = frame;
-            return Arc::clone(&source.lods);
-        }
-        let key = content_key(entry);
-        let shared = self.by_content.get(&key).and_then(Weak::upgrade);
-        let lods = match shared {
-            Some(lods) => lods,
-            None => {
-                self.generated += 1;
-                let lods = Arc::new(CustomLods::of(entry));
-                self.by_content.insert(key, Arc::downgrade(&lods));
-                lods
+    /// same contents, else a fresh build; `None` while that build runs in
+    /// the background (the entry draws level 0 meanwhile). A changed mesh
+    /// restarts its hysteresis at level 0.
+    pub(crate) fn lods(&mut self, frame: u64, entry: &CustomMeshEntry) -> Option<Arc<CustomLods>> {
+        let key = match self.by_entity.get_mut(&entry.entity) {
+            Some(source) if source.holds(entry) => {
+                source.seen = frame;
+                if let Some(lods) = &source.lods {
+                    return Some(Arc::clone(lods));
+                }
+                source.key
             }
+            _ => content_key(entry),
         };
+        let lods = self.shared_or_built(frame, key, entry);
         let source = Source {
             vertices: Arc::clone(&entry.vertices),
             indices: Arc::clone(&entry.indices),
             lod: entry.lod.clone(),
-            lods: Arc::clone(&lods),
+            key,
+            lods: lods.clone(),
             level: 0,
             seen: frame,
         };
@@ -200,11 +217,29 @@ impl LodCache {
         lods
     }
 
+    /// The levels of contents `key`: shared when another entry holds them,
+    /// else requested from the builds.
+    fn shared_or_built(
+        &mut self,
+        frame: u64,
+        key: ContentKey,
+        entry: &CustomMeshEntry,
+    ) -> Option<Arc<CustomLods>> {
+        if let Some(lods) = self.by_content.get(&key).and_then(Weak::upgrade) {
+            return Some(lods);
+        }
+        let lods = Arc::new(self.builds.request(frame, key, entry)?);
+        self.generated += 1;
+        self.by_content.insert(key, Arc::downgrade(&lods));
+        Some(lods)
+    }
+
     /// Drops the levels no entry asked for in staging frame `frame`; with
     /// selection off nothing asks, so the cache empties.
     pub(crate) fn end_frame(&mut self, frame: u64) {
         self.by_entity.retain(|_, source| source.seen == frame);
         self.by_content.retain(|_, lods| lods.strong_count() > 0);
+        self.builds.end_frame(frame);
     }
 
     /// Picks the color level of `mesh` drawn with `instance` by `entity`
@@ -285,6 +320,9 @@ impl super::Renderer3D {
 
 #[path = "custom_lod/authored.rs"]
 mod authored;
+
+#[path = "custom_lod/build.rs"]
+mod build;
 
 #[cfg(test)]
 #[path = "custom_lod/tests.rs"]

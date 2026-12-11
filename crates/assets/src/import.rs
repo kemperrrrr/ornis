@@ -110,30 +110,27 @@ fn entity_from_primitive(model: &Model, index: usize, primitive: &ModelPrimitive
 }
 
 /// The `MSFT_lod` levels of a primitive as authored levels (`None`
-/// without any): each level's soup in the flat index order of
-/// [`LoadedMesh::into_custom`](ornis_gltf::LoadedMesh::into_custom), with
-/// its source attributes.
-fn authored_lods(levels: &[ornis_gltf::LoadedMesh]) -> Option<AuthoredLods> {
-    let levels = levels
-        .iter()
-        .map(|level| {
-            let mut level = level.clone();
-            let (normals, uvs, tangents) = (
-                level.normals.take(),
-                level.uvs.take(),
-                level.tangents.take(),
-            );
-            let (positions, indices) = level.into_custom();
-            AuthoredLod {
-                positions,
-                indices,
-                normals,
-                uvs,
-                tangents,
-            }
-        })
-        .collect();
-    AuthoredLods::new(levels)
+/// without any; at most [`AuthoredLods::MAX_LEVELS`]).
+fn authored_lods(levels: &[ornis_gltf::LoadedLod]) -> Option<AuthoredLods> {
+    AuthoredLods::new(levels.iter().map(authored_lod).collect())
+}
+
+/// One imported level as an authored level: the same lanes, cloned once.
+fn authored_lod(level: &ornis_gltf::LoadedLod) -> AuthoredLod {
+    let ornis_gltf::LoadedLod {
+        positions,
+        indices,
+        normals,
+        uvs,
+        tangents,
+    } = level.clone();
+    AuthoredLod {
+        positions,
+        indices,
+        normals,
+        uvs,
+        tangents,
+    }
 }
 
 /// Node name, else `mesh_{node}_{ordinal}` among that node's primitives.
@@ -255,9 +252,13 @@ mod tests {
 
     #[test]
     fn msft_lod_levels_become_authored_mesh_lods() {
-        let mut coarse = mesh();
-        coarse.positions[1] = [2.0, 0.0, 0.0];
-        coarse.uvs = Some(vec![[0.0, 0.0]; 3]);
+        let coarse = ornis_gltf::LoadedLod {
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            indices: vec![0, 1, 2],
+            normals: None,
+            uvs: Some(vec![[0.0, 0.0]; 3]),
+            tangents: None,
+        };
         let primitive = ModelPrimitive {
             node: NodeIdx(0),
             mesh: mesh(),
