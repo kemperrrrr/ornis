@@ -156,6 +156,7 @@ impl Renderer3D {
         self.write_record_ranges(queue, &cache.records, &ranges);
         self.write_cull_spheres(queue, &cache.records, &ranges);
         self.sync_frame_cull(queue, &cache.records, changed.map(|_| dirty.as_slice()));
+        self.rewind_triangle_cull();
         dirty
     }
 

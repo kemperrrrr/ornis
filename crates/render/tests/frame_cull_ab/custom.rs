@@ -11,11 +11,14 @@
 //! custom at its source mesh), `lod` ([`BENCH_LOD`], levels generated
 //! once per mesh contents and picked per entity, the shadow views at each
 //! entity's color level, #373), and `lod_full` (`lod` with the shadow
-//! views at level 0, [`ShadowLod::Full`]: the frame before #373). Their
-//! `frame ab custom` lines carry the staging and selection as `upload`
-//! inside `cpu`; the `triangles` lines give the color triangles of a
-//! block's last frame, its custom count per level, and the triangles each
-//! shadow view draws.
+//! views at level 0, [`ShadowLod::Full`]: the frame before #373). The
+//! `off_tri` and `lod_tri` arms are `off` and `lod` with the per-triangle
+//! culling of #235 ([`TriangleCulling::On`]): its compute pass runs inside
+//! the timed g-buffer submission. Their `frame ab custom` lines carry the
+//! staging and selection as `upload` inside `cpu`; the `triangles` lines
+//! give the color triangles of a block's last frame, its custom count per
+//! level, the triangles each shadow view draws, and the color triangles
+//! the culling replaced by degenerate ones.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,7 +30,7 @@ use ornis_render::extraction::{CustomLod, CustomMeshEntry, MeshPose};
 use ornis_render::mesh_upload::custom_vertices;
 use ornis_render::{
     CustomGbufferDraw, FrameCulling, LodSelection, MAX_LOD_LEVELS, Mesh, Renderer3D, ShadowLod,
-    StagedCustomMesh, create_sphere, custom_draw_items, sphere_soup,
+    StagedCustomMesh, TriangleCulling, create_sphere, custom_draw_items, sphere_soup,
 };
 
 use super::arms::BENCH_LOD;
@@ -43,16 +46,30 @@ const CUSTOM_COUNT: usize = 1024;
 const CUSTOM_TESSELLATION: (u32, u32) = (32, 16);
 /// Camera far plane (m): past the farthest grid corner.
 const CUSTOM_FAR: f32 = 400.0;
-/// The arms: name, selection, and shadow level.
-const CUSTOM_ARMS: [(&str, LodSelection, ShadowLod); 3] = [
-    ("off", LodSelection::OFF, ShadowLod::Camera),
-    ("lod_full", BENCH_LOD, ShadowLod::Full),
-    ("lod", BENCH_LOD, ShadowLod::Camera),
+/// One arm: name, selection, shadow level, and triangle culling.
+type CustomArm = (&'static str, LodSelection, ShadowLod, TriangleCulling);
+/// The arms.
+const CUSTOM_ARMS: [CustomArm; 5] = [
+    (
+        "off",
+        LodSelection::OFF,
+        ShadowLod::Camera,
+        TriangleCulling::Off,
+    ),
+    (
+        "off_tri",
+        LodSelection::OFF,
+        ShadowLod::Camera,
+        TriangleCulling::On,
+    ),
+    ("lod_full", BENCH_LOD, ShadowLod::Full, TriangleCulling::Off),
+    ("lod", BENCH_LOD, ShadowLod::Camera, TriangleCulling::Off),
+    ("lod_tri", BENCH_LOD, ShadowLod::Camera, TriangleCulling::On),
 ];
 
-/// Color triangles, customs per level, and triangles per shadow view of a
-/// frame.
-type Triangles = (usize, [usize; MAX_LOD_LEVELS], usize);
+/// Color triangles, customs per level, triangles per shadow view, and
+/// color triangles the triangle culling dropped, of a frame.
+type Triangles = (usize, [usize; MAX_LOD_LEVELS], usize, usize);
 
 /// GPU objects and scene state of the custom A/B.
 struct CustomBench {
@@ -112,7 +129,7 @@ fn frame_triangles(
         .iter()
         .map(|custom| custom.shadow_level(shadow).triangles() as usize)
         .sum();
-    (triangles, levels, shadow)
+    (triangles, levels, shadow, 0)
 }
 
 impl CustomBench {
@@ -130,7 +147,7 @@ impl CustomBench {
             queue,
             renderer,
             view_proj,
-            triangles: (0, [0; MAX_LOD_LEVELS], 0),
+            triangles: (0, [0; MAX_LOD_LEVELS], 0, 0),
         }
     }
 
@@ -148,6 +165,7 @@ impl CustomBench {
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();
         timed_passes(stamps, &mut gbuffer, 0, |encoder| {
+            renderer.render_custom_prepasses(device, encoder, &customs);
             renderer.render_gbuffer_with_custom(
                 device,
                 encoder,
@@ -179,18 +197,41 @@ impl CustomBench {
         }
     }
 
-    /// A block of [`BLOCK_FRAMES`] frames under `selection` and `shadow`,
-    /// the warm-up (the levels generated again after an `off` block) left
-    /// out.
-    fn block(&mut self, (selection, shadow): (LodSelection, ShadowLod), series: &mut Series) {
+    /// A block of [`BLOCK_FRAMES`] frames under `arm`, the warm-up (the
+    /// levels generated again after an `off` block) left out.
+    fn block(&mut self, (_, selection, shadow, culling): CustomArm, series: &mut Series) {
         self.renderer.set_lod_selection(selection);
         self.renderer.set_shadow_lod(shadow);
+        self.renderer.set_triangle_culling(culling);
         for index in 0..BLOCK_FRAMES {
             let sample = self.frame();
             if index >= WARM_FRAMES {
                 series.samples.push(sample);
             }
         }
+        self.triangles.3 = self.dropped();
+    }
+
+    /// Color triangles the last frame's culling replaced by degenerate
+    /// ones (`0` without culling).
+    fn dropped(&self) -> usize {
+        let Some(snapshot) = self
+            .renderer
+            .triangle_cull_snapshot(&self.device, &self.queue)
+        else {
+            return 0;
+        };
+        snapshot
+            .draws
+            .iter()
+            .flatten()
+            .map(|(first, range)| {
+                snapshot.indices[*first as usize..][..range.len()]
+                    .chunks_exact(3)
+                    .filter(|triangle| triangle[0] == triangle[1] && triangle[1] == triangle[2])
+                    .count()
+            })
+            .sum()
     }
 }
 
@@ -198,7 +239,7 @@ impl CustomBench {
 pub(super) fn run_custom(device: wgpu::Device, queue: wgpu::Queue) {
     let mut bench = CustomBench::new(device, queue);
     let mut series: [Series; CUSTOM_ARMS.len()] = std::array::from_fn(|_| Series::default());
-    let mut last = [(0, [0; MAX_LOD_LEVELS], 0); CUSTOM_ARMS.len()];
+    let mut last = [(0, [0; MAX_LOD_LEVELS], 0, 0); CUSTOM_ARMS.len()];
     for round in 0..ROUNDS {
         for slot in 0..CUSTOM_ARMS.len() {
             // Alternate the order per round: neither end always runs first.
@@ -206,8 +247,7 @@ pub(super) fn run_custom(device: wgpu::Device, queue: wgpu::Queue) {
                 true => slot,
                 false => CUSTOM_ARMS.len() - 1 - slot,
             };
-            let (_, selection, shadow) = CUSTOM_ARMS[index];
-            bench.block((selection, shadow), &mut series[index]);
+            bench.block(CUSTOM_ARMS[index], &mut series[index]);
             last[index] = bench.triangles;
         }
     }
@@ -216,18 +256,27 @@ pub(super) fn run_custom(device: wgpu::Device, queue: wgpu::Queue) {
         assert!(series.occlusion.is_none());
         println!("{}", report("custom", name, series));
     }
-    for (&(name, ..), (triangles, levels, shadow)) in CUSTOM_ARMS.iter().zip(last) {
+    for (&(name, ..), (triangles, levels, shadow, dropped)) in CUSTOM_ARMS.iter().zip(last) {
         println!(
             "frame ab custom {name} triangles: camera {triangles} levels {levels:?} \
-             shadow per view {shadow}"
+             shadow per view {shadow} culled {dropped}"
         );
     }
 }
 
 /// Panics unless `off` draws every custom at level 0 everywhere,
-/// `lod_full` coarsens only the color draws, and `lod` the shadow draws
-/// with them (#373).
-fn assert_triangles([off, full, lod]: [Triangles; CUSTOM_ARMS.len()]) {
+/// `lod_full` coarsens only the color draws, `lod` the shadow draws with
+/// them (#373), and the culled arms draw the same levels and drop color
+/// triangles (#235).
+fn assert_triangles([off, off_tri, full, lod, lod_tri]: [Triangles; CUSTOM_ARMS.len()]) {
+    assert!(
+        off_tri.0 == off.0 && off_tri.3 > 0 && off.3 == 0,
+        "off_tri culls the level-0 draws: {off_tri:?} {off:?}"
+    );
+    assert!(
+        lod_tri.0 == lod.0 && lod.3 == 0,
+        "lod_tri draws the lod levels: {lod_tri:?} {lod:?}"
+    );
     assert!(
         off.1[0] == CUSTOM_COUNT && off.2 == off.0,
         "off draws every custom at level 0: {off:?}"

@@ -53,6 +53,7 @@ mod shadow_atlas;
 mod shadows;
 #[cfg(test)]
 mod test_util;
+mod triangle_cull;
 
 pub(crate) use aa::{AaPipelines, AaState, AaUniform};
 /// Anti-aliasing pass inputs (re-exported for pass authors; see
@@ -89,6 +90,10 @@ pub(crate) use occlusion::DEPTH_READBACK;
 pub use occlusion::{
     OcclusionCounts, OcclusionSnapshot, hiz_reference_occluded, hiz_reference_pyramid,
 };
+use triangle_cull::bind_custom_indices;
+pub use triangle_cull::{MIN_CULLED_TRIANGLES, TriangleCulling};
+#[cfg(feature = "test-util")]
+pub use triangle_cull::{TriangleCullSnapshot, triangle_cull_reference};
 // Path-stability re-exports: `crate::renderer::X` before the split; no
 // in-crate users outside their module right now.
 #[allow(unused_imports)]
@@ -509,6 +514,9 @@ pub struct Renderer3D {
     /// Two-phase Hi-Z occlusion culling of the indirect batch (#233; see
     /// [`set_occlusion_culling`](Self::set_occlusion_culling)).
     occlusion: std::sync::Mutex<occlusion::Occlusion>,
+    /// Per-triangle culling of custom meshes in the camera passes (#235;
+    /// see [`set_triangle_culling`](Self::set_triangle_culling)).
+    triangle_cull: std::sync::Mutex<triangle_cull::TriangleCull>,
     /// Culling debug overlay switch and pipelines (#241; see
     /// [`set_cull_debug`](Self::set_cull_debug)).
     cull_debug: std::sync::Mutex<cull_debug::CullDebug>,
@@ -1033,6 +1041,7 @@ impl Renderer3D {
         *write_lock(&self.camera_cpu) = uniform;
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
         self.rewind_cull_lists();
+        self.rewind_triangle_cull();
     }
 
     /// Opt into cascaded shadows for the next [`set_lights`](Self::set_lights)

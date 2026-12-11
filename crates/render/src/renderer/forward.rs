@@ -725,19 +725,16 @@ impl Renderer3D {
         });
 
         self.draw_forward_batch(&mut rpass, mesh, instance_count);
-        for custom in customs {
+        let culled = self.culled_frame(depth.texture());
+        for (index, custom) in customs.iter().enumerate() {
             let SkinnedDraw::Cpu = custom.draw else {
                 continue;
             };
             rpass.set_vertex_buffer(0, custom.mesh.vertex_buffer.slice(..));
-            rpass.set_index_buffer(
-                custom.mesh.index_buffer.slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            let level = custom.color_level();
+            let indices = bind_custom_indices(culled.as_deref(), &mut rpass, (index, custom));
             rpass.draw_indexed(
-                level.indices(),
-                level.base_vertex,
+                indices,
+                custom.color_level().base_vertex,
                 custom.instance_slot..custom.instance_slot + 1,
             );
         }
@@ -1041,8 +1038,9 @@ fn forward_pipeline(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: Some(wgpu::Face::Back),
+            // Shared with the triangle culling's back-face test (#235).
+            front_face: super::triangle_cull::CUSTOM_FRONT_FACE,
+            cull_mode: super::triangle_cull::CUSTOM_CULL_MODE,
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,

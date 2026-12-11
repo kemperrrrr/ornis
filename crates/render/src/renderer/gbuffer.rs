@@ -451,8 +451,9 @@ impl Renderer3D {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
+                    // Shared with the triangle culling's back-face test (#235).
+                    front_face: super::triangle_cull::CUSTOM_FRONT_FACE,
+                    cull_mode: super::triangle_cull::CUSTOM_CULL_MODE,
                     unclipped_depth: false,
                     polygon_mode: wgpu::PolygonMode::Fill,
                     conservative: false,
@@ -595,7 +596,9 @@ impl Renderer3D {
     /// frame (`prepare_indirect_batch`), the shared batch submits with
     /// one `draw_indexed_indirect` over the compacted records; otherwise — and for every custom entry in
     /// both modes — the classic direct `draw_indexed` records. Customs
-    /// stay direct: single-instance draws gain nothing from indirect.
+    /// stay direct: single-instance draws gain nothing from indirect. A
+    /// custom the frame's triangle culling covered (#235) draws the same
+    /// count from its culled copy, whose dropped triangles are degenerate.
     ///
     /// [`SkinnedDraw::Cpu`] entries draw through the classic pipeline from
     /// their per-object slot; [`SkinnedDraw::Gpu`] entries draw through
@@ -736,7 +739,7 @@ impl Renderer3D {
             Some(listed) => self.draw_listed_batch(&mut rpass, mesh, listed, motion),
             None => self.draw_shared_batch(device, &mut rpass, mesh, batch, motion),
         }
-        self.draw_gbuffer_customs(device, &mut rpass, customs, motion);
+        self.draw_gbuffer_customs(device, &mut rpass, (customs, g.depth), motion);
     }
 
     /// The two-phase occlusion variant of the g-buffer pass (#233, see the
@@ -757,7 +760,7 @@ impl Renderer3D {
             let cleared = wgpu::LoadOp::Clear(1.0);
             let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
             self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.early, motion);
-            self.draw_gbuffer_customs(device, &mut rpass, customs, motion);
+            self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
         }
         pass.record_pyramid(encoder);
         pass.record_test(encoder, true);
@@ -769,17 +772,19 @@ impl Renderer3D {
         self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.late, motion);
     }
 
-    /// Records the custom entries of a g-buffer pass in order: CPU-skinned
-    /// and static meshes through the classic pipeline, GPU-skinned ones
-    /// through the skinned pipeline with their palette slot bound.
+    /// Records the custom entries of a g-buffer pass over `depth` in order:
+    /// CPU-skinned and static meshes through the classic pipeline (from
+    /// their culled copy when the frame culled them, #235), GPU-skinned
+    /// ones through the skinned pipeline with their palette slot bound.
     fn draw_gbuffer_customs(
         &self,
         device: &wgpu::Device,
         rpass: &mut wgpu::RenderPass<'_>,
-        customs: &[CustomGbufferDraw<'_>],
+        (customs, depth): (&[CustomGbufferDraw<'_>], &wgpu::TextureView),
         motion: bool,
     ) {
-        for custom in customs {
+        let culled = self.culled_frame(depth.texture());
+        for (index, custom) in customs.iter().enumerate() {
             match custom.draw {
                 SkinnedDraw::Cpu => {
                     rpass.set_pipeline(if motion {
@@ -792,14 +797,10 @@ impl Renderer3D {
                         rpass.set_bind_group(0, &*bind_group, &[]);
                     }
                     rpass.set_vertex_buffer(0, custom.mesh.vertex_buffer.slice(..));
-                    rpass.set_index_buffer(
-                        custom.mesh.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    let level = custom.color_level();
+                    let indices = bind_custom_indices(culled.as_deref(), rpass, (index, custom));
                     rpass.draw_indexed(
-                        level.indices(),
-                        level.base_vertex,
+                        indices,
+                        custom.color_level().base_vertex,
                         custom.instance_slot..custom.instance_slot + 1,
                     );
                 }

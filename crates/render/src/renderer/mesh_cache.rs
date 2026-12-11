@@ -179,7 +179,9 @@ impl SlotKind {
             // `STORAGE` on the base rows too: the morph pre-pass reads them
             // (see `crate::morph`). Classic draws still bind them as `VERTEX`.
             Self::Vertex => wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
-            Self::Index => wgpu::BufferUsages::INDEX,
+            // `STORAGE` too: the triangle culling of #235 reads the source
+            // indices (see `renderer::triangle_cull`).
+            Self::Index => wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
             Self::MorphRecord => wgpu::BufferUsages::STORAGE,
             Self::MorphedVertex => wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
         }
@@ -430,7 +432,7 @@ impl CustomMeshCache {
     /// The returned mesh is what the draw binds. For an entry with active
     /// morphs the bind-pose rows are kept in the cache as the pre-pass input
     /// and the mesh's `vertex_buffer` is the morphed output slot, which
-    /// [`Renderer3D::render_morph_prepass`] fills at record time (one pass per
+    /// `Renderer3D::render_morph_prepass` fills at record time (one pass per
     /// frame, before the colour and depth passes read it). Entries without
     /// active morphs keep the ordinary path untouched.
     pub(crate) fn stage_entry(
