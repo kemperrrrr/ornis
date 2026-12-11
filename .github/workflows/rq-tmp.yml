@@ -59,7 +59,24 @@ jobs:
                       if bv != v:
                           print("SUMMARY", k, bv, "->", v)
           for key, n in (h - b).items():
-              print("NEW", n, key)
+              if "/functions" not in key.split(" ")[0]:
+                  print("NEW", n, key)
+          def orphans(data):
+              out = []
+              def walk(node, where):
+                  if isinstance(node, dict):
+                      for k, v in node.items():
+                          walk(v, where + "/" + str(k))
+                  elif isinstance(node, list):
+                      for v in node:
+                          if "orphan" in where.lower() and isinstance(v, dict):
+                              out.append(json.dumps(strip(v), sort_keys=True)[:500])
+                          walk(v, where)
+              walk(data, "")
+              return collections.Counter(out)
+          for key, n in (orphans(head) - orphans(base)).items():
+              print("ORPHAN", n, key)
+          print("ORPHAN keys", [k for k in (head if isinstance(head, dict) else {}) if "orphan" in k.lower()])
           print("GONE", sum((b - h).values()))
           PY
           wc -l "$RUNNER_TEMP/out.txt"
