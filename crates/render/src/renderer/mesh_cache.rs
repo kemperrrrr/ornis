@@ -246,11 +246,11 @@ impl Slot {
     fn filled(
         device: &wgpu::Device,
         kind: SlotKind,
-        contents: SlotContents<'_>,
+        contents: &SlotContents<'_>,
         counters: &mut Counters,
     ) -> Self {
         let mut slot = Self::create(device, kind, contents.data, counters);
-        slot.from = contents.from;
+        slot.from.clone_from(&contents.from);
         slot
     }
 
@@ -264,10 +264,11 @@ impl Slot {
     ) {
         // The same handle as last time: the same bytes, known without
         // comparing them.
-        let held = matches!(
-            (&self.from, &contents.from),
-            (Some(held), Some(new)) if held.same(new)
-        );
+        let held = self
+            .from
+            .as_ref()
+            .zip(contents.from.as_ref())
+            .is_some_and(|(held, new)| held.same(new));
         let action = if held {
             SlotAction::Keep
         } else {
@@ -448,13 +449,13 @@ impl CustomMeshCache {
             } else {
                 None
             };
-            let contents = StagedContents::leveled(entry, lods.as_ref());
             // Generated levels index only rows the source indexes
             // (`generate_lod_chain`), and authored ones were validated by
             // their conversion, so the source alone is validated: per-frame
             // staging scans no more indices than without levels.
             return Some(
                 super::meshes::validate_rows(entry.vertices.len(), indices).map(|()| {
+                    let contents = StagedContents::leveled(entry, lods.as_ref());
                     let mut staged = self.stage(
                         device,
                         queue,
@@ -519,8 +520,8 @@ impl CustomMeshCache {
             }
             None => {
                 let m = CachedMesh {
-                    vertex: Slot::filled(device, SlotKind::Vertex, bytes.rows, counters),
-                    index: Slot::filled(device, SlotKind::Index, bytes.indices, counters),
+                    vertex: Slot::filled(device, SlotKind::Vertex, &bytes.rows, counters),
+                    index: Slot::filled(device, SlotKind::Index, &bytes.indices, counters),
                     morph: None,
                     seen_frame: frame,
                 };
