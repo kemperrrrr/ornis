@@ -63,15 +63,16 @@ fn cone_margin(model: &Mat4, meshlet: &Meshlet, eye: Vec3) -> f32 {
     );
     let from = eye - model.w_axis.truncate();
     let rows = [y.cross(z), z.cross(x), x.cross(y)];
-    let determinant = x.dot(rows[0]);
+    // glam by full path: the project's own `Vec3` shares these names.
+    let determinant = glam::Vec3::dot(x, rows[0]);
     if determinant.is_nan() || determinant <= 0.0 {
         return f32::MIN;
     }
     let scale = 1.0 / determinant.max(f32::MIN_POSITIVE);
-    let local = Vec3::from_array(rows.map(|row| row.dot(from) * scale));
-    let to_centre = Vec3::from_array(meshlet.center) - local;
-    let distance = to_centre.length();
-    let along = to_centre.dot(Vec3::from_array(meshlet.cone_axis));
+    let local = glam::Vec3::from(rows.map(|row| glam::Vec3::dot(row, from) * scale));
+    let to_centre = glam::Vec3::from(meshlet.center) - local;
+    let distance = glam::Vec3::length(to_centre);
+    let along = glam::Vec3::dot(to_centre, glam::Vec3::from(meshlet.cone_axis));
     let needed = meshlet.cone_cutoff * distance + meshlet.radius;
     along - needed - CONE_SLACK * (distance + meshlet.radius)
 }
