@@ -1,0 +1,32 @@
+name: Step 3 probe (temporary)
+
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths: [.github/workflows/step3-probe-tmp.yml]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  probe:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - name: Probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          r=/tmp/report.md
+          echo "## step 3 probe $(git rev-parse --short HEAD) timing ${{ matrix.os }}" > $r
+          printf '\n```\n' >> $r
+          cargo test -q --release -p ornis-assets --test lod_timing_tmp -- --nocapture 2>&1 | grep -E 'TIMING|error|panicked' | tail -c 8000 >> $r
+          printf '\n```\n' >> $r
+          gh pr comment 378 --repo ${{ github.repository }} --body-file $r
