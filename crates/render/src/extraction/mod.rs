@@ -354,6 +354,8 @@ pub fn extract_render_data(store: &SmartStore) -> FrameUpload {
 /// that never reach a renderer pay nothing, and the first frame after the
 /// enable is exhaustive by construction (writes from before it are not
 /// logged). Call this at most once per frame — the feed drains on read.
+/// `RenderSubmit` itself goes through [`extract_render_data_cached`].
+// qual:api — public stateless extraction; in-tree callers are tests since #379.
 pub fn extract_render_data_with_changes(store: &SmartStore) -> (FrameUpload, ComponentChanges) {
     let (upload, changes, _) = extract_with_changes(store, false);
     (upload, changes)
