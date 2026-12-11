@@ -9,8 +9,11 @@
 //! layer is a colour attachment of this pass and cannot be sampled at the
 //! same time); its angle to the box axis is the normal cutoff.
 //!
-//! At 4x the kernel reads sample 0 of the multisampled depth, like the SSAO
-//! kernel: the declared texture types change, the body does not.
+//! One body serves both sample counts: it reads `@builtin(sample_index)`
+//! (always 0 at 1x) and loads the depth of that sample, so the 4x artifact
+//! shades every covered sample against its own surface instead of leaking
+//! sample 0 across a silhouette. `--multisampled` only changes the declared
+//! depth texture type.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -23,13 +26,16 @@ use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::cross_lane;
+use ornis_gpu_shader::fragment_discard;
 use ornis_gpu_shader::fragment_input_lane;
 use ornis_gpu_shader::fragment_input_u32;
+use ornis_gpu_shader::fragment_sample_index;
 use ornis_gpu_shader::fragment_store_at;
 use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::instance_index;
 use ornis_gpu_shader::normalize_lane;
 use ornis_gpu_shader::smoothstep;
+use ornis_gpu_shader::sqrt;
 use ornis_gpu_shader::vertex_index;
 use ornis_gpu_shader::vertex_position;
 use ornis_gpu_shader::vertex_store_2;
@@ -54,8 +60,22 @@ const DECAL_LOCATION: u32 = 1;
 const ALBEDO_TARGET: u32 = 0;
 /// Material parameters (roughness, metalness, emissive, coat).
 const MAT_PARAMS_TARGET: u32 = 4;
+/// `vec4` words of the inverse model matrix (`mat4`).
+const MODEL_WORDS: u32 = 16;
+/// First word of the base colour.
+const COLOR_OFFSET: u32 = MODEL_WORDS;
+/// Alpha lane of the base colour: the strongest mask.
+const COLOR_ALPHA: u32 = 3;
+/// First word of the material parameters.
+const PARAMS_OFFSET: u32 = COLOR_OFFSET + 4;
+/// Roughness lane of the parameters.
+const PARAM_ROUGHNESS: u32 = 0;
+/// Metalness lane of the parameters.
+const PARAM_METALLIC: u32 = 1;
+/// Cosine of the normal cutoff, lane of the parameters.
+const PARAM_CUTOFF: u32 = 2;
 /// `f32` words of one decal: `mat4` inverse model, `vec4` colour, `vec4` params.
-pub const DECAL_WORDS: u32 = 24;
+pub const DECAL_WORDS: u32 = PARAMS_OFFSET + 4;
 /// Bit of `vertex_index` that selects the right column of the quad.
 const COLUMN_BIT: u32 = 1;
 /// Bit of `vertex_index` that selects the top row of the quad.
@@ -64,8 +84,15 @@ const ROW_BIT: u32 = 2;
 const CLEAR_DEPTH: f32 = 1.0;
 /// Guard against a zero homogeneous divisor on background pixels.
 const EPS: f32 = 1.0e-6;
+/// Smallest squared length the surface-normal cross product normalizes.
+///
+/// The cross product of two pixel-sized world differences is tiny; the guard
+/// keeps a degenerate (parallel or zero) pair at zero instead of `NaN`.
+const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 /// Width of the mask fade at the box walls, in local `[-1, 1]` units.
 const EDGE_FADE: f32 = 0.15;
+/// Tolerance of the normal-cutoff comparison, matching the CPU reference.
+const COS_EPS: f32 = 1.0e-4;
 /// First `vec4` column of `inv_view_proj` in the camera uniform.
 const INV_VIEW_PROJ: usize = 4;
 
@@ -96,6 +123,46 @@ fn world_from_depth(camera: CameraUniform, u: f32, v: f32, depth: f32) -> Vec3 {
     )
 }
 
+/// Whether `first` is closer to `depth` than `second`.
+#[inline(always)]
+fn nearer(first: f32, second: f32, depth: f32) -> bool {
+    f32::abs(first - depth) < f32::abs(second - depth)
+}
+
+/// Cross product of two world-space vectors.
+#[inline(always)]
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(
+        cross_lane::<0>(a.x, a.y, a.z, b.x, b.y, b.z),
+        cross_lane::<1>(a.x, a.y, a.z, b.x, b.y, b.z),
+        cross_lane::<2>(a.x, a.y, a.z, b.x, b.y, b.z),
+    )
+}
+
+/// Lane `LANE` of the unit surface normal.
+///
+/// No epsilon is added to one lane: a bias would tilt the normal toward world
+/// +Z (the cross product is pixel-sized, so `1e-6` is a large fraction of it
+/// at high resolution), and the cutoff would then drop or keep walls by
+/// accident. A degenerate normal normalizes to zero instead.
+#[inline(always)]
+fn normal_lane<const LANE: u32>(normal: Vec3) -> f32 {
+    let len2 = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
+    let inverse = if len2 > MIN_NORMAL_LEN2 {
+        1.0 / sqrt(len2)
+    } else {
+        0.0
+    };
+    let lane = if LANE == 0 {
+        normal.x
+    } else if LANE == 1 {
+        normal.y
+    } else {
+        normal.z
+    };
+    lane * inverse
+}
+
 /// Vertex stage: the fullscreen quad plus the decal instance index.
 ///
 /// The instance index is a flat `u32` at the decal-location interface; the
@@ -117,12 +184,16 @@ pub fn vs_main() {
 
 /// Fragment stage: project the depth surface into one decal and paint it.
 ///
-/// Every pixel of the instance writes, but the mask is `0` outside the box,
-/// past the normal cutoff, on the background or for a transparent decal, so
-/// the blend leaves those pixels bit-identical.
+/// One invocation per covered sample: `@builtin(sample_index)` picks the
+/// depth sample read, so at 4x each sample of an edge pixel is tested
+/// against its own surface (at 1x the index is always 0 and the load reads
+/// the single sample). The invocation is discarded as soon as the point is
+/// outside the box, on the background, past the normal cutoff or fully
+/// transparent, so the normal reconstruction and the material reads only
+/// run for pixels the decal can paint.
 #[gpu_entry(fragment)]
 // qual:allow(complexity, magic_numbers) reason: "word offsets of the packed DecalInstance layout (mat4, color, params)"
-// qual:allow(complexity, max_function_lines=105) reason: "one fragment: reconstruct the surface, project it into the decal and blend"
+// qual:allow(complexity, max_function_lines=159) reason: "one fragment: reconstruct the surface, project it into the decal and blend"
 pub fn fs_main(
     #[gpu(depth_texture_2d, group = 0, binding = 0)] depth_tex: DepthTexture2d,
     #[gpu(uniform, group = 0, binding = 1)] camera: Uniform<Camera>,
@@ -131,63 +202,14 @@ pub fn fs_main(
     let u = fragment_input_lane::<{ UV_LOCATION }, 2, 0>();
     let v = fragment_input_lane::<{ UV_LOCATION }, 2, 1>();
     let decal = fragment_input_u32::<{ DECAL_LOCATION }>();
+    let sample = fragment_sample_index();
     let width = depth_tex.width() as u32;
     let height = depth_tex.height() as u32;
     let xi = (u * width as f32) as u32;
     let yi = (v * height as f32) as u32;
-    let depth = depth_tex.load(xi, yi);
+    let depth = depth_tex.load_at_sample(xi, yi, sample);
     let on_surface = if depth < CLEAR_DEPTH { 1.0 } else { 0.0 };
     let world = world_from_depth(camera, u, v, depth);
-
-    // Neighbouring depths give the surface normal without sampling the
-    // normal layer this pass writes.
-    let right_x = if xi + 1 < width { xi + 1 } else { width - 1 };
-    let down_y = if yi + 1 < height { yi + 1 } else { height - 1 };
-    let right = world_from_depth(
-        camera,
-        (right_x as f32 + 0.5) / width as f32,
-        v,
-        depth_tex.load(right_x, yi),
-    );
-    let down = world_from_depth(
-        camera,
-        u,
-        (down_y as f32 + 0.5) / height as f32,
-        depth_tex.load(xi, down_y),
-    );
-    let tangent_x = right.x - world.x;
-    let tangent_y = right.y - world.y;
-    let tangent_z = right.z - world.z;
-    let bitangent_x = down.x - world.x;
-    let bitangent_y = down.y - world.y;
-    let bitangent_z = down.z - world.z;
-    let normal_x = cross_lane::<0>(
-        tangent_x,
-        tangent_y,
-        tangent_z,
-        bitangent_x,
-        bitangent_y,
-        bitangent_z,
-    );
-    let normal_y = cross_lane::<1>(
-        tangent_x,
-        tangent_y,
-        tangent_z,
-        bitangent_x,
-        bitangent_y,
-        bitangent_z,
-    );
-    let normal_z = cross_lane::<2>(
-        tangent_x,
-        tangent_y,
-        tangent_z,
-        bitangent_x,
-        bitangent_y,
-        bitangent_z,
-    ) + EPS;
-    let surface_x = normalize_lane::<0>(normal_x, normal_y, normal_z);
-    let surface_y = normalize_lane::<1>(normal_x, normal_y, normal_z);
-    let surface_z = normalize_lane::<2>(normal_x, normal_y, normal_z);
 
     let base = decal * DECAL_WORDS;
     let m0 = decals.load(base);
@@ -210,20 +232,107 @@ pub fn fs_main(
         f32::abs(local_z),
     );
     let inside = if extent <= 1.0 { 1.0 } else { 0.0 };
+    // Outside the box or on the background there is nothing to blend. A
+    // discard alone only demotes the invocation (the rest would still run as
+    // a helper lane), so the return is what actually skips the work.
+    if inside * on_surface == 0.0 {
+        fragment_discard();
+        return;
+    }
+
+    // Neighbouring depths give the surface normal without sampling the
+    // normal layer this pass writes. Per axis, take the side with the
+    // smaller depth jump and ignore a neighbour on the clear plane: on a
+    // silhouette the background would otherwise tilt the normal.
+    let left_x = f32::max(xi as f32 - 1.0, 0.0) as u32;
+    let right_x = f32::min(xi as f32 + 1.0, width as f32 - 1.0) as u32;
+    let depth_left = depth_tex.load_at_sample(left_x, yi, sample);
+    let depth_right = depth_tex.load_at_sample(right_x, yi, sample);
+    let left_surface = depth_left < CLEAR_DEPTH;
+    let right_surface = depth_right < CLEAR_DEPTH;
+    let prefer_left = nearer(depth_left, depth_right, depth);
+    // A real surface beats the clear plane; between two surfaces take the
+    // smaller depth jump.
+    let use_left = if left_surface {
+        if right_surface { prefer_left } else { true }
+    } else {
+        false
+    };
+    let neighbour_x = if use_left { left_x } else { right_x };
+    let neighbour_depth_x = if use_left { depth_left } else { depth_right };
+    let keep_x = if neighbour_depth_x < CLEAR_DEPTH {
+        1.0
+    } else {
+        0.0
+    };
+    let up_y = f32::max(yi as f32 - 1.0, 0.0) as u32;
+    let down_y = f32::min(yi as f32 + 1.0, height as f32 - 1.0) as u32;
+    let depth_up = depth_tex.load_at_sample(xi, up_y, sample);
+    let depth_down = depth_tex.load_at_sample(xi, down_y, sample);
+    let up_surface = depth_up < CLEAR_DEPTH;
+    let down_surface = depth_down < CLEAR_DEPTH;
+    let prefer_up = nearer(depth_up, depth_down, depth);
+    let use_up = if up_surface {
+        if down_surface { prefer_up } else { true }
+    } else {
+        false
+    };
+    let neighbour_y = if use_up { up_y } else { down_y };
+    let neighbour_depth_y = if use_up { depth_up } else { depth_down };
+    let keep_y = if neighbour_depth_y < CLEAR_DEPTH {
+        1.0
+    } else {
+        0.0
+    };
+    let right = world_from_depth(
+        camera,
+        (neighbour_x as f32 + 0.5) / width as f32,
+        v,
+        neighbour_depth_x,
+    );
+    let down = world_from_depth(
+        camera,
+        u,
+        (neighbour_y as f32 + 0.5) / height as f32,
+        neighbour_depth_y,
+    );
+    let tangent_x = (right.x - world.x) * keep_x;
+    let tangent_y = (right.y - world.y) * keep_x;
+    let tangent_z = (right.z - world.z) * keep_x;
+    let bitangent_x = (down.x - world.x) * keep_y;
+    let bitangent_y = (down.y - world.y) * keep_y;
+    let bitangent_z = (down.z - world.z) * keep_y;
+    let normal = cross(
+        Vec3::new(tangent_x, tangent_y, tangent_z),
+        Vec3::new(bitangent_x, bitangent_y, bitangent_z),
+    );
+    let surface_x = normal_lane::<0>(normal);
+    let surface_y = normal_lane::<1>(normal);
+    let surface_z = normal_lane::<2>(normal);
+
     let axis_x = normalize_lane::<0>(m2, m6, m10);
     let axis_y = normalize_lane::<1>(m2, m6, m10);
     let axis_z = normalize_lane::<2>(m2, m6, m10);
     let alignment = f32::abs(axis_x * surface_x + axis_y * surface_y + axis_z * surface_z);
-    let cutoff = decals.load(base + 22);
-    let facing = if alignment >= cutoff { 1.0 } else { 0.0 };
+    let cutoff = decals.load(base + PARAMS_OFFSET + PARAM_CUTOFF);
+    let facing = if alignment + COS_EPS >= cutoff {
+        1.0
+    } else {
+        0.0
+    };
     let fade = smoothstep(0.0, EDGE_FADE, 1.0 - extent);
-    let alpha = decals.load(base + 19) * fade * inside * facing * on_surface;
+    let alpha =
+        decals.load(base + COLOR_OFFSET + COLOR_ALPHA) * fade * inside * facing * on_surface;
+    if alpha == 0.0 {
+        fragment_discard();
+        return;
+    }
 
-    let red = decals.load(base + 16);
-    let green = decals.load(base + 17);
-    let blue = decals.load(base + 18);
-    let roughness = decals.load(base + 20);
-    let metallic = decals.load(base + 21);
+    let red = decals.load(base + COLOR_OFFSET);
+    let green = decals.load(base + COLOR_OFFSET + 1);
+    let blue = decals.load(base + COLOR_OFFSET + 2);
+    let roughness = decals.load(base + PARAMS_OFFSET + PARAM_ROUGHNESS);
+    let metallic = decals.load(base + PARAMS_OFFSET + PARAM_METALLIC);
     // The albedo alpha (opacity) and the material-params z/w (emissive,
     // coat) are not this pass's: the pipeline masks them out.
     fragment_store_at::<{ ALBEDO_TARGET }>(red, green, blue, alpha);

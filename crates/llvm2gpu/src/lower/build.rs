@@ -25,7 +25,11 @@ impl Builders {
             name: Some(func.name.clone()),
             ..Default::default()
         };
-        let io = scan_io(func, stage)?;
+        let mut io = scan_io(func, stage)?;
+        // At 1x there are no samples to index: the kernel's sample index is
+        // the constant 0 and no `@builtin(sample_index)` is declared, so the
+        // pipeline needs no sample-rate shading.
+        io.sample_index = io.sample_index && self.sampling.any_multisampled();
         let uniform = uniform_values(func);
         self.use_module_constants(func);
         let args = stage_arguments(&mut self.module, func, stage, &io, &mut function)?;
@@ -42,6 +46,7 @@ impl Builders {
             instance_index: args.instance_index,
             stage_out,
             position: args.position,
+            sample_index: args.sample_index,
             inputs: args.inputs,
             phi_vars: HashMap::new(),
             spill: HashMap::new(),
@@ -129,6 +134,7 @@ impl Builders {
             instance_index: None,
             stage_out: None,
             position: None,
+            sample_index: None,
             inputs: BTreeMap::new(),
             phi_vars: HashMap::new(),
             spill: HashMap::new(),

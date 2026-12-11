@@ -51,9 +51,10 @@ impl std::fmt::Display for EntryFailure {
 /// Capabilities the module's types need beyond the core language.
 ///
 /// Naga gates a cube-array texture (`texture_depth_cube_array`, the point-light
-/// shadow pool) behind `CUBE_ARRAY_TEXTURES`; everything else this translator
-/// emits is core. Asking for the capability only when the module declares such
-/// a type keeps the gate meaningful for every other pass.
+/// shadow pool) behind `CUBE_ARRAY_TEXTURES`, and per-sample fragment shading
+/// (`@builtin(sample_index)`) behind `MULTISAMPLED_SHADING`; everything else
+/// this translator emits is core. Asking for a capability only when the module
+/// declares the construct keeps the gate meaningful for every other pass.
 fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
     let mut capabilities = naga::valid::Capabilities::empty();
     for (_, ty) in module.types.iter() {
@@ -65,6 +66,17 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
         {
             capabilities |= naga::valid::Capabilities::CUBE_ARRAY_TEXTURES;
         }
+    }
+    let sample_index = module.entry_points.iter().any(|entry| {
+        entry.function.arguments.iter().any(|argument| {
+            matches!(
+                argument.binding,
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleIndex))
+            )
+        })
+    });
+    if sample_index {
+        capabilities |= naga::valid::Capabilities::MULTISAMPLED_SHADING;
     }
     capabilities
 }

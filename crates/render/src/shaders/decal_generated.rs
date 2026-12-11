@@ -2,7 +2,9 @@
 //!
 //! The shader lives in `crates/gpu-decal`. One instanced fullscreen quad per
 //! decal: the fragment reconstructs the world position from depth, maps it
-//! into the box and paints the albedo and material-parameter layers.
+//! into the box and paints the albedo and material-parameter layers. The
+//! kernel reads `@builtin(sample_index)` and the depth of that sample, so at
+//! 4x every covered sample of an edge pixel is tested against its own surface.
 //!
 //! `xtask build-shaders --package ornis-gpu-decal --entry all --artifact
 //! crates/render/src/shaders/decal_generated.wgsl` writes the checked-in
@@ -58,13 +60,14 @@ pub const DECAL_RESOURCES: [Resource; 3] = [
 
 /// Full WGSL source for the decal pass at a sample count.
 ///
-/// At 4x the depth texture declares the multisampled type and the kernel
-/// reads sample 0, like the SSAO kernel.
-pub fn wgsl_source_for_samples(sample_count: u32) -> String {
+/// At 4x the depth texture declares the multisampled type and every load uses
+/// `@builtin(sample_index)`; at 1x the same kernel reads mip 0 of the single
+/// sample.
+pub fn wgsl_source_for_samples(sample_count: u32) -> &'static str {
     if sample_count > 1 {
-        include_str!("decal_msaa_generated.wgsl").to_string()
+        include_str!("decal_msaa_generated.wgsl")
     } else {
-        include_str!("decal_generated.wgsl").to_string()
+        include_str!("decal_generated.wgsl")
     }
 }
 
@@ -72,28 +75,60 @@ pub fn wgsl_source_for_samples(sample_count: u32) -> String {
 mod tests {
     use super::*;
 
+    fn validate(source: &str, label: &str) {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{label} must parse: {e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{label} must validate: {e}"));
+    }
+
     #[test]
     fn the_shader_parses_and_validates_at_both_sample_counts() {
         for sample_count in [1, 4] {
-            let source = wgsl_source_for_samples(sample_count);
-            let module = naga::front::wgsl::parse_str(&source)
-                .unwrap_or_else(|e| panic!("{sample_count}x must parse: {e}"));
-            naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            )
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{sample_count}x must validate: {e}"));
+            validate(
+                wgsl_source_for_samples(sample_count),
+                &format!("{sample_count}x"),
+            );
         }
     }
 
     #[test]
-    fn the_4x_artifact_declares_multisampled_depth() {
+    fn the_4x_artifact_reads_the_sample_it_writes() {
         let source = wgsl_source_for_samples(4);
         assert!(source.contains("texture_depth_multisampled_2d"), "{source}");
+        assert!(source.contains("@builtin(sample_index)"), "{source}");
+        let loads: Vec<&str> = source
+            .lines()
+            .filter(|line| line.contains("textureLoad(tex_0_0_"))
+            .collect();
+        assert!(!loads.is_empty(), "{source}");
+        for line in loads {
+            assert!(
+                line.trim_end().ends_with("sample_index);"),
+                "every depth load uses the invocation's sample: {line}"
+            );
+        }
+        let single = wgsl_source_for_samples(1);
         assert!(
-            !wgsl_source_for_samples(1).contains("multisampled"),
+            !single.contains("multisampled"),
             "the 1x artifact stays single-sample"
         );
+        assert!(
+            !single.contains("sample_index"),
+            "at 1x the sample index is the constant 0, so no builtin is declared: {single}"
+        );
+        for line in single
+            .lines()
+            .filter(|line| line.contains("textureLoad(tex_0_0_"))
+        {
+            assert!(
+                line.trim_end().ends_with("0i);"),
+                "the 1x artifact reads mip 0 (a 1x texture has no samples): {line}"
+            );
+        }
     }
 }

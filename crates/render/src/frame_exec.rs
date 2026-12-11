@@ -1656,6 +1656,14 @@ impl RenderFrame3D {
         self.technique
     }
 
+    /// Whether this plan records the decal pass.
+    ///
+    /// Decals write the g-buffer and only the textured deferred lighting
+    /// reads that back, so every other plan ignores the `Decal` component.
+    pub fn draws_decals(&self) -> bool {
+        self.technique.has_deferred() && self.textured
+    }
+
     /// Anti-aliasing mode this plan wires (the renderer must select the
     /// same mode through [`Renderer3D::set_anti_alias`]).
     // qual:allow(dry, boilerplate) reason: "Keep the wired mode read-only so callers cannot desynchronize it from the registered passes"

@@ -112,6 +112,7 @@ paths = [
     "crates/gpu-ssao/**",
     "crates/gpu-blur/**",
     "crates/gpu-blit/**",
+    "crates/gpu-decal/**",
     "crates/gpu-shader/**",
     "crates/gpu-shader-macros/**",
     "crates/gltf/**",

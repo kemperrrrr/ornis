@@ -58,8 +58,8 @@ use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 use crate::antialias::MotionValidity;
 use crate::camera::camera_view_projection;
 use crate::extraction::{
-    ExtractionStats, FrameUpload, RenderLights, extract_render_data, extract_render_data_cached,
-    extract_textured_cached, images_have_textures, max_mesh_params,
+    ExtractionStats, FrameUpload, RenderLights, cull_and_cap_decals, extract_render_data,
+    extract_render_data_cached, extract_textured_cached, images_have_textures, max_mesh_params,
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
@@ -613,12 +613,24 @@ fn csm_camera_args(view: &crate::camera::CameraView) -> Option<(f32, f32, [f32; 
     ))
 }
 
-/// Surfaces the frame culler's host-facing events (#337): each new reason
-/// a selected mode left the shared batch unculled (once per reason, review
-/// R9) and every audit rebuild.
+/// Report a frame culling event once per reason (see `report_frame_cull`).
 fn report_frame_cull(renderer: &Renderer3D) {
     report_cull_disengaged(renderer.take_frame_cull_notice());
     report_cull_rebuild(renderer);
+}
+
+/// Warns once that decals exist but the active plan does not draw them.
+///
+/// The component is extracted from every plan, but only textured deferred
+/// lighting reads the g-buffer layers the decal pass writes.
+fn warn_decals_ignored() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[ornis-render] decals are present but the active plan does not draw them \
+             (textured deferred only)"
+        );
+    });
 }
 
 /// One stderr line for a new disengage reason (nothing for `None`, nor
@@ -850,6 +862,12 @@ impl System for RenderSubmit {
         };
         let fs = frame_state.lock().unwrap_or_else(|e| e.into_inner());
 
+        // The frame view-projection is needed before the upload: decals are
+        // culled and capped against it, so an off-screen decal cannot evict
+        // a visible one.
+        let view = orbit.view_parameters();
+        let (view_proj, cam_pos) = camera_view_projection(&view, surface_state.size);
+
         // X1/X4: direct lane read through the shared canon — no snapshot.
         // The change feed rides along: the record build rebuilds only the
         // entities the ECS touched (static frames rebuild nothing).
@@ -858,9 +876,16 @@ impl System for RenderSubmit {
         let (mut extracted, mut changes, stats) =
             extract_frame(store, geometry_cache.as_mut(), &fs.renderer);
         // Decals are not part of the per-object records: the decal pass reads
-        // them from the renderer after this submit.
-        let decals = std::mem::take(&mut extracted.decals);
-        fs.renderer.set_decals(&decals);
+        // them from the renderer after this submit. Only the textured
+        // deferred plan draws them; anywhere else the component is ignored,
+        // which deserves one warning instead of silent work every frame.
+        let mut decals = std::mem::take(&mut extracted.decals);
+        if fs.frame3d.draws_decals() {
+            cull_and_cap_decals(&mut decals, &view_proj);
+            fs.renderer.set_decals(&decals);
+        } else if !decals.is_empty() {
+            warn_decals_ignored();
+        }
         let mut degrade_line = None;
         let mut skip_textured_frame = false;
         if let Some(textured) = textured {
@@ -902,10 +927,8 @@ impl System for RenderSubmit {
             return;
         }
         // S7: the camera math lives in `camera_view_projection` — `run`
-        // stays pure orchestration (IOSP).
-        let view = orbit.view_parameters();
-        let (view_proj, cam_pos) = camera_view_projection(&view, surface_state.size);
-
+        // stays pure orchestration (IOSP). `view`/`view_proj` were computed
+        // before extraction (decal culling).
         fs.renderer
             .set_camera(&queue.0, &view_proj.to_cols_array_2d(), cam_pos.to_array());
         submit_csm(&fs.renderer, &view, &extracted);

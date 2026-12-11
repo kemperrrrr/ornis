@@ -27,6 +27,17 @@ pub const MAX_DECALS: usize = 64;
 
 /// Width of the mask fade at the box walls, in local units of `[-1, 1]`.
 const EDGE_FADE: f32 = 0.15;
+/// Smallest half extent of a decal box, in world units.
+///
+/// The shader inverts the box matrix, so a degenerate extent would turn into
+/// `inf`/`NaN` after the inversion; a hundredth of a millimetre stays finite.
+const MIN_HALF_EXTENT: f32 = 1.0e-4;
+/// Tolerance of the normal-cutoff comparison.
+///
+/// The CPU and the GPU reconstruct the surface normal differently, so an
+/// exact `>=` against `cos(cutoff)` would accept or drop a pixel depending on
+/// the last bit; the epsilon makes the two sides agree on the boundary.
+pub const COS_EPS: f32 = 1.0e-4;
 /// Maps decal-local `[-1, 1]` to footprint UV `[0, 1]`.
 const LOCAL_TO_UV: f32 = 0.5;
 /// Default half extents of a decal box.
@@ -37,11 +48,20 @@ const DEFAULT_ROUGHNESS: f32 = 0.5;
 const FADE_CUBIC: f32 = 3.0;
 /// Quadratic coefficient of the Hermite fade.
 const FADE_QUADRATIC: f32 = 2.0;
+/// `f32` words of the world-to-local matrix in one packed instance.
+pub const MODEL_WORDS: usize = 16;
+/// First word of the packed base colour.
+const COLOR_OFFSET: usize = MODEL_WORDS;
+/// First word of the packed material parameters.
+const PARAMS_OFFSET: usize = COLOR_OFFSET + 4;
+/// Cutoff-cosine lane of the material parameters.
+const PARAM_CUTOFF: usize = 2;
 
 /// One projected decal in the ECS.
 ///
 /// The entity's world transform places the box: local `[-1, 1]³` scaled by
-/// [`Self::half_extents`] and rotated. The mesh, material and other render
+/// [`Self::half_extents`], rotated and scaled again by the entity transform's
+/// scale (a gizmo scale grows the box). The mesh, material and other render
 /// components of the entity are irrelevant; decals are collected on their
 /// own lane.
 ///
@@ -50,7 +70,8 @@ const FADE_QUADRATIC: f32 = 2.0;
 /// so both ignore it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decal {
-    /// Half extents of the projection box along its local axes.
+    /// Half extents of the projection box along its local axes, before the
+    /// entity transform's scale.
     pub half_extents: Vec3,
     /// Base color painted into the albedo layer; alpha is the strongest mask.
     pub base_color: Vec4,
@@ -59,12 +80,21 @@ pub struct Decal {
     /// Metalness painted into the base-parameter lane.
     pub metallic: f32,
     /// Largest angle, in radians, between the surface normal and the box's
-    /// local Z axis for the decal to apply. `0` accepts only surfaces
-    /// perpendicular to the axis, [`std::f32::consts::FRAC_PI_2`] accepts a
-    /// hemisphere on either side; values above that accept the back side too.
+    /// local Z axis for the decal to apply, clamped to `[0, π/2]`.
+    ///
+    /// The comparison uses the absolute dot product, so both faces of a
+    /// surface count (a normal and its opposite: a thin wall is painted from
+    /// either side). `0` accepts only surfaces whose normal is parallel to
+    /// the axis, [`std::f32::consts::FRAC_PI_2`] accepts every surface (the
+    /// cosine is ~0, so the default filters nothing at grazing angles).
+    /// Values above `π/2` mean the same as `π/2`. A small tolerance
+    /// ([`COS_EPS`]) keeps the CPU reference and the GPU agreeing on the
+    /// boundary. Non-finite values fall back to
+    /// [`std::f32::consts::FRAC_PI_2`].
     pub normal_cutoff: f32,
     /// Higher priority wins when more than [`MAX_DECALS`] are present; ties
-    /// keep lane order.
+    /// keep lane order. Priority also orders the draws, so a higher-priority
+    /// decal composites on top of a lower one where the boxes overlap.
     pub priority: i32,
 }
 
@@ -75,7 +105,7 @@ impl Default for Decal {
             base_color: Vec4::ONE,
             roughness: DEFAULT_ROUGHNESS,
             metallic: 0.0,
-            normal_cutoff: std::f32::consts::FRAC_PI_2,
+            normal_cutoff: std::f32::consts::FRAC_PI_3,
             priority: 0,
         }
     }
@@ -86,6 +116,9 @@ impl Default for Decal {
 pub struct DecalInstance {
     /// World → decal-local space; the box is `[-1, 1]` on every axis.
     pub inverse_model: Mat4,
+    /// Decal-local → world space, kept on the CPU for culling and screen
+    /// bounds. It is not packed into the GPU buffer.
+    pub model: Mat4,
     /// Base color; alpha is the strongest mask.
     pub base_color: Vec4,
     /// `x` roughness, `y` metalness, `z` cosine of the normal cutoff.
@@ -93,30 +126,68 @@ pub struct DecalInstance {
 }
 
 impl DecalInstance {
-    /// Places `decal` at `translation` / `rotation`.
+    /// Places `decal` at `translation` / `rotation`, unscaled.
     pub fn new(decal: &Decal, translation: Vec3, rotation: Quat) -> Self {
-        let model = Mat4::from_scale_rotation_translation(
-            decal.half_extents.max(Vec3::splat(f32::MIN_POSITIVE)),
-            rotation,
-            translation,
+        Self::new_scaled(decal, translation, rotation, Vec3::ONE)
+    }
+
+    /// Places `decal` at `translation` / `rotation`, scaling the box by the
+    /// entity transform's `scale`.
+    ///
+    /// Degenerate input is sanitized rather than propagated: half extents
+    /// (after scaling) keep their magnitude, are finite and at least `1e-4`,
+    /// and a non-finite cutoff becomes [`std::f32::consts::FRAC_PI_2`]. The
+    /// rest of the material can still be non-finite; [`Self::is_finite`]
+    /// reports it and extraction drops such a decal.
+    pub fn new_scaled(decal: &Decal, translation: Vec3, rotation: Quat, scale: Vec3) -> Self {
+        let extent = |half: f32, scale: f32| {
+            // Mirroring (negative scale) must not collapse the box.
+            let value = (half * scale).abs();
+            if value.is_finite() {
+                value.max(MIN_HALF_EXTENT)
+            } else {
+                MIN_HALF_EXTENT
+            }
+        };
+        let half_extents = Vec3::new(
+            extent(decal.half_extents.x, scale.x),
+            extent(decal.half_extents.y, scale.y),
+            extent(decal.half_extents.z, scale.z),
         );
+        let cutoff = if decal.normal_cutoff.is_finite() {
+            decal.normal_cutoff.clamp(0.0, std::f32::consts::FRAC_PI_2)
+        } else {
+            std::f32::consts::FRAC_PI_2
+        };
+        let model = Mat4::from_scale_rotation_translation(half_extents, rotation, translation);
         Self {
             inverse_model: model.inverse(),
+            model,
             base_color: decal.base_color,
-            params: Vec4::new(
-                decal.roughness,
-                decal.metallic,
-                decal.normal_cutoff.clamp(0.0, std::f32::consts::PI).cos(),
-                0.0,
-            ),
+            params: Vec4::new(decal.roughness, decal.metallic, cutoff.cos(), 0.0),
         }
+    }
+
+    /// `true` when every packed word is finite (a safe buffer write).
+    ///
+    /// [`Self::new_scaled`] already sanitizes the geometry; this guards the
+    /// material fields a caller can still set to `NaN`/`inf`.
+    pub fn is_finite(&self) -> bool {
+        self.inverse_model
+            .to_cols_array()
+            .iter()
+            .chain(self.base_color.to_array().iter())
+            .chain(self.params.to_array().iter())
+            .all(|word| word.is_finite())
     }
 
     /// Number of `f32` words one instance occupies in the GPU buffer.
     ///
     /// `mat4` inverse model, `vec4` base color, `vec4` parameters. The
-    /// shader reads the same offsets ([`crate::shaders::decal_generated`]).
-    pub const WORDS: usize = 16 + 4 + 4;
+    /// shader reads the same offsets; both sides name them (`MODEL_WORDS`,
+    /// `COLOR_OFFSET`, `PARAMS_OFFSET` in `crates/gpu-decal`) and
+    /// [`pack_into`](Self::pack_into) is the one place the host layout lives.
+    pub const WORDS: usize = PARAMS_OFFSET + 4;
 
     /// Appends this instance's GPU words to `words`.
     pub fn pack_into(&self, words: &mut Vec<f32>) {
@@ -161,7 +232,7 @@ impl DecalInstance {
         };
         let extent = local.abs().max_element();
         let alignment = normal.normalize_or_zero().dot(self.axis()).abs();
-        if alignment < self.params.z {
+        if alignment + COS_EPS < self.params[PARAM_CUTOFF] {
             return 0.0;
         }
         let t = ((1.0 - extent) / EDGE_FADE).clamp(0.0, 1.0);
@@ -172,9 +243,13 @@ impl DecalInstance {
 
 #[cfg(test)]
 mod tests {
+    use super::COLOR_OFFSET;
     use super::Decal;
     use super::DecalInstance;
     use super::LOCAL_TO_UV;
+    use super::MODEL_WORDS;
+    use super::PARAM_CUTOFF;
+    use super::PARAMS_OFFSET;
     use glam::Quat;
     use glam::Vec3;
     use glam::Vec4;
@@ -237,6 +312,7 @@ mod tests {
         let transparent = DecalInstance::new(
             &Decal {
                 base_color: Vec4::new(1.0, 0.0, 0.0, 0.0),
+                normal_cutoff: 0.0,
                 ..Default::default()
             },
             Vec3::ZERO,
@@ -251,8 +327,82 @@ mod tests {
         let mut words = Vec::new();
         instance.pack_into(&mut words);
         assert_eq!(words.len(), DecalInstance::WORDS);
-        assert_eq!(&words[..16], &instance.inverse_model.to_cols_array());
-        assert_eq!(&words[16..20], &instance.base_color.to_array());
-        assert_eq!(&words[20..], &instance.params.to_array());
+        assert_eq!(
+            &words[..MODEL_WORDS],
+            &instance.inverse_model.to_cols_array()
+        );
+        assert_eq!(
+            &words[COLOR_OFFSET..PARAMS_OFFSET],
+            &instance.base_color.to_array()
+        );
+        assert_eq!(&words[PARAMS_OFFSET..], &instance.params.to_array());
+        assert_eq!(
+            instance.params[PARAM_CUTOFF], instance.params.z,
+            "the cutoff lane is the third parameter"
+        );
+    }
+
+    #[test]
+    fn a_degenerate_box_stays_finite_and_invertible() {
+        // Zero, negative and NaN extents all clamp to the minimum: the
+        // inverse matrix is large but finite, never inf/NaN.
+        for half_extents in [
+            Vec3::ZERO,
+            Vec3::splat(-1.0),
+            Vec3::new(f32::NAN, 1.0, f32::INFINITY),
+        ] {
+            let instance = DecalInstance::new(
+                &Decal {
+                    half_extents,
+                    ..Default::default()
+                },
+                Vec3::ZERO,
+                Quat::IDENTITY,
+            );
+            assert!(instance.is_finite(), "{half_extents:?}");
+            assert!(instance.params.z.is_finite(), "{half_extents:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_finite_cutoff_falls_back_to_a_hemisphere() {
+        let instance = DecalInstance::new(
+            &Decal {
+                normal_cutoff: f32::NAN,
+                ..Default::default()
+            },
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        assert!(
+            (instance.params.z - 0.0).abs() < 1e-6,
+            "cos(FRAC_PI_2): {}",
+            instance.params.z
+        );
+    }
+
+    #[test]
+    fn a_mirrored_transform_keeps_the_box_size() {
+        // A negative scale is the usual gizmo mirror: it must not collapse
+        // the box to the minimum extent.
+        let decal = Decal::default();
+        let plain = DecalInstance::new(&decal, Vec3::ZERO, Quat::IDENTITY);
+        let mirrored = DecalInstance::new_scaled(
+            &decal,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::new(-1.0, 1.0, -1.0),
+        );
+        assert!((mirrored.model.x_axis.length() - plain.model.x_axis.length()).abs() < 1e-6);
+        assert!((mirrored.model.z_axis.length() - plain.model.z_axis.length()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_normal_cutoff_tolerates_rounding_at_the_axis() {
+        // A normal a hair off the axis (1e-3 rad) has alignment 0.9999995:
+        // the CPU comparison must still accept it at cutoff 0 (cos 0 = 1).
+        let decal = floor_decal();
+        let almost = Vec3::new(1.0e-3, 1.0, 0.0).normalize();
+        assert!(decal.mask(Vec3::ZERO, almost) > 0.0);
     }
 }

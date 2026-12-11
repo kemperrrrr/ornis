@@ -2,11 +2,20 @@
 //!
 //! Decals write the g-buffer, and only the textured lighting path reads that
 //! albedo back (the untextured path shades from the material table), so this
-//! gate runs the textured plan. It pins three claims:
+//! gate runs the textured plan. It pins these claims:
 //! * a decal paints only pixels whose reconstructed sphere point falls inside
-//!   its oriented box (the CPU reference mask agrees with the GPU);
+//!   its oriented box (the CPU reference mask agrees with the GPU, with a
+//!   one-pixel tolerance on the silhouette);
 //! * the normal cutoff drops surfaces that turn away from the decal axis;
-//! * an empty decal list leaves the frame bit-identical.
+//! * a fully transparent decal leaves the frame bit-identical;
+//! * roughness/metallic reach the material-params layer even when the albedo
+//!   is unchanged;
+//! * the last decal of the list composites on top;
+//! * the 4x plan shades each sample against its own depth, so a pixel whose
+//!   center is outside the mask never changes by a full pixel's worth;
+//! * a box behind the camera or off screen paints nothing, a camera inside
+//!   the box paints everything visible, the buffer grows and is reused, and
+//!   one `set_decals` serves two recordings.
 //!
 //! Skips without an adapter; `ORNIS_REQUIRE_GPU=1` makes it mandatory (CI runs
 //! it on lavapipe, `WGPU_BACKEND=vulkan`).
@@ -16,7 +25,7 @@ mod common;
 
 use glam::{Mat4, Quat, Vec3, Vec4};
 use ornis_render::Bloom;
-use ornis_render::decal::{Decal, DecalInstance};
+use ornis_render::decal::{Decal, DecalInstance, MAX_DECALS};
 use ornis_render::frame_exec::RenderFrame3D;
 use ornis_render::render_backend::RenderContext;
 use ornis_render::renderer::TexturedGbufferDraw;
@@ -24,20 +33,35 @@ use ornis_render::textures::{MaterialTextureSet, TextureCache};
 
 /// Headless scene with the textured g-buffer pipeline created.
 fn opened() -> Option<common::HeadlessScene> {
-    let mut scene = common::HeadlessScene::new()?;
+    opened_at(1)
+}
+
+/// Headless scene at `sample_count`, textured pipeline created; `None`
+/// (skip) when the adapter cannot provide that sample count.
+fn opened_at(sample_count: u32) -> Option<common::HeadlessScene> {
+    let mut scene = common::HeadlessScene::with_samples(sample_count)?;
     scene
         .renderer
         .ensure_textured_gbuffer(&scene.device, &scene.queue);
     Some(scene)
 }
 
-/// The 1x textured plan both the reference and the decal frame use.
-fn textured_plan() -> RenderFrame3D {
-    RenderFrame3D::new_textured(
+/// The textured plan both the reference and the decal frame use.
+fn textured_plan(sample_count: u32) -> RenderFrame3D {
+    RenderFrame3D::new_textured_samples(
         wgpu::TextureFormat::Rgba8Unorm,
         (common::SIZE, common::SIZE),
         Bloom::Off,
+        sample_count,
     )
+}
+
+/// A scene at `sample_count`, its plan and the empty reference frame.
+fn plain_frame(sample_count: u32) -> Option<(common::HeadlessScene, RenderFrame3D, Vec<u8>)> {
+    let scene = opened_at(sample_count)?;
+    let mut plan = textured_plan(sample_count);
+    let plain = render(&scene, &mut plan, &[]);
+    Some((scene, plan, plain))
 }
 
 /// Renders the shared sphere once with `decals` set on the renderer.
@@ -47,6 +71,11 @@ fn render(
     decals: &[DecalInstance],
 ) -> Vec<u8> {
     scene.renderer.set_decals(decals);
+    record(scene, plan)
+}
+
+/// Renders the shared sphere once with whatever decals the renderer holds.
+fn record(scene: &common::HeadlessScene, plan: &mut RenderFrame3D) -> Vec<u8> {
     let cache = TextureCache::new();
     let textures = MaterialTextureSet::default();
     let draws = [TexturedGbufferDraw {
@@ -112,6 +141,73 @@ fn sphere_point(x: u32, y: u32) -> Option<(Vec3, Vec3)> {
     Some((point, point.normalize()))
 }
 
+/// CPU reference mask at pixel `(x, y)`, `0` outside the image.
+fn mask_at(instance: &DecalInstance, x: i64, y: i64) -> f32 {
+    if x < 0 || y < 0 || x >= common::SIZE as i64 || y >= common::SIZE as i64 {
+        return 0.0;
+    }
+    sphere_point(x as u32, y as u32).map_or(0.0, |(point, normal)| instance.mask(point, normal))
+}
+
+/// Largest CPU mask in the one-pixel neighbourhood of `(x, y)`.
+///
+/// The GPU normal comes from a tessellated sphere and finite depth
+/// differences, so a silhouette pixel can land one pixel off the analytic
+/// mask; a pixel may only be called "outside" when the whole neighbourhood is.
+fn neighbourhood_mask(instance: &DecalInstance, x: u32, y: u32) -> f32 {
+    let (x, y) = (x as i64, y as i64);
+    let mut largest = 0.0f32;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            largest = largest.max(mask_at(instance, x + dx, y + dy));
+        }
+    }
+    largest
+}
+
+/// Runs `visit` for every pixel of the frame.
+fn for_each_pixel(mut visit: impl FnMut(u32, u32)) {
+    for y in 0..common::SIZE {
+        for x in 0..common::SIZE {
+            visit(x, y);
+        }
+    }
+}
+
+/// Asserts the GPU changed exactly the pixels the CPU mask covers (with the
+/// silhouette tolerance) and returns how many changed.
+///
+/// A pixel well inside the analytic mask may still be missed: the rendered
+/// sphere is tessellated and inscribed in the analytic one. Those misses are
+/// counted and must stay a thin ring (at most a tenth of the covered pixels).
+fn assert_mask_agreement(with: &[u8], plain: &[u8], instance: &DecalInstance) -> usize {
+    let mut changed = 0;
+    let mut inside = 0;
+    let mut missed = 0;
+    for_each_pixel(|x, y| {
+        let index = ((y * common::SIZE + x) * 4) as usize;
+        let differs = with[index..index + 4] != plain[index..index + 4];
+        let mask = mask_at(instance, x as i64, y as i64);
+        if mask > 0.5 {
+            inside += 1;
+        }
+        if differs {
+            changed += 1;
+            assert!(
+                neighbourhood_mask(instance, x, y) > 0.0,
+                "pixel ({x}, {y}) changed outside the box, mask {mask}"
+            );
+        } else if mask > 0.5 {
+            missed += 1;
+        }
+    });
+    assert!(
+        missed * 10 <= inside,
+        "{missed} of {inside} covered pixels did not change"
+    );
+    changed
+}
+
 /// Decal centred on the sphere's front pole.
 fn front_decal(normal_cutoff: f32) -> Decal {
     Decal {
@@ -124,37 +220,35 @@ fn front_decal(normal_cutoff: f32) -> Decal {
     }
 }
 
+/// Front-pole decal with the given material and colour.
+fn front_instance(color: Vec4, roughness: f32, metallic: f32) -> DecalInstance {
+    DecalInstance::new(
+        &Decal {
+            base_color: color,
+            roughness,
+            metallic,
+            ..front_decal(60f32.to_radians())
+        },
+        Vec3::new(0.0, 0.0, 1.0),
+        Quat::IDENTITY,
+    )
+}
+
 #[test]
 fn a_decal_changes_only_pixels_inside_its_box() {
     let Some(scene) = opened() else {
         return;
     };
-    let mut plan = textured_plan();
+    let mut plan = textured_plan(1);
     let plain = render(&scene, &mut plan, &[]);
     let decal = front_decal(60f32.to_radians());
     let instance = DecalInstance::new(&decal, Vec3::new(0.0, 0.0, 1.0), Quat::IDENTITY);
     let with = render(&scene, &mut plan, &[instance]);
     assert_ne!(with, plain, "the decal paints something");
-
-    let mut changed = 0;
-    for y in 0..common::SIZE {
-        for x in 0..common::SIZE {
-            let index = ((y * common::SIZE + x) * 4) as usize;
-            let differs = with[index..index + 4] != plain[index..index + 4];
-            let mask =
-                sphere_point(x, y).map_or(0.0, |(point, normal)| instance.mask(point, normal));
-            if differs {
-                changed += 1;
-                assert!(
-                    mask > 0.0,
-                    "pixel ({x}, {y}) changed outside the box, mask {mask}"
-                );
-            } else if mask > 0.5 {
-                panic!("pixel ({x}, {y}) is well inside the box (mask {mask}) but did not change");
-            }
-        }
-    }
-    assert!(changed > 0, "the box covers sphere pixels");
+    assert!(
+        assert_mask_agreement(&with, &plain, &instance) > 0,
+        "the box covers sphere pixels"
+    );
 }
 
 #[test]
@@ -162,7 +256,7 @@ fn the_normal_cutoff_drops_turned_away_surfaces() {
     let Some(scene) = opened() else {
         return;
     };
-    let mut plan = textured_plan();
+    let mut plan = textured_plan(1);
     let plain = render(&scene, &mut plan, &[]);
     // A quarter turn puts the axis on world X: the sphere's front cap turns
     // away from it, its side band faces it. The box is wide along the view
@@ -193,11 +287,11 @@ fn the_normal_cutoff_drops_turned_away_surfaces() {
 }
 
 #[test]
-fn an_empty_decal_list_leaves_the_frame_unchanged() {
+fn a_transparent_decal_leaves_the_frame_unchanged() {
     let Some(scene) = opened() else {
         return;
     };
-    let mut plan = textured_plan();
+    let mut plan = textured_plan(1);
     let plain = render(&scene, &mut plan, &[]);
     let transparent = DecalInstance::new(
         &Decal {
@@ -212,4 +306,255 @@ fn an_empty_decal_list_leaves_the_frame_unchanged() {
         plain,
         "a fully transparent decal blends nothing"
     );
+}
+
+#[test]
+fn the_material_parameters_reach_the_gbuffer() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    // Identical albedo: only roughness/metallic differ, so a different frame
+    // proves the material-params blend actually applies (review F1).
+    let matte = render(
+        &scene,
+        &mut plan,
+        &[front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.05, 0.0)],
+    );
+    let shiny = render(
+        &scene,
+        &mut plan,
+        &[front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.95, 1.0)],
+    );
+    assert_ne!(matte, shiny, "roughness/metallic change the shaded frame");
+}
+
+#[test]
+fn the_last_decal_composites_on_top() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let red = front_instance(Vec4::new(1.0, 0.0, 0.0, 1.0), 0.5, 0.0);
+    let blue = front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.5, 0.0);
+    let red_then_blue = render(&scene, &mut plan, &[red, blue]);
+    let blue_then_red = render(&scene, &mut plan, &[blue, red]);
+    assert_ne!(red_then_blue, blue_then_red, "draw order matters");
+    let mean = |pixels: &[u8]| {
+        let mut red_sum = 0u64;
+        let mut blue_sum = 0u64;
+        let mut count = 0u64;
+        for_each_pixel(|x, y| {
+            if mask_at(&red, x as i64, y as i64) > 0.5 && mask_at(&blue, x as i64, y as i64) > 0.5 {
+                let index = ((y * common::SIZE + x) * 4) as usize;
+                red_sum += pixels[index] as u64;
+                blue_sum += pixels[index + 2] as u64;
+                count += 1;
+            }
+        });
+        assert!(count > 0, "the boxes overlap on the sphere");
+        (
+            red_sum as f32 / count as f32,
+            blue_sum as f32 / count as f32,
+        )
+    };
+    let (red_first, blue_last) = mean(&red_then_blue);
+    assert!(
+        blue_last > red_first,
+        "blue drawn last wins: {blue_last} > {red_first}"
+    );
+    let (red_last, blue_first) = mean(&blue_then_red);
+    assert!(
+        red_last > blue_first,
+        "red drawn last wins: {red_last} > {blue_first}"
+    );
+}
+
+/// Euclidean RGB distance of one pixel between two frames.
+fn color_delta(a: &[u8], b: &[u8], index: usize) -> f32 {
+    let mut sum = 0.0f32;
+    for channel in 0..3 {
+        let difference = a[index + channel] as f32 - b[index + channel] as f32;
+        sum += difference * difference;
+    }
+    sum.sqrt()
+}
+
+#[test]
+fn the_4x_plan_shades_each_sample_against_its_own_depth() {
+    let Some((scene, mut plan, plain)) = plain_frame(4) else {
+        return;
+    };
+    let instance = front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.1, 0.0);
+    let with = render(&scene, &mut plan, &[instance]);
+    assert_ne!(with, plain, "the decal paints at 4x");
+    assert!(
+        assert_mask_agreement(&with, &plain, &instance) > 0,
+        "the box covers sphere pixels at 4x"
+    );
+
+    // A pixel whose center is outside the mask can still have covered samples.
+    // With per-sample shading at most three of four samples are inside the
+    // decal, so its change stays clearly below the fully covered reference;
+    // shading every sample from sample 0 would paint such a pixel fully.
+    let delta = |index: usize| color_delta(&with, &plain, index);
+    let mut inside: Vec<f32> = Vec::new();
+    for_each_pixel(|x, y| {
+        if mask_at(&instance, x as i64, y as i64) > 0.99 {
+            inside.push(delta(((y * common::SIZE + x) * 4) as usize));
+        }
+    });
+    inside.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    assert!(!inside.is_empty(), "some pixel is well inside the box");
+    let full = inside[inside.len() * 9 / 10];
+    assert!(full > 1.0, "the decal changes inside pixels: {full}");
+    let mut outside_changed = 0;
+    for_each_pixel(|x, y| {
+        if mask_at(&instance, x as i64, y as i64) > 0.0 {
+            return;
+        }
+        let change = delta(((y * common::SIZE + x) * 4) as usize);
+        if change > 0.0 {
+            outside_changed += 1;
+        }
+        assert!(
+            change <= 0.95 * full,
+            "pixel ({x}, {y}) outside the mask changed by {change} of {full} \
+             (all samples painted from one depth?)"
+        );
+    });
+    let _ = outside_changed;
+}
+
+#[test]
+fn a_decal_behind_the_camera_or_off_screen_paints_nothing() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let plain = render(&scene, &mut plan, &[]);
+    // Behind the eye the projected rect falls back to the viewport, but every
+    // surface point is outside the box.
+    let behind = DecalInstance::new(
+        &front_decal(60f32.to_radians()),
+        Vec3::new(0.0, 0.0, 10.0),
+        Quat::IDENTITY,
+    );
+    assert_eq!(render(&scene, &mut plan, &[behind]), plain);
+    let off_screen = DecalInstance::new(
+        &front_decal(60f32.to_radians()),
+        Vec3::new(100.0, 0.0, 0.0),
+        Quat::IDENTITY,
+    );
+    assert_eq!(render(&scene, &mut plan, &[off_screen]), plain);
+    // Partially off screen: the scissor rect is clamped, the visible part
+    // still paints inside the mask.
+    let partial = DecalInstance::new(
+        &Decal {
+            half_extents: Vec3::splat(1.0),
+            ..front_decal(60f32.to_radians())
+        },
+        Vec3::new(1.0, 0.0, 1.0),
+        Quat::IDENTITY,
+    );
+    let with_partial = render(&scene, &mut plan, &[partial]);
+    assert!(assert_mask_agreement(&with_partial, &plain, &partial) > 0);
+}
+
+#[test]
+fn a_camera_inside_the_box_paints_the_visible_surface() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let plain = render(&scene, &mut plan, &[]);
+    // The eye sits inside a large box: every visible point is inside it, and
+    // the corners cross the eye plane so the rect is the whole viewport.
+    let instance = DecalInstance::new(
+        &Decal {
+            half_extents: Vec3::splat(10.0),
+            normal_cutoff: std::f32::consts::FRAC_PI_2,
+            ..front_decal(0.0)
+        },
+        Vec3::new(0.0, 0.0, 3.0),
+        Quat::IDENTITY,
+    );
+    let with = render(&scene, &mut plan, &[instance]);
+    assert_ne!(with, plain);
+    assert!(assert_mask_agreement(&with, &plain, &instance) > 0);
+}
+
+#[test]
+fn the_instance_buffer_grows_and_is_reused() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let one = front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.1, 0.0);
+    let single = render(&scene, &mut plan, &[one]);
+    let plain = render(&scene, &mut plan, &[]);
+    assert_ne!(single, plain);
+    // A full list needs a much larger buffer than the first frame.
+    let many: Vec<DecalInstance> = (0..MAX_DECALS)
+        .map(|index| {
+            let offset = (index as f32 - MAX_DECALS as f32 / 2.0) * 0.01;
+            DecalInstance::new(
+                &Decal {
+                    base_color: Vec4::new(0.0, 1.0, 0.0, 0.5),
+                    ..front_decal(60f32.to_radians())
+                },
+                Vec3::new(offset, 0.0, 1.0),
+                Quat::IDENTITY,
+            )
+        })
+        .collect();
+    let full = render(&scene, &mut plan, &many);
+    assert_ne!(full, single);
+    // Back to one: the shrunken list reuses the grown buffer.
+    assert_eq!(render(&scene, &mut plan, &[one]), single);
+}
+
+#[test]
+fn set_decals_keeps_the_highest_priorities_over_the_cap() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let decal = |index: usize, color: Vec4| {
+        DecalInstance::new(
+            &Decal {
+                base_color: color,
+                ..front_decal(60f32.to_radians())
+            },
+            Vec3::new((index as f32 - 32.0) * 0.005, 0.0, 1.0),
+            Quat::IDENTITY,
+        )
+    };
+    // Draw order is ascending priority: the first entries are the lowest and
+    // are the ones the cap drops.
+    let mut all: Vec<DecalInstance> = (0..MAX_DECALS + 8)
+        .map(|index| decal(index, Vec4::new(1.0, 0.0, 0.0, 0.5)))
+        .collect();
+    for entry in all.iter_mut().take(8) {
+        entry.base_color = Vec4::new(0.0, 1.0, 0.0, 1.0);
+    }
+    let capped = render(&scene, &mut plan, &all);
+    let tail = render(&scene, &mut plan, &all[8..]);
+    assert_eq!(capped, tail, "the lowest priorities are dropped");
+}
+
+#[test]
+fn one_upload_serves_two_recordings() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let plain = record(&scene, &mut plan);
+    scene
+        .renderer
+        .set_decals(&[front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.1, 0.0)]);
+    let first = record(&scene, &mut plan);
+    let second = record(&scene, &mut plan);
+    assert_ne!(first, plain);
+    assert_eq!(first, second, "the list survives the first recording");
 }

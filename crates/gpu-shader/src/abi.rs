@@ -151,6 +151,14 @@ unsafe extern "C" {
     fn texture_load_2d_f32x4(group: u32, binding: u32, x: u32, y: u32, lane: u32) -> f32;
     #[link_name = "texture_load_2d_f32_sample"]
     fn texture_load_2d_f32_sample(group: u32, binding: u32, x: u32, y: u32, sample: u32) -> f32;
+    #[link_name = "texture_load_2d_f32_sample_auto"]
+    fn texture_load_2d_f32_sample_auto(
+        group: u32,
+        binding: u32,
+        x: u32,
+        y: u32,
+        sample: u32,
+    ) -> f32;
     #[link_name = "texture_load_2d_u32_sample"]
     fn texture_load_2d_u32_sample(group: u32, binding: u32, x: u32, y: u32, sample: u32) -> u32;
     #[link_name = "texture_load_2d_f32x4_sample"]
@@ -258,6 +266,8 @@ unsafe extern "C" {
     fn import_fragment_uv_lane(lane: u32) -> f32;
     #[link_name = "fragment_position_lane"]
     fn import_fragment_position_lane(lane: u32) -> f32;
+    #[link_name = "fragment_sample_index"]
+    fn import_fragment_sample_index() -> u32;
     #[link_name = "fragment_store_f32x4"]
     fn fragment_store_f32x4(r: f32, g: f32, b: f32, a: f32);
     #[link_name = "vertex_index"]
@@ -659,6 +669,21 @@ pub(crate) fn texture_load_depth_sample(
     call!(texture_load_2d_f32_sample(group, binding, x, y, sample))
 }
 
+/// Sample `sample` of a depth texture, or mip 0 when it is single-sample.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
+#[inline(always)]
+pub(crate) fn texture_load_depth_sample_auto(
+    group: u32,
+    binding: u32,
+    x: u32,
+    y: u32,
+    sample: u32,
+) -> f32 {
+    call!(texture_load_2d_f32_sample_auto(
+        group, binding, x, y, sample
+    ))
+}
+
 /// First lane of sample `sample` of a multisampled `texture_2d<u32>`.
 #[inline(always)]
 pub(crate) fn texture_load_u32_sample(
@@ -934,6 +959,13 @@ pub(crate) fn fragment_uv_lane(lane: u32) -> f32 {
 #[inline(always)]
 pub(crate) fn fragment_position_lane(lane: u32) -> f32 {
     call!(import_fragment_position_lane(lane))
+}
+
+/// The fragment's `@builtin(sample_index)`.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the host build never executes it, and the call it lowers is pinned by the checked-in artifacts (build-shaders --check)"
+#[inline(always)]
+pub(crate) fn fragment_sample_index() -> u32 {
+    call!(import_fragment_sample_index())
 }
 
 /// Write the fragment's `@location(0)` color.

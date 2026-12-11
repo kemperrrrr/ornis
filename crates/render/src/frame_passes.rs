@@ -81,10 +81,13 @@ macro_rules! typed_resource {
     };
 }
 
+/// Format of the g-buffer albedo layer.
+pub const ALBEDO_FORMAT: wgpu::TextureFormat = F::Rgba8Unorm;
+
 /// G-buffer albedo layer (multisampled geometry target at 4x; downstream
 /// passes sample the renderer's single-sample resolve).
 pub struct Albedo;
-typed_resource!(Albedo, "albedo", owned_msaa, F::Rgba8Unorm);
+typed_resource!(Albedo, "albedo", owned_msaa, ALBEDO_FORMAT);
 
 /// G-buffer world-space normal layer (multisampled geometry target at 4x).
 pub struct Normal;
@@ -103,13 +106,16 @@ typed_resource!(MaterialId, "material_id", owned_msaa, F::R16Uint);
 pub struct WorldPosition;
 typed_resource!(WorldPosition, "world_position", owned_msaa, F::Rg16Float);
 
+/// Format of the g-buffer material-params layer.
+pub const MATERIAL_PARAMS_FORMAT: wgpu::TextureFormat = F::Rgba16Float;
+
 /// G-buffer material params layer (multisampled geometry target at 4x).
 pub struct MaterialParams;
 typed_resource!(
     MaterialParams,
     "material_params",
     owned_msaa,
-    F::Rgba16Float
+    MATERIAL_PARAMS_FORMAT
 );
 
 /// Full-resolution material occlusion factor, separate from screen-space AO.

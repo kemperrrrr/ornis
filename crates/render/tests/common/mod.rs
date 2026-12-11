@@ -148,8 +148,30 @@ impl HeadlessScene {
         Some(Self::from_parts(device, queue))
     }
 
+    /// Like [`new`](Self::new), asking the device for `sample_count` MSAA.
+    ///
+    /// Returns `None` when the adapter cannot provide it, so gates skip
+    /// instead of failing on a driver without 4x support.
+    #[allow(dead_code)]
+    pub fn with_samples(sample_count: u32) -> Option<Self> {
+        let (adapter, device, queue) = adapter_or_skip()?;
+        if ornis_render::negotiate_sample_count(&adapter, sample_count) != sample_count {
+            eprintln!("SKIP: adapter does not support {sample_count}x MSAA");
+            return None;
+        }
+        Some(Self::from_parts_with_samples(device, queue, sample_count))
+    }
+
     fn from_parts(device: wgpu::Device, queue: wgpu::Queue) -> Self {
-        let renderer = Renderer3D::new(&device, &surface_config(), 1);
+        Self::from_parts_with_samples(device, queue, 1)
+    }
+
+    fn from_parts_with_samples(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        sample_count: u32,
+    ) -> Self {
+        let renderer = Renderer3D::new(&device, &surface_config(), sample_count);
         let mesh = ornis_render::create_sphere(&device, 1.0, 16, 12);
 
         let material = {

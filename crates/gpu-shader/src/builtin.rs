@@ -86,6 +86,24 @@ pub fn fragment_discard() {
     crate::host_unavailable()
 }
 
+/// `@builtin(sample_index)` of the fragment entry.
+///
+/// The sample this invocation shades, `0` when the pipeline runs once per
+/// pixel. A pass that writes a multisampled g-buffer reads the depth of the
+/// same sample with it, so a 4x kernel shades each covered sample of an
+/// edge pixel against its own surface.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the host build never executes it, and the call it lowers is pinned by the checked-in artifacts (build-shaders --check)"
+#[inline(always)]
+#[must_use]
+pub fn fragment_sample_index() -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::abi::fragment_sample_index()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::host_unavailable()
+}
+
 /// Write the fragment's `@location(0)` color.
 #[inline(always)]
 pub fn fragment_store(r: f32, g: f32, b: f32, a: f32) {

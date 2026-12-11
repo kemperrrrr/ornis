@@ -9,11 +9,13 @@
 //! `ornis_gpu.types`, and workgroup memory/atomics. A scalar `-> f32` result is
 //! stored to `storage_0_0` at the invocation id, exactly like the toy
 //! `compute` kernel `wasm2gpu` already tests. `TextureSampling::Multisampled`
-//! re-declares the same kernel's textures as multisampled images with
-//! sample-0 loads, which is the 4x AO variant.
+//! re-declares the same kernel's textures as multisampled images: a load
+//! without a sample operand reads sample 0 (the 4x AO variant), while a load
+//! with one reads that sample (the decal kernel passes
+//! `@builtin(sample_index)`).
 //!
 //! A raster entry has no parameters: builtins and `@location` values are
-//! `ornis_gpu` imports (`vertex_index`, `instance_index`,
+//! `ornis_gpu` imports (`vertex_index`, `instance_index`, `sample_index`,
 //! `vertex_input_lane`, `fragment_input_lane`) and outputs are stores
 //! (`vertex_position`, `vertex_store_*`, `fragment_store_location`). The lowerer
 //! reads the interface back out of those calls, so the declared `vecN` width of
@@ -141,6 +143,18 @@ impl TextureSampling {
             Self::SingleSample => false,
             Self::Multisampled => true,
             Self::Listed(bindings) => bindings.contains(&(group, binding)),
+        }
+    }
+
+    /// Whether any texture of this build is multisampled.
+    ///
+    /// `@builtin(sample_index)` (and naga's `MULTISAMPLED_SHADING`) is only
+    /// declared then: at 1x the kernel's sample index is the constant 0.
+    pub(crate) fn any_multisampled(&self) -> bool {
+        match self {
+            Self::SingleSample => false,
+            Self::Multisampled => true,
+            Self::Listed(bindings) => !bindings.is_empty(),
         }
     }
 }
