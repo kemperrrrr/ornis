@@ -301,9 +301,11 @@ fn row_with_bound(
 /// [`ROUNDING`] times the magnitudes of the centre's terms.
 #[inline(always)]
 fn world_sphere(model: Model, bounds: Bounds) -> Sphere {
-    let (x, size_x) = row_with_bound((model.x.0, model.y.0, model.z.0, model.w.0), bounds.center);
-    let (y, size_y) = row_with_bound((model.x.1, model.y.1, model.z.1, model.w.1), bounds.center);
-    let (z, size_z) = row_with_bound((model.x.2, model.y.2, model.z.2, model.w.2), bounds.center);
+    let ((x, size_x), (y, size_y), (z, size_z)) = (
+        row_with_bound((model.x.0, model.y.0, model.z.0, model.w.0), bounds.center),
+        row_with_bound((model.x.1, model.y.1, model.z.1, model.w.1), bounds.center),
+        row_with_bound((model.x.2, model.y.2, model.z.2, model.w.2), bounds.center),
+    );
     let scale = greater(
         greater(dot(model.x, model.x), dot(model.y, model.y)),
         dot(model.z, model.z),

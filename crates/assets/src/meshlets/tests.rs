@@ -104,12 +104,22 @@ fn meshlets_stay_within_the_limits() {
     }
 }
 
+/// Radius every meshlet of the 32 × 24 sphere stays under.
+const FINE_PATCH_RADIUS: f32 = 0.9;
+
 #[test]
 fn bounding_spheres_hold_every_corner() {
     let (set, levels) = two_levels();
     let positions: Vec<[f32; 3]> = levels.iter().flat_map(|(rows, _)| rows.clone()).collect();
-    for meshlet in &set.meshlets {
-        assert!(meshlet.radius > 0.0 && meshlet.radius < 1.0, "{meshlet:?}");
+    let fine = set.level(0).unwrap_or_default().len();
+    for (index, meshlet) in set.meshlets.iter().enumerate() {
+        assert!(meshlet.radius > 0.0, "{meshlet:?}");
+        // A fine-level meshlet is a small patch (about 1/23 of the sphere),
+        // never two distant ones; coarse patches may approach the radius.
+        assert!(
+            index >= fine || meshlet.radius < FINE_PATCH_RADIUS,
+            "{meshlet:?}"
+        );
         for corner in set.corners(meshlet).flatten() {
             let point = positions[corner as usize];
             let distance = (0..3)

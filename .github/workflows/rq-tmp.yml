@@ -78,10 +78,27 @@ jobs:
               print("ORPHAN", n, key)
           print("ORPHAN keys", [k for k in (head if isinstance(head, dict) else {}) if "orphan" in k.lower()])
           print("GONE", sum((b - h).values()))
+          def flagged(data):
+              out = collections.Counter()
+              def walk(node):
+                  if isinstance(node, dict):
+                      f = node.get("file") or node.get("path")
+                      text = json.dumps(strip(node), sort_keys=True)
+                      if isinstance(f, str) and "xtask" not in f and any(f.endswith(c) or c.endswith(f) for c in changed) and ("iolation" in text or "magic" in text.lower()) and len(text) < 4000:
+                          out[text[:900]] += 1
+                      for v in node.values():
+                          walk(v)
+                  elif isinstance(node, list):
+                      for v in node:
+                          walk(v)
+              walk(data)
+              return out
+          for key, n in (flagged(head) - flagged(base)).items():
+              print("FLAG", n, key)
           PY
           wc -l "$RUNNER_TEMP/out.txt"
           grep -v 'xtask/src/quality.rs\|^SUMMARY \(total\|integrations\|operations\|trivial\|iosp_score\|quality_score\)' "$RUNNER_TEMP/out.txt" \
-            | sed -e 's/"suggestion": "[^"]*"//' -e 's/"description": "[^"]*"//' | cut -c1-300 | head -c 30000 > "$RUNNER_TEMP/err.txt"
+            | sed -e 's/"suggestion": "[^"]*"//' -e 's/"description": "[^"]*"//' | cut -c1-700 | head -c 30000 > "$RUNNER_TEMP/err.txt"
           split -b 3300 "$RUNNER_TEMP/err.txt" "$RUNNER_TEMP/chunk_"
           for chunk in "$RUNNER_TEMP"/chunk_*; do
             body=$(cat "$chunk")

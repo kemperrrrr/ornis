@@ -175,8 +175,11 @@ pub(super) fn grow_meshlets(positions: &[[f32; 3]], indices: &[u32]) -> Vec<Grow
         adjacency: Adjacency::new(indices, positions.len()),
         local: vec![FREE; positions.len()],
     };
-    let seeds = 0..splitter.taken.len() as u32;
-    seeds
-        .filter_map(|seed| (!splitter.taken[seed as usize]).then(|| splitter.grow(seed)))
-        .collect()
+    let mut meshlets = Vec::new();
+    (0..splitter.taken.len() as u32).for_each(|seed| {
+        if !splitter.taken[seed as usize] {
+            meshlets.push(splitter.grow(seed));
+        }
+    });
+    meshlets
 }
