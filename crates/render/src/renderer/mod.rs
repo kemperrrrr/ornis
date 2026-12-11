@@ -35,6 +35,7 @@ mod clusters;
 mod construct;
 mod cull_debug;
 mod culling;
+mod custom_lod;
 mod deferred;
 mod forward;
 mod frame_cull;

@@ -42,7 +42,10 @@ the `indirect` and `occlusion` arms (the latter with the Hi-Z
 early/deferred/late/culled counts, #233), and the `triangles` lines of
 `linear` and `lod` (camera triangles per mesh level, #126) are copied into
 the summary as they are; `indirect`, `occlusion`, and `lod` themselves are
-reported, not gated.
+reported, not gated. So is the `custom` scene (REPORTED, #126 step 3):
+rigid custom meshes drawn at their source mesh (`off`) and at their
+per-entity LOD (`lod`), with its `triangles` lines; it has no culling
+modes to gate.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -60,6 +63,8 @@ RATIO_FRAME = 1.0
 WRITE_GATED = {"vertex": (0, 0.0), "occluded": (0, 0.0), "cluster": (20, 0.1)}
 RATIO_UPLOAD = 1.15
 RATIO_UPLOAD_FRAME = 1.15
+# Scenes in the table but outside the gates.
+REPORTED = {"custom"}
 
 NUM = r"([0-9.]+)"
 PAIR = rf"{NUM} {NUM}"
@@ -177,7 +182,7 @@ def main():
         for cost in costs:
             print(f"- {cost}")
     failures = []
-    for scene in sorted({scene for (scene, _) in rows}):
+    for scene in sorted({scene for (scene, _) in rows} - REPORTED):
         get = lambda mode: rows.get((scene, mode))
         off, linear, auto = get("off"), get("linear"), get("auto")
         if None in (off, linear, auto):

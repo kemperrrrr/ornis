@@ -166,6 +166,7 @@ fn mixed_draws_share_depth_and_clear_ao_once() {
             draw: SkinnedDraw::Cpu,
             shadow: SkinnedDraw::Cpu,
             morph: None,
+            lod: 0,
         })
         .collect();
     let draws: Vec<_> = [4, 5, 6, 7]

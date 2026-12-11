@@ -665,6 +665,7 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
                     occlusion_texture: slot,
                 },
             },
+            lods: Vec::new(),
         }
     }
 

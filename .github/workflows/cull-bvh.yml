@@ -19,7 +19,9 @@ name: Cull BVH
 # - `frame-ab`: the renderer frame A/B of `tests/frame_cull_ab.rs`
 #   (Off / Linear / Bvh / Auto, Auto with the indirect draw and with the
 #   Hi-Z occlusion test, and Off with the whole-frame instance upload;
-#   the `occluded` scene is the #233 occlusion measurement) on
+#   the `occluded` scene is the #233 occlusion measurement; the
+#   `custom` scene, reported only, draws rigid custom meshes without and
+#   with their generated LOD, #126) on
 #   macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe, CPU-bound
 #   scenes only: the software rasterizer would spend minutes on every
 #   unculled vertex-bound frame), gated by
@@ -153,9 +155,9 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex,cluster,occluded
+            scenes: cpu,vertex,cluster,occluded,custom
           - os: ubuntu-latest
-            scenes: cpu,cluster
+            scenes: cpu,cluster,custom
     env:
       # A missing adapter fails the job instead of skipping the A/B.
       ORNIS_REQUIRE_GPU: "1"

@@ -942,6 +942,7 @@ impl Renderer3D {
                 draw: SkinnedDraw::Cpu,
                 shadow: SkinnedDraw::Cpu,
                 morph: None,
+                lod: 0,
             }));
         }
         self.render_shadows_batch(device, encoder, mesh, instance_count, &draws);
@@ -1914,6 +1915,7 @@ mod tests {
             draw: SkinnedDraw::Cpu,
             shadow: SkinnedDraw::Cpu,
             morph: None,
+            lod: 0,
         }];
         let (target, target_view) = offscreen_target(&device, W, H);
         let mut plan = crate::frame_exec::RenderFrame3D::new_textured(

@@ -18,6 +18,8 @@ use crate::{
     ImportError, ImportStats, LoadedImage, LoadedJointRest, LoadedMaterial, LoadedMesh, LoadedSkin,
 };
 
+pub(crate) mod msft_lod;
+
 /// Indices per triangle (flat soup alignment).
 const TRIANGLE_VERTS: usize = 3;
 /// Spatial components in a position / translation.
@@ -295,7 +297,7 @@ fn import_gltf(
         .default_scene()
         .or_else(|| document.scenes().next())
         .ok_or(ImportError::NoScene)?;
-    let mut import = Import::new(buffers, images, parent_map(document));
+    let mut import = Import::new(document, buffers, images, parent_map(document));
     for node in scene.nodes() {
         import.visit_node(&node, None);
     }
@@ -340,6 +342,8 @@ fn parent_map(document: &Document) -> HashMap<usize, usize> {
 
 /// Traversal state: node tree, primitives, and counters.
 struct Import<'a> {
+    /// The document (the `MSFT_lod` levels name nodes outside the scene).
+    document: &'a Document,
     /// Resolved buffer bytes indexed by document buffer index.
     buffers: &'a [Vec<u8>],
     /// Resolved image pixels indexed by document image index.
@@ -371,11 +375,13 @@ struct Import<'a> {
 impl<'a> Import<'a> {
     /// Borrows resolved buffers and images for one traversal.
     fn new(
+        document: &'a Document,
         buffers: &'a [Vec<u8>],
         images: &'a [LoadedImage],
         parents: HashMap<usize, usize>,
     ) -> Self {
         Self {
+            document,
             buffers,
             images,
             nodes: Vec::new(),
@@ -418,38 +424,34 @@ impl<'a> Import<'a> {
             // Per-mesh morph defaults + target names shared by all primitives.
             let mesh_weights = mesh.weights().unwrap_or(&[]);
             let target_names = read_target_names(&mesh);
+            // Model primitive of each mesh primitive, for `MSFT_lod`.
+            let mut imported = Vec::new();
             for primitive in mesh.primitives() {
                 self.stats.primitives_total += 1;
-                if let Some((loaded_mesh, material)) =
-                    self.import_primitive(&primitive, mesh_weights, &target_names)
-                {
+                let loaded = self.import_primitive(&primitive, mesh_weights, &target_names);
+                imported.push(loaded.map(|(loaded_mesh, material)| {
                     self.stats.entities += 1;
                     let primitive_index = self.primitives.len();
                     self.primitives.push(ModelPrimitive {
                         node: index,
                         mesh: loaded_mesh,
                         material,
+                        lods: Vec::new(),
                     });
                     self.nodes[index.index()].primitives.push(primitive_index);
-                }
+                    primitive_index
+                }));
             }
+            self.attach_lods(node, &imported);
         }
         for child in node.children() {
             self.visit_node(&child, Some(index));
         }
     }
 
-    /// Decodes one primitive, or counts a skip (never a stub).
-    ///
-    /// Skinned primitives (`JOINTS_0`/`WEIGHTS_0`) import like classic ones
-    /// plus the influence arrays; only malformed skin attributes skip the
-    /// primitive ([`ImportStats::skipped_skinned`]). Pose stays on the node.
-    fn import_primitive(
-        &mut self,
-        primitive: &Primitive<'_>,
-        mesh_weights: &[f32],
-        target_names: &[String],
-    ) -> Option<(LoadedMesh, LoadedMaterial)> {
+    /// The positions and validated triangle indices of a triangle-list
+    /// `primitive`, or a counted skip.
+    fn read_soup(&mut self, primitive: &Primitive<'_>) -> Option<Soup> {
         if primitive.mode() != gltf::mesh::Mode::Triangles {
             self.stats.skipped_non_triangle += 1;
             return None;
@@ -458,9 +460,6 @@ impl<'a> Import<'a> {
         // `self` (later counter writes would collide with that borrow).
         let buffers = self.buffers;
         let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-        let skinned = primitive
-            .attributes()
-            .any(|(semantic, _)| matches!(semantic, Semantic::Joints(_) | Semantic::Weights(_)));
         // Count guards before any read: the reader backend panics on empty
         // slices, and an empty soup is a skip either way.
         let positions_count = primitive
@@ -505,6 +504,26 @@ impl<'a> Import<'a> {
             return None;
         }
         let indices: Vec<u32> = triangles.iter().flat_map(|t| t.as_u32()).collect();
+        Some((positions, indices))
+    }
+
+    /// Decodes one primitive, or counts a skip (never a stub).
+    ///
+    /// Skinned primitives (`JOINTS_0`/`WEIGHTS_0`) import like classic ones
+    /// plus the influence arrays; only malformed skin attributes skip the
+    /// primitive ([`ImportStats::skipped_skinned`]). Pose stays on the node.
+    fn import_primitive(
+        &mut self,
+        primitive: &Primitive<'_>,
+        mesh_weights: &[f32],
+        target_names: &[String],
+    ) -> Option<(LoadedMesh, LoadedMaterial)> {
+        let (positions, indices) = self.read_soup(primitive)?;
+        let buffers = self.buffers;
+        let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+        let skinned = primitive
+            .attributes()
+            .any(|(semantic, _)| matches!(semantic, Semantic::Joints(_) | Semantic::Weights(_)));
         let vertex_count = positions.len();
         let influences = if skinned {
             match read_influences(primitive, &reader, vertex_count) {
@@ -520,18 +539,7 @@ impl<'a> Import<'a> {
         } else {
             None
         };
-        let normals = reader
-            .read_normals()
-            .map(Iterator::collect)
-            .filter(|normals: &Vec<[f32; VEC3_COMPONENTS]>| normals.len() == vertex_count);
-        let uvs = reader
-            .read_tex_coords(0)
-            .map(collect_tex_coords)
-            .filter(|uvs: &Vec<[f32; 2]>| uvs.len() == vertex_count);
-        let authored_tangents = reader
-            .read_tangents()
-            .map(Iterator::collect)
-            .filter(|tangents: &Vec<[f32; 4]>| tangents.len() == vertex_count);
+        let (normals, uvs, authored_tangents) = read_shading(&reader, vertex_count);
         // Authored tangents are kept. A missing `TANGENT` is baked only when
         // the primitive has a normal map; otherwise the 16 bytes per vertex
         // are wasted, and `resolved_tangents` still bakes on demand.
@@ -887,6 +895,37 @@ fn texture_image(
 ) -> Option<LoadedImage> {
     images.get(texture?.index()).cloned()
 }
+
+/// The `NORMAL`, `TEXCOORD_0` and `TANGENT` lanes of a primitive with
+/// `vertex_count` vertices; a missing or miscounted lane is `None`.
+fn read_shading<'a, 's, F>(reader: &gltf::mesh::Reader<'a, 's, F>, vertex_count: usize) -> Shading
+where
+    F: Clone + Fn(Buffer<'a>) -> Option<&'s [u8]>,
+{
+    let normals = reader
+        .read_normals()
+        .map(Iterator::collect)
+        .filter(|normals: &Vec<[f32; VEC3_COMPONENTS]>| normals.len() == vertex_count);
+    let uvs = reader
+        .read_tex_coords(0)
+        .map(collect_tex_coords)
+        .filter(|uvs: &Vec<[f32; 2]>| uvs.len() == vertex_count);
+    let tangents = reader
+        .read_tangents()
+        .map(Iterator::collect)
+        .filter(|tangents: &Vec<[f32; 4]>| tangents.len() == vertex_count);
+    (normals, uvs, tangents)
+}
+
+/// Positions and triangle indices of one primitive.
+type Soup = (Vec<[f32; VEC3_COMPONENTS]>, Vec<u32>);
+
+/// Normals, texture coordinates and tangents of one primitive.
+type Shading = (
+    Option<Vec<[f32; VEC3_COMPONENTS]>>,
+    Option<Vec<[f32; 2]>>,
+    Option<Vec<[f32; 4]>>,
+);
 
 /// Casts index iterators (`u8`/`u16`/`u32`) to `u32`.
 fn collect_indices(indices: ReadIndices<'_>) -> Vec<u32> {

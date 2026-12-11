@@ -282,6 +282,16 @@ pub fn create_sphere(device: &wgpu::Device, radius: f32, sectors: u32, stacks: u
     )
 }
 
+/// Positions and triangle indices of the UV sphere [`create_sphere`] draws,
+/// as a custom soup (`MeshDesc::Custom` lanes) of the same shape: the
+/// rigid custom mesh of the custom-mesh LOD tests and bench (#126).
+#[must_use]
+pub fn sphere_soup(radius: f32, sectors: u32, stacks: u32) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let (vertices, indices) = sphere_geometry(radius, sectors, stacks);
+    let positions = vertices.iter().map(|vertex| vertex.position).collect();
+    (positions, indices)
+}
+
 /// Coarsest `(sectors, stacks)` [`sphere_lod_chain`] halves down to.
 const COARSEST_LOD_SPHERE: (u32, u32) = (4, 3);
 

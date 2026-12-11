@@ -157,6 +157,7 @@ pub fn sort_by_depth_timed(upload: &mut FrameUpload, view: &Mat4) -> std::time::
 }
 #[cfg(test)]
 mod tests {
+    use super::super::CustomLod;
     use super::super::CustomMeshEntry;
     use super::super::FrameUpload;
     use super::super::MeshPose;
@@ -243,6 +244,7 @@ mod tests {
                 pose: MeshPose::Skinned,
                 morph_targets: Vec::new().into(),
                 morph_stage: None,
+                lod: CustomLod::Generate,
             });
         }
         let view = perspective_view();

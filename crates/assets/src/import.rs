@@ -10,6 +10,7 @@
 
 use ornis_gltf::{Model, ModelPrimitive};
 
+use crate::mesh_lod::{AuthoredLod, AuthoredLods};
 use crate::scene::{
     CameraDesc, CameraProjection, EntityDesc, MaterialDesc, MeshDesc, Scene, TransformDesc,
 };
@@ -99,11 +100,36 @@ fn entity_from_primitive(model: &Model, index: usize, primitive: &ModelPrimitive
             uvs: primitive.mesh.uvs.clone(),
             tangents: primitive.mesh.tangents.clone(),
             mesh_views: Some((&primitive.mesh).into()),
+            lods: authored_lods(&primitive.lods),
         }),
         material_images: {
             let images = crate::material_images::MaterialImages::from(&primitive.material);
             (images != Default::default()).then_some(images)
         },
+    }
+}
+
+/// The `MSFT_lod` levels of a primitive as authored levels (`None`
+/// without any; at most [`AuthoredLods::MAX_LEVELS`]).
+fn authored_lods(levels: &[ornis_gltf::LoadedLod]) -> Option<AuthoredLods> {
+    AuthoredLods::new(levels.iter().map(authored_lod).collect())
+}
+
+/// One imported level as an authored level: the same lanes, cloned once.
+fn authored_lod(level: &ornis_gltf::LoadedLod) -> AuthoredLod {
+    let ornis_gltf::LoadedLod {
+        positions,
+        indices,
+        normals,
+        uvs,
+        tangents,
+    } = level.clone();
+    AuthoredLod {
+        positions,
+        indices,
+        normals,
+        uvs,
+        tangents,
     }
 }
 
@@ -204,6 +230,7 @@ mod tests {
                 node: NodeIdx(0),
                 mesh: mesh(),
                 material: material(),
+                lods: Vec::new(),
             }],
             skins: Vec::new(),
             skel_clips: Vec::new(),
@@ -224,6 +251,51 @@ mod tests {
     }
 
     #[test]
+    fn msft_lod_levels_become_authored_mesh_lods() {
+        let coarse = ornis_gltf::LoadedLod {
+            positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            indices: vec![0, 1, 2],
+            normals: None,
+            uvs: Some(vec![[0.0, 0.0]; 3]),
+            tangents: None,
+        };
+        let primitive = ModelPrimitive {
+            node: NodeIdx(0),
+            mesh: mesh(),
+            material: material(),
+            lods: vec![coarse.clone()],
+        };
+        let model = Model {
+            name: "lod".into(),
+            nodes: vec![ModelNode {
+                name: None,
+                parent: None,
+                local: Transform::IDENTITY,
+                primitives: vec![0],
+                skin: None,
+            }],
+            roots: vec![NodeIdx(0)],
+            primitives: vec![primitive],
+            skins: Vec::new(),
+            skel_clips: Vec::new(),
+            anim_clips: Vec::new(),
+            stats: ImportStats::default(),
+        };
+        let scene = scene_from_model(&model);
+        let attributes = scene.entities[0].mesh_attributes.as_ref().unwrap();
+        let lods = attributes.lods.as_ref().unwrap();
+        assert_eq!(lods.levels().len(), 1);
+        assert_eq!(lods.levels()[0].positions, coarse.positions);
+        assert_eq!(lods.levels()[0].indices, coarse.indices);
+        assert_eq!(lods.levels()[0].uvs, coarse.uvs);
+        let text = ron::to_string(&scene.entities[0]).unwrap();
+        let back: EntityDesc = ron::from_str(&text).unwrap();
+        assert_eq!(back.mesh_attributes.unwrap().lods.as_ref(), Some(lods));
+        let plain = authored_lods(&[]);
+        assert!(plain.is_none());
+    }
+
+    #[test]
     fn old_entity_serialization_without_attributes_still_round_trips() {
         let entity = entity_from_primitive(
             &Model {
@@ -240,6 +312,7 @@ mod tests {
                     node: NodeIdx(0),
                     mesh: mesh(),
                     material: material(),
+                    lods: Vec::new(),
                 }],
                 skins: vec![],
                 skel_clips: vec![],
@@ -251,6 +324,7 @@ mod tests {
                 node: NodeIdx(0),
                 mesh: mesh(),
                 material: material(),
+                lods: Vec::new(),
             },
         );
         let mut old = entity;
@@ -313,6 +387,7 @@ mod tests {
                 node: NodeIdx(0),
                 mesh: original,
                 material: material(),
+                lods: Vec::new(),
             }],
             skins: vec![],
             skel_clips: vec![],
@@ -422,11 +497,13 @@ mod tests {
                     node: NodeIdx(0),
                     mesh: mesh(),
                     material: material(),
+                    lods: Vec::new(),
                 },
                 ModelPrimitive {
                     node: NodeIdx(1),
                     mesh: mesh(),
                     material: material(),
+                    lods: Vec::new(),
                 },
             ],
             skins: Vec::new(),

@@ -5109,6 +5109,7 @@ mod tests {
             uvs: mesh.uvs.clone(),
             tangents: mesh.tangents.clone(),
             mesh_views: Some(mesh.into()),
+            lods: None,
         };
         let mut spawned = SmartStore::new();
         crate::anim_wiring::spawn_gltf_world(&mut spawned, &model);
@@ -5352,11 +5353,13 @@ mod tests {
                     node: NodeIdx(0),
                     mesh: mesh(true),
                     material: material(),
+                    lods: Vec::new(),
                 },
                 ModelPrimitive {
                     node: NodeIdx(1),
                     mesh: mesh(false),
                     material: material(),
+                    lods: Vec::new(),
                 },
             ],
             skins: vec![LoadedSkin {

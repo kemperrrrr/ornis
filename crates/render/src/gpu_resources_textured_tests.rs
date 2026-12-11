@@ -52,6 +52,7 @@ fn add_mesh(store: &mut SmartStore, x: f32, textured: bool) -> ornis_core::Entit
                 uvs: Some(vec![[0.25, 0.25]; 4]),
                 tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 4]),
                 mesh_views: None,
+                lods: None,
             },
         );
     }

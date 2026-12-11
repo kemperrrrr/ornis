@@ -734,9 +734,10 @@ impl Renderer3D {
                 custom.mesh.index_buffer.slice(..),
                 wgpu::IndexFormat::Uint32,
             );
+            let level = custom.color_level();
             rpass.draw_indexed(
-                0..custom.mesh.num_indices,
-                0,
+                level.indices(),
+                level.base_vertex,
                 custom.instance_slot..custom.instance_slot + 1,
             );
         }

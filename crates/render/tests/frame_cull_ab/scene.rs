@@ -3,7 +3,7 @@
 use glam::{Mat4, Quat, Vec3};
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::{Degrees, Meters, UnitVec3};
-use ornis_render::{InstanceData, MaterialIdx};
+use ornis_render::{InstanceData, MaterialIdx, OpenPBRMaterial, Renderer3D};
 
 /// Render target size.
 const FRAME_W: u32 = 640;
@@ -194,7 +194,26 @@ pub(super) fn lights(all: bool) -> Vec<LightDesc> {
     lights
 }
 
-pub(super) fn surface_config() -> wgpu::SurfaceConfiguration {
+/// A renderer over [`surface_config`] with one gray material, the
+/// [`camera`] of `far` uploaded, and [`lights`]`(all_lights)`; returns it
+/// with the camera matrix.
+pub(super) fn lit_renderer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    far: f32,
+    all_lights: bool,
+) -> (Renderer3D, Mat4) {
+    let renderer = Renderer3D::new(device, &surface_config(), 1);
+    let mut gray = OpenPBRMaterial::dielectric();
+    gray.base.color_rgb([0.8, 0.8, 0.8]);
+    renderer.upload_materials(device, queue, &[gray]);
+    let view_proj = camera(far);
+    renderer.set_camera(queue, &view_proj.to_cols_array_2d(), EYE);
+    renderer.set_lights(queue, [0.05, 0.05, 0.08], &lights(all_lights));
+    (renderer, view_proj)
+}
+
+fn surface_config() -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: wgpu::TextureFormat::Rgba8Unorm,

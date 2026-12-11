@@ -558,6 +558,7 @@ mod tests {
             uvs: Some(vec![[0.8, 0.2], [0.2, 0.4], [0.3, 0.7]]),
             tangents: Some(vec![[0.0, 0.0, 1.0, -1.0]; 3]),
             mesh_views: None,
+            lods: None,
         };
         let (vertices, _) = custom_vertices_with_attributes(&positions, &indices, &attrs).unwrap();
         for (i, vertex) in vertices.iter().enumerate() {
@@ -571,6 +572,7 @@ mod tests {
             uvs: None,
             tangents: Some(vec![]),
             mesh_views: None,
+            lods: None,
         };
         let (fallback, _) =
             custom_vertices_with_attributes(&positions, &indices, &malformed).unwrap();
@@ -597,6 +599,7 @@ mod tests {
             uvs: Some(vec![[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]]),
             tangents: None,
             mesh_views: None,
+            lods: None,
         };
         let (resolved, _) =
             custom_vertices_with_attributes(&positions, &indices, &mirrored).unwrap();
@@ -624,6 +627,7 @@ mod tests {
             uvs: Some(vec![[0.0, 0.0]; 3]),
             tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 3]),
             mesh_views: None,
+            lods: None,
         };
         let (vertices, _) = custom_vertices_with_attributes(&positions, &indices, &kept).unwrap();
         assert_eq!(vertices[0].normal, raw);
@@ -709,6 +713,7 @@ mod tests {
             uvs: Some(vec![[f32::NAN, 0.0]; 3]),
             tangents: Some(vec![[0.0, 0.0, 0.0, 1.0]; 3]),
             mesh_views: None,
+            lods: None,
         };
         let (actual, _) = custom_vertices_with_attributes(&positions, &indices, &attrs).unwrap();
         let (expected, _) = custom_vertices(&positions, &indices).unwrap();

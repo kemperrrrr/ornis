@@ -94,6 +94,27 @@ pub struct CustomMeshEntry {
     /// the draw then binds the base rows and records no pre-pass at all, which
     /// is the bit-for-bit "no morph" path.
     pub morph_stage: Option<StagedMorph>,
+    /// Where the entry's detail levels come from (#126, see
+    /// [`Renderer3D::select_custom_lods`](crate::Renderer3D::select_custom_lods)).
+    pub lod: CustomLod,
+}
+
+/// Where a custom entry's detail levels come from (#126, step 3).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum CustomLod {
+    /// No levels: skinned entries, whose rows or pose change every frame,
+    /// and morphed ones, whose deformation a level simplified from the
+    /// base rows would not follow (a flat-looking mouth or eyelid region
+    /// would collapse).
+    #[default]
+    Off,
+    /// Levels simplified from [`CustomMeshEntry::vertices`]: the rows are
+    /// the entity's object-space mesh, unchanged between frames while its
+    /// mesh lanes are (the classic static path without morph targets).
+    Generate,
+    /// Authored levels (`MeshAttributes::lods`, glTF `MSFT_lod`), drawn
+    /// instead of generated ones: static entries without morph targets.
+    Authored(ornis_assets::mesh_lod::AuthoredLods),
 }
 
 impl CustomMeshEntry {

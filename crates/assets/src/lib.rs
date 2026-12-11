@@ -26,6 +26,8 @@ pub mod import;
 pub mod importer;
 /// CPU material images and their scene transport.
 pub mod material_images;
+/// Mesh detail levels: generated (`meshopt` simplification) and authored (#126).
+pub mod mesh_lod;
 /// Serializable original and textured imported mesh views.
 pub mod mesh_views;
 /// RON-serializable scene description types (moved from `ornis-render`).
