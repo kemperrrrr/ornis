@@ -221,55 +221,36 @@ fn lesser(a: f32, b: f32) -> f32 {
 }
 
 /// Row `LANE` of the model matrix of the record at `record` applied to
-/// `(x, y, z, 1)` — the sums of the g-buffer vertex stage, in its order.
+/// `(x, y, z, 1)` — the sums of the g-buffer vertex stage, in its order —
+/// and the sum of its terms' magnitudes over `(|x|, |y|, |z|)` = `size`.
 #[inline(always)]
 fn world_lane<const LANE: u32>(
     objects: &Storage<f32, 0, 1, ReadOnly>,
     record: u32,
-    (x, y, z): (f32, f32, f32),
-) -> f32 {
-    objects.load(record + LANE) * x
-        + objects.load(record + COLUMN_WORDS + LANE) * y
-        + objects.load(record + THIRD_COLUMN_WORD + LANE) * z
-        + objects.load(record + TRANSLATION_WORD + LANE)
+    ((x, y, z), (sx, sy, sz)): ((f32, f32, f32), (f32, f32, f32)),
+) -> (f32, f32) {
+    let m0 = objects.load(record + LANE);
+    let m1 = objects.load(record + COLUMN_WORDS + LANE);
+    let m2 = objects.load(record + THIRD_COLUMN_WORD + LANE);
+    let m3 = objects.load(record + TRANSLATION_WORD + LANE);
+    let size = abs(m0) * sx + abs(m1) * sy + abs(m2) * sz + abs(m3);
+    (m0 * x + m1 * y + m2 * z + m3, size)
 }
 
-/// Row `LANE` of `|model|` applied to `(|x|, |y|, |z|, 1)`: the sum of
-/// the magnitudes of [`world_lane`]'s terms (`x`, `y`, `z` already
-/// absolute).
+/// Lane `LANE` of `view_proj · (x, y, z, 1)`, and the sum of the
+/// magnitudes of every term behind it, both stages: `|view_proj|` over the
+/// world lanes' magnitude sums `spread`.
 #[inline(always)]
-fn world_bound<const LANE: u32>(
-    objects: &Storage<f32, 0, 1, ReadOnly>,
-    record: u32,
-    (x, y, z): (f32, f32, f32),
-) -> f32 {
-    abs(objects.load(record + LANE)) * x
-        + abs(objects.load(record + COLUMN_WORDS + LANE)) * y
-        + abs(objects.load(record + THIRD_COLUMN_WORD + LANE)) * z
-        + abs(objects.load(record + TRANSLATION_WORD + LANE))
-}
-
-/// Lane `LANE` of `view_proj · (x, y, z, 1)`.
-#[inline(always)]
-fn clip_lane<const LANE: usize>(camera: &Uniform<Camera, 0, 0>, (x, y, z): (f32, f32, f32)) -> f32 {
-    camera.vec4_lane::<COLUMN_X, LANE>() * x
-        + camera.vec4_lane::<COLUMN_Y, LANE>() * y
-        + camera.vec4_lane::<COLUMN_Z, LANE>() * z
-        + camera.vec4_lane::<COLUMN_W, LANE>()
-}
-
-/// Lane `LANE` of `|view_proj| · (x, y, z, 1)` over the world magnitudes
-/// of [`world_bound`]: the sum of the magnitudes of every term behind
-/// [`clip_lane`]'s result, both stages.
-#[inline(always)]
-fn clip_bound<const LANE: usize>(
+fn clip_lane<const LANE: usize>(
     camera: &Uniform<Camera, 0, 0>,
-    (x, y, z): (f32, f32, f32),
-) -> f32 {
-    abs(camera.vec4_lane::<COLUMN_X, LANE>()) * x
-        + abs(camera.vec4_lane::<COLUMN_Y, LANE>()) * y
-        + abs(camera.vec4_lane::<COLUMN_Z, LANE>()) * z
-        + abs(camera.vec4_lane::<COLUMN_W, LANE>())
+    ((x, y, z), (sx, sy, sz)): ((f32, f32, f32), (f32, f32, f32)),
+) -> (f32, f32) {
+    let m0 = camera.vec4_lane::<COLUMN_X, LANE>();
+    let m1 = camera.vec4_lane::<COLUMN_Y, LANE>();
+    let m2 = camera.vec4_lane::<COLUMN_Z, LANE>();
+    let m3 = camera.vec4_lane::<COLUMN_W, LANE>();
+    let spread = abs(m0) * sx + abs(m1) * sy + abs(m2) * sz + abs(m3);
+    (m0 * x + m1 * y + m2 * z + m3, spread)
 }
 
 /// Clip position of vertex `index + base_vertex` of the draw (rows of
@@ -286,33 +267,22 @@ fn project(
     index: u32,
 ) -> Clip {
     let row = index.wrapping_add(base_vertex) * stride;
-    let local = (
+    let (x, y, z) = (
         vertices.load(row + X_LANE),
         vertices.load(row + Y_LANE),
         vertices.load(row + Z_LANE),
     );
-    let world = (
-        world_lane::<X_LANE>(objects, record, local),
-        world_lane::<Y_LANE>(objects, record, local),
-        world_lane::<Z_LANE>(objects, record, local),
-    );
-    let magnitude = (abs(local.0), abs(local.1), abs(local.2));
-    let spread = (
-        world_bound::<X_LANE>(objects, record, magnitude),
-        world_bound::<Y_LANE>(objects, record, magnitude),
-        world_bound::<Z_LANE>(objects, record, magnitude),
-    );
-    let terms = clip_bound::<{ X_LANE as usize }>(camera, spread)
-        + clip_bound::<{ Y_LANE as usize }>(camera, spread)
-        + clip_bound::<{ Z_LANE as usize }>(camera, spread)
-        + 2.0 * clip_bound::<{ COLUMN_W }>(camera, spread);
-    Clip {
-        x: clip_lane::<{ X_LANE as usize }>(camera, world),
-        y: clip_lane::<{ Y_LANE as usize }>(camera, world),
-        z: clip_lane::<{ Z_LANE as usize }>(camera, world),
-        w: clip_lane::<{ COLUMN_W }>(camera, world),
-        error: ROUNDING * terms,
-    }
+    let local = ((x, y, z), (abs(x), abs(y), abs(z)));
+    let (wx, sx) = world_lane::<X_LANE>(objects, record, local);
+    let (wy, sy) = world_lane::<Y_LANE>(objects, record, local);
+    let (wz, sz) = world_lane::<Z_LANE>(objects, record, local);
+    let world = ((wx, wy, wz), (sx, sy, sz));
+    let (x, ex) = clip_lane::<{ X_LANE as usize }>(camera, world);
+    let (y, ey) = clip_lane::<{ Y_LANE as usize }>(camera, world);
+    let (z, ez) = clip_lane::<{ Z_LANE as usize }>(camera, world);
+    let (w, ew) = clip_lane::<{ COLUMN_W }>(camera, world);
+    let error = ROUNDING * (ex + ey + ez + 2.0 * ew);
+    Clip { x, y, z, w, error }
 }
 
 /// Whether all three vertices lie beyond one clip plane, each plane moved
