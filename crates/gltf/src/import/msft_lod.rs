@@ -111,8 +111,9 @@ mod tests {
     use crate::fixtures::{build_gltf, triangle};
 
     /// The triangle fixture whose node lists `ids` as its `MSFT_lod`
-    /// levels, with extra nodes: 1 holds the triangle mesh, 2 a mesh whose
-    /// primitive draws lines, 3 no mesh. None of them is in the scene.
+    /// levels, with extra nodes placed like it: 1 holds the triangle mesh,
+    /// 2 a mesh whose primitive draws lines, 3 no mesh. None of them is in
+    /// the scene.
     fn document(ids: Value) -> Vec<u8> {
         let mut doc: Value = serde_json::from_str(&build_gltf(&triangle())).unwrap();
         doc["extensionsUsed"] = json!(["MSFT_lod"]);
@@ -122,8 +123,9 @@ mod tests {
         let nodes = doc["nodes"].as_array_mut().unwrap();
         nodes[0]["extensions"] = json!({"MSFT_lod": {"ids": ids}});
         nodes[0]["extras"] = json!({"MSFT_screencoverage": [0.5, 0.2, 0.1]});
-        nodes.push(json!({"name": "lod-1", "mesh": 0}));
-        nodes.push(json!({"name": "lod-lines", "mesh": 1}));
+        let placed = nodes[0]["translation"].clone();
+        nodes.push(json!({"name": "lod-1", "mesh": 0, "translation": placed}));
+        nodes.push(json!({"name": "lod-lines", "mesh": 1, "translation": placed}));
         nodes.push(json!({"name": "lod-empty"}));
         serde_json::to_vec(&doc).unwrap()
     }
@@ -166,7 +168,7 @@ mod tests {
         assert_eq!(model.primitives[0].lods.len(), 3);
         assert_eq!(model.stats.skipped_lods, 1);
         let moved = edited(json!([4]), |doc| {
-            let node = json!({"name": "lod-moved", "mesh": 0, "translation": [1.0, 0.0, 0.0]});
+            let node = json!({"name": "lod-moved", "mesh": 0});
             doc["nodes"].as_array_mut().unwrap().push(node);
         });
         let model = crate::load_slice(&moved).unwrap();
