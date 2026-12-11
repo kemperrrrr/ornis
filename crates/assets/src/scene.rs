@@ -1658,9 +1658,7 @@ impl Scene {
     /// typed; no partially loaded scene is ever returned.
     pub fn from_ron(ron_str: &str) -> Result<Self, SceneError> {
         let file: SceneFile = scene_ron_options().from_str(ron_str)?;
-        let mut scene = Self::from_file(file)?;
-        scene.share_material_images();
-        Ok(scene)
+        Self::from_file(file)
     }
 
     /// Normalize an on-disk scene: assign stable ids, lift legacy fields into
@@ -1723,7 +1721,7 @@ impl Scene {
             }
             (None, None) => CameraDesc::default(),
         };
-        Ok(Self {
+        let mut scene = Self {
             name: file.name,
             entities,
             lights,
@@ -1731,7 +1729,11 @@ impl Scene {
             ambient: file.ambient,
             format: file.format,
             resources: file.resources,
-        })
+        };
+        // One normalization for both entry points (`from_ron` and the manual
+        // `Deserialize`): equal material images share one pixel buffer.
+        scene.share_material_images();
+        Ok(scene)
     }
 
     /// Stable id of every entity in file order (see the shared resolution:
@@ -1896,6 +1898,9 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
     for id in ids {
         let mut chain = Vec::new();
         let mut current = Some(id.as_str());
+        // Entity whose parent field names `node`: the dangling error must
+        // point at it, not at the start of the chain.
+        let mut claimant = id.as_str();
         while let Some(node) = current {
             match state.get(node).copied() {
                 Some(2) => break,
@@ -1911,7 +1916,7 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
             chain.push(node);
             let Some(parent) = parents.get(node) else {
                 return Err(SceneError::InvalidEntity {
-                    entity: id.clone(),
+                    entity: claimant.to_owned(),
                     message: format!("dangling parent '{node}'"),
                 });
             };
@@ -1921,6 +1926,7 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
                     message: "entity is its own parent".to_owned(),
                 });
             }
+            claimant = node;
             current = *parent;
         }
         for node in chain {

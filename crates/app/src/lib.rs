@@ -302,9 +302,9 @@ impl System for BodyToTransformSystem {
         // maintained by the physics sync-out (which converts the solver's
         // world pose back through the parent); overwriting it here with the
         // world pose would apply the parent twice on the next load/save.
-        let parented: Vec<ornis_core::Entity> = store
+        let parented: std::collections::HashSet<Entity> = store
             .read_lane::<ChildOf>()
-            .map(|lane| lane.entities.clone())
+            .map(|lane| lane.entities.iter().copied().collect())
             .unwrap_or_default();
         if let Some(mut desc_lane) = store.write_lane::<TransformDesc>() {
             for (entity, position, orientation) in snapshot {
