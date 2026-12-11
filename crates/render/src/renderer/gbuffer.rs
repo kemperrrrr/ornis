@@ -1054,6 +1054,7 @@ pub struct TexturedGbufferPass {
 fn create_emissive_identity_pipeline(
     device: &wgpu::Device,
     fs_module: &wgpu::ShaderModule,
+    sample_count: u32,
 ) -> wgpu::RenderPipeline {
     let quad = gbuffer_shader_module(
         device,
@@ -1096,7 +1097,13 @@ fn create_emissive_identity_pipeline(
             ..Default::default()
         },
         depth_stencil: None,
-        multisample: Default::default(),
+        // The g-buffer it loads is multisampled at 4x: a 1x pipeline would
+        // fail render-pass validation.
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     })
@@ -1304,7 +1311,8 @@ impl Renderer3D {
             multiview_mask: None,
             cache: None,
         });
-        let emissive_identity_pipeline = create_emissive_identity_pipeline(device, &fs_module);
+        let emissive_identity_pipeline =
+            create_emissive_identity_pipeline(device, &fs_module, self.sample_count);
         self.textured_gbuffer = Some(TexturedGbufferPass {
             pipeline,
             emissive_identity_pipeline,
