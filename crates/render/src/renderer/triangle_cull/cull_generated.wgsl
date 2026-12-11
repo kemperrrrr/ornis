@@ -224,10 +224,10 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let _e613 = select(_e607, _e611, (_e611 > _e607));
     let _e617 = ((_e538 + (((_e437 * _e521) + (_e455 * _e526)) + (_e473 * _e532))) + (abs(_e561) * 0.0009765625f));
     let _e619 = select(_e613, _e617, (_e617 > _e613));
-    let _e621 = select(_e579, _e586, (_e586 > _e579));
-    let _e623 = select(_e596, _e603, (_e603 > _e596));
-    let _e625 = select(_e623, _e619, (_e619 > _e623));
-    if (select(_e621, _e625, (_e625 > _e621)) < 0f) {
+    let _e621 = select(_e579, _e586, (_e586 < _e579));
+    let _e623 = select(_e596, _e603, (_e603 < _e596));
+    let _e625 = select(_e623, _e619, (_e619 < _e623));
+    if (select(_e621, _e625, (_e625 < _e621)) < 0f) {
         return;
     }
     let _e631 = select(_e247, _e404, (_e404 < _e247));
