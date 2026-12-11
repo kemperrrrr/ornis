@@ -432,7 +432,7 @@ impl CustomMeshCache {
     /// The returned mesh is what the draw binds. For an entry with active
     /// morphs the bind-pose rows are kept in the cache as the pre-pass input
     /// and the mesh's `vertex_buffer` is the morphed output slot, which
-    /// [`Renderer3D::render_morph_prepass`] fills at record time (one pass per
+    /// `Renderer3D::render_morph_prepass` fills at record time (one pass per
     /// frame, before the colour and depth passes read it). Entries without
     /// active morphs keep the ordinary path untouched.
     pub(crate) fn stage_entry(

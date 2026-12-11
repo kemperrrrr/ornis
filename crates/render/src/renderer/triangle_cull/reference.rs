@@ -1,21 +1,37 @@
 //! CPU reference of the `ornis-gpu-triangle-cull` kernel (#235): the same
-//! tests, in the same order and with the same slack, over one draw's
-//! level. The device gate checks the kernel's verdicts against it.
+//! tests, in the same order and with the same slack and rounding bounds,
+//! over one draw's level. The device gate checks the kernel's verdicts
+//! against it.
 
 use glam::{Mat4, Vec2, Vec3, Vec4, Vec4Swizzles};
 
+use super::BACKFACE;
+
 /// Slack in pixels of every screen test (`SNAP_SLACK` of the kernel).
 pub(super) const SNAP_SLACK: f32 = 0.0625;
-/// The slack's second-order area term (`AREA_SLACK` of the kernel).
-pub(super) const AREA_SLACK: f32 = 4.0 * SNAP_SLACK * SNAP_SLACK;
+/// Rounding bound per unit of the terms' magnitudes (`ROUNDING`).
+pub(super) const ROUNDING: f32 = 1.0 / 1_048_576.0;
+/// Second-order term of the area slack (`CROSS_SLACK` of the kernel).
+const CROSS_SLACK: f32 = 8.0;
 /// Near-plane slack relative to `|w|` (`DEPTH_SLACK` of the kernel).
 pub(super) const DEPTH_SLACK: f32 = 1.0 / 1024.0;
-/// `w` at or below which the screen tests keep a triangle (`MIN_W`).
+/// `w − error` at or below which the screen tests keep a triangle
+/// (`MIN_W`).
 pub(super) const MIN_W: f32 = 1.0e-6;
 /// One half: NDC to pixels, and the pixel-centre offset.
 const HALF: f32 = 0.5;
 /// Indices of one triangle.
 const TRIANGLE: usize = 3;
+
+/// A projected vertex: its clip position and the bound on its rounding
+/// gap (`Clip::error` of the kernel).
+#[derive(Clone, Copy)]
+struct Projected {
+    /// Clip position.
+    clip: Vec4,
+    /// Rounding bound in clip units.
+    error: f32,
+}
 
 /// One clip plane of the frustum test: the signed distance of a vertex
 /// from it (negative outside) under the guard band.
@@ -30,11 +46,46 @@ const PLANES: [Plane; 5] = [
     |c, _| c.z + c.w.abs() * DEPTH_SLACK,
 ];
 
-/// Whether the triangle `indices` with clip positions `clips` survives in a
-/// `size` target of `samples` samples per pixel — the kernel's verdict.
+/// `local` under `model` and `view_proj`, with the kernel's rounding
+/// bound: `ROUNDING · (|x| + |y| + |z| + 2·|w|)` of
+/// `|view_proj| · (|model| · |local|)`.
+fn project(local: Vec3, (model, view_proj): (Mat4, Mat4)) -> Projected {
+    let world = model * local.extend(1.0);
+    let spread = model.abs() * local.abs().extend(1.0);
+    let terms = view_proj.abs() * spread.xyz().extend(1.0);
+    Projected {
+        clip: view_proj * world.xyz().extend(1.0),
+        error: ROUNDING * (terms.x + terms.y + terms.z + 2.0 * terms.w),
+    }
+}
+
+/// Whether all three vertices lie beyond one plane, each widened by its
+/// vertex's rounding bound.
+fn outside_frustum(vertices: [Projected; TRIANGLE], guard: Vec2) -> bool {
+    let beyond = |plane: Plane| {
+        vertices
+            .iter()
+            .all(|vertex| plane(vertex.clip, guard) + vertex.error < 0.0)
+    };
+    PLANES.into_iter().any(beyond)
+}
+
+/// Whether the triangle faces away by more than the per-axis slack
+/// `slack` (`back_facing` of the kernel).
+fn back_facing([a, b, c]: [Vec2; TRIANGLE], slack: Vec2) -> bool {
+    let (ab, ac) = (b - a, c - a);
+    let area = ab.x * ac.y - ab.y * ac.x;
+    let first =
+        2.0 * slack.y * (ab.x.abs() + ac.x.abs()) + 2.0 * slack.x * (ab.y.abs() + ac.y.abs());
+    area + first + CROSS_SLACK * slack.x * slack.y < 0.0
+}
+
+/// Whether the triangle `indices` with projected vertices `vertices`
+/// survives in a `size` target of `samples` samples per pixel — the
+/// kernel's verdict.
 fn survives(
     indices: [u32; TRIANGLE],
-    clips: [Vec4; TRIANGLE],
+    vertices: [Projected; TRIANGLE],
     (size, samples): ((u32, u32), u32),
 ) -> bool {
     let [i0, i1, i2] = indices;
@@ -43,26 +94,32 @@ fn survives(
     }
     let size = Vec2::new(size.0 as f32, size.1 as f32);
     let guard = Vec2::ONE + 2.0 * SNAP_SLACK / size;
-    let beyond = |plane: Plane| clips.iter().all(|&clip| plane(clip, guard) < 0.0);
-    if PLANES.into_iter().any(beyond) {
+    if outside_frustum(vertices, guard) {
         return false;
     }
-    if clips.iter().any(|clip| clip.w <= MIN_W) {
+    if vertices
+        .iter()
+        .any(|vertex| vertex.clip.w - vertex.error <= MIN_W)
+    {
         return true;
     }
     let half = size * HALF;
-    let [a, b, c] = clips.map(|clip| clip.xy() / clip.w * half + half);
-    let (ab, ac) = (b - a, c - a);
-    let area = ab.x * ac.y - ab.y * ac.x;
-    let extent = ab.abs().element_sum() + ac.abs().element_sum();
-    if area + 2.0 * SNAP_SLACK * extent + AREA_SLACK < 0.0 {
+    let pixels = vertices.map(|vertex| {
+        let ndc = vertex.clip.xy() / vertex.clip.w;
+        let spread = vertex.error / (vertex.clip.w - vertex.error);
+        (ndc * half + half, spread * (Vec2::ONE + ndc.abs()) * half)
+    });
+    let [a, b, c] = pixels.map(|(pixel, _)| pixel);
+    let [ea, eb, ec] = pixels.map(|(_, error)| error);
+    let slack = Vec2::splat(SNAP_SLACK) + ea.max(eb).max(ec);
+    if BACKFACE != 0 && back_facing([a, b, c], slack) {
         return false;
     }
     if samples != 1 {
         return true;
     }
-    let low = (a.min(b).min(c) - SNAP_SLACK - HALF).ceil();
-    let high = (a.max(b).max(c) + SNAP_SLACK - HALF).floor();
+    let low = (a.min(b).min(c) - slack - HALF).ceil();
+    let high = (a.max(b).max(c) + slack - HALF).floor();
     !low.cmpgt(high).any()
 }
 
@@ -76,18 +133,18 @@ fn survives(
 pub fn triangle_cull_reference(
     (positions, base_vertex): (&[[f32; 3]], u32),
     indices: &[u32],
-    (model, view_proj): (Mat4, Mat4),
+    transforms: (Mat4, Mat4),
     target: ((u32, u32), u32),
 ) -> Vec<bool> {
-    let clip = |index: u32| {
+    let vertex = |index: u32| {
         let local = Vec3::from_array(positions[(index + base_vertex) as usize]);
-        view_proj * (model * local.extend(1.0))
+        project(local, transforms)
     };
     indices
         .chunks_exact(TRIANGLE)
         .map(|triangle| {
             let triangle = [triangle[0], triangle[1], triangle[2]];
-            survives(triangle, triangle.map(clip), target)
+            survives(triangle, triangle.map(vertex), target)
         })
         .collect()
 }

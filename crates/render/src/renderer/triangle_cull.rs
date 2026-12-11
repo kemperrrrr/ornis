@@ -8,8 +8,9 @@
 //! runs one compute dispatch per eligible custom draw. The kernel copies
 //! the draw's index range into one per-frame buffer, triangle for triangle,
 //! and replaces every triangle that cannot produce a fragment — degenerate,
-//! outside the frustum, back-facing, or (single-sample only) covering no
-//! pixel centre — by a degenerate one. The g-buffer and forward passes then
+//! outside the frustum, back-facing (only while [`CUSTOM_CULL_MODE`] culls
+//! back faces), or (single-sample only) covering no pixel centre — by a
+//! degenerate one. The g-buffer and forward passes then
 //! draw that copy with the same index count, base vertex and instance, so
 //! the order of the triangles, and with it the frame, is unchanged.
 //!
@@ -21,6 +22,10 @@
 //! camera and its target's size and sample count are the ones it was culled
 //! for. Every other draw — shadow views included — reads its own index
 //! buffer, as without triangle culling.
+//!
+//! The kernel assumes forward depth in `[0, w]` (the `directx` projections
+//! of [`crate::camera`], `Less` depth tests) and colour passes that cover
+//! the whole target (no viewport or scissor on the camera passes).
 
 mod gpu;
 #[cfg(any(test, feature = "test-util"))]
@@ -32,6 +37,7 @@ mod tests;
 
 use std::ops::Range;
 use std::sync::Arc;
+#[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use glam::Mat4;
@@ -57,9 +63,24 @@ const MAX_GROUPS: u32 = 65_535;
 /// Indices of one triangle.
 const TRIANGLE_INDICES: u32 = 3;
 /// Words padding [`CullParams`] to a 16-byte multiple.
-const PAD_WORDS: usize = 3;
+const PAD_WORDS: usize = 2;
 /// Bytes of one index.
 const INDEX_BYTES: u64 = std::mem::size_of::<u32>() as u64;
+
+/// Face culling of every colour pipeline that draws a custom mesh's culled
+/// copy (the classic g-buffer pipelines and the forward pipeline). The
+/// kernel drops back-facing triangles only while this is
+/// `Some(Face::Back)`: a pipeline drawing both faces (double-sided or
+/// transparent materials) must change it here, which switches the test
+/// off for every copy.
+pub(crate) const CUSTOM_CULL_MODE: Option<wgpu::Face> = Some(wgpu::Face::Back);
+/// Winding of the front faces of those pipelines; the kernel's back-face
+/// test assumes counter-clockwise.
+pub(crate) const CUSTOM_FRONT_FACE: wgpu::FrontFace = wgpu::FrontFace::Ccw;
+/// Whether the kernel tests back faces: `1` while the pipelines above cull
+/// counter-clockwise back faces.
+const BACKFACE: u32 = (matches!(CUSTOM_CULL_MODE, Some(wgpu::Face::Back))
+    && matches!(CUSTOM_FRONT_FACE, wgpu::FrontFace::Ccw)) as u32;
 
 /// Whether the camera passes cull the triangles of custom meshes (#235).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -93,6 +114,8 @@ pub(crate) struct CullParams {
     pub(crate) height: u32,
     /// `1` tests pixel centres (single-sample target), `0` skips the test.
     pub(crate) subpixel: u32,
+    /// `1` drops back faces ([`CUSTOM_CULL_MODE`]), `0` keeps them.
+    pub(crate) backface: u32,
     /// Pads the record to 48 bytes.
     pub(crate) pad: [u32; PAD_WORDS],
 }
@@ -153,19 +176,17 @@ pub(crate) struct CulledFrame {
     draws: Vec<Option<CulledDraw>>,
     /// Draws the passes recorded from the copies (the device gate checks
     /// that the copies are drawn, not only made).
+    #[cfg(any(test, feature = "test-util"))]
     drawn: AtomicU32,
 }
 
-/// The renderer's triangle-culling state: the switch, the queue of the
-/// latest instance upload, the GPU side (built on first use), and the
-/// current frame's copies.
+/// The renderer's triangle-culling state: the switch, the GPU side (built
+/// on first use, dropped when switched off), and the current frame's
+/// copies.
 #[derive(Default)]
 pub(crate) struct TriangleCull {
     /// The switch.
     mode: TriangleCulling,
-    /// The queue of the latest instance upload (writes the dispatch
-    /// records).
-    queue: Option<wgpu::Queue>,
     /// Pipeline, buffers and bind groups, built on first use.
     gpu: Option<gpu::TriangleCullGpu>,
     /// The current frame's copies.
@@ -186,8 +207,8 @@ pub(crate) struct FrameInputs {
 
 impl TriangleCull {
     /// Plans `customs` and records their dispatches into `encoder`;
-    /// `None` while switched off, before the first instance upload, or
-    /// with no eligible draw.
+    /// `None` while switched off or with no eligible draw (which also
+    /// drops the cached mesh groups).
     fn cull(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
@@ -195,19 +216,26 @@ impl TriangleCull {
         customs: &[CustomGbufferDraw<'_>],
         inputs: FrameInputs,
     ) -> Option<Arc<CulledFrame>> {
-        let mode = self.mode;
-        let queue = self.queue.clone().filter(|_| mode == TriangleCulling::On)?;
+        if self.mode == TriangleCulling::Off {
+            return None;
+        }
         let (jobs, draws, words) = plan_frame(customs, inputs.target, inputs.max_bytes);
-        let jobs = Some(jobs).filter(|jobs| !jobs.is_empty())?;
+        if jobs.is_empty() {
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.sweep();
+            }
+            return None;
+        }
         let gpu = self
             .gpu
             .get_or_insert_with(|| gpu::TriangleCullGpu::new(device));
-        let buffer = gpu.record((device, &queue, encoder), frame_buffers, &jobs, words);
+        let buffer = gpu.record((device, encoder), frame_buffers, &jobs, words)?;
         Some(Arc::new(CulledFrame {
             buffer,
             view_proj: inputs.view_proj,
             target: inputs.target,
             draws,
+            #[cfg(any(test, feature = "test-util"))]
             drawn: AtomicU32::new(0),
         }))
     }
@@ -244,6 +272,7 @@ pub(crate) fn plan_draw<'a>(
         width: target.size.0,
         height: target.size.1,
         subpixel: u32::from(target.samples == 1),
+        backface: BACKFACE,
         pad: [0; PAD_WORDS],
     };
     eligible.then_some(CullJob {
@@ -293,6 +322,7 @@ pub(crate) fn bind_custom_indices(
         let draw = frame.draws.get(index)?.as_ref()?;
         let matches = draw.slot == custom.instance_slot && draw.indices == indices;
         matches.then(|| {
+            #[cfg(any(test, feature = "test-util"))]
             frame.drawn.fetch_add(1, Ordering::Relaxed);
             (&frame.buffer, draw.first..draw.first + indices.len() as u32)
         })
@@ -305,13 +335,17 @@ pub(crate) fn bind_custom_indices(
 impl Renderer3D {
     /// Opt-in triangle culling of custom meshes in the camera passes (see
     /// the module docs); default [`TriangleCulling::Off`]. Switching drops
-    /// the current frame's copies.
+    /// the current frame's copies; switching off also frees the kernel's
+    /// pipeline, buffers and bind groups.
     // qual:api — host-facing triangle-cull switch (#235); in-tree callers are
     // the parity gate and the frame A/B.
     pub fn set_triangle_culling(&self, mode: TriangleCulling) {
         let mut state = self.triangle_cull_state();
         state.mode = mode;
         state.frame = None;
+        if mode == TriangleCulling::Off {
+            state.gpu = None;
+        }
     }
 
     /// The mode set by [`set_triangle_culling`](Self::set_triangle_culling).
@@ -327,26 +361,22 @@ impl Renderer3D {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Keeps the queue of an instance upload (the dispatch records go
-    /// through it) and drops the copies culled from the previous records.
-    pub(crate) fn adopt_triangle_cull_queue(&self, queue: &wgpu::Queue) {
-        let mut state = self.triangle_cull_state();
-        state.queue = Some(queue.clone());
-        state.frame = None;
-    }
-
-    /// Drops the copies culled under the previous camera.
+    /// Drops the copies culled under the previous camera or from the
+    /// previous instance records.
     pub(crate) fn rewind_triangle_cull(&self) {
         self.triangle_cull_state().frame = None;
     }
 
     /// Records the per-frame compute pre-passes of the custom draws: the
-    /// morph pass ([`render_morph_prepass`](Self::render_morph_prepass)),
+    /// morph pass (`render_morph_prepass`),
     /// then the triangle culling of #235 when it is on.
     ///
-    /// Call **once per frame, after the camera and instance uploads and
-    /// before any pass that draws custom geometry**, with the custom draws
-    /// the passes will draw, in the same order.
+    /// Call **after the camera and instance uploads and before any pass
+    /// that draws custom geometry**, with the custom draws the passes will
+    /// draw, in the same order. Everything it writes is ordered in
+    /// `encoder` (no queue writes), so a repeated call before the submit
+    /// still records correct dispatches: each call replaces the copies the
+    /// passes recorded after it draw.
     pub fn render_custom_prepasses(
         &self,
         device: &wgpu::Device,
@@ -376,7 +406,6 @@ impl Renderer3D {
             max_bytes: device.limits().max_storage_buffer_binding_size,
         };
         let mut state = self.triangle_cull_state();
-        state.frame = None;
         state.frame = state.cull(
             (device, encoder),
             (&self.camera_buffer, &objects),

@@ -3,9 +3,17 @@
 //! buffers, and the bind groups — group 0 per frame (camera, records,
 //! output, one dispatch record per draw at a dynamic offset), group 1 per
 //! mesh (its vertex rows and indices), kept while the draws use it.
+//!
+//! The dispatch records reach the GPU through a staging buffer copied in
+//! the frame's encoder, not through the queue: a queue write lands at the
+//! next submit, before every command of it, so two pre-passes recorded
+//! into one submit would both read the second's records. The copy is
+//! ordered with the dispatches it feeds.
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+
+use wgpu::util::DeviceExt;
 
 use super::{CullJob, CullParams, INDEX_BYTES, WORKGROUP};
 
@@ -39,7 +47,7 @@ const INDICES_BINDING: u32 = 1;
 const OUTPUT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::INDEX)
     .union(wgpu::BufferUsages::COPY_SRC);
-/// Usage of the dispatch records, written through the queue.
+/// Usage of the dispatch records, filled by a copy in the encoder.
 const PARAMS_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
 
@@ -86,6 +94,8 @@ pub(crate) struct TriangleCullGpu {
     frame_group: Option<FrameGroup>,
     /// Group 1 per mesh, keyed by its vertex and index buffers.
     mesh_groups: HashMap<(wgpu::Buffer, wgpu::Buffer), MeshGroup>,
+    /// The bytes of the frame's dispatch records, kept across frames.
+    scratch: Vec<u8>,
 }
 
 /// A compute buffer binding of `ty` at `binding`; one with a minimum
@@ -108,18 +118,19 @@ fn entry(
 }
 
 /// `slot`'s buffer when it holds `count · unit` bytes, else a new one of
-/// the next power of two (at least one word) labelled `label` with `usage`.
+/// the next power of two (at least one word, at most `limit` unless the
+/// request itself is larger) labelled `label` with `usage`.
 fn grow(
     slot: &mut Option<Grown>,
     device: &wgpu::Device,
     (label, usage): (&str, wgpu::BufferUsages),
-    (count, unit): (u64, u64),
+    (count, unit, limit): (u64, u64, u64),
 ) -> wgpu::Buffer {
     let bytes = (count * unit).max(INDEX_BYTES);
     if let Some(grown) = slot.as_ref().filter(|grown| grown.bytes >= bytes) {
         return grown.buffer.clone();
     }
-    let bytes = bytes.next_power_of_two();
+    let bytes = bytes.next_power_of_two().min(limit.max(bytes));
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: bytes,
@@ -133,14 +144,14 @@ fn grow(
     buffer
 }
 
-/// The dispatch records of `jobs`, one every `stride` bytes.
-fn records(jobs: &[CullJob<'_>], stride: u64) -> Vec<u8> {
-    let stride = stride as usize;
-    let mut bytes = vec![0; stride * jobs.len()];
+/// Fills `bytes` with the dispatch records of `jobs`, one every `stride`
+/// bytes (reusing its allocation).
+fn records(bytes: &mut Vec<u8>, jobs: &[CullJob<'_>], stride: usize) {
+    bytes.clear();
+    bytes.resize(stride * jobs.len(), 0);
     for (chunk, job) in bytes.chunks_exact_mut(stride).zip(jobs) {
         chunk[..PARAMS_BYTES as usize].copy_from_slice(bytemuck::bytes_of(&job.params));
     }
-    bytes
 }
 
 impl TriangleCullGpu {
@@ -192,33 +203,41 @@ impl TriangleCullGpu {
             params: None,
             frame_group: None,
             mesh_groups: HashMap::new(),
+            scratch: Vec::new(),
         }
     }
 
-    /// Writes the records of `jobs`, records one dispatch per job into
-    /// `encoder`, and returns the output buffer holding `words` indices.
-    /// `camera` and `objects` are the frame's camera uniform and
-    /// `PerObject` records.
+    /// Copies the records of `jobs` into place and records one dispatch per
+    /// job into `encoder`, both in encoder order; returns the output buffer
+    /// holding `words` indices, or `None` (nothing recorded) when the
+    /// records' dynamic offsets would not fit a `u32`. `camera` and
+    /// `objects` are the frame's camera uniform and `PerObject` records.
     pub(crate) fn record(
         &mut self,
-        (device, queue, encoder): (&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder),
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
         (camera, objects): (&wgpu::Buffer, &wgpu::Buffer),
         jobs: &[CullJob<'_>],
         words: u32,
-    ) -> wgpu::Buffer {
+    ) -> Option<wgpu::Buffer> {
+        u32::try_from(jobs.len() as u64 * self.stride).ok()?;
+        let limits = device.limits();
         let output = grow(
             &mut self.output,
             device,
             ("triangle cull output", OUTPUT_USAGE),
-            (u64::from(words), INDEX_BYTES),
+            (
+                u64::from(words),
+                INDEX_BYTES,
+                limits.max_storage_buffer_binding_size,
+            ),
         );
         let params = grow(
             &mut self.params,
             device,
             ("triangle cull records", PARAMS_USAGE),
-            (jobs.len() as u64, self.stride),
+            (jobs.len() as u64, self.stride, limits.max_buffer_size),
         );
-        queue.write_buffer(&params, 0, &records(jobs, self.stride));
+        self.stage_records(device, encoder, (jobs, &params));
         let frame = self.frame_group(device, [camera, objects, &output, &params]);
         let meshes: Vec<wgpu::BindGroup> = jobs
             .iter()
@@ -226,7 +245,25 @@ impl TriangleCullGpu {
             .collect();
         self.sweep();
         self.dispatch(encoder, &frame, (jobs, &meshes));
-        output
+        Some(output)
+    }
+
+    /// Writes the records of `jobs` into a staging buffer and copies it to
+    /// the front of `params` in `encoder`.
+    fn stage_records(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        (jobs, params): (&[CullJob<'_>], &wgpu::Buffer),
+    ) {
+        let stride = usize::try_from(self.stride).unwrap_or(usize::MAX);
+        records(&mut self.scratch, jobs, stride);
+        let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("triangle cull records staging"),
+            contents: &self.scratch,
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
+        encoder.copy_buffer_to_buffer(&staging, 0, params, 0, staging.size());
     }
 
     /// Group 0 over `buffers` (camera, records, output, dispatch records),
@@ -304,8 +341,9 @@ impl TriangleCullGpu {
     }
 
     /// Drops the mesh groups no draw of this frame used (their meshes are
-    /// gone or no longer culled) and clears the marks.
-    fn sweep(&mut self) {
+    /// gone or no longer culled) and clears the marks; also run on a frame
+    /// with nothing to cull, which then drops every group.
+    pub(crate) fn sweep(&mut self) {
         self.mesh_groups.retain(|_, cached| cached.used);
         for cached in self.mesh_groups.values_mut() {
             cached.used = false;
@@ -326,8 +364,9 @@ impl TriangleCullGpu {
         });
         pass.set_pipeline(&self.pipeline);
         for (index, (job, mesh)) in jobs.iter().zip(meshes).enumerate() {
-            let offset = index as u64 * self.stride;
-            pass.set_bind_group(FRAME_GROUP, frame, &[offset as u32]);
+            // `record` checked that every offset fits a `u32`.
+            let offset = u32::try_from(index as u64 * self.stride).unwrap_or(u32::MAX);
+            pass.set_bind_group(FRAME_GROUP, frame, &[offset]);
             pass.set_bind_group(MESH_GROUP, mesh, &[]);
             pass.dispatch_workgroups(job.params.triangles.div_ceil(WORKGROUP), 1, 1);
         }

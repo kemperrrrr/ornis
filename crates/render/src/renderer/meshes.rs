@@ -240,7 +240,7 @@ pub struct CustomGbufferDraw<'a> {
     /// Morph compute pre-pass of this entry, when it has active weights.
     ///
     /// The frame records it before any pass draws `mesh` (see
-    /// [`Renderer3D::render_morph_prepass`]), so every pass of the frame —
+    /// `Renderer3D::render_morph_prepass`), so every pass of the frame —
     /// shadow, g-buffer, forward — reads the same morphed rows.
     pub morph: Option<&'a crate::morph::MorphDraw>,
     /// Detail level the g-buffer and forward passes draw (see
@@ -724,7 +724,10 @@ impl Renderer3D {
     /// Entries without active morphs record nothing (their draws bind the base
     /// rows), and the pass runs before skinning: it morphs the bind pose and
     /// `vs_main_skinned` blends the result.
-    pub fn render_morph_prepass(
+    ///
+    /// Internal: hosts record it through
+    /// [`render_custom_prepasses`](Self::render_custom_prepasses).
+    pub(crate) fn render_morph_prepass(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,

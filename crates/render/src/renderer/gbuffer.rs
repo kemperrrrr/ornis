@@ -451,8 +451,9 @@ impl Renderer3D {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
+                    // Shared with the triangle culling's back-face test (#235).
+                    front_face: super::triangle_cull::CUSTOM_FRONT_FACE,
+                    cull_mode: super::triangle_cull::CUSTOM_CULL_MODE,
                     unclipped_depth: false,
                     polygon_mode: wgpu::PolygonMode::Fill,
                     conservative: false,

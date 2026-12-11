@@ -228,7 +228,7 @@ pub struct MorphParams {
 ///
 /// Owned by the renderer's per-entity buffer cache (`renderer::mesh_cache`) and
 /// surfaced through [`crate::renderer::CustomGbufferDraw::morph`], so
-/// [`Renderer3D::render_morph_prepass`](crate::renderer::Renderer3D::render_morph_prepass)
+/// `Renderer3D::render_morph_prepass`
 /// can record it without touching the cache again.
 #[derive(Clone)]
 pub struct MorphDraw {
