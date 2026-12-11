@@ -58,9 +58,8 @@ use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 use crate::antialias::MotionValidity;
 use crate::camera::camera_view_projection;
 use crate::extraction::{
-    ExtractionStats, FrameUpload, RenderLights, extract_render_data,
-    extract_render_data_with_changes, extract_textured_cached, images_have_textures,
-    max_mesh_params,
+    ExtractionStats, FrameUpload, RenderLights, extract_render_data, extract_render_data_cached,
+    extract_textured_cached, images_have_textures, max_mesh_params,
 };
 use crate::frame_exec::{BufferRenderContext, RenderFrame3D};
 use crate::mesh::Mesh;
@@ -756,14 +755,15 @@ fn take_geometry_cache(
     })
 }
 
-/// Extracts one frame, reusing converted geometry when the cache exists.
+/// Extracts one frame, reusing converted geometry: the textured cache when
+/// it exists, else the renderer's plain one.
 fn extract_frame(
     store: &SmartStore,
     cache: Option<&mut crate::extraction::TexturedGeometryCache>,
+    renderer: &Renderer3D,
 ) -> (FrameUpload, ComponentChanges, ExtractionStats) {
     let Some(cache) = cache else {
-        let (upload, changes) = extract_render_data_with_changes(store);
-        return (upload, changes, ExtractionStats::default());
+        return extract_render_data_cached(store, &mut renderer.plain_geometry());
     };
     extract_textured_cached(store, cache)
 }
@@ -855,7 +855,8 @@ impl System for RenderSubmit {
         // entities the ECS touched (static frames rebuild nothing).
         let textured = resources.get::<GpuTexturedMaterials>();
         let mut geometry_cache = take_geometry_cache(textured);
-        let (mut extracted, mut changes, stats) = extract_frame(store, geometry_cache.as_mut());
+        let (mut extracted, mut changes, stats) =
+            extract_frame(store, geometry_cache.as_mut(), &fs.renderer);
         let mut degrade_line = None;
         let mut skip_textured_frame = false;
         if let Some(textured) = textured {

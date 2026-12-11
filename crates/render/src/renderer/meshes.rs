@@ -560,6 +560,18 @@ impl Renderer3D {
         pass.draw_indexed(0..mesh.num_indices, 0, 0..1);
     }
 
+    /// Converted static custom geometry of the plain extraction
+    /// ([`crate::extraction::extract_render_data_cached`]), kept across frames
+    /// so unchanged meshes reach [`Self::stage_custom_meshes`] as the same
+    /// allocations and their staging skips the byte comparison (#379).
+    pub(crate) fn plain_geometry(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::extraction::TexturedGeometryCache> {
+        self.plain_geometry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Stage one frame's custom entries into per-entity GPU meshes.
     ///
     /// Production upload for
@@ -579,7 +591,8 @@ impl Renderer3D {
     ///
     /// Caching: GPU buffers are kept per entity across frames by the
     /// renderer's custom-mesh cache (`mesh_cache`): unchanged contents
-    /// skip the upload, changed contents that fit go through
+    /// skip the upload (recognized by handle when they are the same
+    /// allocations as last frame, else by their bytes), changed contents that fit go through
     /// `queue.write_buffer`, only growth reallocates, and entities not
     /// staged this call are evicted. Call once per frame and submit the
     /// result before the next call (the next call rewrites the same

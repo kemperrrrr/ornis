@@ -1,8 +1,11 @@
-//! Cross-frame cache of converted custom-mesh geometry for textured extraction.
+//! Cross-frame cache of converted custom-mesh geometry, for textured and
+//! plain extraction alike.
 //!
 //! A static mesh keeps its vertices, indices and morph targets after the first
 //! conversion. The next frame reuses them and still rebuilds the instance
-//! matrix and the morph stage from the current pose and weights.
+//! matrix and the morph stage from the current pose and weights. Reused lanes
+//! are the same allocations, which lets the renderer's staging recognize
+//! unchanged contents by handle (#379).
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -60,7 +63,8 @@ struct CachedTexturedSoup {
     had_images: bool,
 }
 
-/// Geometry reused across textured frames, keyed by entity.
+/// Geometry reused across frames, keyed by entity (the name predates the
+/// plain path, [`super::extract_render_data_cached`]).
 ///
 /// The first frame after change tracking starts rebuilds every entry. Later
 /// frames rebuild an entity only when its mesh, imported attributes, morph
@@ -199,6 +203,7 @@ mod tests {
     use ornis_assets::scene::TransformDesc;
     use ornis_core::Engine;
 
+    use super::super::extract_render_data_cached;
     use super::super::extract_textured_cached;
     use super::super::test_util::push_test_entity;
     use super::super::test_util::test_material;
@@ -257,6 +262,50 @@ mod tests {
         let (edited, _, stats) = extract_textured_cached(store, &mut cache);
         assert_eq!(stats.geometry_cache_hits, 0);
         assert_ne!(edited.custom_meshes[0].vertices[0].position, first_position);
+    }
+
+    /// The plain path (#379) shares the cached lanes like the textured one,
+    /// and a mesh edit still misses the cache and escalates the feed as
+    /// [`super::super::extract_render_data_with_changes`] does.
+    #[test]
+    fn plain_extraction_shares_geometry_until_the_mesh_changes() {
+        let mut engine = Engine::new();
+        push_test_entity(&mut engine, Some(test_quad()), Some(test_material()));
+        let mut cache = TexturedGeometryCache::default();
+        let store = engine.world().store().unwrap();
+        let (first, changes, _) = extract_render_data_cached(store, &mut cache);
+        assert!(changes.exhaustive, "tracking just started");
+        let entity = first.custom_meshes[0].entity;
+        for _ in 0..2 {
+            let (again, changes, stats) = extract_render_data_cached(store, &mut cache);
+            assert_eq!(stats.geometry_cache_hits, 1);
+            assert!(!changes.exhaustive && changes.ids.is_empty());
+            assert!(std::sync::Arc::ptr_eq(
+                &again.custom_meshes[0].vertices,
+                &first.custom_meshes[0].vertices
+            ));
+            assert!(std::sync::Arc::ptr_eq(
+                &again.custom_meshes[0].indices,
+                &first.custom_meshes[0].indices
+            ));
+        }
+
+        let store = engine.world_mut().store_mut().unwrap();
+        store.insert(
+            entity,
+            MeshDesc::Custom {
+                positions: vec![[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+                indices: vec![0, 1, 2],
+            },
+        );
+        let (edited, changes, stats) = extract_render_data_cached(store, &mut cache);
+        assert_eq!(stats.geometry_cache_hits, 0);
+        assert!(changes.exhaustive, "a mesh edit rebuilds the records");
+        assert!(!std::sync::Arc::ptr_eq(
+            &edited.custom_meshes[0].vertices,
+            &first.custom_meshes[0].vertices
+        ));
+        assert_eq!(edited.custom_meshes[0].indices.len(), 3);
     }
 
     #[test]
