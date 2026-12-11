@@ -1708,6 +1708,14 @@ impl Scene {
                 ),
             });
         }
+        // Both sources present: the components win, but a hand edit of the
+        // root list must not be ignored silently.
+        if !component_lights.is_empty() && !file.lights.is_empty() {
+            eprintln!("scene: root `lights` ignored; Light components win");
+        }
+        if component_camera.is_some() && file.camera.is_some() {
+            eprintln!("scene: root `camera` ignored; the Camera component wins");
+        }
         let lights = if component_lights.is_empty() {
             file.lights
         } else {
@@ -1896,6 +1904,14 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
     // 1 = on the current chain, 2 = finished.
     let mut state: HashMap<&str, u8> = HashMap::with_capacity(parents.len());
     for id in ids {
+        // Self-parent is checked once, up front: inside the walk it would
+        // mislabel any cycle that returns to the chain start (A→B→A).
+        if parents.get(id.as_str()) == Some(&Some(id.as_str())) {
+            return Err(SceneError::InvalidEntity {
+                entity: id.clone(),
+                message: "entity is its own parent".to_owned(),
+            });
+        }
         let mut chain = Vec::new();
         let mut current = Some(id.as_str());
         // Entity whose parent field names `node`: the dangling error must
@@ -1920,12 +1936,6 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
                     message: format!("dangling parent '{node}'"),
                 });
             };
-            if *parent == Some(id.as_str()) {
-                return Err(SceneError::InvalidEntity {
-                    entity: id.clone(),
-                    message: "entity is its own parent".to_owned(),
-                });
-            }
             claimant = node;
             current = *parent;
         }
@@ -2118,6 +2128,12 @@ impl Serialize for Scene {
 }
 
 impl<'de> Deserialize<'de> for Scene {
+    /// # Parsing
+    ///
+    /// Saved files write optional fields bare (`parent: "x"`), which relies
+    /// on RON's `implicit_some` extension: the supported entry point is
+    /// [`Scene::from_ron`]. A plain `ron::from_str` only accepts the
+    /// explicit `Some(...)` form (see `docs/scene-format.md`).
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let file = SceneFile::deserialize(deserializer)?;
         Self::from_file(file).map_err(serde::de::Error::custom)
@@ -3441,6 +3457,33 @@ Scene(
         let scene = Scene::from_ron(&ron).expect("empty legacy name is valid");
         assert_eq!(scene.entities[0].name, "");
         assert_eq!(scene.entities[0].id.as_deref(), Some("entity"));
+    }
+
+    #[test]
+    fn parent_cycles_are_reported_as_cycles() {
+        let entity = |id: &str, parent: &str| EntityDesc {
+            id: Some(id.into()),
+            name: id.into(),
+            parent: Some(parent.into()),
+            ..EntityDesc::default()
+        };
+        for (label, entities) in [
+            ("two nodes", vec![entity("a", "b"), entity("b", "a")]),
+            (
+                "three nodes",
+                vec![entity("a", "b"), entity("b", "c"), entity("c", "a")],
+            ),
+        ] {
+            let scene = Scene {
+                entities,
+                ..Scene::default()
+            };
+            let error = scene.validate_hierarchy().expect_err(label);
+            assert!(
+                error.to_string().contains("parent cycle"),
+                "{label}: {error}"
+            );
+        }
     }
 
     #[test]

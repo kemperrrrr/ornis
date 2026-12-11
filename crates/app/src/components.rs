@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{BodyDesc, CameraDesc, LightDesc, MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
@@ -108,31 +109,85 @@ pub(crate) fn build_scene_body(store: &mut SmartStore, entity: Entity) {
     }
 }
 
-/// Hydrates one scene entity's component map through the registry.
+/// One entity's parsed component payloads: registry name plus the
+/// type-erased value `ComponentMeta::parse_json` produced.
+pub(crate) type ParsedComponents = Vec<(String, Box<dyn std::any::Any>)>;
+
+/// Resolved ids of a scene after validating its hierarchy (dangling parents,
+/// self-parents, cycles, duplicate ids). Shared by every load path.
+pub(crate) fn validated_scene_ids(
+    scene: &ornis_assets::Scene,
+) -> Result<Vec<String>, SceneLoadError> {
+    scene
+        .validate_hierarchy()
+        .map_err(|error| SceneLoadError::new(error.to_string()))?;
+    scene
+        .resolved_ids()
+        .map_err(|error| SceneLoadError::new(error.to_string()))
+}
+
+/// Validates `scene` and parses every entity's component map: resolved ids
+/// in file order plus one payload list per entity. The single preparation
+/// shared by the editor session and `GameWorld`.
+pub(crate) fn prepare_scene_components(
+    scene: &ornis_assets::Scene,
+) -> Result<(Vec<String>, Vec<ParsedComponents>), SceneLoadError> {
+    let ids = validated_scene_ids(scene)?;
+    let mut prepared = Vec::with_capacity(scene.entities.len());
+    for (desc, id) in scene.entities.iter().zip(&ids) {
+        prepared.push(parse_scene_components(id, &desc.components)?);
+    }
+    Ok((ids, prepared))
+}
+
+/// Validates and parses one entity's component map without touching a world.
 ///
-/// Returns the names that could not be applied (unknown to the registry or
-/// malformed): the caller decides whether that rejects the scene or is
-/// logged. Render components are inserted by the caller beforehand; this
-/// overwrites them with the canonical payload when present.
-pub(crate) fn insert_scene_components(
-    store: &mut SmartStore,
-    entity: Entity,
+/// Shared by the editor session and `GameWorld`, so a file means the same
+/// thing on every load path: an unknown name, a runtime-only (transient)
+/// component or a payload that does not match the registered schema is an
+/// error, never a skipped entry.
+pub(crate) fn parse_scene_components(
+    entity: &str,
     components: &BTreeMap<String, Value>,
-) -> Vec<String> {
-    let mut rejected = Vec::new();
+) -> Result<ParsedComponents, SceneLoadError> {
+    let mut parsed = Vec::with_capacity(components.len());
     for (name, value) in components {
         let Some(meta) = REGISTRY.by_name(name) else {
-            rejected.push(name.clone());
-            continue;
+            return Err(SceneLoadError::new(format!(
+                "entity '{entity}': unknown component '{name}'"
+            )));
         };
-        match meta.parse_json(value) {
-            Ok(boxed) => {
-                if !meta.insert_any(store, entity, boxed) {
-                    rejected.push(name.clone());
-                }
-            }
-            Err(_) => rejected.push(name.clone()),
+        if !REGISTRY.persists(name) {
+            return Err(SceneLoadError::new(format!(
+                "entity '{entity}': component '{name}' is runtime-only and cannot be loaded from a scene"
+            )));
+        }
+        let boxed = meta.parse_json(value).map_err(|error| {
+            SceneLoadError::new(format!("entity '{entity}' component '{name}': {error}"))
+        })?;
+        parsed.push((name.clone(), boxed));
+    }
+    Ok(parsed)
+}
+
+/// Applies parsed components through the registry (the same seam as the
+/// editor's `set_component`).
+pub(crate) fn insert_parsed_components(
+    store: &mut SmartStore,
+    entity: Entity,
+    parsed: ParsedComponents,
+) -> Result<(), SceneLoadError> {
+    for (name, boxed) in parsed {
+        let Some(meta) = REGISTRY.by_name(&name) else {
+            return Err(SceneLoadError::new(format!(
+                "component '{name}' vanished from the registry"
+            )));
+        };
+        if !meta.insert_any(store, entity, boxed) {
+            return Err(SceneLoadError::new(format!(
+                "component '{name}' has an unexpected payload type"
+            )));
         }
     }
-    rejected
+    Ok(())
 }
