@@ -7,7 +7,6 @@ use std::mem::{offset_of, size_of};
 
 use glam::{Mat4, Vec3};
 use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, Meshlet, MeshletSet};
-use ornis_gpu_gbuffer::meshlet as vertex_stage;
 use ornis_gpu_meshlet_cull as kernel;
 
 use super::gpu::{DRAW_WORDS, INDEX_COUNT_WORD, SLOT_COUNTER_WORD, WORKGROUP};
@@ -72,23 +71,31 @@ const _: () = {
     assert!(reference::SPHERE_SLACK.to_bits() == kernel::SPHERE_SLACK.to_bits());
     assert!(reference::ROUNDING.to_bits() == kernel::ROUNDING.to_bits());
     assert!(reference::CONE_SLACK.to_bits() == kernel::CONE_SLACK.to_bits());
-    // The g-buffer's meshlet vertex entry (stage 2b) reads the slot records
-    // and the meshlet words the kernel writes, and pulls `Vertex`es.
-    assert!(vertex_stage::SLOT_VERTICES == kernel::MAX_VERTICES);
-    assert!(vertex_stage::SLOT_WORDS == kernel::SLOT_WORDS);
-    assert!(vertex_stage::META_WORDS == kernel::META_WORDS);
-    assert!(vertex_stage::VERTEX_WORD == kernel::VERTEX_WORD);
-    assert!(size_of::<Vertex>() == float(vertex_stage::VERTEX_FLOATS));
+    // The g-buffer's meshlet vertex entry (stage 2b) pulls `Vertex`es as
+    // floats at the offsets of `ornis_gpu_gbuffer::meshlet` (a separate
+    // shader crate, not linkable next to `ornis-gpu-pbr`: mirrored here).
+    assert!(size_of::<Vertex>() == float(VERTEX_FLOATS));
     assert!(offset_of!(Vertex, position) == 0);
-    assert!(offset_of!(Vertex, normal) == float(vertex_stage::NORMAL_FLOAT));
-    assert!(offset_of!(Vertex, uv) == float(vertex_stage::UV_FLOAT));
-    assert!(offset_of!(Vertex, tangent) == float(vertex_stage::TANGENT_FLOAT));
-    assert!(offset_of!(Vertex, handedness) == float(vertex_stage::HANDEDNESS_FLOAT));
+    assert!(offset_of!(Vertex, normal) == float(NORMAL_FLOAT));
+    assert!(offset_of!(Vertex, uv) == float(UV_FLOAT));
+    assert!(offset_of!(Vertex, tangent) == float(TANGENT_FLOAT));
+    assert!(offset_of!(Vertex, handedness) == float(HANDEDNESS_FLOAT));
 };
 
+/// `ornis_gpu_gbuffer::meshlet::VERTEX_FLOATS`.
+const VERTEX_FLOATS: usize = 13;
+/// `ornis_gpu_gbuffer::meshlet::NORMAL_FLOAT`.
+const NORMAL_FLOAT: usize = 3;
+/// `ornis_gpu_gbuffer::meshlet::UV_FLOAT`.
+const UV_FLOAT: usize = 6;
+/// `ornis_gpu_gbuffer::meshlet::TANGENT_FLOAT`.
+const TANGENT_FLOAT: usize = 8;
+/// `ornis_gpu_gbuffer::meshlet::HANDEDNESS_FLOAT`.
+const HANDEDNESS_FLOAT: usize = 11;
+
 /// Bytes of `count` `f32`s.
-const fn float(count: u32) -> usize {
-    count as usize * size_of::<f32>()
+const fn float(count: usize) -> usize {
+    count * size_of::<f32>()
 }
 
 /// Byte offset of `u32` field `index` (after the seven `vec4`s).

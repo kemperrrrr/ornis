@@ -72,7 +72,7 @@ jobs:
             "cargo test --locked -p ornis-render --lib shaders" \
             "cargo test --locked -p ornis-render --lib renderer" \
             "cargo test --locked -p ornis-render --features test-util --test meshlet_cull_parity -- --test-threads=1" \
-            "cargo test --locked -p ornis-render --features test-util --test meshlet_draw_parity -- --test-threads=1" \
+            "cargo test --locked -p ornis-render --lib meshlet_draw_gpu -- --test-threads=1" \
             "cargo test --locked -p ornis-render --features test-util --test detail_cull_parity -- --test-threads=1" \
             "cargo test --locked -p ornis-render --features test-util --test frame_cull_ab -- --test-threads=1"; do
             echo "=== $cmd" >> "$RUNNER_TEMP/check.txt"

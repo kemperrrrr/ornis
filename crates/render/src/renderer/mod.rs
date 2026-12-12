@@ -1230,5 +1230,9 @@ mod indirect_draw_gpu;
 mod indirect_lod_gpu;
 
 #[cfg(test)]
+#[path = "../meshlet_draw_gpu.rs"]
+mod meshlet_draw_gpu;
+
+#[cfg(test)]
 #[path = "../motion_history_gpu.rs"]
 mod motion_history_gpu;

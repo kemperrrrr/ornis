@@ -106,3 +106,17 @@ pub fn vs_main_meshlet(
     let at = pulled_attributes(&vertices, vertex);
     shade_vertex(object, &camera, &objects, &at);
 }
+
+#[cfg(test)]
+mod tests {
+    use ornis_gpu_meshlet_cull as kernel;
+
+    // The entry reads the slot records and the meshlet words the culling
+    // kernel writes.
+    const _: () = {
+        assert!(super::SLOT_VERTICES == kernel::MAX_VERTICES);
+        assert!(super::SLOT_WORDS == kernel::SLOT_WORDS);
+        assert!(super::META_WORDS == kernel::META_WORDS);
+        assert!(super::VERTEX_WORD == kernel::VERTEX_WORD);
+    };
+}

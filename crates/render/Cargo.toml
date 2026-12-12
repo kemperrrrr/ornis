@@ -54,7 +54,6 @@ proptest = "1"
 wgpu = "31"
 glam = "0.34"
 ornis-gpu-cluster = { path = "../gpu-cluster", version = "0.1.0" }
-ornis-gpu-gbuffer = { path = "../gpu-gbuffer", version = "0.1.0" }
 ornis-gpu-openpbr = { path = "../gpu-openpbr", version = "0.1.0" }
 ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }

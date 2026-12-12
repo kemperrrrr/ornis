@@ -4154,6 +4154,7 @@ dependencies = [
 name = "ornis-gpu-gbuffer"
 version = "0.1.0"
 dependencies = [
+ "ornis-gpu-meshlet-cull",
  "ornis-gpu-shader",
 ]
 
@@ -4399,7 +4400,6 @@ dependencies = [
  "ornis-assets",
  "ornis-core",
  "ornis-gpu-cluster",
- "ornis-gpu-gbuffer",
  "ornis-gpu-meshlet-cull",
  "ornis-gpu-openpbr",
  "ornis-gpu-pbr",

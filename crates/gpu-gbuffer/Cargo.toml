@@ -10,6 +10,11 @@ description = "G-buffer pass on the llvm2gpu SDK"
 [dependencies]
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 
+[dev-dependencies]
+# The meshlet vertex entry reads what the culling kernel writes: its tests
+# pin the two layouts against each other.
+ornis-gpu-meshlet-cull = { path = "../gpu-meshlet-cull", version = "0.1.0" }
+
 [lib]
 crate-type = ["rlib"]
 
