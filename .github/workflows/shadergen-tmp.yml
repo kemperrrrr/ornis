@@ -9,6 +9,7 @@ on:
     paths:
       - ".github/workflows/shadergen-tmp.yml"
       - "crates/gpu-gbuffer/**"
+      - "crates/gpu-meshlet-cull/**"
       - "crates/render/**"
 permissions:
   contents: write
@@ -36,6 +37,8 @@ jobs:
             --artifact crates/render/src/shaders/gbuffer_generated.wgsl 2>&1 | tee "$RUNNER_TEMP/gen.txt"
           cargo xtask build-shaders --package ornis-gpu-gbuffer --entry vs_main \
             --artifact crates/render/src/shaders/gbuffer_vertex_generated.wgsl 2>&1 | tee -a "$RUNNER_TEMP/gen.txt"
+          cargo xtask build-shaders --package ornis-gpu-meshlet-cull --entry all \
+            --artifact crates/render/src/meshlet_cull/cull_generated.wgsl 2>&1 | tee -a "$RUNNER_TEMP/gen.txt"
       - name: Report a generation failure
         if: failure()
         shell: bash
@@ -49,9 +52,10 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add crates/render/src/shaders/gbuffer_generated.wgsl crates/render/src/shaders/gbuffer_vertex_generated.wgsl
+          git add crates/render/src/shaders/gbuffer_generated.wgsl crates/render/src/shaders/gbuffer_vertex_generated.wgsl \
+            crates/render/src/meshlet_cull/cull_generated.wgsl
           git diff --cached --stat
-          git commit -m "chore(shaders): generate the g-buffer WGSL with the meshlet entry (#235)" || exit 0
+          git commit -m "chore(shaders): generate the g-buffer and meshlet cull WGSL (#235)" || exit 0
           git push
       - name: Clippy and tests
         shell: bash
@@ -68,6 +72,7 @@ jobs:
             "cargo clippy --locked -p ornis-render --all-targets -- -D warnings" \
             "cargo clippy --locked -p ornis-render --all-targets --features test-util -- -D warnings" \
             "cargo test --locked -p ornis-gpu-gbuffer" \
+            "cargo test --locked -p ornis-gpu-meshlet-cull" \
             "cargo test --locked -p ornis-render --lib meshlet_cull" \
             "cargo test --locked -p ornis-render --lib shaders" \
             "cargo test --locked -p ornis-render --lib renderer" \

@@ -6,9 +6,9 @@
 //! regions and then through the meshlet kernel. The kept pairs must be the
 //! CPU reference's ([`meshlet_cull_reference`]) over the same listed
 //! instances — but for pairs within a rounding band of a test's threshold
-//! ([`meshlet_cull_ties`]), the only ones they may differ on — and
-//! every written index block must be the reference block of its slot's
-//! meshlet ([`meshlet_block`]).
+//! ([`meshlet_cull_ties`]), the only ones they may differ on — and the
+//! index blocks, back to back in no fixed order, must be exactly one
+//! reference block ([`meshlet_block`]) per written slot.
 //!
 //! The field holds instances off-screen to every side, a mirrored one
 //! (the cone test must leave it alone), a non-uniformly scaled and rotated
@@ -29,8 +29,8 @@ use ornis_render::gpu_culling::{Culler, LevelRanges};
 use ornis_render::lod::LodSelection;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    MESHLET_BLOCK_INDICES, MeshletCull, MeshletGeometry, MeshletPair, MeshletSnapshot, MeshletView,
-    meshlet_block, meshlet_cull_reference, meshlet_cull_ties,
+    MESHLET_BLOCK_INDICES, MESHLET_SLOT_VERTICES, MeshletCull, MeshletGeometry, MeshletPair,
+    MeshletSnapshot, MeshletView, meshlet_block, meshlet_cull_reference, meshlet_cull_ties,
 };
 use ornis_render::{InstanceData, LodLevel, MaterialIdx, read_bytes_back, try_headless_device};
 
@@ -204,23 +204,32 @@ fn models(instances: &[InstanceData]) -> Vec<Mat4> {
         .collect()
 }
 
-/// Asserts every written block of `snapshot` is its slot's reference block.
+/// Asserts the index blocks of `snapshot` are, back to back, exactly one
+/// reference block per written slot: each block's first index names its
+/// slot (`slot · 64 + local`), whose meshlet gives the block's length.
 fn assert_blocks(snapshot: &MeshletSnapshot, set: &MeshletSet) {
-    let block = MESHLET_BLOCK_INDICES as usize;
-    assert_eq!(snapshot.indices.len(), snapshot.pairs.len() * block);
+    let expected: usize = snapshot
+        .pairs
+        .iter()
+        .map(|pair| meshlet_block(set, pair.meshlet, 0).len())
+        .sum();
     assert_eq!(
-        snapshot.index_count as usize,
-        snapshot.indices.len(),
-        "the draw covers the written blocks"
+        snapshot.index_count as usize, expected,
+        "the draw covers exactly the written meshlets' triangles"
     );
-    for (slot, pair) in snapshot.pairs.iter().enumerate() {
-        let written = &snapshot.indices[slot * block..][..block];
-        assert_eq!(
-            written,
-            meshlet_block(set, pair.meshlet, slot as u32),
-            "slot {slot}: {pair:?}"
-        );
+    assert_eq!(snapshot.indices.len(), expected);
+    let mut seen = BTreeSet::new();
+    let mut rest = snapshot.indices.as_slice();
+    while let Some(&first) = rest.first() {
+        let slot = first / MESHLET_SLOT_VERTICES;
+        let pair = snapshot.pairs[slot as usize];
+        let block = meshlet_block(set, pair.meshlet, slot);
+        assert!((1..=MESHLET_BLOCK_INDICES as usize).contains(&block.len()));
+        assert_eq!(&rest[..block.len()], block, "slot {slot}: {pair:?}");
+        assert!(seen.insert(slot), "slot {slot} written once");
+        rest = &rest[block.len()..];
     }
+    assert_eq!(seen.len(), snapshot.pairs.len(), "every slot has its block");
 }
 
 /// The pairs of `run` within a rounding band of a threshold.

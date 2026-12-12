@@ -53,6 +53,8 @@ const _: () = {
     assert!(offset_of!(MeshletParams, capacity) == field(kernel::CAPACITY_FIELD));
     assert!(offset_of!(MeshletParams, backface) == field(kernel::BACKFACE_FIELD));
     assert!(offset_of!(MeshletParams, indices) == field(kernel::INDICES_FIELD));
+    assert!(offset_of!(MeshletParams, record) == field(kernel::RECORD_FIELD));
+    assert!(offset_of!(MeshletParams, group_limit) == field(kernel::GROUP_LIMIT_FIELD));
     assert!(MESHLET_SLOT_VERTICES == kernel::MAX_VERTICES);
     assert!(MAX_MESHLET_VERTICES == kernel::MAX_VERTICES as usize);
     assert!(MAX_MESHLET_TRIANGLES == kernel::MAX_TRIANGLES as usize);
@@ -67,7 +69,7 @@ const _: () = {
     assert!(INDEX_COUNT_WORD == kernel::INDEX_COUNT_WORD as usize);
     assert!(SLOT_COUNTER_WORD == kernel::SLOT_COUNTER_WORD as usize);
     assert!(SLOT_COUNTER_WORD < DRAW_WORDS);
-    assert!(WORKGROUP == 64, "`cs_main` runs 64 threads");
+    assert!(WORKGROUP == kernel::WORKGROUP, "`cs_main` runs 64 threads");
     assert!(reference::SPHERE_SLACK.to_bits() == kernel::SPHERE_SLACK.to_bits());
     assert!(reference::ROUNDING.to_bits() == kernel::ROUNDING.to_bits());
     assert!(reference::CONE_SLACK.to_bits() == kernel::CONE_SLACK.to_bits());
@@ -176,6 +178,12 @@ fn the_level_record_matches_the_kernel_layout() {
     );
     let eye = &words[kernel::EYE_FIELD * VEC4 / WORD..][..4];
     assert_eq!(eye, [1.0_f32, 2.0, 3.0, 0.0].map(f32::to_bits));
+    assert_eq!(at(kernel::RECORD_FIELD), 0, "the first record");
+    assert_eq!(
+        at(kernel::GROUP_LIMIT_FIELD),
+        65_535,
+        "the limit every device supports"
+    );
     assert_eq!(
         LEVEL_ARGS_WORDS as u64 * INDIRECT_ARGS_WORD_BYTES,
         level_args_offset(1)
@@ -221,21 +229,21 @@ fn the_meshlet_words_follow_the_kernel_layout() {
 }
 
 #[test]
-fn the_block_pads_with_triangles_on_the_first_vertex() {
+fn the_block_holds_only_the_meshlets_triangles() {
     let (positions, indices) = crate::mesh::sphere_soup(1.0, 4, 3);
     let mut set = MeshletSet::default();
     set.push_level(&positions, &indices, 0);
     let block = meshlet_block(&set, 0, 3);
     let triangles = set.meshlets[0].triangle_count as usize;
     assert!(triangles < MAX_MESHLET_TRIANGLES, "a short meshlet");
-    assert_eq!(block.len(), MESHLET_BLOCK_INDICES as usize);
+    assert_eq!(block.len(), triangles * 3, "no padding");
+    assert!(block.len() <= MESHLET_BLOCK_INDICES as usize);
     let first = 3 * MESHLET_SLOT_VERTICES;
     assert!(
         block
             .iter()
             .all(|&index| (first..first + MESHLET_SLOT_VERTICES).contains(&index))
     );
-    assert!(block[triangles * 3..].iter().all(|&index| index == first));
     assert_eq!(block[0], first + u32::from(set.triangles[0][0]));
 }
 

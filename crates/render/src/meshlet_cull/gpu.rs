@@ -7,9 +7,11 @@
 //! draw record's reset go out as queue writes, which land before every
 //! command of the next submit — so one view is culled per submit. The
 //! dispatches are then recorded into the frame's encoder
-//! ([`MeshletCull::record`]) after the instance culler's compaction, with a
-//! copy of the slot counter for the readback (`readback`) that grows the
-//! output when a frame kept more pairs than it holds.
+//! ([`MeshletCull::record`]) after the instance culler's compaction — the
+//! args pass (`args`) sizing each dispatch from the listed counts, then the
+//! culling dispatched indirectly — with a copy of the slot counter for the
+//! readback (`readback`) that grows the output when a frame kept more pairs
+//! than it holds.
 
 use std::num::NonZeroU64;
 
@@ -19,12 +21,13 @@ use super::{
 };
 use crate::gpu_culling::Culler;
 use crate::lod::MAX_LOD_LEVELS;
+use args::{DISPATCH_BYTES, DispatchArgs};
 use readback::{KeptReadback, grown_capacity};
 use records::{level_records, record_bytes, record_stride, records_bytes};
 
 pub use readback::MeshletStats;
 
-/// Generated from `crates/gpu-meshlet-cull` (`cs_main`) by
+/// Generated from `crates/gpu-meshlet-cull` (`cs_main` and `cs_args`) by
 /// `cargo xtask build-shaders`; CI checks it for drift.
 const CULL_WGSL: &str = include_str!("cull_generated.wgsl");
 /// Entry point of the kernel.
@@ -85,6 +88,8 @@ const OUTPUT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
 pub struct MeshletCull {
     /// The kernel's pipeline.
     pipeline: wgpu::ComputePipeline,
+    /// The args pass sizing each dispatch.
+    args: DispatchArgs,
     /// Layout of its one group.
     layout: wgpu::BindGroupLayout,
     /// Bytes between two level records: [`PARAMS_BYTES`] rounded up to the
@@ -171,12 +176,12 @@ fn buffer(
     })
 }
 
-/// Records one dispatch per record of `records` with meshlets into
-/// `encoder`: `x` over the `region` slots a level lists, `y` over the
-/// record's meshlets (at most `max`: [`level_records`] chunks them). The
-/// `x` cap is the instance culler's own: its dispatch covers a region's
-/// instances in one dimension at the same 64 per workgroup, so a region
-/// never lists more than `max` workgroups of them.
+/// Records one indirect dispatch per record of `records` with meshlets
+/// into `encoder`, from record `r`'s args in `dispatches` (`cs_args` wrote
+/// them: `x` over the instances the level lists, `y` over the record's
+/// meshlets, which [`level_records`] chunks to the device's rows). The `x`
+/// cap is the instance culler's own: its dispatch covers a region's
+/// instances in one dimension at the same 64 per workgroup.
 fn dispatch(
     (encoder, pipeline, group): (
         &mut wgpu::CommandEncoder,
@@ -185,7 +190,7 @@ fn dispatch(
     ),
     records: &[MeshletParams],
     stride: u64,
-    max: u32,
+    dispatches: &wgpu::Buffer,
 ) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("meshlet cull"),
@@ -201,11 +206,7 @@ fn dispatch(
         // 65 535 meshlets of a level.
         let offset = u32::try_from(level as u64 * stride).unwrap_or(u32::MAX);
         pass.set_bind_group(0, group, &[offset]);
-        pass.dispatch_workgroups(
-            record.region.div_ceil(WORKGROUP).min(max),
-            record.meshlets.min(max),
-            1,
-        );
+        pass.dispatch_workgroups_indirect(dispatches, level as u64 * DISPATCH_BYTES);
     }
 }
 
@@ -222,7 +223,8 @@ impl MeshletCull {
         let params_bytes = records_bytes(stride, MAX_LOD_LEVELS);
         let output_bytes = output_bytes(capacity);
         Self {
-            pipeline: Self::pipeline(device, &layout),
+            pipeline: pipeline(device, &layout, ENTRY),
+            args: DispatchArgs::new(device),
             layout,
             stride,
             capacity,
@@ -257,9 +259,13 @@ impl MeshletCull {
         view: &MeshletView,
     ) {
         self.advance_readback(device);
-        let frame = MeshletFrame::new(view, culler.region(), self.capacity);
+        let frame = MeshletFrame {
+            group_limit: device.limits().max_compute_workgroups_per_dimension,
+            ..MeshletFrame::new(view, culler.region(), self.capacity)
+        };
         let records = level_records(&frame, &geometry.levels, culler.drawn_levels(), self.rows);
         self.fit_records(device, records.len());
+        self.args.fit(device, records.len());
         queue.write_buffer(&self.draw, 0, bytemuck::bytes_of(&DRAW_RESET));
         queue.write_buffer(&self.params, 0, &record_bytes(&records, self.stride));
         self.records = records;
@@ -268,8 +274,9 @@ impl MeshletCull {
     /// Records the dispatches of the last [`stage`](Self::stage) into
     /// `encoder`, after the instance culler's compaction (already recorded
     /// there): one per level with meshlets, several for a level of more
-    /// meshlets than a dispatch has rows. Then the copy of the slot counter
-    /// for the readback, unless one is in flight.
+    /// meshlets than a dispatch has rows, each sized by the args pass
+    /// before them. Then the copy of the slot counter for the readback,
+    /// unless one is in flight.
     pub fn record(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
@@ -284,11 +291,17 @@ impl MeshletCull {
             &geometry.bounds,
         ];
         let group = self.group(device, borrowed);
+        self.args.record(
+            (device, encoder),
+            (&culler.args_buffer, &self.params),
+            &self.records,
+            self.stride,
+        );
         dispatch(
             (encoder, &self.pipeline, &group),
             &self.records,
             self.stride,
-            self.rows,
+            self.args.dispatches(),
         );
         self.readback
             .copy(encoder, (&self.draw, SLOT_COUNTER_BYTES));
@@ -398,29 +411,34 @@ impl MeshletCull {
             entries: &entries,
         })
     }
-
-    /// The kernel's pipeline over `layout`.
-    fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::ComputePipeline {
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("meshlet cull pipeline layout"),
-            bind_group_layouts: &[Some(layout)],
-            immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("meshlet cull"),
-            source: wgpu::ShaderSource::Wgsl(CULL_WGSL.into()),
-        });
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("meshlet cull"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(ENTRY),
-            compilation_options: Default::default(),
-            cache: None,
-        })
-    }
 }
 
+/// The kernel module's `entry` pipeline over `layout`.
+fn pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    entry: &str,
+) -> wgpu::ComputePipeline {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("meshlet cull pipeline layout"),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("meshlet cull"),
+        source: wgpu::ShaderSource::Wgsl(CULL_WGSL.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&pipeline_layout),
+        module: &module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+mod args;
 mod draw;
 mod readback;
 mod records;

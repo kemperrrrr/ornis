@@ -1,7 +1,7 @@
 use ornis_gpu_shader::abs;
 
 use crate::geometry::{Bounds, Model, cone_margin, world_sphere};
-use crate::{CONE_SLACK, ROUNDING, SPHERE_SLACK};
+use crate::{CONE_SLACK, ROUNDING, SPHERE_SLACK, WORKGROUP, listed_groups};
 
 /// A model scaling by `scale` per axis, then moving by `w`.
 fn scaled(scale: (f32, f32, f32), w: (f32, f32, f32)) -> Model {
@@ -83,4 +83,20 @@ fn mirrored_and_broken_models_keep_every_meshlet() {
     assert!(flat <= 0.0 || flat.is_nan(), "{flat}");
     let broken = cone_margin(scaled((f32::NAN, 1.0, 1.0), (0.0, 0.0, 0.0)), cap(), eye);
     assert!(broken <= 0.0 || broken.is_nan(), "{broken}");
+}
+
+/// The dispatch covers the listed instances, never more than the region
+/// holds, and stays within the device's workgroup limit.
+#[test]
+fn the_dispatch_covers_the_listed_instances() {
+    assert_eq!(listed_groups(0, 4096, 65_535), 0, "nothing listed");
+    assert_eq!(listed_groups(1, 4096, 65_535), 1);
+    assert_eq!(listed_groups(WORKGROUP, 4096, 65_535), 1);
+    assert_eq!(listed_groups(WORKGROUP + 1, 4096, 65_535), 2);
+    assert_eq!(
+        listed_groups(10_000, 4096, 65_535),
+        4096 / WORKGROUP,
+        "the culler counts the instances it could not store too"
+    );
+    assert_eq!(listed_groups(u32::MAX, u32::MAX, 7), 7, "the device limit");
 }

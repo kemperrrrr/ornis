@@ -15,7 +15,8 @@ pub struct MeshletSnapshot {
     pub kept: u32,
     /// The written slot records, in slot order.
     pub pairs: Vec<MeshletPair>,
-    /// The written index blocks, in slot order.
+    /// The written index blocks, as the draw reads them (back to back, in
+    /// no fixed order).
     pub indices: Vec<u32>,
 }
 
@@ -27,6 +28,8 @@ fn decode(draw: &[u32], output: &[u32], capacity: u32) -> MeshletSnapshot {
     let record = MESHLET_SLOT_WORDS as usize;
     let block = MESHLET_BLOCK_INDICES as usize;
     let first_index = capacity as usize * record;
+    // A broken kernel could count past the room; read no further.
+    let index_count = (draw[INDEX_COUNT_WORD] as usize).min(written * block);
     MeshletSnapshot {
         index_count: draw[INDEX_COUNT_WORD],
         kept,
@@ -37,7 +40,7 @@ fn decode(draw: &[u32], output: &[u32], capacity: u32) -> MeshletSnapshot {
                 meshlet: words[1],
             })
             .collect(),
-        indices: output[first_index..first_index + written * block].to_vec(),
+        indices: output[first_index..first_index + index_count].to_vec(),
     }
 }
 

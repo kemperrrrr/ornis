@@ -10,10 +10,14 @@
 //!
 //! * a slot record per kept pair — the instance's `PerObject` index and
 //!   the meshlet's index — which the g-buffer's meshlet vertex entry reads;
-//! * an index block per kept pair, [`MESHLET_BLOCK_INDICES`](crate::meshlet_cull::MESHLET_BLOCK_INDICES) indices
-//!   `slot · 64 + local` (short meshlets padded with degenerate triangles);
+//! * an index block per kept pair, three indices `slot · 64 + local` per
+//!   triangle of the meshlet (at most [`MESHLET_BLOCK_INDICES`](crate::meshlet_cull::MESHLET_BLOCK_INDICES)), the
+//!   blocks back to back in no fixed order;
 //! * a `DrawIndexedIndirectArgs` whose index count covers the written
 //!   blocks.
+//!
+//! Each dispatch is sized on the GPU from its level's listed instance
+//! count (the kernel's `cs_args`), not from the region's capacity.
 //!
 //! The meshlets come from [`MeshletSet`](ornis_assets::meshlets::MeshletSet) (`ornis-assets`), uploaded once
 //! per mesh as a [`MeshletGeometry`](crate::meshlet_cull::MeshletGeometry). `meshlet_cull_reference` is the CPU
@@ -54,7 +58,8 @@ const TRIANGLE_CORNERS: u32 = 3;
 /// slot `i / MESHLET_SLOT_VERTICES`.
 pub const MESHLET_SLOT_VERTICES: u32 = MAX_MESHLET_VERTICES as u32;
 
-/// Indices of one kept meshlet's block.
+/// Indices of the longest block (a meshlet of the most triangles): the
+/// index room one output slot holds.
 pub const MESHLET_BLOCK_INDICES: u32 = MAX_MESHLET_TRIANGLES as u32 * TRIANGLE_CORNERS;
 
 /// Words of one slot record (`PerObject` index, meshlet index).
@@ -70,7 +75,11 @@ const LOCAL_BITS: u32 = 8;
 const PARAMS_WORDS: usize = 12;
 
 /// Pad words at the end of [`MeshletParams`].
-const PARAMS_PAD_WORDS: usize = 4;
+const PARAMS_PAD_WORDS: usize = 2;
+
+/// Workgroups per dispatch dimension every device supports (the WebGPU
+/// default of `max_compute_workgroups_per_dimension`).
+const DEFAULT_GROUP_LIMIT: u32 = 65_535;
 
 /// Words between two levels' records in the culler's args buffer.
 const LEVEL_ARGS_WORDS: u32 = (LEVEL_ARGS_BYTES / INDIRECT_ARGS_WORD_BYTES) as u32;
@@ -101,6 +110,11 @@ pub struct MeshletParams {
     pub backface: u32,
     /// Output word of the first index block.
     pub indices: u32,
+    /// The record's index in the record buffer (where `cs_args` writes
+    /// its dispatch).
+    pub record: u32,
+    /// The device's workgroup limit per dispatch dimension.
+    pub group_limit: u32,
     /// Padding to the 16-byte uniform stride (never read).
     _pad: [u32; PARAMS_PAD_WORDS],
 }
@@ -158,11 +172,15 @@ pub struct MeshletFrame {
     pub region: u32,
     /// Output slots.
     pub capacity: u32,
+    /// The device's workgroup limit per dispatch dimension.
+    pub group_limit: u32,
 }
 
 impl MeshletFrame {
     /// The frame of `view` over a culler with `region` slots per region,
-    /// into `capacity` output slots.
+    /// into `capacity` output slots, under the workgroup limit every
+    /// device supports (a device of a higher one raises
+    /// [`Self::group_limit`]).
     #[must_use]
     pub fn new(view: &MeshletView, region: u32, capacity: u32) -> Self {
         Self {
@@ -171,10 +189,12 @@ impl MeshletFrame {
             backface: u32::from(view.backface),
             region,
             capacity,
+            group_limit: DEFAULT_GROUP_LIMIT,
         }
     }
 
-    /// The record of level `level`, whose meshlets are `meshlets`.
+    /// The record of level `level`, whose meshlets are `meshlets`, as the
+    /// record buffer's first (see [`MeshletParams::record`]).
     #[must_use]
     pub fn level(&self, level: u32, meshlets: &Range<u32>) -> MeshletParams {
         MeshletParams {
@@ -188,6 +208,8 @@ impl MeshletFrame {
             capacity: self.capacity,
             backface: self.backface,
             indices: self.capacity * MESHLET_SLOT_WORDS,
+            record: 0,
+            group_limit: self.group_limit,
             _pad: [0; PARAMS_PAD_WORDS],
         }
     }

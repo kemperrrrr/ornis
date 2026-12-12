@@ -17,7 +17,8 @@ pub(super) fn records_bytes(stride: u64, count: usize) -> u64 {
 }
 
 /// The records of every drawn level of `levels` under `frame`: one per
-/// chunk of at most `rows` meshlets ([`meshlet_chunks`]).
+/// chunk of at most `rows` meshlets ([`meshlet_chunks`]), each numbered by
+/// its place.
 pub(super) fn level_records(
     frame: &MeshletFrame,
     levels: &[std::ops::Range<u32>],
@@ -31,6 +32,8 @@ pub(super) fn level_records(
         .flat_map(|(meshlets, level)| {
             meshlet_chunks(meshlets, rows).map(move |chunk| frame.level(level, &chunk))
         })
+        .zip(0..)
+        .map(|(params, record)| MeshletParams { record, ..params })
         .collect()
 }
 
@@ -43,4 +46,36 @@ pub(super) fn record_bytes(records: &[MeshletParams], stride: u64) -> Vec<u8> {
         chunk[..size_of::<MeshletParams>()].copy_from_slice(bytemuck::bytes_of(record));
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::{Mat4, Vec3};
+
+    use super::level_records;
+    use crate::meshlet_cull::{MeshletFrame, MeshletView};
+
+    #[test]
+    fn the_records_are_numbered_by_their_place() {
+        let view = MeshletView {
+            view_proj: Mat4::IDENTITY,
+            eye: Vec3::ZERO,
+            backface: false,
+        };
+        let frame = MeshletFrame {
+            group_limit: 9,
+            ..MeshletFrame::new(&view, 100, 50)
+        };
+        // Two levels of 5 and 2 meshlets in chunks of at most 2, the third
+        // level not drawn.
+        let records = level_records(&frame, &[0..5, 5..7, 7..9], 2, 2);
+        let numbers: Vec<u32> = records.iter().map(|record| record.record).collect();
+        assert_eq!(numbers, [0, 1, 2, 3]);
+        let chunks: Vec<(u32, u32)> = records
+            .iter()
+            .map(|record| (record.first_meshlet, record.meshlets))
+            .collect();
+        assert_eq!(chunks, [(0, 2), (2, 2), (4, 1), (5, 2)]);
+        assert!(records.iter().all(|record| record.group_limit == 9));
+    }
 }

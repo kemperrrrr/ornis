@@ -2504,7 +2504,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
     check_shader_artifact(
         stages,
         Some("ornis-gpu-meshlet-cull"),
-        Some("cs_main"),
+        Some("all"),
         "crates/render/src/meshlet_cull/cull_generated.wgsl",
         "cargo xtask build-shaders --check (meshlet cull WGSL drift)",
     );
