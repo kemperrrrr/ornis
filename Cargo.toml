@@ -35,6 +35,7 @@ members = [
     "crates/gpu-histogram",
     "crates/gpu-hiz",
     "crates/gpu-triangle-cull",
+    "crates/gpu-meshlet-cull",
     "crates/gpu-cull-debug",
     "crates/gpu-adapt",
     "crates/gpu-avbd",

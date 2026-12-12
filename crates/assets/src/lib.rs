@@ -30,6 +30,9 @@ pub mod material_images;
 pub mod mesh_lod;
 /// Serializable original and textured imported mesh views.
 pub mod mesh_views;
+/// Meshlets of a mesh's detail levels: the clusters of the shared batch's
+/// culling (#235).
+pub mod meshlets;
 /// RON-serializable scene description types (moved from `ornis-render`).
 pub mod scene;
 /// Typed asset registry: ids, events and the reload dirty-set.

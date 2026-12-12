@@ -59,6 +59,10 @@ pub mod material_images;
 pub mod mesh;
 /// Upload of `ornis-mesh-editor` mesh data to the GPU.
 pub mod mesh_upload;
+/// Meshlet culling of the shared mesh batch (#235): per (instance,
+/// meshlet) frustum and cone tests on the GPU, compacted into one indexed
+/// draw.
+pub mod meshlet_cull;
 /// Morph targets ("blend shapes"): staging + GPU layout (morphs before skinning).
 pub mod morph;
 /// Deferred MSAA edge mask (covered samples only; clear normal is not +Z-shaded).
