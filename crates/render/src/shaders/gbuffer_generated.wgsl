@@ -78,12 +78,12 @@ var<storage> storage_1_0_: array<u32>;
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>, @location(4) @interpolate(flat) in4_: u32, @location(5) in5_: vec4<f32>) -> FragmentOut {
-    var fragment_out: FragmentOut;
-    var encoded_y_u002e_sroa_u002e_0_u002e_0_: f32;
     var encoded_x_u002e_sroa_u002e_0_u002e_0_: f32;
-    var previous_depth_u002e_sroa_u002e_0_u002e_0_: u32;
-    var motion_y_u002e_sroa_u002e_0_u002e_0_: f32;
+    var encoded_y_u002e_sroa_u002e_0_u002e_0_: f32;
+    var fragment_out: FragmentOut;
     var motion_x_u002e_sroa_u002e_0_u002e_0_: f32;
+    var motion_y_u002e_sroa_u002e_0_u002e_0_: f32;
+    var previous_depth_u002e_sroa_u002e_0_u002e_0_: u32;
 
     let _e6 = (in4_ * 80u);
     let _e11 = storage_0_2_[(_e6 | 4u)];
@@ -203,10 +203,10 @@ fn fs_main_emissive_identity(@builtin(position) position_1: vec4<f32>) -> Fragme
 
 @fragment
 fn fs_main_textured(@builtin(position) position_2: vec4<f32>, @location(1) in1_1: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_1: u32, @location(6) in6_: vec2<f32>) -> FragmentOut_2 {
-    var fragment_out_2: FragmentOut_2;
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;
-    var encoded_y_u002e_sroa_u002e_0_u002e_0_1: f32;
     var encoded_x_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var encoded_y_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var fragment_out_2: FragmentOut_2;
 
     let _e8 = vec2<f32>(in2_.x, in2_.y);
     let _e11 = textureSample(tex_0_3_, sampler_0_8_, _e8);
@@ -283,8 +283,8 @@ fn fs_main_textured(@builtin(position) position_2: vec4<f32>, @location(1) in1_1
 
 @vertex
 fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_1: vec3<f32>, @location(1) in1_2: vec3<f32>, @location(2) in2_1: vec2<f32>, @location(3) in3_1: vec3<f32>, @location(6) in6_1: vec2<f32>) -> VertexOut {
-    var vertex_out: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_: f32;
+    var vertex_out: VertexOut;
 
     let _e7 = (instance_index * 52u);
     let _e13 = storage_0_1_[_e7];
@@ -456,8 +456,8 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_1: vec
 
 @vertex
 fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0) in0_2: vec3<f32>, @location(1) in1_3: vec3<f32>, @location(2) in2_2: vec2<f32>, @location(3) in3_2: vec3<f32>, @location(6) in6_2: vec2<f32>) -> VertexOut {
-    var vertex_out_1: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var vertex_out_1: VertexOut;
 
     let _e8 = storage_1_0_[instance_index_1];
     let _e10 = (_e8 * 52u);
