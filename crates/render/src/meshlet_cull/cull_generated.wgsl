@@ -155,20 +155,26 @@ fn cs_main_meshlet_args(@builtin(global_invocation_id) global_invocation_id_1: v
     let _e13 = uniform_struct_0_0_.f11_;
     let _e16 = uniform_struct_0_0_.f14_;
     let _e19 = uniform_struct_0_0_.f15_;
+    let _e22 = uniform_struct_0_0_.f16_;
     if (global_invocation_id_1.x < _e13) {
-        let _e25 = (((_e10 + global_invocation_id_1.x) * 5u) + 1u);
-        let _e29 = atomicAdd((&atomic_storage_0_6_[_e25]), 0u);
-        let _e34 = atomicAdd((&atomic_storage_0_6_[_e25]), (0u - _e29));
+        let _e24 = (_e10 + global_invocation_id_1.x);
+        let _e26 = (_e24 * 5u);
+        let _e28 = (_e26 + 1u);
+        let _e30 = (_e26 + 4u);
+        let _e34 = atomicAdd((&atomic_storage_0_6_[_e28]), 0u);
+        let _e39 = atomicAdd((&atomic_storage_0_6_[_e28]), (0u - _e34));
+        let _e43 = atomicAdd((&atomic_storage_0_6_[_e30]), 0u);
+        let _e48 = atomicAdd((&atomic_storage_0_6_[_e30]), ((_e22 * _e24) - _e43));
     }
     if (global_invocation_id_1.x == 0u) {
     } else {
         return;
     }
-    let _e39 = storage_0_3_[_e4];
-    let _e40 = min(_e39, _e7);
-    let _e53 = (_e16 * 3u);
-    storage_0_8_[_e53] = min(((_e40 >> 6u) + select(0u, 1u, ((_e40 & 63u) != 0u))), _e19);
-    storage_0_8_[(_e53 + 1u)] = _e13;
-    storage_0_8_[(_e53 + 2u)] = 1u;
+    let _e53 = storage_0_3_[_e4];
+    let _e54 = min(_e53, _e7);
+    let _e67 = (_e16 * 3u);
+    storage_0_8_[_e67] = min(((_e54 >> 6u) + select(0u, 1u, ((_e54 & 63u) != 0u))), _e19);
+    storage_0_8_[(_e67 + 1u)] = _e13;
+    storage_0_8_[(_e67 + 2u)] = 1u;
     return;
 }
