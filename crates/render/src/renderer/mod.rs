@@ -44,6 +44,7 @@ mod ibl_bind;
 mod lights;
 mod mesh_cache;
 mod meshes;
+mod meshlet_draw;
 #[cfg(test)]
 mod normal_map_gpu;
 mod occlusion;
@@ -517,6 +518,9 @@ pub struct Renderer3D {
     /// Per-triangle culling of custom meshes in the camera passes (#235;
     /// see [`set_triangle_culling`](Self::set_triangle_culling)).
     triangle_cull: std::sync::Mutex<triangle_cull::TriangleCull>,
+    /// Meshlet culling of the shared batch in the g-buffer pass (#235;
+    /// see [`set_meshlet_culling`](Self::set_meshlet_culling)).
+    meshlet_draw: std::sync::Mutex<meshlet_draw::MeshletDraw>,
     /// Culling debug overlay switch and pipelines (#241; see
     /// [`set_cull_debug`](Self::set_cull_debug)).
     cull_debug: std::sync::Mutex<cull_debug::CullDebug>,

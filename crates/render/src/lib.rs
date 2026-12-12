@@ -319,7 +319,7 @@ pub use lod::{
 };
 pub use mesh::{
     LodLevel, Mesh, SkinnedVertex, Vertex, create_box, create_sphere, create_sphere_lods,
-    sphere_lod_chain, sphere_soup,
+    sphere_lod_chain, sphere_lod_meshlets, sphere_soup,
 };
 pub use mesh_upload::{
     ConvertedSoup, SoupCache, SoupHash, UploadCache, UploadError, to_vertices, upload_mesh_data,

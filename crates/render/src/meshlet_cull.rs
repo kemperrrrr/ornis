@@ -1,4 +1,4 @@
-//! Meshlet culling of the shared mesh batch (#235, stage 2a).
+//! Meshlet culling of the shared mesh batch (#235, stage 2).
 //!
 //! The instance culler ([`Culler`](crate::gpu_culling::Culler)) leaves each
 //! detail level a region of visible instance slots. [`MeshletCull`](crate::meshlet_cull::MeshletCull) then
@@ -9,7 +9,7 @@
 //! every level:
 //!
 //! * a slot record per kept pair — the instance's `PerObject` index and
-//!   the meshlet's index — which the vertex stage of stage 2b reads;
+//!   the meshlet's index — which the g-buffer's meshlet vertex entry reads;
 //! * an index block per kept pair, [`MESHLET_BLOCK_INDICES`](crate::meshlet_cull::MESHLET_BLOCK_INDICES) indices
 //!   `slot · 64 + local` (short meshlets padded with degenerate triangles);
 //! * a `DrawIndexedIndirectArgs` whose index count covers the written
@@ -17,8 +17,10 @@
 //!
 //! The meshlets come from [`MeshletSet`](ornis_assets::meshlets::MeshletSet) (`ornis-assets`), uploaded once
 //! per mesh as a [`MeshletGeometry`](crate::meshlet_cull::MeshletGeometry). `meshlet_cull_reference` is the CPU
-//! mirror the parity gate holds the kernel to. Nothing draws the output
-//! yet: stage 2b adds the vertex stage and the frame wiring.
+//! mirror the parity gate holds the kernel to. The renderer draws the
+//! output in the g-buffer pass when meshlet culling is on (stage 2b, see
+//! [`Renderer3D::set_meshlet_culling`](crate::Renderer3D::set_meshlet_culling)):
+//! the vertex stage pulls each slot's vertices from storage.
 
 use std::ops::Range;
 
@@ -35,9 +37,9 @@ mod gpu;
 #[cfg(any(test, feature = "test-util"))]
 mod reference;
 
-pub use gpu::MeshletCull;
 #[cfg(feature = "test-util")]
 pub use gpu::MeshletSnapshot;
+pub use gpu::{MeshletCull, MeshletStats};
 #[cfg(feature = "test-util")]
 pub use reference::{MeshletPair, meshlet_block, meshlet_cull_reference, meshlet_cull_ties};
 
@@ -120,6 +122,27 @@ pub struct MeshletView {
     /// the meshlets culls back faces and the projection is a perspective
     /// one (the cone test assumes a finite eye).
     pub backface: bool,
+}
+
+impl MeshletView {
+    /// The view of a camera's `view_proj`, the eye recovered from it: the
+    /// point the projection sends to `w = 0` at the image centre. The cone
+    /// test runs when `backface` (every colour pipeline drawing the
+    /// meshlets culls back faces) and the projection is a perspective one
+    /// with a finite eye; an orthographic one keeps every face.
+    #[must_use]
+    pub fn of_camera(view_proj: Mat4, backface: bool) -> Self {
+        // An orthographic (or singular) matrix leaves `w = 0` (or NaN): no
+        // finite eye.
+        let centre = Mat4::inverse(&view_proj) * glam::Vec4::Z;
+        let eye = glam::Vec4::truncate(centre) / centre.w;
+        let finite = Vec3::is_finite(eye);
+        Self {
+            view_proj,
+            eye: if finite { eye } else { Vec3::ZERO },
+            backface: backface && finite,
+        }
+    }
 }
 
 /// The part of every level's [`MeshletParams`] one frame shares.
@@ -238,6 +261,9 @@ pub struct MeshletGeometry {
     pub(crate) bounds: wgpu::Buffer,
     /// Meshlet range of each level, finest first.
     pub(crate) levels: Vec<Range<u32>>,
+    /// One past the largest vertex index the meshlets reference: the
+    /// vertices a mesh must hold to be drawn through them.
+    pub(crate) vertex_span: u32,
 }
 
 impl MeshletGeometry {
@@ -247,8 +273,6 @@ impl MeshletGeometry {
     ///
     /// A level of more meshlets than the device's workgroup limit per
     /// dimension (65 535 by default) is culled in several dispatches.
-    // qual:api — the frame wiring of stage 2b calls it; until then the
-    // meshlet parity gate (separate crate root) does.
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
         Some(set)
@@ -265,8 +289,17 @@ impl MeshletGeometry {
                     bytemuck::cast_slice(&meshlet_bounds(set)),
                 ),
                 levels: set.levels.clone(),
+                vertex_span: vertex_span(set),
             })
     }
+}
+
+/// One past the largest vertex index of `set` (`0` without vertices).
+fn vertex_span(set: &MeshletSet) -> u32 {
+    set.vertices
+        .iter()
+        .max()
+        .map_or(0, |&last| last.saturating_add(1))
 }
 
 /// A read-only storage buffer holding `contents`.

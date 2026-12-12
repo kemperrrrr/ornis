@@ -142,10 +142,11 @@ const W_COLUMN: u32 = 3;
 /// Words of one meshlet's record at the front of the meshlet words.
 pub const META_WORDS: u32 = 4;
 /// Word of a meshlet record holding the first word of its vertex indices.
-// qual:api — layout the vertex stage of stage 2b reads; the host tests pin it.
+// qual:api — layout the g-buffer's meshlet vertex entry reads (a separate
+// shader crate); the renderer's host tests pin the two against each other.
 pub const VERTEX_WORD: u32 = 0;
 /// Word of a meshlet record holding its vertex count.
-// qual:api — layout the vertex stage of stage 2b reads; the host tests pin it.
+// qual:api — part of the record layout the renderer writes; no shader reads it.
 pub const VERTEX_COUNT_WORD: u32 = 1;
 /// Word of a meshlet record holding the first word of its triangles.
 pub const TRIANGLE_WORD: u32 = 2;

@@ -38,12 +38,14 @@ renderer (absolute times of a shared runner are reference only):
   frame must not lose what the upload column wins.
 
 `write cost` lines (`tests/write_buffer_cost.rs`), the `armed` lines of
-the `indirect` and `occlusion` arms (the latter with the Hi-Z
-early/deferred/late/culled counts, #233), and the `triangles` lines of
+the `indirect`, `meshlet`, and `occlusion` arms (the latter with the
+Hi-Z early/deferred/late/culled counts, #233), the `meshlets` lines of
+the `meshlet` arm (kept pairs and output slots, #235), and the
+`triangles` lines of
 `lod_full`, `lod`, and `linear` (camera and shadow triangles per mesh
 level, #126, #373) are copied into
-the summary as they are; `indirect`, `occlusion`, `lod_full`, and `lod`
-themselves are reported, not gated. So is the `custom` scene (REPORTED,
+the summary as they are; `indirect`, `meshlet`, `occlusion`, `lod_full`,
+and `lod` themselves are reported, not gated. So is the `custom` scene (REPORTED,
 #126 step 3): rigid custom meshes drawn at their source mesh (`off`) and
 at their per-entity LOD (`lod`, and `lod_full` with level 0 shadows,
 #373), both also with the per-triangle culling of #235 (`off_tri`,
@@ -77,7 +79,7 @@ LINE = re.compile(
     r"writes (\d+) (\d+) bytes (\d+) (\d+)"
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
-WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles): .*)")
+WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles|meshlets): .*)")
 
 # Timing columns of a parsed row (p50 at the index, p99 right after it).
 CPU, UPLOAD, GBUFFER, SHADOWS, GBUFFER_GPU, SHADOWS_GPU = 0, 2, 4, 6, 8, 10

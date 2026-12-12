@@ -6,9 +6,10 @@ use ornis_render::{FrameCulling, LodSelection, ShadowLod};
 /// upload writes the whole frame as before the dirty runs (`off_full`,
 /// the in-run reference of the upload), and whether the camera draw goes
 /// through the GPU compaction and `draw_indexed_indirect` (`indirect`),
-/// there split by the two-phase Hi-Z test (`occlusion`), and whether the
-/// camera list is split by mesh level (`lod`, [`BENCH_LOD`]) and which
-/// level the caster lists draw (`shadow_lod`, #373).
+/// there split by the two-phase Hi-Z test (`occlusion`) or cut into the
+/// meshlets inside the frustum and facing the eye (`meshlet`, #235), and
+/// whether the camera list is split by mesh level (`lod`, [`BENCH_LOD`])
+/// and which level the caster lists draw (`shadow_lod`, #373).
 #[derive(Clone, Copy)]
 pub(super) struct Arm {
     pub(super) name: &'static str,
@@ -16,6 +17,7 @@ pub(super) struct Arm {
     pub(super) full_upload: bool,
     pub(super) indirect: bool,
     pub(super) occlusion: bool,
+    pub(super) meshlet: bool,
     pub(super) lod: bool,
     pub(super) shadow_lod: ShadowLod,
 }
@@ -35,6 +37,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         full_upload,
         indirect: false,
         occlusion: false,
+        meshlet: false,
         lod: false,
         shadow_lod: ShadowLod::Camera,
     }
@@ -53,8 +56,20 @@ const INDIRECT: Arm = Arm {
     full_upload: false,
     indirect: true,
     occlusion: false,
+    meshlet: false,
     lod: false,
     shadow_lod: ShadowLod::Camera,
+};
+
+/// [`INDIRECT`] with the g-buffer drawing the meshlets of the compacted
+/// batch that pass the frustum and cone tests (#235, stage 2b): the
+/// compute cull over (instance, meshlet) pairs and one indexed draw
+/// through the meshlet vertex entry. Reported next to `indirect` with
+/// the kept pairs of its last readback, not gated.
+const MESHLET: Arm = Arm {
+    name: "meshlet",
+    meshlet: true,
+    ..INDIRECT
 };
 
 /// [`INDIRECT`] plus the two-phase Hi-Z occlusion test (#233 M1): the
@@ -87,9 +102,10 @@ const LOD_FULL: Arm = Arm {
 
 /// The interleaved arms, in report order. Each compared pair (`off` /
 /// `off_full`, `lod_full` / `lod`, `lod` / `linear`, `linear` / `auto`,
-/// `auto` / `indirect`, `indirect` / `occlusion`) sits side by side, so it
-/// runs back to back in every round ([`round_order`]).
-pub(super) const ARMS: [Arm; 9] = [
+/// `auto` / `indirect`, `indirect` / `meshlet`) sits side by side, so it
+/// runs back to back in every round ([`round_order`]); `occlusion`
+/// follows one block after `indirect`.
+pub(super) const ARMS: [Arm; 10] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -97,6 +113,7 @@ pub(super) const ARMS: [Arm; 9] = [
     arm("linear", FrameCulling::Linear, false),
     arm("auto", FrameCulling::Auto, false),
     INDIRECT,
+    MESHLET,
     OCCLUSION,
     BVH,
 ];

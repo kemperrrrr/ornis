@@ -170,9 +170,10 @@ fn run(
         .expect("the field fits");
     let mut cull = MeshletCull::new(&device, capacity);
     cull.limit_rows(rows);
+    cull.stage((&device, &queue), &culler, &geometry, view);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     culler.record_compact(&mut encoder);
-    cull.record((&device, &mut encoder), &culler, &geometry, view);
+    cull.record((&device, &mut encoder), &culler, &geometry);
     queue.submit([encoder.finish()]);
     let snapshot = cull.snapshot(&device, &queue)?;
     let visible = read_bytes_back(

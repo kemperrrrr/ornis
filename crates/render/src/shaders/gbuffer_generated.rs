@@ -1,9 +1,10 @@
 //! G-buffer pass: translated from Rust through LLVM IR.
 //!
-//! The shader lives in `crates/gpu-gbuffer`. Two vertex entries transform one
+//! The shader lives in `crates/gpu-gbuffer`. Three vertex entries transform one
 //! mesh instance with its own matrices — `vs_main` indexes the per-object
 //! record with `instance_index`, `vs_main_indirect` first reads the scene index
-//! out of the compacted visibility list — and the fragment stage fills the five
+//! out of the compacted visibility list, `vs_main_meshlet` pulls the vertex of
+//! a culled meshlet's slot from storage — and the fragment stage fills the five
 //! lighting targets plus the two temporal ones the resolve reads (motion vector
 //! and quantized previous depth).
 //!
@@ -21,6 +22,10 @@ pub const VS_ENTRY: &str = "vs_main";
 
 /// Vertex entry point that reads the compacted visibility list first.
 pub const VS_INDIRECT_ENTRY: &str = "vs_main_indirect";
+
+/// Vertex entry point of the meshlet draw (#235): pulls a culled meshlet
+/// slot's vertex from storage (see [`GBUFFER_MESHLET_RESOURCES`]).
+pub const VS_MESHLET_ENTRY: &str = "vs_main_meshlet";
 
 /// Fragment entry point of the translated module.
 pub const FS_ENTRY: &str = "fs_main";
@@ -158,6 +163,36 @@ pub(crate) const GBUFFER_INDICES_RESOURCES: &[Resource] = &[Resource {
     min_size: None,
 }];
 
+/// Group-1 storage of the meshlet vertex entry (#235): the culling output
+/// (slot records first), the meshlet words, and the mesh's vertices read as
+/// `f32`s. Binding 0 stays the indirect entry's visibility list.
+pub(crate) const GBUFFER_MESHLET_RESOURCES: [Resource; 3] = [
+    Resource {
+        group: 1,
+        binding: 1,
+        visibility: wgpu::ShaderStages::VERTEX,
+        name: "meshlet_slots",
+        kind: ResourceKind::StorageReadArray("u32"),
+        min_size: None,
+    },
+    Resource {
+        group: 1,
+        binding: 2,
+        visibility: wgpu::ShaderStages::VERTEX,
+        name: "meshlet_words",
+        kind: ResourceKind::StorageReadArray("u32"),
+        min_size: None,
+    },
+    Resource {
+        group: 1,
+        binding: 3,
+        visibility: wgpu::ShaderStages::VERTEX,
+        name: "meshlet_vertices",
+        kind: ResourceKind::StorageReadArray("f32"),
+        min_size: None,
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::super::{bgl_entry, declared_bindings, entry_stage};
@@ -199,7 +234,7 @@ mod tests {
         assert_valid_wgsl("gbuffer_vertex", &wgsl_vertex_source());
     }
 
-    /// All three entries live in one module, and the fragment stage fills
+    /// Every entry lives in one module, and the fragment stage fills
     /// seven targets.
     #[test]
     fn gbuffer_shader_has_every_entry_and_target() {
@@ -210,6 +245,10 @@ mod tests {
         );
         assert_eq!(
             entry_stage(&module, VS_INDIRECT_ENTRY),
+            Some(naga::ShaderStage::Vertex)
+        );
+        assert_eq!(
+            entry_stage(&module, VS_MESHLET_ENTRY),
             Some(naga::ShaderStage::Vertex)
         );
         assert_eq!(
@@ -252,7 +291,10 @@ mod tests {
     fn gbuffer_resources_cover_every_binding() {
         let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("parse");
         let bindings = declared_bindings(&module);
-        for resource in GBUFFER_INDICES_RESOURCES {
+        for resource in GBUFFER_INDICES_RESOURCES
+            .iter()
+            .chain(&GBUFFER_MESHLET_RESOURCES)
+        {
             assert_eq!(
                 bgl_entry(resource, false).binding,
                 resource.binding,

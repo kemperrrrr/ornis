@@ -7,6 +7,7 @@ use std::mem::{offset_of, size_of};
 
 use glam::{Mat4, Vec3};
 use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, Meshlet, MeshletSet};
+use ornis_gpu_gbuffer::meshlet as vertex_stage;
 use ornis_gpu_meshlet_cull as kernel;
 
 use super::gpu::{DRAW_WORDS, INDEX_COUNT_WORD, SLOT_COUNTER_WORD, WORKGROUP};
@@ -20,6 +21,7 @@ use super::{
 };
 use crate::gpu_culling::lod::level_args_offset;
 use crate::gpu_culling::{INDIRECT_ARGS_WORD_BYTES, INSTANCE_COUNT_WORD};
+use crate::mesh::Vertex;
 use crate::renderer::PerObjectGpu;
 
 /// Bytes of one `u32` field.
@@ -70,7 +72,24 @@ const _: () = {
     assert!(reference::SPHERE_SLACK.to_bits() == kernel::SPHERE_SLACK.to_bits());
     assert!(reference::ROUNDING.to_bits() == kernel::ROUNDING.to_bits());
     assert!(reference::CONE_SLACK.to_bits() == kernel::CONE_SLACK.to_bits());
+    // The g-buffer's meshlet vertex entry (stage 2b) reads the slot records
+    // and the meshlet words the kernel writes, and pulls `Vertex`es.
+    assert!(vertex_stage::SLOT_VERTICES == kernel::MAX_VERTICES);
+    assert!(vertex_stage::SLOT_WORDS == kernel::SLOT_WORDS);
+    assert!(vertex_stage::META_WORDS == kernel::META_WORDS);
+    assert!(vertex_stage::VERTEX_WORD == kernel::VERTEX_WORD);
+    assert!(size_of::<Vertex>() == float(vertex_stage::VERTEX_FLOATS));
+    assert!(offset_of!(Vertex, position) == 0);
+    assert!(offset_of!(Vertex, normal) == float(vertex_stage::NORMAL_FLOAT));
+    assert!(offset_of!(Vertex, uv) == float(vertex_stage::UV_FLOAT));
+    assert!(offset_of!(Vertex, tangent) == float(vertex_stage::TANGENT_FLOAT));
+    assert!(offset_of!(Vertex, handedness) == float(vertex_stage::HANDEDNESS_FLOAT));
 };
+
+/// Bytes of `count` `f32`s.
+const fn float(count: u32) -> usize {
+    count as usize * size_of::<f32>()
+}
 
 /// Byte offset of `u32` field `index` (after the seven `vec4`s).
 const fn field(index: usize) -> usize {

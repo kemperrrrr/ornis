@@ -556,6 +556,7 @@ mod tests {
                 &[
                     (gbuffer_generated::VS_ENTRY, Vertex),
                     (gbuffer_generated::VS_INDIRECT_ENTRY, Vertex),
+                    (gbuffer_generated::VS_MESHLET_ENTRY, Vertex),
                     (gbuffer_generated::FS_ENTRY, Fragment),
                 ],
             ),
@@ -593,7 +594,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 13, "expected 13 entries, checked {checked}");
+        assert_eq!(checked, 14, "expected 14 entries, checked {checked}");
 
         // The names are also the external ABI (pipeline caches and frame
         // snapshots key on them), so the plain-stage ones are pinned literally;
@@ -603,6 +604,7 @@ mod tests {
         assert_eq!(composite_generated::VS_ENTRY, "vs_main");
         assert_eq!(gbuffer_generated::VS_ENTRY, "vs_main");
         assert_eq!(gbuffer_generated::VS_INDIRECT_ENTRY, "vs_main_indirect");
+        assert_eq!(gbuffer_generated::VS_MESHLET_ENTRY, "vs_main_meshlet");
         assert_eq!(pbr_generated::FS_ENTRY, "fs_main");
         assert_eq!(lighting_generated::LIGHTING_1X_ENTRY, "fs_main_lighting");
 

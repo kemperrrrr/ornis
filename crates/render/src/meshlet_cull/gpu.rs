@@ -3,14 +3,15 @@
 //! and the bind group over the culler's and the mesh's buffers (rebuilt
 //! when one of them changes).
 //!
-//! The level records and the draw record's reset reach the GPU through a
-//! staging buffer copied in the frame's encoder, ordered with the
-//! dispatches they feed (a queue write would land before every command of
-//! the next submit).
+//! A frame stages first ([`MeshletCull::stage`]): the level records and the
+//! draw record's reset go out as queue writes, which land before every
+//! command of the next submit — so one view is culled per submit. The
+//! dispatches are then recorded into the frame's encoder
+//! ([`MeshletCull::record`]) after the instance culler's compaction, with a
+//! copy of the slot counter for the readback (`readback`) that grows the
+//! output when a frame kept more pairs than it holds.
 
 use std::num::NonZeroU64;
-
-use wgpu::util::DeviceExt;
 
 use super::{
     MESHLET_BLOCK_INDICES, MESHLET_SLOT_WORDS, MeshletFrame, MeshletGeometry, MeshletParams,
@@ -18,6 +19,7 @@ use super::{
 };
 use crate::gpu_culling::Culler;
 use crate::lod::MAX_LOD_LEVELS;
+use readback::KeptReadback;
 
 /// Generated from `crates/gpu-meshlet-cull` (`cs_main`) by
 /// `cargo xtask build-shaders`; CI checks it for drift.
@@ -44,8 +46,9 @@ const DRAW_RESET: [u32; DRAW_WORDS] = [0, 1, 0, 0, 0, 0, 0, 0];
 #[cfg(any(test, feature = "test-util"))]
 pub(super) const INDEX_COUNT_WORD: usize = 0;
 /// Word of the slot counter in the draw record.
-#[cfg(any(test, feature = "test-util"))]
 pub(super) const SLOT_COUNTER_WORD: usize = 5;
+/// Byte offset of the slot counter in the draw record.
+const SLOT_COUNTER_BYTES: u64 = SLOT_COUNTER_WORD as u64 * WORD_BYTES;
 /// Bytes one output slot takes: its record and its index block.
 const SLOT_BYTES: u64 = (MESHLET_SLOT_WORDS + MESHLET_BLOCK_INDICES) as u64 * WORD_BYTES;
 /// Binding of the level records (dynamic offset).
@@ -64,16 +67,35 @@ const WRITTEN: [bool; STORAGE_COUNT] = [false, false, false, false, false, true,
 const PARAMS_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
 /// Usage of the draw record: the kernel counts into it, the draw reads it,
-/// the staging copy resets it and the gate reads it back.
+/// a queue write resets it, the readback and the gate copy it out.
 const DRAW_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDIRECT
     .union(wgpu::BufferUsages::STORAGE)
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
 /// Usage of the output: the kernel writes it, the draw reads its index
-/// blocks and the gate reads it back.
+/// blocks and the vertex stage its slot records, the gate reads it back.
 const OUTPUT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::INDEX)
     .union(wgpu::BufferUsages::COPY_SRC);
+
+/// What the last completed readback found: the pairs one frame kept and
+/// the output slots it had.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshletStats {
+    /// Pairs the frame kept, the ones dropped past the capacity included.
+    pub kept: u32,
+    /// Output slots of that frame.
+    pub capacity: u32,
+}
+
+impl MeshletStats {
+    /// Whether the frame kept more pairs than its output held (the extra
+    /// meshlets did not draw; the output grows for the next frames).
+    #[must_use]
+    pub fn overflowed(&self) -> bool {
+        self.kept > self.capacity
+    }
+}
 
 /// Pipeline, output and draw record of the meshlet culling.
 pub struct MeshletCull {
@@ -95,13 +117,31 @@ pub struct MeshletCull {
     draw: wgpu::Buffer,
     /// The slot records, then the index blocks.
     output: wgpu::Buffer,
+    /// The records of the last [`stage`](Self::stage), one per dispatch.
+    records: Vec<MeshletParams>,
+    /// The slot counter's readback.
+    readback: KeptReadback,
+    /// What the last completed readback found.
+    stats: Option<MeshletStats>,
     /// The group and the buffers it binds that can change: the borrowed
-    /// ones, then the records.
+    /// ones, then the records and the output.
     group: Option<(GroupKey, wgpu::BindGroup)>,
+    /// The vertex stage's group over the output, the meshlet words and the
+    /// vertices (see `draw`).
+    vertex_group: Option<(VertexGroupKey, wgpu::BindGroup)>,
 }
 
 /// The buffers of a group that can change between two frames.
-type GroupKey = ([wgpu::Buffer; BORROWED_COUNT], wgpu::Buffer);
+type GroupKey = ([wgpu::Buffer; BORROWED_COUNT], [wgpu::Buffer; OWNED_COUNT]);
+
+/// The buffers of the vertex stage's group: the output, the meshlet words,
+/// the vertices.
+type VertexGroupKey = [wgpu::Buffer; VERTEX_GROUP_COUNT];
+
+/// Changing buffers the culling owns in its group: records, output.
+const OWNED_COUNT: usize = 2;
+/// Buffers of the vertex stage's group.
+const VERTEX_GROUP_COUNT: usize = 3;
 
 /// The output slots of a requested `capacity` that fit one storage binding
 /// of `limits` (at least one).
@@ -176,17 +216,27 @@ fn buffer(
     })
 }
 
-/// The staging bytes of one frame: the draw record's reset, then each of
-/// `records` at `stride` bytes (at least one record's room).
-fn staging_bytes(records: &[MeshletParams], stride: u64) -> Vec<u8> {
-    let reset = bytemuck::bytes_of(&DRAW_RESET);
+/// The bytes of `records` at `stride` bytes each (at least one record's
+/// room), as the record buffer holds them.
+fn record_bytes(records: &[MeshletParams], stride: u64) -> Vec<u8> {
     let stride = usize::try_from(stride).unwrap_or(usize::MAX);
-    let mut bytes = vec![0u8; reset.len() + stride * records.len().max(1)];
-    bytes[..reset.len()].copy_from_slice(reset);
-    for (chunk, record) in bytes[reset.len()..].chunks_exact_mut(stride).zip(records) {
+    let mut bytes = vec![0u8; stride * records.len().max(1)];
+    for (chunk, record) in bytes.chunks_exact_mut(stride).zip(records) {
         chunk[..size_of::<MeshletParams>()].copy_from_slice(bytemuck::bytes_of(record));
     }
     bytes
+}
+
+/// The output slots after a frame kept `kept` pairs into `capacity`: the
+/// next power of two holding them when they overflowed, at most what one
+/// storage binding of `limits` holds.
+fn grown_capacity(limits: &wgpu::Limits, capacity: u32, kept: u32) -> u32 {
+    let wanted = Some(kept)
+        .filter(|&kept| kept > capacity)
+        .map_or(capacity, |kept| {
+            kept.checked_next_power_of_two().unwrap_or(u32::MAX)
+        });
+    fitting_capacity(limits, wanted)
 }
 
 /// Records one dispatch per record of `records` with meshlets into
@@ -229,9 +279,8 @@ fn dispatch(
 
 impl MeshletCull {
     /// Builds the pipeline and an output of `capacity` slots, at most as
-    /// many as one storage binding holds (and at least one).
-    // qual:api — the frame wiring of stage 2b calls it; until then the
-    // meshlet parity gate (separate crate root) does.
+    /// many as one storage binding holds (and at least one); the output
+    /// grows when a frame keeps more pairs (see [`Self::stage`]).
     #[must_use]
     pub fn new(device: &wgpu::Device, capacity: u32) -> Self {
         let limits = device.limits();
@@ -249,32 +298,52 @@ impl MeshletCull {
             params: buffer(device, "meshlet records", params_bytes, PARAMS_USAGE),
             draw: buffer(device, "meshlet draw", DRAW_BYTES, DRAW_USAGE),
             output: buffer(device, "meshlet output", output_bytes, OUTPUT_USAGE),
+            records: Vec::new(),
+            readback: KeptReadback::new(device),
+            stats: None,
             group: None,
+            vertex_group: None,
         }
     }
 
-    /// Records the culling of every level `culler` drew (its compaction
-    /// already recorded into `encoder`) against `geometry`'s meshlets: the
-    /// staging copies, then one dispatch per level with meshlets (several
-    /// for a level of more meshlets than a dispatch has rows).
+    /// Stages the culling of every level `culler` draws this frame against
+    /// `geometry`'s meshlets under `view`: the draw record's reset and one
+    /// record per dispatch, as queue writes. Call it once per submit, after
+    /// the culler staged its frame and after the previous frame's submit
+    /// (it also advances the readback, growing the output when an earlier
+    /// frame overflowed it).
     ///
     /// The output holds the pairs `view` keeps, for that view only: the
     /// cone test drops meshlets facing away from `view.eye`, so a pass
     /// from another point (a shadow map, a reflection) needs its own run,
     /// or `backface` off and a frustum covering it.
-    // qual:api — the frame wiring of stage 2b calls it; until then the
-    // meshlet parity gate (separate crate root) does.
+    pub fn stage(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        culler: &Culler,
+        geometry: &MeshletGeometry,
+        view: &MeshletView,
+    ) {
+        self.advance_readback(device);
+        let frame = MeshletFrame::new(view, culler.region(), self.capacity);
+        let records = level_records(&frame, &geometry.levels, culler.drawn_levels(), self.rows);
+        self.fit_records(device, records.len());
+        queue.write_buffer(&self.draw, 0, bytemuck::bytes_of(&DRAW_RESET));
+        queue.write_buffer(&self.params, 0, &record_bytes(&records, self.stride));
+        self.records = records;
+    }
+
+    /// Records the dispatches of the last [`stage`](Self::stage) into
+    /// `encoder`, after the instance culler's compaction (already recorded
+    /// there): one per level with meshlets, several for a level of more
+    /// meshlets than a dispatch has rows. Then the copy of the slot counter
+    /// for the readback, unless one is in flight.
     pub fn record(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
         culler: &Culler,
         geometry: &MeshletGeometry,
-        view: &MeshletView,
     ) {
-        let frame = MeshletFrame::new(view, culler.region(), self.capacity);
-        let records = level_records(&frame, &geometry.levels, culler.drawn_levels(), self.rows);
-        self.fit_records(device, records.len());
-        self.stage(device, encoder, &staging_bytes(&records, self.stride));
         let borrowed = [
             &culler.src_buffer,
             &culler.visible_indices,
@@ -285,10 +354,34 @@ impl MeshletCull {
         let group = self.group(device, borrowed);
         dispatch(
             (encoder, &self.pipeline, &group),
-            &records,
+            &self.records,
             self.stride,
             self.rows,
         );
+        self.readback
+            .copy(encoder, (&self.draw, SLOT_COUNTER_BYTES));
+    }
+
+    /// What the last completed readback found; [`None`] before the first.
+    #[must_use]
+    pub fn stats(&self) -> Option<MeshletStats> {
+        self.stats
+    }
+
+    /// Advances the readback; a completed one sets [`Self::stats`] and grows
+    /// the output to hold what that frame kept (the groups follow it
+    /// through their keys).
+    fn advance_readback(&mut self, device: &wgpu::Device) {
+        let Some(kept) = self.readback.poll() else {
+            return;
+        };
+        let capacity = self.capacity;
+        self.stats = Some(MeshletStats { kept, capacity });
+        let grown = grown_capacity(&device.limits(), capacity, kept);
+        if grown > capacity {
+            self.capacity = grown;
+            self.output = buffer(device, "meshlet output", output_bytes(grown), OUTPUT_USAGE);
+        }
     }
 
     /// Lowers the workgroup rows of one dispatch to `rows` (at least one),
@@ -310,19 +403,6 @@ impl MeshletCull {
         grown.into_iter().for_each(|params| self.params = params);
     }
 
-    /// Copies `bytes` ([`staging_bytes`]) into the draw record and the
-    /// level records in `encoder`.
-    fn stage(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, bytes: &[u8]) {
-        let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("meshlet staging"),
-            contents: bytes,
-            usage: wgpu::BufferUsages::COPY_SRC,
-        });
-        encoder.copy_buffer_to_buffer(&staging, 0, &self.draw, 0, DRAW_BYTES);
-        let records = staging.size() - DRAW_BYTES;
-        encoder.copy_buffer_to_buffer(&staging, DRAW_BYTES, &self.params, 0, records);
-    }
-
     /// The group over `borrowed` (see [`STORAGE_BINDINGS`]), the records,
     /// the draw record and the output; rebuilt when a borrowed buffer
     /// changed.
@@ -331,7 +411,10 @@ impl MeshletCull {
         device: &wgpu::Device,
         borrowed: [&wgpu::Buffer; BORROWED_COUNT],
     ) -> wgpu::BindGroup {
-        let owned = (borrowed.map(Clone::clone), self.params.clone());
+        let owned = (
+            borrowed.map(Clone::clone),
+            [self.params.clone(), self.output.clone()],
+        );
         if let Some((_, group)) = self.group.as_ref().filter(|(cached, _)| *cached == owned) {
             return group.clone();
         }
@@ -406,6 +489,8 @@ impl MeshletCull {
     }
 }
 
+mod draw;
+mod readback;
 #[cfg(feature = "test-util")]
 mod snapshot;
 

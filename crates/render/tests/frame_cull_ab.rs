@@ -33,7 +33,11 @@
 //! reference of the dirty-run upload — and `indirect`: `auto` with the
 //! camera draw compacted on the GPU (#233), and `occlusion`: `indirect`
 //! with the two-phase Hi-Z test on (its `armed` line adds the last
-//! frame's early / deferred / late / culled counts), and `lod`: `linear`
+//! frame's early / deferred / late / culled counts), and `meshlet`:
+//! `indirect` with the g-buffer drawing only the meshlets of the
+//! compacted batch inside the frustum and facing the eye (#235, stage 2b;
+//! its `meshlets` line gives the pairs the last readback kept and the
+//! output slots), and `lod`: `linear`
 //! with the camera list split by mesh level (#126; the scene's sphere
 //! carries halved levels, see `sphere_lod_chain`, and its caster lists
 //! draw each caster's camera level, #373), and `lod_full`: `lod` with the
@@ -83,7 +87,7 @@ use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
 use ornis_render::{
     CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, MAX_LOD_LEVELS, Mesh,
-    Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
+    Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets,
 };
 use report::{Sample, Series, Writes, report};
 use scene::{
@@ -134,10 +138,13 @@ impl Bench {
     /// The scene of `spec` on a fresh renderer, lights and camera uploaded.
     fn new(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) -> Self {
         let (renderer, view_proj) = lit_renderer(&device, &queue, spec.far, spec.all_lights);
+        let chain = sphere_lod_chain(spec.tessellation);
+        let split = renderer.set_shared_meshlets(&device, &sphere_lod_meshlets(1.0, &chain));
+        assert!(split, "{}: the sphere splits into meshlets", spec.label);
         let mut instances = grid(spec.count);
         instances.extend(spec.occluded.then(occluder));
         Self {
-            mesh: create_sphere_lods(&device, 1.0, &sphere_lod_chain(spec.tessellation)),
+            mesh: create_sphere_lods(&device, 1.0, &chain),
             entities: (0..instances.len() as u32).map(Entity::new).collect(),
             instances,
             stamps: Stamps::new(&device, &queue),
@@ -234,6 +241,7 @@ impl Bench {
         self.renderer.profile_force_full_upload(arm.full_upload);
         self.renderer.set_indirect_draw(arm.indirect);
         self.renderer.set_occlusion_culling(arm.occlusion);
+        self.renderer.set_meshlet_culling(arm.meshlet);
         let lod = if arm.lod {
             BENCH_LOD
         } else {
@@ -252,6 +260,7 @@ impl Bench {
         series.occlusion = self
             .renderer
             .read_occlusion_counts(&self.device, &self.queue);
+        series.meshlets = self.renderer.meshlet_stats();
     }
 }
 
@@ -334,6 +343,12 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
             bench.block(arm, BLOCK_FRAMES, &mut series[index]);
             assert_engaged(spec, arm, series[index].stats);
             armed[index] += bench.armed;
+            assert!(
+                !arm.meshlet || series[index].meshlets.is_some(),
+                "{} {}: the meshlet culling ran",
+                spec.label,
+                arm.name
+            );
         }
     }
     println!(
@@ -366,6 +381,14 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
                 spec.label,
                 arm.name,
                 occlusion_note(series)
+            );
+        }
+    }
+    for (arm, series) in ARMS.iter().zip(&series) {
+        if let (true, Some(stats)) = (arm.meshlet, series.meshlets) {
+            println!(
+                "frame ab {} {} meshlets: kept {} capacity {}",
+                spec.label, arm.name, stats.kept, stats.capacity
             );
         }
     }

@@ -1,5 +1,6 @@
 //! GPU mesh representation and procedural primitive generation.
 
+use ornis_assets::meshlets::MeshletSet;
 use wgpu::util::DeviceExt;
 
 /// Components in a `vec3` / position / normal / tangent attribute.
@@ -349,6 +350,45 @@ pub fn create_sphere_lods(device: &wgpu::Device, radius: f32, chain: &[(u32, u32
     mesh.num_indices = lods[0].index_count;
     mesh.lods = lods;
     mesh
+}
+
+/// The meshlets of every level of the sphere
+/// [`create_sphere_lods`]`(device, radius, chain)` builds, each level's
+/// vertex indices offset by its base vertex (#235): what
+/// [`Renderer3D::set_shared_meshlets`](crate::Renderer3D::set_shared_meshlets)
+/// takes for that mesh. An empty `chain` gives an empty set (the mesh then
+/// draws without meshlets).
+#[must_use]
+pub fn sphere_lod_meshlets(radius: f32, chain: &[(u32, u32)]) -> MeshletSet {
+    let soups: Vec<_> = chain
+        .iter()
+        .map(|&(sectors, stacks)| sphere_soup(radius, sectors, stacks))
+        .collect();
+    let bases = soup_bases(&soups);
+    meshlet_levels(&soups, &bases)
+}
+
+/// The base vertex of each of `soups` when their vertices follow each
+/// other in one buffer.
+fn soup_bases(soups: &[(Vec<[f32; 3]>, Vec<u32>)]) -> Vec<u32> {
+    soups
+        .iter()
+        .scan(0u32, |next, (positions, _)| {
+            let base = *next;
+            *next = next.saturating_add(positions.len() as u32);
+            Some(base)
+        })
+        .collect()
+}
+
+/// One meshlet level per soup of `soups`, at the base vertices `bases`.
+fn meshlet_levels(soups: &[(Vec<[f32; 3]>, Vec<u32>)], bases: &[u32]) -> MeshletSet {
+    let mut set = MeshletSet::default();
+    soups
+        .iter()
+        .zip(bases)
+        .for_each(|((positions, indices), &base)| set.push_level(positions, indices, base));
+    set
 }
 
 /// Vertices (positions, normals, UVs, tangents) and indices of a UV sphere;
@@ -756,6 +796,8 @@ pub fn create_cylinder(
 }
 
 /// Move CPU-side geometry into GPU buffers, exactly like [`create_sphere`].
+/// The vertices also bind as storage: the meshlet draw of a shared batch
+/// pulls them (#235).
 fn upload_vertices(
     device: &wgpu::Device,
     vertex_label: &str,
@@ -766,7 +808,7 @@ fn upload_vertices(
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(vertex_label),
         contents: bytemuck::cast_slice(vertices),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(index_label),

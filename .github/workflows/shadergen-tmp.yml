@@ -1,0 +1,95 @@
+# TEMPORARY (#235, stage 2b): generates the checked-in g-buffer WGSL (the new
+# `vs_main_meshlet` entry) from `crates/gpu-gbuffer` without a local
+# toolchain, commits it back, then clippies and tests the touched crates.
+# Removed before the merge.
+name: G-buffer WGSL generation (temporary)
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths:
+      - ".github/workflows/shadergen-tmp.yml"
+      - "crates/gpu-gbuffer/**"
+      - "crates/render/**"
+permissions:
+  contents: write
+jobs:
+  wgsl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+        with:
+          components: clippy, rustfmt
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Install system packages
+        run: |
+          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mold mesa-vulkan-drivers \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Generate the g-buffer WGSL
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          cargo xtask build-shaders --package ornis-gpu-gbuffer --entry all \
+            --artifact crates/render/src/shaders/gbuffer_generated.wgsl 2>&1 | tee "$RUNNER_TEMP/gen.txt"
+          cargo xtask build-shaders --package ornis-gpu-gbuffer --entry vs_main \
+            --artifact crates/render/src/shaders/gbuffer_vertex_generated.wgsl 2>&1 | tee -a "$RUNNER_TEMP/gen.txt"
+      - name: Report a generation failure
+        if: failure()
+        shell: bash
+        run: |
+          body=$(grep -v '^ *Compiling\|^ *Downloaded\|^ *Downloading\|^ *Checking' "$RUNNER_TEMP/gen.txt" | tail -c 3500)
+          body="${body//'%'/'%25'}"
+          body="${body//$'\n'/'%0A'}"
+          body="${body//$'\r'/'%0D'}"
+          echo "::error title=shadergen::${body}"
+      - name: Commit the artifacts
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add crates/render/src/shaders/gbuffer_generated.wgsl crates/render/src/shaders/gbuffer_vertex_generated.wgsl
+          git diff --cached --stat
+          git commit -m "chore(shaders): generate the g-buffer WGSL with the meshlet entry (#235)" || exit 0
+          git push
+      - name: Clippy and tests
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+          ORNIS_REQUIRE_GPU: "1"
+        run: |
+          fail=0
+          for cmd in \
+            "cargo fmt --all -- --check" \
+            "env RUSTDOCFLAGS=-Dwarnings cargo doc --locked --no-deps -p ornis-render -p ornis-gpu-gbuffer -p ornis-gpu-meshlet-cull" \
+            "cargo clippy --locked -p ornis-gpu-gbuffer --all-targets -- -D warnings" \
+            "cargo clippy --locked -p ornis-gpu-meshlet-cull --all-targets -- -D warnings" \
+            "cargo clippy --locked -p ornis-render --all-targets -- -D warnings" \
+            "cargo clippy --locked -p ornis-render --all-targets --features test-util -- -D warnings" \
+            "cargo test --locked -p ornis-gpu-gbuffer" \
+            "cargo test --locked -p ornis-render --lib meshlet_cull" \
+            "cargo test --locked -p ornis-render --lib shaders" \
+            "cargo test --locked -p ornis-render --lib renderer" \
+            "cargo test --locked -p ornis-render --features test-util --test meshlet_cull_parity -- --test-threads=1" \
+            "cargo test --locked -p ornis-render --features test-util --test meshlet_draw_parity -- --test-threads=1" \
+            "cargo test --locked -p ornis-render --features test-util --test detail_cull_parity -- --test-threads=1" \
+            "cargo test --locked -p ornis-render --features test-util --test frame_cull_ab -- --test-threads=1"; do
+            echo "=== $cmd" >> "$RUNNER_TEMP/check.txt"
+            $cmd >> "$RUNNER_TEMP/check.txt" 2>&1 || { fail=1; echo "FAILED: $cmd" >> "$RUNNER_TEMP/check.txt"; }
+          done
+          exit $fail
+      - name: Report a check failure
+        if: failure()
+        shell: bash
+        run: |
+          touch "$RUNNER_TEMP/check.txt"
+          grep -B2 -A14 '^error\|^warning\|panicked\|FAILED\|^test result\|^Diff in' "$RUNNER_TEMP/check.txt" | head -c 30000 > "$RUNNER_TEMP/err.txt" || true
+          split -b 3500 "$RUNNER_TEMP/err.txt" "$RUNNER_TEMP/chunk_"
+          for chunk in "$RUNNER_TEMP"/chunk_*; do
+            body=$(cat "$chunk")
+            body="${body//'%'/'%25'}"
+            body="${body//$'\n'/'%0A'}"
+            body="${body//$'\r'/'%0D'}"
+            echo "::error title=check::${body}"
+          done
