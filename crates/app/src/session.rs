@@ -950,7 +950,7 @@ impl EditorSession {
         // Parent links are applied after every id exists, through the shared
         // hierarchy helper (raw `ChildOf` inserts would leave `Children` stale).
         for (desc, id) in scene.entities.iter().zip(&ids) {
-            let Some(parent_id) = desc.parent.as_deref().filter(|p| !p.is_empty()) else {
+            let Some(parent_id) = desc.parent_id() else {
                 continue;
             };
             let child = by_id[id];
@@ -970,8 +970,11 @@ impl EditorSession {
         // not its position in the world).
         if let Some(store) = fresh.store_mut() {
             ornis_core::hierarchy::propagate_transforms(store);
-            for entity in by_id.values() {
-                build_scene_body(store, *entity);
+            // File order, not `HashMap` order: the body lane order feeds the
+            // solver's iteration order, so two loads of one scene must not
+            // differ by a random hash seed.
+            for id in &ids {
+                build_scene_body(store, by_id[id]);
             }
         }
         let lights_from_components = scene
@@ -999,6 +1002,13 @@ impl EditorSession {
         *fresh.world.assets_mut() = std::mem::take(self.world.assets_mut());
         fresh.last_saved = self.last_saved.take();
         fresh.scene_roots = self.scene_roots.clone();
+        // Swap in the fresh session. Carried over explicitly: the asset
+        // registry, the self-save fingerprint and the sandbox roots (they
+        // describe files, not entities). Reset on purpose: play mode and the
+        // Play snapshot, selection and gizmo chrome, queued reload errors,
+        // the loaded-format bookkeeping (re-derived from `scene`; the source
+        // path is set by the file caller) and the whole store/schedule state
+        // of the old world.
         *self = fresh;
         Ok(count)
     }
@@ -5182,6 +5192,33 @@ mod tests {
         assert_eq!(world.entity_count(), 0, "despawn is recursive");
         assert!(!world.scene_ids.contains_key(&child));
         assert!(!world.id_entities.contains_key(&child_id));
+    }
+
+    #[test]
+    fn scene_bodies_follow_file_order() {
+        let scene = Scene {
+            name: "ordered".into(),
+            entities: ["a", "b", "c"]
+                .iter()
+                .map(|name| EntityDesc {
+                    name: (*name).into(),
+                    ..EntityDesc::default()
+                })
+                .collect(),
+            ..Scene::default()
+        };
+        let mut world = EditorSession::new();
+        world.load_scene(scene);
+        let store = world.store().expect("store");
+        let body_order: Vec<Entity> = store
+            .read_lane::<RigidBody>()
+            .expect("bodies")
+            .entities
+            .clone();
+        assert_eq!(
+            body_order, world.alive,
+            "bodies are inserted in file order, not HashMap order"
+        );
     }
 
     #[test]
