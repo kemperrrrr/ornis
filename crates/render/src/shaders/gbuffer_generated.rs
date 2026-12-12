@@ -24,7 +24,7 @@ pub const VS_ENTRY: &str = "vs_main";
 pub const VS_INDIRECT_ENTRY: &str = "vs_main_indirect";
 
 /// Vertex entry point of the meshlet draw (#235): pulls a culled meshlet
-/// slot's vertex from storage (see [`GBUFFER_MESHLET_RESOURCES`]).
+/// slot's vertex from storage (bindings: `GBUFFER_MESHLET_RESOURCES`).
 pub const VS_MESHLET_ENTRY: &str = "vs_main_meshlet";
 
 /// Fragment entry point of the translated module.
