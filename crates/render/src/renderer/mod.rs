@@ -266,10 +266,9 @@ pub fn normalize_sample_count(requested: u32) -> u32 {
 /// Negotiates the MSAA sample count for `requested` against `adapter`:
 /// returns [`MSAA_SAMPLE_COUNT`] only when 4x multisampling is available
 /// for every texture the MSAA path creates multisampled (g-buffer colors,
-/// material id, depth, forward color), resolve support exists for every
-/// format it resolves into (the float colors), and the adapter supports
-/// multisampled shading (`@builtin(sample_index)`, which the MSAA lighting
-/// and decal kernels read); otherwise returns [`SINGLE_SAMPLE_COUNT`].
+/// material id, depth, forward color) plus resolve support for every format
+/// it resolves into (the float colors); otherwise returns
+/// [`SINGLE_SAMPLE_COUNT`].
 ///
 /// Two halves must both pass. First the WebGPU-guaranteed baseline (what the
 /// device enforces for the feature-less device requests used throughout this
@@ -284,15 +283,6 @@ pub fn normalize_sample_count(requested: u32) -> u32 {
 pub fn negotiate_sample_count(adapter: &wgpu::Adapter, requested: u32) -> u32 {
     use wgpu::TextureFormatFeatureFlags as Flags;
     if normalize_sample_count(requested) != MSAA_SAMPLE_COUNT {
-        return SINGLE_SAMPLE_COUNT;
-    }
-    // Per-sample shading is part of the 4x contract: the lighting resolve and
-    // the decal kernel read `@builtin(sample_index)`.
-    if !adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING)
-    {
         return SINGLE_SAMPLE_COUNT;
     }
     /// Formats the MSAA path creates multisampled (geometry colors, the

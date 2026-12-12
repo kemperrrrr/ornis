@@ -395,8 +395,11 @@ fn the_4x_plan_shades_each_sample_against_its_own_depth() {
 
     // A pixel whose center is outside the mask can still have covered samples.
     // With per-sample shading at most three of four samples are inside the
-    // decal, so its change stays clearly below the fully covered reference;
-    // shading every sample from sample 0 would paint such a pixel fully.
+    // decal (a convex silhouette leaves at least one sample outside when the
+    // center is), so the resolved change is at most 3/4 of the fully covered
+    // reference. The 0.95 bound leaves room for resolve/lighting rounding while
+    // still rejecting the full change a sample-0 read would paint on every
+    // covered sample.
     let delta = |index: usize| color_delta(&with, &plain, index);
     let mut inside: Vec<f32> = Vec::new();
     for_each_pixel(|x, y| {
@@ -531,13 +534,17 @@ fn set_decals_keeps_the_highest_priorities_over_the_cap() {
         )
     };
     // Draw order is ascending priority: the first entries are the lowest and
-    // are the ones the cap drops.
-    let mut all: Vec<DecalInstance> = (0..MAX_DECALS + 8)
-        .map(|index| decal(index, Vec4::new(1.0, 0.0, 0.0, 0.5)))
+    // are the ones the cap drops. Give them a colour that would show.
+    let all: Vec<DecalInstance> = (0..MAX_DECALS + 8)
+        .map(|index| {
+            let color = if index < 8 {
+                Vec4::new(0.0, 1.0, 0.0, 1.0)
+            } else {
+                Vec4::new(1.0, 0.0, 0.0, 0.5)
+            };
+            decal(index, color)
+        })
         .collect();
-    for entry in all.iter_mut().take(8) {
-        entry.base_color = Vec4::new(0.0, 1.0, 0.0, 1.0);
-    }
     let capped = render(&scene, &mut plan, &all);
     let tail = render(&scene, &mut plan, &all[8..]);
     assert_eq!(capped, tail, "the lowest priorities are dropped");
@@ -554,7 +561,30 @@ fn one_upload_serves_two_recordings() {
         .renderer
         .set_decals(&[front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.1, 0.0)]);
     let first = record(&scene, &mut plan);
-    let second = record(&scene, &mut plan);
     assert_ne!(first, plain);
-    assert_eq!(first, second, "the list survives the first recording");
+    // The upload is reused for every recording of the same list; the ring
+    // is a fixed modulo, so the slot count cannot grow with the recordings.
+    for _ in 0..8 {
+        assert_eq!(
+            record(&scene, &mut plan),
+            first,
+            "the list survives repeated recordings"
+        );
+    }
+}
+
+#[test]
+fn a_4x_textured_frame_without_decals_renders() {
+    // Pins the 4x emissive-identity pipeline: it used to be created at 1x and
+    // failed render-pass validation on the first 4x textured frame.
+    let Some((scene, mut plan, plain)) = plain_frame(4) else {
+        return;
+    };
+    let lit = plain
+        .chunks_exact(4)
+        .filter(|pixel| pixel[..3].iter().any(|&channel| channel > 0))
+        .count();
+    assert!(lit > 0, "the 4x textured frame draws the sphere");
+    // A second frame is identical: no hidden state in the pass.
+    assert_eq!(render(&scene, &mut plan, &[]), plain);
 }

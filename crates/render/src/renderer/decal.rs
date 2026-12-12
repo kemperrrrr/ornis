@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=330) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
+// qual:allow(srp, file_length=513) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
 //! Deferred decal pass: projects decal boxes into the g-buffer before lighting.
 //!
 //! One instanced fullscreen quad per decal; the fragment stage (see
@@ -44,21 +44,30 @@ pub(crate) struct DecalTargets<'a> {
     pub material_params: &'a wgpu::TextureView,
 }
 
-/// Decal pipeline, the per-view storage buffers and the frame's instances.
+/// Uploads the ring keeps: one per list recorded before a submit.
+///
+/// A new upload happens only when [`Renderer3D::set_decals`] changed the list;
+/// repeated recordings of the same list share one buffer, so the ring grows
+/// only with distinct lists recorded before a submit (bounded, then reused).
+const MAX_RECORDED_UPLOADS: usize = 4;
+
+/// Decal pipeline, the upload ring and the frame's instances.
 #[derive(Default)]
 pub(super) struct DecalState {
     pipeline: Option<DecalPipeline>,
-    /// One storage buffer per recorded view of the frame: two views recorded
-    /// before the submit must not share an upload.
+    /// Fixed-size ring of storage buffers, at most [`MAX_RECORDED_UPLOADS`].
     slots: Vec<DecalSlot>,
-    /// Next slot [`Renderer3D::render_decals`] uses; [`Renderer3D::set_decals`]
-    /// resets it (one frame).
-    cursor: usize,
+    /// Next ring slot for a new upload.
+    next: usize,
+    /// Slot holding [`Self::uploaded`].
+    current: usize,
+    /// Generation of the list uploaded into `current`.
+    uploaded: Option<u64>,
+    /// Bumped by [`Renderer3D::set_decals`]: a new list needs a new upload.
+    generation: u64,
     /// Packed [`DecalInstance::WORDS`] words of the current frame.
     words: Vec<f32>,
-    /// CPU model matrices of the same instances, for culling and screen
-    /// bounds: the inverse in `words` is what the shader needs, the direct
-    /// matrix is what the host needs.
+    /// CPU model matrices of the same instances, for screen bounds.
     models: Vec<Mat4>,
 }
 
@@ -86,11 +95,11 @@ impl Renderer3D {
     /// `RenderSubmit`. The list is in draw order (ascending priority): only
     /// the last [`MAX_DECALS`](crate::decal::MAX_DECALS) are kept.
     ///
-    /// This starts a frame: the per-view buffer ring restarts at the first
-    /// slot, so call it once per frame, before recording the views.
+    /// Each call starts a new upload generation: a recording after it gets a
+    /// fresh ring slot, while repeated recordings of the same list share one.
     pub fn set_decals(&self, decals: &[DecalInstance]) {
         let mut state = write_lock(&self.decal_state);
-        state.cursor = 0;
+        state.generation = state.generation.wrapping_add(1);
         state.words.clear();
         state.models.clear();
         // Ascending priority order: the tail is the highest priority.
@@ -109,10 +118,10 @@ impl Renderer3D {
     /// box, so the fragment work is bounded by the box's screen footprint
     /// instead of the whole viewport.
     ///
-    /// Submit contract: `set_decals` starts a frame and every view recorded
-    /// after it gets its own buffer, so several views may be recorded before
-    /// one submit. Do not upload a second frame before submitting the first:
-    /// `set_decals` restarts the ring.
+    /// Submit contract: the upload ring holds up to
+    /// [`MAX_RECORDED_UPLOADS`] distinct lists recorded before a submit;
+    /// recording the same list again reuses its upload. Uploading more frames
+    /// than that without submitting reuses the oldest slot.
     ///
     /// Nothing is recorded when the frame has no decals.
     // qual:allow(complexity, max_function_lines=120) reason: "claim this view's buffer, upload the instances, bind depth and the decal buffer, then one scissored draw per decal"
@@ -128,48 +137,58 @@ impl Renderer3D {
             albedo,
             material_params,
         } = targets;
-        // Snapshot the frame's instances and claim this view's buffer slot;
-        // the upload and the pass then run outside the lock. Growing the ring
-        // creates a buffer, which is rare (first views, larger frames).
-        let (words, models, cached_pipeline, buffer) = {
+        // Snapshot under the lock: the screen rects (pure CPU math), the
+        // pipeline and this view's buffer. The list is copied, never taken,
+        // so a parallel recording still sees it; only a new generation
+        // uploads.
+        let (cached_pipeline, buffer, rects, upload) = {
             let mut state = write_lock(&self.decal_state);
-            let words = std::mem::take(&mut state.words);
-            let models = std::mem::take(&mut state.models);
-            if words.is_empty() {
-                state.words = words;
-                state.models = models;
+            if state.words.is_empty() {
                 return;
             }
-            let required = (words.len() * std::mem::size_of::<f32>()) as u64;
-            let cursor = state.cursor;
-            state.cursor += 1;
-            if state.slots.len() <= cursor {
-                let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
-                state.slots.push(DecalSlot {
-                    buffer: create_decal_buffer(device, size),
-                    capacity: size,
-                });
-            } else if state.slots[cursor].capacity < required {
-                let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
-                state.slots[cursor] = DecalSlot {
-                    buffer: create_decal_buffer(device, size),
-                    capacity: size,
-                };
+            let rects = self.decal_screen_rects(&state.models);
+            let cached_pipeline = state.pipeline.clone();
+            if state.uploaded == Some(state.generation) {
+                // Same list as the last upload: another view draws the same
+                // buffer.
+                let buffer = state.slots[state.current].buffer.clone();
+                (cached_pipeline, buffer, rects, None)
+            } else {
+                let index = state.next;
+                state.next = (index + 1) % MAX_RECORDED_UPLOADS;
+                let required = (state.words.len() * std::mem::size_of::<f32>()) as u64;
+                if state.slots.len() <= index {
+                    let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
+                    state.slots.push(DecalSlot {
+                        buffer: create_decal_buffer(device, size),
+                        capacity: size,
+                    });
+                } else if state.slots[index].capacity < required {
+                    let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
+                    state.slots[index] = DecalSlot {
+                        buffer: create_decal_buffer(device, size),
+                        capacity: size,
+                    };
+                }
+                state.current = index;
+                state.uploaded = Some(state.generation);
+                let upload = state.words.clone();
+                (
+                    cached_pipeline,
+                    state.slots[index].buffer.clone(),
+                    rects,
+                    Some(upload),
+                )
             }
-            (
-                words,
-                models,
-                state.pipeline.clone(),
-                state.slots[cursor].buffer.clone(),
-            )
         };
         let sample_count = self.sample_count();
         let pipeline = match cached_pipeline {
             Some(pipeline) if pipeline.sample_count == sample_count => pipeline,
             _ => create_decal_pipeline(device, sample_count),
         };
-        let bytes = bytemuck::cast_slice(words.as_slice());
-        queue.write_buffer(&buffer, 0, bytes);
+        if let Some(upload) = upload {
+            queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&upload));
+        }
         // Bind the whole buffer: it is at least the frame's size, and the
         // shader only indexes the instances that exist.
         let bind_group = decal_bind_group(
@@ -183,7 +202,6 @@ impl Renderer3D {
                 size: None,
             },
         );
-        let rects = self.decal_screen_rects(&models);
         // At 4x the g-buffer attachments are multisampled and downstream
         // passes read the renderer's resolve views: the decal writes must be
         // resolved here too, or lighting would never see them.
@@ -220,62 +238,62 @@ impl Renderer3D {
             // programming error, reported once without losing frame state.
             warn_decal_resources_once();
         }
-        // Hand the cached pipeline and the reusable allocations back. The
-        // list is kept: a second recording without `set_decals` draws it
-        // again (from the next slot).
-        let mut state = write_lock(&self.decal_state);
-        state.pipeline = Some(pipeline);
-        state.words = words;
-        state.models = models;
+        // Cache the pipeline for the next view; the list stays in the state
+        // and the upload ring is bounded, so nothing else has to be handed
+        // back.
+        write_lock(&self.decal_state).pipeline = Some(pipeline);
     }
 
     /// Screen-space rectangles of the decals in `models`, one per instance.
     ///
-    /// `None` for a decal whose projected box is empty or off-screen. A box
-    /// crossing the eye plane falls back to the whole viewport (the
-    /// projection wraps there; a conservative rect is always correct).
-    // qual:allow(complexity, magic_numbers) reason: "the NDC→UV remap ([-1, 1] → [0, 1], Y flipped) is the fixed clip-space convention, not a tunable"
+    /// `None` for a decal whose projected box is empty or off-screen; see
+    /// [`box_screen_rect`] for the projection.
     fn decal_screen_rects(&self, models: &[Mat4]) -> Vec<Option<(u32, u32, u32, u32)>> {
         let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
-        let width = self.width.max(1);
-        let height = self.height.max(1);
-        let full = (0, 0, width, height);
+        let size = (self.width.max(1), self.height.max(1));
         models
             .iter()
-            .map(|model| {
-                if !model.is_finite() {
-                    return None;
-                }
-                let mut min = Vec2::splat(f32::INFINITY);
-                let mut max = Vec2::splat(f32::NEG_INFINITY);
-                for corner in BOX_CORNERS {
-                    let clip = view_proj * model.transform_point3(corner).extend(1.0);
-                    if clip.w <= 0.0 {
-                        return Some(full);
-                    }
-                    let ndc = clip.truncate() / clip.w;
-                    let uv = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                    min = min.min(uv);
-                    max = max.max(uv);
-                }
-                let scale = Vec2::new(width as f32, height as f32);
-                // One pixel of slack: the shader's UV→texel rounding can
-                // differ from the CPU's, and the rect must never clip a
-                // visible edge. The projection is the same `camera_cpu`
-                // matrix `set_camera` uploads to the uniform (jitter
-                // included).
-                let min = ((min * scale).floor() - Vec2::ONE).clamp(Vec2::ZERO, scale);
-                let max = ((max * scale).ceil() + Vec2::ONE).clamp(Vec2::ZERO, scale);
-                let rect = (
-                    min.x as u32,
-                    min.y as u32,
-                    (max.x - min.x) as u32,
-                    (max.y - min.y) as u32,
-                );
-                (rect.2 > 0 && rect.3 > 0).then_some(rect)
-            })
+            .map(|model| box_screen_rect(view_proj, *model, size))
             .collect()
     }
+}
+
+/// Screen-space rectangle of one decal box, `None` when empty or off screen.
+///
+/// The eight corners are projected with `view_proj`; a corner behind the eye
+/// makes the projection wrap, so the whole viewport is returned (always a
+/// superset of the visible part). One pixel of slack covers the shader's
+/// UV→texel rounding, and `view_proj` is the same matrix the shader reads
+/// (`set_camera` uploads the jittered one to both).
+// qual:allow(complexity, magic_numbers) reason: "the NDC→UV remap ([-1, 1] → [0, 1], Y flipped) is the fixed clip-space convention, not a tunable"
+fn box_screen_rect(view_proj: Mat4, model: Mat4, size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let (width, height) = (size.0.max(1), size.1.max(1));
+    let full = (0, 0, width, height);
+    if !model.is_finite() {
+        return None;
+    }
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    for corner in BOX_CORNERS {
+        let clip = view_proj * model.transform_point3(corner).extend(1.0);
+        if clip.w <= 0.0 {
+            return Some(full);
+        }
+        let ndc = clip.truncate() / clip.w;
+        let uv = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        min = min.min(uv);
+        max = max.max(uv);
+    }
+    let scale = Vec2::new(width as f32, height as f32);
+    let min = ((min * scale).floor() - Vec2::ONE).clamp(Vec2::ZERO, scale);
+    let max = ((max * scale).ceil() + Vec2::ONE).clamp(Vec2::ZERO, scale);
+    let rect = (
+        min.x as u32,
+        min.y as u32,
+        (max.x - min.x) as u32,
+        (max.y - min.y) as u32,
+    );
+    (rect.2 > 0 && rect.3 > 0).then_some(rect)
 }
 
 /// Reports once that the decal resource table and the shader disagree.
@@ -427,4 +445,69 @@ fn color_load<'a>(
             store: wgpu::StoreOp::Store,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::box_screen_rect;
+    use glam::{Mat4, Quat, Vec3};
+
+    /// Perspective projection looking down -Z from the origin.
+    fn projection() -> Mat4 {
+        glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1.0, 0.1, 100.0)
+    }
+
+    /// Unit box at `translation`, half extents `0.5`.
+    fn boxed(translation: Vec3) -> Mat4 {
+        Mat4::from_scale_rotation_translation(Vec3::splat(0.5), Quat::IDENTITY, translation)
+    }
+
+    #[test]
+    fn a_centered_box_maps_inside_the_viewport() {
+        let rect = box_screen_rect(projection(), boxed(Vec3::new(0.0, 0.0, -3.0)), (128, 128))
+            .expect("the box is in front of the camera");
+        assert!(rect.0 > 0 && rect.1 > 0, "{rect:?}");
+        assert!(rect.0 + rect.2 < 128 && rect.1 + rect.3 < 128, "{rect:?}");
+    }
+
+    #[test]
+    fn an_offscreen_box_has_no_rect() {
+        assert_eq!(
+            box_screen_rect(projection(), boxed(Vec3::new(100.0, 0.0, -3.0)), (128, 128)),
+            None
+        );
+        // Behind the eye: the whole-viewport fallback still covers the
+        // viewport, and the shader then rejects every surface.
+        assert_eq!(
+            box_screen_rect(projection(), boxed(Vec3::new(0.0, 0.0, 3.0)), (128, 128)),
+            Some((0, 0, 128, 128))
+        );
+    }
+
+    #[test]
+    fn a_box_crossing_the_eye_plane_takes_the_viewport() {
+        // The camera sits inside the box: corners behind the eye wrap the
+        // projection, so the conservative rect is everything.
+        let inside =
+            Mat4::from_scale_rotation_translation(Vec3::splat(10.0), Quat::IDENTITY, Vec3::ZERO);
+        assert_eq!(
+            box_screen_rect(projection(), inside, (128, 128)),
+            Some((0, 0, 128, 128))
+        );
+    }
+
+    #[test]
+    fn the_rect_clamps_to_the_viewport_with_one_pixel_slack() {
+        // Half the box is past the right edge: the rect stops at the viewport.
+        let rect = box_screen_rect(projection(), boxed(Vec3::new(1.6, 0.0, -3.0)), (128, 128))
+            .expect("partly visible");
+        assert_eq!(rect.0 + rect.2, 128, "{rect:?}");
+        assert!(rect.1 + rect.3 <= 128, "{rect:?}");
+    }
+
+    #[test]
+    fn a_non_finite_model_has_no_rect() {
+        let bad = Mat4::from_cols_array(&[f32::NAN; 16]);
+        assert_eq!(box_screen_rect(projection(), bad, (128, 128)), None);
+    }
 }

@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(stats.capped, 0);
         assert_eq!(stats.kept, 3);
         assert_eq!(
-            decals[0].inverse_model.inverse().w_axis.truncate(),
+            decals[0].model.w_axis.truncate(),
             Vec3::ZERO,
             "the visible low-priority decal survives an offscreen one"
         );
@@ -341,7 +341,7 @@ mod tests {
         let stats = cull_and_cap_decals(&mut many, &view_proj);
         assert_eq!(stats.capped, 2);
         assert_eq!(stats.kept, crate::decal::MAX_DECALS);
-        let first_x = many[0].inverse_model.inverse().w_axis.x;
+        let first_x = many[0].model.w_axis.x;
         assert!(
             (first_x - 0.02).abs() < 1e-5,
             "lowest priorities dropped: {first_x}"

@@ -14,6 +14,10 @@
 //! shades every covered sample against its own surface instead of leaking
 //! sample 0 across a silhouette. `--multisampled` only changes the declared
 //! depth texture type.
+//!
+//! At 4x the pass needs `DownlevelFlags::MULTISAMPLED_SHADING` (per-sample
+//! fragment invocations); a host on a downlevel backend keeps the frame at
+//! 1x, where the same kernel reads the single sample.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -186,7 +190,7 @@ pub fn vs_main() {
 /// paint.
 #[gpu_entry(fragment)]
 // qual:allow(complexity, magic_numbers) reason: "word offsets of the packed DecalInstance layout (mat4, color, params)"
-// qual:allow(complexity, max_function_lines=159) reason: "one fragment: reconstruct the surface, project it into the decal and blend"
+// qual:allow(complexity, max_function_lines=162) reason: "one fragment: reconstruct the surface, project it into the decal and blend"
 pub fn fs_main(
     #[gpu(depth_texture_2d, group = 0, binding = 0)] depth_tex: DepthTexture2d,
     #[gpu(uniform, group = 0, binding = 1)] camera: Uniform<Camera>,
@@ -202,7 +206,16 @@ pub fn fs_main(
     let yi = f32::min(v * height as f32, height as f32 - 1.0) as u32;
     let depth = depth_tex.load_at_sample(xi, yi, sample);
     let on_surface = if depth < CLEAR_DEPTH { 1.0 } else { 0.0 };
-    let world = world_from_depth(camera, u, v, depth);
+    // Pixel-centre UV for every reconstructed point: the neighbour taps below
+    // are pixel centres too, so the tangents do not mix a sample position with
+    // centre positions (a per-sample invocation may shade a sample off the
+    // centre).
+    let world = world_from_depth(
+        camera,
+        (xi as f32 + 0.5) / width as f32,
+        (yi as f32 + 0.5) / height as f32,
+        depth,
+    );
 
     let base = decal * DECAL_WORDS;
     let m0 = decals.load(base);
@@ -299,6 +312,7 @@ pub fn fs_main(
         Vec3::new(tangent_x, tangent_y, tangent_z),
         Vec3::new(bitangent_x, bitangent_y, bitangent_z),
     );
+    let normal_len2 = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
     let surface_x = normal_lane::<0>(normal);
     let surface_y = normal_lane::<1>(normal);
     let surface_z = normal_lane::<2>(normal);
@@ -308,14 +322,25 @@ pub fn fs_main(
     let axis_z = normalize_lane::<2>(m2, m6, m10);
     let alignment = f32::abs(axis_x * surface_x + axis_y * surface_y + axis_z * surface_z);
     let cutoff = decals.load(base + PARAMS_OFFSET + PARAM_CUTOFF);
-    let facing = if alignment + COS_EPS >= cutoff {
-        1.0
+    let facing = if normal_len2 > MIN_NORMAL_LEN2 {
+        if alignment + COS_EPS >= cutoff {
+            1.0
+        } else {
+            0.0
+        }
     } else {
-        0.0
+        // Both neighbours are background: there is no surface to judge the
+        // angle by, so keep the decal instead of punching a hole in thin
+        // geometry.
+        1.0
     };
     let fade = smoothstep(0.0, EDGE_FADE, 1.0 - extent);
-    let alpha =
+    let raw_alpha =
         decals.load(base + COLOR_OFFSET + COLOR_ALPHA) * fade * inside * facing * on_surface;
+    // The material-params target is a float texture: the blend factor has to
+    // be in range here, the target does not clamp it (the host already drops
+    // non-finite instances).
+    let alpha = raw_alpha.clamp(0.0, 1.0);
     if alpha == 0.0 {
         fragment_discard();
         return;

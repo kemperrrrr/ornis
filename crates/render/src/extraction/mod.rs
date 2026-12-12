@@ -604,11 +604,13 @@ fn extract_with_stats(
 ) -> (FrameUpload, ExtractionStats) {
     let mut extracted = FrameUpload::default();
     let mut stats = ExtractionStats::default();
+    // Decals are their own lane: a scene with only decals has no posed
+    // renderable, so this must run before the early return below.
+    extracted.decals = extract_decals(store);
     let order = posed_entities(store);
     if order.is_empty() {
         return end_frame(extracted, stats, geometry);
     }
-    extracted.decals = extract_decals(store);
     let transforms = store.read_lane::<TransformDesc>();
     let globals = store.read_lane::<GlobalTransform>();
     let Some(meshes) = store.read_lane::<MeshDesc>() else {
@@ -1909,7 +1911,7 @@ mod tests {
         let centers: Vec<_> = upload
             .decals
             .iter()
-            .map(|decal| decal.inverse_model.inverse().w_axis.truncate())
+            .map(|decal| decal.model.w_axis.truncate())
             .collect();
         assert_eq!(
             centers,
@@ -1940,7 +1942,7 @@ mod tests {
             },
         );
         let upload = extract_render_data(store);
-        let model = upload.decals[0].inverse_model.inverse();
+        let model = upload.decals[0].model;
         assert!((model.x_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.y_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.z_axis.length() - 2.0).abs() < 1e-5, "{model:?}");

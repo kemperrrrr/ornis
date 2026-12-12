@@ -23,7 +23,6 @@ use glam::Vec3;
 use glam::Vec4;
 use ornis_gpu_abi::decal::COS_EPS;
 use ornis_gpu_abi::decal::EDGE_FADE;
-use ornis_gpu_abi::decal::PARAM_CUTOFF;
 use ornis_gpu_abi::decal::PARAMS_OFFSET;
 
 /// Decals one frame draws; the rest are dropped by priority.
@@ -80,8 +79,8 @@ pub struct Decal {
     /// The comparison uses the absolute dot product, so both faces of a
     /// surface count (a normal and its opposite: a thin wall is painted from
     /// either side). `0` accepts only surfaces whose normal is parallel to
-    /// the axis, [`std::f32::consts::FRAC_PI_2`] accepts every surface (the
-    /// cosine is ~0, so the default filters nothing at grazing angles).
+    /// the axis, [`std::f32::consts::FRAC_PI_2`] accepts every surface (its
+    /// cosine is ~0). The default is [`std::f32::consts::FRAC_PI_3`] (60°).
     /// Values above `π/2` mean the same as `π/2`. A small tolerance
     /// ([`COS_EPS`]) keeps the CPU reference and the GPU agreeing on the
     /// boundary. Non-finite values fall back to
@@ -108,18 +107,38 @@ impl Default for Decal {
     }
 }
 
-/// One decal packed for the frame: world-to-local transform and material.
+/// Material parameters painted by one decal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecalParams {
+    /// Roughness painted into the specular lane, `[0, 1]`.
+    pub roughness: f32,
+    /// Metalness painted into the base-parameter lane, `[0, 1]`.
+    pub metallic: f32,
+    /// Cosine of the normal cutoff (`>= 0` after clamping the angle).
+    pub cutoff: f32,
+}
+
+impl DecalParams {
+    /// GPU words of the parameter block: `x` roughness, `y` metalness,
+    /// `z` cutoff cosine, `w` unused.
+    pub fn to_array(self) -> [f32; 4] {
+        [self.roughness, self.metallic, self.cutoff, 0.0]
+    }
+}
+
+/// One decal packed for the frame: world transform and material.
+///
+/// One matrix is the source of truth: [`Self::model`] places the box and
+/// [`Self::pack_into`] derives the inverse the shader reads, so the two
+/// cannot disagree.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecalInstance {
-    /// World → decal-local space; the box is `[-1, 1]` on every axis.
-    pub inverse_model: Mat4,
-    /// Decal-local → world space, kept on the CPU for culling and screen
-    /// bounds. It is not packed into the GPU buffer.
+    /// Decal-local → world space: the box is `[-1, 1]` on every axis.
     pub model: Mat4,
-    /// Base color; alpha is the strongest mask.
+    /// Base color, clamped to `[0, 1]`; alpha is the strongest mask.
     pub base_color: Vec4,
-    /// `x` roughness, `y` metalness, `z` cosine of the normal cutoff.
-    pub params: Vec4,
+    /// Material parameters, clamped to their domain.
+    pub params: DecalParams,
 }
 
 impl DecalInstance {
@@ -132,16 +151,21 @@ impl DecalInstance {
     /// entity transform's `scale`.
     ///
     /// Degenerate input is sanitized rather than propagated: half extents
-    /// (after scaling) keep their magnitude, are finite and at least `1e-4`,
-    /// and a non-finite cutoff becomes [`std::f32::consts::FRAC_PI_2`]. The
-    /// rest of the material can still be non-finite; [`Self::is_finite`]
-    /// reports it and extraction drops such a decal.
+    /// (after scaling) keep their magnitude and parity, are finite and at
+    /// least `1e-4`; the material and alpha are clamped to `[0, 1]`; a
+    /// non-finite cutoff becomes [`std::f32::consts::FRAC_PI_2`]. Non-finite
+    /// material values are not clamped away (a `NaN` stays); [`Self::is_finite`]
+    /// reports them and extraction drops such a decal.
+    ///
+    /// A mirrored transform keeps its reflection in [`Self::model`], so a
+    /// textured decal can flip its UVs later.
     pub fn new_scaled(decal: &Decal, translation: Vec3, rotation: Quat, scale: Vec3) -> Self {
         let extent = |half: f32, scale: f32| {
-            // Mirroring (negative scale) must not collapse the box.
-            let value = (half * scale).abs();
+            let value = half * scale;
             if value.is_finite() {
-                value.max(MIN_HALF_EXTENT)
+                // Mirroring (negative scale) must not collapse the box; the
+                // sign is kept so the model matrix stays a reflection.
+                value.abs().max(MIN_HALF_EXTENT).copysign(value)
             } else {
                 MIN_HALF_EXTENT
             }
@@ -158,19 +182,29 @@ impl DecalInstance {
         };
         let model = Mat4::from_scale_rotation_translation(half_extents, rotation, translation);
         Self {
-            inverse_model: model.inverse(),
             model,
-            base_color: decal.base_color,
-            params: Vec4::new(decal.roughness, decal.metallic, cutoff.cos(), 0.0),
+            // The blend factor of material params is this alpha and the
+            // material-params target is a float texture: it does not clamp.
+            base_color: Vec4::new(
+                decal.base_color.x.clamp(0.0, 1.0),
+                decal.base_color.y.clamp(0.0, 1.0),
+                decal.base_color.z.clamp(0.0, 1.0),
+                decal.base_color.w.clamp(0.0, 1.0),
+            ),
+            params: DecalParams {
+                roughness: decal.roughness.clamp(0.0, 1.0),
+                metallic: decal.metallic.clamp(0.0, 1.0),
+                cutoff: cutoff.cos(),
+            },
         }
     }
 
     /// `true` when every packed word is finite (a safe buffer write).
     ///
-    /// [`Self::new_scaled`] already sanitizes the geometry; this guards the
-    /// material fields a caller can still set to `NaN`/`inf`.
+    /// [`Self::new_scaled`] already sanitizes the geometry and clamps the
+    /// material; this guards values a caller can still set to `NaN`/`inf`.
     pub fn is_finite(&self) -> bool {
-        self.inverse_model
+        self.model
             .to_cols_array()
             .iter()
             .chain(self.base_color.to_array().iter())
@@ -186,22 +220,22 @@ impl DecalInstance {
     /// total.
     pub const WORDS: usize = (PARAMS_OFFSET + 4) as usize;
 
-    /// Appends this instance's GPU words to `words`.
+    /// Appends this instance's GPU words to `words` (the inverse model, the
+    /// colour and the parameters).
     pub fn pack_into(&self, words: &mut Vec<f32>) {
-        words.extend_from_slice(&self.inverse_model.to_cols_array());
+        words.extend_from_slice(&self.model.inverse().to_cols_array());
         words.extend_from_slice(&self.base_color.to_array());
         words.extend_from_slice(&self.params.to_array());
     }
 
     /// World direction of the box's local Z axis.
     pub fn axis(&self) -> Vec3 {
-        let row = self.inverse_model.row(2);
-        Vec3::new(row.x, row.y, row.z).normalize_or_zero()
+        self.model.z_axis.truncate().normalize_or_zero()
     }
 
     /// Decal-local coordinates of a world point.
     pub fn local(&self, world: Vec3) -> Vec3 {
-        self.inverse_model.transform_point3(world)
+        self.model.inverse().transform_point3(world)
     }
 
     /// Footprint UV (`[0, 1]` across the box) and decal-local coordinates of
@@ -221,6 +255,7 @@ impl DecalInstance {
     /// `0` outside the box, when the normal is outside
     /// [`Decal::normal_cutoff`](crate::decal::Decal::normal_cutoff), or when
     /// the material is fully transparent.
+    ///
     /// Fades toward the box walls so a decal does not smear along a
     /// silhouette.
     pub fn mask(&self, world: Vec3, normal: Vec3) -> f32 {
@@ -229,7 +264,7 @@ impl DecalInstance {
         };
         let extent = local.abs().max_element();
         let alignment = normal.normalize_or_zero().dot(self.axis()).abs();
-        if alignment + COS_EPS < self.params[PARAM_CUTOFF as usize] {
+        if alignment + COS_EPS < self.params.cutoff {
             return 0.0;
         }
         let t = ((1.0 - extent) / EDGE_FADE).clamp(0.0, 1.0);
@@ -247,7 +282,6 @@ mod tests {
     use super::Decal;
     use super::DecalInstance;
     use super::LOCAL_TO_UV;
-    use super::PARAM_CUTOFF;
     use super::PARAMS_OFFSET;
     use glam::Quat;
     use glam::Vec3;
@@ -330,7 +364,7 @@ mod tests {
         assert_eq!(words.len(), DecalInstance::WORDS);
         assert_eq!(
             &words[..MODEL_WORDS as usize],
-            &instance.inverse_model.to_cols_array()
+            &instance.model.inverse().to_cols_array()
         );
         assert_eq!(
             &words[COLOR_OFFSET as usize..PARAMS_OFFSET as usize],
@@ -341,7 +375,8 @@ mod tests {
             &instance.params.to_array()
         );
         assert_eq!(
-            instance.params[PARAM_CUTOFF as usize], instance.params.z,
+            instance.params.to_array()[2],
+            instance.params.cutoff,
             "the cutoff lane is the third parameter"
         );
     }
@@ -364,7 +399,7 @@ mod tests {
                 Quat::IDENTITY,
             );
             assert!(instance.is_finite(), "{half_extents:?}");
-            assert!(instance.params.z.is_finite(), "{half_extents:?}");
+            assert!(instance.params.cutoff.is_finite(), "{half_extents:?}");
         }
     }
 
@@ -379,9 +414,9 @@ mod tests {
             Quat::IDENTITY,
         );
         assert!(
-            (instance.params.z - 0.0).abs() < 1e-6,
+            (instance.params.cutoff - 0.0).abs() < 1e-6,
             "cos(FRAC_PI_2): {}",
-            instance.params.z
+            instance.params.cutoff
         );
     }
 
@@ -395,10 +430,33 @@ mod tests {
             &decal,
             Vec3::ZERO,
             Quat::IDENTITY,
-            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, 1.0),
         );
         assert!((mirrored.model.x_axis.length() - plain.model.x_axis.length()).abs() < 1e-6);
         assert!((mirrored.model.z_axis.length() - plain.model.z_axis.length()).abs() < 1e-6);
+        // The reflection survives in the model matrix, so a future textured
+        // decal can mirror its UVs.
+        assert!(mirrored.model.determinant() < 0.0);
+        assert!(plain.model.determinant() > 0.0);
+    }
+
+    #[test]
+    fn the_material_is_clamped_to_its_domain() {
+        // The material-params target is a float texture: the blend factor and
+        // the painted values must already be in range.
+        let instance = DecalInstance::new(
+            &Decal {
+                base_color: Vec4::new(2.0, -1.0, 0.5, 2.0),
+                roughness: 2.0,
+                metallic: -1.0,
+                ..Default::default()
+            },
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        assert_eq!(instance.base_color, Vec4::new(1.0, 0.0, 0.5, 1.0));
+        assert_eq!(instance.params.roughness, 1.0);
+        assert_eq!(instance.params.metallic, 0.0);
     }
 
     #[test]

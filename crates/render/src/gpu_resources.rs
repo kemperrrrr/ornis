@@ -613,7 +613,9 @@ fn csm_camera_args(view: &crate::camera::CameraView) -> Option<(f32, f32, [f32; 
     ))
 }
 
-/// Report a frame culling event once per reason (see `report_frame_cull`).
+/// Surfaces the frame culler's host-facing events (#337): each new reason
+/// a selected mode left the shared batch unculled (once per reason, review
+/// R9) and every audit rebuild.
 fn report_frame_cull(renderer: &Renderer3D) {
     report_cull_disengaged(renderer.take_frame_cull_notice());
     report_cull_rebuild(renderer);
