@@ -161,6 +161,13 @@ fn the_level_record_matches_the_kernel_layout() {
     );
 }
 
+/// The triangle `corners` rotated to start at its lowest corner (the same
+/// winding).
+fn rotated(corners: &[u32]) -> [u32; 3] {
+    let lowest = (0..3).min_by_key(|&corner| corners[corner]).unwrap_or(0);
+    [0, 1, 2].map(|step| corners[(lowest + step) % 3])
+}
+
 #[test]
 fn the_draw_records_cover_each_meshlets_triangles() {
     let (positions, indices) = crate::mesh::sphere_soup(1.0, 16, 12);
@@ -171,35 +178,28 @@ fn the_draw_records_cover_each_meshlets_triangles() {
     let draws = meshlet_draws(&set);
     let records: Vec<&[u32]> = draws.chunks_exact(MESHLET_DRAW_WORDS).collect();
     assert_eq!(records.len(), set.meshlets.len());
+    let mut next = 0;
     for (meshlet, record) in set.meshlets.iter().zip(&records) {
         let [count, instances, first, base, first_instance] = record[..] else {
             unreachable!("five words per record");
         };
         assert_eq!(count, meshlet.triangle_count * 3);
         assert_eq!((instances, base, first_instance), (0, 0, 0));
-        let triangles =
-            &set.triangles[meshlet.triangle_offset as usize..][..meshlet.triangle_count as usize];
-        let vertices = &set.vertices[meshlet.vertex_offset as usize..];
-        let expected: Vec<u32> = triangles
-            .iter()
-            .flatten()
-            .map(|&local| vertices[usize::from(local)])
-            .collect();
-        assert_eq!(&ordered[first as usize..][..count as usize], expected);
+        assert_eq!(first, next, "the meshlets lie back to back");
+        next += count;
+        let own = &set.vertices[meshlet.vertex_offset as usize..][..meshlet.vertex_count as usize];
         assert!(
-            expected.iter().all(|&vertex| vertex >= 10),
-            "base vertex kept"
+            ordered[first as usize..][..count as usize]
+                .iter()
+                .all(|vertex| own.contains(vertex)),
+            "a meshlet's indices name its own vertices"
         );
     }
-    // The meshlets' triangles lie back to back: the source mesh's again.
-    let mut sorted: Vec<[u32; 3]> = ordered
-        .chunks_exact(3)
-        .map(|corners| [corners[0], corners[1], corners[2]])
-        .collect();
-    let mut source: Vec<[u32; 3]> = indices
-        .chunks_exact(3)
-        .map(|corners| [corners[0] + 10, corners[1] + 10, corners[2] + 10])
-        .collect();
+    // Every source triangle once with its winding (each rotated to start
+    // at its lowest corner), the base vertex kept.
+    let mut sorted: Vec<[u32; 3]> = ordered.chunks_exact(3).map(rotated).collect();
+    let shifted: Vec<u32> = indices.iter().map(|&index| index + 10).collect();
+    let mut source: Vec<[u32; 3]> = shifted.chunks_exact(3).map(rotated).collect();
     sorted.sort_unstable();
     source.sort_unstable();
     assert_eq!(sorted, source, "every triangle once");

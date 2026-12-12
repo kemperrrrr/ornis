@@ -9,7 +9,8 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::INSTANCE_COUNT_WORD;
+use super::wiring::buffer;
+use super::{INSTANCE_COUNT_WORD, grown};
 use crate::meshlet_cull::MESHLET_DRAW_WORDS;
 
 /// What the last completed readback found: the pairs one frame kept and
@@ -56,15 +57,10 @@ fn lock(phase: &Mutex<Phase>) -> std::sync::MutexGuard<'_, Phase> {
     phase.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A mappable buffer of `bytes`.
-fn mappable(device: &wgpu::Device, bytes: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("meshlet draws readback"),
-        size: bytes.max(wgpu::MAP_ALIGNMENT),
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
+/// Label of the mappable buffer.
+const LABEL: &str = "meshlet draws readback";
+/// Usage of the mappable buffer.
+const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST);
 
 /// The pairs `records` (draw records' words) count.
 fn kept_pairs(records: &[u32]) -> u32 {
@@ -78,7 +74,7 @@ impl KeptReadback {
     /// An idle readback.
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
-            buffer: mappable(device, wgpu::MAP_ALIGNMENT),
+            buffer: buffer(device, LABEL, wgpu::MAP_ALIGNMENT, USAGE),
             copied: 0,
             phase: Arc::new(Mutex::new(Phase::Idle)),
         }
@@ -97,18 +93,10 @@ impl KeptReadback {
         if *lock(&self.phase) != Phase::Idle || bytes == 0 {
             return;
         }
-        self.fit(device, bytes);
+        self.buffer = grown(device, (&self.buffer, bytes), (LABEL, USAGE));
         encoder.copy_buffer_to_buffer(draw, 0, &self.buffer, 0, bytes);
         self.copied = bytes;
         *lock(&self.phase) = Phase::Copied;
-    }
-
-    /// Grows the mappable buffer to `bytes`.
-    fn fit(&mut self, device: &wgpu::Device, bytes: u64) {
-        let grown = Some(bytes)
-            .filter(|&bytes| self.buffer.size() < bytes)
-            .map(|bytes| mappable(device, bytes));
-        grown.into_iter().for_each(|buffer| self.buffer = buffer);
     }
 
     /// Advances the readback; the kept pairs once a map completed. Call it

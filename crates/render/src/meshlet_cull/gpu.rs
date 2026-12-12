@@ -307,10 +307,8 @@ impl MeshletCull {
     /// it through its key).
     fn fit_records(&mut self, device: &wgpu::Device, count: usize) {
         let bytes = records_bytes(self.stride, count);
-        let grown = Some(bytes)
-            .filter(|&bytes| self.params.size() < bytes)
-            .map(|bytes| buffer(device, "meshlet records", bytes, PARAMS_USAGE));
-        grown.into_iter().for_each(|params| self.params = params);
+        let records = ("meshlet records", PARAMS_USAGE);
+        self.params = grown(device, (&self.params, bytes), records);
     }
 
     /// The group over `borrowed` (see [`STORAGE_BINDINGS`]), the records,
@@ -391,7 +389,7 @@ fn drawn_meshlets(levels: &[std::ops::Range<u32>], drawn: u32) -> u32 {
 
 /// `current`, or a new buffer labelled `label` with `usage` of at least
 /// `bytes` when `current` is shorter.
-fn grown(
+pub(super) fn grown(
     device: &wgpu::Device,
     (current, bytes): (&wgpu::Buffer, u64),
     (label, usage): (&str, wgpu::BufferUsages),
