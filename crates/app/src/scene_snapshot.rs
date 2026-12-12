@@ -138,6 +138,14 @@ struct RenderComponents {
 
 impl ApiScene {
     fn into_snapshot(self) -> SceneSnapshot {
+        // A parent that is not part of this snapshot (filtered or omitted)
+        // would make the replica reject the whole scene and freeze on the
+        // last frame. Degrade to a root instead; ids are unique per snapshot.
+        let live_ids: std::collections::HashSet<u32> = self
+            .entities
+            .iter()
+            .filter_map(|entity| entity.id)
+            .collect();
         let mut entities = Vec::with_capacity(self.entities.len());
         let mut meta = Vec::with_capacity(self.entities.len());
         for entity in self.entities {
@@ -148,6 +156,7 @@ impl ApiScene {
                 editor,
                 components,
             } = entity;
+            let parent = parent.filter(|parent| live_ids.contains(parent));
             entities.push(EntityDesc {
                 name: String::new(),
                 transform: components.transform,
@@ -278,6 +287,29 @@ mod tests {
         assert_eq!(live.scene.entities[1].id.as_deref(), Some("e2"));
         assert_eq!(live.scene.entities[1].parent.as_deref(), Some("e1"));
         assert_eq!(live.scene.entities[0].parent, None);
+    }
+
+    #[test]
+    fn dangling_wire_parent_degrades_to_a_root() {
+        // A parent missing from the snapshot would otherwise make the whole
+        // scene invalid and freeze the viewport on an old frame.
+        let json = r#"{
+            "version": 1, "sequence": 1,
+            "entities": [
+                {"id": 2, "generation": 0, "parent": 99, "components": {
+                    "Transform": {"translation": [1.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                    "Mesh": {"Sphere": {"radius": 1.0, "segments": 8, "rings": 4}},
+                    "Material": {"Dielectric": {"base_color": [1.0, 1.0, 1.0], "roughness": 0.5}}
+                }}
+            ],
+            "lights": [],
+            "camera": {"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0},
+            "ambient": [0.1, 0.1, 0.1]
+        }"#;
+        let live = parse_scene_json(json).expect("snapshot parses");
+        assert_eq!(live.meta[0].parent, None, "unknown parent is dropped");
+        assert_eq!(live.scene.entities[0].parent, None);
+        assert_eq!(live.scene.entities[0].id.as_deref(), Some("e2"));
     }
 
     #[test]

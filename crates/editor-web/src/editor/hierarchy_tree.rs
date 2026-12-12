@@ -14,10 +14,22 @@ pub(super) const ROW_PADDING: usize = 6;
 /// Extra padding per hierarchy level, in px.
 pub(super) const INDENT_STEP: usize = 14;
 
-/// One visible row: the entity and its depth in the `ChildOf` tree.
+/// One visible row: the entity, its depth in the `ChildOf` tree and its
+/// precomputed selection key (`id:generation`).
 pub(super) struct TreeRowData {
     pub entity: EntitySnapshot,
     pub depth: usize,
+    pub key: String,
+}
+
+impl TreeRowData {
+    fn new(entity: &EntitySnapshot, depth: usize) -> Self {
+        Self {
+            entity: entity.clone(),
+            depth,
+            key: entity.key(),
+        }
+    }
 }
 
 /// Build the visible tree. A filtered child keeps its ancestors so the
@@ -72,11 +84,8 @@ pub(super) fn tree_rows(
         if !seen.insert(id) || !matched.contains(&id) {
             continue;
         }
-        let entity = visible[index[&id]];
-        rows.push(TreeRowData {
-            entity: entity.clone(),
-            depth,
-        });
+        let position = index[&id];
+        rows.push(TreeRowData::new(visible[position], depth));
         if !expand_all && collapsed.contains(keys[index[&id]].as_str()) {
             hidden.extend(descendants_of(&children, id));
             continue;
@@ -90,10 +99,7 @@ pub(super) fn tree_rows(
     // Cyclic links cannot be represented in the tree; show them as roots.
     for entity in &visible {
         if !hidden.contains(&entity.id) && matched.contains(&entity.id) && seen.insert(entity.id) {
-            rows.push(TreeRowData {
-                entity: (*entity).clone(),
-                depth: 0,
-            });
+            rows.push(TreeRowData::new(entity, 0));
         }
     }
     rows

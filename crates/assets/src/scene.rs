@@ -1316,16 +1316,14 @@ struct SceneOut<'a> {
 }
 
 /// Display name written as the bare string (legacy output only).
-struct BareName<'a>(Option<&'a str>);
+struct DisplayName<'a>(Option<&'a str>);
 
-impl BareName<'_> {
-    /// `skip_serializing_if` predicate.
-    fn is_none(&self) -> bool {
-        self.0.is_none()
-    }
+/// `skip_serializing_if` predicate for [`DisplayName`].
+fn is_absent_name(name: &DisplayName<'_>) -> bool {
+    name.0.is_none()
 }
 
-impl Serialize for BareName<'_> {
+impl Serialize for DisplayName<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             Some(name) => serializer.serialize_str(name),
@@ -1341,8 +1339,8 @@ struct EntityOut<'a> {
     /// Only written for legacy output: format 1 keeps the identity in the
     /// `Name` component alone (one place to rename by hand). Bare string, not
     /// `Some(...)`, so a plain RON deserializer can read it.
-    #[serde(skip_serializing_if = "BareName::is_none")]
-    name: BareName<'a>,
+    #[serde(skip_serializing_if = "is_absent_name")]
+    name: DisplayName<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1658,20 +1656,29 @@ fn component_value<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-/// RON options shared by reading and writing scenes.
+/// RON options for reading scenes.
 ///
-/// `implicit_some` writes optional fields bare (`parent: "id"`, no `Some(...)`
-/// wrapper) and accepts both forms on read, so hand-edited files and files
-/// written by the pre-component serializer keep parsing.
-fn scene_ron_options() -> ron::Options {
+/// `implicit_some` is enabled by default here so files without the
+/// `#![enable(implicit_some)]` header (older saves) keep parsing; files
+/// written by [`Scene::to_ron`] carry the header and parse with plain
+/// `ron::from_str` too. Both forms accept optional fields bare
+/// (`parent: "id"`) or the legacy `Some(...)` wrapper.
+fn scene_ron_read_options() -> ron::Options {
     ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+}
+
+/// Pretty config for writing scenes: enables `implicit_some` *explicitly* so
+/// the serializer emits the `#![enable(implicit_some)]` header. The file then
+/// documents its own extension instead of relying on the reader's options.
+fn scene_ron_write_config() -> ron::ser::PrettyConfig {
+    ron::ser::PrettyConfig::default().extensions(ron::extensions::Extensions::IMPLICIT_SOME)
 }
 
 impl Scene {
     /// Load a scene from a RON file. Syntax errors and format violations are
     /// typed; no partially loaded scene is ever returned.
     pub fn from_ron(ron_str: &str) -> Result<Self, SceneError> {
-        let file: SceneFile = scene_ron_options().from_str(ron_str)?;
+        let file: SceneFile = scene_ron_read_options().from_str(ron_str)?;
         Self::from_file(file)
     }
 
@@ -1883,7 +1890,7 @@ impl Scene {
             normalized.promote_to_v1();
             return normalized.to_ron();
         }
-        Ok(scene_ron_options().to_string_pretty(&self.out(), Default::default())?)
+        Ok(ron::Options::default().to_string_pretty(&self.out(), scene_ron_write_config())?)
     }
 
     /// Ambient multiplier as [`LinearRgb`].
@@ -1930,8 +1937,10 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
             match state.get(node).copied() {
                 Some(2) => break,
                 Some(_) => {
+                    // Name a cycle member, not the chain start: for
+                    // A → B → C → B the problem is B/C, not A.
                     return Err(SceneError::InvalidEntity {
-                        entity: id.clone(),
+                        entity: node.to_owned(),
                         message: format!("parent cycle through '{node}'"),
                     });
                 }
@@ -2020,7 +2029,7 @@ impl EntityDesc {
             }
         }
         EntityOut {
-            name: BareName(legacy.then_some(self.name.as_str())),
+            name: DisplayName(legacy.then_some(self.name.as_str())),
             id: if legacy { None } else { self.id.as_deref() },
             parent: self.parent_id(),
             components: CanonicalComponents(components),

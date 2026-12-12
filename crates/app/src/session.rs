@@ -86,7 +86,7 @@ use glam::Vec3;
 use serde_json::Value;
 
 use ornis_animation::{Animator, JointPose, SkelClip, SkelPlayer, Skeleton, SkinnedMesh};
-use ornis_core::hierarchy::{ChildOf, set_parent};
+use ornis_core::hierarchy::{ChildOf, Transform, set_parent};
 use ornis_core::mutation::{
     AppliedMutation, FixedStructuralQueue, FrameStructuralQueue, Mutation, MutationBus,
     MutationPlugin, apply_mutations,
@@ -1078,19 +1078,32 @@ impl EditorSession {
         // Saves always write the current format, even if the source file was
         // legacy; ids and component payloads were assigned on load.
         scene.promote_to_v1();
+        // Last line of defense for the single-camera invariant: whatever
+        // path inserted a second `Camera`, the file the loader rejects must
+        // never reach the disk.
+        let cameras = scene
+            .entities
+            .iter()
+            .filter(|entity| entity.components.contains_key("Camera"))
+            .count();
+        if cameras > 1 {
+            return Err(SceneFileError::Serialize(format!(
+                "{cameras} Camera components; only one active camera is supported"
+            )));
+        }
         let ron = scene
             .to_ron()
             .map_err(|e| SceneFileError::Serialize(e.to_string()))?;
         // A legacy file is rewritten in place and the old format is not
-        // readable by older binaries: keep the original once as `.bak`.
+        // readable by older binaries: keep the original as `.bak` (rewritten
+        // on every migration, e.g. after a `git checkout` of the old file).
         if self.would_migrate(resolved) && resolved.exists() {
             let backup = backup_path(resolved);
-            if !backup.exists() {
-                fs::copy(resolved, &backup).map_err(|e| SceneFileError::Write {
-                    path: backup.display().to_string(),
-                    reason: e.to_string(),
-                })?;
-            }
+            let original = fs::read_to_string(resolved).map_err(|e| SceneFileError::Read {
+                path: resolved.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            atomic_write(&backup, &original)?;
         }
         atomic_write(resolved, &ron)?;
         // Rewriting the source (or the first save of a text-loaded scene)
@@ -2273,29 +2286,81 @@ fn refresh_environment_from_components(world: &mut EditorSession) {
 /// resume. Unbound bodies (the usual case in Edit) need nothing — `sync_in`
 /// binds them at the edited pose.
 fn teleport_edited_body(world: &mut EditorSession, entity: Entity) {
-    let Some(transform) = world
+    let Some(desc) = world
         .store()
         .and_then(|store| store.read_lane::<TransformDesc>())
         .and_then(|lane| lane.get(entity).cloned())
     else {
         return;
     };
-    if let Some(store) = world.store_mut()
-        && let Some(mut body) = store
-            .read_lane::<RigidBody>()
-            .and_then(|lane| lane.get(entity).cloned())
-    {
-        body.velocity = Vec3::ZERO;
-        body.angular_velocity = Vec3::ZERO;
-        store.insert(entity, body);
+    // The edit moves the whole subtree: keep the local hierarchy lane in
+    // step, propagate, then carry every moved body to its new world pose
+    // (the solver would otherwise snap children back).
+    let mut moved: Vec<(Entity, ornis_core::GlobalTransform)> = Vec::new();
+    if let Some(store) = world.store_mut() {
+        if let Some(mut locals) = store.write_lane::<Transform>() {
+            locals.insert(
+                entity,
+                Transform {
+                    translation: desc.translation,
+                    rotation: desc.rotation,
+                    scale: desc.scale,
+                },
+            );
+        }
+        ornis_core::hierarchy::propagate_transforms(store);
+        let subtree = subtree_entities(store, entity);
+        if let Some(globals) = store.read_lane::<ornis_core::GlobalTransform>() {
+            for descendant in subtree {
+                if let Some(global) = globals.get(descendant) {
+                    moved.push((descendant, *global));
+                }
+            }
+        }
+        for (descendant, global) in &moved {
+            let body = store
+                .read_lane::<RigidBody>()
+                .and_then(|lane| lane.get(*descendant).cloned());
+            if let Some(mut body) = body {
+                body.position = global.translation;
+                body.orientation = global.rotation.get();
+                body.velocity = Vec3::ZERO;
+                body.angular_velocity = Vec3::ZERO;
+                store.insert(*descendant, body);
+            }
+        }
     }
     let Some(runtime) = world.world().resources().get::<Mutex<PhysicsRuntime>>() else {
         return;
     };
     let mut runtime = runtime.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(handle) = runtime.handle_of(entity) {
-        runtime.drive_pose(handle, transform.translation, transform.rotation.get());
+    for (descendant, global) in moved {
+        if let Some(handle) = runtime.handle_of(descendant) {
+            runtime.drive_pose(handle, global.translation, global.rotation.get());
+        }
     }
+}
+
+/// `root` and every descendant, cycle-safe, in `Children` order.
+fn subtree_entities(store: &SmartStore, root: Entity) -> Vec<Entity> {
+    let Some(children) = store.read_lane::<ornis_core::hierarchy::Children>() else {
+        return vec![root];
+    };
+    let mut out = vec![root];
+    let mut seen: HashSet<Entity> = [root].into_iter().collect();
+    let mut index = 0;
+    while index < out.len() {
+        let entity = out[index];
+        index += 1;
+        if let Some(kids) = children.get(entity) {
+            for kid in &kids.0 {
+                if seen.insert(*kid) {
+                    out.push(*kid);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn handle_custom(
@@ -5305,6 +5370,68 @@ mod tests {
         assert_eq!(
             body_order, world.alive,
             "bodies are inserted in file order, not HashMap order"
+        );
+    }
+
+    #[test]
+    fn save_rejects_two_cameras() {
+        let (mut world, dir) = sandboxed_session("two-cameras-save");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let first = world.spawn(Some("Main".into()));
+        let second = world.spawn(Some("Alt".into()));
+        {
+            let store = world.world_mut().store_mut().expect("store");
+            store.insert(first, CameraDesc::default());
+            store.insert(second, CameraDesc::default());
+        }
+        let error = world.save_scene_file(&path).expect_err("two cameras");
+        assert!(error.to_string().contains("Camera"), "{error}");
+        assert!(!path.as_path().exists(), "nothing was written");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_transform_edit_moves_descendant_bodies() {
+        let mut world = EditorSession::new();
+        let parent = world.spawn_with(
+            Some("Parent".into()),
+            TransformDesc::IDENTITY,
+            default_mesh(),
+            default_material(),
+        );
+        let child = world.spawn_with(
+            Some("Child".into()),
+            TransformDesc::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            default_mesh(),
+            default_material(),
+        );
+        ornis_core::set_parent(world.world_mut().store_mut().expect("store"), child, parent)
+            .expect("parent");
+        let before = world
+            .store()
+            .and_then(|store| store.read_lane::<RigidBody>())
+            .and_then(|lane| lane.get(child).cloned())
+            .expect("child body")
+            .position;
+        let (ev_tx, _ev_rx) = unbounded();
+        world.handle_command(
+            &set_component(
+                parent.id(),
+                Some(parent.generation()),
+                "Transform",
+                r#"{"translation":[5.0,0.0,0.0],"rotation":[0.0,0.0,0.0,1.0],"scale":[1.0,1.0,1.0]}"#,
+            ),
+            &ev_tx,
+        );
+        let after = world
+            .store()
+            .and_then(|store| store.read_lane::<RigidBody>())
+            .and_then(|lane| lane.get(child).cloned())
+            .expect("child body")
+            .position;
+        assert!(
+            (after - (before + Vec3::new(5.0, 0.0, 0.0))).length() < 1e-3,
+            "the descendant body follows the edited parent: {before:?} -> {after:?}"
         );
     }
 

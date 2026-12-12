@@ -66,11 +66,15 @@ pub fn Hierarchy() -> Element {
                 }
                 for row in rows {
                     TreeRow {
-                        key: "{row.entity.key()}",
-                        entity: row.entity.clone(),
+                        key: "{row.key}",
                         depth: row.depth,
-                        selected: selected.as_deref() == Some(row.entity.key().as_str()),
-                        collapsed: collapsed.iter().any(|key| key == &row.entity.key()),
+                        selected: selected.as_deref() == Some(row.key.as_str()),
+                        // With a filter active the tree is fully expanded (see
+                        // `tree_rows`), so the caret must show that state
+                        // instead of the stored collapse.
+                        collapsed: filter.trim().is_empty()
+                            && collapsed.iter().any(|entry| entry == &row.key),
+                        entity: row.entity,
                     }
                 }
             }

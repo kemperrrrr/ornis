@@ -117,6 +117,10 @@ pub(crate) type ParsedComponents = Vec<(String, Box<dyn std::any::Any>)>;
 
 /// Resolved ids of a scene after validating its hierarchy (dangling parents,
 /// self-parents, cycles, duplicate ids). Shared by every load path.
+///
+/// A file parsed by `Scene::from_ron` was already validated there; this runs
+/// again for programmatically built scenes and is cheap (one linear pass),
+/// so there is exactly one rule set instead of two.
 pub(crate) fn validated_scene_ids(
     scene: &ornis_assets::Scene,
 ) -> Result<Vec<String>, SceneLoadError> {

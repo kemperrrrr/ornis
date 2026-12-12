@@ -23,6 +23,9 @@ editor_test.html
 /mutants.out/
 /mutants.out.old/
 
+# Scene backup written once before a legacy → format 1 migration
+*.ron.bak
+
 # wasm-pack output for the editor viewport (rebuilt by `cargo xtask editor`)
 /editor-v2/pkg/
 # wasm-pack output for the Dioxus frontend (rebuilt by `cargo xtask editor`)
