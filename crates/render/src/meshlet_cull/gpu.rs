@@ -12,6 +12,10 @@
 //! listed counts, the culling dispatched indirectly, and a copy of the draw
 //! records for the readback (`readback`). The draw (`draw`) then issues one
 //! indexed indirect draw per meshlet.
+//!
+//! A level limit ([`MeshletCull::set_level_limit`]) culls only the finest
+//! levels; the caller draws the coarser ones another way (the renderer
+//! draws its LOD levels past the finest through the instance draw).
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -86,6 +90,8 @@ pub struct MeshletCull {
     rows: u32,
     /// The device's workgroup limit per dispatch dimension.
     group_limit: u32,
+    /// Most levels culled, the finest first ([`Self::set_level_limit`]).
+    level_limit: u32,
     /// What the lists may take of the device.
     list_limits: ListLimits,
     /// One record per dispatch, [`Self::stride`] apart; grows with them.
@@ -120,7 +126,7 @@ pub struct MeshletCull {
 type GroupKey = ([wgpu::Buffer; BORROWED_COUNT], [wgpu::Buffer; OWNED_COUNT]);
 
 /// What the list groups bind: the output, the region and stride of its
-/// lists, and the geometry's meshlets (one group each).
+/// lists, and the meshlets they have room for (one group each).
 type ListGroupKey = (wgpu::Buffer, u32, u32, u32);
 
 /// Changing buffers the culling owns in its group: records, draw buffer,
@@ -144,6 +150,7 @@ impl MeshletCull {
             stride,
             rows: limits.max_compute_workgroups_per_dimension,
             group_limit: limits.max_compute_workgroups_per_dimension,
+            level_limit: u32::MAX,
             list_limits: ListLimits::of(&limits),
             params: buffer(device, "meshlet records", params_bytes, PARAMS_USAGE),
             draw: buffer(device, "meshlet draws", INITIAL_BYTES, DRAW_USAGE),
@@ -159,8 +166,9 @@ impl MeshletCull {
         }
     }
 
-    /// Stages the culling of every level `culler` draws this frame against
-    /// `geometry`'s meshlets under `view`: one record per dispatch, as
+    /// Stages the culling of the levels `culler` draws this frame, up to
+    /// the level limit, against `geometry`'s meshlets under `view`: one
+    /// record per dispatch, as
     /// queue writes. Call it once per submit, after the culler staged its
     /// frame and after the previous frame's submit (it also advances the
     /// readback). Whether it staged: [`false`] when the lists (a region's
@@ -186,8 +194,9 @@ impl MeshletCull {
         self.staged.is_some()
     }
 
-    /// Grows the lists to `geometry`'s meshlets at a stride holding
-    /// `region` slots each, and the draw buffer to its records; the stride,
+    /// Grows the lists to `geometry`'s meshlets of the levels up to the
+    /// level limit at a stride holding `region` slots each, and the draw
+    /// buffer to its records; the stride,
     /// or [`None`] (nothing grown) when the lists pass one storage binding.
     fn fit_lists(
         &mut self,
@@ -196,7 +205,8 @@ impl MeshletCull {
         geometry: &MeshletGeometry,
     ) -> Option<u32> {
         let stride = self.list_limits.stride(region);
-        let output = self.list_limits.output_bytes(geometry.meshlets, stride);
+        let room = drawn_meshlets(&geometry.levels, self.level_limit);
+        let output = self.list_limits.output_bytes(room, stride);
         output.map(|bytes| {
             let lists = ("meshlet lists", OUTPUT_USAGE);
             self.output = grown(device, (&self.output, bytes), lists);
@@ -206,8 +216,9 @@ impl MeshletCull {
         })
     }
 
-    /// Writes the records of every level `culler` draws against
-    /// `geometry`'s meshlets under `view`, their lists `stride` words apart.
+    /// Writes the records of the levels `culler` draws, up to the level
+    /// limit, against `geometry`'s meshlets under `view`, their lists
+    /// `stride` words apart.
     fn stage_records(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -218,8 +229,8 @@ impl MeshletCull {
             group_limit: self.group_limit,
             ..MeshletFrame::new(view, culler.region(), stride)
         };
-        let drawn = culler.drawn_levels();
-        let records = level_records(&frame, &geometry.levels, drawn, self.rows);
+        let levels = culler.drawn_levels().min(self.level_limit);
+        let records = level_records(&frame, &geometry.levels, levels, self.rows);
         self.fit_records(device, records.len());
         self.args.fit(device, records.len());
         queue.write_buffer(&self.params, 0, &record_bytes(&records, self.stride));
@@ -227,7 +238,9 @@ impl MeshletCull {
         self.lists = ListLayout {
             region: culler.region(),
             stride,
-            drawn: drawn_meshlets(&geometry.levels, drawn),
+            levels,
+            drawn: drawn_meshlets(&geometry.levels, levels),
+            room: drawn_meshlets(&geometry.levels, self.level_limit),
         };
     }
 
@@ -276,6 +289,20 @@ impl MeshletCull {
                 .copy(device, encoder, (&self.draw, self.lists.drawn));
         }
         true
+    }
+
+    /// Culls at most the first `levels` (at least one) of the levels the
+    /// culler draws, the lists sized for their meshlets only; the caller
+    /// draws the coarser levels another way. Default: every level.
+    pub fn set_level_limit(&mut self, levels: u32) {
+        self.level_limit = levels.max(1);
+    }
+
+    /// Levels the last [`stage`](Self::stage) culled: the first ones the
+    /// culler draws.
+    #[must_use]
+    pub fn culled_levels(&self) -> u32 {
+        self.lists.levels
     }
 
     /// Whether [`record`](Self::record) copies the draw records out for

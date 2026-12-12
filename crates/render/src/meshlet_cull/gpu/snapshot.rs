@@ -11,7 +11,7 @@ use crate::meshlet_cull::reference::MeshletPair;
 pub struct MeshletSnapshot {
     /// The listed pairs, meshlet by meshlet (each list in no fixed order).
     pub pairs: Vec<MeshletPair>,
-    /// The draw record of each meshlet of the drawn levels
+    /// The draw record of each meshlet of the culled levels
     /// (`DrawIndexedIndirectArgs` words).
     pub draws: Vec<[u32; MESHLET_DRAW_WORDS]>,
 }

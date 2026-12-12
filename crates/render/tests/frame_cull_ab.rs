@@ -43,7 +43,9 @@
 //! compacted batch inside the frustum and facing the eye (#235, stage 2b;
 //! its `meshlets` line gives the pairs the block's last readback kept and
 //! the meshlet draws of that frame), and `indirect_lod` / `meshlet_lod`:
-//! the two with the camera list split by mesh level, and `lod`: `linear`
+//! the two with the camera list split by mesh level (`meshlet_lod` culls
+//! and draws only level 0 through meshlets, the coarse levels whole), and
+//! `lod`: `linear`
 //! with the camera list split by mesh level (#126; the scene's sphere
 //! carries halved levels, see `sphere_lod_chain`, and its caster lists
 //! draw each caster's camera level, #373), and `lod_full`: `lod` with the

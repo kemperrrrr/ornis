@@ -3,10 +3,10 @@
 //!
 //! The batch is a three-level LOD sphere on the armed GPU compaction
 //! (`set_indirect_draw`, the production prepare and `render_gbuffer_with_custom`).
-//! With meshlet culling on, the g-buffer draws only the meshlets inside
-//! the frustum and facing the eye, one indirect draw per meshlet over its
-//! instance list, and must render the pixels of the instance draw of the
-//! same frame:
+//! With meshlet culling on, the g-buffer draws only the level-0 meshlets
+//! inside the frustum and facing the eye, one indirect draw per meshlet
+//! over its instance list, then the coarser levels whole, and must render
+//! the pixels of the instance draw of the same frame:
 //!
 //! * a field with spheres straddling the frame edges (meshlets outside the
 //!   frustum), behind the eye, at every level, mirrored (no cone test),
@@ -222,7 +222,10 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
     let (set, instances) = (sphere_lod_meshlets(1.0, &chain), field());
     let (reference, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), FIELD_LOD);
     let finest = set.level(0).expect("level 0").len();
-    assert!(stats.meshlets as usize >= finest, "{stats:?}");
+    assert_eq!(
+        stats.meshlets as usize, finest,
+        "only level 0 draws meshlets, the coarse levels whole: {stats:?}"
+    );
     assert!(
         stats.kept > 0 && (stats.kept as usize) < instances.len() * finest,
         "some meshlets culled, some kept: {stats:?}"
