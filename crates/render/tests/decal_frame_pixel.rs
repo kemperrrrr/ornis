@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=591) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample and edge scenarios are each a small test"
+// qual:allow(srp, file_length=642) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample and edge scenarios are each a small test"
 //! Full-frame gate for projected decals (#168) on the textured deferred plan.
 //!
 //! Decals write the g-buffer, and only the textured lighting path reads that
@@ -175,6 +175,31 @@ fn for_each_pixel(mut visit: impl FnMut(u32, u32)) {
     }
 }
 
+/// Uploads one 1x1 map `texel` into `cache`, returning its handle.
+fn upload_map(
+    scene: &common::HeadlessScene,
+    cache: &mut TextureCache,
+    role: ornis_render::TextureRole,
+    texel: [u8; 4],
+) -> ornis_render::textures::TextureHandle {
+    let image = ornis_render::textures::CpuImage::from_rgba8(1, 1, texel.to_vec())
+        .expect("a 1x1 image is valid");
+    cache
+        .upload_cached(&scene.device, &scene.queue, &image, role)
+        .expect("upload the map")
+}
+
+/// The plain frame and the frame with `decals` recorded.
+fn frame_pair(
+    scene: &common::HeadlessScene,
+    plan: &mut RenderFrame3D,
+    decals: &[DecalInstance],
+) -> (Vec<u8>, Vec<u8>) {
+    let plain = render(scene, plan, &[]);
+    let with = render(scene, plan, decals);
+    (plain, with)
+}
+
 /// Asserts the GPU changed exactly the pixels the CPU mask covers (with the
 /// silhouette tolerance) and returns how many changed.
 ///
@@ -241,22 +266,17 @@ fn a_textured_decal_samples_its_material_maps() {
         return;
     };
     let mut plan = textured_plan(1);
-    let plain = render(&scene, &mut plan, &[]);
     let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
-    let flat = render(&scene, &mut plan, &[instance]);
+    let (plain, flat) = frame_pair(&scene, &mut plan, &[instance]);
 
     // A solid red base-colour map (green and blue zero) replaces the white.
     let mut cache = TextureCache::new();
-    let image = ornis_render::textures::CpuImage::from_rgba8(1, 1, vec![255, 0, 0, 255])
-        .expect("a 1x1 image is valid");
-    let handle = cache
-        .upload_cached(
-            &scene.device,
-            &scene.queue,
-            &image,
-            ornis_render::TextureRole::BaseColor,
-        )
-        .expect("upload the map");
+    let handle = upload_map(
+        &scene,
+        &mut cache,
+        ornis_render::TextureRole::BaseColor,
+        [255, 0, 0, 255],
+    );
     let set = MaterialTextureSet {
         base_color: Some(handle),
         ..Default::default()
@@ -295,15 +315,79 @@ fn a_textured_decal_samples_its_material_maps() {
 }
 
 #[test]
+// qual:allow(dry, fragment) reason: "the textured gates repeat the open/upload/record setup; the helpers keep the bodies short"
+fn a_normal_map_changes_the_shading() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
+    let (_, flat) = frame_pair(&scene, &mut plan, &[instance]);
+    let mut cache = TextureCache::new();
+    // A normal map tilted toward tangent +X.
+    let handle = upload_map(
+        &scene,
+        &mut cache,
+        ornis_render::TextureRole::Normal,
+        [255, 128, 255, 255],
+    );
+    let table = [Some(MaterialTextureSet {
+        normal: Some(handle),
+        normal_scale: 1.0,
+        ..Default::default()
+    })];
+    let textured = DecalInstance {
+        material: Some(ornis_render::MaterialIdx::from_raw(0)),
+        ..instance
+    };
+    scene
+        .renderer
+        .set_decals_textured(&[textured], &table, &cache);
+    assert_ne!(
+        record(&scene, &mut plan),
+        flat,
+        "the tilted normal map changes the shading"
+    );
+}
+
+#[test]
+// qual:allow(dry, fragment) reason: "the textured gates repeat the open/upload/record setup; the helpers keep the bodies short"
+fn an_unresolved_texture_binds_the_fallback() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
+    let mut plan = textured_plan(1);
+    let flat = render(&scene, &mut plan, &[instance]);
+    let cache = TextureCache::new();
+    // A handle that was never uploaded: the view falls back to white.
+    let table = [Some(MaterialTextureSet {
+        base_color: Some(ornis_render::textures::TextureHandle::from_raw(7)),
+        ..Default::default()
+    })];
+    let textured = DecalInstance {
+        material: Some(ornis_render::MaterialIdx::from_raw(0)),
+        ..instance
+    };
+    scene
+        .renderer
+        .set_decals_textured(&[textured], &table, &cache);
+    assert_eq!(
+        record(&scene, &mut plan),
+        flat,
+        "a dead handle falls back to white"
+    );
+}
+
+#[test]
 fn a_decal_changes_only_pixels_inside_its_box() {
     let Some(scene) = opened() else {
         return;
     };
     let mut plan = textured_plan(1);
-    let plain = render(&scene, &mut plan, &[]);
     let decal = front_decal(60f32.to_radians());
     let instance = DecalInstance::new(&decal, Vec3::new(0.0, 0.0, 1.0), Quat::IDENTITY);
-    let with = render(&scene, &mut plan, &[instance]);
+    let (plain, with) = frame_pair(&scene, &mut plan, &[instance]);
     assert_ne!(with, plain, "the decal paints something");
     assert!(
         assert_mask_agreement(&with, &plain, &instance) > 0,
@@ -556,7 +640,6 @@ fn a_camera_inside_the_box_paints_the_visible_surface() {
         return;
     };
     let mut plan = textured_plan(1);
-    let plain = render(&scene, &mut plan, &[]);
     // The eye sits inside a large box: every visible point is inside it, and
     // the corners cross the eye plane so the rect is the whole viewport.
     let instance = DecalInstance::new(
@@ -568,20 +651,21 @@ fn a_camera_inside_the_box_paints_the_visible_surface() {
         Vec3::new(0.0, 0.0, 3.0),
         Quat::IDENTITY,
     );
-    let with = render(&scene, &mut plan, &[instance]);
+    let (plain, with) = frame_pair(&scene, &mut plan, &[instance]);
     assert_ne!(with, plain);
     assert!(assert_mask_agreement(&with, &plain, &instance) > 0);
 }
 
 #[test]
+// qual:allow(dry, fragment) reason: "the buffer gates repeat the one-many-one setup"
 fn the_instance_buffer_grows_and_is_reused() {
     let Some(scene) = opened() else {
         return;
     };
     let mut plan = textured_plan(1);
+    let plain = render(&scene, &mut plan, &[]);
     let one = front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.1, 0.0);
     let single = render(&scene, &mut plan, &[one]);
-    let plain = render(&scene, &mut plan, &[]);
     assert_ne!(single, plain);
     // A full list needs a much larger buffer than the first frame.
     let many: Vec<DecalInstance> = (0..MAX_DECALS)

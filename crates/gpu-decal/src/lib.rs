@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=324) reason: "one kernel: the shared ABI, the camera reconstruction, the depth-normal helpers and the fragment"
+// qual:allow(srp, file_length=325) reason: "one kernel: the shared ABI, the camera reconstruction, the depth-normal helpers and the fragment"
 //! Deferred decal kernel for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One instanced fullscreen quad per decal: the fragment reconstructs the
@@ -126,7 +126,6 @@ fn inv_view_lane<const LANE: usize>(camera: CameraUniform, x: f32, y: f32, z: f3
 
 /// World position of the texel at `uv` with hardware `depth`.
 #[inline(always)]
-// qual:allow(complexity, magic_numbers) reason: "NDC remap of a depth sample, matching the lighting reconstruction"
 // qual:allow(test_quality, untested) reason: "shader helper; it runs only on wasm32 and the artifact is the gate"
 fn world_from_depth(camera: CameraUniform, u: f32, v: f32, depth: f32) -> Vec3 {
     let ndc_x = u * 2.0 - 1.0;
@@ -213,7 +212,8 @@ pub fn vs_main() {
 /// paint.
 #[gpu_entry(fragment)]
 // qual:allow(complexity, magic_numbers) reason: "word offsets of the packed DecalInstance layout (mat4, color, params)"
-// qual:allow(complexity, max_function_lines=223) reason: "one fragment: reconstruct the surface, project it into the decal, build the tangent frame and blend three layers"
+// qual:allow(complexity, max_function_lines=229) reason: "one fragment: reconstruct the surface, project it into the decal, build the tangent frame and blend three layers"
+// qual:allow(complexity, max_cognitive=21) reason: "one fragment: the box test, the 3-tap normal, the tangent frame and the three layer writes are sequential decisions"
 // qual:allow(srp, max_parameters=7) reason: "one parameter per binding: depth, camera, storage and the three material maps plus the sampler"
 pub fn fs_main(
     #[gpu(depth_texture_2d, group = 0, binding = 0)] depth_tex: DepthTexture2d,
@@ -363,8 +363,10 @@ pub fn fs_main(
         1.0
     };
     let fade = smoothstep(0.0, EDGE_FADE, 1.0 - extent);
+    // Image rows run top-down (`v = 0` is the first row) and the decal's +Y is
+    // up, so `v` is flipped: the top of the image lands on the decal's +Y.
     let uv_x = local_x * LOCAL_TO_UV + LOCAL_TO_UV;
-    let uv_y = local_y * LOCAL_TO_UV + LOCAL_TO_UV;
+    let uv_y = LOCAL_TO_UV - local_y * LOCAL_TO_UV;
     let base_alpha =
         base_color_tex.sample_lane::<0, DECAL_SAMPLER, 3>(material_sampler, uv_x, uv_y);
     let raw_alpha = decals.load(base + COLOR_OFFSET + COLOR_ALPHA)
@@ -444,5 +446,9 @@ pub fn fs_main(
     // attachment's alpha, even though the write masks keep only RG: w must
     // carry the mask.
     fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metallic, 0.0, alpha);
-    fragment_store_at::<{ NORMAL_TARGET }>(encoded_x, encoded_y, 0.0, alpha);
+    // The normal layer is only written when a normal map actually perturbs it:
+    // without one, the reconstructed normal is noisier than the g-buffer's
+    // vertex normal, so the blend must leave the layer untouched (alpha 0).
+    let normal_alpha = if normal_scale > 0.0 { alpha } else { 0.0 };
+    fragment_store_at::<{ NORMAL_TARGET }>(encoded_x, encoded_y, 0.0, normal_alpha);
 }

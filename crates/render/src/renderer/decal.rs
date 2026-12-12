@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=477) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
+// qual:allow(srp, file_length=511) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
 //! Deferred decal pass: projects decal boxes into the g-buffer before lighting.
 //!
 //! One instanced fullscreen quad per decal; the fragment stage (see
@@ -18,11 +18,13 @@ use super::read_lock;
 use super::write_lock;
 use crate::decal::DecalInstance;
 use crate::shaders;
+use ornis_gpu_abi::decal::PARAM_NORMAL_SCALE;
+use ornis_gpu_abi::decal::PARAMS_OFFSET;
 
 /// Bytes per RGBA8 texel.
 const RGBA8_BYTES: u32 = 4;
-/// One white RGBA8 texel.
-const WHITE_TEXEL: [u8; RGBA8_BYTES as usize] = [u8::MAX; RGBA8_BYTES as usize];
+/// Half of a normalized 8-bit channel: `0.5` in `Rgba8Unorm`.
+const HALF_TEXEL: u8 = 128;
 /// NDC spans `[-1, 1]`: half the range maps it to UV.
 const NDC_TO_UV: f32 = 0.5;
 
@@ -82,8 +84,11 @@ pub(super) struct DecalState {
     /// Resolved material views, parallel to `words`; `None` uses the
     /// fallbacks.
     materials: Vec<Option<DecalMaterial>>,
-    /// White 1x view for unbound material slots.
+    /// White 1x view for unbound colour/roughness slots.
     fallback: Option<wgpu::TextureView>,
+    /// Flat `(0.5, 0.5, 1)` 1x view for an unbound normal slot: it decodes to
+    /// tangent-space +Z, so the normal is not tilted.
+    normal_fallback: Option<wgpu::TextureView>,
     /// Shared sampler of the material maps.
     sampler: Option<wgpu::Sampler>,
 }
@@ -104,44 +109,29 @@ struct DecalSlot {
 }
 
 impl DecalState {
-    /// White 1x view bound by the unbound material slots.
+    /// White and flat-normal 1x views bound by the unbound material slots.
     ///
-    /// White is neutral for base color and metallic-roughness, and the normal
-    /// map is disabled by a normal scale of `0`, so one fallback serves all
-    /// three.
-    fn ensure_fallback(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
-        if let Some(view) = &self.fallback {
-            return view.clone();
-        }
-        let extent = wgpu::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("decal fallback"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        queue.write_texture(
-            texture.as_image_copy(),
-            &WHITE_TEXEL,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(RGBA8_BYTES),
-                rows_per_image: Some(1),
-            },
-            extent,
+    /// White is neutral for base color and metallic-roughness; the flat
+    /// normal decodes to tangent-space +Z, so a missing normal map never
+    /// tilts the normal.
+    fn ensure_fallback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (wgpu::TextureView, wgpu::TextureView) {
+        let white = ensure_texel_view(
+            &mut self.fallback,
+            device,
+            queue,
+            [u8::MAX; RGBA8_BYTES as usize],
         );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.fallback = Some(view.clone());
-        view
+        let flat = ensure_texel_view(
+            &mut self.normal_fallback,
+            device,
+            queue,
+            [HALF_TEXEL, HALF_TEXEL, u8::MAX, u8::MAX],
+        );
+        (white, flat)
     }
 
     /// Shared sampler of the material maps.
@@ -149,13 +139,53 @@ impl DecalState {
         if let Some(sampler) = &self.sampler {
             return sampler.clone();
         }
-        let sampler = device.create_sampler(
-            &crate::flags::SamplerKind::LinearRepeat(crate::flags::AnisotropyLevel::OFF)
-                .descriptor(),
-        );
+        // Clamp to edge: the footprint UV reaches the box walls, and repeat
+        // would blend the opposite edge of the map there.
+        let sampler = device.create_sampler(&crate::flags::SamplerKind::LinearClamp.descriptor());
         self.sampler = Some(sampler.clone());
         sampler
     }
+}
+
+/// Lazily creates a 1x1 RGBA8 texture holding `texel` and returns its view.
+fn ensure_texel_view(
+    slot: &mut Option<wgpu::TextureView>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texel: [u8; RGBA8_BYTES as usize],
+) -> wgpu::TextureView {
+    if let Some(view) = slot {
+        return view.clone();
+    }
+    let extent = wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("decal fallback"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        &texel,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(RGBA8_BYTES),
+            rows_per_image: Some(1),
+        },
+        extent,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    *slot = Some(view.clone());
+    view
 }
 
 /// One decal pipeline per sample count.
@@ -208,9 +238,10 @@ impl Renderer3D {
         // Ascending priority order: the tail is the highest priority.
         let kept = &decals[decals.len().saturating_sub(crate::decal::MAX_DECALS)..];
         for decal in kept {
+            let base = state.words.len();
             decal.pack_into(&mut state.words);
             state.models.push(decal.model);
-            state.materials.push(textures.map(|(table, cache)| {
+            let material = textures.map(|(table, cache)| {
                 // The material slot's handles are live: the table was rebuilt
                 // after this frame's cache eviction.
                 let set = decal
@@ -221,12 +252,21 @@ impl Renderer3D {
                         .and_then(|handle| cache.get(handle))
                         .map(|texture| texture.view.clone())
                 };
+                let normal = view(crate::textures::TextureRole::Normal);
+                if normal.is_some() {
+                    // The material owns the normal strength; clamp it here,
+                    // the float normal target does not.
+                    let normal_scale = set.map_or(0.0, |set| set.normal_scale.clamp(0.0, 1.0));
+                    state.words[base + PARAMS_OFFSET as usize + PARAM_NORMAL_SCALE as usize] =
+                        normal_scale;
+                }
                 DecalMaterial {
                     base_color: view(crate::textures::TextureRole::BaseColor),
                     metallic_roughness: view(crate::textures::TextureRole::MetallicRoughness),
-                    normal: view(crate::textures::TextureRole::Normal),
+                    normal,
                 }
-            }));
+            });
+            state.materials.push(material);
         }
     }
 
@@ -313,11 +353,11 @@ impl Renderer3D {
         // Resolve this view's per-decal bind groups once, before the pass:
         // each decal carries its own material views (or the fallbacks), and
         // all share the pipeline's layout.
-        let (materials, fallback, sampler) = {
+        let (materials, fallback, normal_fallback, sampler) = {
             let mut state = write_lock(&self.decal_state);
-            let fallback = state.ensure_fallback(device, queue);
+            let (fallback, normal_fallback) = state.ensure_fallback(device, queue);
             let sampler = state.ensure_sampler(device);
-            (state.materials.clone(), fallback, sampler)
+            (state.materials.clone(), fallback, normal_fallback, sampler)
         };
         let mut bind_groups = Vec::with_capacity(rects.len());
         for (index, rect) in rects.iter().enumerate() {
@@ -339,6 +379,7 @@ impl Renderer3D {
                     },
                     material,
                     fallback: &fallback,
+                    normal_fallback: &normal_fallback,
                     sampler: &sampler,
                 },
             ));
@@ -413,7 +454,6 @@ impl Renderer3D {
 /// superset of the visible part). One pixel of slack covers the shader's
 /// UV→texel rounding, and `view_proj` is the same matrix the shader reads
 /// (`set_camera` uploads the jittered one to both).
-// qual:allow(complexity, magic_numbers) reason: "the NDC→UV remap ([-1, 1] → [0, 1], Y flipped) is the fixed clip-space convention, not a tunable"
 fn box_screen_rect(view_proj: Mat4, model: Mat4, size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
     let (width, height) = (size.0.max(1), size.1.max(1));
     let full = (0, 0, width, height);
@@ -472,6 +512,7 @@ struct DecalBinding<'a> {
     decals: wgpu::BufferBinding<'a>,
     material: Option<&'a DecalMaterial>,
     fallback: &'a wgpu::TextureView,
+    normal_fallback: &'a wgpu::TextureView,
     sampler: &'a wgpu::Sampler,
 }
 
@@ -495,7 +536,7 @@ fn decal_bind_group(
         .unwrap_or(binding.fallback);
     let normal = material
         .and_then(|material| material.normal.as_ref())
-        .unwrap_or(binding.fallback);
+        .unwrap_or(binding.normal_fallback);
     let entries =
         shaders::bind_group_entries(&shaders::decal_generated::DECAL_RESOURCES, |resource| {
             match resource.name {

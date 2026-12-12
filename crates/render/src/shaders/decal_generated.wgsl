@@ -215,7 +215,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @
         let _e592 = (cross(vec3<f32>(_e536, _e538, _e540), vec3<f32>(_e542, _e544, _e546)).z * _e591);
         let _e614 = storage_0_2_[(_e142 + 22u)];
         let _e631 = ((_e206 * 0.5f) + 0.5f);
-        let _e635 = ((_e212 * 0.5f) + 0.5f);
+        let _e635 = (0.5f - (_e212 * 0.5f));
         let _e640 = textureSampleLevel(tex_0_3_, sampler_0_6_, vec2<f32>(_e631, _e635), 0f);
         let _e648 = storage_0_2_[(_e142 + 19u)];
         let _e653 = (_e31 * ((_e229 * (smoothstep(0f, 0.15f, (1f - _e223)) * (_e640.w * _e648))) * select(1f, 0f, (_e565 & !(((abs((((_e574 * normalize(vec3<f32>(_e155, _e170, _e185)).x) + (_e583 * normalize(vec3<f32>(_e155, _e170, _e185)).y)) + (_e592 * normalize(vec3<f32>(_e155, _e170, _e185)).z))) + 0.0001f) >= _e614))))));
@@ -266,11 +266,11 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @
             let _e838 = select(_e834, 0f, (_e834 < 0f));
             fragment_out.o0_ = vec4<f32>((_e789.x * _e803), (_e789.y * _e809), (_e789.z * _e815), _e661);
             fragment_out.o4_ = vec4<f32>(select(_e824, 1f, (_e824 > 1f)), select(_e838, 1f, (_e838 > 1f)), 0f, _e661);
-            fragment_out.o1_ = vec4<f32>(select(_e765, select(_e782, -(_e782), !((_e765 >= 0f))), _e776), select(_e766, select(_e778, -(_e778), !((_e766 >= 0f))), _e776), 0f, _e661);
+            fragment_out.o1_ = vec4<f32>(select(_e765, select(_e782, -(_e782), !((_e765 >= 0f))), _e776), select(_e766, select(_e778, -(_e778), !((_e766 >= 0f))), _e776), 0f, select(0f, _e661, (_e726 > 0f)));
         }
     }
-    let _e855 = fragment_out;
-    return _e855;
+    let _e859 = fragment_out;
+    return _e859;
 }
 
 @vertex
