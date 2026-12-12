@@ -4146,6 +4146,7 @@ dependencies = [
 name = "ornis-gpu-decal"
 version = "0.1.0"
 dependencies = [
+ "ornis-gpu-abi",
  "ornis-gpu-shader",
 ]
 
@@ -4398,6 +4399,7 @@ dependencies = [
  "ornis-animation",
  "ornis-assets",
  "ornis-core",
+ "ornis-gpu-abi",
  "ornis-gpu-cluster",
  "ornis-gpu-openpbr",
  "ornis-gpu-pbr",

@@ -21,23 +21,14 @@ use glam::Quat;
 use glam::Vec2;
 use glam::Vec3;
 use glam::Vec4;
+use ornis_gpu_abi::decal::COS_EPS;
+use ornis_gpu_abi::decal::EDGE_FADE;
+use ornis_gpu_abi::decal::PARAM_CUTOFF;
+use ornis_gpu_abi::decal::PARAMS_OFFSET;
 
 /// Decals one frame draws; the rest are dropped by priority.
 pub const MAX_DECALS: usize = 64;
 
-/// Width of the mask fade at the box walls, in local units of `[-1, 1]`.
-const EDGE_FADE: f32 = 0.15;
-/// Smallest half extent of a decal box, in world units.
-///
-/// The shader inverts the box matrix, so a degenerate extent would turn into
-/// `inf`/`NaN` after the inversion; a hundredth of a millimetre stays finite.
-const MIN_HALF_EXTENT: f32 = 1.0e-4;
-/// Tolerance of the normal-cutoff comparison.
-///
-/// The CPU and the GPU reconstruct the surface normal differently, so an
-/// exact `>=` against `cos(cutoff)` would accept or drop a pixel depending on
-/// the last bit; the epsilon makes the two sides agree on the boundary.
-pub const COS_EPS: f32 = 1.0e-4;
 /// Maps decal-local `[-1, 1]` to footprint UV `[0, 1]`.
 const LOCAL_TO_UV: f32 = 0.5;
 /// Default half extents of a decal box.
@@ -48,14 +39,11 @@ const DEFAULT_ROUGHNESS: f32 = 0.5;
 const FADE_CUBIC: f32 = 3.0;
 /// Quadratic coefficient of the Hermite fade.
 const FADE_QUADRATIC: f32 = 2.0;
-/// `f32` words of the world-to-local matrix in one packed instance.
-pub const MODEL_WORDS: usize = 16;
-/// First word of the packed base colour.
-const COLOR_OFFSET: usize = MODEL_WORDS;
-/// First word of the packed material parameters.
-const PARAMS_OFFSET: usize = COLOR_OFFSET + 4;
-/// Cutoff-cosine lane of the material parameters.
-const PARAM_CUTOFF: usize = 2;
+/// Smallest half extent of a decal box, in world units.
+///
+/// The shader inverts the box matrix, so a degenerate extent would turn into
+/// `inf`/`NaN` after the inversion; a hundredth of a millimetre stays finite.
+const MIN_HALF_EXTENT: f32 = 1.0e-4;
 
 /// One projected decal in the ECS.
 ///
@@ -68,6 +56,13 @@ const PARAM_CUTOFF: usize = 2;
 /// Applied by the textured deferred path only: untextured deferred lighting
 /// shades from the material table and the forward path has no decal list,
 /// so both ignore it.
+///
+/// Decals project onto everything the depth buffer holds inside the box,
+/// including dynamic objects passing through it: there is no per-object
+/// receiver mask (stencil/layer) yet. The entity's world pose is its TRS
+/// (`translation`, `rotation`, `scale`); a sheared world matrix (non-uniform
+/// parent scale under a rotated child) cannot be represented, so the box
+/// will not match such a mesh exactly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decal {
     /// Half extents of the projection box along its local axes, before the
@@ -94,7 +89,9 @@ pub struct Decal {
     pub normal_cutoff: f32,
     /// Higher priority wins when more than [`MAX_DECALS`] are present; ties
     /// keep lane order. Priority also orders the draws, so a higher-priority
-    /// decal composites on top of a lower one where the boxes overlap.
+    /// decal composites on top of a lower one where the boxes overlap. A
+    /// decal on the cap boundary can pop in and out as the scene changes;
+    /// raise the priority of important ones.
     pub priority: i32,
 }
 
@@ -184,10 +181,10 @@ impl DecalInstance {
     /// Number of `f32` words one instance occupies in the GPU buffer.
     ///
     /// `mat4` inverse model, `vec4` base color, `vec4` parameters. The
-    /// shader reads the same offsets; both sides name them (`MODEL_WORDS`,
-    /// `COLOR_OFFSET`, `PARAMS_OFFSET` in `crates/gpu-decal`) and
-    /// [`pack_into`](Self::pack_into) is the one place the host layout lives.
-    pub const WORDS: usize = PARAMS_OFFSET + 4;
+    /// shader reads the same offsets; both sides import them from
+    /// [`ornis_gpu_abi::decal`] and the compile-time assert below pins the
+    /// total.
+    pub const WORDS: usize = (PARAMS_OFFSET + 4) as usize;
 
     /// Appends this instance's GPU words to `words`.
     pub fn pack_into(&self, words: &mut Vec<f32>) {
@@ -232,7 +229,7 @@ impl DecalInstance {
         };
         let extent = local.abs().max_element();
         let alignment = normal.normalize_or_zero().dot(self.axis()).abs();
-        if alignment + COS_EPS < self.params[PARAM_CUTOFF] {
+        if alignment + COS_EPS < self.params[PARAM_CUTOFF as usize] {
             return 0.0;
         }
         let t = ((1.0 - extent) / EDGE_FADE).clamp(0.0, 1.0);
@@ -241,18 +238,22 @@ impl DecalInstance {
     }
 }
 
+// The host packing and the shader layout are one contract: a change on
+// either side fails this at compile time.
+const _: () = assert!(DecalInstance::WORDS as u32 == ornis_gpu_abi::decal::DECAL_WORDS);
+
 #[cfg(test)]
 mod tests {
-    use super::COLOR_OFFSET;
     use super::Decal;
     use super::DecalInstance;
     use super::LOCAL_TO_UV;
-    use super::MODEL_WORDS;
     use super::PARAM_CUTOFF;
     use super::PARAMS_OFFSET;
     use glam::Quat;
     use glam::Vec3;
     use glam::Vec4;
+    use ornis_gpu_abi::decal::COLOR_OFFSET;
+    use ornis_gpu_abi::decal::MODEL_WORDS;
 
     fn floor_decal() -> DecalInstance {
         // A box centered above the origin, facing down the Y axis after a
@@ -328,16 +329,19 @@ mod tests {
         instance.pack_into(&mut words);
         assert_eq!(words.len(), DecalInstance::WORDS);
         assert_eq!(
-            &words[..MODEL_WORDS],
+            &words[..MODEL_WORDS as usize],
             &instance.inverse_model.to_cols_array()
         );
         assert_eq!(
-            &words[COLOR_OFFSET..PARAMS_OFFSET],
+            &words[COLOR_OFFSET as usize..PARAMS_OFFSET as usize],
             &instance.base_color.to_array()
         );
-        assert_eq!(&words[PARAMS_OFFSET..], &instance.params.to_array());
         assert_eq!(
-            instance.params[PARAM_CUTOFF], instance.params.z,
+            &words[PARAMS_OFFSET as usize..],
+            &instance.params.to_array()
+        );
+        assert_eq!(
+            instance.params[PARAM_CUTOFF as usize], instance.params.z,
             "the cutoff lane is the third parameter"
         );
     }

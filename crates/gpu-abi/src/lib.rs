@@ -20,6 +20,9 @@ mod macros;
 mod shader_io;
 mod texture;
 
+/// Layout of the deferred decal instance shared by the host and the shader.
+pub mod decal;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod entry_meta;
 /// Host shadow memory and the only `unsafe` in the SDK.

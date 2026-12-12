@@ -44,19 +44,29 @@ pub(crate) struct DecalTargets<'a> {
     pub material_params: &'a wgpu::TextureView,
 }
 
-/// Decal pipeline, its storage buffer and the current frame's instances.
+/// Decal pipeline, the per-view storage buffers and the frame's instances.
 #[derive(Default)]
 pub(super) struct DecalState {
     pipeline: Option<DecalPipeline>,
-    buffer: Option<wgpu::Buffer>,
-    /// Bytes the storage buffer was created with.
-    capacity: u64,
+    /// One storage buffer per recorded view of the frame: two views recorded
+    /// before the submit must not share an upload.
+    slots: Vec<DecalSlot>,
+    /// Next slot [`Renderer3D::render_decals`] uses; [`Renderer3D::set_decals`]
+    /// resets it (one frame).
+    cursor: usize,
     /// Packed [`DecalInstance::WORDS`] words of the current frame.
     words: Vec<f32>,
     /// CPU model matrices of the same instances, for culling and screen
     /// bounds: the inverse in `words` is what the shader needs, the direct
     /// matrix is what the host needs.
     models: Vec<Mat4>,
+}
+
+/// One recorded view's storage buffer.
+struct DecalSlot {
+    buffer: wgpu::Buffer,
+    /// Bytes the buffer was created with.
+    capacity: u64,
 }
 
 /// One decal pipeline per sample count.
@@ -75,8 +85,12 @@ impl Renderer3D {
     /// [`FrameUpload::decals`](crate::extraction::FrameUpload::decals) in
     /// `RenderSubmit`. The list is in draw order (ascending priority): only
     /// the last [`MAX_DECALS`](crate::decal::MAX_DECALS) are kept.
+    ///
+    /// This starts a frame: the per-view buffer ring restarts at the first
+    /// slot, so call it once per frame, before recording the views.
     pub fn set_decals(&self, decals: &[DecalInstance]) {
         let mut state = write_lock(&self.decal_state);
+        state.cursor = 0;
         state.words.clear();
         state.models.clear();
         // Ascending priority order: the tail is the highest priority.
@@ -95,12 +109,13 @@ impl Renderer3D {
     /// box, so the fragment work is bounded by the box's screen footprint
     /// instead of the whole viewport.
     ///
-    /// Submit contract: the packed instance list is uploaded when the pass
-    /// is recorded, so a host records and submits one frame at a time. Two
-    /// frames recorded before a submit would both read the last upload.
+    /// Submit contract: `set_decals` starts a frame and every view recorded
+    /// after it gets its own buffer, so several views may be recorded before
+    /// one submit. Do not upload a second frame before submitting the first:
+    /// `set_decals` restarts the ring.
     ///
     /// Nothing is recorded when the frame has no decals.
-    // qual:allow(complexity, max_function_lines=103) reason: "upload the frame's instances, bind depth and the decal buffer, then one scissored draw per decal"
+    // qual:allow(complexity, max_function_lines=120) reason: "claim this view's buffer, upload the instances, bind depth and the decal buffer, then one scissored draw per decal"
     pub(crate) fn render_decals(
         &self,
         device: &wgpu::Device,
@@ -113,43 +128,47 @@ impl Renderer3D {
             albedo,
             material_params,
         } = targets;
-        // Snapshot under the lock, then do every device call outside it.
-        let (words, models, cached_pipeline, cached_buffer, capacity) = {
+        // Snapshot the frame's instances and claim this view's buffer slot;
+        // the upload and the pass then run outside the lock. Growing the ring
+        // creates a buffer, which is rare (first views, larger frames).
+        let (words, models, cached_pipeline, buffer) = {
             let mut state = write_lock(&self.decal_state);
+            let words = std::mem::take(&mut state.words);
+            let models = std::mem::take(&mut state.models);
+            if words.is_empty() {
+                state.words = words;
+                state.models = models;
+                return;
+            }
+            let required = (words.len() * std::mem::size_of::<f32>()) as u64;
+            let cursor = state.cursor;
+            state.cursor += 1;
+            if state.slots.len() <= cursor {
+                let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
+                state.slots.push(DecalSlot {
+                    buffer: create_decal_buffer(device, size),
+                    capacity: size,
+                });
+            } else if state.slots[cursor].capacity < required {
+                let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
+                state.slots[cursor] = DecalSlot {
+                    buffer: create_decal_buffer(device, size),
+                    capacity: size,
+                };
+            }
             (
-                std::mem::take(&mut state.words),
-                std::mem::take(&mut state.models),
+                words,
+                models,
                 state.pipeline.clone(),
-                state.buffer.clone(),
-                state.capacity,
+                state.slots[cursor].buffer.clone(),
             )
         };
-        let count = (words.len() / DecalInstance::WORDS) as u32;
-        if count == 0 {
-            let mut state = write_lock(&self.decal_state);
-            state.words = words;
-            state.models = models;
-            return;
-        }
         let sample_count = self.sample_count();
         let pipeline = match cached_pipeline {
             Some(pipeline) if pipeline.sample_count == sample_count => pipeline,
             _ => create_decal_pipeline(device, sample_count),
         };
         let bytes = bytemuck::cast_slice(words.as_slice());
-        let required = bytes.len() as u64;
-        let (buffer, capacity) = if capacity >= required {
-            match cached_buffer {
-                Some(buffer) => (buffer, capacity),
-                None => {
-                    let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
-                    (create_decal_buffer(device, size), size)
-                }
-            }
-        } else {
-            let size = required.next_power_of_two().max(MIN_DECAL_BUFFER_BYTES);
-            (create_decal_buffer(device, size), size)
-        };
         queue.write_buffer(&buffer, 0, bytes);
         // Bind the whole buffer: it is at least the frame's size, and the
         // shader only indexes the instances that exist.
@@ -198,15 +217,14 @@ impl Renderer3D {
             }
         } else {
             // The resource table and the shader declarations disagree: a
-            // programming error, reported without losing the frame state.
-            eprintln!("[ornis-render] decal pass skipped: a resource is not bound");
+            // programming error, reported once without losing frame state.
+            warn_decal_resources_once();
         }
-        // Hand the reusable allocations and the fresh handles back. The list
-        // is kept: a second recording without `set_decals` draws it again.
+        // Hand the cached pipeline and the reusable allocations back. The
+        // list is kept: a second recording without `set_decals` draws it
+        // again (from the next slot).
         let mut state = write_lock(&self.decal_state);
         state.pipeline = Some(pipeline);
-        state.buffer = Some(buffer);
-        state.capacity = capacity;
         state.words = words;
         state.models = models;
     }
@@ -241,8 +259,13 @@ impl Renderer3D {
                     max = max.max(uv);
                 }
                 let scale = Vec2::new(width as f32, height as f32);
-                let min = (min * scale).floor().clamp(Vec2::ZERO, scale);
-                let max = (max * scale).ceil().clamp(Vec2::ZERO, scale);
+                // One pixel of slack: the shader's UV→texel rounding can
+                // differ from the CPU's, and the rect must never clip a
+                // visible edge. The projection is the same `camera_cpu`
+                // matrix `set_camera` uploads to the uniform (jitter
+                // included).
+                let min = ((min * scale).floor() - Vec2::ONE).clamp(Vec2::ZERO, scale);
+                let max = ((max * scale).ceil() + Vec2::ONE).clamp(Vec2::ZERO, scale);
                 let rect = (
                     min.x as u32,
                     min.y as u32,
@@ -253,6 +276,17 @@ impl Renderer3D {
             })
             .collect()
     }
+}
+
+/// Reports once that the decal resource table and the shader disagree.
+///
+/// A per-frame `eprintln!` would flood the log for a programming error that
+/// does not change between frames.
+fn warn_decal_resources_once() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!("[ornis-render] decal pass skipped: a resource is not bound");
+    });
 }
 
 /// Storage buffer for the packed decal instances.

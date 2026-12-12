@@ -633,6 +633,20 @@ fn warn_decals_ignored() {
     });
 }
 
+/// Warns once that the decal cap dropped instances.
+///
+/// The cap keeps the highest priorities, so a decal on the boundary can pop
+/// in and out as the camera moves; raising its priority keeps it.
+fn warn_decals_capped() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[ornis-render] decals over MAX_DECALS were dropped by priority; \
+             a boundary decal can pop while the camera moves"
+        );
+    });
+}
+
 /// One stderr line for a new disengage reason (nothing for `None`, nor
 /// for [`CullDisengaged::IndirectPath`]: with culling on by default it is
 /// no warning). `IndirectPath` is noted only for a `BatchDraw::Indirect`
@@ -881,7 +895,10 @@ impl System for RenderSubmit {
         // which deserves one warning instead of silent work every frame.
         let mut decals = std::mem::take(&mut extracted.decals);
         if fs.frame3d.draws_decals() {
-            cull_and_cap_decals(&mut decals, &view_proj);
+            let stats = cull_and_cap_decals(&mut decals, &view_proj);
+            if stats.capped > 0 {
+                warn_decals_capped();
+            }
             fs.renderer.set_decals(&decals);
         } else if !decals.is_empty() {
             warn_decals_ignored();

@@ -18,6 +18,15 @@
 #![no_std]
 #![warn(missing_docs)]
 
+use ornis_gpu_abi::decal::COLOR_ALPHA;
+use ornis_gpu_abi::decal::COLOR_OFFSET;
+use ornis_gpu_abi::decal::COS_EPS;
+use ornis_gpu_abi::decal::DECAL_WORDS;
+use ornis_gpu_abi::decal::EDGE_FADE;
+use ornis_gpu_abi::decal::PARAM_CUTOFF;
+use ornis_gpu_abi::decal::PARAM_METALLIC;
+use ornis_gpu_abi::decal::PARAM_ROUGHNESS;
+use ornis_gpu_abi::decal::PARAMS_OFFSET;
 use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadOnly;
@@ -60,22 +69,6 @@ const DECAL_LOCATION: u32 = 1;
 const ALBEDO_TARGET: u32 = 0;
 /// Material parameters (roughness, metalness, emissive, coat).
 const MAT_PARAMS_TARGET: u32 = 4;
-/// `vec4` words of the inverse model matrix (`mat4`).
-const MODEL_WORDS: u32 = 16;
-/// First word of the base colour.
-const COLOR_OFFSET: u32 = MODEL_WORDS;
-/// Alpha lane of the base colour: the strongest mask.
-const COLOR_ALPHA: u32 = 3;
-/// First word of the material parameters.
-const PARAMS_OFFSET: u32 = COLOR_OFFSET + 4;
-/// Roughness lane of the parameters.
-const PARAM_ROUGHNESS: u32 = 0;
-/// Metalness lane of the parameters.
-const PARAM_METALLIC: u32 = 1;
-/// Cosine of the normal cutoff, lane of the parameters.
-const PARAM_CUTOFF: u32 = 2;
-/// `f32` words of one decal: `mat4` inverse model, `vec4` colour, `vec4` params.
-pub const DECAL_WORDS: u32 = PARAMS_OFFSET + 4;
 /// Bit of `vertex_index` that selects the right column of the quad.
 const COLUMN_BIT: u32 = 1;
 /// Bit of `vertex_index` that selects the top row of the quad.
@@ -89,10 +82,6 @@ const EPS: f32 = 1.0e-6;
 /// The cross product of two pixel-sized world differences is tiny; the guard
 /// keeps a degenerate (parallel or zero) pair at zero instead of `NaN`.
 const MIN_NORMAL_LEN2: f32 = 1.0e-30;
-/// Width of the mask fade at the box walls, in local `[-1, 1]` units.
-const EDGE_FADE: f32 = 0.15;
-/// Tolerance of the normal-cutoff comparison, matching the CPU reference.
-const COS_EPS: f32 = 1.0e-4;
 /// First `vec4` column of `inv_view_proj` in the camera uniform.
 const INV_VIEW_PROJ: usize = 4;
 
@@ -187,10 +176,14 @@ pub fn vs_main() {
 /// One invocation per covered sample: `@builtin(sample_index)` picks the
 /// depth sample read, so at 4x each sample of an edge pixel is tested
 /// against its own surface (at 1x the index is always 0 and the load reads
-/// the single sample). The invocation is discarded as soon as the point is
-/// outside the box, on the background, past the normal cutoff or fully
-/// transparent, so the normal reconstruction and the material reads only
-/// run for pixels the decal can paint.
+/// the single sample). At 4x the fragment runs once per covered sample
+/// inside the scissor rectangle, which bounds it to the decal's screen
+/// footprint. The normal from depth differences is noisy on curved
+/// surfaces until the normal layer is read (follow-up of #168). The
+/// invocation is discarded as soon as the point is outside the box, on the
+/// background, past the normal cutoff or fully transparent, so the normal
+/// reconstruction and the material reads only run for pixels the decal can
+/// paint.
 #[gpu_entry(fragment)]
 // qual:allow(complexity, magic_numbers) reason: "word offsets of the packed DecalInstance layout (mat4, color, params)"
 // qual:allow(complexity, max_function_lines=159) reason: "one fragment: reconstruct the surface, project it into the decal and blend"
@@ -205,8 +198,8 @@ pub fn fs_main(
     let sample = fragment_sample_index();
     let width = depth_tex.width() as u32;
     let height = depth_tex.height() as u32;
-    let xi = (u * width as f32) as u32;
-    let yi = (v * height as f32) as u32;
+    let xi = f32::min(u * width as f32, width as f32 - 1.0) as u32;
+    let yi = f32::min(v * height as f32, height as f32 - 1.0) as u32;
     let depth = depth_tex.load_at_sample(xi, yi, sample);
     let on_surface = if depth < CLEAR_DEPTH { 1.0 } else { 0.0 };
     let world = world_from_depth(camera, u, v, depth);
