@@ -320,16 +320,6 @@ impl MeshletCull {
         self.lists.levels
     }
 
-    /// Copies `template` (a geometry's draw template) over the draw records
-    /// unless the draw buffer already holds it.
-    fn copy_template(&mut self, encoder: &mut wgpu::CommandEncoder, template: &wgpu::Buffer) {
-        let key = (template.clone(), self.draw.clone());
-        if self.templated.as_ref() != Some(&key) {
-            encoder.copy_buffer_to_buffer(template, 0, &self.draw, 0, template.size());
-            self.templated = Some(key);
-        }
-    }
-
     /// Whether [`record`](Self::record) copies the draw records out for
     /// [`Self::stats`] (default off: a frame pays no copy). Turning it off
     /// clears the stats; a readback in flight still completes.

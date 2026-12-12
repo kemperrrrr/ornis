@@ -6,6 +6,10 @@
 //! Every meshlet is drawn, kept pairs or not: the instance count lives on
 //! the GPU, and `multi_draw_indexed_indirect_count` (which would skip the
 //! empty ones) is not part of WebGPU.
+//!
+//! The draw records' static words come from the geometry's template,
+//! copied in only when the geometry or the draw buffer changes; the args
+//! dispatches reset the counts every frame.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -62,6 +66,20 @@ impl MeshletCull {
             groups,
             indices: geometry.indices.clone(),
             records: self.draw.clone(),
+        }
+    }
+
+    /// Copies `template` (a geometry's draw template) over the draw records
+    /// unless the draw buffer already holds it.
+    pub(super) fn copy_template(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        template: &wgpu::Buffer,
+    ) {
+        let key = (template.clone(), self.draw.clone());
+        if self.templated.as_ref() != Some(&key) {
+            encoder.copy_buffer_to_buffer(template, 0, &self.draw, 0, template.size());
+            self.templated = Some(key);
         }
     }
 
