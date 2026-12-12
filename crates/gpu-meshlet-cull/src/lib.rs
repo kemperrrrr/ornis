@@ -38,10 +38,17 @@
 //! # Dispatch size
 //!
 //! A region holds room for every instance, but a frame lists far fewer.
-//! `cs_main_meshlet_args` (one invocation per record) sizes each record's dispatch from
-//! the level's listed count on the GPU — [`listed_groups`] workgroups of
-//! instances along `x`, the record's meshlets along `y` — into the
-//! dispatch buffer the host then dispatches `cs_main_meshlet` from indirectly.
+//! `cs_main_meshlet_args` sizes each record's dispatch from the level's
+//! listed count on the GPU — [`listed_groups`] workgroups of instances
+//! along `x`, the record's meshlets along `y` — into the dispatch buffer
+//! the host then dispatches `cs_main_meshlet` from indirectly.
+//!
+//! It also resets the record's meshlets' instance counts (one invocation
+//! per meshlet, [`WORKGROUP`] per workgroup), so a frame needs no copy of
+//! the draw template before the culling: only the counts change between
+//! frames. The reset reads each count with an atomic add of `0` and adds
+//! its two's complement — the only writer of the counts until the culling
+//! dispatch after it.
 //!
 //! # Bindings
 //!
@@ -52,7 +59,7 @@
 //! | 0 | 2 | the instance culler's visible slots |
 //! | 0 | 3 | the instance culler's indirect args (the level's count) |
 //! | 0 | 5 | meshlet bounds: [`BOUNDS_WORDS`] `f32`s per meshlet |
-//! | 0 | 6 | one draw record per meshlet (atomic) |
+//! | 0 | 6 | one draw record per meshlet (atomic; `cs_main_meshlet_args` resets the counts) |
 //! | 0 | 7 | output: one instance list per meshlet |
 //! | 0 | 8 | `cs_main_meshlet_args` only: dispatch args, [`DISPATCH_WORDS`] per record |
 
@@ -273,27 +280,42 @@ pub fn listed_groups(count: u32, region: u32, limit: u32) -> u32 {
     if groups < limit { groups } else { limit }
 }
 
-/// Sizes one record's `cs_main_meshlet` dispatch from its level's listed count:
-/// [`listed_groups`] along `x`, the record's meshlets along `y`. One
-/// invocation per record (the host dispatches one workgroup each).
-#[gpu_entry(compute(threads(1)))]
+/// Resets the instance count of meshlet `local` of one record and, in its
+/// first invocation, sizes the record's `cs_main_meshlet` dispatch from
+/// its level's listed count: [`listed_groups`] along `x`, the record's
+/// meshlets along `y`. The host dispatches enough workgroups of
+/// [`WORKGROUP`] per record to cover its meshlets, at least one.
+///
+/// Every uniform is read before the first branch, so no read is sunk into
+/// one.
+#[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_args")]`.
 pub fn cs_main_meshlet_args(
+    local: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<MeshletParams>,
     #[gpu(storage_buffer, group = 0, binding = 3, read_only)] counts: Storage<u32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 6)] draw: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 8)] dispatch: Storage<u32, ReadWrite>,
 ) {
     let count_word = params.field_u32::<COUNT_WORD_FIELD>();
     let region = params.field_u32::<REGION_FIELD>();
+    let first_meshlet = params.field_u32::<FIRST_MESHLET_FIELD>();
     let meshlets = params.field_u32::<MESHLETS_FIELD>();
     let record = params.field_u32::<RECORD_FIELD>();
     let limit = params.field_u32::<GROUP_LIMIT_FIELD>();
-    let groups = listed_groups(counts.load(count_word), region, limit);
-    let at = record * DISPATCH_WORDS;
-    dispatch.store(at, groups);
-    dispatch.store(at + 1, meshlets);
-    dispatch.store(at + 2, 1);
+    if local < meshlets {
+        let word = (first_meshlet + local) * DRAW_WORDS + INSTANCE_COUNT_WORD;
+        let count = draw.atomic_add(word, 0);
+        draw.atomic_add(word, 0u32.wrapping_sub(count));
+    }
+    if local == 0 {
+        let groups = listed_groups(counts.load(count_word), region, limit);
+        let at = record * DISPATCH_WORDS;
+        dispatch.store(at, groups);
+        dispatch.store(at + 1, meshlets);
+        dispatch.store(at + 2, 1);
+    }
 }
 
 #[cfg(test)]
