@@ -41,7 +41,7 @@ fn sixdof_angular_rows_commit_duals_in_local_frame() {
                 max: 0.2,
             }
         };
-        e.dual_update();
+        e.dual_update(DualUpdateDomain::All);
         let force = if locked {
             e.joints[0].lam_a[2]
         } else {
@@ -59,7 +59,7 @@ fn sixdof_angular_rows_commit_duals_in_local_frame() {
         );
         assert!(e.joints[0].pen_a[2] > JOINT_PENALTY_INIT);
         e.bodies[1].orientation = e.bodies[0].orientation;
-        e.dual_update();
+        e.dual_update(DualUpdateDomain::All);
         if !locked {
             assert_eq!(e.joints[0].sacc[5], 0.0);
         }
@@ -228,7 +228,7 @@ fn a5_prismatic_dual_carries_force_between_iterations() {
         e.bodies[1].position.y = sign * 1.01;
         let c = e.bodies[1].position.y - sign;
         let expected = sign * 10.0 + 100.0 * c;
-        e.dual_update();
+        e.dual_update(DualUpdateDomain::All);
         assert!(
             (e.joints[0].lim_dual - expected).abs() < 1e-5,
             "dual must carry old force: {} vs {expected}",
@@ -236,15 +236,15 @@ fn a5_prismatic_dual_carries_force_between_iterations() {
         );
         let carried = e.joints[0].lim_dual;
         e.bodies[1].position.y = sign; // zero C, nonzero reaction
-        e.dual_update();
+        e.dual_update(DualUpdateDomain::All);
         assert_eq!(e.joints[0].lim_dual, carried);
         // Inside the active slop band: the signed residual must unwind,
         // not accumulate its absolute value or stick at a hard force cap.
         e.bodies[1].position.y = sign * (1.0 - LIMIT_SLOP_LIN * 0.5);
-        e.dual_update();
+        e.dual_update(DualUpdateDomain::All);
         assert!(e.joints[0].lim_dual.abs() < carried.abs());
         e.bodies[1].position.y = 0.0;
-        e.dual_update();
+        e.dual_update(DualUpdateDomain::All);
         assert_eq!(e.joints[0].lim_dual, 0.0);
     }
 }
@@ -254,7 +254,7 @@ fn a4_linear_zero_violation_keeps_warm_reaction() {
     let mut e = row_scene(AvbdJointKind::Ball);
     e.joints[0].lam_l[0] = 10.0;
     e.joints[0].pen_l[0] = 100.0;
-    e.dual_update(); // Zero C must neither integrate lambda nor ramp K.
+    e.dual_update(DualUpdateDomain::All); // Zero C must neither integrate lambda nor ramp K.
     assert_eq!(e.joints[0].lam_l[0], 10.0);
     assert_eq!(e.joints[0].pen_l[0], 100.0);
     e.solve_body(1);
@@ -271,7 +271,7 @@ fn a4_angular_zero_violation_keeps_warm_reaction() {
     let mut e = row_scene(AvbdJointKind::Fixed);
     e.joints[0].lam_a[0] = 10.0;
     e.joints[0].pen_a[0] = 100.0;
-    e.dual_update();
+    e.dual_update(DualUpdateDomain::All);
     assert_eq!(e.joints[0].lam_a[0], 10.0);
     assert_eq!(e.joints[0].pen_a[0], 100.0);
     e.solve_body(1);
@@ -318,7 +318,7 @@ fn sixdof_locked_dual_is_invariant_under_world_rotation() {
             e.bodies[0].orientation = qa;
             e.bodies[1].orientation = qa * Quat::from_axis_angle(axis, 0.3);
             e.joints[0].six_ang[i] = AxisConfig::Locked;
-            e.dual_update();
+            e.dual_update(DualUpdateDomain::All);
             assert!((e.joints[0].lam_a[i] - 0.3).abs() < 1e-6);
         }
     }

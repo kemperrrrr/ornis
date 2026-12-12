@@ -1,11 +1,11 @@
 {
   "version": 2,
-  "quality_score": 0.7852354662170467,
-  "iosp_score": 0.9738647830474269,
+  "quality_score": 0.7930902988936575,
+  "iosp_score": 0.9747612551159618,
   "violations": 259,
-  "total": 15123,
+  "total": 15654,
   "complexity_warnings": 74,
-  "magic_number_warnings": 205,
+  "magic_number_warnings": 202,
   "nesting_depth_warnings": 20,
   "function_length_warnings": 132,
   "unsafe_warnings": 12,
@@ -13,7 +13,7 @@
   "duplicate_groups": 90,
   "dead_code_warnings": 392,
   "dead_type_warnings": 0,
-  "fragment_groups": 742,
+  "fragment_groups": 738,
   "boilerplate_warnings": 332,
   "srp_struct_warnings": 26,
   "srp_module_warnings": 108,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2932,
+  "total_findings": 2926,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -143,12 +143,12 @@
     {
       "name": "RenderSubmit::run",
       "file": "crates/render/src/gpu_resources.rs",
-      "line": 823
+      "line": 851
     },
     {
       "name": "Renderer3D::stage_custom_meshes",
       "file": "crates/render/src/renderer/meshes.rs",
-      "line": 568
+      "line": 624
     },
     {
       "name": "Renderer3D::ensure_instance_capacity",
@@ -183,12 +183,12 @@
     {
       "name": "RenderFrame3D::build",
       "file": "crates/render/src/frame_exec.rs",
-      "line": 1538
+      "line": 1542
     },
     {
       "name": "skinned_tangent",
       "file": "crates/render/src/extraction/skinning.rs",
-      "line": 423
+      "line": 444
     },
     {
       "name": "blend_vertex_reference",
@@ -253,7 +253,7 @@
     {
       "name": "import_gltf",
       "file": "crates/gltf/src/import.rs",
-      "line": 288
+      "line": 290
     },
     {
       "name": "TypeAnalyzer::visit_type",
@@ -718,47 +718,47 @@
     {
       "name": "AvbdEngine::update_gear_mem",
       "file": "crates/physics/src/avbd/joints_ext.rs",
-      "line": 56
+      "line": 63
     },
     {
       "name": "AvbdEngine::gear_sides",
       "file": "crates/physics/src/avbd/joints_ext.rs",
-      "line": 120
+      "line": 127
     },
     {
       "name": "AvbdEngine::dual_update",
       "file": "crates/physics/src/avbd/joints_ext.rs",
-      "line": 464
+      "line": 471
     },
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1079
+      "line": 1203
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1728
+      "line": 1868
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1858
+      "line": 1998
     },
     {
       "name": "AvbdEngine::gpu_avbd_colored_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1944
+      "line": 2084
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2098
+      "line": 2238
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2396
+      "line": 2536
     },
     {
       "name": "quat_integrate",
@@ -1283,17 +1283,17 @@
     {
       "name": "LightDesc::point_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 774
+      "line": 778
     },
     {
       "name": "LightDesc::spot_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 801
+      "line": 805
     },
     {
       "name": "CameraDesc::validated_framing",
       "file": "crates/assets/src/scene.rs",
-      "line": 945
+      "line": 949
     },
     {
       "name": "AssetError::from",
@@ -1318,7 +1318,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2718
+      "line": 2758
     },
     {
       "name": "showcase_engine",
