@@ -138,6 +138,31 @@ fn view_proj() -> Mat4 {
 }
 
 /// Runs `visit` for every pixel of the frame.
+/// Uploads one 1x1 map `texel` into `cache`, returning its handle.
+fn upload_map(
+    scene: &common::HeadlessScene,
+    cache: &mut TextureCache,
+    role: ornis_render::TextureRole,
+    texel: [u8; 4],
+) -> ornis_render::textures::TextureHandle {
+    let image = ornis_render::textures::CpuImage::from_rgba8(1, 1, texel.to_vec())
+        .expect("a 1x1 image is valid");
+    cache
+        .upload_cached(&scene.device, &scene.queue, &image, role)
+        .expect("upload the map")
+}
+
+/// The plain frame and the frame with `decals` recorded.
+fn frame_pair(
+    scene: &common::HeadlessScene,
+    plan: &mut RenderFrame3D,
+    decals: &[DecalInstance],
+) -> (Vec<u8>, Vec<u8>) {
+    let plain = render(scene, plan, &[]);
+    let with = render(scene, plan, decals);
+    (plain, with)
+}
+
 fn for_each_pixel(mut visit: impl FnMut(u32, u32)) {
     for y in 0..common::SIZE {
         for x in 0..common::SIZE {
@@ -869,4 +894,121 @@ fn a_decal_on_a_cube_paints_only_its_facing_face() {
         Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
     );
     assert_eq!(render(&scene, &mut plan, &[turned]), plain);
+}
+
+#[test]
+fn a_textured_decal_samples_its_material_maps() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
+    let (plain, flat) = frame_pair(&scene, &mut plan, &[instance]);
+
+    // A solid red base-colour map (green and blue zero) replaces the white.
+    let mut cache = TextureCache::new();
+    let handle = upload_map(
+        &scene,
+        &mut cache,
+        ornis_render::TextureRole::BaseColor,
+        [255, 0, 0, 255],
+    );
+    let set = MaterialTextureSet {
+        base_color: Some(handle),
+        ..Default::default()
+    };
+    let table = [Some(set)];
+    let textured = DecalInstance {
+        material: Some(ornis_render::MaterialIdx::from_raw(0)),
+        ..instance
+    };
+    scene
+        .renderer
+        .set_decals_textured(&[textured], &table, &cache);
+    let with_texture = record(&scene, &mut plan);
+    assert_ne!(with_texture, flat, "the map changes the painted pixels");
+
+    // Mean green of the pixels the decal changed: the red map must lower it.
+    let green_mean = |pixels: &[u8]| {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for_each_pixel(|x, y| {
+            let index = ((y * common::SIZE + x) * 4) as usize;
+            if pixels[index..index + 4] != plain[index..index + 4] {
+                sum += pixels[index + 1] as u64;
+                count += 1;
+            }
+        });
+        assert!(count > 0, "the decal paints something");
+        sum as f32 / count as f32
+    };
+    assert!(
+        green_mean(&with_texture) + 10.0 < green_mean(&flat),
+        "the red map wins: {} vs {}",
+        green_mean(&with_texture),
+        green_mean(&flat)
+    );
+}
+
+#[test]
+fn a_normal_map_changes_the_shading() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
+    let (_, flat) = frame_pair(&scene, &mut plan, &[instance]);
+    let mut cache = TextureCache::new();
+    // A normal map tilted toward tangent +X.
+    let handle = upload_map(
+        &scene,
+        &mut cache,
+        ornis_render::TextureRole::Normal,
+        [255, 128, 255, 255],
+    );
+    let table = [Some(MaterialTextureSet {
+        normal: Some(handle),
+        normal_scale: 1.0,
+        ..Default::default()
+    })];
+    let textured = DecalInstance {
+        material: Some(ornis_render::MaterialIdx::from_raw(0)),
+        ..instance
+    };
+    scene
+        .renderer
+        .set_decals_textured(&[textured], &table, &cache);
+    assert_ne!(
+        record(&scene, &mut plan),
+        flat,
+        "the tilted normal map changes the shading"
+    );
+}
+
+#[test]
+fn an_unresolved_texture_binds_the_fallback() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
+    let mut plan = textured_plan(1);
+    let flat = render(&scene, &mut plan, &[instance]);
+    let cache = TextureCache::new();
+    // A handle that was never uploaded: the view falls back to white.
+    let table = [Some(MaterialTextureSet {
+        base_color: Some(ornis_render::textures::TextureHandle::from_raw(7)),
+        ..Default::default()
+    })];
+    let textured = DecalInstance {
+        material: Some(ornis_render::MaterialIdx::from_raw(0)),
+        ..instance
+    };
+    scene
+        .renderer
+        .set_decals_textured(&[textured], &table, &cache);
+    assert_eq!(
+        record(&scene, &mut plan),
+        flat,
+        "a dead handle falls back to white"
+    );
 }
