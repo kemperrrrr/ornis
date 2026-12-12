@@ -15,6 +15,11 @@ pub(super) const SPHERE_SLACK: f32 = 1.0 / 256.0;
 pub(super) const ROUNDING: f32 = 1.0 / 1_048_576.0;
 /// Margin of the cone test (`CONE_SLACK`).
 pub(super) const CONE_SLACK: f32 = 1.0 / 128.0;
+/// Half-width of the band around a test's threshold, relative to the
+/// magnitudes the test sums, inside which the kernel's float evaluation
+/// may reach the other verdict ([`meshlet_cull_ties`]): `2⁻¹⁴`, 512
+/// roundings of an `f32` term.
+pub(super) const TIE_BAND: f32 = 1.0 / 16_384.0;
 
 /// A kept pair: the instance's `PerObject` index and the meshlet's index
 /// in its [`MeshletSet`] (one slot record of the kernel's output).
@@ -52,10 +57,10 @@ fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
     (Vec3::new(x, y, z), reach)
 }
 
-/// How far `eye` sees past the meshlet's normal cone under `model`;
-/// never positive for a mirrored or singular model (`cone_margin` of the
-/// kernel).
-fn cone_margin(model: &Mat4, meshlet: &Meshlet, eye: Vec3) -> f32 {
+/// How far `eye` sees past the meshlet's normal cone under `model`, never
+/// positive for a mirrored or singular model (`cone_margin` of the
+/// kernel), and the magnitude of the terms it sums.
+fn cone_margin(model: &Mat4, meshlet: &Meshlet, eye: Vec3) -> (f32, f32) {
     let (x, y, z) = (
         model.x_axis.truncate(),
         model.y_axis.truncate(),
@@ -66,7 +71,7 @@ fn cone_margin(model: &Mat4, meshlet: &Meshlet, eye: Vec3) -> f32 {
     // glam by full path: the project's own `Vec3` shares these names.
     let determinant = glam::Vec3::dot(x, rows[0]);
     if determinant.is_nan() || determinant <= 0.0 {
-        return f32::MIN;
+        return (f32::MIN, 0.0);
     }
     let scale = 1.0 / determinant.max(f32::MIN_POSITIVE);
     let local = glam::Vec3::from(rows.map(|row| glam::Vec3::dot(row, from) * scale));
@@ -74,24 +79,97 @@ fn cone_margin(model: &Mat4, meshlet: &Meshlet, eye: Vec3) -> f32 {
     let distance = glam::Vec3::length(to_centre);
     let along = glam::Vec3::dot(to_centre, glam::Vec3::from(meshlet.cone_axis));
     let needed = meshlet.cone_cutoff * distance + meshlet.radius;
-    along - needed - CONE_SLACK * (distance + meshlet.radius)
+    let margin = along - needed - CONE_SLACK * (distance + meshlet.radius);
+    (
+        margin,
+        distance + meshlet.radius + glam::Vec3::length(local),
+    )
 }
 
 /// Whether the kernel keeps a meshlet whose world sphere is
-/// `(centre, reach)` and whose cone margin is `margin`: no plane of
-/// `planes` has the sphere wholly beyond it (`outside_frustum` of the
-/// kernel), and the cone test, when `backface` runs it, does not drop it.
+/// `(centre, reach)` and whose cone margin is `cone` (with its terms'
+/// magnitude): no plane of `planes` has the sphere wholly beyond it
+/// (`outside_frustum` of the kernel), and the cone test, when `backface`
+/// runs it, does not drop it. A nonzero `band` moves both thresholds by
+/// that share of the magnitudes each test sums: toward keeping when
+/// positive, toward dropping when negative.
 fn survives(
     planes: &[[f32; 4]],
     (centre, reach): (Vec3, f32),
-    margin: f32,
-    backface: bool,
+    (margin, cone_terms): (f32, f32),
+    (backface, band): (bool, f32),
 ) -> bool {
     let outside = planes.iter().any(|&[nx, ny, nz, w]| {
-        let distance = nx * centre.x + ny * centre.y + nz * centre.z + w;
-        distance + reach + ROUNDING * w.abs() < 0.0
+        let terms = [nx * centre.x, ny * centre.y, nz * centre.z, w];
+        // Summed left to right from the first term, like the kernel's dot.
+        let distance: f32 = terms.iter().sum();
+        let magnitude = terms.iter().map(|term| term.abs()).sum::<f32>() + reach;
+        distance + reach + ROUNDING * w.abs() + band * magnitude < 0.0
     });
-    !outside && !(backface && margin > 0.0)
+    !outside && !(backface && margin - band * cone_terms > 0.0)
+}
+
+/// Every pair `listed` forms against the meshlets of its level of `set`.
+fn listed_pairs<'a>(
+    set: &'a MeshletSet,
+    listed: &'a [Vec<u32>],
+) -> impl Iterator<Item = MeshletPair> + 'a {
+    set.levels
+        .iter()
+        .zip(listed)
+        .flat_map(|(meshlets, objects)| {
+            objects.iter().flat_map(move |&object| {
+                meshlets
+                    .clone()
+                    .map(move |meshlet| MeshletPair { object, meshlet })
+            })
+        })
+}
+
+/// What one reference run reads: the meshlets, the models by `PerObject`
+/// index, the view and its planes.
+struct Scene<'a> {
+    /// The meshlets.
+    set: &'a MeshletSet,
+    /// Model of each `PerObject` index.
+    models: &'a [Mat4],
+    /// The view.
+    view: &'a MeshletView,
+    /// Its normalized planes.
+    planes: [[f32; 4]; crate::gpu_culling::FRUSTUM_PLANE_COUNT],
+}
+
+impl Scene<'_> {
+    /// Whether the kernel keeps `pair`, its thresholds moved by `band`
+    /// (see [`survives`]).
+    fn keeps(&self, pair: MeshletPair, band: f32) -> bool {
+        let (model, meshlet) = (
+            &self.models[pair.object as usize],
+            &self.set.meshlets[pair.meshlet as usize],
+        );
+        let sphere = world_sphere(model, meshlet);
+        let cone = cone_margin(model, meshlet, self.view.eye);
+        survives(&self.planes, sphere, cone, (self.view.backface, band))
+    }
+}
+
+/// The listed pairs of `set` (see [`meshlet_cull_reference`]) that
+/// `select` picks from the scene, sorted.
+fn sorted_pairs(
+    (set, models, listed, view): (&MeshletSet, &[Mat4], &[Vec<u32>], &MeshletView),
+    select: impl Fn(&Scene<'_>, MeshletPair) -> bool,
+) -> Vec<MeshletPair> {
+    let scene = Scene {
+        set,
+        models,
+        view,
+        planes: cull_params(&view.view_proj, 0).planes,
+    };
+    let mut pairs: Vec<MeshletPair> = listed_pairs(set, listed)
+        .filter(|&pair| select(&scene, pair))
+        .collect();
+    pairs.sort_unstable();
+    pairs
 }
 
 /// The pairs the kernel keeps, sorted: per level `L` of `set`, each
@@ -108,29 +186,29 @@ pub fn meshlet_cull_reference(
     listed: &[Vec<u32>],
     view: &MeshletView,
 ) -> Vec<MeshletPair> {
-    let planes = cull_params(&view.view_proj, 0).planes;
-    let mut kept: Vec<MeshletPair> = set
-        .levels
-        .iter()
-        .zip(listed)
-        .flat_map(|(meshlets, objects)| {
-            objects.iter().flat_map(move |&object| {
-                meshlets
-                    .clone()
-                    .map(move |meshlet| MeshletPair { object, meshlet })
-            })
-        })
-        .filter(|pair| {
-            let (model, meshlet) = (
-                &models[pair.object as usize],
-                &set.meshlets[pair.meshlet as usize],
-            );
-            let margin = cone_margin(model, meshlet, view.eye);
-            survives(&planes, world_sphere(model, meshlet), margin, view.backface)
-        })
-        .collect();
-    kept.sort_unstable();
-    kept
+    sorted_pairs((set, models, listed, view), |scene, pair| {
+        scene.keeps(pair, 0.0)
+    })
+}
+
+/// The pairs of [`meshlet_cull_reference`]'s input that lie so close to a
+/// test's threshold that the kernel may decide them either way: kept when
+/// the thresholds move [`TIE_BAND`] toward keeping, dropped when they move
+/// as far toward dropping. Sorted; the device gate allows the kernel to
+/// differ from the reference on these pairs only.
+///
+/// `#[doc(hidden)]`: public only for the device gate, not a stable API.
+#[doc(hidden)]
+#[must_use]
+pub fn meshlet_cull_ties(
+    set: &MeshletSet,
+    models: &[Mat4],
+    listed: &[Vec<u32>],
+    view: &MeshletView,
+) -> Vec<MeshletPair> {
+    sorted_pairs((set, models, listed, view), |scene, pair| {
+        scene.keeps(pair, TIE_BAND) && !scene.keeps(pair, -TIE_BAND)
+    })
 }
 
 /// The index block the kernel writes for `meshlet` of `set` in output

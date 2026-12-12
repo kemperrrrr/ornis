@@ -7,8 +7,9 @@
 //! and [`MAX_MESHLET_TRIANGLES`](crate::meshlets::MAX_MESHLET_TRIANGLES)
 //! triangles: the triangles are sorted along a space-filling curve of their
 //! centroids (the pure-Rust meshoptimizer port, `meshopt-rs`), and each
-//! meshlet grows from the first free triangle in that order over its
-//! neighbours (see `build.rs`), so it is one compact, connected patch. Each
+//! meshlet grows over the triangles sharing a vertex position with it,
+//! seeded next to the previous one (see `build.rs`), so it is one compact,
+//! connected patch, seams included, and few meshlets run short. Each
 //! meshlet keeps
 //!
 //! * its vertices, as indices into the source vertex list (plus the level's
@@ -89,17 +90,35 @@ impl MeshletSet {
     /// store is offset by `base_vertex`.
     ///
     /// Deterministic, and never panics on bad input: an index list that is
-    /// not made of whole triangles, an index past `positions` or a
-    /// non-finite position appends an empty level (a renderer draws such a
-    /// mesh without meshlets).
+    /// not made of whole triangles, an index past `positions`, a
+    /// non-finite position, or a mesh whose vertex numbers (`base_vertex`
+    /// included) or whose totals in the set would pass `u32::MAX` appends
+    /// an empty level (a renderer draws such a mesh without meshlets).
     // qual:api — the renderer's meshlet upload (#235 stage 2b) calls it; until
     // then the meshlet parity gate (separate crate root) does.
     pub fn push_level(&mut self, positions: &[[f32; 3]], indices: &[u32], base_vertex: u32) {
+        // `fits` keeps every count of the set within `u32`.
         let first = self.meshlets.len() as u32;
-        split(positions, indices)
+        Some(split(positions, indices, base_vertex))
+            .filter(|grown| self.fits(grown))
+            .unwrap_or_default()
             .iter()
             .for_each(|grown| self.push(grown, positions, base_vertex));
         self.levels.push(first..self.meshlets.len() as u32);
+    }
+
+    /// Whether appending `grown` keeps the meshlet, vertex and triangle
+    /// counts of the set within `u32`.
+    fn fits(&self, grown: &[Grown]) -> bool {
+        let vertices: usize = grown.iter().map(|meshlet| meshlet.vertices.len()).sum();
+        let triangles: usize = grown.iter().map(|meshlet| meshlet.triangles.len()).sum();
+        [
+            self.meshlets.len() + grown.len(),
+            self.vertices.len() + vertices,
+            self.triangles.len() + triangles,
+        ]
+        .into_iter()
+        .all(|count| u32::try_from(count).is_ok())
     }
 
     /// Meshlets of level `level`, or [`None`] past the coarsest level.
@@ -138,6 +157,7 @@ impl MeshletSet {
             cone_axis: bounds.cone_axis,
             cone_cutoff: bounds.cone_cutoff,
         });
+        // `split` keeps every `vertex + base_vertex` within `u32`.
         self.vertices
             .extend(grown.vertices.iter().map(|&vertex| vertex + base_vertex));
         self.triangles.extend_from_slice(&grown.triangles);
@@ -145,9 +165,15 @@ impl MeshletSet {
 }
 
 /// The meshlets of the non-degenerate triangles of `indices`, grown in
-/// space-filling-curve order; none for input that cannot be split.
-fn split(positions: &[[f32; 3]], indices: &[u32]) -> Vec<Grown> {
+/// space-filling-curve order; none for input that cannot be split or whose
+/// vertex numbers, offset by `base_vertex`, pass `u32::MAX`.
+fn split(positions: &[[f32; 3]], indices: &[u32], base_vertex: u32) -> Vec<Grown> {
+    let numbered = u32::try_from(positions.len())
+        .ok()
+        .and_then(|count| count.checked_add(base_vertex))
+        .is_some();
     simplifier_input(positions, indices)
+        .filter(|_| numbered)
         .map(|input| {
             let mut sorted = vec![0; input.len()];
             spatial_sort_triangles(&mut sorted, &input, positions);

@@ -5,15 +5,18 @@
 //! field of instances runs through the instance culler with two LOD
 //! regions and then through the meshlet kernel. The kept pairs must be the
 //! CPU reference's ([`meshlet_cull_reference`]) over the same listed
-//! instances — but for a rounding tie or two at the slack boundary — and
+//! instances — but for pairs within a rounding band of a test's threshold
+//! ([`meshlet_cull_ties`]), the only ones they may differ on — and
 //! every written index block must be the reference block of its slot's
 //! meshlet ([`meshlet_block`]).
 //!
 //! The field holds instances off-screen to every side, a mirrored one
 //! (the cone test must leave it alone), a non-uniformly scaled and rotated
 //! one, and both LOD levels. The matrix runs it with the cone test on and
-//! off, 10⁴ m from the world origin, and into an output too small for the
-//! kept pairs (the overflow is dropped and the draw does not grow).
+//! off, 10⁴ m from the world origin, into an output too small for the
+//! kept pairs (the overflow is dropped and the draw does not grow), and
+//! with the dispatches cut to a few workgroup rows (each level culled in
+//! chunks of meshlets).
 
 #![cfg(feature = "test-util")]
 
@@ -27,7 +30,7 @@ use ornis_render::lod::LodSelection;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
     MESHLET_BLOCK_INDICES, MeshletCull, MeshletGeometry, MeshletPair, MeshletSnapshot, MeshletView,
-    meshlet_block, meshlet_cull_reference,
+    meshlet_block, meshlet_cull_reference, meshlet_cull_ties,
 };
 use ornis_render::{InstanceData, LodLevel, MaterialIdx, read_bytes_back, try_headless_device};
 
@@ -39,8 +42,11 @@ const ROOMY: u32 = 4096;
 const TIGHT: u32 = 8;
 /// Projected size below which an instance draws the coarse level.
 const LOD_SCREEN_SIZE: f32 = 0.15;
-/// Reference disagreements tolerated: one per this many pairs, plus one.
-const TIE_RATIO: usize = 1000;
+/// No cut of the device's workgroup rows per dispatch.
+const ALL_ROWS: u32 = u32::MAX;
+/// Workgroup rows per dispatch of the chunked run: fewer than either
+/// level's meshlets.
+const FEW_ROWS: u32 = 2;
 /// Distance from the world origin of the far run (m).
 const FAR_OFFSET: f32 = 1.0e4;
 /// Words per `u32`.
@@ -138,8 +144,13 @@ fn listed(culler: &Culler, (visible, args): (&[u32], &[u32]), levels: u32) -> Ve
 }
 
 /// Runs `instances` through a two-region culler and a meshlet culling of
-/// `capacity` slots under `view`; [`None`] without an adapter.
-fn run(instances: &[InstanceData], view: &MeshletView, capacity: u32) -> Option<(Run, MeshletSet)> {
+/// `capacity` slots, at most `rows` workgroup rows per dispatch, under
+/// `view`; [`None`] without an adapter.
+fn run(
+    instances: &[InstanceData],
+    view: &MeshletView,
+    (capacity, rows): (u32, u32),
+) -> Option<(Run, MeshletSet)> {
     let (device, queue) = try_headless_device()?;
     let (set, ranges) = sphere_meshlets();
     let geometry = MeshletGeometry::new(&device, &set).expect("the sphere splits");
@@ -158,6 +169,7 @@ fn run(instances: &[InstanceData], view: &MeshletView, capacity: u32) -> Option<
         )
         .expect("the field fits");
     let mut cull = MeshletCull::new(&device, capacity);
+    cull.limit_rows(rows);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     culler.record_compact(&mut encoder);
     cull.record((&device, &mut encoder), &culler, &geometry, view);
@@ -210,8 +222,20 @@ fn assert_blocks(snapshot: &MeshletSnapshot, set: &MeshletSet) {
     }
 }
 
-/// The kernel's and the reference's kept pairs of `run`, and asserts they
-/// differ in at most one pair per [`TIE_RATIO`] (plus one).
+/// The pairs of `run` within a rounding band of a threshold.
+fn ties(
+    run: &Run,
+    set: &MeshletSet,
+    instances: &[InstanceData],
+    view: &MeshletView,
+) -> BTreeSet<MeshletPair> {
+    meshlet_cull_ties(set, &models(instances), &run.listed, view)
+        .into_iter()
+        .collect()
+}
+
+/// The reference's kept pairs of `run`, and asserts the kernel's differ
+/// from them on ties only.
 fn assert_parity(
     run: &Run,
     set: &MeshletSet,
@@ -226,11 +250,17 @@ fn assert_parity(
         "every pair is written once"
     );
     let cpu: BTreeSet<MeshletPair> = reference.iter().copied().collect();
-    let ties = gpu.symmetric_difference(&cpu).count();
+    let ties = ties(run, set, instances, view);
+    let stray: Vec<&MeshletPair> = gpu
+        .symmetric_difference(&cpu)
+        .filter(|pair| !ties.contains(pair))
+        .collect();
     assert!(
-        ties <= cpu.len() / TIE_RATIO + 1,
-        "{ties} ties of {} pairs",
-        cpu.len()
+        stray.is_empty(),
+        "{} of {} pairs differ off the {} ties: {stray:?}",
+        stray.len(),
+        cpu.len(),
+        ties.len()
     );
     assert_blocks(&run.snapshot, set);
     reference
@@ -249,7 +279,7 @@ fn all_pairs(run: &Run, set: &MeshletSet) -> usize {
 /// drop pairs.
 fn field_with_backface(offset: Vec3) {
     let (instances, view) = (field(offset), view(offset, true));
-    let Some((run, set)) = run(&instances, &view, ROOMY) else {
+    let Some((run, set)) = run(&instances, &view, (ROOMY, ALL_ROWS)) else {
         return;
     };
     assert!(
@@ -288,7 +318,7 @@ fn gpu_parity_meshlet_cull_far_from_the_origin() {
 #[test]
 fn gpu_parity_meshlet_cull_keeps_back_faces_when_both_are_drawn() {
     let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, false));
-    let Some((run, set)) = run(&instances, &view, ROOMY) else {
+    let Some((run, set)) = run(&instances, &view, (ROOMY, ALL_ROWS)) else {
         return;
     };
     assert_parity(&run, &set, &instances, &view);
@@ -306,7 +336,7 @@ fn gpu_parity_meshlet_cull_keeps_back_faces_when_both_are_drawn() {
 #[test]
 fn gpu_parity_meshlet_cull_leaves_the_mirrored_instance_alone() {
     let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
-    let Some((run, set)) = run(&instances, &view, ROOMY) else {
+    let Some((run, set)) = run(&instances, &view, (ROOMY, ALL_ROWS)) else {
         return;
     };
     assert_parity(&run, &set, &instances, &view);
@@ -332,7 +362,7 @@ fn gpu_parity_meshlet_cull_leaves_the_mirrored_instance_alone() {
 #[test]
 fn gpu_parity_meshlet_cull_drops_the_overflow() {
     let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
-    let Some((run, set)) = run(&instances, &view, TIGHT) else {
+    let Some((run, set)) = run(&instances, &view, (TIGHT, ALL_ROWS)) else {
         return;
     };
     let reference = meshlet_cull_reference(&set, &models(&instances), &run.listed, &view);
@@ -345,16 +375,33 @@ fn gpu_parity_meshlet_cull_drops_the_overflow() {
         run.snapshot.kept as usize > TIGHT as usize,
         "more pairs were kept than fit"
     );
+    let ties = ties(&run, &set, &instances, &view);
     let counted = (run.snapshot.kept as usize).abs_diff(reference.len());
-    assert!(
-        counted <= reference.len() / TIE_RATIO + 1,
-        "every kept pair is counted"
-    );
+    assert!(counted <= ties.len(), "every kept pair is counted");
     let cpu: BTreeSet<MeshletPair> = reference.into_iter().collect();
     assert!(
-        run.snapshot.pairs.iter().all(|pair| cpu.contains(pair)),
+        run.snapshot
+            .pairs
+            .iter()
+            .all(|pair| cpu.contains(pair) || ties.contains(pair)),
         "{:?}",
         run.snapshot.pairs
     );
     assert_blocks(&run.snapshot, &set);
+}
+
+#[test]
+fn gpu_parity_meshlet_cull_splits_levels_into_chunks() {
+    let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
+    let Some((run, set)) = run(&instances, &view, (ROOMY, FEW_ROWS)) else {
+        return;
+    };
+    assert!(
+        set.levels
+            .iter()
+            .all(|meshlets| meshlets.len() > FEW_ROWS as usize),
+        "every level takes several dispatches"
+    );
+    let kept = assert_parity(&run, &set, &instances, &view);
+    assert!(!kept.is_empty(), "the chunks keep pairs");
 }

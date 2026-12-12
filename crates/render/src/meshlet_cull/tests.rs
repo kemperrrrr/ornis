@@ -10,11 +10,13 @@ use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, Meshle
 use ornis_gpu_meshlet_cull as kernel;
 
 use super::gpu::{DRAW_WORDS, INDEX_COUNT_WORD, SLOT_COUNTER_WORD, WORKGROUP};
-use super::reference::{self, MeshletPair, meshlet_block, meshlet_cull_reference};
+use super::reference::{
+    self, MeshletPair, meshlet_block, meshlet_cull_reference, meshlet_cull_ties,
+};
 use super::{
     LEVEL_ARGS_WORDS, LOCAL_BITS, MESHLET_BLOCK_INDICES, MESHLET_SLOT_VERTICES, MESHLET_SLOT_WORDS,
     META_WORDS, MeshletFrame, MeshletParams, MeshletView, PARAMS_WORDS, meshlet_bounds,
-    meshlet_words,
+    meshlet_chunks, meshlet_words,
 };
 use crate::gpu_culling::lod::level_args_offset;
 use crate::gpu_culling::{INDIRECT_ARGS_WORD_BYTES, INSTANCE_COUNT_WORD};
@@ -285,4 +287,47 @@ fn the_reference_sorts_the_pairs_of_every_listed_level() {
             .all(|pair| pair.meshlet < 2),
         "unlisted levels draw nothing"
     );
+}
+
+#[test]
+fn ties_are_the_pairs_at_a_threshold() {
+    let view = view_towards(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, false);
+    let at = |x: f32| set_of(vec![meshlet([x, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0)]);
+    let keeps = |x: f32| !kept(&at(x), Mat4::IDENTITY, &view).is_empty();
+    let ties = |x: f32| meshlet_cull_ties(&at(x), &[Mat4::IDENTITY], &[vec![0]], &view).len();
+    // Bisect the right plane's threshold down to neighbouring floats.
+    let (mut inside, mut outside) = (0.0, 40.0);
+    for _ in 0..BISECTION_STEPS {
+        let middle = (inside + outside) * 0.5;
+        if keeps(middle) {
+            inside = middle;
+        } else {
+            outside = middle;
+        }
+    }
+    assert!(keeps(inside) && !keeps(outside));
+    assert_eq!(ties(inside), 1, "the last kept position is a tie");
+    assert_eq!(ties(outside), 1, "so is the first dropped one");
+    assert_eq!(ties(0.0) + ties(40.0), 0, "clear verdicts are no ties");
+}
+
+/// Halvings that take a bisection over 40 units to neighbouring floats.
+const BISECTION_STEPS: usize = 48;
+
+#[test]
+fn long_levels_split_into_chunks_of_the_row_limit() {
+    let chunks = |meshlets: std::ops::Range<u32>, rows| -> Vec<_> {
+        meshlet_chunks(&meshlets, rows).collect()
+    };
+    assert_eq!(chunks(10..17, 3), [10..13, 13..16, 16..17]);
+    assert_eq!(chunks(10..16, 3), [10..13, 13..16]);
+    assert_eq!(chunks(0..4, u32::MAX), std::slice::from_ref(&(0..4)));
+    assert_eq!(chunks(0..2, 0), [0..1, 1..2], "at least one row");
+    assert!(
+        chunks(5..5, 3).is_empty(),
+        "an empty level dispatches nothing"
+    );
+    // No chunk passes the end, even at the top of the range.
+    let top = u32::MAX - 2..u32::MAX;
+    assert_eq!(chunks(top.clone(), 2), std::slice::from_ref(&top));
 }

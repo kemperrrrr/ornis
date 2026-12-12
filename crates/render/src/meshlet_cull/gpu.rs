@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 
 use super::{
     MESHLET_BLOCK_INDICES, MESHLET_SLOT_WORDS, MeshletFrame, MeshletGeometry, MeshletParams,
-    MeshletView,
+    MeshletView, meshlet_chunks,
 };
 use crate::gpu_culling::Culler;
 use crate::lod::MAX_LOD_LEVELS;
@@ -28,6 +28,9 @@ const ENTRY: &str = "cs_main";
 const PARAMS_BYTES: u64 = std::mem::size_of::<MeshletParams>() as u64;
 /// Invocations per workgroup along `x` (listed instances).
 pub(super) const WORKGROUP: u32 = 64;
+// The instance culler's workgroup bounds the listed instances (see
+// `dispatch`).
+const _: () = assert!(WORKGROUP == crate::gpu_culling::CULL_WORKGROUP_SIZE);
 /// Bytes of one word.
 const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
 /// Words of the draw record: the indirect args, the slot counter and two
@@ -83,15 +86,22 @@ pub struct MeshletCull {
     stride: u64,
     /// Output slots.
     capacity: u32,
-    /// One record per level, [`Self::stride`] apart.
+    /// Most workgroup rows of one dispatch: a level of more meshlets runs
+    /// in several dispatches, one record each.
+    rows: u32,
+    /// One record per dispatch, [`Self::stride`] apart; grows with them.
     params: wgpu::Buffer,
     /// The indirect args of the draw, then the slot counter.
     draw: wgpu::Buffer,
     /// The slot records, then the index blocks.
     output: wgpu::Buffer,
-    /// The group and the borrowed buffers it binds.
-    group: Option<([wgpu::Buffer; BORROWED_COUNT], wgpu::BindGroup)>,
+    /// The group and the buffers it binds that can change: the borrowed
+    /// ones, then the records.
+    group: Option<(GroupKey, wgpu::BindGroup)>,
 }
+
+/// The buffers of a group that can change between two frames.
+type GroupKey = ([wgpu::Buffer; BORROWED_COUNT], wgpu::Buffer);
 
 /// The output slots of a requested `capacity` that fit one storage binding
 /// of `limits` (at least one).
@@ -106,9 +116,28 @@ fn record_stride(limits: &wgpu::Limits) -> u64 {
     PARAMS_BYTES.next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment))
 }
 
-/// Bytes of the level records, `stride` apart: one per LOD level.
-fn records_bytes(stride: u64) -> u64 {
-    stride * MAX_LOD_LEVELS as u64
+/// Bytes of a record buffer holding `count` records `stride` apart,
+/// rounded up to a power of two of records (at least one).
+fn records_bytes(stride: u64, count: usize) -> u64 {
+    stride * (count.max(1) as u64).next_power_of_two()
+}
+
+/// The records of every drawn level of `levels` under `frame`: one per
+/// chunk of at most `rows` meshlets ([`meshlet_chunks`]).
+fn level_records(
+    frame: &MeshletFrame,
+    levels: &[std::ops::Range<u32>],
+    drawn: u32,
+    rows: u32,
+) -> Vec<MeshletParams> {
+    levels
+        .iter()
+        .take(drawn as usize)
+        .zip(0..)
+        .flat_map(|(meshlets, level)| {
+            meshlet_chunks(meshlets, rows).map(move |chunk| frame.level(level, &chunk))
+        })
+        .collect()
 }
 
 /// Bytes of an output of `capacity` slots.
@@ -160,9 +189,12 @@ fn staging_bytes(records: &[MeshletParams], stride: u64) -> Vec<u8> {
     bytes
 }
 
-/// Records one dispatch per level of `records` with meshlets into
-/// `encoder`: `x` over the `region` slots a level lists, `y` over its
-/// meshlets, both capped at `max` workgroups.
+/// Records one dispatch per record of `records` with meshlets into
+/// `encoder`: `x` over the `region` slots a level lists, `y` over the
+/// record's meshlets (at most `max`: [`level_records`] chunks them). The
+/// `x` cap is the instance culler's own: its dispatch covers a region's
+/// instances in one dimension at the same 64 per workgroup, so a region
+/// never lists more than `max` workgroups of them.
 fn dispatch(
     (encoder, pipeline, group): (
         &mut wgpu::CommandEncoder,
@@ -183,6 +215,8 @@ fn dispatch(
             continue;
         }
         // `MAX_LOD_LEVELS` records keep every offset far below `u32::MAX`.
+        // The record buffer stays far below `u32::MAX` bytes: a chunk per
+        // 65 535 meshlets of a level.
         let offset = u32::try_from(level as u64 * stride).unwrap_or(u32::MAX);
         pass.set_bind_group(0, group, &[offset]);
         pass.dispatch_workgroups(
@@ -204,13 +238,14 @@ impl MeshletCull {
         let capacity = fitting_capacity(&limits, capacity);
         let stride = record_stride(&limits);
         let layout = Self::layout(device);
-        let params_bytes = records_bytes(stride);
+        let params_bytes = records_bytes(stride, MAX_LOD_LEVELS);
         let output_bytes = output_bytes(capacity);
         Self {
             pipeline: Self::pipeline(device, &layout),
             layout,
             stride,
             capacity,
+            rows: limits.max_compute_workgroups_per_dimension,
             params: buffer(device, "meshlet records", params_bytes, PARAMS_USAGE),
             draw: buffer(device, "meshlet draw", DRAW_BYTES, DRAW_USAGE),
             output: buffer(device, "meshlet output", output_bytes, OUTPUT_USAGE),
@@ -220,7 +255,13 @@ impl MeshletCull {
 
     /// Records the culling of every level `culler` drew (its compaction
     /// already recorded into `encoder`) against `geometry`'s meshlets: the
-    /// staging copies, then one dispatch per level with meshlets.
+    /// staging copies, then one dispatch per level with meshlets (several
+    /// for a level of more meshlets than a dispatch has rows).
+    ///
+    /// The output holds the pairs `view` keeps, for that view only: the
+    /// cone test drops meshlets facing away from `view.eye`, so a pass
+    /// from another point (a shadow map, a reflection) needs its own run,
+    /// or `backface` off and a frustum covering it.
     // qual:api — the frame wiring of stage 2b calls it; until then the
     // meshlet parity gate (separate crate root) does.
     pub fn record(
@@ -231,13 +272,8 @@ impl MeshletCull {
         view: &MeshletView,
     ) {
         let frame = MeshletFrame::new(view, culler.region(), self.capacity);
-        let records: Vec<MeshletParams> = geometry
-            .levels
-            .iter()
-            .take(culler.drawn_levels() as usize)
-            .zip(0..)
-            .map(|(meshlets, level)| frame.level(level, meshlets))
-            .collect();
+        let records = level_records(&frame, &geometry.levels, culler.drawn_levels(), self.rows);
+        self.fit_records(device, records.len());
         self.stage(device, encoder, &staging_bytes(&records, self.stride));
         let borrowed = [
             &culler.src_buffer,
@@ -247,13 +283,31 @@ impl MeshletCull {
             &geometry.bounds,
         ];
         let group = self.group(device, borrowed);
-        let max = device.limits().max_compute_workgroups_per_dimension;
         dispatch(
             (encoder, &self.pipeline, &group),
             &records,
             self.stride,
-            max,
+            self.rows,
         );
+    }
+
+    /// Lowers the workgroup rows of one dispatch to `rows` (at least one),
+    /// so the device gate splits small levels into chunks.
+    // qual:api — the meshlet parity gate (separate crate root) calls it.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn limit_rows(&mut self, rows: u32) {
+        self.rows = rows.clamp(1, self.rows);
+    }
+
+    /// Grows the record buffer to hold `count` records (the group follows
+    /// it through its key).
+    fn fit_records(&mut self, device: &wgpu::Device, count: usize) {
+        let bytes = records_bytes(self.stride, count);
+        let grown = Some(bytes)
+            .filter(|&bytes| self.params.size() < bytes)
+            .map(|bytes| buffer(device, "meshlet records", bytes, PARAMS_USAGE));
+        grown.into_iter().for_each(|params| self.params = params);
     }
 
     /// Copies `bytes` ([`staging_bytes`]) into the draw record and the
@@ -277,7 +331,7 @@ impl MeshletCull {
         device: &wgpu::Device,
         borrowed: [&wgpu::Buffer; BORROWED_COUNT],
     ) -> wgpu::BindGroup {
-        let owned = borrowed.map(Clone::clone);
+        let owned = (borrowed.map(Clone::clone), self.params.clone());
         if let Some((_, group)) = self.group.as_ref().filter(|(cached, _)| *cached == owned) {
             return group.clone();
         }

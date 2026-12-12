@@ -39,7 +39,7 @@ pub use gpu::MeshletCull;
 #[cfg(feature = "test-util")]
 pub use gpu::MeshletSnapshot;
 #[cfg(feature = "test-util")]
-pub use reference::{MeshletPair, meshlet_block, meshlet_cull_reference};
+pub use reference::{MeshletPair, meshlet_block, meshlet_cull_reference, meshlet_cull_ties};
 
 // The constants below mirror the `ornis-gpu-meshlet-cull` kernel's (a
 // dev-dependency: the kernel crate is a shader source, not a runtime
@@ -170,10 +170,27 @@ impl MeshletFrame {
     }
 }
 
+/// The meshlet ranges, at most `rows` meshlets each (at least one), that
+/// cover `meshlets` in order: one dispatch each, as a dispatch has at most
+/// `rows` workgroup rows (the device's workgroup limit per dimension).
+pub(crate) fn meshlet_chunks(meshlets: &Range<u32>, rows: u32) -> impl Iterator<Item = Range<u32>> {
+    let (end, rows) = (meshlets.end, rows.max(1));
+    (meshlets.start..end)
+        .step_by(rows as usize)
+        .map(move |start| start..end.min(start.saturating_add(rows)))
+}
+
+/// Words of [`meshlet_words`] for `set`, when they fit `u32` offsets.
+fn word_count(set: &MeshletSet) -> Option<u32> {
+    let words = set.meshlets.len() * META_WORDS + set.triangles.len() + set.vertices.len();
+    u32::try_from(words).ok()
+}
+
 /// The meshlet words the kernel reads: one record per meshlet (first word
 /// of its vertices, vertex count, first word of its triangles, triangle
 /// count), then every triangle packed `a | b << 8 | c << 16`, then the
-/// vertex indices.
+/// vertex indices. The offsets wrap past `u32::MAX` words, which
+/// [`MeshletGeometry::new`] refuses to upload.
 #[must_use]
 pub fn meshlet_words(set: &MeshletSet) -> Vec<u32> {
     let records = set.meshlets.len() * META_WORDS;
@@ -225,22 +242,30 @@ pub struct MeshletGeometry {
 
 impl MeshletGeometry {
     /// Uploads `set`; [`None`] when it holds no meshlet (a mesh the split
-    /// could not handle draws without meshlets).
+    /// could not handle draws without meshlets) or more words than `u32`
+    /// offsets reach.
     ///
-    /// A level dispatches one workgroup row per meshlet, so a level of
-    /// more meshlets than the device's workgroup limit per dimension
-    /// (65 535 by default) culls only the first ones.
+    /// A level of more meshlets than the device's workgroup limit per
+    /// dimension (65 535 by default) is culled in several dispatches.
     // qual:api — the frame wiring of stage 2b calls it; until then the
     // meshlet parity gate (separate crate root) does.
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
-        let words = meshlet_words(set);
-        let bounds = meshlet_bounds(set);
-        (!set.meshlets.is_empty()).then(|| Self {
-            words: storage(device, "meshlet words", bytemuck::cast_slice(&words)),
-            bounds: storage(device, "meshlet bounds", bytemuck::cast_slice(&bounds)),
-            levels: set.levels.clone(),
-        })
+        Some(set)
+            .filter(|set| !set.meshlets.is_empty() && word_count(set).is_some())
+            .map(|set| Self {
+                words: storage(
+                    device,
+                    "meshlet words",
+                    bytemuck::cast_slice(&meshlet_words(set)),
+                ),
+                bounds: storage(
+                    device,
+                    "meshlet bounds",
+                    bytemuck::cast_slice(&meshlet_bounds(set)),
+                ),
+                levels: set.levels.clone(),
+            })
     }
 }
 

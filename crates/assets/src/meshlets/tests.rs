@@ -133,10 +133,15 @@ fn bounding_spheres_hold_every_corner() {
 
 #[test]
 fn every_meshlet_is_one_connected_patch() {
-    let (set, _) = two_levels();
+    let (set, levels) = two_levels();
+    let positions: Vec<[f32; 3]> = levels.iter().flat_map(|(rows, _)| rows.clone()).collect();
     for meshlet in &set.meshlets {
-        // Flood the triangles over shared vertices from the first one.
-        let triangles: Vec<[u32; 3]> = set.corners(meshlet).collect();
+        // Flood the triangles over shared vertex positions (the sphere's
+        // seam and poles repeat positions) from the first one.
+        let triangles: Vec<[[u32; 3]; 3]> = set
+            .corners(meshlet)
+            .map(|corners| corners.map(|corner| positions[corner as usize].map(f32::to_bits)))
+            .collect();
         let mut reached = vec![false; triangles.len()];
         reached[0] = true;
         let mut grew = true;
@@ -157,6 +162,67 @@ fn every_meshlet_is_one_connected_patch() {
         }
         assert!(reached.iter().all(|&reached| reached), "{meshlet:?}");
     }
+}
+
+/// Fewest meshlets of 64 triangles that hold `triangles`, plus a tenth and
+/// one: the bound on short meshlets the growth keeps to.
+fn meshlet_bound(triangles: usize) -> usize {
+    let ideal = triangles.div_ceil(MAX_MESHLET_TRIANGLES);
+    ideal + ideal / 10 + 1
+}
+
+#[test]
+fn few_meshlets_run_short() {
+    let (set, levels) = two_levels();
+    for (level, (_, indices)) in levels.iter().enumerate() {
+        let meshlets = set.level(level).unwrap_or_default();
+        let triangles = indices.len() / TRIANGLE_CORNERS;
+        assert!(
+            meshlets.len() <= meshlet_bound(triangles),
+            "level {level}: {} meshlets for {triangles} triangles",
+            meshlets.len()
+        );
+    }
+    // The fine level's meshlets average at least nine tenths of 64
+    // triangles: each index block the GPU writes is mostly real triangles.
+    let fine = set.level(0).unwrap_or_default();
+    let held: u32 = fine.iter().map(|meshlet| meshlet.triangle_count).sum();
+    let fill = held as f32 / (fine.len() * MAX_MESHLET_TRIANGLES) as f32;
+    assert!(fill >= 0.9, "fill {fill}");
+}
+
+/// A unit cube with four vertices per face (positions repeated across the
+/// hard edges, as a mesh with face normals stores them).
+fn faceted_cube() -> (Vec<[f32; 3]>, Vec<u32>) {
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for axis in 0..3 {
+        for side in [-1.0, 1.0] {
+            let base = positions.len() as u32;
+            for (u, v) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let mut corner = [0.0; 3];
+                corner[axis] = side;
+                corner[(axis + 1) % 3] = u;
+                corner[(axis + 2) % 3] = v;
+                positions.push(corner);
+            }
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    (positions, indices)
+}
+
+#[test]
+fn hard_edges_do_not_cut_meshlets() {
+    let (positions, indices) = faceted_cube();
+    let mut set = MeshletSet::default();
+    set.push_level(&positions, &indices, 0);
+    // Twelve triangles over 24 vertices fit one meshlet, which grows
+    // across the edges although no index is shared between faces.
+    let meshlets = set.level(0).unwrap_or_default();
+    assert_eq!(meshlets.len(), 1, "{meshlets:?}");
+    assert_eq!(meshlets[0].triangle_count, 12);
+    assert_eq!(meshlets[0].vertex_count, 24);
 }
 
 /// Whether the cone test of `meshlet` drops it seen from `eye`.
@@ -233,7 +299,9 @@ fn degenerate_triangles_and_bad_input_leave_meshlets_out() {
     broken[3][1] = f32::NAN;
     set.push_level(&broken, &indices, 0);
     set.push_level(&[], &[], 0);
-    for level in 1..5 {
+    // Vertex numbers past `u32::MAX` once offset.
+    set.push_level(&positions, &indices, u32::MAX - 2);
+    for level in 1..6 {
         assert_eq!(
             set.level(level).map(<[Meshlet]>::len),
             Some(0),
