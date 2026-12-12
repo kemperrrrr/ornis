@@ -12,7 +12,9 @@ use std::sync::LazyLock;
 
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
-use ornis_assets::scene::{BodyDesc, CameraDesc, LightDesc, MaterialDesc, MeshDesc, TransformDesc};
+use ornis_assets::scene::{
+    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, TransformDesc,
+};
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
 use ornis_gameplay::{Position, Velocity};
@@ -132,6 +134,18 @@ pub(crate) fn validated_scene_ids(
 pub(crate) fn prepare_scene_components(
     scene: &ornis_assets::Scene,
 ) -> Result<(Vec<String>, Vec<ParsedComponents>), SceneLoadError> {
+    if let Some(entity) = scene
+        .entities
+        .iter()
+        .find(|entity| entity.instance.is_some())
+    {
+        let id = entity.id.as_deref().unwrap_or(&entity.name);
+        // TODO(#340 S4): expand instances; `instance.scene` must go through
+        // the same `ScenePath` sandbox as `resources` before any file read.
+        return Err(SceneLoadError::new(format!(
+            "entity '{id}': nested scene instances are not supported yet"
+        )));
+    }
     let ids = validated_scene_ids(scene)?;
     let mut prepared = Vec::with_capacity(scene.entities.len());
     for (desc, id) in scene.entities.iter().zip(&ids) {
@@ -168,6 +182,32 @@ pub(crate) fn parse_scene_components(
         parsed.push((name.clone(), boxed));
     }
     Ok(parsed)
+}
+
+/// Inserts the render view of one entity only for lanes the component map
+/// does not already carry: the map is authoritative at spawn, so a parsed
+/// component is never overwritten by the (possibly stale) view field.
+pub(crate) fn insert_render_view(store: &mut SmartStore, entity: Entity, desc: &EntityDesc) {
+    let carried = |name: &str| desc.components.contains_key(name);
+    if !carried("Transform") {
+        store.insert(entity, desc.transform.clone());
+    }
+    if !carried("Mesh") {
+        store.insert(entity, desc.mesh.clone());
+    }
+    if !carried("Material") {
+        store.insert(entity, desc.material.clone());
+    }
+    if let Some(attributes) = &desc.mesh_attributes
+        && !carried("MeshAttributes")
+    {
+        store.insert(entity, attributes.clone());
+    }
+    if let Some(images) = &desc.material_images
+        && !carried("MaterialImages")
+    {
+        store.insert(entity, images.clone());
+    }
 }
 
 /// Applies parsed components through the registry (the same seam as the

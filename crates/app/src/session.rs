@@ -299,6 +299,8 @@ struct PlaySnapshot {
     environment: SceneEnvironment,
     /// Whether the environment lights were component-backed at Play start.
     lights_from_components: bool,
+    /// Scene resource header at Play start.
+    scene_resources: Vec<ornis_assets::ResourceDesc>,
     /// Stable scene ids at Play start; ids created during Play are dropped on Stop.
     scene_ids: HashMap<Entity, String>,
     /// Reverse id map at Play start.
@@ -358,6 +360,9 @@ pub struct EditorSession {
     /// Errors raised inside a frame (asset reloads): the host loop drains
     /// them after the tick and forwards them to the editor as events.
     pending_errors: Vec<String>,
+    /// Named resource header of the loaded scene file (`ext_resource`
+    /// analogue). Kept so a save never drops authored references.
+    scene_resources: Vec<ornis_assets::ResourceDesc>,
     /// Authoritative world state captured when Play starts (PLAN §i, E4).
     /// Stop restores it in place so simulation mutations never leak back
     /// into Edit. `None` while in Edit; never written to disk.
@@ -433,6 +438,7 @@ impl Default for EditorSession {
             scene_ids: HashMap::new(),
             id_entities: HashMap::new(),
             pending_errors: Vec::new(),
+            scene_resources: Vec::new(),
             play_snapshot: None,
         }
     }
@@ -520,6 +526,7 @@ impl EditorSession {
                 scene_name: self.scene_name.clone(),
                 environment: self.environment().cloned().unwrap_or_default(),
                 lights_from_components: self.lights_from_components,
+                scene_resources: self.scene_resources.clone(),
                 scene_ids: self.scene_ids.clone(),
                 id_entities: self.id_entities.clone(),
                 time: resources.get::<Time>().copied().unwrap_or_default(),
@@ -617,6 +624,9 @@ impl EditorSession {
         if dirty.is_empty() {
             return false;
         }
+        // A reload re-reads the same file: its identity (and therefore the
+        // Save-As migration bookkeeping) does not change.
+        let loaded_path = self.loaded_path.clone();
         let mut changed = false;
         for id in dirty {
             let scene = self.world.assets().get_scene(id).cloned();
@@ -631,6 +641,9 @@ impl EditorSession {
                     }
                 }
             }
+        }
+        if changed {
+            self.loaded_path = loaded_path;
         }
         changed
     }
@@ -894,19 +907,6 @@ impl EditorSession {
     /// validating instances, resources, ids, hierarchy and registry names.
     /// Nothing is written to the world here.
     fn prepare_scene(&self, scene: &Scene) -> Result<PreparedScene, SceneLoadError> {
-        if let Some(entity) = scene
-            .entities
-            .iter()
-            .find(|entity| entity.instance.is_some())
-        {
-            let id = entity.id.as_deref().unwrap_or(&entity.name);
-            // TODO(#340 S4): when instances are expanded, `instance.scene`
-            // must go through the same `ScenePath` sandbox as `resources`
-            // before any file is read.
-            return Err(SceneLoadError::new(format!(
-                "entity '{id}': nested scene instances are not supported yet"
-            )));
-        }
         // Resource paths are workspace-relative and obey the same sandbox
         // as the scene itself on every load path (file, hot-reload, RON).
         for resource in &scene.resources {
@@ -914,6 +914,8 @@ impl EditorSession {
                 SceneLoadError::new(format!("resource '{}': {error}", resource.id))
             })?;
         }
+        // Instances, ids, hierarchy and component payloads are shared with
+        // the runtime loader (`GameWorld`).
         let (ids, components) = crate::components::prepare_scene_components(scene)?;
         Ok(PreparedScene { ids, components })
     }
@@ -991,6 +993,7 @@ impl EditorSession {
         fresh.loaded_format = scene.format;
         fresh.loaded_path = None;
         fresh.lights_from_components = lights_from_components;
+        fresh.scene_resources = scene.resources.clone();
         fresh.scene_name = scene.name;
         fresh.version = fresh.version.max(self.version.bumped());
         // The asset registry (load history, retained sources) lives on the
@@ -1280,6 +1283,7 @@ fn to_scene(world: &EditorSession) -> Scene {
         lights: env.lights,
         camera: env.camera,
         ambient: env.ambient,
+        resources: world.scene_resources.clone(),
         ..Scene::default()
     };
     // `Light`/`Camera` components are the editable form: mirror them into the
@@ -1387,26 +1391,11 @@ fn spawn_scene_entity(
     };
     // The normalized render view is inserted directly only when the
     // component map does not carry the same value (no double insert).
-    let carried = |name: &str| components.iter().any(|(component, _)| component == name);
-    if !carried("Name") {
+    if !components.iter().any(|(component, _)| component == "Name") {
         store.insert(entity, Name(desc.name.clone()));
     }
     crate::insert_flat_pose(store, entity, &desc.transform);
-    if !carried("Transform") {
-        store.insert(entity, desc.transform.clone());
-    }
-    if !carried("Mesh") {
-        store.insert(entity, desc.mesh.clone());
-    }
-    if !carried("Material") {
-        store.insert(entity, desc.material.clone());
-    }
-    if let Some(attributes) = desc.mesh_attributes.clone() {
-        store.insert(entity, attributes);
-    }
-    if let Some(images) = desc.material_images.clone() {
-        store.insert(entity, images);
-    }
+    crate::components::insert_render_view(store, entity, desc);
     crate::components::insert_parsed_components(store, entity, components)?;
     session.version.bump();
     Ok(entity)
@@ -1582,6 +1571,7 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> Scene {
         lights: env.lights,
         camera: env.camera,
         ambient: env.ambient,
+        resources: snapshot.scene_resources.clone(),
         ..Scene::default()
     }
 }
@@ -1625,6 +1615,7 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     world.scene_ids = snapshot.scene_ids;
     world.id_entities = snapshot.id_entities;
     world.lights_from_components = snapshot.lights_from_components;
+    world.scene_resources = snapshot.scene_resources;
 }
 
 /// JSON snapshot for `GET /api/scene` (see the module docs for the contract).
@@ -4999,6 +4990,31 @@ mod tests {
             glam::Vec3::new(6.0, 0.0, 0.0),
             "live edit uses the propagated world pose for children"
         );
+    }
+
+    #[test]
+    fn resources_survive_load_save_load() {
+        let (mut world, dir) = sandboxed_session("resources");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let ron = r#"
+        Scene(
+            format: 1,
+            name: "res",
+            resources: [(id: "hero", path: "assets/models/hero.gltf")],
+            entities: [],
+            lights: [],
+            ambient: (0.1, 0.1, 0.1),
+        )
+        "#;
+        fs::write(path.as_path(), ron).expect("write");
+        world.load_scene_file(&path).expect("load");
+        world.save_scene_file(&path).expect("save");
+        let on_disk =
+            Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
+        assert_eq!(on_disk.resources.len(), 1, "the resource header is kept");
+        assert_eq!(on_disk.resources[0].id, "hero");
+        assert_eq!(on_disk.resources[0].path, "assets/models/hero.gltf");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

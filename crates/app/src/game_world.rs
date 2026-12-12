@@ -17,7 +17,7 @@ use ornis_animation::{
     AnimEvent, ClipId, ControlRig, JointId, JointMask, MaskId, SkelLayerStack, SkelTree, Skeleton,
     SyncMark,
 };
-use ornis_assets::scene::Scene;
+use ornis_assets::scene::{EntityDesc, Scene};
 use ornis_core::{
     Authoritative, Color, Engine, Entity, EnvironmentWeight, Position, Replica, SceneEntities,
     SceneRole, SceneVersion, Seconds, SmartStore, Surface, UnitQuat,
@@ -119,14 +119,24 @@ impl GameWorld {
         store.register::<ornis_assets::scene::TransformDesc>();
         store.register::<ornis_assets::scene::MeshDesc>();
         store.register::<ornis_assets::scene::MaterialDesc>();
-        let root = store.create_entity();
+        // Entities first: a rejected scene must not leave a root behind.
         let entities = insert_scene_entities_in(store, &scene)?;
+        let root = store.create_entity();
         // Only the scene roots hang under the synthetic root: children keep
         // the parent links the file declared (their transforms are local).
         for (desc, entity) in scene.entities.iter().zip(&entities) {
-            if desc.parent_id().is_none() {
-                ornis_core::set_parent(store, *entity, root)
-                    .map_err(|error| ornis_assets::SceneLoadError::new(error.to_string()))?;
+            if desc.parent_id().is_none()
+                && let Err(error) = ornis_core::set_parent(store, *entity, root)
+            {
+                // The scene was already inserted: undo it all so the
+                // documented "world untouched" contract holds.
+                for created in &entities {
+                    if store.is_alive(*created) {
+                        store.destroy_entity(*created);
+                    }
+                }
+                store.destroy_entity(root);
+                return Err(ornis_assets::SceneLoadError::new(error.to_string()).into());
             }
         }
         ornis_core::hierarchy::propagate_transforms(store);
@@ -379,10 +389,10 @@ impl<Role: SceneRole> GameWorld<Role> {
     ///
     /// # Errors
     ///
-    /// [`AssetError`](ornis_assets::AssetError) for a scene the loader
-    /// rejects (dangling parent, unknown or runtime-only component,
-    /// malformed payload).
-    pub fn try_replace_scene(&mut self, scene: &Scene) -> Result<(), ornis_assets::AssetError> {
+    /// [`SceneLoadError`](ornis_assets::SceneLoadError) for a scene the
+    /// loader rejects (dangling parent, unknown or runtime-only component,
+    /// malformed payload, instance).
+    pub fn try_replace_scene(&mut self, scene: &Scene) -> Result<(), ornis_assets::SceneLoadError> {
         let created = insert_scene_entities(&mut self.engine, scene)?;
         let previous = std::mem::take(&mut self.entities);
         if let Some(store) = self.engine.world().store() {
@@ -593,13 +603,13 @@ impl<Role: SceneRole> GameWorld<Role> {
 fn insert_scene_entities(
     engine: &mut Engine,
     scene: &Scene,
-) -> Result<Vec<Entity>, ornis_assets::AssetError> {
+) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
     let Some(store) = engine.world_mut().store_mut() else {
-        return Err(ornis_assets::AssetError::from(
-            ornis_assets::SceneLoadError::new("world has no component store"),
+        return Err(ornis_assets::SceneLoadError::new(
+            "world has no component store",
         ));
     };
-    Ok(insert_scene_entities_in(store, scene)?)
+    insert_scene_entities_in(store, scene)
 }
 
 /// Inserts a scene into `store`: render lanes, every registry component,
@@ -620,49 +630,30 @@ fn insert_scene_entities_in(
     scene: &Scene,
 ) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
     let (ids, prepared) = crate::components::prepare_scene_components(scene)?;
+    let handles = create_scene_entities(store, scene, &ids, prepared)?;
+    ornis_core::hierarchy::propagate_transforms(store);
+    build_authored_bodies(store, &handles);
+    Ok(handles)
+}
+
+/// Creates the entities, inserts their components and links parents, with a
+/// rollback guard: a late error destroys everything created so far.
+fn create_scene_entities(
+    store: &mut SmartStore,
+    scene: &Scene,
+    ids: &[String],
+    prepared: Vec<crate::components::ParsedComponents>,
+) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
     let mut handles = Vec::with_capacity(scene.entities.len());
-    // Everything after the validation above runs on a rollback guard: a
-    // late error must not leave half a scene in the store.
     let applied = {
         let apply = || -> Result<(), ornis_assets::SceneLoadError> {
             for (desc, parsed) in scene.entities.iter().zip(prepared) {
                 let handle = store.create_entity();
                 handles.push(handle);
-                store.insert(handle, desc.transform.clone());
-                crate::insert_flat_pose(store, handle, &desc.transform);
-                store.insert(handle, desc.mesh.clone());
-                store.insert(handle, desc.material.clone());
-                if let Some(attributes) = &desc.mesh_attributes {
-                    store.insert(handle, attributes.clone());
-                }
-                if let Some(images) = &desc.material_images {
-                    store.insert(handle, images.clone());
-                }
+                insert_entity_lanes(store, handle, desc);
                 crate::components::insert_parsed_components(store, handle, parsed)?;
             }
-            let by_id: HashMap<&str, Entity> = ids
-                .iter()
-                .map(String::as_str)
-                .zip(handles.iter().copied())
-                .collect();
-            for (desc, entity) in scene.entities.iter().zip(&handles) {
-                let Some(parent_id) = desc.parent_id() else {
-                    continue;
-                };
-                let Some(&parent) = by_id.get(parent_id) else {
-                    return Err(ornis_assets::SceneLoadError::new(format!(
-                        "entity '{}': dangling parent '{parent_id}'",
-                        desc.id.as_deref().unwrap_or(&desc.name)
-                    )));
-                };
-                ornis_core::set_parent(store, *entity, parent).map_err(|error| {
-                    ornis_assets::SceneLoadError::new(format!(
-                        "entity '{}': {error}",
-                        desc.id.as_deref().unwrap_or(&desc.name)
-                    ))
-                })?;
-            }
-            Ok(())
+            link_scene_parents(store, scene, ids, &handles)
         };
         apply()
     };
@@ -674,10 +665,51 @@ fn insert_scene_entities_in(
         }
         return Err(error);
     }
-    ornis_core::hierarchy::propagate_transforms(store);
-    // Explicit authoring means the runtime should honor it; auto recipes stay
-    // with the layer that owns physics (the showcase builds its own bodies).
-    for handle in &handles {
+    Ok(handles)
+}
+
+/// Inserts the render lanes of one scene entity.
+fn insert_entity_lanes(store: &mut SmartStore, handle: Entity, desc: &EntityDesc) {
+    crate::insert_flat_pose(store, handle, &desc.transform);
+    crate::components::insert_render_view(store, handle, desc);
+}
+
+/// Applies `parent` links after every entity exists.
+fn link_scene_parents(
+    store: &mut SmartStore,
+    scene: &Scene,
+    ids: &[String],
+    handles: &[Entity],
+) -> Result<(), ornis_assets::SceneLoadError> {
+    let by_id: HashMap<&str, Entity> = ids
+        .iter()
+        .map(String::as_str)
+        .zip(handles.iter().copied())
+        .collect();
+    for (desc, entity) in scene.entities.iter().zip(handles) {
+        let Some(parent_id) = desc.parent_id() else {
+            continue;
+        };
+        let Some(&parent) = by_id.get(parent_id) else {
+            return Err(ornis_assets::SceneLoadError::new(format!(
+                "entity '{}': dangling parent '{parent_id}'",
+                desc.id.as_deref().unwrap_or(&desc.name)
+            )));
+        };
+        ornis_core::set_parent(store, *entity, parent).map_err(|error| {
+            ornis_assets::SceneLoadError::new(format!(
+                "entity '{}': {error}",
+                desc.id.as_deref().unwrap_or(&desc.name)
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Explicit authoring means the runtime should honor it; auto recipes stay
+/// with the layer that owns physics (the showcase builds its own bodies).
+fn build_authored_bodies(store: &mut SmartStore, handles: &[Entity]) {
+    for handle in handles {
         let authored = store
             .read_lane::<ornis_assets::collider::ColliderDesc>()
             .is_some_and(|lane| lane.contains(*handle))
@@ -688,7 +720,6 @@ fn insert_scene_entities_in(
             crate::components::build_scene_body(store, *handle);
         }
     }
-    Ok(handles)
 }
 
 /// Value [`GameWorld::spawn`] can place into the world.
@@ -1105,8 +1136,7 @@ mod tests {
     use super::*;
     use glam::Vec3;
     use ornis_assets::scene::{
-        CameraDesc, CameraProjection, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ShadowCast,
-        TransformDesc,
+        CameraDesc, CameraProjection, LightDesc, MaterialDesc, MeshDesc, ShadowCast, TransformDesc,
     };
     use ornis_core::units::{Clamped01, PositiveF32};
     use ornis_core::{Color, Degrees, Lux, Stage as CoreStage, Time, UnitVec3};
@@ -1450,6 +1480,57 @@ mod tests {
         world.replace_scene(&empty);
         assert_eq!(world.entity_count(), 0);
         assert!(world.frame(0.0).instances.is_empty());
+    }
+
+    #[test]
+    fn replace_scene_rejects_instances_like_the_editor() {
+        let mut world = GameWorld::new();
+        let scene = Scene {
+            entities: vec![EntityDesc {
+                instance: Some(ornis_assets::InstanceDesc {
+                    scene: "assets/prefabs/guard.ron".into(),
+                    overrides: Default::default(),
+                }),
+                ..EntityDesc::default()
+            }],
+            ..Scene::default()
+        };
+        assert!(
+            world.try_replace_scene(&scene).is_err(),
+            "the runtime must not spawn a stub for an instance"
+        );
+        assert!(world.frame(0.0).instances.is_empty(), "nothing spawned");
+    }
+
+    #[test]
+    fn spawn_scene_invalid_scene_leaves_no_entities() {
+        let dir = std::env::temp_dir().join(format!("ornis-spawn-invalid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("invalid.ron");
+        std::fs::write(
+            &path,
+            r#"
+            Scene(
+                format: 1,
+                name: "invalid",
+                entities: [
+                    (id: "a", components: { "Name": "A", "Nope": 1 }),
+                ],
+                lights: [],
+                ambient: (0.1, 0.1, 0.1),
+            )
+            "#,
+        )
+        .expect("write scene");
+        let mut world = GameWorld::new();
+        let handle: ornis_assets::Handle<Scene> =
+            world.assets_mut().load(&path).expect("scene loads");
+        assert!(world.spawn_scene(&handle).is_err(), "unknown component");
+        assert!(
+            world.frame(0.0).instances.is_empty(),
+            "a rejected spawn leaves no entity behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

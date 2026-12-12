@@ -1279,7 +1279,7 @@ impl CameraDesc {
 /// Named `Scene` on the wire: existing files start with `Scene(` (or a bare
 /// tuple) and must keep parsing.
 #[derive(Serialize, Deserialize)]
-#[serde(rename = "Scene")]
+#[serde(rename = "Scene", deny_unknown_fields)]
 struct SceneFile {
     #[serde(default)]
     format: u32,
@@ -1360,8 +1360,10 @@ struct EntityOut<'a> {
 }
 
 /// On-disk shape of one entity. Legacy render fields are optional here so a
-/// format-1 file can carry only the component map.
+/// format-1 file can carry only the component map. Unknown fields are
+/// rejected: a typo (`parant:`) must not silently load as a root.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EntityFile {
     /// Display name. Empty is "absent": format 1 falls back to the `Name`
     /// component, format 0 requires it. A plain string (not `Option`) so
@@ -2062,8 +2064,13 @@ fn write_view<T>(
     if present.is_none() && !keep(value) {
         return;
     }
-    if let Ok(json) = serde_json::to_value(value) {
-        components.to_mut().insert(name.to_owned(), json);
+    match serde_json::to_value(value) {
+        Ok(json) => {
+            components.to_mut().insert(name.to_owned(), json);
+        }
+        // Impossible for the plain data types registered here; never fail
+        // silently if it happens.
+        Err(error) => eprintln!("scene: component '{name}' does not serialize: {error}"),
     }
 }
 
@@ -3310,6 +3317,20 @@ Scene(
         assert!(instance.overrides.contains_key("Transform"));
         let reparsed = Scene::from_ron(&scene.to_ron().unwrap()).expect("round trip");
         assert_eq!(reparsed, scene);
+    }
+
+    #[test]
+    fn unknown_entity_fields_are_rejected() {
+        // A typo used to load silently as a root without components.
+        let typo = FULL_SCENE_RON.replace(
+            "name: \"dielectric\",",
+            "name: \"dielectric\",\n            parant: \"x\",",
+        );
+        assert!(Scene::from_ron(&typo).is_err(), "unknown `parant` field");
+        let typo = FULL_SCENE_RON.replace("transform: (", "component: (");
+        assert!(Scene::from_ron(&typo).is_err(), "unknown `component` field");
+        let typo = FULL_SCENE_RON.replace("name: \"test\",", "names: \"test\",");
+        assert!(Scene::from_ron(&typo).is_err(), "unknown scene field");
     }
 
     #[test]

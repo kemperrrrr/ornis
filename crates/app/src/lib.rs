@@ -302,13 +302,12 @@ impl System for BodyToTransformSystem {
         // maintained by the physics sync-out (which converts the solver's
         // world pose back through the parent); overwriting it here with the
         // world pose would apply the parent twice on the next load/save.
-        let parented: std::collections::HashSet<Entity> = store
-            .read_lane::<ChildOf>()
-            .map(|lane| lane.entities.iter().copied().collect())
-            .unwrap_or_default();
+        // The lane guard is kept (no per-tick copy): lane reads and the
+        // desc write are both shared borrows of the store.
+        let parented = store.read_lane::<ChildOf>();
         if let Some(mut desc_lane) = store.write_lane::<TransformDesc>() {
             for (entity, position, orientation) in snapshot {
-                if parented.contains(&entity) {
+                if parented.as_ref().is_some_and(|lane| lane.contains(entity)) {
                     continue;
                 }
                 if let Some(desc) = desc_lane.get_mut(entity) {
