@@ -187,6 +187,8 @@ pub(crate) struct StageArguments {
     pub(crate) instance_index: Option<naga::Handle<naga::Expression>>,
     /// `@builtin(position)` of a fragment entry.
     pub(crate) position: Option<naga::Handle<naga::Expression>>,
+    /// `@builtin(sample_index)` of a fragment entry.
+    pub(crate) sample_index: Option<naga::Handle<naga::Expression>>,
     /// `@location` arguments by location.
     pub(crate) inputs: BTreeMap<u32, naga::Handle<naga::Expression>>,
 }
@@ -255,6 +257,9 @@ pub(crate) fn stage_arguments(
     let position = (stage == Stage::Fragment)
         .then(|| vec4_f32_type(module))
         .map(|ty| position_arg(ty, function));
+    let sample_index = io
+        .sample_index
+        .then(|| builtin_u32_arg(module, function, "sample_index", naga::BuiltIn::SampleIndex));
     let mut inputs = BTreeMap::new();
     for (&location, &value) in &io.inputs {
         let ty = value.ty(module)?;
@@ -277,6 +282,7 @@ pub(crate) fn stage_arguments(
         vertex_index,
         instance_index,
         position,
+        sample_index,
         inputs,
     })
 }

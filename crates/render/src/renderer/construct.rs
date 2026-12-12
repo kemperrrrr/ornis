@@ -185,6 +185,7 @@ impl Renderer3D {
             textured_draw_error: std::sync::Mutex::new(
                 crate::frame_exec::TexturedDrawFault::default(),
             ),
+            decal_state: std::sync::RwLock::default(),
             transparency: TransparencyOptions::default(),
             max_objects: std::sync::atomic::AtomicU32::new(max_objects),
             max_materials: std::sync::atomic::AtomicU32::new(max_materials),

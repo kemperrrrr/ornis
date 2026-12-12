@@ -123,12 +123,15 @@ pub(super) fn emit(
     quote! {
         #(#definitions)*
 
+        // Public so a test of the same crate reads the record without an
+        // `unsafe` extern block; `export_name` is what the translator sees.
+        #[doc(hidden)]
         #[used]
         #[cfg_attr(
             target_arch = "wasm32",
             unsafe(link_section = "ornis_gpu.shader_meta")
         )]
         #[unsafe(export_name = #export_name)]
-        static #static_name: [u8; { #total }] = #record;
+        pub static #static_name: [u8; { #total }] = #record;
     }
 }

@@ -36,6 +36,7 @@ mod construct;
 mod cull_debug;
 mod culling;
 mod custom_lod;
+mod decal;
 mod deferred;
 mod forward;
 mod frame_cull;
@@ -76,6 +77,7 @@ pub(crate) use clusters::{
 // before the split; no in-crate users outside its module right now.
 #[allow(unused_imports)]
 pub(crate) use buffers::{InstanceFrame, staging_capacity_for_instances};
+pub(crate) use decal::DecalTargets;
 pub use deferred::LightingPass;
 pub use forward::{
     BlendMode, ForwardPass, TexturedForwardPass, TransparencyError, TransparencyOptions,
@@ -414,6 +416,8 @@ pub struct Renderer3D {
     /// First textured draw skipped in the current present. Cleared at the
     /// start of the next present.
     textured_draw_error: std::sync::Mutex<crate::frame_exec::TexturedDrawFault>,
+    /// Deferred decal pipeline, storage buffer and the frame's instances.
+    decal_state: std::sync::RwLock<crate::renderer::decal::DecalState>,
     /// Transparency mode of the forward pipeline (see
     /// [`TransparencyOptions`]); default off (golden-pinned `REPLACE`).
     transparency: TransparencyOptions,

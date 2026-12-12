@@ -12,6 +12,7 @@ use super::lowerer::Lowerer;
 use super::stage::IoValue;
 use super::stage_io::INPUT_LANE_ARGS;
 use super::texture::{Elem, TextureKind, compare_import, sample_import};
+use super::texture_ops::SingleSample;
 use crate::error::TranslateError;
 use crate::parse::Operand;
 use crate::symbol;
@@ -198,6 +199,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if symbol::imported(callee) == sym::FRAGMENT_POSITION_LANE {
             return self.fragment_position(out, args);
         }
+        if symbol::imported(callee) == sym::FRAGMENT_SAMPLE_INDEX {
+            return match self.sample_index {
+                Some(sample_index) => Ok(sample_index),
+                // 1x: no multisampled texture, so the sample index is the
+                // constant 0 and no builtin is declared.
+                None => Ok(self.expr(out, naga::Expression::Literal(naga::Literal::U32(0)))),
+            };
+        }
         if symbol::imported(callee) == sym::WORKGROUP_ATOMIC_ADD_U32 {
             return self.workgroup_atomic_add(out, args);
         }
@@ -217,10 +226,31 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return self.texture_load_lane_sample(out, args);
         }
         if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_LOAD_2D_U32_SAMPLE {
-            return self.texture_load_sample_of(out, args, TextureKind::Unsigned, None);
+            return self.texture_load_sample_of(
+                out,
+                args,
+                TextureKind::Unsigned,
+                None,
+                SingleSample::Reject,
+            );
         }
         if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_LOAD_2D_F32_SAMPLE {
-            return self.texture_load_sample_of(out, args, TextureKind::Depth, None);
+            return self.texture_load_sample_of(
+                out,
+                args,
+                TextureKind::Depth,
+                None,
+                SingleSample::Reject,
+            );
+        }
+        if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_LOAD_2D_F32_SAMPLE_AUTO {
+            return self.texture_load_sample_of(
+                out,
+                args,
+                TextureKind::Depth,
+                None,
+                SingleSample::Mip0,
+            );
         }
         if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_LOAD_2D_U32 {
             return self.texture_load_u32(out, args);

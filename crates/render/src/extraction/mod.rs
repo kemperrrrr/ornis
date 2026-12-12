@@ -34,6 +34,8 @@ use ornis_core::SmartStore;
 use ornis_core::units::PositiveF32;
 
 use crate::antialias::MotionValidity;
+use crate::decal::Decal;
+use crate::decal::DecalInstance;
 use crate::mesh_upload::SoupCache;
 use crate::mesh_upload::UploadCache;
 use crate::renderer::InstanceData;
@@ -49,8 +51,10 @@ mod test_util;
 mod textured_views_tests;
 
 pub use cull::CullStats;
+pub use cull::cull_and_cap_decals;
 pub use cull::cull_frame_upload;
 pub use cull::cull_frame_upload_timed;
+pub use cull::decal_sphere;
 pub use cull::instance_sphere;
 pub use cull::instance_view_depth;
 pub use cull::sort_by_depth;
@@ -115,6 +119,13 @@ pub struct FrameUpload {
     /// Per-entity custom geometry (one entry per valid `MeshDesc::Custom`
     /// entity — drawn with its own uploaded mesh, never the sphere).
     pub custom_meshes: Vec<CustomMeshEntry>,
+    /// Projected decals of this frame in draw order (ascending priority).
+    ///
+    /// Not capped here: the submit applies [`cull_and_cap_decals`] once the
+    /// frame view-projection is known, so off-screen decals cannot evict
+    /// visible ones. Empty when the scene has none, which keeps the decal
+    /// pass a no-op.
+    pub decals: Vec<DecalInstance>,
 }
 /// Tessellation floor when no complete renderable entity asks for more
 /// (the `FrameUpload::default` `mesh_params`).
@@ -129,6 +140,7 @@ impl Default for FrameUpload {
             instances: Vec::new(),
             instance_entities: Vec::new(),
             custom_meshes: Vec::new(),
+            decals: Vec::new(),
         }
     }
 }
@@ -320,6 +332,38 @@ fn world_trs(
     } else {
         desc.map(|desc| (desc.translation, desc.rotation.get(), desc.scale))
     }
+}
+
+/// Places every decal on its entity transform in draw order.
+///
+/// Draw order is ascending priority: the blend composites in instance
+/// order, so the last (highest priority) decal lands on top. Ties keep lane
+/// order (stable sort). Non-finite instances are dropped; the cap at
+/// [`crate::decal::MAX_DECALS`] is applied after frustum culling, by
+/// [`cull_and_cap_decals`](crate::extraction::cull_and_cap_decals).
+fn extract_decals(store: &SmartStore) -> Vec<DecalInstance> {
+    let Some(decals) = store.read_lane::<Decal>() else {
+        return Vec::new();
+    };
+    let globals = store.read_lane::<GlobalTransform>();
+    let transforms = store.read_lane::<TransformDesc>();
+    let mut placed: Vec<(i32, DecalInstance)> = decals
+        .entities
+        .iter()
+        .zip(decals.iter())
+        .filter_map(|(&entity, decal)| {
+            let (translation, rotation, scale) = world_trs(
+                globals.as_ref().and_then(|lane| lane.get(entity)),
+                transforms.as_ref().and_then(|lane| lane.get(entity)),
+            )?;
+            let instance = DecalInstance::new_scaled(decal, translation, rotation, scale);
+            instance.is_finite().then_some((decal.priority, instance))
+        })
+        .collect();
+    // Ascending priority: the last instance is drawn last and wins the
+    // overlap. Stable, so equal priorities keep the lane order.
+    placed.sort_by_key(|entry| entry.0);
+    placed.into_iter().map(|(_, instance)| instance).collect()
 }
 fn skin_motion_validity(skinning: SkinningMode) -> MotionValidity {
     match skinning {
@@ -560,6 +604,9 @@ fn extract_with_stats(
 ) -> (FrameUpload, ExtractionStats) {
     let mut extracted = FrameUpload::default();
     let mut stats = ExtractionStats::default();
+    // Decals are their own lane: a scene with only decals has no posed
+    // renderable, so this must run before the early return below.
+    extracted.decals = extract_decals(store);
     let order = posed_entities(store);
     if order.is_empty() {
         return end_frame(extracted, stats, geometry);
@@ -1839,5 +1886,65 @@ mod tests {
         let (first, second) = (&extracted.custom_meshes[0], &extracted.custom_meshes[1]);
         assert_eq!(first.indices, second.indices);
         assert_eq!(first.vertices.len(), second.vertices.len());
+    }
+
+    #[test]
+    fn decals_are_placed_in_ascending_priority_order() {
+        use crate::decal::Decal;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        for (index, priority) in [1, 3, 2].into_iter().enumerate() {
+            let handle = store.create_entity();
+            let mut transform = TransformDesc::IDENTITY;
+            transform.translation = glam::Vec3::new(index as f32, 0.0, 0.0);
+            store.insert(handle, transform);
+            store.insert(
+                handle,
+                Decal {
+                    priority,
+                    ..Default::default()
+                },
+            );
+        }
+        let upload = extract_render_data(store);
+        let centers: Vec<_> = upload
+            .decals
+            .iter()
+            .map(|decal| decal.model.w_axis.truncate())
+            .collect();
+        assert_eq!(
+            centers,
+            vec![
+                glam::Vec3::ZERO,
+                glam::Vec3::new(2.0, 0.0, 0.0),
+                glam::Vec3::new(1.0, 0.0, 0.0),
+            ],
+            "priority 1, then 2, then 3: the last draw wins the overlap"
+        );
+    }
+
+    #[test]
+    fn decal_scale_grows_the_box() {
+        use crate::decal::Decal;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        let handle = store.create_entity();
+        let mut transform = TransformDesc::IDENTITY;
+        transform.scale = glam::Vec3::splat(4.0);
+        store.insert(handle, transform);
+        store.insert(
+            handle,
+            Decal {
+                half_extents: glam::Vec3::splat(0.5),
+                ..Default::default()
+            },
+        );
+        let upload = extract_render_data(store);
+        let model = upload.decals[0].model;
+        assert!((model.x_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
+        assert!((model.y_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
+        assert!((model.z_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
     }
 }
