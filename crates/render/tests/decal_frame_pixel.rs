@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=626) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample and edge scenarios are each a small test"
+// qual:allow(srp, file_length=671) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample, plane/cube and edge scenarios are each a small test"
 //! Full-frame gate for projected decals (#168) on the textured deferred plan.
 //!
 //! Decals write the g-buffer, and only the textured lighting path reads that
@@ -24,7 +24,7 @@
 #[allow(dead_code)]
 mod common;
 
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use ornis_render::Bloom;
 use ornis_render::decal::{Decal, DecalInstance, MAX_DECALS};
 use ornis_render::frame_exec::RenderFrame3D;
@@ -61,6 +61,26 @@ fn textured_plan(sample_count: u32) -> RenderFrame3D {
 fn plain_frame(sample_count: u32) -> Option<(common::HeadlessScene, RenderFrame3D, Vec<u8>)> {
     let scene = opened_at(sample_count)?;
     let mut plan = textured_plan(sample_count);
+    let plain = render(&scene, &mut plan, &[]);
+    Some((scene, plan, plain))
+}
+
+/// A scene drawing `mesh` and the empty reference frame of its plan.
+///
+/// `camera` overrides the default view before the reference frame is
+/// rendered, so a gate that moves the camera still compares like with like.
+fn mesh_frame(
+    build: impl FnOnce(&wgpu::Device) -> ornis_render::Mesh,
+    camera: Option<(Mat4, Vec3)>,
+) -> Option<(common::HeadlessScene, RenderFrame3D, Vec<u8>)> {
+    let mut scene = opened()?;
+    scene.mesh = build(&scene.device);
+    if let Some((view_proj, eye)) = camera {
+        scene
+            .renderer
+            .set_camera(&scene.queue, &view_proj.to_cols_array_2d(), eye.to_array());
+    }
+    let mut plan = textured_plan(1);
     let plain = render(&scene, &mut plan, &[]);
     Some((scene, plan, plain))
 }
@@ -117,55 +137,6 @@ fn view_proj() -> Mat4 {
     proj * view
 }
 
-/// Surface point and outward normal of the unit sphere behind pixel
-/// `(x, y)`, `None` for background.
-fn sphere_point(x: u32, y: u32) -> Option<(Vec3, Vec3)> {
-    let inv = view_proj().inverse();
-    let u = (x as f32 + 0.5) / common::SIZE as f32;
-    let v = (y as f32 + 0.5) / common::SIZE as f32;
-    let near = inv * Vec4::new(u * 2.0 - 1.0, 1.0 - v * 2.0, 0.0, 1.0);
-    let far = inv * Vec4::new(u * 2.0 - 1.0, 1.0 - v * 2.0, 1.0, 1.0);
-    let near = near.truncate() / near.w;
-    let far = far.truncate() / far.w;
-    let direction = (far - near).normalize();
-    let b = near.dot(direction);
-    let c = near.length_squared() - 1.0;
-    let discriminant = b * b - c;
-    if discriminant < 0.0 {
-        return None;
-    }
-    let t = -b - discriminant.sqrt();
-    if t < 0.0 {
-        return None;
-    }
-    let point = near + direction * t;
-    Some((point, point.normalize()))
-}
-
-/// CPU reference mask at pixel `(x, y)`, `0` outside the image.
-fn mask_at(instance: &DecalInstance, x: i64, y: i64) -> f32 {
-    if x < 0 || y < 0 || x >= common::SIZE as i64 || y >= common::SIZE as i64 {
-        return 0.0;
-    }
-    sphere_point(x as u32, y as u32).map_or(0.0, |(point, normal)| instance.mask(point, normal))
-}
-
-/// Largest CPU mask in the one-pixel neighbourhood of `(x, y)`.
-///
-/// The GPU normal comes from a tessellated sphere and finite depth
-/// differences, so a silhouette pixel can land one pixel off the analytic
-/// mask; a pixel may only be called "outside" when the whole neighbourhood is.
-fn neighbourhood_mask(instance: &DecalInstance, x: u32, y: u32) -> f32 {
-    let (x, y) = (x as i64, y as i64);
-    let mut largest = 0.0f32;
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            largest = largest.max(mask_at(instance, x + dx, y + dy));
-        }
-    }
-    largest
-}
-
 /// Runs `visit` for every pixel of the frame.
 fn for_each_pixel(mut visit: impl FnMut(u32, u32)) {
     for y in 0..common::SIZE {
@@ -175,38 +146,170 @@ fn for_each_pixel(mut visit: impl FnMut(u32, u32)) {
     }
 }
 
-/// Asserts the GPU changed exactly the pixels the CPU mask covers (with the
-/// silhouette tolerance) and returns how many changed.
-///
-/// A pixel well inside the analytic mask may still be missed: the rendered
-/// sphere is tessellated and inscribed in the analytic one. Those misses are
-/// counted and must stay a thin ring (at most a tenth of the covered pixels).
-fn assert_mask_agreement(with: &[u8], plain: &[u8], instance: &DecalInstance) -> usize {
-    let mut changed = 0;
-    let mut inside = 0;
-    let mut missed = 0;
-    for_each_pixel(|x, y| {
-        let index = ((y * common::SIZE + x) * 4) as usize;
-        let differs = with[index..index + 4] != plain[index..index + 4];
-        let mask = mask_at(instance, x as i64, y as i64);
-        if mask > 0.5 {
-            inside += 1;
+/// Shape the GPU draws in one gate, as the CPU reference models it.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// Unit sphere at the origin.
+    Sphere,
+    /// XZ plane through the origin, half extents `(x, z)`.
+    Plane { half: Vec2 },
+    /// Axis-aligned box centered at the origin, half extents per axis.
+    Cube { half: Vec3 },
+}
+
+/// CPU reference of one rendered shape and camera: the surface behind a
+/// pixel and the decal mask it implies.
+#[derive(Clone, Copy)]
+struct Reference {
+    shape: Shape,
+    view_proj: Mat4,
+}
+
+impl Reference {
+    /// The unit sphere under the camera [`HeadlessScene`](common::HeadlessScene)
+    /// sets.
+    fn sphere() -> Self {
+        Self {
+            shape: Shape::Sphere,
+            view_proj: view_proj(),
         }
-        if differs {
-            changed += 1;
-            assert!(
-                neighbourhood_mask(instance, x, y) > 0.0,
-                "pixel ({x}, {y}) changed outside the box, mask {mask}"
-            );
-        } else if mask > 0.5 {
-            missed += 1;
+    }
+
+    /// Surface point and outward normal behind pixel `(x, y)`, `None` for
+    /// background.
+    // qual:allow(complexity, max_cognitive=28) reason: "one ray per shape: sphere, plane and cube intersections are three closed forms side by side"
+    fn point(&self, x: u32, y: u32) -> Option<(Vec3, Vec3)> {
+        let inv = self.view_proj.inverse();
+        let u = (x as f32 + 0.5) / common::SIZE as f32;
+        let v = (y as f32 + 0.5) / common::SIZE as f32;
+        let near = inv * Vec4::new(u * 2.0 - 1.0, 1.0 - v * 2.0, 0.0, 1.0);
+        let far = inv * Vec4::new(u * 2.0 - 1.0, 1.0 - v * 2.0, 1.0, 1.0);
+        let near = near.truncate() / near.w;
+        let far = far.truncate() / far.w;
+        let direction = (far - near).normalize();
+        match self.shape {
+            Shape::Sphere => {
+                let b = near.dot(direction);
+                let c = near.length_squared() - 1.0;
+                let discriminant = b * b - c;
+                if discriminant < 0.0 {
+                    return None;
+                }
+                let t = -b - discriminant.sqrt();
+                if t < 0.0 {
+                    return None;
+                }
+                let point = near + direction * t;
+                Some((point, point.normalize()))
+            }
+            Shape::Plane { half } => {
+                if direction.y.abs() < 1.0e-6 {
+                    return None;
+                }
+                let t = -near.y / direction.y;
+                if t < 0.0 {
+                    return None;
+                }
+                let point = near + direction * t;
+                if point.x.abs() > half.x || point.z.abs() > half.y {
+                    return None;
+                }
+                Some((point, Vec3::Y))
+            }
+            Shape::Cube { half } => {
+                // Slab method: the nearest face of the box.
+                let mut t_min = 0.0f32;
+                let mut t_max = f32::INFINITY;
+                for axis in 0..3 {
+                    let origin = near[axis];
+                    let delta = direction[axis];
+                    if delta.abs() < 1.0e-9 {
+                        if origin.abs() > half[axis] {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let first = (-half[axis] - origin) / delta;
+                    let second = (half[axis] - origin) / delta;
+                    t_min = t_min.max(first.min(second));
+                    t_max = t_max.min(first.max(second));
+                    if t_min > t_max {
+                        return None;
+                    }
+                }
+                let point = near + direction * t_min;
+                let normal = if (point.x.abs() - half.x).abs() < 1.0e-4 {
+                    Vec3::X * point.x.signum()
+                } else if (point.y.abs() - half.y).abs() < 1.0e-4 {
+                    Vec3::Y * point.y.signum()
+                } else {
+                    Vec3::Z * point.z.signum()
+                };
+                Some((point, normal))
+            }
         }
-    });
-    assert!(
-        missed * 10 <= inside,
-        "{missed} of {inside} covered pixels did not change"
-    );
-    changed
+    }
+
+    /// CPU reference mask at pixel `(x, y)`, `0` outside the image.
+    fn mask_at(&self, instance: &DecalInstance, x: i64, y: i64) -> f32 {
+        if x < 0 || y < 0 || x >= common::SIZE as i64 || y >= common::SIZE as i64 {
+            return 0.0;
+        }
+        self.point(x as u32, y as u32)
+            .map_or(0.0, |(point, normal)| instance.mask(point, normal))
+    }
+
+    /// Largest CPU mask in the one-pixel neighbourhood of `(x, y)`.
+    ///
+    /// The GPU normal comes from a tessellated surface and finite depth
+    /// differences, so a silhouette pixel can land one pixel off the analytic
+    /// mask; a pixel may only be called "outside" when the whole neighbourhood
+    /// is.
+    fn neighbourhood_mask(&self, instance: &DecalInstance, x: u32, y: u32) -> f32 {
+        let (x, y) = (x as i64, y as i64);
+        let mut largest = 0.0f32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                largest = largest.max(self.mask_at(instance, x + dx, y + dy));
+            }
+        }
+        largest
+    }
+
+    /// Asserts the GPU changed exactly the pixels the CPU mask covers (with
+    /// the silhouette tolerance) and returns how many changed.
+    ///
+    /// A pixel well inside the analytic mask may still be missed: the
+    /// rendered surface is tessellated and inscribed in the analytic one.
+    /// Those misses are counted and must stay a thin ring (at most a tenth of
+    /// the covered pixels).
+    fn assert_mask_agreement(&self, with: &[u8], plain: &[u8], instance: &DecalInstance) -> usize {
+        let mut changed = 0;
+        let mut inside = 0;
+        let mut missed = 0;
+        for_each_pixel(|x, y| {
+            let index = ((y * common::SIZE + x) * 4) as usize;
+            let differs = with[index..index + 4] != plain[index..index + 4];
+            let mask = self.mask_at(instance, x as i64, y as i64);
+            if mask > 0.5 {
+                inside += 1;
+            }
+            if differs {
+                changed += 1;
+                assert!(
+                    self.neighbourhood_mask(instance, x, y) > 0.0,
+                    "pixel ({x}, {y}) changed outside the box, mask {mask}"
+                );
+            } else if mask > 0.5 {
+                missed += 1;
+            }
+        });
+        assert!(
+            missed * 10 <= inside,
+            "{missed} of {inside} covered pixels did not change"
+        );
+        changed
+    }
 }
 
 /// Decal centred on the sphere's front pole.
@@ -241,13 +344,14 @@ fn a_decal_changes_only_pixels_inside_its_box() {
         return;
     };
     let mut plan = textured_plan(1);
+    let reference = Reference::sphere();
     let plain = render(&scene, &mut plan, &[]);
     let decal = front_decal(60f32.to_radians());
     let instance = DecalInstance::new(&decal, Vec3::new(0.0, 0.0, 1.0), Quat::IDENTITY);
     let with = render(&scene, &mut plan, &[instance]);
     assert_ne!(with, plain, "the decal paints something");
     assert!(
-        assert_mask_agreement(&with, &plain, &instance) > 0,
+        reference.assert_mask_agreement(&with, &plain, &instance) > 0,
         "the box covers sphere pixels"
     );
 }
@@ -336,6 +440,7 @@ fn the_last_decal_composites_on_top() {
         return;
     };
     let mut plan = textured_plan(1);
+    let reference = Reference::sphere();
     let red = front_instance(Vec4::new(1.0, 0.0, 0.0, 1.0), 0.5, 0.0);
     let blue = front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.5, 0.0);
     let red_then_blue = render(&scene, &mut plan, &[red, blue]);
@@ -346,7 +451,9 @@ fn the_last_decal_composites_on_top() {
         let mut blue_sum = 0u64;
         let mut count = 0u64;
         for_each_pixel(|x, y| {
-            if mask_at(&red, x as i64, y as i64) > 0.5 && mask_at(&blue, x as i64, y as i64) > 0.5 {
+            if reference.mask_at(&red, x as i64, y as i64) > 0.5
+                && reference.mask_at(&blue, x as i64, y as i64) > 0.5
+            {
                 let index = ((y * common::SIZE + x) * 4) as usize;
                 red_sum += pixels[index] as u64;
                 blue_sum += pixels[index + 2] as u64;
@@ -387,10 +494,11 @@ fn the_4x_plan_shades_each_sample_against_its_own_depth() {
         return;
     };
     let instance = front_instance(Vec4::new(0.0, 0.0, 1.0, 1.0), 0.1, 0.0);
+    let reference = Reference::sphere();
     let with = render(&scene, &mut plan, &[instance]);
     assert_ne!(with, plain, "the decal paints at 4x");
     assert!(
-        assert_mask_agreement(&with, &plain, &instance) > 0,
+        reference.assert_mask_agreement(&with, &plain, &instance) > 0,
         "the box covers sphere pixels at 4x"
     );
 
@@ -404,7 +512,7 @@ fn the_4x_plan_shades_each_sample_against_its_own_depth() {
     let delta = |index: usize| color_delta(&with, &plain, index);
     let mut inside: Vec<f32> = Vec::new();
     for_each_pixel(|x, y| {
-        if mask_at(&instance, x as i64, y as i64) > 0.99 {
+        if reference.mask_at(&instance, x as i64, y as i64) > 0.99 {
             inside.push(delta(((y * common::SIZE + x) * 4) as usize));
         }
     });
@@ -414,7 +522,7 @@ fn the_4x_plan_shades_each_sample_against_its_own_depth() {
     assert!(full > 1.0, "the decal changes inside pixels: {full}");
     let mut outside_changed = 0;
     for_each_pixel(|x, y| {
-        if mask_at(&instance, x as i64, y as i64) > 0.0 {
+        if reference.mask_at(&instance, x as i64, y as i64) > 0.0 {
             return;
         }
         let change = delta(((y * common::SIZE + x) * 4) as usize);
@@ -462,6 +570,7 @@ fn a_decal_behind_the_camera_or_off_screen_paints_nothing() {
         return;
     };
     let mut plan = textured_plan(1);
+    let reference = Reference::sphere();
     let plain = render(&scene, &mut plan, &[]);
     // Behind the eye the projected rect falls back to the viewport, but every
     // surface point is outside the box.
@@ -488,7 +597,7 @@ fn a_decal_behind_the_camera_or_off_screen_paints_nothing() {
         Quat::IDENTITY,
     );
     let with_partial = render(&scene, &mut plan, &[partial]);
-    assert!(assert_mask_agreement(&with_partial, &plain, &partial) > 0);
+    assert!(reference.assert_mask_agreement(&with_partial, &plain, &partial) > 0);
 }
 
 #[test]
@@ -497,6 +606,7 @@ fn a_camera_inside_the_box_paints_the_visible_surface() {
         return;
     };
     let mut plan = textured_plan(1);
+    let reference = Reference::sphere();
     let plain = render(&scene, &mut plan, &[]);
     // The eye sits inside a large box: every visible point is inside it, and
     // the corners cross the eye plane so the rect is the whole viewport.
@@ -511,7 +621,7 @@ fn a_camera_inside_the_box_paints_the_visible_surface() {
     );
     let with = render(&scene, &mut plan, &[instance]);
     assert_ne!(with, plain);
-    assert!(assert_mask_agreement(&with, &plain, &instance) > 0);
+    assert!(reference.assert_mask_agreement(&with, &plain, &instance) > 0);
 }
 
 #[test]
@@ -624,4 +734,80 @@ fn a_4x_textured_frame_without_decals_renders() {
     assert!(lit > 0, "the 4x textured frame draws the sphere");
     // A second frame is identical: no hidden state in the pass.
     assert_eq!(render(&scene, &mut plan, &[]), plain);
+}
+
+#[test]
+fn a_decal_on_a_plane_paints_only_its_footprint() {
+    let half = Vec2::splat(3.0);
+    // Look straight down at the plane; the up axis is world -Z so it is
+    // orthogonal to the view direction.
+    let eye = Vec3::new(0.0, 3.0, 0.0);
+    let view = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::NEG_Z);
+    let proj = glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1.0, 0.1, 10.0);
+    let plane_view_proj = proj * view;
+    let Some((scene, mut plan, plain)) = mesh_frame(
+        |device| ornis_render::create_plane(device, [half.x * 2.0, half.y * 2.0]),
+        Some((plane_view_proj, eye)),
+    ) else {
+        return;
+    };
+    // The box axis is the plane normal after the quarter turn, so the
+    // strictest cutoff still accepts the plane.
+    let instance = DecalInstance::new(
+        &Decal {
+            half_extents: Vec3::splat(1.0),
+            normal_cutoff: 0.0,
+            ..front_decal(0.0)
+        },
+        Vec3::ZERO,
+        Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+    );
+    let with = render(&scene, &mut plan, &[instance]);
+    assert_ne!(with, plain);
+    let reference = Reference {
+        shape: Shape::Plane { half },
+        view_proj: plane_view_proj,
+    };
+    assert!(reference.assert_mask_agreement(&with, &plain, &instance) > 0);
+}
+
+#[test]
+fn a_decal_on_a_cube_paints_only_its_facing_face() {
+    let half = Vec3::splat(0.75);
+    let Some((scene, mut plan, plain)) = mesh_frame(
+        |device| ornis_render::create_box(device, (half * 2.0).to_array()),
+        None,
+    ) else {
+        return;
+    };
+    // A box around the whole cube with its axis on +Z and cutoff 0: the
+    // front face is painted, the turned-away faces are dropped.
+    let instance = DecalInstance::new(
+        &Decal {
+            half_extents: Vec3::splat(1.2),
+            normal_cutoff: 0.0,
+            ..front_decal(0.0)
+        },
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    let with = render(&scene, &mut plan, &[instance]);
+    assert_ne!(with, plain);
+    let reference = Reference {
+        shape: Shape::Cube { half },
+        view_proj: view_proj(),
+    };
+    assert!(reference.assert_mask_agreement(&with, &plain, &instance) > 0);
+    // The same box with its axis on +X is perpendicular to the only visible
+    // (front) face: nothing is painted.
+    let turned = DecalInstance::new(
+        &Decal {
+            half_extents: Vec3::splat(1.2),
+            normal_cutoff: 0.0,
+            ..front_decal(0.0)
+        },
+        Vec3::ZERO,
+        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+    );
+    assert_eq!(render(&scene, &mut plan, &[turned]), plain);
 }
