@@ -23,6 +23,13 @@
 //! instance draw (see the `meshlet_cull` lists' docs).
 //! [`meshlet_draw_status`](Renderer3D::meshlet_draw_status) tells what the
 //! last g-buffer pass did, a fallback included.
+//!
+//! It pays off where whole visible instances still draw many back-facing
+//! triangles: the frame A/B's `dense` scene (40 000 spheres of ~140
+//! meshlets at level 0) draws its g-buffer about 20 % faster on Apple M1.
+//! Over coarse LOD levels (a few wide meshlets each) and low-poly batches
+//! it costs 5–50 % instead (one draw per meshlet, empty or not), so the
+//! culling stays opt-in.
 
 use glam::Mat4;
 use ornis_assets::meshlets::MeshletSet;

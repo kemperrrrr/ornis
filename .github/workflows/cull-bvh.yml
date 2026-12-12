@@ -18,8 +18,8 @@ name: Cull BVH
 #   per-sphere scan of the same mirror);
 # - `frame-ab`: the renderer frame A/B of `tests/frame_cull_ab.rs`
 #   (Off / Linear / Bvh / Auto, Auto with the indirect draw, with its
-#   meshlet culling of #235 and with the Hi-Z occlusion test, and Off
-#   with the whole-frame instance upload;
+#   meshlet culling of #235, both also split by mesh level, and with the
+#   Hi-Z occlusion test, and Off with the whole-frame instance upload;
 #   the `occluded` scene is the #233 occlusion measurement; the
 #   `custom` scene, reported only, draws rigid custom meshes without and
 #   with their generated LOD, #126, each also with the per-triangle
@@ -152,10 +152,6 @@ jobs:
     name: frame-ab (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    # TEMPORARY (#235 stage 2b numbers): post the summary to PR #387.
-    permissions:
-      contents: read
-      pull-requests: write
     strategy:
       fail-fast: false
       matrix:
@@ -184,7 +180,7 @@ jobs:
         with:
           shared-key: frame-ab-${{ matrix.os }}
 
-      - name: Frame A/B (Off / Linear / Auto / Auto+indirect / +meshlets / +Hi-Z / Bvh, Off with the full upload)
+      - name: Frame A/B (Off / Linear / Auto / Auto+indirect / +meshlets / +LOD / +Hi-Z / Bvh, Off with the full upload)
         shell: bash
         run: |
           set -o pipefail
@@ -212,20 +208,3 @@ jobs:
             grep -E '^- (write cost|frame ab)' target/frame-ab.md
           } >> "$GITHUB_STEP_SUMMARY" || true
           exit "$status"
-
-      # TEMPORARY (#235 stage 2b numbers): the job log is not reachable from
-      # the agent sandbox; remove with the permissions above.
-      - name: Post the frame A/B summary to PR 387 (temporary)
-        if: always()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          {
-            echo "<!--frame-ab-log-->"
-            echo "### frame A/B ${{ matrix.os }} @ ${GITHUB_SHA::7}"
-            echo '```'
-            grep -E 'frame ab|write cost|panicked' target/frame-ab.log | sed -E 's/^.*(frame ab|write cost|panicked)/\1/'
-            echo '```'
-          } > target/frame-ab-comment.md
-          gh pr comment 387 --repo "$GITHUB_REPOSITORY" --body-file target/frame-ab-comment.md
