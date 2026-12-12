@@ -57,6 +57,7 @@ use ornis_gpu_shader::fragment_discard;
 use ornis_gpu_shader::fragment_input_lane;
 use ornis_gpu_shader::fragment_store;
 use ornis_gpu_shader::gpu_entry;
+use ornis_gpu_shader::material_id::INDEX_MASK;
 
 /// Location of the quad's `uv` varying.
 const UV_LOC: u32 = 0;
@@ -236,7 +237,7 @@ pub fn fs_main_lighting_msaa(
     let mut s = 0;
     while s < MSAA_SAMPLES {
         let depth = depth_tex.load_sample(texel_x, texel_y, s);
-        let id = material_id_tex.load_sample(texel_x, texel_y, s);
+        let id = material_id_tex.load_sample(texel_x, texel_y, s) & INDEX_MASK;
         let n = octahedral_decode((
             normal_tex.load_sample::<0>(texel_x, texel_y, s),
             normal_tex.load_sample::<1>(texel_x, texel_y, s),
@@ -412,7 +413,7 @@ pub fn fs_main_lighting_textured_msaa(
     let mut s = 0;
     while s < MSAA_SAMPLES {
         let depth = depth_tex.load_sample(texel_x, texel_y, s);
-        let id = material_id_tex.load_sample(texel_x, texel_y, s);
+        let id = material_id_tex.load_sample(texel_x, texel_y, s) & INDEX_MASK;
         let n = octahedral_decode((
             normal_tex.load_sample::<0>(texel_x, texel_y, s),
             normal_tex.load_sample::<1>(texel_x, texel_y, s),

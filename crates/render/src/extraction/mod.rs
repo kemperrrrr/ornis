@@ -384,6 +384,7 @@ fn extract_decals<'a>(
                             material,
                             None,
                             material_images.as_ref().and_then(|lane| lane.get(entity)),
+                            entity_layer(store, entity),
                             stats,
                         )
                     });
@@ -593,6 +594,25 @@ fn content_changed<T: 'static + Send + Sync>(store: &SmartStore) -> bool {
     let changes = lane.take_changes();
     changes.exhaustive || !changes.ids.is_empty()
 }
+/// Receiver layer of an entity's draws (`0..=15`), for masks such as a
+/// decal's receiver mask. Absent means layer 0.
+///
+/// The layer rides in the material-id word
+/// ([`MaterialIdx::with_layer`](crate::renderer::MaterialIdx::with_layer)): the
+/// g-buffer stores it, and a pass that wants to exclude receivers (decals over
+/// characters, say) tests it against a bitmask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenderLayer(pub u32);
+
+/// Layer of `entity`, `0` when it carries no [`RenderLayer`].
+fn entity_layer(store: &SmartStore, entity: ornis_core::Entity) -> u32 {
+    store
+        .read_lane::<RenderLayer>()
+        .as_ref()
+        .and_then(|lane| lane.get(entity))
+        .map_or(0, |layer| layer.0)
+}
+
 /// Extracts complete renderable entities from the ECS store, counting
 /// every skip.
 ///
@@ -708,6 +728,7 @@ fn extract_with_stats(
                 material,
                 surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
                 material_images.as_ref().and_then(|lane| lane.get(entity)),
+                entity_layer(store, entity),
                 &mut stats,
             );
             let (skinning, joint_palette) = match gpu_joint_palette(store, skin) {
@@ -967,6 +988,7 @@ fn extract_with_stats(
             material,
             surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
             material_images.as_ref().and_then(|lane| lane.get(entity)),
+            entity_layer(store, entity),
             &mut stats,
         );
         extracted.instances.push(InstanceData {
@@ -1027,7 +1049,9 @@ fn push_static_custom<'a>(
         morph_targets,
     } = custom;
     let model = Mat4::from_scale_rotation_translation(scale, rotation, translation);
-    let material_index = deduped_material_index(extracted, seen, material, surface, images, stats);
+    let layer = entity_layer(store, entity);
+    let material_index =
+        deduped_material_index(extracted, seen, material, surface, images, layer, stats);
     let morph_stage = stage_morphs(store, entity, &morph_targets, vertices.len());
     // Morphs move the rows the levels would be simplified from: no levels.
     let lod = match authored_lods(store, entity) {

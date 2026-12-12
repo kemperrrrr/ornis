@@ -32,6 +32,7 @@ use ornis_gpu_shader::fragment_store_2_at;
 use ornis_gpu_shader::fragment_store_at;
 use ornis_gpu_shader::fragment_store_u32_at;
 use ornis_gpu_shader::gpu_entry;
+use ornis_gpu_shader::material_id::INDEX_MASK;
 use ornis_gpu_shader::normalize_lane;
 use ornis_gpu_shader::sign;
 use ornis_gpu_shader::sqrt;
@@ -78,7 +79,8 @@ pub fn fs_main(
     #[gpu(uniform, group = 0, binding = 0)] camera: Uniform<Camera>,
     #[gpu(storage_buffer, group = 0, binding = 2, read_only)] materials: Storage<f32>,
 ) {
-    let material = fragment_input_u32::<{ MATERIAL_INDEX }>();
+    let packed_id = fragment_input_u32::<{ MATERIAL_INDEX }>();
+    let material = packed_id & INDEX_MASK;
     let base = material * MATERIAL_STRIDE;
     let albedo_r = materials.load(base + BASE_COLOR_WORD + X_LANE as u32);
     let albedo_g = materials.load(base + BASE_COLOR_WORD + Y_LANE as u32);
@@ -138,7 +140,7 @@ pub fn fs_main(
     }
     fragment_store_at::<{ ALBEDO_TARGET }>(albedo_r, albedo_g, albedo_b, opacity);
     fragment_store_2_at::<{ NORMAL_TARGET }>(encoded_x, encoded_y);
-    fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(material);
+    fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(packed_id);
     fragment_store_2_at::<{ WORLD_POS_TARGET }>(world_x, world_y);
     fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, specular_ior, coat_weight);
     fragment_store_2_at::<{ MOTION_TARGET }>(motion_x, motion_y);
@@ -172,7 +174,8 @@ pub fn fs_main_textured(
     #[gpu(sampler, group = 0, binding = 8)] material_sampler: Sampler,
     #[gpu(uniform, group = 0, binding = 9)] map_factors: Uniform<MapFactors>,
 ) {
-    let material = fragment_input_u32::<{ MATERIAL_INDEX }>();
+    let packed_id = fragment_input_u32::<{ MATERIAL_INDEX }>();
+    let material = packed_id & INDEX_MASK;
     let base = material * MATERIAL_STRIDE;
     let u = fragment_input_lane::<{ UV_LOCATION }, { VEC2_LANES }, 0>();
     let v = fragment_input_lane::<{ UV_LOCATION }, { VEC2_LANES }, 1>();
@@ -244,7 +247,7 @@ pub fn fs_main_textured(
     let occlusion = HOMOGENEOUS + strength * (occlusion_r - HOMOGENEOUS);
     fragment_store_at::<{ ALBEDO_TARGET }>(albedo_r, albedo_g, albedo_b, opacity);
     fragment_store_2_at::<{ NORMAL_TARGET }>(encoded_x, encoded_y);
-    fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(material);
+    fragment_store_u32_at::<{ MATERIAL_ID_TARGET }>(packed_id);
     fragment_store_2_at::<{ WORLD_POS_TARGET }>(emission_r, emission_g);
     fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metalness, emission_b, coat_weight);
     fragment_store_2_at::<{ OCCLUSION_TARGET }>(occlusion, occlusion);

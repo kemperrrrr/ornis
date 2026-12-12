@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=836) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
+// qual:allow(srp, file_length=856) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
 //! The `ornis_gpu` imports the SDK methods lower to.
 //!
 //! This is the SDK's only `unsafe` module, mirroring `ornis-gpu-abi`'s rule that
@@ -162,6 +162,14 @@ unsafe extern "C" {
     ) -> f32;
     #[link_name = "texture_load_2d_u32_sample"]
     fn texture_load_2d_u32_sample(group: u32, binding: u32, x: u32, y: u32, sample: u32) -> u32;
+    #[link_name = "texture_load_2d_u32_sample_auto"]
+    fn texture_load_2d_u32_sample_auto(
+        group: u32,
+        binding: u32,
+        x: u32,
+        y: u32,
+        sample: u32,
+    ) -> u32;
     #[link_name = "texture_load_2d_f32x4_sample"]
     fn texture_load_2d_f32x4_sample(
         group: u32,
@@ -695,6 +703,21 @@ pub(crate) fn texture_load_u32_sample(
     sample: u32,
 ) -> u32 {
     call!(texture_load_2d_u32_sample(group, binding, x, y, sample))
+}
+
+/// First lane of sample `sample`, or mip 0 when the texture is single-sample.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
+#[inline(always)]
+pub(crate) fn texture_load_u32_sample_auto(
+    group: u32,
+    binding: u32,
+    x: u32,
+    y: u32,
+    sample: u32,
+) -> u32 {
+    call!(texture_load_2d_u32_sample_auto(
+        group, binding, x, y, sample
+    ))
 }
 
 /// One lane of sample `sample` of a multisampled `texture_2d<f32>`.

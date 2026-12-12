@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=805) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample, plane/cube and edge scenarios are each a small test"
+// qual:allow(srp, file_length=837) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample, plane/cube and edge scenarios are each a small test"
 //! Full-frame gate for projected decals (#168) on the textured deferred plan.
 //!
 //! Decals write the g-buffer, and only the textured lighting path reads that
@@ -346,6 +346,7 @@ fn front_decal(normal_cutoff: f32) -> Decal {
         metallic: 0.0,
         normal_cutoff,
         priority: 0,
+        receiver_mask: u16::MAX,
     }
 }
 
@@ -483,6 +484,41 @@ fn an_unresolved_texture_binds_the_fallback() {
         flat,
         "a dead handle falls back to white"
     );
+}
+
+#[test]
+fn the_receiver_mask_selects_layers() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
+    let plain = render(&scene, &mut plan, &[]);
+    // The sphere sits on layer 0: a mask without bit 0 paints nothing.
+    let excluded = DecalInstance {
+        receiver_mask: 0b10,
+        ..instance
+    };
+    assert_eq!(render(&scene, &mut plan, &[excluded]), plain);
+    let included = DecalInstance {
+        receiver_mask: 0b01,
+        ..instance
+    };
+    assert_ne!(render(&scene, &mut plan, &[included]), plain);
+    // Move the sphere to layer 1: the masks swap roles. The layer rides in
+    // the packed material id, exactly as extraction writes it.
+    let model = Mat4::IDENTITY;
+    scene.renderer.upload_instances(
+        &scene.device,
+        &scene.queue,
+        &[ornis_render::InstanceData {
+            model_matrix: model,
+            normal_matrix: model.inverse().transpose(),
+            material_index: ornis_render::MaterialIdx::with_layer(0, 1),
+        }],
+    );
+    assert_eq!(render(&scene, &mut plan, &[included]), plain);
+    assert_ne!(render(&scene, &mut plan, &[excluded]), plain);
 }
 
 #[test]

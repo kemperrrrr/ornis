@@ -24,7 +24,6 @@ use glam::Vec4;
 
 use ornis_gpu_abi::decal::COS_EPS;
 use ornis_gpu_abi::decal::EDGE_FADE;
-use ornis_gpu_abi::decal::PARAMS_OFFSET;
 
 /// Decals one frame draws; the rest are dropped by priority.
 pub const MAX_DECALS: usize = 64;
@@ -99,6 +98,10 @@ pub struct Decal {
     /// decal on the cap boundary can pop in and out as the scene changes;
     /// raise the priority of important ones.
     pub priority: i32,
+    /// Bit `n` lets the decal paint receivers on layer `n` (see
+    /// [`RenderLayer`](crate::extraction::RenderLayer)); the default is every
+    /// layer.
+    pub receiver_mask: u16,
 }
 
 impl Default for Decal {
@@ -110,6 +113,7 @@ impl Default for Decal {
             metallic: 0.0,
             normal_cutoff: std::f32::consts::FRAC_PI_3,
             priority: 0,
+            receiver_mask: u16::MAX,
         }
     }
 }
@@ -153,6 +157,8 @@ pub struct DecalInstance {
     pub base_color: Vec4,
     /// Material parameters, clamped to their domain.
     pub params: DecalParams,
+    /// Bit `n` lets the decal paint receivers on layer `n`.
+    pub receiver_mask: u16,
     /// Material slot whose maps the decal samples, from the entity's
     /// material images during extraction. `None` uses the neutral fallbacks.
     pub material: Option<crate::renderer::MaterialIdx>,
@@ -214,6 +220,7 @@ impl DecalInstance {
                 cutoff: cutoff.cos(),
                 normal_scale: 0.0,
             },
+            receiver_mask: decal.receiver_mask,
             material: None,
         }
     }
@@ -237,7 +244,7 @@ impl DecalInstance {
     /// shader reads the same offsets; both sides import them from
     /// [`ornis_gpu_abi::decal`] and the compile-time assert below pins the
     /// total.
-    pub const WORDS: usize = (PARAMS_OFFSET + 4) as usize;
+    pub const WORDS: usize = (ornis_gpu_abi::decal::MASK_OFFSET + 4) as usize;
 
     /// Appends this instance's GPU words to `words` (the inverse model, the
     /// colour and the parameters).
@@ -245,6 +252,7 @@ impl DecalInstance {
         words.extend_from_slice(&self.model.inverse().to_cols_array());
         words.extend_from_slice(&self.base_color.to_array());
         words.extend_from_slice(&self.params.to_array());
+        words.extend_from_slice(&[self.receiver_mask as f32, 0.0, 0.0, 0.0]);
     }
 
     /// World direction of the box's local Z axis.
@@ -301,12 +309,13 @@ mod tests {
     use super::Decal;
     use super::DecalInstance;
     use super::LOCAL_TO_UV;
-    use super::PARAMS_OFFSET;
     use glam::Quat;
     use glam::Vec3;
     use glam::Vec4;
     use ornis_gpu_abi::decal::COLOR_OFFSET;
+    use ornis_gpu_abi::decal::MASK_OFFSET;
     use ornis_gpu_abi::decal::MODEL_WORDS;
+    use ornis_gpu_abi::decal::PARAMS_OFFSET;
 
     fn floor_decal() -> DecalInstance {
         // A box centered above the origin, facing down the Y axis after a
@@ -390,8 +399,12 @@ mod tests {
             &instance.base_color.to_array()
         );
         assert_eq!(
-            &words[PARAMS_OFFSET as usize..],
+            &words[PARAMS_OFFSET as usize..MASK_OFFSET as usize],
             &instance.params.to_array()
+        );
+        assert_eq!(
+            words[MASK_OFFSET as usize], instance.receiver_mask as f32,
+            "the receiver mask is the first word after the parameters"
         );
         assert_eq!(
             instance.params.to_array()[2],

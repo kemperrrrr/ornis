@@ -31,7 +31,7 @@ pub const DECAL_LOCATION: u32 = 1;
 /// Depth and the decal storage are `textureLoad`ed/loaded by index; the three
 /// material maps are sampled through one sampler. The camera uniform carries
 /// the inverse view-projection the fragment reconstructs from.
-pub const DECAL_RESOURCES: [Resource; 7] = [
+pub const DECAL_RESOURCES: [Resource; 8] = [
     Resource {
         group: 0,
         binding: 0,
@@ -86,6 +86,14 @@ pub const DECAL_RESOURCES: [Resource; 7] = [
         visibility: wgpu::ShaderStages::FRAGMENT,
         name: "material_sampler",
         kind: ResourceKind::Sampler,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 7,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "material_id_tex",
+        kind: ResourceKind::TextureUint,
         min_size: None,
     },
 ];

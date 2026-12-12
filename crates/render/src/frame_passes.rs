@@ -326,19 +326,20 @@ impl FramePass for GbufferMixedPass {
 
 /// Decal pass: projects decal boxes into the g-buffer before lighting.
 ///
-/// Reads the depth the geometry pass wrote and blends into the albedo,
-/// normal and material-parameter layers. An empty decal list records
-/// nothing.
+/// Reads the depth the geometry pass wrote plus the material id (the object
+/// layer rides in its high bits), and blends into the albedo, normal and
+/// material-parameter layers. An empty decal list records nothing.
 pub struct DecalPass;
 impl FramePass for DecalPass {
-    type Reads = (Read<Depth>,);
+    type Reads = (Read<Depth>, Read<MaterialId>);
     type Writes = (Write<Albedo>, Write<Normal>, Write<MaterialParams>);
     fn name(&self) -> &'static str {
         "decals"
     }
     fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
-        let (Some(depth), Some(albedo), Some(normal), Some(material_params)) = (
+        let (Some(depth), Some(material_id), Some(albedo), Some(normal), Some(material_params)) = (
             views.reads.0,
+            views.reads.1,
             views.writes.0,
             views.writes.1,
             views.writes.2,
@@ -351,6 +352,7 @@ impl FramePass for DecalPass {
             frame.encoder,
             crate::renderer::DecalTargets {
                 depth,
+                material_id,
                 albedo,
                 normal,
                 material_params,
