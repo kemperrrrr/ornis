@@ -40,6 +40,7 @@ fn legacy_scene() -> Scene {
             },
             mesh_attributes: None,
             material_images: None,
+            ..EntityDesc::default()
         }],
         lights: vec![
             LightDesc::Directional {
@@ -67,6 +68,7 @@ fn legacy_scene() -> Scene {
             projection: CameraProjection::Perspective,
         },
         ambient: [0.10, 0.10, 0.15],
+        ..Scene::default()
     }
 }
 

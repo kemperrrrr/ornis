@@ -1,10 +1,11 @@
-//! Scene hierarchy: filterable entity tree with collapsible component rows.
+//! Scene hierarchy: filterable `ChildOf` tree with collapsible components.
 
 use dioxus::prelude::*;
 
+use crate::editor::hierarchy_tree::{INDENT_STEP, ROW_PADDING, tree_rows};
 use crate::editor::icon::Icon;
 use crate::state::{Store, component_icon, entity_icon, send_command};
-use editor_protocol::EditorCommand;
+use editor_protocol::{EditorCommand, EntitySnapshot};
 use serde_json::json;
 
 /// The left panel: filter, add-entity button and the entity tree.
@@ -12,26 +13,15 @@ use serde_json::json;
 pub fn Hierarchy() -> Element {
     let mut store = use_context::<Store>();
     let state = store.read();
-    let filter = state.filter.trim().to_lowercase();
+    let filter = state.filter.clone();
     let selected = state.selected.clone();
     let collapsed = state.collapsed.clone();
     let scene = state.scene.clone();
-    let filter_value = state.filter.clone();
     drop(state);
 
     let rows: Vec<_> = scene
         .as_ref()
-        .map(|scene| {
-            scene
-                .entities
-                .iter()
-                .filter(|entity| !entity.editor.is_some_and(|marks| marks.editor_only))
-                .filter(|entity| {
-                    filter.is_empty() || entity.label().to_lowercase().contains(&filter)
-                })
-                .cloned()
-                .collect()
-        })
+        .map(|scene| tree_rows(&scene.entities, &filter, &collapsed))
         .unwrap_or_default();
 
     rsx! {
@@ -52,7 +42,7 @@ pub fn Hierarchy() -> Element {
                         id: "tree-filter",
                         r#type: "text",
                         placeholder: "Filter",
-                        value: "{filter_value}",
+                        value: "{filter}",
                         oninput: move |event| store.write().filter = event.value(),
                     }
                 }
@@ -74,12 +64,13 @@ pub fn Hierarchy() -> Element {
                 } else if rows.is_empty() {
                     div { class: "muted", "No entities match the filter." }
                 }
-                for entity in rows {
+                for row in rows {
                     TreeRow {
-                        key: "{entity.key()}",
-                        entity: entity.clone(),
-                        selected: selected.as_deref() == Some(entity.key().as_str()),
-                        collapsed: collapsed.iter().any(|key| key == &entity.key()),
+                        key: "{row.entity.key()}",
+                        entity: row.entity.clone(),
+                        depth: row.depth,
+                        selected: selected.as_deref() == Some(row.entity.key().as_str()),
+                        collapsed: collapsed.iter().any(|key| key == &row.entity.key()),
                     }
                 }
             }
@@ -89,7 +80,7 @@ pub fn Hierarchy() -> Element {
 
 /// One entity row plus its component children.
 #[component]
-fn TreeRow(entity: editor_protocol::EntitySnapshot, selected: bool, collapsed: bool) -> Element {
+fn TreeRow(entity: EntitySnapshot, depth: usize, selected: bool, collapsed: bool) -> Element {
     let mut store = use_context::<Store>();
     let key = entity.key();
     let label = entity.label();
@@ -107,10 +98,12 @@ fn TreeRow(entity: editor_protocol::EntitySnapshot, selected: bool, collapsed: b
     } else {
         "tree-row"
     };
+    let row_style = format!("padding-left: {}px", ROW_PADDING + depth * INDENT_STEP);
 
     rsx! {
         button {
             class: "{row_class}",
+            style: "{row_style}",
             "data-id": "{key}",
             title: "id {entity.id}, generation {entity.generation}",
             onclick: move |_| store.write().select(Some(row_key.clone())),

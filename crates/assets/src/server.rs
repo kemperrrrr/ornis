@@ -331,7 +331,12 @@ impl AssetServer {
     /// path index, dirty mark). Returns whether it existed;
     /// handles to it resolve to `None` afterwards.
     pub fn unload<T: Asset>(&mut self, handle: &Handle<T>) -> bool {
-        let id = handle.id();
+        self.unload_id(handle.id())
+    }
+
+    /// [`AssetServer::unload`] by raw id: in-memory loads return an
+    /// [`AssetId`] without minting a typed handle.
+    pub fn unload_id(&mut self, id: AssetId) -> bool {
         let existed = self.kinds.remove(&id).is_some();
         self.scenes.remove(&id);
         #[cfg(feature = "gltf")]
@@ -627,6 +632,7 @@ mod tests {
             },
             mesh_attributes: None,
             material_images: None,
+            ..EntityDesc::default()
         }
     }
 
@@ -645,6 +651,7 @@ mod tests {
                 projection: CameraProjection::Perspective,
             },
             ambient: [0.1, 0.1, 0.1],
+            ..Scene::default()
         }
     }
 
