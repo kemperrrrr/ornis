@@ -16,10 +16,10 @@ use crate::meshlet_cull::{MESHLET_DRAW_WORDS, MeshletGeometry};
 /// What one frame draws its kept meshlets with, self-contained so the
 /// draw does not depend on the culling's or the geometry's later state.
 pub(crate) struct MeshletDraws {
-    /// The list group of every meshlet of the geometry (see
+    /// The list group of every meshlet the lists have room for (see
     /// [`MeshletCull::draws`]); the frame draws the first `drawn`.
     groups: Arc<[wgpu::BindGroup]>,
-    /// Meshlets of the frame's drawn levels.
+    /// Meshlets of the frame's culled levels.
     drawn: usize,
     /// The geometry's meshlet-ordered indices.
     indices: wgpu::Buffer,
@@ -30,9 +30,9 @@ pub(crate) struct MeshletDraws {
 impl MeshletCull {
     /// The draws of the last [`record`](Self::record) of `geometry`: its
     /// lists' groups (`layout`, group 1 of the indirect g-buffer pipelines:
-    /// the visible list at binding 0), one per meshlet of `geometry` and
-    /// cached until the lists move (a grown output, another region or
-    /// stride, other geometry); a frame drawing fewer levels draws a prefix.
+    /// the visible list at binding 0), one per meshlet the lists have room
+    /// for, cached until the lists move (a grown output, another region,
+    /// stride or room); a frame culling fewer levels draws a prefix.
     pub(crate) fn draws(
         &mut self,
         device: &wgpu::Device,
@@ -43,7 +43,7 @@ impl MeshletCull {
             self.output.clone(),
             self.lists.region,
             self.lists.stride,
-            geometry.meshlets,
+            self.lists.room,
         );
         let cached = self
             .list_groups
@@ -52,7 +52,7 @@ impl MeshletCull {
         let groups = match cached {
             Some((_, groups)) => Arc::clone(groups),
             None => {
-                let groups = self.list_groups(device, layout, geometry.meshlets);
+                let groups = self.list_groups(device, layout, self.lists.room);
                 self.list_groups = Some((key, Arc::clone(&groups)));
                 groups
             }

@@ -879,7 +879,7 @@ impl Renderer3D {
     /// The indices groups of `culler`, one per LOD region (#126), cached
     /// across frames like the source group: the culler's buffers never
     /// move without re-creating it, which clears the cache.
-    fn culler_indices_groups(
+    pub(super) fn culler_indices_groups(
         &self,
         device: &wgpu::Device,
         culler: &Culler,

@@ -13,8 +13,10 @@
 //! The field holds instances off-screen to every side, a mirrored one
 //! (the cone test must leave it alone), a non-uniformly scaled and rotated
 //! one, and both LOD levels. The matrix runs it with the cone test on and
-//! off, 10⁴ m from the world origin, and with the dispatches cut to a few
-//! workgroup rows (each level culled in chunks of meshlets).
+//! off, 10⁴ m from the world origin, with the dispatches cut to a few
+//! workgroup rows (each level culled in chunks of meshlets), and with the
+//! culling limited to the finest level (the renderer's LOD split: the
+//! coarse level is neither culled nor drawn through meshlets).
 
 #![cfg(feature = "test-util")]
 
@@ -38,6 +40,8 @@ const LEVELS: [(u32, u32); 2] = [(32, 24), (16, 12)];
 const LOD_SCREEN_SIZE: f32 = 0.15;
 /// No cut of the device's workgroup rows per dispatch.
 const ALL_ROWS: u32 = u32::MAX;
+/// No level limit: every level the culler draws is culled.
+const ALL_LEVELS: u32 = u32::MAX;
 /// Workgroup rows per dispatch of the chunked run: fewer than either
 /// level's meshlets.
 const FEW_ROWS: u32 = 2;
@@ -119,8 +123,10 @@ fn view(offset: Vec3, backface: bool) -> MeshletView {
 struct Run {
     /// The meshlet kernel's output.
     snapshot: MeshletSnapshot,
-    /// Per level, the `PerObject` indices the culler listed.
+    /// Per culled level, the `PerObject` indices the culler listed.
     listed: Vec<Vec<u32>>,
+    /// Levels the culler drew (the culled ones and any past the limit).
+    drawn: u32,
 }
 
 /// The listed instances of each of `levels` levels from the culler's
@@ -138,9 +144,13 @@ fn listed(culler: &Culler, (visible, args): (&[u32], &[u32]), levels: u32) -> Ve
 }
 
 /// Runs `instances` through a two-region culler and a meshlet culling of
-/// at most `rows` workgroup rows per dispatch, under `view`; [`None`]
-/// without an adapter.
-fn run(instances: &[InstanceData], view: &MeshletView, rows: u32) -> Option<(Run, MeshletSet)> {
+/// at most `rows` workgroup rows per dispatch and `levels` levels, under
+/// `view`; [`None`] without an adapter.
+fn run(
+    instances: &[InstanceData],
+    view: &MeshletView,
+    (rows, levels): (u32, u32),
+) -> Option<(Run, MeshletSet)> {
     let (device, queue) = try_headless_device()?;
     let (set, ranges) = sphere_meshlets();
     let geometry = MeshletGeometry::new(&device, &set).expect("the sphere splits");
@@ -160,6 +170,7 @@ fn run(instances: &[InstanceData], view: &MeshletView, rows: u32) -> Option<(Run
         .expect("the field fits");
     let mut cull = MeshletCull::new(&device);
     cull.limit_rows(rows);
+    cull.set_level_limit(levels);
     assert!(
         cull.stage((&device, &queue), &culler, &geometry, view),
         "the lists fit"
@@ -188,8 +199,15 @@ fn run(instances: &[InstanceData], view: &MeshletView, rows: u32) -> Option<(Run
         bytemuck::pod_collect_to_vec(&visible),
         bytemuck::pod_collect_to_vec(&args),
     );
-    let listed = listed(&culler, (&visible, &args), culler.drawn_levels());
-    Some((Run { snapshot, listed }, set))
+    let drawn = culler.drawn_levels();
+    assert_eq!(cull.culled_levels(), drawn.min(levels), "culled levels");
+    let listed = listed(&culler, (&visible, &args), cull.culled_levels());
+    let run = Run {
+        snapshot,
+        listed,
+        drawn,
+    };
+    Some((run, set))
 }
 
 /// The models of `instances`, by `PerObject` index.
@@ -285,7 +303,7 @@ fn all_pairs(run: &Run, set: &MeshletSet) -> usize {
 /// rows per dispatch: parity, and both tests drop pairs.
 fn field_with_backface(offset: Vec3, rows: u32) {
     let (instances, view) = (field(offset), view(offset, true));
-    let Some((run, set)) = run(&instances, &view, rows) else {
+    let Some((run, set)) = run(&instances, &view, (rows, ALL_LEVELS)) else {
         return;
     };
     assert!(
@@ -319,7 +337,7 @@ fn gpu_parity_meshlet_cull_far_from_the_origin() {
 #[test]
 fn gpu_parity_meshlet_cull_keeps_back_faces_when_both_are_drawn() {
     let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, false));
-    let Some((run, set)) = run(&instances, &view, ALL_ROWS) else {
+    let Some((run, set)) = run(&instances, &view, (ALL_ROWS, ALL_LEVELS)) else {
         return;
     };
     assert_parity(&run, &set, &instances, &view);
@@ -337,7 +355,7 @@ fn gpu_parity_meshlet_cull_keeps_back_faces_when_both_are_drawn() {
 #[test]
 fn gpu_parity_meshlet_cull_leaves_the_mirrored_instance_alone() {
     let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
-    let Some((run, set)) = run(&instances, &view, ALL_ROWS) else {
+    let Some((run, set)) = run(&instances, &view, (ALL_ROWS, ALL_LEVELS)) else {
         return;
     };
     assert_parity(&run, &set, &instances, &view);
@@ -370,4 +388,20 @@ fn gpu_parity_meshlet_cull_splits_levels_into_chunks() {
         "every level takes several dispatches"
     );
     field_with_backface(Vec3::ZERO, FEW_ROWS);
+}
+
+#[test]
+fn gpu_parity_meshlet_cull_stops_at_the_level_limit() {
+    let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
+    let Some((run, set)) = run(&instances, &view, (ALL_ROWS, 1)) else {
+        return;
+    };
+    assert_eq!(run.drawn, 2, "premise: the culler draws both levels");
+    assert_eq!(run.listed.len(), 1, "only the finest level is culled");
+    assert!(
+        !run.listed[0].is_empty(),
+        "the finest level lists instances"
+    );
+    // One record per meshlet of the finest level, none of the coarse one.
+    assert_parity(&run, &set, &instances, &view);
 }

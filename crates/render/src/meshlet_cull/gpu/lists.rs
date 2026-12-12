@@ -19,8 +19,14 @@ pub(super) struct ListLayout {
     pub(super) region: u32,
     /// Words between two lists.
     pub(super) stride: u32,
-    /// Meshlets of the drawn levels (the first ones): the draws issued.
+    /// Levels culled: the first ones the culler draws, up to the level
+    /// limit.
+    pub(super) levels: u32,
+    /// Meshlets of the culled levels (the first ones): the draws issued.
     pub(super) drawn: u32,
+    /// Meshlets the lists have room for: those of the levels up to the
+    /// level limit.
+    pub(super) room: u32,
 }
 
 /// What the lists may take of the device, read once from its limits.

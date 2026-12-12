@@ -14,6 +14,12 @@
 //! per meshlet over its triangles, with its instance list bound as the
 //! visible list, instead of one per LOD level over whole instances.
 //!
+//! Only the finest LOD level goes through the meshlets (`MESHLET_LEVELS`):
+//! the coarser ones (a few wide meshlets each, where the per-meshlet draws
+//! cost more than the cone test saves) keep their instance draw, one
+//! `draw_indexed_indirect` per level over the compacted instances, in the
+//! same pass right after the meshlets.
+//!
 //! Only the camera's g-buffer pass draws meshlets: the forward pass and
 //! the shadow views keep their instance draws (whole visible instances, a
 //! superset of the kept meshlets, so the pixels are the same), and the
@@ -27,15 +33,14 @@
 //! It pays off where whole visible instances still draw many back-facing
 //! triangles: the frame A/B's `dense` scene (40 000 spheres of ~140
 //! meshlets at level 0) draws its g-buffer about 20 % faster on Apple M1.
-//! Over coarse LOD levels (a few wide meshlets each) and low-poly batches
-//! it costs 5–50 % instead (one draw per meshlet, empty or not), so the
-//! culling stays opt-in.
+//! Over low-poly batches (a few wide meshlets per mesh) it costs instead
+//! (one draw per meshlet, empty or not), so the culling stays opt-in.
 
 use glam::Mat4;
 use ornis_assets::meshlets::MeshletSet;
 
 use super::triangle_cull::{CUSTOM_CULL_MODE, CUSTOM_FRONT_FACE};
-use super::{BatchDraw, Renderer3D, read_lock};
+use super::{BatchDraw, Renderer3D, draw_level_args, read_lock};
 use crate::gpu_culling::Culler;
 use crate::mesh::{LodLevel, Mesh};
 use crate::meshlet_cull::{MeshletCull, MeshletDraws, MeshletGeometry, MeshletStats, MeshletView};
@@ -45,6 +50,10 @@ use crate::meshlet_cull::{MeshletCull, MeshletDraws, MeshletGeometry, MeshletSta
 /// may drop meshlets facing away.
 const BACKFACE: bool = matches!(CUSTOM_CULL_MODE, Some(wgpu::Face::Back))
     && matches!(CUSTOM_FRONT_FACE, wgpu::FrontFace::Ccw);
+
+/// LOD levels drawn through the meshlets, the finest first; the coarser
+/// ones keep the instance draw (see the module docs).
+const MESHLET_LEVELS: u32 = 1;
 
 /// What the last g-buffer pass did with the meshlet culling (#235, see
 /// [`Renderer3D::meshlet_draw_status`]).
@@ -107,7 +116,28 @@ pub(super) struct MeshletBatch {
     source: wgpu::BindGroup,
     /// The lists' groups, the indices and the draw records.
     draws: MeshletDraws,
+    /// The levels past the culled ones, drawn whole.
+    coarse: CoarseLevels,
 }
+
+/// The LOD levels of a meshlet frame that keep the instance draw.
+struct CoarseLevels {
+    /// The culler's per-level args.
+    args: wgpu::Buffer,
+    /// The levels: those the culler draws past the culled ones.
+    levels: std::ops::Range<u32>,
+    /// The culler's indices group of every region, from level 0.
+    groups: Vec<wgpu::BindGroup>,
+}
+
+/// The groups a meshlet frame draws with: the lists' layout (group 1 of
+/// the indirect g-buffer pipelines), the g-buffer's group 0 over the
+/// culler's records, and the culler's indices group of every region.
+type MeshletGroups<'a> = (
+    &'a wgpu::BindGroupLayout,
+    wgpu::BindGroup,
+    Vec<wgpu::BindGroup>,
+);
 
 /// Whether `geometry` can draw `mesh`: as many levels (at least one), and
 /// every vertex the meshlets reference inside the mesh.
@@ -140,6 +170,7 @@ impl MeshletDraw {
         };
         let cull = self.cull.get_or_insert_with(|| MeshletCull::new(device));
         cull.set_stats(self.stats);
+        cull.set_level_limit(MESHLET_LEVELS);
         let view = MeshletView::of_camera(view_proj, BACKFACE);
         self.armed = cull.stage((device, queue), culler, &shared.geometry, &view);
         match self.armed {
@@ -150,14 +181,15 @@ impl MeshletDraw {
 
     /// Records the staged culling after `culler`'s compaction when `mesh`
     /// is the meshlets' mesh; the batch to draw them with (`source`, the
-    /// g-buffer's group 0 over the culler's records, and the lists' groups
-    /// under `lists`, the indirect pipelines' group-1 layout), or the
-    /// status of the instance draw.
+    /// g-buffer's group 0 over the culler's records, the lists' groups
+    /// under `lists`, the indirect pipelines' group-1 layout, and the
+    /// levels past the culled ones over the culler's indices `groups`), or
+    /// the status of the instance draw.
     fn record(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
         (culler, mesh): (&Culler, &Mesh),
-        (lists, source): (&wgpu::BindGroupLayout, wgpu::BindGroup),
+        (lists, source, groups): MeshletGroups<'_>,
     ) -> Result<MeshletBatch, MeshletDrawStatus> {
         let (Some(shared), Some(cull)) = (self.shared.as_ref(), self.cull.as_mut()) else {
             return Err(MeshletDrawStatus::Off);
@@ -170,7 +202,16 @@ impl MeshletDraw {
             return Err(MeshletDrawStatus::Off);
         }
         let draws = cull.draws(device, lists, geometry);
-        Ok(MeshletBatch { source, draws })
+        let coarse = CoarseLevels {
+            args: culler.args_buffer.clone(),
+            levels: cull.culled_levels()..culler.drawn_levels(),
+            groups,
+        };
+        Ok(MeshletBatch {
+            source,
+            draws,
+            coarse,
+        })
     }
 }
 
@@ -286,7 +327,8 @@ impl Renderer3D {
         let armed = std::mem::take(&mut state.armed);
         let culler = meshlet_culler(batch, (armed, listed))?;
         let source = self.indirect_source_group(device, culler);
-        let lists = (&self.gbuffer_indices_bind_group_layout, source);
+        let groups = self.culler_indices_groups(device, culler);
+        let lists = (&self.gbuffer_indices_bind_group_layout, source, groups);
         let drawn = state.record((device, encoder), (culler, mesh), lists);
         state.status = match &drawn {
             Ok(_) => MeshletDrawStatus::Drawn,
@@ -297,7 +339,8 @@ impl Renderer3D {
 
     /// Draws the kept meshlets of `batch` over `mesh`'s vertices (see
     /// [`record_meshlets`](Self::record_meshlets)) through the indirect
-    /// g-buffer pipeline.
+    /// g-buffer pipeline, then its coarser levels' compacted instances
+    /// over `mesh`'s indices.
     pub(super) fn draw_meshlet_batch(
         &self,
         rpass: &mut wgpu::RenderPass<'_>,
@@ -312,6 +355,10 @@ impl Renderer3D {
         rpass.set_bind_group(0, &batch.source, &[]);
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         batch.draws.draw(rpass);
+        // The coarse levels (none without LOD) draw over the mesh's indices.
+        let coarse = &batch.coarse;
+        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        draw_level_args(rpass, &coarse.args, (coarse.levels.clone(), &coarse.groups));
     }
 
     /// The meshlet draw's state.

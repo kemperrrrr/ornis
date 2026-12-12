@@ -19,7 +19,7 @@ use crate::meshlet_cull::MESHLET_DRAW_WORDS;
 pub struct MeshletStats {
     /// Pairs of a listed instance and a meshlet the frame kept.
     pub kept: u32,
-    /// Meshlets of the drawn levels: one indirect draw each.
+    /// Meshlets of the culled levels: one indirect draw each.
     pub meshlets: u32,
 }
 

@@ -299,8 +299,6 @@ pub struct MeshletGeometry {
     pub(crate) bounds: wgpu::Buffer,
     /// Meshlet range of each level, finest first.
     pub(crate) levels: Vec<Range<u32>>,
-    /// Meshlets of every level.
-    pub(crate) meshlets: u32,
     /// One past the largest vertex index the meshlets reference: the
     /// vertices a mesh must hold to be drawn through them.
     pub(crate) vertex_span: u32,
@@ -319,11 +317,11 @@ impl MeshletGeometry {
     /// When `set` is malformed (see [`meshlet_indices`]).
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
-        meshlet_count(set).map(|meshlets| Self::upload(device, set, meshlets))
+        meshlet_count(set).map(|_| Self::upload(device, set))
     }
 
-    /// Uploads `set` of `meshlets` meshlets.
-    fn upload(device: &wgpu::Device, set: &MeshletSet, meshlets: u32) -> Self {
+    /// Uploads `set`.
+    fn upload(device: &wgpu::Device, set: &MeshletSet) -> Self {
         let upload = |label, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -349,7 +347,6 @@ impl MeshletGeometry {
                 wgpu::BufferUsages::STORAGE,
             ),
             levels: set.levels.clone(),
-            meshlets,
             vertex_span: vertex_span(set),
         }
     }

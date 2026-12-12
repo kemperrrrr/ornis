@@ -188,9 +188,26 @@ pub(crate) fn draw_culled_levels(
     culler: &Culler,
     groups: &[wgpu::BindGroup],
 ) {
-    for (level, group) in (0..culler.drawn_levels()).zip(groups) {
+    draw_level_args(
+        rpass,
+        &culler.args_buffer,
+        (0..culler.drawn_levels(), groups),
+    );
+}
+
+/// Records `levels` of a culler's compacted batch from its per-level
+/// `args` buffer: level `L` over its region's indices group `groups[L]`
+/// (`groups` holds every region's, from level 0). The caller binds the
+/// pipeline, the source group, and the mesh buffers.
+pub(crate) fn draw_level_args(
+    rpass: &mut wgpu::RenderPass<'_>,
+    args: &wgpu::Buffer,
+    (levels, groups): (std::ops::Range<u32>, &[wgpu::BindGroup]),
+) {
+    let groups = groups.get(levels.start as usize..).unwrap_or_default();
+    for (level, group) in levels.zip(groups) {
         rpass.set_bind_group(1, group, &[]);
-        rpass.draw_indexed_indirect(&culler.args_buffer, level_args_offset(level));
+        rpass.draw_indexed_indirect(args, level_args_offset(level));
     }
 }
 
