@@ -22,6 +22,7 @@
 
 use crate::layout::Camera;
 use crate::vertex::{Attributes, shade_vertex};
+use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
