@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=642) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample and edge scenarios are each a small test"
+// qual:allow(srp, file_length=641) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample and edge scenarios are each a small test"
 //! Full-frame gate for projected decals (#168) on the textured deferred plan.
 //!
 //! Decals write the g-buffer, and only the textured lighting path reads that
@@ -315,7 +315,6 @@ fn a_textured_decal_samples_its_material_maps() {
 }
 
 #[test]
-// qual:allow(dry, fragment) reason: "the textured gates repeat the open/upload/record setup; the helpers keep the bodies short"
 fn a_normal_map_changes_the_shading() {
     let Some(scene) = opened() else {
         return;
@@ -351,7 +350,6 @@ fn a_normal_map_changes_the_shading() {
 }
 
 #[test]
-// qual:allow(dry, fragment) reason: "the textured gates repeat the open/upload/record setup; the helpers keep the bodies short"
 fn an_unresolved_texture_binds_the_fallback() {
     let Some(scene) = opened() else {
         return;
@@ -379,7 +377,6 @@ fn an_unresolved_texture_binds_the_fallback() {
     );
 }
 
-#[test]
 fn a_decal_changes_only_pixels_inside_its_box() {
     let Some(scene) = opened() else {
         return;
@@ -657,7 +654,6 @@ fn a_camera_inside_the_box_paints_the_visible_surface() {
 }
 
 #[test]
-// qual:allow(dry, fragment) reason: "the buffer gates repeat the one-many-one setup"
 fn the_instance_buffer_grows_and_is_reused() {
     let Some(scene) = opened() else {
         return;
