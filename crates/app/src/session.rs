@@ -945,8 +945,9 @@ impl EditorSession {
         let count = scene.entities.len();
         let mut fresh = EditorSession::new();
         let mut by_id = HashMap::with_capacity(count);
+        let legacy = scene.format == ornis_assets::SCENE_FORMAT_LEGACY;
         for ((desc, id), components) in scene.entities.iter().zip(&ids).zip(components) {
-            let entity = spawn_scene_entity(&mut fresh, desc, id, components)?;
+            let entity = spawn_scene_entity(&mut fresh, desc, id, components, legacy)?;
             by_id.insert(id.clone(), entity);
         }
         // Parent links are applied after every id exists, through the shared
@@ -1080,6 +1081,17 @@ impl EditorSession {
         let ron = scene
             .to_ron()
             .map_err(|e| SceneFileError::Serialize(e.to_string()))?;
+        // A legacy file is rewritten in place and the old format is not
+        // readable by older binaries: keep the original once as `.bak`.
+        if self.would_migrate(resolved) && resolved.exists() {
+            let backup = backup_path(resolved);
+            if !backup.exists() {
+                fs::copy(resolved, &backup).map_err(|e| SceneFileError::Write {
+                    path: backup.display().to_string(),
+                    reason: e.to_string(),
+                })?;
+            }
+        }
         atomic_write(resolved, &ron)?;
         // Rewriting the source (or the first save of a text-loaded scene)
         // makes format 1 the new on-disk state. A "Save As" elsewhere leaves
@@ -1379,6 +1391,7 @@ fn spawn_scene_entity(
     desc: &EntityDesc,
     id: &str,
     components: crate::components::ParsedComponents,
+    legacy: bool,
 ) -> Result<Entity, SceneLoadError> {
     let Some(store) = session.store() else {
         return Err(SceneLoadError::new("editor world has no component store"));
@@ -1395,7 +1408,7 @@ fn spawn_scene_entity(
         store.insert(entity, Name(desc.name.clone()));
     }
     crate::insert_flat_pose(store, entity, &desc.transform);
-    crate::components::insert_render_view(store, entity, desc);
+    crate::components::insert_render_view(store, entity, desc, legacy);
     crate::components::insert_parsed_components(store, entity, components)?;
     session.version.bump();
     Ok(entity)
@@ -2784,6 +2797,14 @@ fn workspace_root() -> PathBuf {
 #[cfg(test)]
 fn scene_file_path() -> PathBuf {
     workspace_root().join("editor/scene.ron")
+}
+
+/// Backup file of a scene: `<name>.bak` next to it (written once before a
+/// legacy → format 1 migration).
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
 }
 
 /// Write `contents` to `path` atomically: a sibling `<name>.tmp` file is
@@ -4990,6 +5011,56 @@ mod tests {
             glam::Vec3::new(6.0, 0.0, 0.0),
             "live edit uses the propagated world pose for children"
         );
+    }
+
+    #[test]
+    fn v1_entity_without_mesh_is_not_a_default_sphere() {
+        let ron = r#"
+        Scene(
+            format: 1,
+            name: "group",
+            entities: [(id: "group", components: {"Name": "Group"})],
+            lights: [],
+            ambient: (0.1, 0.1, 0.1),
+        )
+        "#;
+        let mut world = EditorSession::new();
+        world.load_scene_ron(ron).expect("loads");
+        let entity = world.alive[0];
+        assert!(
+            world
+                .store()
+                .expect("store")
+                .read_lane::<MeshDesc>()
+                .is_none_or(|lane| !lane.contains(entity)),
+            "a v1 entity without Mesh must not become a unit sphere"
+        );
+        let saved = world.to_scene();
+        assert!(!saved.entities[0].components.contains_key("Mesh"));
+        assert!(!saved.entities[0].components.contains_key("Material"));
+    }
+
+    #[test]
+    fn legacy_migration_keeps_a_backup() {
+        let (mut world, dir) = sandboxed_session("migration-backup");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let legacy = fs::read_to_string(scene_file_path()).expect("editor/scene.ron readable");
+        fs::write(path.as_path(), &legacy).expect("write legacy");
+        world.load_scene_file(&path).expect("loads");
+        world.save_scene_file(&path).expect("save");
+        let backup = dir.join("editor/scene.ron.bak");
+        assert_eq!(
+            fs::read_to_string(&backup).expect("backup written"),
+            legacy,
+            "the original legacy bytes are kept"
+        );
+        world.save_scene_file(&path).expect("save again");
+        assert_eq!(
+            fs::read_to_string(&backup).expect("backup kept"),
+            legacy,
+            "the backup is written once"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

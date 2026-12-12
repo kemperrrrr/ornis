@@ -130,12 +130,10 @@ impl GameWorld {
             {
                 // The scene was already inserted: undo it all so the
                 // documented "world untouched" contract holds.
-                for created in &entities {
-                    if store.is_alive(*created) {
-                        store.destroy_entity(*created);
-                    }
+                destroy_all(store, &entities);
+                if store.is_alive(root) {
+                    store.destroy_entity(root);
                 }
-                store.destroy_entity(root);
                 return Err(ornis_assets::SceneLoadError::new(error.to_string()).into());
             }
         }
@@ -645,12 +643,13 @@ fn create_scene_entities(
     prepared: Vec<crate::components::ParsedComponents>,
 ) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
     let mut handles = Vec::with_capacity(scene.entities.len());
+    let legacy = scene.format == ornis_assets::SCENE_FORMAT_LEGACY;
     let applied = {
         let apply = || -> Result<(), ornis_assets::SceneLoadError> {
             for (desc, parsed) in scene.entities.iter().zip(prepared) {
                 let handle = store.create_entity();
                 handles.push(handle);
-                insert_entity_lanes(store, handle, desc);
+                insert_entity_lanes(store, handle, desc, legacy);
                 crate::components::insert_parsed_components(store, handle, parsed)?;
             }
             link_scene_parents(store, scene, ids, &handles)
@@ -658,20 +657,27 @@ fn create_scene_entities(
         apply()
     };
     if let Err(error) = applied {
-        for handle in handles.drain(..) {
-            if store.is_alive(handle) {
-                store.destroy_entity(handle);
-            }
-        }
+        destroy_all(store, &handles);
+        handles.clear();
         return Err(error);
     }
     Ok(handles)
 }
 
 /// Inserts the render lanes of one scene entity.
-fn insert_entity_lanes(store: &mut SmartStore, handle: Entity, desc: &EntityDesc) {
+fn insert_entity_lanes(store: &mut SmartStore, handle: Entity, desc: &EntityDesc, legacy: bool) {
     crate::insert_flat_pose(store, handle, &desc.transform);
-    crate::components::insert_render_view(store, handle, desc);
+    crate::components::insert_render_view(store, handle, desc, legacy);
+}
+
+/// Destroys every still-alive entity of `created` (rollback of a failed
+/// scene insert).
+fn destroy_all(store: &SmartStore, created: &[Entity]) {
+    for entity in created {
+        if store.is_alive(*entity) {
+            store.destroy_entity(*entity);
+        }
+    }
 }
 
 /// Applies `parent` links after every entity exists.

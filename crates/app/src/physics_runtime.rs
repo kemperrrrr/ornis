@@ -732,6 +732,8 @@ fn local_body_poses(
     let parents: std::collections::HashMap<Entity, Entity> = parents.iter().copied().collect();
     let globals: std::collections::HashMap<Entity, GlobalTransform> =
         globals.iter().copied().collect();
+    let solver_poses: std::collections::HashMap<Entity, &RigidBody> =
+        poses.iter().map(|(entity, body)| (*entity, body)).collect();
     poses
         .iter()
         .map(|(entity, body)| {
@@ -741,9 +743,26 @@ fn local_body_poses(
                 scale: Vec3::ONE,
             });
             let world_rotation = UnitQuat::normalize(body.orientation).unwrap_or(previous.rotation);
+            // A parent that is itself a bound body has a fresh solver pose
+            // this step; using last frame's `GlobalTransform` would shift the
+            // child by the parent's motion every frame.
             let parent_global = parents
                 .get(entity)
-                .and_then(|parent| globals.get(parent).copied());
+                .map(|parent| match solver_poses.get(parent) {
+                    Some(parent_body) => GlobalTransform {
+                        translation: parent_body.position,
+                        rotation: UnitQuat::normalize(parent_body.orientation)
+                            .unwrap_or(UnitQuat::IDENTITY),
+                        scale: globals
+                            .get(parent)
+                            .map(|global| global.scale)
+                            .unwrap_or(Vec3::ONE),
+                    },
+                    None => globals
+                        .get(parent)
+                        .copied()
+                        .unwrap_or(GlobalTransform::IDENTITY),
+                });
             let local = match parent_global {
                 Some(parent) => parent.to_local(body.position, world_rotation, previous),
                 None => Transform {
@@ -964,6 +983,68 @@ mod tests {
         assert!(
             (global.x - 8.0).abs() < 1e-3,
             "the propagated world pose is 8, got {global:?}"
+        );
+    }
+
+    /// Both parent and child are solver bodies: the child's local pose must
+    /// be computed against the parent's *fresh* pose, not last frame's
+    /// `GlobalTransform`, or it drifts by the parent's motion every step.
+    #[test]
+    fn dynamic_child_of_a_dynamic_parent_keeps_the_composed_pose() {
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        let parent = store.create_entity();
+        let child = store.create_entity();
+        store.insert(
+            parent,
+            Transform::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        );
+        store.insert(
+            parent,
+            TransformDesc::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        );
+        store.insert(child, Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)));
+        store.insert(
+            child,
+            TransformDesc::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+        );
+        store.insert(child, ChildOf(parent));
+        let mut parent_body = RigidBody::new_sphere(Vec3::new(10.0, 0.0, 0.0), 0.5, 1.0);
+        // A different motion than the child's so the two poses diverge.
+        parent_body.velocity = Vec3::new(0.0, 5.0, 0.0);
+        store.insert(parent, parent_body);
+        store.insert(
+            child,
+            RigidBody::new_sphere(Vec3::new(11.0, 0.0, 0.0), 0.5, 1.0),
+        );
+        install_physics(&mut engine, Vec3::new(0.0, -9.81, 0.0));
+
+        engine.run_frame(1.0 / 60.0);
+
+        let store = engine.world().store().expect("store");
+        let parent_body = store
+            .read_lane::<RigidBody>()
+            .and_then(|lane| lane.get(parent).cloned())
+            .expect("parent body");
+        let child_body = store
+            .read_lane::<RigidBody>()
+            .and_then(|lane| lane.get(child).cloned())
+            .expect("child body");
+        let child_local = store
+            .read_lane::<Transform>()
+            .and_then(|lane| lane.get(child).copied())
+            .expect("child local");
+        let parent_global = GlobalTransform {
+            translation: parent_body.position,
+            rotation: UnitQuat::normalize(parent_body.orientation).expect("unit orientation"),
+            scale: Vec3::ONE,
+        };
+        let composed = parent_global.mul_local(child_local);
+        assert!(
+            (composed.translation - child_body.position).length() < 1e-3,
+            "composed {:?} must match the solver pose {:?}",
+            composed.translation,
+            child_body.position
         );
     }
 

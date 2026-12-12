@@ -187,15 +187,27 @@ pub(crate) fn parse_scene_components(
 /// Inserts the render view of one entity only for lanes the component map
 /// does not already carry: the map is authoritative at spawn, so a parsed
 /// component is never overwritten by the (possibly stale) view field.
-pub(crate) fn insert_render_view(store: &mut SmartStore, entity: Entity, desc: &EntityDesc) {
+///
+/// `legacy` keeps format-0 behavior (the four fields are the file). In
+/// format 1 a *default* value the file does not carry is skipped: a group,
+/// an empty entity or a light-only entity must not become a visible unit
+/// sphere, and `load → save` must keep the same component set. Non-default
+/// values (a scene built in code) are still written.
+pub(crate) fn insert_render_view(
+    store: &mut SmartStore,
+    entity: Entity,
+    desc: &EntityDesc,
+    legacy: bool,
+) {
     let carried = |name: &str| desc.components.contains_key(name);
-    if !carried("Transform") {
+    let wanted = |name: &str, is_default: bool| !carried(name) && (legacy || !is_default);
+    if wanted("Transform", desc.transform == TransformDesc::IDENTITY) {
         store.insert(entity, desc.transform.clone());
     }
-    if !carried("Mesh") {
+    if wanted("Mesh", desc.mesh == MeshDesc::default()) {
         store.insert(entity, desc.mesh.clone());
     }
-    if !carried("Material") {
+    if wanted("Material", desc.material == MaterialDesc::default()) {
         store.insert(entity, desc.material.clone());
     }
     if let Some(attributes) = &desc.mesh_attributes

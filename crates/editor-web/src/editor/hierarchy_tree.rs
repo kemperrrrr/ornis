@@ -43,7 +43,15 @@ pub(super) fn tree_rows(
         .enumerate()
         .map(|(position, entity)| (entity.id, position))
         .collect();
-    let matched = matched_with_ancestors(&visible, &index, &filter);
+    // Per-entity strings computed once: the label is matched and the key is
+    // compared against `collapsed` for every row on every render.
+    let labels: Vec<String> = visible
+        .iter()
+        .map(|entity| entity.label().to_lowercase())
+        .collect();
+    let keys: Vec<String> = visible.iter().map(|entity| entity.key()).collect();
+    let collapsed: HashSet<&str> = collapsed.iter().map(String::as_str).collect();
+    let matched = matched_with_ancestors(&visible, &index, &filter, &labels);
     let children = children_index(&visible, &index);
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
@@ -69,7 +77,7 @@ pub(super) fn tree_rows(
             entity: entity.clone(),
             depth,
         });
-        if !expand_all && collapsed.iter().any(|key| key == &entity.key()) {
+        if !expand_all && collapsed.contains(keys[index[&id]].as_str()) {
             hidden.extend(descendants_of(&children, id));
             continue;
         }
@@ -97,11 +105,13 @@ fn matched_with_ancestors(
     visible: &[&EntitySnapshot],
     index: &HashMap<u32, usize>,
     filter: &str,
+    labels: &[String],
 ) -> HashSet<u32> {
     let mut matched: HashSet<u32> = visible
         .iter()
-        .filter(|entity| filter.is_empty() || entity.label().to_lowercase().contains(filter))
-        .map(|entity| entity.id)
+        .zip(labels)
+        .filter(|(_, label)| filter.is_empty() || label.contains(filter))
+        .map(|(entity, _)| entity.id)
         .collect();
     let matches: Vec<u32> = matched.iter().copied().collect();
     for id in matches {

@@ -18,14 +18,13 @@ fuzz_target!(|data: &[u8]| {
     let Ok(scene) = ornis_assets::scene::Scene::from_ron(s) else {
         return;
     };
-    let Ok(first) = scene.to_ron() else {
-        return;
-    };
-    let Ok(reparsed) = ornis_assets::scene::Scene::from_ron(&first) else {
-        panic!("a serialized scene must parse back: {first}");
-    };
-    let Ok(second) = reparsed.to_ron() else {
-        return;
-    };
+    // Both steps must succeed for an already parsed scene: a failure is
+    // exactly the class of bug this target looks for.
+    let first = scene
+        .to_ron()
+        .expect("a parsed scene must serialize");
+    let reparsed = ornis_assets::scene::Scene::from_ron(&first)
+        .expect("a serialized scene must parse back");
+    let second = reparsed.to_ron().expect("a reparsed scene must serialize");
     assert_eq!(first, second, "scene serialization is not idempotent");
 });
