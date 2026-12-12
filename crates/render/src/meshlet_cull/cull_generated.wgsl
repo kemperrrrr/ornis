@@ -36,6 +36,8 @@ var<storage, read_write> atomic_storage_0_6_: array<atomic<u32>>;
 var<storage> storage_0_4_: array<u32>;
 @group(0) @binding(7)
 var<storage, read_write> storage_0_7_: array<u32>;
+@group(0) @binding(8)
+var<storage, read_write> storage_0_8_: array<u32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
@@ -178,5 +180,21 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
             continue;
         }
     }
+    return;
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn cs_main_args(@builtin(global_invocation_id) global_invocation_id_1: vec3<u32>) {
+    let _e4 = uniform_struct_0_0_.f8_;
+    let _e7 = uniform_struct_0_0_.f9_;
+    let _e10 = uniform_struct_0_0_.f11_;
+    let _e13 = uniform_struct_0_0_.f15_;
+    let _e16 = uniform_struct_0_0_.f16_;
+    let _e19 = storage_0_3_[_e4];
+    let _e20 = min(_e19, _e7);
+    let _e33 = (_e13 * 3u);
+    storage_0_8_[_e33] = min(((_e20 >> 6u) + select(0u, 1u, ((_e20 & 63u) != 0u))), _e16);
+    storage_0_8_[(_e33 + 1u)] = _e10;
+    storage_0_8_[(_e33 + 2u)] = 1u;
     return;
 }
