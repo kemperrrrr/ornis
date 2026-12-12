@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=513) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
+// qual:allow(srp, file_length=477) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
 //! Deferred decal pass: projects decal boxes into the g-buffer before lighting.
 //!
 //! One instanced fullscreen quad per decal; the fragment stage (see
@@ -18,6 +18,13 @@ use super::read_lock;
 use super::write_lock;
 use crate::decal::DecalInstance;
 use crate::shaders;
+
+/// Bytes per RGBA8 texel.
+const RGBA8_BYTES: u32 = 4;
+/// One white RGBA8 texel.
+const WHITE_TEXEL: [u8; RGBA8_BYTES as usize] = [u8::MAX; RGBA8_BYTES as usize];
+/// NDC spans `[-1, 1]`: half the range maps it to UV.
+const NDC_TO_UV: f32 = 0.5;
 
 /// Minimum storage-buffer size for the packed decal instances.
 const MIN_DECAL_BUFFER_BYTES: u64 = 256;
@@ -40,6 +47,8 @@ pub(crate) struct DecalTargets<'a> {
     pub depth: &'a wgpu::TextureView,
     /// Albedo layer (RGB blended, alpha kept).
     pub albedo: &'a wgpu::TextureView,
+    /// Octahedral normal layer (RG blended).
+    pub normal: &'a wgpu::TextureView,
     /// Material-parameter layer (RG blended, emissive and coat kept).
     pub material_params: &'a wgpu::TextureView,
 }
@@ -52,6 +61,7 @@ pub(crate) struct DecalTargets<'a> {
 const MAX_RECORDED_UPLOADS: usize = 4;
 
 /// Decal pipeline, the upload ring and the frame's instances.
+// qual:allow(srp, god_struct) reason: "one state: the cached pipeline, the upload ring and the frame's packed instances; the fallback view and sampler are lazily built beside them"
 #[derive(Default)]
 pub(super) struct DecalState {
     pipeline: Option<DecalPipeline>,
@@ -69,6 +79,21 @@ pub(super) struct DecalState {
     words: Vec<f32>,
     /// CPU model matrices of the same instances, for screen bounds.
     models: Vec<Mat4>,
+    /// Resolved material views, parallel to `words`; `None` uses the
+    /// fallbacks.
+    materials: Vec<Option<DecalMaterial>>,
+    /// White 1x view for unbound material slots.
+    fallback: Option<wgpu::TextureView>,
+    /// Shared sampler of the material maps.
+    sampler: Option<wgpu::Sampler>,
+}
+
+/// One decal's resolved material map views.
+#[derive(Clone, Default)]
+struct DecalMaterial {
+    base_color: Option<wgpu::TextureView>,
+    metallic_roughness: Option<wgpu::TextureView>,
+    normal: Option<wgpu::TextureView>,
 }
 
 /// One recorded view's storage buffer.
@@ -76,6 +101,61 @@ struct DecalSlot {
     buffer: wgpu::Buffer,
     /// Bytes the buffer was created with.
     capacity: u64,
+}
+
+impl DecalState {
+    /// White 1x view bound by the unbound material slots.
+    ///
+    /// White is neutral for base color and metallic-roughness, and the normal
+    /// map is disabled by a normal scale of `0`, so one fallback serves all
+    /// three.
+    fn ensure_fallback(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+        if let Some(view) = &self.fallback {
+            return view.clone();
+        }
+        let extent = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("decal fallback"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            &WHITE_TEXEL,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(RGBA8_BYTES),
+                rows_per_image: Some(1),
+            },
+            extent,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.fallback = Some(view.clone());
+        view
+    }
+
+    /// Shared sampler of the material maps.
+    fn ensure_sampler(&mut self, device: &wgpu::Device) -> wgpu::Sampler {
+        if let Some(sampler) = &self.sampler {
+            return sampler.clone();
+        }
+        let sampler = device.create_sampler(
+            &crate::flags::SamplerKind::LinearRepeat(crate::flags::AnisotropyLevel::OFF)
+                .descriptor(),
+        );
+        self.sampler = Some(sampler.clone());
+        sampler
+    }
 }
 
 /// One decal pipeline per sample count.
@@ -98,15 +178,55 @@ impl Renderer3D {
     /// Each call starts a new upload generation: a recording after it gets a
     /// fresh ring slot, while repeated recordings of the same list share one.
     pub fn set_decals(&self, decals: &[DecalInstance]) {
+        self.set_decals_resolved(decals, None);
+    }
+
+    /// Like [`Self::set_decals`], resolving the material map handles through
+    /// `cache` (the caller keeps the cache alive while the views are used).
+    pub fn set_decals_textured(
+        &self,
+        decals: &[DecalInstance],
+        table: &[Option<crate::textures::MaterialTextureSet>],
+        cache: &crate::textures::TextureCache,
+    ) {
+        self.set_decals_resolved(decals, Some((table, cache)));
+    }
+
+    fn set_decals_resolved(
+        &self,
+        decals: &[DecalInstance],
+        textures: Option<(
+            &[Option<crate::textures::MaterialTextureSet>],
+            &crate::textures::TextureCache,
+        )>,
+    ) {
         let mut state = write_lock(&self.decal_state);
         state.generation = state.generation.wrapping_add(1);
         state.words.clear();
         state.models.clear();
+        state.materials.clear();
         // Ascending priority order: the tail is the highest priority.
         let kept = &decals[decals.len().saturating_sub(crate::decal::MAX_DECALS)..];
         for decal in kept {
             decal.pack_into(&mut state.words);
             state.models.push(decal.model);
+            state.materials.push(textures.map(|(table, cache)| {
+                // The material slot's handles are live: the table was rebuilt
+                // after this frame's cache eviction.
+                let set = decal
+                    .material
+                    .and_then(|index| table.get(index.index()).copied().flatten());
+                let view = |role| {
+                    set.and_then(|set| set.binding(role))
+                        .and_then(|handle| cache.get(handle))
+                        .map(|texture| texture.view.clone())
+                };
+                DecalMaterial {
+                    base_color: view(crate::textures::TextureRole::BaseColor),
+                    metallic_roughness: view(crate::textures::TextureRole::MetallicRoughness),
+                    normal: view(crate::textures::TextureRole::Normal),
+                }
+            }));
         }
     }
 
@@ -135,6 +255,7 @@ impl Renderer3D {
         let DecalTargets {
             depth,
             albedo,
+            normal,
             material_params,
         } = targets;
         // Snapshot under the lock: the screen rects (pure CPU math), the
@@ -189,31 +310,53 @@ impl Renderer3D {
         if let Some(upload) = upload {
             queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&upload));
         }
-        // Bind the whole buffer: it is at least the frame's size, and the
-        // shader only indexes the instances that exist.
-        let bind_group = decal_bind_group(
-            device,
-            &pipeline.layout,
-            &self.camera_buffer,
-            depth,
-            wgpu::BufferBinding {
-                buffer: &buffer,
-                offset: 0,
-                size: None,
-            },
-        );
+        // Resolve this view's per-decal bind groups once, before the pass:
+        // each decal carries its own material views (or the fallbacks), and
+        // all share the pipeline's layout.
+        let (materials, fallback, sampler) = {
+            let mut state = write_lock(&self.decal_state);
+            let fallback = state.ensure_fallback(device, queue);
+            let sampler = state.ensure_sampler(device);
+            (state.materials.clone(), fallback, sampler)
+        };
+        let mut bind_groups = Vec::with_capacity(rects.len());
+        for (index, rect) in rects.iter().enumerate() {
+            if rect.is_none() {
+                bind_groups.push(None);
+                continue;
+            }
+            let material = materials.get(index).and_then(Option::as_ref);
+            bind_groups.push(decal_bind_group(
+                device,
+                &pipeline.layout,
+                &DecalBinding {
+                    camera: &self.camera_buffer,
+                    depth,
+                    decals: wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: None,
+                    },
+                    material,
+                    fallback: &fallback,
+                    sampler: &sampler,
+                },
+            ));
+        }
         // At 4x the g-buffer attachments are multisampled and downstream
         // passes read the renderer's resolve views: the decal writes must be
         // resolved here too, or lighting would never see them.
         let albedo_resolve = self.gbuffer_resolve_target(GbufferResolveSlot::Albedo);
+        let normal_resolve = self.gbuffer_resolve_target(GbufferResolveSlot::Normal);
         let material_params_resolve =
             self.gbuffer_resolve_target(GbufferResolveSlot::MaterialParams);
-        if let Some(bind_group) = bind_group {
+        let mut missed = 0;
+        {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("decal pass"),
                 color_attachments: &[
                     color_load(albedo, albedo_resolve),
-                    None,
+                    color_load(normal, normal_resolve),
                     None,
                     None,
                     color_load(material_params, material_params_resolve),
@@ -224,18 +367,23 @@ impl Renderer3D {
                 multiview_mask: None,
             });
             rpass.set_pipeline(&pipeline.pipeline);
-            rpass.set_bind_group(0, &bind_group, &[]);
             for (index, rect) in rects.iter().enumerate() {
                 let Some((x, y, width, height)) = *rect else {
                     continue;
                 };
+                let Some(bind_group) = &bind_groups[index] else {
+                    missed += 1;
+                    continue;
+                };
+                rpass.set_bind_group(0, bind_group, &[]);
                 rpass.set_scissor_rect(x, y, width, height);
                 let instance = index as u32;
                 rpass.draw(0..FULLSCREEN_QUAD_VERTS, instance..instance + 1);
             }
-        } else {
+        }
+        if missed > 0 {
             // The resource table and the shader declarations disagree: a
-            // programming error, reported once without losing frame state.
+            // programming error, reported once.
             warn_decal_resources_once();
         }
         // Cache the pipeline for the next view; the list stays in the state
@@ -280,7 +428,7 @@ fn box_screen_rect(view_proj: Mat4, model: Mat4, size: (u32, u32)) -> Option<(u3
             return Some(full);
         }
         let ndc = clip.truncate() / clip.w;
-        let uv = Vec2::new(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        let uv = Vec2::new((ndc.x + 1.0) * NDC_TO_UV, (1.0 - ndc.y) * NDC_TO_UV);
         min = min.min(uv);
         max = max.max(uv);
     }
@@ -317,24 +465,49 @@ fn create_decal_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     })
 }
 
-/// Bind group of one decal pass: depth, camera and the packed instances.
+/// Bindings of one decal draw.
+struct DecalBinding<'a> {
+    camera: &'a wgpu::Buffer,
+    depth: &'a wgpu::TextureView,
+    decals: wgpu::BufferBinding<'a>,
+    material: Option<&'a DecalMaterial>,
+    fallback: &'a wgpu::TextureView,
+    sampler: &'a wgpu::Sampler,
+}
+
+/// Bind group of one decal draw: depth, camera, the packed instances and the
+/// material maps (or the fallbacks).
 ///
-/// Rebuilt per frame instead of cached: the depth view is a transient-pool
-/// view (new handle every frame) and the binding size is the frame's decal
-/// count, so a cache keyed by both would never hit.
+/// Rebuilt per draw instead of cached: the depth view is a transient-pool
+/// view (new handle every frame) and each decal has its own material views, so
+/// a cache would never hit.
 fn decal_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    camera: &wgpu::Buffer,
-    depth: &wgpu::TextureView,
-    decals: wgpu::BufferBinding<'_>,
+    binding: &DecalBinding<'_>,
 ) -> Option<wgpu::BindGroup> {
+    let material = binding.material;
+    let base_color = material
+        .and_then(|material| material.base_color.as_ref())
+        .unwrap_or(binding.fallback);
+    let metallic_roughness = material
+        .and_then(|material| material.metallic_roughness.as_ref())
+        .unwrap_or(binding.fallback);
+    let normal = material
+        .and_then(|material| material.normal.as_ref())
+        .unwrap_or(binding.fallback);
     let entries =
         shaders::bind_group_entries(&shaders::decal_generated::DECAL_RESOURCES, |resource| {
             match resource.name {
-                "depth_tex" => Some(wgpu::BindingResource::TextureView(depth)),
-                "camera" => Some(camera.as_entire_binding()),
-                "decals" => Some(wgpu::BindingResource::Buffer(decals.clone())),
+                "depth_tex" => Some(wgpu::BindingResource::TextureView(binding.depth)),
+                "camera" => Some(binding.camera.as_entire_binding()),
+                "decals" => Some(wgpu::BindingResource::Buffer(binding.decals.clone())),
+                "base_color_tex" => Some(wgpu::BindingResource::TextureView(base_color)),
+                "metallic_roughness_tex" => {
+                    Some(wgpu::BindingResource::TextureView(metallic_roughness))
+                }
+                "normal_tex" => Some(wgpu::BindingResource::TextureView(normal)),
+                "material_sampler" => Some(wgpu::BindingResource::Sampler(binding.sampler)),
                 _ => None,
             }
         })?;
@@ -357,10 +530,15 @@ fn decal_shader_module(device: &wgpu::Device, sample_count: u32) -> wgpu::Shader
 
 /// Builds the decal pipeline for `sample_count`.
 // qual:allow(dry, boilerplate) reason: "the primitive and multisample states are wgpu descriptors with two non-default fields"
+// qual:allow(complexity, max_function_lines=81) reason: "one pipeline: layout from the resource table, three colour targets and the descriptor"
 fn create_decal_pipeline(device: &wgpu::Device, sample_count: u32) -> DecalPipeline {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = shaders::decal_generated::DECAL_RESOURCES
         .iter()
-        .map(|resource| shaders::bgl_entry(resource, sample_count > 1))
+        // Only the depth buffer is multisampled at 4x; the material maps stay
+        // single-sample (the 4x artifact lists the depth binding).
+        .map(|resource| {
+            shaders::bgl_entry(resource, sample_count > 1 && resource.name == "depth_tex")
+        })
         .collect();
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("decal bind group layout"),
@@ -387,7 +565,11 @@ fn create_decal_pipeline(device: &wgpu::Device, sample_count: u32) -> DecalPipel
             // The albedo alpha is the surface opacity, not the decal mask.
             write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE,
         }),
-        None,
+        Some(wgpu::ColorTargetState {
+            format: crate::frame_passes::NORMAL_FORMAT,
+            blend: Some(blend),
+            write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN,
+        }),
         None,
         None,
         Some(wgpu::ColorTargetState {

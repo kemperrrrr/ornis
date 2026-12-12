@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=836) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
 //! The `ornis_gpu` imports the SDK methods lower to.
 //!
 //! This is the SDK's only `unsafe` module, mirroring `ornis-gpu-abi`'s rule that

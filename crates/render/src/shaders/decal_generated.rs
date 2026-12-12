@@ -28,10 +28,10 @@ pub const DECAL_LOCATION: u32 = 1;
 
 /// Resource layout of the decal pass.
 ///
-/// Depth and the decal storage are `textureLoad`ed/loaded by index, so no
-/// sampler is bound. The camera uniform carries the inverse view-projection
-/// the fragment reconstructs from.
-pub const DECAL_RESOURCES: [Resource; 3] = [
+/// Depth and the decal storage are `textureLoad`ed/loaded by index; the three
+/// material maps are sampled through one sampler. The camera uniform carries
+/// the inverse view-projection the fragment reconstructs from.
+pub const DECAL_RESOURCES: [Resource; 7] = [
     Resource {
         group: 0,
         binding: 0,
@@ -54,6 +54,38 @@ pub const DECAL_RESOURCES: [Resource; 3] = [
         visibility: wgpu::ShaderStages::FRAGMENT,
         name: "decals",
         kind: ResourceKind::StorageReadArray("f32"),
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 3,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "base_color_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 4,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "metallic_roughness_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 5,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "normal_tex",
+        kind: ResourceKind::TextureFloat,
+        min_size: None,
+    },
+    Resource {
+        group: 0,
+        binding: 6,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "material_sampler",
+        kind: ResourceKind::Sampler,
         min_size: None,
     },
 ];

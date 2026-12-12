@@ -21,6 +21,7 @@ use glam::Quat;
 use glam::Vec2;
 use glam::Vec3;
 use glam::Vec4;
+
 use ornis_gpu_abi::decal::COS_EPS;
 use ornis_gpu_abi::decal::EDGE_FADE;
 use ornis_gpu_abi::decal::PARAMS_OFFSET;
@@ -62,6 +63,12 @@ const MIN_HALF_EXTENT: f32 = 1.0e-4;
 /// (`translation`, `rotation`, `scale`); a sheared world matrix (non-uniform
 /// parent scale under a rotated child) cannot be represented, so the box
 /// will not match such a mesh exactly.
+///
+/// When the same entity also carries a
+/// [`MaterialDesc`](ornis_assets::scene::MaterialDesc) and
+/// [`MaterialImages`](ornis_assets::material_images::MaterialImages), the decal
+/// samples those maps at the footprint UV (base color, metallic-roughness and
+/// tangent-space normal); without them the neutral fallbacks apply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decal {
     /// Half extents of the projection box along its local axes, before the
@@ -116,13 +123,20 @@ pub struct DecalParams {
     pub metallic: f32,
     /// Cosine of the normal cutoff (`>= 0` after clamping the angle).
     pub cutoff: f32,
+    /// Tangent-space normal scale; `0` disables the normal map.
+    pub normal_scale: f32,
 }
 
 impl DecalParams {
     /// GPU words of the parameter block: `x` roughness, `y` metalness,
-    /// `z` cutoff cosine, `w` unused.
+    /// `z` cutoff cosine, `w` normal scale.
     pub fn to_array(self) -> [f32; 4] {
-        [self.roughness, self.metallic, self.cutoff, 0.0]
+        [
+            self.roughness,
+            self.metallic,
+            self.cutoff,
+            self.normal_scale,
+        ]
     }
 }
 
@@ -139,6 +153,9 @@ pub struct DecalInstance {
     pub base_color: Vec4,
     /// Material parameters, clamped to their domain.
     pub params: DecalParams,
+    /// Material slot whose maps the decal samples, from the entity's
+    /// material images during extraction. `None` uses the neutral fallbacks.
+    pub material: Option<crate::renderer::MaterialIdx>,
 }
 
 impl DecalInstance {
@@ -195,7 +212,9 @@ impl DecalInstance {
                 roughness: decal.roughness.clamp(0.0, 1.0),
                 metallic: decal.metallic.clamp(0.0, 1.0),
                 cutoff: cutoff.cos(),
+                normal_scale: 0.0,
             },
+            material: None,
         }
     }
 

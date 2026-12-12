@@ -896,12 +896,12 @@ impl System for RenderSubmit {
         // deferred plan draws them; anywhere else the component is ignored,
         // which deserves one warning instead of silent work every frame.
         let mut decals = std::mem::take(&mut extracted.decals);
-        if fs.frame3d.draws_decals() {
+        let draw_decals = fs.frame3d.draws_decals();
+        if draw_decals {
             let stats = cull_and_cap_decals(&mut decals, &view_proj);
             if stats.capped > 0 {
                 warn_decals_capped();
             }
-            fs.renderer.set_decals(&decals);
         } else if !decals.is_empty() {
             warn_decals_ignored();
         }
@@ -938,6 +938,17 @@ impl System for RenderSubmit {
                 state.instance_count = extracted.instances.len() as u32;
                 set_textured_error(&mut state, None);
             }
+            // Decal material handles resolve through the table rebuilt above
+            // (after this frame's eviction), so this runs after the refresh.
+            if draw_decals && !skip_textured_frame {
+                fs.renderer
+                    .set_decals_textured(&decals, &state.table, state.cache.textures());
+            }
+        }
+        // No textured material state: draw the decals with the neutral
+        // fallbacks.
+        if draw_decals && textured.is_none() {
+            fs.renderer.set_decals(&decals);
         }
         if let Some(line) = degrade_line {
             eprintln!("ornis: {line}");

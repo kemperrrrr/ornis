@@ -339,6 +339,65 @@ fn front_instance(color: Vec4, roughness: f32, metallic: f32) -> DecalInstance {
 }
 
 #[test]
+fn a_textured_decal_samples_its_material_maps() {
+    let Some(scene) = opened() else {
+        return;
+    };
+    let mut plan = textured_plan(1);
+    let plain = render(&scene, &mut plan, &[]);
+    let instance = front_instance(Vec4::new(1.0, 1.0, 1.0, 1.0), 0.1, 0.0);
+    let flat = render(&scene, &mut plan, &[instance]);
+
+    // A solid red base-colour map (green and blue zero) replaces the white.
+    let mut cache = TextureCache::new();
+    let image = ornis_render::textures::CpuImage::from_rgba8(1, 1, vec![255, 0, 0, 255])
+        .expect("a 1x1 image is valid");
+    let handle = cache
+        .upload_cached(
+            &scene.device,
+            &scene.queue,
+            &image,
+            ornis_render::TextureRole::BaseColor,
+        )
+        .expect("upload the map");
+    let set = MaterialTextureSet {
+        base_color: Some(handle),
+        ..Default::default()
+    };
+    let table = [Some(set)];
+    let textured = DecalInstance {
+        material: Some(ornis_render::MaterialIdx::from_raw(0)),
+        ..instance
+    };
+    scene
+        .renderer
+        .set_decals_textured(&[textured], &table, &cache);
+    let with_texture = record(&scene, &mut plan);
+    assert_ne!(with_texture, flat, "the map changes the painted pixels");
+
+    // Mean green of the pixels the decal changed: the red map must lower it.
+    let green_mean = |pixels: &[u8]| {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for_each_pixel(|x, y| {
+            let index = ((y * common::SIZE + x) * 4) as usize;
+            if pixels[index..index + 4] != plain[index..index + 4] {
+                sum += pixels[index + 1] as u64;
+                count += 1;
+            }
+        });
+        assert!(count > 0, "the decal paints something");
+        sum as f32 / count as f32
+    };
+    assert!(
+        green_mean(&with_texture) + 10.0 < green_mean(&flat),
+        "the red map wins: {} vs {}",
+        green_mean(&with_texture),
+        green_mean(&flat)
+    );
+}
+
+#[test]
 fn a_decal_changes_only_pixels_inside_its_box() {
     let Some(scene) = opened() else {
         return;
