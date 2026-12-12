@@ -185,6 +185,14 @@ pub struct EntityDesc {
     pub instance: Option<InstanceDesc>,
 }
 
+impl EntityDesc {
+    /// Parent id, treating an empty string as "no parent". The file loader
+    /// normalizes `Some("")` away; programmatic scenes may still carry it.
+    pub fn parent_id(&self) -> Option<&str> {
+        self.parent.as_deref().filter(|id| !id.is_empty())
+    }
+}
+
 impl Default for Scene {
     fn default() -> Self {
         Self {
@@ -1801,7 +1809,7 @@ impl Scene {
     fn carries_v1_only_data(&self) -> bool {
         self.entities.iter().any(|entity| {
             entity.instance.is_some()
-                || entity.parent.is_some()
+                || entity.parent_id().is_some()
                 || entity.components.keys().any(|name| {
                     !matches!(
                         name.as_str(),
@@ -1894,12 +1902,7 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
     let parents: BTreeMap<&str, Option<&str>> = entities
         .iter()
         .zip(ids)
-        .map(|(entity, id)| {
-            (
-                id.as_str(),
-                entity.parent.as_deref().filter(|parent| !parent.is_empty()),
-            )
-        })
+        .map(|(entity, id)| (id.as_str(), entity.parent_id()))
         .collect();
     // 1 = on the current chain, 2 = finished.
     let mut state: HashMap<&str, u8> = HashMap::with_capacity(parents.len());
@@ -1977,11 +1980,12 @@ impl EntityDesc {
 
     /// Borrowed on-disk view of the normalized entity.
     ///
-    /// In format 1 the component map is the contract, but a value that only
-    /// exists in the normalized view (a scene built in code instead of
-    /// parsed from a file) is mirrored in rather than dropped. Defaults are
-    /// never materialized: an absent component keeps its load-time default.
-    /// The map is borrowed unless a mirror is actually needed.
+    /// In format 1 the component map is the contract, but the public
+    /// normalized view (`transform`/`mesh`/`material`, …) is what a caller
+    /// edits after loading, so an existing entry is rewritten from it; a
+    /// non-default view with no entry is written too. Defaults are never
+    /// materialized: an absent component keeps its load-time default. The
+    /// map is borrowed unless a write is actually needed.
     fn out(&self, format: u32) -> EntityOut<'_> {
         let legacy = format == SCENE_FORMAT_LEGACY;
         let mut components = if legacy {
@@ -1992,27 +1996,27 @@ impl EntityDesc {
         if !legacy {
             // Format 1 has no `name` field: the `Name` component is the
             // identity and is always present, even when empty.
-            mirror_if_absent(&mut components, "Name", &self.name, |_| true);
-            mirror_if_absent(&mut components, "Transform", &self.transform, |t| {
+            write_view(&mut components, "Name", &self.name, |_| true);
+            write_view(&mut components, "Transform", &self.transform, |t| {
                 t != &TransformDesc::IDENTITY
             });
-            mirror_if_absent(&mut components, "Mesh", &self.mesh, |m| {
+            write_view(&mut components, "Mesh", &self.mesh, |m| {
                 m != &MeshDesc::default()
             });
-            mirror_if_absent(&mut components, "Material", &self.material, |m| {
+            write_view(&mut components, "Material", &self.material, |m| {
                 m != &MaterialDesc::default()
             });
             if let Some(attributes) = &self.mesh_attributes {
-                mirror_if_absent(&mut components, "MeshAttributes", attributes, |_| true);
+                write_view(&mut components, "MeshAttributes", attributes, |_| true);
             }
             if let Some(images) = &self.material_images {
-                mirror_if_absent(&mut components, "MaterialImages", images, |_| true);
+                write_view(&mut components, "MaterialImages", images, |_| true);
             }
         }
         EntityOut {
             name: BareName(legacy.then_some(self.name.as_str())),
             id: if legacy { None } else { self.id.as_deref() },
-            parent: self.parent.as_deref(),
+            parent: self.parent_id(),
             components: CanonicalComponents(components),
             instance: self.instance.as_ref(),
             transform: legacy.then_some(&self.transform),
@@ -2032,17 +2036,30 @@ impl EntityDesc {
     }
 }
 
-/// Add `name` to `components` from the normalized view when it is absent and
-/// `keep` accepts the value (non-default). The map is cloned on the first
-/// actual mirror only; serialization failures are impossible for plain data,
-/// so a failed mirror just stays absent.
-fn mirror_if_absent<T: Serialize>(
+/// Writes the normalized view of `name` into the component map: an existing
+/// entry is rewritten only when the view **changed semantically** (the
+/// public field is what a caller edits, authored bytes are kept otherwise),
+/// and a non-default value is inserted when absent. Defaults are never
+/// materialized unless the component already exists. The map is cloned on
+/// the first actual write only; serialization failures are impossible for
+/// plain data, so a failed write just leaves the map unchanged.
+fn write_view<T>(
     components: &mut Cow<'_, BTreeMap<String, JsonValue>>,
     name: &str,
     value: &T,
     keep: impl Fn(&T) -> bool,
-) {
-    if components.contains_key(name) || !keep(value) {
+) where
+    T: Serialize + serde::de::DeserializeOwned + PartialEq,
+{
+    let present = components.get(name);
+    // Semantically unchanged: keep the authored bytes (explicit defaults,
+    // number spelling), only a real view edit rewrites the entry.
+    if let Some(existing) = present
+        && serde_json::from_value::<T>(existing.clone()).is_ok_and(|typed| &typed == value)
+    {
+        return;
+    }
+    if present.is_none() && !keep(value) {
         return;
     }
     if let Ok(json) = serde_json::to_value(value) {
@@ -3293,6 +3310,40 @@ Scene(
         assert!(instance.overrides.contains_key("Transform"));
         let reparsed = Scene::from_ron(&scene.to_ron().unwrap()).expect("round trip");
         assert_eq!(reparsed, scene);
+    }
+
+    #[test]
+    fn view_edit_after_load_reaches_the_file() {
+        let mut scene = Scene::from_ron(V1_SCENE_RON).expect("scene");
+        scene.entities[0].transform.translation = Vec3::new(7.0, 8.0, 9.0);
+        let reparsed = Scene::from_ron(&scene.to_ron().expect("serialize")).expect("re-parse");
+        assert_eq!(
+            reparsed.entities[0].transform, scene.entities[0].transform,
+            "the public view field is what a caller edits, so it must win"
+        );
+    }
+
+    #[test]
+    fn shipped_scenes_serialize_idempotently() {
+        // Stands in for a fuzz run in environments without nightly/libfuzzer.
+        for (name, text) in SHIPPED_RON
+            .iter()
+            .copied()
+            .chain([(
+                "empty.ron",
+                include_str!("../../../assets/templates/empty.ron"),
+            )])
+            .chain([("v1", V1_SCENE_RON)])
+        {
+            let scene = Scene::from_ron(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let first = scene.to_ron().expect("serialize");
+            let reparsed = Scene::from_ron(&first).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                reparsed.to_ron().expect("re-serialize"),
+                first,
+                "{name}: serialization is not idempotent"
+            );
+        }
     }
 
     #[test]

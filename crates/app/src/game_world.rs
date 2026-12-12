@@ -124,7 +124,7 @@ impl GameWorld {
         // Only the scene roots hang under the synthetic root: children keep
         // the parent links the file declared (their transforms are local).
         for (desc, entity) in scene.entities.iter().zip(&entities) {
-            if desc.parent.is_none() {
+            if desc.parent_id().is_none() {
                 ornis_core::set_parent(store, *entity, root)
                     .map_err(|error| ornis_assets::SceneLoadError::new(error.to_string()))?;
             }
@@ -621,42 +621,58 @@ fn insert_scene_entities_in(
 ) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
     let (ids, prepared) = crate::components::prepare_scene_components(scene)?;
     let mut handles = Vec::with_capacity(scene.entities.len());
-    for (desc, parsed) in scene.entities.iter().zip(prepared) {
-        let handle = store.create_entity();
-        store.insert(handle, desc.transform.clone());
-        crate::insert_flat_pose(store, handle, &desc.transform);
-        store.insert(handle, desc.mesh.clone());
-        store.insert(handle, desc.material.clone());
-        if let Some(attributes) = &desc.mesh_attributes {
-            store.insert(handle, attributes.clone());
-        }
-        if let Some(images) = &desc.material_images {
-            store.insert(handle, images.clone());
-        }
-        crate::components::insert_parsed_components(store, handle, parsed)?;
-        handles.push(handle);
-    }
-    let by_id: HashMap<&str, Entity> = ids
-        .iter()
-        .map(String::as_str)
-        .zip(handles.iter().copied())
-        .collect();
-    for (desc, entity) in scene.entities.iter().zip(&handles) {
-        let Some(parent_id) = desc.parent.as_deref().filter(|parent| !parent.is_empty()) else {
-            continue;
+    // Everything after the validation above runs on a rollback guard: a
+    // late error must not leave half a scene in the store.
+    let applied = {
+        let apply = || -> Result<(), ornis_assets::SceneLoadError> {
+            for (desc, parsed) in scene.entities.iter().zip(prepared) {
+                let handle = store.create_entity();
+                handles.push(handle);
+                store.insert(handle, desc.transform.clone());
+                crate::insert_flat_pose(store, handle, &desc.transform);
+                store.insert(handle, desc.mesh.clone());
+                store.insert(handle, desc.material.clone());
+                if let Some(attributes) = &desc.mesh_attributes {
+                    store.insert(handle, attributes.clone());
+                }
+                if let Some(images) = &desc.material_images {
+                    store.insert(handle, images.clone());
+                }
+                crate::components::insert_parsed_components(store, handle, parsed)?;
+            }
+            let by_id: HashMap<&str, Entity> = ids
+                .iter()
+                .map(String::as_str)
+                .zip(handles.iter().copied())
+                .collect();
+            for (desc, entity) in scene.entities.iter().zip(&handles) {
+                let Some(parent_id) = desc.parent_id() else {
+                    continue;
+                };
+                let Some(&parent) = by_id.get(parent_id) else {
+                    return Err(ornis_assets::SceneLoadError::new(format!(
+                        "entity '{}': dangling parent '{parent_id}'",
+                        desc.id.as_deref().unwrap_or(&desc.name)
+                    )));
+                };
+                ornis_core::set_parent(store, *entity, parent).map_err(|error| {
+                    ornis_assets::SceneLoadError::new(format!(
+                        "entity '{}': {error}",
+                        desc.id.as_deref().unwrap_or(&desc.name)
+                    ))
+                })?;
+            }
+            Ok(())
         };
-        let Some(&parent) = by_id.get(parent_id) else {
-            return Err(ornis_assets::SceneLoadError::new(format!(
-                "entity '{}': dangling parent '{parent_id}'",
-                desc.id.as_deref().unwrap_or(&desc.name)
-            )));
-        };
-        ornis_core::set_parent(store, *entity, parent).map_err(|error| {
-            ornis_assets::SceneLoadError::new(format!(
-                "entity '{}': {error}",
-                desc.id.as_deref().unwrap_or(&desc.name)
-            ))
-        })?;
+        apply()
+    };
+    if let Err(error) = applied {
+        for handle in handles.drain(..) {
+            if store.is_alive(handle) {
+                store.destroy_entity(handle);
+            }
+        }
+        return Err(error);
     }
     ornis_core::hierarchy::propagate_transforms(store);
     // Explicit authoring means the runtime should honor it; auto recipes stay
