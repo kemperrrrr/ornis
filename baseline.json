@@ -1,13 +1,13 @@
 {
   "version": 2,
-  "quality_score": 0.7890796991760871,
-  "iosp_score": 0.9742647058823529,
+  "quality_score": 0.7930902988936575,
+  "iosp_score": 0.9747612551159618,
   "violations": 259,
-  "total": 15350,
+  "total": 15654,
   "complexity_warnings": 74,
   "magic_number_warnings": 202,
   "nesting_depth_warnings": 20,
-  "function_length_warnings": 131,
+  "function_length_warnings": 132,
   "unsafe_warnings": 12,
   "error_handling_warnings": 19,
   "duplicate_groups": 90,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2925,
+  "total_findings": 2926,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -143,7 +143,7 @@
     {
       "name": "RenderSubmit::run",
       "file": "crates/render/src/gpu_resources.rs",
-      "line": 823
+      "line": 851
     },
     {
       "name": "Renderer3D::stage_custom_meshes",
@@ -183,7 +183,7 @@
     {
       "name": "RenderFrame3D::build",
       "file": "crates/render/src/frame_exec.rs",
-      "line": 1538
+      "line": 1542
     },
     {
       "name": "skinned_tangent",
@@ -733,32 +733,32 @@
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1161
+      "line": 1203
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1826
+      "line": 1868
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1956
+      "line": 1998
     },
     {
       "name": "AvbdEngine::gpu_avbd_colored_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2042
+      "line": 2084
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2196
+      "line": 2238
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2494
+      "line": 2536
     },
     {
       "name": "quat_integrate",
@@ -1318,7 +1318,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2735
+      "line": 2758
     },
     {
       "name": "showcase_engine",
