@@ -83,6 +83,7 @@ pub(crate) fn images_have_textures(images: &MaterialImages) -> bool {
         || images.occlusion.is_some()
 }
 
+use self::materials::MaterialKey;
 use self::materials::deduped_material_index;
 use self::skinning::bind_pose_entry;
 use self::skinning::gpu_joint_palette;
@@ -341,7 +342,19 @@ fn world_trs(
 /// order (stable sort). Non-finite instances are dropped; the cap at
 /// [`crate::decal::MAX_DECALS`] is applied after frustum culling, by
 /// [`cull_and_cap_decals`](crate::extraction::cull_and_cap_decals).
-fn extract_decals(store: &SmartStore) -> Vec<DecalInstance> {
+///
+/// A decal entity that also carries a [`MaterialDesc`] and
+/// [`MaterialImages`](ornis_assets::material_images::MaterialImages) contributes
+/// them to the material table, so the decal samples the entity's maps.
+// qual:allow(srp, max_parameters=6) reason: "the store, the two material lanes the shared dedup reads, the upload, the dedup list and the counters"
+fn extract_decals<'a>(
+    store: &SmartStore,
+    materials: Option<&'a ornis_core::ComponentStore<MaterialDesc>>,
+    material_images: Option<&'a ornis_core::ComponentStore<MaterialImages>>,
+    extracted: &mut FrameUpload,
+    seen: &mut Vec<MaterialKey<'a>>,
+    stats: &mut ExtractionStats,
+) -> Vec<DecalInstance> {
     let Some(decals) = store.read_lane::<Decal>() else {
         return Vec::new();
     };
@@ -356,8 +369,25 @@ fn extract_decals(store: &SmartStore) -> Vec<DecalInstance> {
                 globals.as_ref().and_then(|lane| lane.get(entity)),
                 transforms.as_ref().and_then(|lane| lane.get(entity)),
             )?;
-            let instance = DecalInstance::new_scaled(decal, translation, rotation, scale);
-            instance.is_finite().then_some((decal.priority, instance))
+            let mut instance = DecalInstance::new_scaled(decal, translation, rotation, scale);
+            if !instance.is_finite() {
+                return None;
+            }
+            instance.material =
+                materials
+                    .as_ref()
+                    .and_then(|lane| lane.get(entity))
+                    .map(|material| {
+                        deduped_material_index(
+                            extracted,
+                            seen,
+                            material,
+                            None,
+                            material_images.as_ref().and_then(|lane| lane.get(entity)),
+                            stats,
+                        )
+                    });
+            Some((decal.priority, instance))
         })
         .collect();
     // Ascending priority: the last instance is drawn last and wins the
@@ -604,9 +634,25 @@ fn extract_with_stats(
 ) -> (FrameUpload, ExtractionStats) {
     let mut extracted = FrameUpload::default();
     let mut stats = ExtractionStats::default();
+    let materials_guard = store.read_lane::<MaterialDesc>();
+    let images_guard = store.read_lane::<MaterialImages>();
+    // Parallel to `extracted.materials`: borrowed source data for exact
+    // (`PartialEq`) dedup without another copy of image bytes. Linear scan is
+    // fine — frames hold tens of distinct materials, not thousands. One list
+    // per frame: the decals and the renderable walk below append to the same
+    // material table, so a shared list keeps their indices consistent.
+    let mut seen = Vec::new();
     // Decals are their own lane: a scene with only decals has no posed
-    // renderable, so this must run before the early return below.
-    extracted.decals = extract_decals(store);
+    // renderable, so this must run before the early return below. A decal
+    // entity's material images (when present) join the material table.
+    extracted.decals = extract_decals(
+        store,
+        materials_guard.as_deref(),
+        images_guard.as_deref(),
+        &mut extracted,
+        &mut seen,
+        &mut stats,
+    );
     let order = posed_entities(store);
     if order.is_empty() {
         return end_frame(extracted, stats, geometry);
@@ -616,19 +662,15 @@ fn extract_with_stats(
     let Some(meshes) = store.read_lane::<MeshDesc>() else {
         return end_frame(extracted, stats, geometry);
     };
-    let Some(materials) = store.read_lane::<MaterialDesc>() else {
+    let Some(materials) = materials_guard.as_deref() else {
         return end_frame(extracted, stats, geometry);
     };
     let skinned = store.read_lane::<SkinnedMesh>();
     let surfaces = store.read_lane::<ornis_core::Surface>();
-    let material_images = store.read_lane::<MaterialImages>();
+    let material_images = images_guard.as_deref();
     let mesh_attributes = store.read_lane::<ornis_assets::scene::MeshAttributes>();
     let use_mesh_attributes = store.read_lane::<UseMeshAttributes>();
 
-    // Parallel to `extracted.materials`: borrowed source data for exact
-    // (`PartialEq`) dedup without another copy of image bytes. Linear scan is
-    // fine — frames hold tens of distinct materials, not thousands.
-    let mut seen = Vec::new();
     // Per-frame Custom soup conversion cache: identical soups convert
     // once (see `mesh_upload::SoupCache`). Staging is reserved once from
     // the lane length (capped): the map grows at most once per frame and
@@ -1946,5 +1988,60 @@ mod tests {
         assert!((model.x_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.y_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.z_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
+    }
+
+    #[test]
+    fn a_decal_and_a_mesh_share_one_material() {
+        use crate::decal::Decal;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        // A mesh without images first: it fills table slot 0.
+        let first = store.create_entity();
+        store.insert(first, TransformDesc::IDENTITY);
+        store.insert(first, test_sphere());
+        store.insert(first, test_material());
+        // The decal's material (with images) is pushed while the walk's dedup
+        // list does not exist yet: in the old code it landed in `materials`
+        // but not in `seen`.
+        let decal = store.create_entity();
+        store.insert(decal, TransformDesc::IDENTITY);
+        store.insert(decal, Decal::default());
+        store.insert(decal, test_material());
+        store.insert(
+            decal,
+            ornis_assets::material_images::MaterialImages::default(),
+        );
+        // A mesh with the decal's material dedups: its index must be the
+        // table entry, not its position in a fresh list.
+        let second = store.create_entity();
+        store.insert(second, TransformDesc::IDENTITY);
+        store.insert(second, test_sphere());
+        store.insert(second, test_material());
+        store.insert(
+            second,
+            ornis_assets::material_images::MaterialImages::default(),
+        );
+        let upload = extract_render_data(store);
+        assert_eq!(
+            upload.materials.len(),
+            2,
+            "one entry per distinct material, no duplicate for the decal"
+        );
+        assert_eq!(
+            upload.decals[0].material.map(|index| index.index()),
+            Some(0),
+            "the decal's material is the first entry (decals extract first)"
+        );
+        assert_eq!(
+            upload.instances[0].material_index.index(),
+            1,
+            "the first mesh keeps its own material"
+        );
+        assert_eq!(
+            upload.instances[1].material_index.index(),
+            0,
+            "the second mesh dedups to the decal's entry, not to a shifted index"
+        );
     }
 }

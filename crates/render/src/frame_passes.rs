@@ -89,9 +89,12 @@ pub const ALBEDO_FORMAT: wgpu::TextureFormat = F::Rgba8Unorm;
 pub struct Albedo;
 typed_resource!(Albedo, "albedo", owned_msaa, ALBEDO_FORMAT);
 
+/// Format of the g-buffer normal layer.
+pub const NORMAL_FORMAT: wgpu::TextureFormat = F::Rg16Float;
+
 /// G-buffer world-space normal layer (multisampled geometry target at 4x).
 pub struct Normal;
-typed_resource!(Normal, "normal", owned_msaa, F::Rg16Float);
+typed_resource!(Normal, "normal", owned_msaa, NORMAL_FORMAT);
 
 /// G-buffer material id layer (`R16Uint`: the spec-guaranteed
 /// multisampleable integer format — `R32Uint` has no multisample flag, so
@@ -323,19 +326,23 @@ impl FramePass for GbufferMixedPass {
 
 /// Decal pass: projects decal boxes into the g-buffer before lighting.
 ///
-/// Reads the depth the geometry pass wrote and blends into the albedo and
-/// material-parameter layers. An empty decal list records nothing.
+/// Reads the depth the geometry pass wrote and blends into the albedo,
+/// normal and material-parameter layers. An empty decal list records
+/// nothing.
 pub struct DecalPass;
 impl FramePass for DecalPass {
     type Reads = (Read<Depth>,);
-    type Writes = (Write<Albedo>, Write<MaterialParams>);
+    type Writes = (Write<Albedo>, Write<Normal>, Write<MaterialParams>);
     fn name(&self) -> &'static str {
         "decals"
     }
     fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
-        let (Some(depth), Some(albedo), Some(material_params)) =
-            (views.reads.0, views.writes.0, views.writes.1)
-        else {
+        let (Some(depth), Some(albedo), Some(normal), Some(material_params)) = (
+            views.reads.0,
+            views.writes.0,
+            views.writes.1,
+            views.writes.2,
+        ) else {
             return;
         };
         frame.renderer.render_decals(
@@ -345,6 +352,7 @@ impl FramePass for DecalPass {
             crate::renderer::DecalTargets {
                 depth,
                 albedo,
+                normal,
                 material_params,
             },
         );
