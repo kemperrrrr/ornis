@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=626) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample and edge scenarios are each a small test"
 //! Full-frame gate for projected decals (#168) on the textured deferred plan.
 //!
 //! Decals write the g-buffer, and only the textured lighting path reads that
@@ -427,6 +428,32 @@ fn the_4x_plan_shades_each_sample_against_its_own_depth() {
         );
     });
     let _ = outside_changed;
+
+    // Cost report, not asserted (timing on a shared runner is noisy): a full
+    // list of 64 decals at 4x, for the frame budget. The scissor bounds each
+    // decal to its screen footprint and per-sample shading runs once per
+    // covered sample.
+    let many: Vec<DecalInstance> = (0..MAX_DECALS)
+        .map(|index| {
+            let offset = (index as f32 - MAX_DECALS as f32 / 2.0) * 0.01;
+            DecalInstance::new(
+                &Decal {
+                    base_color: Vec4::new(0.0, 0.0, 1.0, 0.5),
+                    ..front_decal(60f32.to_radians())
+                },
+                Vec3::new(offset, 0.0, 1.0),
+                Quat::IDENTITY,
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let _ = render(&scene, &mut plan, &many);
+    eprintln!(
+        "decal cost at 4x, {MAX_DECALS} decals, {}x{}: {:?}",
+        common::SIZE,
+        common::SIZE,
+        started.elapsed()
+    );
 }
 
 #[test]
@@ -513,6 +540,16 @@ fn the_instance_buffer_grows_and_is_reused() {
         .collect();
     let full = render(&scene, &mut plan, &many);
     assert_ne!(full, single);
+    // Cost report, not asserted: the same 64 decals at 1x (one invocation per
+    // pixel) for comparison with the 4x print in the per-sample test.
+    let started = std::time::Instant::now();
+    let _ = render(&scene, &mut plan, &many);
+    eprintln!(
+        "decal cost at 1x, {MAX_DECALS} decals, {}x{}: {:?}",
+        common::SIZE,
+        common::SIZE,
+        started.elapsed()
+    );
     // Back to one: the shrunken list reuses the grown buffer.
     assert_eq!(render(&scene, &mut plan, &[one]), single);
 }
@@ -551,7 +588,7 @@ fn set_decals_keeps_the_highest_priorities_over_the_cap() {
 }
 
 #[test]
-fn one_upload_serves_two_recordings() {
+fn one_upload_serves_repeated_recordings() {
     let Some(scene) = opened() else {
         return;
     };
