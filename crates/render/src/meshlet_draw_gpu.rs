@@ -27,6 +27,7 @@ use super::{InstanceData, MaterialIdx, Renderer3D, test_util};
 use crate::gpu_culling::LevelRanges;
 use crate::lod::LodSelection;
 use crate::mesh::{Mesh, create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets};
+use crate::meshlet_cull::MeshletStats;
 
 /// Tessellation of the finest level (24 × 16, then 12 × 8 and 6 × 4).
 const TESSELLATION: (u32, u32) = (24, 16);
@@ -177,6 +178,31 @@ fn frame(
     })
 }
 
+/// The frame of `instances` (over the batch `mesh`, meshlets `set`)
+/// without meshlet culling under `lod`, then [`FRAMES`] frames with it,
+/// each asserted pixel-identical to the first; the culled run's last
+/// readback.
+fn culled_like_unculled(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    (mesh, set, instances): (&Mesh, &MeshletSet, &[InstanceData]),
+    lod: LodSelection,
+) -> (Vec<u8>, MeshletStats) {
+    let unculled = renderer(gpu, lod, (set, false));
+    let reference = frame(gpu, &unculled, (mesh, instances));
+    assert!(
+        reference.iter().any(|&channel| channel > 0),
+        "the field renders"
+    );
+    assert_eq!(unculled.meshlet_stats(), None, "off culls no meshlet");
+    let culled = renderer(gpu, lod, (set, true));
+    for index in 0..FRAMES {
+        let pixels = frame(gpu, &culled, (mesh, instances));
+        assert!(pixels == reference, "frame {index}: pixels differ");
+    }
+    let stats = culled.meshlet_stats().expect("a readback completed");
+    (reference, stats)
+}
+
 #[test]
 fn meshlet_draw_renders_the_instance_draw_pixels() {
     let Some((device, queue)) = test_util::try_device() else {
@@ -187,19 +213,7 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
     let chain = sphere_lod_chain(TESSELLATION);
     let mesh = create_sphere_lods(&device, 1.0, &chain);
     let (set, instances) = (sphere_lod_meshlets(1.0, &chain), field());
-    let unculled = renderer(gpu, FIELD_LOD, (&set, false));
-    let reference = frame(gpu, &unculled, (&mesh, &instances));
-    assert!(
-        reference.iter().any(|&channel| channel > 0),
-        "the field renders"
-    );
-    assert_eq!(unculled.meshlet_stats(), None, "off culls no meshlet");
-    let culled = renderer(gpu, FIELD_LOD, (&set, true));
-    for index in 0..FRAMES {
-        let pixels = frame(gpu, &culled, (&mesh, &instances));
-        assert!(pixels == reference, "frame {index}: pixels differ");
-    }
-    let stats = culled.meshlet_stats().expect("a readback completed");
+    let (reference, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), FIELD_LOD);
     let finest = set.level(0).expect("level 0").len();
     assert!(stats.meshlets as usize >= finest, "{stats:?}");
     assert!(
@@ -225,14 +239,7 @@ fn meshlet_draw_renders_the_dense_field() {
     let chain = sphere_lod_chain(TESSELLATION);
     let mesh = create_sphere_lods(&device, 1.0, &chain);
     let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field());
-    let unculled = renderer(gpu, LodSelection::OFF, (&set, false));
-    let reference = frame(gpu, &unculled, (&mesh, &instances));
-    let culled = renderer(gpu, LodSelection::OFF, (&set, true));
-    for index in 0..FRAMES {
-        let pixels = frame(gpu, &culled, (&mesh, &instances));
-        assert!(pixels == reference, "frame {index}: pixels differ");
-    }
-    let stats = culled.meshlet_stats().expect("a readback completed");
+    let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
     let finest = set.level(0).expect("level 0").len();
     assert!(
         stats.kept as usize > instances.len(),
