@@ -32,14 +32,13 @@ var<storage> storage_0_1_: array<f32>;
 var<storage> storage_0_5_: array<f32>;
 @group(0) @binding(6)
 var<storage, read_write> atomic_storage_0_6_: array<atomic<u32>>;
-@group(0) @binding(7)
-var<storage, read_write> storage_0_7_: array<u32>;
 @group(0) @binding(4)
 var<storage> storage_0_4_: array<u32>;
+@group(0) @binding(7)
+var<storage, read_write> storage_0_7_: array<u32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    var packed_u002e_sroa_u002e_0_u002e_0_: u32;
     var triangle_u002e_sroa_u002e_0_u002e_0_: u32;
 
     let _e4 = uniform_struct_0_0_.f7_;
@@ -151,33 +150,31 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     } else {
         return;
     }
-    let _e422 = atomicAdd((&atomic_storage_0_6_[0u]), 192u);
-    let _e424 = (_e416 << 1u);
-    storage_0_7_[_e424] = _e50;
-    storage_0_7_[(_e424 | 1u)] = _e51;
-    let _e435 = (_e416 << 6u);
-    let _e437 = (_e51 << 2u);
-    let _e442 = storage_0_4_[(_e437 | 2u)];
-    let _e447 = storage_0_4_[(_e437 | 3u)];
-    triangle_u002e_sroa_u002e_0_u002e_0_ = 0u;
+    let _e419 = (_e51 << 2u);
+    let _e424 = storage_0_4_[(_e419 | 2u)];
+    let _e429 = storage_0_4_[(_e419 | 3u)];
+    let _e435 = atomicAdd((&atomic_storage_0_6_[0u]), (_e429 * 3u));
+    let _e437 = (_e416 << 1u);
+    storage_0_7_[_e437] = _e50;
+    storage_0_7_[(_e437 | 1u)] = _e51;
+    let _e446 = (_e416 << 6u);
+    if (_e429 == 0u) {
+        return;
+    } else {
+        triangle_u002e_sroa_u002e_0_u002e_0_ = 0u;
+    }
     loop {
-        let _e451 = triangle_u002e_sroa_u002e_0_u002e_0_;
-        if (_e451 < _e447) {
-            let _e456 = storage_0_4_[(_e451 + _e442)];
-            packed_u002e_sroa_u002e_0_u002e_0_ = _e456;
-        } else {
-            packed_u002e_sroa_u002e_0_u002e_0_ = 0u;
-        }
-        let _e461 = packed_u002e_sroa_u002e_0_u002e_0_;
-        let _e464 = (((_e416 * 192u) + _e26) + (_e451 * 3u));
-        storage_0_7_[_e464] = ((_e461 & 255u) + _e435);
-        storage_0_7_[(_e464 + 1u)] = (((_e461 >> 8u) & 255u) + _e435);
-        storage_0_7_[(_e464 + 2u)] = (((_e461 >> 16u) & 255u) + _e435);
-        let _e489 = (_e451 + 1u);
-        if (_e489 == 64u) {
+        let _e452 = triangle_u002e_sroa_u002e_0_u002e_0_;
+        let _e456 = storage_0_4_[(_e452 + _e424)];
+        let _e459 = ((_e435 + _e26) + (_e452 * 3u));
+        storage_0_7_[_e459] = ((_e456 & 255u) + _e446);
+        storage_0_7_[(_e459 + 1u)] = (((_e456 >> 8u) & 255u) + _e446);
+        storage_0_7_[(_e459 + 2u)] = (((_e456 >> 16u) & 255u) + _e446);
+        let _e484 = (_e452 + 1u);
+        if (_e484 == _e429) {
             break;
         } else {
-            triangle_u002e_sroa_u002e_0_u002e_0_ = _e489;
+            triangle_u002e_sroa_u002e_0_u002e_0_ = _e484;
             continue;
         }
     }
