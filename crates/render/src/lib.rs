@@ -321,7 +321,7 @@ pub use lod::{
 };
 pub use mesh::{
     LodLevel, Mesh, SkinnedVertex, Vertex, create_box, create_sphere, create_sphere_lods,
-    sphere_lod_chain, sphere_soup,
+    sphere_lod_chain, sphere_lod_meshlets, sphere_soup,
 };
 pub use mesh_upload::{
     ConvertedSoup, SoupCache, SoupHash, UploadCache, UploadError, to_vertices, upload_mesh_data,
@@ -342,8 +342,8 @@ pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,
     CullDisengaged, CustomGbufferDraw, EdgeInputs, FogInputs, ForwardPass, FrameCullStats,
     FrameCulling, GBufferTextures, GbufferTargets, InstanceData, LightingPass,
-    MIN_CULLED_TRIANGLES, MSAA_SAMPLE_COUNT, MaterialIdx, PerObjectGpu, Renderer3D,
-    SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh, TaaInputs, TransparencyError,
+    MIN_CULLED_TRIANGLES, MSAA_SAMPLE_COUNT, MaterialIdx, MeshletDrawStatus, PerObjectGpu,
+    Renderer3D, SINGLE_SAMPLE_COUNT, ShadingDebug, StagedCustomMesh, TaaInputs, TransparencyError,
     TransparencyOptions, TriangleCulling, ViewCullCounts, custom_draw_items, forward_blend_state,
     negotiate_sample_count, normalize_sample_count, sort_by_depth, upload_vertex_rows,
 };

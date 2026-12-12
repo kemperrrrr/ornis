@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use ornis_render::{FrameCullStats, OcclusionCounts};
+use ornis_render::meshlet_cull::MeshletStats;
+use ornis_render::{FrameCullStats, MeshletDrawStatus, OcclusionCounts};
 
 /// Percentile reported next to the median.
 const PERCENTILE: usize = 99;
@@ -37,6 +38,10 @@ pub(super) struct Series {
     pub(super) stats: FrameCullStats,
     /// Hi-Z counts of the block's last frame, when the test ran.
     pub(super) occlusion: Option<OcclusionCounts>,
+    /// The meshlet culling's last readback after the block, once it ran.
+    pub(super) meshlets: Option<MeshletStats>,
+    /// What the block's last g-buffer pass did with the meshlet culling.
+    pub(super) meshlet_status: MeshletDrawStatus,
 }
 
 /// `p50 / p99` of `times` in milliseconds.

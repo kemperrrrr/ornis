@@ -23,20 +23,25 @@
 //! ([`ROUNDING`] times the magnitudes of the summed terms), and the cone
 //! test needs a margin of [`CONE_SLACK`] of the distance.
 //!
-//! A kept pair takes the next output slot (one atomic counter shared by
-//! every level, so one draw covers them all) and writes
+//! A kept pair is appended to its meshlet's instance list: the meshlet's
+//! draw record (a `DrawIndexedIndirectArgs`, the `meshlet`-th of
+//! [`DRAW_WORDS`] words in the draw buffer) counts it in its instance count
+//! (an atomic), and the instance's `PerObject` index goes to that place of
+//! the meshlet's list (`meshlet · LIST_STRIDE_FIELD` words into the
+//! output). The renderer then issues one indexed indirect draw per meshlet
+//! over the meshlet's static triangles with its list bound as the visible
+//! list of the g-buffer's indirect vertex entry — the same draw the
+//! instance culler's levels use, at meshlet granularity. A list has room
+//! for a whole region: a meshlet pairs with each listed instance at most
+//! once, so no list overflows.
 //!
-//! * its slot record: the instance's `PerObject` index and the meshlet's
-//!   index ([`SLOT_WORDS`] words);
-//! * its index block: [`BLOCK_INDICES`] indices, `slot · MAX_VERTICES +
-//!   local` for each corner of each triangle, the unused triangles of a
-//!   short meshlet degenerate on its first vertex. The vertex stage splits
-//!   an index back into the slot and the meshlet-local vertex, so corners a
-//!   meshlet shares stay shared in the post-transform cache.
+//! # Dispatch size
 //!
-//! Past [`CAPACITY_FIELD`] slots a kept pair is dropped and the draw does
-//! not grow; the index count of the draw (word [`INDEX_COUNT_WORD`] of the
-//! draw record) counts only written blocks.
+//! A region holds room for every instance, but a frame lists far fewer.
+//! `cs_main_meshlet_args` (one invocation per record) sizes each record's dispatch from
+//! the level's listed count on the GPU — [`listed_groups`] workgroups of
+//! instances along `x`, the record's meshlets along `y` — into the
+//! dispatch buffer the host then dispatches `cs_main_meshlet` from indirectly.
 //!
 //! # Bindings
 //!
@@ -46,10 +51,10 @@
 //! | 0 | 1 | `PerObject` records, read as `f32` words |
 //! | 0 | 2 | the instance culler's visible slots |
 //! | 0 | 3 | the instance culler's indirect args (the level's count) |
-//! | 0 | 4 | meshlet words: [`META_WORDS`] per meshlet, then the packed triangles and the vertex indices |
 //! | 0 | 5 | meshlet bounds: [`BOUNDS_WORDS`] `f32`s per meshlet |
-//! | 0 | 6 | the draw record and the slot counter (atomic) |
-//! | 0 | 7 | output: the slot records, then the index blocks |
+//! | 0 | 6 | one draw record per meshlet (atomic) |
+//! | 0 | 7 | output: one instance list per meshlet |
+//! | 0 | 8 | `cs_main_meshlet_args` only: dispatch args, [`DISPATCH_WORDS`] per record |
 
 #![no_std]
 #![warn(missing_docs)]
@@ -100,8 +105,8 @@ impl GpuStruct for MeshletParams {
     ];
 }
 
-/// `u32` words after the seven `vec4`s of [`MeshletParams`]: eight fields
-/// and four of padding.
+/// `u32` words after the seven `vec4`s of [`MeshletParams`]: nine fields
+/// and three of padding.
 pub const PARAMS_WORDS: usize = 12;
 /// Field of the world-space eye (`vec4`, `w` unused); fields `0..6` are the
 /// normalized frustum planes (`xyz` normal, `w` distance).
@@ -117,14 +122,23 @@ pub const REGION_FIELD: usize = 9;
 pub const FIRST_MESHLET_FIELD: usize = 10;
 /// Field of the level's meshlet count (the dispatch's `y` size).
 pub const MESHLETS_FIELD: usize = 11;
-/// Field of the output's slot capacity.
-pub const CAPACITY_FIELD: usize = 12;
+/// Field of the words between two meshlets' instance lists (at least a
+/// region).
+pub const LIST_STRIDE_FIELD: usize = 12;
 /// Field of the back-face switch: `1` when every colour pipeline drawing
 /// the meshlets culls back faces (and the projection is a perspective one),
 /// `0` skips the cone test.
 pub const BACKFACE_FIELD: usize = 13;
-/// Field of the output word where the index blocks start.
-pub const INDICES_FIELD: usize = 14;
+/// Field of the record's index: `cs_main_meshlet_args` writes its dispatch
+/// args from word `record · DISPATCH_WORDS`.
+pub const RECORD_FIELD: usize = 14;
+/// Field of the device's workgroup limit per dispatch dimension.
+pub const GROUP_LIMIT_FIELD: usize = 15;
+
+/// Invocations of one `cs_main_meshlet` workgroup (along `x`, listed instances).
+pub const WORKGROUP: u32 = 64;
+/// Words of one indirect dispatch: the workgroups along `x`, `y`, `z`.
+pub const DISPATCH_WORDS: u32 = 3;
 
 /// Words of one `PerObject` record (208 bytes).
 pub const RECORD_WORDS: u32 = 52;
@@ -139,24 +153,6 @@ const Z_COLUMN: u32 = 2;
 /// Column of the translation.
 const W_COLUMN: u32 = 3;
 
-/// Words of one meshlet's record at the front of the meshlet words.
-pub const META_WORDS: u32 = 4;
-/// Word of a meshlet record holding the first word of its vertex indices.
-// qual:api — layout the vertex stage of stage 2b reads; the host tests pin it.
-pub const VERTEX_WORD: u32 = 0;
-/// Word of a meshlet record holding its vertex count.
-// qual:api — layout the vertex stage of stage 2b reads; the host tests pin it.
-pub const VERTEX_COUNT_WORD: u32 = 1;
-/// Word of a meshlet record holding the first word of its triangles.
-pub const TRIANGLE_WORD: u32 = 2;
-/// Word of a meshlet record holding its triangle count.
-pub const TRIANGLE_COUNT_WORD: u32 = 3;
-/// Bits of one local index inside a packed triangle word
-/// (`a | b << 8 | c << 16`).
-pub const LOCAL_BITS: u32 = 8;
-/// Mask of one local index.
-const LOCAL_MASK: u32 = (1 << LOCAL_BITS) - 1;
-
 /// `f32` words of one meshlet's bounds: the sphere centre and radius, then
 /// the cone axis and cutoff.
 pub const BOUNDS_WORDS: u32 = 8;
@@ -167,23 +163,10 @@ const AXIS_WORD: u32 = 4;
 /// Word of the cone cutoff in a meshlet's bounds.
 const CUTOFF_WORD: u32 = 7;
 
-/// Word of the draw's index count in the draw record (a
-/// `DrawIndexedIndirectArgs`, then the slot counter).
-pub const INDEX_COUNT_WORD: u32 = 0;
-/// Word of the slot counter after the draw record.
-pub const SLOT_COUNTER_WORD: u32 = 5;
-/// Words of one slot record: the `PerObject` index, then the meshlet.
-pub const SLOT_WORDS: u32 = 2;
-
-/// Triangles of one index block (a meshlet holds at most this many).
-pub const MAX_TRIANGLES: u32 = 64;
-/// Vertex numbers one slot owns in the index space (a meshlet references
-/// at most this many vertices).
-pub const MAX_VERTICES: u32 = 64;
-/// Indices of one block.
-pub const BLOCK_INDICES: u32 = MAX_TRIANGLES * TRIANGLE_CORNERS;
-/// Corners of one triangle.
-const TRIANGLE_CORNERS: u32 = 3;
+/// Words of one draw record (a `DrawIndexedIndirectArgs`).
+pub const DRAW_WORDS: u32 = 5;
+/// Word of the instance count in a draw record.
+pub const INSTANCE_COUNT_WORD: u32 = 1;
 
 /// Growth of a world sphere's radius for the rounding of the meshlet's
 /// sphere and of the radius scale.
@@ -223,55 +206,22 @@ fn load_bounds(bounds: &Storage<f32, 0, 5, ReadOnly>, base: u32) -> Bounds {
     }
 }
 
-/// Write the index block of the meshlet whose record starts at word `meta`
-/// from output word `first_index`, numbering its vertices from
-/// `first_vertex`; triangles past the meshlet's count are degenerate on
-/// its first vertex.
-// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gate `tests/meshlet_cull_parity.rs` checks every block"
-#[inline(always)]
-fn write_block(
-    meshlets: &Storage<u32, 0, 4, ReadOnly>,
-    out: &Storage<u32, 0, 7, ReadWrite>,
-    meta: u32,
-    (first_index, first_vertex): (u32, u32),
-) {
-    let triangle_word = meshlets.load(meta + TRIANGLE_WORD);
-    let triangle_count = meshlets.load(meta + TRIANGLE_COUNT_WORD);
-    let mut triangle = 0;
-    while triangle < MAX_TRIANGLES {
-        let packed = if triangle < triangle_count {
-            meshlets.load(triangle_word + triangle)
-        } else {
-            0
-        };
-        let at = first_index + triangle * TRIANGLE_CORNERS;
-        out.store(at, first_vertex + (packed & LOCAL_MASK));
-        out.store(at + 1, first_vertex + ((packed >> LOCAL_BITS) & LOCAL_MASK));
-        out.store(
-            at + 2,
-            first_vertex + ((packed >> (2 * LOCAL_BITS)) & LOCAL_MASK),
-        );
-        triangle += 1;
-    }
-}
-
 /// Cull the pair of listed instance `id` and meshlet `y` of one level, and
-/// append its slot record and index block when it stays.
+/// append the instance to the meshlet's list when it stays.
 ///
 /// Every uniform is read before the first branch, so no read is sunk into
 /// one. Bindings: see the crate docs.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "cs_main")]`.
-// qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main(i32)`"
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet")]`.
+// qual:allow(srp, max_parameters=8) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet(i32)`"
 #[allow(clippy::too_many_arguments)]
-pub fn cs_main(
+pub fn cs_main_meshlet(
     id: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<MeshletParams>,
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] objects: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 2, read_only)] visible: Storage<u32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 3, read_only)] counts: Storage<u32, ReadOnly>,
-    #[gpu(storage_buffer, group = 0, binding = 4, read_only)] meshlets: Storage<u32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 5, read_only)] bounds: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 6)] draw: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 7)] out: Storage<u32, ReadWrite>,
@@ -281,9 +231,8 @@ pub fn cs_main(
     let region = params.field_u32::<REGION_FIELD>();
     let first_meshlet = params.field_u32::<FIRST_MESHLET_FIELD>();
     let meshlet_count = params.field_u32::<MESHLETS_FIELD>();
-    let capacity = params.field_u32::<CAPACITY_FIELD>();
+    let list_stride = params.field_u32::<LIST_STRIDE_FIELD>();
     let backface = params.field_u32::<BACKFACE_FIELD>() as f32;
-    let indices_first = params.field_u32::<INDICES_FIELD>();
     let eye = (
         params.vec4_lane::<EYE_FIELD, 0>(),
         params.vec4_lane::<EYE_FIELD, 1>(),
@@ -310,15 +259,41 @@ pub fn cs_main(
     if cone_margin(model, shape, eye) * backface > 0.0 {
         return;
     }
-    let slot = draw.atomic_add(SLOT_COUNTER_WORD, 1);
-    if slot >= capacity {
-        return;
-    }
-    draw.atomic_add(INDEX_COUNT_WORD, BLOCK_INDICES);
-    out.store(slot * SLOT_WORDS, object);
-    out.store(slot * SLOT_WORDS + 1, meshlet);
-    let block = (indices_first + slot * BLOCK_INDICES, slot * MAX_VERTICES);
-    write_block(&meshlets, &out, meshlet * META_WORDS, block);
+    let place = draw.atomic_add(meshlet * DRAW_WORDS + INSTANCE_COUNT_WORD, 1);
+    out.store(meshlet * list_stride + place, object);
+}
+
+/// Workgroups of [`WORKGROUP`] invocations along `x` that cover `count`
+/// listed instances of a region of `region` slots (the instance culler
+/// counts the ones it could not store too), at most `limit`.
+#[must_use]
+pub fn listed_groups(count: u32, region: u32, limit: u32) -> u32 {
+    let listed = if count < region { count } else { region };
+    let groups = listed.div_ceil(WORKGROUP);
+    if groups < limit { groups } else { limit }
+}
+
+/// Sizes one record's `cs_main_meshlet` dispatch from its level's listed count:
+/// [`listed_groups`] along `x`, the record's meshlets along `y`. One
+/// invocation per record (the host dispatches one workgroup each).
+#[gpu_entry(compute(threads(1)))]
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_args")]`.
+pub fn cs_main_meshlet_args(
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<MeshletParams>,
+    #[gpu(storage_buffer, group = 0, binding = 3, read_only)] counts: Storage<u32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 8)] dispatch: Storage<u32, ReadWrite>,
+) {
+    let count_word = params.field_u32::<COUNT_WORD_FIELD>();
+    let region = params.field_u32::<REGION_FIELD>();
+    let meshlets = params.field_u32::<MESHLETS_FIELD>();
+    let record = params.field_u32::<RECORD_FIELD>();
+    let limit = params.field_u32::<GROUP_LIMIT_FIELD>();
+    let groups = listed_groups(counts.load(count_word), region, limit);
+    let at = record * DISPATCH_WORDS;
+    dispatch.store(at, groups);
+    dispatch.store(at + 1, meshlets);
+    dispatch.store(at + 2, 1);
 }
 
 #[cfg(test)]

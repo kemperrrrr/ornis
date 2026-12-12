@@ -1,44 +1,42 @@
-//! Test-only readback of the meshlet culling (#235): the draw record, the
-//! slot records and the index blocks, for the device gate that checks the
-//! kernel against the CPU reference.
+//! Test-only readback of the meshlet culling (#235): the draw records and
+//! the instance lists, for the device gate that checks the kernel against
+//! the CPU reference.
 
-use super::{INDEX_COUNT_WORD, MeshletCull, SLOT_COUNTER_WORD};
+use super::{INSTANCE_COUNT_WORD, ListLayout, MeshletCull};
+use crate::meshlet_cull::MESHLET_DRAW_WORDS;
 use crate::meshlet_cull::reference::MeshletPair;
-use crate::meshlet_cull::{MESHLET_BLOCK_INDICES, MESHLET_SLOT_WORDS};
 
 /// The output of one culling, read back from the GPU.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MeshletSnapshot {
-    /// Index count of the draw record.
-    pub index_count: u32,
-    /// Pairs the kernel kept, the ones dropped past the capacity included.
-    pub kept: u32,
-    /// The written slot records, in slot order.
+    /// The listed pairs, meshlet by meshlet (each list in no fixed order).
     pub pairs: Vec<MeshletPair>,
-    /// The written index blocks, in slot order.
-    pub indices: Vec<u32>,
+    /// The draw record of each meshlet of the drawn levels
+    /// (`DrawIndexedIndirectArgs` words).
+    pub draws: Vec<[u32; MESHLET_DRAW_WORDS]>,
 }
 
-/// The snapshot of a draw record `draw` and an output `output` of
-/// `capacity` slots.
-fn decode(draw: &[u32], output: &[u32], capacity: u32) -> MeshletSnapshot {
-    let kept = draw[SLOT_COUNTER_WORD];
-    let written = kept.min(capacity) as usize;
-    let record = MESHLET_SLOT_WORDS as usize;
-    let block = MESHLET_BLOCK_INDICES as usize;
-    let first_index = capacity as usize * record;
-    MeshletSnapshot {
-        index_count: draw[INDEX_COUNT_WORD],
-        kept,
-        pairs: output[..written * record]
-            .chunks_exact(record)
-            .map(|words| MeshletPair {
-                object: words[0],
-                meshlet: words[1],
-            })
-            .collect(),
-        indices: output[first_index..first_index + written * block].to_vec(),
-    }
+/// The snapshot of a draw buffer `draw` and instance lists `output` laid
+/// out by `lists`.
+fn decode(draw: &[u32], output: &[u32], lists: ListLayout) -> MeshletSnapshot {
+    let draws: Vec<[u32; MESHLET_DRAW_WORDS]> = draw
+        .chunks_exact(MESHLET_DRAW_WORDS)
+        .take(lists.drawn as usize)
+        .map(|words| std::array::from_fn(|word| words[word]))
+        .collect();
+    let stride = lists.stride as usize;
+    // A broken kernel could count past a list; read no further.
+    let pairs = (0..)
+        .zip(&draws)
+        .flat_map(|(meshlet, record)| {
+            let count = (record[INSTANCE_COUNT_WORD] as usize).min(stride);
+            let first = meshlet as usize * stride;
+            output[first..first + count]
+                .iter()
+                .map(move |&object| MeshletPair { object, meshlet })
+        })
+        .collect();
+    MeshletSnapshot { pairs, draws }
 }
 
 impl MeshletCull {
@@ -53,6 +51,6 @@ impl MeshletCull {
         let output = crate::read_bytes_back(device, queue, &self.output, self.output.size())?;
         let draw: Vec<u32> = bytemuck::pod_collect_to_vec(&draw);
         let output: Vec<u32> = bytemuck::pod_collect_to_vec(&output);
-        Some(decode(&draw, &output, self.capacity))
+        Some(decode(&draw, &output, self.lists))
     }
 }

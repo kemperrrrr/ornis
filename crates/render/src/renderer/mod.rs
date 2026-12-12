@@ -45,6 +45,7 @@ mod ibl_bind;
 mod lights;
 mod mesh_cache;
 mod meshes;
+mod meshlet_draw;
 #[cfg(test)]
 mod normal_map_gpu;
 mod occlusion;
@@ -87,6 +88,7 @@ pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, Textured
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
 pub use lights::{LightUploadStats, MAX_LIGHTS, ShadingDebug, count_light_drops};
+pub use meshlet_draw::MeshletDrawStatus;
 pub(crate) use occlusion::DEPTH_READBACK;
 #[cfg(feature = "test-util")]
 pub use occlusion::{
@@ -521,6 +523,9 @@ pub struct Renderer3D {
     /// Per-triangle culling of custom meshes in the camera passes (#235;
     /// see [`set_triangle_culling`](Self::set_triangle_culling)).
     triangle_cull: std::sync::Mutex<triangle_cull::TriangleCull>,
+    /// Meshlet culling of the shared batch in the g-buffer pass (#235;
+    /// see [`set_meshlet_culling`](Self::set_meshlet_culling)).
+    meshlet_draw: std::sync::Mutex<meshlet_draw::MeshletDraw>,
     /// Culling debug overlay switch and pipelines (#241; see
     /// [`set_cull_debug`](Self::set_cull_debug)).
     cull_debug: std::sync::Mutex<cull_debug::CullDebug>,
@@ -1228,6 +1233,10 @@ mod indirect_draw_gpu;
 #[cfg(test)]
 #[path = "../indirect_lod_gpu.rs"]
 mod indirect_lod_gpu;
+
+#[cfg(test)]
+#[path = "../meshlet_draw_gpu.rs"]
+mod meshlet_draw_gpu;
 
 #[cfg(test)]
 #[path = "../motion_history_gpu.rs"]

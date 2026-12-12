@@ -728,6 +728,8 @@ impl Renderer3D {
             self.render_gbuffer_occluded(device, encoder, (mesh, culler, &pass), targets, customs);
             return;
         }
+        // Meshlet culling (#235): its dispatches follow the compaction.
+        let meshlets = self.record_meshlets((device, encoder), batch, (mesh, listed.is_some()));
         let mut rpass = begin_gbuffer_pass(
             encoder,
             &color_attachments,
@@ -735,9 +737,10 @@ impl Renderer3D {
             wgpu::LoadOp::Clear(1.0),
         );
 
-        match listed.as_ref() {
-            Some(listed) => self.draw_listed_batch(&mut rpass, mesh, listed, motion),
-            None => self.draw_shared_batch(device, &mut rpass, mesh, batch, motion),
+        match (listed.as_ref(), meshlets.as_ref()) {
+            (Some(listed), _) => self.draw_listed_batch(&mut rpass, mesh, listed, motion),
+            (None, Some(meshlets)) => self.draw_meshlet_batch(&mut rpass, mesh, meshlets, motion),
+            (None, None) => self.draw_shared_batch(device, &mut rpass, mesh, batch, motion),
         }
         self.draw_gbuffer_customs(device, &mut rpass, (customs, g.depth), motion);
     }

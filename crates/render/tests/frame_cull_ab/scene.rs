@@ -54,7 +54,7 @@ pub(super) struct SceneSpec {
     pub(super) occluded: bool,
 }
 
-pub(super) const SCENES: [SceneSpec; 4] = [
+pub(super) const SCENES: [SceneSpec; 5] = [
     SceneSpec {
         label: "vertex",
         count: 1_000_000,
@@ -97,6 +97,20 @@ pub(super) const SCENES: [SceneSpec; 4] = [
         all_lights: false,
         far: 200.0,
         occluded: true,
+    },
+    // #235 stage 2b: spheres of ~140 narrow meshlets each, so the cone
+    // test has back faces to drop; 40 000 instances keep the instance
+    // lists (a culler region's room for each meshlet of every level)
+    // inside one storage binding.
+    SceneSpec {
+        label: "dense",
+        count: 40_000,
+        tessellation: (96, 48),
+        motion: Motion::Static,
+        audit: false,
+        all_lights: false,
+        far: 120.0,
+        occluded: false,
     },
 ];
 

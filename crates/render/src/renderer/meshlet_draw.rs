@@ -1,0 +1,323 @@
+//! Meshlet culling of the shared batch in the g-buffer pass (#235, stage
+//! 2b), opt-in through
+//! [`set_meshlet_culling`](Renderer3D::set_meshlet_culling).
+//!
+//! On a frame with the indirect batch armed (the GPU compaction of
+//! [`set_indirect_draw`](Renderer3D::set_indirect_draw)) and meshlets
+//! uploaded for the batch's mesh
+//! ([`set_shared_meshlets`](Renderer3D::set_shared_meshlets)), the
+//! prepare stages a [`MeshletCull`] under the batch's view-projection (the
+//! eye recovered from it, [`MeshletView::of_camera`]). The g-buffer pass
+//! then records its dispatches right after the instance compaction and
+//! draws the kept meshlets through the indirect g-buffer pipeline — the
+//! one the culler's levels draw with — issuing one `draw_indexed_indirect`
+//! per meshlet over its triangles, with its instance list bound as the
+//! visible list, instead of one per LOD level over whole instances.
+//!
+//! Only the camera's g-buffer pass draws meshlets: the forward pass and
+//! the shadow views keep their instance draws (whole visible instances, a
+//! superset of the kept meshlets, so the pixels are the same), and the
+//! two-phase Hi-Z path takes precedence when it is on. Each meshlet's list
+//! has room for a whole culler region, so no kept pair is ever dropped; a
+//! culler too large for those lists to fit one storage binding keeps the
+//! instance draw (see the `meshlet_cull` lists' docs).
+//! [`meshlet_draw_status`](Renderer3D::meshlet_draw_status) tells what the
+//! last g-buffer pass did, a fallback included.
+//!
+//! It pays off where whole visible instances still draw many back-facing
+//! triangles: the frame A/B's `dense` scene (40 000 spheres of ~140
+//! meshlets at level 0) draws its g-buffer about 20 % faster on Apple M1.
+//! Over coarse LOD levels (a few wide meshlets each) and low-poly batches
+//! it costs 5–50 % instead (one draw per meshlet, empty or not), so the
+//! culling stays opt-in.
+
+use glam::Mat4;
+use ornis_assets::meshlets::MeshletSet;
+
+use super::triangle_cull::{CUSTOM_CULL_MODE, CUSTOM_FRONT_FACE};
+use super::{BatchDraw, Renderer3D, read_lock};
+use crate::gpu_culling::Culler;
+use crate::mesh::{LodLevel, Mesh};
+use crate::meshlet_cull::{MeshletCull, MeshletDraws, MeshletGeometry, MeshletStats, MeshletView};
+
+/// Whether every colour pipeline drawing the meshlets (the classic
+/// g-buffer pipelines) culls counter-clockwise back faces, so the cone test
+/// may drop meshlets facing away.
+const BACKFACE: bool = matches!(CUSTOM_CULL_MODE, Some(wgpu::Face::Back))
+    && matches!(CUSTOM_FRONT_FACE, wgpu::FrontFace::Ccw);
+
+/// What the last g-buffer pass did with the meshlet culling (#235, see
+/// [`Renderer3D::meshlet_draw_status`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MeshletDrawStatus {
+    /// The instance draw, as asked: the culling off, no meshlets uploaded,
+    /// no armed indirect batch, or the frame taken by another path (the
+    /// Hi-Z test, a CPU list).
+    #[default]
+    Off,
+    /// The kept meshlets were drawn.
+    Drawn,
+    /// The instance draw instead: the lists (a culler region's room per
+    /// meshlet) pass one storage binding of the device.
+    ListsTooLarge,
+    /// The instance draw instead: the batch drew another mesh than the one
+    /// the meshlets were uploaded for.
+    OtherMesh,
+}
+
+/// The shared batch mesh's meshlets and what identifies that mesh.
+struct SharedMeshlets {
+    /// The meshlets on the GPU.
+    geometry: MeshletGeometry,
+    /// The mesh's vertex buffer, which the meshlet indices number.
+    vertices: wgpu::Buffer,
+    /// The mesh's detail levels, which the meshlet levels follow.
+    lods: Vec<LodLevel>,
+}
+
+impl SharedMeshlets {
+    /// Whether the batch's `mesh` is the one the meshlets came from.
+    fn of(&self, mesh: &Mesh) -> bool {
+        self.vertices == mesh.vertex_buffer && self.lods == mesh.lods
+    }
+}
+
+/// The opt-in switches, the batch mesh's meshlets and their culling.
+#[derive(Default)]
+pub(super) struct MeshletDraw {
+    /// Whether frames cull and draw meshlets.
+    enabled: bool,
+    /// Whether the culling reads its kept pairs back
+    /// ([`Renderer3D::set_meshlet_stats`]).
+    stats: bool,
+    /// The shared batch mesh's meshlets.
+    shared: Option<SharedMeshlets>,
+    /// The culling, created by the first staged frame, dropped (its lists
+    /// freed) when the culling is turned off.
+    cull: Option<MeshletCull>,
+    /// Whether this frame's culling was staged and not yet recorded.
+    armed: bool,
+    /// What the last g-buffer pass did.
+    status: MeshletDrawStatus,
+}
+
+/// What the g-buffer pass draws one frame's kept meshlets with.
+pub(super) struct MeshletBatch {
+    /// The g-buffer's group 0 over the culler's records.
+    source: wgpu::BindGroup,
+    /// The lists' groups, the indices and the draw records.
+    draws: MeshletDraws,
+}
+
+/// Whether `geometry` can draw `mesh`: as many levels (at least one), and
+/// every vertex the meshlets reference inside the mesh.
+fn fits_mesh(geometry: &MeshletGeometry, mesh: &Mesh) -> bool {
+    let levels = mesh.lods.len().max(1);
+    geometry.vertex_span <= mesh.vertex_count && geometry.levels.len() == levels
+}
+
+/// The culler whose compacted `batch` the frame's meshlets cull: only an
+/// indirect batch with the culling `armed` and no CPU list (`listed`).
+fn meshlet_culler(batch: BatchDraw<'_>, (armed, listed): (bool, bool)) -> Option<&Culler> {
+    match (batch, armed, listed) {
+        (BatchDraw::Indirect { culler }, true, false) => Some(culler),
+        _ => None,
+    }
+}
+
+impl MeshletDraw {
+    /// Stages the culling under `view_proj` when it is on, has meshlets and
+    /// `culler` exists, arming it; the status until the record.
+    fn stage(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        culler: Option<&Culler>,
+        view_proj: Mat4,
+    ) -> MeshletDrawStatus {
+        let (Some(shared), Some(culler), true) = (self.shared.as_ref(), culler, self.enabled)
+        else {
+            return MeshletDrawStatus::Off;
+        };
+        let cull = self.cull.get_or_insert_with(|| MeshletCull::new(device));
+        cull.set_stats(self.stats);
+        let view = MeshletView::of_camera(view_proj, BACKFACE);
+        self.armed = cull.stage((device, queue), culler, &shared.geometry, &view);
+        match self.armed {
+            true => MeshletDrawStatus::Off,
+            false => MeshletDrawStatus::ListsTooLarge,
+        }
+    }
+
+    /// Records the staged culling after `culler`'s compaction when `mesh`
+    /// is the meshlets' mesh; the batch to draw them with (`source`, the
+    /// g-buffer's group 0 over the culler's records, and the lists' groups
+    /// under `lists`, the indirect pipelines' group-1 layout), or the
+    /// status of the instance draw.
+    fn record(
+        &mut self,
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
+        (culler, mesh): (&Culler, &Mesh),
+        (lists, source): (&wgpu::BindGroupLayout, wgpu::BindGroup),
+    ) -> Result<MeshletBatch, MeshletDrawStatus> {
+        let (Some(shared), Some(cull)) = (self.shared.as_ref(), self.cull.as_mut()) else {
+            return Err(MeshletDrawStatus::Off);
+        };
+        if !shared.of(mesh) {
+            return Err(MeshletDrawStatus::OtherMesh);
+        }
+        let geometry = &shared.geometry;
+        if !cull.record((device, encoder), culler, geometry) {
+            return Err(MeshletDrawStatus::Off);
+        }
+        let draws = cull.draws(device, lists, geometry);
+        Ok(MeshletBatch { source, draws })
+    }
+}
+
+impl Renderer3D {
+    /// Opt-in switch for meshlet culling of the shared batch in the
+    /// g-buffer pass (#235, see the `meshlet_draw` module): with the
+    /// indirect batch armed and meshlets uploaded for its mesh
+    /// ([`set_shared_meshlets`](Self::set_shared_meshlets)), the camera's
+    /// g-buffer draws only the meshlets inside the frustum and, where the
+    /// pipelines cull back faces, facing the eye. Default off (every frame
+    /// unchanged). Turning it off frees the culling's buffers (the instance
+    /// lists grow with the culler, see the `meshlet_cull` lists' docs) and
+    /// its stats.
+    // qual:api — public opt-in; the frame A/B (separate crate root) and the pixel gates switch it.
+    pub fn set_meshlet_culling(&self, enabled: bool) {
+        let mut state = self.meshlet_state();
+        state.enabled = enabled;
+        if !enabled {
+            state.cull = None;
+        }
+    }
+
+    /// Whether the meshlet culling reads back the pairs it kept for
+    /// [`meshlet_stats`](Self::meshlet_stats): a copy of the draw records
+    /// on the frames no readback is in flight. Default off (no copy); a
+    /// measurement aid.
+    // qual:api — public opt-in; the frame A/B (separate crate root) and the pixel gates switch it.
+    pub fn set_meshlet_stats(&self, enabled: bool) {
+        self.meshlet_state().stats = enabled;
+    }
+
+    /// Uploads `set`, the meshlets of `mesh`, the shared batch's mesh (every
+    /// level, the levels' base vertices included — e.g.
+    /// [`sphere_lod_meshlets`](crate::sphere_lod_meshlets) for
+    /// [`create_sphere_lods`](crate::create_sphere_lods)); whether they
+    /// took. They do not when [`MeshletGeometry::new`] refuses `set`, or
+    /// when it has another level count than `mesh` or references vertices
+    /// past its end; the previous meshlets are dropped either way. A frame
+    /// whose batch draws another mesh (another vertex buffer or other
+    /// levels) keeps the instance draw
+    /// ([`MeshletDrawStatus::OtherMesh`]).
+    // qual:api — public upload; the frame A/B (separate crate root) and the pixel gates call it.
+    pub fn set_shared_meshlets(
+        &self,
+        device: &wgpu::Device,
+        mesh: &Mesh,
+        set: &MeshletSet,
+    ) -> bool {
+        let geometry =
+            MeshletGeometry::new(device, set).filter(|geometry| fits_mesh(geometry, mesh));
+        let shared = geometry.map(|geometry| SharedMeshlets {
+            geometry,
+            vertices: mesh.vertex_buffer.clone(),
+            lods: mesh.lods.clone(),
+        });
+        let uploaded = shared.is_some();
+        self.meshlet_state().shared = shared;
+        uploaded
+    }
+
+    /// The last completed readback of the meshlet culling: the pairs one
+    /// frame kept and the meshlet draws that frame issued; [`None`] before
+    /// the first since the culling was turned on, and without
+    /// [`set_meshlet_stats`](Self::set_meshlet_stats).
+    // qual:api — public readback; the frame A/B (separate crate root) reports it.
+    pub fn meshlet_stats(&self) -> Option<MeshletStats> {
+        self.meshlet_state()
+            .cull
+            .as_ref()
+            .and_then(MeshletCull::stats)
+    }
+
+    /// What the last g-buffer pass did with the meshlet culling: drew the
+    /// kept meshlets, or the instance draw — as asked, or instead
+    /// ([`MeshletDrawStatus`]).
+    // qual:api — public status; the frame A/B (separate crate root) checks it.
+    pub fn meshlet_draw_status(&self) -> MeshletDrawStatus {
+        self.meshlet_state().status
+    }
+
+    /// Stages this frame's meshlet culling of the armed indirect batch
+    /// under `view_proj` (a no-op disarming the draw when it is off).
+    pub(super) fn stage_meshlets(
+        &self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        view_proj: Mat4,
+    ) {
+        let culler = read_lock(&self.culler);
+        let mut state = self.meshlet_state();
+        state.armed = false;
+        state.status = state.stage((device, queue), culler.as_ref(), view_proj);
+    }
+
+    /// Disarms the meshlet draw (a frame without an armed indirect batch).
+    pub(super) fn disarm_meshlets(&self) {
+        let mut state = self.meshlet_state();
+        state.armed = false;
+        state.status = MeshletDrawStatus::Off;
+    }
+
+    /// Records this frame's meshlet culling of `batch` when it is the
+    /// culler's compacted batch (its compaction recorded into `encoder`
+    /// before) and no CPU list draws it (`listed`); the batch the g-buffer
+    /// pass draws the kept meshlets of `mesh` with, or [`None`] for the
+    /// instance draw. Disarms the culling either way.
+    pub(super) fn record_meshlets(
+        &self,
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
+        batch: BatchDraw<'_>,
+        (mesh, listed): (&Mesh, bool),
+    ) -> Option<MeshletBatch> {
+        let mut state = self.meshlet_state();
+        let armed = std::mem::take(&mut state.armed);
+        let culler = meshlet_culler(batch, (armed, listed))?;
+        let source = self.indirect_source_group(device, culler);
+        let lists = (&self.gbuffer_indices_bind_group_layout, source);
+        let drawn = state.record((device, encoder), (culler, mesh), lists);
+        state.status = match &drawn {
+            Ok(_) => MeshletDrawStatus::Drawn,
+            Err(status) => *status,
+        };
+        drawn.ok()
+    }
+
+    /// Draws the kept meshlets of `batch` over `mesh`'s vertices (see
+    /// [`record_meshlets`](Self::record_meshlets)) through the indirect
+    /// g-buffer pipeline.
+    pub(super) fn draw_meshlet_batch(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        mesh: &Mesh,
+        batch: &MeshletBatch,
+        motion: bool,
+    ) {
+        rpass.set_pipeline(match motion {
+            true => &self.gbuffer_motion_indirect_pipeline,
+            false => &self.gbuffer_indirect_pipeline,
+        });
+        rpass.set_bind_group(0, &batch.source, &[]);
+        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        batch.draws.draw(rpass);
+    }
+
+    /// The meshlet draw's state.
+    fn meshlet_state(&self) -> std::sync::MutexGuard<'_, MeshletDraw> {
+        self.meshlet_draw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}

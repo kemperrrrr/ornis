@@ -92,7 +92,9 @@ impl Renderer3D {
     /// fails only on zero capacity, which the doubling rules out), so a
     /// staged frame never lands there in practice. An armed batch also
     /// writes the frame's Hi-Z occlusion args when
-    /// [`set_occlusion_culling`](Self::set_occlusion_culling) is on.
+    /// [`set_occlusion_culling`](Self::set_occlusion_culling) is on, and
+    /// stages the meshlet culling when
+    /// [`set_meshlet_culling`](Self::set_meshlet_culling) is (#235).
     ///
     /// `ranges` are the index ranges of the batch mesh's levels
     /// ([`LevelRanges::of`], or a bare index count for one level): with
@@ -108,6 +110,7 @@ impl Renderer3D {
     ) {
         let ranges = ranges.into();
         self.disarm_occlusion();
+        self.disarm_meshlets();
         if !self
             .indirect_draw
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -143,6 +146,7 @@ impl Renderer3D {
             .store(ready, std::sync::atomic::Ordering::Relaxed);
         if ready {
             self.prepare_occlusion((device, queue), &view_proj);
+            self.stage_meshlets((device, queue), view_proj);
         }
     }
 

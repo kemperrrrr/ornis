@@ -1,29 +1,48 @@
-//! Meshlet culling of the shared mesh batch (#235, stage 2a).
+//! Meshlet culling of the shared mesh batch (#235, stage 2).
 //!
-//! The instance culler ([`Culler`](crate::gpu_culling::Culler)) leaves each
-//! detail level a region of visible instance slots. [`MeshletCull`](crate::meshlet_cull::MeshletCull) then
-//! tests every pair of a listed instance and a meshlet of its level against
-//! the frustum and, where the colour pipelines cull back faces, against the
-//! meshlet's normal cone (the `ornis-gpu-meshlet-cull` kernel, see its
-//! crate docs), and compacts the kept pairs for one indexed draw over
-//! every level:
+//! The instance culler ([`Culler`]) leaves each detail level a region of
+//! visible instance slots. [`MeshletCull`] then tests every pair of a
+//! listed instance and a meshlet of its level against the frustum and,
+//! where the colour pipelines cull back faces, against the meshlet's normal
+//! cone (the `ornis-gpu-meshlet-cull` kernel, see its crate docs), and
+//! appends each kept pair's instance to its meshlet's instance list:
 //!
-//! * a slot record per kept pair — the instance's `PerObject` index and
-//!   the meshlet's index — which the vertex stage of stage 2b reads;
-//! * an index block per kept pair, [`MESHLET_BLOCK_INDICES`](crate::meshlet_cull::MESHLET_BLOCK_INDICES) indices
-//!   `slot · 64 + local` (short meshlets padded with degenerate triangles);
-//! * a `DrawIndexedIndirectArgs` whose index count covers the written
-//!   blocks.
+//! * one list per meshlet, [`MeshletFrame::list_stride`] words apart (a
+//!   region's room, rounded up to the storage offset alignment), holding
+//!   the kept instances' `PerObject` indices in no fixed order;
+//! * one `DrawIndexedIndirectArgs` per meshlet over its static triangles in
+//!   [`meshlet_indices`] (the mesh's own vertex numbers), whose instance
+//!   count the kernel counts up — the template [`meshlet_draws`] resets
+//!   every frame.
 //!
-//! The meshlets come from [`MeshletSet`](ornis_assets::meshlets::MeshletSet) (`ornis-assets`), uploaded once
-//! per mesh as a [`MeshletGeometry`](crate::meshlet_cull::MeshletGeometry). `meshlet_cull_reference` is the CPU
-//! mirror the parity gate holds the kernel to. Nothing draws the output
-//! yet: stage 2b adds the vertex stage and the frame wiring.
+//! The renderer draws each meshlet with the g-buffer's indirect vertex
+//! entry, its list bound as the visible list: the instance draw of the
+//! culler's levels, at meshlet granularity.
+//!
+//! Each dispatch is sized on the GPU from its level's listed instance
+//! count (the kernel's `cs_main_meshlet_args`), not from the region's
+//! capacity.
+//!
+//! The meshlets come from [`MeshletSet`] (`ornis-assets`), uploaded once
+//! per mesh as a [`MeshletGeometry`]. `meshlet_cull_reference` is the CPU
+//! mirror the parity gate holds the kernel to. The renderer draws the
+//! output in the g-buffer pass when meshlet culling is on (stage 2b, see
+//! [`Renderer3D::set_meshlet_culling`]): one indexed indirect draw per
+//! meshlet.
+//!
+//! [`Culler`]: crate::gpu_culling::Culler
+//! [`MeshletCull`]: crate::meshlet_cull::MeshletCull
+//! [`MeshletFrame::list_stride`]: crate::meshlet_cull::MeshletFrame::list_stride
+//! [`meshlet_indices`]: crate::meshlet_cull::meshlet_indices
+//! [`meshlet_draws`]: crate::meshlet_cull::meshlet_draws
+//! [`MeshletSet`]: ornis_assets::meshlets::MeshletSet
+//! [`MeshletGeometry`]: crate::meshlet_cull::MeshletGeometry
+//! [`Renderer3D::set_meshlet_culling`]: crate::Renderer3D::set_meshlet_culling
 
 use std::ops::Range;
 
 use glam::{Mat4, Vec3};
-use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, MeshletSet};
+use ornis_assets::meshlets::MeshletSet;
 use wgpu::util::DeviceExt;
 
 use crate::gpu_culling::{
@@ -35,11 +54,12 @@ mod gpu;
 #[cfg(any(test, feature = "test-util"))]
 mod reference;
 
-pub use gpu::MeshletCull;
+pub(crate) use gpu::MeshletDraws;
 #[cfg(feature = "test-util")]
 pub use gpu::MeshletSnapshot;
+pub use gpu::{MeshletCull, MeshletStats};
 #[cfg(feature = "test-util")]
-pub use reference::{MeshletPair, meshlet_block, meshlet_cull_reference, meshlet_cull_ties};
+pub use reference::{MeshletPair, meshlet_cull_reference, meshlet_cull_ties};
 
 // The constants below mirror the `ornis-gpu-meshlet-cull` kernel's (a
 // dev-dependency: the kernel crate is a shader source, not a runtime
@@ -48,27 +68,18 @@ pub use reference::{MeshletPair, meshlet_block, meshlet_cull_reference, meshlet_
 /// Corners of one triangle.
 const TRIANGLE_CORNERS: u32 = 3;
 
-/// Vertex numbers one output slot owns: index `i` of a block belongs to
-/// slot `i / MESHLET_SLOT_VERTICES`.
-pub const MESHLET_SLOT_VERTICES: u32 = MAX_MESHLET_VERTICES as u32;
-
-/// Indices of one kept meshlet's block.
-pub const MESHLET_BLOCK_INDICES: u32 = MAX_MESHLET_TRIANGLES as u32 * TRIANGLE_CORNERS;
-
-/// Words of one slot record (`PerObject` index, meshlet index).
-pub const MESHLET_SLOT_WORDS: u32 = 2;
-
-/// Words of one meshlet's record in [`meshlet_words`].
-const META_WORDS: usize = 4;
-
-/// Bits of one local index in a packed triangle.
-const LOCAL_BITS: u32 = 8;
+/// Words of one meshlet's draw record (a `DrawIndexedIndirectArgs`).
+pub const MESHLET_DRAW_WORDS: usize = 5;
 
 /// `u32` words of [`MeshletParams`] after its `vec4`s.
 const PARAMS_WORDS: usize = 12;
 
 /// Pad words at the end of [`MeshletParams`].
-const PARAMS_PAD_WORDS: usize = 4;
+const PARAMS_PAD_WORDS: usize = 3;
+
+/// Workgroups per dispatch dimension every device supports (the WebGPU
+/// default of `max_compute_workgroups_per_dimension`).
+const DEFAULT_GROUP_LIMIT: u32 = 65_535;
 
 /// Words between two levels' records in the culler's args buffer.
 const LEVEL_ARGS_WORDS: u32 = (LEVEL_ARGS_BYTES / INDIRECT_ARGS_WORD_BYTES) as u32;
@@ -93,12 +104,15 @@ pub struct MeshletParams {
     pub first_meshlet: u32,
     /// The level's meshlet count.
     pub meshlets: u32,
-    /// Output slots.
-    pub capacity: u32,
+    /// Words between two meshlets' instance lists.
+    pub list_stride: u32,
     /// `1` runs the cone test.
     pub backface: u32,
-    /// Output word of the first index block.
-    pub indices: u32,
+    /// The record's index in the record buffer (where `cs_main_meshlet_args` writes
+    /// its dispatch).
+    pub record: u32,
+    /// The device's workgroup limit per dispatch dimension.
+    pub group_limit: u32,
     /// Padding to the 16-byte uniform stride (never read).
     _pad: [u32; PARAMS_PAD_WORDS],
 }
@@ -122,6 +136,27 @@ pub struct MeshletView {
     pub backface: bool,
 }
 
+impl MeshletView {
+    /// The view of a camera's `view_proj`, the eye recovered from it: the
+    /// point the projection sends to `w = 0` at the image centre. The cone
+    /// test runs when `backface` (every colour pipeline drawing the
+    /// meshlets culls back faces) and the projection is a perspective one
+    /// with a finite eye; an orthographic one keeps every face.
+    #[must_use]
+    pub fn of_camera(view_proj: Mat4, backface: bool) -> Self {
+        // An orthographic (or singular) matrix leaves `w = 0` (or NaN): no
+        // finite eye.
+        let centre = Mat4::inverse(&view_proj) * glam::Vec4::Z;
+        let eye = glam::Vec4::truncate(centre) / centre.w;
+        let finite = eye.is_finite();
+        Self {
+            view_proj,
+            eye: if finite { eye } else { Vec3::ZERO },
+            backface: backface && finite,
+        }
+    }
+}
+
 /// The part of every level's [`MeshletParams`] one frame shares.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshletFrame {
@@ -133,25 +168,31 @@ pub struct MeshletFrame {
     pub backface: u32,
     /// Slots of one culler region: level `L` lists from slot `L · region`.
     pub region: u32,
-    /// Output slots.
-    pub capacity: u32,
+    /// Words between two meshlets' instance lists (at least `region`).
+    pub list_stride: u32,
+    /// The device's workgroup limit per dispatch dimension.
+    pub group_limit: u32,
 }
 
 impl MeshletFrame {
     /// The frame of `view` over a culler with `region` slots per region,
-    /// into `capacity` output slots.
+    /// its meshlets' lists `list_stride` words apart (at least `region`),
+    /// under the workgroup limit every device supports (a device of a
+    /// higher one raises [`Self::group_limit`]).
     #[must_use]
-    pub fn new(view: &MeshletView, region: u32, capacity: u32) -> Self {
+    pub fn new(view: &MeshletView, region: u32, list_stride: u32) -> Self {
         Self {
             planes: cull_params(&view.view_proj, 0).planes,
             eye: view.eye.extend(0.0).to_array(),
             backface: u32::from(view.backface),
             region,
-            capacity,
+            list_stride: list_stride.max(region),
+            group_limit: DEFAULT_GROUP_LIMIT,
         }
     }
 
-    /// The record of level `level`, whose meshlets are `meshlets`.
+    /// The record of level `level`, whose meshlets are `meshlets`, as the
+    /// record buffer's first (see [`MeshletParams::record`]).
     #[must_use]
     pub fn level(&self, level: u32, meshlets: &Range<u32>) -> MeshletParams {
         MeshletParams {
@@ -162,9 +203,10 @@ impl MeshletFrame {
             region: self.region,
             first_meshlet: meshlets.start,
             meshlets: meshlets.end - meshlets.start,
-            capacity: self.capacity,
+            list_stride: self.list_stride,
             backface: self.backface,
-            indices: self.capacity * MESHLET_SLOT_WORDS,
+            record: 0,
+            group_limit: self.group_limit,
             _pad: [0; PARAMS_PAD_WORDS],
         }
     }
@@ -180,38 +222,54 @@ pub(crate) fn meshlet_chunks(meshlets: &Range<u32>, rows: u32) -> impl Iterator<
         .map(move |start| start..end.min(start.saturating_add(rows)))
 }
 
-/// Words of [`meshlet_words`] for `set`, when they fit `u32` offsets.
-fn word_count(set: &MeshletSet) -> Option<u32> {
-    let words = set.meshlets.len() * META_WORDS + set.triangles.len() + set.vertices.len();
-    u32::try_from(words).ok()
+/// Meshlets of `set`, when it holds some and its [`meshlet_indices`] fit
+/// `u32` offsets.
+fn meshlet_count(set: &MeshletSet) -> Option<u32> {
+    let indices = set.triangles.len().checked_mul(TRIANGLE_CORNERS as usize)?;
+    u32::try_from(indices).ok()?;
+    u32::try_from(set.meshlets.len())
+        .ok()
+        .filter(|&meshlets| meshlets > 0)
 }
 
-/// The meshlet words the kernel reads: one record per meshlet (first word
-/// of its vertices, vertex count, first word of its triangles, triangle
-/// count), then every triangle packed `a | b << 8 | c << 16`, then the
-/// vertex indices. The offsets wrap past `u32::MAX` words, which
-/// [`MeshletGeometry::new`] refuses to upload.
+/// The meshlet-ordered index buffer of `set`: each meshlet's triangles in
+/// the mesh's own vertex numbers (the levels' base vertices included),
+/// meshlet after meshlet.
+///
+/// # Panics
+///
+/// When `set` is malformed: a meshlet's triangle or vertex offset past the
+/// end of `set.triangles` or `set.vertices`, or a local vertex past them
+/// (a [`MeshletSet`] from `ornis-assets` never is).
 #[must_use]
-pub fn meshlet_words(set: &MeshletSet) -> Vec<u32> {
-    let records = set.meshlets.len() * META_WORDS;
-    let triangles = records as u32;
-    let vertices = triangles + set.triangles.len() as u32;
-    let mut words = Vec::with_capacity(records + set.triangles.len() + set.vertices.len());
+pub fn meshlet_indices(set: &MeshletSet) -> Vec<u32> {
+    set.meshlets
+        .iter()
+        .flat_map(|meshlet| {
+            let triangles = meshlet.triangle_offset as usize..;
+            let vertices = &set.vertices[meshlet.vertex_offset as usize..];
+            set.triangles[triangles]
+                .iter()
+                .take(meshlet.triangle_count as usize)
+                .flatten()
+                .map(move |&local| vertices[usize::from(local)])
+        })
+        .collect()
+}
+
+/// The draw buffer before a frame: one `DrawIndexedIndirectArgs` per
+/// meshlet of `set` over its triangles in [`meshlet_indices`], no instance
+/// yet. Counts and offsets wrap past `u32::MAX` indices (in every build),
+/// which [`MeshletGeometry::new`] refuses to upload.
+#[must_use]
+pub fn meshlet_draws(set: &MeshletSet) -> Vec<u32> {
+    let mut words = Vec::with_capacity(set.meshlets.len() * MESHLET_DRAW_WORDS);
+    let mut first_index = 0u32;
     for meshlet in &set.meshlets {
-        words.extend([
-            vertices + meshlet.vertex_offset,
-            meshlet.vertex_count,
-            triangles + meshlet.triangle_offset,
-            meshlet.triangle_count,
-        ]);
+        let index_count = meshlet.triangle_count.wrapping_mul(TRIANGLE_CORNERS);
+        words.extend([index_count, 0, first_index, 0, 0]);
+        first_index = first_index.wrapping_add(index_count);
     }
-    words.extend(set.triangles.iter().map(|corners| {
-        corners
-            .iter()
-            .rev()
-            .fold(0, |word, &local| (word << LOCAL_BITS) | u32::from(local))
-    }));
-    words.extend_from_slice(&set.vertices);
     words
 }
 
@@ -229,53 +287,83 @@ pub fn meshlet_bounds(set: &MeshletSet) -> Vec<f32> {
         .collect()
 }
 
-/// One mesh's meshlets on the GPU: [`meshlet_words`] and
-/// [`meshlet_bounds`], and the meshlet range of each detail level.
+/// One mesh's meshlets on the GPU: [`meshlet_indices`], the
+/// [`meshlet_draws`] template, [`meshlet_bounds`], and the meshlet range
+/// of each detail level.
 pub struct MeshletGeometry {
-    /// The meshlet words.
-    pub(crate) words: wgpu::Buffer,
+    /// The meshlet-ordered index buffer.
+    pub(crate) indices: wgpu::Buffer,
+    /// The draw buffer's reset, copied in before every culling.
+    pub(crate) draws: wgpu::Buffer,
     /// The meshlet bounds.
     pub(crate) bounds: wgpu::Buffer,
     /// Meshlet range of each level, finest first.
     pub(crate) levels: Vec<Range<u32>>,
+    /// Meshlets of every level.
+    pub(crate) meshlets: u32,
+    /// One past the largest vertex index the meshlets reference: the
+    /// vertices a mesh must hold to be drawn through them.
+    pub(crate) vertex_span: u32,
 }
 
 impl MeshletGeometry {
     /// Uploads `set`; [`None`] when it holds no meshlet (a mesh the split
-    /// could not handle draws without meshlets) or more words than `u32`
+    /// could not handle draws without meshlets) or more indices than `u32`
     /// offsets reach.
     ///
     /// A level of more meshlets than the device's workgroup limit per
     /// dimension (65 535 by default) is culled in several dispatches.
-    // qual:api — the frame wiring of stage 2b calls it; until then the
-    // meshlet parity gate (separate crate root) does.
+    ///
+    /// # Panics
+    ///
+    /// When `set` is malformed (see [`meshlet_indices`]).
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
-        Some(set)
-            .filter(|set| !set.meshlets.is_empty() && word_count(set).is_some())
-            .map(|set| Self {
-                words: storage(
-                    device,
-                    "meshlet words",
-                    bytemuck::cast_slice(&meshlet_words(set)),
-                ),
-                bounds: storage(
-                    device,
-                    "meshlet bounds",
-                    bytemuck::cast_slice(&meshlet_bounds(set)),
-                ),
-                levels: set.levels.clone(),
+        meshlet_count(set).map(|meshlets| Self::upload(device, set, meshlets))
+    }
+
+    /// Uploads `set` of `meshlets` meshlets.
+    fn upload(device: &wgpu::Device, set: &MeshletSet, meshlets: u32) -> Self {
+        let upload = |label, contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
             })
+        };
+        let indices = meshlet_indices(set);
+        Self {
+            indices: upload(
+                "meshlet indices",
+                bytemuck::cast_slice(&indices),
+                INDEX_USAGE,
+            ),
+            draws: upload(
+                "meshlet draws",
+                bytemuck::cast_slice(&meshlet_draws(set)),
+                wgpu::BufferUsages::COPY_SRC,
+            ),
+            bounds: upload(
+                "meshlet bounds",
+                bytemuck::cast_slice(&meshlet_bounds(set)),
+                wgpu::BufferUsages::STORAGE,
+            ),
+            levels: set.levels.clone(),
+            meshlets,
+            vertex_span: vertex_span(set),
+        }
     }
 }
 
-/// A read-only storage buffer holding `contents`.
-fn storage(device: &wgpu::Device, label: &str, contents: &[u8]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents,
-        usage: wgpu::BufferUsages::STORAGE,
-    })
+/// Usage of the meshlet-ordered index buffer.
+const INDEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDEX;
+
+/// One past the largest vertex index of `set` (`0` without vertices).
+fn vertex_span(set: &MeshletSet) -> u32 {
+    set.vertices
+        .iter()
+        .max()
+        .map_or(0, |&last| last.saturating_add(1))
 }
 
 #[cfg(test)]

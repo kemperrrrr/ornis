@@ -12,6 +12,11 @@
 //! - `occluded` (#233 M1): 250k static `vertex` spheres seen through the
 //!   same camera, with one large sphere in front of it hiding most of
 //!   what the frustum keeps.
+//! - `dense` (#235 stage 2b): 40k static finely tessellated spheres
+//!   (96×48 segments, ~140 meshlets each) through the `cpu` camera: the
+//!   instance culler keeps whole spheres, the meshlet culling drops the
+//!   half facing away — the case meshlets are for, which the low-poly
+//!   scenes above (a few wide meshlets per sphere) do not have.
 //!
 //! Every frame runs the production upload (`upload_instances_with_changes`
 //! through the `profile_upload_changed` hook: changed-only record build,
@@ -33,7 +38,12 @@
 //! reference of the dirty-run upload — and `indirect`: `auto` with the
 //! camera draw compacted on the GPU (#233), and `occlusion`: `indirect`
 //! with the two-phase Hi-Z test on (its `armed` line adds the last
-//! frame's early / deferred / late / culled counts), and `lod`: `linear`
+//! frame's early / deferred / late / culled counts), and `meshlet`:
+//! `indirect` with the g-buffer drawing only the meshlets of the
+//! compacted batch inside the frustum and facing the eye (#235, stage 2b;
+//! its `meshlets` line gives the pairs the block's last readback kept and
+//! the meshlet draws of that frame), and `indirect_lod` / `meshlet_lod`:
+//! the two with the camera list split by mesh level, and `lod`: `linear`
 //! with the camera list split by mesh level (#126; the scene's sphere
 //! carries halved levels, see `sphere_lod_chain`, and its caster lists
 //! draw each caster's camera level, #373), and `lod_full`: `lod` with the
@@ -60,8 +70,8 @@
 //! `custom` module): rigid custom meshes through the production staging,
 //! drawn at their source mesh (`off`) and at their per-entity LOD (`lod`).
 //!
-//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `custom`, a comma
-//! list) runs those scenes only.
+//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `occluded`, `dense`, `custom`, a
+//! comma list) runs those scenes only.
 
 #![cfg(feature = "test-util")]
 
@@ -81,9 +91,11 @@ use std::time::{Duration, Instant};
 use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order};
 use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
+use ornis_render::gpu_culling::LevelRanges;
 use ornis_render::{
     CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, MAX_LOD_LEVELS, Mesh,
-    Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
+    MeshletDrawStatus, Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
+    sphere_lod_meshlets,
 };
 use report::{Sample, Series, Writes, report};
 use scene::{
@@ -134,10 +146,16 @@ impl Bench {
     /// The scene of `spec` on a fresh renderer, lights and camera uploaded.
     fn new(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) -> Self {
         let (renderer, view_proj) = lit_renderer(&device, &queue, spec.far, spec.all_lights);
+        let chain = sphere_lod_chain(spec.tessellation);
+        let mesh = create_sphere_lods(&device, 1.0, &chain);
+        let meshlets = sphere_lod_meshlets(1.0, &chain);
+        let split = renderer.set_shared_meshlets(&device, &mesh, &meshlets);
+        assert!(split, "{}: the sphere splits into meshlets", spec.label);
+        renderer.set_meshlet_stats(true);
         let mut instances = grid(spec.count);
         instances.extend(spec.occluded.then(occluder));
         Self {
-            mesh: create_sphere_lods(&device, 1.0, &sphere_lod_chain(spec.tessellation)),
+            mesh,
             entities: (0..instances.len() as u32).map(Entity::new).collect(),
             instances,
             stamps: Stamps::new(&device, &queue),
@@ -189,7 +207,9 @@ impl Bench {
         let upload = upload_clock.elapsed();
         let (calls_after, bytes_after) = renderer.profile_record_writes();
         renderer.set_camera(queue, &self.view_proj.to_cols_array_2d(), EYE);
-        let indirect = (self.instances.len(), self.mesh.num_indices);
+        // Every level: the GPU compaction splits by them under the `lod`
+        // arms' selection (one region otherwise).
+        let indirect = (self.instances.len(), LevelRanges::of(&self.mesh));
         let armed = renderer.profile_prepare_indirect(device, queue, self.view_proj, indirect);
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();
@@ -234,6 +254,7 @@ impl Bench {
         self.renderer.profile_force_full_upload(arm.full_upload);
         self.renderer.set_indirect_draw(arm.indirect);
         self.renderer.set_occlusion_culling(arm.occlusion);
+        self.renderer.set_meshlet_culling(arm.meshlet);
         let lod = if arm.lod {
             BENCH_LOD
         } else {
@@ -252,7 +273,26 @@ impl Bench {
         series.occlusion = self
             .renderer
             .read_occlusion_counts(&self.device, &self.queue);
+        series.meshlets = self.renderer.meshlet_stats();
+        series.meshlet_status = self.renderer.meshlet_draw_status();
     }
+}
+
+/// Panics unless the block of `arm` drew as its arm asks: a meshlet arm's
+/// last frame through the meshlets, with a readback since the block turned
+/// the culling on; any other arm's through the instance draw.
+fn assert_meshlets(spec: SceneSpec, arm: Arm, series: &Series) {
+    let expected = match arm.meshlet {
+        true => MeshletDrawStatus::Drawn,
+        false => MeshletDrawStatus::Off,
+    };
+    let (status, read) = (series.meshlet_status, series.meshlets.is_some());
+    assert!(
+        status == expected && read == arm.meshlet,
+        "{} {}: meshlets {status:?}, readback {read}",
+        spec.label,
+        arm.name
+    );
 }
 
 /// Panics unless `arm` culled with nothing disengaged (`Off`: never
@@ -292,6 +332,11 @@ fn assert_engaged(spec: SceneSpec, arm: Arm, stats: FrameCullStats) {
         "{} {mode:?}",
         spec.label
     );
+    // The GPU compaction splits the camera draw of `indirect_lod` and
+    // `meshlet_lod` by level, out of the CPU lists' counts.
+    if arm.indirect && arm.lod {
+        return;
+    }
     // The `lod` arms split the whole camera list, and `lod` every caster
     // list (#373); the others never do.
     let split: usize = stats.lod_listed.iter().sum();
@@ -334,6 +379,7 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
             bench.block(arm, BLOCK_FRAMES, &mut series[index]);
             assert_engaged(spec, arm, series[index].stats);
             armed[index] += bench.armed;
+            assert_meshlets(spec, arm, &series[index]);
         }
     }
     println!(
@@ -366,6 +412,14 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
                 spec.label,
                 arm.name,
                 occlusion_note(series)
+            );
+        }
+    }
+    for (arm, series) in ARMS.iter().zip(&series) {
+        if let (true, Some(stats)) = (arm.meshlet, series.meshlets) {
+            println!(
+                "frame ab {} {} meshlets: kept {} draws {}",
+                spec.label, arm.name, stats.kept, stats.meshlets
             );
         }
     }
