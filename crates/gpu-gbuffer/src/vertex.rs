@@ -4,7 +4,7 @@
 //! `vs_main` indexes the per-object record with `instance_index`;
 //! `vs_main_indirect` first reads the scene index out of the compacted
 //! visibility list the culling pass wrote. Both read the vertex inputs; the
-//! meshlet entry ([`crate::meshlet`]) pulls the same [`Attributes`] from
+//! meshlet entry ([`crate::meshlet`]) pulls the same `Attributes` from
 //! storage instead.
 
 use crate::layout::{

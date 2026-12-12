@@ -338,7 +338,8 @@ mod tests {
     }
 
     /// The module declares the compacted visibility list the indirect entry
-    /// reads, and the table binds it at that same address.
+    /// reads and the meshlet entry's slot records, meshlet words and
+    /// vertices (#235), and the tables bind them at those same addresses.
     #[test]
     fn gbuffer_indirect_entry_reads_the_visibility_list() {
         let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("parse");
@@ -348,6 +349,7 @@ mod tests {
             .collect();
         let expected: Vec<(u32, u32)> = GBUFFER_INDICES_RESOURCES
             .iter()
+            .chain(GBUFFER_MESHLET_RESOURCES.iter())
             .map(|resource| (resource.group, resource.binding))
             .collect();
         assert_eq!(group_one, expected);

@@ -8,7 +8,7 @@
 //! `PerObject` index and the meshlet's index), looks the local vertex up in
 //! the meshlet's vertex list, and pulls that vertex out of the mesh's
 //! vertex buffer bound as storage — then transforms it exactly like
-//! `vs_main` ([`shade_vertex`]).
+//! `vs_main` (the shared `shade_vertex`).
 //!
 //! # Bindings (group 1)
 //!
