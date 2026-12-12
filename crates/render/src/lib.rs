@@ -119,6 +119,8 @@ pub fn gpu_required() -> bool {
     std::env::var("ORNIS_REQUIRE_GPU").is_ok_and(|value| !value.is_empty() && value != "0")
 }
 /// Headless adapter/device pair, or `None` on a host with no wgpu adapter.
+/// It requests [`meshlet_cull::MESHLET_DRAW_FEATURES`] where the adapter
+/// has them, as the runner and the shell do.
 ///
 /// This is the single bootstrap every GPU-gated test and bench calls, so
 /// they share one code path instead of three near-copies. When
@@ -134,10 +136,15 @@ pub fn gpu_required() -> bool {
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn try_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    headless_device("try_headless_device", wgpu::Features::empty(), false)
+    headless_device(
+        "try_headless_device",
+        meshlet_cull::MESHLET_DRAW_FEATURES,
+        false,
+    )
 }
 
-/// Headless adapter/device pair requesting [`wgpu::Features::TIMESTAMP_QUERY`],
+/// Headless adapter/device pair requesting [`wgpu::Features::TIMESTAMP_QUERY`]
+/// (and [`meshlet_cull::MESHLET_DRAW_FEATURES`], as [`try_headless_device`]),
 /// or `None` on a host with no wgpu adapter.
 ///
 /// The culling profile bench reads the pass-boundary timestamps of the
@@ -161,7 +168,7 @@ pub fn try_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 pub fn try_profile_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     headless_device(
         "try_profile_headless_device",
-        wgpu::Features::TIMESTAMP_QUERY,
+        wgpu::Features::TIMESTAMP_QUERY.union(meshlet_cull::MESHLET_DRAW_FEATURES),
         true,
     )
 }

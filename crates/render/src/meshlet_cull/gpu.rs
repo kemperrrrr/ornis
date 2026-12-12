@@ -14,7 +14,7 @@
 //! when the geometry or the draw buffer changed (the counts are the only
 //! words a frame changes). With the stats on, a copy of the draw records
 //! for the readback (`readback`) follows. The draw (`draw`) then issues
-//! one indexed indirect draw per meshlet.
+//! one multi-draw over every meshlet, or one draw per meshlet (`lists`).
 //!
 //! A level limit ([`MeshletCull::set_level_limit`]) culls only the finest
 //! levels; the caller draws the coarser ones another way (the renderer
@@ -125,7 +125,7 @@ pub struct MeshletCull {
     /// The group and the buffers it binds that can change: the borrowed
     /// ones, then the records, the draw buffer and the output.
     group: Option<(GroupKey, wgpu::BindGroup)>,
-    /// The vertex stage's group per meshlet (see `draw`).
+    /// The vertex stage's list groups (see `draw`).
     list_groups: Option<(ListGroupKey, Arc<[wgpu::BindGroup]>)>,
 }
 
@@ -158,7 +158,7 @@ impl MeshletCull {
             rows: limits.max_compute_workgroups_per_dimension,
             group_limit: limits.max_compute_workgroups_per_dimension,
             level_limit: u32::MAX,
-            list_limits: ListLimits::of(&limits),
+            list_limits: ListLimits::of(&limits, device.features()),
             params: buffer(device, "meshlet records", params_bytes, PARAMS_USAGE),
             draw: buffer(device, "meshlet draws", INITIAL_BYTES, DRAW_USAGE),
             output: buffer(device, "meshlet lists", INITIAL_BYTES, OUTPUT_USAGE),
@@ -235,6 +235,7 @@ impl MeshletCull {
     ) {
         let frame = MeshletFrame {
             group_limit: self.group_limit,
+            base_stride: self.list_limits.base_stride(stride),
             ..MeshletFrame::new(view, culler.region(), stride)
         };
         let levels = culler.drawn_levels().min(self.level_limit);

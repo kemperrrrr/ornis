@@ -48,7 +48,12 @@
 //! the draw template before the culling: only the counts change between
 //! frames. The reset reads each count with an atomic add of `0` and adds
 //! its two's complement — the only writer of the counts until the culling
-//! dispatch after it.
+//! dispatch after it. The same invocation sets the meshlet's first
+//! instance to `meshlet · BASE_STRIDE_FIELD` (the same atomic pair): with
+//! the list stride there, the host binds all the lists at once and draws
+//! every meshlet in one multi-draw, `first_instance` selecting its list
+//! (`instance_index` starts there); with `0`, the host binds each list on
+//! its own and draws it from instance `0`.
 //!
 //! # Bindings
 //!
@@ -112,8 +117,8 @@ impl GpuStruct for MeshletParams {
     ];
 }
 
-/// `u32` words after the seven `vec4`s of [`MeshletParams`]: nine fields
-/// and three of padding.
+/// `u32` words after the seven `vec4`s of [`MeshletParams`]: ten fields
+/// and two of padding.
 pub const PARAMS_WORDS: usize = 12;
 /// Field of the world-space eye (`vec4`, `w` unused); fields `0..6` are the
 /// normalized frustum planes (`xyz` normal, `w` distance).
@@ -141,6 +146,10 @@ pub const BACKFACE_FIELD: usize = 13;
 pub const RECORD_FIELD: usize = 14;
 /// Field of the device's workgroup limit per dispatch dimension.
 pub const GROUP_LIMIT_FIELD: usize = 15;
+/// Field of the words between two meshlets' first instances: the list
+/// stride when the host draws every meshlet in one multi-draw over all the
+/// lists, `0` when it binds each meshlet's list on its own.
+pub const BASE_STRIDE_FIELD: usize = 16;
 
 /// Invocations of one `cs_main_meshlet` workgroup (along `x`, listed instances).
 pub const WORKGROUP: u32 = 64;
@@ -174,6 +183,8 @@ const CUTOFF_WORD: u32 = 7;
 pub const DRAW_WORDS: u32 = 5;
 /// Word of the instance count in a draw record.
 pub const INSTANCE_COUNT_WORD: u32 = 1;
+/// Word of the first instance in a draw record.
+pub const FIRST_INSTANCE_WORD: u32 = 4;
 
 /// Growth of a world sphere's radius for the rounding of the meshlet's
 /// sphere and of the radius scale.
@@ -280,8 +291,9 @@ pub fn listed_groups(count: u32, region: u32, limit: u32) -> u32 {
     if groups < limit { groups } else { limit }
 }
 
-/// Resets the instance count of meshlet `local` of one record and, in its
-/// first invocation, sizes the record's `cs_main_meshlet` dispatch from
+/// Resets the instance count of meshlet `local` of one record and sets its
+/// first instance to `meshlet · BASE_STRIDE_FIELD` and, in its first
+/// invocation, sizes the record's `cs_main_meshlet` dispatch from
 /// its level's listed count: [`listed_groups`] along `x`, the record's
 /// meshlets along `y`. The host dispatches enough workgroups of
 /// [`WORKGROUP`] per record to cover its meshlets, at least one.
@@ -304,10 +316,19 @@ pub fn cs_main_meshlet_args(
     let meshlets = params.field_u32::<MESHLETS_FIELD>();
     let record = params.field_u32::<RECORD_FIELD>();
     let limit = params.field_u32::<GROUP_LIMIT_FIELD>();
+    let base_stride = params.field_u32::<BASE_STRIDE_FIELD>();
     if local < meshlets {
-        let word = (first_meshlet + local) * DRAW_WORDS + INSTANCE_COUNT_WORD;
-        let count = draw.atomic_add(word, 0);
-        draw.atomic_add(word, 0u32.wrapping_sub(count));
+        let meshlet = first_meshlet + local;
+        let (count_at, first_at) = (
+            meshlet * DRAW_WORDS + INSTANCE_COUNT_WORD,
+            meshlet * DRAW_WORDS + FIRST_INSTANCE_WORD,
+        );
+        // Each word is set by an atomic add of `0` reading it, then one of
+        // the difference (the binding is atomic, and atomics only add).
+        let count = draw.atomic_add(count_at, 0);
+        draw.atomic_add(count_at, 0u32.wrapping_sub(count));
+        let first = draw.atomic_add(first_at, 0);
+        draw.atomic_add(first_at, (meshlet * base_stride).wrapping_sub(first));
     }
     if local == 0 {
         let groups = listed_groups(counts.load(count_word), region, limit);

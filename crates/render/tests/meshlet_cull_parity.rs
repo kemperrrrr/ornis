@@ -8,7 +8,9 @@
 //! instances — but for pairs within a rounding band of a test's threshold
 //! ([`meshlet_cull_ties`]), the only ones they may differ on — each pair
 //! listed once, and every meshlet's draw record must cover its own
-//! triangles ([`meshlet_draws`]) with as many instances as its list holds.
+//! triangles ([`meshlet_draws`]) with as many instances as its list holds,
+//! from its list's first slot when one multi-draw draws every meshlet (a
+//! device with [`MESHLET_DRAW_FEATURES`]), else from instance `0`.
 //!
 //! The field holds instances off-screen to every side, a mirrored one
 //! (the cone test must leave it alone), a non-uniformly scaled and rotated
@@ -31,8 +33,8 @@ use ornis_render::gpu_culling::{Culler, LevelRanges};
 use ornis_render::lod::LodSelection;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry, MeshletPair, MeshletSnapshot, MeshletView,
-    meshlet_cull_reference, meshlet_cull_ties, meshlet_draws,
+    MESHLET_DRAW_FEATURES, MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry, MeshletPair,
+    MeshletSnapshot, MeshletView, meshlet_cull_reference, meshlet_cull_ties, meshlet_draws,
 };
 use ornis_render::{InstanceData, LodLevel, MaterialIdx, read_bytes_back, try_headless_device};
 
@@ -188,6 +190,11 @@ fn run(
         queue.submit([encoder.finish()]);
     }
     let snapshot = cull.snapshot(&device, &queue)?;
+    assert_eq!(
+        snapshot.base_stride != 0,
+        device.features().contains(MESHLET_DRAW_FEATURES),
+        "one multi-draw exactly on a device with the features"
+    );
     let visible = read_bytes_back(
         &device,
         &queue,
@@ -225,7 +232,8 @@ fn models(instances: &[InstanceData]) -> Vec<Mat4> {
 
 /// Asserts every draw record of `snapshot` is its meshlet's template from
 /// [`meshlet_draws`] but for the instance count, which is its list's
-/// length.
+/// length, and the first instance, its list's first slot
+/// (`meshlet · base_stride`).
 fn assert_draws(snapshot: &MeshletSnapshot, set: &MeshletSet, drawn: usize) {
     let template = meshlet_draws(set);
     let templates: Vec<&[u32]> = template.chunks_exact(MESHLET_DRAW_WORDS).collect();
@@ -245,9 +253,15 @@ fn assert_draws(snapshot: &MeshletSnapshot, set: &MeshletSet, drawn: usize) {
             .filter(|pair| pair.meshlet == meshlet)
             .count();
         assert_eq!(record[1] as usize, listed, "meshlet {meshlet}: instances");
-        let fixed = [record[0], record[2], record[3], record[4]];
-        let expected = [template[0], template[2], template[3], template[4]];
+        let fixed = [record[0], record[2], record[3]];
+        let expected = [template[0], template[2], template[3]];
         assert_eq!(fixed, expected, "meshlet {meshlet}: its own triangles");
+        assert_eq!(template[4], 0, "the template starts every list at 0");
+        assert_eq!(
+            record[4],
+            meshlet * snapshot.base_stride,
+            "meshlet {meshlet}: its list's first slot"
+        );
     }
 }
 

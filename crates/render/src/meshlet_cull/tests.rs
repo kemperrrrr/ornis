@@ -51,6 +51,7 @@ const _: () = {
     assert!(offset_of!(MeshletParams, backface) == field(kernel::BACKFACE_FIELD));
     assert!(offset_of!(MeshletParams, record) == field(kernel::RECORD_FIELD));
     assert!(offset_of!(MeshletParams, group_limit) == field(kernel::GROUP_LIMIT_FIELD));
+    assert!(offset_of!(MeshletParams, base_stride) == field(kernel::BASE_STRIDE_FIELD));
     assert!(
         kernel::BOUNDS_WORDS == 8,
         "`meshlet_bounds` writes eight floats"
@@ -62,6 +63,10 @@ const _: () = {
             == kernel::INSTANCE_COUNT_WORD as usize * WORD
     );
     assert!(super::gpu::INSTANCE_COUNT_WORD == kernel::INSTANCE_COUNT_WORD as usize);
+    assert!(
+        offset_of!(DrawIndexedIndirectArgs, first_instance)
+            == kernel::FIRST_INSTANCE_WORD as usize * WORD
+    );
     assert!(
         WORKGROUP == kernel::WORKGROUP,
         "`cs_main_meshlet` runs 64 threads"
@@ -123,7 +128,10 @@ fn kept(set: &MeshletSet, model: Mat4, view: &MeshletView) -> Vec<u32> {
 #[test]
 fn the_level_record_matches_the_kernel_layout() {
     let view = view_towards(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, true);
-    let frame = MeshletFrame::new(&view, 100, 128);
+    let frame = MeshletFrame {
+        base_stride: 128,
+        ..MeshletFrame::new(&view, 100, 128)
+    };
     let record = frame.level(2, &(7..19));
     let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(&record));
     let at = |index: usize| words[field(index) / WORD];
@@ -154,6 +162,12 @@ fn the_level_record_matches_the_kernel_layout() {
         at(kernel::GROUP_LIMIT_FIELD),
         65_535,
         "the limit every device supports"
+    );
+    assert_eq!(at(kernel::BASE_STRIDE_FIELD), 128);
+    assert_eq!(
+        MeshletFrame::new(&view, 100, 128).base_stride,
+        0,
+        "every meshlet from instance 0 unless one multi-draw draws them"
     );
     assert_eq!(
         LEVEL_ARGS_WORDS as u64 * INDIRECT_ARGS_WORD_BYTES,
