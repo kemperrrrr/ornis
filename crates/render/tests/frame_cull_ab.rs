@@ -91,6 +91,7 @@ use std::time::{Duration, Instant};
 use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order};
 use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
+use ornis_render::gpu_culling::LevelRanges;
 use ornis_render::{
     CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, MAX_LOD_LEVELS, Mesh,
     MeshletDrawStatus, Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
@@ -206,7 +207,9 @@ impl Bench {
         let upload = upload_clock.elapsed();
         let (calls_after, bytes_after) = renderer.profile_record_writes();
         renderer.set_camera(queue, &self.view_proj.to_cols_array_2d(), EYE);
-        let indirect = (self.instances.len(), self.mesh.num_indices);
+        // Every level: the GPU compaction splits by them under the `lod`
+        // arms' selection (one region otherwise).
+        let indirect = (self.instances.len(), LevelRanges::of(&self.mesh));
         let armed = renderer.profile_prepare_indirect(device, queue, self.view_proj, indirect);
         let mut gbuffer = device.create_command_encoder(&Default::default());
         let targets = renderer.profile_gbuffer_targets();
