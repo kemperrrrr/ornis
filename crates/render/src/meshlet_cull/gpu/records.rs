@@ -16,6 +16,24 @@ pub(super) fn records_bytes(stride: u64, count: usize) -> u64 {
     stride * (count.max(1) as u64).next_power_of_two()
 }
 
+/// The dynamic offset of record `index`, `stride` bytes apart.
+///
+/// The records stay far below `u32::MAX` bytes: at most a chunk per
+/// `rows` meshlets of each of the `MAX_LOD_LEVELS` levels, `rows` the
+/// device's workgroup limit (65 535 by default), so with `u32` meshlets
+/// about 2¹⁸ records, 64 MiB at a 256-byte stride. Only the gate's lowered
+/// `rows` (`limit_rows`) could pass it, which the debug assertion catches;
+/// a release build would bind the unaligned `u32::MAX`, which wgpu's
+/// validation rejects, and never read another record.
+pub(super) fn record_offset(index: usize, stride: u64) -> u32 {
+    let offset = index as u64 * stride;
+    debug_assert!(
+        offset <= u64::from(u32::MAX),
+        "record {index} at {offset} bytes passes a dynamic offset"
+    );
+    u32::try_from(offset).unwrap_or(u32::MAX)
+}
+
 /// The records of every drawn level of `levels` under `frame`: one per
 /// chunk of at most `rows` meshlets ([`meshlet_chunks`]), each numbered by
 /// its place.
@@ -52,7 +70,7 @@ pub(super) fn record_bytes(records: &[MeshletParams], stride: u64) -> Vec<u8> {
 mod tests {
     use glam::{Mat4, Vec3};
 
-    use super::level_records;
+    use super::{level_records, record_offset};
     use crate::meshlet_cull::{MeshletFrame, MeshletView};
 
     #[test]
@@ -77,5 +95,11 @@ mod tests {
             .collect();
         assert_eq!(chunks, [(0, 2), (2, 2), (4, 1), (5, 2)]);
         assert!(records.iter().all(|record| record.group_limit == 9));
+    }
+
+    #[test]
+    fn a_record_offset_is_its_index_times_the_stride() {
+        assert_eq!(record_offset(0, 256), 0);
+        assert_eq!(record_offset(3, 256), 768);
     }
 }

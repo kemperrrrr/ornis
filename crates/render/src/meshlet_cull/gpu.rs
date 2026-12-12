@@ -14,15 +14,18 @@
 //! indexed indirect draw per meshlet.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use super::{MeshletFrame, MeshletGeometry, MeshletParams, MeshletView};
 use crate::gpu_culling::Culler;
 use crate::lod::MAX_LOD_LEVELS;
 use args::DispatchArgs;
+use lists::{ListLayout, ListLimits, drawn_meshlets};
 use readback::KeptReadback;
 use records::{level_records, record_bytes, record_stride, records_bytes};
-use wiring::{buffer, dispatch, pipeline, storage_entry};
+use wiring::{buffer, dispatch, module, pipeline, storage_entry};
 
+pub(crate) use draw::MeshletDraws;
 pub use readback::MeshletStats;
 
 /// Entry point of the kernel.
@@ -67,17 +70,6 @@ const DRAW_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDIRECT
 const OUTPUT_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC);
 
-/// How one frame lays out the instance lists.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ListLayout {
-    /// Slots of one culler region: the longest a list gets.
-    region: u32,
-    /// Words between two lists.
-    stride: u32,
-    /// Meshlets of the drawn levels (the first ones): the draws issued.
-    drawn: u32,
-}
-
 /// Pipeline, instance lists and draw records of the meshlet culling.
 pub struct MeshletCull {
     /// The kernel's pipeline.
@@ -92,6 +84,10 @@ pub struct MeshletCull {
     /// Most workgroup rows of one dispatch: a level of more meshlets runs
     /// in several dispatches, one record each.
     rows: u32,
+    /// The device's workgroup limit per dispatch dimension.
+    group_limit: u32,
+    /// What the lists may take of the device.
+    list_limits: ListLimits,
     /// One record per dispatch, [`Self::stride`] apart; grows with them.
     params: wgpu::Buffer,
     /// One draw record per meshlet.
@@ -102,6 +98,13 @@ pub struct MeshletCull {
     lists: ListLayout,
     /// The records of the last [`stage`](Self::stage), one per dispatch.
     records: Vec<MeshletParams>,
+    /// The draw template of the geometry the last [`stage`](Self::stage)
+    /// staged, until [`record`](Self::record) consumes it: a record against
+    /// other geometry would copy and draw past the staged records.
+    staged: Option<wgpu::Buffer>,
+    /// Whether [`record`](Self::record) copies the draw records out for the
+    /// readback ([`Self::set_stats`]).
+    stats_on: bool,
     /// The draw records' readback.
     readback: KeptReadback,
     /// What the last completed readback found.
@@ -109,39 +112,20 @@ pub struct MeshletCull {
     /// The group and the buffers it binds that can change: the borrowed
     /// ones, then the records, the draw buffer and the output.
     group: Option<(GroupKey, wgpu::BindGroup)>,
-    /// The vertex stage's group per drawn meshlet (see `draw`).
-    list_groups: Option<(ListGroupKey, Vec<wgpu::BindGroup>)>,
+    /// The vertex stage's group per meshlet (see `draw`).
+    list_groups: Option<(ListGroupKey, Arc<[wgpu::BindGroup]>)>,
 }
 
 /// The buffers of a group that can change between two frames.
 type GroupKey = ([wgpu::Buffer; BORROWED_COUNT], [wgpu::Buffer; OWNED_COUNT]);
 
-/// What the list groups bind: the output under one layout.
-type ListGroupKey = (wgpu::Buffer, ListLayout);
+/// What the list groups bind: the output, the region and stride of its
+/// lists, and the geometry's meshlets (one group each).
+type ListGroupKey = (wgpu::Buffer, u32, u32, u32);
 
 /// Changing buffers the culling owns in its group: records, draw buffer,
 /// output.
 const OWNED_COUNT: usize = 3;
-
-/// Words between two instance lists of a culler with `region` slots per
-/// region under `limits`: the region rounded up to the storage offset
-/// alignment (each list binds at its own offset).
-fn list_stride(limits: &wgpu::Limits, region: u32) -> u32 {
-    let align = limits.min_storage_buffer_offset_alignment / WORD_BYTES as u32;
-    region.max(1).next_multiple_of(align.max(1))
-}
-
-/// Bytes of the lists of `meshlets` meshlets `stride` words apart, when one
-/// storage binding of `limits` holds them.
-fn fitting_output(limits: &wgpu::Limits, meshlets: u32, stride: u32) -> Option<u64> {
-    let bytes = u64::from(meshlets) * u64::from(stride) * WORD_BYTES;
-    Some(bytes).filter(|&bytes| {
-        bytes
-            <= limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size)
-    })
-}
 
 impl MeshletCull {
     /// Builds the pipeline; the draw buffer and the lists grow to the first
@@ -152,17 +136,22 @@ impl MeshletCull {
         let stride = record_stride(&limits);
         let layout = Self::layout(device);
         let params_bytes = records_bytes(stride, MAX_LOD_LEVELS);
+        let shader = module(device);
         Self {
-            pipeline: pipeline(device, &layout, ENTRY),
-            args: DispatchArgs::new(device),
+            pipeline: pipeline(device, (&shader, &layout), ENTRY),
+            args: DispatchArgs::new(device, &shader),
             layout,
             stride,
             rows: limits.max_compute_workgroups_per_dimension,
+            group_limit: limits.max_compute_workgroups_per_dimension,
+            list_limits: ListLimits::of(&limits),
             params: buffer(device, "meshlet records", params_bytes, PARAMS_USAGE),
             draw: buffer(device, "meshlet draws", INITIAL_BYTES, DRAW_USAGE),
             output: buffer(device, "meshlet lists", INITIAL_BYTES, OUTPUT_USAGE),
             lists: ListLayout::default(),
             records: Vec::new(),
+            staged: None,
+            stats_on: false,
             readback: KeptReadback::new(device),
             stats: None,
             group: None,
@@ -175,7 +164,8 @@ impl MeshletCull {
     /// queue writes. Call it once per submit, after the culler staged its
     /// frame and after the previous frame's submit (it also advances the
     /// readback). Whether it staged: [`false`] when the lists (a region's
-    /// room per meshlet) pass one storage binding, and nothing is culled.
+    /// room per meshlet) pass one storage binding (see the `lists`
+    /// module), and nothing is culled.
     ///
     /// The lists hold the pairs `view` keeps, for that view only: the cone
     /// test drops meshlets facing away from `view.eye`, so a pass from
@@ -190,9 +180,10 @@ impl MeshletCull {
     ) -> bool {
         self.advance_readback();
         let stride = self.fit_lists(device, culler.region(), geometry);
-        stride
-            .map(|stride| self.stage_records((device, queue), (culler, geometry, view), stride))
-            .is_some()
+        let staged = stride
+            .map(|stride| self.stage_records((device, queue), (culler, geometry, view), stride));
+        self.staged = staged.map(|()| geometry.draws.clone());
+        self.staged.is_some()
     }
 
     /// Grows the lists to `geometry`'s meshlets at a stride holding
@@ -204,9 +195,8 @@ impl MeshletCull {
         region: u32,
         geometry: &MeshletGeometry,
     ) -> Option<u32> {
-        let limits = device.limits();
-        let stride = list_stride(&limits, region);
-        let output = fitting_output(&limits, geometry.meshlets, stride);
+        let stride = self.list_limits.stride(region);
+        let output = self.list_limits.output_bytes(geometry.meshlets, stride);
         output.map(|bytes| {
             let lists = ("meshlet lists", OUTPUT_USAGE);
             self.output = grown(device, (&self.output, bytes), lists);
@@ -225,7 +215,7 @@ impl MeshletCull {
         stride: u32,
     ) {
         let frame = MeshletFrame {
-            group_limit: device.limits().max_compute_workgroups_per_dimension,
+            group_limit: self.group_limit,
             ..MeshletFrame::new(view, culler.region(), stride)
         };
         let drawn = culler.drawn_levels();
@@ -246,14 +236,21 @@ impl MeshletCull {
     /// there): the reset of the draw records from `geometry`'s template,
     /// then one dispatch per level with meshlets (several for a level of
     /// more meshlets than a dispatch has rows), each sized by the args pass
-    /// before them. Then the copy of the drawn meshlets' records for the
-    /// readback, unless one is in flight.
+    /// before them. Then, with [`Self::set_stats`] on, the copy of the
+    /// drawn meshlets' records for the readback, unless one is in flight.
+    ///
+    /// Whether it recorded: [`false`] (nothing recorded) unless the last
+    /// `stage` staged `geometry` and no `record` followed it.
+    #[must_use]
     pub fn record(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
         culler: &Culler,
         geometry: &MeshletGeometry,
-    ) {
+    ) -> bool {
+        if self.staged.take().as_ref() != Some(&geometry.draws) {
+            return false;
+        }
         let borrowed = [
             &culler.src_buffer,
             &culler.visible_indices,
@@ -274,23 +271,33 @@ impl MeshletCull {
             self.stride,
             self.args.dispatches(),
         );
-        self.readback
-            .copy(device, encoder, (&self.draw, self.lists.drawn));
+        if self.stats_on {
+            self.readback
+                .copy(device, encoder, (&self.draw, self.lists.drawn));
+        }
+        true
     }
 
-    /// What the last completed readback found; [`None`] before the first.
+    /// Whether [`record`](Self::record) copies the draw records out for
+    /// [`Self::stats`] (default off: a frame pays no copy). Turning it off
+    /// clears the stats; a readback in flight still completes.
+    pub fn set_stats(&mut self, on: bool) {
+        self.stats_on = on;
+        if !on {
+            self.stats = None;
+        }
+    }
+
+    /// What the last completed readback found; [`None`] before the first,
+    /// and while [`Self::set_stats`] is off.
     #[must_use]
     pub fn stats(&self) -> Option<MeshletStats> {
-        self.stats
+        self.stats.filter(|_| self.stats_on)
     }
 
     /// Advances the readback; a completed one sets [`Self::stats`].
     fn advance_readback(&mut self) {
-        let meshlets = self.lists.drawn;
-        let stats = self
-            .readback
-            .poll()
-            .map(|kept| MeshletStats { kept, meshlets });
+        let stats = self.readback.poll();
         stats.into_iter().for_each(|stats| self.stats = Some(stats));
     }
 
@@ -376,17 +383,6 @@ impl MeshletCull {
     }
 }
 
-/// The meshlets of the first `drawn` of `levels` (finest first, back to
-/// back from meshlet `0`): one past the last one's.
-fn drawn_meshlets(levels: &[std::ops::Range<u32>], drawn: u32) -> u32 {
-    levels
-        .iter()
-        .take(drawn as usize)
-        .map(|meshlets| meshlets.end)
-        .max()
-        .unwrap_or(0)
-}
-
 /// `current`, or a new buffer labelled `label` with `usage` of at least
 /// `bytes` when `current` is shorter.
 pub(super) fn grown(
@@ -402,6 +398,7 @@ pub(super) fn grown(
 
 mod args;
 mod draw;
+mod lists;
 mod readback;
 mod records;
 #[cfg(feature = "test-util")]

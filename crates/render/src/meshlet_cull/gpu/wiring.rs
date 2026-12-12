@@ -3,6 +3,7 @@
 //! indirect dispatch of the culling.
 
 use super::args::DISPATCH_BYTES;
+use super::records::record_offset;
 use crate::meshlet_cull::MeshletParams;
 
 /// Generated from `crates/gpu-meshlet-cull` (`cs_main_meshlet` and
@@ -43,8 +44,9 @@ pub(super) fn buffer(
 
 /// Records one indirect dispatch per record of `records` with meshlets
 /// into `encoder`, from record `r`'s args in `dispatches`
-/// (`cs_main_meshlet_args` wrote them: `x` over the instances the level lists, `y` over the record's
-/// meshlets, which `level_records` chunks to the device's rows). The `x`
+/// (`cs_main_meshlet_args` wrote them: `x` over the instances the level
+/// lists, `y` over the record's meshlets, which `level_records` chunks to
+/// the device's rows). The `x`
 /// cap is the instance culler's own: its dispatch covers a region's
 /// instances in one dimension at the same 64 per workgroup.
 pub(super) fn dispatch(
@@ -62,23 +64,27 @@ pub(super) fn dispatch(
         timestamp_writes: None,
     });
     pass.set_pipeline(pipeline);
-    for (level, record) in records.iter().enumerate() {
+    for (index, record) in records.iter().enumerate() {
         if record.meshlets == 0 {
             continue;
         }
-        // `MAX_LOD_LEVELS` records keep every offset far below `u32::MAX`.
-        // The record buffer stays far below `u32::MAX` bytes: a chunk per
-        // 65 535 meshlets of a level.
-        let offset = u32::try_from(level as u64 * stride).unwrap_or(u32::MAX);
-        pass.set_bind_group(0, group, &[offset]);
-        pass.dispatch_workgroups_indirect(dispatches, level as u64 * DISPATCH_BYTES);
+        pass.set_bind_group(0, group, &[record_offset(index, stride)]);
+        pass.dispatch_workgroups_indirect(dispatches, index as u64 * DISPATCH_BYTES);
     }
 }
 
-/// The kernel module's `entry` pipeline over `layout`.
+/// The kernel module (both entries), built once per culling.
+pub(super) fn module(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("meshlet cull"),
+        source: wgpu::ShaderSource::Wgsl(CULL_WGSL.into()),
+    })
+}
+
+/// The `entry` pipeline of `module` (see [`module`]) over `layout`.
 pub(super) fn pipeline(
     device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
+    (module, layout): (&wgpu::ShaderModule, &wgpu::BindGroupLayout),
     entry: &str,
 ) -> wgpu::ComputePipeline {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -86,14 +92,10 @@ pub(super) fn pipeline(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("meshlet cull"),
-        source: wgpu::ShaderSource::Wgsl(CULL_WGSL.into()),
-    });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(entry),
         layout: Some(&pipeline_layout),
-        module: &module,
+        module,
         entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,

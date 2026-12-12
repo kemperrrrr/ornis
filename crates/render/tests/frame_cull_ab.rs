@@ -41,8 +41,9 @@
 //! frame's early / deferred / late / culled counts), and `meshlet`:
 //! `indirect` with the g-buffer drawing only the meshlets of the
 //! compacted batch inside the frustum and facing the eye (#235, stage 2b;
-//! its `meshlets` line gives the pairs the last readback kept and the
-//! output slots), and `lod`: `linear`
+//! its `meshlets` line gives the pairs the block's last readback kept and
+//! the meshlet draws of that frame), and `indirect_lod` / `meshlet_lod`:
+//! the two with the camera list split by mesh level, and `lod`: `linear`
 //! with the camera list split by mesh level (#126; the scene's sphere
 //! carries halved levels, see `sphere_lod_chain`, and its caster lists
 //! draw each caster's camera level, #373), and `lod_full`: `lod` with the
@@ -92,7 +93,8 @@ use glam::{Mat4, Vec3};
 use ornis_core::{ComponentChanges, Entity};
 use ornis_render::{
     CullDisengaged, FrameCullStats, FrameCulling, InstanceData, LodSelection, MAX_LOD_LEVELS, Mesh,
-    Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets,
+    MeshletDrawStatus, Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
+    sphere_lod_meshlets,
 };
 use report::{Sample, Series, Writes, report};
 use scene::{
@@ -144,12 +146,15 @@ impl Bench {
     fn new(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) -> Self {
         let (renderer, view_proj) = lit_renderer(&device, &queue, spec.far, spec.all_lights);
         let chain = sphere_lod_chain(spec.tessellation);
-        let split = renderer.set_shared_meshlets(&device, &sphere_lod_meshlets(1.0, &chain));
+        let mesh = create_sphere_lods(&device, 1.0, &chain);
+        let meshlets = sphere_lod_meshlets(1.0, &chain);
+        let split = renderer.set_shared_meshlets(&device, &mesh, &meshlets);
         assert!(split, "{}: the sphere splits into meshlets", spec.label);
+        renderer.set_meshlet_stats(true);
         let mut instances = grid(spec.count);
         instances.extend(spec.occluded.then(occluder));
         Self {
-            mesh: create_sphere_lods(&device, 1.0, &chain),
+            mesh,
             entities: (0..instances.len() as u32).map(Entity::new).collect(),
             instances,
             stamps: Stamps::new(&device, &queue),
@@ -266,7 +271,25 @@ impl Bench {
             .renderer
             .read_occlusion_counts(&self.device, &self.queue);
         series.meshlets = self.renderer.meshlet_stats();
+        series.meshlet_status = self.renderer.meshlet_draw_status();
     }
+}
+
+/// Panics unless the block of `arm` drew as its arm asks: a meshlet arm's
+/// last frame through the meshlets, with a readback since the block turned
+/// the culling on; any other arm's through the instance draw.
+fn assert_meshlets(spec: SceneSpec, arm: Arm, series: &Series) {
+    let expected = match arm.meshlet {
+        true => MeshletDrawStatus::Drawn,
+        false => MeshletDrawStatus::Off,
+    };
+    let (status, read) = (series.meshlet_status, series.meshlets.is_some());
+    assert!(
+        status == expected && read == arm.meshlet,
+        "{} {}: meshlets {status:?}, readback {read}",
+        spec.label,
+        arm.name
+    );
 }
 
 /// Panics unless `arm` culled with nothing disengaged (`Off`: never
@@ -348,12 +371,7 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
             bench.block(arm, BLOCK_FRAMES, &mut series[index]);
             assert_engaged(spec, arm, series[index].stats);
             armed[index] += bench.armed;
-            assert!(
-                !arm.meshlet || series[index].meshlets.is_some(),
-                "{} {}: the meshlet culling ran",
-                spec.label,
-                arm.name
-            );
+            assert_meshlets(spec, arm, &series[index]);
         }
     }
     println!(

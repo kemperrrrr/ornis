@@ -72,6 +72,24 @@ const MESHLET: Arm = Arm {
     ..INDIRECT
 };
 
+/// [`INDIRECT`] with the camera list split by mesh level ([`BENCH_LOD`]):
+/// the GPU compaction's levels, the in-run reference of [`MESHLET_LOD`].
+/// Reported, not gated.
+const INDIRECT_LOD: Arm = Arm {
+    name: "indirect_lod",
+    lod: true,
+    ..INDIRECT
+};
+
+/// [`MESHLET`] over the levels of [`INDIRECT_LOD`] (#235 review): the
+/// meshlets of each instance's level, so the far spheres cull the few wide
+/// meshlets of a coarse level. Reported next to `indirect_lod`, not gated.
+const MESHLET_LOD: Arm = Arm {
+    name: "meshlet_lod",
+    lod: true,
+    ..MESHLET
+};
+
 /// [`INDIRECT`] plus the two-phase Hi-Z occlusion test (#233 M1): the
 /// compacted camera list split against the previous and the current
 /// depth pyramid. Reported next to `indirect`, not gated.
@@ -102,10 +120,11 @@ const LOD_FULL: Arm = Arm {
 
 /// The interleaved arms, in report order. Each compared pair (`off` /
 /// `off_full`, `lod_full` / `lod`, `lod` / `linear`, `linear` / `auto`,
-/// `auto` / `indirect`, `indirect` / `meshlet`) sits side by side, so it
-/// runs back to back in every round ([`round_order`]); `occlusion`
-/// follows one block after `indirect`.
-pub(super) const ARMS: [Arm; 10] = [
+/// `auto` / `indirect`, `indirect` / `meshlet`, `meshlet_lod` /
+/// `indirect_lod`) sits side by side, so it runs back to back in every
+/// round ([`round_order`]); `occlusion` follows three blocks after
+/// `indirect`.
+pub(super) const ARMS: [Arm; 12] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -114,6 +133,8 @@ pub(super) const ARMS: [Arm; 10] = [
     arm("auto", FrameCulling::Auto, false),
     INDIRECT,
     MESHLET,
+    MESHLET_LOD,
+    INDIRECT_LOD,
     OCCLUSION,
     BVH,
 ];

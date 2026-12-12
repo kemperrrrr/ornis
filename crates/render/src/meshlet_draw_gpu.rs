@@ -14,8 +14,11 @@
 //! * a screen-filling field of small spheres: every list fills with many
 //!   instances, frame after frame.
 //!
-//! The meshlets of a mesh they do not belong to change the pixels: the
-//! premise that the gates compare the meshlet draw, not a fallback.
+//! Every culled frame reports [`MeshletDrawStatus::Drawn`], and meshlets
+//! of the right shape over the wrong vertices change the pixels: the
+//! premise that the gates compare the meshlet draw, not a fallback. The
+//! upload refuses meshlets of another level count, and a batch drawing
+//! another mesh than the meshlets' keeps the instance draw.
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_assets::meshlets::MeshletSet;
@@ -23,7 +26,7 @@ use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::UnitVec3;
 
 use super::indirect_draw_gpu::{offscreen_frame, surface_config};
-use super::{InstanceData, MaterialIdx, Renderer3D, test_util};
+use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D, test_util};
 use crate::gpu_culling::LevelRanges;
 use crate::lod::LodSelection;
 use crate::mesh::{Mesh, create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets};
@@ -131,12 +134,12 @@ fn dense_field() -> Vec<InstanceData> {
 }
 
 /// A renderer on the compaction path under `lod`, lit by an unshadowed
-/// key light, with `meshlets` uploaded for the batch and meshlet culling
-/// `on` or off.
+/// key light, with `meshlets` uploaded for the batch `mesh` and meshlet
+/// culling (and its stats) `on` or off.
 fn renderer(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     lod: LodSelection,
-    (meshlets, on): (&MeshletSet, bool),
+    (mesh, meshlets, on): (&Mesh, &MeshletSet, bool),
 ) -> Renderer3D {
     let renderer = Renderer3D::new(device, &surface_config(), 1);
     let mut gray = ornis_core::OpenPBRMaterial::dielectric();
@@ -154,8 +157,9 @@ fn renderer(
     renderer.set_indirect_draw(true);
     renderer.set_lod_selection(lod);
     renderer.set_meshlet_culling(on);
+    renderer.set_meshlet_stats(on);
     assert!(
-        renderer.set_shared_meshlets(device, meshlets),
+        renderer.set_shared_meshlets(device, mesh, meshlets),
         "the sphere splits"
     );
     renderer
@@ -180,23 +184,26 @@ fn frame(
 
 /// The frame of `instances` (over the batch `mesh`, meshlets `set`)
 /// without meshlet culling under `lod`, then [`FRAMES`] frames with it,
-/// each asserted pixel-identical to the first; the culled run's last
-/// readback.
+/// each asserted drawn through the meshlets and pixel-identical to the
+/// first; the culled run's last readback.
 fn culled_like_unculled(
     gpu: (&wgpu::Device, &wgpu::Queue),
     (mesh, set, instances): (&Mesh, &MeshletSet, &[InstanceData]),
     lod: LodSelection,
 ) -> (Vec<u8>, MeshletStats) {
-    let unculled = renderer(gpu, lod, (set, false));
+    let unculled = renderer(gpu, lod, (mesh, set, false));
     let reference = frame(gpu, &unculled, (mesh, instances));
     assert!(
         reference.iter().any(|&channel| channel > 0),
         "the field renders"
     );
     assert_eq!(unculled.meshlet_stats(), None, "off culls no meshlet");
-    let culled = renderer(gpu, lod, (set, true));
+    assert_eq!(unculled.meshlet_draw_status(), MeshletDrawStatus::Off);
+    let culled = renderer(gpu, lod, (mesh, set, true));
     for index in 0..FRAMES {
         let pixels = frame(gpu, &culled, (mesh, instances));
+        let status = culled.meshlet_draw_status();
+        assert_eq!(status, MeshletDrawStatus::Drawn, "frame {index}");
         assert!(pixels == reference, "frame {index}: pixels differ");
     }
     let stats = culled.meshlet_stats().expect("a readback completed");
@@ -220,13 +227,46 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
         stats.kept > 0 && (stats.kept as usize) < instances.len() * finest,
         "some meshlets culled, some kept: {stats:?}"
     );
-    let wrong = sphere_lod_meshlets(1.0, &[(8, 6)]);
-    let mismatched = renderer(gpu, FIELD_LOD, (&wrong, true));
+    // Three levels inside the mesh's vertices, numbering the wrong ones.
+    let wrong = sphere_lod_meshlets(1.0, &[(12, 8), (6, 4), (6, 4)]);
+    let mismatched = renderer(gpu, FIELD_LOD, (&mesh, &wrong, true));
     let pixels = frame(gpu, &mismatched, (&mesh, &instances));
     assert!(
         pixels != reference,
         "premise: the g-buffer shows the meshlet draw"
     );
+    let one_level = sphere_lod_meshlets(1.0, &[(8, 6)]);
+    assert!(
+        !mismatched.set_shared_meshlets(&device, &mesh, &one_level),
+        "a level count unlike the mesh's is refused"
+    );
+}
+
+#[test]
+fn meshlet_draw_keeps_the_instance_draw_of_another_mesh() {
+    let Some((device, queue)) = test_util::try_device() else {
+        eprintln!(
+            "SKIPPED (meshlet_draw_keeps_the_instance_draw_of_another_mesh): no wgpu adapter"
+        );
+        return;
+    };
+    let gpu = (&device, &queue);
+    let chain = sphere_lod_chain(TESSELLATION);
+    let (mesh, other) = (
+        create_sphere_lods(&device, 1.0, &chain),
+        create_sphere_lods(&device, 1.0, &chain),
+    );
+    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), field());
+    let reference = frame(
+        gpu,
+        &renderer(gpu, FIELD_LOD, (&mesh, &set, false)),
+        (&other, &instances),
+    );
+    let culled = renderer(gpu, FIELD_LOD, (&mesh, &set, true));
+    let pixels = frame(gpu, &culled, (&other, &instances));
+    let status = culled.meshlet_draw_status();
+    assert_eq!(status, MeshletDrawStatus::OtherMesh);
+    assert!(pixels == reference, "the instance draw of the other mesh");
 }
 
 #[test]

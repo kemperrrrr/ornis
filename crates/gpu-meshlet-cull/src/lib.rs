@@ -54,7 +54,7 @@
 //! | 0 | 5 | meshlet bounds: [`BOUNDS_WORDS`] `f32`s per meshlet |
 //! | 0 | 6 | one draw record per meshlet (atomic) |
 //! | 0 | 7 | output: one instance list per meshlet |
-//! | 0 | 8 | `cs_main_meshlet_args` only: the indirect dispatch args, [`DISPATCH_WORDS`] per record |
+//! | 0 | 8 | `cs_main_meshlet_args` only: dispatch args, [`DISPATCH_WORDS`] per record |
 
 #![no_std]
 #![warn(missing_docs)]

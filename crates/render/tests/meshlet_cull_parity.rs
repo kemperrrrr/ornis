@@ -166,7 +166,10 @@ fn run(instances: &[InstanceData], view: &MeshletView, rows: u32) -> Option<(Run
     );
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     culler.record_compact(&mut encoder);
-    cull.record((&device, &mut encoder), &culler, &geometry);
+    assert!(
+        cull.record((&device, &mut encoder), &culler, &geometry),
+        "the staged geometry records"
+    );
     queue.submit([encoder.finish()]);
     let snapshot = cull.snapshot(&device, &queue)?;
     let visible = read_bytes_back(

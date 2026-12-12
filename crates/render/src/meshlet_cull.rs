@@ -1,19 +1,18 @@
 //! Meshlet culling of the shared mesh batch (#235, stage 2).
 //!
-//! The instance culler ([`Culler`](crate::gpu_culling::Culler)) leaves each
-//! detail level a region of visible instance slots. [`MeshletCull`](crate::meshlet_cull::MeshletCull) then
-//! tests every pair of a listed instance and a meshlet of its level against
-//! the frustum and, where the colour pipelines cull back faces, against the
-//! meshlet's normal cone (the `ornis-gpu-meshlet-cull` kernel, see its
-//! crate docs), and appends each kept pair's instance to its meshlet's
-//! instance list:
+//! The instance culler ([`Culler`]) leaves each detail level a region of
+//! visible instance slots. [`MeshletCull`] then tests every pair of a
+//! listed instance and a meshlet of its level against the frustum and,
+//! where the colour pipelines cull back faces, against the meshlet's normal
+//! cone (the `ornis-gpu-meshlet-cull` kernel, see its crate docs), and
+//! appends each kept pair's instance to its meshlet's instance list:
 //!
-//! * one list per meshlet, [`MeshletFrame::list_stride`](crate::meshlet_cull::MeshletFrame::list_stride) words apart (a
+//! * one list per meshlet, [`MeshletFrame::list_stride`] words apart (a
 //!   region's room, rounded up to the storage offset alignment), holding
 //!   the kept instances' `PerObject` indices in no fixed order;
 //! * one `DrawIndexedIndirectArgs` per meshlet over its static triangles in
-//!   [`meshlet_indices`](crate::meshlet_cull::meshlet_indices) (the mesh's own vertex numbers), whose instance
-//!   count the kernel counts up — the template [`meshlet_draws`](crate::meshlet_cull::meshlet_draws) resets
+//!   [`meshlet_indices`] (the mesh's own vertex numbers), whose instance
+//!   count the kernel counts up — the template [`meshlet_draws`] resets
 //!   every frame.
 //!
 //! The renderer draws each meshlet with the g-buffer's indirect vertex
@@ -21,14 +20,24 @@
 //! culler's levels, at meshlet granularity.
 //!
 //! Each dispatch is sized on the GPU from its level's listed instance
-//! count (the kernel's `cs_main_meshlet_args`), not from the region's capacity.
+//! count (the kernel's `cs_main_meshlet_args`), not from the region's
+//! capacity.
 //!
-//! The meshlets come from [`MeshletSet`](ornis_assets::meshlets::MeshletSet) (`ornis-assets`), uploaded once
-//! per mesh as a [`MeshletGeometry`](crate::meshlet_cull::MeshletGeometry). `meshlet_cull_reference` is the CPU
+//! The meshlets come from [`MeshletSet`] (`ornis-assets`), uploaded once
+//! per mesh as a [`MeshletGeometry`]. `meshlet_cull_reference` is the CPU
 //! mirror the parity gate holds the kernel to. The renderer draws the
 //! output in the g-buffer pass when meshlet culling is on (stage 2b, see
-//! [`Renderer3D::set_meshlet_culling`](crate::Renderer3D::set_meshlet_culling)):
-//! one indexed indirect draw per meshlet.
+//! [`Renderer3D::set_meshlet_culling`]): one indexed indirect draw per
+//! meshlet.
+//!
+//! [`Culler`]: crate::gpu_culling::Culler
+//! [`MeshletCull`]: crate::meshlet_cull::MeshletCull
+//! [`MeshletFrame::list_stride`]: crate::meshlet_cull::MeshletFrame::list_stride
+//! [`meshlet_indices`]: crate::meshlet_cull::meshlet_indices
+//! [`meshlet_draws`]: crate::meshlet_cull::meshlet_draws
+//! [`MeshletSet`]: ornis_assets::meshlets::MeshletSet
+//! [`MeshletGeometry`]: crate::meshlet_cull::MeshletGeometry
+//! [`Renderer3D::set_meshlet_culling`]: crate::Renderer3D::set_meshlet_culling
 
 use std::ops::Range;
 
@@ -45,6 +54,7 @@ mod gpu;
 #[cfg(any(test, feature = "test-util"))]
 mod reference;
 
+pub(crate) use gpu::MeshletDraws;
 #[cfg(feature = "test-util")]
 pub use gpu::MeshletSnapshot;
 pub use gpu::{MeshletCull, MeshletStats};
@@ -215,7 +225,8 @@ pub(crate) fn meshlet_chunks(meshlets: &Range<u32>, rows: u32) -> impl Iterator<
 /// Meshlets of `set`, when it holds some and its [`meshlet_indices`] fit
 /// `u32` offsets.
 fn meshlet_count(set: &MeshletSet) -> Option<u32> {
-    u32::try_from(set.triangles.len() * TRIANGLE_CORNERS as usize).ok()?;
+    let indices = set.triangles.len().checked_mul(TRIANGLE_CORNERS as usize)?;
+    u32::try_from(indices).ok()?;
     u32::try_from(set.meshlets.len())
         .ok()
         .filter(|&meshlets| meshlets > 0)
@@ -224,6 +235,12 @@ fn meshlet_count(set: &MeshletSet) -> Option<u32> {
 /// The meshlet-ordered index buffer of `set`: each meshlet's triangles in
 /// the mesh's own vertex numbers (the levels' base vertices included),
 /// meshlet after meshlet.
+///
+/// # Panics
+///
+/// When `set` is malformed: a meshlet's triangle or vertex offset past the
+/// end of `set.triangles` or `set.vertices`, or a local vertex past them
+/// (a [`MeshletSet`] from `ornis-assets` never is).
 #[must_use]
 pub fn meshlet_indices(set: &MeshletSet) -> Vec<u32> {
     set.meshlets
@@ -242,16 +259,16 @@ pub fn meshlet_indices(set: &MeshletSet) -> Vec<u32> {
 
 /// The draw buffer before a frame: one `DrawIndexedIndirectArgs` per
 /// meshlet of `set` over its triangles in [`meshlet_indices`], no instance
-/// yet. Offsets wrap past `u32::MAX`
-/// indices, which [`MeshletGeometry::new`] refuses to upload.
+/// yet. Counts and offsets wrap past `u32::MAX` indices (in every build),
+/// which [`MeshletGeometry::new`] refuses to upload.
 #[must_use]
 pub fn meshlet_draws(set: &MeshletSet) -> Vec<u32> {
     let mut words = Vec::with_capacity(set.meshlets.len() * MESHLET_DRAW_WORDS);
-    let mut first_index = 0;
+    let mut first_index = 0u32;
     for meshlet in &set.meshlets {
-        let index_count = meshlet.triangle_count * TRIANGLE_CORNERS;
+        let index_count = meshlet.triangle_count.wrapping_mul(TRIANGLE_CORNERS);
         words.extend([index_count, 0, first_index, 0, 0]);
-        first_index += index_count;
+        first_index = first_index.wrapping_add(index_count);
     }
     words
 }
@@ -296,6 +313,10 @@ impl MeshletGeometry {
     ///
     /// A level of more meshlets than the device's workgroup limit per
     /// dimension (65 535 by default) is culled in several dispatches.
+    ///
+    /// # Panics
+    ///
+    /// When `set` is malformed (see [`meshlet_indices`]).
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
         meshlet_count(set).map(|meshlets| Self::upload(device, set, meshlets))

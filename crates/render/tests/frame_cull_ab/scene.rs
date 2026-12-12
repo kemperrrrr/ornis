@@ -99,8 +99,9 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         occluded: true,
     },
     // #235 stage 2b: spheres of ~140 narrow meshlets each, so the cone
-    // test has back faces to drop; the `cpu` far plane keeps the kept
-    // pairs within one output binding.
+    // test has back faces to drop; 40 000 instances keep the instance
+    // lists (a culler region's room for each meshlet of every level)
+    // inside one storage binding.
     SceneSpec {
         label: "dense",
         count: 40_000,

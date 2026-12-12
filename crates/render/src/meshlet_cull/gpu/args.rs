@@ -1,10 +1,12 @@
 //! Indirect dispatch args of the meshlet culling (#235): the kernel's
-//! `cs_main_meshlet_args` sizes each record's `cs_main_meshlet` dispatch from its level's listed
-//! instance count on the GPU, so a frame dispatches the instances it lists
-//! rather than the room its regions hold.
+//! `cs_main_meshlet_args` sizes each record's `cs_main_meshlet` dispatch
+//! from its level's listed instance count on the GPU, so a frame
+//! dispatches the instances it lists rather than the room its regions
+//! hold.
 
 use std::num::NonZeroU64;
 
+use super::records::record_offset;
 use super::{PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES, buffer, pipeline, storage_entry};
 use crate::meshlet_cull::MeshletParams;
 
@@ -18,8 +20,8 @@ const DISPATCH_BINDING: u32 = 8;
 pub(super) const DISPATCH_WORDS: u64 = 3;
 /// Bytes of one indirect dispatch.
 pub(super) const DISPATCH_BYTES: u64 = DISPATCH_WORDS * WORD_BYTES;
-/// Usage of the dispatch args: `cs_main_meshlet_args` writes them, `cs_main_meshlet` dispatches
-/// from them.
+/// Usage of the dispatch args: `cs_main_meshlet_args` writes them,
+/// `cs_main_meshlet` dispatches from them.
 const DISPATCH_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::INDIRECT);
 
@@ -46,11 +48,12 @@ fn dispatch_bytes(count: usize) -> u64 {
 }
 
 impl DispatchArgs {
-    /// Builds the pipeline and room for one record's dispatch.
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    /// Builds the pipeline of the kernel's `module` and room for one
+    /// record's dispatch.
+    pub(super) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule) -> Self {
         let layout = Self::layout(device);
         Self {
-            pipeline: pipeline(device, &layout, ENTRY),
+            pipeline: pipeline(device, (module, &layout), ENTRY),
             layout,
             dispatches: buffer(
                 device,
@@ -62,8 +65,8 @@ impl DispatchArgs {
         }
     }
 
-    /// The dispatch args `cs_main_meshlet` dispatches from: record `r`'s at byte
-    /// `r · DISPATCH_BYTES`.
+    /// The dispatch args `cs_main_meshlet` dispatches from: record `r`'s at
+    /// byte `r · DISPATCH_BYTES`.
     pub(super) fn dispatches(&self) -> &wgpu::Buffer {
         &self.dispatches
     }
@@ -77,8 +80,8 @@ impl DispatchArgs {
         }
     }
 
-    /// Records one `cs_main_meshlet_args` workgroup per record of `records` with
-    /// meshlets into `encoder`, in a pass of its own, reading the listed
+    /// Records one `cs_main_meshlet_args` workgroup per record of `records`
+    /// with meshlets into `encoder`, in a pass of its own, reading the listed
     /// counts from `counts` and each record from `params` at `stride`
     /// bytes apart.
     pub(super) fn record(
@@ -98,9 +101,7 @@ impl DispatchArgs {
             if record.meshlets == 0 {
                 continue;
             }
-            // Far below `u32::MAX`: see `dispatch`.
-            let offset = u32::try_from(index as u64 * stride).unwrap_or(u32::MAX);
-            pass.set_bind_group(0, &group, &[offset]);
+            pass.set_bind_group(0, &group, &[record_offset(index, stride)]);
             pass.dispatch_workgroups(1, 1, 1);
         }
     }

@@ -88,6 +88,7 @@ pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, Textured
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
 pub use lights::{LightUploadStats, MAX_LIGHTS, ShadingDebug, count_light_drops};
+pub use meshlet_draw::MeshletDrawStatus;
 pub(crate) use occlusion::DEPTH_READBACK;
 #[cfg(feature = "test-util")]
 pub use occlusion::{

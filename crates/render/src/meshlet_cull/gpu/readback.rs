@@ -14,7 +14,7 @@ use super::{INSTANCE_COUNT_WORD, grown};
 use crate::meshlet_cull::MESHLET_DRAW_WORDS;
 
 /// What the last completed readback found: the pairs one frame kept and
-/// the meshlet draws it issued.
+/// the meshlet draws that frame issued (both from the copied frame).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeshletStats {
     /// Pairs of a listed instance and a meshlet the frame kept.
@@ -45,8 +45,8 @@ enum Phase {
 pub(super) struct KeptReadback {
     /// `MAP_READ | COPY_DST`, grown to the records copied.
     buffer: wgpu::Buffer,
-    /// Bytes the last copy wrote.
-    copied: u64,
+    /// Draw records the last copy wrote: that frame's meshlet draws.
+    copied: u32,
     /// Shared with the map callback.
     phase: Arc<Mutex<Phase>>,
 }
@@ -95,14 +95,15 @@ impl KeptReadback {
         }
         self.buffer = grown(device, (&self.buffer, bytes), (LABEL, USAGE));
         encoder.copy_buffer_to_buffer(draw, 0, &self.buffer, 0, bytes);
-        self.copied = bytes;
+        self.copied = records;
         *lock(&self.phase) = Phase::Copied;
     }
 
-    /// Advances the readback; the kept pairs once a map completed. Call it
-    /// after the encoder of the last [`copy`](Self::copy) was submitted
-    /// (the next frame): a map requested before that submit would fail it.
-    pub(super) fn poll(&self) -> Option<u32> {
+    /// Advances the readback; the copied frame's stats once a map
+    /// completed. Call it after the encoder of the last [`copy`](Self::copy)
+    /// was submitted (the next frame): a map requested before that submit
+    /// would fail it.
+    pub(super) fn poll(&self) -> Option<MeshletStats> {
         let phase = *lock(&self.phase);
         match phase {
             Phase::Copied => {
@@ -124,7 +125,7 @@ impl KeptReadback {
         *lock(&self.phase) = Phase::Mapping;
         let phase = Arc::clone(&self.phase);
         self.buffer
-            .slice(..self.copied)
+            .slice(..self.copied_bytes())
             .map_async(wgpu::MapMode::Read, move |result| {
                 *lock(&phase) = match result {
                     Ok(()) => Phase::Mapped,
@@ -135,16 +136,22 @@ impl KeptReadback {
 
     /// Sums the mapped records ([`None`] when the range cannot be read) and
     /// unmaps the buffer.
-    fn take(&self) -> Option<u32> {
+    fn take(&self) -> Option<MeshletStats> {
         let kept = self
             .buffer
-            .slice(..self.copied)
+            .slice(..self.copied_bytes())
             .get_mapped_range()
             .ok()
             .map(|bytes| kept_pairs(&bytemuck::pod_collect_to_vec(&bytes)));
         self.buffer.unmap();
         *lock(&self.phase) = Phase::Idle;
-        kept
+        let meshlets = self.copied;
+        kept.map(|kept| MeshletStats { kept, meshlets })
+    }
+
+    /// Bytes the last copy wrote.
+    fn copied_bytes(&self) -> u64 {
+        RECORD_BYTES * u64::from(self.copied)
     }
 }
 
