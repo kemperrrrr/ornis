@@ -72,19 +72,6 @@ fn pair(vertices: &Vertices, at: u32) -> (f32, f32) {
     (vertices.load(at), vertices.load(at + 1))
 }
 
-/// The attributes of vertex `vertex` of the interleaved `vertices`.
-#[inline(always)]
-fn pulled_attributes(vertices: &Vertices, vertex: u32) -> Attributes {
-    let base = vertex * VERTEX_FLOATS;
-    Attributes {
-        position: triple(vertices, base),
-        normal: triple(vertices, base + NORMAL_FLOAT),
-        uv: pair(vertices, base + UV_FLOAT),
-        tangent: triple(vertices, base + TANGENT_FLOAT),
-        handedness: pair(vertices, base + HANDEDNESS_FLOAT),
-    }
-}
-
 /// G-buffer meshlet vertex stage: the slot record of `vertex_index` picks
 /// the object record and the meshlet, the meshlet's vertex list the mesh
 /// vertex, which is pulled from storage before the shared transform.
@@ -103,7 +90,14 @@ pub fn vs_main_meshlet(
     let meshlet = slots.load(slot * SLOT_WORDS + 1);
     let first = meshlets.load(meshlet * META_WORDS + VERTEX_WORD);
     let vertex = meshlets.load(first + local);
-    let at = pulled_attributes(&vertices, vertex);
+    let base = vertex * VERTEX_FLOATS;
+    let at = Attributes {
+        position: triple(&vertices, base),
+        normal: triple(&vertices, base + NORMAL_FLOAT),
+        uv: pair(&vertices, base + UV_FLOAT),
+        tangent: triple(&vertices, base + TANGENT_FLOAT),
+        handedness: pair(&vertices, base + HANDEDNESS_FLOAT),
+    };
     shade_vertex(object, &camera, &objects, &at);
 }
 

@@ -136,7 +136,7 @@ impl MeshletView {
         // finite eye.
         let centre = Mat4::inverse(&view_proj) * glam::Vec4::Z;
         let eye = glam::Vec4::truncate(centre) / centre.w;
-        let finite = Vec3::is_finite(eye);
+        let finite = eye.is_finite();
         Self {
             view_proj,
             eye: if finite { eye } else { Vec3::ZERO },

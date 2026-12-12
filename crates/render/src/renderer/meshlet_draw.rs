@@ -195,6 +195,7 @@ impl Renderer3D {
     /// g-buffer draws only the meshlets inside the frustum and, where the
     /// pipelines cull back faces, facing the eye. Default off (every frame
     /// unchanged).
+    // qual:api — public opt-in; the frame A/B (separate crate root) and the pixel gates switch it.
     pub fn set_meshlet_culling(&self, enabled: bool) {
         self.meshlet_state().enabled = enabled;
     }
@@ -207,6 +208,7 @@ impl Renderer3D {
     /// draw needs the mesh's vertex buffer to bind as storage and to hold
     /// every vertex the meshlets reference; a frame drawing another mesh
     /// keeps the instance draw.
+    // qual:api — public upload; the frame A/B (separate crate root) and the pixel gates call it.
     pub fn set_shared_meshlets(&self, device: &wgpu::Device, set: &MeshletSet) -> bool {
         let geometry = MeshletGeometry::new(device, set);
         let uploaded = geometry.is_some();
@@ -216,6 +218,7 @@ impl Renderer3D {
 
     /// The last completed readback of the meshlet culling: the pairs one
     /// frame kept and the output slots it had; [`None`] before the first.
+    // qual:api — public readback; the frame A/B (separate crate root) reports it.
     pub fn meshlet_stats(&self) -> Option<MeshletStats> {
         self.meshlet_state()
             .cull

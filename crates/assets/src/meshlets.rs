@@ -94,8 +94,6 @@ impl MeshletSet {
     /// non-finite position, or a mesh whose vertex numbers (`base_vertex`
     /// included) or whose totals in the set would pass `u32::MAX` appends
     /// an empty level (a renderer draws such a mesh without meshlets).
-    // qual:api — the renderer's meshlet upload (#235 stage 2b) calls it; until
-    // then the meshlet parity gate (separate crate root) does.
     pub fn push_level(&mut self, positions: &[[f32; 3]], indices: &[u32], base_vertex: u32) {
         // `fits` keeps every count of the set within `u32`.
         let first = self.meshlets.len() as u32;

@@ -15,11 +15,14 @@ use std::num::NonZeroU64;
 
 use super::{
     MESHLET_BLOCK_INDICES, MESHLET_SLOT_WORDS, MeshletFrame, MeshletGeometry, MeshletParams,
-    MeshletView, meshlet_chunks,
+    MeshletView,
 };
 use crate::gpu_culling::Culler;
 use crate::lod::MAX_LOD_LEVELS;
-use readback::KeptReadback;
+use readback::{KeptReadback, grown_capacity};
+use records::{level_records, record_bytes, record_stride, records_bytes};
+
+pub use readback::MeshletStats;
 
 /// Generated from `crates/gpu-meshlet-cull` (`cs_main`) by
 /// `cargo xtask build-shaders`; CI checks it for drift.
@@ -78,25 +81,6 @@ const OUTPUT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::INDEX)
     .union(wgpu::BufferUsages::COPY_SRC);
 
-/// What the last completed readback found: the pairs one frame kept and
-/// the output slots it had.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MeshletStats {
-    /// Pairs the frame kept, the ones dropped past the capacity included.
-    pub kept: u32,
-    /// Output slots of that frame.
-    pub capacity: u32,
-}
-
-impl MeshletStats {
-    /// Whether the frame kept more pairs than its output held (the extra
-    /// meshlets did not draw; the output grows for the next frames).
-    #[must_use]
-    pub fn overflowed(&self) -> bool {
-        self.kept > self.capacity
-    }
-}
-
 /// Pipeline, output and draw record of the meshlet culling.
 pub struct MeshletCull {
     /// The kernel's pipeline.
@@ -151,35 +135,6 @@ fn fitting_capacity(limits: &wgpu::Limits, capacity: u32) -> u32 {
     capacity.clamp(1, fits.max(1))
 }
 
-/// Bytes between two level records under `limits`.
-fn record_stride(limits: &wgpu::Limits) -> u64 {
-    PARAMS_BYTES.next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment))
-}
-
-/// Bytes of a record buffer holding `count` records `stride` apart,
-/// rounded up to a power of two of records (at least one).
-fn records_bytes(stride: u64, count: usize) -> u64 {
-    stride * (count.max(1) as u64).next_power_of_two()
-}
-
-/// The records of every drawn level of `levels` under `frame`: one per
-/// chunk of at most `rows` meshlets ([`meshlet_chunks`]).
-fn level_records(
-    frame: &MeshletFrame,
-    levels: &[std::ops::Range<u32>],
-    drawn: u32,
-    rows: u32,
-) -> Vec<MeshletParams> {
-    levels
-        .iter()
-        .take(drawn as usize)
-        .zip(0..)
-        .flat_map(|(meshlets, level)| {
-            meshlet_chunks(meshlets, rows).map(move |chunk| frame.level(level, &chunk))
-        })
-        .collect()
-}
-
 /// Bytes of an output of `capacity` slots.
 fn output_bytes(capacity: u32) -> u64 {
     SLOT_BYTES * u64::from(capacity)
@@ -214,29 +169,6 @@ fn buffer(
         usage,
         mapped_at_creation: false,
     })
-}
-
-/// The bytes of `records` at `stride` bytes each (at least one record's
-/// room), as the record buffer holds them.
-fn record_bytes(records: &[MeshletParams], stride: u64) -> Vec<u8> {
-    let stride = usize::try_from(stride).unwrap_or(usize::MAX);
-    let mut bytes = vec![0u8; stride * records.len().max(1)];
-    for (chunk, record) in bytes.chunks_exact_mut(stride).zip(records) {
-        chunk[..size_of::<MeshletParams>()].copy_from_slice(bytemuck::bytes_of(record));
-    }
-    bytes
-}
-
-/// The output slots after a frame kept `kept` pairs into `capacity`: the
-/// next power of two holding them when they overflowed, at most what one
-/// storage binding of `limits` holds.
-fn grown_capacity(limits: &wgpu::Limits, capacity: u32, kept: u32) -> u32 {
-    let wanted = Some(kept)
-        .filter(|&kept| kept > capacity)
-        .map_or(capacity, |kept| {
-            kept.checked_next_power_of_two().unwrap_or(u32::MAX)
-        });
-    fitting_capacity(limits, wanted)
 }
 
 /// Records one dispatch per record of `records` with meshlets into
@@ -491,6 +423,7 @@ impl MeshletCull {
 
 mod draw;
 mod readback;
+mod records;
 #[cfg(feature = "test-util")]
 mod snapshot;
 

@@ -1,6 +1,6 @@
 //! Asynchronous readback of the meshlet culling's slot counter: the pairs
-//! a frame kept, past the output's capacity included, so the next frames
-//! can grow the output (#235, stage 2b).
+//! a frame kept, past the output's capacity included ([`MeshletStats`]),
+//! so the next frames can grow the output (#235, stage 2b).
 //!
 //! One frame copies the counter into a mappable buffer, the next frame
 //! (after that copy was submitted) starts the map, and a later frame reads
@@ -8,6 +8,38 @@
 //! readback is in flight no other copy is recorded.
 
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// What the last completed readback found: the pairs one frame kept and
+/// the output slots it had.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshletStats {
+    /// Pairs the frame kept, the ones dropped past the capacity included.
+    pub kept: u32,
+    /// Output slots of that frame.
+    pub capacity: u32,
+}
+
+impl MeshletStats {
+    /// Whether the frame kept more pairs than its output held (the extra
+    /// meshlets did not draw; the output grows for the next frames).
+    // qual:api — public stats helper; the in-crate pixel gates read it.
+    #[must_use]
+    pub fn overflowed(&self) -> bool {
+        self.kept > self.capacity
+    }
+}
+
+/// The output slots after a frame kept `kept` pairs into `capacity`: the
+/// next power of two holding them when they overflowed, at most what one
+/// storage binding of `limits` holds.
+pub(super) fn grown_capacity(limits: &wgpu::Limits, capacity: u32, kept: u32) -> u32 {
+    let wanted = Some(kept)
+        .filter(|&kept| kept > capacity)
+        .map_or(capacity, |kept| {
+            kept.checked_next_power_of_two().unwrap_or(u32::MAX)
+        });
+    super::fitting_capacity(limits, wanted)
+}
 
 /// Bytes of the counter.
 const COUNTER_BYTES: u64 = std::mem::size_of::<u32>() as u64;
