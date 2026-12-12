@@ -16,6 +16,13 @@ use crate::engine::joints::{hinge_twist, quat_twist};
 /// Repeated per motor kind (revolute/prismatic/wheel) with one shared meaning.
 const MIN_EFFECTIVE_MASS: f32 = 1e-9;
 
+#[derive(Clone, Copy)]
+pub(super) enum DualUpdateDomain {
+    All,
+    #[cfg(feature = "gpu")]
+    Joints,
+}
+
 impl AvbdEngine {
     /// Step-start normal violation of a point (gap + margin).
     pub(super) fn gap_c0(&self, pi: usize, qi: usize) -> f32 {
@@ -461,8 +468,13 @@ impl AvbdEngine {
         }
     }
     /// Dual update for every pair and joint (official dual core).
-    pub(super) fn dual_update(&mut self) {
-        for pi in 0..self.pairs.len() {
+    pub(super) fn dual_update(&mut self, domain: DualUpdateDomain) {
+        let pair_count = if matches!(domain, DualUpdateDomain::All) {
+            self.pairs.len()
+        } else {
+            0
+        };
+        for pi in 0..pair_count {
             let (n, mu) = {
                 let p = &self.pairs[pi];
                 (p.n, p.mu)

@@ -2368,6 +2368,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-avbd"),
+        Some("cs_main_contact_dual"),
+        "crates/physics/src/gpu/avbd_contact_dual_generated.wgsl",
+        "cargo xtask build-shaders --check (AVBD rung-3 contact dual WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-si"),
         Some("cs_main_contact"),
         "crates/physics/src/gpu/si_contact_generated.wgsl",
