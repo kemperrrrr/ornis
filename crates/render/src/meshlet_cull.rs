@@ -17,7 +17,7 @@
 //!   blocks.
 //!
 //! Each dispatch is sized on the GPU from its level's listed instance
-//! count (the kernel's `cs_main_args`), not from the region's capacity.
+//! count (the kernel's `cs_main_meshlet_args`), not from the region's capacity.
 //!
 //! The meshlets come from [`MeshletSet`](ornis_assets::meshlets::MeshletSet) (`ornis-assets`), uploaded once
 //! per mesh as a [`MeshletGeometry`](crate::meshlet_cull::MeshletGeometry). `meshlet_cull_reference` is the CPU
@@ -110,7 +110,7 @@ pub struct MeshletParams {
     pub backface: u32,
     /// Output word of the first index block.
     pub indices: u32,
-    /// The record's index in the record buffer (where `cs_main_args` writes
+    /// The record's index in the record buffer (where `cs_main_meshlet_args` writes
     /// its dispatch).
     pub record: u32,
     /// The device's workgroup limit per dispatch dimension.

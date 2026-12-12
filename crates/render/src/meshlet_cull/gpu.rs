@@ -27,11 +27,11 @@ use records::{level_records, record_bytes, record_stride, records_bytes};
 
 pub use readback::MeshletStats;
 
-/// Generated from `crates/gpu-meshlet-cull` (`cs_main` and `cs_main_args`) by
+/// Generated from `crates/gpu-meshlet-cull` (`cs_main_meshlet` and `cs_main_meshlet_args`) by
 /// `cargo xtask build-shaders`; CI checks it for drift.
 const CULL_WGSL: &str = include_str!("cull_generated.wgsl");
 /// Entry point of the kernel.
-const ENTRY: &str = "cs_main";
+const ENTRY: &str = "cs_main_meshlet";
 /// Bytes of one level record.
 const PARAMS_BYTES: u64 = std::mem::size_of::<MeshletParams>() as u64;
 /// Invocations per workgroup along `x` (listed instances).
@@ -177,7 +177,7 @@ fn buffer(
 }
 
 /// Records one indirect dispatch per record of `records` with meshlets
-/// into `encoder`, from record `r`'s args in `dispatches` (`cs_main_args` wrote
+/// into `encoder`, from record `r`'s args in `dispatches` (`cs_main_meshlet_args` wrote
 /// them: `x` over the instances the level lists, `y` over the record's
 /// meshlets, which [`level_records`] chunks to the device's rows). The `x`
 /// cap is the instance culler's own: its dispatch covers a region's

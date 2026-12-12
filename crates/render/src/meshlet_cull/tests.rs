@@ -69,7 +69,10 @@ const _: () = {
     assert!(INDEX_COUNT_WORD == kernel::INDEX_COUNT_WORD as usize);
     assert!(SLOT_COUNTER_WORD == kernel::SLOT_COUNTER_WORD as usize);
     assert!(SLOT_COUNTER_WORD < DRAW_WORDS);
-    assert!(WORKGROUP == kernel::WORKGROUP, "`cs_main` runs 64 threads");
+    assert!(
+        WORKGROUP == kernel::WORKGROUP,
+        "`cs_main_meshlet` runs 64 threads"
+    );
     assert!(reference::SPHERE_SLACK.to_bits() == kernel::SPHERE_SLACK.to_bits());
     assert!(reference::ROUNDING.to_bits() == kernel::ROUNDING.to_bits());
     assert!(reference::CONE_SLACK.to_bits() == kernel::CONE_SLACK.to_bits());

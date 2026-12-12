@@ -43,10 +43,10 @@
 //! # Dispatch size
 //!
 //! A region holds room for every instance, but a frame lists far fewer.
-//! `cs_main_args` (one invocation per record) sizes each record's dispatch from
+//! `cs_main_meshlet_args` (one invocation per record) sizes each record's dispatch from
 //! the level's listed count on the GPU — [`listed_groups`] workgroups of
 //! instances along `x`, the record's meshlets along `y` — into the
-//! dispatch buffer the host then dispatches `cs_main` from indirectly.
+//! dispatch buffer the host then dispatches `cs_main_meshlet` from indirectly.
 //!
 //! # Bindings
 //!
@@ -60,7 +60,7 @@
 //! | 0 | 5 | meshlet bounds: [`BOUNDS_WORDS`] `f32`s per meshlet |
 //! | 0 | 6 | the draw record and the slot counter (atomic) |
 //! | 0 | 7 | output: the slot records, then the index blocks |
-//! | 0 | 8 | `cs_main_args` only: the indirect dispatch args, [`DISPATCH_WORDS`] per record |
+//! | 0 | 8 | `cs_main_meshlet_args` only: the indirect dispatch args, [`DISPATCH_WORDS`] per record |
 
 #![no_std]
 #![warn(missing_docs)]
@@ -136,13 +136,13 @@ pub const CAPACITY_FIELD: usize = 12;
 pub const BACKFACE_FIELD: usize = 13;
 /// Field of the output word where the index blocks start.
 pub const INDICES_FIELD: usize = 14;
-/// Field of the record's index: `cs_main_args` writes its dispatch args from
+/// Field of the record's index: `cs_main_meshlet_args` writes its dispatch args from
 /// word `record · DISPATCH_WORDS`.
 pub const RECORD_FIELD: usize = 15;
 /// Field of the device's workgroup limit per dispatch dimension.
 pub const GROUP_LIMIT_FIELD: usize = 16;
 
-/// Invocations of one `cs_main` workgroup (along `x`, listed instances).
+/// Invocations of one `cs_main_meshlet` workgroup (along `x`, listed instances).
 pub const WORKGROUP: u32 = 64;
 /// Words of one indirect dispatch: the workgroups along `x`, `y`, `z`.
 pub const DISPATCH_WORDS: u32 = 3;
@@ -280,10 +280,10 @@ fn write_block(
 /// one. Bindings: see the crate docs.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "cs_main")]`.
-// qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main(i32)`"
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet")]`.
+// qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet(i32)`"
 #[allow(clippy::too_many_arguments)]
-pub fn cs_main(
+pub fn cs_main_meshlet(
     id: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<MeshletParams>,
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] objects: Storage<f32, ReadOnly>,
@@ -354,13 +354,13 @@ pub fn listed_groups(count: u32, region: u32, limit: u32) -> u32 {
     if groups < limit { groups } else { limit }
 }
 
-/// Sizes one record's `cs_main` dispatch from its level's listed count:
+/// Sizes one record's `cs_main_meshlet` dispatch from its level's listed count:
 /// [`listed_groups`] along `x`, the record's meshlets along `y`. One
 /// invocation per record (the host dispatches one workgroup each).
 #[gpu_entry(compute(threads(1)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "cs_main_args")]`.
-pub fn cs_main_args(
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_args")]`.
+pub fn cs_main_meshlet_args(
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<MeshletParams>,
     #[gpu(storage_buffer, group = 0, binding = 3, read_only)] counts: Storage<u32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 8)] dispatch: Storage<u32, ReadWrite>,
