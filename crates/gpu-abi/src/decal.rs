@@ -19,6 +19,8 @@ pub const PARAM_ROUGHNESS: u32 = 0;
 pub const PARAM_METALLIC: u32 = 1;
 /// Cosine of the normal cutoff, lane of the parameters.
 pub const PARAM_CUTOFF: u32 = 2;
+/// Tangent-space normal scale, lane of the parameters (`0` disables the map).
+pub const PARAM_NORMAL_SCALE: u32 = 3;
 /// `f32` words of one decal: `mat4` inverse model, `vec4` colour, `vec4` params.
 pub const DECAL_WORDS: u32 = PARAMS_OFFSET + 4;
 /// Width of the mask fade at the box walls, in local `[-1, 1]` units.

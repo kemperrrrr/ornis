@@ -341,12 +341,25 @@ fn world_trs(
 /// order (stable sort). Non-finite instances are dropped; the cap at
 /// [`crate::decal::MAX_DECALS`] is applied after frustum culling, by
 /// [`cull_and_cap_decals`](crate::extraction::cull_and_cap_decals).
-fn extract_decals(store: &SmartStore) -> Vec<DecalInstance> {
+///
+/// A decal entity that also carries a [`MaterialDesc`] and
+/// [`MaterialImages`](ornis_assets::material_images::MaterialImages) contributes
+/// them to the material table, so the decal samples the entity's maps.
+fn extract_decals(
+    store: &SmartStore,
+    extracted: &mut FrameUpload,
+    stats: &mut ExtractionStats,
+) -> Vec<DecalInstance> {
     let Some(decals) = store.read_lane::<Decal>() else {
         return Vec::new();
     };
     let globals = store.read_lane::<GlobalTransform>();
     let transforms = store.read_lane::<TransformDesc>();
+    let materials = store.read_lane::<MaterialDesc>();
+    let material_images = store.read_lane::<MaterialImages>();
+    // Own dedup list: decals share the frame's material table but are
+    // extracted before the renderable walk.
+    let mut seen = Vec::new();
     let mut placed: Vec<(i32, DecalInstance)> = decals
         .entities
         .iter()
@@ -356,8 +369,31 @@ fn extract_decals(store: &SmartStore) -> Vec<DecalInstance> {
                 globals.as_ref().and_then(|lane| lane.get(entity)),
                 transforms.as_ref().and_then(|lane| lane.get(entity)),
             )?;
-            let instance = DecalInstance::new_scaled(decal, translation, rotation, scale);
-            instance.is_finite().then_some((decal.priority, instance))
+            let mut instance = DecalInstance::new_scaled(decal, translation, rotation, scale);
+            if !instance.is_finite() {
+                return None;
+            }
+            instance.material =
+                materials
+                    .as_ref()
+                    .and_then(|lane| lane.get(entity))
+                    .map(|material| {
+                        deduped_material_index(
+                            extracted,
+                            &mut seen,
+                            material,
+                            None,
+                            material_images.as_ref().and_then(|lane| lane.get(entity)),
+                            stats,
+                        )
+                    });
+            if let Some(images) = material_images.as_ref().and_then(|lane| lane.get(entity))
+                && images.normal.is_some()
+            {
+                // The shader perturbs the geometric normal by this scale.
+                instance.params.normal_scale = images.normal_scale;
+            }
+            Some((decal.priority, instance))
         })
         .collect();
     // Ascending priority: the last instance is drawn last and wins the
@@ -605,8 +641,9 @@ fn extract_with_stats(
     let mut extracted = FrameUpload::default();
     let mut stats = ExtractionStats::default();
     // Decals are their own lane: a scene with only decals has no posed
-    // renderable, so this must run before the early return below.
-    extracted.decals = extract_decals(store);
+    // renderable, so this must run before the early return below. A decal
+    // entity's material images (when present) join the material table.
+    extracted.decals = extract_decals(store, &mut extracted, &mut stats);
     let order = posed_entities(store);
     if order.is_empty() {
         return end_frame(extracted, stats, geometry);
@@ -1946,5 +1983,32 @@ mod tests {
         assert!((model.x_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.y_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.z_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
+    }
+
+    #[test]
+    fn a_decal_entity_contributes_its_material_images() {
+        use crate::decal::Decal;
+
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        let handle = store.create_entity();
+        store.insert(handle, TransformDesc::IDENTITY);
+        store.insert(handle, Decal::default());
+        store.insert(handle, test_material());
+        store.insert(
+            handle,
+            ornis_assets::material_images::MaterialImages::default(),
+        );
+        let upload = extract_render_data(store);
+        assert_eq!(upload.decals.len(), 1, "a decal-only scene still extracts");
+        assert!(
+            upload.decals[0].material.is_some(),
+            "the decal gets the entity's material slot"
+        );
+        assert_eq!(
+            upload.material_images.len(),
+            1,
+            "its images join the material table"
+        );
     }
 }

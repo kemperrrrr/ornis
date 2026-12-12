@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=324) reason: "one kernel: the shared ABI, the camera reconstruction, the depth-normal helpers and the fragment"
 //! Deferred decal kernel for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One instanced fullscreen quad per decal: the fragment reconstructs the
@@ -29,13 +30,17 @@ use ornis_gpu_abi::decal::DECAL_WORDS;
 use ornis_gpu_abi::decal::EDGE_FADE;
 use ornis_gpu_abi::decal::PARAM_CUTOFF;
 use ornis_gpu_abi::decal::PARAM_METALLIC;
+use ornis_gpu_abi::decal::PARAM_NORMAL_SCALE;
 use ornis_gpu_abi::decal::PARAM_ROUGHNESS;
 use ornis_gpu_abi::decal::PARAMS_OFFSET;
+use ornis_gpu_openpbr::math::octahedral_encode;
 use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadOnly;
+use ornis_gpu_shader::Sampler;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_VEC4;
+use ornis_gpu_shader::Texture2d;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::cross_lane;
@@ -71,8 +76,16 @@ const UV_LOCATION: u32 = 0;
 const DECAL_LOCATION: u32 = 1;
 /// Albedo colour attachment.
 const ALBEDO_TARGET: u32 = 0;
+/// Octahedral normal attachment (`Rg16Float`).
+const NORMAL_TARGET: u32 = 1;
 /// Material parameters (roughness, metalness, emissive, coat).
 const MAT_PARAMS_TARGET: u32 = 4;
+/// Sampler binding of the decal material maps.
+const DECAL_SAMPLER: u32 = 6;
+/// Local `[-1, 1]` → footprint UV `[0, 1]`.
+const LOCAL_TO_UV: f32 = 0.5;
+/// Offset from a texel index to its centre.
+const PIXEL_CENTER: f32 = 0.5;
 /// Bit of `vertex_index` that selects the right column of the quad.
 const COLUMN_BIT: u32 = 1;
 /// Bit of `vertex_index` that selects the top row of the quad.
@@ -88,6 +101,16 @@ const EPS: f32 = 1.0e-6;
 const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 /// First `vec4` column of `inv_view_proj` in the camera uniform.
 const INV_VIEW_PROJ: usize = 4;
+/// Lane of the homogeneous divisor in a `vec4`.
+const W_LANE: usize = 3;
+/// Words per matrix row (`vec4`).
+const ROW_WORDS: u32 = 4;
+/// First word of matrix row 1.
+const ROW_1: u32 = ROW_WORDS;
+/// First word of matrix row 2.
+const ROW_2: u32 = ROW_WORDS * 2;
+/// First word of matrix row 3.
+const ROW_3: u32 = ROW_WORDS * 3;
 
 type CameraUniform = Uniform<Camera, 0, 1>;
 
@@ -108,7 +131,7 @@ fn inv_view_lane<const LANE: usize>(camera: CameraUniform, x: f32, y: f32, z: f3
 fn world_from_depth(camera: CameraUniform, u: f32, v: f32, depth: f32) -> Vec3 {
     let ndc_x = u * 2.0 - 1.0;
     let ndc_y = 1.0 - v * 2.0;
-    let w = f32::max(inv_view_lane::<3>(camera, ndc_x, ndc_y, depth), EPS);
+    let w = f32::max(inv_view_lane::<W_LANE>(camera, ndc_x, ndc_y, depth), EPS);
     Vec3::new(
         inv_view_lane::<0>(camera, ndc_x, ndc_y, depth) / w,
         inv_view_lane::<1>(camera, ndc_x, ndc_y, depth) / w,
@@ -190,11 +213,16 @@ pub fn vs_main() {
 /// paint.
 #[gpu_entry(fragment)]
 // qual:allow(complexity, magic_numbers) reason: "word offsets of the packed DecalInstance layout (mat4, color, params)"
-// qual:allow(complexity, max_function_lines=162) reason: "one fragment: reconstruct the surface, project it into the decal and blend"
+// qual:allow(complexity, max_function_lines=223) reason: "one fragment: reconstruct the surface, project it into the decal, build the tangent frame and blend three layers"
+// qual:allow(srp, max_parameters=7) reason: "one parameter per binding: depth, camera, storage and the three material maps plus the sampler"
 pub fn fs_main(
     #[gpu(depth_texture_2d, group = 0, binding = 0)] depth_tex: DepthTexture2d,
     #[gpu(uniform, group = 0, binding = 1)] camera: Uniform<Camera>,
     #[gpu(storage_buffer, group = 0, binding = 2, read_only)] decals: Storage<f32>,
+    #[gpu(texture_2d, group = 0, binding = 3)] base_color_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 4)] metallic_roughness_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 5)] normal_tex: Texture2d,
+    #[gpu(sampler, group = 0, binding = 6)] material_sampler: Sampler,
 ) {
     let u = fragment_input_lane::<{ UV_LOCATION }, 2, 0>();
     let v = fragment_input_lane::<{ UV_LOCATION }, 2, 1>();
@@ -212,8 +240,8 @@ pub fn fs_main(
     // centre).
     let world = world_from_depth(
         camera,
-        (xi as f32 + 0.5) / width as f32,
-        (yi as f32 + 0.5) / height as f32,
+        (xi as f32 + PIXEL_CENTER) / width as f32,
+        (yi as f32 + PIXEL_CENTER) / height as f32,
         depth,
     );
 
@@ -221,15 +249,15 @@ pub fn fs_main(
     let m0 = decals.load(base);
     let m1 = decals.load(base + 1);
     let m2 = decals.load(base + 2);
-    let m4 = decals.load(base + 4);
-    let m5 = decals.load(base + 5);
-    let m6 = decals.load(base + 6);
-    let m8 = decals.load(base + 8);
-    let m9 = decals.load(base + 9);
-    let m10 = decals.load(base + 10);
-    let m12 = decals.load(base + 12);
-    let m13 = decals.load(base + 13);
-    let m14 = decals.load(base + 14);
+    let m4 = decals.load(base + ROW_1);
+    let m5 = decals.load(base + ROW_1 + 1);
+    let m6 = decals.load(base + ROW_1 + 2);
+    let m8 = decals.load(base + ROW_2);
+    let m9 = decals.load(base + ROW_2 + 1);
+    let m10 = decals.load(base + ROW_2 + 2);
+    let m12 = decals.load(base + ROW_3);
+    let m13 = decals.load(base + ROW_3 + 1);
+    let m14 = decals.load(base + ROW_3 + 2);
     let local_x = m0 * world.x + m4 * world.y + m8 * world.z + m12;
     let local_y = m1 * world.x + m5 * world.y + m9 * world.z + m13;
     let local_z = m2 * world.x + m6 * world.y + m10 * world.z + m14;
@@ -292,14 +320,14 @@ pub fn fs_main(
     };
     let right = world_from_depth(
         camera,
-        (neighbour_x as f32 + 0.5) / width as f32,
+        (neighbour_x as f32 + PIXEL_CENTER) / width as f32,
         v,
         neighbour_depth_x,
     );
     let down = world_from_depth(
         camera,
         u,
-        (neighbour_y as f32 + 0.5) / height as f32,
+        (neighbour_y as f32 + PIXEL_CENTER) / height as f32,
         neighbour_depth_y,
     );
     let tangent_x = (right.x - world.x) * keep_x;
@@ -335,26 +363,86 @@ pub fn fs_main(
         1.0
     };
     let fade = smoothstep(0.0, EDGE_FADE, 1.0 - extent);
-    let raw_alpha =
-        decals.load(base + COLOR_OFFSET + COLOR_ALPHA) * fade * inside * facing * on_surface;
-    // The material-params target is a float texture: the blend factor has to
-    // be in range here, the target does not clamp it (the host already drops
-    // non-finite instances).
+    let uv_x = local_x * LOCAL_TO_UV + LOCAL_TO_UV;
+    let uv_y = local_y * LOCAL_TO_UV + LOCAL_TO_UV;
+    let base_alpha =
+        base_color_tex.sample_lane::<0, DECAL_SAMPLER, 3>(material_sampler, uv_x, uv_y);
+    let raw_alpha = decals.load(base + COLOR_OFFSET + COLOR_ALPHA)
+        * base_alpha
+        * fade
+        * inside
+        * facing
+        * on_surface;
+    // The material-params and normal targets are float textures: the blend
+    // factor has to be in range here, the targets do not clamp it (the host
+    // already drops non-finite instances).
     let alpha = raw_alpha.clamp(0.0, 1.0);
     if alpha == 0.0 {
         fragment_discard();
         return;
     }
 
-    let red = decals.load(base + COLOR_OFFSET);
-    let green = decals.load(base + COLOR_OFFSET + 1);
-    let blue = decals.load(base + COLOR_OFFSET + 2);
-    let roughness = decals.load(base + PARAMS_OFFSET + PARAM_ROUGHNESS);
-    let metallic = decals.load(base + PARAMS_OFFSET + PARAM_METALLIC);
+    // Tangent frame of the box (rows of the inverse model), orthonormalized
+    // against the surface normal, so the normal map is decal-relative.
+    let raw_t_x = normalize_lane::<0>(m0, m4, m8);
+    let raw_t_y = normalize_lane::<1>(m0, m4, m8);
+    let raw_t_z = normalize_lane::<2>(m0, m4, m8);
+    let along = surface_x * raw_t_x + surface_y * raw_t_y + surface_z * raw_t_z;
+    let t_x = raw_t_x - surface_x * along;
+    let t_y = raw_t_y - surface_y * along;
+    let t_z = raw_t_z - surface_z * along;
+    let t_len2 = t_x * t_x + t_y * t_y + t_z * t_z;
+    let t_inverse = if t_len2 > MIN_NORMAL_LEN2 {
+        1.0 / sqrt(t_len2)
+    } else {
+        0.0
+    };
+    let t_x = t_x * t_inverse;
+    let t_y = t_y * t_inverse;
+    let t_z = t_z * t_inverse;
+    let bitangent = cross(
+        Vec3::new(surface_x, surface_y, surface_z),
+        Vec3::new(t_x, t_y, t_z),
+    );
+    let b_x = bitangent.x;
+    let b_y = bitangent.y;
+    let b_z = bitangent.z;
+    let normal_map_x = normal_tex.sample_lane::<0, DECAL_SAMPLER, 0>(material_sampler, uv_x, uv_y);
+    let normal_map_y = normal_tex.sample_lane::<0, DECAL_SAMPLER, 1>(material_sampler, uv_x, uv_y);
+    let normal_scale = decals.load(base + PARAMS_OFFSET + PARAM_NORMAL_SCALE);
+    let tangent_normal_x = (normal_map_x * 2.0 - 1.0) * normal_scale;
+    let tangent_normal_y = (normal_map_y * 2.0 - 1.0) * normal_scale;
+    let tangent_normal_z = sqrt(f32::max(
+        1.0 - tangent_normal_x * tangent_normal_x - tangent_normal_y * tangent_normal_y,
+        0.0,
+    ));
+    let shaded = Vec3::new(
+        t_x * tangent_normal_x + b_x * tangent_normal_y + surface_x * tangent_normal_z,
+        t_y * tangent_normal_x + b_y * tangent_normal_y + surface_y * tangent_normal_z,
+        t_z * tangent_normal_x + b_z * tangent_normal_y + surface_z * tangent_normal_z,
+    );
+    let (encoded_x, encoded_y) = octahedral_encode(shaded);
+
+    let base_r = base_color_tex.sample_lane::<0, DECAL_SAMPLER, 0>(material_sampler, uv_x, uv_y);
+    let base_g = base_color_tex.sample_lane::<0, DECAL_SAMPLER, 1>(material_sampler, uv_x, uv_y);
+    let base_b = base_color_tex.sample_lane::<0, DECAL_SAMPLER, 2>(material_sampler, uv_x, uv_y);
+    let roughness_map =
+        metallic_roughness_tex.sample_lane::<0, DECAL_SAMPLER, 1>(material_sampler, uv_x, uv_y);
+    let metallic_map =
+        metallic_roughness_tex.sample_lane::<0, DECAL_SAMPLER, 2>(material_sampler, uv_x, uv_y);
+    let red = decals.load(base + COLOR_OFFSET) * base_r;
+    let green = decals.load(base + COLOR_OFFSET + 1) * base_g;
+    let blue = decals.load(base + COLOR_OFFSET + 2) * base_b;
+    let roughness =
+        (decals.load(base + PARAMS_OFFSET + PARAM_ROUGHNESS) * roughness_map).clamp(0.0, 1.0);
+    let metallic =
+        (decals.load(base + PARAMS_OFFSET + PARAM_METALLIC) * metallic_map).clamp(0.0, 1.0);
     // The albedo alpha (opacity) and the material-params z/w (emissive,
     // coat) are not this pass's: the pipeline masks them out.
     fragment_store_at::<{ ALBEDO_TARGET }>(red, green, blue, alpha);
-    // The blend factor for material params is this attachment's alpha, even
-    // though the write mask keeps only RG: w must carry the mask.
+    // The blend factor for material params and the normal is this
+    // attachment's alpha, even though the write masks keep only RG: w must
+    // carry the mask.
     fragment_store_at::<{ MAT_PARAMS_TARGET }>(roughness, metallic, 0.0, alpha);
+    fragment_store_at::<{ NORMAL_TARGET }>(encoded_x, encoded_y, 0.0, alpha);
 }

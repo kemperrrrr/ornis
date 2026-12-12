@@ -2543,12 +2543,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
         "crates/render/src/shaders/decal_generated.wgsl",
         "cargo xtask build-shaders --check (decal WGSL drift)",
     );
-    check_shader_artifact_multisampled(
+    check_shader_artifact_listed(
         stages,
         Some("ornis-gpu-decal"),
         Some("all"),
         "crates/render/src/shaders/decal_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (decal 4x WGSL drift)",
+        "0:0",
     );
     check_shader_artifact(
         stages,

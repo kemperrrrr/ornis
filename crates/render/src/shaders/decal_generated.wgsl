@@ -1,5 +1,6 @@
 struct FragmentOut {
     @location(0) o0_: vec4<f32>,
+    @location(1) o1_: vec4<f32>,
     @location(4) o4_: vec4<f32>,
 }
 
@@ -31,6 +32,14 @@ var tex_0_0_: texture_depth_2d;
 var<uniform> uniform_struct_0_1_: UniformStruct0_;
 @group(0) @binding(2)
 var<storage> storage_0_2_: array<f32>;
+@group(0) @binding(3)
+var tex_0_3_: texture_2d<f32>;
+@group(0) @binding(6)
+var sampler_0_6_: sampler;
+@group(0) @binding(5)
+var tex_0_5_: texture_2d<f32>;
+@group(0) @binding(4)
+var tex_0_4_: texture_2d<f32>;
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) @interpolate(flat) in1_: u32) -> FragmentOut {
@@ -41,6 +50,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @
     var inverse_u002e_sroa_u002e_0_u002e_0_1: f32;
     var inverse_u002e_sroa_u002e_0_u002e_0_2: f32;
     var left_x_u002e_sroa_u002e_0_u002e_2_: u32;
+    var t_inverse_u002e_sroa_u002e_0_u002e_0_: f32;
     var up_y_u002e_sroa_u002e_0_u002e_2_: u32;
 
     let _e7 = textureDimensions(tex_0_0_);
@@ -89,7 +99,9 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @
     let _e190 = storage_0_2_[(_e142 + 12u)];
     let _e195 = storage_0_2_[(_e142 + 13u)];
     let _e200 = storage_0_2_[(_e142 + 14u)];
-    let _e223 = max(max(abs(((((_e94 * _e145) + (_e117 * _e160)) + (_e140 * _e175)) + _e190)), abs(((((_e94 * _e150) + (_e117 * _e165)) + (_e140 * _e180)) + _e195))), abs(((((_e94 * _e155) + (_e117 * _e170)) + (_e140 * _e185)) + _e200)));
+    let _e206 = ((((_e94 * _e145) + (_e117 * _e160)) + (_e140 * _e175)) + _e190);
+    let _e212 = ((((_e94 * _e150) + (_e117 * _e165)) + (_e140 * _e180)) + _e195);
+    let _e223 = max(max(abs(_e206), abs(_e212)), abs(((((_e94 * _e155) + (_e117 * _e170)) + (_e140 * _e185)) + _e200)));
     let _e229 = select(1f, 0f, !((_e223 <= 1f)));
     if ((_e31 * _e229) == 0f) {
         discard;
@@ -186,37 +198,79 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>, @
             inverse_u002e_sroa_u002e_0_u002e_0_ = 0f;
         }
         let _e573 = inverse_u002e_sroa_u002e_0_u002e_0_;
+        let _e574 = (cross(vec3<f32>(_e536, _e538, _e540), vec3<f32>(_e542, _e544, _e546)).x * _e573);
         if _e565 {
             inverse_u002e_sroa_u002e_0_u002e_0_1 = (1f / sqrt(_e563));
         } else {
             inverse_u002e_sroa_u002e_0_u002e_0_1 = 0f;
         }
         let _e582 = inverse_u002e_sroa_u002e_0_u002e_0_1;
+        let _e583 = (cross(vec3<f32>(_e536, _e538, _e540), vec3<f32>(_e542, _e544, _e546)).y * _e582);
         if _e565 {
             inverse_u002e_sroa_u002e_0_u002e_0_2 = (1f / sqrt(_e563));
         } else {
             inverse_u002e_sroa_u002e_0_u002e_0_2 = 0f;
         }
         let _e591 = inverse_u002e_sroa_u002e_0_u002e_0_2;
-        let _e612 = storage_0_2_[(_e142 + 22u)];
-        let _e630 = storage_0_2_[(_e142 + 19u)];
-        let _e634 = (_e31 * ((_e229 * (smoothstep(0f, 0.15f, (1f - _e223)) * _e630)) * select(1f, 0f, (_e565 & !(((abs(((((cross(vec3<f32>(_e536, _e538, _e540), vec3<f32>(_e542, _e544, _e546)).x * _e573) * normalize(vec3<f32>(_e155, _e170, _e185)).x) + ((cross(vec3<f32>(_e536, _e538, _e540), vec3<f32>(_e542, _e544, _e546)).y * _e582) * normalize(vec3<f32>(_e155, _e170, _e185)).y)) + ((cross(vec3<f32>(_e536, _e538, _e540), vec3<f32>(_e542, _e544, _e546)).z * _e591) * normalize(vec3<f32>(_e155, _e170, _e185)).z))) + 0.0001f) >= _e612))))));
-        let _e638 = select(_e634, 0f, (_e634 < 0f));
-        let _e642 = select(_e638, 1f, (_e638 > 1f));
-        if (_e642 == 0f) {
+        let _e592 = (cross(vec3<f32>(_e536, _e538, _e540), vec3<f32>(_e542, _e544, _e546)).z * _e591);
+        let _e614 = storage_0_2_[(_e142 + 22u)];
+        let _e631 = ((_e206 * 0.5f) + 0.5f);
+        let _e635 = ((_e212 * 0.5f) + 0.5f);
+        let _e640 = textureSampleLevel(tex_0_3_, sampler_0_6_, vec2<f32>(_e631, _e635), 0f);
+        let _e648 = storage_0_2_[(_e142 + 19u)];
+        let _e653 = (_e31 * ((_e229 * (smoothstep(0f, 0.15f, (1f - _e223)) * (_e640.w * _e648))) * select(1f, 0f, (_e565 & !(((abs((((_e574 * normalize(vec3<f32>(_e155, _e170, _e185)).x) + (_e583 * normalize(vec3<f32>(_e155, _e170, _e185)).y)) + (_e592 * normalize(vec3<f32>(_e155, _e170, _e185)).z))) + 0.0001f) >= _e614))))));
+        let _e657 = select(_e653, 0f, (_e653 < 0f));
+        let _e661 = select(_e657, 1f, (_e657 > 1f));
+        if (_e661 == 0f) {
             discard;
         } else {
-            let _e651 = storage_0_2_[(_e142 + 16u)];
-            let _e656 = storage_0_2_[(_e142 + 17u)];
-            let _e661 = storage_0_2_[(_e142 + 18u)];
-            let _e664 = storage_0_2_[(_e142 + 20u)];
-            let _e669 = storage_0_2_[(_e142 + 21u)];
-            fragment_out.o0_ = vec4<f32>(_e651, _e656, _e661, _e642);
-            fragment_out.o4_ = vec4<f32>(_e664, _e669, 0f, _e642);
+            let _e677 = (((_e574 * normalize(vec3<f32>(_e145, _e160, _e175)).x) + (_e583 * normalize(vec3<f32>(_e145, _e160, _e175)).y)) + (_e592 * normalize(vec3<f32>(_e145, _e160, _e175)).z));
+            let _e679 = (normalize(vec3<f32>(_e145, _e160, _e175)).x - (_e574 * _e677));
+            let _e681 = (normalize(vec3<f32>(_e145, _e160, _e175)).y - (_e583 * _e677));
+            let _e683 = (normalize(vec3<f32>(_e145, _e160, _e175)).z - (_e592 * _e677));
+            let _e688 = ((_e683 * _e683) + ((_e679 * _e679) + (_e681 * _e681)));
+            if (_e688 > 0.000000000000000000000000000001f) {
+                t_inverse_u002e_sroa_u002e_0_u002e_0_ = (1f / sqrt(_e688));
+            } else {
+                t_inverse_u002e_sroa_u002e_0_u002e_0_ = 0f;
+            }
+            let _e698 = t_inverse_u002e_sroa_u002e_0_u002e_0_;
+            let _e699 = (_e679 * _e698);
+            let _e700 = (_e681 * _e698);
+            let _e701 = (_e683 * _e698);
+            let _e714 = vec2<f32>(_e631, _e635);
+            let _e718 = textureSampleLevel(tex_0_5_, sampler_0_6_, _e714, 0f);
+            let _e726 = storage_0_2_[(_e142 + 23u)];
+            let _e731 = (((_e718.x * 2f) + -1f) * _e726);
+            let _e736 = (_e726 * ((_e718.y * 2f) + -1f));
+            let _e744 = sqrt(max(((1f - (_e731 * _e731)) - (_e736 * _e736)), 0f));
+            let _e749 = ((_e574 * _e744) + ((_e699 * _e731) + (cross(vec3<f32>(_e574, _e583, _e592), vec3<f32>(_e699, _e700, _e701)).x * _e736)));
+            let _e754 = ((_e583 * _e744) + ((_e700 * _e731) + (cross(vec3<f32>(_e574, _e583, _e592), vec3<f32>(_e699, _e700, _e701)).y * _e736)));
+            let _e759 = ((_e592 * _e744) + ((_e701 * _e731) + (cross(vec3<f32>(_e574, _e583, _e592), vec3<f32>(_e699, _e700, _e701)).z * _e736)));
+            let _e764 = ((abs(_e749) + abs(_e754)) + abs(_e759));
+            let _e765 = (_e749 / _e764);
+            let _e766 = (_e754 / _e764);
+            let _e776 = (_e759 < 0f);
+            let _e778 = (1f - abs(_e765));
+            let _e782 = (1f - abs(_e766));
+            let _e789 = textureSampleLevel(tex_0_3_, sampler_0_6_, _e714, 0f);
+            let _e797 = textureSampleLevel(tex_0_4_, sampler_0_6_, _e714, 0f);
+            let _e803 = storage_0_2_[(_e142 + 16u)];
+            let _e809 = storage_0_2_[(_e142 + 17u)];
+            let _e815 = storage_0_2_[(_e142 + 18u)];
+            let _e819 = storage_0_2_[(_e142 + 20u)];
+            let _e820 = (_e797.y * _e819);
+            let _e824 = select(_e820, 0f, (_e820 < 0f));
+            let _e833 = storage_0_2_[(_e142 + 21u)];
+            let _e834 = (_e797.z * _e833);
+            let _e838 = select(_e834, 0f, (_e834 < 0f));
+            fragment_out.o0_ = vec4<f32>((_e789.x * _e803), (_e789.y * _e809), (_e789.z * _e815), _e661);
+            fragment_out.o4_ = vec4<f32>(select(_e824, 1f, (_e824 > 1f)), select(_e838, 1f, (_e838 > 1f)), 0f, _e661);
+            fragment_out.o1_ = vec4<f32>(select(_e765, select(_e782, -(_e782), !((_e765 >= 0f))), _e776), select(_e766, select(_e778, -(_e778), !((_e766 >= 0f))), _e776), 0f, _e661);
         }
     }
-    let _e678 = fragment_out;
-    return _e678;
+    let _e855 = fragment_out;
+    return _e855;
 }
 
 @vertex
