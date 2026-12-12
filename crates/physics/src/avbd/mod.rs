@@ -459,10 +459,13 @@ fn gpu_dispatch_fallback_reason(error: &crate::gpu::GpuDispatchError) -> GpuFall
         | Error::StateKindMismatch
         | Error::SceneSnapshotMismatch
         | Error::SceneStatePoisoned => GpuFallbackReason::Invariant,
-        Error::StorageBufferLimit { .. } => GpuFallbackReason::DeviceLimit,
-        Error::MapFailed(_) | Error::RangeUnavailable(_) | Error::CallbackLost => {
-            GpuFallbackReason::Dispatch
+        Error::StorageBufferLimit { .. } | Error::WorkgroupLimit { .. } => {
+            GpuFallbackReason::DeviceLimit
         }
+        Error::MapFailed(_)
+        | Error::RangeUnavailable(_)
+        | Error::CallbackLost
+        | Error::PollFailed(_) => GpuFallbackReason::Dispatch,
     }
 }
 
@@ -989,7 +992,13 @@ impl AvbdEngine {
             })
             .collect();
         let color_of = coloring.colors().to_vec();
-        let last_color = (0..colors).rev().find(|color| color_of.contains(color))?;
+        let Some(last_color) = (0..colors).rev().find(|color| color_of.contains(color)) else {
+            self.gpu_record_fallback(
+                GpuFallbackReason::Invariant,
+                "active colouring has no populated last colour",
+            );
+            return None;
+        };
         let result = (|| -> Result<crate::gpu::GpuContactScene, (GpuFallbackReason, String)> {
             let mut dual_scene = None;
             for color in 0..colors {
@@ -1078,6 +1087,38 @@ impl AvbdEngine {
     }
 
     #[cfg(feature = "gpu")]
+    fn gpu_validate_contact_dual_anchors(
+        &self,
+        scene: &crate::gpu::GpuContactScene,
+    ) -> Result<(), String> {
+        let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
+        for (index, point) in self
+            .pairs
+            .iter()
+            .flat_map(|pair| pair.points.iter())
+            .enumerate()
+        {
+            let base = scene.points_off + index * point_words;
+            let ra = point.ra.to_array();
+            let rb = point.rb.to_array();
+            for axis in 0..ANGULAR_OFFSET {
+                for (label, offset, expected) in [
+                    ("ra", ornis_gpu_avbd::SCENE_POINT_RA, ra[axis]),
+                    ("rb", ornis_gpu_avbd::SCENE_POINT_RB, rb[axis]),
+                ] {
+                    let actual = scene.words[base + offset as usize + axis];
+                    if actual != expected {
+                        return Err(format!(
+                            "device dual scene anchor mismatch at point {index}, {label}[{axis}]: {actual} != {expected}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
     fn gpu_apply_contact_dual_scene(
         &mut self,
         scene: &crate::gpu::GpuContactScene,
@@ -1105,6 +1146,7 @@ impl AvbdEngine {
                 GPU_PAIR_INCIDENCES * self.pairs.len(),
             ));
         }
+        self.gpu_validate_contact_dual_anchors(scene)?;
         let mut index = 0usize;
         for pair in &mut self.pairs {
             for point in &mut pair.points {
@@ -2848,6 +2890,36 @@ mod contact_scene_tests {
     }
 
     #[test]
+    fn device_dual_scene_rejects_changed_anchors_before_mutating_host() {
+        let mut engine = stack(3, 0.0);
+        for _ in 0..5 {
+            engine.step(1.0 / 60.0);
+        }
+        let (mut scene, _) = engine.gpu_contact_scene().expect("valid contact scene");
+        assert!(scene.points > 1, "the regression needs two host points");
+        let before: Vec<_> = engine
+            .pairs
+            .iter()
+            .flat_map(|pair| pair.points.iter().map(|point| point.lam))
+            .collect();
+        let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
+        scene.words[scene.points_off + ornis_gpu_avbd::SCENE_POINT_LAM as usize] += 42.0;
+        let second = scene.points_off + point_words;
+        scene.words[second + ornis_gpu_avbd::SCENE_POINT_RA as usize] += 1.0;
+
+        let error = engine
+            .gpu_apply_contact_dual_scene(&scene)
+            .expect_err("changed immutable anchors must reject the download");
+        assert!(error.contains("anchor"), "unexpected error: {error}");
+        let after: Vec<_> = engine
+            .pairs
+            .iter()
+            .flat_map(|pair| pair.points.iter().map(|point| point.lam))
+            .collect();
+        assert_eq!(after, before, "validation must precede every host write");
+    }
+
+    #[test]
     fn kernel_constants_and_contact_force_match_cpu_and_stay_in_cone() {
         assert_eq!(super::ALPHA, ornis_gpu_avbd::ALPHA);
         assert_eq!(super::MARGIN, ornis_gpu_avbd::MARGIN);
@@ -3003,8 +3075,9 @@ mod contact_scene_tests {
 
     /// The device contact-dual pass mutates each shared point exactly once and
     /// preserves its state across iterations, matching the real CPU dual sweep.
+    /// An empty pair ahead of the first real manifold must not claim its range.
     #[test]
-    fn device_contact_dual_matches_cpu_and_updates_each_point_once() {
+    fn device_contact_dual_matches_cpu_with_empty_pair_and_updates_each_point_once() {
         let (device, queue) = match device() {
             Some(adapter) => adapter,
             None => {
@@ -3016,13 +3089,14 @@ mod contact_scene_tests {
         for _ in 0..5 {
             cpu.step(1.0 / 60.0);
         }
+        let mut empty = cpu.pairs[0].clone();
+        empty.points.clear();
+        cpu.pairs.insert(0, empty);
         let (systems, rows, scene) = cpu
             .gpu_avbd_multi_scene_systems(DT_STEP)
             .expect("contact scene");
-        assert!(
-            scene.pairs > cpu.pairs.len(),
-            "adjacency must be duplicated"
-        );
+        assert_eq!(scene.pairs, 2 * cpu.pairs.len());
+        assert!(scene.points > 0, "the real manifolds retain their points");
         let poses: Vec<_> = cpu
             .bodies
             .iter()
@@ -3043,6 +3117,11 @@ mod contact_scene_tests {
             solver.dual_update_scene(scene_id).expect("device dual");
         }
         let updated = solver.download_scene(scene_id).expect("scene download");
+        assert_eq!(
+            &updated.words[..scene.points_off],
+            &scene.words[..scene.points_off],
+            "point-only readback must preserve the immutable pair region"
+        );
         let expected: Vec<_> = cpu
             .pairs
             .iter()

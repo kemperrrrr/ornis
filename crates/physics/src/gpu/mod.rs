@@ -200,6 +200,17 @@ pub enum GpuDispatchError {
         /// Device limit.
         actual: u32,
     },
+    /// A dispatch exceeds the device's one-dimensional workgroup limit.
+    #[error("GPU dispatch requires {required} workgroups, device exposes {actual}")]
+    WorkgroupLimit {
+        /// Required workgroup count.
+        required: u32,
+        /// Device limit.
+        actual: u32,
+    },
+    /// The device rejected a synchronous queue poll.
+    #[error("GPU device poll failed: {0}")]
+    PollFailed(String),
     /// An input exceeds a declared solver or device capacity.
     #[error("{resource} requires {needed}, capacity is {capacity}")]
     CapacityExceeded {
@@ -221,6 +232,17 @@ pub enum GpuDispatchError {
     SceneStatePoisoned,
 }
 
+/// Wait for submitted device work without discarding backend polling errors.
+fn wait_for_device(device: &wgpu::Device) -> Result<(), GpuDispatchError> {
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .map(|_| ())
+        .map_err(|error| GpuDispatchError::PollFailed(error.to_string()))
+}
+
 /// Block until a `map_async(Read)` callback fires and return its outcome.
 ///
 /// The callback result travels through a channel: the `poll(Wait)` below
@@ -232,12 +254,7 @@ fn await_map(device: &wgpu::Device, slice: &wgpu::BufferSlice) -> Result<(), Gpu
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        })
-        .ok();
+    wait_for_device(device)?;
     match rx.recv() {
         Ok(outcome) => outcome.map_err(GpuDispatchError::from),
         Err(_) => Err(GpuDispatchError::CallbackLost),

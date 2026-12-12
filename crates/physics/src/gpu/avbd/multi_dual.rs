@@ -6,8 +6,8 @@
 //! a stale upload cannot be mutated or downloaded accidentally.
 
 use super::{
-    F32_BYTES, GpuAvbdSceneId, GpuAvbdStagedInput, GpuDispatchError, MIN_BUFFER_CAP,
-    MultiSweepMode, SceneMetadata, WgpuAvbdMultiSolver,
+    F32_BYTES, GpuAvbdSceneId, GpuAvbdStagedInput, GpuDispatchError, MultiSweepMode, SceneMetadata,
+    WgpuAvbdMultiSolver,
 };
 use crate::body::RigidBody;
 use crate::gpu::{GpuContactScene, GpuContactSceneError};
@@ -16,8 +16,19 @@ use crate::gpu::{GpuContactScene, GpuContactSceneError};
 pub const AVBD_CONTACT_DUAL_ENTRY: &str = "cs_main_contact_dual";
 
 /// Contact-dual WGSL translated from Rust through LLVM IR.
-pub fn avbd_contact_dual_wgsl() -> String {
-    include_str!("../avbd_contact_dual_generated.wgsl").to_owned()
+pub fn avbd_contact_dual_wgsl() -> &'static str {
+    include_str!("../avbd_contact_dual_generated.wgsl")
+}
+
+fn contact_dual_workgroups(pairs: u32, limit: u32) -> Result<u32, GpuDispatchError> {
+    let required = pairs.div_ceil(ornis_gpu_avbd::CONTACT_DUAL_WORKGROUP);
+    if required > limit {
+        return Err(GpuDispatchError::WorkgroupLimit {
+            required,
+            actual: limit,
+        });
+    }
+    Ok(required)
 }
 
 impl SceneMetadata {
@@ -28,6 +39,19 @@ impl SceneMetadata {
                 words: self.words,
                 capacity_words: usize::MAX,
             })
+    }
+
+    fn point_byte_range(self) -> Result<std::ops::Range<u64>, GpuDispatchError> {
+        let start = self.points_off as u64 * F32_BYTES;
+        let end = self.byte_len()?;
+        if start > end {
+            return Err(crate::gpu::GpuContactSceneError::MalformedPointRegion {
+                points_off: self.points_off as usize,
+                words: self.words,
+            }
+            .into());
+        }
+        Ok(start..end)
     }
 
     fn pairs_u32(self) -> Result<u32, GpuDispatchError> {
@@ -65,13 +89,36 @@ impl WgpuAvbdMultiSolver {
         if pairs == 0 {
             return Ok(());
         }
+        let groups = contact_dual_workgroups(
+            pairs,
+            self.device.limits().max_compute_workgroups_per_dimension,
+        )?;
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("physics_avbd_contact_dual_pass"),
             timestamp_writes: None,
         });
         cpass.set_pipeline(&self.contact_dual_pipeline);
         cpass.set_bind_group(0, &self.contact_dual_bind_group, &[]);
-        cpass.dispatch_workgroups(pairs.div_ceil(MIN_BUFFER_CAP as u32), 1, 1);
+        cpass.dispatch_workgroups(groups, 1, 1);
+        Ok(())
+    }
+
+    fn encode_contact_points_readback(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        metadata: SceneMetadata,
+    ) -> Result<(), GpuDispatchError> {
+        let range = metadata.point_byte_range()?;
+        if range.is_empty() {
+            return Ok(());
+        }
+        encoder.copy_buffer_to_buffer(
+            &self.scene_buf,
+            range.start,
+            &self.readback_scene,
+            range.start,
+            range.end - range.start,
+        );
         Ok(())
     }
 
@@ -81,53 +128,39 @@ impl WgpuAvbdMultiSolver {
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
         self.encode_contact_dual(encoder, metadata)?;
-        encoder.copy_buffer_to_buffer(
-            &self.scene_buf,
-            0,
-            &self.readback_scene,
-            0,
-            metadata.byte_len()?,
-        );
-        Ok(())
+        self.encode_contact_points_readback(encoder, metadata)
     }
 
     pub(super) fn map_contact_dual_scene(
         &self,
         metadata: SceneMetadata,
     ) -> Result<GpuContactScene, GpuDispatchError> {
-        let byte_len = metadata.byte_len()?;
-        if byte_len == 0 {
-            return Ok(GpuContactScene::default());
-        }
-        let slice = self.readback_scene.slice(0..byte_len);
-        super::super::await_map(&self.device, &slice)?;
-        let words = match slice.get_mapped_range() {
-            Ok(view) => {
-                let words = bytemuck::cast_slice(&view).to_vec();
-                drop(view);
-                words
-            }
-            Err(_) => {
+        let mut words = self.staged_pair_words(metadata.id)?;
+        let range = metadata.point_byte_range()?;
+        if !range.is_empty() {
+            let slice = self.readback_scene.slice(range);
+            if let Err(error) = super::super::await_map(&self.device, &slice) {
                 self.readback_scene.unmap();
-                return Err(GpuDispatchError::CallbackLost);
+                return Err(error);
             }
-        };
-        self.readback_scene.unmap();
+            match slice.get_mapped_range() {
+                Ok(view) => {
+                    words.extend_from_slice(bytemuck::cast_slice(&view));
+                    drop(view);
+                }
+                Err(error) => {
+                    self.readback_scene.unmap();
+                    return Err(error.into());
+                }
+            }
+            self.readback_scene.unmap();
+        }
         Ok(GpuContactScene {
             words,
             points_off: metadata.points_off as usize,
             pairs: metadata.pairs,
             points: metadata.points,
         })
-    }
-
-    fn wait_for_device(&self) {
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .ok();
     }
 
     /// Update every owned contact point in an uploaded scene on the device.
@@ -137,8 +170,9 @@ impl WgpuAvbdMultiSolver {
     /// Joint dual state is not part of this entry.
     ///
     /// # Errors
-    /// Returns an error for a stale token, invalid staged CSR state, or a pair
-    /// count that cannot cross the shader `u32` ABI.
+    /// Returns an error for a stale token, invalid staged CSR state, a pair
+    /// count that cannot cross the shader `u32` ABI, an exceeded workgroup
+    /// limit, or a failed device poll.
     pub fn dual_update_scene(&self, scene_id: GpuAvbdSceneId) -> Result<(), GpuDispatchError> {
         let metadata = self.prepare_contact_dual(scene_id)?;
         if metadata.pairs == 0 {
@@ -151,32 +185,38 @@ impl WgpuAvbdMultiSolver {
             });
         self.encode_contact_dual(&mut encoder, metadata)?;
         self.queue.submit([encoder.finish()]);
-        self.wait_for_device();
+        super::super::wait_for_device(&self.device)?;
         Ok(())
     }
 
     /// Download the current packed scene, including device-updated dual state.
     ///
+    /// Only the mutable point region is copied from the device. The returned
+    /// pair prefix comes from the immutable staged upload, preserving the full
+    /// packed-scene result without a second pair-region round trip.
+    ///
     /// # Errors
     /// Returns an error for a stale token, invalid staged CSR state, or a failed
-    /// readback mapping.
+    /// point-region readback or device poll.
     pub fn download_scene(
         &self,
         scene_id: GpuAvbdSceneId,
     ) -> Result<GpuContactScene, GpuDispatchError> {
         let metadata = self.staged_scene_metadata(scene_id)?;
-        let byte_len = metadata.byte_len()?;
-        if byte_len == 0 {
+        if metadata.words == 0 {
             return Ok(GpuContactScene::default());
+        }
+        if metadata.points == 0 {
+            return self.map_contact_dual_scene(metadata);
         }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_contact_dual_scene_download"),
             });
-        encoder.copy_buffer_to_buffer(&self.scene_buf, 0, &self.readback_scene, 0, byte_len);
+        self.encode_contact_points_readback(&mut encoder, metadata)?;
         self.queue.submit([encoder.finish()]);
-        self.wait_for_device();
+        super::super::wait_for_device(&self.device)?;
         self.map_contact_dual_scene(metadata)
     }
 
@@ -210,5 +250,34 @@ impl WgpuAvbdMultiSolver {
         )?;
         self.apply_device_poses(bodies, input.systems.len(), &output.oks, active)?;
         output.dual_scene.ok_or(GpuDispatchError::SceneRequired)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_dual_dispatch_covers_pairs_and_checks_the_device_limit() {
+        let size = ornis_gpu_avbd::CONTACT_DUAL_WORKGROUP;
+        assert_eq!(contact_dual_workgroups(0, u32::MAX).unwrap(), 0);
+        assert_eq!(contact_dual_workgroups(size, u32::MAX).unwrap(), 1);
+        assert_eq!(contact_dual_workgroups(size + 1, u32::MAX).unwrap(), 2);
+        assert!(matches!(
+            contact_dual_workgroups(size + 1, 1),
+            Err(GpuDispatchError::WorkgroupLimit {
+                required: 2,
+                actual: 1,
+            })
+        ));
+    }
+
+    #[test]
+    fn generated_dual_workgroup_matches_the_host_dispatch_constant() {
+        let declaration = format!(
+            "@workgroup_size({}, 1, 1)",
+            ornis_gpu_avbd::CONTACT_DUAL_WORKGROUP
+        );
+        assert!(avbd_contact_dual_wgsl().contains(&declaration));
     }
 }

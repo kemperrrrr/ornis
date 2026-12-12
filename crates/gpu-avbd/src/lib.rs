@@ -258,6 +258,11 @@ pub const PENALTY_MAX: f32 = 1.0e10;
 pub const DUAL_BETA: f32 = 10000.0;
 /// Static-friction residual threshold (CPU `STICK_THRESH`).
 pub const STICK_THRESH: f32 = 0.00001;
+/// Invocations along X in one `cs_main_contact_dual` workgroup.
+///
+/// `gpu_entry` requires a literal thread count; the generated-WGSL regression
+/// test keeps its `threads(64)` attribute tied to this host-dispatch constant.
+pub const CONTACT_DUAL_WORKGROUP: u32 = 64;
 
 // System-record words the row builder needs.
 /// Word of `pos0.x` inside a rung-3 system record.

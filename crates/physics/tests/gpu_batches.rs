@@ -1718,10 +1718,10 @@ fn avbd_multi_scene_rejects_out_of_roster_endpoints_and_pair_ranges() {
 /// End-to-end: an engine with the rung-3 multi solver attached steps without
 /// falling back, and its resting stack stays close to the CPU trajectory.
 ///
-/// The device primal sweep runs with per-body CSR row ranges; the dual update
-/// stays on the host, interleaved exactly as in the CPU loop. The contract is
-/// behavioural (a settled stack holds), never bit-identical — device float
-/// contraction differs from the CPU path by ulps per op.
+/// The device primal sweep runs with per-body CSR row ranges; the last colour
+/// fuses isotropic contact duals, while joint duals stay on the host. The
+/// contract is behavioural (a settled stack holds), never bit-identical —
+/// device float contraction differs from the CPU path by ulps per op.
 #[test]
 fn avbd_multi_solver_drives_engine_step() {
     let Some((device, queue)) = create_test_device() else {

@@ -1236,6 +1236,7 @@ pub struct GpuAvbdSceneId {
 
 #[derive(Clone, Copy)]
 pub(super) struct SceneMetadata {
+    id: GpuAvbdSceneId,
     pairs: usize,
     points: usize,
     points_off: u32,
@@ -1243,10 +1244,12 @@ pub(super) struct SceneMetadata {
 }
 
 /// Validated identity and endpoint index of one uploaded scene snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct StagedScene {
     id: GpuAvbdSceneId,
     endpoints: Vec<(u32, u32)>,
+    /// Immutable pair words retained so point-only readback can rebuild a scene.
+    pair_words: Vec<f32>,
     points: usize,
     words: usize,
 }
@@ -1282,14 +1285,24 @@ impl StagedScene {
                 super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
             ));
         }
+        let points_off = scene.points_off_u32()?;
+        let pair_words = scene
+            .words
+            .get(..scene.points_off)
+            .ok_or(crate::gpu::GpuContactSceneError::MalformedPointRegion {
+                points_off: scene.points_off,
+                words: scene.words.len(),
+            })?
+            .to_vec();
         Ok(Self {
             id: GpuAvbdSceneId {
                 solver,
                 generation,
-                points_off: scene.points_off_u32()?,
+                points_off,
                 pairs: scene.pairs,
             },
             endpoints,
+            pair_words,
             points: scene.points,
             words: scene.words.len(),
         })
@@ -1428,7 +1441,11 @@ fn checked_pow2(value: usize, resource: &'static str) -> Result<usize, GpuDispat
         })
 }
 
-fn compile_avbd_shader(device: &wgpu::Device, label: &str, source: String) -> wgpu::ShaderModule {
+fn compile_avbd_shader<'a>(
+    device: &wgpu::Device,
+    label: &str,
+    source: impl Into<std::borrow::Cow<'a, str>>,
+) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1995,11 +2012,27 @@ impl WgpuAvbdMultiSolver {
         }
         validate_staged_systems(&staged.systems, scene)?;
         Ok(SceneMetadata {
+            id: scene.id,
             pairs: scene.id.pairs,
             points: scene.points,
             points_off: scene.id.points_off,
             words: scene.words,
         })
+    }
+
+    fn staged_pair_words(&self, scene_id: GpuAvbdSceneId) -> Result<Vec<f32>, GpuDispatchError> {
+        let staged = self
+            .staged_state
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+        let scene = staged
+            .scene
+            .as_ref()
+            .ok_or(GpuDispatchError::SceneRequired)?;
+        if scene.id != scene_id {
+            return Err(GpuDispatchError::SceneSnapshotMismatch);
+        }
+        Ok(scene.pair_words.clone())
     }
 
     fn validate_staged_scene(&self, scene_id: GpuAvbdSceneId) -> Result<u32, GpuDispatchError> {
@@ -2157,12 +2190,7 @@ impl WgpuAvbdMultiSolver {
             live * GpuAvbdPose::STRIDE,
         );
         self.queue.submit([encoder.finish()]);
-        self.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            })
-            .ok();
+        super::wait_for_device(&self.device)?;
         let delta_span = live * super::GPU_BODY_STRIDE;
         let delta_slice = self.readback_delta.slice(0..delta_span);
         let ok_slice = self.readback_ok.slice(0..live * F32_BYTES);
