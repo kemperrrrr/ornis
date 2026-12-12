@@ -12,8 +12,8 @@
 //!   the kept instances' `PerObject` indices in no fixed order;
 //! * one `DrawIndexedIndirectArgs` per meshlet over its static triangles in
 //!   [`meshlet_indices`] (the mesh's own vertex numbers), whose instance
-//!   count the kernel counts up — the template [`meshlet_draws`] resets
-//!   every frame.
+//!   count the kernel counts up — the template [`meshlet_draws`] fills it
+//!   once per geometry, and the args entry resets the counts every frame.
 //!
 //! The renderer draws each meshlet with the g-buffer's indirect vertex
 //! entry, its list bound as the visible list: the instance draw of the

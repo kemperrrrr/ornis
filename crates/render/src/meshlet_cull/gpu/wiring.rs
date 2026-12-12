@@ -43,15 +43,17 @@ pub(super) fn buffer(
 }
 
 /// Records one indirect dispatch per record of `records` with meshlets
-/// into `encoder`, from record `r`'s args in `dispatches`
+/// into `pass` (after the args dispatches there: each dispatch is its own
+/// usage scope, so the args written as storage serve as indirect args
+/// in the same pass), from record `r`'s args in `dispatches`
 /// (`cs_main_meshlet_args` wrote them: `x` over the instances the level
 /// lists, `y` over the record's meshlets, which `level_records` chunks to
 /// the device's rows). The `x`
 /// cap is the instance culler's own: its dispatch covers a region's
 /// instances in one dimension at the same 64 per workgroup.
 pub(super) fn dispatch(
-    (encoder, pipeline, group): (
-        &mut wgpu::CommandEncoder,
+    (pass, pipeline, group): (
+        &mut wgpu::ComputePass<'_>,
         &wgpu::ComputePipeline,
         &wgpu::BindGroup,
     ),
@@ -59,10 +61,6 @@ pub(super) fn dispatch(
     stride: u64,
     dispatches: &wgpu::Buffer,
 ) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("meshlet cull"),
-        timestamp_writes: None,
-    });
     pass.set_pipeline(pipeline);
     for (index, record) in records.iter().enumerate() {
         if record.meshlets == 0 {

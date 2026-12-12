@@ -7,11 +7,14 @@
 //! as queue writes, which land before every command of the next submit —
 //! so one view is culled per submit. The commands are then recorded into
 //! the frame's encoder ([`MeshletCull::record`]) after the instance
-//! culler's compaction: the copy of the geometry's draw template over the
-//! draw records, the args pass (`args`) sizing each dispatch from the
-//! listed counts, the culling dispatched indirectly, and a copy of the draw
-//! records for the readback (`readback`). The draw (`draw`) then issues one
-//! indexed indirect draw per meshlet.
+//! culler's compaction, in one compute pass: the args dispatches (`args`)
+//! resetting the culled meshlets' instance counts and sizing each culling
+//! dispatch from the listed counts, then the culling dispatched
+//! indirectly. The draw template is copied over the draw records only
+//! when the geometry or the draw buffer changed (the counts are the only
+//! words a frame changes). With the stats on, a copy of the draw records
+//! for the readback (`readback`) follows. The draw (`draw`) then issues
+//! one indexed indirect draw per meshlet.
 //!
 //! A level limit ([`MeshletCull::set_level_limit`]) culls only the finest
 //! levels; the caller draws the coarser ones another way (the renderer
@@ -64,7 +67,8 @@ const WRITTEN: [bool; STORAGE_COUNT] = [false, false, false, false, true, true];
 const PARAMS_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
 /// Usage of the draw buffer: the kernel counts into it, the draws read it,
-/// the template copy resets it, the readback and the gate copy it out.
+/// the args kernel resets its counts, the template copy fills it, the
+/// readback and the gate copy it out.
 const DRAW_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDIRECT
     .union(wgpu::BufferUsages::STORAGE)
     .union(wgpu::BufferUsages::COPY_DST)
@@ -108,6 +112,9 @@ pub struct MeshletCull {
     /// staged, until [`record`](Self::record) consumes it: a record against
     /// other geometry would copy and draw past the staged records.
     staged: Option<wgpu::Buffer>,
+    /// The draw template last copied into the draw buffer, and that
+    /// buffer: the static words stand until either changes.
+    templated: Option<(wgpu::Buffer, wgpu::Buffer)>,
     /// Whether [`record`](Self::record) copies the draw records out for the
     /// readback ([`Self::set_stats`]).
     stats_on: bool,
@@ -158,6 +165,7 @@ impl MeshletCull {
             lists: ListLayout::default(),
             records: Vec::new(),
             staged: None,
+            templated: None,
             stats_on: false,
             readback: KeptReadback::new(device),
             stats: None,
@@ -246,11 +254,13 @@ impl MeshletCull {
 
     /// Records the commands of the last [`stage`](Self::stage) into
     /// `encoder`, after the instance culler's compaction (already recorded
-    /// there): the reset of the draw records from `geometry`'s template,
-    /// then one dispatch per level with meshlets (several for a level of
-    /// more meshlets than a dispatch has rows), each sized by the args pass
-    /// before them. Then, with [`Self::set_stats`] on, the copy of the
-    /// drawn meshlets' records for the readback, unless one is in flight.
+    /// there): the copy of `geometry`'s draw template when the draw buffer
+    /// does not hold it yet, then one compute pass of the args dispatches
+    /// (resetting the culled meshlets' counts) and one culling dispatch per
+    /// level with meshlets (several for a level of more meshlets than a
+    /// dispatch has rows), each sized by its args dispatch. Then, with
+    /// [`Self::set_stats`] on, the copy of the drawn meshlets' records for
+    /// the readback, unless one is in flight.
     ///
     /// Whether it recorded: [`false`] (nothing recorded) unless the last
     /// `stage` staged `geometry` and no `record` followed it.
@@ -271,19 +281,24 @@ impl MeshletCull {
             &geometry.bounds,
         ];
         let group = self.group(device, borrowed);
-        encoder.copy_buffer_to_buffer(&geometry.draws, 0, &self.draw, 0, geometry.draws.size());
+        self.copy_template(encoder, &geometry.draws);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("meshlet cull"),
+            timestamp_writes: None,
+        });
         self.args.record(
-            (device, encoder),
-            (&culler.args_buffer, &self.params),
+            (device, &mut pass),
+            (&culler.args_buffer, &self.params, &self.draw),
             &self.records,
             self.stride,
         );
         dispatch(
-            (encoder, &self.pipeline, &group),
+            (&mut pass, &self.pipeline, &group),
             &self.records,
             self.stride,
             self.args.dispatches(),
         );
+        drop(pass);
         if self.stats_on {
             self.readback
                 .copy(device, encoder, (&self.draw, self.lists.drawn));
@@ -303,6 +318,16 @@ impl MeshletCull {
     #[must_use]
     pub fn culled_levels(&self) -> u32 {
         self.lists.levels
+    }
+
+    /// Copies `template` (a geometry's draw template) over the draw records
+    /// unless the draw buffer already holds it.
+    fn copy_template(&mut self, encoder: &mut wgpu::CommandEncoder, template: &wgpu::Buffer) {
+        let key = (template.clone(), self.draw.clone());
+        if self.templated.as_ref() != Some(&key) {
+            encoder.copy_buffer_to_buffer(template, 0, &self.draw, 0, template.size());
+            self.templated = Some(key);
+        }
     }
 
     /// Whether [`record`](Self::record) copies the draw records out for
