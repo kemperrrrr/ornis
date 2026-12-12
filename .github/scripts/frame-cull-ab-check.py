@@ -207,14 +207,20 @@ def main():
                     f"{scene}: {name} frame p50 {frame_p50(row):.3f} ms > {RATIO_FRAME} x off "
                     f"{frame_p50(off):.3f} ms"
                 )
-    summary = "; ".join(
-        f"{scene} {mode}: cpu {fmt(t[CPU])} upload {fmt(t[UPLOAD])} "
-        f"gbuffer {fmt(t[GBUFFER])} shadows {fmt(t[SHADOWS])} "
-        f"gpu {fmt(t[GBUFFER_GPU])}/{fmt(t[SHADOWS_GPU])} "
-        f"writes {c[CALLS + 1]} bytes {c[BYTES + 1]}"
-        for (scene, mode), (t, c) in rows.items()
-    )
-    print(f"::notice title={title}::{summary or 'no frame ab line parsed'}")
+    # One notice per scene: a notice is cut at a few KiB, which one line
+    # of every scene's arms passes.
+    summaries = {}
+    for (scene, mode), (t, c) in rows.items():
+        summaries.setdefault(scene, []).append(
+            f"{scene} {mode}: cpu {fmt(t[CPU])} upload {fmt(t[UPLOAD])} "
+            f"gbuffer {fmt(t[GBUFFER])} shadows {fmt(t[SHADOWS])} "
+            f"gpu {fmt(t[GBUFFER_GPU])}/{fmt(t[SHADOWS_GPU])} "
+            f"writes {c[CALLS + 1]} bytes {c[BYTES + 1]}"
+        )
+    for scene, summary in summaries.items():
+        print(f"::notice title={title} {scene}::{'; '.join(summary)}")
+    if not summaries:
+        print(f"::notice title={title}::no frame ab line parsed")
     if notes:
         print(f"::notice title={title} timestamps::{'; '.join(notes)}")
     if costs:
