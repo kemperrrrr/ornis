@@ -40,7 +40,7 @@ var<storage, read_write> storage_0_7_: array<u32>;
 var<storage, read_write> storage_0_8_: array<u32>;
 
 @compute @workgroup_size(64, 1, 1)
-fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
+fn cs_main_meshlet(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     var triangle_u002e_sroa_u002e_0_u002e_0_: u32;
 
     let _e4 = uniform_struct_0_0_.f7_;
@@ -184,7 +184,7 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(1, 1, 1)
-fn cs_main_args(@builtin(global_invocation_id) global_invocation_id_1: vec3<u32>) {
+fn cs_main_meshlet_args(@builtin(global_invocation_id) global_invocation_id_1: vec3<u32>) {
     let _e4 = uniform_struct_0_0_.f8_;
     let _e7 = uniform_struct_0_0_.f9_;
     let _e10 = uniform_struct_0_0_.f11_;
