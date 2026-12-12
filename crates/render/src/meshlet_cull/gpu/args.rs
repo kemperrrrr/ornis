@@ -1,5 +1,5 @@
 //! Indirect dispatch args of the meshlet culling (#235): the kernel's
-//! `cs_args` sizes each record's `cs_main` dispatch from its level's listed
+//! `cs_main_args` sizes each record's `cs_main` dispatch from its level's listed
 //! instance count on the GPU, so a frame dispatches the instances it lists
 //! rather than the room its regions hold.
 
@@ -9,16 +9,16 @@ use super::{PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES, buffer, pipeline, storage_
 use crate::meshlet_cull::MeshletParams;
 
 /// Entry point of the args kernel.
-const ENTRY: &str = "cs_args";
+const ENTRY: &str = "cs_main_args";
 /// Binding of the instance culler's indirect args (the listed counts).
 const COUNTS_BINDING: u32 = 3;
-/// Binding of the dispatch args `cs_args` writes.
+/// Binding of the dispatch args `cs_main_args` writes.
 const DISPATCH_BINDING: u32 = 8;
 /// Words of one indirect dispatch: the workgroups along `x`, `y`, `z`.
 pub(super) const DISPATCH_WORDS: u64 = 3;
 /// Bytes of one indirect dispatch.
 pub(super) const DISPATCH_BYTES: u64 = DISPATCH_WORDS * WORD_BYTES;
-/// Usage of the dispatch args: `cs_args` writes them, `cs_main` dispatches
+/// Usage of the dispatch args: `cs_main_args` writes them, `cs_main` dispatches
 /// from them.
 const DISPATCH_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::INDIRECT);
@@ -27,7 +27,7 @@ const DISPATCH_USAGE: wgpu::BufferUsages =
 /// dispatch args.
 type GroupKey = [wgpu::Buffer; 3];
 
-/// Pipeline and dispatch args of `cs_args`.
+/// Pipeline and dispatch args of `cs_main_args`.
 pub(super) struct DispatchArgs {
     /// The args kernel's pipeline.
     pipeline: wgpu::ComputePipeline,
@@ -77,7 +77,7 @@ impl DispatchArgs {
         }
     }
 
-    /// Records one `cs_args` workgroup per record of `records` with
+    /// Records one `cs_main_args` workgroup per record of `records` with
     /// meshlets into `encoder`, in a pass of its own, reading the listed
     /// counts from `counts` and each record from `params` at `stride`
     /// bytes apart.
