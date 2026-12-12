@@ -18,7 +18,10 @@
 //! Two regions in one `f32` buffer, each body-indexed by a CSR range:
 //!
 //! - `pairs`: `PAIR_WORDS` per contact pair — `[a, b, n.xyz, mu.x, mu.y, gap,
-//!   point_start, point_count]`.
+//!   point_start, point_count, dual_owner, pad]`. Only the first non-empty
+//!   directed record for a point range owns dual writes, so duplicated endpoint
+//!   adjacency cannot accumulate the same multiplier twice. Empty records never
+//!   reserve the range shared with the next manifold.
 //! - `points`: `POINT_WORDS` per contact point — `[ra.xyz, rb.xyz, lam.xyz,
 //!   pen.xyz, stuck, roll_lam.xyz]`.
 //!
@@ -50,6 +53,8 @@ pub(crate) const PAIR_GAP: usize = ornis_gpu_avbd::SCENE_PAIR_GAP as usize;
 pub(crate) const PAIR_POINT_START: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize;
 /// Offset of this pair's point count.
 pub(crate) const PAIR_POINT_COUNT: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize;
+/// Offset of the flag selecting the one directed record that writes dual state.
+pub(crate) const PAIR_DUAL_OWNER: usize = ornis_gpu_avbd::SCENE_PAIR_DUAL_OWNER as usize;
 /// Words per packed contact point.
 pub(crate) const POINT_WORDS: usize = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
 /// Offset of the A-side material anchor.
@@ -96,6 +101,14 @@ pub enum GpuContactSceneError {
         field: &'static str,
         /// Invalid value.
         value: usize,
+    },
+    /// The point-region offset exceeds the packed word buffer.
+    #[error("point-region word offset {points_off} exceeds packed scene length {words}")]
+    MalformedPointRegion {
+        /// Declared word offset of the point region.
+        points_off: usize,
+        /// Actual packed word count.
+        words: usize,
     },
     /// A packed pair record is truncated or contains a non-integer endpoint.
     #[error("packed pair record {pair} is malformed")]
@@ -245,6 +258,7 @@ impl GpuContactScene {
             .map_err(|_| GpuContactSceneError::WordOffsetOverflow(total_words))?;
 
         let mut words = vec![0.0f32; points_off];
+        let mut dual_point_ranges = std::collections::HashSet::new();
         for (index, pair) in pairs.iter().enumerate() {
             let base = index * PAIR_WORDS;
             words[base + PAIR_A] = f32_index(pair.a as usize, "pair.a")?;
@@ -259,6 +273,12 @@ impl GpuContactScene {
                 f32_index(pair.point_start as usize, "pair.point_start")?;
             words[base + PAIR_POINT_COUNT] =
                 f32_index(pair.point_count as usize, "pair.point_count")?;
+            words[base + PAIR_DUAL_OWNER] =
+                if pair.point_count > 0 && dual_point_ranges.insert(pair.point_start) {
+                    1.0
+                } else {
+                    0.0
+                };
         }
         words.resize(total_words, 0.0);
         for (index, point) in points.iter().enumerate() {
@@ -373,6 +393,47 @@ mod tests {
         assert_eq!(scene.words[p0 + POINT_LAM], -1.0);
         assert_eq!(scene.words[p0 + POINT_PEN], 100.0);
         assert_eq!(scene.words[p0 + POINT_STUCK], 1.0);
+    }
+
+    #[test]
+    fn duplicated_pair_records_have_one_dual_owner() {
+        let scene = GpuContactScene::pack(
+            &[pair(0, 1, 0, 1), pair(0, 1, 0, 1), pair(1, 2, 1, 1)],
+            &[point(), point()],
+        )
+        .expect("valid scene");
+        let owners: Vec<_> = (0..scene.pairs)
+            .map(|index| scene.words[index * PAIR_WORDS + PAIR_DUAL_OWNER])
+            .collect();
+        assert_eq!(owners, [1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn empty_pairs_never_steal_dual_ownership_in_either_adjacency_order() {
+        let empty = pair(0, 1, 0, 0);
+        let real = pair(0, 1, 0, 1);
+        for pairs in [
+            vec![empty, real, real, empty],
+            vec![real, empty, empty, real],
+        ] {
+            let scene = GpuContactScene::pack(&pairs, &[point()]).expect("valid scene");
+            let owners: Vec<_> = pairs
+                .iter()
+                .enumerate()
+                .filter(|(_, pair)| pair.point_count > 0)
+                .map(|(index, _)| scene.words[index * PAIR_WORDS + PAIR_DUAL_OWNER])
+                .collect();
+            assert_eq!(
+                owners.iter().filter(|owner| **owner > 0.5).count(),
+                1,
+                "exactly one non-empty directed record must own the point range"
+            );
+            for (index, pair) in pairs.iter().enumerate() {
+                if pair.point_count == 0 {
+                    assert_eq!(scene.words[index * PAIR_WORDS + PAIR_DUAL_OWNER], 0.0);
+                }
+            }
+        }
     }
 
     #[test]
