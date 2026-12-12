@@ -54,7 +54,7 @@ pub(super) struct SceneSpec {
     pub(super) occluded: bool,
 }
 
-pub(super) const SCENES: [SceneSpec; 4] = [
+pub(super) const SCENES: [SceneSpec; 5] = [
     SceneSpec {
         label: "vertex",
         count: 1_000_000,
@@ -97,6 +97,19 @@ pub(super) const SCENES: [SceneSpec; 4] = [
         all_lights: false,
         far: 200.0,
         occluded: true,
+    },
+    // #235 stage 2b: spheres of ~140 narrow meshlets each, so the cone
+    // test has back faces to drop; the `cpu` far plane keeps the kept
+    // pairs within one output binding.
+    SceneSpec {
+        label: "dense",
+        count: 40_000,
+        tessellation: (96, 48),
+        motion: Motion::Static,
+        audit: false,
+        all_lights: false,
+        far: 120.0,
+        occluded: false,
     },
 ];
 

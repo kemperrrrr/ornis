@@ -161,7 +161,7 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex,cluster,occluded,custom
+            scenes: cpu,vertex,cluster,occluded,dense,custom
           - os: ubuntu-latest
             scenes: cpu,cluster,custom
     env:

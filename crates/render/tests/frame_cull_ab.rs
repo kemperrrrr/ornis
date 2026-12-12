@@ -12,6 +12,11 @@
 //! - `occluded` (#233 M1): 250k static `vertex` spheres seen through the
 //!   same camera, with one large sphere in front of it hiding most of
 //!   what the frustum keeps.
+//! - `dense` (#235 stage 2b): 40k static finely tessellated spheres
+//!   (96×48 segments, ~140 meshlets each) through the `cpu` camera: the
+//!   instance culler keeps whole spheres, the meshlet culling drops the
+//!   half facing away — the case meshlets are for, which the low-poly
+//!   scenes above (a few wide meshlets per sphere) do not have.
 //!
 //! Every frame runs the production upload (`upload_instances_with_changes`
 //! through the `profile_upload_changed` hook: changed-only record build,
@@ -64,8 +69,8 @@
 //! `custom` module): rigid custom meshes through the production staging,
 //! drawn at their source mesh (`off`) and at their per-entity LOD (`lod`).
 //!
-//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `custom`, a comma
-//! list) runs those scenes only.
+//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `occluded`, `dense`, `custom`, a
+//! comma list) runs those scenes only.
 
 #![cfg(feature = "test-util")]
 

@@ -50,6 +50,8 @@ and `lod` themselves are reported, not gated. So is the `custom` scene (REPORTED
 at their per-entity LOD (`lod`, and `lod_full` with level 0 shadows,
 #373), both also with the per-triangle culling of #235 (`off_tri`,
 `lod_tri`), with its `triangles` lines; it has no culling modes to gate.
+The `dense` scene (REPORTED, #235 stage 2b) is the meshlet measurement:
+finely tessellated spheres whose back halves the meshlet culling drops.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -68,7 +70,7 @@ WRITE_GATED = {"vertex": (0, 0.0), "occluded": (0, 0.0), "cluster": (20, 0.1)}
 RATIO_UPLOAD = 1.15
 RATIO_UPLOAD_FRAME = 1.15
 # Scenes in the table but outside the gates.
-REPORTED = {"custom"}
+REPORTED = {"custom", "dense"}
 
 NUM = r"([0-9.]+)"
 PAIR = rf"{NUM} {NUM}"
