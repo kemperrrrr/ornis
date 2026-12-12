@@ -275,11 +275,11 @@ fn all_pairs(run: &Run, set: &MeshletSet) -> usize {
         .sum()
 }
 
-/// The field at `offset` with the cone test on: parity, and both tests
-/// drop pairs.
-fn field_with_backface(offset: Vec3) {
+/// The field at `offset` with the cone test on, at most `rows` workgroup
+/// rows per dispatch: parity, and both tests drop pairs.
+fn field_with_backface(offset: Vec3, rows: u32) {
     let (instances, view) = (field(offset), view(offset, true));
-    let Some((run, set)) = run(&instances, &view, (ROOMY, ALL_ROWS)) else {
+    let Some((run, set)) = run(&instances, &view, (ROOMY, rows)) else {
         return;
     };
     assert!(
@@ -307,12 +307,12 @@ fn field_with_backface(offset: Vec3) {
 
 #[test]
 fn gpu_parity_meshlet_cull_matches_the_reference() {
-    field_with_backface(Vec3::ZERO);
+    field_with_backface(Vec3::ZERO, ALL_ROWS);
 }
 
 #[test]
 fn gpu_parity_meshlet_cull_far_from_the_origin() {
-    field_with_backface(Vec3::new(FAR_OFFSET, 0.0, -FAR_OFFSET));
+    field_with_backface(Vec3::new(FAR_OFFSET, 0.0, -FAR_OFFSET), ALL_ROWS);
 }
 
 #[test]
@@ -392,16 +392,12 @@ fn gpu_parity_meshlet_cull_drops_the_overflow() {
 
 #[test]
 fn gpu_parity_meshlet_cull_splits_levels_into_chunks() {
-    let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
-    let Some((run, set)) = run(&instances, &view, (ROOMY, FEW_ROWS)) else {
-        return;
-    };
+    let (set, _) = sphere_meshlets();
     assert!(
         set.levels
             .iter()
             .all(|meshlets| meshlets.len() > FEW_ROWS as usize),
         "every level takes several dispatches"
     );
-    let kept = assert_parity(&run, &set, &instances, &view);
-    assert!(!kept.is_empty(), "the chunks keep pairs");
+    field_with_backface(Vec3::ZERO, FEW_ROWS);
 }

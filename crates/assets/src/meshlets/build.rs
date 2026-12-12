@@ -208,7 +208,6 @@ impl Splitter<'_> {
 
     /// Grows one meshlet from `seed`, then frees its vertices' local
     /// indices (its frontier stays, for [`Self::next_seed`]).
-    // qual:allow(iosp) reason: "the growth loop: each step takes a triangle, updates the centroid and picks the next; the steps live in take/best_neighbour"
     fn grow(&mut self, seed: u32) -> Grown {
         self.stamp += 1;
         self.frontier.clear();
