@@ -16,7 +16,9 @@
 //! off, 10⁴ m from the world origin, with the dispatches cut to a few
 //! workgroup rows (each level culled in chunks of meshlets), and with the
 //! culling limited to the finest level (the renderer's LOD split: the
-//! coarse level is neither culled nor drawn through meshlets).
+//! coarse level is neither culled nor drawn through meshlets). Each run
+//! culls two frames and checks the second: the args dispatches must reset
+//! the counts the first left in the draw records.
 
 #![cfg(feature = "test-util")]
 
@@ -47,6 +49,8 @@ const ALL_LEVELS: u32 = u32::MAX;
 const FEW_ROWS: u32 = 2;
 /// Distance from the world origin of the far run (m).
 const FAR_OFFSET: f32 = 1.0e4;
+/// Frames of one run: the second culls into the first's draw records.
+const FRAMES: usize = 2;
 /// Words per `u32`.
 const WORD: u64 = 4;
 /// Word of the instance count in a level's args record.
@@ -160,28 +164,29 @@ fn run(
         hysteresis: 0.0,
     };
     culler.set_lod(selection, ranges);
-    culler
-        .compact(
-            &queue,
-            &view.view_proj,
-            ranges.level(0).index_count,
-            instances,
-        )
-        .expect("the field fits");
     let mut cull = MeshletCull::new(&device);
     cull.limit_rows(rows);
     cull.set_level_limit(levels);
-    assert!(
-        cull.stage((&device, &queue), &culler, &geometry, view),
-        "the lists fit"
-    );
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    culler.record_compact(&mut encoder);
-    assert!(
-        cull.record((&device, &mut encoder), &culler, &geometry),
-        "the staged geometry records"
-    );
-    queue.submit([encoder.finish()]);
+    // The last frame's output is checked: the counts a frame left must
+    // be reset, not summed into.
+    for _ in 0..FRAMES {
+        let index_count = ranges.level(0).index_count;
+        culler
+            .compact(&queue, &view.view_proj, index_count, instances)
+            .expect("the field fits");
+        assert!(
+            cull.stage((&device, &queue), &culler, &geometry, view),
+            "the lists fit"
+        );
+        let descriptor = wgpu::CommandEncoderDescriptor::default();
+        let mut encoder = device.create_command_encoder(&descriptor);
+        culler.record_compact(&mut encoder);
+        assert!(
+            cull.record((&device, &mut encoder), &culler, &geometry),
+            "the staged geometry records"
+        );
+        queue.submit([encoder.finish()]);
+    }
     let snapshot = cull.snapshot(&device, &queue)?;
     let visible = read_bytes_back(
         &device,
