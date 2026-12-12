@@ -29,6 +29,8 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) stage_out: Option<StageOut>,
     /// `@builtin(position)` of `fs_main`, when this entry is a fragment.
     pub(crate) position: Option<naga::Handle<naga::Expression>>,
+    /// `@builtin(sample_index)` of `fs_main`, when the fragment reads it.
+    pub(crate) sample_index: Option<naga::Handle<naga::Expression>>,
     /// Declared `@location` arguments of the entry, by location.
     pub(crate) inputs: BTreeMap<u32, naga::Handle<naga::Expression>>,
     pub(crate) phi_vars: HashMap<String, naga::Handle<naga::LocalVariable>>,

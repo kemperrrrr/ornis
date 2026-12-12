@@ -12,6 +12,15 @@ use super::texture::{
 use crate::error::TranslateError;
 use crate::parse::Operand;
 
+/// What a sample load does when the bound image is single-sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SingleSample {
+    /// Reject: the sample operand has no meaning on a plain image.
+    Reject,
+    /// Ignore the operand and read mip 0: one kernel serves both builds.
+    Mip0,
+}
+
 impl<'a, 'b> Lowerer<'a, 'b> {
     /// `texture_load_2d_f32(group, binding, x, y)` at mip 0. Depth textures
     /// return the scalar WGSL `textureLoad` gives them.
@@ -274,6 +283,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             &args[..UNIFORM_PREFIX + 2],
             TextureKind::Sampled,
             Some(lane),
+            SingleSample::Reject,
         )
     }
 
@@ -283,12 +293,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// walks the samples in a loop. With a lane, the arguments are
     /// `(group, binding, x, y, lane, sample)`; the lane is the literal the texel
     /// access indexes by and the sample is what `textureLoad` reads.
+    ///
+    /// `single` decides what happens when the build declares the image
+    /// single-sample: a plain image has mip levels instead of samples.
     pub(crate) fn texture_load_sample_of(
         &mut self,
         out: &mut naga::Block,
         args: &[Operand],
         kind: TextureKind,
         lane: Option<u32>,
+        single: SingleSample,
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         let expected = if lane.is_some() {
             UNIFORM_PREFIX + 2
@@ -302,12 +316,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let binding = const_u32(&args[1])?;
         let sample = &args[expected - 1];
         let image = self.builders.texture(group, binding, kind)?;
-        if !self.builders.sampling.multisampled_at(group, binding) {
+        let multisampled = self.builders.sampling.multisampled_at(group, binding);
+        if !multisampled && single == SingleSample::Reject {
             // The sample operand only exists on a multisampled image; a plain
             // one has mip levels instead, so the build is missing the flag.
             return Err(TranslateError::unsupported());
         }
-        let texel = self.image_load(out, image, true, &args[2], &args[3], Some(sample))?;
+        let texel = self.image_load(out, image, multisampled, &args[2], &args[3], Some(sample))?;
         // An integer target is read word-wise: the SDK returns the first lane,
         // the texel load returns the whole `vec4<u32>`.
         let lane = match (kind, lane) {

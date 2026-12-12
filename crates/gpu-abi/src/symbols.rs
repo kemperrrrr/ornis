@@ -130,6 +130,14 @@ pub const TEXTURE_LOAD_2D_U32: &str = "texture_load_2d_u32";
 /// argument rather than the fixed zero the single-sample load implies.
 pub const TEXTURE_LOAD_2D_F32_SAMPLE: &str = "texture_load_2d_f32_sample";
 
+/// `(param i32 × 5) (result f32)` — depth of sample `s`, or mip 0 at 1x.
+///
+/// The sample operand is read when the bound texture is declared
+/// multisampled; a single-sample image ignores it and reads mip 0. One
+/// kernel (the decal pass) can then pass `@builtin(sample_index)` in both
+/// builds.
+pub const TEXTURE_LOAD_2D_F32_SAMPLE_AUTO: &str = "texture_load_2d_f32_sample_auto";
+
 /// `(param i32 × 5) (result i32)` — first lane of sample `s` of a
 /// multisampled `texture_2d<u32>`.
 pub const TEXTURE_LOAD_2D_U32_SAMPLE: &str = "texture_load_2d_u32_sample";
@@ -419,6 +427,12 @@ pub const FRAGMENT_UV_LANE: &str = "fragment_uv_lane";
 
 /// `(param i32) (result f32)` — lane of the fragment's `@builtin(position)`.
 pub const FRAGMENT_POSITION_LANE: &str = "fragment_position_lane";
+
+/// `() (result i32)` — the fragment's `@builtin(sample_index)`.
+///
+/// The sample this invocation shades; always 0 at one sample per pixel, so a
+/// 4x kernel can read the depth of the same sample it writes.
+pub const FRAGMENT_SAMPLE_INDEX: &str = "fragment_sample_index";
 
 /// `(param f32 f32 f32 f32)` — the fragment's `@location(0)` color.
 ///

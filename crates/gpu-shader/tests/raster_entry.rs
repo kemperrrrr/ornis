@@ -64,25 +64,19 @@ pub fn fs_main() {
     fragment_store_at::<0>(u, v, 0.0, 1.0);
 }
 
-/// Byte length of one record here: `entry=<name>;workgroup=1,1,1`, no NUL.
-const RECORD_LEN: usize = "entry=vs_main;workgroup=1,1,1".len();
-
-// SAFETY: the two statics are the `[u8; N]` metadata records `#[gpu_entry]`
-// emits for this crate's entries. They are plain immutable bytes, and the
-// lengths below are the exact record lengths asserted by the test.
-unsafe extern "C" {
-    static ornis_gpu_shader_meta_vs_main: [u8; RECORD_LEN];
-    static ornis_gpu_shader_meta_fs_main: [u8; RECORD_LEN];
-}
-
 #[test]
 fn each_entry_publishes_its_own_record() {
-    let record = |bytes: &'static [u8]| std::str::from_utf8(bytes).expect("ASCII");
-    // SAFETY: see the declaration above: both are readable immutable arrays of
-    // `RECORD_LEN` bytes, and the borrow ends with this statement.
-    let vertex = unsafe { record(&ornis_gpu_shader_meta_vs_main) };
-    // SAFETY: same contract as above, one static at a time.
-    let fragment = unsafe { record(&ornis_gpu_shader_meta_fs_main) };
-    assert_eq!(vertex, "entry=vs_main;workgroup=1,1,1");
-    assert_eq!(fragment, "entry=fs_main;workgroup=1,1,1");
+    // `#[gpu_entry]` makes each record a public static of this crate, so the
+    // test reads them without an unsafe extern block.
+    fn record(bytes: &[u8]) -> &str {
+        std::str::from_utf8(bytes).expect("ASCII")
+    }
+    assert_eq!(
+        record(&ORNIS_GPU_SHADER_META_VS_MAIN),
+        "entry=vs_main;workgroup=1,1,1"
+    );
+    assert_eq!(
+        record(&ORNIS_GPU_SHADER_META_FS_MAIN),
+        "entry=fs_main;workgroup=1,1,1"
+    );
 }

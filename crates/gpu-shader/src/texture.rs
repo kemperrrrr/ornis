@@ -377,6 +377,8 @@ impl<const G: u32, const B: u32> DepthTexture2d<G, B> {
     ///
     /// The sample index is an argument rather than a constant: the g-buffer
     /// resolve walks every sample the pipeline covers, so it is a loop counter.
+    /// A single-sample texture has no samples to index and is rejected; use
+    /// [`Self::load_at_sample`] for a kernel that serves both builds.
     // qual:allow(test_quality, untested) reason: "wasm import shim: the host build panics on every texture read, so the method has no host caller; the import it wraps is lowered from LLVM IR in the translator test"
     #[inline(always)]
     pub fn load_sample(&self, x: u32, y: u32, sample: u32) -> f32 {
@@ -384,6 +386,27 @@ impl<const G: u32, const B: u32> DepthTexture2d<G, B> {
         #[cfg(target_arch = "wasm32")]
         {
             crate::abi::texture_load_depth_sample(G, B, x, y, sample)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (x, y, sample);
+            crate::host_unavailable()
+        }
+    }
+
+    /// Depth of sample `sample`, or of the single sample at 1x.
+    ///
+    /// The operand is the sample index when the bound texture is declared
+    /// multisampled and is ignored on a single-sample image (mip 0 is read).
+    /// This is what a kernel passing `@builtin(sample_index)` needs to serve
+    /// both builds from one source.
+    // qual:allow(test_quality, untested) reason: "wasm import shim: the host build panics on every texture read, so the method has no host caller; both builds are pinned by the checked-in artifacts (build-shaders --check)"
+    #[inline(always)]
+    pub fn load_at_sample(&self, x: u32, y: u32, sample: u32) -> f32 {
+        let _ = self;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::abi::texture_load_depth_sample_auto(G, B, x, y, sample)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

@@ -90,6 +90,43 @@ start:
     assert!(translated.wgsl.contains(".y"), "{}", translated.wgsl);
 }
 
+#[test]
+fn fragment_sample_index_is_a_builtin_only_when_multisampled() {
+    let ir = r#"
+declare i32 @fragment_sample_index()
+declare void @fragment_store_f32x4(float, float, float, float)
+define dso_local void @fs_main() {
+start:
+  %sample = call i32 @fragment_sample_index()
+  %as_float = uitofp i32 %sample to float
+  call void @fragment_store_f32x4(float %as_float, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00)
+  ret void
+}
+"#;
+    // A multisampled build declares the builtin: per-sample shading.
+    let msaa = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "fs_main",
+        ornis_llvm2gpu::TextureSampling::Multisampled,
+    )
+    .expect("4x sample index");
+    assert!(
+        msaa.wgsl.contains("@builtin(sample_index)"),
+        "{}",
+        msaa.wgsl
+    );
+    // A 1x build has one sample: the index is the constant 0 and no builtin
+    // (hence no MULTISAMPLED_SHADING capability) is declared.
+    let single = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "fs_main",
+        ornis_llvm2gpu::TextureSampling::SingleSample,
+    )
+    .expect("1x constant");
+    assert!(!single.wgsl.contains("sample_index"), "{}", single.wgsl);
+    assert!(single.wgsl.contains("0u"), "{}", single.wgsl);
+}
+
 /// The tail of a panic path inside an inlined pointer helper ends the
 /// invocation, exactly as it does in the entry's own body.
 ///
@@ -1311,6 +1348,52 @@ start:
         )
         .is_err(),
         "a per-sample load needs a multisampled binding"
+    );
+}
+
+#[test]
+fn a_sample_aware_load_falls_back_to_mip_zero_at_1x() {
+    // The decal kernel: one source, `@builtin(sample_index)` passed as the
+    // sample. At 4x the image has samples; at 1x the operand is ignored and
+    // mip 0 is read, so the same kernel builds both artifacts.
+    let ir = r#"
+declare float @texture_load_2d_f32_sample_auto(i32, i32, i32, i32, i32)
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %sample = and i32 %id, 3
+  %d = call float @texture_load_2d_f32_sample_auto(i32 0, i32 1, i32 %id, i32 0, i32 %sample)
+  call void @storage_write_f32(i32 0, i32 3, i32 %id, float %d)
+  ret void
+}
+"#;
+    let msaa = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "cs_main",
+        ornis_llvm2gpu::TextureSampling::Listed(vec![(0, 1)]),
+    )
+    .expect("4x sample-aware load");
+    assert!(
+        msaa.wgsl.contains("texture_depth_multisampled_2d"),
+        "{}",
+        msaa.wgsl
+    );
+    assert!(
+        msaa.wgsl.contains("textureLoad(tex_0_1_") && !msaa.wgsl.contains(", 0u)"),
+        "the sample operand is the index: {}",
+        msaa.wgsl
+    );
+    let single = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "cs_main",
+        ornis_llvm2gpu::TextureSampling::SingleSample,
+    )
+    .expect("1x falls back to mip 0");
+    assert!(single.wgsl.contains("texture_depth_2d"), "{}", single.wgsl);
+    assert!(
+        single.wgsl.contains(", 0i)"),
+        "the sample operand is ignored: {}",
+        single.wgsl
     );
 }
 

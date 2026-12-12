@@ -15,6 +15,9 @@ pub struct CullStats {
     pub kept: usize,
     /// Instances and custom entries fully outside the frustum.
     pub culled: usize,
+    /// Decals dropped by the [`MAX_DECALS`](crate::decal::MAX_DECALS) cap
+    /// after culling (the lowest priorities).
+    pub capped: usize,
 }
 
 /// Bounding sphere of one drawn instance: the model translation as the
@@ -81,6 +84,56 @@ pub fn cull_frame_upload(upload: &mut FrameUpload, view_proj: &Mat4) -> CullStat
     CullStats {
         kept,
         culled: before - kept,
+        capped: 0,
+    }
+}
+
+/// Bounding sphere of one decal box: the box origin as center and the half
+/// diagonal as radius.
+///
+/// The instance keeps the model matrix, whose columns are the world axes of
+/// the (scaled, rotated) box: their lengths are the half extents, so the
+/// corner distance is the root of their squared sum. Using the longest axis
+/// instead would under-cover the corners and cull a decal whose center left
+/// the frustum while a corner is still visible. A degenerate matrix fails
+/// open with an infinite radius (never culled) instead of a wrong `NaN`.
+pub fn decal_sphere(decal: &crate::decal::DecalInstance) -> (Vec3, f32) {
+    let model = decal.model;
+    let radius = (model.x_axis.length_squared()
+        + model.y_axis.length_squared()
+        + model.z_axis.length_squared())
+    .sqrt();
+    let radius = if radius.is_finite() {
+        radius
+    } else {
+        f32::INFINITY
+    };
+    (model.w_axis.truncate(), radius)
+}
+
+/// Frustum-culls decals and applies the [`MAX_DECALS`](crate::decal::MAX_DECALS)
+/// cap to the survivors.
+///
+/// `decals` is in ascending-priority draw order (extraction sorts it that
+/// way), so culling first and dropping from the front keeps the highest
+/// priorities: an off-screen decal can no longer evict a visible one. The
+/// remaining order is unchanged (the last entry still composites on top).
+pub fn cull_and_cap_decals(
+    decals: &mut Vec<crate::decal::DecalInstance>,
+    view_proj: &Mat4,
+) -> CullStats {
+    let frustum = Frustum::from_view_proj(view_proj);
+    let before = decals.len();
+    decals.retain(|decal| {
+        let (center, radius) = decal_sphere(decal);
+        frustum.sphere_visible(center, radius)
+    });
+    let overflow = decals.len().saturating_sub(crate::decal::MAX_DECALS);
+    decals.drain(..overflow);
+    CullStats {
+        kept: decals.len(),
+        culled: before - decals.len() - overflow,
+        capped: overflow,
     }
 }
 
@@ -253,6 +306,74 @@ mod tests {
         assert_eq!(stats.kept, 1, "{stats:?}");
         assert_eq!(stats.culled, 1, "{stats:?}");
         assert_eq!(upload.custom_meshes[0].entity, Entity::new(0));
+    }
+
+    #[test]
+    fn cull_and_cap_decals_drops_offscreen_then_lowest_priorities() {
+        // Draw order is ascending priority, so the front of the list is the
+        // least important: cull first, then drop from the front.
+        let view = perspective_view();
+        let (view_proj, _) = crate::camera::camera_view_projection(&view, (160, 90));
+        let place = |x: f32, priority: i32| {
+            crate::decal::DecalInstance::new(
+                &crate::decal::Decal {
+                    priority,
+                    ..Default::default()
+                },
+                Vec3::new(x, 0.0, 0.0),
+                glam::Quat::IDENTITY,
+            )
+        };
+        let mut decals = vec![place(100.0, 0), place(0.0, 1), place(0.1, 2), place(0.2, 3)];
+        let stats = cull_and_cap_decals(&mut decals, &view_proj);
+        assert_eq!(stats.culled, 1, "the far decal is outside the frustum");
+        assert_eq!(stats.capped, 0);
+        assert_eq!(stats.kept, 3);
+        assert_eq!(
+            decals[0].model.w_axis.truncate(),
+            Vec3::ZERO,
+            "the visible low-priority decal survives an offscreen one"
+        );
+
+        let mut many: Vec<_> = (0..crate::decal::MAX_DECALS + 2)
+            .map(|index| place(index as f32 * 0.01, index as i32))
+            .collect();
+        let stats = cull_and_cap_decals(&mut many, &view_proj);
+        assert_eq!(stats.capped, 2);
+        assert_eq!(stats.kept, crate::decal::MAX_DECALS);
+        let first_x = many[0].model.w_axis.x;
+        assert!(
+            (first_x - 0.02).abs() < 1e-5,
+            "lowest priorities dropped: {first_x}"
+        );
+    }
+
+    #[test]
+    fn the_decal_bounding_sphere_contains_every_corner() {
+        // An elongated, rotated box: the corner distance is the half
+        // diagonal, not the longest single axis.
+        let instance = crate::decal::DecalInstance::new(
+            &crate::decal::Decal {
+                half_extents: Vec3::new(2.0, 0.5, 0.2),
+                ..Default::default()
+            },
+            Vec3::new(3.0, -1.0, 2.0),
+            glam::Quat::from_rotation_y(0.7),
+        );
+        let (center, radius) = decal_sphere(&instance);
+        for corner in 0..8u32 {
+            let local = Vec3::new(
+                if corner & 1 != 0 { 1.0 } else { -1.0 },
+                if corner & 2 != 0 { 1.0 } else { -1.0 },
+                if corner & 4 != 0 { 1.0 } else { -1.0 },
+            );
+            let world = instance.model.transform_point3(local);
+            assert!(
+                (world - center).length() <= radius + 1e-5,
+                "corner {corner} at {} is outside the sphere (radius {radius})",
+                world - center
+            );
+        }
     }
 
     #[test]

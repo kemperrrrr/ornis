@@ -74,6 +74,8 @@ pub(crate) struct StageIo {
     pub(crate) vertex_index: bool,
     /// `@builtin(instance_index)` is read.
     pub(crate) instance_index: bool,
+    /// `@builtin(sample_index)` is read by a fragment entry.
+    pub(crate) sample_index: bool,
     /// `@builtin(position)` of a vertex entry is written.
     pub(crate) position_out: bool,
     /// Declared inputs: location -> value kind.
@@ -153,6 +155,8 @@ pub(crate) enum IoImport {
     VertexOutputU32,
     /// `@builtin(position)` of a fragment entry.
     FragmentPosition,
+    /// `@builtin(sample_index)` of a fragment entry.
+    FragmentSampleIndex,
     /// Lane of a fragment `@location` input.
     FragmentInput,
     /// Scalar `u32` fragment `@location` input.
@@ -171,7 +175,7 @@ pub(crate) enum IoImport {
 
 /// Order matters only where one import name is a prefix of another, which is
 /// why the located fragment output precedes the `@location(0)` one.
-pub(crate) const IO_IMPORTS: [(&str, IoImport); 18] = [
+pub(crate) const IO_IMPORTS: [(&str, IoImport); 19] = [
     (
         ornis_gpu_abi::symbols::VERTEX_INPUT_LANE,
         IoImport::VertexInput,
@@ -243,6 +247,10 @@ pub(crate) const IO_IMPORTS: [(&str, IoImport); 18] = [
         ornis_gpu_abi::symbols::FRAGMENT_POSITION_LANE,
         IoImport::FragmentPosition,
     ),
+    (
+        ornis_gpu_abi::symbols::FRAGMENT_SAMPLE_INDEX,
+        IoImport::FragmentSampleIndex,
+    ),
 ];
 
 /// Import one callee names, if it is a stage-interface import at all.
@@ -306,6 +314,7 @@ pub(crate) fn scan_io(func: &LlvmFunc, stage: Stage) -> Result<StageIo, Translat
                 // The fragment's `@builtin(position)` argument is always
                 // declared, so reading it needs no interface bookkeeping.
                 (Stage::Fragment, IoImport::FragmentPosition) => {}
+                (Stage::Fragment, IoImport::FragmentSampleIndex) => io.sample_index = true,
                 (Stage::Fragment, IoImport::FragmentInput) => {
                     let (location, lanes) = input_lanes(args)?;
                     record_io(&mut io.inputs, location, IoValue::floats(lanes))?;

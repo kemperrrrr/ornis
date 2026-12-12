@@ -81,10 +81,13 @@ macro_rules! typed_resource {
     };
 }
 
+/// Format of the g-buffer albedo layer.
+pub const ALBEDO_FORMAT: wgpu::TextureFormat = F::Rgba8Unorm;
+
 /// G-buffer albedo layer (multisampled geometry target at 4x; downstream
 /// passes sample the renderer's single-sample resolve).
 pub struct Albedo;
-typed_resource!(Albedo, "albedo", owned_msaa, F::Rgba8Unorm);
+typed_resource!(Albedo, "albedo", owned_msaa, ALBEDO_FORMAT);
 
 /// G-buffer world-space normal layer (multisampled geometry target at 4x).
 pub struct Normal;
@@ -103,13 +106,16 @@ typed_resource!(MaterialId, "material_id", owned_msaa, F::R16Uint);
 pub struct WorldPosition;
 typed_resource!(WorldPosition, "world_position", owned_msaa, F::Rg16Float);
 
+/// Format of the g-buffer material-params layer.
+pub const MATERIAL_PARAMS_FORMAT: wgpu::TextureFormat = F::Rgba16Float;
+
 /// G-buffer material params layer (multisampled geometry target at 4x).
 pub struct MaterialParams;
 typed_resource!(
     MaterialParams,
     "material_params",
     owned_msaa,
-    F::Rgba16Float
+    MATERIAL_PARAMS_FORMAT
 );
 
 /// Full-resolution material occlusion factor, separate from screen-space AO.
@@ -312,6 +318,36 @@ impl FramePass for GbufferMixedPass {
             frame.textured,
         );
         frame.renderer.record_skipped_textured_draw(draw);
+    }
+}
+
+/// Decal pass: projects decal boxes into the g-buffer before lighting.
+///
+/// Reads the depth the geometry pass wrote and blends into the albedo and
+/// material-parameter layers. An empty decal list records nothing.
+pub struct DecalPass;
+impl FramePass for DecalPass {
+    type Reads = (Read<Depth>,);
+    type Writes = (Write<Albedo>, Write<MaterialParams>);
+    fn name(&self) -> &'static str {
+        "decals"
+    }
+    fn run<'a>(&mut self, views: SystemViews<'a, Self>, frame: &mut Frame<'a>) {
+        let (Some(depth), Some(albedo), Some(material_params)) =
+            (views.reads.0, views.writes.0, views.writes.1)
+        else {
+            return;
+        };
+        frame.renderer.render_decals(
+            frame.device,
+            frame.queue,
+            frame.encoder,
+            crate::renderer::DecalTargets {
+                depth,
+                albedo,
+                material_params,
+            },
+        );
     }
 }
 

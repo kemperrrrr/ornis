@@ -19,6 +19,8 @@ pub mod composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared
 /// visibility queries for camera, shadow, and probe culling.
 pub mod cull_bvh;
+/// Projected decals: oriented boxes painted into the deferred g-buffer.
+pub mod decal;
 /// Distance and screen-size culling of the camera view (#233), off by
 /// default.
 pub mod detail_cull;
