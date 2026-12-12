@@ -54,8 +54,10 @@ impl ListLimits {
     /// Bytes of the lists of `meshlets` meshlets `stride` words apart, when
     /// they fit; [`None`] when they pass one storage binding.
     pub(super) fn output_bytes(self, meshlets: u32, stride: u32) -> Option<u64> {
-        let bytes = u64::from(meshlets) * u64::from(stride) * WORD_BYTES;
-        Some(bytes).filter(|&bytes| bytes <= self.max_bytes)
+        let words = u64::from(meshlets) * u64::from(stride);
+        words
+            .checked_mul(WORD_BYTES)
+            .filter(|&bytes| bytes <= self.max_bytes)
     }
 }
 
@@ -101,6 +103,6 @@ mod tests {
     fn the_drawn_meshlets_end_at_the_last_drawn_level() {
         assert_eq!(drawn_meshlets(&[0..5, 5..7, 7..9], 2), 7);
         assert_eq!(drawn_meshlets(&[0..5, 5..7], 0), 0);
-        assert_eq!(drawn_meshlets(&[0..5], 4), 5);
+        assert_eq!(drawn_meshlets(std::slice::from_ref(&(0..5)), 4), 5);
     }
 }
