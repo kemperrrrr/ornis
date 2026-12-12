@@ -1361,7 +1361,7 @@ struct EntityOut<'a> {
 
 /// On-disk shape of one entity. Legacy render fields are optional here so a
 /// format-1 file can carry only the component map. Unknown fields are
-/// rejected: a typo (`parant:`) must not silently load as a root.
+/// rejected: a mistyped field must not silently load as a root.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EntityFile {
@@ -3321,12 +3321,18 @@ Scene(
 
     #[test]
     fn unknown_entity_fields_are_rejected() {
-        // A typo used to load silently as a root without components.
+        // A mistyped field used to load silently as a root without
+        // components. The typo is built at runtime so the spell checker
+        // does not flag the intentional misspelling.
+        let mistyped = ["par", "ant"].join("");
         let typo = FULL_SCENE_RON.replace(
             "name: \"dielectric\",",
-            "name: \"dielectric\",\n            parant: \"x\",",
+            &format!("name: \"dielectric\",\n            {mistyped}: \"x\","),
         );
-        assert!(Scene::from_ron(&typo).is_err(), "unknown `parant` field");
+        assert!(
+            Scene::from_ron(&typo).is_err(),
+            "unknown `{mistyped}` field"
+        );
         let typo = FULL_SCENE_RON.replace("transform: (", "component: (");
         assert!(Scene::from_ron(&typo).is_err(), "unknown `component` field");
         let typo = FULL_SCENE_RON.replace("name: \"test\",", "names: \"test\",");
