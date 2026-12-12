@@ -8,12 +8,12 @@
 //! crate docs), and appends each kept pair's instance to its meshlet's
 //! instance list:
 //!
-//! * one list per meshlet, [`MeshletFrame::list_stride`] words apart (a
+//! * one list per meshlet, [`MeshletFrame::list_stride`](crate::meshlet_cull::MeshletFrame::list_stride) words apart (a
 //!   region's room, rounded up to the storage offset alignment), holding
 //!   the kept instances' `PerObject` indices in no fixed order;
 //! * one `DrawIndexedIndirectArgs` per meshlet over its static triangles in
-//!   [`meshlet_indices`] (the mesh's own vertex numbers), whose instance
-//!   count the kernel counts up — the template [`meshlet_draws`] resets
+//!   [`meshlet_indices`](crate::meshlet_cull::meshlet_indices) (the mesh's own vertex numbers), whose instance
+//!   count the kernel counts up — the template [`meshlet_draws`](crate::meshlet_cull::meshlet_draws) resets
 //!   every frame.
 //!
 //! The renderer draws each meshlet with the g-buffer's indirect vertex
