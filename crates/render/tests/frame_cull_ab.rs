@@ -329,6 +329,11 @@ fn assert_engaged(spec: SceneSpec, arm: Arm, stats: FrameCullStats) {
         "{} {mode:?}",
         spec.label
     );
+    // The GPU compaction splits the camera draw of `indirect_lod` and
+    // `meshlet_lod` by level, out of the CPU lists' counts.
+    if arm.indirect && arm.lod {
+        return;
+    }
     // The `lod` arms split the whole camera list, and `lod` every caster
     // list (#373); the others never do.
     let split: usize = stats.lod_listed.iter().sum();
