@@ -1,60 +1,68 @@
-//! The draw of the meshlet culling's output (#235, stage 2b): the vertex
-//! stage's group over the slot records, the meshlet words and the mesh's
-//! vertices, and the one indexed indirect draw over the index blocks.
+//! The draw of the meshlet culling's output (#235, stage 2b): per drawn
+//! meshlet, the g-buffer indirect vertex entry's group 1 over the
+//! meshlet's instance list, and one indexed indirect draw over the
+//! meshlet's triangles with the instance count the kernel counted.
 
-use super::{MeshletCull, VertexGroupKey, WORD_BYTES};
-use crate::meshlet_cull::{MESHLET_SLOT_WORDS, MeshletGeometry};
+use std::num::NonZeroU64;
 
-/// Bindings of the vertex stage's group (the g-buffer's
-/// `GBUFFER_MESHLET_RESOURCES`): slot records, meshlet words, vertices.
-const VERTEX_BINDINGS: [u32; 3] = [1, 2, 3];
+use super::{ListGroupKey, MeshletCull, WORD_BYTES};
+use crate::meshlet_cull::{MESHLET_DRAW_WORDS, MeshletGeometry};
 
 impl MeshletCull {
-    /// The group (`layout`, the meshlet vertex entry's group 1) over the
-    /// output's slot records, `geometry`'s meshlet words and `vertices`,
-    /// cached until one of them changes (the output grows, another mesh).
-    pub(crate) fn vertex_group(
+    /// One group (`layout`, group 1 of the indirect g-buffer pipelines:
+    /// the visible list at binding 0) per meshlet of the drawn levels, over
+    /// its instance list; cached until the lists move (a grown output,
+    /// another region or level count).
+    pub(crate) fn list_groups(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        (geometry, vertices): (&MeshletGeometry, &wgpu::Buffer),
-    ) -> wgpu::BindGroup {
-        let key: VertexGroupKey = [
-            self.output.clone(),
-            geometry.words.clone(),
-            vertices.clone(),
-        ];
-        if let Some((_, group)) = self
-            .vertex_group
+    ) -> Vec<wgpu::BindGroup> {
+        let key: ListGroupKey = (self.output.clone(), self.lists);
+        if let Some((_, groups)) = self
+            .list_groups
             .as_ref()
             .filter(|(cached, _)| *cached == key)
         {
-            return group.clone();
+            return groups.clone();
         }
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = VERTEX_BINDINGS
-            .into_iter()
-            .zip(&key)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
+        let stride = u64::from(self.lists.stride) * WORD_BYTES;
+        let size = NonZeroU64::new(u64::from(self.lists.region.max(1)) * WORD_BYTES);
+        let groups: Vec<wgpu::BindGroup> = (0..u64::from(self.lists.drawn))
+            .map(|meshlet| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("meshlet list group"),
+                    layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.output,
+                            offset: meshlet * stride,
+                            size,
+                        }),
+                    }],
+                })
             })
             .collect();
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("meshlet vertex group"),
-            layout,
-            entries: &entries,
-        });
-        self.vertex_group = Some((key, group.clone()));
-        group
+        self.list_groups = Some((key, groups.clone()));
+        groups
     }
 
-    /// Draws the kept meshlets: the output's index blocks as the index
-    /// buffer (they number the vertices `slot · 64 + local`, which the
-    /// meshlet vertex entry resolves), one `draw_indexed_indirect` over the
-    /// draw record. The pipeline and both groups must be bound.
-    pub(crate) fn draw(&self, rpass: &mut wgpu::RenderPass<'_>) {
-        let first_index = u64::from(self.capacity) * u64::from(MESHLET_SLOT_WORDS) * WORD_BYTES;
-        rpass.set_index_buffer(self.output.slice(first_index..), wgpu::IndexFormat::Uint32);
-        rpass.draw_indexed_indirect(&self.draw, 0);
+    /// Draws the kept meshlets: `geometry`'s meshlet-ordered indices as the
+    /// index buffer, then per meshlet its list group (`groups`, see
+    /// [`Self::list_groups`]) and its `draw_indexed_indirect`. The indirect
+    /// pipeline, its group 0 and the mesh's vertex buffer must be bound.
+    pub(crate) fn draw(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        geometry: &MeshletGeometry,
+        groups: &[wgpu::BindGroup],
+    ) {
+        rpass.set_index_buffer(geometry.indices.slice(..), wgpu::IndexFormat::Uint32);
+        let record = MESHLET_DRAW_WORDS as u64 * WORD_BYTES;
+        for (meshlet, group) in (0..).zip(groups) {
+            rpass.set_bind_group(1, group, &[]);
+            rpass.draw_indexed_indirect(&self.draw, meshlet * record);
+        }
     }
 }

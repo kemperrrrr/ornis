@@ -63,9 +63,9 @@ const INDIRECT: Arm = Arm {
 
 /// [`INDIRECT`] with the g-buffer drawing the meshlets of the compacted
 /// batch that pass the frustum and cone tests (#235, stage 2b): the
-/// compute cull over (instance, meshlet) pairs and one indexed draw
-/// through the meshlet vertex entry. Reported next to `indirect` with
-/// the kept pairs of its last readback, not gated.
+/// compute cull over (instance, meshlet) pairs into per-meshlet instance
+/// lists and one indexed indirect draw per meshlet. Reported next to
+/// `indirect` with the kept pairs of its last readback, not gated.
 const MESHLET: Arm = Arm {
     name: "meshlet",
     meshlet: true,

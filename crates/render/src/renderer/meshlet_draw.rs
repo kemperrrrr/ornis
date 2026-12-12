@@ -9,34 +9,27 @@
 //! prepare stages a [`MeshletCull`] under the batch's view-projection (the
 //! eye recovered from it, [`MeshletView::of_camera`]). The g-buffer pass
 //! then records its dispatches right after the instance compaction and
-//! draws the kept meshlets with one `draw_indexed_indirect` through the
-//! meshlet vertex entry, which pulls each slot's vertices from the mesh's
-//! vertex buffer bound as storage — instead of one indirect draw per LOD
-//! level over whole instances. The meshlets of every level the culler drew
-//! share that one draw.
+//! draws the kept meshlets through the indirect g-buffer pipeline — the
+//! one the culler's levels draw with — issuing one `draw_indexed_indirect`
+//! per meshlet over its triangles, with its instance list bound as the
+//! visible list, instead of one per LOD level over whole instances.
 //!
 //! Only the camera's g-buffer pass draws meshlets: the forward pass and
 //! the shadow views keep their instance draws (whole visible instances, a
 //! superset of the kept meshlets, so the pixels are the same), and the
-//! two-phase Hi-Z path takes precedence when it is on. A frame that keeps
-//! more pairs than the output holds drops the extra meshlets; the output
-//! grows to fit from the readback of a following frame
-//! ([`meshlet_stats`](Renderer3D::meshlet_stats)).
+//! two-phase Hi-Z path takes precedence when it is on. Each meshlet's list
+//! has room for a whole culler region, so no kept pair is ever dropped; a
+//! culler too large for those lists to fit one storage binding keeps the
+//! instance draw.
 
 use glam::Mat4;
 use ornis_assets::meshlets::MeshletSet;
 
-use super::gbuffer::{GbufferStages, gbuffer_render_pipeline, gbuffer_shader_module};
 use super::triangle_cull::{CUSTOM_CULL_MODE, CUSTOM_FRONT_FACE};
 use super::{BatchDraw, Renderer3D, read_lock};
 use crate::gpu_culling::Culler;
 use crate::mesh::Mesh;
 use crate::meshlet_cull::{MeshletCull, MeshletGeometry, MeshletStats, MeshletView};
-use crate::shaders;
-
-/// Output slots of a new culling (about 3 MB); it grows to what the frames
-/// keep.
-const INITIAL_SLOTS: u32 = 4096;
 
 /// Whether every colour pipeline drawing the meshlets (the classic
 /// g-buffer pipelines) culls counter-clockwise back faces, so the cone test
@@ -44,8 +37,7 @@ const INITIAL_SLOTS: u32 = 4096;
 const BACKFACE: bool = matches!(CUSTOM_CULL_MODE, Some(wgpu::Face::Back))
     && matches!(CUSTOM_FRONT_FACE, wgpu::FrontFace::Ccw);
 
-/// The opt-in switch, the batch mesh's meshlets, the culling and the
-/// pipelines of the meshlet draw.
+/// The opt-in switch, the batch mesh's meshlets and their culling.
 #[derive(Default)]
 pub(super) struct MeshletDraw {
     /// Whether frames cull and draw meshlets.
@@ -54,79 +46,22 @@ pub(super) struct MeshletDraw {
     geometry: Option<MeshletGeometry>,
     /// The culling, created by the first staged frame.
     cull: Option<MeshletCull>,
-    /// The meshlet pipelines, created by the first draw.
-    pipelines: Option<MeshletPipelines>,
     /// Whether this frame's culling was staged and not yet recorded.
     armed: bool,
 }
 
-/// The meshlet vertex entry's group-1 layout and its two g-buffer
-/// pipelines.
-struct MeshletPipelines {
-    /// Group 1: the slot records, the meshlet words, the vertices.
-    layout: wgpu::BindGroupLayout,
-    /// Without the temporal targets.
-    plain: wgpu::RenderPipeline,
-    /// With the motion and previous-depth targets.
-    motion: wgpu::RenderPipeline,
-}
-
 /// What the g-buffer pass draws one frame's kept meshlets with.
 pub(super) struct MeshletBatch {
-    /// The pipeline without the temporal targets.
-    plain: wgpu::RenderPipeline,
-    /// The pipeline with them.
-    motion: wgpu::RenderPipeline,
     /// The g-buffer's group 0 over the culler's records.
     source: wgpu::BindGroup,
-    /// The vertex stage's group 1.
-    group: wgpu::BindGroup,
+    /// Group 1 of each drawn meshlet: its instance list.
+    groups: Vec<wgpu::BindGroup>,
 }
 
-impl MeshletPipelines {
-    /// The pipelines over the g-buffer's group-0 layout `group0`, for
-    /// targets of `sample_count` samples.
-    fn new(device: &wgpu::Device, group0: &wgpu::BindGroupLayout, sample_count: u32) -> Self {
-        let entries: Vec<wgpu::BindGroupLayoutEntry> =
-            shaders::gbuffer_generated::GBUFFER_MESHLET_RESOURCES
-                .iter()
-                .map(|resource| shaders::bgl_entry(resource, sample_count > 1))
-                .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("gbuffer meshlet layout"),
-            entries: &entries,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("gbuffer meshlet pipeline layout"),
-            bind_group_layouts: &[Some(group0), Some(&layout)],
-            immediate_size: 0,
-        });
-        let module = gbuffer_shader_module(device, "gbuffer meshlet", shaders::gbuffer_vertex());
-        let stages = GbufferStages {
-            vertex: &module,
-            fragment: &module,
-            sample_count,
-        };
-        // The vertex entry pulls its vertices: no vertex buffer.
-        let entry = (shaders::gbuffer_generated::VS_MESHLET_ENTRY, &[][..]);
-        let pipeline = |label: &'static str, motion: bool| {
-            gbuffer_render_pipeline(device, &stages, (label, &pipeline_layout), entry, motion)
-        };
-        Self {
-            plain: pipeline("gbuffer meshlet pipeline", false),
-            motion: pipeline("gbuffer motion meshlet pipeline", true),
-            layout,
-        }
-    }
-}
-
-/// Whether `mesh` can be drawn through `geometry`'s meshlets: its vertex
-/// buffer binds as storage and holds every vertex they reference.
+/// Whether `mesh` can be drawn through `geometry`'s meshlets: it holds
+/// every vertex they reference.
 fn drawable(geometry: &MeshletGeometry, mesh: &Mesh) -> bool {
-    mesh.vertex_buffer
-        .usage()
-        .contains(wgpu::BufferUsages::STORAGE)
-        && geometry.vertex_span <= mesh.vertex_count
+    geometry.vertex_span <= mesh.vertex_count
 }
 
 /// The culler whose compacted `batch` the frame's meshlets cull: only an
@@ -151,22 +86,20 @@ impl MeshletDraw {
         else {
             return false;
         };
-        let cull = self
-            .cull
-            .get_or_insert_with(|| MeshletCull::new(device, INITIAL_SLOTS));
+        let cull = self.cull.get_or_insert_with(|| MeshletCull::new(device));
         let view = MeshletView::of_camera(view_proj, BACKFACE);
-        cull.stage((device, queue), culler, geometry, &view);
-        true
+        cull.stage((device, queue), culler, geometry, &view)
     }
 
     /// Records the staged culling after `culler`'s compaction when `mesh`
     /// can be drawn through the meshlets; the batch to draw them with
-    /// (`source`, the g-buffer's group 0 over the culler's records).
+    /// (`source`, the g-buffer's group 0 over the culler's records, and the
+    /// lists' groups under `lists`, the indirect pipelines' group-1 layout).
     fn record(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
         (culler, mesh): (&Culler, &Mesh),
-        (group0, sample_count, source): (&wgpu::BindGroupLayout, u32, wgpu::BindGroup),
+        (lists, source): (&wgpu::BindGroupLayout, wgpu::BindGroup),
     ) -> Option<MeshletBatch> {
         let geometry = self
             .geometry
@@ -174,16 +107,8 @@ impl MeshletDraw {
             .filter(|geometry| drawable(geometry, mesh))?;
         let cull = self.cull.as_mut()?;
         cull.record((device, encoder), culler, geometry);
-        let pipelines = self
-            .pipelines
-            .get_or_insert_with(|| MeshletPipelines::new(device, group0, sample_count));
-        let group = cull.vertex_group(device, &pipelines.layout, (geometry, &mesh.vertex_buffer));
-        Some(MeshletBatch {
-            plain: pipelines.plain.clone(),
-            motion: pipelines.motion.clone(),
-            source,
-            group,
-        })
+        let groups = cull.list_groups(device, lists);
+        Some(MeshletBatch { source, groups })
     }
 }
 
@@ -205,9 +130,8 @@ impl Renderer3D {
     /// [`sphere_lod_meshlets`](crate::sphere_lod_meshlets) for
     /// [`create_sphere_lods`](crate::create_sphere_lods)); whether they
     /// took ([`MeshletGeometry::new`] refuses an empty set). The meshlet
-    /// draw needs the mesh's vertex buffer to bind as storage and to hold
-    /// every vertex the meshlets reference; a frame drawing another mesh
-    /// keeps the instance draw.
+    /// draw needs the mesh to hold every vertex the meshlets reference; a
+    /// frame drawing another mesh keeps the instance draw.
     // qual:api — public upload; the frame A/B (separate crate root) and the pixel gates call it.
     pub fn set_shared_meshlets(&self, device: &wgpu::Device, set: &MeshletSet) -> bool {
         let geometry = MeshletGeometry::new(device, set);
@@ -217,7 +141,7 @@ impl Renderer3D {
     }
 
     /// The last completed readback of the meshlet culling: the pairs one
-    /// frame kept and the output slots it had; [`None`] before the first.
+    /// frame kept and the meshlet draws it issued; [`None`] before the first.
     // qual:api — public readback; the frame A/B (separate crate root) reports it.
     pub fn meshlet_stats(&self) -> Option<MeshletStats> {
         self.meshlet_state()
@@ -258,26 +182,29 @@ impl Renderer3D {
         let armed = std::mem::take(&mut state.armed);
         let culler = meshlet_culler(batch, (armed, listed))?;
         let source = self.indirect_source_group(device, culler);
-        let layout = (&self.gbuffer_bind_group_layout, self.sample_count, source);
-        state.record((device, encoder), (culler, mesh), layout)
+        let lists = (&self.gbuffer_indices_bind_group_layout, source);
+        state.record((device, encoder), (culler, mesh), lists)
     }
 
-    /// Draws the kept meshlets of `batch` (see
-    /// [`record_meshlets`](Self::record_meshlets)).
+    /// Draws the kept meshlets of `batch` over `mesh`'s vertices (see
+    /// [`record_meshlets`](Self::record_meshlets)) through the indirect
+    /// g-buffer pipeline.
     pub(super) fn draw_meshlet_batch(
         &self,
         rpass: &mut wgpu::RenderPass<'_>,
+        mesh: &Mesh,
         batch: &MeshletBatch,
         motion: bool,
     ) {
         rpass.set_pipeline(match motion {
-            true => &batch.motion,
-            false => &batch.plain,
+            true => &self.gbuffer_motion_indirect_pipeline,
+            false => &self.gbuffer_indirect_pipeline,
         });
         rpass.set_bind_group(0, &batch.source, &[]);
-        rpass.set_bind_group(1, &batch.group, &[]);
-        if let Some(cull) = self.meshlet_state().cull.as_ref() {
-            cull.draw(rpass);
+        rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        let state = self.meshlet_state();
+        if let (Some(cull), Some(geometry)) = (state.cull.as_ref(), state.geometry.as_ref()) {
+            cull.draw(rpass, geometry, &batch.groups);
         }
     }
 

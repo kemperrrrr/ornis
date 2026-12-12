@@ -1,5 +1,5 @@
-# TEMPORARY (#235, stage 2b): generates the checked-in g-buffer WGSL (the new
-# `vs_main_meshlet` entry) from `crates/gpu-gbuffer` without a local
+# TEMPORARY (#235, stage 2b): generates the checked-in g-buffer and meshlet cull WGSL
+# (per-meshlet instance lists) from the shader crates without a local
 # toolchain, commits it back, then clippies and tests the touched crates.
 # Removed before the merge.
 name: G-buffer WGSL generation (temporary)

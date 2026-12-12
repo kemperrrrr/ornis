@@ -392,8 +392,8 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     for (arm, series) in ARMS.iter().zip(&series) {
         if let (true, Some(stats)) = (arm.meshlet, series.meshlets) {
             println!(
-                "frame ab {} {} meshlets: kept {} capacity {}",
-                spec.label, arm.name, stats.kept, stats.capacity
+                "frame ab {} {} meshlets: kept {} draws {}",
+                spec.label, arm.name, stats.kept, stats.meshlets
             );
         }
     }

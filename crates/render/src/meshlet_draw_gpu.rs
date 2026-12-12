@@ -4,16 +4,15 @@
 //! The batch is a three-level LOD sphere on the armed GPU compaction
 //! (`set_indirect_draw`, the production prepare and `render_gbuffer_with_custom`).
 //! With meshlet culling on, the g-buffer draws only the meshlets inside
-//! the frustum and facing the eye, through the meshlet vertex entry that
-//! pulls the vertices from storage, and must render the pixels of the
-//! instance draw of the same frame:
+//! the frustum and facing the eye, one indirect draw per meshlet over its
+//! instance list, and must render the pixels of the instance draw of the
+//! same frame:
 //!
 //! * a field with spheres straddling the frame edges (meshlets outside the
 //!   frustum), behind the eye, at every level, mirrored (no cone test),
 //!   and non-uniformly scaled and rotated;
-//! * a field keeping more meshlets than a new output holds: the first
-//!   frames drop the overflow, the readback reports it, and the grown
-//!   output then draws every kept meshlet.
+//! * a screen-filling field of small spheres: every list fills with many
+//!   instances, frame after frame.
 //!
 //! The meshlets of a mesh they do not belong to change the pixels: the
 //! premise that the gates compare the meshlet draw, not a fallback.
@@ -39,9 +38,6 @@ const FIELD_LOD: LodSelection = LodSelection {
 };
 /// Frames of a meshlet run: the third reads the first readback back.
 const FRAMES: usize = 4;
-/// Frames of the overflow run: an overflowed readback, the growth, and a
-/// readback of the grown output.
-const GROWTH_FRAMES: usize = 6;
 /// Columns and rows of the dense field.
 const DENSE: (usize, usize) = (50, 30);
 /// Eye of the probe camera.
@@ -205,7 +201,7 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
     }
     let stats = culled.meshlet_stats().expect("a readback completed");
     let finest = set.level(0).expect("level 0").len();
-    assert!(!stats.overflowed(), "{stats:?}");
+    assert!(stats.meshlets as usize >= finest, "{stats:?}");
     assert!(
         stats.kept > 0 && (stats.kept as usize) < instances.len() * finest,
         "some meshlets culled, some kept: {stats:?}"
@@ -220,9 +216,9 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
 }
 
 #[test]
-fn meshlet_draw_grows_the_overflowed_output() {
+fn meshlet_draw_renders_the_dense_field() {
     let Some((device, queue)) = test_util::try_device() else {
-        eprintln!("SKIPPED (meshlet_draw_grows_the_overflowed_output): no wgpu adapter");
+        eprintln!("SKIPPED (meshlet_draw_renders_the_dense_field): no wgpu adapter");
         return;
     };
     let gpu = (&device, &queue);
@@ -232,24 +228,18 @@ fn meshlet_draw_grows_the_overflowed_output() {
     let unculled = renderer(gpu, LodSelection::OFF, (&set, false));
     let reference = frame(gpu, &unculled, (&mesh, &instances));
     let culled = renderer(gpu, LodSelection::OFF, (&set, true));
-    let mut reports = Vec::new();
-    let mut pixels = Vec::new();
-    for _ in 0..GROWTH_FRAMES {
-        pixels = frame(gpu, &culled, (&mesh, &instances));
-        reports.extend(culled.meshlet_stats());
+    for index in 0..FRAMES {
+        let pixels = frame(gpu, &culled, (&mesh, &instances));
+        assert!(pixels == reference, "frame {index}: pixels differ");
     }
-    let first = reports.first().expect("a readback completed");
-    let last = reports.last().expect("a readback completed");
+    let stats = culled.meshlet_stats().expect("a readback completed");
+    let finest = set.level(0).expect("level 0").len();
     assert!(
-        first.overflowed(),
-        "premise: the field overflows a new output: {first:?}"
+        stats.kept as usize > instances.len(),
+        "premise: the lists hold many instances each: {stats:?}"
     );
     assert!(
-        !last.overflowed() && last.capacity > first.capacity && last.kept == first.kept,
-        "the output grew to the same kept pairs: {reports:?}"
-    );
-    assert!(
-        pixels == reference,
-        "the grown output draws every kept meshlet"
+        (stats.kept as usize) < instances.len() * finest,
+        "the cone test drops meshlets: {stats:?}"
     );
 }

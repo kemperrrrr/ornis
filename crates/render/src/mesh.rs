@@ -796,8 +796,6 @@ pub fn create_cylinder(
 }
 
 /// Move CPU-side geometry into GPU buffers, exactly like [`create_sphere`].
-/// The vertices also bind as storage: the meshlet draw of a shared batch
-/// pulls them (#235).
 fn upload_vertices(
     device: &wgpu::Device,
     vertex_label: &str,
@@ -808,7 +806,7 @@ fn upload_vertices(
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(vertex_label),
         contents: bytemuck::cast_slice(vertices),
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
+        usage: wgpu::BufferUsages::VERTEX,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(index_label),

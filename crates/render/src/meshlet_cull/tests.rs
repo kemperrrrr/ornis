@@ -1,26 +1,23 @@
 //! Host checks of the meshlet culling (#235): the dispatch record and the
-//! meshlet words against the `ornis-gpu-meshlet-cull` kernel's layout, and
+//! draw records against the `ornis-gpu-meshlet-cull` kernel's layout, the
+//! meshlet-ordered indices, and
 //! the CPU reference's verdicts on hand-placed meshlets. The kernel itself
 //! is pinned by `tests/meshlet_cull_parity.rs`.
 
 use std::mem::{offset_of, size_of};
 
 use glam::{Mat4, Vec3};
-use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, Meshlet, MeshletSet};
+use ornis_assets::meshlets::{Meshlet, MeshletSet};
 use ornis_gpu_meshlet_cull as kernel;
 
-use super::gpu::{DRAW_WORDS, INDEX_COUNT_WORD, SLOT_COUNTER_WORD, WORKGROUP};
-use super::reference::{
-    self, MeshletPair, meshlet_block, meshlet_cull_reference, meshlet_cull_ties,
-};
+use super::gpu::WORKGROUP;
+use super::reference::{self, MeshletPair, meshlet_cull_reference, meshlet_cull_ties};
 use super::{
-    LEVEL_ARGS_WORDS, LOCAL_BITS, MESHLET_BLOCK_INDICES, MESHLET_SLOT_VERTICES, MESHLET_SLOT_WORDS,
-    META_WORDS, MeshletFrame, MeshletParams, MeshletView, PARAMS_WORDS, meshlet_bounds,
-    meshlet_chunks, meshlet_words,
+    LEVEL_ARGS_WORDS, MESHLET_DRAW_WORDS, MeshletFrame, MeshletParams, MeshletView, PARAMS_WORDS,
+    meshlet_bounds, meshlet_chunks, meshlet_draws, meshlet_indices,
 };
 use crate::gpu_culling::lod::level_args_offset;
-use crate::gpu_culling::{INDIRECT_ARGS_WORD_BYTES, INSTANCE_COUNT_WORD};
-use crate::mesh::Vertex;
+use crate::gpu_culling::{DrawIndexedIndirectArgs, INDIRECT_ARGS_WORD_BYTES, INSTANCE_COUNT_WORD};
 use crate::renderer::PerObjectGpu;
 
 /// Bytes of one `u32` field.
@@ -50,25 +47,21 @@ const _: () = {
     assert!(offset_of!(MeshletParams, region) == field(kernel::REGION_FIELD));
     assert!(offset_of!(MeshletParams, first_meshlet) == field(kernel::FIRST_MESHLET_FIELD));
     assert!(offset_of!(MeshletParams, meshlets) == field(kernel::MESHLETS_FIELD));
-    assert!(offset_of!(MeshletParams, capacity) == field(kernel::CAPACITY_FIELD));
+    assert!(offset_of!(MeshletParams, list_stride) == field(kernel::LIST_STRIDE_FIELD));
     assert!(offset_of!(MeshletParams, backface) == field(kernel::BACKFACE_FIELD));
-    assert!(offset_of!(MeshletParams, indices) == field(kernel::INDICES_FIELD));
     assert!(offset_of!(MeshletParams, record) == field(kernel::RECORD_FIELD));
     assert!(offset_of!(MeshletParams, group_limit) == field(kernel::GROUP_LIMIT_FIELD));
-    assert!(MESHLET_SLOT_VERTICES == kernel::MAX_VERTICES);
-    assert!(MAX_MESHLET_VERTICES == kernel::MAX_VERTICES as usize);
-    assert!(MAX_MESHLET_TRIANGLES == kernel::MAX_TRIANGLES as usize);
-    assert!(MESHLET_BLOCK_INDICES == kernel::BLOCK_INDICES);
-    assert!(MESHLET_SLOT_WORDS == kernel::SLOT_WORDS);
-    assert!(META_WORDS == kernel::META_WORDS as usize);
-    assert!(LOCAL_BITS == kernel::LOCAL_BITS);
     assert!(
         kernel::BOUNDS_WORDS == 8,
         "`meshlet_bounds` writes eight floats"
     );
-    assert!(INDEX_COUNT_WORD == kernel::INDEX_COUNT_WORD as usize);
-    assert!(SLOT_COUNTER_WORD == kernel::SLOT_COUNTER_WORD as usize);
-    assert!(SLOT_COUNTER_WORD < DRAW_WORDS);
+    assert!(MESHLET_DRAW_WORDS == kernel::DRAW_WORDS as usize);
+    assert!(size_of::<DrawIndexedIndirectArgs>() == MESHLET_DRAW_WORDS * WORD);
+    assert!(
+        offset_of!(DrawIndexedIndirectArgs, instance_count)
+            == kernel::INSTANCE_COUNT_WORD as usize * WORD
+    );
+    assert!(super::gpu::INSTANCE_COUNT_WORD == kernel::INSTANCE_COUNT_WORD as usize);
     assert!(
         WORKGROUP == kernel::WORKGROUP,
         "`cs_main_meshlet` runs 64 threads"
@@ -76,32 +69,7 @@ const _: () = {
     assert!(reference::SPHERE_SLACK.to_bits() == kernel::SPHERE_SLACK.to_bits());
     assert!(reference::ROUNDING.to_bits() == kernel::ROUNDING.to_bits());
     assert!(reference::CONE_SLACK.to_bits() == kernel::CONE_SLACK.to_bits());
-    // The g-buffer's meshlet vertex entry (stage 2b) pulls `Vertex`es as
-    // floats at the offsets of `ornis_gpu_gbuffer::meshlet` (a separate
-    // shader crate, not linkable next to `ornis-gpu-pbr`: mirrored here).
-    assert!(size_of::<Vertex>() == float(VERTEX_FLOATS));
-    assert!(offset_of!(Vertex, position) == 0);
-    assert!(offset_of!(Vertex, normal) == float(NORMAL_FLOAT));
-    assert!(offset_of!(Vertex, uv) == float(UV_FLOAT));
-    assert!(offset_of!(Vertex, tangent) == float(TANGENT_FLOAT));
-    assert!(offset_of!(Vertex, handedness) == float(HANDEDNESS_FLOAT));
 };
-
-/// `ornis_gpu_gbuffer::meshlet::VERTEX_FLOATS`.
-const VERTEX_FLOATS: usize = 13;
-/// `ornis_gpu_gbuffer::meshlet::NORMAL_FLOAT`.
-const NORMAL_FLOAT: usize = 3;
-/// `ornis_gpu_gbuffer::meshlet::UV_FLOAT`.
-const UV_FLOAT: usize = 6;
-/// `ornis_gpu_gbuffer::meshlet::TANGENT_FLOAT`.
-const TANGENT_FLOAT: usize = 8;
-/// `ornis_gpu_gbuffer::meshlet::HANDEDNESS_FLOAT`.
-const HANDEDNESS_FLOAT: usize = 11;
-
-/// Bytes of `count` `f32`s.
-const fn float(count: usize) -> usize {
-    count * size_of::<f32>()
-}
 
 /// Byte offset of `u32` field `index` (after the seven `vec4`s).
 const fn field(index: usize) -> usize {
@@ -155,7 +123,7 @@ fn kept(set: &MeshletSet, model: Mat4, view: &MeshletView) -> Vec<u32> {
 #[test]
 fn the_level_record_matches_the_kernel_layout() {
     let view = view_towards(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, true);
-    let frame = MeshletFrame::new(&view, 100, 50);
+    let frame = MeshletFrame::new(&view, 100, 128);
     let record = frame.level(2, &(7..19));
     let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(&record));
     let at = |index: usize| words[field(index) / WORD];
@@ -172,12 +140,12 @@ fn the_level_record_matches_the_kernel_layout() {
     assert_eq!(at(kernel::REGION_FIELD), 100);
     assert_eq!(at(kernel::FIRST_MESHLET_FIELD), 7);
     assert_eq!(at(kernel::MESHLETS_FIELD), 12);
-    assert_eq!(at(kernel::CAPACITY_FIELD), 50);
+    assert_eq!(at(kernel::LIST_STRIDE_FIELD), 128);
     assert_eq!(at(kernel::BACKFACE_FIELD), 1);
     assert_eq!(
-        at(kernel::INDICES_FIELD),
-        50 * MESHLET_SLOT_WORDS,
-        "the blocks follow the slot records"
+        MeshletFrame::new(&view, 100, 50).list_stride,
+        100,
+        "a list holds a whole region"
     );
     let eye = &words[kernel::EYE_FIELD * VEC4 / WORD..][..4];
     assert_eq!(eye, [1.0_f32, 2.0, 3.0, 0.0].map(f32::to_bits));
@@ -194,34 +162,47 @@ fn the_level_record_matches_the_kernel_layout() {
 }
 
 #[test]
-fn the_meshlet_words_follow_the_kernel_layout() {
+fn the_draw_records_cover_each_meshlets_triangles() {
     let (positions, indices) = crate::mesh::sphere_soup(1.0, 16, 12);
     let mut set = MeshletSet::default();
     set.push_level(&positions, &indices, 10);
-    let words = meshlet_words(&set);
-    let records = set.meshlets.len() * META_WORDS;
-    assert_eq!(
-        words.len(),
-        records + set.triangles.len() + set.vertices.len()
-    );
-    for (meshlet, record) in set.meshlets.iter().zip(words.chunks_exact(META_WORDS)) {
-        let vertices = record[kernel::VERTEX_WORD as usize] as usize;
-        let count = record[kernel::VERTEX_COUNT_WORD as usize] as usize;
-        assert_eq!(
-            &words[vertices..][..count],
-            &set.vertices[meshlet.vertex_offset as usize..][..count]
-        );
-        let triangles = record[kernel::TRIANGLE_WORD as usize] as usize;
-        let count = record[kernel::TRIANGLE_COUNT_WORD as usize] as usize;
-        let unpacked: Vec<[u8; 3]> = words[triangles..][..count]
+    let ordered = meshlet_indices(&set);
+    assert_eq!(ordered.len(), set.triangles.len() * 3);
+    let draws = meshlet_draws(&set);
+    let records: Vec<&[u32]> = draws.chunks_exact(MESHLET_DRAW_WORDS).collect();
+    assert_eq!(records.len(), set.meshlets.len());
+    for (meshlet, record) in set.meshlets.iter().zip(&records) {
+        let [count, instances, first, base, first_instance] = record[..] else {
+            unreachable!("five words per record");
+        };
+        assert_eq!(count, meshlet.triangle_count * 3);
+        assert_eq!((instances, base, first_instance), (0, 0, 0));
+        let triangles =
+            &set.triangles[meshlet.triangle_offset as usize..][..meshlet.triangle_count as usize];
+        let vertices = &set.vertices[meshlet.vertex_offset as usize..];
+        let expected: Vec<u32> = triangles
             .iter()
-            .map(|&word| [0, 1, 2].map(|corner| (word >> (corner * LOCAL_BITS)) as u8))
+            .flatten()
+            .map(|&local| vertices[usize::from(local)])
             .collect();
-        assert_eq!(
-            unpacked,
-            &set.triangles[meshlet.triangle_offset as usize..][..count]
+        assert_eq!(&ordered[first as usize..][..count as usize], expected);
+        assert!(
+            expected.iter().all(|&vertex| vertex >= 10),
+            "base vertex kept"
         );
     }
+    // The meshlets' triangles lie back to back: the source mesh's again.
+    let mut sorted: Vec<[u32; 3]> = ordered
+        .chunks_exact(3)
+        .map(|corners| [corners[0], corners[1], corners[2]])
+        .collect();
+    let mut source: Vec<[u32; 3]> = indices
+        .chunks_exact(3)
+        .map(|corners| [corners[0] + 10, corners[1] + 10, corners[2] + 10])
+        .collect();
+    sorted.sort_unstable();
+    source.sort_unstable();
+    assert_eq!(sorted, source, "every triangle once");
     let bounds = meshlet_bounds(&set);
     assert_eq!(
         bounds.len(),
@@ -229,25 +210,6 @@ fn the_meshlet_words_follow_the_kernel_layout() {
     );
     assert_eq!(bounds[3].to_bits(), set.meshlets[0].radius.to_bits());
     assert_eq!(bounds[7].to_bits(), set.meshlets[0].cone_cutoff.to_bits());
-}
-
-#[test]
-fn the_block_holds_only_the_meshlets_triangles() {
-    let (positions, indices) = crate::mesh::sphere_soup(1.0, 4, 3);
-    let mut set = MeshletSet::default();
-    set.push_level(&positions, &indices, 0);
-    let block = meshlet_block(&set, 0, 3);
-    let triangles = set.meshlets[0].triangle_count as usize;
-    assert!(triangles < MAX_MESHLET_TRIANGLES, "a short meshlet");
-    assert_eq!(block.len(), triangles * 3, "no padding");
-    assert!(block.len() <= MESHLET_BLOCK_INDICES as usize);
-    let first = 3 * MESHLET_SLOT_VERTICES;
-    assert!(
-        block
-            .iter()
-            .all(|&index| (first..first + MESHLET_SLOT_VERTICES).contains(&index))
-    );
-    assert_eq!(block[0], first + u32::from(set.triangles[0][0]));
 }
 
 #[test]

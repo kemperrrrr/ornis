@@ -6,7 +6,7 @@
 use glam::{Mat4, Vec3};
 use ornis_assets::meshlets::{Meshlet, MeshletSet};
 
-use super::{MESHLET_SLOT_VERTICES, MeshletView};
+use super::MeshletView;
 use crate::gpu_culling::cull_params;
 
 /// Growth of a world sphere's radius (`SPHERE_SLACK` of the kernel).
@@ -209,21 +209,4 @@ pub fn meshlet_cull_ties(
     sorted_pairs((set, models, listed, view), |scene, pair| {
         scene.keeps(pair, TIE_BAND) && !scene.keeps(pair, -TIE_BAND)
     })
-}
-
-/// The index block the kernel writes for `meshlet` of `set` in output
-/// slot `slot`: `slot · 64 + local` per corner of each of its triangles.
-///
-/// `#[doc(hidden)]`: public only for the device gate, not a stable API.
-#[doc(hidden)]
-#[must_use]
-pub fn meshlet_block(set: &MeshletSet, meshlet: u32, slot: u32) -> Vec<u32> {
-    let meshlet = &set.meshlets[meshlet as usize];
-    let first = meshlet.triangle_offset as usize;
-    let first_vertex = slot * MESHLET_SLOT_VERTICES;
-    set.triangles[first..first + meshlet.triangle_count as usize]
-        .iter()
-        .flatten()
-        .map(|&local| first_vertex + u32::from(local))
-        .collect()
 }
