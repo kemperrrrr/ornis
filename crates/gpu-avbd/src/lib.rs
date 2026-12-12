@@ -1103,6 +1103,188 @@ pub fn cs_main_contact_dual(
     }
 }
 
+#[derive(Clone, Copy)]
+struct PairSweep {
+    index: u32,
+    base: u32,
+    pos: [f32; 3],
+    q: [f32; ROT_LANES as usize],
+    dt: f32,
+    points_off: u32,
+}
+
+/// Stamp all contact rows for one body's CSR pair range from live poses.
+// qual:allow(complexity, max_cyclomatic=25) reason: "measured pair → point → separated/touching branching after extraction from cs_main_multi"
+// qual:allow(complexity, max_cognitive=81) reason: "measured pair → point → separated/touching branching after extraction from cs_main_multi"
+// qual:allow(complexity, max_nesting_depth=5) reason: "measured physical nesting is pair → point → branch → row gate"
+// qual:allow(complexity, max_function_lines=156) reason: "measured full contact-pair assembly, extracted verbatim from the shader entry"
+// qual:allow(srp, max_parameters=6) reason: "three shader resources, the assembled system/residual and the live body sweep context"
+// qual:allow(test_quality, untested) reason: "the extracted body is exercised end-to-end by device scene parity tests on Metal and lavapipe"
+#[inline(always)]
+fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    sweep: PairSweep,
+) {
+    let PairSweep {
+        index,
+        base,
+        pos,
+        q,
+        dt,
+        points_off: scene_points_off,
+    } = sweep;
+    let pair_start = systems.load(base + PAIR_START_WORD) as u32;
+    let pair_count = systems.load(base + PAIR_COUNT_WORD) as u32;
+    let is_sphere = systems.load(base + SYS_SHAPE_WORD) > FLAG_BIAS;
+    let radius = systems.load(base + SYS_SHAPE_WORD + 1);
+    let pos0 = load_vec3(systems, base + SYS_POS0_WORD);
+    let q0 = load_quat(systems, base + SYS_ROT0_WORD);
+    let my_vel = load_vec3(systems, base + STATE_WORD);
+    let inv_mass = systems.load(base + INV_MASS_WORD);
+    let mut pair_index = 0u32;
+    while pair_index < pair_count {
+        let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
+        let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
+        let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
+        let is_a = a_body == index;
+        let is_b = b_body == index;
+        if is_a || is_b {
+            let sign = if is_a { 1.0 } else { -1.0 };
+            let n = load_vec3(scene, pair_base + SCENE_PAIR_N);
+            let mu = [
+                scene.load(pair_base + SCENE_PAIR_MU),
+                scene.load(pair_base + SCENE_PAIR_MU + 1),
+            ];
+            let gap = scene.load(pair_base + SCENE_PAIR_GAP);
+            let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
+            let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
+            // Both endpoints read the *other* body's live pose: the row is a
+            // function of the pair, so the two sides must agree on it.
+            let other = if is_a { b_body } else { a_body };
+            let other_base = other * MULTI_SYSTEM_WORDS;
+            let other_pose = other * POSE_STRIDE;
+            let other_pos = load_vec3(poses, other_pose);
+            let other_q = load_quat(poses, other_pose + POSE_ROT_OFFSET);
+            let other_pos0 = load_vec3(systems, other_base + SYS_POS0_WORD);
+            let other_q0 = load_quat(systems, other_base + SYS_ROT0_WORD);
+            let (pos_a, pos_b) = if is_a {
+                (pos, other_pos)
+            } else {
+                (other_pos, pos)
+            };
+            let (q_a, q_b) = if is_a { (q, other_q) } else { (other_q, q) };
+            let (pos0_a, pos0_b) = if is_a {
+                (pos0, other_pos0)
+            } else {
+                (other_pos0, pos0)
+            };
+            let (q0_a, q0_b) = if is_a { (q0, other_q0) } else { (other_q0, q0) };
+            let side_a = RowSide::new(pos_a, pos0_a, q_a, q0_a);
+            let side_b = RowSide::new(pos_b, pos0_b, q_b, q0_b);
+            let touching = gap <= 0.0;
+            let other_is_sphere = systems.load(other_base + SYS_SHAPE_WORD) > FLAG_BIAS;
+            let other_radius = systems.load(other_base + SYS_SHAPE_WORD + 1);
+            let other_vel = load_vec3(systems, other_base + STATE_WORD);
+            let (vel_a, vel_b) = if is_a {
+                (my_vel, other_vel)
+            } else {
+                (other_vel, my_vel)
+            };
+            let separated = SeparatedContact {
+                gap,
+                n,
+                vel_a,
+                vel_b,
+                dt,
+                point_count,
+                inv_mass_sum: inv_mass + systems.load(other_base + INV_MASS_WORD),
+            };
+            let basis = tangent_basis(n);
+            let mut point_index = 0u32;
+            while point_index < point_count {
+                let point_base = scene_points_off + (point_start + point_index) * SCENE_POINT_WORDS;
+                let ra_local = load_vec3(scene, point_base + SCENE_POINT_RA);
+                let rb_local = load_vec3(scene, point_base + SCENE_POINT_RB);
+                let lam = load_vec3(scene, point_base + SCENE_POINT_LAM);
+                let pen = load_vec3(scene, point_base + SCENE_POINT_PEN);
+                // Levers: this body's material anchor on its own side, the
+                // other body's on the other side (`contact_levers`).
+                let my_local = if is_a { ra_local } else { rb_local };
+                let other_world = contact_lever(
+                    !is_a,
+                    other_is_sphere,
+                    other_radius,
+                    n,
+                    if other == a_body { ra_local } else { rb_local },
+                    other_q,
+                );
+                let my_world = contact_lever(is_a, is_sphere, radius, n, my_local, q);
+                let (ra_w, rb_w) = if is_a {
+                    (my_world, other_world)
+                } else {
+                    (other_world, my_world)
+                };
+                // `C` at the step-start linearisation point.
+                let c0 = if touching {
+                    if is_sphere || other_is_sphere {
+                        gap + MARGIN
+                    } else {
+                        let ra0 = quat_apply(q0_a, ra_local);
+                        let rb0 = quat_apply(q0_b, rb_local);
+                        dot3(
+                            n[0],
+                            n[1],
+                            n[2],
+                            pos0_a[0] + ra0[0] - pos0_b[0] - rb0[0],
+                            pos0_a[1] + ra0[1] - pos0_b[1] - rb0[1],
+                            pos0_a[2] + ra0[2] - pos0_b[2] - rb0[2],
+                        ) + MARGIN
+                    }
+                } else {
+                    0.0
+                };
+                let r_side = if is_a { ra_w } else { rb_w };
+                let cn = row_c(side_a, side_b, n, ra_w, rb_w, c0);
+                if !touching {
+                    // Separated damper with the imminence gate: fire only when
+                    // the pair will touch down within this step.
+                    let (live, pen_d, f_d) = separated_damper(separated, cn);
+                    if live {
+                        stamp_contact_row(h, b, n, r_side, sign, pen_d, f_d);
+                    }
+                } else {
+                    // Touching: normal + two friction rows, with the force
+                    // projection and the elliptical cone gate.
+                    let t1 = basis[0];
+                    let t2 = basis[1];
+                    let fl = friction_levers(ra_w, rb_w, pos_a, pos_b, n);
+                    let ra_f = fl[0];
+                    let rb_f = fl[1];
+                    let r_side_f = if is_a { ra_f } else { rb_f };
+                    let ct1 = row_c(side_a, side_b, t1, ra_f, rb_f, 0.0);
+                    let ct2 = row_c(side_a, side_b, t2, ra_f, rb_f, 0.0);
+                    let f = contact_force(cn, pen, lam, [ct1, ct2], mu);
+                    if row_live(cn, f[0]) {
+                        stamp_contact_row(h, b, n, r_side, sign, pen[0], f[0]);
+                    }
+                    if row_live(ct1, f[1]) {
+                        stamp_contact_row(h, b, t1, r_side_f, sign, pen[1], f[1]);
+                    }
+                    if row_live(ct2, f[2]) {
+                        stamp_contact_row(h, b, t2, r_side_f, sign, pen[2], f[2]);
+                    }
+                }
+                point_index += 1;
+            }
+        }
+        pair_index += 1;
+    }
+}
+
 /// Rung-3 kernel: rebuild contact rows from the device scene, add host-stamped
 /// joint rows and solve one dense `6×6` LDL per enabled body.
 ///
@@ -1112,9 +1294,6 @@ pub fn cs_main_contact_dual(
 #[gpu_entry(compute(threads(64)))]
 // Eight separate arguments are the fixed wgpu binding ABI, not a Rust data API.
 #[allow(clippy::too_many_arguments)]
-// qual:allow(complexity, max_cyclomatic=36) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
-// qual:allow(complexity, max_cognitive=95) reason: "one shader entry covers the separated/touching branches and solve gate; vector math is delegated, splitting the ABI dispatcher would only scatter row construction"
-// qual:allow(complexity, max_nesting_depth=5) reason: "pair → point → separated/touching is the physical control flow; vector math and stamping are already helpers"
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_multi")]`.
 pub fn cs_main_multi(
@@ -1184,161 +1363,23 @@ pub fn cs_main_multi(
         b[(ANGULAR_START + lane) as usize] = angular[lane as usize] * inv_dt2;
         lane += 1;
     }
+    stamp_pair_contacts(
+        &systems,
+        &poses,
+        &scene,
+        &mut h,
+        &mut b,
+        PairSweep {
+            index,
+            base,
+            pos,
+            q,
+            dt,
+            points_off: count.field_u32::<2>(),
+        },
+    );
     let row_start = systems.load(base + ROW_START_WORD) as u32;
     let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
-    // ---- contact rows rebuilt from the device scene ----
-    //
-    // The scene carries the *inputs* (pairs, points, dual state) rather than
-    // pre-stamped rows, because a row depends on live poses. Stamping here is
-    // what lets the iteration loop stay on the device.
-    let pair_start = systems.load(base + PAIR_START_WORD) as u32;
-    let pair_count = systems.load(base + PAIR_COUNT_WORD) as u32;
-    let is_sphere = systems.load(base + SYS_SHAPE_WORD) > FLAG_BIAS;
-    let radius = systems.load(base + SYS_SHAPE_WORD + 1);
-    let pos0 = load_vec3(&systems, base + SYS_POS0_WORD);
-    let q0 = load_quat(&systems, base + SYS_ROT0_WORD);
-    // Pairs start at word 0; only the point region needs a variable offset.
-    let scene_points_off = count.field_u32::<2>();
-    let my_vel = load_vec3(&systems, base + STATE_WORD);
-    let inv_mass = systems.load(base + INV_MASS_WORD);
-    let mut pair_index = 0u32;
-    while pair_index < pair_count {
-        let pair_base = (pair_start + pair_index) * SCENE_PAIR_WORDS;
-        let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
-        let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
-        let is_a = a_body == index;
-        let is_b = b_body == index;
-        if is_a || is_b {
-            let sign = if is_a { 1.0 } else { -1.0 };
-            let n = load_vec3(&scene, pair_base + SCENE_PAIR_N);
-            let mu = [
-                scene.load(pair_base + SCENE_PAIR_MU),
-                scene.load(pair_base + SCENE_PAIR_MU + 1),
-            ];
-            let gap = scene.load(pair_base + SCENE_PAIR_GAP);
-            let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
-            let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
-            // Both endpoints read the *other* body's live pose: the row is a
-            // function of the pair, so the two sides must agree on it.
-            let other = if is_a { b_body } else { a_body };
-            let other_base = other * MULTI_SYSTEM_WORDS;
-            let other_pose = other * POSE_STRIDE;
-            let other_pos = load_vec3(&poses, other_pose);
-            let other_q = load_quat(&poses, other_pose + POSE_ROT_OFFSET);
-            let other_pos0 = load_vec3(&systems, other_base + SYS_POS0_WORD);
-            let other_q0 = load_quat(&systems, other_base + SYS_ROT0_WORD);
-            let (pos_a, pos_b) = if is_a {
-                (pos, other_pos)
-            } else {
-                (other_pos, pos)
-            };
-            let (q_a, q_b) = if is_a { (q, other_q) } else { (other_q, q) };
-            let (pos0_a, pos0_b) = if is_a {
-                (pos0, other_pos0)
-            } else {
-                (other_pos0, pos0)
-            };
-            let (q0_a, q0_b) = if is_a { (q0, other_q0) } else { (other_q0, q0) };
-            let side_a = RowSide::new(pos_a, pos0_a, q_a, q0_a);
-            let side_b = RowSide::new(pos_b, pos0_b, q_b, q0_b);
-            let touching = gap <= 0.0;
-            let other_is_sphere = systems.load(other_base + SYS_SHAPE_WORD) > FLAG_BIAS;
-            let other_radius = systems.load(other_base + SYS_SHAPE_WORD + 1);
-            let other_vel = load_vec3(&systems, other_base + STATE_WORD);
-            let (vel_a, vel_b) = if is_a {
-                (my_vel, other_vel)
-            } else {
-                (other_vel, my_vel)
-            };
-            let separated = SeparatedContact {
-                gap,
-                n,
-                vel_a,
-                vel_b,
-                dt,
-                point_count,
-                inv_mass_sum: inv_mass + systems.load(other_base + INV_MASS_WORD),
-            };
-            let basis = tangent_basis(n);
-            let mut point_index = 0u32;
-            while point_index < point_count {
-                let point_base = scene_points_off + (point_start + point_index) * SCENE_POINT_WORDS;
-                let ra_local = load_vec3(&scene, point_base + SCENE_POINT_RA);
-                let rb_local = load_vec3(&scene, point_base + SCENE_POINT_RB);
-                let lam = load_vec3(&scene, point_base + SCENE_POINT_LAM);
-                let pen = load_vec3(&scene, point_base + SCENE_POINT_PEN);
-                // Levers: this body's material anchor on its own side, the
-                // other body's on the other side (`contact_levers`).
-                let my_local = if is_a { ra_local } else { rb_local };
-                let other_world = contact_lever(
-                    !is_a,
-                    other_is_sphere,
-                    other_radius,
-                    n,
-                    if other == a_body { ra_local } else { rb_local },
-                    other_q,
-                );
-                let my_world = contact_lever(is_a, is_sphere, radius, n, my_local, q);
-                let (ra_w, rb_w) = if is_a {
-                    (my_world, other_world)
-                } else {
-                    (other_world, my_world)
-                };
-                // `C` at the step-start linearisation point.
-                let c0 = if touching {
-                    if is_sphere || other_is_sphere {
-                        gap + MARGIN
-                    } else {
-                        let ra0 = quat_apply(q0_a, ra_local);
-                        let rb0 = quat_apply(q0_b, rb_local);
-                        dot3(
-                            n[0],
-                            n[1],
-                            n[2],
-                            pos0_a[0] + ra0[0] - pos0_b[0] - rb0[0],
-                            pos0_a[1] + ra0[1] - pos0_b[1] - rb0[1],
-                            pos0_a[2] + ra0[2] - pos0_b[2] - rb0[2],
-                        ) + MARGIN
-                    }
-                } else {
-                    0.0
-                };
-                let r_side = if is_a { ra_w } else { rb_w };
-                let cn = row_c(side_a, side_b, n, ra_w, rb_w, c0);
-                if !touching {
-                    // Separated damper with the imminence gate: fire only when
-                    // the pair will touch down within this step.
-                    let (live, pen_d, f_d) = separated_damper(separated, cn);
-                    if live {
-                        stamp_contact_row(&mut h, &mut b, n, r_side, sign, pen_d, f_d);
-                    }
-                } else {
-                    // Touching: normal + two friction rows, with the force
-                    // projection and the elliptical cone gate.
-                    let t1 = basis[0];
-                    let t2 = basis[1];
-                    let fl = friction_levers(ra_w, rb_w, pos_a, pos_b, n);
-                    let ra_f = fl[0];
-                    let rb_f = fl[1];
-                    let r_side_f = if is_a { ra_f } else { rb_f };
-                    let ct1 = row_c(side_a, side_b, t1, ra_f, rb_f, 0.0);
-                    let ct2 = row_c(side_a, side_b, t2, ra_f, rb_f, 0.0);
-                    let f = contact_force(cn, pen, lam, [ct1, ct2], mu);
-                    if row_live(cn, f[0]) {
-                        stamp_contact_row(&mut h, &mut b, n, r_side, sign, pen[0], f[0]);
-                    }
-                    if row_live(ct1, f[1]) {
-                        stamp_contact_row(&mut h, &mut b, t1, r_side_f, sign, pen[1], f[1]);
-                    }
-                    if row_live(ct2, f[2]) {
-                        stamp_contact_row(&mut h, &mut b, t2, r_side_f, sign, pen[2], f[2]);
-                    }
-                }
-                point_index += 1;
-            }
-        }
-        pair_index += 1;
-    }
     let mut row_index = 0u32;
     while row_index < row_count {
         let row_base = (row_start + row_index) * ROW_WORDS;
