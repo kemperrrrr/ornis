@@ -1,10 +1,10 @@
 //! The per-layout lists and args of the Hi-Z occlusion pass (#233): the
-//! four candidate lists, both phases' args and uniforms, and the drawn
-//! lists' bind groups, laid out in the culler's LOD regions (#126, see
-//! [`crate::gpu_culling::lod`]).
+//! four candidate lists, both phases' args, dispatch records and uniforms,
+//! and the drawn lists' bind groups, laid out in the culler's LOD regions
+//! (#126, see [`crate::gpu_culling::lod`]).
 
 use super::bind::{binding_group, buffer};
-use super::layout::{ARGS_WORDS, OcclusionParams, PHASE_ARGS_BYTES};
+use super::layout::{ARGS_WORDS, DISPATCH_RECORD_BYTES, OcclusionParams, PHASE_ARGS_BYTES};
 use crate::gpu_culling::lod::{level_args, level_args_offset, level_record};
 use crate::gpu_culling::{Culler, LevelRanges, region_binding};
 
@@ -42,6 +42,8 @@ pub(super) struct Lists {
     pub(super) hidden: wgpu::Buffer,
     pub(super) first_args: wgpu::Buffer,
     pub(super) second_args: wgpu::Buffer,
+    /// Both phases' test dispatches, one record per level.
+    pub(super) dispatch: [wgpu::Buffer; 2],
     pub(super) first_params: wgpu::Buffer,
     pub(super) second_params: wgpu::Buffer,
     pub(super) early_lists: Vec<OcclusionList>,
@@ -68,6 +70,10 @@ impl Lists {
             | wgpu::BufferUsages::COPY_SRC;
         let args_bytes = level_args_offset(regions.saturating_sub(1)) + PHASE_ARGS_BYTES;
         let args = |label| buffer(device, label, args_bytes, args_usage);
+        let dispatch_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT;
+        let dispatch_bytes = u64::from(regions) * DISPATCH_RECORD_BYTES;
+        let dispatch = ["occlusion first dispatch", "occlusion second dispatch"]
+            .map(|label| buffer(device, label, dispatch_bytes, dispatch_usage));
         let params_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         let params_bytes = std::mem::size_of::<OcclusionParams>() as u64;
         let params = |label| buffer(device, label, params_bytes, params_usage);
@@ -97,9 +103,31 @@ impl Lists {
             late,
             first_args,
             second_args,
+            dispatch,
             first_params: params("occlusion first params"),
             second_params: params("occlusion second params"),
         }
+    }
+
+    /// The sizing groups of both phases: the phase uniform (its count
+    /// word), the whole candidate args buffer (the culler's in the first
+    /// phase, the first phase's in the second) and the phase's dispatch
+    /// records.
+    pub(super) fn sizing_groups(
+        &self,
+        device: &wgpu::Device,
+        sizing_layout: &wgpu::BindGroupLayout,
+        culler: &Culler,
+    ) -> [wgpu::BindGroup; 2] {
+        let group = |params: &wgpu::Buffer, counts: &wgpu::Buffer, dispatch: &wgpu::Buffer| {
+            let bindings = [params, counts, dispatch].map(wgpu::Buffer::as_entire_buffer_binding);
+            binding_group(device, sizing_layout, bindings.to_vec())
+        };
+        let [first, second] = &self.dispatch;
+        [
+            group(&self.first_params, &culler.args_buffer, first),
+            group(&self.second_params, &self.first_args, second),
+        ]
     }
 
     /// The test groups of both phases, one per level `culler` drew: the

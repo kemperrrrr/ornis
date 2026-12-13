@@ -3,7 +3,7 @@
 //! built, and the two lists the g-buffer passes draw — one group and one
 //! list per LOD level (#126).
 
-use super::layout::PyramidLevel;
+use super::layout::{DISPATCH_RECORD_BYTES, PyramidLevel};
 use super::lists::OcclusionList;
 
 /// Invocations per workgroup axis of the pyramid kernel.
@@ -20,7 +20,17 @@ pub(crate) struct OcclusionPass {
     /// The reduction between the phases, over the depth the first
     /// g-buffer pass wrote.
     pub(crate) pyramid: PyramidPass,
-    pub(super) workgroups: u32,
+    /// The pipeline sizing each level's test dispatch from its candidate
+    /// count.
+    pub(super) sizer: wgpu::ComputePipeline,
+    /// Its group of each phase.
+    pub(super) sizing: [wgpu::BindGroup; 2],
+    /// Each phase's dispatch records, one per level.
+    pub(super) dispatch: [wgpu::Buffer; 2],
+    /// TEMPORARY (#235 frame A/B): workgroups over a whole region, which
+    /// every level's test then dispatches instead of its sized record.
+    #[cfg(feature = "test-util")]
+    pub(crate) region_groups: Option<u32>,
     /// The lists the first g-buffer pass draws, one per level.
     pub(crate) early: Vec<OcclusionList>,
     /// The lists the second g-buffer pass draws, one per level.
@@ -28,17 +38,33 @@ pub(crate) struct OcclusionPass {
 }
 
 impl OcclusionPass {
-    /// Records one test phase, one dispatch per level: the first against
-    /// the previous frame's pyramid, the second against this frame's.
+    /// Records one test phase: the sizing of every level's dispatch from
+    /// its candidate count, then one indirect dispatch per level — the
+    /// first phase against the previous frame's pyramid, the second
+    /// against this frame's.
     pub(crate) fn record_test(&self, encoder: &mut wgpu::CommandEncoder, second: bool) {
+        let phase = usize::from(second);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("occlusion test"),
             timestamp_writes: None,
         });
+        #[cfg(feature = "test-util")]
+        if let Some(workgroups) = self.region_groups {
+            pass.set_pipeline(&self.test);
+            for group in if second { &self.second } else { &self.first } {
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            return;
+        }
+        pass.set_pipeline(&self.sizer);
+        pass.set_bind_group(0, &self.sizing[phase], &[]);
+        pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.test);
-        for group in if second { &self.second } else { &self.first } {
+        let groups = if second { &self.second } else { &self.first };
+        for (level, group) in (0..).zip(groups) {
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(self.workgroups, 1, 1);
+            pass.dispatch_workgroups_indirect(&self.dispatch[phase], level * DISPATCH_RECORD_BYTES);
         }
     }
 }

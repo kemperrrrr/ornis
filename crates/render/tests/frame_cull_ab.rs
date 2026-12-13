@@ -262,6 +262,7 @@ impl Bench {
         self.renderer.set_occlusion_culling(arm.occlusion);
         self.renderer.set_meshlet_culling(arm.meshlet);
         self.renderer.set_meshlet_pixel_culling(arm.pixel);
+        self.renderer.profile_occlusion_region_dispatch(arm.region);
         let lod = if arm.lod {
             BENCH_LOD
         } else {

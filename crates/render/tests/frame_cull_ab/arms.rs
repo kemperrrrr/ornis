@@ -23,6 +23,8 @@ pub(super) struct Arm {
     pub(super) lod: bool,
     pub(super) shadow_lod: ShadowLod,
     pub(super) pixel: bool,
+    /// TEMPORARY (#235): the Hi-Z tests dispatched over whole regions.
+    pub(super) region: bool,
 }
 
 /// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
@@ -44,6 +46,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         lod: false,
         shadow_lod: ShadowLod::Camera,
         pixel: true,
+        region: false,
     }
 }
 
@@ -64,6 +67,7 @@ const INDIRECT: Arm = Arm {
     lod: false,
     shadow_lod: ShadowLod::Camera,
     pixel: true,
+    region: false,
 };
 
 /// [`INDIRECT`] with the g-buffer drawing the meshlets of the compacted
@@ -131,6 +135,22 @@ const MESHLET_LOD_HIZ: Arm = Arm {
     ..MESHLET_LOD
 };
 
+/// TEMPORARY (#235): [`OCCLUSION`] with its tests dispatched over whole
+/// regions, the in-run reference of the sized dispatches.
+const OCCLUSION_RGN: Arm = Arm {
+    name: "occlusion_rgn",
+    region: true,
+    ..OCCLUSION
+};
+
+/// TEMPORARY (#235): [`MESHLET_LOD_HIZ`] with its tests dispatched over
+/// whole regions.
+const MESHLET_LOD_HIZ_RGN: Arm = Arm {
+    name: "meshlet_lod_hiz_rgn",
+    region: true,
+    ..MESHLET_LOD_HIZ
+};
+
 /// `linear` with the camera list split by mesh level (#126, [`BENCH_LOD`]):
 /// the g-buffer draws each level's index range, and the caster lists draw
 /// each caster's camera level ([`ShadowLod::Camera`], #373). Reported
@@ -156,7 +176,7 @@ const LOD_FULL: Arm = Arm {
 /// `indirect_lod`) sits side by side, so it runs back to back in every
 /// round ([`round_order`]); `occlusion` follows three blocks after
 /// `indirect`, the meshlets' Hi-Z arms right after it.
-pub(super) const ARMS: [Arm; 15] = [
+pub(super) const ARMS: [Arm; 17] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -168,9 +188,11 @@ pub(super) const ARMS: [Arm; 15] = [
     MESHLET,
     MESHLET_LOD,
     INDIRECT_LOD,
+    OCCLUSION_RGN,
     OCCLUSION,
     MESHLET_HIZ,
     MESHLET_LOD_HIZ,
+    MESHLET_LOD_HIZ_RGN,
     BVH,
 ];
 

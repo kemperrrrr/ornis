@@ -1,6 +1,6 @@
 //! Hi-Z occlusion kernels (#233) for the stable Rust → LLVM IR path.
 //!
-//! Two entries, translated into two WGSL modules (`xtask build-shaders
+//! Three entries, translated into three WGSL modules (`xtask build-shaders
 //! --entry`):
 //!
 //! * [`pyramid::cs_main_pyramid`] reduces one level of the depth pyramid: level 0
@@ -18,6 +18,10 @@
 //!   occluded when the nearest corner depth lies behind the farthest depth
 //!   of those texels. Kept indices and occluded indices go to two dense
 //!   lists, counted by two indirect-args records of one atomic buffer.
+//!
+//! * [`args::cs_main_hiz_args`] sizes each LOD level's test dispatch from
+//!   its candidate count, so a phase covers the listed candidates rather
+//!   than every slot of the culler's regions.
 //!
 //! The test errs toward keeping: a corner at or behind the eye, a corner
 //! nearer than the near plane, a negative or NaN radius, a pyramid read outside
@@ -50,6 +54,7 @@ use ornis_gpu_shader::clamp;
 use ornis_gpu_shader::floor;
 use ornis_gpu_shader::gpu_entry;
 
+pub mod args;
 pub mod pyramid;
 
 /// `f32` words in one source record (the 52-word `PerObject` layout).

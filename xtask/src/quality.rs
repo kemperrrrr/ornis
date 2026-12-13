@@ -2503,6 +2503,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-hiz"),
+        Some("cs_main_hiz_args"),
+        "crates/render/src/renderer/occlusion/args_generated.wgsl",
+        "cargo xtask build-shaders --check (Hi-Z test sizing WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-triangle-cull"),
         Some("cs_main"),
         "crates/render/src/renderer/triangle_cull/cull_generated.wgsl",
