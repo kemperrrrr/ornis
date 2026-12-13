@@ -42,7 +42,7 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<BodyDesc>();
     registry.register_default_component::<LightDesc>();
     registry.register_default_component::<CameraDesc>();
-    registry.register::<ModelRef>("Model");
+    registry.register::<ModelRef>(ModelRef::NAME);
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
     // Editor chrome: visible in snapshots and editable, but never persisted
@@ -133,15 +133,36 @@ pub(crate) fn validated_scene_ids(
         .map_err(|error| SceneLoadError::new(error.to_string()))
 }
 
+/// What a loader does with `instance`/`Model` references.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReferencePolicy {
+    /// The caller expands them into the world (the editor).
+    Expand,
+    /// The caller cannot read prefab/model files: reject the scene.
+    Reject,
+}
+
 /// Validates `scene` and parses every entity's component map: resolved ids
 /// in file order plus one payload list per entity. The single preparation
 /// shared by the editor session and `GameWorld`.
 ///
-/// Nested instances are not rejected here: the editor expands them, while
-/// the runtime loader rejects them itself (it cannot read prefab files).
+/// `policy` decides the fate of `instance`/`Model` references: expanded by
+/// the editor, rejected by the runtime, which has no sandbox and cannot read
+/// prefab or model files.
 pub(crate) fn prepare_scene_components(
     scene: &ornis_assets::Scene,
+    policy: ReferencePolicy,
 ) -> Result<(Vec<String>, Vec<ParsedComponents>), SceneLoadError> {
+    if policy == ReferencePolicy::Reject
+        && let Some(entity) = scene.entities.iter().find(|entity| {
+            entity.instance.is_some() || entity.components.contains_key(ModelRef::NAME)
+        })
+    {
+        let id = entity.id.as_deref().unwrap_or(&entity.name);
+        return Err(SceneLoadError::new(format!(
+            "entity '{id}': references an instance or Model; the runtime loader cannot instantiate it"
+        )));
+    }
     let ids = validated_scene_ids(scene)?;
     let mut prepared = Vec::with_capacity(scene.entities.len());
     for (desc, id) in scene.entities.iter().zip(&ids) {

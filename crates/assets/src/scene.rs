@@ -1647,6 +1647,8 @@ pub fn scene_id_from_name(name: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct IdAllocator {
     used: BTreeSet<String>,
+    /// Next suffix per base, so k duplicates of one name cost O(k), not O(k²).
+    next: HashMap<String, usize>,
 }
 
 impl IdAllocator {
@@ -1659,6 +1661,7 @@ impl IdAllocator {
     pub fn with_existing(ids: impl IntoIterator<Item = String>) -> Self {
         Self {
             used: ids.into_iter().collect(),
+            next: HashMap::new(),
         }
     }
 
@@ -1688,11 +1691,18 @@ impl IdAllocator {
     pub fn derive(&mut self, name: &str) -> String {
         let base = scene_id_from_name(name);
         let mut id = base.clone();
-        let mut suffix = 2;
-        while !self.used.insert(id.clone()) {
-            id = format!("{base}-{suffix}");
-            suffix += 1;
+        if self.used.contains(&id) {
+            let mut suffix = self.next.get(&base).copied().unwrap_or(2);
+            loop {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+                if !self.used.contains(&id) {
+                    break;
+                }
+            }
+            self.next.insert(base.clone(), suffix);
         }
+        self.used.insert(id.clone());
         id
     }
 }

@@ -627,20 +627,10 @@ fn insert_scene_entities_in(
     store: &mut SmartStore,
     scene: &Scene,
 ) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
-    // The runtime has no sandbox and cannot read prefab/model files: these
-    // references are rejected instead of spawning a stub. The editor
-    // expands them.
-    if let Some(entity) = scene
-        .entities
-        .iter()
-        .find(|entity| entity.instance.is_some() || entity.components.contains_key("Model"))
-    {
-        let id = entity.id.as_deref().unwrap_or(&entity.name);
-        return Err(ornis_assets::SceneLoadError::new(format!(
-            "entity '{id}': references an instance or Model; the runtime loader cannot instantiate it"
-        )));
-    }
-    let (ids, prepared) = crate::components::prepare_scene_components(scene)?;
+    let (ids, prepared) = crate::components::prepare_scene_components(
+        scene,
+        crate::components::ReferencePolicy::Reject,
+    )?;
     let handles = create_scene_entities(store, scene, &ids, prepared)?;
     ornis_core::hierarchy::propagate_transforms(store);
     build_authored_bodies(store, &handles);
