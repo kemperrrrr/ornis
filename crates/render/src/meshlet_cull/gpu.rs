@@ -40,6 +40,7 @@ use wiring::{buffer, dispatch, grown, module, pipeline, storage_entry};
 pub(crate) use draw::MeshletDraws;
 pub use occlusion::MeshletOcclusionView;
 pub use readback::MeshletStats;
+pub use stream::{StreamDraw, TriangleStreamConfig};
 
 /// Entry point of the kernel.
 const ENTRY: &str = "cs_main_meshlet";
@@ -139,6 +140,8 @@ pub struct MeshletCull {
     /// The two-phase occlusion, built by the first
     /// [`stage_occlusion`](Self::stage_occlusion).
     occlusion: Option<occlusion::OcclusionCull>,
+    /// The triangle stream ([`Self::set_triangle_stream`]).
+    stream: stream::StreamSlot,
 }
 
 /// The buffers of a group that can change between two frames.
@@ -185,6 +188,7 @@ impl MeshletCull {
             list_groups: None,
             deferred_word: 0,
             occlusion: None,
+            stream: stream::StreamSlot::default(),
         }
     }
 
@@ -233,8 +237,10 @@ impl MeshletCull {
         output.map(|bytes| {
             let lists = ("meshlet lists", OUTPUT_USAGE);
             self.output = grown(device, (&self.output, bytes), lists);
-            // The deferred count of the two-phase culling follows the records.
-            let draws = (&self.draw, geometry.draws.size() + WORD_BYTES);
+            // The deferred count of the two-phase culling follows the
+            // records, then the triangle stream's words.
+            let tail = WORD_BYTES + stream::STREAM_TAIL_BYTES;
+            let draws = (&self.draw, geometry.draws.size() + tail);
             self.draw = grown(device, draws, ("meshlet draws", DRAW_USAGE));
             stride
         })
@@ -262,6 +268,7 @@ impl MeshletCull {
         self.records = records;
         let template_words = geometry.draws.size() / WORD_BYTES;
         self.deferred_word = u32::try_from(template_words).unwrap_or(u32::MAX);
+        self.stage_stream((device, queue), geometry.topology_at);
         self.lists = ListLayout {
             region: culler.region(),
             stride,
@@ -290,17 +297,19 @@ impl MeshletCull {
         culler: &Culler,
         geometry: &MeshletGeometry,
     ) -> bool {
-        self.record_with((device, encoder), (culler, geometry), None)
+        self.record_with((device, encoder), (culler, geometry), (None, None))
     }
 
     /// [`Self::record`], the culling dispatched through the two-phase
     /// early entry against `pyramid` when one is given and the occlusion
-    /// is staged (see `occlusion`).
+    /// is staged (see `occlusion`), else through the triangle stream over
+    /// `vertices` when they are given and the stream is staged (see
+    /// `stream`).
     fn record_with(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
         (culler, geometry): (&Culler, &MeshletGeometry),
-        pyramid: Option<&wgpu::Buffer>,
+        (pyramid, vertices): (Option<&wgpu::Buffer>, Option<&wgpu::Buffer>),
     ) -> bool {
         if self.staged.take().as_ref() != Some(&geometry.draws) {
             return false;
@@ -315,7 +324,13 @@ impl MeshletCull {
         self.copy_template(encoder, &geometry.draws);
         let early = pyramid
             .and_then(|pyramid| self.early_culling((device, &mut *encoder), borrowed, pyramid));
-        let (pipeline, group) = early.unwrap_or_else(|| (self.pipeline.clone(), group));
+        let vertices = vertices.filter(|_| early.is_none());
+        let streamed = vertices.and_then(|vertices| {
+            self.stream_passes(device, borrowed, (&geometry.topology, vertices))
+        });
+        let (pipeline, group) = early
+            .or_else(|| streamed.as_ref().map(|passes| passes.cull.clone()))
+            .unwrap_or_else(|| (self.pipeline.clone(), group));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("meshlet cull"),
             timestamp_writes: None,
@@ -332,6 +347,9 @@ impl MeshletCull {
             self.stride,
             self.args.dispatches(),
         );
+        if let Some(passes) = &streamed {
+            passes.record_tail(&mut pass);
+        }
         drop(pass);
         if self.stats_on {
             self.readback
@@ -444,7 +462,9 @@ mod readback;
 mod records;
 #[cfg(feature = "test-util")]
 mod snapshot;
+mod stage;
+mod stream;
 mod wiring;
 
 #[cfg(feature = "test-util")]
-pub use snapshot::MeshletSnapshot;
+pub use snapshot::{MeshletSnapshot, MeshletStreamSnapshot};

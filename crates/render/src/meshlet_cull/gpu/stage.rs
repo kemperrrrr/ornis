@@ -1,10 +1,11 @@
-//! One entry of the meshlet culling's two Hi-Z phases (#235): its
+//! One entry of the meshlet culling's extra passes (#235, the Hi-Z phases
+//! and the triangle stream): its
 //! pipeline, its group's layout, and its group cached over the buffers it
 //! binds.
 
 use std::num::NonZeroU64;
 
-use super::super::wiring::{pipeline, storage_entry, uniform_entry};
+use super::wiring::{pipeline, storage_entry, uniform_entry};
 
 /// A bind group over buffers, rebuilt when one of them changes.
 #[derive(Default)]

@@ -22,16 +22,14 @@
 //! covers and one storage binding holds. A hidden pair past the room is
 //! drawn early: the culling errs toward drawing.
 
-mod stage;
-
 use std::num::NonZeroU64;
 
 use glam::Mat4;
 
 use super::args::DISPATCH_BYTES;
+use super::stage::{Stage, StorageBinding, UniformBinding};
 use super::wiring::{buffer, grown, module};
 use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES};
-use stage::{Stage, StorageBinding, UniformBinding};
 
 /// Entry of the first phase.
 const EARLY_ENTRY: &str = "cs_main_meshlet_early";
@@ -308,7 +306,7 @@ impl MeshletCull {
             .occlusion
             .as_ref()
             .is_some_and(|occlusion| occlusion.armed);
-        armed && self.record_with((device, encoder), (culler, geometry), Some(pyramid))
+        armed && self.record_with((device, encoder), (culler, geometry), (Some(pyramid), None))
     }
 
     /// The early entry's pipeline and group over the culling's `borrowed`

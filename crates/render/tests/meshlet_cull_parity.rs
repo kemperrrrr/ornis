@@ -41,6 +41,8 @@
 mod occlusion;
 #[path = "meshlet_cull_parity/pixel.rs"]
 mod pixel;
+#[path = "meshlet_cull_parity/stream.rs"]
+mod stream;
 
 use std::collections::BTreeSet;
 

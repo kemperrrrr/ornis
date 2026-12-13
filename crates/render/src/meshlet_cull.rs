@@ -60,11 +60,14 @@ use crate::gpu_culling::{
 mod gpu;
 #[cfg(any(test, feature = "test-util"))]
 mod reference;
+mod topology;
+
+pub use topology::{MeshletTopology, meshlet_topology};
 
 pub(crate) use gpu::MeshletDraws;
+pub use gpu::{MeshletCull, MeshletOcclusionView, MeshletStats, StreamDraw, TriangleStreamConfig};
 #[cfg(feature = "test-util")]
-pub use gpu::MeshletSnapshot;
-pub use gpu::{MeshletCull, MeshletOcclusionView, MeshletStats};
+pub use gpu::{MeshletSnapshot, MeshletStreamSnapshot};
 #[cfg(all(test, not(feature = "test-util")))]
 pub(crate) use reference::meshlet_cull_reference;
 #[cfg(feature = "test-util")]
@@ -367,6 +370,10 @@ pub struct MeshletGeometry {
     pub(crate) bounds: wgpu::Buffer,
     /// Meshlet range of each level, finest first.
     pub(crate) levels: Vec<Range<u32>>,
+    /// The meshlets' topology (see [`meshlet_topology`]).
+    pub(crate) topology: wgpu::Buffer,
+    /// Words of the topology's first triangle and first meshlet vertex.
+    pub(crate) topology_at: (u32, u32),
     /// One past the largest vertex index the meshlets reference: the
     /// vertices a mesh must hold to be drawn through them.
     pub(crate) vertex_span: u32,
@@ -374,8 +381,8 @@ pub struct MeshletGeometry {
 
 impl MeshletGeometry {
     /// Uploads `set`; [`None`] when it holds no meshlet (a mesh the split
-    /// could not handle draws without meshlets) or more indices than `u32`
-    /// offsets reach.
+    /// could not handle draws without meshlets) or more indices (or
+    /// topology words) than `u32` offsets reach.
     ///
     /// A level of more meshlets than the device's workgroup limit per
     /// dimension (65 535 by default) is culled in several dispatches.
@@ -385,11 +392,12 @@ impl MeshletGeometry {
     /// When `set` is malformed (see [`meshlet_indices`]).
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
-        meshlet_count(set).map(|_| Self::upload(device, set))
+        let topology = meshlet_count(set).and_then(|_| meshlet_topology(set));
+        topology.map(|topology| Self::upload(device, set, &topology))
     }
 
-    /// Uploads `set`.
-    fn upload(device: &wgpu::Device, set: &MeshletSet) -> Self {
+    /// Uploads `set` and its `topology`.
+    fn upload(device: &wgpu::Device, set: &MeshletSet, topology: &MeshletTopology) -> Self {
         let upload = |label, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -415,6 +423,12 @@ impl MeshletGeometry {
                 wgpu::BufferUsages::STORAGE,
             ),
             levels: set.levels.clone(),
+            topology: upload(
+                "meshlet topology",
+                bytemuck::cast_slice(&topology.words),
+                wgpu::BufferUsages::STORAGE,
+            ),
+            topology_at: (topology.triangles_at, topology.vertices_at),
             vertex_span: vertex_span(set),
         }
     }
