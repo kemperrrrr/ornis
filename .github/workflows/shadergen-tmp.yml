@@ -45,4 +45,6 @@ jobs:
           git add crates/render/src/meshlet_cull/cull_generated.wgsl crates/render/src/renderer/triangle_cull/cull_generated.wgsl
           git diff --cached --stat
           git commit -m "chore(shaders): generate the meshlet triangle stream WGSL (#235)" || exit 0
-          git push
+          # A push of the branch may have landed meanwhile.
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
