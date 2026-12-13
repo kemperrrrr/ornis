@@ -1,7 +1,6 @@
 //! One entry of the meshlet culling's extra passes (#235, the Hi-Z phases
-//! and the triangle stream): its
-//! pipeline, its group's layout, and its group cached over the buffers it
-//! binds.
+//! and the triangle stream): its pipeline, its group's layout, and its
+//! group cached over the buffers it binds.
 
 use std::num::NonZeroU64;
 
