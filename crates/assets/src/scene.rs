@@ -3536,6 +3536,15 @@ Scene(
     }
 
     #[test]
+    fn model_component_name_matches_the_schema() {
+        use ornis_core::RegisterComponent;
+        assert_eq!(
+            ModelRef::NAME,
+            <ModelRef as RegisterComponent>::COMPONENT_NAME
+        );
+    }
+
+    #[test]
     fn scene_ids_keep_unicode_names_readable() {
         assert_eq!(scene_id_from_name("Игрок"), "игрок");
         assert_eq!(scene_id_from_name("Враг"), "враг");

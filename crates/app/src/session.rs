@@ -309,6 +309,8 @@ struct PlaySnapshot {
     scene_ids: HashMap<Entity, String>,
     /// Reverse id map at Play start.
     id_entities: HashMap<String, Entity>,
+    /// Collision counters at Play start (ids stay deterministic across Stop).
+    id_suffixes: HashMap<String, u32>,
     /// Frame clock at Play start. Restoring it rewinds `Time::frame()` too, so
     /// the frame counter is **not monotonic** across Stop: a consumer that
     /// treats it as a change tick (e.g. a replica cache key) must not assume
@@ -361,8 +363,8 @@ pub struct EditorSession {
     scene_ids: HashMap<Entity, String>,
     /// Reverse of [`Self::scene_ids`], used for parent links and overrides.
     id_entities: HashMap<String, Entity>,
-    /// Next collision suffix per id base. Pure optimization: ids are never
-    /// reused, so a stale counter only skips numbers.
+    /// Next collision suffix per id base. Pure optimization: a despawned id
+    /// may be handed out again, so a stale counter only skips numbers.
     id_suffixes: HashMap<String, u32>,
     /// Errors raised inside a frame (asset reloads): the host loop drains
     /// them after the tick and forwards them to the editor as events.
@@ -547,6 +549,7 @@ impl EditorSession {
                 instance_descs: self.instance_descs.clone(),
                 scene_ids: self.scene_ids.clone(),
                 id_entities: self.id_entities.clone(),
+                id_suffixes: self.id_suffixes.clone(),
                 time: resources.get::<Time>().copied().unwrap_or_default(),
                 fixed_time: resources.get::<FixedTime>().copied().unwrap_or_default(),
             });
@@ -982,6 +985,10 @@ impl EditorSession {
     /// file loads and hot-reload; an unknown component name or malformed value
     /// is an error naming the entity and leaves the world unchanged.
     ///
+    /// Returns the number of top-level entities of the scene; expanded
+    /// instance/model members live in the world (`alive`) but are not
+    /// counted.
+    ///
     /// # Errors
     ///
     /// [`SceneLoadError`] for a cycle, a dangling parent, an unknown
@@ -1234,6 +1241,12 @@ impl EditorSession {
     pub fn save_scene_file(&mut self, path: &ScenePath) -> Result<(), SceneFileError> {
         let resolved = path.as_path();
         let source = self.loaded_path.clone();
+        // The save reads `GlobalTransform` when re-anchoring children of
+        // skipped parents: refresh it first so an edit without a following
+        // tick still saves consistent poses.
+        if let Some(store) = self.store_mut() {
+            ornis_core::hierarchy::propagate_transforms(store);
+        }
         let mut scene = match self.play_snapshot.as_ref() {
             Some(snapshot) if !self.mode().is_edit() => snapshot_to_scene(snapshot),
             _ => self.to_scene(),
@@ -1892,6 +1905,7 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     world.scene_resources = snapshot.scene_resources;
     world.instance_members = snapshot.instance_members;
     world.instance_descs = snapshot.instance_descs;
+    world.id_suffixes = snapshot.id_suffixes;
 }
 
 /// JSON snapshot for `GET /api/scene` (see the module docs for the contract).
@@ -2119,12 +2133,20 @@ fn execute_command(
         UiCommand::DestroyEntity { entity_id } => {
             // The typed variant carries no generation; match any alive
             // entity with this id.
-            if let Ok(entity) = resolve_alive(&world.alive, *entity_id, None) {
-                world.despawn(entity.id(), entity.generation());
-                publish_state(world, ev_tx);
-                CommandOutcome::success()
-            } else {
-                CommandOutcome::failure(format!("entity {entity_id} not found"))
+            match resolve_alive(&world.alive, *entity_id, None) {
+                Ok(entity) => {
+                    // Same member contract as the custom `destroy_entity`
+                    // path: one guard for every client.
+                    if let Err(message) = reject_member_mutation(world, entity) {
+                        emit_error(ev_tx, "destroy_entity", &message);
+                        CommandOutcome::failure(message)
+                    } else {
+                        world.despawn(entity.id(), entity.generation());
+                        publish_state(world, ev_tx);
+                        CommandOutcome::success()
+                    }
+                }
+                Err(message) => CommandOutcome::failure(message),
             }
         }
         UiCommand::Custom {
@@ -2625,8 +2647,23 @@ fn check_reference_path(roots: &SceneRoots, kind: &str, path: &str) -> Result<()
 /// workspace. A missing file keeps the lexical verdict (the read then fails
 /// with its own error).
 fn ensure_inside_sandbox(roots: &SceneRoots, path: &Path) -> Result<(), SceneLoadError> {
-    let (Ok(canonical), Ok(root)) = (path.canonicalize(), roots.root().canonicalize()) else {
-        return Ok(());
+    // A root that cannot be canonicalized means the check cannot run: that is
+    // an error, not a pass (fail closed).
+    let root = roots
+        .root()
+        .canonicalize()
+        .map_err(|error| SceneLoadError::new(format!("workspace sandbox root: {error}")))?;
+    let canonical = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        // Missing file: `ScenePath::resolve` was the lexical verdict and the
+        // read reports its own error.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(SceneLoadError::new(format!(
+                "path '{}': {error}",
+                path.display()
+            )));
+        }
     };
     if canonical.starts_with(&root) {
         Ok(())
@@ -2658,20 +2695,26 @@ fn spawn_model_reference(
         .map_err(|error| fail(&error))?
         .as_path()
         .to_path_buf();
-    ensure_inside_sandbox(&session.scene_roots, &resolved)?;
+    // Load the real path: the sandbox verdict is re-checked on it and no
+    // symlink can swap the file between the check and the read.
+    let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+    ensure_inside_sandbox(&session.scene_roots, &canonical)?;
     let handle: ornis_assets::Handle<ornis_assets::Model> = session
         .world
         .assets_mut()
-        .load(&resolved)
+        .load(&canonical)
         .map_err(|error| fail(&error))?;
     // Charge before spawning: a glTF may hold thousands of nodes and the
-    // budget must stop it *before* the work is done, not after.
-    let expected = session
-        .world
-        .assets()
-        .get(&handle)
-        .map(|model| model.nodes.len() + model.primitives.len())
-        .unwrap_or(0);
+    // budget must stop it *before* the work is done, not after. A handle that
+    // does not resolve is an error, never a silent zero charge.
+    let expected = {
+        let model = session
+            .world
+            .assets()
+            .get(&handle)
+            .ok_or_else(|| fail(&"model handle vanished after load"))?;
+        model.nodes.len() + model.primitives.len()
+    };
     budget.charge(expected)?;
     let spawn = crate::ModelSpawn {
         parent: Some(container),
@@ -2682,8 +2725,11 @@ fn spawn_model_reference(
         .store()
         .map(|store| subtree_entities(store, root))
         .unwrap_or_default();
-    // The budget was charged from the model's node count before the spawn
-    // (a model is external input like a prefab).
+    // The estimate was charged before the spawn; reconcile if the real
+    // hierarchy is larger (an over-budget result is discarded by the caller).
+    if members.len() > expected {
+        budget.charge(members.len() - expected)?;
+    }
     session.alive.extend(members.iter().copied());
     Ok(members)
 }
@@ -2800,31 +2846,7 @@ fn prepare_instance(
     expander: &mut Expander,
     depth: usize,
 ) -> Result<PreparedInstance, SceneLoadError> {
-    // One place builds the prefixed error, so every failure names the prefab.
-    let fail = |error: &dyn std::fmt::Display| instance_error(&instance.scene, error);
-    if depth >= MAX_INSTANCE_DEPTH {
-        return Err(SceneLoadError::new(format!(
-            "instance '{}': nested deeper than {MAX_INSTANCE_DEPTH}",
-            instance.scene
-        )));
-    }
-    let resolved = ScenePath::resolve(&session.scene_roots, &instance.scene)
-        .map_err(|error| fail(&error))?
-        .as_path()
-        .to_path_buf();
-    // Canonical when the file exists, so `A -> ./A` is still a cycle.
-    let key = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-    // The sandbox verdict above was lexical-ish; re-check the real path.
-    ensure_inside_sandbox(&session.scene_roots, &key)?;
-    if expander.stack.contains(&key) {
-        return Err(SceneLoadError::new(format!(
-            "instance '{}': cyclic scene instance",
-            instance.scene
-        )));
-    }
-    // Parsed once per file even when several instances share it.
-    let mut prefab = expander.budget.prefab(&key, &resolved)?;
-    apply_instance_overrides(&mut prefab, &instance.overrides, &instance.scene)?;
+    let (key, prefab) = load_prefab(session, instance, expander, depth)?;
     // Containers always have a scene id; the fallback stays handle-free.
     let container_id = match session.scene_ids.get(&container) {
         Some(id) => id.clone(),
@@ -2878,83 +2900,162 @@ fn prepare_instance(
     })
 }
 
+/// Resolves, sandboxes, cycle-checks and reads one prefab, applies its
+/// overrides and validates that it carries no environment components.
+/// Returns the canonical key (for the cycle stack) and the prefab.
+fn load_prefab(
+    session: &EditorSession,
+    instance: &ornis_assets::InstanceDesc,
+    expander: &mut Expander,
+    depth: usize,
+) -> Result<(PathBuf, Scene), SceneLoadError> {
+    // One place builds the prefixed error, so every failure names the prefab.
+    let fail = |error: &dyn std::fmt::Display| instance_error(&instance.scene, error);
+    if depth >= MAX_INSTANCE_DEPTH {
+        return Err(SceneLoadError::new(format!(
+            "instance '{}': nested deeper than {MAX_INSTANCE_DEPTH}",
+            instance.scene
+        )));
+    }
+    let resolved = ScenePath::resolve(&session.scene_roots, &instance.scene)
+        .map_err(|error| fail(&error))?
+        .as_path()
+        .to_path_buf();
+    // Canonical when the file exists, so `A -> ./A` is still a cycle.
+    let key = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+    // The sandbox verdict above was lexical-ish; re-check the real path.
+    ensure_inside_sandbox(&session.scene_roots, &key)?;
+    if expander.stack.contains(&key) {
+        return Err(SceneLoadError::new(format!(
+            "instance '{}': cyclic scene instance",
+            instance.scene
+        )));
+    }
+    // Parsed once per file even when several instances share it.
+    let mut prefab = expander.budget.prefab(&key, &resolved)?;
+    apply_instance_overrides(&mut prefab, &instance.overrides, &instance.scene)?;
+    // Pre-S5 the environment is root-scene state: a prefab light or camera
+    // would bypass the single-camera rule and the environment derivation.
+    for entity in &prefab.entities {
+        for name in ["Light", "Camera"] {
+            if entity.components.contains_key(name) {
+                return Err(SceneLoadError::new(format!(
+                    "instance '{}': `{name}` inside a prefab is not supported yet",
+                    instance.scene
+                )));
+            }
+        }
+    }
+    Ok((key, prefab))
+}
+
 /// Spawns a prepared prefab under `container`, links its own parents and
 /// recurses into its nested instances.
 fn spawn_instance(
     session: &mut EditorSession,
     container: Entity,
-    prepared: PreparedInstance,
+    mut prepared: PreparedInstance,
     expander: &mut Expander,
     depth: usize,
 ) -> Result<Vec<Entity>, SceneLoadError> {
-    let PreparedInstance {
-        source,
-        entities,
-        ids,
-        remap,
-        components,
-        legacy,
-        ..
-    } = prepared;
-    expander.budget.charge(entities.len())?;
+    expander.budget.charge(prepared.entities.len())?;
+    let components = std::mem::take(&mut prepared.components);
     let mut by_id = HashMap::new();
     let mut created = Vec::new();
-    for ((desc, id), parsed) in entities.iter().zip(&ids).zip(components) {
-        let entity = spawn_scene_entity(session, desc, id, parsed, legacy)?;
+    for ((desc, id), parsed) in prepared.entities.iter().zip(&prepared.ids).zip(components) {
+        let entity = spawn_scene_entity(session, desc, id, parsed, prepared.legacy)?;
         by_id.insert(id.clone(), entity);
         created.push(entity);
     }
-    {
-        let store = session
-            .store_mut()
-            .ok_or_else(|| SceneLoadError::new("editor world has no component store"))?;
-        for (desc, id) in entities.iter().zip(&ids) {
-            let Some(&entity) = by_id.get(id) else {
-                return Err(SceneLoadError::new(format!(
-                    "instance '{source}': missing spawn handle for '{id}'"
-                )));
-            };
-            let parent = match desc.parent_id() {
-                Some(parent_id) => {
-                    let target = remap.get(parent_id).ok_or_else(|| {
-                        SceneLoadError::new(format!(
-                            "instance '{source}': dangling parent '{parent_id}'"
-                        ))
-                    })?;
-                    *by_id.get(target).ok_or_else(|| {
-                        SceneLoadError::new(format!(
-                            "instance '{source}': dangling parent '{parent_id}'"
-                        ))
-                    })?
-                }
-                None => container,
-            };
-            set_parent(store, entity, parent)
-                .map_err(|error| SceneLoadError::new(format!("entity '{id}': {error}")))?;
-        }
-    }
-    // Recurse into the prefab's own instances and expand its Model
-    // references (their paths are workspace-relative and were sandboxed in
-    // `prepare_instance`).
-    for (desc, id) in entities.iter().zip(&ids) {
-        let Some(&container) = by_id.get(id) else {
+    link_instance_parents(session, container, &prepared, &by_id)?;
+    created.extend(expand_instance_children(
+        session, &prepared, &by_id, expander, depth,
+    )?);
+    Ok(created)
+}
+
+/// Links the prefab's own parent ids; its roots hang under `container`.
+fn link_instance_parents(
+    session: &mut EditorSession,
+    container: Entity,
+    prepared: &PreparedInstance,
+    by_id: &HashMap<String, Entity>,
+) -> Result<(), SceneLoadError> {
+    let store = session
+        .store_mut()
+        .ok_or_else(|| SceneLoadError::new("editor world has no component store"))?;
+    for (desc, id) in prepared.entities.iter().zip(&prepared.ids) {
+        let Some(&entity) = by_id.get(id) else {
             return Err(SceneLoadError::new(format!(
-                "instance '{source}': missing spawn handle for '{id}'"
+                "instance '{}': missing spawn handle for '{id}'",
+                prepared.source
             )));
         };
+        let parent = match desc.parent_id() {
+            Some(parent_id) => {
+                let target = prepared.remap.get(parent_id).ok_or_else(|| {
+                    SceneLoadError::new(format!(
+                        "instance '{}': dangling parent '{parent_id}'",
+                        prepared.source
+                    ))
+                })?;
+                *by_id.get(target).ok_or_else(|| {
+                    SceneLoadError::new(format!(
+                        "instance '{}': dangling parent '{parent_id}'",
+                        prepared.source
+                    ))
+                })?
+            }
+            None => container,
+        };
+        set_parent(store, entity, parent)
+            .map_err(|error| SceneLoadError::new(format!("entity '{id}': {error}")))?;
+    }
+    Ok(())
+}
+
+/// Recurses into the prefab's nested instances and Model references (their
+/// paths are workspace-relative and were sandboxed in `prepare_instance`).
+fn expand_instance_children(
+    session: &mut EditorSession,
+    prepared: &PreparedInstance,
+    by_id: &HashMap<String, Entity>,
+    expander: &mut Expander,
+    depth: usize,
+) -> Result<Vec<Entity>, SceneLoadError> {
+    let mut created = Vec::new();
+    for (desc, id) in prepared.entities.iter().zip(&prepared.ids) {
+        let Some(&node_entity) = by_id.get(id) else {
+            return Err(SceneLoadError::new(format!(
+                "instance '{}': missing spawn handle for '{id}'",
+                prepared.source
+            )));
+        };
+        let mut members = Vec::new();
         if let Some(nested) = desc.instance.clone() {
-            let members = expand_instance(session, container, &nested, expander, depth + 1)?;
-            created.extend(members);
-            session.instance_descs.insert(container, nested);
+            members.extend(expand_instance(
+                session,
+                node_entity,
+                &nested,
+                expander,
+                depth + 1,
+            )?);
+            session.instance_descs.insert(node_entity, nested);
         }
         if let Some(model) = component_from_json::<ornis_assets::ModelRef>(
             &desc.components,
             ornis_assets::ModelRef::NAME,
         ) {
-            let members =
-                spawn_model_reference(session, container, &model.path, &mut expander.budget)?;
-            session.instance_members.extend(members);
+            members.extend(spawn_model_reference(
+                session,
+                node_entity,
+                &model.path,
+                &mut expander.budget,
+            )?);
         }
+        // One registration path for every member, of either kind.
+        session.instance_members.extend(members.iter().copied());
+        created.extend(members);
     }
     Ok(created)
 }
@@ -6287,8 +6388,8 @@ mod tests {
     }
 
     #[test]
-    fn multiple_prefab_roots_are_an_override_error() {
-        let (mut world, dir) = sandboxed_session("multi-root");
+    fn invalid_prefabs_are_rejected() {
+        let (mut world, dir) = sandboxed_session("prefab-errors");
         fs::create_dir_all(dir.join("assets/prefabs")).expect("prefab dir");
         fs::write(
             dir.join("assets/prefabs/tworoots.ron"),
@@ -6298,14 +6399,30 @@ mod tests {
             ], lights: [], ambient: (0.1, 0.1, 0.1))"#,
         )
         .expect("write prefab");
+        fs::write(
+            dir.join("assets/prefabs/lamp.ron"),
+            r#"Scene(format: 1, name: "lamp", entities: [(id: "lamp", components: {"Name": "Lamp", "Camera": {"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0}})], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write prefab");
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let instance = |prefab: &str, overrides: &str| {
+            format!(
+                r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {{"Name": "Npc"}}, instance: (scene: "assets/prefabs/{prefab}.ron", overrides: {{{overrides}}}))], lights: [], ambient: (0.1, 0.1, 0.1))"#
+            )
+        };
         fs::write(
             path.as_path(),
-            r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/tworoots.ron", overrides: {"Transform": (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+            instance(
+                "tworoots",
+                r#""Transform": (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))"#,
+            ),
         )
         .expect("write scene");
         let error = world.load_scene_file(&path).expect_err("ambiguous root");
         assert!(error.to_string().contains("exactly one root"), "{error}");
+        fs::write(path.as_path(), instance("lamp", "")).expect("write scene");
+        let error = world.load_scene_file(&path).expect_err("prefab camera");
+        assert!(error.to_string().contains("Camera"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6362,8 +6479,15 @@ mod tests {
             ),
             &ev_tx,
         );
+        // The typed variant must apply the same guard as the custom one.
+        world.handle_command(
+            &UiCommand::DestroyEntity {
+                entity_id: member.id(),
+            },
+            &ev_tx,
+        );
         let errors = error_events(&ev_rx);
-        assert_eq!(errors.len(), 2, "both commands are refused: {errors:?}");
+        assert_eq!(errors.len(), 3, "every command is refused: {errors:?}");
         assert!(
             world.store().expect("store").is_alive(member),
             "the member is untouched"

@@ -91,6 +91,7 @@ pub fn Inspector() -> Element {
                         }
                         button {
                             class: "add-component",
+                            disabled: read_only,
                             onclick: {
                                 let id = entity.id;
                                 let generation = entity.generation;
