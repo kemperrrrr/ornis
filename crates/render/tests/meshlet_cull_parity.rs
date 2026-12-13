@@ -21,6 +21,15 @@
 //! coarse level is neither culled nor drawn through meshlets). Each run
 //! culls two frames and checks the second: the args dispatches must reset
 //! the counts the first left in the draw records.
+//!
+//! The two-phase Hi-Z culling runs the same field against pyramids of a
+//! synthetic depth (a wall before the field over the left of the screen,
+//! [`hiz_reference_pyramid`]): the early phase must defer the pairs the
+//! early pyramid hides and list the rest, the late phase list the deferred
+//! pairs the late pyramid (a narrower wall) does not hide — each verdict the
+//! CPU reference's ([`hiz_reference_sphere_occluded`] on
+//! [`meshlet_reference_sphere`]) but within a rounding band of the sphere's
+//! reach — and without an early pyramid nothing is deferred.
 
 #![cfg(feature = "test-util")]
 
@@ -33,10 +42,15 @@ use ornis_render::gpu_culling::{Culler, LevelRanges};
 use ornis_render::lod::LodSelection;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    MESHLET_DRAW_FEATURES, MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry, MeshletPair,
-    MeshletSnapshot, MeshletView, meshlet_cull_reference, meshlet_cull_ties, meshlet_draws,
+    MESHLET_DRAW_FEATURES, MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry, MeshletOcclusionView,
+    MeshletPair, MeshletSnapshot, MeshletView, meshlet_cull_reference, meshlet_cull_ties,
+    meshlet_draws, meshlet_reference_sphere,
 };
-use ornis_render::{InstanceData, LodLevel, MaterialIdx, read_bytes_back, try_headless_device};
+use ornis_render::{
+    InstanceData, LodLevel, MaterialIdx, hiz_reference_pyramid, hiz_reference_sphere_occluded,
+    read_bytes_back, try_headless_device,
+};
+use wgpu::util::DeviceExt;
 
 /// Tessellations of the two levels.
 const LEVELS: [(u32, u32); 2] = [(32, 24), (16, 12)];
@@ -57,6 +71,19 @@ const FRAMES: usize = 2;
 const WORD: u64 = 4;
 /// Word of the instance count in a level's args record.
 const INSTANCE_COUNT_WORD: usize = 1;
+/// Pixels of the synthetic depth the two-phase runs' pyramids reduce.
+const DEPTH_SIZE: (u32, u32) = (64, 48);
+/// Depth of the synthetic wall: about 1 m from the eye, before every
+/// instance of the field (the nearest lies about 5 m away).
+const WALL_DEPTH: f32 = 0.9;
+/// Share of the screen's columns the early pyramid's wall covers.
+const EARLY_WALL: f32 = 0.5;
+/// Share the late pyramid's wall covers: some deferred pairs show.
+const LATE_WALL: f32 = 0.25;
+/// Relative change of a sphere's reach inside which the Hi-Z test may
+/// decide either way (the kernel's and the reference's centres differ by
+/// roundings).
+const HIZ_BAND: f32 = 1.0 / 256.0;
 
 /// The two-level sphere: its meshlets and the levels' index ranges.
 fn sphere_meshlets() -> (MeshletSet, LevelRanges) {
@@ -149,6 +176,84 @@ fn listed(culler: &Culler, (visible, args): (&[u32], &[u32]), levels: u32) -> Ve
         .collect()
 }
 
+/// A device with the two-level sphere's meshlets and a two-region culler.
+struct Bench {
+    /// The device.
+    device: wgpu::Device,
+    /// Its queue.
+    queue: wgpu::Queue,
+    /// The meshlets.
+    set: MeshletSet,
+    /// The levels' index ranges.
+    ranges: LevelRanges,
+    /// The meshlets on the device.
+    geometry: MeshletGeometry,
+    /// The instance culler.
+    culler: Culler,
+}
+
+impl Bench {
+    /// The bench of `instances`; [`None`] without an adapter.
+    fn new(instances: &[InstanceData]) -> Option<Self> {
+        let (device, queue) = try_headless_device()?;
+        let (set, ranges) = sphere_meshlets();
+        let geometry = MeshletGeometry::new(&device, &set).expect("the sphere splits");
+        let culler = Culler::try_new_lod(&device, instances.len() as u32, 2).expect("non-empty");
+        let selection = LodSelection {
+            screen_sizes: [LOD_SCREEN_SIZE, 0.0, 0.0],
+            hysteresis: 0.0,
+        };
+        culler.set_lod(selection, ranges);
+        Some(Self {
+            device,
+            queue,
+            set,
+            ranges,
+            geometry,
+            culler,
+        })
+    }
+
+    /// Compacts `instances` under `view` and stages `cull`'s culling of
+    /// them; an encoder holding the compaction.
+    fn stage(
+        &self,
+        cull: &mut MeshletCull,
+        view: &MeshletView,
+        instances: &[InstanceData],
+    ) -> wgpu::CommandEncoder {
+        let index_count = self.ranges.level(0).index_count;
+        self.culler
+            .compact(&self.queue, &view.view_proj, index_count, instances)
+            .expect("the field fits");
+        assert!(
+            cull.stage(
+                (&self.device, &self.queue),
+                &self.culler,
+                &self.geometry,
+                view
+            ),
+            "the lists fit"
+        );
+        let descriptor = wgpu::CommandEncoderDescriptor::default();
+        let mut encoder = self.device.create_command_encoder(&descriptor);
+        self.culler.record_compact(&mut encoder);
+        encoder
+    }
+
+    /// The instances the culler listed per level `cull` culled.
+    fn listed(&self, cull: &MeshletCull) -> Option<Vec<Vec<u32>>> {
+        let read = |buffer: &wgpu::Buffer| {
+            read_bytes_back(&self.device, &self.queue, buffer, buffer.size())
+                .map(|bytes| bytemuck::pod_collect_to_vec::<u8, u32>(&bytes))
+        };
+        let visible = read(&self.culler.visible_indices)?;
+        let args = read(&self.culler.args_buffer)?;
+        let levels = cull.culled_levels();
+        Some(listed(&self.culler, (&visible, &args), levels))
+    }
+}
+
 /// Runs `instances` through a two-region culler and a meshlet culling of
 /// at most `rows` workgroup rows per dispatch and `levels` levels, under
 /// `view`; [`None`] without an adapter.
@@ -157,69 +262,224 @@ fn run(
     view: &MeshletView,
     (rows, levels): (u32, u32),
 ) -> Option<(Run, MeshletSet)> {
-    let (device, queue) = try_headless_device()?;
-    let (set, ranges) = sphere_meshlets();
-    let geometry = MeshletGeometry::new(&device, &set).expect("the sphere splits");
-    let culler = Culler::try_new_lod(&device, instances.len() as u32, 2).expect("non-empty");
-    let selection = LodSelection {
-        screen_sizes: [LOD_SCREEN_SIZE, 0.0, 0.0],
-        hysteresis: 0.0,
-    };
-    culler.set_lod(selection, ranges);
-    let mut cull = MeshletCull::new(&device);
+    let bench = Bench::new(instances)?;
+    let mut cull = MeshletCull::new(&bench.device);
     cull.limit_rows(rows);
     cull.set_level_limit(levels);
     // The last frame's output is checked: the counts a frame left must
     // be reset, not summed into.
     for _ in 0..FRAMES {
-        let index_count = ranges.level(0).index_count;
-        culler
-            .compact(&queue, &view.view_proj, index_count, instances)
-            .expect("the field fits");
+        let mut encoder = bench.stage(&mut cull, view, instances);
         assert!(
-            cull.stage((&device, &queue), &culler, &geometry, view),
-            "the lists fit"
-        );
-        let descriptor = wgpu::CommandEncoderDescriptor::default();
-        let mut encoder = device.create_command_encoder(&descriptor);
-        culler.record_compact(&mut encoder);
-        assert!(
-            cull.record((&device, &mut encoder), &culler, &geometry),
+            cull.record(
+                (&bench.device, &mut encoder),
+                &bench.culler,
+                &bench.geometry
+            ),
             "the staged geometry records"
         );
-        queue.submit([encoder.finish()]);
+        bench.queue.submit([encoder.finish()]);
     }
-    let snapshot = cull.snapshot(&device, &queue)?;
+    let snapshot = cull.snapshot(&bench.device, &bench.queue)?;
     assert_eq!(
         snapshot.base_stride != 0,
-        device.features().contains(MESHLET_DRAW_FEATURES),
+        bench.device.features().contains(MESHLET_DRAW_FEATURES),
         "one multi-draw exactly on a device with the features"
     );
-    let visible = read_bytes_back(
-        &device,
-        &queue,
-        &culler.visible_indices,
-        culler.visible_indices.size(),
-    )?;
-    let args = read_bytes_back(
-        &device,
-        &queue,
-        &culler.args_buffer,
-        culler.args_buffer.size(),
-    )?;
-    let (visible, args): (Vec<u32>, Vec<u32>) = (
-        bytemuck::pod_collect_to_vec(&visible),
-        bytemuck::pod_collect_to_vec(&args),
-    );
-    let drawn = culler.drawn_levels();
+    let drawn = bench.culler.drawn_levels();
     assert_eq!(cull.culled_levels(), drawn.min(levels), "culled levels");
-    let listed = listed(&culler, (&visible, &args), cull.culled_levels());
+    let listed = bench.listed(&cull)?;
     let run = Run {
         snapshot,
         listed,
         drawn,
     };
-    Some((run, set))
+    Some((run, bench.set))
+}
+
+/// What one two-phase run left: the early phase's output (its lists and
+/// the deferred pairs), the late phase's (its lists), and the instances
+/// the culler listed per level.
+struct Phases {
+    /// After the early phase.
+    early: MeshletSnapshot,
+    /// After the late phase.
+    late: MeshletSnapshot,
+    /// Per culled level, the `PerObject` indices the culler listed.
+    listed: Vec<Vec<u32>>,
+}
+
+/// Levels of the pyramid of a `size` depth: halved (rounded up) down to
+/// 1 × 1.
+fn level_count((mut width, mut height): (u32, u32)) -> u32 {
+    let mut levels = 0;
+    while width > 1 || height > 1 {
+        (width, height) = (width.div_ceil(2), height.div_ceil(2));
+        levels += 1;
+    }
+    levels
+}
+
+/// The pyramid of a [`DEPTH_SIZE`] depth holding the wall at
+/// [`WALL_DEPTH`] over the share `edge` of its columns from the left,
+/// nothing (`1`) elsewhere.
+fn wall_pyramid(edge: f32) -> Vec<f32> {
+    let (width, height) = DEPTH_SIZE;
+    let wall = edge * width as f32;
+    let depth: Vec<f32> = (0..height)
+        .flat_map(|_| (0..width).map(move |x| if (x as f32) < wall { WALL_DEPTH } else { 1.0 }))
+        .collect();
+    hiz_reference_pyramid(&depth, DEPTH_SIZE)
+}
+
+/// `pyramid` in a storage buffer of `device`.
+fn upload(device: &wgpu::Device, pyramid: &[f32]) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("test pyramid"),
+        contents: bytemuck::cast_slice(pyramid),
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+/// Runs `instances` under `view` through the two-phase culling against the
+/// `early` pyramid (none: no previous frame, every pair listed early) and
+/// the `late` one, two frames; [`None`] without an adapter.
+fn run_occluded(
+    instances: &[InstanceData],
+    view: &MeshletView,
+    (early, late): (Option<&[f32]>, &[f32]),
+) -> Option<(Phases, MeshletSet)> {
+    let bench = Bench::new(instances)?;
+    let mut cull = MeshletCull::new(&bench.device);
+    let levels = level_count(DEPTH_SIZE);
+    let early_buffer = upload(&bench.device, early.unwrap_or(late));
+    let late_buffer = upload(&bench.device, late);
+    let occlusion = MeshletOcclusionView {
+        view_proj: view.view_proj,
+        size: DEPTH_SIZE,
+        early_levels: early.map_or(0, |_| levels),
+        late_levels: levels,
+    };
+    let (device, queue) = (&bench.device, &bench.queue);
+    let mut after_early = None;
+    for _ in 0..FRAMES {
+        let mut encoder = bench.stage(&mut cull, view, instances);
+        assert!(cull.stage_occlusion((device, queue), &occlusion), "staged");
+        let scene = (&bench.culler, &bench.geometry);
+        let recorded = cull.record_early((device, &mut encoder), scene, &early_buffer);
+        assert!(recorded, "the early phase records");
+        queue.submit([encoder.finish()]);
+        after_early = cull.snapshot(device, queue);
+        let descriptor = wgpu::CommandEncoderDescriptor::default();
+        let mut encoder = device.create_command_encoder(&descriptor);
+        let recorded = cull.record_late((device, &mut encoder), &late_buffer);
+        assert!(recorded, "the late phase records");
+        queue.submit([encoder.finish()]);
+    }
+    let phases = Phases {
+        early: after_early?,
+        late: cull.snapshot(device, queue)?,
+        listed: bench.listed(&cull)?,
+    };
+    Some((phases, bench.set))
+}
+
+/// Whether the reference's Hi-Z test hides `pair` of the scene (`set`
+/// under `models`) behind `pyramid` under `view`, its sphere's reach
+/// scaled by `1 + band`.
+fn hidden(
+    pair: MeshletPair,
+    (set, models): (&MeshletSet, &[Mat4]),
+    view: &MeshletView,
+    (pyramid, band): (&[f32], f32),
+) -> bool {
+    let model = &models[pair.object as usize];
+    let (centre, reach) = meshlet_reference_sphere(model, &set.meshlets[pair.meshlet as usize]);
+    let sphere = (centre, reach * (1.0 + band));
+    hiz_reference_sphere_occluded(&view.view_proj, (pyramid, DEPTH_SIZE), sphere)
+}
+
+/// Asserts the GPU kept no pair of `kept` the reference (`verdict`) hides
+/// even with a grown sphere, and hid no pair of `hid` it keeps even with
+/// a shrunk one.
+fn assert_split(
+    (kept, hid): (&BTreeSet<MeshletPair>, &BTreeSet<MeshletPair>),
+    verdict: impl Fn(MeshletPair, f32) -> bool,
+    phase: &str,
+) {
+    let wrong: Vec<&MeshletPair> = kept
+        .iter()
+        .filter(|&&pair| verdict(pair, HIZ_BAND))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{phase}: kept pairs the reference hides: {wrong:?}"
+    );
+    let wrong: Vec<&MeshletPair> = hid
+        .iter()
+        .filter(|&&pair| !verdict(pair, -HIZ_BAND))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{phase}: hid pairs the reference keeps: {wrong:?}"
+    );
+}
+
+/// The pairs of `pairs`, asserting none repeats.
+fn unique(pairs: &[MeshletPair]) -> BTreeSet<MeshletPair> {
+    let set: BTreeSet<MeshletPair> = pairs.iter().copied().collect();
+    assert_eq!(set.len(), pairs.len(), "every pair is written once");
+    set
+}
+
+/// Asserts both phases of `phases` match the reference against the
+/// `early` (none: no previous frame) and the `late` pyramid; the deferred
+/// pairs and those the late phase listed.
+fn assert_two_phases(
+    phases: &Phases,
+    (set, instances, view): (&MeshletSet, &[InstanceData], &MeshletView),
+    (early, late): (Option<&[f32]>, &[f32]),
+) -> (usize, usize) {
+    let models: &[Mat4] = &models(instances);
+    let listed = unique(&phases.early.pairs);
+    let deferred = unique(&phases.early.deferred);
+    assert_eq!(
+        phases.early.deferred_count as usize,
+        deferred.len(),
+        "the room holds them"
+    );
+    assert!(
+        listed.is_disjoint(&deferred),
+        "a pair is listed or deferred"
+    );
+    // Together they are the frustum and cone tests' survivors.
+    let survivors: BTreeSet<MeshletPair> = listed.union(&deferred).copied().collect();
+    let reference = meshlet_cull_reference(set, models, &phases.listed, view);
+    let reference: BTreeSet<MeshletPair> = reference.into_iter().collect();
+    let ties = ties(&phases.listed, set, instances, view);
+    let stray: Vec<&MeshletPair> = survivors
+        .symmetric_difference(&reference)
+        .filter(|pair| !ties.contains(pair))
+        .collect();
+    assert!(stray.is_empty(), "the frustum and cone tests: {stray:?}");
+    let verdict = |pyramid: &[f32]| {
+        let pyramid = pyramid.to_vec();
+        move |pair: MeshletPair, band: f32| hidden(pair, (set, models), view, (&pyramid, band))
+    };
+    match early {
+        Some(pyramid) => assert_split((&listed, &deferred), verdict(pyramid), "early"),
+        None => assert!(deferred.is_empty(), "no previous pyramid defers nothing"),
+    }
+    let shown = unique(&phases.late.pairs);
+    assert!(
+        shown.is_subset(&deferred),
+        "the late phase lists deferred pairs"
+    );
+    let dropped: BTreeSet<MeshletPair> = deferred.difference(&shown).copied().collect();
+    assert_split((&shown, &dropped), verdict(late), "late");
+    assert_draws(&phases.early, set, phases.listed.len());
+    assert_draws(&phases.late, set, phases.listed.len());
+    (deferred.len(), shown.len())
 }
 
 /// The models of `instances`, by `PerObject` index.
@@ -265,14 +525,15 @@ fn assert_draws(snapshot: &MeshletSnapshot, set: &MeshletSet, drawn: usize) {
     }
 }
 
-/// The pairs of `run` within a rounding band of a threshold.
+/// The pairs of the `listed` instances within a rounding band of a
+/// threshold.
 fn ties(
-    run: &Run,
+    listed: &[Vec<u32>],
     set: &MeshletSet,
     instances: &[InstanceData],
     view: &MeshletView,
 ) -> BTreeSet<MeshletPair> {
-    meshlet_cull_ties(set, &models(instances), &run.listed, view)
+    meshlet_cull_ties(set, &models(instances), listed, view)
         .into_iter()
         .collect()
 }
@@ -293,7 +554,7 @@ fn assert_parity(
         "every pair is written once"
     );
     let cpu: BTreeSet<MeshletPair> = reference.iter().copied().collect();
-    let ties = ties(run, set, instances, view);
+    let ties = ties(&run.listed, set, instances, view);
     let stray: Vec<&MeshletPair> = gpu
         .symmetric_difference(&cpu)
         .filter(|pair| !ties.contains(pair))
@@ -423,4 +684,35 @@ fn gpu_parity_meshlet_cull_stops_at_the_level_limit() {
     );
     // One record per meshlet of the finest level, none of the coarse one.
     assert_parity(&run, &set, &instances, &view);
+}
+
+#[test]
+fn gpu_parity_meshlet_occlusion_matches_the_reference_in_both_phases() {
+    let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
+    let (early, late) = (wall_pyramid(EARLY_WALL), wall_pyramid(LATE_WALL));
+    let pyramids = (Some(early.as_slice()), late.as_slice());
+    let Some((phases, set)) = run_occluded(&instances, &view, pyramids) else {
+        return;
+    };
+    let (deferred, shown) = assert_two_phases(&phases, (&set, &instances, &view), pyramids);
+    assert!(deferred > 0, "the early wall hides pairs");
+    assert!(shown > 0, "the narrower late wall shows some of them");
+    assert!(shown < deferred, "and still hides others");
+    assert!(
+        !phases.early.pairs.is_empty(),
+        "pairs right of the wall draw early"
+    );
+}
+
+#[test]
+fn gpu_parity_meshlet_occlusion_without_a_previous_pyramid_lists_every_pair_early() {
+    let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
+    let late = wall_pyramid(LATE_WALL);
+    let pyramids = (None, late.as_slice());
+    let Some((phases, set)) = run_occluded(&instances, &view, pyramids) else {
+        return;
+    };
+    let (deferred, shown) = assert_two_phases(&phases, (&set, &instances, &view), pyramids);
+    assert_eq!((deferred, shown), (0, 0), "nothing deferred, nothing late");
+    assert!(!phases.early.pairs.is_empty(), "every survivor draws early");
 }

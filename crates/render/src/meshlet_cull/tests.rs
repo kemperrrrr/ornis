@@ -125,6 +125,25 @@ fn kept(set: &MeshletSet, model: Mat4, view: &MeshletView) -> Vec<u32> {
         .collect()
 }
 
+/// The sphere the two-phase culling tests against the pyramid is the one
+/// the frustum test uses: the centre carried by the model, the radius by
+/// its largest scale, grown by the slack.
+#[test]
+fn the_reference_sphere_follows_the_model() {
+    let model = Mat4::from_scale_rotation_translation(
+        Vec3::new(1.0, 3.0, 2.0),
+        glam::Quat::IDENTITY,
+        Vec3::new(4.0, 5.0, 6.0),
+    );
+    let (centre, reach) =
+        reference::meshlet_reference_sphere(&model, &meshlet([1.0, 0.0, 0.0], [0.0; 3], 0.0));
+    assert!((centre - Vec3::new(5.0, 5.0, 6.0)).length() < 1.0e-5);
+    assert!(
+        (1.5..1.51).contains(&reach),
+        "0.5 · 3 and the slack: {reach}"
+    );
+}
+
 #[test]
 fn the_level_record_matches_the_kernel_layout() {
     let view = view_towards(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, true);

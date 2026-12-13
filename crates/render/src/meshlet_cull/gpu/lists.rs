@@ -16,7 +16,8 @@
 
 use std::num::NonZeroU64;
 
-use super::WORD_BYTES;
+use super::occlusion::PAIR_WORDS;
+use super::{WORD_BYTES, WORKGROUP};
 use crate::meshlet_cull::MESHLET_DRAW_FEATURES;
 
 /// How one frame lays out the instance lists.
@@ -103,6 +104,17 @@ impl ListLimits {
         region.max(1).next_multiple_of(self.align)
     }
 
+    /// Deferred pairs the two-phase culling has room for: every pair of
+    /// `meshlets` meshlets and a region of `region` slots each, at most
+    /// what one late dispatch of `group_limit` workgroups covers and what
+    /// one storage binding holds (the pairs, then their count).
+    pub(super) fn deferred_room(self, (meshlets, region): (u32, u32), group_limit: u32) -> u32 {
+        let pairs = u64::from(meshlets) * u64::from(region);
+        let dispatch = u64::from(group_limit) * u64::from(WORKGROUP);
+        let binding = (self.max_bytes / (WORD_BYTES * PAIR_WORDS)).saturating_sub(1);
+        u32::try_from(pairs.min(dispatch).min(binding)).unwrap_or(u32::MAX)
+    }
+
     /// Bytes of the lists of `meshlets` meshlets `stride` words apart, when
     /// they fit; [`None`] when they pass one storage binding or `u32`
     /// words.
@@ -182,6 +194,15 @@ mod tests {
         assert_eq!(at_once.groups(7, 65), (1, None));
         assert_eq!(at_once.groups(0, 65), (0, None));
         assert_eq!(small().groups(7, 65), (7, NonZeroU64::new(260)));
+    }
+
+    #[test]
+    fn the_deferred_room_fits_the_pairs_the_dispatch_and_the_binding() {
+        // 1 KiB holds 128 pairs of two words, less the count's slot.
+        assert_eq!(small().deferred_room((4, 8), 9), 32, "every pair");
+        assert_eq!(small().deferred_room((4, 8), 0), 0, "no dispatch");
+        assert_eq!(small().deferred_room((64, 64), 1), 64, "one workgroup");
+        assert_eq!(small().deferred_room((64, 64), 9), 127, "one binding");
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub(crate) use pass::OcclusionPass;
 #[cfg(feature = "test-util")]
 pub use readback::{OcclusionCounts, OcclusionSnapshot};
 #[cfg(feature = "test-util")]
-pub use reference::{hiz_reference_occluded, hiz_reference_pyramid};
+pub use reference::{hiz_reference_occluded, hiz_reference_pyramid, hiz_reference_sphere_occluded};
 
 use super::Mesh;
 use super::Renderer3D;

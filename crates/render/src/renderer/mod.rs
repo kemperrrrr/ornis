@@ -93,6 +93,7 @@ pub(crate) use occlusion::DEPTH_READBACK;
 #[cfg(feature = "test-util")]
 pub use occlusion::{
     OcclusionCounts, OcclusionSnapshot, hiz_reference_occluded, hiz_reference_pyramid,
+    hiz_reference_sphere_occluded,
 };
 use triangle_cull::bind_custom_indices;
 pub use triangle_cull::{MIN_CULLED_TRIANGLES, TriangleCulling};

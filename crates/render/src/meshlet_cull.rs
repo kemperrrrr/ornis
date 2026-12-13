@@ -62,9 +62,11 @@ mod reference;
 pub(crate) use gpu::MeshletDraws;
 #[cfg(feature = "test-util")]
 pub use gpu::MeshletSnapshot;
-pub use gpu::{MeshletCull, MeshletStats};
+pub use gpu::{MeshletCull, MeshletOcclusionView, MeshletStats};
 #[cfg(feature = "test-util")]
-pub use reference::{MeshletPair, meshlet_cull_reference, meshlet_cull_ties};
+pub use reference::{
+    MeshletPair, meshlet_cull_reference, meshlet_cull_ties, meshlet_reference_sphere,
+};
 
 // The constants below mirror the `ornis-gpu-meshlet-cull` kernel's (a
 // dev-dependency: the kernel crate is a shader source, not a runtime

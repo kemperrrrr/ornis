@@ -3,7 +3,8 @@
 //! for step like `cs_main_pyramid` and `cs_main` (the same level layout,
 //! clamped edges, guard pixels, level walk, and every "keep" case). The
 //! GPU parity test (`tests/occlusion_parity.rs`) checks the GPU pyramid and
-//! both phases' verdicts against it; the unit tests pin it on hand-made
+//! both phases' verdicts against it, `tests/meshlet_cull_parity.rs` the
+//! meshlet culling's two phases; the unit tests pin it on hand-made
 //! depths.
 
 use glam::{Mat4, Vec3};
@@ -90,9 +91,21 @@ pub fn hiz_reference_occluded(
         let (x, y, z) = (model.x_axis, model.y_axis, model.z_axis);
         farther(farther(length(x), length(y)), length(z))
     };
-    let radius = radius_of(model);
-    let sphere = (model.w_axis.truncate(), radius);
-    let behind = || behind_pyramid(view_proj, (pyramid, size), sphere);
+    let sphere = (model.w_axis.truncate(), radius_of(model));
+    hiz_reference_sphere_occluded(view_proj, (pyramid, size), sphere)
+}
+
+/// Whether the sphere at `center` of `radius` is occluded by the `pyramid`
+/// of a `size` depth under `view_proj` (the test of `ornis-gpu-hiz`'s
+/// `occluded`, which the meshlet culling's two phases run on a meshlet's
+/// world sphere). An empty pyramid, a negative or NaN radius, a corner at
+/// or behind the eye, and a corner nearer than the near plane keep it.
+pub fn hiz_reference_sphere_occluded(
+    view_proj: &Mat4,
+    (pyramid, size): (&[f32], (u32, u32)),
+    (center, radius): (Vec3, f32),
+) -> bool {
+    let behind = || behind_pyramid(view_proj, (pyramid, size), (center, radius));
     !pyramid.is_empty() && radius >= 0.0 && behind()
 }
 

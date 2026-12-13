@@ -75,8 +75,9 @@ impl GpuStruct for MeshletOcclusion {
 
 impl ornis_gpu_hiz::PyramidUniform for MeshletOcclusion {}
 
-// The sphere test reads the leading fields at `ornis-gpu-hiz`'s indices.
-const _: () = assert!(ornis_gpu_hiz::COLUMN_W == 3 && ornis_gpu_hiz::LEVELS_FIELD == 6);
+/// Fields of the pyramid's size, at `ornis-gpu-hiz`'s indices (the host
+/// pins its struct against them).
+pub use ornis_gpu_hiz::{HEIGHT_FIELD, LEVELS_FIELD, WIDTH_FIELD};
 
 /// `u32` words after the four `vec4`s of [`MeshletOcclusion`].
 pub const OCCLUSION_WORDS: usize = 8;
