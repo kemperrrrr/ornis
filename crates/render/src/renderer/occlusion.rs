@@ -65,10 +65,6 @@ use super::write_lock;
 use crate::gpu_culling::Culler;
 use crate::meshlet_cull::MeshletOcclusionView;
 
-/// TEMPORARY (#235 frame A/B): invocations per workgroup of the test.
-#[cfg(feature = "test-util")]
-const REGION_TEST_WORKGROUP: u32 = 64;
-
 /// Extra usage of a depth target the Hi-Z pass may reduce: the test-util
 /// snapshot copies it out; production builds add nothing.
 #[cfg(feature = "test-util")]
@@ -92,12 +88,6 @@ pub(crate) struct Occlusion {
     /// The depth the last pyramid was built from (for the test snapshot).
     #[cfg(feature = "test-util")]
     depth: Option<wgpu::Texture>,
-    /// TEMPORARY (#235 frame A/B): the tests dispatch over whole regions.
-    #[cfg(feature = "test-util")]
-    region_dispatch: bool,
-    /// TEMPORARY (#235 frame A/B): the late pass skips the meshlet redraw
-    /// (set only under test-util).
-    skip_late_meshlets: bool,
 }
 
 impl Renderer3D {
@@ -106,28 +96,6 @@ impl Renderer3D {
     /// [`set_indirect_draw`](Self::set_indirect_draw) is on.
     pub fn set_occlusion_culling(&self, enabled: bool) {
         self.occlusion_state().enabled = enabled;
-    }
-
-    /// TEMPORARY (#235 frame A/B): dispatches every level's Hi-Z test over
-    /// its whole region, as before the sizing entry — the in-run reference.
-    #[cfg(feature = "test-util")]
-    // qual:api — temporary measurement switch of the frame A/B (separate crate root).
-    pub fn profile_occlusion_region_dispatch(&self, region: bool) {
-        self.occlusion_state().region_dispatch = region;
-    }
-
-    /// TEMPORARY (#235 frame A/B): the late Hi-Z pass skips the meshlets'
-    /// redraw (a wrong image: the redraw's cost, measured).
-    #[cfg(feature = "test-util")]
-    // qual:api — temporary measurement switch of the frame A/B (separate crate root).
-    pub fn profile_skip_late_meshlets(&self, skip: bool) {
-        self.occlusion_state().skip_late_meshlets = skip;
-    }
-
-    /// Whether the late pass redraws the meshlets (always outside the
-    /// TEMPORARY test-util switch).
-    pub(super) fn late_meshlets_drawn(&self) -> bool {
-        !self.occlusion_state().skip_late_meshlets
     }
 
     /// Whether [`set_occlusion_culling`](Self::set_occlusion_culling) is on.
@@ -194,12 +162,7 @@ impl Renderer3D {
         if !state.armed || !self.occlusion_fits(depth) {
             return None;
         }
-        #[cfg_attr(not(feature = "test-util"), allow(unused_mut))]
-        let mut pass = state.gpu.as_mut()?.pass(device, depth, culler)?;
-        #[cfg(feature = "test-util")]
-        if state.region_dispatch {
-            pass.region_groups = Some(culler.region().div_ceil(REGION_TEST_WORKGROUP));
-        }
+        let pass = state.gpu.as_mut()?.pass(device, depth, culler)?;
         state.armed = false;
         state.drawn = Some([pass.early.as_slice(), pass.late.as_slice()].concat());
         #[cfg(feature = "test-util")]

@@ -195,8 +195,6 @@ impl OcclusionGpu {
             sizer: sizer.clone(),
             sizing,
             dispatch: lists.dispatch.clone(),
-            #[cfg(feature = "test-util")]
-            region_groups: None,
             early: lists.early_lists[..drawn as usize].to_vec(),
             late: lists.late_lists[..drawn as usize].to_vec(),
         })
