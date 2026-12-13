@@ -40,6 +40,11 @@ pub struct MeshletStreamSnapshot {
     pub triangles: Vec<(u32, [u32; CORNERS])>,
     /// The stream's draw record (`DrawIndexedIndirectArgs` words).
     pub draw: [u32; MESHLET_DRAW_WORDS],
+    /// Words of the index buffer: the room's index slots.
+    pub index_words: usize,
+    /// Index words past the record's count that are not `0` (the buffer's
+    /// initial contents): writes past the count.
+    pub strays: usize,
 }
 
 /// The triangles of `indices`, `count` of them taken: per triangle the
@@ -163,6 +168,12 @@ impl MeshletCull {
             pairs: decode_deferred(&pairs, (frame.room, listed)),
             triangles: decode_triangles(&indices, record[0]),
             draw: record,
+            index_words: indices.len(),
+            strays: indices
+                .iter()
+                .skip(record[0] as usize)
+                .filter(|&&word| word != 0)
+                .count(),
         })
     }
 }

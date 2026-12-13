@@ -187,9 +187,13 @@ struct Bench {
 }
 
 impl Bench {
-    /// The bench of `instances`; [`None`] without an adapter.
+    /// The bench of `instances`; [`None`] (the gate skipped) without an
+    /// adapter.
     fn new(instances: &[InstanceData]) -> Option<Self> {
-        let (device, queue) = try_headless_device()?;
+        let Some((device, queue)) = try_headless_device() else {
+            eprintln!("meshlet cull gate: no wgpu adapter — skipped");
+            return None;
+        };
         let (set, ranges) = sphere_meshlets();
         let geometry = MeshletGeometry::new(&device, &set).expect("the sphere splits");
         let culler = Culler::try_new_lod(&device, instances.len() as u32, 2).expect("non-empty");

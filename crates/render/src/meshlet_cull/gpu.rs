@@ -268,7 +268,7 @@ impl MeshletCull {
         self.records = records;
         let template_words = geometry.draws.size() / WORD_BYTES;
         self.deferred_word = u32::try_from(template_words).unwrap_or(u32::MAX);
-        self.stage_stream((device, queue), geometry.topology_at);
+        self.stage_stream((device, queue), geometry);
         self.lists = ListLayout {
             region: culler.region(),
             stride,
@@ -325,9 +325,8 @@ impl MeshletCull {
         let early = pyramid
             .and_then(|pyramid| self.early_culling((device, &mut *encoder), borrowed, pyramid));
         let vertices = vertices.filter(|_| early.is_none());
-        let streamed = vertices.and_then(|vertices| {
-            self.stream_passes(device, borrowed, (&geometry.topology, vertices))
-        });
+        let streamed = vertices
+            .and_then(|vertices| self.stream_passes(device, borrowed, (geometry, vertices)));
         let (pipeline, group) = early
             .or_else(|| streamed.as_ref().map(|passes| passes.cull.clone()))
             .unwrap_or_else(|| (self.pipeline.clone(), group));

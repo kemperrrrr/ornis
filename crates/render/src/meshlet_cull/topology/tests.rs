@@ -49,3 +49,24 @@ fn every_corner_decodes_to_the_meshlet_index() {
     // One invocation per triangle slot of a pair.
     const { assert!(MAX_MESHLET_TRIANGLES <= WORKGROUP as usize) };
 }
+
+#[test]
+fn a_meshlet_the_stream_cannot_cull_has_no_topology() {
+    let set = sphere_set();
+    assert!(meshlet_topology(&set).is_some());
+    let breaks: [fn(&mut MeshletSet); 4] = [
+        // A corner past the meshlet's vertices.
+        |set| set.triangles[0][1] = u8::try_from(set.meshlets[0].vertex_count).expect("small"),
+        // More triangles than one workgroup.
+        |set| set.meshlets[0].triangle_count = MAX_MESHLET_TRIANGLES as u32 + 1,
+        // More vertices than a pair's slot.
+        |set| set.meshlets[0].vertex_count = MAX_MESHLET_VERTICES as u32 + 1,
+        // A range past the set.
+        |set| set.meshlets[0].vertex_offset = u32::try_from(set.vertices.len()).expect("small"),
+    ];
+    for (case, broken) in breaks.into_iter().enumerate() {
+        let mut set = set.clone();
+        broken(&mut set);
+        assert!(meshlet_topology(&set).is_none(), "case {case}");
+    }
+}

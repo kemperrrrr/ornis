@@ -39,7 +39,15 @@
 //!
 //! The projection needs the vertex stage's view-projection
 //! ([`VIEW_PROJ_FIELD`](crate::VIEW_PROJ_FIELD)), which the host sets only
-//! with a pixel target: without one it is zero and every triangle stays.
+//! with a pixel target: without one (a width of `0`, as for a multisampled
+//! target) no projection test runs and every non-degenerate triangle of a
+//! kept pair stays.
+//!
+//! A meshlet has at most [`MESHLET_VERTICES`] vertices and [`WORKGROUP`]
+//! triangles, each corner below its vertex count; the host checks this
+//! when it builds the topology (`meshlet_topology` returns `None`
+//! otherwise), since a corner past it would decode to the next pair's
+//! slot.
 //!
 //! # Bindings
 //!
@@ -178,8 +186,10 @@ pub fn cs_main_meshlet_stream(
 }
 
 /// Sets word `at` of the draw buffer to `value`: an atomic add of `0`
-/// reading it, then one of the difference (the binding is atomic, and
-/// atomics only add).
+/// reading it, then one of the difference (the binding is atomic, and the
+/// SDK has no atomic store). Not atomic as a whole: only one invocation
+/// may write `at` — the args entry runs one workgroup, and only its first
+/// invocation writes.
 // qual:allow(test_quality, untested) reason: "writes a GPU binding; the device gate `tests/meshlet_cull_parity/stream.rs` runs it"
 #[inline(always)]
 fn set_word(draw: &Storage<AtomicU32, 0, 6, ReadWrite>, at: u32, value: u32) {
@@ -294,12 +304,9 @@ pub fn cs_main_meshlet_triangles(
     let stride = stream.field_u32::<STRIDE_FIELD>();
     let row = stream.field_u32::<ROW_FIELD>();
     let backface = params.field_u32::<{ crate::BACKFACE_FIELD }>() as f32;
-    let size = (
-        params.field_u32::<{ crate::WIDTH_FIELD }>() as f32,
-        params.field_u32::<{ crate::HEIGHT_FIELD }>() as f32,
-    );
-    // No target (a width of `0`) turns the pixel tests off.
-    let subpixel = params.field_u32::<{ crate::WIDTH_FIELD }>();
+    let width = params.field_u32::<{ crate::WIDTH_FIELD }>();
+    let height = params.field_u32::<{ crate::HEIGHT_FIELD }>();
+    let size = (width as f32, height as f32);
     let pair = ::ornis_gpu_shader::global_invocation_lane::<1>() * row + id / WORKGROUP;
     let local = id % WORKGROUP;
     if pair >= pairs.load(room * PAIR_WORDS) {
@@ -322,23 +329,26 @@ pub fn cs_main_meshlet_triangles(
     if c0 == c2 {
         return;
     }
-    let first_vertex = vertices_at + topology.load(info);
-    let rows = (pairs.load(pair * PAIR_WORDS) * RECORD_WORDS, stride);
-    let bindings = (&params, &objects);
-    let a = project(bindings, &vertices, rows, topology.load(first_vertex + c0));
-    let b = project(bindings, &vertices, rows, topology.load(first_vertex + c1));
-    let c = project(bindings, &vertices, rows, topology.load(first_vertex + c2));
-    if outside_frustum(a, b, c, guard_band(size)) {
-        return;
-    }
-    if nearest_w(a, b, c) > MIN_W {
-        let half = (size.0 * HALF, size.1 * HALF);
-        let (a, b, c) = (to_pixel(a, half), to_pixel(b, half), to_pixel(c, half));
-        // The switch scales the margin: `0` (both faces drawn) never drops.
-        if facing_margin(a, b, c) * backface < 0.0 {
+    // Without a target (a width of `0`) the view-projection is zero: no
+    // projection test runs, so no inf or NaN decides a verdict, and every
+    // non-degenerate triangle stays.
+    if width > 0 {
+        let first_vertex = vertices_at + topology.load(info);
+        let rows = (pairs.load(pair * PAIR_WORDS) * RECORD_WORDS, stride);
+        let bindings = (&params, &objects);
+        let a = project(bindings, &vertices, rows, topology.load(first_vertex + c0));
+        let b = project(bindings, &vertices, rows, topology.load(first_vertex + c1));
+        let c = project(bindings, &vertices, rows, topology.load(first_vertex + c2));
+        if outside_frustum(a, b, c, guard_band(size)) {
             return;
         }
-        if subpixel > 0 {
+        if nearest_w(a, b, c) > MIN_W {
+            let half = (size.0 * HALF, size.1 * HALF);
+            let (a, b, c) = (to_pixel(a, half), to_pixel(b, half), to_pixel(c, half));
+            // `0` (both faces drawn) scales the margin: it never drops.
+            if facing_margin(a, b, c) * backface < 0.0 {
+                return;
+            }
             if misses_columns(a, b, c) {
                 return;
             }

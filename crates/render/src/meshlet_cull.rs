@@ -370,10 +370,9 @@ pub struct MeshletGeometry {
     pub(crate) bounds: wgpu::Buffer,
     /// Meshlet range of each level, finest first.
     pub(crate) levels: Vec<Range<u32>>,
-    /// The meshlets' topology (see [`meshlet_topology`]).
-    pub(crate) topology: wgpu::Buffer,
-    /// Words of the topology's first triangle and first meshlet vertex.
-    pub(crate) topology_at: (u32, u32),
+    /// The meshlets' topology for the triangle stream, once
+    /// [`upload_topology`](Self::upload_topology) uploaded it.
+    pub(crate) topology: Option<StreamTopology>,
     /// One past the largest vertex index the meshlets reference: the
     /// vertices a mesh must hold to be drawn through them.
     pub(crate) vertex_span: u32,
@@ -381,8 +380,10 @@ pub struct MeshletGeometry {
 
 impl MeshletGeometry {
     /// Uploads `set`; [`None`] when it holds no meshlet (a mesh the split
-    /// could not handle draws without meshlets) or more indices (or
-    /// topology words) than `u32` offsets reach.
+    /// could not handle draws without meshlets) or more indices than `u32`
+    /// offsets reach. The triangle stream's topology is not uploaded (see
+    /// [`upload_topology`](Self::upload_topology)): a culling without the
+    /// stream does not pay for it.
     ///
     /// A level of more meshlets than the device's workgroup limit per
     /// dimension (65 535 by default) is culled in several dispatches.
@@ -392,12 +393,28 @@ impl MeshletGeometry {
     /// When `set` is malformed (see [`meshlet_indices`]).
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
-        let topology = meshlet_count(set).and_then(|_| meshlet_topology(set));
-        topology.map(|topology| Self::upload(device, set, &topology))
+        meshlet_count(set).map(|_| Self::upload(device, set))
     }
 
-    /// Uploads `set` and its `topology`.
-    fn upload(device: &wgpu::Device, set: &MeshletSet, topology: &MeshletTopology) -> Self {
+    /// Uploads the topology of `set` — the set this geometry was made of —
+    /// the triangle stream reads (about a third of the meshlet indices'
+    /// size); the stream does not run over a geometry without it. Whether
+    /// `set` has one (see [`meshlet_topology`]).
+    // qual:api — the renderer's stream opt-in (#235) and the meshlet parity gate call it.
+    pub fn upload_topology(&mut self, device: &wgpu::Device, set: &MeshletSet) -> bool {
+        self.topology = meshlet_topology(set).map(|topology| StreamTopology {
+            buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("meshlet topology"),
+                contents: bytemuck::cast_slice(&topology.words),
+                usage: wgpu::BufferUsages::STORAGE,
+            }),
+            at: (topology.triangles_at, topology.vertices_at),
+        });
+        self.topology.is_some()
+    }
+
+    /// Uploads `set`.
+    fn upload(device: &wgpu::Device, set: &MeshletSet) -> Self {
         let upload = |label, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -423,15 +440,18 @@ impl MeshletGeometry {
                 wgpu::BufferUsages::STORAGE,
             ),
             levels: set.levels.clone(),
-            topology: upload(
-                "meshlet topology",
-                bytemuck::cast_slice(&topology.words),
-                wgpu::BufferUsages::STORAGE,
-            ),
-            topology_at: (topology.triangles_at, topology.vertices_at),
+            topology: None,
             vertex_span: vertex_span(set),
         }
     }
+}
+
+/// The meshlets' topology on the device (see [`meshlet_topology`]).
+pub(crate) struct StreamTopology {
+    /// The topology's words.
+    pub(crate) buffer: wgpu::Buffer,
+    /// Words of its first triangle and first meshlet vertex.
+    pub(crate) at: (u32, u32),
 }
 
 /// Usage of the meshlet-ordered index buffer.

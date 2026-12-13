@@ -7,12 +7,17 @@
 //! be one of its pair's meshlet, once; and per pair the triangles the
 //! kernel keeps must be the ones `triangle_cull_reference` keeps (the
 //! per-triangle tests of the custom meshes, with the same slack), but for
-//! at most one in [`TIE_RATIO`] (plus one).
+//! at most one in [`TIE_RATIO`] (plus one) — the bound of the custom
+//! meshes' own gate (`triangle_cull_parity`), whose reference has no
+//! margin to list a triangle's ties by. The draw record must count the
+//! written indices, within the room, with nothing written past it.
+//! Without a pixel target the stream keeps every non-degenerate triangle
+//! of its pairs.
 
 use std::collections::BTreeSet;
 
 use glam::Vec3;
-use ornis_assets::meshlets::MeshletSet;
+use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MeshletSet};
 use ornis_render::InstanceData;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
@@ -76,7 +81,11 @@ struct StreamRun {
 /// Runs `instances` under `view` through the culling with a stream of
 /// `room` pairs; [`None`] without an adapter.
 fn run_stream(instances: &[InstanceData], view: &MeshletView, room: u32) -> Option<StreamRun> {
-    let bench = Bench::new(instances)?;
+    let mut bench = Bench::new(instances)?;
+    assert!(
+        bench.geometry.upload_topology(&bench.device, &bench.set),
+        "the sphere's meshlets fit the stream"
+    );
     let vertices = bench
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -116,6 +125,7 @@ fn assert_pairs(
         lists.is_empty() || stream.len() == room,
         "a kept pair goes to its list only past the room"
     );
+    assert!(!stream.is_empty(), "the stream holds pairs");
     let gpu: BTreeSet<MeshletPair> = lists.iter().chain(stream).copied().collect();
     assert_eq!(gpu.len(), lists.len() + stream.len(), "every pair once");
     let reference = meshlet_cull_reference(&run.set, &models(instances), &run.run.listed, view);
@@ -184,45 +194,122 @@ fn triangle_verdicts(
     (triangles, dropped, differ)
 }
 
+/// Asserts the draw record of `run`'s stream of `room` pairs: whole
+/// triangles, at most its pairs' triangles and the room's slots, nothing
+/// written past it, one instance from index 0.
+fn assert_record(run: &StreamRun, room: u32) {
+    let stream = &run.stream;
+    let [count, instances, first, base, first_instance] = stream.draw;
+    let count = count as usize;
+    assert_eq!(count % CORNERS, 0, "the record counts whole triangles");
+    let room_slots = room as usize * MAX_MESHLET_TRIANGLES * CORNERS;
+    assert_eq!(stream.index_words, room_slots, "the room's index slots");
+    let source: usize = stream
+        .pairs
+        .iter()
+        .map(|pair| run.set.meshlets[pair.meshlet as usize].triangle_count as usize)
+        .sum();
+    assert!(
+        count <= source * CORNERS,
+        "{count} indices of {source} triangles"
+    );
+    assert_eq!(stream.strays, 0, "nothing written past the count");
+    assert_eq!(stream.triangles.len() * CORNERS, count, "every index read");
+    assert_eq!(
+        [instances, first, base, first_instance],
+        [1, 0, 0, 0],
+        "one instance from index 0"
+    );
+}
+
+/// What a stream field ran: its pairs (listed, streamed) and its
+/// triangles (of the streamed pairs, dropped).
+struct FieldCounts {
+    /// Pairs the lists drew past the room.
+    listed: usize,
+    /// Pairs the stream took.
+    streamed: usize,
+    /// Triangles of the streamed pairs.
+    triangles: usize,
+    /// Of them, the ones the stream dropped.
+    dropped: usize,
+}
+
 /// The field at `offset` through a stream of `room` pairs: parity of the
-/// pairs and the triangles, the draw record, and `(triangles, dropped)`.
-fn stream_field(offset: Vec3, room: u32) -> Option<(usize, usize)> {
+/// pairs and the triangles, and the draw record.
+fn stream_field(offset: Vec3, room: u32) -> Option<FieldCounts> {
     let instances = field(offset);
     let view = tested_view(offset);
     let run = run_stream(&instances, &view, room)?;
-    assert_pairs(&run, &instances, (&view, room));
+    let streamed = assert_pairs(&run, &instances, (&view, room)).len();
     let (triangles, dropped, differ) = triangle_verdicts(&run, &instances, &view);
     assert!(
         differ <= triangles / TIE_RATIO + 1,
         "{differ} of {triangles} verdicts differ"
     );
-    let draw = run.stream.draw;
-    assert_eq!(
-        draw[0] as usize,
-        run.stream.triangles.len() * CORNERS,
-        "the record counts the streamed indices"
-    );
-    assert_eq!(&draw[1..], &[1, 0, 0, 0], "one instance from index 0");
-    Some((triangles, dropped))
+    assert_record(&run, room);
+    assert!(dropped < triangles, "the stream keeps triangles");
+    Some(FieldCounts {
+        listed: run.run.snapshot.pairs.len(),
+        streamed,
+        triangles,
+        dropped,
+    })
 }
 
 #[test]
 fn gpu_parity_meshlet_stream_matches_the_reference() {
-    let Some((triangles, dropped)) = stream_field(Vec3::ZERO, ROOMY) else {
+    let Some(counts) = stream_field(Vec3::ZERO, ROOMY) else {
         return;
     };
-    assert!(dropped > 0, "the stream drops triangles");
-    assert!(dropped < triangles, "the stream keeps triangles");
+    assert_eq!(counts.listed, 0, "the room holds every kept pair");
+    assert!(counts.dropped > 0, "the stream drops triangles");
 }
 
 #[test]
 fn gpu_parity_meshlet_stream_far_from_the_origin() {
-    // Parity only: the rounding bound grows with the distance, so the
-    // tests keep more there.
+    // The rounding bound grows with the distance, so the tests keep more
+    // there; the stream must still keep triangles (`stream_field`).
     stream_field(Vec3::new(FAR_OFFSET, 0.0, -FAR_OFFSET), ROOMY);
 }
 
 #[test]
 fn gpu_parity_meshlet_stream_lists_the_pairs_past_its_room() {
-    stream_field(Vec3::ZERO, SMALL_ROOM);
+    let Some(counts) = stream_field(Vec3::ZERO, SMALL_ROOM) else {
+        return;
+    };
+    assert_eq!(counts.streamed, SMALL_ROOM as usize, "the room fills");
+    assert!(counts.listed > 0, "the pairs past the room are listed");
+}
+
+#[test]
+fn gpu_parity_meshlet_stream_keeps_every_triangle_without_a_target() {
+    // A multisampled target sets no pixel target: no view-projection, so
+    // no projection test may drop (the stream must not decide on the zero
+    // matrix's inf or NaN), only a degenerate triangle.
+    let instances = field(Vec3::ZERO);
+    let view = view(Vec3::ZERO, true);
+    let Some(run) = run_stream(&instances, &view, ROOMY) else {
+        return;
+    };
+    let streamed = assert_pairs(&run, &instances, (&view, ROOMY));
+    assert_record(&run, ROOMY);
+    let kept: BTreeSet<(u32, [u32; CORNERS])> = run.stream.triangles.iter().copied().collect();
+    assert_eq!(
+        kept.len(),
+        run.stream.triangles.len(),
+        "every triangle once"
+    );
+    let expected: BTreeSet<(u32, [u32; CORNERS])> = (0..)
+        .zip(&streamed)
+        .flat_map(|(slot, pair)| {
+            let source = &run.set.meshlets[pair.meshlet as usize];
+            let first = source.triangle_offset as usize;
+            run.set.triangles[first..first + source.triangle_count as usize]
+                .iter()
+                .map(move |triangle| (slot, triangle.map(u32::from)))
+        })
+        .filter(|(_, [a, b, c])| a != b && b != c && a != c)
+        .collect();
+    assert_eq!(kept, expected, "every non-degenerate triangle stays");
 }

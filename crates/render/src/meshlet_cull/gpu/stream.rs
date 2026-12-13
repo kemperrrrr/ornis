@@ -19,8 +19,16 @@
 //! stream's indices have room for every triangle slot of the room's pairs;
 //! the room is clamped so they fit one storage binding and their values
 //! `u32`. The stream does not run with the two-phase occlusion.
+//!
+//! A culling that never turns the stream on pays for it only with the
+//! stream's 24 bytes of the draw buffer and the larger shared shader
+//! module: the meshlets' topology is uploaded on demand
+//! ([`MeshletGeometry::upload_topology`](crate::meshlet_cull::MeshletGeometry::upload_topology)),
+//! the pipelines and buffers at the first frame staged with the stream.
 
 use std::num::NonZeroU64;
+
+use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES};
 
 use super::args::DISPATCH_BYTES;
 use super::occlusion::PAIR_WORDS;
@@ -54,11 +62,13 @@ const TOPOLOGY_BINDING: u32 = 12;
 const VERTICES_BINDING: u32 = 13;
 /// Binding of the stream's indices.
 const INDICES_BINDING: u32 = 14;
-/// Vertex slots of one pair in the stream's indices (the kernel's
-/// `MESHLET_VERTICES`).
-pub(crate) const PAIR_VERTICES: u64 = 64;
-/// Index slots of one pair: a triangle's corners per triangle slot.
-const PAIR_INDICES: u64 = PAIR_VERTICES * crate::meshlet_cull::TRIANGLE_CORNERS as u64;
+/// Vertex slots of one pair in the stream's indices: a meshlet's most
+/// vertices (the kernel's `MESHLET_VERTICES`).
+pub(crate) const PAIR_VERTICES: u64 = MAX_MESHLET_VERTICES as u64;
+/// Index slots of one pair: a triangle's corners per triangle of a
+/// meshlet's most.
+const PAIR_INDICES: u64 =
+    MAX_MESHLET_TRIANGLES as u64 * crate::meshlet_cull::TRIANGLE_CORNERS as u64;
 /// Words of a draw record (a `DrawIndexedIndirectArgs`).
 const DRAW_RECORD_WORDS: u32 = 5;
 /// Words the stream takes of the draw buffer after the deferred count: the
@@ -85,9 +95,10 @@ const ARGS_STORAGE: [StorageBinding; 3] = [
     (DISPATCH_BINDING, true),
     (PAIRS_BINDING, true),
 ];
-/// Storage bindings of the triangle entry: records, draw buffer, pairs
-/// (declared writable by the stream entry, so writable here too),
-/// topology, vertex rows, indices.
+/// Storage bindings of the triangle entry: records, draw buffer, pairs,
+/// topology, vertex rows, indices. The entry only reads the pairs, but
+/// the shared module declares binding 11 once, read-write for the stream
+/// entry that appends them, so the layout must mark it writable.
 const TRIANGLES_STORAGE: [StorageBinding; 6] = [
     (1, false),
     (DRAW_BINDING, true),
@@ -144,6 +155,13 @@ pub(crate) struct StreamParams {
 
 /// What the triangle stream takes: the pairs' room and the vertex rows'
 /// width in `f32` words (the position first).
+///
+/// The room costs 776 bytes per pair whether used or not (two words of
+/// the pair, 192 index slots of 4 bytes): 16 384 pairs take about 12.7
+/// MB. Pick it near the kept pairs of a typical frame — the pairs past it
+/// are drawn whole through the lists, so a short room costs speed, not
+/// correctness. The buffers grow with the room and are freed when the
+/// stream is turned off or its room shrinks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriangleStreamConfig {
     /// Pairs the stream holds; the culling lists the rest. `0` is off.
@@ -222,6 +240,8 @@ impl StreamPasses {
         pass.dispatch_workgroups(1, 1, 1);
         let (triangles, triangles_group) = &self.triangles;
         pass.set_pipeline(triangles);
+        // Record 0: every level record carries the frame's projection,
+        // target and cone switch, all the triangle test reads of it.
         pass.set_bind_group(0, triangles_group, &[0]);
         pass.dispatch_workgroups_indirect(&self.dispatch, 0);
     }
@@ -300,28 +320,39 @@ impl MeshletCull {
     /// Turns the triangle stream on with `config` (see the `stream` module
     /// docs), or off with [`None`] or a room of `0`. The room is clamped to
     /// what the device holds. Takes effect at the next
-    /// [`stage`](Self::stage).
+    /// [`stage`](Self::stage). Turning it off or shrinking its room frees
+    /// its buffers (and pipelines, rebuilt by the next frame staged with
+    /// it on).
     // qual:api — the renderer's opt-in (#235) and the meshlet parity gate call it.
     pub fn set_triangle_stream(&mut self, config: Option<TriangleStreamConfig>) {
-        self.stream.config = config.filter(|config| config.room > 0);
+        let config = config.filter(|config| config.room > 0);
+        let room = |config: Option<TriangleStreamConfig>| config.map_or(0, |config| config.room);
+        if room(config) < room(self.stream.config) {
+            self.stream.built = None;
+        }
+        self.stream.config = config;
     }
 
-    /// Stages the stream of the frame [`stage`](Self::stage) is staging:
-    /// the draw buffer's words from `deferred_word` on and `topology_at`
-    /// (the geometry's topology sections). Forgets it when the stream is
-    /// off.
+    /// Stages the stream of the frame [`stage`](Self::stage) is staging
+    /// over `geometry`: the draw buffer's words from `deferred_word` on and
+    /// the geometry's topology sections. Forgets the last recorded stream
+    /// (its buffers may grow here, and this frame may record without it),
+    /// and stages none when the stream is off or `geometry` has no
+    /// uploaded topology.
     pub(super) fn stage_stream(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        topology_at: (u32, u32),
+        geometry: &super::MeshletGeometry,
     ) {
-        let Some(config) = self.stream.config else {
-            let built = self.stream.built.iter_mut();
-            built.for_each(|stream| stream.frame = None);
+        self.stream.built.iter_mut().for_each(|stream| {
+            stream.frame = None;
+            stream.recorded = None;
+        });
+        let (Some(config), Some(topology)) = (self.stream.config, &geometry.topology) else {
             return;
         };
         let words = (room_limit(device), self.deferred_word, self.group_limit);
-        let frame = frame_params(config, words, topology_at);
+        let frame = frame_params(config, words, topology.at);
         let stream = self
             .stream
             .built
@@ -334,8 +365,9 @@ impl MeshletCull {
     /// stream over `vertices` (the drawn mesh's vertex rows, bound as
     /// storage): the kept pairs go to the stream, which keeps their
     /// triangles that can produce a fragment. Whether it recorded:
-    /// [`false`] (nothing recorded) when `record` would not record or the
-    /// stream is off.
+    /// [`false`] (nothing recorded) when `record` would not record, the
+    /// stream is off or the geometry's topology was not uploaded
+    /// ([`MeshletGeometry::upload_topology`](crate::meshlet_cull::MeshletGeometry::upload_topology)).
     // qual:api — the renderer's opt-in (#235) and the meshlet parity gate call it.
     #[must_use]
     pub fn record_stream(
@@ -357,11 +389,17 @@ impl MeshletCull {
             )
     }
 
-    /// What a draw of the last stream [`record_stream`](Self::record_stream)
-    /// recorded binds; [`None`] before one. Its index count is the kept
-    /// triangles' corners: draw it with `draw_indexed_indirect` after the
-    /// culling's submit, the meshlets' lists drawing the pairs past the
-    /// room as without the stream.
+    /// What a draw of the stream [`record_stream`](Self::record_stream)
+    /// recorded since the last [`stage`](Self::stage) binds; [`None`]
+    /// without one (the stream off, the frame recorded without it or not
+    /// at all). Its index count is the kept triangles' corners: draw it
+    /// with `draw_indexed_indirect` after the culling's submit, the
+    /// meshlets' lists drawing the pairs past the room as without the
+    /// stream.
+    ///
+    /// The stream's order changes from frame to frame (atomic appends):
+    /// draw it in opaque passes only, where depth testing makes the order
+    /// irrelevant — not for blending.
     #[must_use]
     pub fn stream_draw(&self) -> Option<StreamDraw<'_>> {
         let stream = self.stream.built.as_ref()?;
@@ -381,14 +419,16 @@ impl MeshletCull {
     }
 
     /// The stream's passes over the culling's `borrowed` buffers, the
-    /// geometry's `topology` and `vertices`; [`None`] without a staged
-    /// stream.
+    /// geometry's topology and `vertices`; [`None`] without a staged
+    /// stream. The returned passes are recorded: the stream is the
+    /// [`stream_draw`](Self::stream_draw) from here on.
     pub(super) fn stream_passes(
         &mut self,
         device: &wgpu::Device,
         borrowed: [&wgpu::Buffer; BORROWED_COUNT],
-        (topology, vertices): (&wgpu::Buffer, &wgpu::Buffer),
+        (geometry, vertices): (&super::MeshletGeometry, &wgpu::Buffer),
     ) -> Option<StreamPasses> {
+        let topology = &geometry.topology.as_ref()?.buffer;
         let stream = self.stream.built.as_mut()?;
         stream.recorded = Some(stream.frame.take()?);
         let [objects, visible, counts, bounds] = borrowed;
