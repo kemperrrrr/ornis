@@ -4147,6 +4147,7 @@ name = "ornis-gpu-decal"
 version = "0.1.0"
 dependencies = [
  "ornis-gpu-abi",
+ "ornis-gpu-openpbr",
  "ornis-gpu-shader",
 ]
 
