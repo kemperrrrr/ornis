@@ -175,8 +175,6 @@ pub struct StreamDraw<'a> {
     pub draw: &'a wgpu::Buffer,
     /// Byte offset of the draw record in [`Self::draw`].
     pub draw_offset: u64,
-    /// The uniform the stream recorded with.
-    pub(super) frame: StreamParams,
 }
 
 /// The stream's pipelines, uniform and buffers.
@@ -229,10 +227,31 @@ impl StreamPasses {
     }
 }
 
+/// The stream's uniform for `config`, its room at most `limit`, its words
+/// in the draw buffer after the deferred count `deferred_word`, `row`
+/// pairs per workgroup row, the topology's triangles and vertices from
+/// `topology_at`.
+fn frame_params(
+    config: TriangleStreamConfig,
+    (limit, deferred_word, row): (u32, u32, u32),
+    (triangles_at, vertices_at): (u32, u32),
+) -> StreamParams {
+    StreamParams {
+        room: config.room.min(limit),
+        count_word: deferred_word + 1,
+        draw_word: deferred_word + 2,
+        slot: 0,
+        triangles_at,
+        vertices_at,
+        stride: config.stride,
+        row,
+    }
+}
+
 /// The most pairs a stream holds on `device`: their indices fit one
 /// storage binding and their vertex numbers a `u32`.
 pub(super) fn room_limit(device: &wgpu::Device) -> u32 {
-    let binding = u64::from(device.limits().max_storage_buffer_binding_size);
+    let binding = device.limits().max_storage_buffer_binding_size;
     let by_binding = binding / (PAIR_INDICES * WORD_BYTES);
     let by_values = u64::from(u32::MAX) / PAIR_VERTICES;
     u32::try_from(by_binding.min(by_values)).unwrap_or(u32::MAX)
@@ -282,6 +301,7 @@ impl MeshletCull {
     /// docs), or off with [`None`] or a room of `0`. The room is clamped to
     /// what the device holds. Takes effect at the next
     /// [`stage`](Self::stage).
+    // qual:api — the renderer's opt-in (#235) and the meshlet parity gate call it.
     pub fn set_triangle_stream(&mut self, config: Option<TriangleStreamConfig>) {
         self.stream.config = config.filter(|config| config.room > 0);
     }
@@ -300,16 +320,8 @@ impl MeshletCull {
             built.for_each(|stream| stream.frame = None);
             return;
         };
-        let frame = StreamParams {
-            room: config.room.min(room_limit(device)),
-            count_word: self.deferred_word + 1,
-            draw_word: self.deferred_word + 2,
-            slot: 0,
-            triangles_at: topology_at.0,
-            vertices_at: topology_at.1,
-            stride: config.stride,
-            row: self.group_limit,
-        };
+        let words = (room_limit(device), self.deferred_word, self.group_limit);
+        let frame = frame_params(config, words, topology_at);
         let stream = self
             .stream
             .built
@@ -324,6 +336,7 @@ impl MeshletCull {
     /// triangles that can produce a fragment. Whether it recorded:
     /// [`false`] (nothing recorded) when `record` would not record or the
     /// stream is off.
+    // qual:api — the renderer's opt-in (#235) and the meshlet parity gate call it.
     #[must_use]
     pub fn record_stream(
         &mut self,
@@ -358,8 +371,13 @@ impl MeshletCull {
             pairs: &stream.pairs,
             draw: &self.draw,
             draw_offset: u64::from(frame.draw_word) * WORD_BYTES,
-            frame,
         })
+    }
+
+    /// The uniform of the last recorded stream, for the gate's readback.
+    #[cfg(feature = "test-util")]
+    pub(super) fn recorded_stream(&self) -> Option<StreamParams> {
+        self.stream.built.as_ref()?.recorded
     }
 
     /// The stream's passes over the culling's `borrowed` buffers, the

@@ -1,52 +1,40 @@
 //! The stream's uniform and constants against the kernel's.
 
-use std::mem::{offset_of, size_of};
-
 use ornis_gpu_meshlet_cull::stream as kernel;
 
-use super::{PAIR_VERTICES, PAIR_WORDS, STREAM_DRAW_WORDS, StreamParams};
-
-/// Byte offset of `u32` field `index`.
-const fn field(index: usize) -> usize {
-    index * size_of::<u32>()
-}
+use super::{
+    PAIR_VERTICES, PAIR_WORDS, STREAM_DRAW_WORDS, StreamParams, TriangleStreamConfig, frame_params,
+};
 
 #[test]
-fn the_uniform_matches_the_kernel_layout() {
-    assert_eq!(size_of::<StreamParams>(), field(kernel::STREAM_WORDS));
-    assert_eq!(offset_of!(StreamParams, room), field(kernel::ROOM_FIELD));
-    assert_eq!(
-        offset_of!(StreamParams, count_word),
-        field(kernel::COUNT_WORD_FIELD)
-    );
-    assert_eq!(
-        offset_of!(StreamParams, draw_word),
-        field(kernel::DRAW_WORD_FIELD)
-    );
-    assert_eq!(offset_of!(StreamParams, slot), field(kernel::SLOT_FIELD));
-    assert_eq!(
-        offset_of!(StreamParams, triangles_at),
-        field(kernel::TRIANGLES_AT_FIELD)
-    );
-    assert_eq!(
-        offset_of!(StreamParams, vertices_at),
-        field(kernel::VERTICES_AT_FIELD)
-    );
-    assert_eq!(
-        offset_of!(StreamParams, stride),
-        field(kernel::STRIDE_FIELD)
-    );
-    assert_eq!(offset_of!(StreamParams, row), field(kernel::ROW_FIELD));
-}
-
-#[test]
-fn the_constants_match_the_kernel() {
+fn the_uniform_lands_on_the_kernel_fields() {
+    let config = TriangleStreamConfig {
+        room: 900,
+        stride: 13,
+    };
+    // Room capped at 500, the deferred count at word 40, rows of 7 pairs.
+    let params = frame_params(config, (500, 40, 7), (11, 22));
+    let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref::<StreamParams>(&params));
+    assert_eq!(words.len(), kernel::STREAM_WORDS);
+    let expected = [
+        (kernel::ROOM_FIELD, 500),
+        (kernel::COUNT_WORD_FIELD, 41),
+        (kernel::DRAW_WORD_FIELD, 42),
+        (kernel::SLOT_FIELD, 0),
+        (kernel::TRIANGLES_AT_FIELD, 11),
+        (kernel::VERTICES_AT_FIELD, 22),
+        (kernel::STRIDE_FIELD, 13),
+        (kernel::ROW_FIELD, 7),
+    ];
+    for (field, value) in expected {
+        assert_eq!(words[field], value, "field {field}");
+    }
+    let small = TriangleStreamConfig { room: 3, ..config };
+    assert_eq!(frame_params(small, (500, 40, 7), (11, 22)).room, 3);
     assert_eq!(PAIR_WORDS, u64::from(kernel::PAIR_WORDS));
     assert_eq!(PAIR_VERTICES, u64::from(kernel::MESHLET_VERTICES));
     // The pair count, then one `DrawIndexedIndirectArgs`.
-    assert_eq!(
-        STREAM_DRAW_WORDS,
-        1 + crate::meshlet_cull::MESHLET_DRAW_WORDS as u64
-    );
+    let draw_words = 1 + crate::meshlet_cull::MESHLET_DRAW_WORDS as u64;
+    assert_eq!(STREAM_DRAW_WORDS, draw_words);
     assert_eq!(kernel::INDEX_COUNT_WORD, 0);
 }

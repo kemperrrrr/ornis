@@ -181,6 +181,7 @@ pub fn cs_main_meshlet_stream(
 /// Sets word `at` of the draw buffer to `value`: an atomic add of `0`
 /// reading it, then one of the difference (the binding is atomic, and
 /// atomics only add).
+// qual:allow(test_quality, untested) reason: "writes a GPU binding; the device gate `tests/meshlet_cull_parity/stream.rs` runs it"
 #[inline(always)]
 fn set_word(draw: &Storage<AtomicU32, 0, 6, ReadWrite>, at: u32, value: u32) {
     let old = draw.atomic_add(at, 0);
@@ -308,9 +309,7 @@ pub fn cs_main_meshlet_triangles(
     if pair >= pairs.load(room * PAIR_WORDS) {
         return;
     }
-    let object = pairs.load(pair * PAIR_WORDS);
-    let meshlet = pairs.load(pair * PAIR_WORDS + 1);
-    let info = meshlet * TOPOLOGY_WORDS;
+    let info = pairs.load(pair * PAIR_WORDS + 1) * TOPOLOGY_WORDS;
     if local >= topology.load(info + TRIANGLE_COUNT_WORD) {
         return;
     }
@@ -328,7 +327,7 @@ pub fn cs_main_meshlet_triangles(
         return;
     }
     let first_vertex = vertices_at + topology.load(info);
-    let rows = (object * RECORD_WORDS, stride);
+    let rows = (pairs.load(pair * PAIR_WORDS) * RECORD_WORDS, stride);
     let bindings = (&params, &objects);
     let a = project(bindings, &vertices, rows, topology.load(first_vertex + c0));
     let b = project(bindings, &vertices, rows, topology.load(first_vertex + c1));

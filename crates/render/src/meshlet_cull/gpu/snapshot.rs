@@ -147,8 +147,7 @@ impl MeshletCull {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<MeshletStreamSnapshot> {
-        let stream = self.stream_draw()?;
-        let frame = stream.frame;
+        let (stream, frame) = (self.stream_draw()?, self.recorded_stream()?);
         let read = |buffer: &wgpu::Buffer| {
             let bytes = crate::read_bytes_back(device, queue, buffer, buffer.size())?;
             Some(bytemuck::pod_collect_to_vec::<u8, u32>(&bytes))

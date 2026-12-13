@@ -180,7 +180,7 @@ pub struct Clip {
     /// Homogeneous `w`.
     pub w: f32,
     /// Bound on the gap of `x`, `y`, `z` and `w` to the vertex stage's,
-    /// and on that of a plane value `x + g·w` (see [`project`]).
+    /// and on that of a plane value `x + g·w` (see `project`).
     pub error: f32,
 }
 
@@ -288,7 +288,7 @@ fn project(
 
 /// Whether all three vertices lie beyond one clip plane, each plane moved
 /// outward by `guard_x`/`guard_y` (NDC units) and the near plane by
-/// [`DEPTH_SLACK`], every vertex's distances by its rounding bound. Linear
+/// `DEPTH_SLACK`, every vertex's distances by its rounding bound. Linear
 /// in clip space, so it holds for any `w`.
 #[inline(always)]
 pub fn outside_frustum(a: Clip, b: Clip, c: Clip, (guard_x, guard_y): (f32, f32)) -> bool {

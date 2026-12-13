@@ -19,15 +19,6 @@ fn sphere_set() -> MeshletSet {
 }
 
 #[test]
-fn the_constants_match_the_kernel() {
-    assert_eq!(TOPOLOGY_WORDS, kernel::TOPOLOGY_WORDS as usize);
-    assert_eq!(CORNER_BITS, kernel::CORNER_BITS);
-    assert_eq!(MAX_MESHLET_VERTICES, kernel::MESHLET_VERTICES as usize);
-    // One invocation per triangle slot of a pair.
-    assert!(MAX_MESHLET_TRIANGLES <= WORKGROUP as usize);
-}
-
-#[test]
 fn every_corner_decodes_to_the_meshlet_index() {
     let set = sphere_set();
     let topology = meshlet_topology(&set).expect("small set");
@@ -51,4 +42,10 @@ fn every_corner_decodes_to_the_meshlet_index() {
         words.len(),
         set.meshlets.len() * TOPOLOGY_WORDS + set.triangles.len() + set.vertices.len()
     );
+    // The kernel decodes the same layout.
+    assert_eq!(TOPOLOGY_WORDS, kernel::TOPOLOGY_WORDS as usize);
+    assert_eq!(CORNER_BITS, kernel::CORNER_BITS);
+    assert_eq!(MAX_MESHLET_VERTICES, kernel::MESHLET_VERTICES as usize);
+    // One invocation per triangle slot of a pair.
+    assert!(MAX_MESHLET_TRIANGLES <= WORKGROUP as usize);
 }
