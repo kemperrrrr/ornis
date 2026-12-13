@@ -376,6 +376,7 @@ macro_rules! visible_pair {
 }
 
 pub mod occlusion;
+pub mod stream;
 
 /// Cull the pair of listed instance `id` and meshlet `y` of one level, and
 /// append the instance to the meshlet's list when it stays.

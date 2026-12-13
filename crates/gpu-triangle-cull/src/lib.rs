@@ -150,7 +150,7 @@ const Z_LANE: u32 = 2;
 const HALF: f32 = 0.5;
 /// Lower bound `w − error` of a clip `w` at or below which a vertex may
 /// lie at or behind the eye: the screen tests keep such a triangle.
-const MIN_W: f32 = 1.0e-6;
+pub const MIN_W: f32 = 1.0e-6;
 /// Slack in pixels by which every screen test is widened for the
 /// rasterizer's sub-pixel snapping (1/256 pixel); the rounding bound of
 /// the vertices comes on top.
@@ -170,23 +170,23 @@ const DEPTH_SLACK: f32 = 1.0 / 1024.0;
 
 /// A clip-space position and the bound on its rounding gap.
 #[derive(Clone, Copy)]
-struct Clip {
+pub struct Clip {
     /// Clip `x`.
-    x: f32,
+    pub x: f32,
     /// Clip `y`.
-    y: f32,
+    pub y: f32,
     /// Clip `z`.
-    z: f32,
+    pub z: f32,
     /// Homogeneous `w`.
-    w: f32,
+    pub w: f32,
     /// Bound on the gap of `x`, `y`, `z` and `w` to the vertex stage's,
     /// and on that of a plane value `x + g·w` (see [`project`]).
-    error: f32,
+    pub error: f32,
 }
 
 /// A screen position in pixels, `y` up, and the bound on its rounding gap.
 #[derive(Clone, Copy)]
-struct Pixel {
+pub struct Pixel {
     /// Pixel `x`.
     x: f32,
     /// Pixel `y`.
@@ -212,7 +212,7 @@ fn lesser(a: f32, b: f32) -> f32 {
 /// `m · (x, y, z, 1)` summed left to right — the vertex stage's order —
 /// and the sum of its terms' magnitudes over `(|x|, |y|, |z|)` = `size`.
 #[inline(always)]
-fn dot_with_bound(
+pub fn dot_with_bound(
     (m0, m1, m2, m3): (f32, f32, f32, f32),
     ((x, y, z), (sx, sy, sz)): ((f32, f32, f32), (f32, f32, f32)),
 ) -> (f32, f32) {
@@ -223,7 +223,7 @@ fn dot_with_bound(
 /// Row `LANE` of the model matrix of the record at `record` applied to
 /// `point` (see [`dot_with_bound`]).
 #[inline(always)]
-fn world_lane<const LANE: u32>(
+pub fn world_lane<const LANE: u32>(
     objects: &Storage<f32, 0, 1, ReadOnly>,
     record: u32,
     point: ((f32, f32, f32), (f32, f32, f32)),
@@ -291,7 +291,7 @@ fn project(
 /// [`DEPTH_SLACK`], every vertex's distances by its rounding bound. Linear
 /// in clip space, so it holds for any `w`.
 #[inline(always)]
-fn outside_frustum(a: Clip, b: Clip, c: Clip, (guard_x, guard_y): (f32, f32)) -> bool {
+pub fn outside_frustum(a: Clip, b: Clip, c: Clip, (guard_x, guard_y): (f32, f32)) -> bool {
     let left = greater(
         greater(a.x + a.w * guard_x + a.error, b.x + b.w * guard_x + b.error),
         c.x + c.w * guard_x + c.error,
@@ -327,7 +327,7 @@ fn outside_frustum(a: Clip, b: Clip, c: Clip, (guard_x, guard_y): (f32, f32)) ->
 /// by at most `error · (1 + |x / w|) / (w − error)` (the computed values
 /// on the right).
 #[inline(always)]
-fn to_pixel(clip: Clip, (half_width, half_height): (f32, f32)) -> Pixel {
+pub fn to_pixel(clip: Clip, (half_width, half_height): (f32, f32)) -> Pixel {
     let (ndc_x, ndc_y) = (clip.x / clip.w, clip.y / clip.w);
     let spread = clip.error / (clip.w - clip.error);
     Pixel {
@@ -358,7 +358,7 @@ fn slack_y(a: Pixel, b: Pixel, c: Pixel) -> f32 {
 /// twice the slack, so the area by at most
 /// `2·s_y·(|ab_x| + |ac_x|) + 2·s_x·(|ab_y| + |ac_y|) + 8·s_x·s_y`.
 #[inline(always)]
-fn facing_margin(a: Pixel, b: Pixel, c: Pixel) -> f32 {
+pub fn facing_margin(a: Pixel, b: Pixel, c: Pixel) -> f32 {
     let (sx, sy) = (slack_x(a, b, c), slack_y(a, b, c));
     let (ab_x, ab_y, ac_x, ac_y) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
     let first = 2.0 * sy * (abs(ab_x) + abs(ac_x)) + 2.0 * sx * (abs(ab_y) + abs(ac_y));
@@ -375,7 +375,7 @@ fn misses_centres(low: f32, high: f32, slack: f32) -> bool {
 /// Whether the triangle's screen bounding box holds no pixel centre on
 /// the `x` axis.
 #[inline(always)]
-fn misses_columns(a: Pixel, b: Pixel, c: Pixel) -> bool {
+pub fn misses_columns(a: Pixel, b: Pixel, c: Pixel) -> bool {
     misses_centres(
         lesser(lesser(a.x, b.x), c.x),
         greater(greater(a.x, b.x), c.x),
@@ -386,7 +386,7 @@ fn misses_columns(a: Pixel, b: Pixel, c: Pixel) -> bool {
 /// Whether the triangle's screen bounding box holds no pixel centre on
 /// the `y` axis.
 #[inline(always)]
-fn misses_rows(a: Pixel, b: Pixel, c: Pixel) -> bool {
+pub fn misses_rows(a: Pixel, b: Pixel, c: Pixel) -> bool {
     misses_centres(
         lesser(lesser(a.y, b.y), c.y),
         greater(greater(a.y, b.y), c.y),
@@ -397,7 +397,7 @@ fn misses_rows(a: Pixel, b: Pixel, c: Pixel) -> bool {
 /// The frustum guard band in NDC units: [`SNAP_SLACK`] pixels of a
 /// `width`×`height` target beyond each edge.
 #[inline(always)]
-fn guard_band((width, height): (f32, f32)) -> (f32, f32) {
+pub fn guard_band((width, height): (f32, f32)) -> (f32, f32) {
     (
         1.0 + 2.0 * SNAP_SLACK / width,
         1.0 + 2.0 * SNAP_SLACK / height,
@@ -407,7 +407,7 @@ fn guard_band((width, height): (f32, f32)) -> (f32, f32) {
 /// The smallest lower bound `w − error` of the triangle's clip `w`s: the
 /// screen tests need every vertex surely in front of the eye.
 #[inline(always)]
-fn nearest_w(a: Clip, b: Clip, c: Clip) -> f32 {
+pub fn nearest_w(a: Clip, b: Clip, c: Clip) -> f32 {
     lesser(lesser(a.w - a.error, b.w - b.error), c.w - c.error)
 }
 
