@@ -235,6 +235,38 @@ impl Bench {
         encoder
     }
 
+    /// A meshlet culling of at most `rows` workgroup rows per dispatch and
+    /// `levels` levels.
+    fn cull(&self, (rows, levels): (u32, u32)) -> MeshletCull {
+        let mut cull = MeshletCull::new(&self.device);
+        cull.limit_rows(rows);
+        cull.set_level_limit(levels);
+        cull
+    }
+
+    /// Runs [`FRAMES`] frames of `cull` over `instances` under `view`, each
+    /// recorded by `record`; the last frame's output, [`None`] when a
+    /// readback failed. The last frame is checked: the counts a frame
+    /// left must be reset, not summed into.
+    fn frames(
+        &self,
+        cull: &mut MeshletCull,
+        (view, instances): (&MeshletView, &[InstanceData]),
+        record: impl Fn(&mut MeshletCull, &mut wgpu::CommandEncoder) -> bool,
+    ) -> Option<Run> {
+        for _ in 0..FRAMES {
+            let mut encoder = self.stage(cull, view, instances);
+            assert!(record(cull, &mut encoder), "the staged frame records");
+            self.queue.submit([encoder.finish()]);
+        }
+        let snapshot = cull.snapshot(&self.device, &self.queue)?;
+        Some(Run {
+            snapshot,
+            listed: self.listed(cull)?,
+            drawn: self.culler.drawn_levels(),
+        })
+    }
+
     /// The instances the culler listed per level `cull` culled.
     fn listed(&self, cull: &MeshletCull) -> Option<Vec<Vec<u32>>> {
         let read = |buffer: &wgpu::Buffer| {
@@ -257,37 +289,16 @@ fn run(
     (rows, levels): (u32, u32),
 ) -> Option<(Run, MeshletSet)> {
     let bench = Bench::new(instances)?;
-    let mut cull = MeshletCull::new(&bench.device);
-    cull.limit_rows(rows);
-    cull.set_level_limit(levels);
-    // The last frame's output is checked: the counts a frame left must
-    // be reset, not summed into.
-    for _ in 0..FRAMES {
-        let mut encoder = bench.stage(&mut cull, view, instances);
-        assert!(
-            cull.record(
-                (&bench.device, &mut encoder),
-                &bench.culler,
-                &bench.geometry
-            ),
-            "the staged geometry records"
-        );
-        bench.queue.submit([encoder.finish()]);
-    }
-    let snapshot = cull.snapshot(&bench.device, &bench.queue)?;
+    let mut cull = bench.cull((rows, levels));
+    let run = bench.frames(&mut cull, (view, instances), |cull, encoder| {
+        cull.record((&bench.device, encoder), &bench.culler, &bench.geometry)
+    })?;
     assert_eq!(
-        snapshot.base_stride != 0,
+        run.snapshot.base_stride != 0,
         bench.device.features().contains(MESHLET_DRAW_FEATURES),
         "one multi-draw exactly on a device with the features"
     );
-    let drawn = bench.culler.drawn_levels();
-    assert_eq!(cull.culled_levels(), drawn.min(levels), "culled levels");
-    let listed = bench.listed(&cull)?;
-    let run = Run {
-        snapshot,
-        listed,
-        drawn,
-    };
+    assert_eq!(cull.culled_levels(), run.drawn.min(levels), "culled levels");
     Some((run, bench.set))
 }
 

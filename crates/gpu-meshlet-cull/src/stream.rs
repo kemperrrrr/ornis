@@ -316,10 +316,10 @@ pub fn cs_main_meshlet_triangles(
     let corners = topology.load(triangles_at + topology.load(info + TRIANGLE_OFFSET_WORD) + local);
     let c0 = corners & CORNER_MASK;
     let c1 = (corners >> CORNER_BITS) & CORNER_MASK;
-    let c2 = (corners >> THIRD_CORNER_SHIFT) & CORNER_MASK;
     if c0 == c1 {
         return;
     }
+    let c2 = (corners >> THIRD_CORNER_SHIFT) & CORNER_MASK;
     if c1 == c2 {
         return;
     }

@@ -20,8 +20,6 @@ fn triangle_groups_fill_rows_then_add_them() {
             "{pairs} pairs, rows of {row}"
         );
     }
-    assert!(
-        MESHLET_VERTICES <= 1 << CORNER_BITS,
-        "a corner fits its bits"
-    );
+    // A corner fits its bits.
+    const { assert!(MESHLET_VERTICES <= 1 << CORNER_BITS) };
 }

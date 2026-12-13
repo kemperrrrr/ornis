@@ -47,5 +47,5 @@ fn every_corner_decodes_to_the_meshlet_index() {
     assert_eq!(CORNER_BITS, kernel::CORNER_BITS);
     assert_eq!(MAX_MESHLET_VERTICES, kernel::MESHLET_VERTICES as usize);
     // One invocation per triangle slot of a pair.
-    assert!(MAX_MESHLET_TRIANGLES <= WORKGROUP as usize);
+    const { assert!(MAX_MESHLET_TRIANGLES <= WORKGROUP as usize) };
 }

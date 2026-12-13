@@ -16,15 +16,14 @@ use ornis_assets::meshlets::MeshletSet;
 use ornis_render::InstanceData;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    MeshletCull, MeshletPair, MeshletScreen, MeshletStreamSnapshot, MeshletView,
-    TriangleStreamConfig, meshlet_cull_reference,
+    MeshletPair, MeshletScreen, MeshletStreamSnapshot, MeshletView, TriangleStreamConfig,
+    meshlet_cull_reference,
 };
 use ornis_render::triangle_cull_reference;
 use wgpu::util::DeviceExt;
 
 use super::{
-    ALL_LEVELS, ALL_ROWS, Bench, FAR_OFFSET, FRAMES, LEVELS, Run, assert_draws, field, models,
-    ties, view,
+    ALL_LEVELS, ALL_ROWS, Bench, FAR_OFFSET, LEVELS, Run, assert_draws, field, models, ties, view,
 };
 
 /// The target of the stream gates: a pixel spans about 8 cm 9 m away, so
@@ -85,34 +84,16 @@ fn run_stream(instances: &[InstanceData], view: &MeshletView, room: u32) -> Opti
             contents: bytemuck::cast_slice(&positions()),
             usage: wgpu::BufferUsages::STORAGE,
         });
-    let mut cull = MeshletCull::new(&bench.device);
-    cull.limit_rows(ALL_ROWS);
-    cull.set_level_limit(ALL_LEVELS);
+    let mut cull = bench.cull((ALL_ROWS, ALL_LEVELS));
     cull.set_triangle_stream(Some(TriangleStreamConfig {
         room,
         stride: POSITION_WORDS,
     }));
-    // The last frame's output is checked: the counts a frame left must be
-    // reset, not summed into.
-    for _ in 0..FRAMES {
-        let mut encoder = bench.stage(&mut cull, view, instances);
-        let recorded = cull.record_stream(
-            (&bench.device, &mut encoder),
-            (&bench.culler, &bench.geometry),
-            &vertices,
-        );
-        assert!(recorded, "the staged stream records");
-        bench.queue.submit([encoder.finish()]);
-    }
-    let snapshot = cull.snapshot(&bench.device, &bench.queue)?;
+    let run = bench.frames(&mut cull, (view, instances), |cull, encoder| {
+        let geometry = (&bench.culler, &bench.geometry);
+        cull.record_stream((&bench.device, encoder), geometry, &vertices)
+    })?;
     let stream = cull.stream_snapshot(&bench.device, &bench.queue)?;
-    let listed = bench.listed(&cull)?;
-    let drawn = bench.culler.drawn_levels();
-    let run = Run {
-        snapshot,
-        listed,
-        drawn,
-    };
     Some(StreamRun {
         run,
         stream,
