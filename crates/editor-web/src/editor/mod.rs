@@ -31,6 +31,7 @@ use crate::{transport, viewport};
 mod actions;
 mod browser;
 mod hierarchy;
+mod hierarchy_tree;
 mod icon;
 mod inspector;
 mod tabs;

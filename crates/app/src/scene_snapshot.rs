@@ -52,6 +52,9 @@ pub struct SnapshotEntityMeta {
     /// Authoritative entity generation; `None` when the snapshot omitted it.
     #[serde(default)]
     pub generation: Option<u32>,
+    /// Live id of the `ChildOf` parent, when the snapshot carried one.
+    #[serde(default)]
+    pub parent: Option<u32>,
     /// Editor marks (`selected`/`hovered`/`editor_only`) from the server.
     #[serde(default)]
     pub editor: EditorMarks,
@@ -103,6 +106,10 @@ struct ApiEntity {
     pub id: Option<u32>,
     #[serde(default)]
     pub generation: Option<u32>,
+    /// Live id of the `ChildOf` parent; the replica rebuilds the hierarchy
+    /// from it so children render at their world pose.
+    #[serde(default)]
+    pub parent: Option<u32>,
     #[serde(default)]
     pub editor: EditorMarks,
     pub components: RenderComponents,
@@ -131,15 +138,25 @@ struct RenderComponents {
 
 impl ApiScene {
     fn into_snapshot(self) -> SceneSnapshot {
+        // A parent that is not part of this snapshot (filtered or omitted)
+        // would make the replica reject the whole scene and freeze on the
+        // last frame. Degrade to a root instead; ids are unique per snapshot.
+        let live_ids: std::collections::HashSet<u32> = self
+            .entities
+            .iter()
+            .filter_map(|entity| entity.id)
+            .collect();
         let mut entities = Vec::with_capacity(self.entities.len());
         let mut meta = Vec::with_capacity(self.entities.len());
         for entity in self.entities {
             let ApiEntity {
                 id,
                 generation,
+                parent,
                 editor,
                 components,
             } = entity;
+            let parent = parent.filter(|parent| live_ids.contains(parent));
             entities.push(EntityDesc {
                 name: String::new(),
                 transform: components.transform,
@@ -147,10 +164,19 @@ impl ApiScene {
                 material: components.material,
                 mesh_attributes: components.mesh_attributes,
                 material_images: components.material_images,
+                // The wire addresses entities by live id; scene-level links
+                // use the stable string form so the replica loader can match
+                // them after spawning (same convention for id and parent).
+                // Ids are unique within one snapshot; the generation is not
+                // encoded, so these strings are not stable across snapshots.
+                id: id.map(|id| format!("e{id}")),
+                parent: parent.map(|parent| format!("e{parent}")),
+                ..EntityDesc::default()
             });
             meta.push(SnapshotEntityMeta {
                 id,
                 generation,
+                parent,
                 editor,
                 gizmo: components.gizmo,
             });
@@ -164,6 +190,7 @@ impl ApiScene {
                 lights: self.lights,
                 camera: self.camera,
                 ambient: self.ambient,
+                ..Scene::default()
             },
             meta,
         }
@@ -203,6 +230,7 @@ mod tests {
             vec![SnapshotEntityMeta {
                 id: Some(4),
                 generation: Some(2),
+                parent: None,
                 editor: EditorMarks {
                     editor_only: false,
                     selected: true,
@@ -234,6 +262,56 @@ mod tests {
     /// Editor chrome carries its `GizmoHandle` marker through the same
     /// components map: the replica needs the mode/space/axis to show only
     /// the active handle set and to pick it before scene content.
+    #[test]
+    fn entity_parent_links_survive_the_snapshot() {
+        let json = r#"{
+            "version": 1, "sequence": 1,
+            "entities": [
+                {"id": 1, "generation": 0, "parent": null, "components": {
+                    "Transform": {"translation": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                    "Mesh": {"Sphere": {"radius": 1.0, "segments": 8, "rings": 4}},
+                    "Material": {"Dielectric": {"base_color": [1.0, 1.0, 1.0], "roughness": 0.5}}
+                }},
+                {"id": 2, "generation": 0, "parent": 1, "components": {
+                    "Transform": {"translation": [1.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                    "Mesh": {"Sphere": {"radius": 1.0, "segments": 8, "rings": 4}},
+                    "Material": {"Dielectric": {"base_color": [1.0, 1.0, 1.0], "roughness": 0.5}}
+                }}
+            ],
+            "lights": [],
+            "camera": {"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0},
+            "ambient": [0.1, 0.1, 0.1]
+        }"#;
+        let live = parse_scene_json(json).expect("snapshot with parent parses");
+        assert_eq!(live.meta[1].parent, Some(1));
+        assert_eq!(live.scene.entities[1].id.as_deref(), Some("e2"));
+        assert_eq!(live.scene.entities[1].parent.as_deref(), Some("e1"));
+        assert_eq!(live.scene.entities[0].parent, None);
+    }
+
+    #[test]
+    fn dangling_wire_parent_degrades_to_a_root() {
+        // A parent missing from the snapshot would otherwise make the whole
+        // scene invalid and freeze the viewport on an old frame.
+        let json = r#"{
+            "version": 1, "sequence": 1,
+            "entities": [
+                {"id": 2, "generation": 0, "parent": 99, "components": {
+                    "Transform": {"translation": [1.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+                    "Mesh": {"Sphere": {"radius": 1.0, "segments": 8, "rings": 4}},
+                    "Material": {"Dielectric": {"base_color": [1.0, 1.0, 1.0], "roughness": 0.5}}
+                }}
+            ],
+            "lights": [],
+            "camera": {"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0},
+            "ambient": [0.1, 0.1, 0.1]
+        }"#;
+        let live = parse_scene_json(json).expect("snapshot parses");
+        assert_eq!(live.meta[0].parent, None, "unknown parent is dropped");
+        assert_eq!(live.scene.entities[0].parent, None);
+        assert_eq!(live.scene.entities[0].id.as_deref(), Some("e2"));
+    }
+
     #[test]
     fn parses_gizmo_handle_meta() {
         use ornis_editor::{GizmoAxis, GizmoMode, GizmoSpace};

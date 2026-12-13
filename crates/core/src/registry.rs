@@ -665,6 +665,9 @@ pub struct ComponentMeta {
     fields: &'static [FieldMeta],
     variants: &'static [VariantMeta],
     default_json: Option<DefaultJsonFn>,
+    /// Whether the component belongs in persisted scene files. Runtime
+    /// state (editor chrome, solver internals) registers as transient.
+    persist: bool,
     visit: VisitFn,
     register_lane: RegisterLaneFn,
     insert_any: InsertAnyFn,
@@ -854,6 +857,16 @@ impl ComponentRegistry {
     where
         T: 'static + Clone + Send + Sync + Serialize + DeserializeOwned,
     {
+        self.register_inner::<T>(name, true)
+    }
+
+    /// Shared body of [`ComponentRegistry::register`] and
+    /// [`ComponentRegistry::register_transient`]: only the persistence flag
+    /// differs.
+    fn register_inner<T>(&mut self, name: &'static str, persist: bool) -> &mut Self
+    where
+        T: 'static + Clone + Send + Sync + Serialize + DeserializeOwned,
+    {
         let type_id = TypeId::of::<T>();
         let key = ComponentName::from_static(name);
         assert!(
@@ -875,6 +888,7 @@ impl ComponentRegistry {
             fields: &[],
             variants: &[],
             default_json: None,
+            persist,
             visit: visit_thunk::<T>,
             register_lane: register_lane_thunk::<T>,
             insert_any: insert_any_thunk::<T>,
@@ -890,6 +904,20 @@ impl ComponentRegistry {
         self.by_id.insert(type_id, lane_id);
         self.by_name.insert(key, lane_id);
         self
+    }
+
+    /// Registers a component that lives only in the running world: it is
+    /// visible in snapshots and editable, but scene serialization skips it
+    /// and the scene loader rejects it in a file (editor chrome, runtime
+    /// state).
+    ///
+    /// # Panics
+    /// Same duplicate-registration panics as [`ComponentRegistry::register`].
+    pub fn register_transient<T>(&mut self, name: &'static str) -> &mut Self
+    where
+        T: 'static + Clone + Send + Sync + Serialize + DeserializeOwned,
+    {
+        self.register_inner::<T>(name, false)
     }
 
     /// Registers a component type with an explicit field schema (for
@@ -975,6 +1003,7 @@ impl ComponentRegistry {
             fields: surface.fields,
             variants: &[],
             default_json: None,
+            persist: true,
             visit: visit_thunk::<T>,
             register_lane: register_lane_thunk::<T>,
             insert_any: insert_any_thunk::<T>,
@@ -1045,6 +1074,12 @@ impl ComponentRegistry {
         self.entries.get(lane_id.as_usize())
     }
 
+    /// Whether the component registered under `name` belongs in persisted
+    /// scene files. Unknown names are not persistable.
+    pub fn persists(&self, name: &str) -> bool {
+        self.by_name(name).is_some_and(|meta| meta.persist)
+    }
+
     /// All entries in registration order.
     pub fn iter(&self) -> std::slice::Iter<'_, ComponentMeta> {
         self.entries.iter()
@@ -1107,6 +1142,25 @@ mod tests {
         // it on its own.
         let health = registry.by_name("health").expect("health");
         assert_eq!(health.default_json(), None);
+    }
+
+    #[test]
+    fn transient_components_do_not_persist() {
+        let mut registry = ComponentRegistry::new();
+        registry.register::<Health>("health");
+        registry.register_transient::<Position>("chrome");
+        let mut store = SmartStore::new();
+        let chrome = registry.by_name("chrome").expect("chrome");
+        assert!(!registry.persists("chrome"));
+        assert!(registry.persists("health"));
+        assert!(!registry.persists("unknown"));
+        // Transient entries are ordinary registry members otherwise.
+        chrome.register_lane(&mut store);
+        let entity = store.create_entity();
+        chrome
+            .set_json(&mut store, entity, &json!({"x": 1.0, "y": 2.0}))
+            .expect("writes like any lane");
+        assert!(chrome.get_json(&store, entity).expect("json").is_some());
     }
 
     #[test]
