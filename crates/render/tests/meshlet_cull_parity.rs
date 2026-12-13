@@ -33,6 +33,7 @@
 
 #![cfg(feature = "test-util")]
 
+#[path = "meshlet_cull_parity/occlusion.rs"]
 mod occlusion;
 
 use std::collections::BTreeSet;
@@ -44,9 +45,8 @@ use ornis_render::gpu_culling::{Culler, LevelRanges};
 use ornis_render::lod::LodSelection;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    MESHLET_DRAW_FEATURES, MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry, MeshletOcclusionView,
-    MeshletPair, MeshletSnapshot, MeshletView, meshlet_cull_reference, meshlet_cull_ties,
-    meshlet_draws,
+    MESHLET_DRAW_FEATURES, MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry, MeshletPair,
+    MeshletSnapshot, MeshletView, meshlet_cull_reference, meshlet_cull_ties, meshlet_draws,
 };
 use ornis_render::{InstanceData, LodLevel, MaterialIdx, read_bytes_back, try_headless_device};
 
