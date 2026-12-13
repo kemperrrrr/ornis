@@ -182,11 +182,7 @@ impl OcclusionGpu {
 
     /// The pyramid reduction over `depth`, the pyramid rebuilt (zeroed)
     /// when the depth size changed.
-    pub(crate) fn pyramid_pass(
-        &mut self,
-        device: &wgpu::Device,
-        depth: &wgpu::TextureView,
-    ) -> PyramidPass {
+    fn pyramid_pass(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView) -> PyramidPass {
         let size = (depth.texture().width(), depth.texture().height());
         let pyramid = match self.pyramid.take() {
             Some(pyramid) if pyramid.size == size => pyramid,

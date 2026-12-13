@@ -27,10 +27,9 @@
 //! occlusion culling. Shadows never take it.
 //!
 //! With the meshlet culling on (#235, see the `meshlet_draw` module) the
-//! frame hands the occlusion over to it instead: the meshlet culling runs
-//! the same two phases per meshlet on the same pyramid
-//! ([`Renderer3D::occlusion_pyramid`]), and the instance test does not
-//! run.
+//! meshlets of the culled levels run the same two phases per meshlet on
+//! the same pyramid instead of drawing the lists; the coarser levels and
+//! the forward pass still draw the lists.
 
 mod bind;
 mod gpu;
@@ -49,7 +48,7 @@ mod tests;
 use glam::Mat4;
 
 use lists::OcclusionList;
-pub(crate) use pass::{OcclusionPass, PyramidPass};
+pub(crate) use pass::OcclusionPass;
 #[cfg(feature = "test-util")]
 pub use readback::{OcclusionCounts, OcclusionSnapshot};
 #[cfg(feature = "test-util")]
@@ -191,38 +190,6 @@ impl Renderer3D {
             early_levels: gpu.previous_levels(size),
             late_levels: gpu::current_levels(size),
         })
-    }
-
-    /// This frame's pyramid reduction over `depth` for the meshlet
-    /// culling's two phases, or [`None`] when the two phases do not run
-    /// (not armed, a multisampled depth, a depth of another size). The
-    /// frame stays armed until
-    /// [`hand_occlusion_to_meshlets`](Self::hand_occlusion_to_meshlets).
-    pub(crate) fn occlusion_pyramid(
-        &self,
-        device: &wgpu::Device,
-        depth: &wgpu::TextureView,
-    ) -> Option<PyramidPass> {
-        let mut state = self.occlusion_state();
-        if !state.armed || !self.occlusion_fits(depth) {
-            return None;
-        }
-        Some(state.gpu.as_mut()?.pyramid_pass(device, depth))
-    }
-
-    /// Hands this frame's occlusion over `depth` to the meshlet culling:
-    /// the instance test does not run, and the forward pass draws the
-    /// culler's list.
-    pub(crate) fn hand_occlusion_to_meshlets(&self, depth: &wgpu::TextureView) {
-        let mut state = self.occlusion_state();
-        state.armed = false;
-        state.drawn = None;
-        #[cfg(feature = "test-util")]
-        {
-            state.depth = Some(depth.texture().clone());
-        }
-        #[cfg(not(feature = "test-util"))]
-        let _ = depth;
     }
 
     /// The early and the late lists the g-buffer drew this frame, for the

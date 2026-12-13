@@ -242,7 +242,6 @@ fn load_bounds(bounds: &Storage<f32, 0, 5, ReadOnly>, base: u32) -> Bounds {
 
 /// Appends `object` to the list of `meshlet`, its lists `list_stride`
 /// words apart, counting it in the meshlet's draw record.
-// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gate `tests/meshlet_cull_parity.rs` runs it"
 #[inline(always)]
 fn append(
     (draw, out): (

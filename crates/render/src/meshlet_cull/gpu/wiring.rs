@@ -4,6 +4,7 @@
 
 use super::args::DISPATCH_BYTES;
 use super::records::record_offset;
+use super::{PARAMS_BINDING, PARAMS_BYTES, STORAGE_BINDINGS, WRITTEN};
 use crate::meshlet_cull::MeshletParams;
 
 /// Generated from `crates/gpu-meshlet-cull` (`cs_main_meshlet` and
@@ -97,5 +98,47 @@ pub(super) fn pipeline(
         entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
+    })
+}
+
+/// A uniform binding at `binding` of at least `bytes`, at a dynamic offset
+/// when `dynamic`.
+pub(super) fn uniform_entry(binding: u32, dynamic: bool, bytes: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: std::num::NonZeroU64::new(bytes),
+        },
+        count: None,
+    }
+}
+
+/// `current`, or a new buffer labelled `label` with `usage` of at least
+/// `bytes` when `current` is shorter.
+pub(super) fn grown(
+    device: &wgpu::Device,
+    (current, bytes): (&wgpu::Buffer, u64),
+    (label, usage): (&str, wgpu::BufferUsages),
+) -> wgpu::Buffer {
+    match current.size() < bytes {
+        true => buffer(device, label, bytes, usage),
+        false => current.clone(),
+    }
+}
+
+/// The layout of the culling entry's one group.
+pub(super) fn cull_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let mut entries: Vec<_> = STORAGE_BINDINGS
+        .into_iter()
+        .zip(WRITTEN)
+        .map(|(binding, written)| storage_entry(binding, written))
+        .collect();
+    entries.push(uniform_entry(PARAMS_BINDING, true, PARAMS_BYTES));
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("meshlet cull layout"),
+        entries: &entries,
     })
 }

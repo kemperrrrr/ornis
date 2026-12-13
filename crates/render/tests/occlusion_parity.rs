@@ -21,9 +21,9 @@
 //! shadows, which take every caster on the CPU path.
 //!
 //! With the meshlet culling on as well (#235) the meshlets take the two
-//! phases over, and the same frames must render the same pixels: the
-//! second frame defers the hidden spheres' meshlets and the second phase
-//! drops them, the third brings them back.
+//! phases over in the g-buffer, and the same frames must render the same
+//! pixels: the second frame defers the hidden spheres' meshlets and the
+//! second phase drops them, the third brings them back.
 //!
 //! The same frames also pin the kernels against their CPU reference
 //! (#160, [`hiz_reference_pyramid`], [`hiz_reference_occluded`]): the GPU
@@ -206,20 +206,30 @@ fn gpu_parity_meshlet_occlusion_renders_bit_identical_pixels_across_phases() {
         culled.set_shared_meshlets(&device, &mesh, &meshlets),
         "the sphere splits"
     );
-    // Per frame: whether the first phase defers meshlets, whether the
-    // second phase lists some of them.
+    // Per frame: whether the first meshlet phase defers meshlets, whether
+    // the second lists some of them, and the instance test's counts (the
+    // forward pass draws its lists).
+    let all = 1 + BESIDE + HIDDEN;
     let steps = [
-        (Occluder::InFront, (false, false)),
-        (Occluder::InFront, (true, false)),
-        (Occluder::Aside, (true, true)),
+        (Occluder::InFront, (false, false), counts(all, 0, 0)),
+        (
+            Occluder::InFront,
+            (true, false),
+            counts(1 + BESIDE, HIDDEN, 0),
+        ),
+        (
+            Occluder::Aside,
+            (true, true),
+            counts(1 + BESIDE, HIDDEN, HIDDEN),
+        ),
     ];
-    for (step, (occluder, (deferred, late))) in steps.into_iter().enumerate() {
+    for (step, (occluder, (deferred, late), expected)) in steps.into_iter().enumerate() {
         let unculled = frame(gpu, (&reference, &mut reference_plan), &mesh, occluder);
         let pixels = frame(gpu, (&culled, &mut culled_plan), &mesh, occluder);
         let status = culled.meshlet_draw_status();
         assert_eq!(status, MeshletDrawStatus::Drawn, "frame {step}");
         let read = culled.read_occlusion_counts(&device, &queue);
-        assert_eq!(read, None, "frame {step}: the instance test does not run");
+        assert_eq!(read, Some(expected), "frame {step}: {occluder:?}");
         let snapshot = culled
             .read_meshlet_snapshot(&device, &queue)
             .expect("the culling ran");

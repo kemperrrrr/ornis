@@ -35,7 +35,7 @@ use args::DispatchArgs;
 use lists::{ListLayout, ListLimits, drawn_meshlets};
 use readback::KeptReadback;
 use records::{level_records, record_bytes, record_stride, records_bytes};
-use wiring::{buffer, dispatch, module, pipeline, storage_entry};
+use wiring::{buffer, dispatch, grown, module, pipeline, storage_entry};
 
 pub(crate) use draw::MeshletDraws;
 pub use occlusion::MeshletOcclusionView;
@@ -159,7 +159,7 @@ impl MeshletCull {
     pub fn new(device: &wgpu::Device) -> Self {
         let limits = device.limits();
         let stride = record_stride(&limits);
-        let layout = Self::layout(device);
+        let layout = wiring::cull_layout(device);
         let params_bytes = records_bytes(stride, MAX_LOD_LEVELS);
         let shader = module(device);
         Self {
@@ -433,42 +433,6 @@ impl MeshletCull {
         });
         self.group = Some((owned, group.clone()));
         group
-    }
-
-    /// The layout of the kernel's one group.
-    fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        let mut entries: Vec<_> = STORAGE_BINDINGS
-            .into_iter()
-            .zip(WRITTEN)
-            .map(|(binding, written)| storage_entry(binding, written))
-            .collect();
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: PARAMS_BINDING,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: NonZeroU64::new(PARAMS_BYTES),
-            },
-            count: None,
-        });
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("meshlet cull layout"),
-            entries: &entries,
-        })
-    }
-}
-
-/// `current`, or a new buffer labelled `label` with `usage` of at least
-/// `bytes` when `current` is shorter.
-pub(super) fn grown(
-    device: &wgpu::Device,
-    (current, bytes): (&wgpu::Buffer, u64),
-    (label, usage): (&str, wgpu::BufferUsages),
-) -> wgpu::Buffer {
-    match current.size() < bytes {
-        true => buffer(device, label, bytes, usage),
-        false => current.clone(),
     }
 }
 

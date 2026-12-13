@@ -1,8 +1,7 @@
 //! One frame's two-phase occlusion recording (#233): the test and pyramid
 //! dispatches over the bind groups `OcclusionGpu::pass`
 //! built, and the two lists the g-buffer passes draw — one group and one
-//! list per LOD level (#126). The pyramid reduction alone
-//! ([`PyramidPass`]) also serves the meshlet culling's two phases (#235).
+//! list per LOD level (#126).
 
 use super::layout::PyramidLevel;
 use super::lists::OcclusionList;
@@ -47,6 +46,19 @@ impl OcclusionPass {
     pub(crate) fn record_pyramid(&self, encoder: &mut wgpu::CommandEncoder) {
         self.pyramid.record(encoder);
     }
+
+    /// The lists of the first phase (of the second when `late`) from level
+    /// `first` on.
+    pub(crate) fn lists_from(&self, late: bool, first: usize) -> &[OcclusionList] {
+        let lists = if late { &self.late } else { &self.early };
+        lists.get(first..).unwrap_or_default()
+    }
+
+    /// The pyramid both phases test against: the previous frame's until
+    /// [`Self::record_pyramid`], this frame's after.
+    pub(crate) fn pyramid_buffer(&self) -> &wgpu::Buffer {
+        &self.pyramid.buffer
+    }
 }
 
 /// One frame's pyramid reduction over a depth: the reduction pipeline,
@@ -56,13 +68,13 @@ pub(crate) struct PyramidPass {
     pub(super) levels: Vec<(wgpu::BindGroup, PyramidLevel)>,
     /// The pyramid: the previous frame's levels until [`Self::record`],
     /// this frame's after.
-    pub(crate) buffer: wgpu::Buffer,
+    pub(super) buffer: wgpu::Buffer,
 }
 
 impl PyramidPass {
     /// Records the reduction of the depth into the pyramid, one dispatch
     /// per level.
-    pub(crate) fn record(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn record(&self, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("occlusion pyramid"),
             timestamp_writes: None,

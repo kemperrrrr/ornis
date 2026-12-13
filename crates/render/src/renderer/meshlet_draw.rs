@@ -29,15 +29,16 @@
 //!
 //! With the Hi-Z occlusion culling on as well
 //! ([`set_occlusion_culling`](Renderer3D::set_occlusion_culling)) the
-//! meshlets take its two phases over (instead of the instance test, see
-//! the `occlusion` module): the culling also tests each meshlet's sphere
+//! meshlets take its two phases over for the culled levels (see the
+//! `occlusion` module): the culling also tests each meshlet's sphere
 //! against the previous frame's pyramid and defers the ones it hides, the
-//! first g-buffer pass draws the kept meshlets, the coarse levels and the
-//! custom draws, the pyramid is rebuilt from that depth, a second culling
-//! lists the deferred meshlets the new pyramid does not hide, and a second
-//! pass (loading every target) draws them through the same draw records.
-//! The coarse levels are drawn whole in the first pass, without the test.
-//! The stats then count the first pass's meshlets only. Each meshlet's list
+//! first g-buffer pass draws the kept meshlets, the pyramid is rebuilt from
+//! that depth, a second culling lists the deferred meshlets the new
+//! pyramid does not hide, and a second pass (loading every target) draws
+//! them through the same draw records. The coarse levels draw the instance
+//! test's early and late lists in the same two passes, and the forward
+//! pass draws those lists as without meshlets. The stats then count the
+//! first pass's meshlets only. Each meshlet's list
 //! has room for a whole culler region, so no kept pair is ever dropped; a
 //! culler too large for those lists to fit one storage binding keeps the
 //! instance draw (see the `meshlet_cull` lists' docs).
@@ -77,8 +78,7 @@ const MESHLET_LEVELS: u32 = 1;
 pub enum MeshletDrawStatus {
     /// The instance draw, as asked: the culling off, no meshlets uploaded,
     /// no armed indirect batch, or the frame taken by another path (a CPU
-    /// list, the instance Hi-Z test when the meshlets' two phases could
-    /// not record).
+    /// list).
     #[default]
     Off,
     /// The kept meshlets were drawn.
@@ -137,6 +137,14 @@ pub(super) struct MeshletBatch {
     draws: MeshletDraws,
     /// The levels past the culled ones, drawn whole.
     coarse: CoarseLevels,
+}
+
+impl MeshletBatch {
+    /// The first level past the culled ones (drawn whole, or through the
+    /// instance Hi-Z lists).
+    pub(super) fn coarse_from(&self) -> usize {
+        self.coarse.levels.start as usize
+    }
 }
 
 /// The LOD levels of a meshlet frame that keep the instance draw.
@@ -324,7 +332,9 @@ impl Renderer3D {
     /// and draw records (after the second Hi-Z phase when it ran: the
     /// meshlets it listed) and the pairs the first phase deferred;
     /// [`None`] while the culling is off or before its first frame.
+    // qual:api — the external consumer is the occlusion parity test (a separate crate root), invisible to the in-crate call graph.
     #[cfg(feature = "test-util")]
+    #[doc(hidden)]
     pub fn read_meshlet_snapshot(
         &self,
         device: &wgpu::Device,

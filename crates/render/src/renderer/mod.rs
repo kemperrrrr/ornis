@@ -119,7 +119,7 @@ pub(crate) use shadows::{dir_shadow_vp, dir_shadow_vp_fitted, point_cube_face_vp
 
 use frame_cull::{ListedBatch, ShadowDraw, ShadowView, ShadowViewSet};
 use meshlet_draw::MeshletBatch;
-use occlusion::{OcclusionPass, PyramidPass};
+use occlusion::OcclusionPass;
 use shadows::CUBE_FACE_COUNT;
 
 /// Shared read guard that recovers from a poisoned [`std::sync::RwLock`].

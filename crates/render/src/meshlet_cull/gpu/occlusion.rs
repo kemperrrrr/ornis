@@ -22,13 +22,17 @@
 //! covers and one storage binding holds. A hidden pair past the room is
 //! drawn early: the culling errs toward drawing.
 
+mod stage;
+
 use std::num::NonZeroU64;
 
 use glam::Mat4;
+use ornis_gpu_meshlet_cull::occlusion::OCCLUSION_WORDS;
 
 use super::args::DISPATCH_BYTES;
-use super::wiring::{buffer, module, storage_entry};
-use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES, grown};
+use super::wiring::{buffer, grown, module};
+use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES};
+use stage::{Stage, StorageBinding, UniformBinding};
 
 /// Entry of the first phase.
 const EARLY_ENTRY: &str = "cs_main_meshlet_early";
@@ -38,8 +42,14 @@ const LATE_ENTRY: &str = "cs_main_meshlet_late";
 const LATE_ARGS_ENTRY: &str = "cs_main_meshlet_late_args";
 /// Binding of the phase's uniform.
 const OCCLUSION_BINDING: u32 = 4;
+/// Binding of the culler's args (the listed counts).
+const COUNTS_BINDING: u32 = 3;
+/// Binding of the meshlet bounds.
+const BOUNDS_BINDING: u32 = 5;
 /// Binding of the draw records (and the deferred count after them).
 const DRAW_BINDING: u32 = 6;
+/// Binding of the instance lists.
+const OUTPUT_BINDING: u32 = 7;
 /// Binding of the dispatch args the late args entry writes.
 const DISPATCH_BINDING: u32 = 8;
 /// Binding of the deferred pairs.
@@ -48,47 +58,49 @@ const DEFERRED_BINDING: u32 = 9;
 const PYRAMID_BINDING: u32 = 10;
 /// Words of one deferred pair: the `PerObject` index, then the meshlet.
 pub(super) const PAIR_WORDS: u64 = 2;
-/// Bytes of one phase's uniform.
-const OCCLUSION_BYTES: u64 = std::mem::size_of::<OcclusionParams>() as u64;
+/// Bytes of one phase's uniform: the kernel's four view-projection
+/// columns, then its `u32` fields.
+const OCCLUSION_BYTES: u64 =
+    (std::mem::size_of::<[[f32; 4]; 4]>() + OCCLUSION_WORDS * std::mem::size_of::<u32>()) as u64;
 /// Storage bindings of the early entry and whether it writes them: the
 /// culling's (records, visible slots, culler args, bounds, draw records,
 /// lists), then the deferred pairs and the pyramid.
-const EARLY_STORAGE: [(u32, bool); 8] = [
+const EARLY_STORAGE: [StorageBinding; 8] = [
     (1, false),
     (2, false),
-    (3, false),
-    (5, false),
+    (COUNTS_BINDING, false),
+    (BOUNDS_BINDING, false),
     (DRAW_BINDING, true),
-    (7, true),
+    (OUTPUT_BINDING, true),
     (DEFERRED_BINDING, true),
     (PYRAMID_BINDING, false),
 ];
 /// Storage bindings of the late entry: records, bounds, draw records,
 /// lists, deferred pairs (declared writable by the early entry, so
 /// writable here too), pyramid.
-const LATE_STORAGE: [(u32, bool); 6] = [
+const LATE_STORAGE: [StorageBinding; 6] = [
     (1, false),
-    (5, false),
+    (BOUNDS_BINDING, false),
     (DRAW_BINDING, true),
-    (7, true),
+    (OUTPUT_BINDING, true),
     (DEFERRED_BINDING, true),
     (PYRAMID_BINDING, false),
 ];
 /// Storage bindings of the late args entry: draw records, dispatch args,
 /// deferred pairs.
-const LATE_ARGS_STORAGE: [(u32, bool); 3] = [
+const LATE_ARGS_STORAGE: [StorageBinding; 3] = [
     (DRAW_BINDING, true),
     (DISPATCH_BINDING, true),
     (DEFERRED_BINDING, true),
 ];
 /// Uniforms of the early entry: the phase's (static), the level records
 /// (dynamic offset).
-const EARLY_UNIFORMS: [(u32, bool, u64); 2] = [
+const EARLY_UNIFORMS: [UniformBinding; 2] = [
     (OCCLUSION_BINDING, false, OCCLUSION_BYTES),
     (PARAMS_BINDING, true, PARAMS_BYTES),
 ];
 /// Uniforms of the late entries: the phase's.
-const LATE_UNIFORMS: [(u32, bool, u64); 1] = [(OCCLUSION_BINDING, false, OCCLUSION_BYTES)];
+const LATE_UNIFORMS: [UniformBinding; 1] = [(OCCLUSION_BINDING, false, OCCLUSION_BYTES)];
 /// Usage of a phase's uniform.
 const UNIFORM_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
@@ -153,121 +165,6 @@ struct OcclusionFrame {
     slot: u32,
     /// The device's workgroup limit per dispatch dimension.
     group_limit: u32,
-}
-
-/// A bind group over buffers, rebuilt when one of them changes.
-#[derive(Default)]
-struct CachedGroup(Option<(Vec<wgpu::Buffer>, wgpu::BindGroup)>);
-
-/// One group entry: the binding, the buffer and the size it binds
-/// ([`None`]: to the buffer's end).
-type GroupEntry<'a> = (u32, &'a wgpu::Buffer, Option<NonZeroU64>);
-
-impl CachedGroup {
-    /// The group of `entries` under `layout`, cached until a buffer of it
-    /// changes.
-    fn get(
-        &mut self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        entries: &[GroupEntry<'_>],
-    ) -> wgpu::BindGroup {
-        let key: Vec<wgpu::Buffer> = entries
-            .iter()
-            .map(|&(_, buffer, _)| buffer.clone())
-            .collect();
-        if let Some((_, group)) = self.0.as_ref().filter(|(cached, _)| *cached == key) {
-            return group.clone();
-        }
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = entries
-            .iter()
-            .map(|&(binding, buffer, size)| wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer,
-                    offset: 0,
-                    size,
-                }),
-            })
-            .collect();
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("meshlet occlusion group"),
-            layout,
-            entries: &entries,
-        });
-        self.0 = Some((key, group.clone()));
-        group
-    }
-}
-
-/// One entry's pipeline, its group's layout and its cached group.
-struct Stage {
-    /// The entry's pipeline.
-    pipeline: wgpu::ComputePipeline,
-    /// Layout of its one group.
-    layout: wgpu::BindGroupLayout,
-    /// The group of the last frame.
-    group: CachedGroup,
-}
-
-/// A storage binding of a [`Stage`]: its index, and whether it is written.
-type StorageBinding = (u32, bool);
-/// A uniform binding of a [`Stage`]: its index, whether it takes a dynamic
-/// offset, and its bytes.
-type UniformBinding = (u32, bool, u64);
-
-impl Stage {
-    /// The `entry` pipeline of `module` over a group of `storage` and
-    /// `uniforms` buffers.
-    fn new(
-        device: &wgpu::Device,
-        (module, entry): (&wgpu::ShaderModule, &str),
-        (storage, uniforms): (&[StorageBinding], &[UniformBinding]),
-    ) -> Self {
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = storage
-            .iter()
-            .map(|&(binding, written)| storage_entry(binding, written))
-            .chain(
-                uniforms
-                    .iter()
-                    .map(|&(binding, dynamic, bytes)| uniform_entry(binding, dynamic, bytes)),
-            )
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(entry),
-            entries: &entries,
-        });
-        Self {
-            pipeline: super::wiring::pipeline(device, (module, &layout), entry),
-            layout,
-            group: CachedGroup::default(),
-        }
-    }
-
-    /// The pipeline and the group of `entries`.
-    fn bind(
-        &mut self,
-        device: &wgpu::Device,
-        entries: &[GroupEntry<'_>],
-    ) -> (wgpu::ComputePipeline, wgpu::BindGroup) {
-        let group = self.group.get(device, &self.layout, entries);
-        (self.pipeline.clone(), group)
-    }
-}
-
-/// A uniform binding at `binding` of at least `bytes`, at a dynamic offset
-/// when `dynamic`.
-fn uniform_entry(binding: u32, dynamic: bool, bytes: u64) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: dynamic,
-            min_binding_size: NonZeroU64::new(bytes),
-        },
-        count: None,
-    }
 }
 
 /// The two-phase state of a [`MeshletCull`]: the entries' pipelines, both
@@ -437,10 +334,10 @@ impl MeshletCull {
             (OCCLUSION_BINDING, &occlusion.params[0], None),
             (1, objects, None),
             (2, visible, None),
-            (3, counts, None),
-            (5, bounds, None),
+            (COUNTS_BINDING, counts, None),
+            (BOUNDS_BINDING, bounds, None),
             (DRAW_BINDING, &self.draw, None),
-            (7, &self.output, None),
+            (OUTPUT_BINDING, &self.output, None),
             (DEFERRED_BINDING, &occlusion.deferred, None),
             (PYRAMID_BINDING, pyramid, None),
         ];
@@ -484,9 +381,9 @@ impl MeshletCull {
         let culling = [
             (OCCLUSION_BINDING, late_params, None),
             (1, &objects, None),
-            (5, &bounds, None),
+            (BOUNDS_BINDING, &bounds, None),
             (DRAW_BINDING, &self.draw, None),
-            (7, &self.output, None),
+            (OUTPUT_BINDING, &self.output, None),
             (DEFERRED_BINDING, &occlusion.deferred, None),
             (PYRAMID_BINDING, pyramid, None),
         ];
@@ -549,10 +446,7 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_kernel_layout() {
-        assert_eq!(
-            size_of::<OcclusionParams>(),
-            COLUMNS + kernel::OCCLUSION_WORDS * size_of::<u32>()
-        );
+        assert_eq!(size_of::<OcclusionParams>() as u64, super::OCCLUSION_BYTES);
         assert_eq!(
             offset_of!(OcclusionParams, width),
             field(kernel::WIDTH_FIELD)
