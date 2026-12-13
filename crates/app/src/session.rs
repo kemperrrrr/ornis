@@ -935,22 +935,33 @@ impl EditorSession {
                 SceneLoadError::new(format!("resource '{}': {error}", resource.id))
             })?;
         }
-        // Model and instance references are file reads at apply time: same
-        // sandbox for every referenced path.
-        for entity in &scene.entities {
-            if let Some(model) =
-                component_from_json::<ornis_assets::ModelRef>(&entity.components, "Model")
-            {
-                check_reference_path(&self.scene_roots, "model", &model.path)?;
-            }
-            if let Some(instance) = &entity.instance {
-                check_reference_path(&self.scene_roots, "instance", &instance.scene)?;
-            }
-        }
         // Instances, ids, hierarchy and component payloads are shared with
         // the runtime loader (`GameWorld`).
         let (ids, components) = crate::components::prepare_scene_components(scene)?;
-        Ok(PreparedScene { ids, components })
+        // Model and instance references are file reads at apply time: same
+        // sandbox for every referenced path. Parsed once here, so the apply
+        // path never re-reads the JSON.
+        let mut models = Vec::new();
+        let mut instances = Vec::new();
+        for (entity, id) in scene.entities.iter().zip(&ids) {
+            if let Some(model) = component_from_json::<ornis_assets::ModelRef>(
+                &entity.components,
+                ornis_assets::ModelRef::NAME,
+            ) {
+                check_reference_path(&self.scene_roots, "model", &model.path)?;
+                models.push((id.clone(), model));
+            }
+            if let Some(instance) = &entity.instance {
+                check_reference_path(&self.scene_roots, "instance", &instance.scene)?;
+                instances.push((id.clone(), instance.clone()));
+            }
+        }
+        Ok(PreparedScene {
+            ids,
+            components,
+            models,
+            instances,
+        })
     }
 
     /// Fallible scene replacement: every component payload and parent link is
@@ -1009,14 +1020,19 @@ fn apply_scene_into(
     prepared: PreparedScene,
     version: SceneVersion,
 ) -> Result<usize, SceneLoadError> {
-    let PreparedScene { ids, components } = prepared;
+    let PreparedScene {
+        ids,
+        components,
+        models,
+        instances,
+    } = prepared;
     let count = scene.entities.len();
     let by_id = spawn_top_level_entities(fresh, &scene, &ids, components)?;
     link_top_level_parents(fresh, &scene, &ids, &by_id)?;
     // Scene instances and model references expand into the world: the
     // container keeps its component/reference on disk, the spawned
     // entities become members (they are never saved).
-    let expanded_members = expand_scene_references(fresh, &scene, &ids, &by_id)?;
+    let expanded_members = expand_scene_references(fresh, &by_id, models, instances)?;
     build_scene_bodies(fresh, &ids, &by_id, &expanded_members);
     let lights_from_components = scene
         .entities
@@ -1085,28 +1101,21 @@ fn link_top_level_parents(
 /// session, so a save keeps their container's reference only).
 fn expand_scene_references(
     fresh: &mut EditorSession,
-    scene: &Scene,
-    ids: &[String],
     by_id: &HashMap<String, Entity>,
+    models: Vec<(String, ornis_assets::ModelRef)>,
+    instances: Vec<(String, ornis_assets::InstanceDesc)>,
 ) -> Result<Vec<Entity>, SceneLoadError> {
     let mut members = Vec::new();
     let mut expander = Expander::new();
-    for (desc, id) in scene.entities.iter().zip(ids) {
-        let Some(instance) = desc.instance.clone() else {
-            continue;
-        };
-        let container = by_id[id];
+    for (id, instance) in instances {
+        let container = by_id[&id];
         let expanded = expand_instance(fresh, container, &instance, &mut expander, 0)?;
         members.extend(expanded.iter().copied());
         fresh.instance_members.extend(expanded);
         fresh.instance_descs.insert(container, instance);
     }
-    for (desc, id) in scene.entities.iter().zip(ids) {
-        let Some(model) = component_from_json::<ornis_assets::ModelRef>(&desc.components, "Model")
-        else {
-            continue;
-        };
-        let expanded = spawn_model_reference(fresh, by_id[id], &model.path)?;
+    for (id, model) in models {
+        let expanded = spawn_model_reference(fresh, by_id[&id], &model.path, &mut expander.budget)?;
         fresh.instance_members.extend(expanded);
     }
     Ok(members)
@@ -1520,6 +1529,10 @@ fn ordered_scene_entities(world: &EditorSession) -> Vec<Entity> {
 struct PreparedScene {
     ids: Vec<String>,
     components: Vec<crate::components::ParsedComponents>,
+    /// Entities referencing a model, by scene id.
+    models: Vec<(String, ornis_assets::ModelRef)>,
+    /// Entities instancing another scene, by scene id.
+    instances: Vec<(String, ornis_assets::InstanceDesc)>,
 }
 
 /// Spawn one entity from a normalized scene description. Components are
@@ -1588,17 +1601,17 @@ fn scene_id_table(
 
 /// Nearest ancestor that is actually written to the file.
 ///
-/// Editor chrome is filtered out of the scene, so a child of a chrome entity
-/// must link to the closest saved ancestor: writing the chrome's id would
-/// produce a dangling parent the loader rejects. `limit` bounds the walk on
-/// broken (cyclic) links.
-fn persisted_parent(
+/// Editor chrome and instance members are filtered out of the scene, so a
+/// child of one must link to the closest saved ancestor: writing their id
+/// would produce a dangling parent the loader rejects. `limit` bounds the
+/// walk on broken (cyclic) links. The caller re-expresses the child's local
+/// pose in this ancestor's space (`reanchor_transform`).
+fn persisted_ancestor(
     store: &SmartStore,
     entity: Entity,
-    ids: &HashMap<Entity, String>,
     limit: usize,
     members: &HashSet<Entity>,
-) -> Option<String> {
+) -> Option<Entity> {
     let links = store.read_lane::<ChildOf>()?;
     let mut current = links.get(entity).copied().map(ChildOf::parent);
     let mut steps = 0;
@@ -1607,14 +1620,46 @@ fn persisted_parent(
         if steps > limit {
             return None;
         }
-        // Chrome and instance members are not written: linking to them would
-        // save a parent the next load cannot resolve.
         if !is_editor_only(store, parent) && !members.contains(&parent) {
-            return ids.get(&parent).cloned();
+            return Some(parent);
         }
         current = links.get(parent).copied().map(ChildOf::parent);
     }
     None
+}
+
+/// Re-expresses `desc`'s local pose under `ancestor` when the direct parent
+/// was skipped: `inverse(ancestor_global) * child_global`.
+///
+/// Without this a child of a skipped parent keeps a pose relative to that
+/// parent, and the next load (where the parent does not exist) shifts it.
+fn reanchor_transform(store: &SmartStore, child: Entity, ancestor: Entity, desc: &mut EntityDesc) {
+    let globals = store.read_lane::<ornis_core::GlobalTransform>();
+    let (Some(child_global), Some(ancestor_global)) = (
+        globals.as_ref().and_then(|lane| lane.get(child).copied()),
+        globals
+            .as_ref()
+            .and_then(|lane| lane.get(ancestor).copied()),
+    ) else {
+        return;
+    };
+    let previous = Transform {
+        translation: desc.transform.translation,
+        rotation: desc.transform.rotation,
+        scale: desc.transform.scale,
+    };
+    let local = ancestor_global.to_local(child_global.translation, child_global.rotation, previous);
+    desc.transform = TransformDesc {
+        translation: local.translation,
+        rotation: local.rotation,
+        scale: local.scale,
+    };
+    // The map is authoritative on reload: keep it in sync with the pose.
+    if desc.components.contains_key("Transform")
+        && let Ok(json) = serde_json::to_value(&desc.transform)
+    {
+        desc.components.insert("Transform".to_owned(), json);
+    }
 }
 
 /// One alive entity as an [`EntityDesc`] for [`to_scene`]. `ids` is the full
@@ -1622,17 +1667,12 @@ fn persisted_parent(
 fn entity_desc(world: &EditorSession, entity: Entity, ids: &HashMap<Entity, String>) -> EntityDesc {
     let store = world.store();
     let id = ids.get(&entity).cloned();
-    let parent = store.and_then(|store| {
-        persisted_parent(
-            store,
-            entity,
-            ids,
-            world.alive.len(),
-            &world.instance_members,
-        )
+    let ancestor = store.and_then(|store| {
+        persisted_ancestor(store, entity, world.alive.len(), &world.instance_members)
     });
+    let parent = ancestor.and_then(|ancestor| ids.get(&ancestor).cloned());
     let instance = world.instance_descs.get(&entity).cloned();
-    match store {
+    let mut desc = match store {
         Some(store) => EntityDesc {
             instance,
             ..entity_desc_from(store, entity, id, parent)
@@ -1647,7 +1687,20 @@ fn entity_desc(world: &EditorSession, entity: Entity, ids: &HashMap<Entity, Stri
             instance,
             ..EntityDesc::default()
         },
+    };
+    // A skipped parent means the saved link is not the direct one: move the
+    // pose into the saved ancestor's space.
+    if let Some(store) = store
+        && let Some(ancestor) = ancestor
+        && store
+            .read_lane::<ChildOf>()
+            .and_then(|lane| lane.get(entity).copied())
+            .map(ChildOf::parent)
+            != Some(ancestor)
+    {
+        reanchor_transform(store, entity, ancestor, &mut desc);
     }
+    desc
 }
 
 /// One alive entity as an [`EntityDesc`], read straight from `store` (the
@@ -1727,17 +1780,23 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> Scene {
             !snapshot.instance_members.contains(entity) && !is_editor_only(store, **entity)
         })
         .map(|&e| {
-            let parent = persisted_parent(
-                store,
-                e,
-                &ids,
-                snapshot.alive.len(),
-                &snapshot.instance_members,
-            );
-            EntityDesc {
+            let ancestor =
+                persisted_ancestor(store, e, snapshot.alive.len(), &snapshot.instance_members);
+            let parent = ancestor.and_then(|ancestor| ids.get(&ancestor).cloned());
+            let mut desc = EntityDesc {
                 instance: snapshot.instance_descs.get(&e).cloned(),
                 ..entity_desc_from(store, e, ids.get(&e).cloned(), parent)
+            };
+            if let Some(ancestor) = ancestor
+                && store
+                    .read_lane::<ChildOf>()
+                    .and_then(|lane| lane.get(e).copied())
+                    .map(ChildOf::parent)
+                    != Some(ancestor)
+            {
+                reanchor_transform(store, e, ancestor, &mut desc);
             }
+            desc
         })
         .collect();
     let env = snapshot.environment.clone();
@@ -1807,7 +1866,7 @@ fn scene_json(world: &EditorSession) -> String {
                     .read_lane::<ChildOf>()
                     .and_then(|lane| lane.get(e).copied())
                     .map(|link| link.parent().id());
-                entity_json(store, e, parent)
+                entity_json(store, e, parent, world.instance_members.contains(&e))
             })
         })
         .collect();
@@ -2512,6 +2571,7 @@ fn spawn_model_reference(
     session: &mut EditorSession,
     container: Entity,
     path: &str,
+    budget: &mut InstanceBudget,
 ) -> Result<Vec<Entity>, SceneLoadError> {
     // One place builds the prefixed error, so every failure names the model.
     let fail =
@@ -2534,6 +2594,9 @@ fn spawn_model_reference(
         .store()
         .map(|store| subtree_entities(store, root))
         .unwrap_or_default();
+    // A model is external input too (a glTF may hold thousands of nodes):
+    // its entities count against the same expansion budget as prefabs.
+    budget.charge(members.len())?;
     session.alive.extend(members.iter().copied());
     Ok(members)
 }
@@ -2608,7 +2671,11 @@ impl InstanceBudget {
         // One place builds the prefixed error for both read failures.
         let source = path.display().to_string();
         let fail = |error: &dyn std::fmt::Display| instance_error(&source, error);
-        let text = fs::read_to_string(path).map_err(|error| fail(&error))?;
+        // TODO(#340): prefabs are read with `fs`, not through AssetServer, so
+        // editing a prefab does not hot-reload its instances; reloading the
+        // root scene re-expands them. The canonical key is read to shrink the
+        // TOCTOU window (the sandbox allows symlinks inside the workspace).
+        let text = fs::read_to_string(key).map_err(|error| fail(&error))?;
         let scene = Scene::from_ron(&text).map_err(|error| fail(&error))?;
         self.prefabs.insert(key.to_path_buf(), scene.clone());
         Ok(scene)
@@ -2774,7 +2841,8 @@ fn spawn_instance(
         if let Some(model) =
             component_from_json::<ornis_assets::ModelRef>(&desc.components, "Model")
         {
-            let members = spawn_model_reference(session, container, &model.path)?;
+            let members =
+                spawn_model_reference(session, container, &model.path, &mut expander.budget)?;
             session.instance_members.extend(members);
         }
     }
@@ -2813,7 +2881,9 @@ fn apply_instance_overrides(
         }
     };
     for (key, value) in overrides {
-        let (target, component) = match key.split_once('.') {
+        // Last dot: node ids may contain dots (`arm.left`), component names
+        // never do.
+        let (target, component) = match key.rsplit_once('.') {
             Some((node, component)) => {
                 let index = ids.iter().position(|id| id == node).ok_or_else(|| {
                     SceneLoadError::new(format!(
@@ -3058,7 +3128,12 @@ fn resolve_entity(world: &EditorSession, data: &Value) -> Result<Entity, String>
 /// ([`EditorOnly`](ornis_editor::EditorOnly)) is listed here like any
 /// entity — the replica draws gizmos and selection from these labels —
 /// while [`to_scene`] filters it out of the saved scene.
-fn entity_json(store: &SmartStore, entity: Entity, parent: Option<u32>) -> Value {
+fn entity_json(
+    store: &SmartStore,
+    entity: Entity,
+    parent: Option<u32>,
+    instance_member: bool,
+) -> Value {
     let mut components = serde_json::Map::new();
     for meta in REGISTRY.iter() {
         // A serialization error is unreachable for plain data structs.
@@ -3073,6 +3148,7 @@ fn entity_json(store: &SmartStore, entity: Entity, parent: Option<u32>) -> Value
         "components": components,
         "editor": editor,
         "parent": parent,
+        "instance_member": instance_member,
     })
 }
 
@@ -5334,6 +5410,16 @@ mod tests {
     }
 
     /// `Root` and `Child` descriptions of a saved scene.
+    /// Typed component of `entity` in a session's store (test convenience).
+    fn component_of<T: 'static + Clone + Send + Sync>(
+        world: &EditorSession,
+        entity: Entity,
+    ) -> Option<T> {
+        world
+            .store()
+            .and_then(|store| read_component(store, entity))
+    }
+
     fn root_and_child(scene: &Scene) -> (&EntityDesc, &EntityDesc) {
         let root = scene
             .entities
@@ -5925,7 +6011,33 @@ mod tests {
     fn child_of_an_instance_member_saves_under_a_saved_ancestor() {
         let (mut world, dir, root, member, child) = root_member_child("member-parent", "Member");
         world.instance_members.insert(member);
+        {
+            // The member sits away from the origin: a naive save would keep
+            // the child's member-relative pose and shift it on reload.
+            let store = world.world_mut().store_mut().expect("store");
+            let offset = TransformDesc::from_translation(Vec3::new(3.0, 0.0, 0.0));
+            store.insert(
+                member,
+                ornis_core::Transform::from_translation(Vec3::new(3.0, 0.0, 0.0)),
+            );
+            store.insert(member, offset);
+            let local = TransformDesc::from_translation(Vec3::new(1.0, 0.0, 0.0));
+            store.insert(
+                child,
+                ornis_core::Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            );
+            store.insert(child, local);
+        }
         link_member_child(&mut world, root, member, child);
+        ornis_core::hierarchy::propagate_transforms(world.world_mut().store_mut().expect("store"));
+        let before = world
+            .store()
+            .and_then(|store| store.read_lane::<ornis_core::GlobalTransform>())
+            .and_then(|lane| lane.get(child).copied())
+            .expect("child global")
+            .translation;
+        assert_eq!(before, Vec3::new(4.0, 0.0, 0.0));
+
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
         world.save_scene_file(&path).expect("save");
         let on_disk =
@@ -5947,21 +6059,172 @@ mod tests {
         restored
             .load_scene_file(&path)
             .expect("the saved file loads (no dangling parent)");
+        let restored_child = restored
+            .alive
+            .iter()
+            .copied()
+            .find(|entity| restored.name_of(*entity).as_deref() == Some("Child"))
+            .expect("child reloaded");
+        let after = restored
+            .store()
+            .and_then(|store| store.read_lane::<ornis_core::GlobalTransform>())
+            .and_then(|lane| lane.get(restored_child).copied())
+            .expect("restored child global")
+            .translation;
+        assert!(
+            (after - before).length() < 1e-5,
+            "the world pose survives save -> load: {before:?} vs {after:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `scene` to the sandbox scene path and returns the load error.
+    fn load_error_of(world: &mut EditorSession, scene: &str) -> String {
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(path.as_path(), scene).expect("write scene");
+        world
+            .load_scene_file(&path)
+            .expect_err("scene must be rejected")
+            .to_string()
+    }
+
+    #[test]
+    fn instance_expansion_budget_is_enforced() {
+        let (mut world, dir) = sandboxed_session("instance-budget");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::create_dir_all(dir.join("assets/prefabs")).expect("prefab dir");
+        // 13 levels with two instances each: 2^12 spawned prefabs > budget.
+        const LEVELS: usize = 13;
+        for level in 0..LEVELS {
+            let children = if level + 1 < LEVELS {
+                format!(
+                    r#", (id: "a", components: {{"Name": "A"}}, instance: (scene: "assets/prefabs/bomb{next}.ron", overrides: {{}})), (id: "b", components: {{"Name": "B"}}, instance: (scene: "assets/prefabs/bomb{next}.ron", overrides: {{}}))"#,
+                    next = level + 1
+                )
+            } else {
+                String::new()
+            };
+            fs::write(
+                dir.join(format!("assets/prefabs/bomb{level}.ron")),
+                format!(
+                    r#"Scene(format: 1, name: "bomb{level}", entities: [(id: "root", components: {{"Name": "Root"}}){children}], lights: [], ambient: (0.1, 0.1, 0.1))"#
+                ),
+            )
+            .expect("write prefab");
+        }
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "level", entities: [(id: "bomb", components: {"Name": "Bomb"}, instance: (scene: "assets/prefabs/bomb0.ron", overrides: {}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        let error = world.load_scene_file(&path).expect_err("budget exceeded");
+        assert!(error.to_string().contains("4096"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn unknown_override_node_is_an_error() {
-        let (mut world, dir) = sandboxed_session("override-node");
+    fn malformed_overrides_are_rejected() {
+        let (mut world, dir) = sandboxed_session("overrides");
+        let _ = write_prefab(&dir);
+        let error = load_error_of(
+            &mut world,
+            r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/guard.ron", overrides: {"ghost.Transform": (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        );
+        assert!(error.contains("ghost"), "unknown override node: {error}");
+        let error = load_error_of(
+            &mut world,
+            r#"Scene(format: 1, name: "level", entities: [
+                (id: "npc/guard", components: {"Name": "Taken"}),
+                (id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/guard.ron", overrides: {})),
+            ], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        );
+        assert!(error.contains("npc/guard"), "member id collision: {error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_prefab_roots_are_an_override_error() {
+        let (mut world, dir) = sandboxed_session("multi-root");
+        fs::create_dir_all(dir.join("assets/prefabs")).expect("prefab dir");
+        fs::write(
+            dir.join("assets/prefabs/tworoots.ron"),
+            r#"Scene(format: 1, name: "two", entities: [
+                (id: "a", components: {"Name": "A"}),
+                (id: "b", components: {"Name": "B"}),
+            ], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write prefab");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/tworoots.ron", overrides: {"Transform": (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        let error = world.load_scene_file(&path).expect_err("ambiguous root");
+        assert!(error.to_string().contains("exactly one root"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_keys_split_at_the_last_dot() {
+        let (mut world, dir) = sandboxed_session("override-dot");
+        fs::create_dir_all(dir.join("assets/prefabs")).expect("prefab dir");
+        fs::write(
+            dir.join("assets/prefabs/rig.ron"),
+            r#"Scene(format: 1, name: "rig", entities: [(id: "arm.left", components: {"Name": "Arm", "Transform": (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))})], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write prefab");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "level", entities: [(id: "rig", components: {"Name": "Rig"}, instance: (scene: "assets/prefabs/rig.ron", overrides: {"arm.left.Transform": (translation: (5.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        world
+            .load_scene_file(&path)
+            .expect("the last dot separates node from component");
+        let arm = world.id_entities["rig/arm.left"];
+        let pose: TransformDesc = component_of(&world, arm).expect("arm pose");
+        assert_eq!(pose.translation, Vec3::new(5.0, 0.0, 0.0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play_stop_keeps_instance_members_and_references() {
+        let (mut world, dir) = sandboxed_session("instance-play");
         let _ = write_prefab(&dir);
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
         fs::write(
             path.as_path(),
-            r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/guard.ron", overrides: {"ghost.Transform": (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+            r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/guard.ron", overrides: {}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
         )
         .expect("write scene");
-        let error = world.load_scene_file(&path).expect_err("unknown node");
-        assert!(error.to_string().contains("ghost"), "{error}");
+        world.load_scene_file(&path).expect("loads");
+        let members = world.instance_members.len();
+        assert_eq!(members, 2);
+        world.play();
+        world.tick(1.0 / 60.0);
+        world.stop();
+        assert_eq!(
+            world.instance_members.len(),
+            members,
+            "members survive Play"
+        );
+        assert!(
+            world
+                .instance_descs
+                .values()
+                .any(|desc| desc.scene == "assets/prefabs/guard.ron"),
+            "the reference survives Play"
+        );
+        world.save_scene_file(&path).expect("save after play");
+        let on_disk =
+            Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
+        assert_eq!(
+            on_disk.entities.len(),
+            1,
+            "still one instance entity on disk"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6050,11 +6313,7 @@ mod tests {
         let mut restored = EditorSession::new();
         restored.load_scene(scene);
         let reloaded = restored.id_entities["child"];
-        let body = restored
-            .store()
-            .and_then(|s| s.read_lane::<RigidBody>())
-            .and_then(|lane| lane.get(reloaded).cloned())
-            .expect("child body");
+        let body: RigidBody = component_of(&restored, reloaded).expect("child body");
         assert_eq!(
             body.position,
             glam::Vec3::new(7.0, 0.0, 0.0),

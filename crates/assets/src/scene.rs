@@ -819,6 +819,11 @@ pub struct ModelRef {
     pub path: String,
 }
 
+impl ModelRef {
+    /// Registry name of the component (matches the derive attribute).
+    pub const NAME: &str = "Model";
+}
+
 /// Whether a light casts a shadow map (typed storage for the `shadow`
 /// field on [`LightDesc`] variants).
 ///

@@ -39,6 +39,11 @@ pub struct EntitySnapshot {
     /// before hierarchy support (or reduced fixtures) omit the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<u32>,
+    /// True when the entity was expanded from a reference (`Model`, nested
+    /// scene) and is not persisted: the inspector keeps it read-only because
+    /// edits would be lost on the next save/load.
+    #[serde(default)]
+    pub instance_member: bool,
     /// Editor marks; absent on reduced snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorMarks>,
