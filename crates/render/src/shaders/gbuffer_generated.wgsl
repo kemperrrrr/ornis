@@ -78,117 +78,117 @@ var<storage> storage_1_0_: array<u32>;
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>, @location(4) @interpolate(flat) in4_: u32, @location(5) in5_: vec4<f32>) -> FragmentOut {
-    var fragment_out: FragmentOut;
-    var encoded_y_u002e_sroa_u002e_0_u002e_0_: f32;
     var encoded_x_u002e_sroa_u002e_0_u002e_0_: f32;
-    var previous_depth_u002e_sroa_u002e_0_u002e_0_: u32;
-    var motion_y_u002e_sroa_u002e_0_u002e_0_: f32;
+    var encoded_y_u002e_sroa_u002e_0_u002e_0_: f32;
+    var fragment_out: FragmentOut;
     var motion_x_u002e_sroa_u002e_0_u002e_0_: f32;
+    var motion_y_u002e_sroa_u002e_0_u002e_0_: f32;
+    var previous_depth_u002e_sroa_u002e_0_u002e_0_: u32;
 
-    let _e6 = (in4_ * 80u);
-    let _e11 = storage_0_2_[(_e6 | 4u)];
-    let _e16 = storage_0_2_[(_e6 | 5u)];
-    let _e21 = storage_0_2_[(_e6 | 6u)];
-    let _e26 = storage_0_2_[(_e6 | 7u)];
-    let _e31 = storage_0_2_[(_e6 | 9u)];
-    let _e36 = storage_0_2_[(_e6 | 10u)];
-    let _e41 = storage_0_2_[(_e6 | 2u)];
-    let _e46 = storage_0_2_[(_e6 + 48u)];
-    let _e59 = uniform_struct_0_0_.f0_.x;
-    let _e64 = uniform_struct_0_0_.f1_.x;
-    let _e70 = uniform_struct_0_0_.f2_.x;
-    let _e76 = uniform_struct_0_0_.f3_.x;
-    let _e81 = uniform_struct_0_0_.f0_.y;
-    let _e86 = uniform_struct_0_0_.f1_.y;
-    let _e92 = uniform_struct_0_0_.f2_.y;
-    let _e98 = uniform_struct_0_0_.f3_.y;
-    let _e103 = uniform_struct_0_0_.f0_.w;
-    let _e108 = uniform_struct_0_0_.f1_.w;
-    let _e114 = uniform_struct_0_0_.f2_.w;
-    let _e120 = uniform_struct_0_0_.f3_.w;
-    let _e121 = (_e120 + (((in0_.x * _e103) + (in0_.y * _e108)) + (in0_.z * _e114)));
-    let _e125 = uniform_struct_0_0_.f9_.x;
-    let _e130 = uniform_struct_0_0_.f10_.x;
-    let _e136 = uniform_struct_0_0_.f11_.x;
-    let _e142 = uniform_struct_0_0_.f12_.x;
-    let _e147 = uniform_struct_0_0_.f9_.y;
-    let _e152 = uniform_struct_0_0_.f10_.y;
-    let _e158 = uniform_struct_0_0_.f11_.y;
-    let _e164 = uniform_struct_0_0_.f12_.y;
-    let _e169 = uniform_struct_0_0_.f9_.z;
-    let _e174 = uniform_struct_0_0_.f10_.z;
-    let _e180 = uniform_struct_0_0_.f11_.z;
-    let _e186 = uniform_struct_0_0_.f12_.z;
-    let _e191 = uniform_struct_0_0_.f9_.w;
-    let _e196 = uniform_struct_0_0_.f10_.w;
-    let _e202 = uniform_struct_0_0_.f11_.w;
-    let _e208 = uniform_struct_0_0_.f12_.w;
-    let _e209 = (_e208 + (((in5_.x * _e191) + (in5_.y * _e196)) + (in5_.z * _e202)));
-    let _e216 = (1f / ((abs(in1_.x) + abs(in1_.y)) + abs(in1_.z)));
-    let _e217 = (in1_.x * _e216);
-    let _e218 = (in1_.y * _e216);
+    let _e8 = ((in4_ & 4095u) * 80u);
+    let _e13 = storage_0_2_[(_e8 | 4u)];
+    let _e18 = storage_0_2_[(_e8 | 5u)];
+    let _e23 = storage_0_2_[(_e8 | 6u)];
+    let _e28 = storage_0_2_[(_e8 | 7u)];
+    let _e33 = storage_0_2_[(_e8 | 9u)];
+    let _e38 = storage_0_2_[(_e8 | 10u)];
+    let _e43 = storage_0_2_[(_e8 | 2u)];
+    let _e48 = storage_0_2_[(_e8 + 48u)];
+    let _e61 = uniform_struct_0_0_.f0_.x;
+    let _e66 = uniform_struct_0_0_.f1_.x;
+    let _e72 = uniform_struct_0_0_.f2_.x;
+    let _e78 = uniform_struct_0_0_.f3_.x;
+    let _e83 = uniform_struct_0_0_.f0_.y;
+    let _e88 = uniform_struct_0_0_.f1_.y;
+    let _e94 = uniform_struct_0_0_.f2_.y;
+    let _e100 = uniform_struct_0_0_.f3_.y;
+    let _e105 = uniform_struct_0_0_.f0_.w;
+    let _e110 = uniform_struct_0_0_.f1_.w;
+    let _e116 = uniform_struct_0_0_.f2_.w;
+    let _e122 = uniform_struct_0_0_.f3_.w;
+    let _e123 = (_e122 + (((in0_.x * _e105) + (in0_.y * _e110)) + (in0_.z * _e116)));
+    let _e127 = uniform_struct_0_0_.f9_.x;
+    let _e132 = uniform_struct_0_0_.f10_.x;
+    let _e138 = uniform_struct_0_0_.f11_.x;
+    let _e144 = uniform_struct_0_0_.f12_.x;
+    let _e149 = uniform_struct_0_0_.f9_.y;
+    let _e154 = uniform_struct_0_0_.f10_.y;
+    let _e160 = uniform_struct_0_0_.f11_.y;
+    let _e166 = uniform_struct_0_0_.f12_.y;
+    let _e171 = uniform_struct_0_0_.f9_.z;
+    let _e176 = uniform_struct_0_0_.f10_.z;
+    let _e182 = uniform_struct_0_0_.f11_.z;
+    let _e188 = uniform_struct_0_0_.f12_.z;
+    let _e193 = uniform_struct_0_0_.f9_.w;
+    let _e198 = uniform_struct_0_0_.f10_.w;
+    let _e204 = uniform_struct_0_0_.f11_.w;
+    let _e210 = uniform_struct_0_0_.f12_.w;
+    let _e211 = (_e210 + (((in5_.x * _e193) + (in5_.y * _e198)) + (in5_.z * _e204)));
+    let _e218 = (1f / ((abs(in1_.x) + abs(in1_.y)) + abs(in1_.z)));
+    let _e219 = (in1_.x * _e218);
+    let _e220 = (in1_.y * _e218);
     if (in1_.z < 0f) {
-        let _e224 = sign(_e217);
-        let _e233 = sign(_e218);
-        encoded_y_u002e_sroa_u002e_0_u002e_0_ = ((1f - abs(_e217)) * select(_e233, 1f, (_e233 == 0f)));
-        encoded_x_u002e_sroa_u002e_0_u002e_0_ = ((1f - abs(_e218)) * select(_e224, 1f, (_e224 == 0f)));
+        let _e226 = sign(_e219);
+        let _e235 = sign(_e220);
+        encoded_y_u002e_sroa_u002e_0_u002e_0_ = ((1f - abs(_e219)) * select(_e235, 1f, (_e235 == 0f)));
+        encoded_x_u002e_sroa_u002e_0_u002e_0_ = ((1f - abs(_e220)) * select(_e226, 1f, (_e226 == 0f)));
     } else {
-        encoded_y_u002e_sroa_u002e_0_u002e_0_ = _e218;
-        encoded_x_u002e_sroa_u002e_0_u002e_0_ = _e217;
+        encoded_y_u002e_sroa_u002e_0_u002e_0_ = _e220;
+        encoded_x_u002e_sroa_u002e_0_u002e_0_ = _e219;
     }
-    let _e244 = encoded_y_u002e_sroa_u002e_0_u002e_0_;
-    let _e246 = encoded_x_u002e_sroa_u002e_0_u002e_0_;
-    if ((_e121 > 0f) & (_e209 > 0f)) {
+    let _e246 = encoded_y_u002e_sroa_u002e_0_u002e_0_;
+    let _e248 = encoded_x_u002e_sroa_u002e_0_u002e_0_;
+    if ((_e123 > 0f) & (_e211 > 0f)) {
     } else {
         previous_depth_u002e_sroa_u002e_0_u002e_0_ = 65535u;
         motion_y_u002e_sroa_u002e_0_u002e_0_ = 0f;
         motion_x_u002e_sroa_u002e_0_u002e_0_ = 0f;
-        let _e259 = previous_depth_u002e_sroa_u002e_0_u002e_0_;
-        let _e261 = motion_y_u002e_sroa_u002e_0_u002e_0_;
-        let _e263 = motion_x_u002e_sroa_u002e_0_u002e_0_;
-        fragment_out.o0_ = vec4<f32>(_e11, _e16, _e21, _e26);
-        fragment_out.o1_ = vec2<f32>(_e246, _e244);
+        let _e261 = previous_depth_u002e_sroa_u002e_0_u002e_0_;
+        let _e263 = motion_y_u002e_sroa_u002e_0_u002e_0_;
+        let _e265 = motion_x_u002e_sroa_u002e_0_u002e_0_;
+        fragment_out.o0_ = vec4<f32>(_e13, _e18, _e23, _e28);
+        fragment_out.o1_ = vec2<f32>(_e248, _e246);
         fragment_out.o2_ = in4_;
         fragment_out.o3_ = vec2<f32>(in0_.x, in0_.y);
-        fragment_out.o4_ = vec4<f32>(_e31, _e41, _e36, _e46);
-        fragment_out.o5_ = vec2<f32>(_e263, _e261);
-        fragment_out.o6_ = _e259;
-        let _e284 = fragment_out;
-        return _e284;
+        fragment_out.o4_ = vec4<f32>(_e33, _e43, _e38, _e48);
+        fragment_out.o5_ = vec2<f32>(_e265, _e263);
+        fragment_out.o6_ = _e261;
+        let _e286 = fragment_out;
+        return _e286;
     }
     if (in5_.w > 0.5f) {
     } else {
         previous_depth_u002e_sroa_u002e_0_u002e_0_ = 65535u;
         motion_y_u002e_sroa_u002e_0_u002e_0_ = 0f;
         motion_x_u002e_sroa_u002e_0_u002e_0_ = 0f;
-        let _e295 = previous_depth_u002e_sroa_u002e_0_u002e_0_;
-        let _e297 = motion_y_u002e_sroa_u002e_0_u002e_0_;
-        let _e299 = motion_x_u002e_sroa_u002e_0_u002e_0_;
-        fragment_out.o0_ = vec4<f32>(_e11, _e16, _e21, _e26);
-        fragment_out.o1_ = vec2<f32>(_e246, _e244);
+        let _e297 = previous_depth_u002e_sroa_u002e_0_u002e_0_;
+        let _e299 = motion_y_u002e_sroa_u002e_0_u002e_0_;
+        let _e301 = motion_x_u002e_sroa_u002e_0_u002e_0_;
+        fragment_out.o0_ = vec4<f32>(_e13, _e18, _e23, _e28);
+        fragment_out.o1_ = vec2<f32>(_e248, _e246);
         fragment_out.o2_ = in4_;
         fragment_out.o3_ = vec2<f32>(in0_.x, in0_.y);
-        fragment_out.o4_ = vec4<f32>(_e31, _e41, _e36, _e46);
-        fragment_out.o5_ = vec2<f32>(_e299, _e297);
-        fragment_out.o6_ = _e295;
-        let _e320 = fragment_out;
-        return _e320;
+        fragment_out.o4_ = vec4<f32>(_e33, _e43, _e38, _e48);
+        fragment_out.o5_ = vec2<f32>(_e301, _e299);
+        fragment_out.o6_ = _e297;
+        let _e322 = fragment_out;
+        return _e322;
     }
-    previous_depth_u002e_sroa_u002e_0_u002e_0_ = u32(((clamp(((_e186 + (((in5_.x * _e169) + (in5_.y * _e174)) + (in5_.z * _e180))) / _e209), 0f, 1f) * 65534f) + 0.5f));
-    motion_y_u002e_sroa_u002e_0_u002e_0_ = ((0.5f - (((_e98 + (((in0_.x * _e81) + (in0_.y * _e86)) + (in0_.z * _e92))) / _e121) * 0.5f)) + ((((_e164 + (((in5_.x * _e147) + (in5_.y * _e152)) + (in5_.z * _e158))) / _e209) * 0.5f) + -0.5f));
-    motion_x_u002e_sroa_u002e_0_u002e_0_ = (((((_e76 + (((in0_.x * _e59) + (in0_.y * _e64)) + (in0_.z * _e70))) / _e121) * 0.5f) + 0.5f) - ((((_e142 + (((in5_.x * _e125) + (in5_.y * _e130)) + (in5_.z * _e136))) / _e209) * 0.5f) + 0.5f));
-    let _e356 = previous_depth_u002e_sroa_u002e_0_u002e_0_;
-    let _e358 = motion_y_u002e_sroa_u002e_0_u002e_0_;
-    let _e360 = motion_x_u002e_sroa_u002e_0_u002e_0_;
-    fragment_out.o0_ = vec4<f32>(_e11, _e16, _e21, _e26);
-    fragment_out.o1_ = vec2<f32>(_e246, _e244);
+    previous_depth_u002e_sroa_u002e_0_u002e_0_ = u32(((clamp(((_e188 + (((in5_.x * _e171) + (in5_.y * _e176)) + (in5_.z * _e182))) / _e211), 0f, 1f) * 65534f) + 0.5f));
+    motion_y_u002e_sroa_u002e_0_u002e_0_ = ((0.5f - (((_e100 + (((in0_.x * _e83) + (in0_.y * _e88)) + (in0_.z * _e94))) / _e123) * 0.5f)) + ((((_e166 + (((in5_.x * _e149) + (in5_.y * _e154)) + (in5_.z * _e160))) / _e211) * 0.5f) + -0.5f));
+    motion_x_u002e_sroa_u002e_0_u002e_0_ = (((((_e78 + (((in0_.x * _e61) + (in0_.y * _e66)) + (in0_.z * _e72))) / _e123) * 0.5f) + 0.5f) - ((((_e144 + (((in5_.x * _e127) + (in5_.y * _e132)) + (in5_.z * _e138))) / _e211) * 0.5f) + 0.5f));
+    let _e358 = previous_depth_u002e_sroa_u002e_0_u002e_0_;
+    let _e360 = motion_y_u002e_sroa_u002e_0_u002e_0_;
+    let _e362 = motion_x_u002e_sroa_u002e_0_u002e_0_;
+    fragment_out.o0_ = vec4<f32>(_e13, _e18, _e23, _e28);
+    fragment_out.o1_ = vec2<f32>(_e248, _e246);
     fragment_out.o2_ = in4_;
     fragment_out.o3_ = vec2<f32>(in0_.x, in0_.y);
-    fragment_out.o4_ = vec4<f32>(_e31, _e41, _e36, _e46);
-    fragment_out.o5_ = vec2<f32>(_e360, _e358);
-    fragment_out.o6_ = _e356;
-    let _e381 = fragment_out;
-    return _e381;
+    fragment_out.o4_ = vec4<f32>(_e33, _e43, _e38, _e48);
+    fragment_out.o5_ = vec2<f32>(_e362, _e360);
+    fragment_out.o6_ = _e358;
+    let _e383 = fragment_out;
+    return _e383;
 }
 
 @fragment
@@ -203,10 +203,10 @@ fn fs_main_emissive_identity(@builtin(position) position_1: vec4<f32>) -> Fragme
 
 @fragment
 fn fs_main_textured(@builtin(position) position_2: vec4<f32>, @location(1) in1_1: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_1: u32, @location(6) in6_: vec2<f32>) -> FragmentOut_2 {
-    var fragment_out_2: FragmentOut_2;
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;
-    var encoded_y_u002e_sroa_u002e_0_u002e_0_1: f32;
     var encoded_x_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var encoded_y_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var fragment_out_2: FragmentOut_2;
 
     let _e8 = vec2<f32>(in2_.x, in2_.y);
     let _e11 = textureSample(tex_0_3_, sampler_0_8_, _e8);
@@ -238,53 +238,53 @@ fn fs_main_textured(@builtin(position) position_2: vec4<f32>, @location(1) in1_1
         encoded_x_u002e_sroa_u002e_0_u002e_0_1 = _e154;
         let _e161 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
         let _e163 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
-        let _e165 = (in4_1 * 80u);
-        let _e170 = storage_0_2_[(_e165 | 4u)];
-        let _e176 = storage_0_2_[(_e165 | 5u)];
-        let _e182 = storage_0_2_[(_e165 | 6u)];
-        let _e188 = storage_0_2_[(_e165 | 7u)];
-        let _e193 = storage_0_2_[(_e165 | 9u)];
-        let _e199 = storage_0_2_[(_e165 | 2u)];
-        let _e205 = storage_0_2_[(_e165 + 48u)];
-        let _e210 = (((_e30.x + -1f) * _e39) + 1f);
-        fragment_out_2.o0_ = vec4<f32>((_e11.x * _e170), (_e11.y * _e176), (_e11.z * _e182), _e188);
+        let _e167 = ((in4_1 & 4095u) * 80u);
+        let _e172 = storage_0_2_[(_e167 | 4u)];
+        let _e178 = storage_0_2_[(_e167 | 5u)];
+        let _e184 = storage_0_2_[(_e167 | 6u)];
+        let _e190 = storage_0_2_[(_e167 | 7u)];
+        let _e195 = storage_0_2_[(_e167 | 9u)];
+        let _e201 = storage_0_2_[(_e167 | 2u)];
+        let _e207 = storage_0_2_[(_e167 + 48u)];
+        let _e212 = (((_e30.x + -1f) * _e39) + 1f);
+        fragment_out_2.o0_ = vec4<f32>((_e11.x * _e172), (_e11.y * _e178), (_e11.z * _e184), _e190);
         fragment_out_2.o1_ = vec2<f32>(_e163, _e161);
         fragment_out_2.o2_ = in4_1;
         fragment_out_2.o3_ = vec2<f32>(_e20.x, _e20.y);
-        fragment_out_2.o4_ = vec4<f32>((_e16.y * _e193), (_e16.z * _e199), _e20.z, _e205);
-        fragment_out_2.o7_ = vec2<f32>(_e210, _e210);
-        let _e229 = fragment_out_2;
-        return _e229;
+        fragment_out_2.o4_ = vec4<f32>((_e16.y * _e195), (_e16.z * _e201), _e20.z, _e207);
+        fragment_out_2.o7_ = vec2<f32>(_e212, _e212);
+        let _e231 = fragment_out_2;
+        return _e231;
     }
-    let _e233 = sign(_e154);
-    let _e242 = sign(_e155);
-    encoded_y_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e154)) * select(_e242, 1f, (_e242 == 0f)));
-    encoded_x_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e155)) * select(_e233, 1f, (_e233 == 0f)));
-    let _e251 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
-    let _e253 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
-    let _e255 = (in4_1 * 80u);
-    let _e260 = storage_0_2_[(_e255 | 4u)];
-    let _e266 = storage_0_2_[(_e255 | 5u)];
-    let _e272 = storage_0_2_[(_e255 | 6u)];
-    let _e278 = storage_0_2_[(_e255 | 7u)];
-    let _e283 = storage_0_2_[(_e255 | 9u)];
-    let _e289 = storage_0_2_[(_e255 | 2u)];
-    let _e295 = storage_0_2_[(_e255 + 48u)];
-    let _e300 = (((_e30.x + -1f) * _e39) + 1f);
-    fragment_out_2.o0_ = vec4<f32>((_e11.x * _e260), (_e11.y * _e266), (_e11.z * _e272), _e278);
-    fragment_out_2.o1_ = vec2<f32>(_e253, _e251);
+    let _e235 = sign(_e154);
+    let _e244 = sign(_e155);
+    encoded_y_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e154)) * select(_e244, 1f, (_e244 == 0f)));
+    encoded_x_u002e_sroa_u002e_0_u002e_0_1 = ((1f - abs(_e155)) * select(_e235, 1f, (_e235 == 0f)));
+    let _e253 = encoded_y_u002e_sroa_u002e_0_u002e_0_1;
+    let _e255 = encoded_x_u002e_sroa_u002e_0_u002e_0_1;
+    let _e259 = ((in4_1 & 4095u) * 80u);
+    let _e264 = storage_0_2_[(_e259 | 4u)];
+    let _e270 = storage_0_2_[(_e259 | 5u)];
+    let _e276 = storage_0_2_[(_e259 | 6u)];
+    let _e282 = storage_0_2_[(_e259 | 7u)];
+    let _e287 = storage_0_2_[(_e259 | 9u)];
+    let _e293 = storage_0_2_[(_e259 | 2u)];
+    let _e299 = storage_0_2_[(_e259 + 48u)];
+    let _e304 = (((_e30.x + -1f) * _e39) + 1f);
+    fragment_out_2.o0_ = vec4<f32>((_e11.x * _e264), (_e11.y * _e270), (_e11.z * _e276), _e282);
+    fragment_out_2.o1_ = vec2<f32>(_e255, _e253);
     fragment_out_2.o2_ = in4_1;
     fragment_out_2.o3_ = vec2<f32>(_e20.x, _e20.y);
-    fragment_out_2.o4_ = vec4<f32>((_e16.y * _e283), (_e16.z * _e289), _e20.z, _e295);
-    fragment_out_2.o7_ = vec2<f32>(_e300, _e300);
-    let _e319 = fragment_out_2;
-    return _e319;
+    fragment_out_2.o4_ = vec4<f32>((_e16.y * _e287), (_e16.z * _e293), _e20.z, _e299);
+    fragment_out_2.o7_ = vec2<f32>(_e304, _e304);
+    let _e323 = fragment_out_2;
+    return _e323;
 }
 
 @vertex
 fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_1: vec3<f32>, @location(1) in1_2: vec3<f32>, @location(2) in2_1: vec2<f32>, @location(3) in3_1: vec3<f32>, @location(6) in6_1: vec2<f32>) -> VertexOut {
-    var vertex_out: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_: f32;
+    var vertex_out: VertexOut;
 
     let _e7 = (instance_index * 52u);
     let _e13 = storage_0_1_[_e7];
@@ -456,8 +456,8 @@ fn vs_main(@builtin(instance_index) instance_index: u32, @location(0) in0_1: vec
 
 @vertex
 fn vs_main_indirect(@builtin(instance_index) instance_index_1: u32, @location(0) in0_2: vec3<f32>, @location(1) in1_3: vec3<f32>, @location(2) in2_2: vec2<f32>, @location(3) in3_2: vec3<f32>, @location(6) in6_2: vec2<f32>) -> VertexOut {
-    var vertex_out_1: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_1: f32;
+    var vertex_out_1: VertexOut;
 
     let _e8 = storage_1_0_[instance_index_1];
     let _e10 = (_e8 * 52u);

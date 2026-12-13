@@ -25,6 +25,7 @@ pub use msaa::fs_main_lighting_textured_msaa;
 
 use layout::GROUP;
 use layout::LIGHTING_SAMPLER_BINDING;
+use ornis_gpu_abi::material_id::INDEX_MASK;
 use ornis_gpu_openpbr::layers::normalize3;
 use ornis_gpu_openpbr::math::octahedral_decode;
 use ornis_gpu_openpbr::math::sub3;
@@ -121,7 +122,8 @@ pub fn fs_main_lighting(
     let normal_y =
         normal_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 1>(lighting_sampler, u, w);
     let world_pos = layout::reconstruct_world_pos(&camera, u, w, depth);
-    let material_id = material_id_tex.load((u * width as f32) as u32, (w * height as f32) as u32);
+    let material_id =
+        material_id_tex.load((u * width as f32) as u32, (w * height as f32) as u32) & INDEX_MASK;
     let n = octahedral_decode((normal_x, normal_y));
     let cam_pos = layout::camera_position(&camera);
     let v = normalize3(sub3(cam_pos, world_pos));
@@ -243,7 +245,8 @@ pub fn fs_main_lighting_textured(
     let normal_y =
         normal_tex.sample_lane::<GROUP, LIGHTING_SAMPLER_BINDING, 1>(lighting_sampler, u, w);
     let world_pos = layout::reconstruct_world_pos(&camera, u, w, depth);
-    let material_id = material_id_tex.load((u * width as f32) as u32, (w * height as f32) as u32);
+    let material_id =
+        material_id_tex.load((u * width as f32) as u32, (w * height as f32) as u32) & INDEX_MASK;
     // qual:allow(dry, fragment) reason: "both lighting entries rebuild the view vector from the decoded normal"
     let n = octahedral_decode((normal_x, normal_y));
     let cam_pos = layout::camera_position(&camera);

@@ -305,7 +305,9 @@ fn untexture_material(
     };
     upload.materials.push(material);
     upload.material_images.push(None);
-    let slot = MaterialIdx::from_raw((upload.materials.len() - 1) as u32);
+    // Keep the receiver layer: the untextured slot is a new table row, not a
+    // new layer, and a decal mask must still see the object's layer.
+    let slot = MaterialIdx::with_layer((upload.materials.len() - 1) as u32, index.layer());
     shared.insert(index, slot);
     slot
 }

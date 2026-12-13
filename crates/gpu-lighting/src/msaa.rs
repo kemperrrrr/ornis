@@ -27,6 +27,7 @@ use crate::walk::shade;
 use crate::walk::tangent_frame;
 use layout::GROUP;
 use layout::LIGHTING_SAMPLER_BINDING;
+use ornis_gpu_abi::material_id::INDEX_MASK;
 use ornis_gpu_openpbr::layers::normalize3;
 use ornis_gpu_openpbr::math::add3;
 use ornis_gpu_openpbr::math::mul3;
@@ -236,7 +237,7 @@ pub fn fs_main_lighting_msaa(
     let mut s = 0;
     while s < MSAA_SAMPLES {
         let depth = depth_tex.load_sample(texel_x, texel_y, s);
-        let id = material_id_tex.load_sample(texel_x, texel_y, s);
+        let id = material_id_tex.load_sample(texel_x, texel_y, s) & INDEX_MASK;
         let n = octahedral_decode((
             normal_tex.load_sample::<0>(texel_x, texel_y, s),
             normal_tex.load_sample::<1>(texel_x, texel_y, s),
@@ -412,7 +413,7 @@ pub fn fs_main_lighting_textured_msaa(
     let mut s = 0;
     while s < MSAA_SAMPLES {
         let depth = depth_tex.load_sample(texel_x, texel_y, s);
-        let id = material_id_tex.load_sample(texel_x, texel_y, s);
+        let id = material_id_tex.load_sample(texel_x, texel_y, s) & INDEX_MASK;
         let n = octahedral_decode((
             normal_tex.load_sample::<0>(texel_x, texel_y, s),
             normal_tex.load_sample::<1>(texel_x, texel_y, s),

@@ -142,6 +142,12 @@ pub const TEXTURE_LOAD_2D_F32_SAMPLE_AUTO: &str = "texture_load_2d_f32_sample_au
 /// multisampled `texture_2d<u32>`.
 pub const TEXTURE_LOAD_2D_U32_SAMPLE: &str = "texture_load_2d_u32_sample";
 
+/// `(param i32 × 5) (result i32)` — first lane of sample `s`, or mip 0 at 1x.
+///
+/// Like [`TEXTURE_LOAD_2D_F32_SAMPLE_AUTO`] for integer targets: the sample
+/// operand is read only when the bound texture is declared multisampled.
+pub const TEXTURE_LOAD_2D_U32_SAMPLE_AUTO: &str = "texture_load_2d_u32_sample_auto";
+
 /// `(param i32 × 6) (result f32)` — lane `lane` of sample `s` of a
 /// multisampled `texture_2d<f32>`.
 pub const TEXTURE_LOAD_2D_F32X4_SAMPLE: &str = "texture_load_2d_f32x4_sample";

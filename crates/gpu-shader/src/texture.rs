@@ -47,6 +47,26 @@ impl<const G: u32, const B: u32> Texture2dU32<G, B> {
             crate::host_unavailable()
         }
     }
+
+    /// First lane of sample `sample`, or mip 0 on a single-sample texture.
+    ///
+    /// The operand is the sample index when the bound texture is declared
+    /// multisampled and is ignored otherwise, so a kernel passing
+    /// `@builtin(sample_index)` serves both builds.
+    // qual:allow(test_quality, untested) reason: "wasm import shim; both builds are pinned by the checked-in artifacts (build-shaders --check)"
+    #[inline(always)]
+    pub fn load_at_sample(&self, x: u32, y: u32, sample: u32) -> u32 {
+        let _ = self;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::abi::texture_load_u32_sample_auto(G, B, x, y, sample)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (x, y, sample);
+            crate::host_unavailable()
+        }
+    }
 }
 
 /// Sampled `texture_2d<f32>` at `(G, B)`.

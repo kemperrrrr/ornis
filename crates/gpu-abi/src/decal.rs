@@ -21,8 +21,13 @@ pub const PARAM_METALLIC: u32 = 1;
 pub const PARAM_CUTOFF: u32 = 2;
 /// Tangent-space normal scale, lane of the parameters (`0` disables the map).
 pub const PARAM_NORMAL_SCALE: u32 = 3;
-/// `f32` words of one decal: `mat4` inverse model, `vec4` colour, `vec4` params.
-pub const DECAL_WORDS: u32 = PARAMS_OFFSET + 4;
+/// First word of the receiver mask.
+pub const MASK_OFFSET: u32 = PARAMS_OFFSET + 4;
+/// Receiver-mask lane: bit `n` paints layer `n`.
+pub const PARAM_RECEIVER: u32 = 0;
+/// `f32` words of one decal: `mat4` inverse model, `vec4` colour, `vec4`
+/// params, `vec4` receiver mask.
+pub const DECAL_WORDS: u32 = MASK_OFFSET + 4;
 /// Width of the mask fade at the box walls, in local `[-1, 1]` units.
 pub const EDGE_FADE: f32 = 0.15;
 /// Tolerance of the normal-cutoff comparison.

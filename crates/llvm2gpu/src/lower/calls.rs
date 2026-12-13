@@ -234,6 +234,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 SingleSample::Reject,
             );
         }
+        if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_LOAD_2D_U32_SAMPLE_AUTO {
+            return self.texture_load_sample_of(
+                out,
+                args,
+                TextureKind::Unsigned,
+                None,
+                SingleSample::Mip0,
+            );
+        }
         if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_LOAD_2D_F32_SAMPLE {
             return self.texture_load_sample_of(
                 out,

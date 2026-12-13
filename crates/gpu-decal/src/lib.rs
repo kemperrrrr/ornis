@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=325) reason: "one kernel: the shared ABI, the camera reconstruction, the depth-normal helpers and the fragment"
+// qual:allow(srp, file_length=338) reason: "one kernel: the shared ABI, the camera reconstruction, the depth-normal helpers and the fragment"
 //! Deferred decal kernel for the stable Rust → LLVM IR → WGSL path.
 //!
 //! One instanced fullscreen quad per decal: the fragment reconstructs the
@@ -28,11 +28,14 @@ use ornis_gpu_abi::decal::COLOR_OFFSET;
 use ornis_gpu_abi::decal::COS_EPS;
 use ornis_gpu_abi::decal::DECAL_WORDS;
 use ornis_gpu_abi::decal::EDGE_FADE;
+use ornis_gpu_abi::decal::MASK_OFFSET;
 use ornis_gpu_abi::decal::PARAM_CUTOFF;
 use ornis_gpu_abi::decal::PARAM_METALLIC;
 use ornis_gpu_abi::decal::PARAM_NORMAL_SCALE;
+use ornis_gpu_abi::decal::PARAM_RECEIVER;
 use ornis_gpu_abi::decal::PARAM_ROUGHNESS;
 use ornis_gpu_abi::decal::PARAMS_OFFSET;
+use ornis_gpu_abi::material_id::LAYER_SHIFT;
 use ornis_gpu_openpbr::math::octahedral_encode;
 use ornis_gpu_shader::DepthTexture2d;
 use ornis_gpu_shader::GpuStruct;
@@ -41,6 +44,7 @@ use ornis_gpu_shader::Sampler;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Texture2d;
+use ornis_gpu_shader::Texture2dU32;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::cross_lane;
@@ -212,9 +216,10 @@ pub fn vs_main() {
 /// paint.
 #[gpu_entry(fragment)]
 // qual:allow(complexity, magic_numbers) reason: "word offsets of the packed DecalInstance layout (mat4, color, params)"
-// qual:allow(complexity, max_function_lines=229) reason: "one fragment: reconstruct the surface, project it into the decal, build the tangent frame and blend three layers"
-// qual:allow(complexity, max_cognitive=21) reason: "one fragment: the box test, the 3-tap normal, the tangent frame and the three layer writes are sequential decisions"
-// qual:allow(srp, max_parameters=7) reason: "one parameter per binding: depth, camera, storage and the three material maps plus the sampler"
+// qual:allow(complexity, max_function_lines=239) reason: "one fragment: reconstruct the surface, project it into the decal, build the tangent frame and blend three layers"
+// qual:allow(complexity, max_cognitive=22) reason: "one fragment: the box test, the 3-tap normal, the tangent frame and the three layer writes are sequential decisions"
+// qual:allow(srp, max_parameters=8) reason: "one parameter per binding: depth, camera, storage, the three material maps, the sampler and the material id"
+#[allow(clippy::too_many_arguments)]
 pub fn fs_main(
     #[gpu(depth_texture_2d, group = 0, binding = 0)] depth_tex: DepthTexture2d,
     #[gpu(uniform, group = 0, binding = 1)] camera: Uniform<Camera>,
@@ -223,6 +228,7 @@ pub fn fs_main(
     #[gpu(texture_2d, group = 0, binding = 4)] metallic_roughness_tex: Texture2d,
     #[gpu(texture_2d, group = 0, binding = 5)] normal_tex: Texture2d,
     #[gpu(sampler, group = 0, binding = 6)] material_sampler: Sampler,
+    #[gpu(texture_2d_u32, group = 0, binding = 7)] material_id_tex: Texture2dU32,
 ) {
     let u = fragment_input_lane::<{ UV_LOCATION }, 2, 0>();
     let v = fragment_input_lane::<{ UV_LOCATION }, 2, 1>();
@@ -270,6 +276,16 @@ pub fn fs_main(
     // discard alone only demotes the invocation (the rest would still run as
     // a helper lane), so the return is what actually skips the work.
     if inside * on_surface == 0.0 {
+        fragment_discard();
+        return;
+    }
+
+    // Receiver mask: the object's layer rides in the high bits of the g-buffer
+    // material id, and the decal paints only the layers its mask names.
+    let packed_id = material_id_tex.load_at_sample(xi, yi, sample);
+    let layer = packed_id >> LAYER_SHIFT;
+    let receiver_mask = decals.load(base + MASK_OFFSET + PARAM_RECEIVER) as u32;
+    if ((1 << layer) & receiver_mask) == 0 {
         fragment_discard();
         return;
     }

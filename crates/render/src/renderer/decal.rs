@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=511) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
+// qual:allow(srp, file_length=519) reason: "one subsystem: the decal pass, its pipeline and bind group, and the screen-rect projection that feeds it"
 //! Deferred decal pass: projects decal boxes into the g-buffer before lighting.
 //!
 //! One instanced fullscreen quad per decal; the fragment stage (see
@@ -47,6 +47,8 @@ const BOX_CORNERS: [Vec3; 8] = [
 pub(crate) struct DecalTargets<'a> {
     /// Hardware depth of the geometry pass.
     pub depth: &'a wgpu::TextureView,
+    /// Material id (the object layer is in its high bits).
+    pub material_id: &'a wgpu::TextureView,
     /// Albedo layer (RGB blended, alpha kept).
     pub albedo: &'a wgpu::TextureView,
     /// Octahedral normal layer (RG blended).
@@ -294,6 +296,7 @@ impl Renderer3D {
     ) {
         let DecalTargets {
             depth,
+            material_id,
             albedo,
             normal,
             material_params,
@@ -372,6 +375,7 @@ impl Renderer3D {
                 &DecalBinding {
                     camera: &self.camera_buffer,
                     depth,
+                    material_id,
                     decals: wgpu::BufferBinding {
                         buffer: &buffer,
                         offset: 0,
@@ -509,6 +513,7 @@ fn create_decal_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
 struct DecalBinding<'a> {
     camera: &'a wgpu::Buffer,
     depth: &'a wgpu::TextureView,
+    material_id: &'a wgpu::TextureView,
     decals: wgpu::BufferBinding<'a>,
     material: Option<&'a DecalMaterial>,
     fallback: &'a wgpu::TextureView,
@@ -541,6 +546,7 @@ fn decal_bind_group(
         shaders::bind_group_entries(&shaders::decal_generated::DECAL_RESOURCES, |resource| {
             match resource.name {
                 "depth_tex" => Some(wgpu::BindingResource::TextureView(binding.depth)),
+                "material_id_tex" => Some(wgpu::BindingResource::TextureView(binding.material_id)),
                 "camera" => Some(binding.camera.as_entire_binding()),
                 "decals" => Some(wgpu::BindingResource::Buffer(binding.decals.clone())),
                 "base_color_tex" => Some(wgpu::BindingResource::TextureView(base_color)),
@@ -571,14 +577,17 @@ fn decal_shader_module(device: &wgpu::Device, sample_count: u32) -> wgpu::Shader
 
 /// Builds the decal pipeline for `sample_count`.
 // qual:allow(dry, boilerplate) reason: "the primitive and multisample states are wgpu descriptors with two non-default fields"
-// qual:allow(complexity, max_function_lines=81) reason: "one pipeline: layout from the resource table, three colour targets and the descriptor"
+// qual:allow(complexity, max_function_lines=84) reason: "one pipeline: layout from the resource table, three colour targets and the descriptor"
 fn create_decal_pipeline(device: &wgpu::Device, sample_count: u32) -> DecalPipeline {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = shaders::decal_generated::DECAL_RESOURCES
         .iter()
         // Only the depth buffer is multisampled at 4x; the material maps stay
         // single-sample (the 4x artifact lists the depth binding).
         .map(|resource| {
-            shaders::bgl_entry(resource, sample_count > 1 && resource.name == "depth_tex")
+            shaders::bgl_entry(
+                resource,
+                sample_count > 1 && matches!(resource.name, "depth_tex" | "material_id_tex"),
+            )
         })
         .collect();
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

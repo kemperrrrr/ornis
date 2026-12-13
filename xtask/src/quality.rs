@@ -2556,7 +2556,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("all"),
         "crates/render/src/shaders/decal_msaa_generated.wgsl",
         "cargo xtask build-shaders --check (decal 4x WGSL drift)",
-        "0:0",
+        "0:0,0:7",
     );
     check_shader_artifact(
         stages,

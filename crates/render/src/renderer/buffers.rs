@@ -55,19 +55,47 @@ pub struct PerObjectGpu {
 pub struct MaterialIdx(u32);
 
 impl MaterialIdx {
+    /// Bit where the receiver layer starts in the packed id.
+    pub const LAYER_SHIFT: u32 = ornis_gpu_abi::material_id::LAYER_SHIFT;
+    /// Mask of the material table index inside the packed id.
+    pub const INDEX_MASK: u32 = ornis_gpu_abi::material_id::INDEX_MASK;
+    /// Mask of the receiver layer inside the packed id.
+    pub const LAYER_MASK: u32 = ornis_gpu_abi::material_id::LAYER_MASK;
+
     /// Wraps a raw `u32` material table index.
     pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
     }
 
-    /// Raw `u32` material table index.
+    /// Packs a material table index with the receiver layer.
+    ///
+    /// The g-buffer stores this word in the `R16Uint` material-id target:
+    /// twelve bits index the material table (4095 entries, see
+    /// [`Self::INDEX_MASK`]) and four bits name the layer a mask (like a
+    /// decal's receiver mask) tests. Out-of-range values are masked, so a
+    /// debug build asserts on authoring mistakes (a layer above
+    /// [`Self::LAYER_MASK`] would silently wrap to another layer).
+    pub const fn with_layer(index: u32, layer: u32) -> Self {
+        debug_assert!(
+            layer <= Self::LAYER_MASK,
+            "receiver layer out of range (max 15)"
+        );
+        Self(((layer & Self::LAYER_MASK) << Self::LAYER_SHIFT) | (index & Self::INDEX_MASK))
+    }
+
+    /// Raw packed `u32` as the GPU reads it.
     pub const fn as_u32(self) -> u32 {
         self.0
     }
 
-    /// Material index as `usize` for table lookups.
+    /// Material index as `usize` for table lookups (layer bits stripped).
     pub const fn index(self) -> usize {
-        self.0 as usize
+        (self.0 & Self::INDEX_MASK) as usize
+    }
+
+    /// Receiver layer of the object (`0..=15`).
+    pub const fn layer(self) -> u32 {
+        (self.0 >> Self::LAYER_SHIFT) & Self::LAYER_MASK
     }
 }
 
@@ -616,6 +644,19 @@ mod tests {
             1,
         );
         assert_eq!(validity, vec![MotionValidity::Invalid]);
+    }
+
+    #[test]
+    fn the_material_id_packs_the_layer_above_the_index() {
+        let packed = MaterialIdx::with_layer(MaterialIdx::INDEX_MASK, MaterialIdx::LAYER_MASK);
+        assert_eq!(packed.index(), MaterialIdx::INDEX_MASK as usize);
+        assert_eq!(packed.layer(), MaterialIdx::LAYER_MASK);
+        // The whole word fits the R16Uint material-id target.
+        assert!(packed.as_u32() <= u16::MAX as u32, "{}", packed.as_u32());
+        // A plain index is layer 0.
+        let plain = MaterialIdx::from_raw(7);
+        assert_eq!(plain.index(), 7);
+        assert_eq!(plain.layer(), 0);
     }
 
     #[test]
