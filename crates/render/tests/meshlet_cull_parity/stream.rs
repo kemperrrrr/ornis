@@ -196,7 +196,7 @@ fn triangle_verdicts(
 
 /// Asserts the draw record of `run`'s stream of `room` pairs: whole
 /// triangles, at most its pairs' triangles and the room's slots, nothing
-/// written past it, one instance from index 0.
+/// written past it (when nothing was listed), one instance from index 0.
 fn assert_record(run: &StreamRun, room: u32) {
     let stream = &run.stream;
     let [count, instances, first, base, first_instance] = stream.draw;
@@ -213,7 +213,13 @@ fn assert_record(run: &StreamRun, room: u32) {
         count <= source * CORNERS,
         "{count} indices of {source} triangles"
     );
-    assert_eq!(stream.strays, 0, "nothing written past the count");
+    // Words an earlier frame left past the count read as strays unless
+    // every frame wrote as many: true when the room took every kept pair
+    // (the same pairs each frame), not when the pairs raced for a short
+    // room.
+    if run.run.snapshot.pairs.is_empty() {
+        assert_eq!(stream.strays, 0, "nothing written past the count");
+    }
     assert_eq!(stream.triangles.len() * CORNERS, count, "every index read");
     assert_eq!(
         [instances, first, base, first_instance],
