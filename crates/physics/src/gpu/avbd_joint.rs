@@ -165,8 +165,8 @@ mod tests {
             (JOINT_LAM_A, [-4.0, -5.0, -6.0]),
             (JOINT_PEN_A, [400.0, 500.0, 600.0]),
         ] {
-            for lane in 0..expected.len() {
-                assert_eq!(scene.words[base + offset + lane], expected[lane]);
+            for (lane, expected) in expected.iter().enumerate() {
+                assert_eq!(scene.words[base + offset + lane], *expected);
             }
         }
         for lane in 0..joint(GpuJointKind::Fixed).q_ref.len() {

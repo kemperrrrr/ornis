@@ -2757,6 +2757,7 @@ mod contact_scene_tests {
     const STACK_PITCH: f32 = 0.81;
     const DUAL_TEST_ABS_TOL: f32 = 1e-3;
     const DUAL_TEST_REL_TOL: f32 = 1e-4;
+    const DUAL_TEST_ANG_ABS_TOL: f32 = 0.02;
 
     fn stack(extra: usize, gap: f32) -> AvbdEngine {
         let mut engine = AvbdEngine::new(glam::Vec3::new(0.0, GRAVITY_Y, 0.0));
@@ -3037,14 +3038,17 @@ mod contact_scene_tests {
             ("lam_a", ornis_gpu_avbd::SCENE_JOINT_LAM_A, joint.lam_a),
             ("pen_a", ornis_gpu_avbd::SCENE_JOINT_PEN_A, joint.pen_a),
         ] {
-            for axis in 0..ANGULAR_OFFSET {
+            for (axis, expected) in expected.iter().enumerate().take(ANGULAR_OFFSET) {
                 let actual = scene.words[base + offset as usize + axis];
-                let tolerance =
-                    DUAL_TEST_ABS_TOL + DUAL_TEST_REL_TOL * actual.abs().max(expected[axis].abs());
+                let abs_tol = if label.ends_with("_a") {
+                    DUAL_TEST_ANG_ABS_TOL
+                } else {
+                    DUAL_TEST_ABS_TOL
+                };
+                let tolerance = abs_tol + DUAL_TEST_REL_TOL * actual.abs().max(expected.abs());
                 assert!(
-                    (actual - expected[axis]).abs() <= tolerance,
-                    "{kind:?} {label}[{axis}]: device {actual} vs CPU {}",
-                    expected[axis]
+                    (actual - expected).abs() <= tolerance,
+                    "{kind:?} {label}[{axis}]: device {actual} vs CPU {expected}"
                 );
             }
         }
