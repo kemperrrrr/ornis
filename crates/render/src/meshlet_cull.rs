@@ -8,16 +8,20 @@
 //! appends each kept pair's instance to its meshlet's instance list:
 //!
 //! * one list per meshlet, [`MeshletFrame::list_stride`] words apart (a
-//!   region's room, rounded up to the storage offset alignment), holding
+//!   region's room, rounded up to the storage offset alignment when each
+//!   list binds on its own), holding
 //!   the kept instances' `PerObject` indices in no fixed order;
 //! * one `DrawIndexedIndirectArgs` per meshlet over its static triangles in
 //!   [`meshlet_indices`] (the mesh's own vertex numbers), whose instance
 //!   count the kernel counts up — the template [`meshlet_draws`] fills it
-//!   once per geometry, and the args entry resets the counts every frame.
+//!   once per geometry, and the args entry resets the counts (and sets the
+//!   first instances) every frame.
 //!
-//! The renderer draws each meshlet with the g-buffer's indirect vertex
-//! entry, its list bound as the visible list: the instance draw of the
-//! culler's levels, at meshlet granularity.
+//! The renderer draws the meshlets with the g-buffer's indirect vertex
+//! entry, the lists bound as the visible list: the instance draw of the
+//! culler's levels, at meshlet granularity — one multi-draw over all the
+//! lists, each record's first instance at its list, on a device with
+//! [`MESHLET_DRAW_FEATURES`]; else one draw per meshlet over its own list.
 //!
 //! Each dispatch is sized on the GPU from its level's listed instance
 //! count (the kernel's `cs_main_meshlet_args`), not from the region's
@@ -27,8 +31,9 @@
 //! per mesh as a [`MeshletGeometry`]. `meshlet_cull_reference` is the CPU
 //! mirror the parity gate holds the kernel to. The renderer draws the
 //! output in the g-buffer pass when meshlet culling is on (stage 2b, see
-//! [`Renderer3D::set_meshlet_culling`]): one indexed indirect draw per
-//! meshlet.
+//! [`Renderer3D::set_meshlet_culling`]).
+//!
+//! [`MESHLET_DRAW_FEATURES`]: crate::meshlet_cull::MESHLET_DRAW_FEATURES
 //!
 //! [`Culler`]: crate::gpu_culling::Culler
 //! [`MeshletCull`]: crate::meshlet_cull::MeshletCull
@@ -71,11 +76,18 @@ const TRIANGLE_CORNERS: u32 = 3;
 /// Words of one meshlet's draw record (a `DrawIndexedIndirectArgs`).
 pub const MESHLET_DRAW_WORDS: usize = 5;
 
+/// Device features the meshlet draw uses when the adapter has them:
+/// `INDIRECT_FIRST_INSTANCE` lets one multi-draw draw every meshlet (each
+/// record's first instance selects its list); without it, each meshlet
+/// binds its own list and draws on its own. Request them (intersected
+/// with the adapter's) when creating the device.
+pub const MESHLET_DRAW_FEATURES: wgpu::Features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
+
 /// `u32` words of [`MeshletParams`] after its `vec4`s.
 const PARAMS_WORDS: usize = 12;
 
 /// Pad words at the end of [`MeshletParams`].
-const PARAMS_PAD_WORDS: usize = 3;
+const PARAMS_PAD_WORDS: usize = 2;
 
 /// Workgroups per dispatch dimension every device supports (the WebGPU
 /// default of `max_compute_workgroups_per_dimension`).
@@ -113,6 +125,9 @@ pub struct MeshletParams {
     pub record: u32,
     /// The device's workgroup limit per dispatch dimension.
     pub group_limit: u32,
+    /// Words between two meshlets' first instances: the list stride when
+    /// one multi-draw draws every meshlet, `0` when each binds its own list.
+    pub base_stride: u32,
     /// Padding to the 16-byte uniform stride (never read).
     _pad: [u32; PARAMS_PAD_WORDS],
 }
@@ -172,13 +187,17 @@ pub struct MeshletFrame {
     pub list_stride: u32,
     /// The device's workgroup limit per dispatch dimension.
     pub group_limit: u32,
+    /// Words between two meshlets' first instances (see
+    /// [`MeshletParams::base_stride`]).
+    pub base_stride: u32,
 }
 
 impl MeshletFrame {
     /// The frame of `view` over a culler with `region` slots per region,
     /// its meshlets' lists `list_stride` words apart (at least `region`),
     /// under the workgroup limit every device supports (a device of a
-    /// higher one raises [`Self::group_limit`]).
+    /// higher one raises [`Self::group_limit`]), every meshlet drawn from
+    /// instance `0` (one multi-draw sets [`Self::base_stride`]).
     #[must_use]
     pub fn new(view: &MeshletView, region: u32, list_stride: u32) -> Self {
         Self {
@@ -188,6 +207,7 @@ impl MeshletFrame {
             region,
             list_stride: list_stride.max(region),
             group_limit: DEFAULT_GROUP_LIMIT,
+            base_stride: 0,
         }
     }
 
@@ -207,6 +227,7 @@ impl MeshletFrame {
             backface: self.backface,
             record: 0,
             group_limit: self.group_limit,
+            base_stride: self.base_stride,
             _pad: [0; PARAMS_PAD_WORDS],
         }
     }

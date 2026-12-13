@@ -112,12 +112,15 @@ impl Gpu {
         .map_err(|_| ViewportError::NoAdapter)?;
         let mut limits = adapter.limits();
         limits.max_storage_buffers_per_shader_stage = MAX_STORAGE_BUFFERS_PER_STAGE;
+        // Texture compression and the one-call meshlet draw, where offered.
+        let available = adapter.features();
+        let required_features =
+            ornis_render::texture_upload::texture_compression_features(available)
+                | (available & ornis_render::meshlet_cull::MESHLET_DRAW_FEATURES);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("shell viewport device"),
             default_queue: wgpu::QueueDescriptor { label: None },
-            required_features: ornis_render::texture_upload::texture_compression_features(
-                adapter.features(),
-            ),
+            required_features,
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::Performance,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),

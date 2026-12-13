@@ -10,9 +10,12 @@
 //! eye recovered from it, [`MeshletView::of_camera`]). The g-buffer pass
 //! then records its dispatches right after the instance compaction and
 //! draws the kept meshlets through the indirect g-buffer pipeline — the
-//! one the culler's levels draw with — issuing one `draw_indexed_indirect`
-//! per meshlet over its triangles, with its instance list bound as the
-//! visible list, instead of one per LOD level over whole instances.
+//! one the culler's levels draw with — issuing an indexed indirect draw
+//! per meshlet over its triangles, with its instance list as the visible
+//! list, instead of one per LOD level over whole instances: all of them in
+//! one `multi_draw_indexed_indirect` over every list on a device with
+//! [`MESHLET_DRAW_FEATURES`](crate::meshlet_cull::MESHLET_DRAW_FEATURES),
+//! else one `draw_indexed_indirect` per meshlet over its own list.
 //!
 //! Only the finest LOD level goes through the meshlets (`MESHLET_LEVELS`):
 //! the coarser ones (a few wide meshlets each, where the per-meshlet draws

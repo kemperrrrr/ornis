@@ -1,11 +1,19 @@
-//! The draw of the meshlet culling's output (#235, stage 2b): per drawn
-//! meshlet, the g-buffer indirect vertex entry's group 1 over the
-//! meshlet's instance list, and one indexed indirect draw over the
-//! meshlet's triangles with the instance count the kernel counted.
+//! The draw of the meshlet culling's output (#235, stage 2b, #385): the
+//! g-buffer indirect vertex entry's group 1 over the instance lists, and
+//! per drawn meshlet an indexed indirect draw over its triangles with the
+//! instance count the kernel counted.
+//!
+//! On a device with [`MESHLET_DRAW_FEATURES`] the group binds every list
+//! and one `multi_draw_indexed_indirect` draws all the meshlets, each
+//! record's first instance (set by the args kernel) at its list. Without
+//! it, each meshlet binds its own list and draws from instance `0` — one
+//! group and one draw per meshlet.
 //!
 //! Every meshlet is drawn, kept pairs or not: the instance count lives on
 //! the GPU, and `multi_draw_indexed_indirect_count` (which would skip the
 //! empty ones) is not part of WebGPU.
+//!
+//! [`MESHLET_DRAW_FEATURES`]: crate::meshlet_cull::MESHLET_DRAW_FEATURES
 //!
 //! The draw records' static words come from the geometry's template,
 //! copied in only when the geometry or the draw buffer changes; the args
@@ -20,11 +28,14 @@ use crate::meshlet_cull::{MESHLET_DRAW_WORDS, MeshletGeometry};
 /// What one frame draws its kept meshlets with, self-contained so the
 /// draw does not depend on the culling's or the geometry's later state.
 pub(crate) struct MeshletDraws {
-    /// The list group of every meshlet the lists have room for (see
-    /// [`MeshletCull::draws`]); the frame draws the first `drawn`.
+    /// The list groups (see [`MeshletCull::draws`]): one over every list
+    /// for [`Self::at_once`], else one per meshlet the lists have room for,
+    /// of which the frame draws the first `drawn`.
     groups: Arc<[wgpu::BindGroup]>,
     /// Meshlets of the frame's culled levels.
-    drawn: usize,
+    drawn: u32,
+    /// Whether one multi-draw draws every meshlet over the first group.
+    at_once: bool,
     /// The geometry's meshlet-ordered indices.
     indices: wgpu::Buffer,
     /// The draw records the frame's culling counted into.
@@ -34,9 +45,10 @@ pub(crate) struct MeshletDraws {
 impl MeshletCull {
     /// The draws of the last [`record`](Self::record) of `geometry`: its
     /// lists' groups (`layout`, group 1 of the indirect g-buffer pipelines:
-    /// the visible list at binding 0), one per meshlet the lists have room
-    /// for, cached until the lists move (a grown output, another region,
-    /// stride or room); a frame culling fewer levels draws a prefix.
+    /// the visible list at binding 0) — one over every list for a
+    /// multi-draw, else one per meshlet the lists have room for — cached
+    /// until the lists move (a grown output, another region, stride or
+    /// room); a frame culling fewer levels draws a prefix.
     pub(crate) fn draws(
         &mut self,
         device: &wgpu::Device,
@@ -62,7 +74,8 @@ impl MeshletCull {
             }
         };
         MeshletDraws {
-            drawn: (self.lists.drawn as usize).min(groups.len()),
+            drawn: self.lists.drawn,
+            at_once: self.list_limits.at_once(),
             groups,
             indices: geometry.indices.clone(),
             records: self.draw.clone(),
@@ -83,7 +96,8 @@ impl MeshletCull {
         }
     }
 
-    /// One list group per meshlet of `meshlets` over its list.
+    /// The list groups of `meshlets` meshlets: one over every list for a
+    /// multi-draw, else one per meshlet over its list.
     fn list_groups(
         &self,
         device: &wgpu::Device,
@@ -91,8 +105,9 @@ impl MeshletCull {
         meshlets: u32,
     ) -> Arc<[wgpu::BindGroup]> {
         let stride = u64::from(self.lists.stride) * WORD_BYTES;
-        let size = NonZeroU64::new(u64::from(self.lists.region.max(1)) * WORD_BYTES);
-        (0..u64::from(meshlets))
+        let (count, size): (u32, Option<NonZeroU64>) =
+            self.list_limits.groups(meshlets, self.lists.region);
+        (0..u64::from(count))
             .map(|meshlet| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("meshlet list group"),
@@ -113,13 +128,32 @@ impl MeshletCull {
 
 impl MeshletDraws {
     /// Draws the kept meshlets: the meshlet-ordered indices as the index
-    /// buffer, then per drawn meshlet its list group and its
-    /// `draw_indexed_indirect`. The indirect pipeline, its group 0 and the
-    /// mesh's vertex buffer must be bound.
+    /// buffer, then one multi-draw over every list, or per drawn meshlet
+    /// its list group and its `draw_indexed_indirect`. The indirect
+    /// pipeline, its group 0 and the mesh's vertex buffer must be bound.
     pub(crate) fn draw(&self, rpass: &mut wgpu::RenderPass<'_>) {
         rpass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        match self.at_once {
+            true => self.draw_at_once(rpass),
+            false => self.draw_each(rpass),
+        }
+    }
+
+    /// The group over every list, then one `multi_draw_indexed_indirect`
+    /// over the drawn meshlets' records (nothing without a drawn meshlet).
+    fn draw_at_once(&self, rpass: &mut wgpu::RenderPass<'_>) {
+        let drawn = self.drawn;
+        if let Some(group) = self.groups.first().filter(|_| drawn > 0) {
+            rpass.set_bind_group(1, group, &[]);
+            rpass.multi_draw_indexed_indirect(&self.records, 0, drawn);
+        }
+    }
+
+    /// Per drawn meshlet (at most one per group), its list group and its
+    /// `draw_indexed_indirect`.
+    fn draw_each(&self, rpass: &mut wgpu::RenderPass<'_>) {
         let record = MESHLET_DRAW_WORDS as u64 * WORD_BYTES;
-        for (meshlet, group) in (0..).zip(&self.groups[..self.drawn]) {
+        for (meshlet, group) in (0..u64::from(self.drawn)).zip(self.groups.iter()) {
             rpass.set_bind_group(1, group, &[]);
             rpass.draw_indexed_indirect(&self.records, meshlet * record);
         }

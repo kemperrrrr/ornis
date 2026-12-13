@@ -14,11 +14,18 @@ pub struct MeshletSnapshot {
     /// The draw record of each meshlet of the culled levels
     /// (`DrawIndexedIndirectArgs` words).
     pub draws: Vec<[u32; MESHLET_DRAW_WORDS]>,
+    /// Words between two meshlets' first instances: the list stride when
+    /// one multi-draw draws every meshlet, `0` when each binds its own list.
+    pub base_stride: u32,
 }
 
 /// The snapshot of a draw buffer `draw` and instance lists `output` laid
-/// out by `lists`.
-fn decode(draw: &[u32], output: &[u32], lists: ListLayout) -> MeshletSnapshot {
+/// out by `lists`, the first instances `base_stride` words apart.
+fn decode(
+    draw: &[u32],
+    output: &[u32],
+    (lists, base_stride): (ListLayout, u32),
+) -> MeshletSnapshot {
     let draws: Vec<[u32; MESHLET_DRAW_WORDS]> = draw
         .chunks_exact(MESHLET_DRAW_WORDS)
         .take(lists.drawn as usize)
@@ -36,7 +43,11 @@ fn decode(draw: &[u32], output: &[u32], lists: ListLayout) -> MeshletSnapshot {
                 .map(move |&object| MeshletPair { object, meshlet })
         })
         .collect();
-    MeshletSnapshot { pairs, draws }
+    MeshletSnapshot {
+        pairs,
+        draws,
+        base_stride,
+    }
 }
 
 impl MeshletCull {
@@ -51,6 +62,7 @@ impl MeshletCull {
         let output = crate::read_bytes_back(device, queue, &self.output, self.output.size())?;
         let draw: Vec<u32> = bytemuck::pod_collect_to_vec(&draw);
         let output: Vec<u32> = bytemuck::pod_collect_to_vec(&output);
-        Some(decode(&draw, &output, self.lists))
+        let base_stride = self.list_limits.base_stride(self.lists.stride);
+        Some(decode(&draw, &output, (self.lists, base_stride)))
     }
 }

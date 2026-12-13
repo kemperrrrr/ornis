@@ -4,7 +4,7 @@
 //! The batch is a three-level LOD sphere on the armed GPU compaction
 //! (`set_indirect_draw`, the production prepare and `render_gbuffer_with_custom`).
 //! With meshlet culling on, the g-buffer draws only the level-0 meshlets
-//! inside the frustum and facing the eye, one indirect draw per meshlet
+//! inside the frustum and facing the eye, an indirect draw per meshlet
 //! over its instance list, then the coarser levels whole, and must render
 //! the pixels of the instance draw of the same frame:
 //!
@@ -12,13 +12,18 @@
 //!   frustum), behind the eye, at every level, mirrored (no cone test),
 //!   and non-uniformly scaled and rotated;
 //! * a screen-filling field of small spheres: every list fills with many
-//!   instances, frame after frame.
+//!   instances, frame after frame — on the test device (one multi-draw
+//!   over every list where the adapter has [`MESHLET_DRAW_FEATURES`]) and
+//!   on a device without them (one group and one draw per meshlet, the
+//!   WebGPU fallback).
 //!
 //! Every culled frame reports [`MeshletDrawStatus::Drawn`], and meshlets
 //! of the right shape over the wrong vertices change the pixels: the
 //! premise that the gates compare the meshlet draw, not a fallback. The
 //! upload refuses meshlets of another level count, and a batch drawing
 //! another mesh than the meshlets' keeps the instance draw.
+//!
+//! [`MESHLET_DRAW_FEATURES`]: crate::meshlet_cull::MESHLET_DRAW_FEATURES
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_assets::meshlets::MeshletSet;
@@ -30,7 +35,7 @@ use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D, test_util}
 use crate::gpu_culling::LevelRanges;
 use crate::lod::LodSelection;
 use crate::mesh::{Mesh, create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets};
-use crate::meshlet_cull::MeshletStats;
+use crate::meshlet_cull::{MESHLET_DRAW_FEATURES, MeshletStats};
 
 /// Tessellation of the finest level (24 × 16, then 12 × 8 and 6 × 4).
 const TESSELLATION: (u32, u32) = (24, 16);
@@ -278,9 +283,28 @@ fn meshlet_draw_renders_the_dense_field() {
         eprintln!("SKIPPED (meshlet_draw_renders_the_dense_field): no wgpu adapter");
         return;
     };
-    let gpu = (&device, &queue);
+    dense_field_renders((&device, &queue));
+}
+
+#[test]
+fn meshlet_draw_renders_the_dense_field_one_draw_per_meshlet() {
+    let label = "meshlet_draw_renders_the_dense_field_one_draw_per_meshlet";
+    let Some((device, queue)) = crate::headless_device(label, wgpu::Features::empty(), false)
+    else {
+        return;
+    };
+    assert!(
+        !device.features().contains(MESHLET_DRAW_FEATURES),
+        "premise: no multi-draw over the lists"
+    );
+    dense_field_renders((&device, &queue));
+}
+
+/// The dense field culled renders the unculled pixels on `gpu`, its
+/// lists holding many instances each and the cone test dropping meshlets.
+fn dense_field_renders(gpu: (&wgpu::Device, &wgpu::Queue)) {
     let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(&device, 1.0, &chain);
+    let mesh = create_sphere_lods(gpu.0, 1.0, &chain);
     let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field());
     let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
     let finest = set.level(0).expect("level 0").len();
