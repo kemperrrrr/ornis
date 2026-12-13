@@ -27,7 +27,7 @@ var<storage> storage_0_4_: array<f32>;
 var<storage, read_write> storage_0_6_: array<u32>;
 
 @compute @workgroup_size(64, 1, 1)
-fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
+fn cs_main_hiz(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     var depth_u002e_sroa_u002e_0_u002e_0_: f32;
     var far_u002e_sroa_u002e_0_u002e_0_: f32;
     var far_u002e_sroa_u002e_0_u002e_0_u002e_lcssa: f32;
