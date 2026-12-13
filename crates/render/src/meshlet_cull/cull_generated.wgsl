@@ -1600,12 +1600,12 @@ fn cs_main_meshlet_triangles(@builtin(global_invocation_id) global_invocation_id
     let _e13 = uniform_struct_0_4_1.f5_;
     let _e16 = uniform_struct_0_4_1.f6_;
     let _e19 = uniform_struct_0_4_1.f7_;
-    let _e22 = uniform_struct_0_0_.f17_;
-    let _e23 = f32(_e22);
-    let _e26 = uniform_struct_0_0_.f18_;
+    let _e22 = uniform_struct_0_0_.f13_;
+    let _e26 = uniform_struct_0_0_.f17_;
     let _e27 = f32(_e26);
-    let _e30 = uniform_struct_0_0_.f17_;
-    let _e33 = uniform_struct_0_0_.f13_;
+    let _e30 = uniform_struct_0_0_.f18_;
+    let _e31 = f32(_e30);
+    let _e34 = uniform_struct_0_0_.f17_;
     let _e39 = ((global_invocation_id_7.y * _e19) + (global_invocation_id_7.x >> 6u));
     let _e41 = (global_invocation_id_7.x & 63u);
     let _e46 = storage_0_11_[(_e4 << 1u)];
@@ -1785,8 +1785,8 @@ fn cs_main_meshlet_triangles(@builtin(global_invocation_id) global_invocation_id
     let _e814 = uniform_struct_0_0_.f22_.w;
     let _e830 = (_e814 + (((_e646 * _e802) + (_e674 * _e806)) + (_e702 * _e810)));
     let _e837 = (((((abs(_e718) + (((_e640 * abs(_e706)) + (_e668 * abs(_e710))) + (_e696 * abs(_e714)))) + (abs(_e750) + (((_e640 * abs(_e738)) + (_e668 * abs(_e742))) + (_e696 * abs(_e746))))) + (abs(_e782) + (((_e640 * abs(_e770)) + (_e668 * abs(_e774))) + (_e696 * abs(_e778))))) + ((abs(_e814) + (((_e640 * abs(_e802)) + (_e668 * abs(_e806))) + (_e696 * abs(_e810)))) * 2f)) * 0.0000009536743f);
-    let _e841 = ((0.125f / _e23) + 1f);
-    let _e845 = ((0.125f / _e27) + 1f);
+    let _e841 = ((0.125f / _e27) + 1f);
+    let _e845 = ((0.125f / _e31) + 1f);
     let _e846 = (_e841 * _e350);
     let _e848 = ((_e254 + _e846) + _e357);
     let _e849 = (_e841 * _e590);
@@ -1829,8 +1829,8 @@ fn cs_main_meshlet_triangles(@builtin(global_invocation_id) global_invocation_id
     let _e924 = select(_e921, _e922, (_e922 < _e921));
     let _e925 = (_e830 - _e837);
     if (select(_e924, _e925, (_e925 < _e924)) > 0.000001f) {
-        let _e931 = (_e23 * 0.5f);
-        let _e933 = (_e27 * 0.5f);
+        let _e931 = (_e27 * 0.5f);
+        let _e933 = (_e31 * 0.5f);
         let _e934 = (_e254 / _e350);
         let _e935 = (_e286 / _e350);
         let _e936 = (_e357 / _e921);
@@ -1860,10 +1860,10 @@ fn cs_main_meshlet_triangles(@builtin(global_invocation_id) global_invocation_id
         let _e998 = (_e957 - _e940);
         let _e999 = (_e972 - _e938);
         let _e1000 = (_e974 - _e940);
-        if (((((_e994 * 8f) * _e996) + (((_e997 * _e1000) - (_e998 * _e999)) + (((abs(_e998) + abs(_e1000)) * (_e994 * 2f)) + ((abs(_e997) + abs(_e999)) * (_e996 * 2f))))) * f32(_e33)) < 0f) {
+        if (((((_e994 * 8f) * _e996) + (((_e997 * _e1000) - (_e998 * _e999)) + (((abs(_e998) + abs(_e1000)) * (_e994 * 2f)) + ((abs(_e997) + abs(_e999)) * (_e996 * 2f))))) * f32(_e22)) < 0f) {
             return;
         }
-        if (_e30 == 0u) {
+        if (_e34 == 0u) {
             let _e1030 = atomicAdd((&atomic_storage_0_6_[_e7]), 3u);
             let _e1032 = (_e39 << 6u);
             storage_0_14_[_e1030] = (_e74 + _e1032);
