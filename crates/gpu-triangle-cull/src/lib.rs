@@ -56,17 +56,10 @@
 #![no_std]
 #![warn(missing_docs)]
 
-use ornis_gpu_shader::GpuStruct;
-use ornis_gpu_shader::ReadOnly;
-use ornis_gpu_shader::ReadWrite;
-use ornis_gpu_shader::Storage;
-use ornis_gpu_shader::TYPE_TAG_U32;
-use ornis_gpu_shader::TYPE_TAG_VEC4;
-use ornis_gpu_shader::Uniform;
-use ornis_gpu_shader::abs;
-use ornis_gpu_shader::ceil;
-use ornis_gpu_shader::floor;
-use ornis_gpu_shader::gpu_entry;
+use ornis_gpu_shader::{
+    GpuStruct, ReadOnly, ReadWrite, Storage, TYPE_TAG_U32, TYPE_TAG_VEC4, Uniform, abs, ceil,
+    floor, gpu_entry,
+};
 
 /// The frame camera's view-projection: the first four `vec4` columns of the
 /// host `CameraUniform` (the rest of the struct is not read; a binding may
