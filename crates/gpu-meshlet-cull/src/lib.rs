@@ -55,6 +55,20 @@
 //! (`instance_index` starts there); with `0`, the host binds each list on
 //! its own and draws it from instance `0`.
 //!
+//! # Two-phase occlusion
+//!
+//! With the Hi-Z pyramid of `ornis-gpu-hiz` (#235), the [`occlusion`]
+//! entries run the culling in two phases. `cs_main_meshlet_early` is
+//! `cs_main_meshlet` plus the pyramid's sphere test on the pair's world
+//! sphere against the *previous* frame's pyramid: a hidden pair goes to
+//! the deferred pairs instead of its meshlet's list. The host draws the
+//! lists, rebuilds the pyramid from that depth, then runs
+//! `cs_main_meshlet_late_args` (sizing the second dispatch from the
+//! deferred count), the args dispatches again (resetting the counts) and
+//! `cs_main_meshlet_late`, which tests each deferred pair against the
+//! *new* pyramid and appends the visible ones to the same lists for a
+//! second draw. See the module docs.
+//!
 //! # Bindings
 //!
 //! | group | binding | resource |
@@ -63,10 +77,13 @@
 //! | 0 | 1 | `PerObject` records, read as `f32` words |
 //! | 0 | 2 | the instance culler's visible slots |
 //! | 0 | 3 | the instance culler's indirect args (the level's count) |
+//! | 0 | 4 | the two-phase entries only: [`occlusion::MeshletOcclusion`] uniform |
 //! | 0 | 5 | meshlet bounds: [`BOUNDS_WORDS`] `f32`s per meshlet |
-//! | 0 | 6 | one draw record per meshlet (atomic; `cs_main_meshlet_args` resets the counts) |
+//! | 0 | 6 | one draw record per meshlet (atomic; `cs_main_meshlet_args` resets the counts), then the deferred count |
 //! | 0 | 7 | output: one instance list per meshlet |
-//! | 0 | 8 | `cs_main_meshlet_args` only: dispatch args, [`DISPATCH_WORDS`] per record |
+//! | 0 | 8 | the args entries only: dispatch args, [`DISPATCH_WORDS`] per record |
+//! | 0 | 9 | the two-phase entries only: the deferred pairs, then their clamped count |
+//! | 0 | 10 | the two-phase entries only: the Hi-Z pyramid |
 
 #![no_std]
 #![warn(missing_docs)]
@@ -79,12 +96,11 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
-use ornis_gpu_shader::global_invocation_lane;
 use ornis_gpu_shader::gpu_entry;
 
 mod geometry;
 
-use geometry::{Bounds, Model, cone_margin, outside_frustum};
+use geometry::{Bounds, Model};
 
 /// One level's dispatch record (`160` bytes, laid out like the host struct):
 /// six frustum planes and the eye as `vec4`s, then [`PARAMS_WORDS`] `u32`s.
@@ -224,6 +240,69 @@ fn load_bounds(bounds: &Storage<f32, 0, 5, ReadOnly>, base: u32) -> Bounds {
     }
 }
 
+/// Appends `object` to the list of `meshlet`, its lists `list_stride`
+/// words apart, counting it in the meshlet's draw record.
+#[inline(always)]
+fn append(
+    (draw, out): (
+        &Storage<AtomicU32, 0, 6, ReadWrite>,
+        &Storage<u32, 0, 7, ReadWrite>,
+    ),
+    (meshlet, object): (u32, u32),
+    list_stride: u32,
+) {
+    let place = draw.atomic_add(meshlet * DRAW_WORDS + INSTANCE_COUNT_WORD, 1);
+    out.store(meshlet * list_stride + place, object);
+}
+
+/// Reads the pair of listed instance `$id` and meshlet `y` of the level
+/// record `$params` and returns from the enclosing entry unless it lies in
+/// the record and survives the frustum and cone tests; else evaluates to
+/// `(object, meshlet, model, bounds, list_stride)`. Every uniform of the
+/// record is read before the first branch, so no read is sunk into one.
+/// Early returns and nested `if`s only: a negated or combined `bool`
+/// lowers to an `i1` `xor` WGSL cannot express.
+macro_rules! visible_pair {
+    ($id:expr, $params:expr, ($objects:expr, $visible:expr, $counts:expr, $bounds:expr)) => {{
+        let region_first = $params.field_u32::<{ $crate::REGION_FIRST_FIELD }>();
+        let count_word = $params.field_u32::<{ $crate::COUNT_WORD_FIELD }>();
+        let region = $params.field_u32::<{ $crate::REGION_FIELD }>();
+        let first_meshlet = $params.field_u32::<{ $crate::FIRST_MESHLET_FIELD }>();
+        let meshlet_count = $params.field_u32::<{ $crate::MESHLETS_FIELD }>();
+        let list_stride = $params.field_u32::<{ $crate::LIST_STRIDE_FIELD }>();
+        let backface = $params.field_u32::<{ $crate::BACKFACE_FIELD }>() as f32;
+        let eye = (
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 0>(),
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 1>(),
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 2>(),
+        );
+        let local = ::ornis_gpu_shader::global_invocation_lane::<1>();
+        if local >= meshlet_count {
+            return;
+        }
+        if $id >= $counts.load(count_word) {
+            return;
+        }
+        if $id >= region {
+            return;
+        }
+        let object = $visible.load(region_first + $id);
+        let meshlet = first_meshlet + local;
+        let model = $crate::load_model(&$objects, object * $crate::RECORD_WORDS);
+        let shape = $crate::load_bounds(&$bounds, meshlet * $crate::BOUNDS_WORDS);
+        if $crate::geometry::outside_frustum(&$params, model, shape) {
+            return;
+        }
+        // The switch scales the margin: `0` (both faces drawn) never drops.
+        if $crate::geometry::cone_margin(model, shape, eye) * backface > 0.0 {
+            return;
+        }
+        (object, meshlet, model, shape, list_stride)
+    }};
+}
+
+pub mod occlusion;
+
 /// Cull the pair of listed instance `id` and meshlet `y` of one level, and
 /// append the instance to the meshlet's list when it stays.
 ///
@@ -244,41 +323,9 @@ pub fn cs_main_meshlet(
     #[gpu(storage_buffer, group = 0, binding = 6)] draw: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 7)] out: Storage<u32, ReadWrite>,
 ) {
-    let region_first = params.field_u32::<REGION_FIRST_FIELD>();
-    let count_word = params.field_u32::<COUNT_WORD_FIELD>();
-    let region = params.field_u32::<REGION_FIELD>();
-    let first_meshlet = params.field_u32::<FIRST_MESHLET_FIELD>();
-    let meshlet_count = params.field_u32::<MESHLETS_FIELD>();
-    let list_stride = params.field_u32::<LIST_STRIDE_FIELD>();
-    let backface = params.field_u32::<BACKFACE_FIELD>() as f32;
-    let eye = (
-        params.vec4_lane::<EYE_FIELD, 0>(),
-        params.vec4_lane::<EYE_FIELD, 1>(),
-        params.vec4_lane::<EYE_FIELD, 2>(),
-    );
-    let local = global_invocation_lane::<1>();
-    if local >= meshlet_count {
-        return;
-    }
-    if id >= counts.load(count_word) {
-        return;
-    }
-    if id >= region {
-        return;
-    }
-    let object = visible.load(region_first + id);
-    let meshlet = first_meshlet + local;
-    let model = load_model(&objects, object * RECORD_WORDS);
-    let shape = load_bounds(&bounds, meshlet * BOUNDS_WORDS);
-    if outside_frustum(&params, model, shape) {
-        return;
-    }
-    // The switch scales the margin: `0` (both faces drawn) never drops.
-    if cone_margin(model, shape, eye) * backface > 0.0 {
-        return;
-    }
-    let place = draw.atomic_add(meshlet * DRAW_WORDS + INSTANCE_COUNT_WORD, 1);
-    out.store(meshlet * list_stride + place, object);
+    let (object, meshlet, _, _, list_stride) =
+        visible_pair!(id, params, (objects, visible, counts, bounds));
+    append((&draw, &out), (meshlet, object), list_stride);
 }
 
 /// Workgroups of [`WORKGROUP`] invocations along `x` that cover `count`

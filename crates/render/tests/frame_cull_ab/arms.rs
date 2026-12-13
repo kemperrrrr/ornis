@@ -99,6 +99,24 @@ const OCCLUSION: Arm = Arm {
     ..INDIRECT
 };
 
+/// [`MESHLET`] plus the Hi-Z occlusion culling (#235): the meshlets take
+/// its two phases over, each meshlet's sphere tested against the previous
+/// and the current depth pyramid. Reported next to `occlusion`, not gated.
+const MESHLET_HIZ: Arm = Arm {
+    name: "meshlet_hiz",
+    occlusion: true,
+    ..MESHLET
+};
+
+/// [`MESHLET_LOD`] plus the Hi-Z occlusion culling: the two phases over
+/// the level-0 meshlets, the coarse levels drawn whole. Reported next to
+/// `meshlet_lod`, not gated.
+const MESHLET_LOD_HIZ: Arm = Arm {
+    name: "meshlet_lod_hiz",
+    occlusion: true,
+    ..MESHLET_LOD
+};
+
 /// `linear` with the camera list split by mesh level (#126, [`BENCH_LOD`]):
 /// the g-buffer draws each level's index range, and the caster lists draw
 /// each caster's camera level ([`ShadowLod::Camera`], #373). Reported
@@ -123,8 +141,8 @@ const LOD_FULL: Arm = Arm {
 /// `auto` / `indirect`, `indirect` / `meshlet`, `meshlet_lod` /
 /// `indirect_lod`) sits side by side, so it runs back to back in every
 /// round ([`round_order`]); `occlusion` follows three blocks after
-/// `indirect`.
-pub(super) const ARMS: [Arm; 12] = [
+/// `indirect`, the meshlets' Hi-Z arms right after it.
+pub(super) const ARMS: [Arm; 14] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -136,6 +154,8 @@ pub(super) const ARMS: [Arm; 12] = [
     MESHLET_LOD,
     INDIRECT_LOD,
     OCCLUSION,
+    MESHLET_HIZ,
+    MESHLET_LOD_HIZ,
     BVH,
 ];
 

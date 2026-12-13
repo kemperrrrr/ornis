@@ -360,6 +360,7 @@ pub use renderer::{
 #[doc(hidden)]
 pub use renderer::{
     OcclusionCounts, OcclusionSnapshot, hiz_reference_occluded, hiz_reference_pyramid,
+    hiz_reference_sphere_occluded,
 };
 /// Test-util readback of the triangle culling of custom meshes (#235) and
 /// its CPU reference.

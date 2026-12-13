@@ -25,8 +25,20 @@
 //!
 //! Only the camera's g-buffer pass draws meshlets: the forward pass and
 //! the shadow views keep their instance draws (whole visible instances, a
-//! superset of the kept meshlets, so the pixels are the same), and the
-//! two-phase Hi-Z path takes precedence when it is on. Each meshlet's list
+//! superset of the kept meshlets, so the pixels are the same).
+//!
+//! With the Hi-Z occlusion culling on as well
+//! ([`set_occlusion_culling`](Renderer3D::set_occlusion_culling)) the
+//! meshlets take its two phases over for the culled levels (see the
+//! `occlusion` module): the culling also tests each meshlet's sphere
+//! against the previous frame's pyramid and defers the ones it hides, the
+//! first g-buffer pass draws the kept meshlets, the pyramid is rebuilt from
+//! that depth, a second culling lists the deferred meshlets the new
+//! pyramid does not hide, and a second pass (loading every target) draws
+//! them through the same draw records. The coarse levels draw the instance
+//! test's early and late lists in the same two passes, and the forward
+//! pass draws those lists as without meshlets. The stats then count the
+//! first pass's meshlets only. Each meshlet's list
 //! has room for a whole culler region, so no kept pair is ever dropped; a
 //! culler too large for those lists to fit one storage binding keeps the
 //! instance draw (see the `meshlet_cull` lists' docs).
@@ -46,7 +58,9 @@ use super::triangle_cull::{CUSTOM_CULL_MODE, CUSTOM_FRONT_FACE};
 use super::{BatchDraw, Renderer3D, draw_level_args, read_lock};
 use crate::gpu_culling::Culler;
 use crate::mesh::{LodLevel, Mesh};
-use crate::meshlet_cull::{MeshletCull, MeshletDraws, MeshletGeometry, MeshletStats, MeshletView};
+use crate::meshlet_cull::{
+    MeshletCull, MeshletDraws, MeshletGeometry, MeshletOcclusionView, MeshletStats, MeshletView,
+};
 
 /// Whether every colour pipeline drawing the meshlets (the classic
 /// g-buffer pipelines) culls counter-clockwise back faces, so the cone test
@@ -63,8 +77,8 @@ const MESHLET_LEVELS: u32 = 1;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MeshletDrawStatus {
     /// The instance draw, as asked: the culling off, no meshlets uploaded,
-    /// no armed indirect batch, or the frame taken by another path (the
-    /// Hi-Z test, a CPU list).
+    /// no armed indirect batch, or the frame taken by another path (a CPU
+    /// list).
     #[default]
     Off,
     /// The kept meshlets were drawn.
@@ -109,6 +123,8 @@ pub(super) struct MeshletDraw {
     cull: Option<MeshletCull>,
     /// Whether this frame's culling was staged and not yet recorded.
     armed: bool,
+    /// Whether this frame's culling staged the two Hi-Z phases.
+    occluded: bool,
     /// What the last g-buffer pass did.
     status: MeshletDrawStatus,
 }
@@ -121,6 +137,14 @@ pub(super) struct MeshletBatch {
     draws: MeshletDraws,
     /// The levels past the culled ones, drawn whole.
     coarse: CoarseLevels,
+}
+
+impl MeshletBatch {
+    /// The first level past the culled ones (drawn whole, or through the
+    /// instance Hi-Z lists).
+    pub(super) fn coarse_from(&self) -> usize {
+        self.coarse.levels.start as usize
+    }
 }
 
 /// The LOD levels of a meshlet frame that keep the instance draw.
@@ -160,12 +184,14 @@ fn meshlet_culler(batch: BatchDraw<'_>, (armed, listed): (bool, bool)) -> Option
 
 impl MeshletDraw {
     /// Stages the culling under `view_proj` when it is on, has meshlets and
-    /// `culler` exists, arming it; the status until the record.
+    /// `culler` exists, arming it, with the two Hi-Z phases against the
+    /// pyramid `occlusion` describes when there is one; the status until
+    /// the record.
     fn stage(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         culler: Option<&Culler>,
-        view_proj: Mat4,
+        (view_proj, occlusion): (Mat4, Option<MeshletOcclusionView>),
     ) -> MeshletDrawStatus {
         let (Some(shared), Some(culler), true) = (self.shared.as_ref(), culler, self.enabled)
         else {
@@ -176,6 +202,8 @@ impl MeshletDraw {
         cull.set_level_limit(MESHLET_LEVELS);
         let view = MeshletView::of_camera(view_proj, BACKFACE);
         self.armed = cull.stage((device, queue), culler, &shared.geometry, &view);
+        self.occluded = self.armed
+            && occlusion.is_some_and(|occlusion| cull.stage_occlusion((device, queue), &occlusion));
         match self.armed {
             true => MeshletDrawStatus::Off,
             false => MeshletDrawStatus::ListsTooLarge,
@@ -187,11 +215,12 @@ impl MeshletDraw {
     /// g-buffer's group 0 over the culler's records, the lists' groups
     /// under `lists`, the indirect pipelines' group-1 layout, and the
     /// levels past the culled ones over the culler's indices `groups`), or
-    /// the status of the instance draw.
+    /// the status of the instance draw. With a `pyramid` (the previous
+    /// frame's levels) it records the first of the two Hi-Z phases.
     fn record(
         &mut self,
         (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
-        (culler, mesh): (&Culler, &Mesh),
+        (culler, mesh, pyramid): (&Culler, &Mesh, Option<&wgpu::Buffer>),
         (lists, source, groups): MeshletGroups<'_>,
     ) -> Result<MeshletBatch, MeshletDrawStatus> {
         let (Some(shared), Some(cull)) = (self.shared.as_ref(), self.cull.as_mut()) else {
@@ -201,7 +230,11 @@ impl MeshletDraw {
             return Err(MeshletDrawStatus::OtherMesh);
         }
         let geometry = &shared.geometry;
-        if !cull.record((device, encoder), culler, geometry) {
+        let recorded = match pyramid {
+            Some(pyramid) => cull.record_early((device, encoder), (culler, geometry), pyramid),
+            None => cull.record((device, encoder), culler, geometry),
+        };
+        if !recorded {
             return Err(MeshletDrawStatus::Off);
         }
         let draws = cull.draws(device, lists, geometry);
@@ -295,6 +328,22 @@ impl Renderer3D {
         self.meshlet_state().status
     }
 
+    /// Test-only readback of the meshlet culling's last frame: the lists
+    /// and draw records (after the second Hi-Z phase when it ran: the
+    /// meshlets it listed) and the pairs the first phase deferred;
+    /// [`None`] while the culling is off or before its first frame.
+    // qual:api — the external consumer is the occlusion parity test (a separate crate root), invisible to the in-crate call graph.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn read_meshlet_snapshot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<crate::meshlet_cull::MeshletSnapshot> {
+        let state = self.meshlet_state();
+        state.cull.as_ref()?.snapshot(device, queue)
+    }
+
     /// Stages this frame's meshlet culling of the armed indirect batch
     /// under `view_proj` (a no-op disarming the draw when it is off).
     pub(super) fn stage_meshlets(
@@ -302,16 +351,19 @@ impl Renderer3D {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         view_proj: Mat4,
     ) {
+        let occlusion = self.meshlet_occlusion_view(view_proj);
         let culler = read_lock(&self.culler);
         let mut state = self.meshlet_state();
-        state.armed = false;
-        state.status = state.stage((device, queue), culler.as_ref(), view_proj);
+        (state.armed, state.occluded) = (false, false);
+        let view = (view_proj, occlusion);
+        state.status = state.stage((device, queue), culler.as_ref(), view);
     }
 
     /// Disarms the meshlet draw (a frame without an armed indirect batch).
     pub(super) fn disarm_meshlets(&self) {
         let mut state = self.meshlet_state();
         state.armed = false;
+        state.occluded = false;
         state.status = MeshletDrawStatus::Off;
     }
 
@@ -326,13 +378,59 @@ impl Renderer3D {
         batch: BatchDraw<'_>,
         (mesh, listed): (&Mesh, bool),
     ) -> Option<MeshletBatch> {
+        self.record_meshlets_with((device, encoder), batch, (mesh, listed), None)
+    }
+
+    /// Whether this frame's meshlet culling is armed with the two Hi-Z
+    /// phases (see the module docs).
+    pub(super) fn meshlets_occluded(&self) -> bool {
+        let state = self.meshlet_state();
+        state.armed && state.occluded
+    }
+
+    /// [`record_meshlets`](Self::record_meshlets) as the first of the two
+    /// Hi-Z phases against `pyramid` (the previous frame's levels): the
+    /// meshlets the pyramid hides are deferred to
+    /// [`record_meshlets_late`](Self::record_meshlets_late).
+    pub(super) fn record_meshlets_early(
+        &self,
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
+        (batch, mesh): (BatchDraw<'_>, &Mesh),
+        pyramid: &wgpu::Buffer,
+    ) -> Option<MeshletBatch> {
+        self.record_meshlets_with((device, encoder), batch, (mesh, false), Some(pyramid))
+    }
+
+    /// Records the second of the two Hi-Z phases against `pyramid` (rebuilt
+    /// from the depth the first pass drew): the deferred meshlets it does
+    /// not hide, listed in the same lists and draw records; whether it
+    /// recorded.
+    pub(super) fn record_meshlets_late(
+        &self,
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
+        pyramid: &wgpu::Buffer,
+    ) -> bool {
+        let mut state = self.meshlet_state();
+        let cull = state.cull.as_mut();
+        cull.is_some_and(|cull| cull.record_late((device, encoder), pyramid))
+    }
+
+    /// [`record_meshlets`](Self::record_meshlets), as the first Hi-Z phase
+    /// against a `pyramid`.
+    fn record_meshlets_with(
+        &self,
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
+        batch: BatchDraw<'_>,
+        (mesh, listed): (&Mesh, bool),
+        pyramid: Option<&wgpu::Buffer>,
+    ) -> Option<MeshletBatch> {
         let mut state = self.meshlet_state();
         let armed = std::mem::take(&mut state.armed);
         let culler = meshlet_culler(batch, (armed, listed))?;
         let source = self.indirect_source_group(device, culler);
         let groups = self.culler_indices_groups(device, culler);
         let lists = (&self.gbuffer_indices_bind_group_layout, source, groups);
-        let drawn = state.record((device, encoder), (culler, mesh), lists);
+        let drawn = state.record((device, encoder), (culler, mesh, pyramid), lists);
         state.status = match &drawn {
             Ok(_) => MeshletDrawStatus::Drawn,
             Err(status) => *status,
@@ -351,6 +449,23 @@ impl Renderer3D {
         batch: &MeshletBatch,
         motion: bool,
     ) {
+        self.draw_kept_meshlets(rpass, mesh, batch, motion);
+        // The coarse levels (none without LOD) draw over the mesh's indices.
+        let coarse = &batch.coarse;
+        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        draw_level_args(rpass, &coarse.args, (coarse.levels.clone(), &coarse.groups));
+    }
+
+    /// Draws the kept meshlets of `batch` over `mesh`'s vertices through
+    /// the indirect g-buffer pipeline (no coarse level): the second Hi-Z
+    /// pass draws only these.
+    pub(super) fn draw_kept_meshlets(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        mesh: &Mesh,
+        batch: &MeshletBatch,
+        motion: bool,
+    ) {
         rpass.set_pipeline(match motion {
             true => &self.gbuffer_motion_indirect_pipeline,
             false => &self.gbuffer_indirect_pipeline,
@@ -358,10 +473,6 @@ impl Renderer3D {
         rpass.set_bind_group(0, &batch.source, &[]);
         rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
         batch.draws.draw(rpass);
-        // The coarse levels (none without LOD) draw over the mesh's indices.
-        let coarse = &batch.coarse;
-        rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        draw_level_args(rpass, &coarse.args, (coarse.levels.clone(), &coarse.groups));
     }
 
     /// The meshlet draw's state.

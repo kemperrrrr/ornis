@@ -725,7 +725,20 @@ impl Renderer3D {
             && let Some(pass) = self.occlusion_pass(device, g.depth, culler)
         {
             let targets = (color_attachments.as_slice(), g.depth, motion);
-            self.render_gbuffer_occluded(device, encoder, (mesh, culler, &pass), targets, customs);
+            // The meshlets take the two phases over for the levels they cull.
+            let pyramid = &pass.pyramid.buffer;
+            let meshlets = match listed.is_none() && self.meshlets_occluded() {
+                true => self.record_meshlets_early((device, encoder), (batch, mesh), pyramid),
+                false => None,
+            };
+            let draws = (mesh, culler, &pass);
+            match meshlets {
+                Some(meshlets) => {
+                    let draws = (draws, &meshlets);
+                    self.render_gbuffer_meshlets_occluded(device, encoder, draws, targets, customs);
+                }
+                None => self.render_gbuffer_occluded(device, encoder, draws, targets, customs),
+            }
             return;
         }
         // Meshlet culling (#235): its dispatches follow the compaction.
@@ -765,7 +778,7 @@ impl Renderer3D {
             self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.early, motion);
             self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
         }
-        pass.record_pyramid(encoder);
+        pass.pyramid.record(encoder);
         pass.record_test(encoder, true);
         let loaded: Vec<_> = color_attachments
             .iter()
@@ -773,6 +786,46 @@ impl Renderer3D {
             .collect();
         let mut rpass = begin_gbuffer_pass(encoder, &loaded, depth, wgpu::LoadOp::Load);
         self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.late, motion);
+    }
+
+    /// [`Self::render_gbuffer_occluded`] with the meshlets' two phases
+    /// (#235, see the `meshlet_draw` module), the first meshlet phase
+    /// recorded: the kept meshlets, the early lists of the levels past the
+    /// culled ones and the custom entries into the cleared targets, the
+    /// pyramid and both second phases, then the meshlets and the late lists
+    /// of those levels into the loaded targets.
+    fn render_gbuffer_meshlets_occluded(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        ((mesh, culler, pass), meshlets): ((&Mesh, &Culler, &OcclusionPass), &MeshletBatch),
+        (color_attachments, depth, motion): GbufferPassTargets<'_, '_>,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        let source = self.indirect_source_group(device, culler);
+        let coarse = meshlets.coarse_from();
+        pass.record_test(encoder, false);
+        {
+            let cleared = wgpu::LoadOp::Clear(1.0);
+            let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
+            self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
+            let early = pass.early.get(coarse..).unwrap_or_default();
+            self.draw_occlusion_lists(&mut rpass, (mesh, &source), early, motion);
+            self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
+        }
+        pass.pyramid.record(encoder);
+        pass.record_test(encoder, true);
+        let late = self.record_meshlets_late((device, encoder), &pass.pyramid.buffer);
+        let loaded: Vec<_> = color_attachments
+            .iter()
+            .map(|attachment| attachment.as_ref().map(load_attachment))
+            .collect();
+        let mut rpass = begin_gbuffer_pass(encoder, &loaded, depth, wgpu::LoadOp::Load);
+        if late {
+            self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
+        }
+        let late_lists = pass.late.get(coarse..).unwrap_or_default();
+        self.draw_occlusion_lists(&mut rpass, (mesh, &source), late_lists, motion);
     }
 
     /// Records the custom entries of a g-buffer pass over `depth` in order:

@@ -21,8 +21,20 @@
 //! coarse level is neither culled nor drawn through meshlets). Each run
 //! culls two frames and checks the second: the args dispatches must reset
 //! the counts the first left in the draw records.
+//!
+//! The two-phase Hi-Z culling (the `occlusion` module) runs the same field
+//! against pyramids of a synthetic depth (a wall before the field over the
+//! left of the screen, `hiz_reference_pyramid`): the early phase must defer the pairs the
+//! early pyramid hides and list the rest, the late phase list the deferred
+//! pairs the late pyramid (a narrower wall) does not hide — each verdict the
+//! CPU reference's (`hiz_reference_sphere_occluded` on
+//! `meshlet_reference_sphere`) but within a rounding band of the sphere's
+//! reach — and without an early pyramid nothing is deferred.
 
 #![cfg(feature = "test-util")]
+
+#[path = "meshlet_cull_parity/occlusion.rs"]
+mod occlusion;
 
 use std::collections::BTreeSet;
 
@@ -149,6 +161,84 @@ fn listed(culler: &Culler, (visible, args): (&[u32], &[u32]), levels: u32) -> Ve
         .collect()
 }
 
+/// A device with the two-level sphere's meshlets and a two-region culler.
+struct Bench {
+    /// The device.
+    device: wgpu::Device,
+    /// Its queue.
+    queue: wgpu::Queue,
+    /// The meshlets.
+    set: MeshletSet,
+    /// The levels' index ranges.
+    ranges: LevelRanges,
+    /// The meshlets on the device.
+    geometry: MeshletGeometry,
+    /// The instance culler.
+    culler: Culler,
+}
+
+impl Bench {
+    /// The bench of `instances`; [`None`] without an adapter.
+    fn new(instances: &[InstanceData]) -> Option<Self> {
+        let (device, queue) = try_headless_device()?;
+        let (set, ranges) = sphere_meshlets();
+        let geometry = MeshletGeometry::new(&device, &set).expect("the sphere splits");
+        let culler = Culler::try_new_lod(&device, instances.len() as u32, 2).expect("non-empty");
+        let selection = LodSelection {
+            screen_sizes: [LOD_SCREEN_SIZE, 0.0, 0.0],
+            hysteresis: 0.0,
+        };
+        culler.set_lod(selection, ranges);
+        Some(Self {
+            device,
+            queue,
+            set,
+            ranges,
+            geometry,
+            culler,
+        })
+    }
+
+    /// Compacts `instances` under `view` and stages `cull`'s culling of
+    /// them; an encoder holding the compaction.
+    fn stage(
+        &self,
+        cull: &mut MeshletCull,
+        view: &MeshletView,
+        instances: &[InstanceData],
+    ) -> wgpu::CommandEncoder {
+        let index_count = self.ranges.level(0).index_count;
+        self.culler
+            .compact(&self.queue, &view.view_proj, index_count, instances)
+            .expect("the field fits");
+        assert!(
+            cull.stage(
+                (&self.device, &self.queue),
+                &self.culler,
+                &self.geometry,
+                view
+            ),
+            "the lists fit"
+        );
+        let descriptor = wgpu::CommandEncoderDescriptor::default();
+        let mut encoder = self.device.create_command_encoder(&descriptor);
+        self.culler.record_compact(&mut encoder);
+        encoder
+    }
+
+    /// The instances the culler listed per level `cull` culled.
+    fn listed(&self, cull: &MeshletCull) -> Option<Vec<Vec<u32>>> {
+        let read = |buffer: &wgpu::Buffer| {
+            read_bytes_back(&self.device, &self.queue, buffer, buffer.size())
+                .map(|bytes| bytemuck::pod_collect_to_vec::<u8, u32>(&bytes))
+        };
+        let visible = read(&self.culler.visible_indices)?;
+        let args = read(&self.culler.args_buffer)?;
+        let levels = cull.culled_levels();
+        Some(listed(&self.culler, (&visible, &args), levels))
+    }
+}
+
 /// Runs `instances` through a two-region culler and a meshlet culling of
 /// at most `rows` workgroup rows per dispatch and `levels` levels, under
 /// `view`; [`None`] without an adapter.
@@ -157,69 +247,39 @@ fn run(
     view: &MeshletView,
     (rows, levels): (u32, u32),
 ) -> Option<(Run, MeshletSet)> {
-    let (device, queue) = try_headless_device()?;
-    let (set, ranges) = sphere_meshlets();
-    let geometry = MeshletGeometry::new(&device, &set).expect("the sphere splits");
-    let culler = Culler::try_new_lod(&device, instances.len() as u32, 2).expect("non-empty");
-    let selection = LodSelection {
-        screen_sizes: [LOD_SCREEN_SIZE, 0.0, 0.0],
-        hysteresis: 0.0,
-    };
-    culler.set_lod(selection, ranges);
-    let mut cull = MeshletCull::new(&device);
+    let bench = Bench::new(instances)?;
+    let mut cull = MeshletCull::new(&bench.device);
     cull.limit_rows(rows);
     cull.set_level_limit(levels);
     // The last frame's output is checked: the counts a frame left must
     // be reset, not summed into.
     for _ in 0..FRAMES {
-        let index_count = ranges.level(0).index_count;
-        culler
-            .compact(&queue, &view.view_proj, index_count, instances)
-            .expect("the field fits");
+        let mut encoder = bench.stage(&mut cull, view, instances);
         assert!(
-            cull.stage((&device, &queue), &culler, &geometry, view),
-            "the lists fit"
-        );
-        let descriptor = wgpu::CommandEncoderDescriptor::default();
-        let mut encoder = device.create_command_encoder(&descriptor);
-        culler.record_compact(&mut encoder);
-        assert!(
-            cull.record((&device, &mut encoder), &culler, &geometry),
+            cull.record(
+                (&bench.device, &mut encoder),
+                &bench.culler,
+                &bench.geometry
+            ),
             "the staged geometry records"
         );
-        queue.submit([encoder.finish()]);
+        bench.queue.submit([encoder.finish()]);
     }
-    let snapshot = cull.snapshot(&device, &queue)?;
+    let snapshot = cull.snapshot(&bench.device, &bench.queue)?;
     assert_eq!(
         snapshot.base_stride != 0,
-        device.features().contains(MESHLET_DRAW_FEATURES),
+        bench.device.features().contains(MESHLET_DRAW_FEATURES),
         "one multi-draw exactly on a device with the features"
     );
-    let visible = read_bytes_back(
-        &device,
-        &queue,
-        &culler.visible_indices,
-        culler.visible_indices.size(),
-    )?;
-    let args = read_bytes_back(
-        &device,
-        &queue,
-        &culler.args_buffer,
-        culler.args_buffer.size(),
-    )?;
-    let (visible, args): (Vec<u32>, Vec<u32>) = (
-        bytemuck::pod_collect_to_vec(&visible),
-        bytemuck::pod_collect_to_vec(&args),
-    );
-    let drawn = culler.drawn_levels();
+    let drawn = bench.culler.drawn_levels();
     assert_eq!(cull.culled_levels(), drawn.min(levels), "culled levels");
-    let listed = listed(&culler, (&visible, &args), cull.culled_levels());
+    let listed = bench.listed(&cull)?;
     let run = Run {
         snapshot,
         listed,
         drawn,
     };
-    Some((run, set))
+    Some((run, bench.set))
 }
 
 /// The models of `instances`, by `PerObject` index.
@@ -265,14 +325,15 @@ fn assert_draws(snapshot: &MeshletSnapshot, set: &MeshletSet, drawn: usize) {
     }
 }
 
-/// The pairs of `run` within a rounding band of a threshold.
+/// The pairs of the `listed` instances within a rounding band of a
+/// threshold.
 fn ties(
-    run: &Run,
+    listed: &[Vec<u32>],
     set: &MeshletSet,
     instances: &[InstanceData],
     view: &MeshletView,
 ) -> BTreeSet<MeshletPair> {
-    meshlet_cull_ties(set, &models(instances), &run.listed, view)
+    meshlet_cull_ties(set, &models(instances), listed, view)
         .into_iter()
         .collect()
 }
@@ -293,7 +354,7 @@ fn assert_parity(
         "every pair is written once"
     );
     let cpu: BTreeSet<MeshletPair> = reference.iter().copied().collect();
-    let ties = ties(run, set, instances, view);
+    let ties = ties(&run.listed, set, instances, view);
     let stray: Vec<&MeshletPair> = gpu
         .symmetric_difference(&cpu)
         .filter(|pair| !ties.contains(pair))

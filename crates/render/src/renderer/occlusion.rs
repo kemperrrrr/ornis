@@ -25,6 +25,11 @@
 //! The pass engages only for a single-sample depth of the renderer's size;
 //! otherwise the frame draws the culler's list in one pass, as without
 //! occlusion culling. Shadows never take it.
+//!
+//! With the meshlet culling on (#235, see the `meshlet_draw` module) the
+//! meshlets of the culled levels run the same two phases per meshlet on
+//! the same pyramid instead of drawing the lists; the coarser levels and
+//! the forward pass still draw the lists.
 
 mod bind;
 mod gpu;
@@ -47,13 +52,14 @@ pub(crate) use pass::OcclusionPass;
 #[cfg(feature = "test-util")]
 pub use readback::{OcclusionCounts, OcclusionSnapshot};
 #[cfg(feature = "test-util")]
-pub use reference::{hiz_reference_occluded, hiz_reference_pyramid};
+pub use reference::{hiz_reference_occluded, hiz_reference_pyramid, hiz_reference_sphere_occluded};
 
 use super::Mesh;
 use super::Renderer3D;
 use super::read_lock;
 use super::write_lock;
 use crate::gpu_culling::Culler;
+use crate::meshlet_cull::MeshletOcclusionView;
 
 /// Extra usage of a depth target the Hi-Z pass may reduce: the test-util
 /// snapshot copies it out; production builds add nothing.
@@ -148,11 +154,8 @@ impl Renderer3D {
         depth: &wgpu::TextureView,
         culler: &Culler,
     ) -> Option<OcclusionPass> {
-        let texture = depth.texture();
-        let fits = texture.sample_count() == 1
-            && (texture.width(), texture.height()) == (self.width, self.height);
         let mut state = self.occlusion_state();
-        if !state.armed || !fits {
+        if !state.armed || !self.occlusion_fits(depth) {
             return None;
         }
         let pass = state.gpu.as_mut()?.pass(device, depth, culler)?;
@@ -160,9 +163,33 @@ impl Renderer3D {
         state.drawn = Some([pass.early.as_slice(), pass.late.as_slice()].concat());
         #[cfg(feature = "test-util")]
         {
-            state.depth = Some(texture.clone());
+            state.depth = Some(depth.texture().clone());
         }
         Some(pass)
+    }
+
+    /// Whether the two phases may run over `depth`: single-sample, of the
+    /// renderer's size.
+    fn occlusion_fits(&self, depth: &wgpu::TextureView) -> bool {
+        let texture = depth.texture();
+        texture.sample_count() == 1
+            && (texture.width(), texture.height()) == (self.width, self.height)
+    }
+
+    /// The pyramid the meshlet culling's two phases (#235) test this
+    /// frame's batch against under `view_proj`: the previous frame's levels
+    /// when it was built at the renderer's size (else none: every meshlet
+    /// early), then this frame's; [`None`] when the frame is not armed.
+    pub(crate) fn meshlet_occlusion_view(&self, view_proj: Mat4) -> Option<MeshletOcclusionView> {
+        let state = self.occlusion_state();
+        let gpu = state.gpu.as_ref().filter(|_| state.armed)?;
+        let size = (self.width, self.height);
+        Some(MeshletOcclusionView {
+            view_proj,
+            size,
+            early_levels: gpu.previous_levels(size),
+            late_levels: gpu::current_levels(size),
+        })
     }
 
     /// The early and the late lists the g-buffer drew this frame, for the

@@ -1,7 +1,8 @@
-//! Test-only readback of the meshlet culling (#235): the draw records and
-//! the instance lists, for the device gate that checks the kernel against
-//! the CPU reference.
+//! Test-only readback of the meshlet culling (#235): the draw records, the
+//! instance lists and the two-phase culling's deferred pairs, for the
+//! device gates that check the kernel against the CPU reference.
 
+use super::occlusion::PAIR_WORDS;
 use super::{INSTANCE_COUNT_WORD, ListLayout, MeshletCull};
 use crate::meshlet_cull::MESHLET_DRAW_WORDS;
 use crate::meshlet_cull::reference::MeshletPair;
@@ -17,6 +18,26 @@ pub struct MeshletSnapshot {
     /// Words between two meshlets' first instances: the list stride when
     /// one multi-draw draws every meshlet, `0` when each binds its own list.
     pub base_stride: u32,
+    /// The pairs the last two-phase early phase deferred, in no fixed
+    /// order; empty without one.
+    pub deferred: Vec<MeshletPair>,
+    /// The deferred count the early phase reached (past the room when
+    /// pairs were drawn early instead); `0` without one.
+    pub deferred_count: u32,
+}
+
+/// The deferred pairs of a deferred buffer `deferred` with room for
+/// `room` pairs, `count` of them taken.
+fn decode_deferred(deferred: &[u32], (room, count): (u32, u32)) -> Vec<MeshletPair> {
+    let pair = PAIR_WORDS as usize;
+    deferred
+        .chunks_exact(pair)
+        .take(count.min(room) as usize)
+        .map(|words| MeshletPair {
+            object: words[0],
+            meshlet: words[1],
+        })
+        .collect()
 }
 
 /// The snapshot of a draw buffer `draw` and instance lists `output` laid
@@ -47,6 +68,8 @@ fn decode(
         pairs,
         draws,
         base_stride,
+        deferred: Vec::new(),
+        deferred_count: 0,
     }
 }
 
@@ -63,6 +86,17 @@ impl MeshletCull {
         let draw: Vec<u32> = bytemuck::pod_collect_to_vec(&draw);
         let output: Vec<u32> = bytemuck::pod_collect_to_vec(&output);
         let base_stride = self.list_limits.base_stride(self.lists.stride);
-        Some(decode(&draw, &output, (self.lists, base_stride)))
+        let snapshot = decode(&draw, &output, (self.lists, base_stride));
+        let Some((deferred, room, word)) = self.deferred_readback() else {
+            return Some(snapshot);
+        };
+        let count = draw.get(word as usize).copied().unwrap_or(0);
+        let deferred = crate::read_bytes_back(device, queue, deferred, deferred.size())?;
+        let deferred: Vec<u32> = bytemuck::pod_collect_to_vec(&deferred);
+        Some(MeshletSnapshot {
+            deferred: decode_deferred(&deferred, (room, count)),
+            deferred_count: count,
+            ..snapshot
+        })
     }
 }

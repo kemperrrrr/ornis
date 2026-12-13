@@ -57,6 +57,17 @@ fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
     (Vec3::new(x, y, z), reach)
 }
 
+/// The world sphere of `meshlet` under `model` the kernel culls with —
+/// centre, then reach (its radius grown by the slack) — which the
+/// two-phase culling also tests against the Hi-Z pyramid.
+///
+/// `#[doc(hidden)]`: public only for the device gate, not a stable API.
+#[doc(hidden)]
+#[must_use]
+pub fn meshlet_reference_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
+    world_sphere(model, meshlet)
+}
+
 /// How far `eye` sees past the meshlet's normal cone under `model`, never
 /// positive for a mirrored or singular model (`cone_margin` of the
 /// kernel), and the magnitude of the terms it sums.

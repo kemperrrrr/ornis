@@ -10,7 +10,7 @@
 //!   bounds every pixel of the block `2^(m+1)` wide at
 //!   `(x · 2^(m+1), y · 2^(m+1))`. Every level lives in one `f32` storage
 //!   buffer, level after level, rows tightly packed.
-//! * [`cs_main`] tests one candidate — a dense source index the frustum
+//! * [`cs_main_hiz`] tests one candidate — a dense source index the frustum
 //!   compaction wrote — against the pyramid. The instance's bounding cube
 //!   is projected through the uniform's view-projection; the screen
 //!   rectangle of its corners, grown by a guard pixel, picks the level at
@@ -29,6 +29,11 @@
 //!
 //! Depth follows the renderer's convention: `0` at the near plane, `1` at
 //! the far plane, the g-buffer cleared to `1` and tested with `Less`.
+//!
+//! The sphere test itself, [`occluded`], is public for other kernels that
+//! test against the same pyramid (the meshlet culling's two phases, #235):
+//! it reads any uniform whose leading fields are [`OcclusionParams`]'s
+//! ([`PyramidUniform`]) and a pyramid at any binding.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -102,6 +107,53 @@ impl GpuStruct for OcclusionParams {
     ];
 }
 
+/// A uniform whose leading fields are those [`occluded`] reads, laid out
+/// like [`OcclusionParams`]'s: the view-projection's four columns
+/// ([`COLUMN_X`] to [`COLUMN_W`], `vec4`s), then the pyramid's base width,
+/// base height and level count ([`WIDTH_FIELD`], [`HEIGHT_FIELD`],
+/// [`LEVELS_FIELD`], `u32`s). The field reads check the tags at build time.
+pub trait PyramidUniform: GpuStruct {}
+
+impl PyramidUniform for OcclusionParams {}
+
+/// What the sphere test reads of its uniform: the clip position of a world
+/// point and the pyramid's size.
+pub trait PyramidView: Copy {
+    /// Lane `LANE` of the clip position of world point `(x, y, z)`.
+    fn clip_lane<const LANE: usize>(self, x: f32, y: f32, z: f32) -> f32;
+    /// The pyramid's base width in pixels.
+    fn pyramid_width(self) -> u32;
+    /// The pyramid's base height in pixels.
+    fn pyramid_height(self) -> u32;
+    /// The pyramid's level count; `0` keeps every sphere.
+    fn pyramid_levels(self) -> u32;
+}
+
+impl<T: PyramidUniform, const G: u32, const B: u32> PyramidView for Uniform<T, G, B> {
+    #[inline(always)]
+    fn clip_lane<const LANE: usize>(self, x: f32, y: f32, z: f32) -> f32 {
+        self.vec4_lane::<COLUMN_X, LANE>() * x
+            + self.vec4_lane::<COLUMN_Y, LANE>() * y
+            + self.vec4_lane::<COLUMN_Z, LANE>() * z
+            + self.vec4_lane::<COLUMN_W, LANE>()
+    }
+
+    #[inline(always)]
+    fn pyramid_width(self) -> u32 {
+        self.field_u32::<WIDTH_FIELD>()
+    }
+
+    #[inline(always)]
+    fn pyramid_height(self) -> u32 {
+        self.field_u32::<HEIGHT_FIELD>()
+    }
+
+    #[inline(always)]
+    fn pyramid_levels(self) -> u32 {
+        self.field_u32::<LEVELS_FIELD>()
+    }
+}
+
 /// One half: maps NDC `[-1, 1]` onto `[0, 1]`.
 const HALF: f32 = 0.5;
 /// Clip-space `w` at or below which a corner counts as at or behind the eye.
@@ -116,20 +168,6 @@ const MAX_SPAN: u32 = 3;
 /// Bound on the level walk: 16 levels cover a 131072-pixel axis.
 const MAX_LEVELS: u32 = 16;
 
-/// Lane `LANE` of the clip position of world point `(x, y, z)`.
-#[inline(always)]
-fn clip_lane<const LANE: usize>(
-    params: Uniform<OcclusionParams, 0, 0>,
-    x: f32,
-    y: f32,
-    z: f32,
-) -> f32 {
-    params.vec4_lane::<COLUMN_X, LANE>() * x
-        + params.vec4_lane::<COLUMN_Y, LANE>() * y
-        + params.vec4_lane::<COLUMN_Z, LANE>() * z
-        + params.vec4_lane::<COLUMN_W, LANE>()
-}
-
 /// Projects one corner of the bounding cube and grows the NDC bounds and
 /// the nearest depth; a corner at or behind the eye returns `false`
 /// (keeps the candidate) from the enclosing function. Early returns and
@@ -137,11 +175,11 @@ fn clip_lane<const LANE: usize>(
 /// WGSL cannot express.
 macro_rules! project_corner {
     ($params:expr, ($x:expr, $y:expr, $z:expr), $min_x:ident, $max_x:ident, $min_y:ident, $max_y:ident, $near:ident) => {{
-        let w = clip_lane::<COLUMN_W>($params, $x, $y, $z);
+        let w = $params.clip_lane::<COLUMN_W>($x, $y, $z);
         if w > MIN_W {
-            let ndc_x = clip_lane::<COLUMN_X>($params, $x, $y, $z) / w;
-            let ndc_y = clip_lane::<COLUMN_Y>($params, $x, $y, $z) / w;
-            let ndc_z = clip_lane::<COLUMN_Z>($params, $x, $y, $z) / w;
+            let ndc_x = $params.clip_lane::<COLUMN_X>($x, $y, $z) / w;
+            let ndc_y = $params.clip_lane::<COLUMN_Y>($x, $y, $z) / w;
+            let ndc_z = $params.clip_lane::<COLUMN_Z>($x, $y, $z) / w;
             if ndc_x < $min_x {
                 $min_x = ndc_x;
             }
@@ -187,15 +225,15 @@ fn wider(a: u32, b: u32) -> u32 {
 /// `MAX_SPAN + 1` texels per axis; a read past the buffer returns
 /// [`UNBOUNDED`] (keeps the candidate).
 #[inline(always)]
-fn farthest(
-    params: Uniform<OcclusionParams, 0, 0>,
-    pyramid: Storage<f32, 0, 4, ReadOnly>,
+fn farthest<V: PyramidView, const G: u32, const B: u32>(
+    params: V,
+    pyramid: Storage<f32, G, B, ReadOnly>,
     (x0, x1): (u32, u32),
     (y0, y1): (u32, u32),
 ) -> f32 {
-    let levels = params.field_u32::<LEVELS_FIELD>();
-    let mut width = params.field_u32::<WIDTH_FIELD>().div_ceil(2);
-    let mut height = params.field_u32::<HEIGHT_FIELD>().div_ceil(2);
+    let levels = params.pyramid_levels();
+    let mut width = params.pyramid_width().div_ceil(2);
+    let mut height = params.pyramid_height().div_ceil(2);
     let mut offset = 0;
     let mut level = 1;
     let mut first_x = x0 / 2;
@@ -239,15 +277,18 @@ fn farthest(
 
 /// Whether the sphere at `(cx, cy, cz)` of `radius` lies wholly behind the
 /// pyramid's depths. A negative (or NaN) radius and a uniform announcing
-/// no levels keep it.
+/// no levels keep it; so does every doubtful case (see the crate docs).
+///
+/// `params` is any [`PyramidUniform`] binding, `pyramid` the levels at any
+/// binding, so another kernel can run the same test.
 #[inline(always)]
-fn occluded(
-    params: Uniform<OcclusionParams, 0, 0>,
-    pyramid: Storage<f32, 0, 4, ReadOnly>,
+pub fn occluded<V: PyramidView, const G: u32, const B: u32>(
+    params: V,
+    pyramid: Storage<f32, G, B, ReadOnly>,
     center: (f32, f32, f32),
     radius: f32,
 ) -> bool {
-    if radius >= 0.0 && params.field_u32::<LEVELS_FIELD>() > 0 {
+    if radius >= 0.0 && params.pyramid_levels() > 0 {
         return behind_pyramid(params, pyramid, center, radius);
     }
     false
@@ -257,9 +298,9 @@ fn occluded(
 /// has its nearest corner depth farther than every pyramid texel under its
 /// screen rectangle. Every doubtful case keeps it (see the crate docs).
 #[inline(always)]
-fn behind_pyramid(
-    params: Uniform<OcclusionParams, 0, 0>,
-    pyramid: Storage<f32, 0, 4, ReadOnly>,
+fn behind_pyramid<V: PyramidView, const G: u32, const B: u32>(
+    params: V,
+    pyramid: Storage<f32, G, B, ReadOnly>,
     (cx, cy, cz): (f32, f32, f32),
     radius: f32,
 ) -> bool {
@@ -288,8 +329,8 @@ fn behind_pyramid(
     if min_y > max_y {
         return false;
     }
-    let width = params.field_u32::<WIDTH_FIELD>() as f32;
-    let height = params.field_u32::<HEIGHT_FIELD>() as f32;
+    let width = params.pyramid_width() as f32;
+    let height = params.pyramid_height() as f32;
     let columns = (
         pixel(min_x * HALF + HALF, -GUARD_PIXELS, width),
         pixel(max_x * HALF + HALF, GUARD_PIXELS, width),
@@ -311,10 +352,12 @@ fn behind_pyramid(
 /// (kept count at word 1, occluded count at word 6).
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "cs_main")]`.
-// qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main(i32)`"
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_hiz")]`.
+// Not `cs_main`: a crate linking this one natively (the meshlet culling)
+// also links others exporting `cs_main`.
+// qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_hiz(i32)`"
 #[allow(clippy::too_many_arguments)]
-pub fn cs_main(
+pub fn cs_main_hiz(
     id: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<OcclusionParams>,
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] src: Storage<f32, ReadOnly>,

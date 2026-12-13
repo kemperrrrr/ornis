@@ -45,6 +45,8 @@
 //! the meshlet draws of that frame), and `indirect_lod` / `meshlet_lod`:
 //! the two with the camera list split by mesh level (`meshlet_lod` culls
 //! and draws only level 0 through meshlets, the coarse levels whole), and
+//! `meshlet_hiz` / `meshlet_lod_hiz`: `meshlet` / `meshlet_lod` with the
+//! Hi-Z occlusion culling, whose two phases the meshlets take over, and
 //! `lod`: `linear`
 //! with the camera list split by mesh level (#126; the scene's sphere
 //! carries halved levels, see `sphere_lod_chain`, and its caster lists

@@ -13,12 +13,13 @@ const PYRAMID_WORKGROUP: u32 = 8;
 /// renderer's lock.
 pub(crate) struct OcclusionPass {
     pub(super) test: wgpu::ComputePipeline,
-    pub(super) reduce: wgpu::ComputePipeline,
     /// The first phase's test group of every drawn level.
     pub(super) first: Vec<wgpu::BindGroup>,
     /// The second phase's test group of every drawn level.
     pub(super) second: Vec<wgpu::BindGroup>,
-    pub(super) levels: Vec<(wgpu::BindGroup, PyramidLevel)>,
+    /// The reduction between the phases, over the depth the first
+    /// g-buffer pass wrote.
+    pub(crate) pyramid: PyramidPass,
     pub(super) workgroups: u32,
     /// The lists the first g-buffer pass draws, one per level.
     pub(crate) early: Vec<OcclusionList>,
@@ -40,10 +41,22 @@ impl OcclusionPass {
             pass.dispatch_workgroups(self.workgroups, 1, 1);
         }
     }
+}
 
-    /// Records the pyramid reduction over the depth the first g-buffer pass
-    /// wrote, one dispatch per level.
-    pub(crate) fn record_pyramid(&self, encoder: &mut wgpu::CommandEncoder) {
+/// One frame's pyramid reduction over a depth: the reduction pipeline,
+/// one group per level, and the pyramid buffer they write.
+pub(crate) struct PyramidPass {
+    pub(super) reduce: wgpu::ComputePipeline,
+    pub(super) levels: Vec<(wgpu::BindGroup, PyramidLevel)>,
+    /// The pyramid both phases test against: the previous frame's levels
+    /// until [`Self::record`], this frame's after.
+    pub(crate) buffer: wgpu::Buffer,
+}
+
+impl PyramidPass {
+    /// Records the reduction of the depth into the pyramid, one dispatch
+    /// per level.
+    pub(crate) fn record(&self, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("occlusion pyramid"),
             timestamp_writes: None,

@@ -19,6 +19,11 @@
 //! A level limit ([`MeshletCull::set_level_limit`]) culls only the finest
 //! levels; the caller draws the coarser ones another way (the renderer
 //! draws its LOD levels past the finest through the instance draw).
+//!
+//! With a Hi-Z pyramid the culling runs in two phases instead
+//! ([`MeshletCull::stage_occlusion`], `occlusion`): the pairs the previous
+//! frame's pyramid hides are deferred, and tested again against the
+//! pyramid of what the first draw drew.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -30,9 +35,10 @@ use args::DispatchArgs;
 use lists::{ListLayout, ListLimits, drawn_meshlets};
 use readback::KeptReadback;
 use records::{level_records, record_bytes, record_stride, records_bytes};
-use wiring::{buffer, dispatch, module, pipeline, storage_entry};
+use wiring::{buffer, dispatch, grown, module, pipeline, storage_entry};
 
 pub(crate) use draw::MeshletDraws;
+pub use occlusion::MeshletOcclusionView;
 pub use readback::MeshletStats;
 
 /// Entry point of the kernel.
@@ -127,6 +133,12 @@ pub struct MeshletCull {
     group: Option<(GroupKey, wgpu::BindGroup)>,
     /// The vertex stage's list groups (see `draw`).
     list_groups: Option<(ListGroupKey, Arc<[wgpu::BindGroup]>)>,
+    /// Word of the deferred count in the draw buffer: past the staged
+    /// geometry's draw records.
+    deferred_word: u32,
+    /// The two-phase occlusion, built by the first
+    /// [`stage_occlusion`](Self::stage_occlusion).
+    occlusion: Option<occlusion::OcclusionCull>,
 }
 
 /// The buffers of a group that can change between two frames.
@@ -147,7 +159,7 @@ impl MeshletCull {
     pub fn new(device: &wgpu::Device) -> Self {
         let limits = device.limits();
         let stride = record_stride(&limits);
-        let layout = Self::layout(device);
+        let layout = wiring::cull_layout(device);
         let params_bytes = records_bytes(stride, MAX_LOD_LEVELS);
         let shader = module(device);
         Self {
@@ -171,6 +183,8 @@ impl MeshletCull {
             stats: None,
             group: None,
             list_groups: None,
+            deferred_word: 0,
+            occlusion: None,
         }
     }
 
@@ -195,6 +209,7 @@ impl MeshletCull {
         view: &MeshletView,
     ) -> bool {
         self.advance_readback();
+        self.disarm_occlusion();
         let stride = self.fit_lists(device, culler.region(), geometry);
         let staged = stride
             .map(|stride| self.stage_records((device, queue), (culler, geometry, view), stride));
@@ -218,7 +233,8 @@ impl MeshletCull {
         output.map(|bytes| {
             let lists = ("meshlet lists", OUTPUT_USAGE);
             self.output = grown(device, (&self.output, bytes), lists);
-            let draws = (&self.draw, geometry.draws.size());
+            // The deferred count of the two-phase culling follows the records.
+            let draws = (&self.draw, geometry.draws.size() + WORD_BYTES);
             self.draw = grown(device, draws, ("meshlet draws", DRAW_USAGE));
             stride
         })
@@ -244,6 +260,8 @@ impl MeshletCull {
         self.args.fit(device, records.len());
         queue.write_buffer(&self.params, 0, &record_bytes(&records, self.stride));
         self.records = records;
+        let template_words = geometry.draws.size() / WORD_BYTES;
+        self.deferred_word = u32::try_from(template_words).unwrap_or(u32::MAX);
         self.lists = ListLayout {
             region: culler.region(),
             stride,
@@ -272,6 +290,18 @@ impl MeshletCull {
         culler: &Culler,
         geometry: &MeshletGeometry,
     ) -> bool {
+        self.record_with((device, encoder), (culler, geometry), None)
+    }
+
+    /// [`Self::record`], the culling dispatched through the two-phase
+    /// early entry against `pyramid` when one is given and the occlusion
+    /// is staged (see `occlusion`).
+    fn record_with(
+        &mut self,
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
+        (culler, geometry): (&Culler, &MeshletGeometry),
+        pyramid: Option<&wgpu::Buffer>,
+    ) -> bool {
         if self.staged.take().as_ref() != Some(&geometry.draws) {
             return false;
         }
@@ -283,6 +313,9 @@ impl MeshletCull {
         ];
         let group = self.group(device, borrowed);
         self.copy_template(encoder, &geometry.draws);
+        let early = pyramid
+            .and_then(|pyramid| self.early_culling((device, &mut *encoder), borrowed, pyramid));
+        let (pipeline, group) = early.unwrap_or_else(|| (self.pipeline.clone(), group));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("meshlet cull"),
             timestamp_writes: None,
@@ -294,7 +327,7 @@ impl MeshletCull {
             self.stride,
         );
         dispatch(
-            (&mut pass, &self.pipeline, &group),
+            (&mut pass, &pipeline, &group),
             &self.records,
             self.stride,
             self.args.dispatches(),
@@ -401,47 +434,12 @@ impl MeshletCull {
         self.group = Some((owned, group.clone()));
         group
     }
-
-    /// The layout of the kernel's one group.
-    fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-        let mut entries: Vec<_> = STORAGE_BINDINGS
-            .into_iter()
-            .zip(WRITTEN)
-            .map(|(binding, written)| storage_entry(binding, written))
-            .collect();
-        entries.push(wgpu::BindGroupLayoutEntry {
-            binding: PARAMS_BINDING,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: NonZeroU64::new(PARAMS_BYTES),
-            },
-            count: None,
-        });
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("meshlet cull layout"),
-            entries: &entries,
-        })
-    }
-}
-
-/// `current`, or a new buffer labelled `label` with `usage` of at least
-/// `bytes` when `current` is shorter.
-pub(super) fn grown(
-    device: &wgpu::Device,
-    (current, bytes): (&wgpu::Buffer, u64),
-    (label, usage): (&str, wgpu::BufferUsages),
-) -> wgpu::Buffer {
-    match current.size() < bytes {
-        true => buffer(device, label, bytes, usage),
-        false => current.clone(),
-    }
 }
 
 mod args;
 mod draw;
 mod lists;
+mod occlusion;
 mod readback;
 mod records;
 #[cfg(feature = "test-util")]

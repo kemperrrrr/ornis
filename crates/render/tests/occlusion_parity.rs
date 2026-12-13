@@ -20,6 +20,11 @@
 //! the depth test; dropping the late list would not). The lights cast no
 //! shadows, which take every caster on the CPU path.
 //!
+//! With the meshlet culling on as well (#235) the meshlets take the two
+//! phases over in the g-buffer, and the same frames must render the same
+//! pixels: the second frame defers the hidden spheres' meshlets and the
+//! second phase drops them, the third brings them back.
+//!
 //! The same frames also pin the kernels against their CPU reference
 //! (#160, [`hiz_reference_pyramid`], [`hiz_reference_occluded`]): the GPU
 //! pyramid is the reference pyramid of the read-back depth, and every
@@ -40,8 +45,9 @@ use glam::{Mat4, Vec3};
 use ornis_assets::scene::{LightDesc, ShadowCast};
 use ornis_core::units::UnitVec3;
 use ornis_render::{
-    InstanceData, Mesh, OcclusionCounts, OcclusionSnapshot, RenderContext, RenderFrame3D,
-    Renderer3D, SINGLE_SAMPLE_COUNT, create_sphere, hiz_reference_occluded, hiz_reference_pyramid,
+    InstanceData, Mesh, MeshletDrawStatus, OcclusionCounts, OcclusionSnapshot, RenderContext,
+    RenderFrame3D, Renderer3D, SINGLE_SAMPLE_COUNT, create_sphere, create_sphere_lods,
+    hiz_reference_occluded, hiz_reference_pyramid, sphere_lod_meshlets,
 };
 
 /// Spheres hidden behind the occluder in [`Occluder::InFront`].
@@ -182,6 +188,55 @@ fn gpu_parity_occlusion_culling_renders_bit_identical_pixels_across_phases() {
         None,
         "occlusion culling off records nothing"
     );
+}
+
+#[test]
+fn gpu_parity_meshlet_occlusion_renders_bit_identical_pixels_across_phases() {
+    let Some((device, queue, _)) = gpu_and_sphere() else {
+        return;
+    };
+    let gpu = (&device, &queue);
+    let chain = [(24, 16)];
+    let mesh = create_sphere_lods(&device, 1.0, &chain);
+    let (reference, mut reference_plan) = renderer(&device, &queue, false);
+    let (culled, mut culled_plan) = renderer(&device, &queue, true);
+    culled.set_meshlet_culling(true);
+    let meshlets = sphere_lod_meshlets(1.0, &chain);
+    assert!(
+        culled.set_shared_meshlets(&device, &mesh, &meshlets),
+        "the sphere splits"
+    );
+    // Per frame: whether the first meshlet phase defers meshlets, whether
+    // the second lists some of them, and the instance test's counts (the
+    // forward pass draws its lists).
+    let all = 1 + BESIDE + HIDDEN;
+    let steps = [
+        (Occluder::InFront, (false, false), counts(all, 0, 0)),
+        (
+            Occluder::InFront,
+            (true, false),
+            counts(1 + BESIDE, HIDDEN, 0),
+        ),
+        (
+            Occluder::Aside,
+            (true, true),
+            counts(1 + BESIDE, HIDDEN, HIDDEN),
+        ),
+    ];
+    for (step, (occluder, (deferred, late), expected)) in steps.into_iter().enumerate() {
+        let unculled = frame(gpu, (&reference, &mut reference_plan), &mesh, occluder);
+        let pixels = frame(gpu, (&culled, &mut culled_plan), &mesh, occluder);
+        let status = culled.meshlet_draw_status();
+        assert_eq!(status, MeshletDrawStatus::Drawn, "frame {step}");
+        let read = culled.read_occlusion_counts(&device, &queue);
+        assert_eq!(read, Some(expected), "frame {step}: {occluder:?}");
+        let snapshot = culled
+            .read_meshlet_snapshot(&device, &queue)
+            .expect("the culling ran");
+        let ran = (!snapshot.deferred.is_empty(), !snapshot.pairs.is_empty());
+        assert_eq!(ran, (deferred, late), "frame {step}: {occluder:?}");
+        assert!(pixels == unculled, "frame {step}: pixels differ");
+    }
 }
 
 /// Asserts that the GPU pyramid is the reference pyramid of the frame's

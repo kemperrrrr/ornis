@@ -93,6 +93,7 @@ pub(crate) use occlusion::DEPTH_READBACK;
 #[cfg(feature = "test-util")]
 pub use occlusion::{
     OcclusionCounts, OcclusionSnapshot, hiz_reference_occluded, hiz_reference_pyramid,
+    hiz_reference_sphere_occluded,
 };
 use triangle_cull::bind_custom_indices;
 pub use triangle_cull::{MIN_CULLED_TRIANGLES, TriangleCulling};
@@ -117,6 +118,7 @@ pub(crate) use lights::csm_cascade_vps;
 pub(crate) use shadows::{dir_shadow_vp, dir_shadow_vp_fitted, point_cube_face_vp, spot_shadow_vp};
 
 use frame_cull::{ListedBatch, ShadowDraw, ShadowView, ShadowViewSet};
+use meshlet_draw::MeshletBatch;
 use occlusion::OcclusionPass;
 use shadows::CUBE_FACE_COUNT;
 

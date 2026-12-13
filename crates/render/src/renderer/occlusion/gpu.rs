@@ -17,13 +17,13 @@ use super::layout::{
     pyramid_params,
 };
 use super::lists::{Lists, RegionLayout, phase_args, region_layout};
-use super::pass::OcclusionPass;
+use super::pass::{OcclusionPass, PyramidPass};
 use crate::gpu_culling::{Culler, LevelRanges};
 
 /// Generated from `crates/gpu-hiz` (`cs_main_pyramid`) by
 /// `cargo xtask build-shaders`; CI checks it for drift.
 const PYRAMID_WGSL: &str = include_str!("pyramid_generated.wgsl");
-/// Generated from `crates/gpu-hiz` (`cs_main`); CI checks it for drift.
+/// Generated from `crates/gpu-hiz` (`cs_main_hiz`); CI checks it for drift.
 const TEST_WGSL: &str = include_str!("test_generated.wgsl");
 
 /// Invocations per workgroup of the test kernel.
@@ -101,7 +101,7 @@ impl OcclusionGpu {
         Self {
             test: compute_pipeline(
                 device,
-                ("occlusion test", TEST_WGSL, "cs_main"),
+                ("occlusion test", TEST_WGSL, "cs_main_hiz"),
                 &test_entries,
             ),
             reduce: compute_pipeline(
@@ -133,11 +133,7 @@ impl OcclusionGpu {
         {
             self.lists = Some(Lists::new(device, layout, indices));
         }
-        let previous = self
-            .pyramid
-            .as_ref()
-            .filter(|pyramid| pyramid.size == size)
-            .map_or(0, |pyramid| pyramid.levels.len() as u32);
+        let previous = self.previous_levels(size);
         let Some(lists) = self.lists.as_ref() else {
             return;
         };
@@ -152,8 +148,7 @@ impl OcclusionGpu {
             count_word,
         };
         let first = params(previous, KEPT_COUNT_WORD);
-        let current = pyramid_levels(size.0, size.1).len() as u32;
-        let second = params(current, HIDDEN_COUNT_WORD);
+        let second = params(current_levels(size), HIDDEN_COUNT_WORD);
         queue.write_buffer(&lists.first_params, 0, bytemuck::bytes_of(&first));
         queue.write_buffer(&lists.second_params, 0, bytemuck::bytes_of(&second));
     }
@@ -168,42 +163,57 @@ impl OcclusionGpu {
         depth: &wgpu::TextureView,
         culler: &Culler,
     ) -> Option<OcclusionPass> {
-        let size = (depth.texture().width(), depth.texture().height());
-        if self
-            .pyramid
-            .as_ref()
-            .is_none_or(|pyramid| pyramid.size != size)
-        {
-            self.pyramid = Some(Pyramid::new(device, size));
-        }
+        let pyramid = self.pyramid_pass(device, depth);
         let layout = region_layout(culler);
         let lists = self.lists.as_ref().filter(|lists| lists.layout == layout)?;
-        let pyramid = self.pyramid.as_ref()?;
         let (test, test_layout) = &self.test;
-        let (reduce, reduce_layout) = &self.reduce;
         let drawn = culler.drawn_levels().min(layout.0);
         let [first, second] = lists.test_groups(device, test_layout, culler, &pyramid.buffer);
+        Some(OcclusionPass {
+            test: test.clone(),
+            first,
+            second,
+            pyramid,
+            workgroups: layout.1.div_ceil(TEST_WORKGROUP),
+            early: lists.early_lists[..drawn as usize].to_vec(),
+            late: lists.late_lists[..drawn as usize].to_vec(),
+        })
+    }
+
+    /// The pyramid reduction over `depth`, the pyramid rebuilt (zeroed)
+    /// when the depth size changed.
+    fn pyramid_pass(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView) -> PyramidPass {
+        let size = (depth.texture().width(), depth.texture().height());
+        let pyramid = match self.pyramid.take() {
+            Some(pyramid) if pyramid.size == size => pyramid,
+            _ => Pyramid::new(device, size),
+        };
+        let (reduce, layout) = &self.reduce;
         let levels = pyramid
             .params
             .iter()
             .zip(&pyramid.levels)
             .map(|(params, level)| {
-                (
-                    reduce_group(device, reduce_layout, (params, depth, &pyramid.buffer)),
-                    *level,
-                )
+                let group = reduce_group(device, layout, (params, depth, &pyramid.buffer));
+                (group, *level)
             })
             .collect();
-        Some(OcclusionPass {
-            test: test.clone(),
+        let pass = PyramidPass {
             reduce: reduce.clone(),
-            first,
-            second,
             levels,
-            workgroups: layout.1.div_ceil(TEST_WORKGROUP),
-            early: lists.early_lists[..drawn as usize].to_vec(),
-            late: lists.late_lists[..drawn as usize].to_vec(),
-        })
+            buffer: pyramid.buffer.clone(),
+        };
+        self.pyramid = Some(pyramid);
+        pass
+    }
+
+    /// Levels of the last pyramid when it was built over a `size` depth
+    /// (what a first phase tests against), else `0` (keep everything).
+    pub(crate) fn previous_levels(&self, size: (u32, u32)) -> u32 {
+        self.pyramid
+            .as_ref()
+            .filter(|pyramid| pyramid.size == size)
+            .map_or(0, |pyramid| pyramid.levels.len() as u32)
     }
 
     /// The second phase's culled list and its args with the byte offset of
@@ -244,4 +254,10 @@ impl OcclusionGpu {
             .as_ref()
             .map(|pyramid| (&pyramid.buffer, pyramid.size))
     }
+}
+
+/// Levels of the pyramid of a `size` depth (what a second phase tests
+/// against).
+pub(crate) fn current_levels(size: (u32, u32)) -> u32 {
+    pyramid_levels(size.0, size.1).len() as u32
 }
