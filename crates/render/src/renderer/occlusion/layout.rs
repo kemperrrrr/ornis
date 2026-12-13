@@ -11,6 +11,9 @@ pub(crate) const KEPT_COUNT_WORD: u32 = 1;
 pub(crate) const HIDDEN_COUNT_WORD: u32 = (ARGS_WORDS + 1) as u32;
 /// Bytes of one phase's args buffer: the kept and the occluded record.
 pub(crate) const PHASE_ARGS_BYTES: u64 = (2 * ARGS_WORDS * std::mem::size_of::<u32>()) as u64;
+/// Bytes of one `dispatch_workgroups_indirect` record the sizing entry
+/// (`cs_main_hiz_args`) writes per LOD level: `x`, `y`, `z`.
+pub(crate) const DISPATCH_RECORD_BYTES: u64 = (3 * std::mem::size_of::<u32>()) as u64;
 
 /// The test kernel's uniform (`OcclusionParams` of `ornis-gpu-hiz`).
 #[repr(C)]

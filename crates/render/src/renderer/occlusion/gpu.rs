@@ -1,12 +1,16 @@
-//! GPU resources of the Hi-Z occlusion pass (#233): the pyramid and test
-//! pipelines of the `ornis-gpu-hiz` kernels, the per-capacity lists and
-//! args, the per-size pyramid, and the per-frame bind groups.
+//! GPU resources of the Hi-Z occlusion pass (#233): the pyramid, test and
+//! dispatch sizing pipelines of the `ornis-gpu-hiz` kernels, the
+//! per-capacity lists and args, the per-size pyramid, and the per-frame
+//! bind groups.
 //!
 //! With mesh LOD (#126) the culler hands over one candidate region and one
 //! args record per level (see [`crate::gpu_culling::lod`]); the lists and
 //! the phase args repeat that layout, and each phase runs the test once
 //! per level over that level's regions, so every list keeps the level its
-//! candidates were sorted into and draws that level's index range.
+//! candidates were sorted into and draws that level's index range. Each
+//! test dispatch is sized on the GPU from its level's candidate count
+//! (`cs_main_hiz_args`), not from the region: a region has a slot for every
+//! instance of the culler, of which a frame lists only the visible ones.
 
 use glam::Mat4;
 use wgpu::util::DeviceExt;
@@ -25,17 +29,18 @@ use crate::gpu_culling::{Culler, LevelRanges};
 const PYRAMID_WGSL: &str = include_str!("pyramid_generated.wgsl");
 /// Generated from `crates/gpu-hiz` (`cs_main_hiz`); CI checks it for drift.
 const TEST_WGSL: &str = include_str!("test_generated.wgsl");
+/// Generated from `crates/gpu-hiz` (`cs_main_hiz_args`); CI checks it for
+/// drift.
+const SIZING_WGSL: &str = include_str!("args_generated.wgsl");
 
-/// Invocations per workgroup of the test kernel.
-const TEST_WORKGROUP: u32 = 64;
-
-/// The pyramid of one depth size: the level buffer and its reduction
-/// uniforms.
+/// The pyramid of one depth size: the level buffer, its reduction
+/// uniforms, and the reduction groups over the last depth they read.
 struct Pyramid {
     size: (u32, u32),
     levels: Vec<PyramidLevel>,
     buffer: wgpu::Buffer,
     params: Vec<wgpu::Buffer>,
+    groups: Option<(wgpu::TextureView, Vec<wgpu::BindGroup>)>,
 }
 
 impl Pyramid {
@@ -65,6 +70,7 @@ impl Pyramid {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             ),
             params,
+            groups: None,
         }
     }
 }
@@ -72,18 +78,24 @@ impl Pyramid {
 /// Pipelines plus the lists and the pyramid, created on first use.
 pub(crate) struct OcclusionGpu {
     test: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    sizing: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     reduce: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
     lists: Option<Lists>,
     pyramid: Option<Pyramid>,
 }
 
 impl OcclusionGpu {
-    /// Builds both pipelines.
+    /// Builds the three pipelines.
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let uniform = buffer_type(wgpu::BufferBindingType::Uniform);
         let read = storage(true);
         let write = storage(false);
         let test_entries: Vec<_> = [uniform, read, read, read, read, write, write, write]
+            .into_iter()
+            .zip(0..)
+            .map(|(ty, binding)| compute_entry(binding, ty))
+            .collect();
+        let sizing_entries: Vec<_> = [uniform, read, write]
             .into_iter()
             .zip(0..)
             .map(|(ty, binding)| compute_entry(binding, ty))
@@ -103,6 +115,11 @@ impl OcclusionGpu {
                 device,
                 ("occlusion test", TEST_WGSL, "cs_main_hiz"),
                 &test_entries,
+            ),
+            sizing: compute_pipeline(
+                device,
+                ("occlusion sizing", SIZING_WGSL, "cs_main_hiz_args"),
+                &sizing_entries,
             ),
             reduce: compute_pipeline(
                 device,
@@ -165,39 +182,47 @@ impl OcclusionGpu {
     ) -> Option<OcclusionPass> {
         let pyramid = self.pyramid_pass(device, depth);
         let layout = region_layout(culler);
-        let lists = self.lists.as_ref().filter(|lists| lists.layout == layout)?;
-        let (test, test_layout) = &self.test;
+        let lists = self.lists.as_mut().filter(|lists| lists.layout == layout)?;
+        let ((test, test_layout), (sizer, sizing_layout)) = (&self.test, &self.sizing);
         let drawn = culler.drawn_levels().min(layout.0);
-        let [first, second] = lists.test_groups(device, test_layout, culler, &pyramid.buffer);
+        let layouts = (test_layout, sizing_layout);
+        let ([first, second], sizing) = lists.groups(device, layouts, culler, &pyramid.buffer);
         Some(OcclusionPass {
             test: test.clone(),
             first,
             second,
             pyramid,
-            workgroups: layout.1.div_ceil(TEST_WORKGROUP),
+            sizer: sizer.clone(),
+            sizing,
+            dispatch: lists.dispatch.clone(),
             early: lists.early_lists[..drawn as usize].to_vec(),
             late: lists.late_lists[..drawn as usize].to_vec(),
         })
     }
 
     /// The pyramid reduction over `depth`, the pyramid rebuilt (zeroed)
-    /// when the depth size changed.
+    /// when the depth size changed, its groups when the depth did.
     fn pyramid_pass(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView) -> PyramidPass {
         let size = (depth.texture().width(), depth.texture().height());
-        let pyramid = match self.pyramid.take() {
+        let mut pyramid = match self.pyramid.take() {
             Some(pyramid) if pyramid.size == size => pyramid,
             _ => Pyramid::new(device, size),
         };
         let (reduce, layout) = &self.reduce;
-        let levels = pyramid
-            .params
+        let groups = match pyramid.groups.take() {
+            Some((view, groups)) if view == *depth => groups,
+            _ => pyramid
+                .params
+                .iter()
+                .map(|params| reduce_group(device, layout, (params, depth, &pyramid.buffer)))
+                .collect(),
+        };
+        let levels = groups
             .iter()
-            .zip(&pyramid.levels)
-            .map(|(params, level)| {
-                let group = reduce_group(device, layout, (params, depth, &pyramid.buffer));
-                (group, *level)
-            })
+            .cloned()
+            .zip(pyramid.levels.iter().copied())
             .collect();
+        pyramid.groups = Some((depth.clone(), groups));
         let pass = PyramidPass {
             reduce: reduce.clone(),
             levels,

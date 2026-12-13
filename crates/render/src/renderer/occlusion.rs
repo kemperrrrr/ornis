@@ -13,6 +13,10 @@
 //!    into a late list (kept) and the culled rest;
 //! 5. a second g-buffer pass, loading every target, draws the late list.
 //!
+//! Each test phase first sizes its per-level dispatches on the GPU from
+//! the levels' candidate counts, so it covers the listed candidates, not
+//! every slot of the culler's regions (one per instance of the culler).
+//!
 //! The forward pass draws the early and the late list. Step 4 is exact —
 //! its pyramid holds only geometry drawn this frame, at this frame's
 //! camera — so an instance is dropped only when what the frame already

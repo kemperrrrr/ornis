@@ -3,18 +3,26 @@
 //! `tests/occlusion_parity.rs`.
 
 use super::layout::{
-    HIDDEN_COUNT_WORD, KEPT_COUNT_WORD, OcclusionParams, PHASE_ARGS_BYTES, PyramidLevel,
-    PyramidParams, pyramid_levels, pyramid_params,
+    DISPATCH_RECORD_BYTES, HIDDEN_COUNT_WORD, KEPT_COUNT_WORD, OcclusionParams, PHASE_ARGS_BYTES,
+    PyramidLevel, PyramidParams, pyramid_levels, pyramid_params,
 };
+use crate::gpu_culling::LEVEL_ARGS_BYTES;
 
 /// Bytes of the kernel's `OcclusionParams`: four `vec4` columns, four `u32`s.
 const OCCLUSION_PARAMS_BYTES: usize = 80;
+/// Bytes of a `u32` word.
+const WORD_BYTES: u64 = 4;
 /// Bytes of the kernel's `PyramidParams`: eight `u32`s.
 const PYRAMID_PARAMS_BYTES: usize = 32;
 /// Bytes of two `draw_indexed_indirect` records.
 const TWO_ARGS_RECORDS: u64 = 40;
 /// Word of the second record's instance count.
 const SECOND_RECORD_COUNT: u32 = 6;
+/// Bytes of one dispatch record (`DISPATCH_WORDS` of the sizing entry).
+const DISPATCH_RECORD: u64 = 12;
+/// Words between two levels' args records (`LEVEL_WORDS` of the sizing
+/// entry).
+const LEVEL_WORDS: u64 = 64;
 
 #[test]
 fn levels_halve_each_axis_rounding_up_down_to_one_texel() {
@@ -96,4 +104,6 @@ fn uniforms_and_args_match_the_kernel_layout() {
     assert_eq!(PHASE_ARGS_BYTES, TWO_ARGS_RECORDS);
     assert_eq!(KEPT_COUNT_WORD, 1);
     assert_eq!(HIDDEN_COUNT_WORD, SECOND_RECORD_COUNT);
+    assert_eq!(DISPATCH_RECORD_BYTES, DISPATCH_RECORD);
+    assert_eq!(LEVEL_ARGS_BYTES / WORD_BYTES, LEVEL_WORDS);
 }
