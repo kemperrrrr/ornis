@@ -1682,7 +1682,7 @@ impl IdAllocator {
         if id.contains('/') {
             return Err(SceneError::InvalidEntity {
                 entity: id.to_owned(),
-                message: "entity id must not contain '/' (reserved for instance members)"
+                message: "entity id must not contain '/' (reserved for instance members); rename it, e.g. 'npc-guard'"
                     .to_owned(),
             });
         }
@@ -1699,9 +1699,18 @@ impl IdAllocator {
     /// back to `entity`).
     pub fn derive(&mut self, name: &str) -> String {
         let base = scene_id_from_name(name);
-        let mut id = base.clone();
+        self.claim(&base)
+    }
+
+    /// Claims `base` verbatim (`base`, `base-2`, …).
+    ///
+    /// For ids the caller already sanitized: an instance member id like
+    /// `container/node` must not be re-normalized. Suffixes resume from the
+    /// last one handed out, so k duplicates of one base cost O(k).
+    pub fn claim(&mut self, base: &str) -> String {
+        let mut id = base.to_owned();
         if self.used.contains(&id) {
-            let mut suffix = self.next.get(&base).copied().unwrap_or(2);
+            let mut suffix = self.next.get(base).copied().unwrap_or(2);
             loop {
                 id = format!("{base}-{suffix}");
                 suffix += 1;
@@ -1709,7 +1718,7 @@ impl IdAllocator {
                     break;
                 }
             }
-            self.next.insert(base.clone(), suffix);
+            self.next.insert(base.to_owned(), suffix);
         }
         self.used.insert(id.clone());
         id

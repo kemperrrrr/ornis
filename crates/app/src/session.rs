@@ -76,6 +76,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -361,9 +362,16 @@ pub struct EditorSession {
     scene_ids: HashMap<Entity, String>,
     /// Reverse of [`Self::scene_ids`], used for parent links and overrides.
     id_entities: HashMap<String, Entity>,
+    /// Allocator behind [`Self::assign_scene_id`]: O(1) amortized per id,
+    /// rebuilt from `id_entities` after a despawn or snapshot restore so it
+    /// never carries stale suffixes.
+    id_allocator: ornis_assets::IdAllocator,
     /// Errors raised inside a frame (asset reloads): the host loop drains
     /// them after the tick and forwards them to the editor as events.
     pending_errors: Vec<String>,
+    /// Warnings of the last save (lost attachment, possible skew), drained
+    /// by the command handler that publishes them.
+    pending_warnings: Vec<String>,
     /// Named resource header of the loaded scene file (`ext_resource`
     /// analogue). Kept so a save never drops authored references.
     scene_resources: Vec<ornis_assets::ResourceDesc>,
@@ -447,7 +455,9 @@ impl Default for EditorSession {
             scene_roots: SceneRoots::workspace_defaults(),
             scene_ids: HashMap::new(),
             id_entities: HashMap::new(),
+            id_allocator: ornis_assets::IdAllocator::new(),
             pending_errors: Vec::new(),
+            pending_warnings: Vec::new(),
             scene_resources: Vec::new(),
             instance_members: HashSet::new(),
             instance_descs: HashMap::new(),
@@ -467,6 +477,11 @@ impl EditorSession {
     /// host can publish them as editor events.
     pub fn take_pending_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_errors)
+    }
+
+    /// Takes the warnings of the last save (lost attachment, possible skew).
+    pub fn take_pending_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_warnings)
     }
 
     /// Test seam: a session resolving scene paths against `roots` instead
@@ -779,12 +794,7 @@ impl EditorSession {
             Some(requested) => requested.to_owned(),
             None => "entity".to_owned(),
         };
-        let mut id = base.clone();
-        let mut suffix = 2;
-        while self.id_entities.contains_key(&id) {
-            id = format!("{base}-{suffix}");
-            suffix += 1;
-        }
+        let id = self.id_allocator.claim(&base);
         self.id_entities.insert(id.clone(), entity);
         self.scene_ids.insert(entity, id.clone());
         id
@@ -891,6 +901,10 @@ impl EditorSession {
             .retain(|entity| alive.contains(entity));
         self.instance_descs
             .retain(|entity, _| alive.contains(entity));
+        // The allocator mirrors `id_entities`: rebuild after removals so it
+        // hands out the smallest free suffix again.
+        self.id_allocator =
+            ornis_assets::IdAllocator::with_existing(self.id_entities.keys().cloned());
         // A despawned light/camera must leave the environment too, or the
         // next load resurrects it from the root list.
         refresh_environment_from_components(self);
@@ -908,7 +922,16 @@ impl EditorSession {
     /// Snapshot the world as a [`Scene`]: every alive entity becomes an
     /// [`EntityDesc`] (missing components fall back to the spawn defaults),
     /// lights/camera/ambient come from the environment resource.
-    pub fn to_scene(&self) -> Scene {
+    /// Refreshes the hierarchy poses first: a caller may have edited a
+    /// transform without a following tick, and the save path re-anchors
+    /// children from `GlobalTransform`. In Play the world is not touched
+    /// (the save uses the Play snapshot).
+    pub fn to_scene(&mut self) -> Scene {
+        if self.mode().is_edit()
+            && let Some(store) = self.store_mut()
+        {
+            ornis_core::hierarchy::propagate_transforms(store);
+        }
         to_scene(self)
     }
 
@@ -1251,10 +1274,12 @@ impl EditorSession {
         {
             ornis_core::hierarchy::propagate_transforms(store);
         }
-        let mut scene = match self.play_snapshot.as_ref() {
+        let (mut scene, warnings) = match self.play_snapshot.as_ref() {
             Some(snapshot) if !self.mode().is_edit() => snapshot_to_scene(snapshot),
-            _ => self.to_scene(),
+            _ => to_scene_report(self),
         };
+        // The command handler publishes these as `warning` events.
+        self.pending_warnings = warnings;
         // Saves always write the current format, even if the source file was
         // legacy; ids and component payloads were assigned on load.
         scene.promote_to_v1();
@@ -1469,6 +1494,13 @@ impl EditorSession {
 /// [`is_editor_only`](ornis_editor::is_editor_only) predicate — the same
 /// one physics sync-in uses.
 fn to_scene(world: &EditorSession) -> Scene {
+    to_scene_report(world).0
+}
+
+/// [`to_scene`] plus the warnings of the projection: a child re-anchored
+/// under a saved ancestor (its attachment is lost) or a possibly skewed pose.
+fn to_scene_report(world: &EditorSession) -> (Scene, Vec<String>) {
+    let mut warnings = Vec::new();
     let ids = scene_id_table(&world.scene_ids, &world.alive, |entity| {
         world.name_of(entity)
     });
@@ -1482,7 +1514,7 @@ fn to_scene(world: &EditorSession) -> Scene {
                     .store()
                     .is_some_and(|store| is_editor_only(store, *entity))
         })
-        .map(|e| entity_desc(world, e, &ids))
+        .map(|e| entity_desc(world, e, &ids, &mut warnings))
         .collect();
     let env = world.environment().cloned().unwrap_or_default();
     let mut scene = Scene {
@@ -1525,7 +1557,7 @@ fn to_scene(world: &EditorSession) -> Scene {
             Err(error) => eprintln!("scene: Camera component has no typed form: {error}"),
         }
     }
-    scene
+    (scene, warnings)
 }
 
 /// Entities in deterministic file order: roots first in `alive` order, then
@@ -1683,12 +1715,19 @@ fn reanchor_transform(
     store: &SmartStore,
     child: Entity,
     ancestor: Option<Entity>,
+    ancestor_id: Option<&str>,
     desc: &mut EntityDesc,
+    warnings: &mut Vec<String>,
 ) {
     let globals = store.read_lane::<ornis_core::GlobalTransform>();
     let Some(child_global) = globals.as_ref().and_then(|lane| lane.get(child).copied()) else {
         return;
     };
+    warnings.push(format!(
+        "entity '{}': its parent is not saved (instance member or editor chrome); linked to '{}' instead — the attachment is lost",
+        desc.name,
+        ancestor_id.unwrap_or("<scene root>")
+    ));
     // No saved ancestor: the entity is written as a root, so its local pose
     // must be its world pose.
     let ancestor_global = match ancestor {
@@ -1719,6 +1758,16 @@ fn reanchor_transform(
         rotation: local.rotation,
         scale,
     };
+    // TRS cannot represent shear: a rotated child under a non-uniformly
+    // scaled ancestor loads with a slightly different pose.
+    let non_uniform = (ancestor_global.scale.x - ancestor_global.scale.y).abs() > SINGULAR_SCALE
+        || (ancestor_global.scale.y - ancestor_global.scale.z).abs() > SINGULAR_SCALE;
+    if non_uniform && ancestor_global.rotation.get() != glam::Quat::IDENTITY {
+        warnings.push(format!(
+            "entity '{}': re-anchored under a rotated, non-uniformly scaled ancestor; the pose may be skewed",
+            desc.name
+        ));
+    }
     // The map is authoritative on reload: keep it in sync with the pose.
     if desc.components.contains_key("Transform")
         && let Ok(json) = serde_json::to_value(&desc.transform)
@@ -1742,7 +1791,12 @@ fn axis_scale(world: f32, parent: f32) -> f32 {
 
 /// One alive entity as an [`EntityDesc`] for [`to_scene`]. `ids` is the full
 /// save-time table (see [`scene_id_table`]).
-fn entity_desc(world: &EditorSession, entity: Entity, ids: &HashMap<Entity, String>) -> EntityDesc {
+fn entity_desc(
+    world: &EditorSession,
+    entity: Entity,
+    ids: &HashMap<Entity, String>,
+    warnings: &mut Vec<String>,
+) -> EntityDesc {
     let store = world.store();
     let id = ids.get(&entity).cloned();
     let ancestor = store.and_then(|store| {
@@ -1776,7 +1830,14 @@ fn entity_desc(world: &EditorSession, entity: Entity, ids: &HashMap<Entity, Stri
             .map(ChildOf::parent)
         && Some(direct) != ancestor
     {
-        reanchor_transform(store, entity, ancestor, &mut desc);
+        reanchor_transform(
+            store,
+            entity,
+            ancestor,
+            ancestor.and_then(|ancestor| ids.get(&ancestor).map(String::as_str)),
+            &mut desc,
+            warnings,
+        );
     }
     desc
 }
@@ -1844,7 +1905,8 @@ fn entity_desc_from(
 /// the live world simulates (Play/Paused) persists this pre-Play scene, not
 /// the fallen simulation state — the same invariant [`restore_play_snapshot`]
 /// restores on Stop.
-fn snapshot_to_scene(snapshot: &PlaySnapshot) -> Scene {
+fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
+    let mut warnings = Vec::new();
     let store = &snapshot.store;
     let ids = scene_id_table(&snapshot.scene_ids, &snapshot.alive, |entity| {
         store
@@ -1871,21 +1933,31 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> Scene {
                 .map(ChildOf::parent)
                 && Some(direct) != ancestor
             {
-                reanchor_transform(store, e, ancestor, &mut desc);
+                reanchor_transform(
+                    store,
+                    e,
+                    ancestor,
+                    ancestor.and_then(|ancestor| ids.get(&ancestor).map(String::as_str)),
+                    &mut desc,
+                    &mut warnings,
+                );
             }
             desc
         })
         .collect();
     let env = snapshot.environment.clone();
-    Scene {
-        name: snapshot.scene_name.clone(),
-        entities,
-        lights: env.lights,
-        camera: env.camera,
-        ambient: env.ambient,
-        resources: snapshot.scene_resources.clone(),
-        ..Scene::default()
-    }
+    (
+        Scene {
+            name: snapshot.scene_name.clone(),
+            entities,
+            lights: env.lights,
+            camera: env.camera,
+            ambient: env.ambient,
+            resources: snapshot.scene_resources.clone(),
+            ..Scene::default()
+        },
+        warnings,
+    )
 }
 
 /// Restores the Play-start snapshot in place (E4 Stop): swaps the cloned
@@ -1926,6 +1998,8 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     world.scene_name = snapshot.scene_name;
     world.scene_ids = snapshot.scene_ids;
     world.id_entities = snapshot.id_entities;
+    world.id_allocator =
+        ornis_assets::IdAllocator::with_existing(world.id_entities.keys().cloned());
     world.lights_from_components = snapshot.lights_from_components;
     world.scene_resources = snapshot.scene_resources;
     world.instance_members = snapshot.instance_members;
@@ -2724,6 +2798,11 @@ fn spawn_model_reference(
     // (check and read stay separate operations).
     let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
     ensure_inside_sandbox(&session.scene_roots, &canonical)?;
+    // A model is external input: cap the bytes before the importer reads them.
+    let size = fs::metadata(&canonical).map(|meta| meta.len()).unwrap_or(0);
+    if size > MAX_MODEL_BYTES {
+        return Err(fail(&"model file is too large"));
+    }
     let handle: ornis_assets::Handle<ornis_assets::Model> = session
         .world
         .assets_mut()
@@ -2791,6 +2870,9 @@ const MAX_INSTANCE_ENTITIES: usize = 4096;
 /// Largest prefab file read from disk (bytes): a scene file is external
 /// input and is parsed before the entity budget can reject it.
 const MAX_PREFAB_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest model file handed to the AssetServer (bytes). A model is external
+/// input too; the expansion budget bounds its entities, this bounds the read.
+const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Scene-load error naming the referenced prefab/model file.
 fn instance_error(source: &str, error: impl std::fmt::Display) -> SceneLoadError {
@@ -2825,23 +2907,30 @@ struct InstanceBudget {
 impl InstanceBudget {
     /// Reads `path` once (canonical `key`) and returns a private copy the
     /// caller may override.
-    fn prefab(&mut self, key: &Path, path: &Path) -> Result<Scene, SceneLoadError> {
+    /// Reads `key` once (canonical) and returns a private copy the caller may
+    /// override. `source` is the path as written in the scene: errors never
+    /// leak the host layout.
+    fn prefab(&mut self, key: &Path, source: &str) -> Result<Scene, SceneLoadError> {
         if let Some(cached) = self.prefabs.get(key) {
             return Ok(cached.clone());
         }
-        // One place builds the prefixed error for both read failures.
-        let source = path.display().to_string();
-        let fail = |error: &dyn std::fmt::Display| instance_error(&source, error);
+        let fail = |error: &dyn std::fmt::Display| instance_error(source, error);
         // TODO(#340): prefabs are read with `fs`, not through AssetServer, so
         // editing a prefab does not hot-reload its instances; reloading the
         // root scene re-expands them. The canonical key is read to shrink the
         // TOCTOU window (narrowed, not closed; the threat model is a local
         // editor, and the sandbox allows symlinks inside the workspace).
-        let size = fs::metadata(key).map_err(|error| fail(&error))?.len();
-        if size > MAX_PREFAB_BYTES {
-            return Err(instance_error(&source, "prefab file is too large"));
+        // Bounded read: the size is checked while reading, not before, so a
+        // file that grows (or a special file with len 0) cannot hang the load.
+        let mut text = String::new();
+        fs::File::open(key)
+            .map_err(|error| fail(&error))?
+            .take(MAX_PREFAB_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| fail(&error))?;
+        if text.len() as u64 > MAX_PREFAB_BYTES {
+            return Err(instance_error(source, "prefab file is too large"));
         }
-        let text = fs::read_to_string(key).map_err(|error| fail(&error))?;
         let scene = Scene::from_ron(&text).map_err(|error| fail(&error))?;
         self.prefabs.insert(key.to_path_buf(), scene.clone());
         Ok(scene)
@@ -2979,11 +3068,14 @@ fn load_prefab(
         )));
     }
     // Parsed once per file even when several instances share it.
-    let mut prefab = expander.budget.prefab(&key, &resolved)?;
+    let mut prefab = expander.budget.prefab(&key, &instance.scene)?;
     apply_instance_overrides(&mut prefab, &instance.overrides, &instance.scene)?;
     // Pre-S5 the environment is root-scene state: a prefab light or camera
     // would bypass the single-camera rule and the environment derivation.
+    // The instance+Model rule applies to prefabs exactly as to the root
+    // scene (an override may have introduced either).
     for entity in &prefab.entities {
+        crate::components::reject_instance_and_model(entity)?;
         for name in ["Light", "Camera"] {
             if entity.components.contains_key(name) {
                 return Err(SceneLoadError::new(format!(
@@ -3262,9 +3354,19 @@ fn handle_custom(
                         })
                         .to_string(),
                     );
+                    // Projection warnings of the save (lost attachment,
+                    // possible skew) reach the editor console too.
+                    for warning in world.take_pending_warnings() {
+                        emit(
+                            ev_tx,
+                            "warning",
+                            serde_json::json!({"message": warning}).to_string(),
+                        );
+                    }
                     CommandOutcome::success()
                 }
                 Err(e) => {
+                    world.take_pending_warnings();
                     emit_error(ev_tx, cmd_type.as_str(), &e.to_string());
                     CommandOutcome::failure(e.to_string())
                 }
@@ -6351,6 +6453,13 @@ mod tests {
 
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
         world.save_scene_file(&path).expect("save");
+        assert!(
+            world
+                .take_pending_warnings()
+                .iter()
+                .any(|warning| warning.contains("attachment is lost")),
+            "the re-anchor is reported to the editor"
+        );
         let on_disk =
             Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
         let (root_desc, child_desc) = root_and_child(&on_disk);
@@ -6485,6 +6594,14 @@ mod tests {
         )
         .expect("write prefab");
         fs::write(
+            dir.join("assets/prefabs/both.ron"),
+            r#"Scene(format: 1, name: "both", entities: [
+                (id: "root", components: {"Name": "Root", "Model": {"path": "assets/models/x.gltf"}},
+                 instance: (scene: "assets/prefabs/tworoots.ron", overrides: {})),
+            ], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write prefab");
+        fs::write(
             dir.join("assets/prefabs/lamp.ron"),
             r#"Scene(format: 1, name: "lamp", entities: [(id: "lamp", components: {"Name": "Lamp", "Camera": {"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0}})], lights: [], ambient: (0.1, 0.1, 0.1))"#,
         )
@@ -6508,6 +6625,9 @@ mod tests {
         fs::write(path.as_path(), instance("lamp", "")).expect("write scene");
         let error = world.load_scene_file(&path).expect_err("prefab camera");
         assert!(error.to_string().contains("Camera"), "{error}");
+        fs::write(path.as_path(), instance("both", "")).expect("write scene");
+        let error = world.load_scene_file(&path).expect_err("instance + Model");
+        assert!(error.to_string().contains("both an instance"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7162,7 +7282,8 @@ mod tests {
 
         let mut world = EditorSession::new();
         world.spawn(Some("Hero".into()));
-        world.load_scene(world.to_scene());
+        let scene = world.to_scene();
+        world.load_scene(scene);
         assert_eq!(world.entity_count(), 1);
         assert!(
             world

@@ -153,17 +153,8 @@ pub(crate) fn prepare_scene_components(
     scene: &ornis_assets::Scene,
     policy: ReferencePolicy,
 ) -> Result<(Vec<String>, Vec<ParsedComponents>), SceneLoadError> {
-    // Both references on one entity would leave the expansion order
-    // undefined.
-    if let Some(entity) = scene
-        .entities
-        .iter()
-        .find(|entity| entity.instance.is_some() && entity.components.contains_key(ModelRef::NAME))
-    {
-        let id = entity.id.as_deref().unwrap_or(&entity.name);
-        return Err(SceneLoadError::new(format!(
-            "entity '{id}': cannot be both an instance and a Model reference"
-        )));
+    for entity in &scene.entities {
+        reject_instance_and_model(entity)?;
     }
     if policy == ReferencePolicy::Reject
         && let Some(entity) = scene.entities.iter().find(|entity| {
@@ -181,6 +172,18 @@ pub(crate) fn prepare_scene_components(
         prepared.push(parse_scene_components(id, &desc.components)?);
     }
     Ok((ids, prepared))
+}
+
+/// Rejects an entity that carries both an `instance` and a `Model`
+/// reference: the expansion order would be undefined.
+pub(crate) fn reject_instance_and_model(desc: &EntityDesc) -> Result<(), SceneLoadError> {
+    if desc.instance.is_some() && desc.components.contains_key(ModelRef::NAME) {
+        let id = desc.id.as_deref().unwrap_or(&desc.name);
+        return Err(SceneLoadError::new(format!(
+            "entity '{id}': cannot be both an instance and a Model reference"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates and parses one entity's component map without touching a world.

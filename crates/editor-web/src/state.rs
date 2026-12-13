@@ -391,6 +391,10 @@ impl EditorState {
                             ),
                             true,
                         ),
+                        "warning" => self.log(
+                            format!("warning: {}", data["message"].as_str().unwrap_or("")),
+                            false,
+                        ),
                         _ => {}
                     }
                 }
