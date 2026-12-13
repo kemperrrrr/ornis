@@ -16,6 +16,26 @@ fn image(pixel: [u8; 4]) -> MaterialImages {
     }
 }
 
+#[test]
+fn untexturing_keeps_the_receiver_layer() {
+    // The untextured copy is a new table row, not a new layer: a decal mask
+    // must still see the object's layer.
+    let mut upload = crate::extraction::FrameUpload::default();
+    upload
+        .materials
+        .push(ornis_core::OpenPBRMaterial::default());
+    upload.material_images.push(Some(image([255, 0, 0, 255])));
+    let packed = crate::renderer::MaterialIdx::with_layer(0, 3);
+    let mut shared = std::collections::HashMap::new();
+    let untextured = untexture_material(&mut upload, &mut shared, packed);
+    assert_eq!(
+        untextured.layer(),
+        3,
+        "the layer survives the untextured copy"
+    );
+    assert_eq!(untextured.index(), 1, "a new table row holds the copy");
+}
+
 fn add_mesh(store: &mut SmartStore, x: f32, textured: bool) -> ornis_core::Entity {
     let entity = store.create_entity();
     store.insert(

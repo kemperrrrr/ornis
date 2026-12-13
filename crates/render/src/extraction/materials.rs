@@ -12,18 +12,19 @@ pub(super) type MaterialKey<'a> = (
     &'a MaterialDesc,
     Option<ornis_core::Surface>,
     Option<&'a MaterialImages>,
-    u32,
 );
 
-/// Returns the [`FrameUpload::materials`] index for `material`,
-/// pushing its GPU conversion only on first sight (exact `PartialEq`
-/// dedup — identical [`MaterialDesc`] values with the same
-/// [`ornis_core::Surface`], images and receiver `layer` share one entry). Every
-/// reuse of an existing entry bumps [`ExtractionStats::materials_deduped`].
+/// Returns the packed [`MaterialIdx`](crate::renderer::MaterialIdx) for
+/// `material`, pushing its GPU conversion only on first sight (exact
+/// `PartialEq` dedup — identical [`MaterialDesc`] values with the same
+/// [`ornis_core::Surface`] and images share one table entry). Every reuse of
+/// an existing entry bumps [`ExtractionStats::materials_deduped`].
 ///
 /// The returned id packs the table index with `layer`
-/// ([`MaterialIdx::with_layer`]): the g-buffer stores it in the material-id
-/// target and masks like a decal's read the layer back.
+/// ([`MaterialIdx::with_layer`](crate::renderer::MaterialIdx::with_layer)):
+/// the g-buffer stores it in the material-id target and masks like a decal's
+/// read the layer back. The layer is *not* part of the dedup key: the table
+/// row is the same for every layer, only the packed word differs.
 ///
 /// `surface` is applied after [`material_to_gpu`], so a glTF metalness
 /// value (the assets track writes it as a number) is the input and
@@ -38,31 +39,30 @@ pub(super) fn deduped_material_index<'a>(
     layer: u32,
     stats: &mut ExtractionStats,
 ) -> crate::renderer::MaterialIdx {
-    if let Some(index) =
-        seen.iter()
-            .position(|(known, known_surface, known_images, known_layer)| {
-                *known == material
-                    && *known_surface == surface
-                    && *known_images == images
-                    && *known_layer == layer
-            })
+    if let Some(index) = seen
+        .iter()
+        .position(|(known, known_surface, known_images)| {
+            *known == material && *known_surface == surface && *known_images == images
+        })
     {
         stats.materials_deduped += 1;
         return crate::renderer::MaterialIdx::with_layer(index as u32, layer);
     }
-    seen.push((material, surface, images, layer));
+    // Checked before the push: an overflow must not leave the upload half
+    // updated. Twelve bits is the material-id limit (see `MaterialIdx`).
+    let index = extracted.materials.len() as u32;
+    assert!(
+        index <= crate::renderer::MaterialIdx::INDEX_MASK,
+        "material table exceeded {} entries",
+        crate::renderer::MaterialIdx::INDEX_MASK
+    );
+    seen.push((material, surface, images));
     let mut gpu = material_to_gpu(material);
     if let Some(surface) = surface {
         apply_surface_override(&mut gpu, &surface);
     }
     extracted.materials.push(gpu);
     extracted.material_images.push(images.cloned());
-    let index = extracted.materials.len() as u32 - 1;
-    assert!(
-        index <= crate::renderer::MaterialIdx::INDEX_MASK,
-        "material table exceeded {} entries",
-        crate::renderer::MaterialIdx::INDEX_MASK
-    );
     crate::renderer::MaterialIdx::with_layer(index, layer)
 }
 /// `specular.params[0]`: specular lobe weight.

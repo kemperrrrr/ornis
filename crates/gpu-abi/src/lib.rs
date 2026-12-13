@@ -22,6 +22,7 @@ mod texture;
 
 /// Layout of the deferred decal instance shared by the host and the shader.
 pub mod decal;
+pub mod material_id;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod entry_meta;

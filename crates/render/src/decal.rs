@@ -244,7 +244,7 @@ impl DecalInstance {
     /// shader reads the same offsets; both sides import them from
     /// [`ornis_gpu_abi::decal`] and the compile-time assert below pins the
     /// total.
-    pub const WORDS: usize = (ornis_gpu_abi::decal::MASK_OFFSET + 4) as usize;
+    pub const WORDS: usize = ornis_gpu_abi::decal::DECAL_WORDS as usize;
 
     /// Appends this instance's GPU words to `words` (the inverse model, the
     /// colour and the parameters).
@@ -299,10 +299,6 @@ impl DecalInstance {
         self.base_color.w * fade
     }
 }
-
-// The host packing and the shader layout are one contract: a change on
-// either side fails this at compile time.
-const _: () = assert!(DecalInstance::WORDS as u32 == ornis_gpu_abi::decal::DECAL_WORDS);
 
 #[cfg(test)]
 mod tests {

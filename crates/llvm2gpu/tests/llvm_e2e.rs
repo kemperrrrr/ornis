@@ -1351,6 +1351,34 @@ start:
     );
 }
 
+/// Asserts a sample-aware load reads the sample at 4x and mip 0 at 1x.
+fn assert_sample_aware_fallback(ir: &str, multisampled_type: &str, single_type: &str) {
+    let msaa = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "cs_main",
+        ornis_llvm2gpu::TextureSampling::Listed(vec![(0, 1)]),
+    )
+    .expect("4x sample-aware load");
+    assert!(msaa.wgsl.contains(multisampled_type), "{}", msaa.wgsl);
+    assert!(
+        msaa.wgsl.contains("textureLoad(tex_0_1_") && !msaa.wgsl.contains(", 0u)"),
+        "the sample operand is the index: {}",
+        msaa.wgsl
+    );
+    let single = ornis_llvm2gpu::translate_entry_with_sampling(
+        ir,
+        "cs_main",
+        ornis_llvm2gpu::TextureSampling::SingleSample,
+    )
+    .expect("1x falls back to mip 0");
+    assert!(single.wgsl.contains(single_type), "{}", single.wgsl);
+    assert!(
+        single.wgsl.contains(", 0i)"),
+        "the sample operand is ignored: {}",
+        single.wgsl
+    );
+}
+
 #[test]
 fn a_sample_aware_load_falls_back_to_mip_zero_at_1x() {
     // The decal kernel: one source, `@builtin(sample_index)` passed as the
@@ -1367,34 +1395,24 @@ start:
   ret void
 }
 "#;
-    let msaa = ornis_llvm2gpu::translate_entry_with_sampling(
-        ir,
-        "cs_main",
-        ornis_llvm2gpu::TextureSampling::Listed(vec![(0, 1)]),
-    )
-    .expect("4x sample-aware load");
-    assert!(
-        msaa.wgsl.contains("texture_depth_multisampled_2d"),
-        "{}",
-        msaa.wgsl
-    );
-    assert!(
-        msaa.wgsl.contains("textureLoad(tex_0_1_") && !msaa.wgsl.contains(", 0u)"),
-        "the sample operand is the index: {}",
-        msaa.wgsl
-    );
-    let single = ornis_llvm2gpu::translate_entry_with_sampling(
-        ir,
-        "cs_main",
-        ornis_llvm2gpu::TextureSampling::SingleSample,
-    )
-    .expect("1x falls back to mip 0");
-    assert!(single.wgsl.contains("texture_depth_2d"), "{}", single.wgsl);
-    assert!(
-        single.wgsl.contains(", 0i)"),
-        "the sample operand is ignored: {}",
-        single.wgsl
-    );
+    assert_sample_aware_fallback(ir, "texture_depth_multisampled_2d", "texture_depth_2d");
+}
+
+#[test]
+fn a_sample_aware_u32_load_falls_back_to_mip_zero_at_1x() {
+    // Same contract for the integer material-id target.
+    let ir = r#"
+declare i32 @texture_load_2d_u32_sample_auto(i32, i32, i32, i32, i32)
+declare void @storage_write_u32(i32, i32, i32, i32)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %sample = and i32 %id, 3
+  %d = call i32 @texture_load_2d_u32_sample_auto(i32 0, i32 1, i32 %id, i32 0, i32 %sample)
+  call void @storage_write_u32(i32 0, i32 3, i32 %id, i32 %d)
+  ret void
+}
+"#;
+    assert_sample_aware_fallback(ir, "texture_multisampled_2d<u32>", "texture_2d<u32>");
 }
 
 #[test]

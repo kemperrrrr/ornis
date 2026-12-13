@@ -16,7 +16,6 @@ glam = "0.34"
 ornis-assets = { path = "../assets", version = "0.1.0" }
 ornis-core = { path = "../core", version = "0.1.0" }
 ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
-ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 # Phase C (animation-design §2.3): extraction reads the `SkinnedMesh` lane to
 # publish pre-skinned world vertices (`CustomMeshEntry.skinned`). One-way
 # edge — `ornis-animation` never depends on `ornis-render`.
@@ -60,6 +59,7 @@ ornis-gpu-openpbr = { path = "../gpu-openpbr", version = "0.1.0" }
 ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }
 ornis-gpu-triangle-cull = { path = "../gpu-triangle-cull", version = "0.1.0" }
 ornis-gpu-meshlet-cull = { path = "../gpu-meshlet-cull", version = "0.1.0" }
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
 criterion = { version = "0.8", features = ["rayon"] }
 # #337 F8: Callgrind instruction counts of the culling paths

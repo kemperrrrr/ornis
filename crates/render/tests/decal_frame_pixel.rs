@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=837) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample, plane/cube and edge scenarios are each a small test"
+// qual:allow(srp, file_length=842) reason: "the decal gates share one harness: mask agreement, material, ordering, 4x per-sample, plane/cube and edge scenarios are each a small test"
 //! Full-frame gate for projected decals (#168) on the textured deferred plan.
 //!
 //! Decals write the g-buffer, and only the textured lighting path reads that
@@ -719,6 +719,14 @@ fn the_4x_plan_shades_each_sample_against_its_own_depth() {
         );
     });
     let _ = outside_changed;
+
+    // The receiver-mask path runs per sample too: excluding every layer
+    // paints nothing.
+    let excluded = DecalInstance {
+        receiver_mask: 0,
+        ..instance
+    };
+    assert_eq!(render(&scene, &mut plan, &[excluded]), plain);
 
     // Cost report, not asserted (timing on a shared runner is noisy): a full
     // list of 64 decals at 4x, for the frame budget. The scissor bounds each

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Deferred lighting fragment pass on the llvm2gpu SDK"
 
 [dependencies]
+ornis-gpu-abi = { path = "../gpu-abi", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 ornis-gpu-openpbr = { path = "../gpu-openpbr", version = "0.1.0" }
 ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }

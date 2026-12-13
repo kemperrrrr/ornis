@@ -56,11 +56,11 @@ pub struct MaterialIdx(u32);
 
 impl MaterialIdx {
     /// Bit where the receiver layer starts in the packed id.
-    pub const LAYER_SHIFT: u32 = ornis_gpu_shader::material_id::LAYER_SHIFT;
+    pub const LAYER_SHIFT: u32 = ornis_gpu_abi::material_id::LAYER_SHIFT;
     /// Mask of the material table index inside the packed id.
-    pub const INDEX_MASK: u32 = ornis_gpu_shader::material_id::INDEX_MASK;
+    pub const INDEX_MASK: u32 = ornis_gpu_abi::material_id::INDEX_MASK;
     /// Mask of the receiver layer inside the packed id.
-    pub const LAYER_MASK: u32 = ornis_gpu_shader::material_id::LAYER_MASK;
+    pub const LAYER_MASK: u32 = ornis_gpu_abi::material_id::LAYER_MASK;
 
     /// Wraps a raw `u32` material table index.
     pub const fn from_raw(raw: u32) -> Self {
@@ -70,9 +70,16 @@ impl MaterialIdx {
     /// Packs a material table index with the receiver layer.
     ///
     /// The g-buffer stores this word in the `R16Uint` material-id target:
-    /// twelve bits index the material table, four bits name the layer a mask
-    /// (like a decal's receiver mask) tests.
+    /// twelve bits index the material table (4095 entries, see
+    /// [`Self::INDEX_MASK`]) and four bits name the layer a mask (like a
+    /// decal's receiver mask) tests. Out-of-range values are masked, so a
+    /// debug build asserts on authoring mistakes (a layer above
+    /// [`Self::LAYER_MASK`] would silently wrap to another layer).
     pub const fn with_layer(index: u32, layer: u32) -> Self {
+        debug_assert!(
+            layer <= Self::LAYER_MASK,
+            "receiver layer out of range (max 15)"
+        );
         Self(((layer & Self::LAYER_MASK) << Self::LAYER_SHIFT) | (index & Self::INDEX_MASK))
     }
 

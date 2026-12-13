@@ -18,6 +18,7 @@ use crate::layout::{
     UV_LOCATION, VEC2_LANES, VEC3_LANES, VEC4_LANES, W_LANE, WORLD_NORMAL, WORLD_POS_TARGET,
     WORLD_POSITION, WORLD_TANGENT, X_LANE, Y_LANE, Z_LANE, previous_view_lane, view_lane,
 };
+use ornis_gpu_abi::material_id::INDEX_MASK;
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::Sampler;
 use ornis_gpu_shader::Storage;
@@ -32,7 +33,6 @@ use ornis_gpu_shader::fragment_store_2_at;
 use ornis_gpu_shader::fragment_store_at;
 use ornis_gpu_shader::fragment_store_u32_at;
 use ornis_gpu_shader::gpu_entry;
-use ornis_gpu_shader::material_id::INDEX_MASK;
 use ornis_gpu_shader::normalize_lane;
 use ornis_gpu_shader::sign;
 use ornis_gpu_shader::sqrt;

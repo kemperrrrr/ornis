@@ -384,7 +384,9 @@ fn extract_decals<'a>(
                             material,
                             None,
                             material_images.as_ref().and_then(|lane| lane.get(entity)),
-                            entity_layer(store, entity),
+                            // The decal is not a receiver: its own layer
+                            // would only fragment the material table.
+                            0,
                             stats,
                         )
                     });
@@ -602,15 +604,40 @@ fn content_changed<T: 'static + Send + Sync>(store: &SmartStore) -> bool {
 /// g-buffer stores it, and a pass that wants to exclude receivers (decals over
 /// characters, say) tests it against a bitmask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RenderLayer(pub u32);
+pub struct RenderLayer(u8);
+
+impl RenderLayer {
+    /// Highest valid layer index (four bits in the material id).
+    pub const MAX: u8 = 15;
+
+    /// Layer `index`, `None` outside `0..=15`.
+    pub const fn new(index: u8) -> Option<Self> {
+        if index <= Self::MAX {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    /// Layer index (`0..=15`).
+    pub const fn index(self) -> u8 {
+        self.0
+    }
+
+    /// Bit this layer sets in a receiver mask.
+    pub const fn bit(self) -> u16 {
+        1 << self.0
+    }
+}
 
 /// Layer of `entity`, `0` when it carries no [`RenderLayer`].
-fn entity_layer(store: &SmartStore, entity: ornis_core::Entity) -> u32 {
-    store
-        .read_lane::<RenderLayer>()
-        .as_ref()
+fn entity_layer(
+    layers: Option<&ornis_core::ComponentStore<RenderLayer>>,
+    entity: ornis_core::Entity,
+) -> u32 {
+    layers
         .and_then(|lane| lane.get(entity))
-        .map_or(0, |layer| layer.0)
+        .map_or(0, |layer| u32::from(layer.index()))
 }
 
 /// Extracts complete renderable entities from the ECS store, counting
@@ -656,6 +683,7 @@ fn extract_with_stats(
     let mut stats = ExtractionStats::default();
     let materials_guard = store.read_lane::<MaterialDesc>();
     let images_guard = store.read_lane::<MaterialImages>();
+    let layers_guard = store.read_lane::<RenderLayer>();
     // Parallel to `extracted.materials`: borrowed source data for exact
     // (`PartialEq`) dedup without another copy of image bytes. Linear scan is
     // fine — frames hold tens of distinct materials, not thousands. One list
@@ -728,7 +756,7 @@ fn extract_with_stats(
                 material,
                 surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
                 material_images.as_ref().and_then(|lane| lane.get(entity)),
-                entity_layer(store, entity),
+                entity_layer(layers_guard.as_deref(), entity),
                 &mut stats,
             );
             let (skinning, joint_palette) = match gpu_joint_palette(store, skin) {
@@ -813,6 +841,7 @@ fn extract_with_stats(
                     &mut seen,
                     &mut stats,
                     store,
+                    entity_layer(layers_guard.as_deref(), entity),
                     StaticCustom {
                         entity,
                         material,
@@ -933,6 +962,7 @@ fn extract_with_stats(
                 &mut seen,
                 &mut stats,
                 store,
+                entity_layer(layers_guard.as_deref(), entity),
                 StaticCustom {
                     entity,
                     material,
@@ -988,7 +1018,7 @@ fn extract_with_stats(
             material,
             surfaces.as_ref().and_then(|lane| lane.get(entity)).copied(),
             material_images.as_ref().and_then(|lane| lane.get(entity)),
-            entity_layer(store, entity),
+            entity_layer(layers_guard.as_deref(), entity),
             &mut stats,
         );
         extracted.instances.push(InstanceData {
@@ -1034,6 +1064,7 @@ fn push_static_custom<'a>(
     seen: &mut Vec<materials::MaterialKey<'a>>,
     stats: &mut ExtractionStats,
     store: &SmartStore,
+    layer: u32,
     custom: StaticCustom<'a>,
 ) {
     let StaticCustom {
@@ -1049,7 +1080,6 @@ fn push_static_custom<'a>(
         morph_targets,
     } = custom;
     let model = Mat4::from_scale_rotation_translation(scale, rotation, translation);
-    let layer = entity_layer(store, entity);
     let material_index =
         deduped_material_index(extracted, seen, material, surface, images, layer, stats);
     let morph_stage = stage_morphs(store, entity, &morph_targets, vertices.len());
@@ -2012,6 +2042,56 @@ mod tests {
         assert!((model.x_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.y_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
         assert!((model.z_axis.length() - 2.0).abs() < 1e-5, "{model:?}");
+    }
+
+    #[test]
+    fn render_layers_are_four_bits() {
+        assert_eq!(RenderLayer::new(15).map(RenderLayer::index), Some(15));
+        assert_eq!(RenderLayer::new(16), None, "only four bits exist");
+        assert_eq!(RenderLayer::new(15).expect("15").bit(), 1 << 15);
+        assert_eq!(RenderLayer::default().index(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "material table exceeded")]
+    fn the_material_table_limit_is_reported() {
+        // The packed id has twelve index bits; one entry past the limit is a
+        // loud failure, not a silently wrong material.
+        let mut upload = FrameUpload::default();
+        let limit = crate::renderer::MaterialIdx::INDEX_MASK as usize;
+        upload.materials = (0..=limit)
+            .map(|_| ornis_core::OpenPBRMaterial::default())
+            .collect();
+        upload.material_images = vec![None; limit + 1];
+        let mut seen = Vec::new();
+        let mut stats = ExtractionStats::default();
+        let _ = deduped_material_index(
+            &mut upload,
+            &mut seen,
+            &test_material(),
+            None,
+            None,
+            0,
+            &mut stats,
+        );
+    }
+
+    #[test]
+    fn a_render_layer_rides_in_the_material_id() {
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        let handle = store.create_entity();
+        store.insert(handle, TransformDesc::IDENTITY);
+        store.insert(handle, test_sphere());
+        store.insert(handle, test_material());
+        store.insert(handle, RenderLayer::new(3).expect("valid layer"));
+        let upload = extract_render_data(store);
+        assert_eq!(upload.instances[0].material_index.layer(), 3);
+        assert_eq!(
+            upload.instances[0].material_index.index(),
+            0,
+            "the table index is the first material"
+        );
     }
 
     #[test]

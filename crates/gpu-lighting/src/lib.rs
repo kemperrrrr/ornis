@@ -25,6 +25,7 @@ pub use msaa::fs_main_lighting_textured_msaa;
 
 use layout::GROUP;
 use layout::LIGHTING_SAMPLER_BINDING;
+use ornis_gpu_abi::material_id::INDEX_MASK;
 use ornis_gpu_openpbr::layers::normalize3;
 use ornis_gpu_openpbr::math::octahedral_decode;
 use ornis_gpu_openpbr::math::sub3;
@@ -50,7 +51,6 @@ use ornis_gpu_shader::fragment_discard;
 use ornis_gpu_shader::fragment_input_lane;
 use ornis_gpu_shader::fragment_store;
 use ornis_gpu_shader::gpu_entry;
-use ornis_gpu_shader::material_id::INDEX_MASK;
 
 use crate::walk::EPS;
 use crate::walk::Sample;

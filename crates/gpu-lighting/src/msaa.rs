@@ -27,6 +27,7 @@ use crate::walk::shade;
 use crate::walk::tangent_frame;
 use layout::GROUP;
 use layout::LIGHTING_SAMPLER_BINDING;
+use ornis_gpu_abi::material_id::INDEX_MASK;
 use ornis_gpu_openpbr::layers::normalize3;
 use ornis_gpu_openpbr::math::add3;
 use ornis_gpu_openpbr::math::mul3;
@@ -57,7 +58,6 @@ use ornis_gpu_shader::fragment_discard;
 use ornis_gpu_shader::fragment_input_lane;
 use ornis_gpu_shader::fragment_store;
 use ornis_gpu_shader::gpu_entry;
-use ornis_gpu_shader::material_id::INDEX_MASK;
 
 /// Location of the quad's `uv` varying.
 const UV_LOC: u32 = 0;

@@ -83,7 +83,7 @@ mod builtin;
 pub mod elements;
 #[cfg(not(target_arch = "wasm32"))]
 mod host;
-pub mod material_id;
+
 mod math;
 /// Entry metadata format shared with `ornis-llvm2gpu`.
 pub mod meta;

@@ -5,6 +5,17 @@
 //! whole word in its `R16Uint` material-id target, lighting masks the index
 //! back out, and a mask pass (a decal's receiver mask, say) tests the layer.
 //!
+//! # Why 12 + 4 bits in one `R16Uint`
+//!
+//! The material-id target already exists and is the only integer channel the
+//! g-buffer carries; a separate layer target would cost another attachment
+//! (a byte per sample plus its own 4x resolve) for four bits. Twelve bits
+//! index 4095 materials (the default material budget is 64) and four bits
+//! name sixteen layers. Revisit the split when a scene needs more than 4095
+//! distinct materials or more than sixteen layers: the id then moves to
+//! `R32Uint` or the layer gets its own channel, both frame-plan format
+//! changes.
+//!
 //! The constants are here so the host and every shader that splits the word
 //! share one definition.
 

@@ -4163,6 +4163,7 @@ dependencies = [
 name = "ornis-gpu-gbuffer"
 version = "0.1.0"
 dependencies = [
+ "ornis-gpu-abi",
  "ornis-gpu-shader",
 ]
 
@@ -4199,6 +4200,7 @@ dependencies = [
 name = "ornis-gpu-lighting"
 version = "0.1.0"
 dependencies = [
+ "ornis-gpu-abi",
  "ornis-gpu-openpbr",
  "ornis-gpu-pbr",
  "ornis-gpu-shader",
