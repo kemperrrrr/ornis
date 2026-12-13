@@ -25,6 +25,8 @@ pub(super) struct Arm {
     pub(super) pixel: bool,
     /// TEMPORARY (#235): the Hi-Z tests dispatched over whole regions.
     pub(super) region: bool,
+    /// TEMPORARY (#235): the late Hi-Z pass skips the meshlets' redraw.
+    pub(super) skip_late: bool,
 }
 
 /// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
@@ -47,6 +49,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         shadow_lod: ShadowLod::Camera,
         pixel: true,
         region: false,
+        skip_late: false,
     }
 }
 
@@ -68,6 +71,7 @@ const INDIRECT: Arm = Arm {
     shadow_lod: ShadowLod::Camera,
     pixel: true,
     region: false,
+    skip_late: false,
 };
 
 /// [`INDIRECT`] with the g-buffer drawing the meshlets of the compacted
@@ -151,6 +155,14 @@ const MESHLET_LOD_HIZ_RGN: Arm = Arm {
     ..MESHLET_LOD_HIZ
 };
 
+/// TEMPORARY (#235): [`MESHLET_LOD_HIZ`] without the late meshlet redraw
+/// (a wrong image), the redraw's cost.
+const MESHLET_LOD_HIZ_NOLATE: Arm = Arm {
+    name: "meshlet_lod_hiz_nolate",
+    skip_late: true,
+    ..MESHLET_LOD_HIZ
+};
+
 /// `linear` with the camera list split by mesh level (#126, [`BENCH_LOD`]):
 /// the g-buffer draws each level's index range, and the caster lists draw
 /// each caster's camera level ([`ShadowLod::Camera`], #373). Reported
@@ -176,7 +188,7 @@ const LOD_FULL: Arm = Arm {
 /// `indirect_lod`) sits side by side, so it runs back to back in every
 /// round ([`round_order`]); `occlusion` follows three blocks after
 /// `indirect`, the meshlets' Hi-Z arms right after it.
-pub(super) const ARMS: [Arm; 17] = [
+pub(super) const ARMS: [Arm; 18] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -193,6 +205,7 @@ pub(super) const ARMS: [Arm; 17] = [
     MESHLET_HIZ,
     MESHLET_LOD_HIZ,
     MESHLET_LOD_HIZ_RGN,
+    MESHLET_LOD_HIZ_NOLATE,
     BVH,
 ];
 

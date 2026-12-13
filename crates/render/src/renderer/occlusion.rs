@@ -95,6 +95,9 @@ pub(crate) struct Occlusion {
     /// TEMPORARY (#235 frame A/B): the tests dispatch over whole regions.
     #[cfg(feature = "test-util")]
     region_dispatch: bool,
+    /// TEMPORARY (#235 frame A/B): the late pass skips the meshlet redraw
+    /// (set only under test-util).
+    skip_late_meshlets: bool,
 }
 
 impl Renderer3D {
@@ -111,6 +114,20 @@ impl Renderer3D {
     // qual:api — temporary measurement switch of the frame A/B (separate crate root).
     pub fn profile_occlusion_region_dispatch(&self, region: bool) {
         self.occlusion_state().region_dispatch = region;
+    }
+
+    /// TEMPORARY (#235 frame A/B): the late Hi-Z pass skips the meshlets'
+    /// redraw (a wrong image: the redraw's cost, measured).
+    #[cfg(feature = "test-util")]
+    // qual:api — temporary measurement switch of the frame A/B (separate crate root).
+    pub fn profile_skip_late_meshlets(&self, skip: bool) {
+        self.occlusion_state().skip_late_meshlets = skip;
+    }
+
+    /// Whether the late pass redraws the meshlets (always outside the
+    /// TEMPORARY test-util switch).
+    pub(super) fn late_meshlets_drawn(&self) -> bool {
+        !self.occlusion_state().skip_late_meshlets
     }
 
     /// Whether [`set_occlusion_culling`](Self::set_occlusion_culling) is on.

@@ -821,7 +821,7 @@ impl Renderer3D {
             .map(|attachment| attachment.as_ref().map(load_attachment))
             .collect();
         let mut rpass = begin_gbuffer_pass(encoder, &loaded, depth, wgpu::LoadOp::Load);
-        if late {
+        if late && self.late_meshlets_drawn() {
             self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
         }
         let late_lists = pass.late.get(coarse..).unwrap_or_default();
