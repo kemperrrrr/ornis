@@ -766,15 +766,19 @@ impl EditorSession {
     /// loader supplies one. Collisions get a numeric suffix; the reverse map
     /// is what makes parent links and instance overrides survive a save.
     fn assign_scene_id(&mut self, entity: Entity, requested: Option<&str>) -> String {
-        // One allocation rule for file ids and live ids (see IdAllocator):
-        // the ECS handle never becomes an id.
-        let mut ids = ornis_assets::IdAllocator::with_existing(self.id_entities.keys().cloned());
-        let id = match requested.filter(|id| !id.is_empty()) {
-            Some(requested) => ids
-                .reserve(requested)
-                .unwrap_or_else(|_| ids.derive(requested)),
-            None => ids.derive("entity"),
+        // Keep the requested id verbatim (member ids are prefixed with `/`):
+        // only a collision gets a numeric suffix. O(1) in the common case,
+        // so loading N entities stays linear.
+        let base = match requested.filter(|id| !id.is_empty()) {
+            Some(requested) => requested.to_owned(),
+            None => "entity".to_owned(),
         };
+        let mut id = base.clone();
+        let mut suffix = 2;
+        while self.id_entities.contains_key(&id) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
         self.id_entities.insert(id.clone(), entity);
         self.scene_ids.insert(entity, id.clone());
         id
@@ -970,53 +974,68 @@ impl EditorSession {
         scene: Scene,
         prepared: PreparedScene,
     ) -> Result<usize, SceneLoadError> {
-        let PreparedScene { ids, components } = prepared;
-        let count = scene.entities.len();
         let mut fresh = EditorSession::new();
-        // The sandbox must be in place before model references resolve.
         fresh.scene_roots = self.scene_roots.clone();
-        let by_id = spawn_top_level_entities(&mut fresh, &scene, &ids, components)?;
-        link_top_level_parents(&mut fresh, &scene, &ids, &by_id)?;
-        // Scene instances and model references expand into the world: the
-        // container keeps its component/reference on disk, the spawned
-        // entities become members (they are never saved).
-        let expanded_members = expand_scene_references(&mut fresh, &scene, &ids, &by_id)?;
-        build_scene_bodies(&mut fresh, &ids, &by_id, &expanded_members);
-        let lights_from_components = scene
-            .entities
-            .iter()
-            .any(|entity| entity.components.contains_key("Light"));
-        if let Some(env) = fresh.environment_mut() {
-            *env = SceneEnvironment {
-                lights: scene.lights,
-                camera: scene.camera,
-                ambient: scene.ambient,
-            };
-        }
-        fresh.loaded_format = scene.format;
-        fresh.loaded_path = None;
-        fresh.lights_from_components = lights_from_components;
-        fresh.scene_resources = scene.resources.clone();
-        fresh.scene_name = scene.name;
-        fresh.version = fresh.version.max(self.version.bumped());
-        // The asset registry (load history, retained sources) lives on the
-        // game world and survives the replacement — it describes files, not
-        // the live entities. The pending self-save fingerprint survives with
-        // it: the file on disk is still the bytes the session wrote, so the
-        // next watcher poll must keep swallowing the save's own mtime bump
-        // instead of reloading over the freshly loaded world.
+        // Model references load assets while expanding, so the surviving
+        // AssetServer (the session's registry) moves into the fresh world
+        // *before* the expansion; a failure moves it back untouched.
         *fresh.world.assets_mut() = std::mem::take(self.world.assets_mut());
-        fresh.last_saved = self.last_saved.take();
-        // Swap in the fresh session. Carried over explicitly: the asset
-        // registry, the self-save fingerprint and the sandbox roots (they
-        // describe files, not entities). Reset on purpose: play mode and the
-        // Play snapshot, selection and gizmo chrome, queued reload errors,
-        // the loaded-format bookkeeping (re-derived from `scene`; the source
-        // path is set by the file caller) and the whole store/schedule state
-        // of the old world.
-        *self = fresh;
-        Ok(count)
+        match apply_scene_into(&mut fresh, scene, prepared, self.version.bumped()) {
+            Ok(count) => {
+                fresh.last_saved = self.last_saved.take();
+                // Swap in the fresh session. Carried over explicitly: the
+                // asset registry and the self-save fingerprint (they describe
+                // files, not entities). Reset on purpose: play mode and the
+                // Play snapshot, selection and gizmo chrome, queued reload
+                // errors, the loaded-format bookkeeping (re-derived from the
+                // scene; the source path is set by the file caller) and the
+                // whole store/schedule state of the old world.
+                *self = fresh;
+                Ok(count)
+            }
+            Err(error) => {
+                *self.world.assets_mut() = std::mem::take(fresh.world.assets_mut());
+                Err(error)
+            }
+        }
     }
+}
+
+/// Builds the replacement world for `scene` (everything but the final swap
+/// and the asset-server hand-over, see [`EditorSession::apply_scene`]).
+fn apply_scene_into(
+    fresh: &mut EditorSession,
+    scene: Scene,
+    prepared: PreparedScene,
+    version: SceneVersion,
+) -> Result<usize, SceneLoadError> {
+    let PreparedScene { ids, components } = prepared;
+    let count = scene.entities.len();
+    let by_id = spawn_top_level_entities(fresh, &scene, &ids, components)?;
+    link_top_level_parents(fresh, &scene, &ids, &by_id)?;
+    // Scene instances and model references expand into the world: the
+    // container keeps its component/reference on disk, the spawned
+    // entities become members (they are never saved).
+    let expanded_members = expand_scene_references(fresh, &scene, &ids, &by_id)?;
+    build_scene_bodies(fresh, &ids, &by_id, &expanded_members);
+    let lights_from_components = scene
+        .entities
+        .iter()
+        .any(|entity| entity.components.contains_key("Light"));
+    if let Some(env) = fresh.environment_mut() {
+        *env = SceneEnvironment {
+            lights: scene.lights,
+            camera: scene.camera,
+            ambient: scene.ambient,
+        };
+    }
+    fresh.loaded_format = scene.format;
+    fresh.loaded_path = None;
+    fresh.lights_from_components = lights_from_components;
+    fresh.scene_resources = scene.resources.clone();
+    fresh.scene_name = scene.name;
+    fresh.version = fresh.version.max(version);
+    Ok(count)
 }
 
 /// Spawns the scene's own entities in file order.
@@ -1071,12 +1090,13 @@ fn expand_scene_references(
     by_id: &HashMap<String, Entity>,
 ) -> Result<Vec<Entity>, SceneLoadError> {
     let mut members = Vec::new();
+    let mut expander = Expander::new();
     for (desc, id) in scene.entities.iter().zip(ids) {
         let Some(instance) = desc.instance.clone() else {
             continue;
         };
         let container = by_id[id];
-        let expanded = expand_instance(fresh, container, &instance, &mut Vec::new(), 0)?;
+        let expanded = expand_instance(fresh, container, &instance, &mut expander, 0)?;
         members.extend(expanded.iter().copied());
         fresh.instance_members.extend(expanded);
         fresh.instance_descs.insert(container, instance);
@@ -1577,6 +1597,7 @@ fn persisted_parent(
     entity: Entity,
     ids: &HashMap<Entity, String>,
     limit: usize,
+    members: &HashSet<Entity>,
 ) -> Option<String> {
     let links = store.read_lane::<ChildOf>()?;
     let mut current = links.get(entity).copied().map(ChildOf::parent);
@@ -1586,7 +1607,9 @@ fn persisted_parent(
         if steps > limit {
             return None;
         }
-        if !is_editor_only(store, parent) {
+        // Chrome and instance members are not written: linking to them would
+        // save a parent the next load cannot resolve.
+        if !is_editor_only(store, parent) && !members.contains(&parent) {
             return ids.get(&parent).cloned();
         }
         current = links.get(parent).copied().map(ChildOf::parent);
@@ -1599,7 +1622,15 @@ fn persisted_parent(
 fn entity_desc(world: &EditorSession, entity: Entity, ids: &HashMap<Entity, String>) -> EntityDesc {
     let store = world.store();
     let id = ids.get(&entity).cloned();
-    let parent = store.and_then(|store| persisted_parent(store, entity, ids, world.alive.len()));
+    let parent = store.and_then(|store| {
+        persisted_parent(
+            store,
+            entity,
+            ids,
+            world.alive.len(),
+            &world.instance_members,
+        )
+    });
     let instance = world.instance_descs.get(&entity).cloned();
     match store {
         Some(store) => EntityDesc {
@@ -1696,7 +1727,13 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> Scene {
             !snapshot.instance_members.contains(entity) && !is_editor_only(store, **entity)
         })
         .map(|&e| {
-            let parent = persisted_parent(store, e, &ids, snapshot.alive.len());
+            let parent = persisted_parent(
+                store,
+                e,
+                &ids,
+                snapshot.alive.len(),
+                &snapshot.instance_members,
+            );
             EntityDesc {
                 instance: snapshot.instance_descs.get(&e).cloned(),
                 ..entity_desc_from(store, e, ids.get(&e).cloned(), parent)
@@ -2516,14 +2553,76 @@ fn expand_instance(
     session: &mut EditorSession,
     container: Entity,
     instance: &ornis_assets::InstanceDesc,
-    stack: &mut Vec<PathBuf>,
+    expander: &mut Expander,
     depth: usize,
 ) -> Result<Vec<Entity>, SceneLoadError> {
-    let prepared = prepare_instance(session, container, instance, stack, depth)?;
-    stack.push(prepared.key.clone());
-    let result = spawn_instance(session, container, prepared, stack, depth);
-    stack.pop();
+    let prepared = prepare_instance(session, container, instance, expander, depth)?;
+    expander.stack.push(prepared.key.clone());
+    let result = spawn_instance(session, container, prepared, expander, depth);
+    expander.stack.pop();
     result
+}
+
+/// Upper bound of entities one scene load may create by expanding instances:
+/// a prefab with two instances per level is exponential, and the file is
+/// external input.
+const MAX_INSTANCE_ENTITIES: usize = 4096;
+
+/// Scene-load error naming the referenced prefab/model file.
+fn instance_error(source: &str, error: impl std::fmt::Display) -> SceneLoadError {
+    SceneLoadError::new(format!("instance '{source}': {error}"))
+}
+
+/// State of one load's instance expansion: the current prefab chain (cycle
+/// detection), the entity budget and the parsed-prefab cache.
+struct Expander {
+    stack: Vec<PathBuf>,
+    budget: InstanceBudget,
+}
+
+impl Expander {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            budget: InstanceBudget {
+                remaining: MAX_INSTANCE_ENTITIES,
+                prefabs: HashMap::new(),
+            },
+        }
+    }
+}
+
+/// Entity budget and parsed-prefab cache of one expansion.
+struct InstanceBudget {
+    remaining: usize,
+    prefabs: HashMap<PathBuf, Scene>,
+}
+
+impl InstanceBudget {
+    /// Reads `path` once (canonical `key`) and returns a private copy the
+    /// caller may override.
+    fn prefab(&mut self, key: &Path, path: &Path) -> Result<Scene, SceneLoadError> {
+        if let Some(cached) = self.prefabs.get(key) {
+            return Ok(cached.clone());
+        }
+        // One place builds the prefixed error for both read failures.
+        let source = path.display().to_string();
+        let fail = |error: &dyn std::fmt::Display| instance_error(&source, error);
+        let text = fs::read_to_string(path).map_err(|error| fail(&error))?;
+        let scene = Scene::from_ron(&text).map_err(|error| fail(&error))?;
+        self.prefabs.insert(key.to_path_buf(), scene.clone());
+        Ok(scene)
+    }
+
+    /// Charges `count` entities against the budget.
+    fn charge(&mut self, count: usize) -> Result<(), SceneLoadError> {
+        self.remaining = self.remaining.checked_sub(count).ok_or_else(|| {
+            SceneLoadError::new(format!(
+                "instance expansion exceeds {MAX_INSTANCE_ENTITIES} entities"
+            ))
+        })?;
+        Ok(())
+    }
 }
 
 /// One prefab read and prepared for a container: prefixed ids, remapped
@@ -2544,13 +2643,11 @@ fn prepare_instance(
     session: &EditorSession,
     container: Entity,
     instance: &ornis_assets::InstanceDesc,
-    stack: &[PathBuf],
+    expander: &mut Expander,
     depth: usize,
 ) -> Result<PreparedInstance, SceneLoadError> {
     // One place builds the prefixed error, so every failure names the prefab.
-    let fail = |error: &dyn std::fmt::Display| {
-        SceneLoadError::new(format!("instance '{}': {error}", instance.scene))
-    };
+    let fail = |error: &dyn std::fmt::Display| instance_error(&instance.scene, error);
     if depth >= MAX_INSTANCE_DEPTH {
         return Err(SceneLoadError::new(format!(
             "instance '{}': nested deeper than {MAX_INSTANCE_DEPTH}",
@@ -2563,20 +2660,21 @@ fn prepare_instance(
         .to_path_buf();
     // Canonical when the file exists, so `A -> ./A` is still a cycle.
     let key = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-    if stack.contains(&key) {
+    if expander.stack.contains(&key) {
         return Err(SceneLoadError::new(format!(
             "instance '{}': cyclic scene instance",
             instance.scene
         )));
     }
-    let text = fs::read_to_string(&resolved).map_err(|error| fail(&error))?;
-    let mut prefab = Scene::from_ron(&text).map_err(|error| fail(&error))?;
+    // Parsed once per file even when several instances share it.
+    let mut prefab = expander.budget.prefab(&key, &resolved)?;
     apply_instance_overrides(&mut prefab, &instance.overrides, &instance.scene)?;
-    let container_id = session
-        .scene_ids
-        .get(&container)
-        .cloned()
-        .unwrap_or_else(|| format!("instance-{}", container.id()));
+    // Containers always have a scene id; the fallback stays handle-free.
+    let container_id = match session.scene_ids.get(&container) {
+        Some(id) => id.clone(),
+        None => ornis_assets::IdAllocator::with_existing(session.scene_ids.values().cloned())
+            .derive("instance"),
+    };
     let source_ids = prefab
         .resolved_ids()
         .map_err(|error| SceneLoadError::new(format!("instance '{}': {error}", instance.scene)))?;
@@ -2585,6 +2683,23 @@ fn prepare_instance(
         .map(|id| (id.clone(), format!("{container_id}/{id}")))
         .collect();
     let ids: Vec<String> = source_ids.iter().map(|id| remap[id].clone()).collect();
+    // Prefixed ids must be free: a silent rename would break `remap`.
+    for id in &ids {
+        if session.id_entities.contains_key(id) {
+            return Err(SceneLoadError::new(format!(
+                "instance '{}': member id '{id}' already exists",
+                instance.scene
+            )));
+        }
+    }
+    // A Model referenced by the prefab reads a file too: same sandbox.
+    for desc in &prefab.entities {
+        if let Some(model) =
+            component_from_json::<ornis_assets::ModelRef>(&desc.components, "Model")
+        {
+            check_reference_path(&session.scene_roots, "model", &model.path)?;
+        }
+    }
     let mut components = Vec::with_capacity(ids.len());
     for (desc, id) in prefab.entities.iter().zip(&ids) {
         components.push(crate::components::parse_scene_components(
@@ -2609,7 +2724,7 @@ fn spawn_instance(
     session: &mut EditorSession,
     container: Entity,
     prepared: PreparedInstance,
-    stack: &mut Vec<PathBuf>,
+    expander: &mut Expander,
     depth: usize,
 ) -> Result<Vec<Entity>, SceneLoadError> {
     let PreparedInstance {
@@ -2621,6 +2736,7 @@ fn spawn_instance(
         legacy,
         ..
     } = prepared;
+    expander.budget.charge(entities.len())?;
     let mut by_id = HashMap::new();
     let mut created = Vec::new();
     for ((desc, id), parsed) in entities.iter().zip(&ids).zip(components) {
@@ -2645,16 +2761,22 @@ fn spawn_instance(
                 .map_err(|error| SceneLoadError::new(format!("entity '{id}': {error}")))?;
         }
     }
-    // Recurse into the prefab's own instances (their paths are
-    // workspace-relative like every other scene path).
+    // Recurse into the prefab's own instances and expand its Model
+    // references (their paths are workspace-relative and were sandboxed in
+    // `prepare_instance`).
     for (desc, id) in entities.iter().zip(&ids) {
-        let Some(nested) = desc.instance.clone() else {
-            continue;
-        };
-        let nested_container = by_id[id];
-        let members = expand_instance(session, nested_container, &nested, stack, depth + 1)?;
-        created.extend(members);
-        session.instance_descs.insert(nested_container, nested);
+        let container = by_id[id];
+        if let Some(nested) = desc.instance.clone() {
+            let members = expand_instance(session, container, &nested, expander, depth + 1)?;
+            created.extend(members);
+            session.instance_descs.insert(container, nested);
+        }
+        if let Some(model) =
+            component_from_json::<ornis_assets::ModelRef>(&desc.components, "Model")
+        {
+            let members = spawn_model_reference(session, container, &model.path)?;
+            session.instance_members.extend(members);
+        }
     }
     Ok(created)
 }
@@ -2671,14 +2793,25 @@ fn apply_instance_overrides(
     }
     let ids = prefab
         .resolved_ids()
-        .map_err(|error| SceneLoadError::new(format!("instance '{source}': {error}")))?;
-    let root = prefab
+        .map_err(|error| instance_error(source, error))?;
+    // `Component` overrides target "the" root: more than one would be
+    // ambiguous, so it is an error instead of a silent first pick.
+    let roots: Vec<usize> = prefab
         .entities
         .iter()
-        .position(|entity| entity.parent_id().is_none())
-        .ok_or_else(|| {
-            SceneLoadError::new(format!("instance '{source}': prefab has no root entity"))
-        })?;
+        .enumerate()
+        .filter(|(_, entity)| entity.parent_id().is_none())
+        .map(|(index, _)| index)
+        .collect();
+    let root = match roots.as_slice() {
+        [root] => *root,
+        _ => {
+            return Err(SceneLoadError::new(format!(
+                "instance '{source}': prefab must have exactly one root entity, found {}",
+                roots.len()
+            )));
+        }
+    };
     for (key, value) in overrides {
         let (target, component) = match key.split_once('.') {
             Some((node, component)) => {
@@ -2696,7 +2829,7 @@ fn apply_instance_overrides(
             .insert(component.to_owned(), value.clone());
         prefab.entities[target]
             .sync_view_from_components()
-            .map_err(|error| SceneLoadError::new(format!("instance '{source}': {error}")))?;
+            .map_err(|error| instance_error(source, error))?;
     }
     Ok(())
 }
@@ -5200,29 +5333,51 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn child_of_chrome_saves_under_its_saved_ancestor() {
-        let mut world = EditorSession::new();
-        let root = world.spawn(Some("Root".into()));
-        let chrome = world.spawn(Some("Chrome".into()));
-        let child = world.spawn(Some("Child".into()));
-        {
-            let store = world.world_mut().store_mut().expect("store");
-            store.insert(chrome, EditorOnly);
-            set_parent(store, chrome, root).expect("chrome under root");
-            set_parent(store, child, chrome).expect("child under chrome");
-        }
-        let scene = world.to_scene();
-        let root_desc = scene
+    /// `Root` and `Child` descriptions of a saved scene.
+    fn root_and_child(scene: &Scene) -> (&EntityDesc, &EntityDesc) {
+        let root = scene
             .entities
             .iter()
             .find(|entity| entity.name == "Root")
             .expect("root saved");
-        let child_desc = scene
+        let child = scene
             .entities
             .iter()
             .find(|entity| entity.name == "Child")
             .expect("child saved");
+        (root, child)
+    }
+
+    /// Links `member` under `root` and `child` under `member`.
+    fn link_member_child(world: &mut EditorSession, root: Entity, member: Entity, child: Entity) {
+        let store = world.world_mut().store_mut().expect("store");
+        set_parent(store, member, root).expect("member under root");
+        set_parent(store, child, member).expect("child under member");
+    }
+
+    /// Sandboxed world with a `Root`, a member entity and a `Child` entity.
+    fn root_member_child(
+        tag: &str,
+        member_name: &str,
+    ) -> (EditorSession, PathBuf, Entity, Entity, Entity) {
+        let (mut world, dir) = sandboxed_session(tag);
+        let root = world.spawn(Some("Root".into()));
+        let member = world.spawn(Some(member_name.into()));
+        let child = world.spawn(Some("Child".into()));
+        (world, dir, root, member, child)
+    }
+
+    #[test]
+    fn child_of_chrome_saves_under_its_saved_ancestor() {
+        let (mut world, dir, root, chrome, child) = root_member_child("chrome-parent", "Chrome");
+        world
+            .world_mut()
+            .store_mut()
+            .expect("store")
+            .insert(chrome, EditorOnly);
+        link_member_child(&mut world, root, chrome, child);
+        let scene = world.to_scene();
+        let (root_desc, child_desc) = root_and_child(&scene);
         assert!(
             scene.entities.iter().all(|entity| entity.name != "Chrome"),
             "chrome is not written"
@@ -5232,9 +5387,10 @@ mod tests {
             root_desc.id.as_deref(),
             "the child links to the nearest saved ancestor, not the chrome"
         );
-        // And the resulting file loads (no dangling parent).
+        // And the resulting scene loads (no dangling parent).
         let mut restored = EditorSession::new();
         restored.load_scene(scene);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5519,6 +5675,17 @@ mod tests {
             "model hierarchy spawned"
         );
         assert!(world.alive.len() > 1, "members join the protocol list");
+        // The model handle lives in the surviving AssetServer (it was loaded
+        // while building the replacement world).
+        let handle = world
+            .store()
+            .and_then(|store| store.read_lane::<crate::ModelInstance>())
+            .and_then(|lane| lane.data.first().map(|instance| instance.model))
+            .expect("model instance");
+        assert!(
+            world.world.assets().get(&handle).is_some(),
+            "the loaded model survives the session swap"
+        );
 
         world.save_scene_file(&path).expect("save");
         let on_disk =
@@ -5602,6 +5769,7 @@ mod tests {
                     scene: "assets/prefabs/guard.ron",
                     overrides: {
                         "Transform": (translation: (4.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+                        "hat.Transform": (translation: (0.0, 2.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
                     },
                 )),
             ],
@@ -5639,15 +5807,25 @@ mod tests {
             .read_lane::<ornis_core::GlobalTransform>()
             .and_then(|lane| lane.get(hat).copied())
             .expect("hat global");
-        assert_eq!(hat_global.translation, Vec3::new(4.0, 1.0, 0.0));
+        assert_eq!(
+            hat_global.translation,
+            Vec3::new(4.0, 2.0, 0.0),
+            "a `node.Component` override reaches that node"
+        );
 
         world.save_scene_file(&path).expect("save");
-        let on_disk =
-            Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
+        let first = fs::read_to_string(path.as_path()).unwrap();
+        let on_disk = Scene::from_ron(&first).expect("valid RON");
         assert_eq!(on_disk.entities.len(), 1, "only the container is saved");
         let instance = on_disk.entities[0].instance.as_ref().expect("reference");
         assert_eq!(instance.scene, "assets/prefabs/guard.ron");
         assert!(instance.overrides.contains_key("Transform"));
+        world.save_scene_file(&path).expect("save again");
+        assert_eq!(
+            fs::read_to_string(path.as_path()).unwrap(),
+            first,
+            "instance save is stable"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5740,6 +5918,50 @@ mod tests {
         .expect("write scene");
         let error = world.load_scene_file(&path).expect_err("too deep");
         assert!(error.to_string().contains("nested deeper"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_of_an_instance_member_saves_under_a_saved_ancestor() {
+        let (mut world, dir, root, member, child) = root_member_child("member-parent", "Member");
+        world.instance_members.insert(member);
+        link_member_child(&mut world, root, member, child);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        world.save_scene_file(&path).expect("save");
+        let on_disk =
+            Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
+        let (root_desc, child_desc) = root_and_child(&on_disk);
+        assert!(
+            on_disk
+                .entities
+                .iter()
+                .all(|entity| entity.name != "Member"),
+            "members are not written"
+        );
+        assert_eq!(
+            child_desc.parent.as_deref(),
+            root_desc.id.as_deref(),
+            "the child links to the nearest saved ancestor"
+        );
+        let mut restored = EditorSession::with_roots(SceneRoots::new(&dir));
+        restored
+            .load_scene_file(&path)
+            .expect("the saved file loads (no dangling parent)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_override_node_is_an_error() {
+        let (mut world, dir) = sandboxed_session("override-node");
+        let _ = write_prefab(&dir);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/guard.ron", overrides: {"ghost.Transform": (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0))}))], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        let error = world.load_scene_file(&path).expect_err("unknown node");
+        assert!(error.to_string().contains("ghost"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 

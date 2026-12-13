@@ -3515,6 +3515,7 @@ Scene(
         assert_eq!(ids.derive("Hero"), "hero-2");
         assert_eq!(ids.derive("Hero"), "hero-3");
         assert_eq!(ids.derive("Игрок"), "игрок");
+        assert_eq!(ids.derive(""), "entity");
         let mut existing = IdAllocator::with_existing(["a".to_owned()]);
         assert_eq!(existing.derive("a"), "a-2");
     }

@@ -627,16 +627,17 @@ fn insert_scene_entities_in(
     store: &mut SmartStore,
     scene: &Scene,
 ) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
-    // The runtime has no sandbox and cannot read prefab files: an instance is
-    // rejected instead of spawning a stub. The editor expands them.
+    // The runtime has no sandbox and cannot read prefab/model files: these
+    // references are rejected instead of spawning a stub. The editor
+    // expands them.
     if let Some(entity) = scene
         .entities
         .iter()
-        .find(|entity| entity.instance.is_some())
+        .find(|entity| entity.instance.is_some() || entity.components.contains_key("Model"))
     {
         let id = entity.id.as_deref().unwrap_or(&entity.name);
         return Err(ornis_assets::SceneLoadError::new(format!(
-            "entity '{id}': nested scene instances are not supported by the runtime loader"
+            "entity '{id}': references an instance or Model; the runtime loader cannot instantiate it"
         )));
     }
     let (ids, prepared) = crate::components::prepare_scene_components(scene)?;
@@ -1517,6 +1518,21 @@ mod tests {
             world.try_replace_scene(&scene).is_err(),
             "the runtime must not spawn a stub for an instance"
         );
+        assert!(world.frame(0.0).instances.is_empty(), "nothing spawned");
+        // Same for a Model reference: the runtime cannot read model files.
+        let model_scene = Scene {
+            entities: vec![EntityDesc {
+                components: [(
+                    "Model".to_owned(),
+                    serde_json::json!({"path": "assets/models/hero.gltf"}),
+                )]
+                .into_iter()
+                .collect(),
+                ..EntityDesc::default()
+            }],
+            ..Scene::default()
+        };
+        assert!(world.try_replace_scene(&model_scene).is_err());
         assert!(world.frame(0.0).instances.is_empty(), "nothing spawned");
     }
 
