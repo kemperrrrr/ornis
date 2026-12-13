@@ -13,7 +13,7 @@
 //! error (see `crate::wire`).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use glam::{Quat, Vec3};
 use ornis_macros::RegisterComponent;
@@ -1646,7 +1646,7 @@ pub fn scene_id_from_name(name: &str) -> String {
 /// `name`, `name-2`, `name-3`, …
 #[derive(Debug, Clone, Default)]
 pub struct IdAllocator {
-    used: BTreeSet<String>,
+    used: HashSet<String>,
     /// Next suffix per base, so k duplicates of one name cost O(k), not O(k²).
     next: HashMap<String, usize>,
 }
@@ -1675,6 +1675,15 @@ impl IdAllocator {
             return Err(SceneError::InvalidEntity {
                 entity: "<empty>".to_owned(),
                 message: "entity id must not be empty".to_owned(),
+            });
+        }
+        // Reserved for expanded instance members (`container/node`), so an
+        // authored id can never alias them.
+        if id.contains('/') {
+            return Err(SceneError::InvalidEntity {
+                entity: id.to_owned(),
+                message: "entity id must not contain '/' (reserved for instance members)"
+                    .to_owned(),
             });
         }
         if !self.used.insert(id.to_owned()) {
