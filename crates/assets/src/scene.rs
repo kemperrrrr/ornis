@@ -1454,21 +1454,13 @@ impl EntityFile {
         &mut self,
         legacy: bool,
         name: &str,
-        used: &mut BTreeSet<String>,
+        ids: &mut IdAllocator,
     ) -> Result<(), SceneError> {
         let label = self.label();
         let id = self.id.take();
         self.id = match (legacy, id) {
-            (true, _) => Some(derived_id(name, used)),
-            (false, Some(id)) if !id.is_empty() => {
-                if !used.insert(id.clone()) {
-                    return Err(SceneError::InvalidEntity {
-                        entity: id,
-                        message: "duplicate entity id".to_owned(),
-                    });
-                }
-                Some(id)
-            }
+            (true, _) => Some(ids.derive(name)),
+            (false, Some(id)) if !id.is_empty() => Some(ids.reserve(&id)?),
             (false, _) => {
                 return Err(SceneError::InvalidEntity {
                     entity: label,
@@ -1587,45 +1579,80 @@ pub fn scene_id_from_name(name: &str) -> String {
     }
 }
 
-/// Stable id derived from a display name. Collisions get a numeric suffix so
-/// repeated loads of the same legacy file assign identical ids.
-fn derived_id(name: &str, used: &mut BTreeSet<String>) -> String {
-    let base = scene_id_from_name(name);
-    let mut id = base.clone();
-    let mut suffix = 2;
-    while !used.insert(id.clone()) {
-        id = format!("{base}-{suffix}");
-        suffix += 1;
+/// Hands out unique scene ids.
+///
+/// The single allocation rule for the file loader, hierarchy validation and
+/// the editor session: explicit ids are reserved first, then a name derives
+/// `name`, `name-2`, `name-3`, …
+#[derive(Debug, Clone, Default)]
+pub struct IdAllocator {
+    used: BTreeSet<String>,
+}
+
+impl IdAllocator {
+    /// Empty allocator.
+    pub fn new() -> Self {
+        Self::default()
     }
-    id
+
+    /// Allocator that already holds `ids` (e.g. the live session's).
+    pub fn with_existing(ids: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            used: ids.into_iter().collect(),
+        }
+    }
+
+    /// Reserves an explicit id.
+    ///
+    /// # Errors
+    ///
+    /// [`SceneError::InvalidEntity`] for an empty or already taken id.
+    pub fn reserve(&mut self, id: &str) -> Result<String, SceneError> {
+        if id.is_empty() {
+            return Err(SceneError::InvalidEntity {
+                entity: "<empty>".to_owned(),
+                message: "entity id must not be empty".to_owned(),
+            });
+        }
+        if !self.used.insert(id.to_owned()) {
+            return Err(SceneError::InvalidEntity {
+                entity: id.to_owned(),
+                message: "duplicate entity id".to_owned(),
+            });
+        }
+        Ok(id.to_owned())
+    }
+
+    /// Returns a unique id derived from `name` (never fails: empty names fall
+    /// back to `entity`).
+    pub fn derive(&mut self, name: &str) -> String {
+        let base = scene_id_from_name(name);
+        let mut id = base.clone();
+        let mut suffix = 2;
+        while !self.used.insert(id.clone()) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        id
+    }
 }
 
 /// Stable id of every entity in order: explicit ids must be unique, missing
 /// ones derive from the name (numeric suffix on collision). The single
 /// resolution shared by hierarchy validation and the live loader.
 fn resolve_ids(entities: &[EntityDesc]) -> Result<Vec<String>, SceneError> {
-    let mut used = BTreeSet::new();
+    let mut ids = IdAllocator::new();
+    // Explicit ids first: a derived id must not steal a later authored one.
     for entity in entities {
         if let Some(id) = &entity.id {
-            if id.is_empty() {
-                return Err(SceneError::InvalidEntity {
-                    entity: "<empty>".to_owned(),
-                    message: "entity id must not be empty".to_owned(),
-                });
-            }
-            if !used.insert(id.clone()) {
-                return Err(SceneError::InvalidEntity {
-                    entity: id.clone(),
-                    message: "duplicate entity id".to_owned(),
-                });
-            }
+            ids.reserve(id)?;
         }
     }
     Ok(entities
         .iter()
         .map(|entity| match &entity.id {
             Some(id) => id.clone(),
-            None => derived_id(&entity.name, &mut used),
+            None => ids.derive(&entity.name),
         })
         .collect())
 }
@@ -1689,10 +1716,10 @@ impl Scene {
             SCENE_FORMAT_LEGACY | SCENE_FORMAT_V1 => {}
             other => return Err(SceneError::UnsupportedFormat(other)),
         }
-        let mut used = BTreeSet::new();
+        let mut entity_ids = IdAllocator::new();
         let mut entities = Vec::with_capacity(file.entities.len());
         for raw in file.entities {
-            entities.push(EntityDesc::from_file(raw, file.format, &mut used)?);
+            entities.push(EntityDesc::from_file(raw, file.format, &mut entity_ids)?);
         }
         let ids = resolve_ids(&entities)?;
         validate_parents(&entities, &ids)?;
@@ -1793,14 +1820,11 @@ impl Scene {
         self.format = SCENE_FORMAT_V1;
         // Seed with every explicit id first: a derived id must not steal a
         // later entity's authored id.
-        let mut used: BTreeSet<String> = self
-            .entities
-            .iter()
-            .filter_map(|entity| entity.id.clone())
-            .collect();
+        let mut ids =
+            IdAllocator::with_existing(self.entities.iter().filter_map(|entity| entity.id.clone()));
         for entity in &mut self.entities {
             if entity.id.is_none() {
-                entity.id = Some(derived_id(&entity.name, &mut used));
+                entity.id = Some(ids.derive(&entity.name));
             }
         }
     }
@@ -1970,13 +1994,13 @@ impl EntityDesc {
     fn from_file(
         mut raw: EntityFile,
         format: u32,
-        used: &mut BTreeSet<String>,
+        ids: &mut IdAllocator,
     ) -> Result<Self, SceneError> {
         let legacy = format == SCENE_FORMAT_LEGACY;
         raw.validate_format_fields(format)?;
         let label = raw.label();
         let name = raw.resolve_name(legacy, &label)?;
-        raw.resolve_id(legacy, &name, used)?;
+        raw.resolve_id(legacy, &name, ids)?;
         let (transform, mesh, material) = raw.normalize_render_view(legacy, &name, &label)?;
         let (mesh_attributes, material_images) = raw.take_attributes(legacy, &label)?;
         Ok(Self {
@@ -3425,6 +3449,19 @@ Scene(
             1,
         );
         assert!(Scene::from_ron(&v1_with_legacy).is_err());
+    }
+
+    #[test]
+    fn id_allocator_reserves_then_derives() {
+        let mut ids = IdAllocator::new();
+        assert_eq!(ids.reserve("hero").expect("free"), "hero");
+        assert!(ids.reserve("hero").is_err(), "duplicate is rejected");
+        assert!(ids.reserve("").is_err(), "empty is rejected");
+        assert_eq!(ids.derive("Hero"), "hero-2");
+        assert_eq!(ids.derive("Hero"), "hero-3");
+        assert_eq!(ids.derive("Игрок"), "игрок");
+        let mut existing = IdAllocator::with_existing(["a".to_owned()]);
+        assert_eq!(existing.derive("a"), "a-2");
     }
 
     #[test]

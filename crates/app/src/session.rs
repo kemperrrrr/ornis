@@ -74,7 +74,7 @@
 //! changes. Invalid commands never panic: they produce an `error` event and
 //! leave the world (and its version) untouched.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -752,16 +752,15 @@ impl EditorSession {
     /// loader supplies one. Collisions get a numeric suffix; the reverse map
     /// is what makes parent links and instance overrides survive a save.
     fn assign_scene_id(&mut self, entity: Entity, requested: Option<&str>) -> String {
-        let base = requested
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("entity-{}", entity.id()));
-        let mut id = base.clone();
-        let mut suffix = 2;
-        while self.id_entities.contains_key(&id) {
-            id = format!("{base}-{suffix}");
-            suffix += 1;
-        }
+        // One allocation rule for file ids and live ids (see IdAllocator):
+        // the ECS handle never becomes an id.
+        let mut ids = ornis_assets::IdAllocator::with_existing(self.id_entities.keys().cloned());
+        let id = match requested.filter(|id| !id.is_empty()) {
+            Some(requested) => ids
+                .reserve(requested)
+                .unwrap_or_else(|_| ids.derive(requested)),
+            None => ids.derive("entity"),
+        };
         self.id_entities.insert(id.clone(), entity);
         self.scene_ids.insert(entity, id.clone());
         id
@@ -1441,7 +1440,7 @@ fn scene_id_table(
     alive: &[Entity],
     name_of: impl Fn(Entity) -> Option<String>,
 ) -> HashMap<Entity, String> {
-    let mut used: BTreeSet<String> = assigned.values().cloned().collect();
+    let mut ids = ornis_assets::IdAllocator::with_existing(assigned.values().cloned());
     let mut table = assigned.clone();
     for &entity in alive {
         if table.contains_key(&entity) {
@@ -1449,15 +1448,10 @@ fn scene_id_table(
         }
         // Unnamed helpers get a plain `entity` base: the ECS handle must not
         // leak into the file (ids become permanent after the first save).
-        let base = name_of(entity)
-            .map(|name| ornis_assets::scene_id_from_name(&name))
-            .unwrap_or_else(|| "entity".to_owned());
-        let mut id = base.clone();
-        let mut suffix = 2;
-        while !used.insert(id.clone()) {
-            id = format!("{base}-{suffix}");
-            suffix += 1;
-        }
+        let id = match name_of(entity) {
+            Some(name) => ids.derive(&name),
+            None => ids.derive("entity"),
+        };
         table.insert(entity, id);
     }
     table
