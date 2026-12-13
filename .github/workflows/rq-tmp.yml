@@ -1,4 +1,4 @@
-# Temporary (#235, meshlet pixel test): list the rustqual findings in the files this branch (run 1)
+# Temporary (#235, meshlet pixel test): list the rustqual findings in the files this branch (run 2)
 # touches. Delete after use.
 name: rustqual probe (temporary)
 on:
@@ -78,6 +78,24 @@ jobs:
               print("ORPHAN", n, key)
           print("ORPHAN keys", [k for k in (head if isinstance(head, dict) else {}) if "orphan" in k.lower()])
           print("GONE", sum((b - h).values()))
+          def magic(data):
+              out = collections.Counter()
+              def walk(node):
+                  if isinstance(node, dict):
+                      f = node.get("file") or node.get("path")
+                      if isinstance(f, str) and any(f.endswith(c) or c.endswith(f) for c in changed):
+                          for k, v in node.items():
+                              if "magic" in k.lower() and v:
+                                  out[f + " " + str(node.get("name") or node.get("function_name")) + " " + json.dumps(strip(v))[:400]] += 1
+                      for v in node.values():
+                          walk(v)
+                  elif isinstance(node, list):
+                      for v in node:
+                          walk(v)
+              walk(data)
+              return out
+          for key, n in (magic(head) - magic(base)).items():
+              print("MAGIC", n, key)
           def flagged(data):
               out = collections.Counter()
               def walk(node):
