@@ -63,11 +63,10 @@ use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
-use ornis_gpu_shader::abs;
 use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_triangle_cull::{
     Clip, MIN_W, dot_with_bound, facing_margin, guard_band, misses_columns, misses_rows, nearest_w,
-    outside_frustum, to_pixel, world_lane,
+    outside_frustum, to_pixel, world_point,
 };
 
 use crate::{
@@ -255,11 +254,7 @@ fn project(
         vertices.load(row + 1),
         vertices.load(row + 2),
     );
-    let local = ((x, y, z), (abs(x), abs(y), abs(z)));
-    let (wx, sx) = world_lane::<0>(objects, record, local);
-    let (wy, sy) = world_lane::<1>(objects, record, local);
-    let (wz, sz) = world_lane::<2>(objects, record, local);
-    let world = ((wx, wy, wz), (sx, sy, sz));
+    let world = world_point(objects, record, (x, y, z));
     let (x, ex) = dot_with_bound(view_proj_row::<X_LANE>(params), world);
     let (y, ey) = dot_with_bound(view_proj_row::<Y_LANE>(params), world);
     let (z, ez) = dot_with_bound(view_proj_row::<Z_LANE>(params), world);
@@ -298,12 +293,13 @@ pub fn cs_main_meshlet_triangles(
     let vertices_at = stream.field_u32::<VERTICES_AT_FIELD>();
     let stride = stream.field_u32::<STRIDE_FIELD>();
     let row = stream.field_u32::<ROW_FIELD>();
+    let backface = params.field_u32::<{ crate::BACKFACE_FIELD }>() as f32;
     let size = (
         params.field_u32::<{ crate::WIDTH_FIELD }>() as f32,
         params.field_u32::<{ crate::HEIGHT_FIELD }>() as f32,
     );
+    // No target (a width of `0`) turns the pixel tests off.
     let subpixel = params.field_u32::<{ crate::WIDTH_FIELD }>();
-    let backface = params.field_u32::<{ crate::BACKFACE_FIELD }>() as f32;
     let pair = ::ornis_gpu_shader::global_invocation_lane::<1>() * row + id / WORKGROUP;
     let local = id % WORKGROUP;
     if pair >= pairs.load(room * PAIR_WORDS) {

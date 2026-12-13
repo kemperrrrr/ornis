@@ -254,6 +254,22 @@ fn clip_lane<const LANE: usize>(
     dot_with_bound(row, point)
 }
 
+/// World position of the local point `(x, y, z)` under the record at
+/// `record`, with the magnitude sums of each lane's terms (see
+/// [`world_lane`]).
+#[inline(always)]
+pub fn world_point(
+    objects: &Storage<f32, 0, 1, ReadOnly>,
+    record: u32,
+    (x, y, z): (f32, f32, f32),
+) -> ((f32, f32, f32), (f32, f32, f32)) {
+    let local = ((x, y, z), (abs(x), abs(y), abs(z)));
+    let (wx, sx) = world_lane::<X_LANE>(objects, record, local);
+    let (wy, sy) = world_lane::<Y_LANE>(objects, record, local);
+    let (wz, sz) = world_lane::<Z_LANE>(objects, record, local);
+    ((wx, wy, wz), (sx, sy, sz))
+}
+
 /// Clip position of vertex `index + base_vertex` of the draw (rows of
 /// `stride` words, position first) under the record at `record`, with its
 /// rounding bound: [`ROUNDING`] times the magnitude sums of the `x`, `y`
@@ -273,11 +289,7 @@ fn project(
         vertices.load(row + Y_LANE),
         vertices.load(row + Z_LANE),
     );
-    let local = ((x, y, z), (abs(x), abs(y), abs(z)));
-    let (wx, sx) = world_lane::<X_LANE>(objects, record, local);
-    let (wy, sy) = world_lane::<Y_LANE>(objects, record, local);
-    let (wz, sz) = world_lane::<Z_LANE>(objects, record, local);
-    let world = ((wx, wy, wz), (sx, sy, sz));
+    let world = world_point(objects, record, (x, y, z));
     let (x, ex) = clip_lane::<{ X_LANE as usize }>(camera, world);
     let (y, ey) = clip_lane::<{ Y_LANE as usize }>(camera, world);
     let (z, ez) = clip_lane::<{ Z_LANE as usize }>(camera, world);
