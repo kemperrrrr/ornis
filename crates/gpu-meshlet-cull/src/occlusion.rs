@@ -14,7 +14,7 @@
 //! 2. The host draws the lists and rebuilds the pyramid from that depth.
 //! 3. `cs_main_meshlet_late_args` (one invocation) clamps the deferred
 //!    count to the room, stores it after the deferred pairs, and sizes the
-//!    late dispatch ([`listed_groups`](crate::listed_groups) along `x`) into
+//!    late dispatch ([`listed_groups`] along `x`) into
 //!    dispatch record [`SLOT_FIELD`] — a buffer the late entry does not
 //!    bind, so it can dispatch from it.
 //! 4. The args dispatches reset the meshlets' instance counts, then

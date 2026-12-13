@@ -721,10 +721,21 @@ impl Renderer3D {
             BatchDraw::Direct { instance_count } => self.camera_list(device, mesh, instance_count),
             BatchDraw::Indirect { .. } => self.indirect_camera_list(),
         };
+        let targets = (color_attachments.as_slice(), g.depth, motion);
+        if listed.is_none()
+            && self.meshlets_occluded()
+            && let Some(pyramid) = self.occlusion_pyramid(device, g.depth)
+            && let Some(meshlets) =
+                self.record_meshlets_early((device, encoder), (batch, mesh), &pyramid.buffer)
+        {
+            self.hand_occlusion_to_meshlets(g.depth);
+            let draws = (mesh, &meshlets, &pyramid);
+            self.render_gbuffer_meshlets_occluded(device, encoder, draws, targets, customs);
+            return;
+        }
         if let BatchDraw::Indirect { culler } = batch
             && let Some(pass) = self.occlusion_pass(device, g.depth, culler)
         {
-            let targets = (color_attachments.as_slice(), g.depth, motion);
             self.render_gbuffer_occluded(device, encoder, (mesh, culler, &pass), targets, customs);
             return;
         }
@@ -773,6 +784,37 @@ impl Renderer3D {
             .collect();
         let mut rpass = begin_gbuffer_pass(encoder, &loaded, depth, wgpu::LoadOp::Load);
         self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.late, motion);
+    }
+
+    /// The two-phase occlusion variant of the meshlet g-buffer pass (#235,
+    /// see the `meshlet_draw` module), the first culling phase recorded:
+    /// the kept meshlets, the coarse levels and the custom entries into the
+    /// cleared targets, the pyramid and the second culling phase, then the
+    /// meshlets it listed into the loaded targets.
+    fn render_gbuffer_meshlets_occluded(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        (mesh, meshlets, pyramid): (&Mesh, &MeshletBatch, &PyramidPass),
+        (color_attachments, depth, motion): GbufferPassTargets<'_, '_>,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        {
+            let cleared = wgpu::LoadOp::Clear(1.0);
+            let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
+            self.draw_meshlet_batch(&mut rpass, mesh, meshlets, motion);
+            self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
+        }
+        pyramid.record(encoder);
+        if !self.record_meshlets_late((device, encoder), &pyramid.buffer) {
+            return;
+        }
+        let loaded: Vec<_> = color_attachments
+            .iter()
+            .map(|attachment| attachment.as_ref().map(load_attachment))
+            .collect();
+        let mut rpass = begin_gbuffer_pass(encoder, &loaded, depth, wgpu::LoadOp::Load);
+        self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
     }
 
     /// Records the custom entries of a g-buffer pass over `depth` in order:

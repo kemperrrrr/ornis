@@ -1,7 +1,8 @@
 //! One frame's two-phase occlusion recording (#233): the test and pyramid
 //! dispatches over the bind groups `OcclusionGpu::pass`
 //! built, and the two lists the g-buffer passes draw — one group and one
-//! list per LOD level (#126).
+//! list per LOD level (#126). The pyramid reduction alone
+//! ([`PyramidPass`]) also serves the meshlet culling's two phases (#235).
 
 use super::layout::PyramidLevel;
 use super::lists::OcclusionList;
@@ -13,12 +14,12 @@ const PYRAMID_WORKGROUP: u32 = 8;
 /// renderer's lock.
 pub(crate) struct OcclusionPass {
     pub(super) test: wgpu::ComputePipeline,
-    pub(super) reduce: wgpu::ComputePipeline,
     /// The first phase's test group of every drawn level.
     pub(super) first: Vec<wgpu::BindGroup>,
     /// The second phase's test group of every drawn level.
     pub(super) second: Vec<wgpu::BindGroup>,
-    pub(super) levels: Vec<(wgpu::BindGroup, PyramidLevel)>,
+    /// The reduction between the phases.
+    pub(super) pyramid: PyramidPass,
     pub(super) workgroups: u32,
     /// The lists the first g-buffer pass draws, one per level.
     pub(crate) early: Vec<OcclusionList>,
@@ -44,6 +45,24 @@ impl OcclusionPass {
     /// Records the pyramid reduction over the depth the first g-buffer pass
     /// wrote, one dispatch per level.
     pub(crate) fn record_pyramid(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.pyramid.record(encoder);
+    }
+}
+
+/// One frame's pyramid reduction over a depth: the reduction pipeline,
+/// one group per level, and the pyramid buffer they write.
+pub(crate) struct PyramidPass {
+    pub(super) reduce: wgpu::ComputePipeline,
+    pub(super) levels: Vec<(wgpu::BindGroup, PyramidLevel)>,
+    /// The pyramid: the previous frame's levels until [`Self::record`],
+    /// this frame's after.
+    pub(crate) buffer: wgpu::Buffer,
+}
+
+impl PyramidPass {
+    /// Records the reduction of the depth into the pyramid, one dispatch
+    /// per level.
+    pub(crate) fn record(&self, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("occlusion pyramid"),
             timestamp_writes: None,

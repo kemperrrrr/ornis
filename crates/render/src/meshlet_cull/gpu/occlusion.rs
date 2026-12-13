@@ -210,13 +210,19 @@ struct Stage {
     group: CachedGroup,
 }
 
+/// A storage binding of a [`Stage`]: its index, and whether it is written.
+type StorageBinding = (u32, bool);
+/// A uniform binding of a [`Stage`]: its index, whether it takes a dynamic
+/// offset, and its bytes.
+type UniformBinding = (u32, bool, u64);
+
 impl Stage {
-    /// The `entry` pipeline of `module` over a group of `storage` buffers
-    /// (binding, written) and `uniforms` (binding, dynamic offset, bytes).
+    /// The `entry` pipeline of `module` over a group of `storage` and
+    /// `uniforms` buffers.
     fn new(
         device: &wgpu::Device,
         (module, entry): (&wgpu::ShaderModule, &str),
-        (storage, uniforms): (&[(u32, bool)], &[(u32, bool, u64)]),
+        (storage, uniforms): (&[StorageBinding], &[UniformBinding]),
     ) -> Self {
         let entries: Vec<wgpu::BindGroupLayoutEntry> = storage
             .iter()

@@ -2497,7 +2497,7 @@ fn ci_stages(stages: &mut StageList<'_>) {
     check_shader_artifact(
         stages,
         Some("ornis-gpu-hiz"),
-        Some("cs_main"),
+        Some("cs_main_hiz"),
         "crates/render/src/renderer/occlusion/test_generated.wgsl",
         "cargo xtask build-shaders --check (Hi-Z occlusion test WGSL drift)",
     );

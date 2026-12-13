@@ -1,6 +1,6 @@
 //! CPU reference of the `ornis-gpu-hiz` kernels (#160): the pyramid
 //! reduction and the sphere test as pure functions over plain slices, step
-//! for step like `cs_main_pyramid` and `cs_main` (the same level layout,
+//! for step like `cs_main_pyramid` and `cs_main_hiz` (the same level layout,
 //! clamped edges, guard pixels, level walk, and every "keep" case). The
 //! GPU parity test (`tests/occlusion_parity.rs`) checks the GPU pyramid and
 //! both phases' verdicts against it, `tests/meshlet_cull_parity.rs` the

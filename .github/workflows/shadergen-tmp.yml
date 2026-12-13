@@ -27,7 +27,7 @@ jobs:
           set -o pipefail
           cargo xtask build-shaders --package ornis-gpu-meshlet-cull --entry all \
             --artifact crates/render/src/meshlet_cull/cull_generated.wgsl 2>&1 | tee "$RUNNER_TEMP/gen.txt"
-          cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main \
+          cargo xtask build-shaders --package ornis-gpu-hiz --entry cs_main_hiz \
             --artifact crates/render/src/renderer/occlusion/test_generated.wgsl 2>&1 | tee -a "$RUNNER_TEMP/gen.txt"
       - name: Report a generation failure
         if: failure()

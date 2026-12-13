@@ -10,7 +10,7 @@
 //!   bounds every pixel of the block `2^(m+1)` wide at
 //!   `(x · 2^(m+1), y · 2^(m+1))`. Every level lives in one `f32` storage
 //!   buffer, level after level, rows tightly packed.
-//! * [`cs_main`] tests one candidate — a dense source index the frustum
+//! * [`cs_main_hiz`] tests one candidate — a dense source index the frustum
 //!   compaction wrote — against the pyramid. The instance's bounding cube
 //!   is projected through the uniform's view-projection; the screen
 //!   rectangle of its corners, grown by a guard pixel, picks the level at
@@ -352,10 +352,12 @@ fn behind_pyramid<V: PyramidView, const G: u32, const B: u32>(
 /// (kept count at word 1, occluded count at word 6).
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "cs_main")]`.
-// qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main(i32)`"
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_hiz")]`.
+// Not `cs_main`: a crate linking this one natively (the meshlet culling)
+// also links others exporting `cs_main`.
+// qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_hiz(i32)`"
 #[allow(clippy::too_many_arguments)]
-pub fn cs_main(
+pub fn cs_main_hiz(
     id: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<OcclusionParams>,
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] src: Storage<f32, ReadOnly>,
