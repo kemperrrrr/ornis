@@ -47,8 +47,7 @@ use crate::{
 };
 
 /// The two-phase uniform (struct 1, `96` bytes, laid out like the host
-/// struct; four `vec4` columns, then [`OCCLUSION_WORDS`] `u32`s): the
-/// leading fields of [`ornis_gpu_hiz::OcclusionParams`] — the
+/// struct): the leading fields of [`ornis_gpu_hiz::OcclusionParams`] — the
 /// view-projection's four columns, the pyramid's base width, height and
 /// level count — then the deferred pairs' room, the deferred count's word,
 /// the list stride, the late dispatch's record and the workgroup limit.
@@ -80,8 +79,6 @@ impl ornis_gpu_hiz::PyramidUniform for MeshletOcclusion {}
 /// pins its struct against them).
 pub use ornis_gpu_hiz::{HEIGHT_FIELD, LEVELS_FIELD, WIDTH_FIELD};
 
-/// `u32` words after the four `vec4`s of [`MeshletOcclusion`].
-pub const OCCLUSION_WORDS: usize = 8;
 /// Field of the deferred pairs' room: a hidden pair past it is drawn early.
 pub const ROOM_FIELD: usize = 7;
 /// Field of the deferred count's word in the draw buffer (past the draw

@@ -726,7 +726,7 @@ impl Renderer3D {
         {
             let targets = (color_attachments.as_slice(), g.depth, motion);
             // The meshlets take the two phases over for the levels they cull.
-            let pyramid = pass.pyramid_buffer();
+            let pyramid = &pass.pyramid.buffer;
             let meshlets = match listed.is_none() && self.meshlets_occluded() {
                 true => self.record_meshlets_early((device, encoder), (batch, mesh), pyramid),
                 false => None,
@@ -778,7 +778,7 @@ impl Renderer3D {
             self.draw_occlusion_lists(&mut rpass, (mesh, &source), &pass.early, motion);
             self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
         }
-        pass.record_pyramid(encoder);
+        pass.pyramid.record(encoder);
         pass.record_test(encoder, true);
         let loaded: Vec<_> = color_attachments
             .iter()
@@ -809,13 +809,13 @@ impl Renderer3D {
             let cleared = wgpu::LoadOp::Clear(1.0);
             let mut rpass = begin_gbuffer_pass(encoder, color_attachments, depth, cleared);
             self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
-            let early = pass.lists_from(false, coarse);
+            let early = pass.early.get(coarse..).unwrap_or_default();
             self.draw_occlusion_lists(&mut rpass, (mesh, &source), early, motion);
             self.draw_gbuffer_customs(device, &mut rpass, (customs, depth), motion);
         }
-        pass.record_pyramid(encoder);
+        pass.pyramid.record(encoder);
         pass.record_test(encoder, true);
-        let late = self.record_meshlets_late((device, encoder), pass.pyramid_buffer());
+        let late = self.record_meshlets_late((device, encoder), &pass.pyramid.buffer);
         let loaded: Vec<_> = color_attachments
             .iter()
             .map(|attachment| attachment.as_ref().map(load_attachment))
@@ -824,7 +824,7 @@ impl Renderer3D {
         if late {
             self.draw_kept_meshlets(&mut rpass, mesh, meshlets, motion);
         }
-        let late_lists = pass.lists_from(true, coarse);
+        let late_lists = pass.late.get(coarse..).unwrap_or_default();
         self.draw_occlusion_lists(&mut rpass, (mesh, &source), late_lists, motion);
     }
 

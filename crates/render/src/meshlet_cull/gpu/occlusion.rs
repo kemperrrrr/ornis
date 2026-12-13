@@ -445,7 +445,7 @@ mod tests {
     fn the_uniform_matches_the_kernel_layout() {
         assert_eq!(
             size_of::<OcclusionParams>(),
-            COLUMNS + kernel::OCCLUSION_WORDS * size_of::<u32>()
+            field(kernel::GROUP_LIMIT_FIELD + 1)
         );
         assert_eq!(
             offset_of!(OcclusionParams, width),
