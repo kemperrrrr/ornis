@@ -24,6 +24,14 @@ pub(crate) struct OcclusionList {
 /// Buffer ranges of `N` consecutive bindings.
 type Bindings<'b, const N: usize> = [wgpu::BufferBinding<'b>; N];
 
+/// The test groups of both phases (one per drawn level) and their sizing
+/// groups.
+pub(super) type PhaseGroups = ([Vec<wgpu::BindGroup>; 2], [wgpu::BindGroup; 2]);
+
+/// What the phase groups bind of a frame: the culler's records, visible
+/// slots and args, the pyramid, and the drawn levels.
+type GroupKey = ([wgpu::Buffer; 4], u32);
+
 /// Region layout of a culler's candidates: LOD regions and slots per
 /// region (see [`Culler::regions`] and [`Culler::region`]).
 pub(crate) type RegionLayout = (u32, u32);
@@ -48,6 +56,8 @@ pub(super) struct Lists {
     pub(super) second_params: wgpu::Buffer,
     pub(super) early_lists: Vec<OcclusionList>,
     pub(super) late_lists: Vec<OcclusionList>,
+    /// The last frame's phase groups and what they bind.
+    groups: Option<(GroupKey, PhaseGroups)>,
 }
 
 impl Lists {
@@ -106,14 +116,43 @@ impl Lists {
             dispatch,
             first_params: params("occlusion first params"),
             second_params: params("occlusion second params"),
+            groups: None,
         }
+    }
+
+    /// The test and sizing groups of both phases over `culler` and
+    /// `pyramid` (the per-level test groups and the sizing groups),
+    /// the last frame's when they bind the same buffers and levels.
+    pub(super) fn groups(
+        &mut self,
+        device: &wgpu::Device,
+        (test_layout, sizing_layout): (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout),
+        culler: &Culler,
+        pyramid: &wgpu::Buffer,
+    ) -> PhaseGroups {
+        let buffers = [
+            &culler.src_buffer,
+            &culler.visible_indices,
+            &culler.args_buffer,
+            pyramid,
+        ];
+        let key = (buffers.map(Clone::clone), culler.drawn_levels());
+        if let Some((_, groups)) = self.groups.as_ref().filter(|(cached, _)| *cached == key) {
+            return groups.clone();
+        }
+        let groups = (
+            self.test_groups(device, test_layout, culler, pyramid),
+            self.sizing_groups(device, sizing_layout, culler),
+        );
+        self.groups = Some((key, groups.clone()));
+        groups
     }
 
     /// The sizing groups of both phases: the phase uniform (its count
     /// word), the whole candidate args buffer (the culler's in the first
     /// phase, the first phase's in the second) and the phase's dispatch
     /// records.
-    pub(super) fn sizing_groups(
+    fn sizing_groups(
         &self,
         device: &wgpu::Device,
         sizing_layout: &wgpu::BindGroupLayout,
@@ -135,7 +174,7 @@ impl Lists {
     /// (the culler's region and record in the first phase, the deferred
     /// list's in the second), the `pyramid`, then the kept list, the
     /// deferred (hidden) list and the phase's args of the level.
-    pub(super) fn test_groups(
+    fn test_groups(
         &self,
         device: &wgpu::Device,
         test_layout: &wgpu::BindGroupLayout,
