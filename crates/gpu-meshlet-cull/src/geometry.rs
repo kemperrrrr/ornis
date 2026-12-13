@@ -1,12 +1,23 @@
 //! The meshlet's tests in pure arithmetic: its world sphere against the
-//! frustum, its normal cone against the eye. Nothing here touches a
-//! binding, so the unit tests run it on the host.
+//! frustum, its normal cone against the eye, its screen rectangle against
+//! the pixel centres. Nothing here touches a binding, so the unit tests
+//! run it on the host.
 
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::abs;
+use ornis_gpu_shader::ceil;
+use ornis_gpu_shader::floor;
 use ornis_gpu_shader::sqrt;
 
-use crate::{CONE_SLACK, MeshletParams, ROUNDING, SPHERE_SLACK};
+use crate::{CONE_SLACK, HALF, MeshletParams, ROUNDING, SNAP_SLACK, SPHERE_SLACK};
+
+/// Bound on `Σⱼ |mᵢⱼ|` of a model row per unit of its largest column
+/// length (`√3 · √3`): a vertex `r` from the centre adds at most that times
+/// the world radius to a world lane's magnitude sum.
+const ROW_REACH: f32 = 3.0;
+/// Lower bound of a clip `w` at or below which a point of the sphere may
+/// lie at or behind the eye: the pixel test keeps such a meshlet.
+const MIN_W: f32 = 1.0e-6;
 
 /// The upper 3×4 of a model matrix, column-major.
 #[derive(Clone, Copy)]
@@ -46,6 +57,22 @@ pub(crate) struct Sphere {
     /// Radius plus slack: the distance beyond a plane past which the
     /// sphere surely lies outside.
     pub(crate) reach: f32,
+    /// Magnitude sums of the centre's `x`, `y` and `z` terms.
+    pub(crate) size: (f32, f32, f32),
+}
+
+/// What the pixel test projects with: rows `x`, `y` and `w` of the vertex
+/// stage's view-projection and the target's half width and height.
+#[derive(Clone, Copy)]
+pub(crate) struct Screen {
+    /// Row of clip `x`.
+    pub(crate) x: (f32, f32, f32, f32),
+    /// Row of clip `y`.
+    pub(crate) y: (f32, f32, f32, f32),
+    /// Row of clip `w`.
+    pub(crate) w: (f32, f32, f32, f32),
+    /// Half the target's width and height in pixels.
+    pub(crate) half: (f32, f32),
 }
 
 /// The larger of two values.
@@ -103,7 +130,68 @@ pub(crate) fn world_sphere(model: Model, bounds: Bounds) -> Sphere {
         y,
         z,
         reach: radius + radius * SPHERE_SLACK + ROUNDING * (size_x + size_y + size_z),
+        size: (size_x, size_y, size_z),
     }
+}
+
+/// Clip lane `row` of the sphere's centre, how far the sphere spreads it
+/// (`reach · |row.xyz|`), and the magnitude sum of the terms the vertex
+/// stage sums for any point of the sphere (each world lane's magnitude
+/// grown by [`ROW_REACH`] reaches).
+#[inline(always)]
+fn clip_lane((r0, r1, r2, r3): (f32, f32, f32, f32), sphere: Sphere) -> (f32, f32, f32) {
+    let value = r0 * sphere.x + r1 * sphere.y + r2 * sphere.z + r3;
+    let spread = sphere.reach * sqrt(r0 * r0 + r1 * r1 + r2 * r2);
+    let grown = ROW_REACH * sphere.reach;
+    let terms = abs(r0) * (sphere.size.0 + grown)
+        + abs(r1) * (sphere.size.1 + grown)
+        + abs(r2) * (sphere.size.2 + grown)
+        + abs(r3);
+    (value, spread, terms)
+}
+
+/// The pixel span `[first, last]` (`y` up) of the clip interval
+/// `[low, high]` over the depths `[near, far]`, `near > 0`: the extremes of
+/// `x / w` over the rectangle lie at its corners.
+#[inline(always)]
+fn span((low, high): (f32, f32), (near, far): (f32, f32), half: f32) -> (f32, f32) {
+    let first = if low < 0.0 { low / near } else { low / far };
+    let last = if high > 0.0 { high / near } else { high / far };
+    (first * half + half, last * half + half)
+}
+
+/// How many pixel centres `k + 1/2` the span misses by, grown by
+/// [`SNAP_SLACK`] and the rounding of its ends: positive when it holds
+/// none.
+#[inline(always)]
+fn centre_gap((first, last): (f32, f32)) -> f32 {
+    let slack = SNAP_SLACK + ROUNDING * (abs(first) + abs(last));
+    ceil(first - slack - HALF) - floor(last + slack - HALF)
+}
+
+/// Positive when the sphere's screen rectangle under `screen` holds no
+/// pixel centre on one axis — no point of the sphere, so no triangle of
+/// the meshlet, can produce a fragment; never positive when a point of the
+/// sphere may lie at or behind the eye, nor for a NaN.
+///
+/// Every point of the sphere lies within `reach · |row.xyz|` of the
+/// centre's clip lane; on top of that each lane widens by the rounding gap
+/// between this projection and the vertex stage's — [`ROUNDING`] times the
+/// lanes' magnitude sums ([`clip_lane`]), `w`'s twice, as the per-triangle
+/// culling bounds it — so the rectangle holds every fragment the vertex
+/// stage's positions could reach.
+#[inline(always)]
+pub(crate) fn pixel_gap(sphere: Sphere, screen: Screen) -> f32 {
+    let (x, spread_x, terms_x) = clip_lane(screen.x, sphere);
+    let (y, spread_y, terms_y) = clip_lane(screen.y, sphere);
+    let (w, spread_w, terms_w) = clip_lane(screen.w, sphere);
+    let error = ROUNDING * (terms_x + terms_y + 2.0 * terms_w);
+    let (reach_x, reach_y, reach_w) = (spread_x + error, spread_y + error, spread_w + error);
+    let depths = (w - reach_w, w + reach_w);
+    let columns = centre_gap(span((x - reach_x, x + reach_x), depths, screen.half.0));
+    let rows = centre_gap(span((y - reach_y, y + reach_y), depths, screen.half.1));
+    let gap = greater(columns, rows);
+    if depths.0 > MIN_W { gap } else { 0.0 }
 }
 
 /// How far the eye `eye` sees past the meshlet's normal cone: positive when

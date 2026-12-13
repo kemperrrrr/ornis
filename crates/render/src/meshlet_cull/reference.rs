@@ -9,12 +9,16 @@ use ornis_assets::meshlets::{Meshlet, MeshletSet};
 use super::MeshletView;
 use crate::gpu_culling::cull_params;
 
+mod pixel;
+
 /// Growth of a world sphere's radius (`SPHERE_SLACK` of the kernel).
 pub(super) const SPHERE_SLACK: f32 = 1.0 / 256.0;
 /// Rounding bound per unit of the terms' magnitudes (`ROUNDING`).
 pub(super) const ROUNDING: f32 = 1.0 / 1_048_576.0;
 /// Margin of the cone test (`CONE_SLACK`).
 pub(super) const CONE_SLACK: f32 = 1.0 / 128.0;
+/// Snapping slack of the pixel test in pixels (`SNAP_SLACK`).
+pub(super) const SNAP_SLACK: f32 = 0.0625;
 /// Half-width of the band around a test's threshold, relative to the
 /// magnitudes the test sums, inside which the kernel's float evaluation
 /// may reach the other verdict ([`meshlet_cull_ties`]): `2⁻¹⁴`, 512
@@ -31,10 +35,21 @@ pub struct MeshletPair {
     pub meshlet: u32,
 }
 
-/// The world sphere of `meshlet` under `model`: centre, then the reach
-/// past which it lies wholly beyond a plane (`world_sphere` of the
+/// A world sphere: centre, the reach past which it lies wholly beyond a
+/// plane, and the magnitude sums of the centre's terms.
+#[derive(Clone, Copy)]
+struct Sphere {
+    /// Centre.
+    centre: Vec3,
+    /// Radius plus slack.
+    reach: f32,
+    /// Magnitude sums of the centre's `x`, `y` and `z` terms.
+    size: [f32; 3],
+}
+
+/// The world sphere of `meshlet` under `model` (`world_sphere` of the
 /// kernel).
-fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
+fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> Sphere {
     let [cx, cy, cz] = meshlet.center;
     let row = |axis: usize| {
         let (a, b, c) = (
@@ -54,7 +69,11 @@ fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
         .max(model.z_axis.truncate().length_squared());
     let radius = meshlet.radius * scale.sqrt();
     let reach = radius + radius * SPHERE_SLACK + ROUNDING * (size_x + size_y + size_z);
-    (Vec3::new(x, y, z), reach)
+    Sphere {
+        centre: Vec3::new(x, y, z),
+        reach,
+        size: [size_x, size_y, size_z],
+    }
 }
 
 /// The world sphere of `meshlet` under `model` the kernel culls with —
@@ -65,7 +84,8 @@ fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
 #[doc(hidden)]
 #[must_use]
 pub fn meshlet_reference_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
-    world_sphere(model, meshlet)
+    let sphere = world_sphere(model, meshlet);
+    (sphere.centre, sphere.reach)
 }
 
 /// How far `eye` sees past the meshlet's normal cone under `model`, never
@@ -160,7 +180,14 @@ impl Scene<'_> {
         );
         let sphere = world_sphere(model, meshlet);
         let cone = cone_margin(model, meshlet, self.view.eye);
-        survives(&self.planes, sphere, cone, (self.view.backface, band))
+        let gap = self
+            .view
+            .screen
+            .map_or(0.0, |screen| pixel::pixel_gap(sphere, &screen, band));
+        let frame = (sphere.centre, sphere.reach);
+        // A NaN gap keeps, like the kernel's `gap · switch > 0`.
+        survives(&self.planes, frame, cone, (self.view.backface, band))
+            && (gap.is_nan() || gap <= 0.0)
     }
 }
 

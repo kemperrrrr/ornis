@@ -9,7 +9,9 @@ use ornis_render::{FrameCulling, LodSelection, ShadowLod};
 /// there split by the two-phase Hi-Z test (`occlusion`) or cut into the
 /// meshlets inside the frustum and facing the eye (`meshlet`, #235), and
 /// whether the camera list is split by mesh level (`lod`, [`BENCH_LOD`])
-/// and which level the caster lists draw (`shadow_lod`, #373).
+/// and which level the caster lists draw (`shadow_lod`, #373), and
+/// whether the meshlet culling drops the meshlets that cover no pixel
+/// centre (`pixel`, on but in `meshlet_nopx`).
 #[derive(Clone, Copy)]
 pub(super) struct Arm {
     pub(super) name: &'static str,
@@ -20,6 +22,7 @@ pub(super) struct Arm {
     pub(super) meshlet: bool,
     pub(super) lod: bool,
     pub(super) shadow_lod: ShadowLod,
+    pub(super) pixel: bool,
 }
 
 /// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
@@ -40,6 +43,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         meshlet: false,
         lod: false,
         shadow_lod: ShadowLod::Camera,
+        pixel: true,
     }
 }
 
@@ -59,6 +63,7 @@ const INDIRECT: Arm = Arm {
     meshlet: false,
     lod: false,
     shadow_lod: ShadowLod::Camera,
+    pixel: true,
 };
 
 /// [`INDIRECT`] with the g-buffer drawing the meshlets of the compacted
@@ -70,6 +75,15 @@ const MESHLET: Arm = Arm {
     name: "meshlet",
     meshlet: true,
     ..INDIRECT
+};
+
+/// [`MESHLET`] without the pixel test (#235): the meshlets that cover no
+/// pixel centre drawn too, the in-run reference of the test. Reported
+/// next to `meshlet` with its kept pairs, not gated.
+const MESHLET_NOPX: Arm = Arm {
+    name: "meshlet_nopx",
+    pixel: false,
+    ..MESHLET
 };
 
 /// [`INDIRECT`] with the camera list split by mesh level ([`BENCH_LOD`]):
@@ -138,11 +152,11 @@ const LOD_FULL: Arm = Arm {
 
 /// The interleaved arms, in report order. Each compared pair (`off` /
 /// `off_full`, `lod_full` / `lod`, `lod` / `linear`, `linear` / `auto`,
-/// `auto` / `indirect`, `indirect` / `meshlet`, `meshlet_lod` /
+/// `auto` / `indirect`, `meshlet_nopx` / `meshlet`, `meshlet_lod` /
 /// `indirect_lod`) sits side by side, so it runs back to back in every
 /// round ([`round_order`]); `occlusion` follows three blocks after
 /// `indirect`, the meshlets' Hi-Z arms right after it.
-pub(super) const ARMS: [Arm; 14] = [
+pub(super) const ARMS: [Arm; 15] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -150,6 +164,7 @@ pub(super) const ARMS: [Arm; 14] = [
     arm("linear", FrameCulling::Linear, false),
     arm("auto", FrameCulling::Auto, false),
     INDIRECT,
+    MESHLET_NOPX,
     MESHLET,
     MESHLET_LOD,
     INDIRECT_LOD,

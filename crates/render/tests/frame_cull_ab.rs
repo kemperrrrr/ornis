@@ -42,7 +42,9 @@
 //! `indirect` with the g-buffer drawing only the meshlets of the
 //! compacted batch inside the frustum and facing the eye (#235, stage 2b;
 //! its `meshlets` line gives the pairs the block's last readback kept and
-//! the meshlet draws of that frame), and `indirect_lod` / `meshlet_lod`:
+//! the meshlet draws of that frame), and `meshlet_nopx`: `meshlet`
+//! without its pixel test, the meshlets that cover no pixel centre
+//! drawn too, and `indirect_lod` / `meshlet_lod`:
 //! the two with the camera list split by mesh level (`meshlet_lod` culls
 //! and draws only level 0 through meshlets, the coarse levels whole), and
 //! `meshlet_hiz` / `meshlet_lod_hiz`: `meshlet` / `meshlet_lod` with the
@@ -259,6 +261,7 @@ impl Bench {
         self.renderer.set_indirect_draw(arm.indirect);
         self.renderer.set_occlusion_culling(arm.occlusion);
         self.renderer.set_meshlet_culling(arm.meshlet);
+        self.renderer.set_meshlet_pixel_culling(arm.pixel);
         let lod = if arm.lod {
             BENCH_LOD
         } else {

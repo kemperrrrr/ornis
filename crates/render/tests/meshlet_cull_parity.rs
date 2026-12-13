@@ -30,11 +30,17 @@
 //! CPU reference's (`hiz_reference_sphere_occluded` on
 //! `meshlet_reference_sphere`) but within a rounding band of the sphere's
 //! reach — and without an early pyramid nothing is deferred.
+//!
+//! The pixel test (the `pixel` module) runs the field into a 16 × 12
+//! target, where most meshlets cover no pixel centre: the kernel must drop
+//! exactly the reference's, at the origin and 10⁴ m from it.
 
 #![cfg(feature = "test-util")]
 
 #[path = "meshlet_cull_parity/occlusion.rs"]
 mod occlusion;
+#[path = "meshlet_cull_parity/pixel.rs"]
+mod pixel;
 
 use std::collections::BTreeSet;
 
@@ -133,6 +139,7 @@ fn view(offset: Vec3, backface: bool) -> MeshletView {
         view_proj: proj * look,
         eye,
         backface,
+        screen: None,
     }
 }
 

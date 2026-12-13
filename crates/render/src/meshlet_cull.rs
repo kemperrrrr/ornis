@@ -2,9 +2,10 @@
 //!
 //! The instance culler ([`Culler`]) leaves each detail level a region of
 //! visible instance slots. [`MeshletCull`] then tests every pair of a
-//! listed instance and a meshlet of its level against the frustum and,
-//! where the colour pipelines cull back faces, against the meshlet's normal
-//! cone (the `ornis-gpu-meshlet-cull` kernel, see its crate docs), and
+//! listed instance and a meshlet of its level against the frustum, where
+//! the colour pipelines cull back faces against the meshlet's normal cone,
+//! and on a single-sample target ([`MeshletScreen`]) against the pixel
+//! centres (the `ornis-gpu-meshlet-cull` kernel, see its crate docs), and
 //! appends each kept pair's instance to its meshlet's instance list:
 //!
 //! * one list per meshlet, [`MeshletFrame::list_stride`] words apart (a
@@ -37,6 +38,7 @@
 //!
 //! [`Culler`]: crate::gpu_culling::Culler
 //! [`MeshletCull`]: crate::meshlet_cull::MeshletCull
+//! [`MeshletScreen`]: crate::meshlet_cull::MeshletScreen
 //! [`MeshletFrame::list_stride`]: crate::meshlet_cull::MeshletFrame::list_stride
 //! [`meshlet_indices`]: crate::meshlet_cull::meshlet_indices
 //! [`meshlet_draws`]: crate::meshlet_cull::meshlet_draws
@@ -63,6 +65,8 @@ pub(crate) use gpu::MeshletDraws;
 #[cfg(feature = "test-util")]
 pub use gpu::MeshletSnapshot;
 pub use gpu::{MeshletCull, MeshletOcclusionView, MeshletStats};
+#[cfg(all(test, not(feature = "test-util")))]
+pub(crate) use reference::meshlet_cull_reference;
 #[cfg(feature = "test-util")]
 pub use reference::{
     MeshletPair, meshlet_cull_reference, meshlet_cull_ties, meshlet_reference_sphere,
@@ -85,11 +89,11 @@ pub const MESHLET_DRAW_WORDS: usize = 5;
 /// with the adapter's) when creating the device.
 pub const MESHLET_DRAW_FEATURES: wgpu::Features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
 
-/// `u32` words of [`MeshletParams`] after its `vec4`s.
+/// `u32` words of [`MeshletParams`] after its leading `vec4`s.
 const PARAMS_WORDS: usize = 12;
 
-/// Pad words at the end of [`MeshletParams`].
-const PARAMS_PAD_WORDS: usize = 2;
+/// Columns of a view-projection.
+const VIEW_PROJ_COLUMNS: usize = 4;
 
 /// Workgroups per dispatch dimension every device supports (the WebGPU
 /// default of `max_compute_workgroups_per_dimension`).
@@ -130,15 +134,32 @@ pub struct MeshletParams {
     /// Words between two meshlets' first instances: the list stride when
     /// one multi-draw draws every meshlet, `0` when each binds its own list.
     pub base_stride: u32,
-    /// Padding to the 16-byte uniform stride (never read).
-    _pad: [u32; PARAMS_PAD_WORDS],
+    /// The colour target's width in pixels; `0` skips the pixel test.
+    pub width: u32,
+    /// The colour target's height in pixels.
+    pub height: u32,
+    /// The view-projection the vertex stage draws with, which the pixel
+    /// test projects through (columns).
+    pub view_proj: [[f32; 4]; VIEW_PROJ_COLUMNS],
 }
 
 const _: () = assert!(
     std::mem::size_of::<MeshletParams>()
-        == (FRUSTUM_PLANE_COUNT + 1) * std::mem::size_of::<[f32; 4]>()
+        == (FRUSTUM_PLANE_COUNT + 1 + VIEW_PROJ_COLUMNS) * std::mem::size_of::<[f32; 4]>()
             + PARAMS_WORDS * std::mem::size_of::<u32>()
 );
+
+/// The target the meshlets are drawn into, for the pixel test: a meshlet
+/// whose world sphere covers no pixel centre of it drops (single-sample
+/// targets only).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshletScreen {
+    /// The view-projection the vertex stage draws with (jittered when the
+    /// frame is).
+    pub view_proj: Mat4,
+    /// The target's width and height in pixels.
+    pub size: (u32, u32),
+}
 
 /// What the meshlet pass needs of the frame's view.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -151,6 +172,9 @@ pub struct MeshletView {
     /// the meshlets culls back faces and the projection is a perspective
     /// one (the cone test assumes a finite eye).
     pub backface: bool,
+    /// The single-sample target of the pixel test; [`None`] skips it
+    /// (multisampled targets).
+    pub screen: Option<MeshletScreen>,
 }
 
 impl MeshletView {
@@ -170,6 +194,16 @@ impl MeshletView {
             view_proj,
             eye: if finite { eye } else { Vec3::ZERO },
             backface: backface && finite,
+            screen: None,
+        }
+    }
+
+    /// This view with the pixel test against `screen`.
+    #[must_use]
+    pub fn with_screen(self, screen: MeshletScreen) -> Self {
+        Self {
+            screen: Some(screen),
+            ..self
         }
     }
 }
@@ -192,6 +226,10 @@ pub struct MeshletFrame {
     /// Words between two meshlets' first instances (see
     /// [`MeshletParams::base_stride`]).
     pub base_stride: u32,
+    /// The pixel test's target size, `(0, 0)` without the test.
+    pub size: (u32, u32),
+    /// The pixel test's view-projection (columns).
+    pub view_proj: [[f32; 4]; VIEW_PROJ_COLUMNS],
 }
 
 impl MeshletFrame {
@@ -202,6 +240,9 @@ impl MeshletFrame {
     /// instance `0` (one multi-draw sets [`Self::base_stride`]).
     #[must_use]
     pub fn new(view: &MeshletView, region: u32, list_stride: u32) -> Self {
+        let screen = view.screen.map_or(((0, 0), Mat4::ZERO), |screen| {
+            (screen.size, screen.view_proj)
+        });
         Self {
             planes: cull_params(&view.view_proj, 0).planes,
             eye: view.eye.extend(0.0).to_array(),
@@ -210,6 +251,8 @@ impl MeshletFrame {
             list_stride: list_stride.max(region),
             group_limit: DEFAULT_GROUP_LIMIT,
             base_stride: 0,
+            size: screen.0,
+            view_proj: screen.1.to_cols_array_2d(),
         }
     }
 
@@ -230,7 +273,9 @@ impl MeshletFrame {
             record: 0,
             group_limit: self.group_limit,
             base_stride: self.base_stride,
-            _pad: [0; PARAMS_PAD_WORDS],
+            width: self.size.0,
+            height: self.size.1,
+            view_proj: self.view_proj,
         }
     }
 }

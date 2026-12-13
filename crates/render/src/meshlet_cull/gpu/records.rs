@@ -79,6 +79,7 @@ mod tests {
             view_proj: Mat4::IDENTITY,
             eye: Vec3::ZERO,
             backface: false,
+            screen: None,
         };
         let frame = MeshletFrame {
             group_limit: 9,

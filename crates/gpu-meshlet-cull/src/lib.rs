@@ -16,12 +16,23 @@
 //!   back through the inverse model matrix). Only when the level's colour
 //!   pipelines cull back faces ([`BACKFACE_FIELD`]), and never for a
 //!   mirrored instance (negative determinant: the rasterizer sees its
-//!   winding flipped).
+//!   winding flipped);
+//! * **covers no pixel centre** — the screen rectangle of the world sphere
+//!   under the vertex stage's view-projection ([`VIEW_PROJ_FIELD`]) holds
+//!   no pixel centre `k + 1/2` on one axis, so no triangle of the meshlet
+//!   can produce a fragment (sub-pixel and degenerate clusters: a meshlet
+//!   far away, or an instance scaled to nothing). Only with single-sample
+//!   targets ([`WIDTH_FIELD`] `0` skips it: with MSAA a sample off the
+//!   centre can still be covered), and only when the whole sphere lies in
+//!   front of the eye.
 //!
-//! Both tests err toward keeping: the sphere grows by [`SPHERE_SLACK`] of
+//! Every test errs toward keeping: the sphere grows by [`SPHERE_SLACK`] of
 //! its radius plus a bound on the rounding of its world position
-//! ([`ROUNDING`] times the magnitudes of the summed terms), and the cone
-//! test needs a margin of [`CONE_SLACK`] of the distance.
+//! ([`ROUNDING`] times the magnitudes of the summed terms), the cone test
+//! needs a margin of [`CONE_SLACK`] of the distance, and the pixel test
+//! widens the rectangle by the rounding gap between its projection and
+//! the vertex stage's plus [`SNAP_SLACK`] pixels for the rasterizer's
+//! snapping (see `geometry::pixel_gap`).
 //!
 //! A kept pair is appended to its meshlet's instance list: the meshlet's
 //! draw record (a `DrawIndexedIndirectArgs`, the `meshlet`-th of
@@ -100,16 +111,26 @@ use ornis_gpu_shader::gpu_entry;
 
 mod geometry;
 
-use geometry::{Bounds, Model};
+use geometry::{Bounds, Model, Screen};
 
-/// One level's dispatch record (`160` bytes, laid out like the host struct):
-/// six frustum planes and the eye as `vec4`s, then [`PARAMS_WORDS`] `u32`s.
+/// Lane of clip `x` in a view-projection column.
+const X_LANE: usize = 0;
+/// Lane of clip `y`.
+const Y_LANE: usize = 1;
+/// Lane of clip `w`.
+const W_LANE: usize = 3;
+/// One half: a target's half size maps NDC `[-1, 1]` onto its pixels.
+const HALF: f32 = 0.5;
+
+/// One level's dispatch record (`224` bytes, laid out like the host struct):
+/// six frustum planes and the eye as `vec4`s, [`PARAMS_WORDS`] `u32`s, then
+/// the vertex stage's view-projection as four `vec4` columns.
 pub struct MeshletParams;
 
 impl GpuStruct for MeshletParams {
     /// The per-level uniform is struct 0.
     const ID: u32 = 0;
-    /// Seven `vec4`s, then the `u32` fields and their padding.
+    /// Seven `vec4`s, the `u32` fields, then four `vec4` columns.
     const FIELD_TAGS: &'static [u8] = &[
         TYPE_TAG_VEC4,
         TYPE_TAG_VEC4,
@@ -130,11 +151,14 @@ impl GpuStruct for MeshletParams {
         TYPE_TAG_U32,
         TYPE_TAG_U32,
         TYPE_TAG_U32,
+        TYPE_TAG_VEC4,
+        TYPE_TAG_VEC4,
+        TYPE_TAG_VEC4,
+        TYPE_TAG_VEC4,
     ];
 }
 
-/// `u32` words after the seven `vec4`s of [`MeshletParams`]: ten fields
-/// and two of padding.
+/// `u32` fields after the seven leading `vec4`s of [`MeshletParams`].
 pub const PARAMS_WORDS: usize = 12;
 /// Field of the world-space eye (`vec4`, `w` unused); fields `0..6` are the
 /// normalized frustum planes (`xyz` normal, `w` distance).
@@ -166,6 +190,15 @@ pub const GROUP_LIMIT_FIELD: usize = 15;
 /// stride when the host draws every meshlet in one multi-draw over all the
 /// lists, `0` when it binds each meshlet's list on its own.
 pub const BASE_STRIDE_FIELD: usize = 16;
+/// Field of the colour target's width in pixels: `0` skips the pixel test
+/// (multisampled targets).
+pub const WIDTH_FIELD: usize = 17;
+/// Field of the colour target's height in pixels.
+pub const HEIGHT_FIELD: usize = 18;
+/// Field of the first of the four columns of the view-projection the
+/// vertex stage draws the meshlets with (jittered when the frame is), which
+/// the pixel test projects the world sphere through.
+pub const VIEW_PROJ_FIELD: usize = 19;
 
 /// Invocations of one `cs_main_meshlet` workgroup (along `x`, listed instances).
 pub const WORKGROUP: u32 = 64;
@@ -210,6 +243,10 @@ pub const SPHERE_SLACK: f32 = 1.0 / 256.0;
 pub const ROUNDING: f32 = 1.0 / 1_048_576.0;
 /// Margin of the cone test, relative to the eye's distance plus the radius.
 pub const CONE_SLACK: f32 = 1.0 / 128.0;
+/// Slack in pixels by which the pixel test widens the sphere's screen
+/// rectangle for the rasterizer's sub-pixel snapping (16 steps of a
+/// 1/256-pixel grid), on top of the rounding bound.
+pub const SNAP_SLACK: f32 = 0.0625;
 
 /// The model matrix of the record at word `record`.
 // qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/meshlet_cull_parity.rs` runs it"
@@ -240,6 +277,37 @@ fn load_bounds(bounds: &Storage<f32, 0, 5, ReadOnly>, base: u32) -> Bounds {
     }
 }
 
+/// Row `LANE` of the view-projection whose columns start at field
+/// [`VIEW_PROJ_FIELD`].
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/meshlet_cull_parity.rs` runs it"
+#[inline(always)]
+fn view_proj_row<const LANE: usize>(params: &Uniform<MeshletParams, 0, 0>) -> (f32, f32, f32, f32) {
+    (
+        params.vec4_lane::<VIEW_PROJ_FIELD, LANE>(),
+        params.vec4_lane::<{ VIEW_PROJ_FIELD + Y_COLUMN as usize }, LANE>(),
+        params.vec4_lane::<{ VIEW_PROJ_FIELD + Z_COLUMN as usize }, LANE>(),
+        params.vec4_lane::<{ VIEW_PROJ_FIELD + W_COLUMN as usize }, LANE>(),
+    )
+}
+
+/// The record's screen — the view-projection's `x`, `y` and `w` rows and
+/// the target's half size — and the pixel switch: `1` with a target width,
+/// `0` without (the test is off).
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/meshlet_cull_parity.rs` runs it"
+#[inline(always)]
+fn load_screen(params: &Uniform<MeshletParams, 0, 0>) -> (Screen, f32) {
+    let width = params.field_u32::<WIDTH_FIELD>();
+    let height = params.field_u32::<HEIGHT_FIELD>();
+    let screen = Screen {
+        x: view_proj_row::<X_LANE>(params),
+        y: view_proj_row::<Y_LANE>(params),
+        w: view_proj_row::<W_LANE>(params),
+        half: (width as f32 * HALF, height as f32 * HALF),
+    };
+    let subpixel = if width > 0 { 1.0 } else { 0.0 };
+    (screen, subpixel)
+}
+
 /// Appends `object` to the list of `meshlet`, its lists `list_stride`
 /// words apart, counting it in the meshlet's draw record.
 #[inline(always)]
@@ -257,7 +325,7 @@ fn append(
 
 /// Reads the pair of listed instance `$id` and meshlet `y` of the level
 /// record `$params` and returns from the enclosing entry unless it lies in
-/// the record and survives the frustum and cone tests; else evaluates to
+/// the record and survives the frustum, cone and pixel tests; else evaluates to
 /// `(object, meshlet, model, bounds, list_stride)`. Every uniform of the
 /// record is read before the first branch, so no read is sunk into one.
 /// Early returns and nested `if`s only: a negated or combined `bool`
@@ -276,6 +344,7 @@ macro_rules! visible_pair {
             $params.vec4_lane::<{ $crate::EYE_FIELD }, 1>(),
             $params.vec4_lane::<{ $crate::EYE_FIELD }, 2>(),
         );
+        let (screen, subpixel) = $crate::load_screen(&$params);
         let local = ::ornis_gpu_shader::global_invocation_lane::<1>();
         if local >= meshlet_count {
             return;
@@ -295,6 +364,11 @@ macro_rules! visible_pair {
         }
         // The switch scales the margin: `0` (both faces drawn) never drops.
         if $crate::geometry::cone_margin(model, shape, eye) * backface > 0.0 {
+            return;
+        }
+        // So does the pixel switch: `0` (multisampled targets) never drops.
+        let sphere = $crate::geometry::world_sphere(model, shape);
+        if $crate::geometry::pixel_gap(sphere, screen) * subpixel > 0.0 {
             return;
         }
         (object, meshlet, model, shape, list_stride)

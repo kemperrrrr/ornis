@@ -1,6 +1,6 @@
 use ornis_gpu_shader::abs;
 
-use crate::geometry::{Bounds, Model, cone_margin, world_sphere};
+use crate::geometry::{Bounds, Model, Screen, cone_margin, pixel_gap, world_sphere};
 use crate::{CONE_SLACK, ROUNDING, SPHERE_SLACK, WORKGROUP, listed_groups};
 
 /// A model scaling by `scale` per axis, then moving by `w`.
@@ -82,6 +82,84 @@ fn mirrored_and_broken_models_keep_every_meshlet() {
     let flat = cone_margin(scaled((1.0, 1.0, 0.0), (0.0, 0.0, 0.0)), cap(), eye);
     assert!(flat <= 0.0 || flat.is_nan(), "{flat}");
     let broken = cone_margin(scaled((f32::NAN, 1.0, 1.0), (0.0, 0.0, 0.0)), cap(), eye);
+    assert!(broken <= 0.0 || broken.is_nan(), "{broken}");
+}
+
+/// A plain perspective onto a 100×100 target: clip `x = x`, `y = y`,
+/// `w = z`, so a point `z` ahead lands `50 · x / z` pixels right of the
+/// centre line (`x = 50`, between the centres `49.5` and `50.5`).
+fn screen() -> Screen {
+    Screen {
+        x: (1.0, 0.0, 0.0, 0.0),
+        y: (0.0, 1.0, 0.0, 0.0),
+        w: (0.0, 0.0, 1.0, 0.0),
+        half: (50.0, 50.0),
+    }
+}
+
+/// The pixel gap of a meshlet of radius `radius` at the origin of an
+/// instance moved to `at` and scaled by `scale`.
+fn gap_at(at: (f32, f32, f32), radius: f32, scale: f32) -> f32 {
+    let bounds = Bounds {
+        center: (0.0, 0.0, 0.0),
+        radius,
+        ..cap()
+    };
+    pixel_gap(
+        world_sphere(scaled((scale, scale, scale), at), bounds),
+        screen(),
+    )
+}
+
+/// A sphere far smaller than a pixel drops when its rectangle falls
+/// between two centres on either axis, and stays when it holds a centre on
+/// both (`0.1 / 10 · 50 = 0.5` pixels off the centre line).
+#[test]
+fn a_sub_pixel_sphere_drops_between_the_centres() {
+    assert!(gap_at((0.0, 0.0, 10.0), 0.001, 1.0) > 0.0, "both axes miss");
+    assert!(
+        gap_at((0.0, 0.1, 10.0), 0.001, 1.0) > 0.0,
+        "the columns miss"
+    );
+    assert!(gap_at((0.1, 0.0, 10.0), 0.001, 1.0) > 0.0, "the rows miss");
+    assert!(
+        gap_at((0.1, 0.1, 10.0), 0.001, 1.0) <= 0.0,
+        "a centre on both"
+    );
+}
+
+/// A sphere of several pixels, or one just short of a centre by less than
+/// the snapping slack, stays.
+#[test]
+fn a_covering_or_borderline_sphere_stays() {
+    assert!(gap_at((0.0, 0.0, 10.0), 1.0, 1.0) <= 0.0, "ten pixels wide");
+    // 0.0099 / 10 · 50 = 0.0495 pixels short of the centre 50.5, inside
+    // the slack.
+    assert!(
+        gap_at((0.0901, 0.1, 10.0), 0.0, 1.0) <= 0.0,
+        "within the slack"
+    );
+}
+
+/// An instance scaled to nothing collapses its meshlets to a point: they
+/// drop like any sub-pixel sphere.
+#[test]
+fn a_degenerate_instance_drops() {
+    assert!(gap_at((0.0, 0.0, 10.0), 0.25, 0.0) > 0.0);
+}
+
+/// A sphere reaching to or behind the eye stays, and so does a NaN.
+#[test]
+fn a_sphere_at_the_eye_or_a_nan_stays() {
+    assert!(
+        gap_at((0.0, 0.0, 0.0005), 0.001, 1.0) <= 0.0,
+        "reaches the eye"
+    );
+    assert!(
+        gap_at((0.0, 0.0, -10.0), 0.001, 1.0) <= 0.0,
+        "behind the eye"
+    );
+    let broken = gap_at((f32::NAN, 0.0, 10.0), 0.001, 1.0);
     assert!(broken <= 0.0 || broken.is_nan(), "{broken}");
 }
 

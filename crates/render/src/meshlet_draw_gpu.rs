@@ -15,7 +15,10 @@
 //!   instances, frame after frame — on the test device (one multi-draw
 //!   over every list where the adapter has [`MESHLET_DRAW_FEATURES`]) and
 //!   on a device without them (one group and one draw per meshlet, the
-//!   WebGPU fallback).
+//!   WebGPU fallback);
+//! * a field of spheres under a pixel across, whose meshlets mostly cover
+//!   no pixel centre: the pixel test drops them (fewer kept than the
+//!   frustum and cone tests alone keep) without changing a pixel.
 //!
 //! Every culled frame reports [`MeshletDrawStatus::Drawn`], and meshlets
 //! of the right shape over the wrong vertices change the pixels: the
@@ -35,7 +38,9 @@ use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D, test_util}
 use crate::gpu_culling::LevelRanges;
 use crate::lod::LodSelection;
 use crate::mesh::{Mesh, create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets};
-use crate::meshlet_cull::{MESHLET_DRAW_FEATURES, MeshletStats};
+use crate::meshlet_cull::{
+    MESHLET_DRAW_FEATURES, MeshletScreen, MeshletStats, MeshletView, meshlet_cull_reference,
+};
 
 /// Tessellation of the finest level (24 × 16, then 12 × 8 and 6 × 4).
 const TESSELLATION: (u32, u32) = (24, 16);
@@ -49,6 +54,10 @@ const FIELD_LOD: LodSelection = LodSelection {
 const FRAMES: usize = 4;
 /// Columns and rows of the dense field.
 const DENSE: (usize, usize) = (50, 30);
+/// Scale of the dense field's spheres (about two pixels across at 12 m).
+const DENSE_SCALE: f32 = 0.12;
+/// Scale of the tiny field's spheres (under a pixel across at 12 m).
+const TINY_SCALE: f32 = 0.03;
 /// Eye of the probe camera.
 const EYE: [f32; 3] = [0.0, 2.5, 9.0];
 /// Target of the probe camera.
@@ -123,8 +132,8 @@ fn field() -> Vec<InstanceData> {
     ]
 }
 
-/// A screen-filling grid of small level-0 spheres.
-fn dense_field() -> Vec<InstanceData> {
+/// A screen-filling grid of level-0 spheres scaled by `scale`.
+fn dense_field(scale: f32) -> Vec<InstanceData> {
     let (columns, rows) = DENSE;
     let step = |index: usize, count: usize| (index as f32 + 0.5) / count as f32 * 2.0 - 1.0;
     (0..rows)
@@ -132,7 +141,7 @@ fn dense_field() -> Vec<InstanceData> {
         .map(|(column, row)| {
             placed(
                 on_screen(step(column, columns), step(row, rows), 12.0),
-                0.12,
+                scale,
             )
         })
         .collect()
@@ -305,7 +314,7 @@ fn meshlet_draw_renders_the_dense_field_one_draw_per_meshlet() {
 fn dense_field_renders(gpu: (&wgpu::Device, &wgpu::Queue)) {
     let chain = sphere_lod_chain(TESSELLATION);
     let mesh = create_sphere_lods(gpu.0, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field());
+    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(DENSE_SCALE));
     let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
     let finest = set.level(0).expect("level 0").len();
     assert!(
@@ -315,5 +324,39 @@ fn dense_field_renders(gpu: (&wgpu::Device, &wgpu::Queue)) {
     assert!(
         (stats.kept as usize) < instances.len() * finest,
         "the cone test drops meshlets: {stats:?}"
+    );
+}
+
+#[test]
+fn meshlet_draw_drops_sub_pixel_meshlets_without_changing_a_pixel() {
+    let Some((device, queue)) = test_util::try_device() else {
+        eprintln!(
+            "SKIPPED (meshlet_draw_drops_sub_pixel_meshlets_without_changing_a_pixel): no wgpu adapter"
+        );
+        return;
+    };
+    let chain = sphere_lod_chain(TESSELLATION);
+    let mesh = create_sphere_lods(&device, 1.0, &chain);
+    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(TINY_SCALE));
+    let gpu = (&device, &queue);
+    let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
+    // Every instance is on screen at level 0: what the frustum and cone
+    // tests alone keep, then with the pixel test of the probe frame.
+    let models: Vec<Mat4> = instances.iter().map(|one| one.model_matrix).collect();
+    let listed = [(0..instances.len() as u32).collect::<Vec<u32>>()];
+    let plain = MeshletView::of_camera(camera_vp(), true);
+    let screen = MeshletScreen {
+        view_proj: camera_vp(),
+        size: (surface_config().width, surface_config().height),
+    };
+    let kept = |view: &MeshletView| meshlet_cull_reference(&set, &models, &listed, view).len();
+    let (covered, tested) = (kept(&plain), kept(&plain.with_screen(screen)));
+    assert!(
+        tested < covered,
+        "premise: most meshlets cover no pixel centre ({tested} of {covered})"
+    );
+    assert!(
+        stats.kept > 0 && (stats.kept as usize) < covered,
+        "the pixel test drops meshlets: {stats:?}, {covered} without it"
     );
 }
