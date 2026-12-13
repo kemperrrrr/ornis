@@ -222,16 +222,14 @@ fn assert_record(run: &StreamRun, room: u32) {
     );
 }
 
-/// What a stream field ran: its pairs (listed, streamed) and its
-/// triangles (of the streamed pairs, dropped).
+/// What a stream field ran: its pairs (listed, streamed) and the
+/// triangles the stream dropped.
 struct FieldCounts {
     /// Pairs the lists drew past the room.
     listed: usize,
     /// Pairs the stream took.
     streamed: usize,
-    /// Triangles of the streamed pairs.
-    triangles: usize,
-    /// Of them, the ones the stream dropped.
+    /// Triangles of the streamed pairs the stream dropped.
     dropped: usize,
 }
 
@@ -252,7 +250,6 @@ fn stream_field(offset: Vec3, room: u32) -> Option<FieldCounts> {
     Some(FieldCounts {
         listed: run.run.snapshot.pairs.len(),
         streamed,
-        triangles,
         dropped,
     })
 }
