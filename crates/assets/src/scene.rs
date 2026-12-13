@@ -3549,6 +3549,8 @@ Scene(
         assert_eq!(ids.derive("Hero"), "hero-3");
         assert_eq!(ids.derive("Игрок"), "игрок");
         assert_eq!(ids.derive(""), "entity");
+        // `/` is reserved for instance members, so a name never derives one.
+        assert_eq!(ids.derive("a/b"), "a-b");
         let mut existing = IdAllocator::with_existing(["a".to_owned()]);
         assert_eq!(existing.derive("a"), "a-2");
     }

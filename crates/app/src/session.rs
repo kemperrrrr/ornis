@@ -932,7 +932,10 @@ impl EditorSession {
         {
             ornis_core::hierarchy::propagate_transforms(store);
         }
-        to_scene(self)
+        let (scene, warnings) = to_scene_report(self);
+        // Every caller sees the projection warnings, not only the save command.
+        self.pending_warnings.extend(warnings);
+        scene
     }
 
     /// Replace the world with `scene`: each `EntityDesc` becomes an entity,
@@ -1279,7 +1282,7 @@ impl EditorSession {
             _ => to_scene_report(self),
         };
         // The command handler publishes these as `warning` events.
-        self.pending_warnings = warnings;
+        self.pending_warnings.extend(warnings);
         // Saves always write the current format, even if the source file was
         // legacy; ids and component payloads were assigned on load.
         scene.promote_to_v1();
@@ -1493,10 +1496,6 @@ impl EditorSession {
 /// never persist into the scene file. The check is the shared
 /// [`is_editor_only`](ornis_editor::is_editor_only) predicate — the same
 /// one physics sync-in uses.
-fn to_scene(world: &EditorSession) -> Scene {
-    to_scene_report(world).0
-}
-
 /// [`to_scene`] plus the warnings of the projection: a child re-anchored
 /// under a saved ancestor (its attachment is lost) or a possibly skewed pose.
 fn to_scene_report(world: &EditorSession) -> (Scene, Vec<String>) {
@@ -1716,15 +1715,22 @@ fn reanchor_transform(
     child: Entity,
     ancestor: Option<Entity>,
     ancestor_id: Option<&str>,
+    skipped: &str,
     desc: &mut EntityDesc,
     warnings: &mut Vec<String>,
 ) {
     let globals = store.read_lane::<ornis_core::GlobalTransform>();
     let Some(child_global) = globals.as_ref().and_then(|lane| lane.get(child).copied()) else {
+        // The parent was already replaced: a stale local pose would shift on
+        // reload, so say it instead of doing nothing silently.
+        warnings.push(format!(
+            "entity '{}': no GlobalTransform, pose not re-anchored after skipping its {skipped} parent",
+            desc.name
+        ));
         return;
     };
     warnings.push(format!(
-        "entity '{}': its parent is not saved (instance member or editor chrome); linked to '{}' instead — the attachment is lost",
+        "entity '{}': parent is not saved ({skipped}); linked to '{}' instead",
         desc.name,
         ancestor_id.unwrap_or("<scene root>")
     ));
@@ -1830,11 +1836,19 @@ fn entity_desc(
             .map(ChildOf::parent)
         && Some(direct) != ancestor
     {
+        let skipped = if world.instance_members.contains(&direct) {
+            "instance member"
+        } else if is_editor_only(store, direct) {
+            "editor chrome"
+        } else {
+            "unsaved parent"
+        };
         reanchor_transform(
             store,
             entity,
             ancestor,
             ancestor.and_then(|ancestor| ids.get(&ancestor).map(String::as_str)),
+            skipped,
             &mut desc,
             warnings,
         );
@@ -1933,11 +1947,19 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
                 .map(ChildOf::parent)
                 && Some(direct) != ancestor
             {
+                let skipped = if snapshot.instance_members.contains(&direct) {
+                    "instance member"
+                } else if is_editor_only(store, direct) {
+                    "editor chrome"
+                } else {
+                    "unsaved parent"
+                };
                 reanchor_transform(
                     store,
                     e,
                     ancestor,
                     ancestor.and_then(|ancestor| ids.get(&ancestor).map(String::as_str)),
+                    skipped,
                     &mut desc,
                     &mut warnings,
                 );
@@ -2798,11 +2820,17 @@ fn spawn_model_reference(
     // (check and read stay separate operations).
     let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
     ensure_inside_sandbox(&session.scene_roots, &canonical)?;
-    // A model is external input: cap the bytes before the importer reads them.
-    let size = fs::metadata(&canonical).map(|meta| meta.len()).unwrap_or(0);
+    // A model is external input: cap the bytes before the importer reads
+    // them. A failed stat is an error, not a size of zero.
+    let size = fs::metadata(&canonical)
+        .map_err(|error| fail(&error))?
+        .len();
     if size > MAX_MODEL_BYTES {
         return Err(fail(&"model file is too large"));
     }
+    // The importer itself rejects remote/absolute/`..` URIs inside the glTF
+    // (buffers and textures: `ornis_gltf` `resolve_local_uri`), so external
+    // dependencies stay next to the model.
     let handle: ornis_assets::Handle<ornis_assets::Model> = session
         .world
         .assets_mut()
@@ -2922,9 +2950,10 @@ impl InstanceBudget {
         // editor, and the sandbox allows symlinks inside the workspace).
         // Bounded read: the size is checked while reading, not before, so a
         // file that grows (or a special file with len 0) cannot hang the load.
+        // One descriptor for the size check and the read.
+        let mut file = fs::File::open(key).map_err(|error| fail(&error))?;
         let mut text = String::new();
-        fs::File::open(key)
-            .map_err(|error| fail(&error))?
+        (&mut file)
             .take(MAX_PREFAB_BYTES + 1)
             .read_to_string(&mut text)
             .map_err(|error| fail(&error))?;
@@ -6457,7 +6486,7 @@ mod tests {
             world
                 .take_pending_warnings()
                 .iter()
-                .any(|warning| warning.contains("attachment is lost")),
+                .any(|warning| warning.contains("instance member")),
             "the re-anchor is reported to the editor"
         );
         let on_disk =
@@ -7084,6 +7113,27 @@ mod tests {
             (after - (before + Vec3::new(5.0, 0.0, 0.0))).length() < 1e-3,
             "the descendant body follows the edited parent: {before:?} -> {after:?}"
         );
+    }
+
+    #[test]
+    fn reanchor_without_global_pose_is_reported() {
+        let (mut world, dir, _root, member, _child) = root_member_child("no-global", "Member");
+        world.instance_members.insert(member);
+        // An entity with only a parent link: no Transform/GlobalTransform.
+        let bare = world.store().expect("store").create_entity();
+        world.alive.push(bare);
+        ornis_core::set_parent(world.world_mut().store_mut().expect("store"), bare, member)
+            .expect("member");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        world.save_scene_file(&path).expect("save");
+        let warnings = world.take_pending_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("not re-anchored")),
+            "the skipped re-anchor is reported: {warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
