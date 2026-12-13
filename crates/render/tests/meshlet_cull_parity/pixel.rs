@@ -7,10 +7,11 @@ use ornis_render::meshlet_cull::{MeshletScreen, MeshletView, meshlet_cull_refere
 
 use super::{ALL_LEVELS, ALL_ROWS, FAR_OFFSET, assert_parity, field, models, run, view};
 
-/// The target of the pixel test: a pixel of it spans about 0.25 m 9 m
-/// away and 0.7 m 25 m away, so the field's near meshlets (about 0.4 m
-/// across) cover pixel centres and its far ones mostly do not.
-const TINY_TARGET: (u32, u32) = (48, 36);
+/// The target of the pixel test: a pixel of it spans about 1.6 m 9 m away
+/// and 4.3 m 25 m away, so the field's meshlets (bands of a unit sphere,
+/// about 2 m across) cover pixel centres near the eye and mostly miss
+/// them far from it.
+const TINY_TARGET: (u32, u32) = (8, 6);
 
 /// The view of the field at `offset` with the cone test on, and that view
 /// with the pixel test against [`TINY_TARGET`].
