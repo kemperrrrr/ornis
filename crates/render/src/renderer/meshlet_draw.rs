@@ -23,6 +23,11 @@
 //! `draw_indexed_indirect` per level over the compacted instances, in the
 //! same pass right after the meshlets.
 //!
+//! On single-sample targets the culling also drops the meshlets that
+//! cover no pixel centre of the g-buffer (the kernel's pixel test, under
+//! the camera uniform's view-projection, the one the vertex stage draws
+//! with): they would produce no fragment, so the image is unchanged.
+//!
 //! Only the camera's g-buffer pass draws meshlets: the forward pass and
 //! the shadow views keep their instance draws (whole visible instances, a
 //! superset of the kept meshlets, so the pixels are the same).
@@ -59,7 +64,8 @@ use super::{BatchDraw, Renderer3D, draw_level_args, read_lock};
 use crate::gpu_culling::Culler;
 use crate::mesh::{LodLevel, Mesh};
 use crate::meshlet_cull::{
-    MeshletCull, MeshletDraws, MeshletGeometry, MeshletOcclusionView, MeshletStats, MeshletView,
+    MeshletCull, MeshletDraws, MeshletGeometry, MeshletOcclusionView, MeshletScreen, MeshletStats,
+    MeshletView,
 };
 
 /// Whether every colour pipeline drawing the meshlets (the classic
@@ -166,6 +172,10 @@ type MeshletGroups<'a> = (
     Vec<wgpu::BindGroup>,
 );
 
+/// What a meshlet frame is culled under: the camera's `view_proj`, the
+/// Hi-Z pyramid of the two phases, and the pixel test's target.
+type MeshletViews = (Mat4, Option<MeshletOcclusionView>, Option<MeshletScreen>);
+
 /// Whether `geometry` can draw `mesh`: as many levels (at least one), and
 /// every vertex the meshlets reference inside the mesh.
 fn fits_mesh(geometry: &MeshletGeometry, mesh: &Mesh) -> bool {
@@ -191,7 +201,7 @@ impl MeshletDraw {
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         culler: Option<&Culler>,
-        (view_proj, occlusion): (Mat4, Option<MeshletOcclusionView>),
+        (view_proj, occlusion, screen): MeshletViews,
     ) -> MeshletDrawStatus {
         let (Some(shared), Some(culler), true) = (self.shared.as_ref(), culler, self.enabled)
         else {
@@ -200,7 +210,8 @@ impl MeshletDraw {
         let cull = self.cull.get_or_insert_with(|| MeshletCull::new(device));
         cull.set_stats(self.stats);
         cull.set_level_limit(MESHLET_LEVELS);
-        let view = MeshletView::of_camera(view_proj, BACKFACE);
+        let camera = MeshletView::of_camera(view_proj, BACKFACE);
+        let view = screen.map_or(camera, |screen| camera.with_screen(screen));
         self.armed = cull.stage((device, queue), culler, &shared.geometry, &view);
         self.occluded = self.armed
             && occlusion.is_some_and(|occlusion| cull.stage_occlusion((device, queue), &occlusion));
@@ -352,11 +363,24 @@ impl Renderer3D {
         view_proj: Mat4,
     ) {
         let occlusion = self.meshlet_occlusion_view(view_proj);
+        let screen = self.meshlet_screen();
         let culler = read_lock(&self.culler);
         let mut state = self.meshlet_state();
         (state.armed, state.occluded) = (false, false);
-        let view = (view_proj, occlusion);
+        let view = (view_proj, occlusion, screen);
         state.status = state.stage((device, queue), culler.as_ref(), view);
+    }
+
+    /// The target of the meshlet culling's pixel test: the g-buffer's size
+    /// under the view-projection the vertex stage draws with (the camera
+    /// uniform's, jittered when the frame is); [`None`] with multisampled
+    /// targets, where a sample off the pixel centre can still be covered.
+    fn meshlet_screen(&self) -> Option<MeshletScreen> {
+        let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
+        (self.sample_count == 1).then_some(MeshletScreen {
+            view_proj,
+            size: (self.width, self.height),
+        })
     }
 
     /// Disarms the meshlet draw (a frame without an armed indirect batch).

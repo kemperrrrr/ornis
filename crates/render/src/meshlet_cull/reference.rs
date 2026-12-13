@@ -6,7 +6,7 @@
 use glam::{Mat4, Vec3};
 use ornis_assets::meshlets::{Meshlet, MeshletSet};
 
-use super::MeshletView;
+use super::{MeshletScreen, MeshletView};
 use crate::gpu_culling::cull_params;
 
 /// Growth of a world sphere's radius (`SPHERE_SLACK` of the kernel).
@@ -15,6 +15,17 @@ pub(super) const SPHERE_SLACK: f32 = 1.0 / 256.0;
 pub(super) const ROUNDING: f32 = 1.0 / 1_048_576.0;
 /// Margin of the cone test (`CONE_SLACK`).
 pub(super) const CONE_SLACK: f32 = 1.0 / 128.0;
+/// Snapping slack of the pixel test in pixels (`SNAP_SLACK`).
+pub(super) const SNAP_SLACK: f32 = 0.0625;
+/// Bound on a model row's `Σ |m|` per unit of its largest column length
+/// (`ROW_REACH`).
+const ROW_REACH: f32 = 3.0;
+/// Lower bound of a clip `w` the pixel test projects past (`MIN_W`).
+const MIN_W: f32 = 1.0e-6;
+/// One half (`HALF`).
+const HALF: f32 = 0.5;
+/// Lanes of clip `x`, `y` and `w` in a view-projection column.
+const SCREEN_LANES: [usize; 3] = [0, 1, 3];
 /// Half-width of the band around a test's threshold, relative to the
 /// magnitudes the test sums, inside which the kernel's float evaluation
 /// may reach the other verdict ([`meshlet_cull_ties`]): `2⁻¹⁴`, 512
@@ -31,10 +42,21 @@ pub struct MeshletPair {
     pub meshlet: u32,
 }
 
-/// The world sphere of `meshlet` under `model`: centre, then the reach
-/// past which it lies wholly beyond a plane (`world_sphere` of the
+/// A world sphere: centre, the reach past which it lies wholly beyond a
+/// plane, and the magnitude sums of the centre's terms.
+#[derive(Clone, Copy)]
+struct Sphere {
+    /// Centre.
+    centre: Vec3,
+    /// Radius plus slack.
+    reach: f32,
+    /// Magnitude sums of the centre's `x`, `y` and `z` terms.
+    size: [f32; 3],
+}
+
+/// The world sphere of `meshlet` under `model` (`world_sphere` of the
 /// kernel).
-fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
+fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> Sphere {
     let [cx, cy, cz] = meshlet.center;
     let row = |axis: usize| {
         let (a, b, c) = (
@@ -54,7 +76,73 @@ fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
         .max(model.z_axis.truncate().length_squared());
     let radius = meshlet.radius * scale.sqrt();
     let reach = radius + radius * SPHERE_SLACK + ROUNDING * (size_x + size_y + size_z);
-    (Vec3::new(x, y, z), reach)
+    Sphere {
+        centre: Vec3::new(x, y, z),
+        reach,
+        size: [size_x, size_y, size_z],
+    }
+}
+
+/// Clip lane `row` of the sphere's centre, its spread over the sphere and
+/// the magnitude sum of the vertex stage's terms (`clip_lane` of the
+/// kernel).
+fn clip_lane([r0, r1, r2, r3]: [f32; 4], sphere: Sphere) -> (f32, f32, f32) {
+    let centre = sphere.centre;
+    let value = r0 * centre.x + r1 * centre.y + r2 * centre.z + r3;
+    let spread = sphere.reach * (r0 * r0 + r1 * r1 + r2 * r2).sqrt();
+    let grown = ROW_REACH * sphere.reach;
+    let [sx, sy, sz] = sphere.size;
+    let terms =
+        r0.abs() * (sx + grown) + r1.abs() * (sy + grown) + r2.abs() * (sz + grown) + r3.abs();
+    (value, spread, terms)
+}
+
+/// The pixel span of a clip interval over the depths (`span` of the
+/// kernel).
+fn span((low, high): (f32, f32), (near, far): (f32, f32), half: f32) -> (f32, f32) {
+    let first = if low < 0.0 { low / near } else { low / far };
+    let last = if high > 0.0 { high / near } else { high / far };
+    (first * half + half, last * half + half)
+}
+
+/// How many pixel centres the span misses by (`centre_gap` of the
+/// kernel), its slack widened by `band` of its ends' and the half size's
+/// magnitudes.
+fn centre_gap((first, last): (f32, f32), half: f32, band: f32) -> f32 {
+    let magnitude = first.abs() + last.abs();
+    let slack = SNAP_SLACK + ROUNDING * magnitude + band * (magnitude + half);
+    (first - slack - HALF).ceil() - (last + slack - HALF).floor()
+}
+
+/// The sphere's pixel gap on `screen` (`pixel_gap` of the kernel): positive
+/// when its screen rectangle holds no pixel centre on one axis. A nonzero
+/// `band` widens the slack and raises the depth bound by that share of
+/// the magnitudes (toward keeping when positive).
+fn pixel_gap(sphere: Sphere, screen: &MeshletScreen, band: f32) -> f32 {
+    let [
+        (x, spread_x, terms_x),
+        (y, spread_y, terms_y),
+        (w, spread_w, terms_w),
+    ] = SCREEN_LANES
+        .map(|lane| clip_lane(glam::Mat4::row(&screen.view_proj, lane).to_array(), sphere));
+    let error = ROUNDING * (terms_x + terms_y + 2.0 * terms_w);
+    let (reach_x, reach_y, reach_w) = (spread_x + error, spread_y + error, spread_w + error);
+    let depths = (w - reach_w, w + reach_w);
+    let (half_x, half_y) = (screen.size.0 as f32 * HALF, screen.size.1 as f32 * HALF);
+    let columns = centre_gap(
+        span((x - reach_x, x + reach_x), depths, half_x),
+        half_x,
+        band,
+    );
+    let rows = centre_gap(
+        span((y - reach_y, y + reach_y), depths, half_y),
+        half_y,
+        band,
+    );
+    let in_front = depths.0 > MIN_W + band * (w.abs() + reach_w);
+    // The larger by the kernel's `greater`: a NaN `columns` stays.
+    let gap = if rows > columns { rows } else { columns };
+    if in_front { gap } else { 0.0 }
 }
 
 /// The world sphere of `meshlet` under `model` the kernel culls with —
@@ -65,7 +153,8 @@ fn world_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
 #[doc(hidden)]
 #[must_use]
 pub fn meshlet_reference_sphere(model: &Mat4, meshlet: &Meshlet) -> (Vec3, f32) {
-    world_sphere(model, meshlet)
+    let sphere = world_sphere(model, meshlet);
+    (sphere.centre, sphere.reach)
 }
 
 /// How far `eye` sees past the meshlet's normal cone under `model`, never
@@ -160,7 +249,14 @@ impl Scene<'_> {
         );
         let sphere = world_sphere(model, meshlet);
         let cone = cone_margin(model, meshlet, self.view.eye);
-        survives(&self.planes, sphere, cone, (self.view.backface, band))
+        let gap = self
+            .view
+            .screen
+            .map_or(0.0, |screen| pixel_gap(sphere, &screen, band));
+        let frame = (sphere.centre, sphere.reach);
+        // A NaN gap keeps, like the kernel's `gap · switch > 0`.
+        survives(&self.planes, frame, cone, (self.view.backface, band))
+            && (gap.is_nan() || gap <= 0.0)
     }
 }
 

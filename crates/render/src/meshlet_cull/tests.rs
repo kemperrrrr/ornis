@@ -13,8 +13,9 @@ use ornis_gpu_meshlet_cull as kernel;
 use super::gpu::WORKGROUP;
 use super::reference::{self, MeshletPair, meshlet_cull_reference, meshlet_cull_ties};
 use super::{
-    LEVEL_ARGS_WORDS, MESHLET_DRAW_WORDS, MeshletFrame, MeshletParams, MeshletView, PARAMS_WORDS,
-    meshlet_bounds, meshlet_chunks, meshlet_draws, meshlet_indices,
+    LEVEL_ARGS_WORDS, MESHLET_DRAW_WORDS, MeshletFrame, MeshletParams, MeshletScreen, MeshletView,
+    PARAMS_WORDS, VIEW_PROJ_COLUMNS, meshlet_bounds, meshlet_chunks, meshlet_draws,
+    meshlet_indices,
 };
 use crate::gpu_culling::lod::level_args_offset;
 use crate::gpu_culling::{DrawIndexedIndirectArgs, INDIRECT_ARGS_WORD_BYTES, INSTANCE_COUNT_WORD};
@@ -34,7 +35,8 @@ const _: () = {
         "the kernel reads `model` first"
     );
     assert!(
-        size_of::<MeshletParams>() == (kernel::EYE_FIELD + 1) * VEC4 + kernel::PARAMS_WORDS * WORD
+        size_of::<MeshletParams>()
+            == (kernel::EYE_FIELD + 1 + VIEW_PROJ_COLUMNS) * VEC4 + kernel::PARAMS_WORDS * WORD
     );
     assert!(PARAMS_WORDS == kernel::PARAMS_WORDS);
     assert!(
@@ -52,6 +54,13 @@ const _: () = {
     assert!(offset_of!(MeshletParams, record) == field(kernel::RECORD_FIELD));
     assert!(offset_of!(MeshletParams, group_limit) == field(kernel::GROUP_LIMIT_FIELD));
     assert!(offset_of!(MeshletParams, base_stride) == field(kernel::BASE_STRIDE_FIELD));
+    assert!(offset_of!(MeshletParams, width) == field(kernel::WIDTH_FIELD));
+    assert!(offset_of!(MeshletParams, height) == field(kernel::HEIGHT_FIELD));
+    assert!(offset_of!(MeshletParams, view_proj) == field(kernel::VIEW_PROJ_FIELD));
+    assert!(
+        kernel::VIEW_PROJ_FIELD == kernel::EYE_FIELD + 1 + kernel::PARAMS_WORDS,
+        "the columns follow the `u32` fields"
+    );
     assert!(
         kernel::BOUNDS_WORDS == 8,
         "`meshlet_bounds` writes eight floats"
@@ -74,6 +83,7 @@ const _: () = {
     assert!(reference::SPHERE_SLACK.to_bits() == kernel::SPHERE_SLACK.to_bits());
     assert!(reference::ROUNDING.to_bits() == kernel::ROUNDING.to_bits());
     assert!(reference::CONE_SLACK.to_bits() == kernel::CONE_SLACK.to_bits());
+    assert!(reference::SNAP_SLACK.to_bits() == kernel::SNAP_SLACK.to_bits());
 };
 
 /// Byte offset of `u32` field `index` (after the seven `vec4`s).
@@ -89,6 +99,7 @@ fn view_towards(eye: Vec3, target: Vec3, backface: bool) -> MeshletView {
         view_proj: proj * look,
         eye,
         backface,
+        screen: None,
     }
 }
 
@@ -183,6 +194,25 @@ fn the_level_record_matches_the_kernel_layout() {
         "the limit every device supports"
     );
     assert_eq!(at(kernel::BASE_STRIDE_FIELD), 128);
+    assert_eq!(
+        (at(kernel::WIDTH_FIELD), at(kernel::HEIGHT_FIELD)),
+        (0, 0),
+        "no screen, no pixel test"
+    );
+    let screen = MeshletScreen {
+        view_proj: Mat4::from_scale(Vec3::new(2.0, 3.0, 4.0)),
+        size: (640, 480),
+    };
+    let record = MeshletFrame::new(&view.with_screen(screen), 100, 128).level(0, &(0..1));
+    assert_eq!((record.width, record.height), (640, 480));
+    let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(&record));
+    let columns = &words[field(kernel::VIEW_PROJ_FIELD) / WORD..][..VIEW_PROJ_COLUMNS * 4];
+    assert_eq!(
+        columns[0],
+        2.0_f32.to_bits(),
+        "column-major, like the camera"
+    );
+    assert_eq!(columns[5], 3.0_f32.to_bits());
     assert_eq!(
         MeshletFrame::new(&view, 100, 128).base_stride,
         0,
@@ -301,6 +331,34 @@ fn the_reference_drops_meshlets_facing_away_only_when_asked() {
         [1, 2, 3],
         "the eye moves into object space"
     );
+}
+
+/// With a screen, a meshlet whose sphere falls between two pixel centres
+/// drops — so do the meshlets of an instance scaled to nothing — and one a
+/// half pixel over, on a centre, stays; without a screen every one stays.
+#[test]
+fn the_reference_drops_sub_pixel_meshlets_only_with_a_screen() {
+    let view = view_towards(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, false);
+    let sized = |radius| Meshlet {
+        radius,
+        ..meshlet([0.0; 3], [0.0, 0.0, 1.0], 1.0)
+    };
+    let set = set_of(vec![sized(0.001), sized(0.5)]);
+    // The centre lands on the line between two pixel centres of a 64×48
+    // target on both axes; 0.5 at distance 5 spans several pixels.
+    let screen = MeshletScreen {
+        view_proj: view.view_proj,
+        size: (64, 48),
+    };
+    let tested = view.with_screen(screen);
+    assert_eq!(kept(&set, Mat4::IDENTITY, &tested), [1]);
+    assert_eq!(kept(&set, Mat4::IDENTITY, &view), [0, 1], "no pixel test");
+    // Half a pixel is 1/64 (1/48) of NDC: 5/64 (5/48) at distance 5.
+    let on_centre = Mat4::from_translation(Vec3::new(5.0 / 64.0, 5.0 / 48.0, 0.0));
+    assert_eq!(kept(&set, on_centre, &tested), [0, 1]);
+    let collapsed = Mat4::from_scale(Vec3::ZERO);
+    assert_eq!(kept(&set, collapsed, &tested), Vec::<u32>::new());
+    assert_eq!(kept(&set, collapsed, &view), [0, 1]);
 }
 
 #[test]
