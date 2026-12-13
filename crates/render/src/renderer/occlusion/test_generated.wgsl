@@ -364,8 +364,8 @@ fn cs_main_hiz(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                                                         first_x_u002e_sroa_u002e_0_u002e_1_ = (_e1071 >> 1u);
                                                         level_u002e_sroa_u002e_0_u002e_1_ = (_e1069 + 1u);
                                                         offset_u002e_sroa_u002e_0_u002e_1_ = ((_e1063 * _e1065) + _e1067);
-                                                        height_u002e_sroa_u002e_0_u002e_1_ = (_e1065 - (_e1065 >> 1u));
-                                                        width_u002e_sroa_u002e_0_u002e_1_ = (_e1063 - (_e1063 >> 1u));
+                                                        height_u002e_sroa_u002e_0_u002e_1_ = ((_e1065 >> 1u) + (_e1065 & 1u));
+                                                        width_u002e_sroa_u002e_0_u002e_1_ = ((_e1063 >> 1u) + (_e1063 & 1u));
                                                     } else {
                                                         last_y_u002e_sroa_u002e_0_u002e_1_ = _e1077;
                                                         first_y_u002e_sroa_u002e_0_u002e_2_ = _e1075;
@@ -376,170 +376,170 @@ fn cs_main_hiz(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                                                         height_u002e_sroa_u002e_0_u002e_1_ = _e1065;
                                                         width_u002e_sroa_u002e_0_u002e_1_ = _e1063;
                                                     }
-                                                    let _e1123 = last_y_u002e_sroa_u002e_0_u002e_1_;
-                                                    out_u002e_last_y_u002e_sroa_u002e_0_u002e_1_ = _e1123;
-                                                    let _e1126 = first_y_u002e_sroa_u002e_0_u002e_2_;
-                                                    out_u002e_first_y_u002e_sroa_u002e_0_u002e_2_ = _e1126;
-                                                    let _e1129 = last_x_u002e_sroa_u002e_0_u002e_1_;
-                                                    out_u002e_last_x_u002e_sroa_u002e_0_u002e_1_ = _e1129;
-                                                    let _e1132 = first_x_u002e_sroa_u002e_0_u002e_1_;
-                                                    out_u002e_first_x_u002e_sroa_u002e_0_u002e_1_ = _e1132;
-                                                    let _e1135 = level_u002e_sroa_u002e_0_u002e_1_;
-                                                    let _e1137 = offset_u002e_sroa_u002e_0_u002e_1_;
-                                                    out_u002e_offset_u002e_sroa_u002e_0_u002e_1_ = _e1137;
-                                                    let _e1140 = height_u002e_sroa_u002e_0_u002e_1_;
-                                                    let _e1142 = width_u002e_sroa_u002e_0_u002e_1_;
-                                                    out_u002e_width_u002e_sroa_u002e_0_u002e_1_ = _e1142;
-                                                    let _e1145 = (_e1079 + 1u);
-                                                    if (_e1145 == 16u) {
+                                                    let _e1127 = last_y_u002e_sroa_u002e_0_u002e_1_;
+                                                    out_u002e_last_y_u002e_sroa_u002e_0_u002e_1_ = _e1127;
+                                                    let _e1130 = first_y_u002e_sroa_u002e_0_u002e_2_;
+                                                    out_u002e_first_y_u002e_sroa_u002e_0_u002e_2_ = _e1130;
+                                                    let _e1133 = last_x_u002e_sroa_u002e_0_u002e_1_;
+                                                    out_u002e_last_x_u002e_sroa_u002e_0_u002e_1_ = _e1133;
+                                                    let _e1136 = first_x_u002e_sroa_u002e_0_u002e_1_;
+                                                    out_u002e_first_x_u002e_sroa_u002e_0_u002e_1_ = _e1136;
+                                                    let _e1139 = level_u002e_sroa_u002e_0_u002e_1_;
+                                                    let _e1141 = offset_u002e_sroa_u002e_0_u002e_1_;
+                                                    out_u002e_offset_u002e_sroa_u002e_0_u002e_1_ = _e1141;
+                                                    let _e1144 = height_u002e_sroa_u002e_0_u002e_1_;
+                                                    let _e1146 = width_u002e_sroa_u002e_0_u002e_1_;
+                                                    out_u002e_width_u002e_sroa_u002e_0_u002e_1_ = _e1146;
+                                                    let _e1149 = (_e1079 + 1u);
+                                                    if (_e1149 == 16u) {
                                                         break;
                                                     } else {
-                                                        width_u002e_sroa_u002e_0_u002e_0_ = _e1142;
-                                                        height_u002e_sroa_u002e_0_u002e_0_ = _e1140;
-                                                        offset_u002e_sroa_u002e_0_u002e_0_ = _e1137;
-                                                        level_u002e_sroa_u002e_0_u002e_0_ = _e1135;
-                                                        first_x_u002e_sroa_u002e_0_u002e_0_ = _e1132;
-                                                        last_x_u002e_sroa_u002e_0_u002e_0_ = _e1129;
-                                                        first_y_u002e_sroa_u002e_0_u002e_0_ = _e1126;
-                                                        last_y_u002e_sroa_u002e_0_u002e_0_ = _e1123;
-                                                        step_u002e_sroa_u002e_0_u002e_0_ = _e1145;
+                                                        width_u002e_sroa_u002e_0_u002e_0_ = _e1146;
+                                                        height_u002e_sroa_u002e_0_u002e_0_ = _e1144;
+                                                        offset_u002e_sroa_u002e_0_u002e_0_ = _e1141;
+                                                        level_u002e_sroa_u002e_0_u002e_0_ = _e1139;
+                                                        first_x_u002e_sroa_u002e_0_u002e_0_ = _e1136;
+                                                        last_x_u002e_sroa_u002e_0_u002e_0_ = _e1133;
+                                                        first_y_u002e_sroa_u002e_0_u002e_0_ = _e1130;
+                                                        last_y_u002e_sroa_u002e_0_u002e_0_ = _e1127;
+                                                        step_u002e_sroa_u002e_0_u002e_0_ = _e1149;
                                                         continue;
                                                     }
                                                 }
-                                                let _e1158 = out_u002e_first_y_u002e_sroa_u002e_0_u002e_2_;
-                                                let _e1160 = out_u002e_last_y_u002e_sroa_u002e_0_u002e_1_;
-                                                let _e1162 = out_u002e_first_x_u002e_sroa_u002e_0_u002e_1_;
-                                                let _e1164 = out_u002e_last_x_u002e_sroa_u002e_0_u002e_1_;
-                                                let _e1166 = out_u002e_width_u002e_sroa_u002e_0_u002e_1_;
-                                                let _e1168 = out_u002e_offset_u002e_sroa_u002e_0_u002e_1_;
-                                                if (_e1158 > _e1160) {
+                                                let _e1162 = out_u002e_first_y_u002e_sroa_u002e_0_u002e_2_;
+                                                let _e1164 = out_u002e_last_y_u002e_sroa_u002e_0_u002e_1_;
+                                                let _e1166 = out_u002e_first_x_u002e_sroa_u002e_0_u002e_1_;
+                                                let _e1168 = out_u002e_last_x_u002e_sroa_u002e_0_u002e_1_;
+                                                let _e1170 = out_u002e_width_u002e_sroa_u002e_0_u002e_1_;
+                                                let _e1172 = out_u002e_offset_u002e_sroa_u002e_0_u002e_1_;
+                                                if (_e1162 > _e1164) {
                                                     far_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 0f;
                                                 } else {
                                                     far_u002e_sroa_u002e_0_u002e_0_ = 0f;
-                                                    first_y_u002e_sroa_u002e_0_u002e_1_ = _e1158;
+                                                    first_y_u002e_sroa_u002e_0_u002e_1_ = _e1162;
                                                     loop {
-                                                        let _e1179 = far_u002e_sroa_u002e_0_u002e_0_;
-                                                        let _e1181 = first_y_u002e_sroa_u002e_0_u002e_1_;
-                                                        if (_e1162 > _e1164) {
-                                                            far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa = _e1179;
+                                                        let _e1183 = far_u002e_sroa_u002e_0_u002e_0_;
+                                                        let _e1185 = first_y_u002e_sroa_u002e_0_u002e_1_;
+                                                        if (_e1166 > _e1168) {
+                                                            far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa = _e1183;
                                                         } else {
-                                                            far_u002e_sroa_u002e_0_u002e_1_ = _e1179;
-                                                            tx_u002e_sroa_u002e_0_u002e_0_ = _e1162;
+                                                            far_u002e_sroa_u002e_0_u002e_1_ = _e1183;
+                                                            tx_u002e_sroa_u002e_0_u002e_0_ = _e1166;
                                                             loop {
-                                                                let _e1188 = far_u002e_sroa_u002e_0_u002e_1_;
-                                                                let _e1190 = tx_u002e_sroa_u002e_0_u002e_0_;
-                                                                let _e1191 = (((_e1181 * _e1166) + _e1168) + _e1190);
-                                                                if (_e1191 < arrayLength((&storage_0_4_))) {
-                                                                    let _e1195 = storage_0_4_[_e1191];
-                                                                    depth_u002e_sroa_u002e_0_u002e_0_ = _e1195;
+                                                                let _e1192 = far_u002e_sroa_u002e_0_u002e_1_;
+                                                                let _e1194 = tx_u002e_sroa_u002e_0_u002e_0_;
+                                                                let _e1195 = (((_e1185 * _e1170) + _e1172) + _e1194);
+                                                                if (_e1195 < arrayLength((&storage_0_4_))) {
+                                                                    let _e1199 = storage_0_4_[_e1195];
+                                                                    depth_u002e_sroa_u002e_0_u002e_0_ = _e1199;
                                                                 } else {
                                                                     depth_u002e_sroa_u002e_0_u002e_0_ = 300000000000000000000000000000000000000f;
                                                                 }
-                                                                let _e1200 = depth_u002e_sroa_u002e_0_u002e_0_;
-                                                                let _e1202 = select(_e1188, _e1200, (_e1200 > _e1188));
-                                                                out_u002e_b_u002e_a = _e1202;
-                                                                if (_e1190 == _e1164) {
-                                                                    far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa = _e1202;
+                                                                let _e1204 = depth_u002e_sroa_u002e_0_u002e_0_;
+                                                                let _e1206 = select(_e1192, _e1204, (_e1204 > _e1192));
+                                                                out_u002e_b_u002e_a = _e1206;
+                                                                if (_e1194 == _e1168) {
+                                                                    far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa = _e1206;
                                                                     break;
                                                                 } else {
-                                                                    far_u002e_sroa_u002e_0_u002e_1_ = _e1202;
-                                                                    tx_u002e_sroa_u002e_0_u002e_0_ = (_e1190 + 1u);
+                                                                    far_u002e_sroa_u002e_0_u002e_1_ = _e1206;
+                                                                    tx_u002e_sroa_u002e_0_u002e_0_ = (_e1194 + 1u);
                                                                     continue;
                                                                 }
                                                             }
                                                         }
-                                                        let _e1215 = far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa;
-                                                        out_u002e_far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa = _e1215;
-                                                        if (_e1181 == _e1160) {
-                                                            far_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e1215;
+                                                        let _e1219 = far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa;
+                                                        out_u002e_far_u002e_sroa_u002e_0_u002e_1_u002e_lcssa = _e1219;
+                                                        if (_e1185 == _e1164) {
+                                                            far_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = _e1219;
                                                             break;
                                                         } else {
-                                                            far_u002e_sroa_u002e_0_u002e_0_ = _e1215;
-                                                            first_y_u002e_sroa_u002e_0_u002e_1_ = (_e1181 + 1u);
+                                                            far_u002e_sroa_u002e_0_u002e_0_ = _e1219;
+                                                            first_y_u002e_sroa_u002e_0_u002e_1_ = (_e1185 + 1u);
                                                             continue;
                                                         }
                                                     }
                                                 }
-                                                let _e1226 = far_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
-                                                if (_e952 > _e1226) {
-                                                    let _e1232 = atomicAdd((&atomic_storage_0_7_[6u]), 1u);
-                                                    if (_e1232 < arrayLength((&storage_0_6_))) {
+                                                let _e1230 = far_u002e_sroa_u002e_0_u002e_0_u002e_lcssa;
+                                                if (_e952 > _e1230) {
+                                                    let _e1236 = atomicAdd((&atomic_storage_0_7_[6u]), 1u);
+                                                    if (_e1236 < arrayLength((&storage_0_6_))) {
                                                     } else {
                                                         return;
                                                     }
-                                                    storage_0_6_[_e1232] = _e14;
+                                                    storage_0_6_[_e1236] = _e14;
                                                 } else {
-                                                    let _e1242 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                                                    if (_e1242 < arrayLength((&storage_0_5_))) {
+                                                    let _e1246 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                                                    if (_e1246 < arrayLength((&storage_0_5_))) {
                                                     } else {
                                                         return;
                                                     }
-                                                    storage_0_5_[_e1242] = _e14;
+                                                    storage_0_5_[_e1246] = _e14;
                                                 }
                                             }
                                         } else {
-                                            let _e1252 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                                            if (_e1252 < arrayLength((&storage_0_5_))) {
+                                            let _e1256 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                                            if (_e1256 < arrayLength((&storage_0_5_))) {
                                             } else {
                                                 return;
                                             }
-                                            storage_0_5_[_e1252] = _e14;
+                                            storage_0_5_[_e1256] = _e14;
                                         }
                                     } else {
-                                        let _e1262 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                                        if (_e1262 < arrayLength((&storage_0_5_))) {
+                                        let _e1266 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                                        if (_e1266 < arrayLength((&storage_0_5_))) {
                                         } else {
                                             return;
                                         }
-                                        storage_0_5_[_e1262] = _e14;
+                                        storage_0_5_[_e1266] = _e14;
                                     }
                                 } else {
-                                    let _e1272 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                                    if (_e1272 < arrayLength((&storage_0_5_))) {
+                                    let _e1276 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                                    if (_e1276 < arrayLength((&storage_0_5_))) {
                                     } else {
                                         return;
                                     }
-                                    storage_0_5_[_e1272] = _e14;
+                                    storage_0_5_[_e1276] = _e14;
                                 }
                             } else {
-                                let _e1282 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                                if (_e1282 < arrayLength((&storage_0_5_))) {
+                                let _e1286 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                                if (_e1286 < arrayLength((&storage_0_5_))) {
                                 } else {
                                     return;
                                 }
-                                storage_0_5_[_e1282] = _e14;
+                                storage_0_5_[_e1286] = _e14;
                             }
                         } else {
-                            let _e1292 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                            if (_e1292 < arrayLength((&storage_0_5_))) {
+                            let _e1296 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                            if (_e1296 < arrayLength((&storage_0_5_))) {
                             } else {
                                 return;
                             }
-                            storage_0_5_[_e1292] = _e14;
+                            storage_0_5_[_e1296] = _e14;
                         }
                     } else {
-                        let _e1302 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                        if (_e1302 < arrayLength((&storage_0_5_))) {
+                        let _e1306 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                        if (_e1306 < arrayLength((&storage_0_5_))) {
                         } else {
                             return;
                         }
-                        storage_0_5_[_e1302] = _e14;
+                        storage_0_5_[_e1306] = _e14;
                     }
                 } else {
-                    let _e1312 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                    if (_e1312 < arrayLength((&storage_0_5_))) {
+                    let _e1316 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                    if (_e1316 < arrayLength((&storage_0_5_))) {
                     } else {
                         return;
                     }
-                    storage_0_5_[_e1312] = _e14;
+                    storage_0_5_[_e1316] = _e14;
                 }
             } else {
-                let _e1322 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
-                if (_e1322 < arrayLength((&storage_0_5_))) {
+                let _e1326 = atomicAdd((&atomic_storage_0_7_[1u]), 1u);
+                if (_e1326 < arrayLength((&storage_0_5_))) {
                 } else {
                     return;
                 }
-                storage_0_5_[_e1322] = _e14;
+                storage_0_5_[_e1326] = _e14;
             }
         }
     }
