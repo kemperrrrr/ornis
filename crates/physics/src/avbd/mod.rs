@@ -129,7 +129,6 @@ pub(crate) const SPATIAL_DOF: usize = 6;
 /// the lower-right 3x3 of constraint rows): the 3 linear DOFs come first.
 pub(crate) const ANGULAR_OFFSET: usize = 3;
 
-use self::joints_ext::DualUpdateDomain;
 use self::rows::{inverse_symmetric, mat3_vec, pair_allowed, shape_min_dimension, world_inertia};
 // The GPU sweep applies a solved 6-vector exactly like `solve_body`, so the
 // pose integrator is shared rather than re-derived on the device path.
@@ -894,11 +893,12 @@ impl AvbdEngine {
 
     /// Attach (`Some`) or detach (`None`) the opt-in rung-3 device solver.
     ///
-    /// Runs the primal sweep and isotropic contact dual-update on the device,
-    /// ordered by graph colour (`AvbdEngine::gpu_colored_sweep`) so it reproduces
-    /// the CPU sweep's Gauss–Seidel coupling rather than a Jacobi approximation.
-    /// The last colour and contact dual share one submission; Ball/Fixed joint
-    /// duals remain on the host and are restaged between iterations.
+    /// Runs the primal sweep, isotropic contact dual-update and Ball/Fixed
+    /// joint dual-update on the device, ordered by graph colour
+    /// (`AvbdEngine::gpu_colored_sweep`) so it reproduces the CPU sweep's
+    /// Gauss–Seidel coupling rather than a Jacobi approximation. The last colour
+    /// and both dual domains share one submission; packed dual state is restaged
+    /// between iterations.
     ///
     /// Scenes the staging cannot express are declined, not silently degraded:
     /// a joint kind other than `Ball`/`Fixed` (see
@@ -1119,10 +1119,48 @@ impl AvbdEngine {
     }
 
     #[cfg(feature = "gpu")]
-    fn gpu_apply_contact_dual_scene(
-        &mut self,
+    fn gpu_validate_joint_dual_metadata(
+        &self,
         scene: &crate::gpu::GpuContactScene,
     ) -> Result<(), String> {
+        for (index, joint) in self.joints.iter().enumerate() {
+            let base = scene.joints_off + index * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
+            let kind = match joint.kind {
+                AvbdJointKind::Ball => 0.0,
+                AvbdJointKind::Fixed => 1.0,
+                _ => return Err(format!("unsupported host joint kind at joint {index}")),
+            };
+            let indices_match = [
+                (ornis_gpu_avbd::SCENE_JOINT_A, joint.a as f32),
+                (ornis_gpu_avbd::SCENE_JOINT_B, joint.b as f32),
+                (ornis_gpu_avbd::SCENE_JOINT_KIND, kind),
+            ]
+            .into_iter()
+            .all(|(offset, expected)| scene.words[base + offset as usize] == expected);
+            let anchors_match = [
+                (ornis_gpu_avbd::SCENE_JOINT_LA, joint.la.to_array()),
+                (ornis_gpu_avbd::SCENE_JOINT_LB, joint.lb.to_array()),
+                (ornis_gpu_avbd::SCENE_JOINT_DREF, joint.dref.to_array()),
+            ]
+            .into_iter()
+            .all(|(offset, expected)| {
+                (0..ANGULAR_OFFSET)
+                    .all(|axis| scene.words[base + offset as usize + axis] == expected[axis])
+            });
+            let expected_q = joint.q_ref.to_array();
+            let rotation_matches = (0..expected_q.len()).all(|axis| {
+                scene.words[base + ornis_gpu_avbd::SCENE_JOINT_QREF as usize + axis]
+                    == expected_q[axis]
+            });
+            if !(indices_match && anchors_match && rotation_matches) {
+                return Err(format!("device joint metadata mismatch at joint {index}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn gpu_apply_dual_scene(&mut self, scene: &crate::gpu::GpuContactScene) -> Result<(), String> {
         let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
         let expected_points = self
             .pairs
@@ -1133,20 +1171,31 @@ impl AvbdEngine {
             .checked_mul(point_words)
             .and_then(|words| scene.points_off.checked_add(words))
             .ok_or_else(|| "device dual scene length overflow".to_owned())?;
+        let expected_total_words = self
+            .joints
+            .len()
+            .checked_mul(ornis_gpu_avbd::SCENE_JOINT_WORDS as usize)
+            .and_then(|words| expected_words.checked_add(words))
+            .ok_or_else(|| "device dual scene joint length overflow".to_owned())?;
         if scene.points != expected_points
-            || scene.words.len() != expected_words
+            || scene.joints_off != expected_words
+            || scene.joints != self.joints.len()
+            || scene.words.len() != expected_total_words
             || scene.pairs != GPU_PAIR_INCIDENCES * self.pairs.len()
         {
             return Err(format!(
-                "device dual scene mismatch: {} points/{} expected, {} words/{expected_words} expected, {} pair records/{} expected",
+                "device dual scene mismatch: {} points/{expected_points} expected, {} joints/{} expected, joints_off {}/{expected_words} expected, {} words/{expected_total_words} expected, {} pair records/{} expected",
                 scene.points,
-                expected_points,
+                scene.joints,
+                self.joints.len(),
+                scene.joints_off,
                 scene.words.len(),
                 scene.pairs,
                 GPU_PAIR_INCIDENCES * self.pairs.len(),
             ));
         }
         self.gpu_validate_contact_dual_anchors(scene)?;
+        self.gpu_validate_joint_dual_metadata(scene)?;
         let mut index = 0usize;
         for pair in &mut self.pairs {
             for point in &mut pair.points {
@@ -1160,6 +1209,19 @@ impl AvbdEngine {
                 point.stuck = scene.words[base + ornis_gpu_avbd::SCENE_POINT_STUCK as usize]
                     > crate::gpu::GPU_BOOL_THRESHOLD;
                 index += 1;
+            }
+        }
+        for (index, joint) in self.joints.iter_mut().enumerate() {
+            let base = scene.joints_off + index * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
+            for axis in 0..ANGULAR_OFFSET {
+                joint.lam_l[axis] =
+                    scene.words[base + ornis_gpu_avbd::SCENE_JOINT_LAM_L as usize + axis];
+                joint.pen_l[axis] =
+                    scene.words[base + ornis_gpu_avbd::SCENE_JOINT_PEN_L as usize + axis];
+                joint.lam_a[axis] =
+                    scene.words[base + ornis_gpu_avbd::SCENE_JOINT_LAM_A as usize + axis];
+                joint.pen_a[axis] =
+                    scene.words[base + ornis_gpu_avbd::SCENE_JOINT_PEN_A as usize + axis];
             }
         }
         Ok(())
@@ -1415,9 +1477,9 @@ impl AvbdEngine {
         //
         // An attached device solver runs each primal sweep as one
         // `cs_main_multi` dispatch over per-body CSR row ranges. The last colour
-        // shares its submission with `cs_main_contact_dual`; supported joint
-        // duals still run on the host. Joint rows and the packed scene are
-        // restaged every iteration because their dual state changed. A scene
+        // shares its submission with `cs_main_contact_dual` and
+        // `cs_main_joint_dual`. Joint rows and the packed scene are restaged
+        // every iteration because their dual state changed. A scene
         // the device cannot take falls back to the authoritative CPU sweep;
         // the step-level counter is bumped once, never per iteration/substep.
         #[cfg(feature = "gpu")]
@@ -1427,15 +1489,12 @@ impl AvbdEngine {
             if gpu_sweep {
                 match self.gpu_colored_sweep() {
                     Some(GpuColoredSweep::HostDual) => {
-                        self.dual_update(DualUpdateDomain::All);
+                        self.dual_update();
                         continue;
                     }
                     Some(GpuColoredSweep::DeviceScene { scene, rollback }) => {
-                        match self.gpu_apply_contact_dual_scene(&scene) {
-                            Ok(()) => {
-                                self.dual_update(DualUpdateDomain::Joints);
-                                continue;
-                            }
+                        match self.gpu_apply_dual_scene(&scene) {
+                            Ok(()) => continue,
                             Err(error) => {
                                 self.gpu_record_fallback(GpuFallbackReason::Invariant, error);
                             }
@@ -1450,7 +1509,7 @@ impl AvbdEngine {
                     self.solve_body(h);
                 }
             }
-            self.dual_update(DualUpdateDomain::All);
+            self.dual_update();
             #[cfg(feature = "gpu")]
             {
                 // One failure demotes the rest of this step to CPU; a step
@@ -1773,6 +1832,46 @@ impl AvbdEngine {
             .collect()
     }
 
+    #[cfg(feature = "gpu")]
+    fn gpu_joint_scene(
+        &self,
+    ) -> Result<Vec<crate::gpu::GpuJoint>, crate::gpu::GpuContactSceneError> {
+        use crate::gpu::{GpuJoint, GpuJointKind};
+
+        let mut joints = Vec::with_capacity(self.joints.len());
+        for joint in &self.joints {
+            let kind = match joint.kind {
+                AvbdJointKind::Ball => GpuJointKind::Ball,
+                AvbdJointKind::Fixed => GpuJointKind::Fixed,
+                _ => continue,
+            };
+            joints.push(GpuJoint {
+                a: u32::try_from(joint.a).map_err(|_| {
+                    crate::gpu::GpuContactSceneError::IndexOverflow {
+                        field: "joint.a",
+                        value: joint.a,
+                    }
+                })?,
+                b: u32::try_from(joint.b).map_err(|_| {
+                    crate::gpu::GpuContactSceneError::IndexOverflow {
+                        field: "joint.b",
+                        value: joint.b,
+                    }
+                })?,
+                kind,
+                la: joint.la.to_array(),
+                lb: joint.lb.to_array(),
+                dref: joint.dref.to_array(),
+                q_ref: joint.q_ref.to_array(),
+                lam_l: joint.lam_l,
+                pen_l: joint.pen_l,
+                lam_a: joint.lam_a,
+                pen_a: joint.pen_a,
+            });
+        }
+        Ok(joints)
+    }
+
     /// Pack the contact scene for the device: pairs, points, and each body's
     /// CSR range over the pair list.
     ///
@@ -1839,6 +1938,8 @@ impl AvbdEngine {
             });
         }
 
+        let joints = self.gpu_joint_scene()?;
+
         let edges: Vec<_> = pairs.iter().map(|pair| (pair.a, pair.b)).collect();
         let (order, ranges) =
             ornis_wgpu_backend::endpoint_adjacency(self.bodies.len(), &edges)?.into_parts();
@@ -1851,7 +1952,7 @@ impl AvbdEngine {
             .map(|range| (range.start, range.count))
             .collect();
 
-        let scene = crate::gpu::GpuContactScene::pack(&ordered, &points)?;
+        let scene = crate::gpu::GpuContactScene::pack_with_joints(&ordered, &points, &joints)?;
         Ok((scene, ranges))
     }
 
@@ -2642,8 +2743,11 @@ impl AvbdEngine {
 
 #[cfg(all(test, feature = "gpu"))]
 mod contact_scene_tests {
-    use super::{ANGULAR_OFFSET, AvbdEngine, DT_STEP, DualUpdateDomain};
+    use super::{ANGULAR_OFFSET, AvbdEngine, AvbdJoint, AvbdJointKind, DT_STEP};
+    use crate::body::RigidBody;
     use crate::engine::PhysicsEngine;
+    use crate::joint::JointKind;
+    use glam::{Quat, Vec3};
 
     const GRAVITY_Y: f32 = -9.81;
     const GROUND_Y: f32 = -0.5;
@@ -2651,6 +2755,8 @@ mod contact_scene_tests {
     const GROUND_HALF: f32 = 0.5;
     const BOX_HALF: f32 = 0.4;
     const STACK_PITCH: f32 = 0.81;
+    const DUAL_TEST_ABS_TOL: f32 = 1e-3;
+    const DUAL_TEST_REL_TOL: f32 = 1e-4;
 
     fn stack(extra: usize, gap: f32) -> AvbdEngine {
         let mut engine = AvbdEngine::new(glam::Vec3::new(0.0, GRAVITY_Y, 0.0));
@@ -2781,7 +2887,7 @@ mod contact_scene_tests {
         let mut cpu = engine.clone();
         let mut gpu = engine;
         gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(
-            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 64)
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 1024)
                 .expect("multi solver"),
         )));
         cpu.step(super::DT_STEP);
@@ -2908,7 +3014,7 @@ mod contact_scene_tests {
         scene.words[second + ornis_gpu_avbd::SCENE_POINT_RA as usize] += 1.0;
 
         let error = engine
-            .gpu_apply_contact_dual_scene(&scene)
+            .gpu_apply_dual_scene(&scene)
             .expect_err("changed immutable anchors must reject the download");
         assert!(error.contains("anchor"), "unexpected error: {error}");
         let after: Vec<_> = engine
@@ -2919,6 +3025,161 @@ mod contact_scene_tests {
         assert_eq!(after, before, "validation must precede every host write");
     }
 
+    fn assert_joint_dual_eq(
+        scene: &crate::gpu::GpuContactScene,
+        joint: &AvbdJoint,
+        kind: AvbdJointKind,
+    ) {
+        let base = scene.joints_off;
+        for (label, offset, expected) in [
+            ("lam_l", ornis_gpu_avbd::SCENE_JOINT_LAM_L, joint.lam_l),
+            ("pen_l", ornis_gpu_avbd::SCENE_JOINT_PEN_L, joint.pen_l),
+            ("lam_a", ornis_gpu_avbd::SCENE_JOINT_LAM_A, joint.lam_a),
+            ("pen_a", ornis_gpu_avbd::SCENE_JOINT_PEN_A, joint.pen_a),
+        ] {
+            for axis in 0..ANGULAR_OFFSET {
+                let actual = scene.words[base + offset as usize + axis];
+                let tolerance =
+                    DUAL_TEST_ABS_TOL + DUAL_TEST_REL_TOL * actual.abs().max(expected[axis].abs());
+                assert!(
+                    (actual - expected[axis]).abs() <= tolerance,
+                    "{kind:?} {label}[{axis}]: device {actual} vs CPU {}",
+                    expected[axis]
+                );
+            }
+        }
+    }
+
+    // qual:allow(complexity, max_function_lines=127) reason: "one fixture covers two warm-start iterations, fused primal/dual, pose parity and immutable metadata rejection"
+    #[test]
+    fn device_joint_dual_matches_cpu_for_ball_and_fixed() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        for kind in [AvbdJointKind::Ball, AvbdJointKind::Fixed] {
+            let mut cpu = AvbdEngine::new(Vec3::ZERO);
+            let a = cpu.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 0.0));
+            let b = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
+            cpu.add_joint(
+                a,
+                b,
+                JointKind::Ball {
+                    local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
+                    local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
+                },
+            )
+            .expect("joint fixture");
+            cpu.joints[0].kind = kind;
+            cpu.ensure_scratch();
+            cpu.joints[0].lam_l = [-1.0, 0.2, 0.3];
+            cpu.joints[0].pen_l = [100.0, 200.0, 300.0];
+            cpu.joints[0].lam_a = [-0.4, 0.5, -0.6];
+            cpu.joints[0].pen_a = [400.0, 500.0, 600.0];
+            cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
+            cpu.bodies[1].position = Vec3::new(2.07, 0.04, -0.03);
+            cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
+            cpu.bodies[1].orientation = Quat::from_rotation_z(-0.4);
+            let (systems, rows, scene) = cpu
+                .gpu_avbd_multi_scene_systems(DT_STEP)
+                .expect("joint scene");
+            assert_eq!(scene.joints, 1);
+            assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
+            let poses: Vec<_> = cpu
+                .bodies
+                .iter()
+                .map(|body| {
+                    crate::gpu::GpuAvbdPose::new(
+                        body.position.to_array(),
+                        body.orientation.to_array(),
+                    )
+                })
+                .collect();
+            let solver = crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device.clone(),
+                queue.clone(),
+                8,
+                128,
+                1024,
+            )
+            .expect("multi solver");
+            solver.upload(&systems, &rows).expect("systems upload");
+            solver.upload_poses(&poses);
+            let scene_id = solver.upload_scene(&scene).expect("scene upload");
+            for _ in 0..2 {
+                cpu.dual_update();
+                solver
+                    .dual_update_scene(scene_id)
+                    .expect("device joint dual");
+            }
+            let updated = solver.download_scene(scene_id).expect("scene download");
+            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+
+            cpu.joints[0].lam_l = [0.0; ANGULAR_OFFSET];
+            cpu.joints[0].pen_l = [1.0; ANGULAR_OFFSET];
+            cpu.joints[0].lam_a = [0.0; ANGULAR_OFFSET];
+            cpu.joints[0].pen_a = [1.0; ANGULAR_OFFSET];
+            let mut applied = cpu.clone();
+            let (systems, rows, scene) = cpu
+                .gpu_avbd_multi_scene_systems(DT_STEP)
+                .expect("restaged joint scene");
+            let poses: Vec<_> = cpu
+                .bodies
+                .iter()
+                .map(|body| {
+                    crate::gpu::GpuAvbdPose::new(
+                        body.position.to_array(),
+                        body.orientation.to_array(),
+                    )
+                })
+                .collect();
+            let active = applied.gpu_active_bodies();
+            for h in (0..cpu.body_count()).rev() {
+                if cpu.solvable(h) {
+                    cpu.solve_body(h);
+                }
+            }
+            solver.upload(&systems, &rows).expect("systems restage");
+            solver.upload_poses(&poses);
+            let scene_id = solver.upload_scene(&scene).expect("scene restage");
+            let updated = solver
+                .sweep_body_deltas_dual_staged_scene(
+                    &mut applied.bodies,
+                    crate::gpu::GpuAvbdStagedInput::new(&systems, &rows, &poses),
+                    scene_id,
+                    &active,
+                    DT_STEP,
+                )
+                .expect("fused primal and dual");
+            let mut expected = applied.clone();
+            expected.dual_update();
+            assert_joint_dual_eq(&updated, &expected.joints[0], kind);
+            applied
+                .gpu_apply_dual_scene(&updated)
+                .expect("validated joint apply");
+            for (actual, expected) in [
+                (applied.joints[0].lam_l, expected.joints[0].lam_l),
+                (applied.joints[0].pen_l, expected.joints[0].pen_l),
+                (applied.joints[0].lam_a, expected.joints[0].lam_a),
+                (applied.joints[0].pen_a, expected.joints[0].pen_a),
+            ] {
+                for axis in 0..ANGULAR_OFFSET {
+                    let tolerance = 1e-4 + 1e-5 * actual[axis].abs().max(expected[axis].abs());
+                    assert!((actual[axis] - expected[axis]).abs() <= tolerance);
+                }
+            }
+            for h in 0..cpu.body_count() {
+                let error = cpu.bodies[h].position.distance(applied.bodies[h].position);
+                assert!(error <= 1e-4, "{kind:?} body {h} fused pose error {error}");
+            }
+
+            let mut corrupted = updated.clone();
+            corrupted.words[corrupted.joints_off + ornis_gpu_avbd::SCENE_JOINT_LA as usize] += 1.0;
+            let before = applied.joints[0].lam_l;
+            assert!(applied.gpu_apply_dual_scene(&corrupted).is_err());
+            assert_eq!(applied.joints[0].lam_l, before);
+        }
+    }
+
     #[test]
     fn kernel_constants_and_contact_force_match_cpu_and_stay_in_cone() {
         assert_eq!(super::ALPHA, ornis_gpu_avbd::ALPHA);
@@ -2926,6 +3187,7 @@ mod contact_scene_tests {
         assert_eq!(super::C_EPS, ornis_gpu_avbd::C_EPS);
         assert_eq!(super::PENALTY_MAX, ornis_gpu_avbd::PENALTY_MAX);
         assert_eq!(super::BETA, ornis_gpu_avbd::DUAL_BETA);
+        assert_eq!(super::BETA_ANG, ornis_gpu_avbd::JOINT_DUAL_BETA_ANG);
         assert_eq!(super::STICK_THRESH, ornis_gpu_avbd::STICK_THRESH);
         assert_eq!(
             crate::math::TANGENT_REF_AXIS_DOT,
@@ -3055,9 +3317,9 @@ mod contact_scene_tests {
                     }
                 }
             }
-            cpu.dual_update(DualUpdateDomain::All);
+            cpu.dual_update();
             assert!(gpu.gpu_colored_sweep().is_some());
-            gpu.dual_update(DualUpdateDomain::All);
+            gpu.dual_update();
             for h in 0..cpu.body_count() {
                 let handle = crate::body::BodyHandle::from_raw(h as u32);
                 let cpu_body = cpu.get_body(handle).unwrap();
@@ -3113,7 +3375,7 @@ mod contact_scene_tests {
         let scene_id = solver.upload_scene(&scene).expect("scene upload");
 
         for _ in 0..2 {
-            cpu.dual_update(DualUpdateDomain::All);
+            cpu.dual_update();
             solver.dual_update_scene(scene_id).expect("device dual");
         }
         let updated = solver.download_scene(scene_id).expect("scene download");

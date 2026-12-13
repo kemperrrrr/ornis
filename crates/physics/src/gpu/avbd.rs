@@ -20,9 +20,9 @@
 //! [`GpuAvbdStub`]/[`GpuAvbdDispatch`] seam, the rung-2 [`WgpuAvbdSolver`],
 //! and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side rung-3 staging lives on
 //! `AvbdEngine` (`gpu_avbd_multi_systems`, `gpu_avbd_coloring`, …). Rung 3 is
-//! **not yet** a full GPU `AvbdEngine::step`: a device-resident iteration loop,
-//! joint dual-update and one-submission stepping remain open. The opt-in path
-//! runs primal and isotropic contact dual on device, keeps joints and the
+//! **not yet** a full GPU `AvbdEngine::step`: a device-resident iteration loop
+//! and one-submission stepping remain open. The opt-in path runs primal,
+//! isotropic contact dual and Ball/Fixed joint dual on device, keeping the
 //! authoritative fallback on CPU. Moved verbatim from
 //! `gpu.rs` (phase 3); rung 2 added in place; rung-3 infrastructure added.
 
@@ -30,7 +30,9 @@ use ornis_macros::WgslStruct;
 
 mod multi_dual;
 
-pub use multi_dual::{AVBD_CONTACT_DUAL_ENTRY, avbd_contact_dual_wgsl};
+pub use multi_dual::{
+    AVBD_CONTACT_DUAL_ENTRY, AVBD_JOINT_DUAL_ENTRY, avbd_contact_dual_wgsl, avbd_joint_dual_wgsl,
+};
 
 use super::{GpuBodyState, GpuDispatchError};
 use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6};
@@ -1240,6 +1242,8 @@ pub(super) struct SceneMetadata {
     pairs: usize,
     points: usize,
     points_off: u32,
+    joints: usize,
+    joints_off: u32,
     words: usize,
 }
 
@@ -1248,10 +1252,52 @@ pub(super) struct SceneMetadata {
 struct StagedScene {
     id: GpuAvbdSceneId,
     endpoints: Vec<(u32, u32)>,
-    /// Immutable pair words retained so point-only readback can rebuild a scene.
+    joint_endpoints: Vec<(u32, u32)>,
+    /// Immutable pair words retained so dual-state readback can rebuild a scene.
     pair_words: Vec<f32>,
     points: usize,
+    joints: usize,
+    joints_off: u32,
     words: usize,
+}
+
+fn staged_joint_endpoints(
+    scene: &crate::gpu::GpuContactScene,
+) -> Result<Vec<(u32, u32)>, GpuDispatchError> {
+    let mut endpoints = Vec::with_capacity(scene.joints);
+    for joint in 0..scene.joints {
+        let malformed = || {
+            GpuDispatchError::SceneLayout(crate::gpu::GpuContactSceneError::MalformedJoint {
+                joint,
+            })
+        };
+        let base = joint
+            .checked_mul(crate::gpu::JOINT_WORDS)
+            .and_then(|offset| offset.checked_add(scene.joints_off))
+            .ok_or_else(&malformed)?;
+        let a = scene
+            .words
+            .get(base + crate::gpu::JOINT_A)
+            .copied()
+            .ok_or_else(&malformed)?;
+        let b = scene
+            .words
+            .get(base + crate::gpu::JOINT_B)
+            .copied()
+            .ok_or_else(&malformed)?;
+        endpoints.push((
+            super::avbd_scene::exact_u32(a).ok_or_else(&malformed)?,
+            super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
+        ));
+    }
+    if scene.joints_off > scene.words.len() {
+        return Err(crate::gpu::GpuContactSceneError::MalformedPointRegion {
+            points_off: scene.joints_off,
+            words: scene.words.len(),
+        }
+        .into());
+    }
+    Ok(endpoints)
 }
 
 impl StagedScene {
@@ -1285,6 +1331,8 @@ impl StagedScene {
                 super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
             ));
         }
+        let joints_off = scene.joints_off_u32()?;
+        let joint_endpoints = staged_joint_endpoints(scene)?;
         let points_off = scene.points_off_u32()?;
         let pair_words = scene
             .words
@@ -1302,8 +1350,11 @@ impl StagedScene {
                 pairs: scene.pairs,
             },
             endpoints,
+            joint_endpoints,
             pair_words,
             points: scene.points,
+            joints: scene.joints,
+            joints_off,
             words: scene.words.len(),
         })
     }
@@ -1359,8 +1410,9 @@ static NEXT_SCENE_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// [`GpuAvbdMultiSystem`] records, host-stamped joint rows and a packed contact
 /// scene whose rows are rebuilt from live device poses.
 ///
-/// Discovery, graph coloring and joint dual-update remain on the host. Contact
-/// dual-update can run on the device, fused with the last colour's primal sweep.
+/// Discovery and graph coloring remain on the host. Contact and supported
+/// Ball/Fixed joint dual-updates run on the device, fused with the last colour's
+/// primal sweep.
 /// Use [`avbd_stage_multi_solve`] as the host-row CPU reference and the
 /// engine-level parity tests for the device-scene path.
 ///
@@ -1374,6 +1426,7 @@ pub struct WgpuAvbdMultiSolver {
     queue: std::sync::Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
     contact_dual_pipeline: wgpu::ComputePipeline,
+    joint_dual_pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     contact_dual_bind_group: wgpu::BindGroup,
     /// Owning staging state: the sweep writes `sys_buf`/`row_buf` and maps the
@@ -1491,6 +1544,19 @@ fn validate_staged_systems(
                 bodies: systems.len(),
             }
             .into());
+        }
+    }
+    for (joint, &(a, b)) in scene.joint_endpoints.iter().enumerate() {
+        if a as usize >= systems.len() || b as usize >= systems.len() {
+            return Err(
+                crate::gpu::GpuContactSceneError::JointBodyIndexOutOfBounds {
+                    joint,
+                    a,
+                    b,
+                    bodies: systems.len(),
+                }
+                .into(),
+            );
         }
     }
     for (body, system) in systems.iter().enumerate() {
@@ -1654,6 +1720,17 @@ impl WgpuAvbdMultiSolver {
                 compilation_options: Default::default(),
                 cache: None,
             });
+        let joint_dual_shader =
+            compile_avbd_shader(&device, "physics_avbd_joint_dual", avbd_joint_dual_wgsl());
+        let joint_dual_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("physics_avbd_joint_dual_pipeline"),
+                layout: Some(&contact_dual_pipeline_layout),
+                module: &joint_dual_shader,
+                entry_point: Some(AVBD_JOINT_DUAL_ENTRY),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         // Normalise the caps ONCE, and store the normalised values: `upload`,
         // `solve` and `can_stage` must all compare against the same number, or
         // a caller passing `max_bodies = 8` for a 9-body scene passes the
@@ -1771,6 +1848,7 @@ impl WgpuAvbdMultiSolver {
             queue,
             pipeline,
             contact_dual_pipeline,
+            joint_dual_pipeline,
             bind_group,
             contact_dual_bind_group,
             sys_buf,
@@ -2016,6 +2094,8 @@ impl WgpuAvbdMultiSolver {
             pairs: scene.id.pairs,
             points: scene.points,
             points_off: scene.id.points_off,
+            joints: scene.joints,
+            joints_off: scene.joints_off,
             words: scene.words,
         })
     }

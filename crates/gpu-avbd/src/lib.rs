@@ -263,6 +263,37 @@ pub const STICK_THRESH: f32 = 0.00001;
 /// `gpu_entry` requires a literal thread count; the generated-WGSL regression
 /// test keeps its `threads(64)` attribute tied to this host-dispatch constant.
 pub const CONTACT_DUAL_WORKGROUP: u32 = 64;
+/// Angular joint penalty growth per unit violation (CPU `BETA_ANG`).
+pub const JOINT_DUAL_BETA_ANG: f32 = 100.0;
+/// Invocations along X in one `cs_main_joint_dual` workgroup.
+pub const JOINT_DUAL_WORKGROUP: u32 = 64;
+/// Uniform slot carrying the packed joint-region word offset.
+const DUAL_JOINTS_OFF_SLOT: usize = 3;
+
+/// Words per packed Ball/Fixed joint record.
+pub const SCENE_JOINT_WORDS: u32 = 32;
+/// Joint body A index.
+pub const SCENE_JOINT_A: u32 = 0;
+/// Joint body B index.
+pub const SCENE_JOINT_B: u32 = 1;
+/// Joint kind: `0` = Ball, `1` = Fixed.
+pub const SCENE_JOINT_KIND: u32 = 2;
+/// Local anchor on body A.
+pub const SCENE_JOINT_LA: u32 = 4;
+/// Local anchor on body B.
+pub const SCENE_JOINT_LB: u32 = 7;
+/// Fixed assembly anchor separation in A's local frame.
+pub const SCENE_JOINT_DREF: u32 = 10;
+/// Fixed assembly relative quaternion `qa⁻¹qb` (`xyzw`).
+pub const SCENE_JOINT_QREF: u32 = 13;
+/// Linear dual multipliers.
+pub const SCENE_JOINT_LAM_L: u32 = 17;
+/// Linear penalties.
+pub const SCENE_JOINT_PEN_L: u32 = 20;
+/// Angular dual multipliers.
+pub const SCENE_JOINT_LAM_A: u32 = 23;
+/// Angular penalties.
+pub const SCENE_JOINT_PEN_A: u32 = 26;
 
 // System-record words the row builder needs.
 /// Word of `pos0.x` inside a rung-3 system record.
@@ -1283,6 +1314,135 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
         }
         pair_index += 1;
     }
+}
+
+#[derive(Clone, Copy)]
+struct JointBody {
+    side: RowSide,
+    q: [f32; ROT_LANES as usize],
+    q0: [f32; ROT_LANES as usize],
+}
+
+impl JointBody {
+    #[inline(always)]
+    fn load<A: StorageAccess>(
+        systems: &Storage<f32, 0, 0, A>,
+        poses: &Storage<f32, 0, 6, ReadWrite>,
+        body: u32,
+    ) -> Self {
+        let system = body * MULTI_SYSTEM_WORDS;
+        let pose = body * POSE_STRIDE;
+        let pos = load_vec3(poses, pose);
+        let pos0 = load_vec3(systems, system + SYS_POS0_WORD);
+        let q = load_quat(poses, pose + POSE_ROT_OFFSET);
+        let q0 = load_quat(systems, system + SYS_ROT0_WORD);
+        Self {
+            side: RowSide::new(pos, pos0, q, q0),
+            q,
+            q0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct JointDual {
+    a: JointBody,
+    b: JointBody,
+    la: [f32; 3],
+    lb: [f32; 3],
+    dref: [f32; 3],
+    q_ref: [f32; ROT_LANES as usize],
+    fixed: f32,
+}
+
+impl JointDual {
+    // qual:allow(test_quality, untested) reason: "Ball/Fixed linear rows are compared with the real CPU dual_update in the device joint oracle"
+    #[inline(always)]
+    fn update_linear(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
+        let ra = quat_apply(self.a.q, self.la);
+        let rb = quat_apply(self.b.q, self.lb);
+        let ra0 = quat_apply(self.a.q0, self.la);
+        let rb0 = quat_apply(self.b.q0, self.lb);
+        let dra = quat_apply(self.a.q, self.dref);
+        let dra0 = quat_apply(self.a.q0, self.dref);
+        let mut lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
+        let mut pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
+        let mut lane = 0u32;
+        while lane < LINEAR_DOFS {
+            let i = lane as usize;
+            let live = self.a.side.pos[i] + ra[i] - self.b.side.pos[i] - rb[i];
+            let initial = self.a.side.pos0[i] + ra0[i] - self.b.side.pos0[i] - rb0[i];
+            let c = if self.fixed > FLAG_BIAS {
+                live + dra[i] - ALPHA * (initial + dra0[i])
+            } else {
+                live - ALPHA * initial
+            };
+            if abs(c) >= C_EPS {
+                lam[i] += pen[i] * c;
+                pen[i] = (pen[i] + DUAL_BETA * abs(c)).min(PENALTY_MAX);
+            }
+            scene.store(base + SCENE_JOINT_LAM_L + lane, lam[i]);
+            scene.store(base + SCENE_JOINT_PEN_L + lane, pen[i]);
+            lane += 1;
+        }
+    }
+
+    // qual:allow(test_quality, untested) reason: "Fixed angular rows are compared with the real CPU dual_update in the device joint oracle"
+    #[inline(always)]
+    fn update_fixed_angular(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
+        if self.fixed <= FLAG_BIAS {
+            return;
+        }
+        let conj_a = [-self.a.q[0], -self.a.q[1], -self.a.q[2], self.a.q[3]];
+        let conj_a0 = [-self.a.q0[0], -self.a.q0[1], -self.a.q0[2], self.a.q0[3]];
+        let qrel = quat_mul(conj_a, self.b.q);
+        let qrel0 = quat_mul(conj_a0, self.b.q0);
+        let diff = quat_diff(qrel, self.q_ref);
+        let diff0 = quat_diff(qrel0, self.q_ref);
+        let mut lam = load_vec3(scene, base + SCENE_JOINT_LAM_A);
+        let mut pen = load_vec3(scene, base + SCENE_JOINT_PEN_A);
+        let mut lane = 0u32;
+        while lane < LINEAR_DOFS {
+            let i = lane as usize;
+            let c = diff[i] - ALPHA * diff0[i];
+            if abs(c) >= C_EPS {
+                lam[i] += pen[i] * c;
+                pen[i] = (pen[i] + JOINT_DUAL_BETA_ANG * abs(c)).min(PENALTY_MAX);
+            }
+            scene.store(base + SCENE_JOINT_LAM_A + lane, lam[i]);
+            scene.store(base + SCENE_JOINT_PEN_A + lane, pen[i]);
+            lane += 1;
+        }
+    }
+}
+
+/// Device dual update for every supported Ball/Fixed joint record.
+#[gpu_entry(compute(threads(64)))]
+// qual:api — wasm export declared by `#[gpu_entry]`.
+pub fn cs_main_joint_dual(
+    #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
+    #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
+    #[gpu(storage_buffer, group = 0, binding = 6)] poses: Storage<f32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32, ReadWrite>,
+) {
+    let index = global_invocation_lane::<0>();
+    if index >= count.field_u32::<1>() {
+        return;
+    }
+    let base = count.field_u32::<DUAL_JOINTS_OFF_SLOT>() + index * SCENE_JOINT_WORDS;
+    let a_body = scene.load(base + SCENE_JOINT_A) as u32;
+    let b_body = scene.load(base + SCENE_JOINT_B) as u32;
+    let dual = JointDual {
+        a: JointBody::load(&systems, &poses, a_body),
+        b: JointBody::load(&systems, &poses, b_body),
+        la: load_vec3(&scene, base + SCENE_JOINT_LA),
+        lb: load_vec3(&scene, base + SCENE_JOINT_LB),
+        dref: load_vec3(&scene, base + SCENE_JOINT_DREF),
+        q_ref: load_quat(&scene, base + SCENE_JOINT_QREF),
+        fixed: scene.load(base + SCENE_JOINT_KIND),
+    };
+    dual.update_linear(&scene, base);
+    dual.update_fixed_angular(&scene, base);
 }
 
 /// Rung-3 kernel: rebuild contact rows from the device scene, add host-stamped

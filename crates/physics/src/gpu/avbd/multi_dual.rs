@@ -20,8 +20,16 @@ pub fn avbd_contact_dual_wgsl() -> &'static str {
     include_str!("../avbd_contact_dual_generated.wgsl")
 }
 
-fn contact_dual_workgroups(pairs: u32, limit: u32) -> Result<u32, GpuDispatchError> {
-    let required = pairs.div_ceil(ornis_gpu_avbd::CONTACT_DUAL_WORKGROUP);
+/// Entry point of the translated Ball/Fixed joint-dual kernel.
+pub const AVBD_JOINT_DUAL_ENTRY: &str = "cs_main_joint_dual";
+
+/// Joint-dual WGSL translated from Rust through LLVM IR.
+pub fn avbd_joint_dual_wgsl() -> &'static str {
+    include_str!("../avbd_joint_dual_generated.wgsl")
+}
+
+fn dual_workgroups(items: u32, size: u32, limit: u32) -> Result<u32, GpuDispatchError> {
+    let required = items.div_ceil(size);
     if required > limit {
         return Err(GpuDispatchError::WorkgroupLimit {
             required,
@@ -29,6 +37,14 @@ fn contact_dual_workgroups(pairs: u32, limit: u32) -> Result<u32, GpuDispatchErr
         });
     }
     Ok(required)
+}
+
+fn contact_dual_workgroups(pairs: u32, limit: u32) -> Result<u32, GpuDispatchError> {
+    dual_workgroups(pairs, ornis_gpu_avbd::CONTACT_DUAL_WORKGROUP, limit)
+}
+
+fn joint_dual_workgroups(joints: u32, limit: u32) -> Result<u32, GpuDispatchError> {
+    dual_workgroups(joints, ornis_gpu_avbd::JOINT_DUAL_WORKGROUP, limit)
 }
 
 impl SceneMetadata {
@@ -41,7 +57,7 @@ impl SceneMetadata {
             })
     }
 
-    fn point_byte_range(self) -> Result<std::ops::Range<u64>, GpuDispatchError> {
+    fn dual_byte_range(self) -> Result<std::ops::Range<u64>, GpuDispatchError> {
         let start = self.points_off as u64 * F32_BYTES;
         let end = self.byte_len()?;
         if start > end {
@@ -63,6 +79,16 @@ impl SceneMetadata {
             .into()
         })
     }
+
+    fn joints_u32(self) -> Result<u32, GpuDispatchError> {
+        u32::try_from(self.joints).map_err(|_| {
+            GpuContactSceneError::IndexOverflow {
+                field: "joints",
+                value: self.joints,
+            }
+            .into()
+        })
+    }
 }
 
 impl WgpuAvbdMultiSolver {
@@ -72,10 +98,11 @@ impl WgpuAvbdMultiSolver {
     ) -> Result<SceneMetadata, GpuDispatchError> {
         let metadata = self.staged_scene_metadata(scene_id)?;
         let pairs = metadata.pairs_u32()?;
+        let joints = metadata.joints_u32()?;
         self.queue.write_buffer(
             &self.count_buf,
             self.device.limits().min_uniform_buffer_offset_alignment as u64,
-            bytemuck::cast_slice(&[pairs, 0, metadata.points_off, 0]),
+            bytemuck::cast_slice(&[pairs, joints, metadata.points_off, metadata.joints_off]),
         );
         Ok(metadata)
     }
@@ -103,12 +130,44 @@ impl WgpuAvbdMultiSolver {
         Ok(())
     }
 
-    fn encode_contact_points_readback(
+    fn encode_joint_dual(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
-        let range = metadata.point_byte_range()?;
+        let joints = metadata.joints_u32()?;
+        if joints == 0 {
+            return Ok(());
+        }
+        let groups = joint_dual_workgroups(
+            joints,
+            self.device.limits().max_compute_workgroups_per_dimension,
+        )?;
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("physics_avbd_joint_dual_pass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.joint_dual_pipeline);
+        cpass.set_bind_group(0, &self.contact_dual_bind_group, &[]);
+        cpass.dispatch_workgroups(groups, 1, 1);
+        Ok(())
+    }
+
+    fn encode_dual(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        metadata: SceneMetadata,
+    ) -> Result<(), GpuDispatchError> {
+        self.encode_contact_dual(encoder, metadata)?;
+        self.encode_joint_dual(encoder, metadata)
+    }
+
+    fn encode_dual_state_readback(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        metadata: SceneMetadata,
+    ) -> Result<(), GpuDispatchError> {
+        let range = metadata.dual_byte_range()?;
         if range.is_empty() {
             return Ok(());
         }
@@ -127,8 +186,8 @@ impl WgpuAvbdMultiSolver {
         encoder: &mut wgpu::CommandEncoder,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
-        self.encode_contact_dual(encoder, metadata)?;
-        self.encode_contact_points_readback(encoder, metadata)
+        self.encode_dual(encoder, metadata)?;
+        self.encode_dual_state_readback(encoder, metadata)
     }
 
     pub(super) fn map_contact_dual_scene(
@@ -136,7 +195,7 @@ impl WgpuAvbdMultiSolver {
         metadata: SceneMetadata,
     ) -> Result<GpuContactScene, GpuDispatchError> {
         let mut words = self.staged_pair_words(metadata.id)?;
-        let range = metadata.point_byte_range()?;
+        let range = metadata.dual_byte_range()?;
         if !range.is_empty() {
             let slice = self.readback_scene.slice(range);
             if let Err(error) = super::super::await_map(&self.device, &slice) {
@@ -160,6 +219,8 @@ impl WgpuAvbdMultiSolver {
             points_off: metadata.points_off as usize,
             pairs: metadata.pairs,
             points: metadata.points,
+            joints_off: metadata.joints_off as usize,
+            joints: metadata.joints,
         })
     }
 
@@ -167,7 +228,8 @@ impl WgpuAvbdMultiSolver {
     ///
     /// Directed pair records share point ranges. The packed ownership flag makes
     /// exactly one record write each range, preserving the CPU dual semantics.
-    /// Joint dual state is not part of this entry.
+    /// Contact and supported Ball/Fixed joint records update in two passes over
+    /// the same staged scene and uniform snapshot.
     ///
     /// # Errors
     /// Returns an error for a stale token, invalid staged CSR state, a pair
@@ -175,7 +237,7 @@ impl WgpuAvbdMultiSolver {
     /// limit, or a failed device poll.
     pub fn dual_update_scene(&self, scene_id: GpuAvbdSceneId) -> Result<(), GpuDispatchError> {
         let metadata = self.prepare_contact_dual(scene_id)?;
-        if metadata.pairs == 0 {
+        if metadata.pairs == 0 && metadata.joints == 0 {
             return Ok(());
         }
         let mut encoder = self
@@ -183,7 +245,7 @@ impl WgpuAvbdMultiSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_contact_dual"),
             });
-        self.encode_contact_dual(&mut encoder, metadata)?;
+        self.encode_dual(&mut encoder, metadata)?;
         self.queue.submit([encoder.finish()]);
         super::super::wait_for_device(&self.device)?;
         Ok(())
@@ -206,7 +268,7 @@ impl WgpuAvbdMultiSolver {
         if metadata.words == 0 {
             return Ok(GpuContactScene::default());
         }
-        if metadata.points == 0 {
+        if metadata.points == 0 && metadata.joints == 0 {
             return self.map_contact_dual_scene(metadata);
         }
         let mut encoder = self
@@ -214,7 +276,7 @@ impl WgpuAvbdMultiSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_contact_dual_scene_download"),
             });
-        self.encode_contact_points_readback(&mut encoder, metadata)?;
+        self.encode_dual_state_readback(&mut encoder, metadata)?;
         self.queue.submit([encoder.finish()]);
         super::super::wait_for_device(&self.device)?;
         self.map_contact_dual_scene(metadata)
@@ -270,6 +332,16 @@ mod tests {
                 actual: 1,
             })
         ));
+        let joint_size = ornis_gpu_avbd::JOINT_DUAL_WORKGROUP;
+        assert_eq!(joint_dual_workgroups(joint_size, u32::MAX).unwrap(), 1);
+        assert_eq!(joint_dual_workgroups(joint_size + 1, u32::MAX).unwrap(), 2);
+        assert!(matches!(
+            joint_dual_workgroups(joint_size + 1, 1),
+            Err(GpuDispatchError::WorkgroupLimit {
+                required: 2,
+                actual: 1,
+            })
+        ));
     }
 
     #[test]
@@ -279,5 +351,10 @@ mod tests {
             ornis_gpu_avbd::CONTACT_DUAL_WORKGROUP
         );
         assert!(avbd_contact_dual_wgsl().contains(&declaration));
+        let joint_declaration = format!(
+            "@workgroup_size({}, 1, 1)",
+            ornis_gpu_avbd::JOINT_DUAL_WORKGROUP
+        );
+        assert!(avbd_joint_dual_wgsl().contains(&joint_declaration));
     }
 }

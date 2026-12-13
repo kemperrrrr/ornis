@@ -6,7 +6,8 @@
 //! reference is **not** a drop-in replacement for the richer
 //! `AvbdEngine::dual_update` (touching/cone/rolling gates, per-component
 //! penalty ramps, joint duals); it pins the common dual core. Isotropic contact
-//! gates live in `cs_main_contact_dual`; joint duals remain on the host.
+//! gates live in `cs_main_contact_dual`; Ball/Fixed joint gates live in
+//! `cs_main_joint_dual`.
 
 /// One scalar dual state.
 #[repr(C)]
