@@ -27,7 +27,6 @@ mod stage;
 use std::num::NonZeroU64;
 
 use glam::Mat4;
-use ornis_gpu_meshlet_cull::occlusion::OCCLUSION_WORDS;
 
 use super::args::DISPATCH_BYTES;
 use super::wiring::{buffer, grown, module};
@@ -58,10 +57,8 @@ const DEFERRED_BINDING: u32 = 9;
 const PYRAMID_BINDING: u32 = 10;
 /// Words of one deferred pair: the `PerObject` index, then the meshlet.
 pub(super) const PAIR_WORDS: u64 = 2;
-/// Bytes of one phase's uniform: the kernel's four view-projection
-/// columns, then its `u32` fields.
-const OCCLUSION_BYTES: u64 =
-    (std::mem::size_of::<[[f32; 4]; 4]>() + OCCLUSION_WORDS * std::mem::size_of::<u32>()) as u64;
+/// Bytes of one phase's uniform.
+const OCCLUSION_BYTES: u64 = std::mem::size_of::<OcclusionParams>() as u64;
 /// Storage bindings of the early entry and whether it writes them: the
 /// culling's (records, visible slots, culler args, bounds, draw records,
 /// lists), then the deferred pairs and the pyramid.
@@ -446,7 +443,10 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_kernel_layout() {
-        assert_eq!(size_of::<OcclusionParams>() as u64, super::OCCLUSION_BYTES);
+        assert_eq!(
+            size_of::<OcclusionParams>(),
+            COLUMNS + kernel::OCCLUSION_WORDS * size_of::<u32>()
+        );
         assert_eq!(
             offset_of!(OcclusionParams, width),
             field(kernel::WIDTH_FIELD)

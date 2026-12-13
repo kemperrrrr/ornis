@@ -47,7 +47,8 @@ use crate::{
 };
 
 /// The two-phase uniform (struct 1, `96` bytes, laid out like the host
-/// struct): the leading fields of [`ornis_gpu_hiz::OcclusionParams`] — the
+/// struct; four `vec4` columns, then [`OCCLUSION_WORDS`] `u32`s): the
+/// leading fields of [`ornis_gpu_hiz::OcclusionParams`] — the
 /// view-projection's four columns, the pyramid's base width, height and
 /// level count — then the deferred pairs' room, the deferred count's word,
 /// the list stride, the late dispatch's record and the workgroup limit.
