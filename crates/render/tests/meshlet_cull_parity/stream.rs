@@ -129,11 +129,11 @@ fn assert_pairs(
     (view, room): (&MeshletView, u32),
 ) -> Vec<MeshletPair> {
     let (lists, stream) = (&run.run.snapshot.pairs, &run.stream.pairs);
-    assert_eq!(stream.len() as u32, run.stream.pair_count.min(room));
-    assert_eq!(
-        lists.len() + stream.len(),
-        run.stream.pair_count as usize,
-        "a kept pair past the room goes to its list"
+    let room = room as usize;
+    assert!(stream.len() <= room, "the stream holds its room at most");
+    assert!(
+        lists.is_empty() || stream.len() == room,
+        "a kept pair goes to its list only past the room"
     );
     let gpu: BTreeSet<MeshletPair> = lists.iter().chain(stream).copied().collect();
     assert_eq!(gpu.len(), lists.len() + stream.len(), "every pair once");

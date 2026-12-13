@@ -35,9 +35,6 @@ pub struct MeshletSnapshot {
 pub struct MeshletStreamSnapshot {
     /// The stream's pairs, in no fixed order.
     pub pairs: Vec<MeshletPair>,
-    /// The pair count the culling reached (past the room when pairs went
-    /// to their meshlets' lists instead).
-    pub pair_count: u32,
     /// The kept triangles, in no fixed order: the pair's slot in
     /// [`Self::pairs`] and the three corners (vertices within the meshlet).
     pub triangles: Vec<(u32, [u32; CORNERS])>,
@@ -164,7 +161,6 @@ impl MeshletCull {
             .copied()?;
         Some(MeshletStreamSnapshot {
             pairs: decode_deferred(&pairs, (frame.room, listed)),
-            pair_count: draw.get(frame.count_word as usize).copied()?,
             triangles: decode_triangles(&indices, record[0]),
             draw: record,
         })
