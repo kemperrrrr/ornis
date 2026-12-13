@@ -60,7 +60,7 @@ pub use importer::{ImportedAsset, Importer, ImporterRegistry, RonSceneImporter, 
 pub use ornis_gltf::{Model, ModelNode, ModelPrimitive, NodeIdx};
 pub use scene::{
     BodyDesc, CameraDesc, CameraProjection, EntityDesc, IdAllocator, InstanceDesc, LightDesc,
-    MaterialDesc, MeshDesc, ResourceDesc, SCENE_FORMAT_LEGACY, SCENE_FORMAT_V1, Scene, SceneError,
-    TransformDesc, TriIndex, Triangle, scene_id_from_name,
+    MaterialDesc, MeshDesc, ModelRef, ResourceDesc, SCENE_FORMAT_LEGACY, SCENE_FORMAT_V1, Scene,
+    SceneError, TransformDesc, TriIndex, Triangle, scene_id_from_name,
 };
 pub use server::{AssetEvent, AssetId, AssetKind, AssetServer, SceneLoadError, parse_scene_ron};

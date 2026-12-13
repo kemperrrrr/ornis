@@ -97,10 +97,10 @@ pub struct ResourceDesc {
 /// Override keys are `Component` (applied to the instance root) or
 /// `node_id.Component` (applied to a node of the instantiated scene).
 ///
-/// The format parses, validates and round-trips instances today; expanding
-/// one into the live world is a separate slice. Until then the editor
-/// rejects an instance with a typed error instead of spawning a stub, so no
-/// file is ever silently misread.
+/// The editor expands an instance on load: the prefab's entities join the
+/// world as members and only the reference (plus overrides) is saved. The
+/// runtime loader rejects instances it cannot resolve to a prefab instead of
+/// spawning a stub.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanceDesc {
     /// Path of the scene to instantiate.
@@ -190,6 +190,47 @@ impl EntityDesc {
     /// normalizes `Some("")` away; programmatic scenes may still carry it.
     pub fn parent_id(&self) -> Option<&str> {
         self.parent.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// Re-derives the normalized render view from the component map.
+    ///
+    /// Use after editing `components` directly (instance overrides): the map
+    /// is authoritative on disk while the view feeds spawning.
+    ///
+    /// # Errors
+    ///
+    /// [`SceneError::InvalidEntity`] when a canonical component no longer
+    /// matches its type.
+    pub fn sync_view_from_components(&mut self) -> Result<(), SceneError> {
+        let label = self.id.clone().unwrap_or_else(|| self.name.clone());
+        if let Some(transform) =
+            component_value(self.components.get("Transform"), &label, "Transform")?
+        {
+            self.transform = transform;
+        }
+        if let Some(mesh) = component_value(self.components.get("Mesh"), &label, "Mesh")? {
+            self.mesh = mesh;
+        }
+        if let Some(material) =
+            component_value(self.components.get("Material"), &label, "Material")?
+        {
+            self.material = material;
+        }
+        if let Some(attributes) = component_value(
+            self.components.get("MeshAttributes"),
+            &label,
+            "MeshAttributes",
+        )? {
+            self.mesh_attributes = Some(attributes);
+        }
+        if let Some(images) = component_value(
+            self.components.get("MaterialImages"),
+            &label,
+            "MaterialImages",
+        )? {
+            self.material_images = Some(images);
+        }
+        Ok(())
     }
 }
 
@@ -762,6 +803,20 @@ pub enum BodyDesc {
         /// Mass in kilograms, strictly positive.
         mass: PositiveF32,
     },
+}
+
+/// Reference to a model asset (glTF/GLB) instantiated by a scene entity.
+///
+/// The path is workspace-relative and goes through the same sandbox as the
+/// scene file. The entity is the instance container: the model's node
+/// hierarchy is spawned under it at load time, and those entities are not
+/// persisted — the reference is, so a save keeps one line instead of the
+/// baked vertex soup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Model")]
+pub struct ModelRef {
+    /// Path inside the workspace, e.g. `assets/models/hero.gltf`.
+    pub path: String,
 }
 
 /// Whether a light casts a shadow map (typed storage for the `shadow`

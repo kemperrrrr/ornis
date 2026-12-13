@@ -627,6 +627,18 @@ fn insert_scene_entities_in(
     store: &mut SmartStore,
     scene: &Scene,
 ) -> Result<Vec<Entity>, ornis_assets::SceneLoadError> {
+    // The runtime has no sandbox and cannot read prefab files: an instance is
+    // rejected instead of spawning a stub. The editor expands them.
+    if let Some(entity) = scene
+        .entities
+        .iter()
+        .find(|entity| entity.instance.is_some())
+    {
+        let id = entity.id.as_deref().unwrap_or(&entity.name);
+        return Err(ornis_assets::SceneLoadError::new(format!(
+            "entity '{id}': nested scene instances are not supported by the runtime loader"
+        )));
+    }
     let (ids, prepared) = crate::components::prepare_scene_components(scene)?;
     let handles = create_scene_entities(store, scene, &ids, prepared)?;
     ornis_core::hierarchy::propagate_transforms(store);

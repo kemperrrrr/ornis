@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
-    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, TransformDesc,
+    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ModelRef, TransformDesc,
 };
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
@@ -42,6 +42,7 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<BodyDesc>();
     registry.register_default_component::<LightDesc>();
     registry.register_default_component::<CameraDesc>();
+    registry.register::<ModelRef>("Model");
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
     // Editor chrome: visible in snapshots and editable, but never persisted
@@ -135,21 +136,12 @@ pub(crate) fn validated_scene_ids(
 /// Validates `scene` and parses every entity's component map: resolved ids
 /// in file order plus one payload list per entity. The single preparation
 /// shared by the editor session and `GameWorld`.
+///
+/// Nested instances are not rejected here: the editor expands them, while
+/// the runtime loader rejects them itself (it cannot read prefab files).
 pub(crate) fn prepare_scene_components(
     scene: &ornis_assets::Scene,
 ) -> Result<(Vec<String>, Vec<ParsedComponents>), SceneLoadError> {
-    if let Some(entity) = scene
-        .entities
-        .iter()
-        .find(|entity| entity.instance.is_some())
-    {
-        let id = entity.id.as_deref().unwrap_or(&entity.name);
-        // TODO(#340 S4): expand instances; `instance.scene` must go through
-        // the same `ScenePath` sandbox as `resources` before any file read.
-        return Err(SceneLoadError::new(format!(
-            "entity '{id}': nested scene instances are not supported yet"
-        )));
-    }
     let ids = validated_scene_ids(scene)?;
     let mut prepared = Vec::with_capacity(scene.entities.len());
     for (desc, id) in scene.entities.iter().zip(&ids) {
