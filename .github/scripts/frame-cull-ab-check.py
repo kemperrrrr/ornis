@@ -38,14 +38,15 @@ renderer (absolute times of a shared runner are reference only):
   frame must not lose what the upload column wins.
 
 `write cost` lines (`tests/write_buffer_cost.rs`), the `armed` lines of
-the `indirect`, `meshlet`, `meshlet_lod`, `indirect_lod`, `occlusion`,
-`meshlet_hiz`, and `meshlet_lod_hiz` arms (`occlusion` with the Hi-Z
-early/deferred/late/culled counts, #233), the `meshlets` lines of the
-`meshlet`, `meshlet_lod`, and the two `_hiz` arms (the kept
-pairs of the block's last readback and that frame's meshlet draws, #235),
+the `indirect`, `meshlet_nopx`, `meshlet`, `meshlet_lod`, `indirect_lod`,
+`occlusion`, `meshlet_hiz`, and `meshlet_lod_hiz` arms (`occlusion` with
+the Hi-Z early/deferred/late/culled counts, #233), the `meshlets` lines
+of the `meshlet_nopx`, `meshlet`, `meshlet_lod`, and the two `_hiz` arms
+(the kept pairs of the block's last readback and that frame's meshlet
+draws, #235; one notice of their own, apart from the other notes),
 and the `triangles` lines of `lod_full`, `lod`, and `linear` (camera and
 shadow triangles per mesh level, #126, #373) are copied into the summary
-as they are; `indirect`, `meshlet`, `meshlet_lod`, `indirect_lod`,
+as they are; `indirect`, the meshlet arms, `indirect_lod`,
 `occlusion`, the `_hiz` arms, `lod_full`, and `lod` themselves are
 reported, not gated.
 So is the `custom` scene (REPORTED, #126 step 3): rigid custom meshes
@@ -225,8 +226,12 @@ def main():
         print(f"::notice title={title}::no frame ab line parsed")
     if notes:
         print(f"::notice title={title} timestamps::{'; '.join(notes)}")
-    if costs:
-        print(f"::notice title={title} notes::{'; '.join(costs)}")
+    kept = [cost for cost in costs if " meshlets: " in cost]
+    notes_only = [cost for cost in costs if " meshlets: " not in cost]
+    if notes_only:
+        print(f"::notice title={title} notes::{'; '.join(notes_only)}")
+    if kept:
+        print(f"::notice title={title} meshlets::{'; '.join(kept)}")
     for failure in failures:
         print(f"::error title={title} gate::{failure}")
     if not rows:

@@ -122,6 +122,9 @@ pub(super) struct MeshletDraw {
     /// Whether the culling reads its kept pairs back
     /// ([`Renderer3D::set_meshlet_stats`]).
     stats: bool,
+    /// Whether the culling keeps the meshlets that cover no pixel centre
+    /// ([`Renderer3D::set_meshlet_pixel_culling`] off).
+    keep_sub_pixel: bool,
     /// The shared batch mesh's meshlets.
     shared: Option<SharedMeshlets>,
     /// The culling, created by the first staged frame, dropped (its lists
@@ -211,6 +214,7 @@ impl MeshletDraw {
         cull.set_stats(self.stats);
         cull.set_level_limit(MESHLET_LEVELS);
         let camera = MeshletView::of_camera(view_proj, BACKFACE);
+        let screen = screen.filter(|_| !self.keep_sub_pixel);
         let view = screen.map_or(camera, |screen| camera.with_screen(screen));
         self.armed = cull.stage((device, queue), culler, &shared.geometry, &view);
         self.occluded = self.armed
@@ -288,6 +292,15 @@ impl Renderer3D {
     // qual:api — public opt-in; the frame A/B (separate crate root) and the pixel gates switch it.
     pub fn set_meshlet_stats(&self, enabled: bool) {
         self.meshlet_state().stats = enabled;
+    }
+
+    /// Whether the meshlet culling drops the meshlets that cover no pixel
+    /// centre of a single-sample g-buffer (see the `meshlet_cull` module):
+    /// they rasterize no fragment, so the image is the same either way.
+    /// Default on; off is the in-run reference of the frame A/B.
+    // qual:api — public switch; the frame A/B (separate crate root) turns it off for its reference arm.
+    pub fn set_meshlet_pixel_culling(&self, enabled: bool) {
+        self.meshlet_state().keep_sub_pixel = !enabled;
     }
 
     /// Uploads `set`, the meshlets of `mesh`, the shared batch's mesh (every

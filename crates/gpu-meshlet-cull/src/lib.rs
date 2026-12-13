@@ -284,9 +284,9 @@ fn load_bounds(bounds: &Storage<f32, 0, 5, ReadOnly>, base: u32) -> Bounds {
 fn view_proj_row<const LANE: usize>(params: &Uniform<MeshletParams, 0, 0>) -> (f32, f32, f32, f32) {
     (
         params.vec4_lane::<VIEW_PROJ_FIELD, LANE>(),
-        params.vec4_lane::<{ VIEW_PROJ_FIELD + 1 }, LANE>(),
-        params.vec4_lane::<{ VIEW_PROJ_FIELD + 2 }, LANE>(),
-        params.vec4_lane::<{ VIEW_PROJ_FIELD + 3 }, LANE>(),
+        params.vec4_lane::<{ VIEW_PROJ_FIELD + Y_COLUMN as usize }, LANE>(),
+        params.vec4_lane::<{ VIEW_PROJ_FIELD + Z_COLUMN as usize }, LANE>(),
+        params.vec4_lane::<{ VIEW_PROJ_FIELD + W_COLUMN as usize }, LANE>(),
     )
 }
 
