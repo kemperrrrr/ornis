@@ -37,6 +37,9 @@ pub fn Inspector() -> Element {
     drop(state);
 
     let icon = entity.as_ref().map(entity_icon).unwrap_or("cube-outline");
+    // Instance members are regenerated from their prefab: edits would be
+    // lost on the next save/load, so the inspector keeps them read-only.
+    let read_only = entity.as_ref().is_some_and(|entity| entity.instance_member);
 
     // The sections are collected before the markup: the schema decides
     // which components have rows and which fall back to raw JSON.
@@ -74,16 +77,21 @@ pub fn Inspector() -> Element {
                 match &entity {
                     None => rsx! { p { class: "muted", "Select an entity." } },
                     Some(entity) => rsx! {
+                        if read_only {
+                            p { class: "muted", "Instance member: edits are not saved. Edit the prefab or its overrides." }
+                        }
                         for (name, value, schema) in sections {
                             ComponentSection {
                                 entity: entity.clone(),
                                 name,
                                 value,
                                 schema,
+                                read_only,
                             }
                         }
                         button {
                             class: "add-component",
+                            disabled: read_only,
                             onclick: {
                                 let id = entity.id;
                                 let generation = entity.generation;
@@ -238,6 +246,7 @@ fn ComponentSection(
     name: String,
     value: Value,
     schema: Option<ComponentSchema>,
+    read_only: bool,
 ) -> Element {
     let rows = schema_rows(&value, schema.as_ref());
     let has_rows = !rows.is_empty();
@@ -262,6 +271,7 @@ fn ComponentSection(
                             component: name.clone(),
                             field,
                             value: field_value,
+                            read_only,
                         }
                     }
                 }
@@ -281,6 +291,7 @@ fn FieldRow(
     component: String,
     field: FieldSchema,
     value: Value,
+    read_only: bool,
 ) -> Element {
     let store = use_context::<Store>();
     let signature = value.to_string();
@@ -308,7 +319,7 @@ fn FieldRow(
         set_field(store, &entity, &component, &path, new_value);
     };
 
-    if !field.writable {
+    if !field.writable || read_only {
         return rsx! {
             div { class: "field",
                 span { "{label}" }

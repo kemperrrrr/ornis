@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
-    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, TransformDesc,
+    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ModelRef, TransformDesc,
 };
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
@@ -42,6 +42,7 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<BodyDesc>();
     registry.register_default_component::<LightDesc>();
     registry.register_default_component::<CameraDesc>();
+    registry.register::<ModelRef>(ModelRef::NAME);
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
     // Editor chrome: visible in snapshots and editable, but never persisted
@@ -132,22 +133,37 @@ pub(crate) fn validated_scene_ids(
         .map_err(|error| SceneLoadError::new(error.to_string()))
 }
 
+/// What a loader does with `instance`/`Model` references.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReferencePolicy {
+    /// The caller expands them into the world (the editor).
+    Expand,
+    /// The caller cannot read prefab/model files: reject the scene.
+    Reject,
+}
+
 /// Validates `scene` and parses every entity's component map: resolved ids
 /// in file order plus one payload list per entity. The single preparation
 /// shared by the editor session and `GameWorld`.
+///
+/// `policy` decides the fate of `instance`/`Model` references: expanded by
+/// the editor, rejected by the runtime, which has no sandbox and cannot read
+/// prefab or model files.
 pub(crate) fn prepare_scene_components(
     scene: &ornis_assets::Scene,
+    policy: ReferencePolicy,
 ) -> Result<(Vec<String>, Vec<ParsedComponents>), SceneLoadError> {
-    if let Some(entity) = scene
-        .entities
-        .iter()
-        .find(|entity| entity.instance.is_some())
+    for entity in &scene.entities {
+        reject_instance_and_model(entity)?;
+    }
+    if policy == ReferencePolicy::Reject
+        && let Some(entity) = scene.entities.iter().find(|entity| {
+            entity.instance.is_some() || entity.components.contains_key(ModelRef::NAME)
+        })
     {
         let id = entity.id.as_deref().unwrap_or(&entity.name);
-        // TODO(#340 S4): expand instances; `instance.scene` must go through
-        // the same `ScenePath` sandbox as `resources` before any file read.
         return Err(SceneLoadError::new(format!(
-            "entity '{id}': nested scene instances are not supported yet"
+            "entity '{id}': references an instance or Model; the runtime loader cannot instantiate it"
         )));
     }
     let ids = validated_scene_ids(scene)?;
@@ -156,6 +172,18 @@ pub(crate) fn prepare_scene_components(
         prepared.push(parse_scene_components(id, &desc.components)?);
     }
     Ok((ids, prepared))
+}
+
+/// Rejects an entity that carries both an `instance` and a `Model`
+/// reference: the expansion order would be undefined.
+pub(crate) fn reject_instance_and_model(desc: &EntityDesc) -> Result<(), SceneLoadError> {
+    if desc.instance.is_some() && desc.components.contains_key(ModelRef::NAME) {
+        let id = desc.id.as_deref().unwrap_or(&desc.name);
+        return Err(SceneLoadError::new(format!(
+            "entity '{id}': cannot be both an instance and a Model reference"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates and parses one entity's component map without touching a world.

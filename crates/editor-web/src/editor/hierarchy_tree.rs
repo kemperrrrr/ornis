@@ -181,6 +181,7 @@ mod tests {
             components,
             editor: None,
             parent,
+            instance_member: false,
         }
     }
 

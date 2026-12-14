@@ -1164,6 +1164,13 @@ impl SceneRoots {
     pub fn workspace_defaults() -> Self {
         Self::new(&workspace_root())
     }
+
+    /// The workspace root the sandbox is anchored at. Callers that
+    /// re-validate a path after `canonicalize` (TOCTOU) need the same anchor.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
 }
 
 /// Workspace root anchor: this crate lives at `crates/editor-backend`, so
