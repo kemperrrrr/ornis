@@ -33,6 +33,7 @@ pub(crate) struct Builders {
     pub(crate) samplers: HashMap<(u32, u32, bool), naga::Handle<naga::GlobalVariable>>,
     /// `vec2<i32>` used as a `textureLoad` coordinate.
     pub(crate) ivec2: Option<naga::Handle<naga::Type>>,
+    pub(crate) ivec3: Option<naga::Handle<naga::Type>>,
     /// Plain `array<u32, WORKGROUP_WORDS>` in workgroup memory.
     pub(crate) workgroup: Option<naga::Handle<naga::GlobalVariable>>,
     /// `array<atomic<u32>, WORKGROUP_WORDS>` in workgroup memory.
@@ -79,6 +80,7 @@ impl Builders {
             textures: HashMap::new(),
             samplers: HashMap::new(),
             ivec2: None,
+            ivec3: None,
             workgroup: None,
             workgroup_atomic: None,
             module_constants: HashMap::new(),

@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=443) reason: "one handle per texture shape with the same wasm/host shim pair; the types are the SDK surface"
 //! Typed texture bindings.
 //!
 //! A texture is a zero-sized parameter, like [`Storage`](crate::Storage): the
@@ -267,6 +268,101 @@ impl<const G: u32, const B: u32> Clone for TextureCube<G, B> {
 
 impl<const G: u32, const B: u32> Copy for TextureCube<G, B> {}
 
+/// Sampled `texture_3d<f32>` at `(G, B)` - the volumetric density grid.
+///
+/// `sample` takes a `vec3<f32>` in `[0, 1]` per axis and a filtering sampler
+/// interpolates trilinearly between the eight surrounding texels; `load`
+/// reads one texel by integer coordinate; `width`/`height`/`depth` are the
+/// three axes.
+pub struct Texture3d<const G: u32, const B: u32> {
+    _binding: core::marker::PhantomData<fn() -> u32>,
+}
+
+impl<const G: u32, const B: u32> Texture3d<G, B> {
+    /// Lane `LANE` of `textureSampleLevel(volume, sampler, vec3(x, y, z), 0.0)`.
+    #[inline(always)]
+    pub fn sample_lane<const SG: u32, const SB: u32, const LANE: u32>(
+        &self,
+        sampler: Sampler<SG, SB>,
+        x: f32,
+        y: f32,
+        z: f32,
+    ) -> f32 {
+        const { assert!(LANE < 4, "a texel is a vec4") };
+        let _ = (self, sampler);
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::abi::texture_sample_level_volume(G, B, SG, SB, x, y, z, LANE)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (x, y, z);
+            crate::host_unavailable()
+        }
+    }
+
+    /// Lane `LANE` of `textureLoad(volume, vec3<i32>(x, y, z), 0)`.
+    #[inline(always)]
+    pub fn load<const LANE: u32>(&self, x: u32, y: u32, z: u32) -> f32 {
+        const { assert!(LANE < 4, "a texel is a vec4") };
+        let _ = self;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::abi::texture_load_volume(G, B, x, y, z, LANE)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (x, y, z);
+            crate::host_unavailable()
+        }
+    }
+
+    /// Width (x axis) in texels.
+    #[inline(always)]
+    pub fn width(&self) -> i32 {
+        let _ = self;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::abi::texture_width_volume(G, B)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::host_unavailable()
+    }
+
+    /// Height (y axis) in texels.
+    #[inline(always)]
+    pub fn height(&self) -> i32 {
+        let _ = self;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::abi::texture_height_volume(G, B)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::host_unavailable()
+    }
+
+    /// Depth (z axis) in texels.
+    #[inline(always)]
+    pub fn depth(&self) -> i32 {
+        let _ = self;
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::abi::texture_depth_volume(G, B)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::host_unavailable()
+    }
+}
+
+impl<const G: u32, const B: u32> Clone for Texture3d<G, B> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<const G: u32, const B: u32> Copy for Texture3d<G, B> {}
+
 /// `texture_depth_2d_array` at `(G, B)` — the shadow-map pool.
 ///
 /// One layer per shadow-casting light, read through a comparison sampler: the
@@ -498,6 +594,7 @@ impl<const G: u32, const B: u32> Copy for Sampler<G, B> {}
 const _: () = {
     assert!(core::mem::size_of::<Texture2d<0, 0>>() == 0);
     assert!(core::mem::size_of::<TextureCube<0, 0>>() == 0);
+    assert!(core::mem::size_of::<Texture3d<0, 0>>() == 0);
     assert!(core::mem::size_of::<DepthTexture2dArray<0, 0>>() == 0);
     assert!(core::mem::size_of::<DepthCubeArray<0, 0>>() == 0);
     assert!(core::mem::size_of::<ComparisonSampler<0, 0>>() == 0);

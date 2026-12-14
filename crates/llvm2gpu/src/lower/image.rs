@@ -11,6 +11,9 @@ use super::texture::TextureKind;
 use crate::error::TranslateError;
 use crate::parse::Operand;
 
+/// Operands of a volume texel load: group, binding, x, y, z, lane.
+const VOLUME_LOAD_ARGS: usize = 6;
+
 impl<'a, 'b> Lowerer<'a, 'b> {
     /// The expression `request` already emitted in this basic block, else
     /// `expr` appended now and remembered for the next lane in the block.
@@ -90,6 +93,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         sample: Option<&Operand>,
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         let coordinate = self.texel_coord(out, x, y)?;
+        self.image_load_at(out, image, multisampled, coordinate, sample)
+    }
+
+    /// `textureLoad` at an already-composed coordinate (a `vec3<i32>` for a
+    /// volume, a `vec2<i32>` otherwise).
+    pub(crate) fn image_load_at(
+        &mut self,
+        out: &mut naga::Block,
+        image: naga::Handle<naga::GlobalVariable>,
+        multisampled: bool,
+        coordinate: naga::Handle<naga::Expression>,
+        sample: Option<&Operand>,
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         let (sample, level) = if multisampled {
             // A multisampled image has samples, not mip levels.
             let sample = match sample {
@@ -125,20 +141,22 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         ))
     }
 
-    /// `texture_width_2d` / `texture_height_2d(group, binding)`.
+    /// `texture_width_2d` / `texture_height_2d(group, binding)`, or one axis
+    /// of a 3D texture's size.
     pub(crate) fn texture_size(
         &mut self,
         out: &mut naga::Block,
         args: &[Operand],
         axis: u32,
         kind: TextureKind,
+        dim: naga::ImageDimension,
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
         if args.len() != 2 {
             return Err(TranslateError::unsupported());
         }
         let group = const_u32(&args[0])?;
         let binding = const_u32(&args[1])?;
-        let image = self.builders.texture(group, binding, kind)?;
+        let image = self.builders.texture_of(group, binding, kind, dim, false)?;
         let handle = self.image_expr(
             out,
             ImageRequest::Global(image),
@@ -221,6 +239,66 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             naga::Expression::Compose {
                 ty,
                 components: vec![x, y],
+            },
+        ))
+    }
+
+    /// `vec3<i32>(x, y, z)` from three `u32` operands (a volume texel).
+    pub(crate) fn texel_coord3(
+        &mut self,
+        out: &mut naga::Block,
+        x: &Operand,
+        y: &Operand,
+        z: &Operand,
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        let x = self.operand(out, x)?;
+        let y = self.operand(out, y)?;
+        let z = self.operand(out, z)?;
+        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Sint);
+        let x = self.expr(out, naga::Expression::Bitcast { expr: x, ty });
+        let y = self.expr(out, naga::Expression::Bitcast { expr: y, ty });
+        let z = self.expr(out, naga::Expression::Bitcast { expr: z, ty });
+        let ty = self.builders.ivec3();
+        Ok(self.expr(
+            out,
+            naga::Expression::Compose {
+                ty,
+                components: vec![x, y, z],
+            },
+        ))
+    }
+
+    /// Lane of `textureLoad(volume, vec3<i32>(x, y, z), 0)`.
+    ///
+    /// Operands: group, binding, x, y, z, lane.
+    pub(crate) fn texture_load_volume(
+        &mut self,
+        out: &mut naga::Block,
+        args: &[Operand],
+    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
+        if args.len() != VOLUME_LOAD_ARGS {
+            return Err(TranslateError::unsupported());
+        }
+        let lane = const_u32(&args[VOLUME_LOAD_ARGS - 1])?;
+        if lane >= VEC4_LANES {
+            return Err(TranslateError::unsupported());
+        }
+        let group = const_u32(&args[0])?;
+        let binding = const_u32(&args[1])?;
+        let image = self.builders.texture_of(
+            group,
+            binding,
+            TextureKind::Sampled,
+            naga::ImageDimension::D3,
+            false,
+        )?;
+        let coordinate = self.texel_coord3(out, &args[2], &args[3], &args[4])?;
+        let texel = self.image_load_at(out, image, false, coordinate, None)?;
+        Ok(self.expr(
+            out,
+            naga::Expression::AccessIndex {
+                base: texel,
+                index: lane,
             },
         ))
     }

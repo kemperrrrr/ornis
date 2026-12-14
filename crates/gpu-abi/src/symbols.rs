@@ -578,6 +578,23 @@ pub const TEXTURE_WIDTH_2D_F32X4: &str = "texture_width_2d_f32x4";
 /// `f32x4` sibling of [`TEXTURE_HEIGHT_2D`]; see [`TEXTURE_WIDTH_2D_F32X4`].
 pub const TEXTURE_HEIGHT_2D_F32X4: &str = "texture_height_2d_f32x4";
 
+/// `textureSampleLevel` of a `texture_3d<f32>`: one lane of `vec4`.
+///
+/// The coordinate is a `vec3<f32>`; the sampler filters trilinearly.
+pub const TEXTURE_SAMPLE_LEVEL_3D_F32X4: &str = "texture_sample_level_3d_f32x4";
+
+/// `textureLoad` of a `texture_3d<f32>`: one lane of the texel at `vec3<i32>`.
+pub const TEXTURE_LOAD_3D_F32X4: &str = "texture_load_3d_f32x4";
+
+/// Width of a `texture_3d<f32>` (x axis).
+pub const TEXTURE_WIDTH_3D_F32X4: &str = "texture_width_3d_f32x4";
+
+/// Height of a `texture_3d<f32>` (y axis).
+pub const TEXTURE_HEIGHT_3D_F32X4: &str = "texture_height_3d_f32x4";
+
+/// Depth of a `texture_3d<f32>` (z axis).
+pub const TEXTURE_DEPTH_3D_F32X4: &str = "texture_depth_3d_f32x4";
+
 /// `(param i32 i32) (result i32)` — element count of an `array<f32>` storage
 /// binding (`group, binding`).
 pub const STORAGE_LEN_F32: &str = "storage_len_f32";

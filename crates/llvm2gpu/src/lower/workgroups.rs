@@ -95,6 +95,27 @@ impl Builders {
         ty
     }
 
+    pub(crate) fn ivec3(&mut self) -> naga::Handle<naga::Type> {
+        if let Some(ty) = self.ivec3 {
+            return ty;
+        }
+        let ty = self.module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Vector {
+                    size: naga::VectorSize::Tri,
+                    scalar: naga::Scalar {
+                        kind: naga::ScalarKind::Sint,
+                        width: SCALAR_WIDTH,
+                    },
+                },
+            },
+            naga::Span::default(),
+        );
+        self.ivec3 = Some(ty);
+        ty
+    }
+
     /// The variable already created for this binding, upgrading it to
     /// writable when this use stores. A second element type is rejected.
     pub(crate) fn existing_storage(

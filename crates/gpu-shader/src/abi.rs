@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=856) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
+// qual:allow(srp, file_length=920) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
 //! The `ornis_gpu` imports the SDK methods lower to.
 //!
 //! This is the SDK's only `unsafe` module, mirroring `ornis-gpu-abi`'s rule that
@@ -222,6 +222,25 @@ unsafe extern "C" {
         z: f32,
         lane: u32,
     ) -> f32;
+    #[link_name = "texture_sample_level_3d_f32x4"]
+    fn texture_sample_level_3d_f32x4(
+        group: u32,
+        binding: u32,
+        sampler_group: u32,
+        sampler_binding: u32,
+        x: f32,
+        y: f32,
+        z: f32,
+        lane: u32,
+    ) -> f32;
+    #[link_name = "texture_load_3d_f32x4"]
+    fn texture_load_3d_f32x4(group: u32, binding: u32, x: u32, y: u32, z: u32, lane: u32) -> f32;
+    #[link_name = "texture_width_3d_f32x4"]
+    fn texture_width_3d_f32x4(group: u32, binding: u32) -> i32;
+    #[link_name = "texture_height_3d_f32x4"]
+    fn texture_height_3d_f32x4(group: u32, binding: u32) -> i32;
+    #[link_name = "texture_depth_3d_f32x4"]
+    fn texture_depth_3d_f32x4(group: u32, binding: u32) -> i32;
     #[link_name = "texture_sample_compare_2d_array_f32"]
     fn texture_sample_compare_2d_array_f32(
         group: u32,
@@ -836,6 +855,68 @@ pub(crate) fn texture_sample_cube(
         z,
         lane
     ))
+}
+
+/// One lane of `textureSampleLevel(volume, sampler, vec3(x, y, z), lod)`.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
+// qual:allow(srp, max_parameters=9) reason: "one operand per import argument: two binding pairs, the 3D coordinate, the level and the lane"
+#[inline(always)]
+pub(crate) fn texture_sample_level_volume(
+    group: u32,
+    binding: u32,
+    sampler_group: u32,
+    sampler_binding: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    lane: u32,
+) -> f32 {
+    call!(texture_sample_level_3d_f32x4(
+        group,
+        binding,
+        sampler_group,
+        sampler_binding,
+        x,
+        y,
+        z,
+        lane
+    ))
+}
+
+/// One lane of `textureLoad(volume, vec3<i32>(x, y, z), 0)`.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
+// qual:allow(srp, max_parameters=6) reason: "one operand per import argument: the binding pair, the 3D texel and the lane"
+#[inline(always)]
+pub(crate) fn texture_load_volume(
+    group: u32,
+    binding: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    lane: u32,
+) -> f32 {
+    call!(texture_load_3d_f32x4(group, binding, x, y, z, lane))
+}
+
+/// Width (x) of a 3D texture.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
+#[inline(always)]
+pub(crate) fn texture_width_volume(group: u32, binding: u32) -> i32 {
+    call!(texture_width_3d_f32x4(group, binding))
+}
+
+/// Height (y) of a 3D texture.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
+#[inline(always)]
+pub(crate) fn texture_height_volume(group: u32, binding: u32) -> i32 {
+    call!(texture_height_3d_f32x4(group, binding))
+}
+
+/// Depth (z) of a 3D texture.
+// qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
+#[inline(always)]
+pub(crate) fn texture_depth_volume(group: u32, binding: u32) -> i32 {
+    call!(texture_depth_3d_f32x4(group, binding))
 }
 
 /// Depth compare through `textureSampleCompare` on a 2D layer stack.
