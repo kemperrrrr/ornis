@@ -93,7 +93,6 @@ struct Pulled<'a> {
 }
 
 impl Attributes for Pulled<'_> {
-    // qual:allow(test_quality, untested) reason: "reads a GPU binding; the meshlet stream pixel gate (`meshlet_draw_gpu`) draws it"
     #[inline(always)]
     fn lane<const LOC: u32, const LANES: u32, const LANE: u32>(&self) -> f32 {
         self.rows.load(self.row + row_word(LOC) + LANE)
@@ -104,8 +103,7 @@ impl Attributes for Pulled<'_> {
 /// stream index `vertex_index` pulled from the vertex rows, then the
 /// shared transform (see the module docs).
 #[gpu_entry(vertex)]
-// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
-// attribute, not the macro's `#[unsafe(export_name = "vs_main_stream")]`.
+// qual:allow(srp, max_parameters=6) reason: "one parameter per binding this entry declares"
 pub fn vs_main_stream(
     #[gpu(storage_buffer, group = 0, binding = 1, read_only)] objects: Storage<u32>,
     #[gpu(uniform, group = 0, binding = 0)] camera: Uniform<Camera>,

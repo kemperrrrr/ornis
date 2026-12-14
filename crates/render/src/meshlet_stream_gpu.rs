@@ -22,12 +22,12 @@
 //! following frames report [`MeshletDrawStatus::Drawn`].
 
 use super::meshlet_draw_gpu::{
-    DENSE_SCALE, FIELD_LOD, TESSELLATION, TINY_SCALE, WRONG_LEVELS, dense_field, field, frame,
-    frames_like, renderer, unculled_frame,
+    DENSE_SCALE, FIELD_LOD, TINY_SCALE, WRONG_LEVELS, dense_field, field, frame, frames_like,
+    renderer, sphere_batch, unculled_frame,
 };
 use super::{InstanceData, MeshletDrawStatus, Renderer3D, test_util};
 use crate::lod::LodSelection;
-use crate::mesh::{Mesh, create_sphere_lods, sphere_lod_chain, sphere_lod_meshlets};
+use crate::mesh::{Mesh, sphere_lod_meshlets};
 use crate::meshlet_cull::MESHLET_DRAW_FEATURES;
 use ornis_assets::meshlets::MeshletSet;
 
@@ -83,9 +83,8 @@ fn meshlet_stream_renders_the_instance_draw_pixels() {
         return;
     };
     let gpu = (&device, &queue);
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(&device, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), field());
+    let (mesh, set) = sphere_batch(&device);
+    let instances = field();
     let reference = streamed_like_unculled(gpu, (&mesh, &set, &instances), (FIELD_LOD, ROOMY));
     let wrong = sphere_lod_meshlets(1.0, &WRONG_LEVELS);
     let mismatched = streaming(gpu, FIELD_LOD, (&mesh, &wrong, ROOMY));
@@ -126,9 +125,8 @@ fn meshlet_stream_renders_the_dense_field_without_multi_draw() {
 /// The dense field through a [`CRAMPED`] stream renders the unculled
 /// pixels on `gpu`: the stream and the meshlets' lists both draw.
 fn dense_field_streams(gpu: (&wgpu::Device, &wgpu::Queue)) {
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(gpu.0, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(DENSE_SCALE));
+    let (mesh, set) = sphere_batch(gpu.0);
+    let instances = dense_field(DENSE_SCALE);
     let lod = LodSelection::OFF;
     streamed_like_unculled(gpu, (&mesh, &set, &instances), (lod, CRAMPED));
 }
@@ -141,9 +139,8 @@ fn meshlet_stream_drops_sub_pixel_triangles_without_changing_a_pixel() {
         );
         return;
     };
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(&device, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(TINY_SCALE));
+    let (mesh, set) = sphere_batch(&device);
+    let instances = dense_field(TINY_SCALE);
     let gpu = (&device, &queue);
     streamed_like_unculled(gpu, (&mesh, &set, &instances), (LodSelection::OFF, ROOMY));
 }

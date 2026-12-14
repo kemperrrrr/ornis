@@ -43,7 +43,7 @@ use crate::meshlet_cull::{
 };
 
 /// Tessellation of the finest level (24 × 16, then 12 × 8 and 6 × 4).
-pub(super) const TESSELLATION: (u32, u32) = (24, 16);
+const TESSELLATION: (u32, u32) = (24, 16);
 /// Level boundaries of the field: the near spheres draw level 0, the
 /// 30 m one level 1, the 60 m one level 2.
 pub(super) const FIELD_LOD: LodSelection = LodSelection {
@@ -148,6 +148,13 @@ pub(super) fn dense_field(scale: f32) -> Vec<InstanceData> {
             )
         })
         .collect()
+}
+
+/// The batch mesh of the three-level sphere and its meshlets.
+pub(super) fn sphere_batch(device: &wgpu::Device) -> (Mesh, MeshletSet) {
+    let chain = sphere_lod_chain(TESSELLATION);
+    let mesh = create_sphere_lods(device, 1.0, &chain);
+    (mesh, sphere_lod_meshlets(1.0, &chain))
 }
 
 /// A renderer on the compaction path under `lod`, lit by an unshadowed
@@ -256,9 +263,8 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
         return;
     };
     let gpu = (&device, &queue);
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(&device, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), field());
+    let (mesh, set) = sphere_batch(&device);
+    let instances = field();
     let (reference, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), FIELD_LOD);
     let finest = set.level(0).expect("level 0").len();
     assert_eq!(
@@ -336,9 +342,8 @@ fn meshlet_draw_renders_the_dense_field_one_draw_per_meshlet() {
 /// The dense field culled renders the unculled pixels on `gpu`, its
 /// lists holding many instances each and the cone test dropping meshlets.
 fn dense_field_renders(gpu: (&wgpu::Device, &wgpu::Queue)) {
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(gpu.0, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(DENSE_SCALE));
+    let (mesh, set) = sphere_batch(gpu.0);
+    let instances = dense_field(DENSE_SCALE);
     let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
     let finest = set.level(0).expect("level 0").len();
     assert!(
@@ -359,9 +364,8 @@ fn meshlet_draw_drops_sub_pixel_meshlets_without_changing_a_pixel() {
         );
         return;
     };
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(&device, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(TINY_SCALE));
+    let (mesh, set) = sphere_batch(&device);
+    let instances = dense_field(TINY_SCALE);
     let gpu = (&device, &queue);
     let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
     // Every instance is on screen at level 0: what the frustum and cone

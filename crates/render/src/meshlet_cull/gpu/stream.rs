@@ -323,7 +323,6 @@ impl MeshletCull {
     /// [`stage`](Self::stage). Turning it off or shrinking its room frees
     /// its buffers (and pipelines, rebuilt by the next frame staged with
     /// it on).
-    // qual:api — the renderer's opt-in (#235) and the meshlet parity gate call it.
     pub fn set_triangle_stream(&mut self, config: Option<TriangleStreamConfig>) {
         let config = config.filter(|config| config.room > 0);
         let room = |config: Option<TriangleStreamConfig>| config.map_or(0, |config| config.room);
@@ -368,7 +367,6 @@ impl MeshletCull {
     /// [`false`] (nothing recorded) when `record` would not record, the
     /// stream is off or the geometry's topology was not uploaded
     /// ([`MeshletGeometry::upload_topology`](crate::meshlet_cull::MeshletGeometry::upload_topology)).
-    // qual:api — the renderer's opt-in (#235) and the meshlet parity gate call it.
     #[must_use]
     pub fn record_stream(
         &mut self,

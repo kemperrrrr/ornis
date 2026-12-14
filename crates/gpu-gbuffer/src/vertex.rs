@@ -49,7 +49,6 @@ pub(crate) trait Attributes {
 pub(crate) struct Inputs;
 
 impl Attributes for Inputs {
-    // qual:allow(test_quality, untested) reason: "reads a vertex input; the host build has none, and the g-buffer pixel gates draw it"
     #[inline(always)]
     fn lane<const LOC: u32, const LANES: u32, const LANE: u32>(&self) -> f32 {
         vertex_input_lane::<LOC, LANES, LANE>()
