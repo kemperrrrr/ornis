@@ -63,9 +63,9 @@ fn remember_lowered(wgsl: &str) -> String {
 }
 
 fn static_report(lowered: &Lowered) -> String {
-    let production = ir_stats(LEGACY_CULL_COMPUTE_WGSL);
-    let wasm = ir_stats(&lowered.wgsl);
-    let twin = ir_stats(pipeline::TWIN_WGSL);
+    let production = shader_stats("production", LEGACY_CULL_COMPUTE_WGSL);
+    let wasm = shader_stats("wasm2gpu", &lowered.wgsl);
+    let twin = shader_stats("hand_twin", pipeline::TWIN_WGSL);
     format!(
         "wasm2gpu cull A/B (issue #201)\n\
          {saved}\n\
@@ -120,6 +120,21 @@ fn spirv_cell(ops: Option<u32>) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
+/// IR stats of one A/B shader, or a zero row plus a note when the walker
+/// meets a statement it does not interpret.
+///
+/// The gate is [`tests::every_ab_shader_uses_interpreted_statements`]; this
+/// only keeps the report printable for an unsupported shader.
+fn shader_stats(name: &str, source: &str) -> IrStats {
+    match ir_stats(source) {
+        Ok(stats) => stats,
+        Err(unsupported) => {
+            eprintln!("shader_ab: {name}: unsupported naga statement: {unsupported}");
+            IrStats::unparsed(source.len())
+        }
+    }
+}
+
 fn ir_notes(production: &IrStats, wasm: &IrStats, twin: &IrStats) -> String {
     format!(
         "bytes wasm/prod {bytes:.2}  wasm/twin {twin_bytes:.2}\n\
@@ -148,16 +163,33 @@ fn opt_ratio(left: Option<u32>, right: Option<u32>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::pipeline;
     use super::run_cull_ab;
     use crate::gpu_culling::LEGACY_CULL_COMPUTE_WGSL;
     use crate::gpu_culling::shader_ab::ir::ir_stats;
+
+    #[test]
+    fn every_ab_shader_uses_interpreted_statements() {
+        // A new naga statement must fail here, not silently vanish from the
+        // counters (see `walk.rs`).
+        for (name, source) in [
+            ("production", LEGACY_CULL_COMPUTE_WGSL),
+            ("hand_twin", pipeline::TWIN_WGSL),
+        ] {
+            assert!(
+                ir_stats(source).is_ok(),
+                "{name} has an unsupported naga statement"
+            );
+        }
+    }
 
     /// Keeps the bench entry in the call graph. Ignored because it builds
     /// the wasm guest and dispatches the full timing matrix.
     #[test]
     #[ignore = "full GPU A/B; use the wasm2gpu_cull_ab bench"]
     fn run_cull_ab_reaches_the_timing_path() {
-        let stats = ir_stats(LEGACY_CULL_COMPUTE_WGSL);
+        let stats = ir_stats(LEGACY_CULL_COMPUTE_WGSL)
+            .expect("the A/B shaders use interpreted naga statements");
         assert!(stats.atomics >= 1);
         run_cull_ab();
     }
