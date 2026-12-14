@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "quality_score": 0.7930902988936575,
-  "iosp_score": 0.9747612551159618,
+  "quality_score": 0.7981313092077329,
+  "iosp_score": 0.9754618664140218,
   "violations": 259,
-  "total": 15654,
+  "total": 16032,
   "complexity_warnings": 74,
   "magic_number_warnings": 202,
   "nesting_depth_warnings": 20,
@@ -15,7 +15,7 @@
   "dead_type_warnings": 0,
   "fragment_groups": 738,
   "boilerplate_warnings": 332,
-  "srp_struct_warnings": 26,
+  "srp_struct_warnings": 25,
   "srp_module_warnings": 108,
   "wildcard_import_warnings": 45,
   "sdp_violations": 0,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2926,
+  "total_findings": 2927,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -58,7 +58,7 @@
     {
       "name": "route_request",
       "file": "crates/editor-backend/src/remote.rs",
-      "line": 1306
+      "line": 1313
     },
     {
       "name": "setup",
@@ -78,17 +78,17 @@
     {
       "name": "EditorSession::default",
       "file": "crates/app/src/session.rs",
-      "line": 367
+      "line": 398
     },
     {
       "name": "PhysicsRuntime::sync_soft_in",
       "file": "crates/app/src/physics_runtime.rs",
-      "line": 412
+      "line": 389
     },
     {
       "name": "install_object_animation",
       "file": "crates/app/src/lib.rs",
-      "line": 123
+      "line": 124
     },
     {
       "name": "set_rigid_field",
@@ -128,22 +128,22 @@
     {
       "name": "GameApp::process_remote_commands",
       "file": "crates/runner/src/lib.rs",
-      "line": 857
+      "line": 860
     },
     {
       "name": "GameApp::window_event",
       "file": "crates/runner/src/lib.rs",
-      "line": 1048
+      "line": 1051
     },
     {
       "name": "GameApp::about_to_wait",
       "file": "crates/runner/src/lib.rs",
-      "line": 1191
+      "line": 1194
     },
     {
       "name": "RenderSubmit::run",
       "file": "crates/render/src/gpu_resources.rs",
-      "line": 851
+      "line": 853
     },
     {
       "name": "Renderer3D::stage_custom_meshes",
@@ -153,17 +153,17 @@
     {
       "name": "Renderer3D::ensure_instance_capacity",
       "file": "crates/render/src/renderer/buffers.rs",
-      "line": 304
+      "line": 332
     },
     {
       "name": "Renderer3D::ensure_material_capacity",
       "file": "crates/render/src/renderer/buffers.rs",
-      "line": 327
+      "line": 355
     },
     {
       "name": "Renderer3D::ensure_palette_capacity",
       "file": "crates/render/src/renderer/buffers.rs",
-      "line": 429
+      "line": 457
     },
     {
       "name": "build_lighting_uniform",
@@ -1283,17 +1283,17 @@
     {
       "name": "LightDesc::point_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 778
+      "line": 1004
     },
     {
       "name": "LightDesc::spot_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 805
+      "line": 1031
     },
     {
       "name": "CameraDesc::validated_framing",
       "file": "crates/assets/src/scene.rs",
-      "line": 949
+      "line": 1203
     },
     {
       "name": "AssetError::from",
@@ -1318,7 +1318,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2758
+      "line": 2766
     },
     {
       "name": "showcase_engine",
