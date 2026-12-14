@@ -352,6 +352,12 @@ impl AssetServer {
         existed
     }
 
+    /// Whether an asset for `path` is already loaded (a [`AssetServer::load`]
+    /// of it would dedup to the existing one).
+    pub fn contains_path(&self, path: &Path) -> bool {
+        self.by_path.contains_key(&path_key(path))
+    }
+
     /// File the asset was loaded from (`None` for in-memory loads).
     pub fn path(&self, id: AssetId) -> Option<&Path> {
         self.paths.get(&id).map(PathBuf::as_path)
