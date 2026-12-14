@@ -35,11 +35,14 @@ jobs:
             grep -E "gpu-gbuffer|meshlet_draw|meshlet_stream|gbuffer|mesh\.rs|mesh_upload|renderer/mod\.rs|gbuffer_stream_layout" "$RUNNER_TEMP/cur.txt" || true
           } > rq-diff.txt
           wc -l "$RUNNER_TEMP/cur.txt" "$RUNNER_TEMP/base.txt" rq-diff.txt
-      - name: Commit the diff
+      - name: Report the diff
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add rq-diff.txt
-          git commit -m "chore: rustqual findings diff (temporary, #235)" || exit 0
-          git pull --rebase origin "$GITHUB_REF_NAME"
-          git push origin "HEAD:$GITHUB_REF_NAME"
+          split -b 3400 -d rq-diff.txt "$RUNNER_TEMP/part-"
+          for part in "$RUNNER_TEMP"/part-*; do
+            body=$(cat "$part")
+            body="${body//'%'/'%25'}"
+            body="${body//$'\n'/'%0A'}"
+            body="${body//$'\r'/'%0D'}"
+            echo "::error title=rq $(basename "$part")::${body}"
+          done
