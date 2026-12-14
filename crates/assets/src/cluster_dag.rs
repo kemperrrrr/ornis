@@ -1,35 +1,39 @@
-//! Hierarchical cluster LOD of one triangle mesh in the manner of Nanite
-//! (#385): a DAG of clusters whose cuts draw a mesh at a detail that
-//! varies over its surface without cracks.
+//! A DAG of clusters whose cuts draw a mesh at a detail that varies over
+//! its surface without cracks.
 //!
-//! [`ClusterDag::build`] splits the mesh into the meshlets of
-//! [`MeshletSet`] (level 0), then repeats one round per level until the
-//! clusters stop simplifying:
+//! [`ClusterDag::build`](crate::cluster_dag::ClusterDag::build) splits the
+//! mesh into the meshlets of [`MeshletSet`](crate::meshlets::MeshletSet)
+//! (level 0), then repeats one round per level until the clusters stop
+//! simplifying:
 //!
 //! 1. the round's clusters are partitioned into groups of at most
-//!    [`GROUP_SIZE`] clusters joined by shared edges (`group.rs`);
+//!    [`GROUP_SIZE`](crate::cluster_dag::GROUP_SIZE) clusters joined by
+//!    shared edges (`group.rs`);
 //! 2. every vertex shared by two groups is locked, so each group's border
 //!    stays exactly where its neighbours' borders are;
 //! 3. each group's triangles are simplified to about half with its border
 //!    locked (the vendored meshoptimizer port `ornis-meshopt`, error in
 //!    object units), and split into new clusters, the next level;
-//! 4. a group that does not simplify below [`STUCK_RATIO`] of its triangles
+//! 4. a group that does not simplify below
+//!    [`STUCK_RATIO`](crate::cluster_dag::STUCK_RATIO) of its triangles
 //!    keeps its clusters for the next round, grouped with other neighbours.
 //!
 //! Every level indexes the source vertices (the simplifier only collapses
 //! vertices onto other source vertices), like the levels of `mesh_lod`.
 //!
-//! Each cluster carries two [`LodSphere`]s ([`ClusterLod`]): its own, the
-//! sphere and error of the group that produced it (for level 0 the
-//! cluster's bounding sphere and no error), and its parent's, the sphere
-//! and error of the group it was simplified in (an infinite error for the
-//! roots). A group's sphere bounds its clusters' own spheres and its error
-//! is at least theirs, so the projected error only grows up the DAG. A view
-//! draws the clusters whose own error projects below its threshold and
-//! whose parent's does not ([`ClusterDag::select`]): since all clusters of
-//! a group share their own sphere and all children of a group share their
-//! parent's, the selection is a cut through the DAG, and the locked
-//! borders make that cut watertight.
+//! Each cluster carries two spheres with errors
+//! ([`ClusterLod`](crate::cluster_dag::ClusterLod)): its own, the sphere
+//! and error of the group that produced it (for level 0 the cluster's
+//! bounding sphere and no error), and its parent's, the sphere and error of
+//! the group it was simplified in (an infinite error for the roots). A
+//! group's sphere bounds its clusters' own spheres and its error is at
+//! least theirs, so the projected error only grows up the DAG. A view draws
+//! the clusters whose own error projects below its threshold and whose
+//! parent's does not
+//! ([`ClusterDag::select`](crate::cluster_dag::ClusterDag::select)): since
+//! all clusters of a group share their own sphere and all children of a
+//! group share their parent's, the selection is a cut through the DAG, and
+//! the locked borders make that cut watertight.
 
 use std::ops::Range;
 
@@ -40,6 +44,9 @@ mod reduce;
 mod select;
 
 pub use select::DagView;
+
+/// A point or offset in object space.
+type Point = [f32; 3];
 
 /// Clusters one group holds at most.
 pub const GROUP_SIZE: usize = 8;

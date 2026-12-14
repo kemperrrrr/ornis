@@ -1,7 +1,7 @@
 //! The selection of a DAG cut for one view (see the module docs of
 //! `cluster_dag`).
 
-use super::{ClusterLod, LodSphere};
+use super::{ClusterLod, LodSphere, Point};
 
 /// What a cut is selected for, in the mesh's object space.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,7 +24,7 @@ impl DagView {
         if sphere.error <= 0.0 {
             return 0.0;
         }
-        let offset: [f32; 3] = std::array::from_fn(|lane| sphere.center[lane] - self.eye[lane]);
+        let offset: Point = std::array::from_fn(|lane| sphere.center[lane] - self.eye[lane]);
         let distance = offset.iter().map(|lane| lane * lane).sum::<f32>().sqrt() - sphere.radius;
         if distance <= 0.0 {
             return f32::INFINITY;

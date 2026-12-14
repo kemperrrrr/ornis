@@ -2,7 +2,7 @@
 
 use ornis_meshopt::simplify::{SimplificationOptions, simplify_with_attributes};
 
-use super::{LodSphere, STUCK_RATIO};
+use super::{LodSphere, Point, STUCK_RATIO};
 
 /// Corners in one triangle.
 const TRIANGLE_CORNERS: usize = 3;
@@ -27,7 +27,7 @@ pub(super) fn simplify(
     // different groups compare in object units.
     let options =
         SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
-    let count = simplify_with_attributes::<[f32; 3], 0>(
+    let count = simplify_with_attributes::<Point, 0>(
         &mut destination,
         indices,
         positions,
@@ -52,7 +52,7 @@ pub(super) fn merge(spheres: impl Iterator<Item = LodSphere>) -> LodSphere {
 /// The sphere bounding `a` and `b`, with the larger error.
 fn merge_pair(a: LodSphere, b: LodSphere) -> LodSphere {
     let error = a.error.max(b.error);
-    let offset: [f32; 3] = std::array::from_fn(|lane| b.center[lane] - a.center[lane]);
+    let offset: Point = std::array::from_fn(|lane| b.center[lane] - a.center[lane]);
     let distance = offset.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
     if distance + b.radius <= a.radius {
         return LodSphere { error, ..a };
