@@ -34,17 +34,12 @@ use crate::shaders;
 const WORD_BYTES: usize = 4;
 /// Words of one vertex row the stream pulls: the mesh's [`Vertex`].
 pub(super) const VERTEX_WORDS: u32 = (size_of::<Vertex>() / WORD_BYTES) as u32;
-/// Binding of the stream's pairs in group 1.
-const PAIRS_BINDING: u32 = 0;
-/// Binding of the meshlets' topology in group 1.
-const TOPOLOGY_BINDING: u32 = 1;
-/// Binding of the vertex rows in group 1.
-const VERTICES_BINDING: u32 = 2;
-/// Binding of the vertex uniform in group 1 (one word, padded to a
-/// uniform's 16 bytes).
-const UNIFORM_BINDING: u32 = 3;
+/// Group 1 of the stream entry: pairs, topology, vertex rows and the
+/// vertex uniform (one word, padded to a uniform's 16 bytes).
+const GROUP: [shaders::Resource; GROUP_BUFFERS] =
+    shaders::gbuffer_generated::GBUFFER_STREAM_RESOURCES;
 /// Buffers of group 1, one per binding.
-const GROUP_BUFFERS: usize = 4;
+const GROUP_BUFFERS: usize = shaders::gbuffer_generated::GBUFFER_STREAM_RESOURCES.len();
 
 /// The stream's configuration for a room of `room` pairs over a vertex
 /// buffer of `usage` and `bytes`, with `limit` the device's storage
@@ -64,7 +59,7 @@ pub(super) fn stream_config(
 
 /// The stream's g-buffer pipelines and the layout of their group 1.
 pub(super) struct StreamPipelines {
-    /// Group 1: pairs, topology, vertex rows, vertex uniform.
+    /// Group 1 ([`GROUP`]).
     layout: wgpu::BindGroupLayout,
     /// Without the temporal targets.
     plain: wgpu::RenderPipeline,
@@ -78,30 +73,7 @@ impl StreamPipelines {
     /// The pipelines over the g-buffer's group 0 `gbuffer` at
     /// `sample_count`.
     fn new(device: &wgpu::Device, gbuffer: &wgpu::BindGroupLayout, sample_count: u32) -> Self {
-        let storage = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let uniform = wgpu::BindGroupLayoutEntry {
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            ..storage(UNIFORM_BINDING)
-        };
-        let entries = [
-            storage(PAIRS_BINDING),
-            storage(TOPOLOGY_BINDING),
-            storage(VERTICES_BINDING),
-            uniform,
-        ];
+        let entries = GROUP.map(|resource| shaders::bgl_entry(&resource, false));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gbuffer stream layout"),
             entries: &entries,
@@ -141,17 +113,11 @@ impl StreamPipelines {
         if let Some((_, group)) = self.group.as_ref().filter(|(cached, _)| *cached == key) {
             return group.clone();
         }
-        let bindings = [
-            PAIRS_BINDING,
-            TOPOLOGY_BINDING,
-            VERTICES_BINDING,
-            UNIFORM_BINDING,
-        ];
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = bindings
-            .into_iter()
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = GROUP
+            .iter()
             .zip(buffers)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
+            .map(|(resource, buffer)| wgpu::BindGroupEntry {
+                binding: resource.binding,
                 resource: buffer.as_entire_binding(),
             })
             .collect();
