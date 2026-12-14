@@ -30,7 +30,8 @@
 //! | 1 | 2 | the vertex rows, read as `f32` words |
 //! | 1 | 3 | [`StreamVertices`] uniform |
 
-use ornis_gpu_shader::{GpuStruct, Storage, Uniform, gpu_entry, vertex_index};
+// `ReadOnly` names the access mode `#[gpu_entry]` writes into the storage parameters.
+use ornis_gpu_shader::{GpuStruct, ReadOnly, Storage, Uniform, gpu_entry, vertex_index};
 
 use crate::layout::Camera;
 use crate::vertex::{
