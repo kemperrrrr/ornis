@@ -1303,7 +1303,7 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     let _e4076 = select(_e3981, (((_e3885 + _e3923) + _e3981) + _e4060), _e4073);
     let _e4080 = ((_e4074 <= _e4074) && (0f <= 0f));
     if _e4080 {
-        if (abs(_e4074) < 100000000000000000000f) {
+        if (abs(_e4074) < 1e20f) {
             _2_u002e_sroa_u002e_0_u002e_0_ = _e4074;
         } else {
             _2_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1314,7 +1314,7 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     let _e4090 = _2_u002e_sroa_u002e_0_u002e_0_;
     let _e4094 = ((_e4075 <= _e4075) && (0f <= 0f));
     if _e4094 {
-        if (abs(_e4075) < 100000000000000000000f) {
+        if (abs(_e4075) < 1e20f) {
             _3_u002e_sroa_u002e_0_u002e_0_ = _e4075;
         } else {
             _3_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1325,7 +1325,7 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     let _e4104 = _3_u002e_sroa_u002e_0_u002e_0_;
     let _e4108 = ((_e4076 <= _e4076) && (0f <= 0f));
     if _e4108 {
-        if (abs(_e4076) < 100000000000000000000f) {
+        if (abs(_e4076) < 1e20f) {
             _4_u002e_sroa_u002e_0_u002e_0_ = _e4076;
         } else {
             _4_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1335,7 +1335,7 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     }
     let _e4118 = _4_u002e_sroa_u002e_0_u002e_0_;
     if _e4080 {
-        if !((abs(_e4074) < 100000000000000000000f)) {
+        if !((abs(_e4074) < 1e20f)) {
             x_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         } else {
             x_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1345,7 +1345,7 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
     }
     let _e4130 = x_bad_u002e_sroa_u002e_0_u002e_0_;
     if _e4094 {
-        if !((abs(_e4075) < 100000000000000000000f)) {
+        if !((abs(_e4075) < 1e20f)) {
             y_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         } else {
             y_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1376,7 +1376,7 @@ fn fs_main_lighting(@builtin(position) position: vec4<f32>, @location(0) uv: vec
         let _e4269 = fragment_out;
         return _e4269;
     }
-    if !((abs(_e4076) < 100000000000000000000f)) {
+    if !((abs(_e4076) < 1e20f)) {
         z_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         let _e4277 = z_bad_u002e_sroa_u002e_0_u002e_0_;
         let _e4282 = select(0f, 1f, (_e871 == 7u));

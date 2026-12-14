@@ -18,9 +18,9 @@ var<storage, read_write> atomic_storage_0_2_: array<atomic<u32>>;
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>, @builtin(local_invocation_index) local_invocation_index: u32) {
     var _0_u002e_sroa_u002e_0_u002e_0_: u32;
-    var safe_u002e_sroa_u002e_0_u002e_0_: f32;
     var lid_u002e_sroa_u002e_0_u002e_0_: u32;
     var lid_u002e_sroa_u002e_0_u002e_0_1: u32;
+    var safe_u002e_sroa_u002e_0_u002e_0_: f32;
 
     if (local_invocation_index < 256u) {
         lid_u002e_sroa_u002e_0_u002e_0_ = local_invocation_index;
@@ -55,7 +55,7 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>, @buil
         if !(((_e93 <= _e93) && (0f <= 0f))) {
             safe_u002e_sroa_u002e_0_u002e_0_ = 0.000001f;
         } else {
-            if (abs(_e93) > 340000000000000000000000000000000000000f) {
+            if (abs(_e93) > 3.4e38f) {
                 safe_u002e_sroa_u002e_0_u002e_0_ = 0.000001f;
             } else {
                 safe_u002e_sroa_u002e_0_u002e_0_ = max(_e93, 0.000001f);

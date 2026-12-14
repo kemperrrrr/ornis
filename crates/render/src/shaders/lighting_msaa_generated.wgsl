@@ -1393,7 +1393,7 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         let _e4262 = select(_e4164, (((_e4068 + _e4106) + _e4164) + _e4243), _e4259);
         let _e4266 = ((_e4260 <= _e4260) && (0f <= 0f));
         if _e4266 {
-            if (abs(_e4260) < 100000000000000000000f) {
+            if (abs(_e4260) < 1e20f) {
                 _2_u002e_sroa_u002e_0_u002e_0_ = _e4260;
             } else {
                 _2_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1404,7 +1404,7 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         let _e4276 = _2_u002e_sroa_u002e_0_u002e_0_;
         let _e4280 = ((_e4261 <= _e4261) && (0f <= 0f));
         if _e4280 {
-            if (abs(_e4261) < 100000000000000000000f) {
+            if (abs(_e4261) < 1e20f) {
                 _3_u002e_sroa_u002e_0_u002e_0_ = _e4261;
             } else {
                 _3_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1415,7 +1415,7 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         let _e4290 = _3_u002e_sroa_u002e_0_u002e_0_;
         let _e4294 = ((_e4262 <= _e4262) && (0f <= 0f));
         if _e4294 {
-            if (abs(_e4262) < 100000000000000000000f) {
+            if (abs(_e4262) < 1e20f) {
                 _4_u002e_sroa_u002e_0_u002e_0_ = _e4262;
             } else {
                 _4_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1425,7 +1425,7 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         }
         let _e4304 = _4_u002e_sroa_u002e_0_u002e_0_;
         if _e4266 {
-            if !((abs(_e4260) < 100000000000000000000f)) {
+            if !((abs(_e4260) < 1e20f)) {
                 x_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
             } else {
                 x_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1435,7 +1435,7 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         }
         let _e4325 = x_bad_u002e_sroa_u002e_0_u002e_0_;
         if _e4280 {
-            if !((abs(_e4261) < 100000000000000000000f)) {
+            if !((abs(_e4261) < 1e20f)) {
                 y_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
             } else {
                 y_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1445,7 +1445,7 @@ fn fs_main_lighting_msaa(@builtin(position) position: vec4<f32>, @location(0) uv
         }
         let _e4337 = y_bad_u002e_sroa_u002e_0_u002e_0_;
         if _e4294 {
-            if !((abs(_e4262) < 100000000000000000000f)) {
+            if !((abs(_e4262) < 1e20f)) {
                 z_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
             } else {
                 z_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
