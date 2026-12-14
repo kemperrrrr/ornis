@@ -226,6 +226,20 @@ pub enum SceneFileError {
     /// The file content is not a valid scene; the world is untouched.
     #[error("{0}")]
     Parse(String),
+    /// A bake target names the source scene: writing it would destroy the
+    /// input (the load happens before the write, but the result is still
+    /// irreversible).
+    #[error("bake target {path} is the source scene; choose another target")]
+    SameSource {
+        /// Target path that aliases the source.
+        path: String,
+    },
+    /// A bake target already exists and `overwrite` was not requested.
+    #[error("bake target {path} exists; pass overwrite: true to replace it")]
+    TargetExists {
+        /// Existing target path.
+        path: String,
+    },
 }
 
 /// Fingerprint of a scene file at one instant: the `(path, mtime/size)`
@@ -1377,16 +1391,41 @@ impl EditorSession {
     /// ones and the references dropped, so the runtime loader accepts the
     /// result. The live world is untouched; returns the entity count.
     ///
+    /// `target` must differ from `source` (canonical paths) and, unless
+    /// `overwrite` is set, must not exist yet: a bake is a generated file and
+    /// silently replacing an input or an unrelated scene is not recoverable.
+    ///
+    /// The source is read back from disk: unsaved editor edits are not part
+    /// of a bake (save them first). [`Self::baked_scene`] projects the live
+    /// world instead.
+    ///
     /// # Errors
     ///
-    /// [`SceneFileError`] when `source` cannot be loaded or `target` cannot
+    /// [`SceneFileError`] when `source` cannot be loaded, `target` aliases
+    /// the source or already exists without `overwrite`, or `target` cannot
     /// be written.
     pub fn bake_scene_file(
-        &mut self,
+        &self,
         source: &ScenePath,
         target: &ScenePath,
+        overwrite: bool,
     ) -> Result<usize, SceneFileError> {
-        // A scratch session keeps the bake out of the live world.
+        let source_path = source.as_path();
+        let target_path = target.as_path();
+        if same_file(source_path, target_path) {
+            return Err(SceneFileError::SameSource {
+                path: target_path.display().to_string(),
+            });
+        }
+        if !overwrite && target_path.exists() {
+            return Err(SceneFileError::TargetExists {
+                path: target_path.display().to_string(),
+            });
+        }
+        // A scratch session keeps the bake out of the live world. It is a
+        // full editor session (the expansion path is the editor's), so the
+        // install cost is paid once per bake; there is no lighter production
+        // constructor (`with_roots` is a test seam).
         let mut scratch = EditorSession::new();
         scratch.scene_roots = self.scene_roots.clone();
         scratch.load_scene_file(source)?;
@@ -1395,7 +1434,7 @@ impl EditorSession {
         let ron = scene
             .to_ron()
             .map_err(|e| SceneFileError::Serialize(e.to_string()))?;
-        atomic_write(target.as_path(), &ron)?;
+        atomic_write(target_path, &ron)?;
         Ok(scene.entities.len())
     }
 
@@ -1403,7 +1442,7 @@ impl EditorSession {
     /// included as ordinary entities and their containers keep neither the
     /// `instance` nor the `Model` reference.
     pub fn baked_scene(&self) -> Scene {
-        let (mut scene, _) = project_scene(self, true);
+        let (mut scene, _) = project_scene(self, Projection::Bake);
         for entity in &mut scene.entities {
             entity.instance = None;
             entity.components.remove(ornis_assets::ModelRef::NAME);
@@ -1587,17 +1626,35 @@ impl EditorSession {
 /// [`to_scene`] plus the warnings of the projection: a child re-anchored
 /// under a saved ancestor (its attachment is lost) or a possibly skewed pose.
 fn to_scene_report(world: &EditorSession) -> (Scene, Vec<String>) {
-    let (mut scene, warnings) = project_scene(world, false);
+    let (mut scene, warnings) = project_scene(world, Projection::Save);
     mirror_environment(&mut scene);
     (scene, warnings)
 }
 
+/// How [`project_scene`] treats reference-expanded entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Projection {
+    /// A normal save: expanded members are left out and a child links to its
+    /// nearest saved ancestor (the precise link travels as `attach`).
+    Save,
+    /// A **bake**: expanded members are written as ordinary entities and
+    /// every entity keeps its direct parent (nothing is left to re-anchor).
+    Bake,
+}
+
+impl Projection {
+    /// Whether reference-expanded entities are part of the output.
+    fn writes_members(self) -> bool {
+        self == Self::Bake
+    }
+}
+
 /// Projects the world into a scene file.
 ///
-/// `include_members` writes reference-expanded entities too (a **bake**:
-/// the reference is replaced by the entities it expanded into) and keeps
-/// direct parent links instead of the nearest saved ancestor.
-fn project_scene(world: &EditorSession, include_members: bool) -> (Scene, Vec<String>) {
+/// [`Projection::Bake`] writes reference-expanded entities too (the
+/// reference is replaced by the entities it expanded into) and keeps direct
+/// parent links instead of the nearest saved ancestor.
+fn project_scene(world: &EditorSession, projection: Projection) -> (Scene, Vec<String>) {
     let mut warnings = Vec::new();
     let ids = scene_id_table(&world.scene_ids, &world.alive, |entity| {
         world.name_of(entity)
@@ -1605,12 +1662,12 @@ fn project_scene(world: &EditorSession, include_members: bool) -> (Scene, Vec<St
     let entities = ordered_scene_entities(world)
         .into_iter()
         .filter(|entity| {
-            (include_members || !world.instance_members.contains(entity))
+            (projection.writes_members() || !world.instance_members.contains(entity))
                 && !world
                     .store()
                     .is_some_and(|store| is_editor_only(store, *entity))
         })
-        .map(|e| entity_desc(world, e, &ids, &mut warnings, include_members))
+        .map(|e| entity_desc(world, e, &ids, &mut warnings, projection))
         .collect();
     let env = world.environment().cloned().unwrap_or_default();
     let scene = Scene {
@@ -1626,7 +1683,14 @@ fn project_scene(world: &EditorSession, include_members: bool) -> (Scene, Vec<St
 }
 
 /// Renames expanded member ids (`container/node`, `/` is reserved in files)
-/// into a legal unique id and keeps `parent` consistent.
+/// into a legal unique id and keeps every id reference consistent.
+///
+/// The reference-bearing fields of a scene are `EntityDesc::id`, `parent`,
+/// `attach` and the `InstanceDesc::overrides` keys (`node_id.Component`).
+/// Component payloads carry no entity ids: the registered components are
+/// render/physics data, so a new id-bearing component must extend this
+/// function. `Scene::resources` ids are a separate namespace (resource
+/// references, not entity references) and are copied unchanged.
 fn legalize_member_ids(scene: &mut Scene) {
     let mut allocator = ornis_assets::IdAllocator::new();
     // Plain ids first: a member's renamed id must not steal one of them.
@@ -1659,6 +1723,30 @@ fn legalize_member_ids(scene: &mut Scene) {
             && let Some(renamed) = rename.get(parent)
         {
             *parent = renamed.clone();
+        }
+        if let Some(attach) = &mut entity.attach
+            && let Some(renamed) = rename.get(attach)
+        {
+            *attach = renamed.clone();
+        }
+        if let Some(instance) = &mut entity.instance {
+            let overrides = std::mem::take(&mut instance.overrides);
+            instance.overrides = overrides
+                .into_iter()
+                .map(|(key, value)| {
+                    // `Component` (instance root) or `node_id.Component`; the
+                    // node id itself may contain dots, so split at the last.
+                    let renamed = key
+                        .rsplit_once('.')
+                        .and_then(|(node, component)| {
+                            rename
+                                .get(node)
+                                .map(|renamed| format!("{renamed}.{component}"))
+                        })
+                        .unwrap_or(key);
+                    (renamed, value)
+                })
+                .collect();
         }
     }
 }
@@ -1951,13 +2039,14 @@ fn entity_desc(
     entity: Entity,
     ids: &HashMap<Entity, String>,
     warnings: &mut Vec<String>,
-    direct_parent: bool,
+    projection: Projection,
 ) -> EntityDesc {
     let store = world.store();
     let id = ids.get(&entity).cloned();
     // A bake writes the expanded entities too, so the real parent is saved
     // directly (no attach, no re-anchor). Otherwise the nearest *saved*
     // ancestor is used and the precise link is kept in `attach`.
+    let direct_parent = projection == Projection::Bake;
     let ancestor = store.and_then(|store| {
         if direct_parent {
             store
@@ -3648,7 +3737,13 @@ fn handle_custom(
 }
 
 /// `bake_scene` command: `path` is the source scene, `target` the
-/// self-contained output written by [`EditorSession::bake_scene_file`].
+/// self-contained output written by [`EditorSession::bake_scene_file`],
+/// `overwrite` (default `false`) allows replacing an existing target.
+///
+/// The source is read from disk (unsaved edits are not baked) and the bake
+/// runs synchronously on the command thread: a large scene delays the
+/// commands queued behind it (the live world is untouched, but the editor
+/// loop is not).
 fn bake_scene_command(
     world: &mut EditorSession,
     data: &Value,
@@ -3658,27 +3753,39 @@ fn bake_scene_command(
         emit_error(ev_tx, "bake_scene", &message);
         CommandOutcome::failure(message)
     };
+    // The event reports the paths as the client sent them, not host absolute
+    // paths (the sandbox roots are an implementation detail).
+    let source_raw = data
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("editor/scene.ron")
+        .to_owned();
     let path = match command_path(&world.scene_roots, data) {
         Ok(path) => path,
         Err(e) => return fail(ev_tx, e.to_string()),
     };
-    let target = match opt_string(data, "target") {
+    let target_raw = match opt_string(data, "target") {
         Ok(Some(target)) => target,
         Ok(None) => return fail(ev_tx, "'target': required".to_owned()),
         Err(e) => return fail(ev_tx, e),
     };
-    let target = match ScenePath::resolve(&world.scene_roots, &target) {
+    let target = match ScenePath::resolve(&world.scene_roots, &target_raw) {
         Ok(target) => target,
         Err(e) => return fail(ev_tx, e.to_string()),
     };
-    match world.bake_scene_file(&path, &target) {
+    let overwrite = match data.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(overwrite)) => *overwrite,
+        Some(_) => return fail(ev_tx, "'overwrite': expected a boolean".to_owned()),
+    };
+    match world.bake_scene_file(&path, &target, overwrite) {
         Ok(entity_count) => {
             emit(
                 ev_tx,
                 "scene_baked",
                 serde_json::json!({
-                    "path": path.as_path().display().to_string(),
-                    "target": target.as_path().display().to_string(),
+                    "path": source_raw,
+                    "target": target_raw,
                     "entity_count": entity_count,
                 })
                 .to_string(),
@@ -4081,6 +4188,18 @@ fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".bak");
     PathBuf::from(name)
+}
+
+/// Whether `a` and `b` name the same file.
+///
+/// Canonicalized when both exist (symlinks and `..` collapse), lexical
+/// equality otherwise: a not-yet-existing target can only alias a source
+/// that also does not exist, and a bake source is always readable.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// Write `contents` to `path` atomically: a sibling `<name>.tmp` file is
@@ -7089,12 +7208,17 @@ mod tests {
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
         fs::write(path.as_path(), scene).expect("write scene");
         world.load_scene_file(&path).expect("loads");
+        // The live-world projection is the same scene the file bake writes.
+        let live = world.baked_scene();
+        assert_baked_scene(&live);
+        assert_eq!(live.entities.len(), 3, "container + guard + hat");
         let target = world.scene_path("editor/baked.ron").expect("sandboxed");
-        let count = world.bake_scene_file(&path, &target).expect("bake");
+        let count = world.bake_scene_file(&path, &target, false).expect("bake");
         assert_eq!(count, 3, "container + guard + hat");
 
         let baked =
             Scene::from_ron(&fs::read_to_string(target.as_path()).unwrap()).expect("valid RON");
+        assert_baked_scene(&baked);
         assert!(
             baked
                 .entities
@@ -7115,6 +7239,267 @@ mod tests {
             runtime.assets_mut().load(target.as_path()).expect("loads");
         runtime.spawn_scene(&handle).expect("the baked scene runs");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A baked scene must be loadable as-is: every id unique and legal, and
+    /// every reference (`parent`, `attach`) resolving to a written entity.
+    fn assert_baked_scene(scene: &Scene) {
+        scene
+            .validate_hierarchy()
+            .expect("baked hierarchy is valid");
+        let ids = scene.resolved_ids().expect("baked ids resolve");
+        let unique: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), ids.len(), "baked ids are unique");
+        for (entity, id) in scene.entities.iter().zip(&ids) {
+            if let Some(explicit) = &entity.id {
+                assert_eq!(explicit, id, "explicit id is the resolved one");
+                assert!(
+                    !explicit.contains('/'),
+                    "member id was legalized: {explicit}"
+                );
+            }
+            if let Some(parent) = &entity.parent {
+                assert!(unique.contains(parent.as_str()), "dangling parent {parent}");
+            }
+            if let Some(attach) = &entity.attach {
+                assert!(unique.contains(attach.as_str()), "dangling attach {attach}");
+            }
+        }
+    }
+
+    #[test]
+    fn bake_flattens_models_with_geometry_for_the_runtime() {
+        let (mut world, dir) = sandboxed_session("bake-model");
+        let starter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/starter/ual1_standard.glb");
+        fs::copy(&starter, dir.join("assets/hero.glb")).expect("copy model");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "models", entities: [(id: "hero", components: {"Name": "Hero", "Model": {"path": "assets/hero.glb"}})], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("loads the model");
+        // The live projection already carries the model geometry: members
+        // are ordinary entities in the world, not runtime handles.
+        let live = world.baked_scene();
+        assert_baked_scene(&live);
+        assert!(
+            live.entities
+                .iter()
+                .any(|entity| entity.components.contains_key("Mesh")),
+            "the live projection keeps the model primitives"
+        );
+        let target = world
+            .scene_path("editor/baked-model.ron")
+            .expect("sandboxed");
+        let count = world
+            .bake_scene_file(&path, &target, false)
+            .expect("bake model");
+        assert!(count > 1, "container plus expanded members: {count}");
+
+        let baked =
+            Scene::from_ron(&fs::read_to_string(target.as_path()).unwrap()).expect("valid RON");
+        assert_baked_scene(&baked);
+        assert!(
+            baked
+                .entities
+                .iter()
+                .all(|entity| !entity.components.contains_key("Model")),
+            "no Model reference survives the bake"
+        );
+        assert!(
+            baked
+                .entities
+                .iter()
+                .any(|entity| entity.components.contains_key("Mesh")),
+            "the model primitives keep their serialized geometry"
+        );
+        // The runtime loader accepts the flattened model and spawns meshes.
+        let mut runtime = GameWorld::new();
+        let handle: ornis_assets::Handle<Scene> =
+            runtime.assets_mut().load(target.as_path()).expect("loads");
+        runtime.spawn_scene(&handle).expect("the baked model runs");
+        let meshes = runtime
+            .engine()
+            .world()
+            .store()
+            .expect("store")
+            .read_lane::<MeshDesc>()
+            .map(|lane| lane.data.len())
+            .unwrap_or(0);
+        assert!(meshes > 0, "the runtime spawned mesh entities");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_refuses_the_source_and_an_existing_target() {
+        let (mut world, dir) = sandboxed_session("bake-policy");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "level", entities: [(id: "a", components: {"Name": "A"})], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        assert!(
+            matches!(
+                world.bake_scene_file(&path, &path, true),
+                Err(SceneFileError::SameSource { .. })
+            ),
+            "the source is never a bake target, even with overwrite"
+        );
+        let target = world.scene_path("editor/baked.ron").expect("sandboxed");
+        fs::write(target.as_path(), "sentinel").expect("seed target");
+        assert!(
+            matches!(
+                world.bake_scene_file(&path, &target, false),
+                Err(SceneFileError::TargetExists { .. })
+            ),
+            "an existing target needs overwrite"
+        );
+        assert_eq!(
+            fs::read_to_string(target.as_path()).expect("target kept"),
+            "sentinel",
+            "a refused bake writes nothing"
+        );
+        world
+            .bake_scene_file(&path, &target, true)
+            .expect("overwrite is allowed");
+        assert!(
+            Scene::from_ron(&fs::read_to_string(target.as_path()).unwrap()).is_ok(),
+            "the overwritten target is a scene"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bake_command_errors_and_reports_the_client_paths() {
+        let (mut world, dir) = sandboxed_session("bake-command");
+        let (ev_tx, ev_rx) = unbounded();
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "level", entities: [(id: "a", components: {"Name": "A"})], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        // Missing target.
+        world.handle_command(
+            &custom("bake_scene", r#"{"path":"editor/scene.ron"}"#),
+            &ev_tx,
+        );
+        // Target escaping the sandbox.
+        world.handle_command(
+            &custom(
+                "bake_scene",
+                r#"{"path":"editor/scene.ron","target":"../escape.ron"}"#,
+            ),
+            &ev_tx,
+        );
+        // Source that cannot be read.
+        world.handle_command(
+            &custom(
+                "bake_scene",
+                r#"{"path":"editor/missing.ron","target":"editor/baked.ron"}"#,
+            ),
+            &ev_tx,
+        );
+        let errors = error_events(&ev_rx);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].contains("'target'"), "{}", errors[0]);
+        assert!(errors[1].contains("sandbox"), "{}", errors[1]);
+        assert!(errors[2].contains("missing.ron"), "{}", errors[2]);
+
+        // A successful bake reports the paths as the client sent them.
+        world.handle_command(
+            &custom(
+                "bake_scene",
+                r#"{"path":"editor/scene.ron","target":"editor/baked.ron"}"#,
+            ),
+            &ev_tx,
+        );
+        let events = drain_all(&ev_rx);
+        let baked: Value =
+            serde_json::from_str(&custom_events(&events, "scene_baked")[0]).expect("payload");
+        assert_eq!(baked["path"], "editor/scene.ron");
+        assert_eq!(baked["target"], "editor/baked.ron");
+        assert_eq!(baked["entity_count"], 1);
+
+        // A malformed overwrite flag is refused before baking.
+        world.handle_command(
+            &custom(
+                "bake_scene",
+                r#"{"path":"editor/scene.ron","target":"editor/other.ron","overwrite":"yes"}"#,
+            ),
+            &ev_tx,
+        );
+        let errors = error_events(&ev_rx);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("boolean"), "{}", errors[0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legalize_member_ids_renames_every_reference() {
+        use ornis_assets::{InstanceDesc, ResourceDesc};
+
+        let entity = |id: &str, parent: Option<&str>, attach: Option<&str>| EntityDesc {
+            id: Some(id.to_owned()),
+            parent: parent.map(str::to_owned),
+            attach: attach.map(str::to_owned),
+            ..EntityDesc::default()
+        };
+        let mut container = entity("root", None, None);
+        container.instance = Some(InstanceDesc {
+            scene: "assets/prefab.ron".into(),
+            overrides: BTreeMap::from([
+                ("a/b.Transform".to_owned(), Value::Null),
+                ("Mesh".to_owned(), Value::Null),
+            ]),
+        });
+        let mut scene = Scene {
+            entities: vec![
+                entity("a", None, None),
+                entity("a-b", None, None),
+                entity("a/b", Some("a"), None),
+                entity("a/b/c", Some("a/b"), Some("a/b")),
+                container,
+            ],
+            resources: vec![ResourceDesc {
+                id: "a-b".into(),
+                path: "assets/hero.glb".into(),
+            }],
+            ..Scene::default()
+        };
+        legalize_member_ids(&mut scene);
+        let ids: Vec<&str> = scene
+            .entities
+            .iter()
+            .map(|entity| entity.id.as_deref().expect("id"))
+            .collect();
+        assert_eq!(ids, ["a", "a-b", "a-b-2", "a-b-c", "root"]);
+        assert_eq!(
+            scene.entities[3].parent.as_deref(),
+            Some("a-b-2"),
+            "parent follows the rename"
+        );
+        assert_eq!(
+            scene.entities[3].attach.as_deref(),
+            Some("a-b-2"),
+            "attach follows the rename"
+        );
+        let overrides = &scene.entities[4]
+            .instance
+            .as_ref()
+            .expect("instance")
+            .overrides;
+        assert!(overrides.contains_key("a-b-2.Transform"));
+        assert!(overrides.contains_key("Mesh"));
+        assert_eq!(
+            scene.resources[0].id, "a-b",
+            "resource ids are a separate namespace"
+        );
     }
 
     #[test]
