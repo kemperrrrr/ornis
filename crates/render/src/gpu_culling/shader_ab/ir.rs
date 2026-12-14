@@ -54,14 +54,18 @@ pub(crate) struct IrStats {
 /// Parse `source` and count the IR. A parse error yields a zero record with
 /// `spirv_ops = None` and the original byte length, so a broken shader is
 /// visible as a row of zeros rather than a panic in the bench header.
-pub(crate) fn ir_stats(source: &str) -> IrStats {
-    naga::front::wgsl::parse_str(source)
-        .map(|module| from_module(&module, source.len()))
-        .unwrap_or_else(|_| IrStats::unparsed(source.len()))
+///
+/// An unsupported naga statement is an error instead: the A/B comparison
+/// must not pass on a shader whose behavior a counter cannot see.
+pub(crate) fn ir_stats(source: &str) -> Result<IrStats, String> {
+    let Ok(module) = naga::front::wgsl::parse_str(source) else {
+        return Ok(IrStats::unparsed(source.len()));
+    };
+    from_module(&module, source.len()).map_err(|unsupported| unsupported.0)
 }
 
 impl IrStats {
-    fn unparsed(bytes: usize) -> Self {
+    pub(crate) fn unparsed(bytes: usize) -> Self {
         Self {
             bytes,
             functions: 0,
@@ -83,10 +87,10 @@ impl IrStats {
     }
 }
 
-fn from_module(module: &naga::Module, bytes: usize) -> IrStats {
-    let statements = walk::statement_counts(module);
+fn from_module(module: &naga::Module, bytes: usize) -> Result<IrStats, walk::UnsupportedStatement> {
+    let statements = walk::statement_counts(module)?;
     let expressions = walk::expression_counts(module);
-    IrStats {
+    Ok(IrStats {
         bytes,
         functions: function_count(module),
         statements: statements.statements,
@@ -103,7 +107,7 @@ fn from_module(module: &naga::Module, bytes: usize) -> IrStats {
         accesses: expressions.accesses,
         spirv_ops: spirv_ops(module),
         workgroup_x: workgroup_x(module),
-    }
+    })
 }
 
 fn function_count(module: &naga::Module) -> u32 {
@@ -148,7 +152,8 @@ mod tests {
 
     #[test]
     fn production_cull_has_a_loop_an_atomic_and_spirv() {
-        let stats = ir_stats(LEGACY_CULL_COMPUTE_WGSL);
+        let stats = ir_stats(LEGACY_CULL_COMPUTE_WGSL)
+            .expect("the A/B shaders use interpreted naga statements");
         assert!(stats.bytes > 1, "source bytes");
         assert!(stats.functions >= 1, "{stats:?}");
         assert!(stats.loops >= 1, "sphere_visible for-loop: {stats:?}");
@@ -169,14 +174,14 @@ fn vs() -> @builtin(position) vec4<f32> {
 @compute @workgroup_size(4, 1, 1)
 fn cs() {}
 "#;
-        let stats = ir_stats(source);
+        let stats = ir_stats(source).expect("supported statements");
         assert_eq!(stats.workgroup_x, 4);
         assert_eq!(stats.functions, 1);
     }
 
     #[test]
     fn unparsable_source_is_a_zero_row() {
-        let stats = ir_stats("this is not wgsl");
+        let stats = ir_stats("this is not wgsl").expect("a parse error is a zero row");
         assert_eq!(stats.statements, 0);
         assert_eq!(stats.spirv_ops, None);
         assert_eq!(stats.bytes, "this is not wgsl".len());
