@@ -54,6 +54,7 @@ fn probe_scene(tessellations: &[(u32, u32)]) -> Scene {
             near: ornis_core::units::Meters::new(0.1),
             far: ornis_core::units::Meters::new(100.0),
             projection: CameraProjection::Perspective,
+            active: false,
         },
         ambient: [0.1, 0.1, 0.1],
         ..Scene::default()

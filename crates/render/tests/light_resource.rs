@@ -66,6 +66,7 @@ fn legacy_scene() -> Scene {
             near: ornis_core::units::Meters::new(0.1),
             far: ornis_core::units::Meters::new(100.0),
             projection: CameraProjection::Perspective,
+            active: false,
         },
         ambient: [0.10, 0.10, 0.15],
         ..Scene::default()

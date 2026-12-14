@@ -386,15 +386,7 @@ mod tests {
             name: "shared".into(),
             entities: vec![loaded_entity("a", first), loaded_entity("b", second)],
             lights: Vec::new(),
-            camera: crate::scene::CameraDesc {
-                position: glam::Vec3::new(0.0, 2.5, 9.0),
-                target: glam::Vec3::ZERO,
-                up: ornis_core::units::UnitVec3::Y,
-                fov: ornis_core::units::Degrees::new(60.0),
-                near: ornis_core::units::Meters::new(0.1),
-                far: ornis_core::units::Meters::new(100.0),
-                projection: crate::scene::CameraProjection::Perspective,
-            },
+            camera: crate::scene::CameraDesc::default(),
             ambient: [0.0; 3],
             ..crate::scene::Scene::default()
         };

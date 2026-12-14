@@ -1145,7 +1145,7 @@ mod tests {
     use super::*;
     use glam::Vec3;
     use ornis_assets::scene::{
-        CameraDesc, CameraProjection, LightDesc, MaterialDesc, MeshDesc, ShadowCast, TransformDesc,
+        CameraDesc, LightDesc, MaterialDesc, MeshDesc, ShadowCast, TransformDesc,
     };
     use ornis_core::units::{Clamped01, PositiveF32};
     use ornis_core::{Color, Degrees, Lux, Stage as CoreStage, Time, UnitVec3};
@@ -1188,15 +1188,7 @@ mod tests {
             name: "runtime-test".into(),
             entities: vec![entity("a", -1.0), entity("b", 1.0)],
             lights: Vec::new(),
-            camera: CameraDesc {
-                position: glam::Vec3::new(0.0, 2.5, 9.0),
-                target: glam::Vec3::ZERO,
-                up: ornis_core::units::UnitVec3::Y,
-                fov: ornis_core::units::Degrees::new(60.0),
-                near: ornis_core::units::Meters::new(0.1),
-                far: ornis_core::units::Meters::new(100.0),
-                projection: CameraProjection::Perspective,
-            },
+            camera: CameraDesc::default(),
             ambient: [0.1, 0.1, 0.1],
             ..Scene::default()
         }
@@ -1224,15 +1216,7 @@ mod tests {
                 ..EntityDesc::default()
             }],
             lights: Vec::new(),
-            camera: CameraDesc {
-                position: glam::Vec3::new(0.0, 2.5, 9.0),
-                target: glam::Vec3::ZERO,
-                up: ornis_core::units::UnitVec3::Y,
-                fov: ornis_core::units::Degrees::new(60.0),
-                near: ornis_core::units::Meters::new(0.1),
-                far: ornis_core::units::Meters::new(100.0),
-                projection: CameraProjection::Perspective,
-            },
+            camera: CameraDesc::default(),
             ambient: [0.1, 0.1, 0.1],
             ..Scene::default()
         }
@@ -1781,15 +1765,7 @@ mod tests {
                 },
             ],
             lights: Vec::new(),
-            camera: CameraDesc {
-                position: glam::Vec3::new(0.0, 2.5, 9.0),
-                target: glam::Vec3::ZERO,
-                up: ornis_core::units::UnitVec3::Y,
-                fov: ornis_core::units::Degrees::new(60.0),
-                near: ornis_core::units::Meters::new(0.1),
-                far: ornis_core::units::Meters::new(100.0),
-                projection: CameraProjection::Perspective,
-            },
+            camera: CameraDesc::default(),
             ambient: [0.1, 0.1, 0.1],
             ..Scene::default()
         };
@@ -1864,15 +1840,7 @@ mod tests {
                 },
             ],
             lights: Vec::new(),
-            camera: CameraDesc {
-                position: glam::Vec3::new(0.0, 2.5, 9.0),
-                target: glam::Vec3::ZERO,
-                up: ornis_core::units::UnitVec3::Y,
-                fov: ornis_core::units::Degrees::new(60.0),
-                near: ornis_core::units::Meters::new(0.1),
-                far: ornis_core::units::Meters::new(100.0),
-                projection: CameraProjection::Perspective,
-            },
+            camera: CameraDesc::default(),
             ambient: [0.1, 0.1, 0.1],
             ..Scene::default()
         };

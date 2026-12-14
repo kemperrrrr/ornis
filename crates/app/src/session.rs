@@ -113,8 +113,7 @@ use crate::{
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
-    BodyDesc, CameraDesc, CameraProjection, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene,
-    TransformDesc,
+    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene, TransformDesc,
 };
 use ornis_audio::{AudioPlugin, bridge::install_gameplay_audio_bridge};
 
@@ -265,15 +264,7 @@ impl Default for SceneEnvironment {
     fn default() -> Self {
         Self {
             lights: Vec::new(),
-            camera: CameraDesc {
-                position: glam::Vec3::new(0.0, 2.5, 9.0),
-                target: glam::Vec3::ZERO,
-                up: ornis_core::units::UnitVec3::Y,
-                fov: ornis_core::units::Degrees::new(60.0),
-                near: ornis_core::units::Meters::new(0.1),
-                far: ornis_core::units::Meters::new(100.0),
-                projection: CameraProjection::Perspective,
-            },
+            camera: CameraDesc::default(),
             ambient: [0.10, 0.10, 0.15],
         }
     }
@@ -1286,17 +1277,23 @@ impl EditorSession {
         // Saves always write the current format, even if the source file was
         // legacy; ids and component payloads were assigned on load.
         scene.promote_to_v1();
-        // Last line of defense for the single-camera invariant: whatever
-        // path inserted a second `Camera`, the file the loader rejects must
-        // never reach the disk.
-        let cameras = scene
+        // Last line of defense for the active-camera invariant: several
+        // cameras are fine, several *active* ones are not (the loader would
+        // reject the file). Whatever path set them, it must not reach disk.
+        let active = scene
             .entities
             .iter()
-            .filter(|entity| entity.components.contains_key("Camera"))
+            .filter(|entity| {
+                entity
+                    .components
+                    .get("Camera")
+                    .and_then(|value| serde_json::from_value::<CameraDesc>(value.clone()).ok())
+                    .is_some_and(|camera| camera.active)
+            })
             .count();
-        if cameras > 1 {
+        if active > 1 {
             return Err(SceneFileError::Serialize(format!(
-                "{cameras} Camera components; only one active camera is supported"
+                "{active} Camera components are marked active; only one can be"
             )));
         }
         let ron = scene
@@ -1546,15 +1543,26 @@ fn to_scene_report(world: &EditorSession) -> (Scene, Vec<String>) {
     if !component_lights.is_empty() {
         scene.lights = component_lights;
     }
-    if let Some(value) = scene
+    // The active camera mirrors the environment; with several cameras the
+    // marked one wins, otherwise the first (same rule as the loader).
+    let cameras: Vec<CameraDesc> = scene
         .entities
         .iter()
-        .find_map(|entity| entity.components.get("Camera").cloned())
+        .filter_map(|entity| entity.components.get("Camera").cloned())
+        .filter_map(|value| match serde_json::from_value::<CameraDesc>(value) {
+            Ok(camera) => Some(camera),
+            Err(error) => {
+                eprintln!("scene: Camera component has no typed form: {error}");
+                None
+            }
+        })
+        .collect();
+    if let Some(camera) = cameras
+        .iter()
+        .find(|camera| camera.active)
+        .or(cameras.first())
     {
-        match serde_json::from_value::<CameraDesc>(value) {
-            Ok(camera) => scene.camera = camera,
-            Err(error) => eprintln!("scene: Camera component has no typed form: {error}"),
-        }
+        scene.camera = camera.clone();
     }
     (scene, warnings)
 }
@@ -2479,9 +2487,6 @@ fn set_component(
             "Model references are expanded on load: edit the scene file and reload".to_owned(),
         );
     }
-    if type_name == "Camera" {
-        reject_extra_camera(world, entity)?;
-    }
     let value: Value = serde_json::from_str(json_data).map_err(|e| format!("invalid JSON: {e}"))?;
     let Some(store) = world.store_mut() else {
         return Err("SmartStore not registered".into());
@@ -2572,30 +2577,6 @@ fn field_write_verdict(entry: &AppliedMutation, component: &str, path: &str) -> 
     Ok(())
 }
 
-/// Whether any entity already carries a `Camera` component.
-fn has_camera(world: &EditorSession) -> bool {
-    world.store().is_some_and(|store| {
-        store
-            .read_lane::<CameraDesc>()
-            .is_some_and(|lane| !lane.entities.is_empty())
-    })
-}
-
-/// A scene has one active camera: a second `Camera` write is rejected with
-/// a clear error instead of producing a file the loader rejects.
-fn reject_extra_camera(world: &EditorSession, entity: Entity) -> Result<(), String> {
-    let taken = world.store().is_some_and(|store| {
-        store
-            .read_lane::<CameraDesc>()
-            .is_some_and(|lane| lane.entities.iter().any(|other| *other != entity))
-    });
-    if taken {
-        Err("only one Camera component is supported".into())
-    } else {
-        Ok(())
-    }
-}
-
 /// Instance members are regenerated from their reference: a direct mutation
 /// would be lost on the next save/load. The UI shows them read-only; this is
 /// the contract for every client (API, agent, script).
@@ -2652,20 +2633,28 @@ fn refresh_environment_from_components(world: &mut EditorSession) {
     let lights_lane = store.read_lane::<LightDesc>();
     let camera_lane = store.read_lane::<CameraDesc>();
     let mut lights = Vec::new();
-    let mut camera = None;
+    let mut cameras: Vec<CameraDesc> = Vec::new();
     for entity in &world.alive {
         if let Some(light) = lights_lane.as_ref().and_then(|lane| lane.get(*entity)) {
             lights.push(light.clone());
         }
-        if camera.is_none() {
-            camera = camera_lane
-                .as_ref()
-                .and_then(|lane| lane.get(*entity))
-                .cloned();
+        if let Some(camera) = camera_lane.as_ref().and_then(|lane| lane.get(*entity)) {
+            cameras.push(camera.clone());
         }
     }
     drop(lights_lane);
     drop(camera_lane);
+    // Same rule as the file loader: the marked camera wins, several marks
+    // are ambiguous (keep the previous camera), none keeps the first.
+    let active = cameras.iter().filter(|camera| camera.active).count();
+    let camera = match active {
+        0 => cameras.first().cloned(),
+        1 => cameras.into_iter().find(|camera| camera.active),
+        _ => {
+            eprintln!("scene: {active} active cameras; keeping the previous one");
+            None
+        }
+    };
     let component_backed = world.lights_from_components || !lights.is_empty();
     world.lights_from_components = component_backed;
     if let Some(env) = world.environment_mut() {
@@ -3471,11 +3460,6 @@ fn cmd_create_entity(world: &mut EditorSession, data: &Value) -> Result<String, 
         Some(Value::Object(map)) => parse_overrides(map)?,
         Some(_) => return Err("'components': expected an object".into()),
     };
-    // Same single-camera invariant as `set_component`: reject before the
-    // spawn so the world stays untouched.
-    if overrides.iter().any(|(meta, _)| meta.name() == "Camera") && has_camera(world) {
-        return Err("only one Camera component is supported".into());
-    }
     if overrides
         .iter()
         .any(|(meta, _)| meta.name() == ornis_assets::ModelRef::NAME)
@@ -5933,43 +5917,28 @@ mod tests {
     }
 
     #[test]
-    fn second_camera_write_is_rejected() {
+    fn second_camera_write_is_allowed() {
         const CAMERA: &str = r#"{"position": [1.0, 2.0, 3.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0}"#;
         let mut world = EditorSession::new();
         let first = world.spawn(Some("Main".into()));
         let second = world.spawn(Some("Alt".into()));
         let (ev_tx, ev_rx) = unbounded();
-        world.handle_command(
-            &set_component(first.id(), Some(first.generation()), "Camera", CAMERA),
-            &ev_tx,
+        for entity in [first, second] {
+            world.handle_command(
+                &set_component(entity.id(), Some(entity.generation()), "Camera", CAMERA),
+                &ev_tx,
+            );
+        }
+        assert!(
+            error_events(&ev_rx).is_empty(),
+            "several cameras are allowed; only several *active* ones are not"
         );
-        world.handle_command(
-            &set_component(second.id(), Some(second.generation()), "Camera", CAMERA),
-            &ev_tx,
-        );
-        let errors = error_events(&ev_rx);
-        assert_eq!(
-            errors.len(),
-            1,
-            "only the second camera is rejected: {errors:?}"
-        );
-        assert!(errors[0].contains("Camera"), "{errors:?}");
         let store = world.store().expect("store");
         assert!(
             store
                 .read_lane::<CameraDesc>()
-                .is_some_and(|lane| lane.contains(first) && !lane.contains(second)),
-            "the second entity never got a camera"
+                .is_some_and(|lane| lane.contains(first) && lane.contains(second))
         );
-        // Updating the existing camera stays allowed.
-        world.handle_command(
-            &set_component(first.id(), Some(first.generation()), "Camera", CAMERA),
-            &ev_tx,
-        );
-        assert!(ev_rx.try_iter().all(|event| !matches!(
-            event,
-            GameEvent::CustomEvent { ref cmd_type, .. } if cmd_type.as_str() == "error"
-        )));
     }
 
     #[test]
@@ -7054,7 +7023,7 @@ mod tests {
     }
 
     #[test]
-    fn save_rejects_two_cameras() {
+    fn save_rejects_two_active_cameras() {
         let (mut world, dir) = sandboxed_session("two-cameras-save");
         let path = world.scene_path("editor/scene.ron").expect("sandboxed");
         let first = world.spawn(Some("Main".into()));
@@ -7064,9 +7033,22 @@ mod tests {
             store.insert(first, CameraDesc::default());
             store.insert(second, CameraDesc::default());
         }
-        let error = world.save_scene_file(&path).expect_err("two cameras");
-        assert!(error.to_string().contains("Camera"), "{error}");
-        assert!(!path.as_path().exists(), "nothing was written");
+        // Two inactive cameras save fine (the loader picks the first).
+        world.save_scene_file(&path).expect("two inactive cameras");
+        {
+            let store = world.world_mut().store_mut().expect("store");
+            let mut lane = store.write_lane::<CameraDesc>().expect("lane");
+            if let Some(camera) = lane.get_mut(first) {
+                camera.active = true;
+            }
+            if let Some(camera) = lane.get_mut(second) {
+                camera.active = true;
+            }
+        }
+        let error = world
+            .save_scene_file(&path)
+            .expect_err("two active cameras");
+        assert!(error.to_string().contains("active"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8556,15 +8538,7 @@ mod tests {
             name: "anim-fixture".into(),
             entities: vec![desc("skinned"), desc("plain")],
             lights: Vec::new(),
-            camera: CameraDesc {
-                position: glam::Vec3::new(0.0, 2.5, 9.0),
-                target: glam::Vec3::ZERO,
-                up: ornis_core::units::UnitVec3::Y,
-                fov: ornis_core::units::Degrees::new(60.0),
-                near: ornis_core::units::Meters::new(0.1),
-                far: ornis_core::units::Meters::new(100.0),
-                projection: CameraProjection::Perspective,
-            },
+            camera: CameraDesc::default(),
             ambient: [0.1, 0.1, 0.1],
             ..Scene::default()
         }

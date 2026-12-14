@@ -1163,6 +1163,18 @@ pub struct CameraDesc {
     /// serialize exactly like pre-`projection` payloads.
     #[serde(default, skip_serializing_if = "CameraProjection::is_perspective")]
     pub projection: CameraProjection,
+    /// Whether this is the active camera. A scene may carry several
+    /// `Camera` components; the active one drives the viewport. Absent
+    /// means inactive (and older files never carry it).
+    #[serde(default, skip_serializing_if = "is_inactive")]
+    pub active: bool,
+}
+
+/// `skip_serializing_if` predicate for [`CameraDesc::active`], referenced by
+/// name from the serde attribute (static analysis cannot see that call).
+#[allow(dead_code)]
+fn is_inactive(active: &bool) -> bool {
+    !active
 }
 
 /// Default camera eye height above the origin.
@@ -1188,6 +1200,7 @@ impl Default for CameraDesc {
             near: Meters::new(DEFAULT_CAMERA_NEAR),
             far: Meters::new(DEFAULT_CAMERA_FAR),
             projection: CameraProjection::Perspective,
+            active: false,
         }
     }
 }
@@ -1290,6 +1303,7 @@ impl CameraDesc {
             near,
             far,
             projection: CameraProjection::Perspective,
+            active: false,
         })
     }
 
@@ -1317,6 +1331,7 @@ impl CameraDesc {
             near,
             far,
             projection: CameraProjection::Orthographic { half_height },
+            active: false,
         })
     }
 
@@ -1816,8 +1831,7 @@ impl Scene {
         // components win when present, the root lists stay as the
         // compatibility mirror for format-0 files.
         let mut component_lights = Vec::new();
-        let mut component_camera = None;
-        let mut camera_count = 0;
+        let mut component_cameras: Vec<CameraDesc> = Vec::new();
         for entity in &entities {
             let label = entity_label(entity);
             if let Some(light) =
@@ -1828,22 +1842,10 @@ impl Scene {
             if let Some(camera) =
                 component_value::<CameraDesc>(entity.components.get("Camera"), label, "Camera")?
             {
-                camera_count += 1;
-                if component_camera.is_none() {
-                    component_camera = Some(camera);
-                }
+                component_cameras.push(camera);
             }
         }
-        if camera_count > 1 {
-            // Until S5 introduces an explicit active-camera marker, picking
-            // one silently would hide the others.
-            return Err(SceneError::InvalidEntity {
-                entity: "<camera>".to_owned(),
-                message: format!(
-                    "{camera_count} Camera components; only one active camera is supported"
-                ),
-            });
-        }
+        let component_camera = active_camera(component_cameras)?;
         // Both sources present: the components win, but a hand edit of the
         // root list must not be ignored silently.
         if !component_lights.is_empty() && !file.lights.is_empty() {
@@ -2008,6 +2010,33 @@ impl Scene {
     /// Ambient multiplier as [`LinearRgb`].
     pub fn ambient_units(&self) -> LinearRgb {
         LinearRgb::new(self.ambient)
+    }
+}
+
+/// The active camera among the `Camera` components.
+///
+/// Several cameras are allowed; exactly one is active. If none is marked, the
+/// first in file order wins (documented default). More than one marked is an
+/// error: the viewport would be ambiguous.
+fn active_camera(cameras: Vec<CameraDesc>) -> Result<Option<CameraDesc>, SceneError> {
+    let active: Vec<&CameraDesc> = cameras.iter().filter(|camera| camera.active).collect();
+    match active.as_slice() {
+        [camera] => Ok(Some((*camera).clone())),
+        [] if cameras.len() > 1 => {
+            eprintln!(
+                "scene: {} Camera components, none active; the first is used",
+                cameras.len()
+            );
+            Ok(cameras.into_iter().next())
+        }
+        [] => Ok(None),
+        _ => Err(SceneError::InvalidEntity {
+            entity: "<camera>".to_owned(),
+            message: format!(
+                "{} Camera components are marked active; only one can be",
+                active.len()
+            ),
+        }),
     }
 }
 
@@ -2820,6 +2849,7 @@ Scene(
             near: Meters::new(0.1),
             far: Meters::new(100.0),
             projection: CameraProjection::Perspective,
+            active: false,
         };
         let legacy_camera = legacy::Camera {
             position: [0.0, 2.5, 9.0],
@@ -3731,23 +3761,38 @@ Scene(
     }
 
     #[test]
-    fn more_than_one_camera_component_is_rejected() {
-        let camera = r#""Camera": {"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0},"#;
-        let ron = V1_SCENE_RON
-            .replace(
-                "\"Velocity\": [1.0, 2.0, 3.0],",
-                &format!("{camera} \"Velocity\": [1.0, 2.0, 3.0],"),
+    fn active_camera_rule_handles_several_cameras() {
+        let camera = |active: &str| {
+            format!(
+                r#""Camera": {{"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0{active}}},"#
             )
-            .replace(
-                "\"Name\": \"Weapon\",",
-                &format!("\"Name\": \"Weapon\", {camera}"),
-            );
-        let error = Scene::from_ron(&ron).expect_err("two cameras");
-        assert!(error.to_string().contains("Camera"), "{error}");
-        // One camera component is fine and becomes the scene camera.
+        };
+        let two = |first: &str, second: &str| {
+            V1_SCENE_RON
+                .replace(
+                    "\"Velocity\": [1.0, 2.0, 3.0],",
+                    &format!("{} \"Velocity\": [1.0, 2.0, 3.0],", camera(first)),
+                )
+                .replace(
+                    "\"Name\": \"Weapon\",",
+                    &format!("\"Name\": \"Weapon\", {}", camera(second)),
+                )
+        };
+        // Marked camera wins over the earlier one.
+        let scene = Scene::from_ron(&two(r#", "active": false"#, r#", "active": true"#))
+            .expect("two cameras");
+        assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));
+        // No marker: the first in file order is the documented default.
+        let scene = Scene::from_ron(&two("", "")).expect("default");
+        assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));
+        // Two markers are ambiguous.
+        let error = Scene::from_ron(&two(r#", "active": true"#, r#", "active": true"#))
+            .expect_err("two active cameras");
+        assert!(error.to_string().contains("active"), "{error}");
+        // One camera stays the scene camera.
         let single = V1_SCENE_RON.replace(
             "\"Velocity\": [1.0, 2.0, 3.0],",
-            &format!("{camera} \"Velocity\": [1.0, 2.0, 3.0],"),
+            &format!("{} \"Velocity\": [1.0, 2.0, 3.0],", camera("")),
         );
         let scene = Scene::from_ron(&single).expect("one camera");
         assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));

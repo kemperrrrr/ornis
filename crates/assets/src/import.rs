@@ -40,6 +40,7 @@ fn default_camera() -> CameraDesc {
         near: ornis_core::units::Meters::new(DEFAULT_CAMERA_NEAR),
         far: ornis_core::units::Meters::new(DEFAULT_CAMERA_FAR),
         projection: CameraProjection::Perspective,
+        active: false,
     }
 }
 
