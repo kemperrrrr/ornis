@@ -82,9 +82,9 @@ fn meshlet_stream_renders_the_instance_draw_pixels() {
         eprintln!("SKIPPED (meshlet_stream_renders_the_instance_draw_pixels): no wgpu adapter");
         return;
     };
-    let gpu = (&device, &queue);
-    let (mesh, set) = sphere_batch(&device);
     let instances = field();
+    let (mesh, set) = sphere_batch(&device);
+    let gpu = (&device, &queue);
     let reference = streamed_like_unculled(gpu, (&mesh, &set, &instances), (FIELD_LOD, ROOMY));
     let wrong = sphere_lod_meshlets(1.0, &WRONG_LEVELS);
     let mismatched = streaming(gpu, FIELD_LOD, (&mesh, &wrong, ROOMY));
@@ -141,6 +141,6 @@ fn meshlet_stream_drops_sub_pixel_triangles_without_changing_a_pixel() {
     };
     let (mesh, set) = sphere_batch(&device);
     let instances = dense_field(TINY_SCALE);
-    let gpu = (&device, &queue);
-    streamed_like_unculled(gpu, (&mesh, &set, &instances), (LodSelection::OFF, ROOMY));
+    let batch = (&mesh, &set, instances.as_slice());
+    streamed_like_unculled((&device, &queue), batch, (LodSelection::OFF, ROOMY));
 }

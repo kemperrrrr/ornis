@@ -919,7 +919,6 @@ impl Renderer3D {
             gbuffer_bind_group,
         ) = Self::create_gbuffer_pipeline(
             device,
-            &self.gbuffer,
             &self.camera_buffer,
             &read_lock(&self.per_object_buffer),
             &read_lock(&self.material_buffer),

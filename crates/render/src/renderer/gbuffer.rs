@@ -440,7 +440,6 @@ impl Renderer3D {
 
     pub(super) fn create_gbuffer_pipeline(
         device: &wgpu::Device,
-        _gbuffer: &GBufferTextures,
         camera_buffer: &wgpu::Buffer,
         per_object_buffer: &wgpu::Buffer,
         material_buffer: &wgpu::Buffer,
@@ -594,14 +593,8 @@ impl Renderer3D {
         mesh: &Mesh,
         instance_count: u32,
     ) {
-        self.render_gbuffer_batch_with_custom(
-            device,
-            encoder,
-            g,
-            mesh,
-            BatchDraw::Direct { instance_count },
-            &[],
-        );
+        let batch = BatchDraw::Direct { instance_count };
+        self.render_gbuffer_batch_with_custom((device, encoder), g, mesh, batch, &[]);
     }
 
     // qual:api — production entry for the frame wiring slice; in-tree
@@ -623,14 +616,8 @@ impl Renderer3D {
         mesh: &Mesh,
         culler: &Culler,
     ) {
-        self.render_gbuffer_batch_with_custom(
-            device,
-            encoder,
-            g,
-            mesh,
-            BatchDraw::Indirect { culler },
-            &[],
-        );
+        let batch = BatchDraw::Indirect { culler };
+        self.render_gbuffer_batch_with_custom((device, encoder), g, mesh, batch, &[]);
     }
 
     /// Record the gbuffer pass with per-entity custom draws: the shared
@@ -667,7 +654,7 @@ impl Renderer3D {
         let guard = read_lock(&self.culler);
         let batch =
             select_shared_batch(self.indirect_batch_ready(), guard.as_ref(), instance_count);
-        self.render_gbuffer_batch_with_custom(device, encoder, g, mesh, batch, customs);
+        self.render_gbuffer_batch_with_custom((device, encoder), g, mesh, batch, customs);
     }
 
     /// Shared core of the gbuffer entry points: one cleared pass, the
@@ -675,8 +662,7 @@ impl Renderer3D {
     /// entries in order.
     fn render_gbuffer_batch_with_custom(
         &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        (device, encoder): (&wgpu::Device, &mut wgpu::CommandEncoder),
         g: &GbufferTargets<'_>,
         mesh: &Mesh,
         batch: BatchDraw<'_>,

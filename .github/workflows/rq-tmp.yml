@@ -1,5 +1,6 @@
 # TEMPORARY (#235): diffs the rustqual findings of this branch against master and commits the
 # diff back, since the quality job's annotations truncate the report. Removed before the merge.
+# Run 3: after the gate reorder and the g-buffer parameter fixes.
 name: Rustqual findings diff (temporary)
 on:
   push:
