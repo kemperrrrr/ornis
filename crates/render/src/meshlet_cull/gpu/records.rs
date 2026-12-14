@@ -71,7 +71,7 @@ mod tests {
     use glam::{Mat4, Vec3};
 
     use super::{level_records, record_offset};
-    use crate::meshlet_cull::{MeshletFrame, MeshletView};
+    use crate::meshlet_cull::{MeshletFrame, MeshletScreen, MeshletView};
 
     #[test]
     fn the_records_are_numbered_by_their_place() {
@@ -96,6 +96,39 @@ mod tests {
             .collect();
         assert_eq!(chunks, [(0, 2), (2, 2), (4, 1), (5, 2)]);
         assert!(records.iter().all(|record| record.group_limit == 9));
+    }
+
+    #[test]
+    fn every_record_carries_the_frame_s_projection() {
+        // The triangle stream's pass binds record 0 only (dynamic offset
+        // 0) for the projection, the target and the cone switch: every
+        // record of every level and chunk must carry the frame's.
+        let view_proj = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let view = MeshletView {
+            view_proj,
+            eye: Vec3::ONE,
+            backface: true,
+            screen: Some(MeshletScreen {
+                view_proj,
+                size: (640, 480),
+            }),
+        };
+        let frame = MeshletFrame::new(&view, 100, 50);
+        let records = level_records(&frame, &[0..5, 5..7, 7..9], 3, 2);
+        assert!(records.len() > 1);
+        let shared: Vec<_> = records
+            .iter()
+            .map(|record| {
+                (
+                    record.view_proj,
+                    record.width,
+                    record.height,
+                    record.backface,
+                )
+            })
+            .collect();
+        let first = (view_proj.to_cols_array_2d(), 640, 480, 1);
+        assert!(shared.iter().all(|&record| record == first), "{shared:?}");
     }
 
     #[test]

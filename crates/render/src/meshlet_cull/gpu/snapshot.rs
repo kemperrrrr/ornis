@@ -3,8 +3,12 @@
 //! device gates that check the kernel against the CPU reference.
 
 use super::occlusion::PAIR_WORDS;
+use super::stream::PAIR_VERTICES;
 use super::{INSTANCE_COUNT_WORD, ListLayout, MeshletCull};
-use crate::meshlet_cull::MESHLET_DRAW_WORDS;
+use crate::meshlet_cull::{MESHLET_DRAW_WORDS, TRIANGLE_CORNERS};
+
+/// Corners of one stream triangle.
+const CORNERS: usize = TRIANGLE_CORNERS as usize;
 use crate::meshlet_cull::reference::MeshletPair;
 
 /// The output of one culling, read back from the GPU.
@@ -24,6 +28,38 @@ pub struct MeshletSnapshot {
     /// The deferred count the early phase reached (past the room when
     /// pairs were drawn early instead); `0` without one.
     pub deferred_count: u32,
+}
+
+/// The output of one triangle stream, read back from the GPU.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeshletStreamSnapshot {
+    /// The stream's pairs, in no fixed order.
+    pub pairs: Vec<MeshletPair>,
+    /// The kept triangles, in no fixed order: the pair's slot in
+    /// [`Self::pairs`] and the three corners (vertices within the meshlet).
+    pub triangles: Vec<(u32, [u32; CORNERS])>,
+    /// The stream's draw record (`DrawIndexedIndirectArgs` words).
+    pub draw: [u32; MESHLET_DRAW_WORDS],
+    /// Words of the index buffer: the room's index slots.
+    pub index_words: usize,
+    /// Index words past the record's count that are not `0` (the buffer's
+    /// initial contents): writes past the count.
+    pub strays: usize,
+}
+
+/// The triangles of `indices`, `count` of them taken: per triangle the
+/// pair's slot and its corners (each index is `slot · PAIR_VERTICES +
+/// corner`).
+fn decode_triangles(indices: &[u32], count: u32) -> Vec<(u32, [u32; CORNERS])> {
+    let vertices = PAIR_VERTICES as u32;
+    indices
+        .chunks_exact(CORNERS)
+        .take(count as usize / CORNERS)
+        .map(|corners| {
+            let slot = corners[0] / vertices;
+            (slot, std::array::from_fn(|at| corners[at] % vertices))
+        })
+        .collect()
 }
 
 /// The deferred pairs of a deferred buffer `deferred` with room for
@@ -97,6 +133,47 @@ impl MeshletCull {
             deferred: decode_deferred(&deferred, (room, count)),
             deferred_count: count,
             ..snapshot
+        })
+    }
+}
+
+impl MeshletCull {
+    /// Reads back the last triangle stream (after its submit); [`None`]
+    /// without one or when the readback failed.
+    ///
+    /// `#[doc(hidden)]`: public only for the device gate, not a stable API.
+    // qual:api — external consumer is the meshlet parity gate (separate crate root).
+    #[doc(hidden)]
+    pub fn stream_snapshot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<MeshletStreamSnapshot> {
+        let (stream, frame) = (self.stream_draw()?, self.recorded_stream()?);
+        let read = |buffer: &wgpu::Buffer| {
+            let bytes = crate::read_bytes_back(device, queue, buffer, buffer.size())?;
+            Some(bytemuck::pod_collect_to_vec::<u8, u32>(&bytes))
+        };
+        let (draw, pairs, indices) = (
+            read(&self.draw)?,
+            read(stream.pairs)?,
+            read(stream.indices)?,
+        );
+        let record = draw.get(frame.draw_word as usize..)?;
+        let record: [u32; MESHLET_DRAW_WORDS] = std::array::from_fn(|word| record[word]);
+        let listed = pairs
+            .get((u64::from(frame.room) * PAIR_WORDS) as usize)
+            .copied()?;
+        Some(MeshletStreamSnapshot {
+            pairs: decode_deferred(&pairs, (frame.room, listed)),
+            triangles: decode_triangles(&indices, record[0]),
+            draw: record,
+            index_words: indices.len(),
+            strays: indices
+                .iter()
+                .skip(record[0] as usize)
+                .filter(|&&word| word != 0)
+                .count(),
         })
     }
 }

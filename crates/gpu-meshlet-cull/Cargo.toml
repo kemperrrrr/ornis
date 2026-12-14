@@ -10,6 +10,7 @@ description = "Meshlet culling and index compaction of the shared mesh batch on 
 [dependencies]
 ornis-gpu-hiz = { path = "../gpu-hiz", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+ornis-gpu-triangle-cull = { path = "../gpu-triangle-cull", version = "0.1.0" }
 
 [lib]
 crate-type = ["rlib"]
