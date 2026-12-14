@@ -580,7 +580,9 @@ pub const TEXTURE_HEIGHT_2D_F32X4: &str = "texture_height_2d_f32x4";
 
 /// `textureSampleLevel` of a `texture_3d<f32>`: one lane of `vec4`.
 ///
-/// The coordinate is a `vec3<f32>`; the sampler filters trilinearly.
+/// The coordinate is a `vec3<f32>`; the sampler filters trilinearly between
+/// the eight surrounding texels. The mip level is always 0 (a compute stage
+/// has no implicit derivatives): this is not mip interpolation.
 pub const TEXTURE_SAMPLE_LEVEL_3D_F32X4: &str = "texture_sample_level_3d_f32x4";
 
 /// `textureLoad` of a `texture_3d<f32>`: one lane of the texel at `vec3<i32>`.

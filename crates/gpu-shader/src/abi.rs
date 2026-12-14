@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=920) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
+// qual:allow(srp, file_length=921) reason: "one shim per ornis_gpu import, grouped by the operation they lower to"
 //! The `ornis_gpu` imports the SDK methods lower to.
 //!
 //! This is the SDK's only `unsafe` module, mirroring `ornis-gpu-abi`'s rule that
@@ -857,9 +857,15 @@ pub(crate) fn texture_sample_cube(
     ))
 }
 
-/// One lane of `textureSampleLevel(volume, sampler, vec3(x, y, z), lod)`.
+/// One lane of `textureSampleLevel(volume, sampler, vec3(x, y, z), 0.0)`.
+///
+/// The mip level is always 0: a compute stage has no implicit derivatives,
+/// and the volume path does not need mips. Trilinear here means the hardware
+/// interpolating between the eight surrounding texels, not between mip
+/// levels.
 // qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
-// qual:allow(srp, max_parameters=9) reason: "one operand per import argument: two binding pairs, the 3D coordinate, the level and the lane"
+// qual:allow(srp, max_parameters=8) reason: "one operand per import argument: two binding pairs, the 3D coordinate and the lane"
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn texture_sample_level_volume(
     group: u32,

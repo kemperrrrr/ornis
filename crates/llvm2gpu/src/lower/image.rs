@@ -1,6 +1,8 @@
 //! Image loads, texel coordinates and numeric casts.
 
 use super::SCALAR_WIDTH;
+use super::VEC2_LANES;
+use super::VEC3_LANES;
 use super::VEC4_LANES;
 use super::emit::const_u32;
 use super::emit::scalar;
@@ -13,6 +15,19 @@ use crate::parse::Operand;
 
 /// Operands of a volume texel load: group, binding, x, y, z, lane.
 const VOLUME_LOAD_ARGS: usize = 6;
+
+/// Components of `ImageQuery::Size` for `dim`.
+///
+/// A 3D texture reports `(x, y, z)`, a 2D or cube `(x, y)`, a 1D `(x)`.
+/// Arrayed forms append the layer count, which no caller of this subset asks
+/// for.
+fn size_axes(dim: naga::ImageDimension) -> u32 {
+    match dim {
+        naga::ImageDimension::D1 => 1,
+        naga::ImageDimension::D3 => VEC3_LANES,
+        naga::ImageDimension::D2 | naga::ImageDimension::Cube => VEC2_LANES,
+    }
+}
 
 impl<'a, 'b> Lowerer<'a, 'b> {
     /// The expression `request` already emitted in this basic block, else
@@ -92,7 +107,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         y: &Operand,
         sample: Option<&Operand>,
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
-        let coordinate = self.texel_coord(out, x, y)?;
+        let coordinate = self.texel_coord(out, &[x, y])?;
         self.image_load_at(out, image, multisampled, coordinate, sample)
     }
 
@@ -156,6 +171,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let group = const_u32(&args[0])?;
         let binding = const_u32(&args[1])?;
+        if axis >= size_axes(dim) {
+            // A 2D size has no z component: asking for one is a caller bug,
+            // not an empty result.
+            return Err(TranslateError::unsupported());
+        }
         let image = self.builders.texture_of(group, binding, kind, dim, false)?;
         let handle = self.image_expr(
             out,
@@ -222,50 +242,29 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.cast_expr(out, expr, kind)
     }
 
+    /// `vecN<i32>` from `N` `u32` operands (a texel coordinate).
+    ///
+    /// One path for the 2D and volume forms: the vector width is the operand
+    /// count.
     pub(crate) fn texel_coord(
         &mut self,
         out: &mut naga::Block,
-        x: &Operand,
-        y: &Operand,
+        coords: &[&Operand],
     ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
-        let x = self.operand(out, x)?;
-        let y = self.operand(out, y)?;
-        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Sint);
-        let x = self.expr(out, naga::Expression::Bitcast { expr: x, ty });
-        let y = self.expr(out, naga::Expression::Bitcast { expr: y, ty });
-        let ty = self.builders.ivec2();
-        Ok(self.expr(
-            out,
-            naga::Expression::Compose {
-                ty,
-                components: vec![x, y],
-            },
-        ))
-    }
-
-    /// `vec3<i32>(x, y, z)` from three `u32` operands (a volume texel).
-    pub(crate) fn texel_coord3(
-        &mut self,
-        out: &mut naga::Block,
-        x: &Operand,
-        y: &Operand,
-        z: &Operand,
-    ) -> Result<naga::Handle<naga::Expression>, TranslateError> {
-        let x = self.operand(out, x)?;
-        let y = self.operand(out, y)?;
-        let z = self.operand(out, z)?;
-        let ty = scalar(&mut self.builders.module, naga::ScalarKind::Sint);
-        let x = self.expr(out, naga::Expression::Bitcast { expr: x, ty });
-        let y = self.expr(out, naga::Expression::Bitcast { expr: y, ty });
-        let z = self.expr(out, naga::Expression::Bitcast { expr: z, ty });
-        let ty = self.builders.ivec3();
-        Ok(self.expr(
-            out,
-            naga::Expression::Compose {
-                ty,
-                components: vec![x, y, z],
-            },
-        ))
+        let mut components = Vec::with_capacity(coords.len());
+        for coord in coords {
+            let value = self.operand(out, coord)?;
+            let ty = scalar(&mut self.builders.module, naga::ScalarKind::Sint);
+            components.push(self.expr(out, naga::Expression::Bitcast { expr: value, ty }));
+        }
+        let ty = if coords.len() == VEC2_LANES as usize {
+            self.builders.ivec2()
+        } else if coords.len() == VEC3_LANES as usize {
+            self.builders.ivec3()
+        } else {
+            return Err(TranslateError::unsupported());
+        };
+        Ok(self.expr(out, naga::Expression::Compose { ty, components }))
     }
 
     /// Lane of `textureLoad(volume, vec3<i32>(x, y, z), 0)`.
@@ -292,7 +291,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             naga::ImageDimension::D3,
             false,
         )?;
-        let coordinate = self.texel_coord3(out, &args[2], &args[3], &args[4])?;
+        let coordinate = self.texel_coord(out, &[&args[2], &args[3], &args[4]])?;
         let texel = self.image_load_at(out, image, false, coordinate, None)?;
         Ok(self.expr(
             out,
@@ -301,5 +300,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 index: lane,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size_axes;
+
+    #[test]
+    fn a_size_axis_follows_the_dimension() {
+        // The guard rejects axis 2 for a 2D size and accepts it for a volume.
+        assert!(2 >= size_axes(naga::ImageDimension::D2));
+        assert!(2 < size_axes(naga::ImageDimension::D3));
+        assert!(1 >= size_axes(naga::ImageDimension::D1));
     }
 }

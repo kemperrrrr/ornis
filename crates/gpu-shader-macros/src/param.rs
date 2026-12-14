@@ -61,6 +61,23 @@ impl Kind {
         }
     }
 
+    /// Attribute spelling of the kind (`texture_3d`).
+    fn attr_name(self) -> &'static str {
+        match self {
+            Self::Uniform => "uniform",
+            Self::StorageBuffer => "storage_buffer",
+            Self::Texture2d => "texture_2d",
+            Self::Texture2dU32 => "texture_2d_u32",
+            Self::TextureCube => "texture_cube",
+            Self::Texture3d => "texture_3d",
+            Self::DepthTexture2d => "depth_texture_2d",
+            Self::DepthTexture2dArray => "depth_texture_2d_array",
+            Self::DepthCubeArray => "depth_texture_cube_array",
+            Self::ComparisonSampler => "comparison_sampler",
+            Self::Sampler => "sampler",
+        }
+    }
+
     /// Whether the binding carries only group and binding, no element type.
     fn is_binding_only(self) -> bool {
         matches!(
@@ -235,19 +252,7 @@ fn resolve(
             ty,
             format!(
                 "a `{}` parameter must be `{}`, not `{}`",
-                match kind {
-                    Kind::Uniform => "uniform",
-                    Kind::StorageBuffer => "storage_buffer",
-                    Kind::Texture2d => "texture_2d",
-                    Kind::Texture2dU32 => "texture_2d_u32",
-                    Kind::TextureCube => "texture_cube",
-                    Kind::Texture3d => "texture_3d",
-                    Kind::DepthTexture2d => "depth_texture_2d",
-                    Kind::DepthTexture2dArray => "depth_texture_2d_array",
-                    Kind::DepthCubeArray => "depth_texture_cube_array",
-                    Kind::ComparisonSampler => "comparison_sampler",
-                    Kind::Sampler => "sampler",
-                },
+                kind.attr_name(),
                 kind.type_name(),
                 segment.ident
             ),
@@ -314,18 +319,7 @@ fn resolve_texture(ty: &Type, kind: Kind, group: u32, binding: u32) -> syn::Resu
             ty,
             format!(
                 "a `{}` parameter must be `{}`, not `{}`",
-                match kind {
-                    Kind::Texture2d => "texture_2d",
-                    Kind::Texture2dU32 => "texture_2d_u32",
-                    Kind::TextureCube => "texture_cube",
-                    Kind::Texture3d => "texture_3d",
-                    Kind::DepthTexture2d => "depth_texture_2d",
-                    Kind::DepthTexture2dArray => "depth_texture_2d_array",
-                    Kind::DepthCubeArray => "depth_texture_cube_array",
-                    Kind::ComparisonSampler => "comparison_sampler",
-                    Kind::Sampler => "sampler",
-                    Kind::Uniform | Kind::StorageBuffer => kind.type_name(),
-                },
+                kind.attr_name(),
                 kind.type_name(),
                 segment.ident
             ),

@@ -1295,8 +1295,33 @@ start:
     assert!(wgsl.contains("texture_3d<f32>"), "{wgsl}");
     assert!(wgsl.contains("textureSampleLevel("), "{wgsl}");
     assert!(wgsl.contains("textureLoad("), "{wgsl}");
-    // The size query is a vec3: the depth axis is the third component.
+    // The size query is a vec3: it comes from textureDimensions and the
+    // depth axis is its third component.
+    assert!(wgsl.contains("textureDimensions("), "{wgsl}");
     assert!(wgsl.contains(".z"), "the depth axis is read: {wgsl}");
+}
+
+#[test]
+fn a_volume_with_a_bad_operand_or_binding_is_rejected() {
+    let prefix = "declare float @texture_load_3d_f32x4(i32, i32, i32, i32, i32, i32)\n\
+                  declare i32 @texture_width_2d_f32x4(i32, i32)\n\
+                  declare i32 @texture_width_3d_f32x4(i32, i32)\n\
+                  define dso_local void @cs_main(i32 %id) {\nstart:\n";
+    let suffix = "\n  ret void\n}\n";
+    let cases = [
+        // Wrong operand count.
+        "  %a = call float @texture_load_3d_f32x4(i32 0, i32 1, i32 %id, i32 0, i32 0)",
+        // Lane past vec4.
+        "  %a = call float @texture_load_3d_f32x4(i32 0, i32 1, i32 %id, i32 0, i32 0, i32 4)",
+        // Runtime binding index.
+        "  %a = call float @texture_load_3d_f32x4(i32 %id, i32 1, i32 0, i32 0, i32 0, i32 0)",
+        // One binding requested as both 2D and 3D.
+        "  %w = call i32 @texture_width_2d_f32x4(i32 0, i32 1)\n  %v = call i32 @texture_width_3d_f32x4(i32 0, i32 1)",
+    ];
+    for body in cases {
+        let ir = format!("{prefix}{body}{suffix}");
+        assert!(translate(&ir).is_err(), "must reject: {body}");
+    }
 }
 
 #[test]

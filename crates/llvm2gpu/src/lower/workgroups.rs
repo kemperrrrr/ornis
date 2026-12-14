@@ -74,6 +74,7 @@ impl Builders {
         ))
     }
 
+    /// The cached `vec2<i32>` type.
     pub(crate) fn ivec2(&mut self) -> naga::Handle<naga::Type> {
         if let Some(ty) = self.ivec2 {
             return ty;
@@ -95,6 +96,7 @@ impl Builders {
         ty
     }
 
+    /// The cached `vec3<i32>` type.
     pub(crate) fn ivec3(&mut self) -> naga::Handle<naga::Type> {
         if let Some(ty) = self.ivec3 {
             return ty;
