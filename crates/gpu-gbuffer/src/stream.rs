@@ -140,24 +140,11 @@ mod tests {
 
     #[test]
     fn every_input_location_maps_to_its_row_word() {
-        let words = [
-            POSITION_LOCATION,
-            NORMAL_LOCATION,
-            UV_OUT_LOCATION,
-            TANGENT_LOCATION,
-            HANDEDNESS_LOCATION,
-        ]
-        .map(row_word);
-        assert_eq!(
-            words,
-            [
-                POSITION_WORD,
-                NORMAL_WORD,
-                UV_WORD,
-                TANGENT_WORD,
-                HANDEDNESS_WORD
-            ]
-        );
+        assert_eq!(row_word(POSITION_LOCATION), POSITION_WORD);
+        assert_eq!(row_word(NORMAL_LOCATION), NORMAL_WORD);
+        assert_eq!(row_word(UV_OUT_LOCATION), UV_WORD);
+        assert_eq!(row_word(TANGENT_LOCATION), TANGENT_WORD);
+        assert_eq!(row_word(HANDEDNESS_LOCATION), HANDEDNESS_WORD);
         // The handedness pair closes the row.
         assert_eq!(HANDEDNESS_WORD + 2, VERTEX_WORDS);
     }

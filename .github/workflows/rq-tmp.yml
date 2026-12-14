@@ -1,0 +1,45 @@
+# TEMPORARY (#235): diffs the rustqual findings of this branch against master and commits the
+# diff back, since the quality job's annotations truncate the report. Removed before the merge.
+name: Rustqual findings diff (temporary)
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths:
+      - ".github/workflows/rq-tmp.yml"
+permissions:
+  contents: write
+jobs:
+  diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - name: Build vendored rustqual
+        run: cargo build --release --manifest-path third_party/rustqual/Cargo.toml
+      - name: Findings, branch and master
+        shell: bash
+        run: |
+          rq="$PWD/third_party/rustqual/target/release/rustqual"
+          "$rq" --findings --no-fail > "$RUNNER_TEMP/cur.txt" 2>&1 || true
+          git worktree add "$RUNNER_TEMP/base" origin/master
+          (cd "$RUNNER_TEMP/base" && "$rq" --findings --no-fail > "$RUNNER_TEMP/base.txt" 2>&1 || true)
+          norm() { sed -E 's/:[0-9]+(:[0-9]+)?//g; s/[0-9]+ lines?//g' "$1" | sort; }
+          {
+            echo "## only on the branch"
+            comm -13 <(norm "$RUNNER_TEMP/base.txt") <(norm "$RUNNER_TEMP/cur.txt")
+            echo "## only on master"
+            comm -23 <(norm "$RUNNER_TEMP/base.txt") <(norm "$RUNNER_TEMP/cur.txt")
+            echo "## raw branch lines in the changed files"
+            grep -E "gpu-gbuffer|meshlet_draw|meshlet_stream|gbuffer|mesh\.rs|mesh_upload|renderer/mod\.rs|gbuffer_stream_layout" "$RUNNER_TEMP/cur.txt" || true
+          } > rq-diff.txt
+          wc -l "$RUNNER_TEMP/cur.txt" "$RUNNER_TEMP/base.txt" rq-diff.txt
+      - name: Commit the diff
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add rq-diff.txt
+          git commit -m "chore: rustqual findings diff (temporary, #235)" || exit 0
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"

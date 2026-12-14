@@ -54,7 +54,7 @@ pub(super) const FIELD_LOD: LodSelection = LodSelection {
 /// ones: meshlets of the right shape over the wrong vertices.
 pub(super) const WRONG_LEVELS: [(u32, u32); 3] = [(12, 8), (6, 4), (6, 4)];
 /// Frames of a meshlet run: the third reads the first readback back.
-pub(super) const FRAMES: usize = 4;
+const FRAMES: usize = 4;
 /// Columns and rows of the dense field.
 const DENSE: (usize, usize) = (50, 30);
 /// Scale of the dense field's spheres (about two pixels across at 12 m).
@@ -200,14 +200,12 @@ pub(super) fn frame(
 }
 
 /// The frame of `instances` (over the batch `mesh`, meshlets `set`)
-/// without meshlet culling under `lod`, then [`FRAMES`] frames with it,
-/// each asserted drawn through the meshlets and pixel-identical to the
-/// first; the culled run's last readback.
-fn culled_like_unculled(
+/// without meshlet culling under `lod`, asserted to render the field.
+pub(super) fn unculled_frame(
     gpu: (&wgpu::Device, &wgpu::Queue),
     (mesh, set, instances): (&Mesh, &MeshletSet, &[InstanceData]),
     lod: LodSelection,
-) -> (Vec<u8>, MeshletStats) {
+) -> Vec<u8> {
     let unculled = renderer(gpu, lod, (mesh, set, false));
     let reference = frame(gpu, &unculled, (mesh, instances));
     assert!(
@@ -216,13 +214,37 @@ fn culled_like_unculled(
     );
     assert_eq!(unculled.meshlet_stats(), None, "off culls no meshlet");
     assert_eq!(unculled.meshlet_draw_status(), MeshletDrawStatus::Off);
-    let culled = renderer(gpu, lod, (mesh, set, true));
+    reference
+}
+
+/// [`FRAMES`] frames of `instances` over the batch `mesh` through
+/// `culled`, each asserted to report `status` and pixel-identical to
+/// `reference`.
+pub(super) fn frames_like(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    culled: &Renderer3D,
+    (mesh, instances): (&Mesh, &[InstanceData]),
+    (reference, status): (&[u8], MeshletDrawStatus),
+) {
     for index in 0..FRAMES {
-        let pixels = frame(gpu, &culled, (mesh, instances));
-        let status = culled.meshlet_draw_status();
-        assert_eq!(status, MeshletDrawStatus::Drawn, "frame {index}");
+        let pixels = frame(gpu, culled, (mesh, instances));
+        assert_eq!(culled.meshlet_draw_status(), status, "frame {index}");
         assert!(pixels == reference, "frame {index}: pixels differ");
     }
+}
+
+/// The [`unculled_frame`], then [`FRAMES`] frames with meshlet culling,
+/// each asserted drawn through the meshlets and pixel-identical to it;
+/// the culled run's last readback.
+fn culled_like_unculled(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    (mesh, set, instances): (&Mesh, &MeshletSet, &[InstanceData]),
+    lod: LodSelection,
+) -> (Vec<u8>, MeshletStats) {
+    let reference = unculled_frame(gpu, (mesh, set, instances), lod);
+    let culled = renderer(gpu, lod, (mesh, set, true));
+    let expected = (reference.as_slice(), MeshletDrawStatus::Drawn);
+    frames_like(gpu, &culled, (mesh, instances), expected);
     let stats = culled.meshlet_stats().expect("a readback completed");
     (reference, stats)
 }

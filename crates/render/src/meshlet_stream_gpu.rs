@@ -5,7 +5,8 @@
 //! meshlets' triangles that can produce a fragment are drawn as one
 //! stream through `vs_main_stream`, which pulls each vertex from the
 //! mesh's vertex buffer bound as storage, and must render the pixels of
-//! the instance draw of the same frame, frame after frame:
+//! the instance draw of the same frame, frame after frame, and again with
+//! the stream turned off:
 //!
 //! * the field of spheres straddling the frame edges, at every level,
 //!   mirrored, scaled and rotated, every kept meshlet in the stream;
@@ -17,11 +18,12 @@
 //!
 //! Every frame reports [`MeshletDrawStatus::Streamed`], and a stream over
 //! the wrong meshlets changes the pixels: the premise that the gates
-//! compare the stream's draw. A room of `0` turns it off again.
+//! compare the stream's draw. A room of `0` turns it off again: the
+//! following frames report [`MeshletDrawStatus::Drawn`].
 
 use super::meshlet_draw_gpu::{
-    DENSE_SCALE, FIELD_LOD, FRAMES, TESSELLATION, TINY_SCALE, WRONG_LEVELS, dense_field, field,
-    frame, renderer,
+    DENSE_SCALE, FIELD_LOD, TESSELLATION, TINY_SCALE, WRONG_LEVELS, dense_field, field, frame,
+    frames_like, renderer, unculled_frame,
 };
 use super::{InstanceData, MeshletDrawStatus, Renderer3D, test_util};
 use crate::lod::LodSelection;
@@ -46,32 +48,31 @@ fn streaming(
 }
 
 /// The frame of `instances` (over the batch `mesh`, meshlets `set`)
-/// without meshlet culling under `lod`, then [`FRAMES`] frames through
-/// the stream of `room`, each asserted streamed and pixel-identical to the
-/// first; the reference frame.
+/// without meshlet culling under `lod`, then frames through the stream of
+/// `room`, each asserted streamed and pixel-identical to it, then frames
+/// with the stream off again, drawn through the meshlets' lists; the
+/// reference frame.
 fn streamed_like_unculled(
     gpu: (&wgpu::Device, &wgpu::Queue),
     (mesh, set, instances): (&Mesh, &MeshletSet, &[InstanceData]),
     (lod, room): (LodSelection, u32),
 ) -> Vec<u8> {
-    let unculled = renderer(gpu, lod, (mesh, set, false));
-    let reference = frame(gpu, &unculled, (mesh, instances));
-    assert!(
-        reference.iter().any(|&channel| channel > 0),
-        "the field renders"
-    );
+    let reference = unculled_frame(gpu, (mesh, set, instances), lod);
     let streamed = streaming(gpu, lod, (mesh, set, room));
-    for index in 0..FRAMES {
-        let pixels = frame(gpu, &streamed, (mesh, instances));
-        let status = streamed.meshlet_draw_status();
-        assert_eq!(status, MeshletDrawStatus::Streamed, "frame {index}");
-        assert!(pixels == reference, "frame {index}: pixels differ");
-    }
+    let batch = (mesh, instances);
+    frames_like(
+        gpu,
+        &streamed,
+        batch,
+        (reference.as_slice(), MeshletDrawStatus::Streamed),
+    );
     streamed.set_meshlet_triangle_stream(0);
-    let pixels = frame(gpu, &streamed, (mesh, instances));
-    let status = streamed.meshlet_draw_status();
-    assert_eq!(status, MeshletDrawStatus::Drawn, "a room of 0 is off");
-    assert!(pixels == reference, "the meshlets' lists after the stream");
+    frames_like(
+        gpu,
+        &streamed,
+        batch,
+        (reference.as_slice(), MeshletDrawStatus::Drawn),
+    );
     reference
 }
 

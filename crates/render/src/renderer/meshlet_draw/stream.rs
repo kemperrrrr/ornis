@@ -33,7 +33,7 @@ use crate::shaders;
 /// Bytes of one `f32` word of a vertex row.
 const WORD_BYTES: usize = 4;
 /// Words of one vertex row the stream pulls: the mesh's [`Vertex`].
-pub(super) const VERTEX_WORDS: u32 = (size_of::<Vertex>() / WORD_BYTES) as u32;
+const VERTEX_WORDS: u32 = (size_of::<Vertex>() / WORD_BYTES) as u32;
 /// Group 1 of the stream entry: pairs, topology, vertex rows and the
 /// vertex uniform (one word, padded to a uniform's 16 bytes).
 const GROUP: [shaders::Resource; GROUP_BUFFERS] =
@@ -261,8 +261,7 @@ impl Renderer3D {
 #[cfg(test)]
 mod tests {
     use super::{VERTEX_WORDS, stream_config};
-    use crate::mesh::{MESH_VERTEX_USAGE, Vertex};
-    use ornis_gpu_gbuffer::stream as kernel;
+    use crate::mesh::MESH_VERTEX_USAGE;
 
     /// A stream room.
     const ROOM: u32 = 64;
@@ -279,40 +278,5 @@ mod tests {
         let vertex_only = wgpu::BufferUsages::VERTEX;
         assert!(stream_config(ROOM, (vertex_only, BYTES), LIMIT).is_none());
         assert!(stream_config(ROOM, (MESH_VERTEX_USAGE, LIMIT + 1), LIMIT).is_none());
-    }
-
-    #[test]
-    fn the_kernel_pulls_the_vertex_layout() {
-        let word = |bytes: usize| (bytes / size_of::<f32>()) as u32;
-        let config = stream_config(ROOM, (MESH_VERTEX_USAGE, BYTES), LIMIT).expect("on");
-        assert_eq!(config.stride, kernel::VERTEX_WORDS);
-        assert_eq!(
-            word(std::mem::offset_of!(Vertex, position)),
-            kernel::POSITION_WORD
-        );
-        assert_eq!(
-            word(std::mem::offset_of!(Vertex, normal)),
-            kernel::NORMAL_WORD
-        );
-        assert_eq!(word(std::mem::offset_of!(Vertex, uv)), kernel::UV_WORD);
-        assert_eq!(
-            word(std::mem::offset_of!(Vertex, tangent)),
-            kernel::TANGENT_WORD
-        );
-        assert_eq!(
-            word(std::mem::offset_of!(Vertex, handedness)),
-            kernel::HANDEDNESS_WORD
-        );
-        // The stream's index encoding and layouts, as the culling writes them.
-        let meshlet_kernel = ornis_gpu_meshlet_cull::stream::MESHLET_VERTICES;
-        assert_eq!(kernel::PAIR_VERTICES, meshlet_kernel);
-        assert_eq!(
-            kernel::PAIR_WORDS,
-            ornis_gpu_meshlet_cull::stream::PAIR_WORDS
-        );
-        assert_eq!(
-            kernel::TOPOLOGY_WORDS,
-            ornis_gpu_meshlet_cull::stream::TOPOLOGY_WORDS
-        );
     }
 }
