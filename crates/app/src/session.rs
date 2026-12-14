@@ -74,7 +74,7 @@
 //! changes. Invalid commands never panic: they produce an `error` event and
 //! leave the world (and its version) untouched.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -311,6 +311,8 @@ struct PlaySnapshot {
     instance_members: HashSet<Entity>,
     /// Instance references at Play start.
     instance_descs: HashMap<Entity, ornis_assets::InstanceDesc>,
+    /// Prefab files of the last load at Play start.
+    reference_paths: Vec<PathBuf>,
     /// Stable scene ids at Play start; ids created during Play are dropped on Stop.
     scene_ids: HashMap<Entity, String>,
     /// Reverse id map at Play start.
@@ -389,6 +391,11 @@ pub struct EditorSession {
     /// Assets loaded by the load in progress: a failed load unloads them
     /// from the asset server before it is handed back.
     loaded_assets: Vec<ornis_assets::AssetId>,
+    /// Prefab files read by the last load (canonical paths). The host
+    /// watches them so an external edit re-expands the root scene. Only
+    /// prefab `.ron` files: `Model` (`.glb`/`.gltf`) references load through
+    /// the asset server and are not tracked by this watcher.
+    reference_paths: Vec<PathBuf>,
     /// Authoritative world state captured when Play starts (PLAN §i, E4).
     /// Stop restores it in place so simulation mutations never leak back
     /// into Edit. `None` while in Edit; never written to disk.
@@ -470,6 +477,7 @@ impl Default for EditorSession {
             instance_members: HashSet::new(),
             instance_descs: HashMap::new(),
             loaded_assets: Vec::new(),
+            reference_paths: Vec::new(),
             play_snapshot: None,
         }
     }
@@ -491,6 +499,14 @@ impl EditorSession {
     /// Takes the warnings of the last save (lost attachment, possible skew).
     pub fn take_pending_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_warnings)
+    }
+
+    /// Prefab files read by the last load (canonical paths): the host
+    /// watches them so an external edit re-expands the root scene. Only
+    /// prefab `.ron` files: `Model` (`.glb`/`.gltf`) references load through
+    /// the asset server and are not tracked by this watcher.
+    pub fn reference_paths(&self) -> &[PathBuf] {
+        &self.reference_paths
     }
 
     /// Test seam: a session resolving scene paths against `roots` instead
@@ -570,6 +586,7 @@ impl EditorSession {
                     scene_resources: self.scene_resources.clone(),
                     instance_members: self.instance_members.clone(),
                     instance_descs: self.instance_descs.clone(),
+                    reference_paths: self.reference_paths.clone(),
                     scene_ids: self.scene_ids.clone(),
                     id_entities: self.id_entities.clone(),
                     time: resources.get::<Time>().copied().unwrap_or_default(),
@@ -1023,15 +1040,18 @@ impl EditorSession {
     /// component or a value that does not match the registered schema.
     pub fn load_scene_checked(&mut self, scene: Scene) -> Result<usize, SceneLoadError> {
         let prepared = self.prepare_scene(&scene)?;
-        self.apply_scene(scene, prepared)
+        self.apply_scene(scene, prepared, None)
     }
 
     /// Writes an already prepared scene into a fresh world and swaps it in
-    /// (atomic: the live world is only replaced at the end).
+    /// (atomic: the live world is only replaced at the end). `source` is the
+    /// file the scene came from, when the load was a file load: a failed
+    /// reload of the current source keeps the prefabs it touched watched.
     fn apply_scene(
         &mut self,
         scene: Scene,
         prepared: PreparedScene,
+        source: Option<&Path>,
     ) -> Result<usize, SceneLoadError> {
         let mut fresh = EditorSession::new();
         fresh.scene_roots = self.scene_roots.clone();
@@ -1060,6 +1080,19 @@ impl EditorSession {
                 let loaded: HashSet<_> = fresh.loaded_assets.drain(..).collect();
                 for id in loaded {
                     fresh.world.assets_mut().unload_id(id);
+                }
+                // A failed reload of the *current* source keeps the prefabs
+                // it touched watched: fixing the broken file must trigger
+                // another reload. A failed load of another scene must not
+                // steal the watchers of the live world (its prefabs would
+                // reload the wrong file), so the old set stays.
+                let same_source = source.is_some_and(|source| {
+                    self.loaded_path
+                        .as_deref()
+                        .is_some_and(|loaded| same_file(loaded, source))
+                });
+                if same_source {
+                    self.reference_paths = fresh.reference_paths;
                 }
                 *self.world.assets_mut() = std::mem::take(fresh.world.assets_mut());
                 Err(error)
@@ -1208,32 +1241,81 @@ fn expand_scene_references(
     models: Vec<(String, ornis_assets::ModelRef)>,
     instances: Vec<(String, ornis_assets::InstanceDesc)>,
 ) -> Result<Vec<Entity>, SceneLoadError> {
-    let mut members = Vec::new();
     let mut expander = Expander::new();
-    // One pass in file order (not "all instances, then all models"): spawn
-    // order, budget consumption and which reference hits the limit first must
-    // not depend on the reference kind.
     let mut models: HashMap<String, ornis_assets::ModelRef> = models.into_iter().collect();
     let mut instances: HashMap<String, ornis_assets::InstanceDesc> =
         instances.into_iter().collect();
-    for id in ids {
-        let container = *spawn_handle(by_id, id)?;
-        if let Some(instance) = instances.remove(id) {
-            let expanded = expand_instance(fresh, container, &instance, &mut expander, 0)?;
-            members.extend(expanded.iter().copied());
-            fresh.instance_members.extend(expanded);
-            fresh.instance_descs.insert(container, instance);
+    let round = ReferenceRound {
+        fresh,
+        ids,
+        by_id,
+        models: &mut models,
+        instances: &mut instances,
+        expander: &mut expander,
+        members: Vec::new(),
+    };
+    let expanded = round.expand();
+    // Every prefab touched by this load (parsed or not): the host watches
+    // them, so an edit re-expands the root scene. Written even on the error
+    // path (the caller keeps it for a reload of the current source) so fixing
+    // a broken prefab triggers reload.
+    fresh.reference_paths = expander.visited.into_iter().collect();
+    expanded
+}
+
+/// Mutable state of one expansion pass over the scene's reference containers.
+struct ReferenceRound<'a> {
+    /// World under construction; instances record their members here.
+    fresh: &'a mut EditorSession,
+    /// Container ids in file order.
+    ids: &'a [String],
+    /// Entity of each authored id.
+    by_id: &'a HashMap<String, Entity>,
+    /// Model references left to expand, keyed by container id.
+    models: &'a mut HashMap<String, ornis_assets::ModelRef>,
+    /// Instance references left to expand, keyed by container id.
+    instances: &'a mut HashMap<String, ornis_assets::InstanceDesc>,
+    /// Shared prefab cache, budget and visited set.
+    expander: &'a mut Expander,
+    /// Member entities spawned so far.
+    members: Vec<Entity>,
+}
+
+impl ReferenceRound<'_> {
+    /// Expands every reference container of the round, in file order (not
+    /// "all instances, then all models"): spawn order, budget consumption and
+    /// which reference hits the limit first must not depend on the kind.
+    fn expand(mut self) -> Result<Vec<Entity>, SceneLoadError> {
+        for id in self.ids {
+            let container = *spawn_handle(self.by_id, id)?;
+            if let Some(instance) = self.instances.remove(id) {
+                let spawned = expand_instance(
+                    &mut *self.fresh,
+                    container,
+                    &instance,
+                    &mut *self.expander,
+                    0,
+                )?;
+                self.members.extend(spawned.iter().copied());
+                self.fresh.instance_members.extend(spawned);
+                self.fresh.instance_descs.insert(container, instance);
+            }
+            if let Some(model) = self.models.remove(id) {
+                let spawned = spawn_model_reference(
+                    &mut *self.fresh,
+                    container,
+                    &model.path,
+                    &mut self.expander.budget,
+                )?;
+                self.fresh.instance_members.extend(spawned.iter().copied());
+                // glTF members carry no authored colliders today (the
+                // container does), but they follow the same member rules as
+                // instances.
+                self.members.extend(spawned);
+            }
         }
-        if let Some(model) = models.remove(id) {
-            let expanded =
-                spawn_model_reference(fresh, container, &model.path, &mut expander.budget)?;
-            fresh.instance_members.extend(expanded.iter().copied());
-            // glTF members carry no authored colliders today (the container
-            // does), but they follow the same member rules as instances.
-            members.extend(expanded);
-        }
+        Ok(self.members)
     }
-    Ok(members)
 }
 
 /// Propagates the loaded poses once, then builds the solver bodies: file
@@ -1513,7 +1595,7 @@ impl EditorSession {
             .prepare_scene(&scene)
             .map_err(|e| SceneFileError::Parse(e.to_string()))?;
         let count = self
-            .apply_scene(scene.clone(), prepared)
+            .apply_scene(scene.clone(), prepared, Some(resolved))
             .map_err(|e| SceneFileError::Parse(e.to_string()))?;
         // The swap at the end of `apply_scene` is what keeps the old world
         // intact on failure; this path only runs after it succeeded.
@@ -2286,6 +2368,7 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     world.scene_resources = snapshot.scene_resources;
     world.instance_members = snapshot.instance_members;
     world.instance_descs = snapshot.instance_descs;
+    world.reference_paths = snapshot.reference_paths;
 }
 
 /// JSON snapshot for `GET /api/scene` (see the module docs for the contract).
@@ -3174,6 +3257,11 @@ struct Expander {
     budget: InstanceBudget,
     /// Parsed prefabs of this load, keyed by canonical path.
     prefabs: HashMap<PathBuf, std::sync::Arc<Scene>>,
+    /// Every prefab path touched (including unreadable ones), for the watch.
+    /// Ordered and deduplicated by construction. `Model` (`.glb`/`.gltf`)
+    /// references are not recorded: they load through the asset server, not
+    /// this prefab cache.
+    visited: BTreeSet<PathBuf>,
 }
 
 impl Expander {
@@ -3184,6 +3272,7 @@ impl Expander {
                 remaining: MAX_INSTANCE_ENTITIES,
             },
             prefabs: HashMap::new(),
+            visited: BTreeSet::new(),
         }
     }
 
@@ -3195,6 +3284,10 @@ impl Expander {
         key: &Path,
         source: &str,
     ) -> Result<std::sync::Arc<Scene>, SceneLoadError> {
+        // Recorded before the read: a broken prefab must still be watched,
+        // otherwise fixing it would not trigger a reload. The set does not
+        // consult the cache, so a cached file stays recorded too.
+        self.visited.insert(key.to_path_buf());
         if let Some(cached) = self.prefabs.get(key) {
             return Ok(std::sync::Arc::clone(cached));
         }
@@ -4260,6 +4353,122 @@ impl FileWatch {
     }
 }
 
+/// Reloads the root scene when it or one of its prefabs changed on disk.
+///
+/// The root file goes through the self-save gate and always applies: it is the
+/// source of truth of the whole scene, so an external edit wins even during
+/// Play/Paused (the reload resets the mode). A prefab edit bypasses the gate
+/// (the root file itself did not change, so a pending save fingerprint must
+/// not swallow the reload) and is deferred while Play/Paused is active: the
+/// prefab watchers are left unpolled, so the pending change fires after Stop
+/// instead of silently resetting the mode and dropping the Play snapshot
+/// mid-simulation.
+///
+/// Every prefab watcher is polled, without short-circuit: an unpolled watcher
+/// keeps its stale mtime baseline and fires again on the next tick, a second
+/// reload and a duplicate error for a broken prefab.
+///
+/// Both reloads replace the whole Edit world, so unsaved edits are lost,
+/// exactly like an external edit of the root file. The session tracks no dirty
+/// flag, so a prefab reload cannot ask first and only announces the loss with
+/// a `warning` event after it succeeded.
+fn poll_scene_watches(
+    world: &mut EditorSession,
+    scene_watch: &mut Option<FileWatch>,
+    prefab_watches: &mut [FileWatch],
+    ev_tx: &Sender<GameEvent>,
+) {
+    let mut root_reloaded = false;
+    if scene_watch.as_mut().is_some_and(FileWatch::poll)
+        && let Some(watch) = scene_watch.as_ref()
+    {
+        // The watcher only observes workspace scene files, so this resolve
+        // is a fail-closed formality (defense in depth).
+        match ScenePath::resolve(&world.scene_roots, &watch.path.to_string_lossy()) {
+            Ok(path) => {
+                root_reloaded =
+                    reload_watched_scene(world, &path, ev_tx) == ReloadDecision::Reloaded;
+            }
+            Err(e) => eprintln!("ornis: scene hot-reload skipped: {e}"),
+        }
+    }
+    if !world.mode().is_edit() {
+        return;
+    }
+    // Poll every watcher: a short-circuit leaves the rest on a stale baseline.
+    let changed_prefabs: Vec<PathBuf> = prefab_watches
+        .iter_mut()
+        .filter_map(|watch| watch.poll().then(|| watch.path.clone()))
+        .collect();
+    if changed_prefabs.is_empty() || root_reloaded {
+        return;
+    }
+    // A skipped self-save (or a failed root reload) leaves the world as it
+    // was, so a prefab edit in the same tick still has to apply.
+    let Some(source) = watched_source_path(world) else {
+        return;
+    };
+    match ScenePath::resolve(&world.scene_roots, &source.to_string_lossy()) {
+        Ok(path) => {
+            if reload_scene_file(world, &path, ev_tx) == ReloadDecision::Reloaded {
+                emit_prefab_reload_warning(ev_tx, &changed_prefabs);
+            }
+        }
+        Err(e) => eprintln!("ornis: prefab hot-reload skipped: {e}"),
+    }
+}
+
+/// Announces a prefab-triggered reload after the fact: it already replaced the
+/// Edit world, so the user must know their unsaved edits are gone (there is no
+/// dirty flag to confirm against).
+fn emit_prefab_reload_warning(ev_tx: &Sender<GameEvent>, prefabs: &[PathBuf]) {
+    let names = prefabs
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    emit(
+        ev_tx,
+        "warning",
+        serde_json::json!({
+            "message": format!(
+                "scene reloaded after a prefab edit ({names}): unsaved edits were discarded"
+            ),
+        })
+        .to_string(),
+    );
+}
+
+/// The file the current world was loaded from: the session's source path
+/// when known, the default scene file otherwise. A prefab edit must reload
+/// *that* scene, not whatever `editor/scene.ron` happens to be.
+fn watched_source_path(world: &EditorSession) -> Option<PathBuf> {
+    world.loaded_path.clone().or_else(watched_scene_path)
+}
+
+/// Keeps the prefab watchers in step with the world: a `load_scene`, an asset
+/// reload or a Stop changes `reference_paths`, and the watchers must follow
+/// on the next tick (not only after a hot-reload).
+fn sync_prefab_watches(world: &EditorSession, prefab_watches: &mut Vec<FileWatch>) {
+    let same = prefab_watches
+        .iter()
+        .map(|watch| watch.path.as_path())
+        .eq(world.reference_paths().iter().map(PathBuf::as_path));
+    if !same {
+        *prefab_watches = reference_watches(world);
+    }
+}
+
+/// One watcher per prefab file read by the last load of `world`.
+fn reference_watches(world: &EditorSession) -> Vec<FileWatch> {
+    world
+        .reference_paths()
+        .iter()
+        .cloned()
+        .map(FileWatch::new)
+        .collect()
+}
+
 /// Resolves the scene file the world loads from: `editor/scene.ron`
 /// preferred, `assets/scene.ron` fallback — mirrors `startup_scene_ron`.
 fn watched_scene_path() -> Option<PathBuf> {
@@ -4289,6 +4498,17 @@ fn reload_watched_scene(
         world.last_saved = None;
         return ReloadDecision::SkippedSelfSave;
     }
+    reload_scene_file(world, path, ev_tx)
+}
+
+/// Reloads `path` without the self-save gate: a prefab edit must re-expand the
+/// root scene even when the root file's own fingerprint is still pending.
+fn reload_scene_file(
+    world: &mut EditorSession,
+    path: &ScenePath,
+    ev_tx: &Sender<GameEvent>,
+) -> ReloadDecision {
+    let resolved = path.as_path();
     let was_active = !world.mode().is_edit();
     match world.load_scene_file(path) {
         Ok(count) => {
@@ -4364,6 +4584,9 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
     // is published once instead of on every snapshot.
     emit(&ev_tx, "schema", schema_json());
     let mut scene_watch = watched_scene_path().map(FileWatch::new);
+    // Prefabs read by the last load: an external edit re-expands the root
+    // scene (the watcher above reloads it on its own file change).
+    let mut prefab_watches = reference_watches(&world);
     // Wall clock for the measured tick delta (see [`clamp_frame_dt`]).
     let mut last_tick = Instant::now();
     loop {
@@ -4385,19 +4608,8 @@ fn editor_world_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<GameEvent>) {
                 }
             }
         }
-        if let Some(watch) = scene_watch.as_mut()
-            && watch.poll()
-        {
-            // The watcher only observes workspace scene files, so this
-            // resolve is a fail-closed formality (defense in depth).
-            let watched = watch.path.clone();
-            match ScenePath::resolve(&world.scene_roots, &watched.to_string_lossy()) {
-                Ok(path) => {
-                    reload_watched_scene(&mut world, &path, &ev_tx);
-                }
-                Err(e) => eprintln!("ornis: scene hot-reload skipped: {e}"),
-            }
-        }
+        poll_scene_watches(&mut world, &mut scene_watch, &mut prefab_watches, &ev_tx);
+        sync_prefab_watches(&world, &mut prefab_watches);
         // An asset reload drained inside the tick rebuilds the world in
         // Edit; if it interrupted Play/Paused, announce the mode reset too.
         let mode_before = world.mode();
@@ -6619,6 +6831,66 @@ mod tests {
         .to_owned()
     }
 
+    /// Current text of the `guard` prefab written by [`write_prefab`].
+    fn guard_text(dir: &Path) -> String {
+        fs::read_to_string(dir.join("assets/prefabs/guard.ron")).expect("guard prefab")
+    }
+
+    /// Scene text instantiating `prefab` under one container.
+    fn scene_with_instance(prefab: &str) -> String {
+        format!(
+            r#"
+            Scene(
+                format: 1,
+                name: "level",
+                entities: [
+                    (id: "npc", components: {{"Name": "Npc"}}, instance: (scene: "{prefab}", overrides: {{}})),
+                ],
+                lights: [],
+                ambient: (0.1, 0.1, 0.1),
+            )
+            "#
+        )
+    }
+
+    /// Whether an alive entity carries `name`.
+    fn has_name(world: &EditorSession, name: &str) -> bool {
+        world
+            .alive
+            .iter()
+            .any(|entity| world.name_of(*entity).as_deref() == Some(name))
+    }
+
+    /// Clears the prefab watchers' mtime baselines: the poll logic is what is
+    /// under test, not the filesystem's timestamp granularity
+    /// ([`prefab_watch_fires_on_a_real_mtime_change`] covers the real mtime).
+    fn reset_prefabs(prefab_watches: &mut [FileWatch]) {
+        for watch in prefab_watches.iter_mut() {
+            watch.last_mtime = None;
+        }
+    }
+
+    /// Polls the watchers once with cleared prefab baselines. The root scene
+    /// watcher keeps its baseline unless the test clears it on purpose.
+    fn poll_watches(
+        world: &mut EditorSession,
+        scene_watch: &mut Option<FileWatch>,
+        prefab_watches: &mut [FileWatch],
+        ev_tx: &Sender<GameEvent>,
+    ) {
+        reset_prefabs(prefab_watches);
+        poll_scene_watches(world, scene_watch, prefab_watches, ev_tx);
+    }
+
+    /// [`poll_watches`] for the common case without a root scene watcher.
+    fn poll_prefabs(
+        world: &mut EditorSession,
+        prefab_watches: &mut [FileWatch],
+        ev_tx: &Sender<GameEvent>,
+    ) {
+        poll_watches(world, &mut None, prefab_watches, ev_tx);
+    }
+
     #[test]
     fn instance_expands_with_overrides_and_saves_as_reference() {
         let (mut world, dir) = sandboxed_session("instance");
@@ -6665,6 +6937,406 @@ mod tests {
             first,
             "instance save is stable"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefab_edit_reloads_the_loaded_source_not_the_default() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-source");
+        let scene = write_prefab(&dir);
+        // The default file holds a different world: reloading it by mistake
+        // would show up as its scene name.
+        let default = dir.join("editor/scene.ron");
+        fs::write(
+            &default,
+            r#"Scene(format: 1, name: "default", entities: [], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write default");
+        let custom_path = world.scene_path("editor/custom.ron").expect("sandboxed");
+        fs::write(custom_path.as_path(), scene).expect("write custom");
+        world.load_scene_file(&custom_path).expect("loads custom");
+        let prefab = world.reference_paths()[0].clone();
+        let text = fs::read_to_string(&prefab).expect("prefab");
+        fs::write(&prefab, text.replace("Hat", "Cap")).expect("edit prefab");
+
+        // The scene watcher points at the default file (it never changed).
+        let mut scene_watch = Some(FileWatch::new(default));
+        let mut prefab_watches = reference_watches(&world);
+        poll_watches(&mut world, &mut scene_watch, &mut prefab_watches, &ev_tx);
+        assert_eq!(world.scene_name, "level", "the custom source was reloaded");
+        assert!(
+            world
+                .alive
+                .iter()
+                .any(|entity| world.name_of(*entity).as_deref() == Some("Cap")),
+            "the prefab edit is visible"
+        );
+        // The watchers follow the world (a load changes the reference set).
+        world
+            .load_scene_file(&custom_path)
+            .expect("reloads the custom source");
+        sync_prefab_watches(&world, &mut prefab_watches);
+        assert_eq!(prefab_watches.len(), world.reference_paths().len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The full watcher cycle on the root scene: edit the prefab, poll,
+    /// break it, poll (world kept, error reported, broken file still
+    /// watched), fix it, poll again and see the repaired world.
+    #[test]
+    fn prefab_edit_reloads_the_root_scene() {
+        let (ev_tx, ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-reload");
+        let scene = write_prefab(&dir);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(path.as_path(), scene).expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        let prefab = world
+            .reference_paths()
+            .first()
+            .expect("the prefab is a tracked reference")
+            .clone();
+        assert!(prefab.ends_with("assets/prefabs/guard.ron"), "{prefab:?}");
+
+        // Rename an entity inside the prefab: the poll reloads the root.
+        fs::write(&prefab, guard_text(&dir).replace("Hat", "Cap")).expect("edit prefab");
+        let mut watches = reference_watches(&world);
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert!(has_name(&world, "Cap"), "the prefab edit is visible");
+
+        // A broken prefab keeps the world and reports the error to the UI.
+        let entities_before = world.entity_count();
+        fs::write(&prefab, "not ron {{{").expect("break prefab");
+        let mut watches = reference_watches(&world);
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert_eq!(
+            world.entity_count(),
+            entities_before,
+            "the world is untouched"
+        );
+        assert!(
+            world.reference_paths().contains(&prefab),
+            "the broken prefab stays watched"
+        );
+        let events = drain_all(&ev_rx);
+        assert_eq!(custom_events(&events, "error").len(), 1, "the UI sees it");
+
+        // Fixing it reloads on the next poll: the watch survived the error.
+        fs::write(&prefab, guard_text(&dir).replace("Hat", "Cap")).expect("fix prefab");
+        let mut watches = reference_watches(&world);
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert!(has_name(&world, "Cap"), "the fixed prefab reloads");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_prefab_is_watched() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-nested");
+        let _ = write_prefab(&dir);
+        fs::write(
+            dir.join("assets/prefabs/outer.ron"),
+            r#"
+            Scene(
+                format: 1,
+                name: "outer",
+                entities: [
+                    (id: "inner", components: {"Name": "Inner"}, instance: (
+                        scene: "assets/prefabs/guard.ron",
+                        overrides: {},
+                    )),
+                ],
+                lights: [],
+                ambient: (0.1, 0.1, 0.1),
+            )
+            "#,
+        )
+        .expect("write outer");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            scene_with_instance("assets/prefabs/outer.ron"),
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("nested expands");
+        assert!(
+            world
+                .reference_paths()
+                .iter()
+                .any(|path| path.ends_with("assets/prefabs/outer.ron")),
+            "the referenced prefab is tracked"
+        );
+        assert!(
+            world
+                .reference_paths()
+                .iter()
+                .any(|path| path.ends_with("assets/prefabs/guard.ron")),
+            "the nested prefab is tracked too"
+        );
+
+        // Editing the nested prefab reloads the root scene.
+        let guard = dir
+            .join("assets/prefabs/guard.ron")
+            .canonicalize()
+            .expect("canonical guard");
+        fs::write(&guard, guard_text(&dir).replace("Hat", "Cap")).expect("edit nested");
+        let mut watches = reference_watches(&world);
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert!(has_name(&world, "Cap"), "the nested edit is visible");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_prefab_stays_watched_and_reloads_when_recreated() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-deleted");
+        let scene = write_prefab(&dir);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(path.as_path(), scene).expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        let prefab = world.reference_paths()[0].clone();
+        let text = guard_text(&dir);
+        let mut watches = reference_watches(&world);
+
+        // A deleted prefab cannot reload the world, but the watcher stays.
+        fs::remove_file(&prefab).expect("delete prefab");
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert!(has_name(&world, "Hat"), "the world is untouched");
+
+        // Recreating it fires the same watcher and the world reloads.
+        fs::write(&prefab, text.replace("Hat", "Cap")).expect("recreate prefab");
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert!(has_name(&world, "Cap"), "the recreated prefab reloads");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed load of another scene keeps the live world's watchers: its
+    /// prefabs must not reload the file that is still open.
+    #[test]
+    fn failed_load_of_another_scene_keeps_the_current_watchers() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-failed-load");
+        let scene = write_prefab(&dir);
+        let a_path = world.scene_path("editor/a.ron").expect("sandboxed");
+        fs::write(a_path.as_path(), scene).expect("write a");
+        world.load_scene_file(&a_path).expect("a loads");
+        let a_references = world.reference_paths().to_vec();
+        assert!(!a_references.is_empty());
+
+        // B references a broken prefab: its load fails and A stays live.
+        let broken = dir.join("assets/prefabs/broken.ron");
+        fs::write(&broken, "not ron {{{").expect("write broken");
+        let b_path = world.scene_path("editor/b.ron").expect("sandboxed");
+        fs::write(
+            b_path.as_path(),
+            scene_with_instance("assets/prefabs/broken.ron"),
+        )
+        .expect("write b");
+        world.load_scene_file(&b_path).expect_err("broken prefab");
+        assert_eq!(world.loaded_path.as_deref(), Some(a_path.as_path()));
+        assert_eq!(
+            world.reference_paths(),
+            a_references.as_slice(),
+            "B's prefabs do not steal A's watchers"
+        );
+
+        // Editing B's prefab must not reload A: no watcher fires.
+        let mut watches = reference_watches(&world);
+        fs::write(&broken, guard_text(&dir)).expect("edit broken");
+        let version = world.version();
+        let mut scene_watch = None;
+        poll_scene_watches(&mut world, &mut scene_watch, &mut watches, &ev_tx);
+        assert_eq!(world.version(), version, "A was not reloaded");
+        assert!(has_name(&world, "Hat"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A prefab edit during Play is deferred: the watcher is not polled, so
+    /// the change fires after Stop instead of silently dropping the Play
+    /// snapshot mid-simulation.
+    #[test]
+    fn prefab_reload_is_deferred_until_stop() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-play");
+        let scene = write_prefab(&dir);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(path.as_path(), scene).expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        let prefab = world.reference_paths()[0].clone();
+        let mut watches = reference_watches(&world);
+
+        world.play();
+        fs::write(&prefab, guard_text(&dir).replace("Hat", "Cap")).expect("edit prefab");
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert_eq!(world.mode(), EditorMode::Play, "Play is not interrupted");
+        assert!(has_name(&world, "Hat"), "the reload waits for Stop");
+
+        world.stop();
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert_eq!(world.mode(), EditorMode::Edit);
+        assert!(
+            has_name(&world, "Cap"),
+            "the deferred edit applies after Stop"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A root watcher that only sees the session's own save must not swallow
+    /// a prefab edit from the same tick.
+    #[test]
+    fn prefab_edit_applies_when_the_root_self_save_is_pending() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-self-save");
+        let scene = write_prefab(&dir);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(path.as_path(), scene).expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        // The session's own save leaves the fingerprint the root poll matches.
+        world.save_scene_file(&path).expect("save");
+
+        let mut scene_watch = Some(FileWatch::new(path.as_path().to_path_buf()));
+        let mut watches = reference_watches(&world);
+        let prefab = world.reference_paths()[0].clone();
+        fs::write(&prefab, guard_text(&dir).replace("Hat", "Cap")).expect("edit prefab");
+        // The root watcher must fire for the self-save gate to be exercised.
+        scene_watch.as_mut().expect("watch").last_mtime = None;
+        poll_watches(&mut world, &mut scene_watch, &mut watches, &ev_tx);
+        assert!(
+            has_name(&world, "Cap"),
+            "the prefab edit is not swallowed by the self-save gate"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two prefabs edited together (a `git checkout`) must reload once: every
+    /// watcher is polled, so none keeps a stale baseline for the next tick.
+    #[test]
+    fn two_changed_prefabs_reload_once() {
+        let (ev_tx, ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-two-changed");
+        let _ = write_prefab(&dir);
+        let guard = dir.join("assets/prefabs/guard.ron");
+        let shield = dir.join("assets/prefabs/shield.ron");
+        fs::copy(&guard, &shield).expect("copy prefab");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        let instance = |id: &str, prefab: &str| {
+            format!(
+                r#"(id: "{id}", components: {{"Name": "{id}"}}, instance: (scene: "assets/prefabs/{prefab}", overrides: {{}}))"#
+            )
+        };
+        fs::write(
+            path.as_path(),
+            format!(
+                "Scene(format: 1, name: \"level\", entities: [{}, {}], lights: [], ambient: (0.1, 0.1, 0.1))",
+                instance("a", "guard.ron"),
+                instance("b", "shield.ron")
+            ),
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        let mut watches = reference_watches(&world);
+        assert_eq!(watches.len(), 2, "both prefabs are watched");
+
+        // Both change at once; the baselines are cleared once, together.
+        fs::write(&guard, guard_text(&dir).replace("Hat", "Cap")).expect("edit guard");
+        fs::write(&shield, guard_text(&dir).replace("Hat", "Cap")).expect("edit shield");
+        reset_prefabs(&mut watches);
+        let mut scene_watch = None;
+        poll_scene_watches(&mut world, &mut scene_watch, &mut watches, &ev_tx);
+        let events = drain_all(&ev_rx);
+        assert_eq!(
+            custom_events(&events, "warning").len(),
+            1,
+            "one reload for two edits"
+        );
+
+        // No reset before the second poll: a short-circuited watcher would
+        // still hold its stale baseline and reload again.
+        let version = world.version();
+        poll_scene_watches(&mut world, &mut scene_watch, &mut watches, &ev_tx);
+        assert_eq!(world.version(), version, "no redundant second reload");
+        assert!(drain_all(&ev_rx).is_empty(), "and no duplicate events");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The watcher sees a real filesystem mtime change: no baseline reset, and
+    /// the timestamp is moved forward explicitly so even a coarse (1 s) mtime
+    /// granularity cannot hide the edit.
+    #[test]
+    fn prefab_watch_fires_on_a_real_mtime_change() {
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-mtime");
+        let scene = write_prefab(&dir);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(path.as_path(), scene).expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        let prefab = world.reference_paths()[0].clone();
+        let mut watches = reference_watches(&world);
+
+        fs::write(&prefab, guard_text(&dir).replace("Hat", "Cap")).expect("edit prefab");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&prefab)
+            .expect("open prefab")
+            .set_modified(SystemTime::now() + Duration::from_secs(2))
+            .expect("set mtime");
+
+        let mut scene_watch = None;
+        poll_scene_watches(&mut world, &mut scene_watch, &mut watches, &ev_tx);
+        assert!(has_name(&world, "Cap"), "a real mtime change reloads");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed reload of the current scene keeps its watchers even when the
+    /// second path reaches the same file through a symlink: the source
+    /// comparison is canonical, not lexical.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_source_keeps_the_watchers_of_a_failed_reload() {
+        use std::os::unix::fs::symlink;
+        let (ev_tx, _ev_rx) = unbounded();
+        let (mut world, dir) = sandboxed_session("prefab-symlink-source");
+        let _ = write_prefab(&dir);
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            scene_with_instance("assets/prefabs/guard.ron"),
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        assert!(
+            world
+                .reference_paths()
+                .iter()
+                .any(|reference| reference.ends_with("assets/prefabs/guard.ron")),
+        );
+
+        // The same scene file reached through a symlink now references a
+        // broken prefab: the reload fails but must keep watching it.
+        let broken = dir.join("assets/prefabs/broken.ron");
+        fs::write(&broken, "not ron {{{").expect("write broken");
+        fs::write(
+            path.as_path(),
+            scene_with_instance("assets/prefabs/broken.ron"),
+        )
+        .expect("rewrite scene");
+        symlink(path.as_path(), dir.join("editor/alias.ron")).expect("symlink");
+        let alias = world.scene_path("editor/alias.ron").expect("sandboxed");
+        world.load_scene_file(&alias).expect_err("broken prefab");
+        assert!(
+            world
+                .reference_paths()
+                .iter()
+                .any(|reference| reference.ends_with("assets/prefabs/broken.ron")),
+            "the failed reload keeps its own prefabs watched, not the stale ones"
+        );
+
+        // Fixing the broken prefab reloads through that watcher.
+        fs::write(&broken, guard_text(&dir)).expect("fix broken");
+        let mut watches = reference_watches(&world);
+        poll_prefabs(&mut world, &mut watches, &ev_tx);
+        assert!(has_name(&world, "Hat"), "the fixed prefab reloads");
         let _ = fs::remove_dir_all(&dir);
     }
 
