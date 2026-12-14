@@ -109,7 +109,6 @@ impl Renderer3D {
             gbuffer_bind_group,
         ) = Self::create_gbuffer_pipeline(
             device,
-            &gbuffer,
             &buffers.camera,
             &buffers.per_object,
             &buffers.material,

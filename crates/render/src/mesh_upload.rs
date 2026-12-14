@@ -143,7 +143,7 @@ pub fn to_vertices(
 
 /// Upload validated [`ornis_mesh_editor::MeshData`] to `device` as a [`Mesh`].
 ///
-/// Buffers are created with [`wgpu::BufferUsages::VERTEX`] /
+/// Buffers are created with [`MESH_VERTEX_USAGE`](crate::mesh::MESH_VERTEX_USAGE) /
 /// [`wgpu::BufferUsages::INDEX`] via `create_buffer_init`, exactly like
 /// [`crate::mesh::create_sphere`].
 ///
@@ -158,7 +158,7 @@ pub fn upload_mesh_data(
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("mesh upload vertex buffer"),
         contents: bytemuck::cast_slice(&vertices),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: crate::mesh::MESH_VERTEX_USAGE,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("mesh upload index buffer"),

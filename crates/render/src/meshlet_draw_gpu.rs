@@ -46,18 +46,21 @@ use crate::meshlet_cull::{
 const TESSELLATION: (u32, u32) = (24, 16);
 /// Level boundaries of the field: the near spheres draw level 0, the
 /// 30 m one level 1, the 60 m one level 2.
-const FIELD_LOD: LodSelection = LodSelection {
+pub(super) const FIELD_LOD: LodSelection = LodSelection {
     screen_sizes: [0.15, 0.05, 0.02],
     hysteresis: 0.0,
 };
+/// Three levels inside the finest level's vertices, numbering the wrong
+/// ones: meshlets of the right shape over the wrong vertices.
+pub(super) const WRONG_LEVELS: [(u32, u32); 3] = [(12, 8), (6, 4), (6, 4)];
 /// Frames of a meshlet run: the third reads the first readback back.
 const FRAMES: usize = 4;
 /// Columns and rows of the dense field.
 const DENSE: (usize, usize) = (50, 30);
 /// Scale of the dense field's spheres (about two pixels across at 12 m).
-const DENSE_SCALE: f32 = 0.12;
+pub(super) const DENSE_SCALE: f32 = 0.12;
 /// Scale of the tiny field's spheres (under a pixel across at 12 m).
-const TINY_SCALE: f32 = 0.03;
+pub(super) const TINY_SCALE: f32 = 0.03;
 /// Eye of the probe camera.
 const EYE: [f32; 3] = [0.0, 2.5, 9.0];
 /// Target of the probe camera.
@@ -109,7 +112,7 @@ fn placed(translation: Vec3, scale: f32) -> InstanceData {
 }
 
 /// The field of the first gate (see the module docs).
-fn field() -> Vec<InstanceData> {
+pub(super) fn field() -> Vec<InstanceData> {
     vec![
         placed(Vec3::ZERO, 1.5),
         placed(Vec3::new(2.5, 0.5, -1.0), 1.0),
@@ -133,7 +136,7 @@ fn field() -> Vec<InstanceData> {
 }
 
 /// A screen-filling grid of level-0 spheres scaled by `scale`.
-fn dense_field(scale: f32) -> Vec<InstanceData> {
+pub(super) fn dense_field(scale: f32) -> Vec<InstanceData> {
     let (columns, rows) = DENSE;
     let step = |index: usize, count: usize| (index as f32 + 0.5) / count as f32 * 2.0 - 1.0;
     (0..rows)
@@ -147,10 +150,17 @@ fn dense_field(scale: f32) -> Vec<InstanceData> {
         .collect()
 }
 
+/// The batch mesh of the three-level sphere and its meshlets.
+pub(super) fn sphere_batch(device: &wgpu::Device) -> (Mesh, MeshletSet) {
+    let chain = sphere_lod_chain(TESSELLATION);
+    let mesh = create_sphere_lods(device, 1.0, &chain);
+    (mesh, sphere_lod_meshlets(1.0, &chain))
+}
+
 /// A renderer on the compaction path under `lod`, lit by an unshadowed
 /// key light, with `meshlets` uploaded for the batch `mesh` and meshlet
 /// culling (and its stats) `on` or off.
-fn renderer(
+pub(super) fn renderer(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     lod: LodSelection,
     (mesh, meshlets, on): (&Mesh, &MeshletSet, bool),
@@ -181,7 +191,7 @@ fn renderer(
 
 /// One frame of `instances` through `renderer`: the upload, the armed
 /// compaction (and the meshlet staging), then the routed g-buffer pass.
-fn frame(
+pub(super) fn frame(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
     (mesh, instances): (&Mesh, &[InstanceData]),
@@ -197,14 +207,12 @@ fn frame(
 }
 
 /// The frame of `instances` (over the batch `mesh`, meshlets `set`)
-/// without meshlet culling under `lod`, then [`FRAMES`] frames with it,
-/// each asserted drawn through the meshlets and pixel-identical to the
-/// first; the culled run's last readback.
-fn culled_like_unculled(
+/// without meshlet culling under `lod`, asserted to render the field.
+pub(super) fn unculled_frame(
     gpu: (&wgpu::Device, &wgpu::Queue),
     (mesh, set, instances): (&Mesh, &MeshletSet, &[InstanceData]),
     lod: LodSelection,
-) -> (Vec<u8>, MeshletStats) {
+) -> Vec<u8> {
     let unculled = renderer(gpu, lod, (mesh, set, false));
     let reference = frame(gpu, &unculled, (mesh, instances));
     assert!(
@@ -213,13 +221,37 @@ fn culled_like_unculled(
     );
     assert_eq!(unculled.meshlet_stats(), None, "off culls no meshlet");
     assert_eq!(unculled.meshlet_draw_status(), MeshletDrawStatus::Off);
-    let culled = renderer(gpu, lod, (mesh, set, true));
+    reference
+}
+
+/// [`FRAMES`] frames of `instances` over the batch `mesh` through
+/// `culled`, each asserted to report `status` and pixel-identical to
+/// `reference`.
+pub(super) fn frames_like(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    culled: &Renderer3D,
+    (mesh, instances): (&Mesh, &[InstanceData]),
+    (reference, status): (&[u8], MeshletDrawStatus),
+) {
     for index in 0..FRAMES {
-        let pixels = frame(gpu, &culled, (mesh, instances));
-        let status = culled.meshlet_draw_status();
-        assert_eq!(status, MeshletDrawStatus::Drawn, "frame {index}");
+        let pixels = frame(gpu, culled, (mesh, instances));
+        assert_eq!(culled.meshlet_draw_status(), status, "frame {index}");
         assert!(pixels == reference, "frame {index}: pixels differ");
     }
+}
+
+/// The [`unculled_frame`], then [`FRAMES`] frames with meshlet culling,
+/// each asserted drawn through the meshlets and pixel-identical to it;
+/// the culled run's last readback.
+fn culled_like_unculled(
+    gpu: (&wgpu::Device, &wgpu::Queue),
+    (mesh, set, instances): (&Mesh, &MeshletSet, &[InstanceData]),
+    lod: LodSelection,
+) -> (Vec<u8>, MeshletStats) {
+    let reference = unculled_frame(gpu, (mesh, set, instances), lod);
+    let culled = renderer(gpu, lod, (mesh, set, true));
+    let expected = (reference.as_slice(), MeshletDrawStatus::Drawn);
+    frames_like(gpu, &culled, (mesh, instances), expected);
     let stats = culled.meshlet_stats().expect("a readback completed");
     (reference, stats)
 }
@@ -231,9 +263,8 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
         return;
     };
     let gpu = (&device, &queue);
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(&device, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), field());
+    let (mesh, set) = sphere_batch(&device);
+    let instances = field();
     let (reference, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), FIELD_LOD);
     let finest = set.level(0).expect("level 0").len();
     assert_eq!(
@@ -244,8 +275,7 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
         stats.kept > 0 && (stats.kept as usize) < instances.len() * finest,
         "some meshlets culled, some kept: {stats:?}"
     );
-    // Three levels inside the mesh's vertices, numbering the wrong ones.
-    let wrong = sphere_lod_meshlets(1.0, &[(12, 8), (6, 4), (6, 4)]);
+    let wrong = sphere_lod_meshlets(1.0, &WRONG_LEVELS);
     let mismatched = renderer(gpu, FIELD_LOD, (&mesh, &wrong, true));
     let pixels = frame(gpu, &mismatched, (&mesh, &instances));
     assert!(
@@ -312,9 +342,8 @@ fn meshlet_draw_renders_the_dense_field_one_draw_per_meshlet() {
 /// The dense field culled renders the unculled pixels on `gpu`, its
 /// lists holding many instances each and the cone test dropping meshlets.
 fn dense_field_renders(gpu: (&wgpu::Device, &wgpu::Queue)) {
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(gpu.0, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(DENSE_SCALE));
+    let (mesh, set) = sphere_batch(gpu.0);
+    let instances = dense_field(DENSE_SCALE);
     let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
     let finest = set.level(0).expect("level 0").len();
     assert!(
@@ -335,9 +364,8 @@ fn meshlet_draw_drops_sub_pixel_meshlets_without_changing_a_pixel() {
         );
         return;
     };
-    let chain = sphere_lod_chain(TESSELLATION);
-    let mesh = create_sphere_lods(&device, 1.0, &chain);
-    let (set, instances) = (sphere_lod_meshlets(1.0, &chain), dense_field(TINY_SCALE));
+    let (mesh, set) = sphere_batch(&device);
+    let instances = dense_field(TINY_SCALE);
     let gpu = (&device, &queue);
     let (_, stats) = culled_like_unculled(gpu, (&mesh, &set, &instances), LodSelection::OFF);
     // Every instance is on screen at level 0: what the frustum and cone

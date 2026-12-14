@@ -400,7 +400,6 @@ impl MeshletGeometry {
     /// the triangle stream reads (about a third of the meshlet indices'
     /// size); the stream does not run over a geometry without it. Whether
     /// `set` has one (see [`meshlet_topology`]).
-    // qual:api — the renderer's stream opt-in (#235) and the meshlet parity gate call it.
     pub fn upload_topology(&mut self, device: &wgpu::Device, set: &MeshletSet) -> bool {
         self.topology = meshlet_topology(set).map(|topology| StreamTopology {
             buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

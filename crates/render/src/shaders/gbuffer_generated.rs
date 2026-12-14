@@ -22,6 +22,10 @@ pub const VS_ENTRY: &str = "vs_main";
 /// Vertex entry point that reads the compacted visibility list first.
 pub const VS_INDIRECT_ENTRY: &str = "vs_main_indirect";
 
+/// Vertex entry point of the meshlet triangle stream (#235): it decodes a
+/// stream index and pulls the vertex from storage (no vertex buffer).
+pub const VS_STREAM_ENTRY: &str = "vs_main_stream";
+
 /// Fragment entry point of the translated module.
 pub const FS_ENTRY: &str = "fs_main";
 
@@ -157,6 +161,45 @@ pub(crate) const GBUFFER_INDICES_RESOURCES: &[Resource] = &[Resource {
     kind: ResourceKind::StorageReadArray("u32"),
     min_size: None,
 }];
+
+/// Group-1 resources of the meshlet triangle stream's vertex entry
+/// ([`VS_STREAM_ENTRY`], #235). Its pairs share binding 0 — and its `u32`
+/// words — with the indirect entry's visibility list: one module declares
+/// a binding once.
+pub(crate) const GBUFFER_STREAM_RESOURCES: [Resource; 4] = [
+    Resource {
+        group: 1,
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX,
+        name: "stream_pairs",
+        kind: ResourceKind::StorageReadArray("u32"),
+        min_size: None,
+    },
+    Resource {
+        group: 1,
+        binding: 1,
+        visibility: wgpu::ShaderStages::VERTEX,
+        name: "meshlet_topology",
+        kind: ResourceKind::StorageReadArray("u32"),
+        min_size: None,
+    },
+    Resource {
+        group: 1,
+        binding: 2,
+        visibility: wgpu::ShaderStages::VERTEX,
+        name: "vertex_rows",
+        kind: ResourceKind::StorageReadArray("f32"),
+        min_size: None,
+    },
+    Resource {
+        group: 1,
+        binding: 3,
+        visibility: wgpu::ShaderStages::VERTEX,
+        name: "stream_vertices",
+        kind: ResourceKind::Uniform("u32"),
+        min_size: None,
+    },
+];
 
 #[cfg(test)]
 mod tests {
@@ -295,23 +338,29 @@ mod tests {
         }
     }
 
-    /// The module declares the compacted visibility list the indirect entry
-    /// reads, and the table binds it at that same address.
+    /// The module's group 1 is the stream entry's table, whose binding 0
+    /// is the compacted visibility list the indirect entry reads, at the
+    /// same address and of the same words.
     #[test]
     fn gbuffer_indirect_entry_reads_the_visibility_list() {
         let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("parse");
-        let group_one: Vec<(u32, u32)> = declared_bindings(&module)
+        let mut group_one: Vec<(u32, u32)> = declared_bindings(&module)
             .into_iter()
             .filter(|(group, _)| *group == 1)
             .collect();
-        let expected: Vec<(u32, u32)> = GBUFFER_INDICES_RESOURCES
-            .iter()
-            .map(|resource| (resource.group, resource.binding))
-            .collect();
-        assert_eq!(group_one, expected);
-        assert_eq!(
-            entry_stage(&module, VS_INDIRECT_ENTRY),
-            Some(naga::ShaderStage::Vertex)
-        );
+        group_one.sort_unstable();
+        let address = |resource: &Resource| (resource.group, resource.binding);
+        let stream: Vec<(u32, u32)> = GBUFFER_STREAM_RESOURCES.iter().map(address).collect();
+        assert_eq!(group_one, stream);
+        for resource in GBUFFER_INDICES_RESOURCES {
+            let shared = GBUFFER_STREAM_RESOURCES
+                .iter()
+                .find(|other| address(other) == address(resource))
+                .expect("the stream's table covers the visibility list");
+            assert_eq!(shared.kind, resource.kind, "{}", resource.name);
+        }
+        for entry in [VS_INDIRECT_ENTRY, VS_STREAM_ENTRY] {
+            assert_eq!(entry_stage(&module, entry), Some(naga::ShaderStage::Vertex));
+        }
     }
 }
