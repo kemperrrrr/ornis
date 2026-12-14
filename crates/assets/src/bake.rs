@@ -1041,10 +1041,10 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
         );
         let settings = BakeSettings {
             encoder: EncoderSource::Binary(program),
-            encoder_timeout: Duration::from_millis(200),
+            encoder_timeout: Duration::from_secs(2),
             ..BakeSettings::new(cache_dir("hang"))
         };
-        assert_eq!(settings.encoder_timeout, Duration::from_millis(200));
+        assert_eq!(settings.encoder_timeout, Duration::from_secs(2));
         let source = checker();
         let started = std::time::Instant::now();
         let failure = bake_texture(&settings, &source, TextureRole::BaseColor);
@@ -1060,7 +1060,7 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
             panic!("expected a timeout, got {error:?}");
         };
         assert!(program.contains("fake-basisu"), "{program}");
-        assert!(*millis >= 200, "{millis}");
+        assert!(*millis >= 2000, "{millis}");
         let text = error.to_string();
         assert!(text.contains("timed out"), "{text}");
         assert!(text.contains("killed"), "{text}");
@@ -1072,8 +1072,13 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
     }
 
     /// Deadline for a wrapper whose grandchild must die with the group.
+    ///
+    /// Generous on purpose: the version probe and the process spawn share it,
+    /// and on a loaded machine a shell can take hundreds of milliseconds to
+    /// start (the earlier 500 ms flaked as `encoder resolves: TimedOut`). The
+    /// fake tools sleep 30 s, so "we killed it" still holds.
     #[cfg(unix)]
-    const GROUP_TIMEOUT: Duration = Duration::from_millis(500);
+    const GROUP_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// The call returns long before the fake tool's own 30 s sleep ends, but
     /// not at a tight wall-clock bound: on a loaded machine the kill, the
