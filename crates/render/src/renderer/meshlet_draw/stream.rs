@@ -20,6 +20,19 @@
 //! without it. Its order is not fixed, which the opaque g-buffer does not
 //! see. Without the pixel test's target (multisampled, or the pixel culling
 //! off) the stream drops only degenerate triangles.
+//!
+//! What it buys, from the frame A/B's `_stream` arms on Apple M1 (g-buffer
+//! wall p50 over five runs, each arm next to the same culling without the
+//! stream): on the `dense` scene the stream keeps about 380 000 of the
+//! triangles of its 102 373 kept meshlets and draws the g-buffer about
+//! 6 % faster than the meshlets' lists (7.12 → 6.67 ms, faster in all five
+//! runs; 30 % under the instance draw), on `vertex` about 5 %. With the
+//! LOD selection (few level-0 meshlets) and over low-poly batches it does
+//! not pay: about as fast or up to 17 % slower, and the per-level instance
+//! draw stays ahead. Most of the raster work the stream drops is cheap on a
+//! tiled GPU already, while its triangle test runs over every kept
+//! meshlet's triangles; so it stays opt-in, for dense batches drawn without
+//! the LOD selection.
 
 use super::{MeshletDraw, SharedMeshlets};
 use crate::mesh::Vertex;
