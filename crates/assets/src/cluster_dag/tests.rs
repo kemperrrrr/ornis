@@ -28,6 +28,18 @@ const APART: [f32; 3] = [3.0, 0.0, 0.0];
 /// A stuck ratio under the usual simplification result, so many groups
 /// stick and go on to mix with newer clusters.
 const STICKY: f32 = 0.5;
+/// Cube faces of the two-primitive patch (adjacent: they share a seam),
+/// one primitive each.
+const PRIMITIVES: [usize; 2] = [0, 2];
+/// Pixels per unit of the views that pick each primitive's cut on its own
+/// (from level 0 to the roots), at [`DISTANCES`]`[3]`.
+const STEPS: [f32; 8] = [1.0e12, 3.0e4, 1.0e4, 3.0e3, 1.0e3, 300.0, 100.0, 1.0e-12];
+/// Frequency of the curved texture coordinates of the flat grid.
+const WAVES: f32 = 3.0;
+/// Errors of the flat grid simplified on positions alone stay under this
+/// (the plane's collapses are exact up to rounding).
+const FLAT: f32 = 1.0e-4;
+
 /// Normal, then the two tangents (their cross product the normal), of each
 /// cube face: every face's triangles wind counter-clockwise outwards.
 const FACES: [[[f32; 3]; 3]; 6] = [
@@ -88,6 +100,18 @@ fn two_spheres() -> Mesh {
     positions.extend(moved);
     indices.extend(second);
     (positions, indices)
+}
+
+/// The first cube face as a flat `cells` × `cells` grid in the z = 0 plane,
+/// with curved texture coordinates.
+fn flat_grid(cells: u32) -> (Mesh, Vec<[f32; 2]>) {
+    let (_, indices) = cube_faces(cells, &FACES[..1]);
+    let row = cells + 1;
+    let point = |vertex: u32| [lane(vertex % row, cells), lane(vertex / row, cells), 0.0];
+    let positions: Vec<[f32; 3]> = (0..row * row).map(point).collect();
+    let uv = |point: &[f32; 3]| [(point[0] * WAVES).sin(), (point[1] * WAVES).cos()];
+    let uvs = positions.iter().map(uv).collect();
+    ((positions, indices), uvs)
 }
 
 /// Grid line `index` of `cells` on a cube face, in `[-1, 1]`.
@@ -291,7 +315,7 @@ fn level_zero_covers_the_mesh_and_every_level_indexes_the_source() {
         coarse > 0 && coarse * REDUCTION < indices.len() / CORNERS,
         "{coarse} root triangles"
     );
-    assert!(dag.clusters.levels.len() <= MAX_DAG_LEVELS);
+    assert!(dag.clusters.levels.len() <= DagOptions::DEFAULT.max_levels);
 }
 
 #[test]
@@ -350,7 +374,8 @@ fn stuck_groups_join_newer_clusters_and_still_cut_cleanly() {
         stuck_ratio: STICKY,
         ..DagOptions::DEFAULT
     };
-    let dag = ClusterDag::build_with(&mesh.0, &mesh.1, &options);
+    let plain = DagAttributes::default();
+    let dag = ClusterDag::build_with(&mesh.0, &mesh.1, &plain, &options);
     let (late, mixed) = stuck(&dag);
     assert!(late > 0 && mixed > 0, "late {late}, mixed groups {mixed}");
     check_cuts(&dag, &mesh);
@@ -424,4 +449,103 @@ fn a_projected_error_grows_as_the_eye_nears() {
     };
     let far_out = view(DISTANCES[DISTANCES.len() - 1], BLURRED);
     assert!(far_out.projected_error(&root).is_infinite());
+}
+
+#[test]
+fn primitives_sharing_a_seam_cut_without_cracks_on_their_own() {
+    let (positions, indices) = cube_faces(CELLS, &PRIMITIVES.map(|face| FACES[face]));
+    let weld = crate::meshlets::weld(&positions);
+    let source = corners(&indices);
+    let rim = boundary(&weld, &source);
+    let (first, second) = indices.split_at(indices.len() / PRIMITIVES.len());
+    let cracked = |options: &DagOptions| {
+        let plain = DagAttributes::default();
+        let dags = [first, second]
+            .map(|primitive| ClusterDag::build_with(&positions, primitive, &plain, options));
+        let mut cracked = 0;
+        for a in STEPS {
+            for b in STEPS {
+                let cut = |dag: &ClusterDag, pixels| {
+                    triangles(dag, &dag.select(&view(DISTANCES[3], pixels)))
+                };
+                let mut drawn = cut(&dags[0], a);
+                drawn.extend(cut(&dags[1], b));
+                cracked += usize::from(cracks(&weld, &drawn, &rim) > 0);
+            }
+        }
+        cracked
+    };
+    assert_eq!(cracked(&DagOptions::DEFAULT), 0);
+    // The failure the lock prevents: unlocked seams thin out on their own.
+    let unlocked = DagOptions {
+        lock_open_boundary: false,
+        ..DagOptions::DEFAULT
+    };
+    assert!(cracked(&unlocked) > 0);
+}
+
+#[test]
+fn attributes_weigh_into_the_simplification_and_its_errors() {
+    let ((positions, indices), uvs) = flat_grid(CELLS);
+    let worst = |dag: &ClusterDag| {
+        dag.lods()
+            .iter()
+            .map(|lod| lod.own.error)
+            .fold(0.0, f32::max)
+    };
+    let plain = ClusterDag::build(&positions, &indices);
+    assert!(plain.clusters().levels.len() > 2);
+    assert!(
+        worst(&plain) < FLAT,
+        "a plane simplifies exactly: {}",
+        worst(&plain)
+    );
+    let normals = vec![[0.0, 0.0, 1.0]; positions.len()];
+    let attributes = DagAttributes {
+        normals: Some(&normals),
+        uvs: Some(&uvs),
+    };
+    let textured = ClusterDag::build_with_attributes(&positions, &indices, &attributes);
+    assert!(textured.clusters().levels.len() > 2);
+    assert!(worst(&textured) > FLAT, "the texture coordinates curve");
+    assert_ne!(plain.clusters(), textured.clusters());
+    check_cuts(&textured, &(positions, indices));
+}
+
+#[test]
+fn non_finite_or_mismatched_input_gives_an_empty_dag() {
+    let ((positions, indices), uvs) = flat_grid(CELLS);
+    let mut holed = positions.clone();
+    holed[1] = [f32::NAN, 0.0, 0.0];
+    let mut far = positions.clone();
+    far[1] = [f32::INFINITY, 0.0, 0.0];
+    let empty = ClusterDag::build(&positions, &[]);
+    assert!(empty.lods().is_empty() && empty.clusters().meshlets.is_empty());
+    for points in [&holed, &far] {
+        assert_eq!(ClusterDag::build(points, &indices), empty);
+    }
+    let mut bent = uvs.clone();
+    bent[1] = [0.0, f32::NAN];
+    let short = &uvs[1..];
+    for uvs in [&bent[..], short] {
+        let attributes = DagAttributes {
+            normals: None,
+            uvs: Some(uvs),
+        };
+        let dag = ClusterDag::build_with_attributes(&positions, &indices, &attributes);
+        assert_eq!(dag, empty);
+    }
+}
+
+#[test]
+fn split_vertices_keep_every_triangle_on_its_side_of_the_seam() {
+    // Every cube face has its own vertices: a seam along each cube edge.
+    let (positions, indices) = cube_sphere(CELLS);
+    let face_size = positions.len() as u32 / FACES.len() as u32;
+    let dag = ClusterDag::build(&positions, &indices);
+    let all: Vec<u32> = (0..dag.lods().len() as u32).collect();
+    for triangle in triangles(&dag, &all) {
+        let faces = triangle.map(|vertex| vertex / face_size);
+        assert!(faces.iter().all(|&face| face == faces[0]), "{triangle:?}");
+    }
 }

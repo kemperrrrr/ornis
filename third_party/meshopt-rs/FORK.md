@@ -3,6 +3,9 @@
 Upstream: https://github.com/yzsolt/meshopt-rs at commit
 `7b64153167830dfe4fb28d6bd699a28d106f172e` (2025-12-18, master after
 v0.1.2; a pure-Rust port of meshoptimizer 0.22). MIT, see `LICENSE.md`.
+The commit the checks use is the one in `UPSTREAM_COMMIT` (this text is
+for readers).
+
 
 The sources under `src/` are unmodified. Changes are limited to
 `Cargo.toml`:
@@ -31,16 +34,25 @@ release carries these APIs: #423.
 
 The crate is excluded from the workspace (`Cargo.toml` `exclude`) and from
 rustqual (`third_party/**`), so the workspace's clippy, rustdoc and test
-gates do not run on vendored code. Instead the `docs` job of
-`.github/workflows/quality.yml` runs `.github/scripts/vendor-meshopt-check.sh`:
+gates do not run on vendored code. Instead the `vendor` stage of
+`cargo xtask quality` (docs shard of `.github/workflows/quality.yml`) runs
+`.github/scripts/vendor-meshopt-check.sh`:
 
 1. `src/`, `LICENSE.md`, `README.md`, `CHANGELOG.md` and `rustfmt.toml` are
-   diffed against upstream at the commit above (the sources stay
-   unmodified);
+   diffed against upstream at the commit in `UPSTREAM_COMMIT` (the sources
+   stay unmodified);
 2. upstream's own unit tests run (`cargo test --lib --all-features`; the
    doctests import the crate as `meshopt_rs`, so they are skipped);
 3. the crate is checked for `wasm32-unknown-unknown` (the browser build
    also links it through `ornis-assets`, in the `wasm-check` stage).
+
+The `audit` stage runs `cargo audit --file third_party/meshopt-rs/Cargo.lock`
+next to the workspace audit, so advisories against the vendor's own
+dependencies (`bitflags`) are not missed.
+
+Nothing in the browser build calls the DAG yet, so the linker drops the
+vendored simplifier from the wasm module; what it costs once a wasm caller
+appears is tracked in #423 along with the two meshopt copies.
 
 ## `unsafe` in the vendored sources
 
@@ -61,9 +73,9 @@ the crates.io `meshopt-rs` 0.1.2.
 ## Update
 
 Copy `src/` (and `LICENSE.md`, `README.md`, `CHANGELOG.md`,
-`rustfmt.toml`) of a new upstream commit over this directory, update the
-commit above (the check script reads it from here) and the version in
+`rustfmt.toml`) of a new upstream commit over this directory, write the
+commit into `UPSTREAM_COMMIT` (and the text above), update the version in
 `Cargo.toml`, `crates/assets/Cargo.toml` and both lockfiles, then run
-`.github/scripts/vendor-meshopt-check.sh` and the DAG tests
+`cargo xtask quality --ci --only vendor,audit` and the DAG tests
 (`cargo test -p ornis-assets cluster_dag`). Once a crates.io release
 carries these APIs, drop the vendor in favour of it (#423).

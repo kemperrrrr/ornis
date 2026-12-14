@@ -70,12 +70,13 @@ const LEVEL1_IDS: [&str; 16] = [
     "machete",
     "typos",
 ];
-const CI_IDS: [&str; 5] = [
+const CI_IDS: [&str; 6] = [
     "doc",
     "wasm-check",
     "clippy-wasm",
     "editor-viewport",
     "build-shaders",
+    "vendor",
 ];
 const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// Stages the `build-shaders` id reports: the id itself plus one per
@@ -186,12 +187,14 @@ impl QualityFlags {
         // vertex-only), the stats blit and the cross-crate fixture.
         let shader_checks =
             (SHADER_CHECKS - 1) * usize::from(self.ci && self.enabled("build-shaders"));
-        // The `clippy` and `wasm-check` stages run two commands each (the
-        // workspace lint plus the bench lint, the wasm build plus the
-        // `ornis_gpu` stub drift check).
+        // The `clippy`, `wasm-check` and `audit` stages run two commands
+        // each (the workspace lint plus the bench lint, the wasm build plus
+        // the `ornis_gpu` stub drift check, the workspace lockfile plus the
+        // vendored meshopt-rs lockfile).
         stages
             + usize::from(self.enabled("clippy"))
             + usize::from(self.enabled("wasm-check"))
+            + usize::from(self.enabled("audit"))
             + shader_checks
     }
 }
@@ -1594,6 +1597,16 @@ fn level1(stages: &mut StageList<'_>) {
         stages.cargo(&["audit"]),
         false,
     );
+    // The vendored meshopt-rs is not a workspace member and carries its own
+    // lockfile (third_party/meshopt-rs/FORK.md): audit it as well, under the
+    // same id (counted in `QualityFlags::total_stages`).
+    stages.run(
+        "audit",
+        "audit (vendored meshopt-rs)",
+        "cargo audit --file third_party/meshopt-rs/Cargo.lock",
+        stages.cargo(&["audit", "--file", "third_party/meshopt-rs/Cargo.lock"]),
+        false,
+    );
 
     stages.run(
         "deny",
@@ -2588,6 +2601,23 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("cs_main"),
         "crates/gpu-shaders-cross-crate/src/cross_crate_generated.wgsl",
         "cargo xtask build-shaders --check (cross-crate WGSL drift)",
+    );
+
+    // The vendored meshopt-rs (#385) is outside the workspace, so no stage
+    // above lints or tests it: the script diffs it against upstream at the
+    // pinned commit, runs upstream's unit tests and checks the wasm32 build
+    // (third_party/meshopt-rs/FORK.md). Needs git, network and the wasm32
+    // target, like the docs shard that runs it.
+    stages.run(
+        "vendor",
+        "vendor (meshopt-rs)",
+        ".github/scripts/vendor-meshopt-check.sh (upstream diff, unit tests, wasm32 check)",
+        cmd(
+            stages.root,
+            "bash",
+            &[".github/scripts/vendor-meshopt-check.sh"],
+        ),
+        false,
     );
 }
 
@@ -4179,6 +4209,9 @@ mod tests {
         assert_eq!(only_fmt_clippy.total_stages(), 3);
         let only_fmt = QualityFlags::parse(&["--only=fmt".to_string()]);
         assert_eq!(only_fmt.total_stages(), 1);
+        // `audit` checks the workspace lockfile and the vendored one.
+        let only_audit = QualityFlags::parse(&["--only=audit".to_string()]);
+        assert_eq!(only_audit.total_stages(), 2);
         let only_shaders =
             QualityFlags::parse(&["--ci".to_string(), "--only=build-shaders".to_string()]);
         // The id plus one stage per checked-in artifact.

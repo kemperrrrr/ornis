@@ -1,8 +1,9 @@
 //! One group's simplification and the bounds of its clusters.
 
 use ornis_meshopt::simplify::{SimplificationOptions, simplify_with_attributes};
+use ornis_meshopt::vertex::Vertex;
 
-use super::{LodSphere, Point};
+use super::{ATTRIBUTES, Corner, LodSphere, Point};
 
 /// Corners in one triangle.
 const TRIANGLE_CORNERS: usize = 3;
@@ -16,6 +17,8 @@ const TARGET_RATIO: usize = 2;
 pub(super) struct Local {
     /// Positions of the group's vertices, in source vertex order.
     pub(super) positions: Vec<Point>,
+    /// The group's vertices with their attributes, as [`Self::positions`].
+    corners: Vec<Corner>,
     /// Whether each of the group's vertices is locked.
     locked: Vec<bool>,
     /// The group's triangle list over [`Self::positions`].
@@ -26,18 +29,23 @@ pub(super) struct Local {
 
 impl Local {
     /// The group of the triangle list `indices` over `mesh` (the source
-    /// positions and locked vertices).
-    pub(super) fn new(mesh: (&[Point], &[bool]), indices: &[u32]) -> Self {
-        let (positions, locked) = mesh;
+    /// vertices and locked vertices).
+    pub(super) fn new(mesh: (&[Corner], &[bool]), indices: &[u32]) -> Self {
+        let (corners, locked) = mesh;
         let mut source = indices.to_vec();
         source.sort_unstable();
         source.dedup();
-        let local = |vertex: &u32| source.binary_search(vertex).unwrap_or_default() as u32;
+        let local = |vertex: &u32| {
+            let found = source.binary_search(vertex);
+            found.expect("`source` holds every vertex of `indices`") as u32
+        };
+        let corners: Vec<Corner> = source
+            .iter()
+            .map(|&vertex| corners[vertex as usize])
+            .collect();
         Self {
-            positions: source
-                .iter()
-                .map(|&vertex| positions[vertex as usize])
-                .collect(),
+            positions: corners.iter().map(|corner| corner.position).collect(),
+            corners,
             locked: source
                 .iter()
                 .map(|&vertex| locked[vertex as usize])
@@ -47,29 +55,56 @@ impl Local {
         }
     }
 
-    /// The group simplified to about half, the locked vertices kept in
-    /// place, and the error it took (object units); [`None`] when it kept
-    /// more than `stuck_ratio` of the triangles.
-    pub(super) fn simplify(&self, stuck_ratio: f32) -> Option<(Vec<u32>, f32)> {
+    /// The group simplified to about half with the attribute `weights`
+    /// (on positions alone without),
+    /// the locked vertices kept in place, and the error it took (object
+    /// units); [`None`] when it kept more than `stuck_ratio` of the
+    /// triangles or the error is not finite (huge coordinates can overflow
+    /// it, and a NaN error would hide the cluster from every cut: a stuck
+    /// group stays drawable at its own level).
+    pub(super) fn simplify(
+        &self,
+        weights: Option<&[f32; ATTRIBUTES]>,
+        stuck_ratio: f32,
+    ) -> Option<(Vec<u32>, f32)> {
         let triangles = self.indices.len() / TRIANGLE_CORNERS;
         let target = triangles / TARGET_RATIO * TRIANGLE_CORNERS;
         let mut destination = vec![0; self.indices.len()];
         let mut error = 0.0;
+        let count = match weights {
+            Some(weights) => {
+                self.collapse(&mut destination, &self.corners, weights, target, &mut error)
+            }
+            None => self.collapse(&mut destination, &self.positions, &[], target, &mut error),
+        };
+        destination.truncate(count);
+        let kept = count as f32 / self.indices.len().max(1) as f32;
+        (count > 0 && kept <= stuck_ratio && error.is_finite()).then_some((destination, error))
+    }
+
+    /// One simplification of the group over `vertices` (its vertices, with
+    /// or without attributes) towards `target` indices into `destination`:
+    /// the indices it wrote; the error it took lands in `error`.
+    fn collapse<V: Vertex<ATTR>, const ATTR: usize>(
+        &self,
+        destination: &mut [u32],
+        vertices: &[V],
+        weights: &[f32; ATTR],
+        target: usize,
+        error: &mut f32,
+    ) -> usize {
         // Absolute: errors of different groups compare in object units.
-        let count = simplify_with_attributes::<Point, 0>(
-            &mut destination,
+        simplify_with_attributes(
+            destination,
             &self.indices,
-            &self.positions,
-            &[],
+            vertices,
+            weights,
             Some(&self.locked),
             target,
             f32::MAX,
             SimplificationOptions::SimplifyErrorAbsolute,
-            Some(&mut error),
-        );
-        destination.truncate(count);
-        let kept = count as f32 / self.indices.len().max(1) as f32;
-        (count > 0 && kept <= stuck_ratio).then_some((destination, error))
+            Some(error),
+        )
     }
 
     /// Turns `vertices`, indices of the group's vertices, into source

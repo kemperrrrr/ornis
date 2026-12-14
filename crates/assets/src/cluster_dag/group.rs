@@ -16,6 +16,9 @@ use crate::meshlets::MeshletSet;
 /// Group of a cluster no group holds yet.
 const FREE: u32 = u32::MAX;
 
+/// Corners in one triangle.
+const TRIANGLE_CORNERS: usize = 3;
+
 /// An undirected edge between two welded vertices, the lower first.
 type Edge = (u32, u32);
 
@@ -24,11 +27,7 @@ type Edge = (u32, u32);
 fn boundary(set: &MeshletSet, weld: &[u32], cluster: u32) -> Vec<Edge> {
     let mut uses: BTreeMap<Edge, u32> = BTreeMap::new();
     for corners in set.corners(&set.meshlets[cluster as usize]) {
-        let welded = corners.map(|vertex| weld[vertex as usize]);
-        for (from, to) in [(0, 1), (1, 2), (2, 0)] {
-            let (a, b) = (welded[from], welded[to]);
-            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
-        }
+        count_edges(&mut uses, corners.map(|vertex| weld[vertex as usize]));
     }
     uses.into_iter()
         .filter(|&(_, count)| count == 1)
@@ -161,9 +160,49 @@ pub(super) fn partition(
         .collect()
 }
 
-/// Per source vertex whether it lies on the border of two of `groups`
-/// (by welded position, so every vertex at a border position is locked).
-pub(super) fn borders(set: &MeshletSet, weld: &[u32], groups: &[Vec<u32>]) -> Vec<bool> {
+/// Per welded vertex whether it lies on the open boundary of the triangle
+/// list `indices` (an edge only one triangle uses, by welded position);
+/// all `false` unless `lock`.
+pub(super) fn open_boundary(indices: &[u32], weld: &[u32], lock: bool) -> Vec<bool> {
+    let mut rim = vec![false; weld.len()];
+    if !lock {
+        return rim;
+    }
+    let mut uses: BTreeMap<Edge, u32> = BTreeMap::new();
+    for corners in indices.chunks_exact(TRIANGLE_CORNERS) {
+        let welded: [u32; TRIANGLE_CORNERS] =
+            std::array::from_fn(|corner| weld[corners[corner] as usize]);
+        let degenerate = welded[0] == welded[1] || welded[1] == welded[2] || welded[0] == welded[2];
+        if !degenerate {
+            count_edges(&mut uses, welded);
+        }
+    }
+    let open = uses.into_iter().filter(|&(_, count)| count == 1);
+    for ((a, b), _) in open {
+        rim[a as usize] = true;
+        rim[b as usize] = true;
+    }
+    rim
+}
+
+/// Counts the three edges of the welded triangle `welded` into `uses`.
+fn count_edges(uses: &mut BTreeMap<Edge, u32>, welded: [u32; TRIANGLE_CORNERS]) {
+    for (from, to) in [(0, 1), (1, 2), (2, 0)] {
+        let (a, b) = (welded[from], welded[to]);
+        *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+    }
+}
+
+/// Per source vertex whether it is locked for one round: on the border of
+/// two of `groups`, or on the `rim` (per welded vertex, see
+/// [`open_boundary`]). By welded position, so every vertex at a locked
+/// position is locked.
+pub(super) fn borders(
+    set: &MeshletSet,
+    weld: &[u32],
+    groups: &[Vec<u32>],
+    rim: &[bool],
+) -> Vec<bool> {
     let touches = (0..).zip(groups).flat_map(|(group, members)| {
         members.iter().flat_map(move |&cluster| {
             let vertices = set.meshlet_vertices(&set.meshlets[cluster as usize]);
@@ -181,5 +220,7 @@ pub(super) fn borders(set: &MeshletSet, weld: &[u32], groups: &[Vec<u32>]) -> Ve
             _ => {}
         }
     }
-    weld.iter().map(|&welded| border[welded as usize]).collect()
+    weld.iter()
+        .map(|&welded| border[welded as usize] || rim[welded as usize])
+        .collect()
 }
