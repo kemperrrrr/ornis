@@ -50,6 +50,12 @@
 //! [`meshlet_draw_status`](Renderer3D::meshlet_draw_status) tells what the
 //! last g-buffer pass did, a fallback included.
 //!
+//! With the triangle stream on as well
+//! ([`set_meshlet_triangle_stream`](Renderer3D::set_meshlet_triangle_stream),
+//! see the `stream` module) the kept meshlets are culled triangle by
+//! triangle and drawn as one stream instead, on the frames without the two
+//! Hi-Z phases.
+//!
 //! It pays off where whole visible instances still draw many back-facing
 //! triangles: the frame A/B's `dense` scene (40 000 spheres of ~140
 //! meshlets at level 0) draws its g-buffer about 20 % faster on Apple M1.
@@ -67,6 +73,10 @@ use crate::meshlet_cull::{
     MeshletCull, MeshletDraws, MeshletGeometry, MeshletOcclusionView, MeshletScreen, MeshletStats,
     MeshletView,
 };
+
+mod stream;
+
+use stream::{StreamBatch, StreamPipelines};
 
 /// Whether every colour pipeline drawing the meshlets (the classic
 /// g-buffer pipelines) culls counter-clockwise back faces, so the cone test
@@ -89,6 +99,9 @@ pub enum MeshletDrawStatus {
     Off,
     /// The kept meshlets were drawn.
     Drawn,
+    /// The kept meshlets were drawn, their triangles through the triangle
+    /// stream ([`Renderer3D::set_meshlet_triangle_stream`]).
+    Streamed,
     /// The instance draw instead: the lists (a culler region's room per
     /// meshlet) pass one storage binding of the device.
     ListsTooLarge,
@@ -105,6 +118,11 @@ struct SharedMeshlets {
     vertices: wgpu::Buffer,
     /// The mesh's detail levels, which the meshlet levels follow.
     lods: Vec<LodLevel>,
+    /// The meshlets, for the triangle stream's topology.
+    set: MeshletSet,
+    /// The triangle stream's vertex uniform once the topology was uploaded
+    /// with it (`Some(None)`: the meshlets do not fit the stream).
+    stream_uniform: Option<Option<wgpu::Buffer>>,
 }
 
 impl SharedMeshlets {
@@ -136,6 +154,10 @@ pub(super) struct MeshletDraw {
     occluded: bool,
     /// What the last g-buffer pass did.
     status: MeshletDrawStatus,
+    /// Meshlets the triangle stream holds; `0` keeps it off.
+    stream_room: u32,
+    /// The triangle stream's pipelines, built by its first frame.
+    stream_pipelines: Option<StreamPipelines>,
 }
 
 /// What the g-buffer pass draws one frame's kept meshlets with.
@@ -146,6 +168,8 @@ pub(super) struct MeshletBatch {
     draws: MeshletDraws,
     /// The levels past the culled ones, drawn whole.
     coarse: CoarseLevels,
+    /// The kept meshlets' triangle stream, when the culling recorded one.
+    stream: Option<StreamBatch>,
 }
 
 impl MeshletBatch {
@@ -179,6 +203,10 @@ type MeshletGroups<'a> = (
 /// Hi-Z pyramid of the two phases, and the pixel test's target.
 type MeshletViews = (Mat4, Option<MeshletOcclusionView>, Option<MeshletScreen>);
 
+/// The g-buffer's group-0 layout and sample count, which the triangle
+/// stream's pipelines are built for.
+type GbufferFormat<'a> = (&'a wgpu::BindGroupLayout, u32);
+
 /// Whether `geometry` can draw `mesh`: as many levels (at least one), and
 /// every vertex the meshlets reference inside the mesh.
 fn fits_mesh(geometry: &MeshletGeometry, mesh: &Mesh) -> bool {
@@ -203,15 +231,20 @@ impl MeshletDraw {
     fn stage(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        culler: Option<&Culler>,
+        (culler, gbuffer): (Option<&Culler>, GbufferFormat<'_>),
         (view_proj, occlusion, screen): MeshletViews,
     ) -> MeshletDrawStatus {
+        let stream = match self.enabled {
+            true => self.stage_stream(device, gbuffer),
+            false => None,
+        };
         let (Some(shared), Some(culler), true) = (self.shared.as_ref(), culler, self.enabled)
         else {
             return MeshletDrawStatus::Off;
         };
         let cull = self.cull.get_or_insert_with(|| MeshletCull::new(device));
         cull.set_stats(self.stats);
+        cull.set_triangle_stream(stream);
         cull.set_level_limit(MESHLET_LEVELS);
         let camera = MeshletView::of_camera(view_proj, BACKFACE);
         let screen = screen.filter(|_| !self.keep_sub_pixel);
@@ -245,13 +278,22 @@ impl MeshletDraw {
             return Err(MeshletDrawStatus::OtherMesh);
         }
         let geometry = &shared.geometry;
+        let pair = (culler, geometry);
+        // The stream records only when staged (on, its inputs uploaded);
+        // otherwise the plain culling records the frame.
         let recorded = match pyramid {
-            Some(pyramid) => cull.record_early((device, encoder), (culler, geometry), pyramid),
-            None => cull.record((device, encoder), culler, geometry),
+            Some(pyramid) => cull.record_early((device, encoder), pair, pyramid),
+            None => {
+                cull.record_stream((device, &mut *encoder), pair, &shared.vertices)
+                    || cull.record((device, encoder), culler, geometry)
+            }
         };
         if !recorded {
             return Err(MeshletDrawStatus::Off);
         }
+        let stream = cull.stream_draw().and_then(|draw| {
+            Self::stream_batch(self.stream_pipelines.as_mut(), shared, (device, draw))
+        });
         let draws = cull.draws(device, lists, geometry);
         let coarse = CoarseLevels {
             args: culler.args_buffer.clone(),
@@ -262,6 +304,7 @@ impl MeshletDraw {
             source,
             draws,
             coarse,
+            stream,
         })
     }
 }
@@ -326,6 +369,8 @@ impl Renderer3D {
             geometry,
             vertices: mesh.vertex_buffer.clone(),
             lods: mesh.lods.clone(),
+            set: set.clone(),
+            stream_uniform: None,
         });
         let uploaded = shared.is_some();
         self.meshlet_state().shared = shared;
@@ -381,7 +426,8 @@ impl Renderer3D {
         let mut state = self.meshlet_state();
         (state.armed, state.occluded) = (false, false);
         let view = (view_proj, occlusion, screen);
-        state.status = state.stage((device, queue), culler.as_ref(), view);
+        let gbuffer = (&self.gbuffer_bind_group_layout, self.sample_count);
+        state.status = state.stage((device, queue), (culler.as_ref(), gbuffer), view);
     }
 
     /// The target of the meshlet culling's pixel test: the g-buffer's size
@@ -469,6 +515,7 @@ impl Renderer3D {
         let lists = (&self.gbuffer_indices_bind_group_layout, source, groups);
         let drawn = state.record((device, encoder), (culler, mesh, pyramid), lists);
         state.status = match &drawn {
+            Ok(batch) if batch.stream.is_some() => MeshletDrawStatus::Streamed,
             Ok(_) => MeshletDrawStatus::Drawn,
             Err(status) => *status,
         };
@@ -493,9 +540,9 @@ impl Renderer3D {
         draw_level_args(rpass, &coarse.args, (coarse.levels.clone(), &coarse.groups));
     }
 
-    /// Draws the kept meshlets of `batch` over `mesh`'s vertices through
-    /// the indirect g-buffer pipeline (no coarse level): the second Hi-Z
-    /// pass draws only these.
+    /// Draws the kept meshlets of `batch` — its triangle stream first when
+    /// it has one — over `mesh`'s vertices through the indirect g-buffer
+    /// pipeline (no coarse level): the second Hi-Z pass draws only these.
     pub(super) fn draw_kept_meshlets(
         &self,
         rpass: &mut wgpu::RenderPass<'_>,
@@ -503,6 +550,9 @@ impl Renderer3D {
         batch: &MeshletBatch,
         motion: bool,
     ) {
+        if let Some(stream) = &batch.stream {
+            stream.draw(rpass, &batch.source, motion);
+        }
         rpass.set_pipeline(match motion {
             true => &self.gbuffer_motion_indirect_pipeline,
             false => &self.gbuffer_indirect_pipeline,

@@ -43,21 +43,24 @@ use crate::meshlet_cull::{
 };
 
 /// Tessellation of the finest level (24 × 16, then 12 × 8 and 6 × 4).
-const TESSELLATION: (u32, u32) = (24, 16);
+pub(super) const TESSELLATION: (u32, u32) = (24, 16);
 /// Level boundaries of the field: the near spheres draw level 0, the
 /// 30 m one level 1, the 60 m one level 2.
-const FIELD_LOD: LodSelection = LodSelection {
+pub(super) const FIELD_LOD: LodSelection = LodSelection {
     screen_sizes: [0.15, 0.05, 0.02],
     hysteresis: 0.0,
 };
+/// Three levels inside the finest level's vertices, numbering the wrong
+/// ones: meshlets of the right shape over the wrong vertices.
+pub(super) const WRONG_LEVELS: [(u32, u32); 3] = [(12, 8), (6, 4), (6, 4)];
 /// Frames of a meshlet run: the third reads the first readback back.
-const FRAMES: usize = 4;
+pub(super) const FRAMES: usize = 4;
 /// Columns and rows of the dense field.
 const DENSE: (usize, usize) = (50, 30);
 /// Scale of the dense field's spheres (about two pixels across at 12 m).
-const DENSE_SCALE: f32 = 0.12;
+pub(super) const DENSE_SCALE: f32 = 0.12;
 /// Scale of the tiny field's spheres (under a pixel across at 12 m).
-const TINY_SCALE: f32 = 0.03;
+pub(super) const TINY_SCALE: f32 = 0.03;
 /// Eye of the probe camera.
 const EYE: [f32; 3] = [0.0, 2.5, 9.0];
 /// Target of the probe camera.
@@ -109,7 +112,7 @@ fn placed(translation: Vec3, scale: f32) -> InstanceData {
 }
 
 /// The field of the first gate (see the module docs).
-fn field() -> Vec<InstanceData> {
+pub(super) fn field() -> Vec<InstanceData> {
     vec![
         placed(Vec3::ZERO, 1.5),
         placed(Vec3::new(2.5, 0.5, -1.0), 1.0),
@@ -133,7 +136,7 @@ fn field() -> Vec<InstanceData> {
 }
 
 /// A screen-filling grid of level-0 spheres scaled by `scale`.
-fn dense_field(scale: f32) -> Vec<InstanceData> {
+pub(super) fn dense_field(scale: f32) -> Vec<InstanceData> {
     let (columns, rows) = DENSE;
     let step = |index: usize, count: usize| (index as f32 + 0.5) / count as f32 * 2.0 - 1.0;
     (0..rows)
@@ -150,7 +153,7 @@ fn dense_field(scale: f32) -> Vec<InstanceData> {
 /// A renderer on the compaction path under `lod`, lit by an unshadowed
 /// key light, with `meshlets` uploaded for the batch `mesh` and meshlet
 /// culling (and its stats) `on` or off.
-fn renderer(
+pub(super) fn renderer(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     lod: LodSelection,
     (mesh, meshlets, on): (&Mesh, &MeshletSet, bool),
@@ -181,7 +184,7 @@ fn renderer(
 
 /// One frame of `instances` through `renderer`: the upload, the armed
 /// compaction (and the meshlet staging), then the routed g-buffer pass.
-fn frame(
+pub(super) fn frame(
     (device, queue): (&wgpu::Device, &wgpu::Queue),
     renderer: &Renderer3D,
     (mesh, instances): (&Mesh, &[InstanceData]),
@@ -244,8 +247,7 @@ fn meshlet_draw_renders_the_instance_draw_pixels() {
         stats.kept > 0 && (stats.kept as usize) < instances.len() * finest,
         "some meshlets culled, some kept: {stats:?}"
     );
-    // Three levels inside the mesh's vertices, numbering the wrong ones.
-    let wrong = sphere_lod_meshlets(1.0, &[(12, 8), (6, 4), (6, 4)]);
+    let wrong = sphere_lod_meshlets(1.0, &WRONG_LEVELS);
     let mismatched = renderer(gpu, FIELD_LOD, (&mesh, &wrong, true));
     let pixels = frame(gpu, &mismatched, (&mesh, &instances));
     assert!(

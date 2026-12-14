@@ -22,6 +22,10 @@ pub const VS_ENTRY: &str = "vs_main";
 /// Vertex entry point that reads the compacted visibility list first.
 pub const VS_INDIRECT_ENTRY: &str = "vs_main_indirect";
 
+/// Vertex entry point of the meshlet triangle stream (#235): it decodes a
+/// stream index and pulls the vertex from storage (no vertex buffer).
+pub const VS_STREAM_ENTRY: &str = "vs_main_stream";
+
 /// Fragment entry point of the translated module.
 pub const FS_ENTRY: &str = "fs_main";
 

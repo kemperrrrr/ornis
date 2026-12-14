@@ -136,6 +136,92 @@ pub(super) fn gbuffer_integer_target(
     })
 }
 
+/// The colour targets of the classic g-buffer pipelines: the five
+/// lighting layers, then the two temporal ones when `motion` (else none).
+pub(super) fn gbuffer_targets(motion: bool) -> Vec<Option<wgpu::ColorTargetState>> {
+    let temporal = motion.then_some((
+        gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+        gbuffer_integer_target(wgpu::TextureFormat::R16Uint),
+    ));
+    let (motion_target, previous_depth) = temporal.unzip();
+    vec![
+        gbuffer_float_target(wgpu::TextureFormat::Rgba8Unorm),
+        gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+        gbuffer_integer_target(wgpu::TextureFormat::R16Uint),
+        gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
+        gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
+        motion_target.flatten(),
+        previous_depth.flatten(),
+    ]
+}
+
+/// What one classic g-buffer pipeline varies: its label, layout, vertex
+/// entry with its vertex buffers, and colour targets.
+pub(super) struct GbufferPipeline<'a> {
+    /// The pipeline's label.
+    pub(super) label: &'static str,
+    /// Its layout.
+    pub(super) layout: &'a wgpu::PipelineLayout,
+    /// The vertex entry and the vertex buffers it reads (none when it
+    /// pulls its vertices).
+    pub(super) vertex: (&'a str, &'a [Option<wgpu::VertexBufferLayout<'a>>]),
+    /// The colour targets (see [`gbuffer_targets`]).
+    pub(super) targets: &'a [Option<wgpu::ColorTargetState>],
+}
+
+/// The classic g-buffer pipeline `desc` describes over the vertex and
+/// fragment `modules` at `sample_count`: the shared fragment entry,
+/// triangle lists culled as the triangle culling's back-face test assumes,
+/// depth-tested and written.
+pub(super) fn gbuffer_render_pipeline(
+    device: &wgpu::Device,
+    (vs_module, fs_module): (&wgpu::ShaderModule, &wgpu::ShaderModule),
+    desc: &GbufferPipeline<'_>,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
+    let (vertex_entry, buffers) = desc.vertex;
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(desc.label),
+        layout: Some(desc.layout),
+        vertex: wgpu::VertexState {
+            module: vs_module,
+            entry_point: Some(vertex_entry),
+            buffers,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: fs_module,
+            entry_point: Some(shaders::gbuffer_generated::FS_ENTRY),
+            targets: desc.targets,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            // Shared with the triangle culling's back-face test (#235).
+            front_face: super::triangle_cull::CUSTOM_FRONT_FACE,
+            cull_mode: super::triangle_cull::CUSTOM_CULL_MODE,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl Renderer3D {
     pub(super) fn create_gbuffer(
         device: &wgpu::Device,
@@ -420,83 +506,42 @@ impl Renderer3D {
                 immediate_size: 0,
             });
 
-        let mut targets = vec![
-            gbuffer_float_target(wgpu::TextureFormat::Rgba8Unorm),
-            gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
-            gbuffer_integer_target(wgpu::TextureFormat::R16Uint),
-            gbuffer_float_target(wgpu::TextureFormat::Rg16Float),
-            gbuffer_float_target(wgpu::TextureFormat::Rgba16Float),
-            None,
-            None,
-        ];
+        let modules = (&vs_module, &fs_module);
+        let buffers = [Some(Vertex::desc())];
         let create_pipeline = |label: &'static str,
-                               targets: &[Option<wgpu::ColorTargetState>],
+                               motion: bool,
                                layout: &wgpu::PipelineLayout,
                                vertex_entry: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &vs_module,
-                    entry_point: Some(vertex_entry),
-                    buffers: &[Some(Vertex::desc())],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &fs_module,
-                    entry_point: Some(shaders::gbuffer_generated::FS_ENTRY),
-                    targets,
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    // Shared with the triangle culling's back-face test (#235).
-                    front_face: super::triangle_cull::CUSTOM_FRONT_FACE,
-                    cull_mode: super::triangle_cull::CUSTOM_CULL_MODE,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: sample_count,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                multiview_mask: None,
-                cache: None,
-            })
+            let targets = gbuffer_targets(motion);
+            let desc = GbufferPipeline {
+                label,
+                layout,
+                vertex: (vertex_entry, &buffers),
+                targets: &targets,
+            };
+            gbuffer_render_pipeline(device, modules, &desc, sample_count)
         };
         let pipeline = create_pipeline(
             "gbuffer pipeline",
-            &targets,
+            false,
             &pipeline_layout,
             shaders::gbuffer_generated::VS_ENTRY,
         );
         let indirect_pipeline = create_pipeline(
             "gbuffer indirect pipeline",
-            &targets,
+            false,
             &indirect_pipeline_layout,
             shaders::gbuffer_generated::VS_INDIRECT_ENTRY,
         );
-        targets[5] = gbuffer_float_target(wgpu::TextureFormat::Rg16Float);
-        targets[6] = gbuffer_integer_target(wgpu::TextureFormat::R16Uint);
         let motion_pipeline = create_pipeline(
             "gbuffer motion pipeline",
-            &targets,
+            true,
             &pipeline_layout,
             shaders::gbuffer_generated::VS_ENTRY,
         );
         let motion_indirect_pipeline = create_pipeline(
             "gbuffer motion indirect pipeline",
-            &targets,
+            true,
             &indirect_pipeline_layout,
             shaders::gbuffer_generated::VS_INDIRECT_ENTRY,
         );

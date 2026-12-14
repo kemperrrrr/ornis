@@ -795,6 +795,12 @@ pub fn create_cylinder(
     )
 }
 
+/// Usage of a mesh's vertex buffer: vertex input, and storage so the
+/// meshlet triangle stream can pull the vertices (#235, see
+/// `Renderer3D::set_meshlet_triangle_stream`).
+pub const MESH_VERTEX_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::STORAGE);
+
 /// Move CPU-side geometry into GPU buffers, exactly like [`create_sphere`].
 fn upload_vertices(
     device: &wgpu::Device,
@@ -806,7 +812,7 @@ fn upload_vertices(
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(vertex_label),
         contents: bytemuck::cast_slice(vertices),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: MESH_VERTEX_USAGE,
     });
     let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(index_label),

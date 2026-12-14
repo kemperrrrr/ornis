@@ -933,6 +933,7 @@ impl Renderer3D {
         self.gbuffer_indices_bind_group_layout = gbuffer_indices_bind_group_layout;
         *write_lock(&self.gbuffer_bind_group) = gbuffer_bind_group;
         self.forget_listed_shadow_state();
+        self.forget_meshlet_stream_pipelines();
 
         self.lighting_pass =
             Self::create_lighting_pass(device, &self.pbr_texture_view, self.sample_count);
@@ -1256,6 +1257,10 @@ mod indirect_lod_gpu;
 #[cfg(test)]
 #[path = "../meshlet_draw_gpu.rs"]
 mod meshlet_draw_gpu;
+
+#[cfg(test)]
+#[path = "../meshlet_stream_gpu.rs"]
+mod meshlet_stream_gpu;
 
 #[cfg(test)]
 #[path = "../motion_history_gpu.rs"]
