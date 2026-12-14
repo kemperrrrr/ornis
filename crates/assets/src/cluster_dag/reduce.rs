@@ -2,7 +2,7 @@
 
 use ornis_meshopt::simplify::{SimplificationOptions, simplify_with_attributes};
 
-use super::{LodSphere, Point, STUCK_RATIO};
+use super::{LodSphere, Point};
 
 /// Corners in one triangle.
 const TRIANGLE_CORNERS: usize = 3;
@@ -10,37 +10,75 @@ const TRIANGLE_CORNERS: usize = 3;
 /// Triangles the simplification aims to keep per triangle of the group.
 const TARGET_RATIO: usize = 2;
 
-/// The triangle list `indices` over `positions` simplified to about half,
-/// the `locked` vertices kept in place, and the error it took (object
-/// units); [`None`] when it kept more than [`STUCK_RATIO`] of the
-/// triangles.
-pub(super) fn simplify(
-    positions: &[[f32; 3]],
-    indices: &[u32],
-    locked: &[bool],
-) -> Option<(Vec<u32>, f32)> {
-    let triangles = indices.len() / TRIANGLE_CORNERS;
-    let target = triangles / TARGET_RATIO * TRIANGLE_CORNERS;
-    let mut destination = vec![0; indices.len()];
-    let mut error = 0.0;
-    // Sparse: the group is a small part of the mesh; absolute: errors of
-    // different groups compare in object units.
-    let options =
-        SimplificationOptions::SimplifySparse | SimplificationOptions::SimplifyErrorAbsolute;
-    let count = simplify_with_attributes::<Point, 0>(
-        &mut destination,
-        indices,
-        positions,
-        &[],
-        Some(locked),
-        target,
-        f32::MAX,
-        options,
-        Some(&mut error),
-    );
-    destination.truncate(count);
-    let kept = count as f32 / indices.len().max(1) as f32;
-    (count > 0 && kept <= STUCK_RATIO).then_some((destination, error))
+/// One group's triangles over its own vertices: what the simplification
+/// and the split of a group run on, so a group costs its size, not the
+/// mesh's.
+pub(super) struct Local {
+    /// Positions of the group's vertices, in source vertex order.
+    pub(super) positions: Vec<Point>,
+    /// Whether each of the group's vertices is locked.
+    locked: Vec<bool>,
+    /// The group's triangle list over [`Self::positions`].
+    indices: Vec<u32>,
+    /// The source vertex of each of the group's vertices, ascending.
+    source: Vec<u32>,
+}
+
+impl Local {
+    /// The group of the triangle list `indices` over `mesh` (the source
+    /// positions and locked vertices).
+    pub(super) fn new(mesh: (&[Point], &[bool]), indices: &[u32]) -> Self {
+        let (positions, locked) = mesh;
+        let mut source = indices.to_vec();
+        source.sort_unstable();
+        source.dedup();
+        let local = |vertex: &u32| source.binary_search(vertex).unwrap_or_default() as u32;
+        Self {
+            positions: source
+                .iter()
+                .map(|&vertex| positions[vertex as usize])
+                .collect(),
+            locked: source
+                .iter()
+                .map(|&vertex| locked[vertex as usize])
+                .collect(),
+            indices: indices.iter().map(local).collect(),
+            source,
+        }
+    }
+
+    /// The group simplified to about half, the locked vertices kept in
+    /// place, and the error it took (object units); [`None`] when it kept
+    /// more than `stuck_ratio` of the triangles.
+    pub(super) fn simplify(&self, stuck_ratio: f32) -> Option<(Vec<u32>, f32)> {
+        let triangles = self.indices.len() / TRIANGLE_CORNERS;
+        let target = triangles / TARGET_RATIO * TRIANGLE_CORNERS;
+        let mut destination = vec![0; self.indices.len()];
+        let mut error = 0.0;
+        // Absolute: errors of different groups compare in object units.
+        let count = simplify_with_attributes::<Point, 0>(
+            &mut destination,
+            &self.indices,
+            &self.positions,
+            &[],
+            Some(&self.locked),
+            target,
+            f32::MAX,
+            SimplificationOptions::SimplifyErrorAbsolute,
+            Some(&mut error),
+        );
+        destination.truncate(count);
+        let kept = count as f32 / self.indices.len().max(1) as f32;
+        (count > 0 && kept <= stuck_ratio).then_some((destination, error))
+    }
+
+    /// Turns `vertices`, indices of the group's vertices, into source
+    /// vertex indices.
+    pub(super) fn globalize(&self, vertices: &mut [u32]) {
+        for vertex in vertices {
+            *vertex = self.source[*vertex as usize];
+        }
+    }
 }
 
 /// The sphere bounding every sphere of `spheres`, with their largest

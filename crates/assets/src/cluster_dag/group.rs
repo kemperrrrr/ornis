@@ -5,13 +5,12 @@
 //! position, so a UV seam does not cut the adjacency), weighted by the
 //! edges they share. A group grows from a seed by repeatedly taking the
 //! free neighbour sharing the most edges with it (on a tie the lowest
-//! cluster) up to [`GROUP_SIZE`]; the next seed is the free neighbour of
+//! cluster) up to the group size; the next seed is the free neighbour of
 //! the last group with the fewest free neighbours (filling notches before
 //! they close into small leftover groups), else the first free cluster.
 
 use std::collections::BTreeMap;
 
-use super::GROUP_SIZE;
 use crate::meshlets::MeshletSet;
 
 /// Group of a cluster no group holds yet.
@@ -118,11 +117,11 @@ impl Grouper {
         best.map(|(other, _)| other)
     }
 
-    /// Grows group `group` from `seed`.
-    fn grow(&mut self, seed: u32, group: u32) -> Vec<u32> {
+    /// Grows group `group` from `seed` to at most `size` entries.
+    fn grow(&mut self, seed: u32, group: u32, size: usize) -> Vec<u32> {
         self.group_of[seed as usize] = group;
         let mut members = vec![seed];
-        while members.len() < GROUP_SIZE {
+        while members.len() < size {
             let Some(next) = self.best(&members) else {
                 break;
             };
@@ -133,9 +132,14 @@ impl Grouper {
     }
 }
 
-/// The groups of the `pending` clusters of `set` (each a list of
-/// clusters), welded by `weld`.
-pub(super) fn partition(set: &MeshletSet, weld: &[u32], pending: &[u32]) -> Vec<Vec<u32>> {
+/// The groups of at most `size` of the `pending` clusters of `set` (each a
+/// list of clusters), welded by `weld`.
+pub(super) fn partition(
+    set: &MeshletSet,
+    weld: &[u32],
+    pending: &[u32],
+    size: usize,
+) -> Vec<Vec<u32>> {
     let mut grouper = Grouper {
         neighbours: neighbours(set, weld, pending),
         group_of: vec![FREE; pending.len()],
@@ -143,7 +147,7 @@ pub(super) fn partition(set: &MeshletSet, weld: &[u32], pending: &[u32]) -> Vec<
     };
     let mut groups: Vec<Vec<u32>> = Vec::new();
     while let Some(seed) = grouper.next_seed(groups.last().map_or(&[][..], Vec::as_slice)) {
-        let members = grouper.grow(seed, groups.len() as u32);
+        let members = grouper.grow(seed, groups.len() as u32, size);
         groups.push(members);
     }
     groups

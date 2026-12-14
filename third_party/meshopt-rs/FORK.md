@@ -14,23 +14,56 @@ The sources under `src/` are unmodified. Changes are limited to
 - the dev-dependencies, benches and the `codec_bench` binary are dropped
   (the crate is not a workspace member, so its tests do not run here);
 - `bitflags = "2"` instead of `"2.10.0"`, resolving to the workspace's
-  existing `bitflags` 2.x.
+  existing `bitflags` 2.x;
+- a `Cargo.lock` of its own (the crate is not a workspace member), so the
+  check below runs `--locked`.
 
 Why vendored (#385): the cluster DAG simplifies each group of clusters
 with its border locked, so neighbouring groups never crack. That needs
 `simplify_with_attributes` with `vertex_lock`, and the
-`SimplifySparse` / `SimplifyErrorAbsolute` options with the resulting
-error. meshopt-rs 0.1.2, the latest release, has none of them; upstream
-master has all of them but no release yet. Vendoring keeps the
-build offline and wasm32-clean (pure Rust), and pins the exact
-simplifier the DAG tests were written against.
+`SimplifyErrorAbsolute` option with the resulting error (each group is
+simplified over its own compacted vertices, so `SimplifySparse` is not
+needed). meshopt-rs 0.1.2, the latest release, has neither; upstream
+master has both but no release yet. Vendoring keeps the
+build pure Rust (no C++ toolchain, wasm32 included) and pins the exact
+simplifier the DAG tests were written against. The vendor goes once a
+release carries these APIs: #423.
 
 The crate is excluded from the workspace (`Cargo.toml` `exclude`) and from
 rustqual (`third_party/**`), so the workspace's clippy, rustdoc and test
-gates do not run on vendored code.
+gates do not run on vendored code. Instead the `docs` job of
+`.github/workflows/quality.yml` runs `.github/scripts/vendor-meshopt-check.sh`:
 
-Update: copy `src/` (and `LICENSE.md`, `README.md`, `CHANGELOG.md`) of a
-new upstream commit or release over this directory, update the commit
-above, and rerun the DAG tests (`cargo test -p ornis-assets cluster_dag`).
-Once a crates.io release carries these APIs, drop the vendor in favour of
-it.
+1. `src/`, `LICENSE.md`, `README.md`, `CHANGELOG.md` and `rustfmt.toml` are
+   diffed against upstream at the commit above (the sources stay
+   unmodified);
+2. upstream's own unit tests run (`cargo test --lib --all-features`; the
+   doctests import the crate as `meshopt_rs`, so they are skipped);
+3. the crate is checked for `wasm32-unknown-unknown` (the browser build
+   also links it through `ornis-assets`, in the `wasm-check` stage).
+
+## `unsafe` in the vendored sources
+
+All of it is upstream's. The DAG calls only `simplify_with_attributes`
+(with `[f32; 3]` positions and `u32` indices), which reaches only the
+position hash below; meshlet bounds and the spatial sort still come from
+the crates.io `meshopt-rs` 0.1.2.
+
+- `src/util.rs`, `as_bytes` / `as_mut_bytes`: `slice::from_raw_parts(_mut)`
+  views of a `&[T]` as bytes (used by the vertex/index codecs, which the
+  DAG does not call);
+- `src/simplify.rs`, `VertexPosition::as_bytes`: `mem::transmute` of a
+  `[f32; 3]` into `[u8; 12]` to hash positions (same size, no padding);
+- `src/cluster.rs`, `compute_cluster_bounds`: `mem::transmute` of
+  `&[[[f32; 3]; 3]]` corner triples into a flat `&[[f32; 3]]` for the
+  bounding sphere (not called by the DAG).
+
+## Update
+
+Copy `src/` (and `LICENSE.md`, `README.md`, `CHANGELOG.md`,
+`rustfmt.toml`) of a new upstream commit over this directory, update the
+commit above (the check script reads it from here) and the version in
+`Cargo.toml`, `crates/assets/Cargo.toml` and both lockfiles, then run
+`.github/scripts/vendor-meshopt-check.sh` and the DAG tests
+(`cargo test -p ornis-assets cluster_dag`). Once a crates.io release
+carries these APIs, drop the vendor in favour of it (#423).
