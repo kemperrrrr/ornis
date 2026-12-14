@@ -132,6 +132,10 @@ fn explicit_path_base(parent_path: &str, inline_mods: &[String]) -> PathBuf {
 /// Operation: fold over the segments, no own calls.
 fn join_lexical(base: &Path, relative: &str) -> String {
     let joined = base.join(relative).to_string_lossy().replace('\\', "/");
+    // Splitting on `/` drops empty segments, which would also drop the root
+    // of an absolute path (`/repo/src/x.rs` → `repo/src/x.rs`) and make it
+    // unmatchable against the recorded paths. Keep the root explicitly.
+    let rooted = joined.starts_with('/');
     let mut out: Vec<&str> = Vec::new();
     for segment in joined.split('/') {
         match segment {
@@ -142,7 +146,11 @@ fn join_lexical(base: &Path, relative: &str) -> String {
             other => out.push(other),
         }
     }
-    out.join("/")
+    let mut path = out.join("/");
+    if rooted {
+        path.insert(0, '/');
+    }
+    path
 }
 
 /// Extract the string value of a `#[path = "..."]` attribute if present.

@@ -171,3 +171,40 @@ fn a_type_used_only_from_a_doc_example_is_test_only() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].kind, DeadTypeKind::TestOnly);
 }
+
+#[test]
+fn a_checkout_prefix_does_not_change_the_findings() {
+    // #287: the same tree analyzed from a different checkout directory must
+    // classify the same declarations. The historical flip was one DEAD_TYPE
+    // whose only references came from test-reachable files.
+    use crate::adapters::shared::cfg_test_files::collect_cfg_test_file_paths_from_refs;
+
+    let lib = "pub struct OnlyFromTests;\n#[cfg(test)]\nmod tests;\n";
+    let tests = "fn t() { let _ = super::OnlyFromTests; }";
+    let summarize = |prefix: &str| {
+        let parsed = vec![
+            (
+                format!("{prefix}crates/demo/src/lib.rs"),
+                lib.to_string(),
+                syn::parse_file(lib).expect("parse"),
+            ),
+            (
+                format!("{prefix}crates/demo/src/tests.rs"),
+                tests.to_string(),
+                syn::parse_file(tests).expect("parse"),
+            ),
+        ];
+        let refs: Vec<(&str, &syn::File)> = parsed
+            .iter()
+            .map(|(path, _, file)| (path.as_str(), file))
+            .collect();
+        let cfg_test = collect_cfg_test_file_paths_from_refs(&refs);
+        detect_dead_types(&parsed, &Markers::new(), &Markers::new(), &cfg_test)
+            .into_iter()
+            .map(|warning| (warning.kind, warning.name))
+            .collect::<Vec<_>>()
+    };
+    let relative = summarize("");
+    let absolute = summarize("/tmp/runner/work/ornis/ornis/");
+    assert_eq!(relative, absolute, "the checkout path must not move findings");
+}
