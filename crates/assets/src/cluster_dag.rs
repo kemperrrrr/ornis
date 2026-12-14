@@ -104,6 +104,7 @@ impl ClusterLod {
 
 /// The clusters of every level of one mesh and their LOD bounds.
 #[derive(Debug, Clone, Default, PartialEq)]
+// qual:api — the DAG of #385; the renderer's upload consumes it in a later step.
 pub struct ClusterDag {
     /// The clusters, one [`MeshletSet`] level per round, level 0 first.
     pub clusters: MeshletSet,
