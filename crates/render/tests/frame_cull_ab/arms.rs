@@ -11,7 +11,9 @@ use ornis_render::{FrameCulling, LodSelection, ShadowLod};
 /// whether the camera list is split by mesh level (`lod`, [`BENCH_LOD`])
 /// and which level the caster lists draw (`shadow_lod`, #373), and
 /// whether the meshlet culling drops the meshlets that cover no pixel
-/// centre (`pixel`, on but in `meshlet_nopx`).
+/// centre (`pixel`, on but in `meshlet_nopx`), and whether the kept
+/// meshlets are culled triangle by triangle and drawn as one index stream
+/// (`stream`, the scene's room, #235).
 #[derive(Clone, Copy)]
 pub(super) struct Arm {
     pub(super) name: &'static str,
@@ -23,6 +25,7 @@ pub(super) struct Arm {
     pub(super) lod: bool,
     pub(super) shadow_lod: ShadowLod,
     pub(super) pixel: bool,
+    pub(super) stream: bool,
 }
 
 /// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
@@ -44,6 +47,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         lod: false,
         shadow_lod: ShadowLod::Camera,
         pixel: true,
+        stream: false,
     }
 }
 
@@ -64,6 +68,7 @@ const INDIRECT: Arm = Arm {
     lod: false,
     shadow_lod: ShadowLod::Camera,
     pixel: true,
+    stream: false,
 };
 
 /// [`INDIRECT`] with the g-buffer drawing the meshlets of the compacted
@@ -75,6 +80,18 @@ const MESHLET: Arm = Arm {
     name: "meshlet",
     meshlet: true,
     ..INDIRECT
+};
+
+/// [`MESHLET`] with the triangle stream (#235): the kept meshlets'
+/// triangles tested one by one (frustum, back face, pixel centres) and the
+/// survivors drawn by one `draw_indexed_indirect` through the
+/// vertex-pulling entry, the pairs past the scene's room through the
+/// lists. Reported next to `meshlet` with its stream's pairs and
+/// triangles, not gated.
+const MESHLET_STREAM: Arm = Arm {
+    name: "meshlet_stream",
+    stream: true,
+    ..MESHLET
 };
 
 /// [`MESHLET`] without the pixel test (#235): the meshlets that cover no
@@ -102,6 +119,16 @@ const MESHLET_LOD: Arm = Arm {
     name: "meshlet_lod",
     lod: true,
     ..MESHLET
+};
+
+/// [`MESHLET_LOD`] with the triangle stream: the level-0 meshlets' kept
+/// triangles as one stream, the coarse levels drawn whole. Reported next
+/// to `meshlet_lod`, not gated. The `_hiz` arms have no stream arm: the
+/// frames of the two Hi-Z phases draw the meshlets' lists.
+const MESHLET_LOD_STREAM: Arm = Arm {
+    name: "meshlet_lod_stream",
+    stream: true,
+    ..MESHLET_LOD
 };
 
 /// [`INDIRECT`] plus the two-phase Hi-Z occlusion test (#233 M1): the
@@ -152,11 +179,12 @@ const LOD_FULL: Arm = Arm {
 
 /// The interleaved arms, in report order. Each compared pair (`off` /
 /// `off_full`, `lod_full` / `lod`, `lod` / `linear`, `linear` / `auto`,
-/// `auto` / `indirect`, `meshlet_nopx` / `meshlet`, `meshlet_lod` /
+/// `auto` / `indirect`, `meshlet_nopx` / `meshlet`, `meshlet` /
+/// `meshlet_stream`, `meshlet_lod_stream` / `meshlet_lod`, `meshlet_lod` /
 /// `indirect_lod`) sits side by side, so it runs back to back in every
-/// round ([`round_order`]); `occlusion` follows three blocks after
-/// `indirect`, the meshlets' Hi-Z arms right after it.
-pub(super) const ARMS: [Arm; 15] = [
+/// round ([`round_order`]); `occlusion` follows right after
+/// `indirect_lod`, the meshlets' Hi-Z arms right after it.
+pub(super) const ARMS: [Arm; 17] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -166,6 +194,8 @@ pub(super) const ARMS: [Arm; 15] = [
     INDIRECT,
     MESHLET_NOPX,
     MESHLET,
+    MESHLET_STREAM,
+    MESHLET_LOD_STREAM,
     MESHLET_LOD,
     INDIRECT_LOD,
     OCCLUSION,

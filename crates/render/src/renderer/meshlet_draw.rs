@@ -54,7 +54,8 @@
 //! ([`set_meshlet_triangle_stream`](Renderer3D::set_meshlet_triangle_stream),
 //! see the `stream` module) the kept meshlets are culled triangle by
 //! triangle and drawn as one stream instead, on the frames without the two
-//! Hi-Z phases.
+//! Hi-Z phases (about 6 % off the `dense` scene's g-buffer on Apple M1,
+//! see the `stream` module).
 //!
 //! It pays off where whole visible instances still draw many back-facing
 //! triangles: the frame A/B's `dense` scene (40 000 spheres of ~140
