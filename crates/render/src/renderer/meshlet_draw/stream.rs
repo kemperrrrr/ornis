@@ -251,6 +251,23 @@ impl Renderer3D {
         }
     }
 
+    /// Test-only readback of the triangle stream the last g-buffer pass
+    /// drew: its pairs and kept triangles; [`None`] without one (the stream
+    /// off, or the frame drawn without it).
+    // qual:api — the external consumer is the frame A/B (a separate crate root), invisible to the in-crate call graph.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn read_meshlet_stream(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<crate::meshlet_cull::MeshletStreamSnapshot> {
+        self.meshlet_state()
+            .cull
+            .as_ref()?
+            .stream_snapshot(device, queue)
+    }
+
     /// Forgets the stream's pipelines (built over the g-buffer's layout of
     /// a resize ago); the next frame with the stream on rebuilds them.
     pub(in crate::renderer) fn forget_meshlet_stream_pipelines(&self) {

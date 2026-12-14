@@ -42,6 +42,9 @@ pub(super) struct Series {
     pub(super) meshlets: Option<MeshletStats>,
     /// What the block's last g-buffer pass did with the meshlet culling.
     pub(super) meshlet_status: MeshletDrawStatus,
+    /// The triangle stream of the block's last frame, when it drew one:
+    /// its pairs and kept triangles.
+    pub(super) stream: Option<(usize, usize)>,
 }
 
 /// `p50 / p99` of `times` in milliseconds.

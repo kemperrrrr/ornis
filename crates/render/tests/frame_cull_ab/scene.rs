@@ -52,6 +52,10 @@ pub(super) struct SceneSpec {
     /// Whether one large sphere in front of the camera ([`occluder`])
     /// hides most of the grid the frustum keeps.
     pub(super) occluded: bool,
+    /// Meshlets the triangle stream of the `_stream` arms holds (#235):
+    /// above the kept meshlets of the scene's `meshlet` arm, so the stream
+    /// draws them all (776 bytes each).
+    pub(super) stream_room: u32,
 }
 
 pub(super) const SCENES: [SceneSpec; 5] = [
@@ -64,6 +68,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         all_lights: false,
         far: 200.0,
         occluded: false,
+        stream_room: 65_536,
     },
     SceneSpec {
         label: "cpu",
@@ -74,6 +79,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         all_lights: true,
         far: 120.0,
         occluded: false,
+        stream_room: 4_096,
     },
     SceneSpec {
         label: "cluster",
@@ -84,6 +90,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         all_lights: false,
         far: 120.0,
         occluded: false,
+        stream_room: 4_096,
     },
     // #233 M1: the `vertex` view (its footprint fits a quarter of the
     // grid) behind an occluder, so the frustum keeps instances the Hi-Z
@@ -97,6 +104,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         all_lights: false,
         far: 200.0,
         occluded: true,
+        stream_room: 65_536,
     },
     // #235 stage 2b: spheres of ~140 narrow meshlets each, so the cone
     // test has back faces to drop; 40 000 instances keep the instance
@@ -111,6 +119,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         all_lights: false,
         far: 120.0,
         occluded: false,
+        stream_room: 131_072,
     },
 ];
 

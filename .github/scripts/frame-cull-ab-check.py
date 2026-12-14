@@ -38,12 +38,14 @@ renderer (absolute times of a shared runner are reference only):
   frame must not lose what the upload column wins.
 
 `write cost` lines (`tests/write_buffer_cost.rs`), the `armed` lines of
-the `indirect`, `meshlet_nopx`, `meshlet`, `meshlet_lod`, `indirect_lod`,
-`occlusion`, `meshlet_hiz`, and `meshlet_lod_hiz` arms (`occlusion` with
-the Hi-Z early/deferred/late/culled counts, #233), the `meshlets` lines
-of the `meshlet_nopx`, `meshlet`, `meshlet_lod`, and the two `_hiz` arms
-(the kept pairs of the block's last readback and that frame's meshlet
-draws, #235; one notice of their own, apart from the other notes),
+the `indirect`, `meshlet_nopx`, `meshlet`, `meshlet_stream`,
+`meshlet_lod_stream`, `meshlet_lod`, `indirect_lod`, `occlusion`,
+`meshlet_hiz`, and `meshlet_lod_hiz` arms (`occlusion` with the Hi-Z
+early/deferred/late/culled counts, #233), the `meshlets` lines of the
+meshlet arms (the kept pairs of the block's last readback and that
+frame's meshlet draws, #235, the two `_stream` arms with their triangle
+stream's pairs and triangles; one notice of their own, apart from the
+other notes),
 and the `triangles` lines of `lod_full`, `lod`, and `linear` (camera and
 shadow triangles per mesh level, #126, #373) are copied into the summary
 as they are; `indirect`, the meshlet arms, `indirect_lod`,
