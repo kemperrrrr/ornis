@@ -13,6 +13,9 @@
 
 /// Offline KTX2 baking of imported textures ([`bake::BakeSettings`]).
 pub mod bake;
+/// Hierarchical cluster LOD of a mesh, a DAG of clusters in the manner of
+/// Nanite (#385).
+pub mod cluster_dag;
 /// Explicit collider recipes and the mesh→collider mapping.
 pub mod collider;
 /// Format-neutral asset loading error.

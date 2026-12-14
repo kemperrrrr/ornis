@@ -37,6 +37,7 @@ use crate::mesh_lod::simplifier_input;
 
 mod build;
 
+pub(crate) use build::weld;
 use build::{Grown, grow_meshlets};
 
 /// Corners in one triangle.
@@ -95,6 +96,19 @@ impl MeshletSet {
     /// included) or whose totals in the set would pass `u32::MAX` appends
     /// an empty level (a renderer draws such a mesh without meshlets).
     pub fn push_level(&mut self, positions: &[[f32; 3]], indices: &[u32], base_vertex: u32) {
+        let level = self.push_meshlets(positions, indices, base_vertex);
+        self.levels.push(level);
+    }
+
+    /// Appends the meshlets of `indices` as [`push_level`](Self::push_level)
+    /// splits them, without closing a level, and returns their range in
+    /// [`Self::meshlets`] (empty where `push_level` appends an empty level).
+    pub(crate) fn push_meshlets(
+        &mut self,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        base_vertex: u32,
+    ) -> Range<u32> {
         // `fits` keeps every count of the set within `u32`.
         let first = self.meshlets.len() as u32;
         Some(split(positions, indices, base_vertex))
@@ -102,7 +116,13 @@ impl MeshletSet {
             .unwrap_or_default()
             .iter()
             .for_each(|grown| self.push(grown, positions, base_vertex));
-        self.levels.push(first..self.meshlets.len() as u32);
+        first..self.meshlets.len() as u32
+    }
+
+    /// The vertex indices of `meshlet` (base vertex included).
+    pub(crate) fn meshlet_vertices(&self, meshlet: &Meshlet) -> &[u32] {
+        let first = meshlet.vertex_offset as usize;
+        &self.vertices[first..first + meshlet.vertex_count as usize]
     }
 
     /// Whether appending `grown` keeps the meshlet, vertex and triangle

@@ -71,7 +71,7 @@ impl Adjacency {
 
 /// The first vertex at each vertex's position (`-0.0` and `0.0` are one
 /// position): the weld the adjacency runs on.
-fn weld(positions: &[[f32; 3]]) -> Vec<u32> {
+pub(crate) fn weld(positions: &[[f32; 3]]) -> Vec<u32> {
     let mut first = HashMap::with_capacity(positions.len());
     positions
         .iter()

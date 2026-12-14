@@ -1,0 +1,24 @@
+# Vendored upstream meshopt-rs (see FORK.md): renamed so it sits next to
+# the crates.io `meshopt-rs = 0.1.2` the mesh LOD levels pin, without
+# sharing a name in Cargo.lock.
+[package]
+name = "ornis-meshopt"
+version = "0.1.2-git.7b64153"
+authors = ["yzsolt"]
+edition = "2024"
+license = "MIT"
+description = "Pure Rust implementation of the meshoptimizer library (vendored upstream master, see FORK.md)"
+repository = "https://github.com/yzsolt/meshopt-rs"
+publish = false
+
+[lib]
+name = "ornis_meshopt"
+
+[features]
+# Experimental APIs have unstable interface and might have implementation that's not fully tested or optimized
+experimental = []
+# Provides additional logging, useful for debugging
+trace = []
+
+[dependencies]
+bitflags = "2"

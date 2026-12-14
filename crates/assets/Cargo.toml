@@ -28,6 +28,11 @@ ron = "0.12"
 # feature in this release, so the version is pinned: an update can change
 # the generated levels.
 meshopt-rs = { version = "=0.1.2", features = ["experimental"] }
+# Cluster DAG (`cluster_dag`, #385): upstream meshopt-rs master, vendored
+# (see its FORK.md) for `simplify_with_attributes` with locked vertices and
+# the sparse / absolute-error options, which 0.1.2 lacks. The LOD levels
+# above stay on 0.1.2.
+ornis-meshopt = { path = "../../third_party/meshopt-rs", features = ["experimental"] }
 # Typed loader errors (`thiserror::Error` on `SceneLoadError`, `AssetError`).
 thiserror = "2.0"
 
