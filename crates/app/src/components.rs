@@ -45,6 +45,9 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register::<ModelRef>(ModelRef::NAME);
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
+    // Projected decals: the box, its material and its receiver mask are
+    // authored in a text scene and edited in the inspector.
+    registry.register_default_component::<ornis_render::decal::Decal>();
     // Editor chrome: visible in snapshots and editable, but never persisted
     // to a scene file (and rejected when a file tries to load it).
     registry.register_transient::<GizmoHandle>("GizmoHandle");
@@ -274,4 +277,33 @@ pub(crate) fn insert_parsed_components(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ornis_render::decal::Decal;
+
+    #[test]
+    fn the_decal_is_registered_and_round_trips() {
+        // The registry is what a text scene and the inspector see: the
+        // decal must be addressable by name and survive a JSON round trip.
+        let meta = REGISTRY.by_name("Decal").expect("Decal is registered");
+        let mut world = SmartStore::new();
+        let entity = world.create_entity();
+        let decal = Decal {
+            half_extents: glam::Vec3::new(1.0, 2.0, 3.0),
+            priority: 7,
+            receiver_mask: 0b101,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&decal).expect("serializes");
+        meta.set_json(&mut world, entity, &json).expect("set");
+        let stored = meta
+            .get_json(&world, entity)
+            .expect("get")
+            .expect("present");
+        let back: Decal = serde_json::from_value(stored).expect("typed view");
+        assert_eq!(back, decal);
+    }
 }

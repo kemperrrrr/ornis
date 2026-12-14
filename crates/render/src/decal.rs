@@ -21,6 +21,9 @@ use glam::Quat;
 use glam::Vec2;
 use glam::Vec3;
 use glam::Vec4;
+use ornis_macros::RegisterComponent;
+use serde::Deserialize;
+use serde::Serialize;
 
 use ornis_gpu_abi::decal::COS_EPS;
 use ornis_gpu_abi::decal::EDGE_FADE;
@@ -52,28 +55,35 @@ const MIN_HALF_EXTENT: f32 = 1.0e-4;
 /// components of the entity are irrelevant; decals are collected on their
 /// own lane.
 ///
+/// Serialized through the component registry as `Decal`, so a text scene can
+/// author it and the inspector can edit it.
+///
 /// Applied by the textured deferred path only: untextured deferred lighting
 /// shades from the material table and the forward path has no decal list,
 /// so both ignore it.
 ///
 /// Decals project onto everything the depth buffer holds inside the box,
-/// including dynamic objects passing through it: there is no per-object
-/// receiver mask (stencil/layer) yet. The entity's world pose is its TRS
-/// (`translation`, `rotation`, `scale`); a sheared world matrix (non-uniform
-/// parent scale under a rotated child) cannot be represented, so the box
-/// will not match such a mesh exactly.
+/// including dynamic objects passing through it; [`Self::receiver_mask`]
+/// narrows that to the layers named by an entity's
+/// [`RenderLayer`](crate::extraction::RenderLayer). The entity's world pose is
+/// its TRS (`translation`, `rotation`, `scale`); a sheared world matrix
+/// (non-uniform parent scale under a rotated child) cannot be represented, so
+/// the box will not match such a mesh exactly.
 ///
 /// When the same entity also carries a
 /// [`MaterialDesc`](ornis_assets::scene::MaterialDesc) and
 /// [`MaterialImages`](ornis_assets::material_images::MaterialImages), the decal
 /// samples those maps at the footprint UV (base color, metallic-roughness and
 /// tangent-space normal); without them the neutral fallbacks apply.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
+#[component(name = "Decal")]
 pub struct Decal {
     /// Half extents of the projection box along its local axes, before the
     /// entity transform's scale.
+    #[serde(with = "wire_vec3")]
     pub half_extents: Vec3,
     /// Base color painted into the albedo layer; alpha is the strongest mask.
+    #[serde(with = "wire_vec4")]
     pub base_color: Vec4,
     /// Roughness painted into the specular lane.
     pub roughness: f32,
@@ -297,6 +307,42 @@ impl DecalInstance {
         let t = ((1.0 - extent) / EDGE_FADE).clamp(0.0, 1.0);
         let fade = t * t * (FADE_CUBIC - FADE_QUADRATIC * t);
         self.base_color.w * fade
+    }
+}
+
+/// Serde for `Vec3` as `[x, y, z]` (glam's serde feature is off).
+mod wire_vec3 {
+    use glam::Vec3;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    // qual:allow(test_quality, untested) reason: "serde glue; the registry round-trip test in ornis-app covers it"
+    pub(super) fn serialize<S: Serializer>(value: &Vec3, serializer: S) -> Result<S::Ok, S::Error> {
+        value.to_array().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec3, D::Error> {
+        let (x, y, z) = <(f32, f32, f32)>::deserialize(deserializer)?;
+        Ok(Vec3::new(x, y, z))
+    }
+}
+
+/// Serde for `Vec4` as `[x, y, z, w]`.
+mod wire_vec4 {
+    use glam::Vec4;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    // qual:allow(test_quality, untested) reason: "serde glue; the registry round-trip test in ornis-app covers it"
+    pub(super) fn serialize<S: Serializer>(value: &Vec4, serializer: S) -> Result<S::Ok, S::Error> {
+        value.to_array().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec4, D::Error> {
+        let (x, y, z, w) = <(f32, f32, f32, f32)>::deserialize(deserializer)?;
+        Ok(Vec4::new(x, y, z, w))
     }
 }
 

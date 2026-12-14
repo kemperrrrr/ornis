@@ -1059,6 +1059,7 @@ fn authored_lods(
         })
 }
 
+// qual:allow(srp, max_parameters=6) reason: "the upload, the dedup list, the counters, the store, the receiver layer and the entity's custom mesh"
 fn push_static_custom<'a>(
     extracted: &mut FrameUpload,
     seen: &mut Vec<materials::MaterialKey<'a>>,
