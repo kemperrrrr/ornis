@@ -372,6 +372,9 @@ pub struct EditorSession {
     instance_members: HashSet<Entity>,
     /// Instance reference of each container entity, written back on save.
     instance_descs: HashMap<Entity, ornis_assets::InstanceDesc>,
+    /// Assets loaded by the load in progress: a failed load unloads them
+    /// from the asset server before it is handed back.
+    loaded_assets: Vec<ornis_assets::AssetId>,
     /// Authoritative world state captured when Play starts (PLAN §i, E4).
     /// Stop restores it in place so simulation mutations never leak back
     /// into Edit. `None` while in Edit; never written to disk.
@@ -452,6 +455,7 @@ impl Default for EditorSession {
             scene_resources: Vec::new(),
             instance_members: HashSet::new(),
             instance_descs: HashMap::new(),
+            loaded_assets: Vec::new(),
             play_snapshot: None,
         }
     }
@@ -1023,6 +1027,7 @@ impl EditorSession {
         *fresh.world.assets_mut() = std::mem::take(self.world.assets_mut());
         match apply_scene_into(&mut fresh, scene, prepared, self.version.bumped()) {
             Ok(count) => {
+                fresh.loaded_assets.clear();
                 fresh.last_saved = self.last_saved.take();
                 // Swap in the fresh session. Carried over explicitly: the
                 // asset registry and the self-save fingerprint (they describe
@@ -1035,6 +1040,13 @@ impl EditorSession {
                 Ok(count)
             }
             Err(error) => {
+                // Hand the registry back without what this attempt loaded:
+                // retrying a broken scene must not pile assets up. Deduped:
+                // one asset can be referenced several times.
+                let loaded: HashSet<_> = fresh.loaded_assets.drain(..).collect();
+                for id in loaded {
+                    fresh.world.assets_mut().unload_id(id);
+                }
                 *self.world.assets_mut() = std::mem::take(fresh.world.assets_mut());
                 Err(error)
             }
@@ -2864,11 +2876,17 @@ fn spawn_model_reference(
     // The importer itself rejects remote/absolute/`..` URIs inside the glTF
     // (buffers and textures: `ornis_gltf` `resolve_local_uri`), so external
     // dependencies stay next to the model.
+    // Only an asset this attempt actually loaded may be unloaded on failure:
+    // a dedup hit belongs to the live scene.
+    let already_loaded = session.world.assets().contains_path(&canonical);
     let handle: ornis_assets::Handle<ornis_assets::Model> = session
         .world
         .assets_mut()
         .load(&canonical)
         .map_err(|error| fail(&error))?;
+    if !already_loaded {
+        session.loaded_assets.push(handle.id());
+    }
     // Charge before spawning: a glTF may hold thousands of nodes and the
     // budget must stop it *before* the work is done, not after. A handle that
     // does not resolve is an error, never a silent zero charge.
@@ -2959,7 +2977,7 @@ struct Expander {
     stack: Vec<PathBuf>,
     budget: InstanceBudget,
     /// Parsed prefabs of this load, keyed by canonical path.
-    prefabs: HashMap<PathBuf, Scene>,
+    prefabs: HashMap<PathBuf, std::sync::Arc<Scene>>,
 }
 
 impl Expander {
@@ -2973,12 +2991,16 @@ impl Expander {
         }
     }
 
-    /// Reads `key` once (canonical) and returns a private copy the caller may
-    /// override. `source` is the path as written in the scene: errors never
-    /// leak the host layout.
-    fn prefab(&mut self, key: &Path, source: &str) -> Result<Scene, SceneLoadError> {
+    /// Reads `key` once (canonical) and returns the shared prefab. `source`
+    /// is the path as written in the scene: errors never leak the host
+    /// layout.
+    fn prefab(
+        &mut self,
+        key: &Path,
+        source: &str,
+    ) -> Result<std::sync::Arc<Scene>, SceneLoadError> {
         if let Some(cached) = self.prefabs.get(key) {
-            return Ok(cached.clone());
+            return Ok(std::sync::Arc::clone(cached));
         }
         let fail = |error: &dyn std::fmt::Display| instance_error(source, error);
         // TODO(#340): prefabs are read with `fs`, not through AssetServer, so
@@ -2997,8 +3019,9 @@ impl Expander {
         if text.len() as u64 > MAX_PREFAB_BYTES {
             return Err(instance_error(source, "prefab file is too large"));
         }
-        let scene = Scene::from_ron(&text).map_err(|error| fail(&error))?;
-        self.prefabs.insert(key.to_path_buf(), scene.clone());
+        let scene = std::sync::Arc::new(Scene::from_ron(&text).map_err(|error| fail(&error))?);
+        self.prefabs
+            .insert(key.to_path_buf(), std::sync::Arc::clone(&scene));
         Ok(scene)
     }
 }
@@ -3037,11 +3060,11 @@ struct PreparedInstance {
     key: PathBuf,
     /// Path as written in the instance, for error messages.
     source: String,
-    entities: Vec<EntityDesc>,
+    /// Shared with the cache: overrides alone force a private copy.
+    prefab: std::sync::Arc<Scene>,
     ids: Vec<String>,
     remap: HashMap<String, String>,
     components: Vec<crate::components::ParsedComponents>,
-    legacy: bool,
 }
 
 /// Resolves, reads, overrides and prefixes one prefab; nothing is spawned.
@@ -3101,8 +3124,7 @@ fn prepare_instance(
     Ok(PreparedInstance {
         key,
         source: instance.scene.clone(),
-        legacy: prefab.format == ornis_assets::SCENE_FORMAT_LEGACY,
-        entities: prefab.entities,
+        prefab,
         ids,
         remap,
         components,
@@ -3117,7 +3139,7 @@ fn load_prefab(
     instance: &ornis_assets::InstanceDesc,
     expander: &mut Expander,
     depth: usize,
-) -> Result<(PathBuf, Scene), SceneLoadError> {
+) -> Result<(PathBuf, std::sync::Arc<Scene>), SceneLoadError> {
     // One place builds the prefixed error, so every failure names the prefab.
     let fail = |error: &dyn std::fmt::Display| instance_error(&instance.scene, error);
     if depth >= MAX_INSTANCE_DEPTH {
@@ -3140,9 +3162,14 @@ fn load_prefab(
             instance.scene
         )));
     }
-    // Parsed once per file even when several instances share it.
+    // Parsed once per file even when several instances share it;
+    // overrides alone need a private copy.
     let mut prefab = expander.prefab(&key, &instance.scene)?;
-    apply_instance_overrides(&mut prefab, &instance.overrides, &instance.scene)?;
+    if !instance.overrides.is_empty() {
+        let mut owned = (*prefab).clone();
+        apply_instance_overrides(&mut owned, &instance.overrides, &instance.scene)?;
+        prefab = std::sync::Arc::new(owned);
+    }
     // Pre-S5 the environment is root-scene state: a prefab light or camera
     // would bypass the single-camera rule and the environment derivation.
     // The instance+Model rule applies to prefabs exactly as to the root
@@ -3170,12 +3197,19 @@ fn spawn_instance(
     expander: &mut Expander,
     depth: usize,
 ) -> Result<Vec<Entity>, SceneLoadError> {
-    expander.budget.charge(prepared.entities.len())?;
+    expander.budget.charge(prepared.prefab.entities.len())?;
     let components = std::mem::take(&mut prepared.components);
+    let legacy = prepared.prefab.format == ornis_assets::SCENE_FORMAT_LEGACY;
     let mut by_id = HashMap::new();
     let mut created = Vec::new();
-    for ((desc, id), parsed) in prepared.entities.iter().zip(&prepared.ids).zip(components) {
-        let entity = spawn_scene_entity(session, desc, id, parsed, prepared.legacy)?;
+    for ((desc, id), parsed) in prepared
+        .prefab
+        .entities
+        .iter()
+        .zip(&prepared.ids)
+        .zip(components)
+    {
+        let entity = spawn_scene_entity(session, desc, id, parsed, legacy)?;
         by_id.insert(id.clone(), entity);
         created.push(entity);
     }
@@ -3196,7 +3230,7 @@ fn link_instance_parents(
     let store = session
         .store_mut()
         .ok_or_else(|| SceneLoadError::new("editor world has no component store"))?;
-    for (desc, id) in prepared.entities.iter().zip(&prepared.ids) {
+    for (desc, id) in prepared.prefab.entities.iter().zip(&prepared.ids) {
         let Some(&entity) = by_id.get(id) else {
             return Err(SceneLoadError::new(format!(
                 "instance '{}': missing spawn handle for '{id}'",
@@ -3236,7 +3270,7 @@ fn expand_instance_children(
     depth: usize,
 ) -> Result<Vec<Entity>, SceneLoadError> {
     let mut created = Vec::new();
-    for (desc, id) in prepared.entities.iter().zip(&prepared.ids) {
+    for (desc, id) in prepared.prefab.entities.iter().zip(&prepared.ids) {
         let Some(&node_entity) = by_id.get(id) else {
             return Err(SceneLoadError::new(format!(
                 "instance '{}': missing spawn handle for '{id}'",
@@ -6830,6 +6864,67 @@ mod tests {
             on_disk.entities.len(),
             1,
             "still one instance entity on disk"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_expansion_keeps_models_of_the_live_scene() {
+        let (mut world, dir) = sandboxed_session("shared-model");
+        let starter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/starter/ual1_standard.glb");
+        fs::copy(&starter, dir.join("assets/hero.glb")).expect("copy model");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "ok", entities: [(id: "hero", components: {"Name": "Hero", "Model": {"path": "assets/hero.glb"}})], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("first load");
+        let handle = world
+            .store()
+            .and_then(|store| store.read_lane::<crate::ModelInstance>())
+            .and_then(|lane| lane.data.first().map(|instance| instance.model))
+            .expect("model instance");
+        // The second load reuses the same model and then fails: the model
+        // belongs to the live scene and must not be unloaded.
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "bad", entities: [
+                (id: "hero", components: {"Name": "Hero", "Model": {"path": "assets/hero.glb"}}),
+                (id: "missing", components: {"Name": "M", "Model": {"path": "assets/missing.glb"}}),
+            ], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        assert!(world.load_scene_file(&path).is_err());
+        assert!(
+            world.world.assets().get(&handle).is_some(),
+            "a failed load keeps the models of the live scene"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_expansion_unloads_the_models_it_loaded() {
+        let (mut world, dir) = sandboxed_session("orphan-assets");
+        let starter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/starter/ual1_standard.glb");
+        fs::copy(&starter, dir.join("assets/hero.glb")).expect("copy model");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        // The first model loads, the second one is missing: the load fails
+        // after the first model reached the asset server.
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "models", entities: [
+                (id: "a", components: {"Name": "A", "Model": {"path": "assets/hero.glb"}}),
+                (id: "b", components: {"Name": "B", "Model": {"path": "assets/missing.glb"}}),
+            ], lights: [], ambient: (0.1, 0.1, 0.1))"#,
+        )
+        .expect("write scene");
+        assert!(world.load_scene_file(&path).is_err());
+        assert!(
+            world.world.assets().is_empty(),
+            "a failed load leaves no loaded model behind"
         );
         let _ = fs::remove_dir_all(&dir);
     }
