@@ -183,6 +183,14 @@ pub struct EntityDesc {
     /// Nested scene instance, if this entity is a prefab instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<InstanceDesc>,
+    /// Scene id of the expanded instance member this entity is attached to.
+    ///
+    /// Members are never written to the file, so `parent` only names the
+    /// nearest saved ancestor; `attach` keeps the precise link and is
+    /// restored after the references are expanded. The local transform stays
+    /// relative to the attached member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach: Option<String>,
 }
 
 impl EntityDesc {
@@ -1425,6 +1433,8 @@ struct EntityOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     instance: Option<&'a InstanceDesc>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    attach: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     transform: Option<&'a TransformDesc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mesh: Option<&'a MeshDesc>,
@@ -1451,6 +1461,10 @@ struct EntityFile {
     id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
+    /// Expanded instance member this entity is attached to (see
+    /// [`EntityDesc::attach`]); restored after references are expanded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attach: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     components: BTreeMap<String, JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1483,12 +1497,13 @@ impl EntityFile {
         if format == SCENE_FORMAT_LEGACY {
             if self.id.is_some()
                 || self.parent.is_some()
+                || self.attach.is_some()
                 || !self.components.is_empty()
                 || self.instance.is_some()
             {
                 return Err(SceneError::InvalidEntity {
                     entity: label,
-                    message: "legacy format cannot carry `id`/`parent`/`components`/`instance`; write `format: 1`".to_owned(),
+                    message: "legacy format cannot carry `id`/`parent`/`attach`/`components`/`instance`; write `format: 1`".to_owned(),
                 });
             }
         } else if self.transform.is_some()
@@ -1936,6 +1951,7 @@ impl Scene {
     fn carries_v1_only_data(&self) -> bool {
         self.entities.iter().any(|entity| {
             entity.instance.is_some()
+                || entity.attach.is_some()
                 || entity.parent_id().is_some()
                 || entity.components.keys().any(|name| {
                     !matches!(
@@ -2131,6 +2147,7 @@ impl EntityDesc {
             parent: raw.parent.take().filter(|id| !id.is_empty()),
             components: std::mem::take(&mut raw.components),
             instance: raw.instance.take(),
+            attach: raw.attach.take().filter(|id| !id.is_empty()),
         })
     }
 
@@ -2173,6 +2190,7 @@ impl EntityDesc {
             name: DisplayName(legacy.then_some(self.name.as_str())),
             id: if legacy { None } else { self.id.as_deref() },
             parent: self.parent_id(),
+            attach: self.attach.as_deref().filter(|id| !id.is_empty()),
             components: CanonicalComponents(components),
             instance: self.instance.as_ref(),
             transform: legacy.then_some(&self.transform),
