@@ -1380,6 +1380,33 @@ fn assert_sample_aware_fallback(ir: &str, multisampled_type: &str, single_type: 
 }
 
 #[test]
+fn a_max_f32_literal_is_written_in_a_tint_safe_form() {
+    // Naga prints f32::MAX as a long integer literal; Tint rejects an integer
+    // that is not exactly representable, so the emitter rewrites it.
+    let ir = r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float 0x47EFFFFFE0000000)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("f32::MAX lowers");
+    assert!(
+        translated.wgsl.contains("3.4028235e38f"),
+        "{}",
+        translated.wgsl
+    );
+    assert!(
+        !translated
+            .wgsl
+            .contains("340282350000000000000000000000000000000f"),
+        "the unrepresentable integer form is gone: {}",
+        translated.wgsl
+    );
+}
+
+#[test]
 fn a_sample_aware_load_falls_back_to_mip_zero_at_1x() {
     // The decal kernel: one source, `@builtin(sample_index)` passed as the
     // sample. At 4x the image has samples; at 1x the operand is ignored and

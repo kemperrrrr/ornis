@@ -1310,7 +1310,7 @@ fn fs_main_lighting_textured(@builtin(position) position: vec4<f32>, @location(0
     let _e4130 = select(_e4035, (((_e3942 + _e3980) + _e4035) + _e4114), _e4127);
     let _e4134 = ((_e4128 <= _e4128) && (0f <= 0f));
     if _e4134 {
-        if (abs(_e4128) < 100000000000000000000f) {
+        if (abs(_e4128) < 1e20f) {
             _2_u002e_sroa_u002e_0_u002e_0_ = _e4128;
         } else {
             _2_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1321,7 +1321,7 @@ fn fs_main_lighting_textured(@builtin(position) position: vec4<f32>, @location(0
     let _e4144 = _2_u002e_sroa_u002e_0_u002e_0_;
     let _e4148 = ((_e4129 <= _e4129) && (0f <= 0f));
     if _e4148 {
-        if (abs(_e4129) < 100000000000000000000f) {
+        if (abs(_e4129) < 1e20f) {
             _3_u002e_sroa_u002e_0_u002e_0_ = _e4129;
         } else {
             _3_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1332,7 +1332,7 @@ fn fs_main_lighting_textured(@builtin(position) position: vec4<f32>, @location(0
     let _e4158 = _3_u002e_sroa_u002e_0_u002e_0_;
     let _e4162 = ((_e4130 <= _e4130) && (0f <= 0f));
     if _e4162 {
-        if (abs(_e4130) < 100000000000000000000f) {
+        if (abs(_e4130) < 1e20f) {
             _4_u002e_sroa_u002e_0_u002e_0_ = _e4130;
         } else {
             _4_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1342,7 +1342,7 @@ fn fs_main_lighting_textured(@builtin(position) position: vec4<f32>, @location(0
     }
     let _e4172 = _4_u002e_sroa_u002e_0_u002e_0_;
     if _e4134 {
-        if !((abs(_e4128) < 100000000000000000000f)) {
+        if !((abs(_e4128) < 1e20f)) {
             x_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         } else {
             x_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1352,7 +1352,7 @@ fn fs_main_lighting_textured(@builtin(position) position: vec4<f32>, @location(0
     }
     let _e4184 = x_bad_u002e_sroa_u002e_0_u002e_0_;
     if _e4148 {
-        if !((abs(_e4129) < 100000000000000000000f)) {
+        if !((abs(_e4129) < 1e20f)) {
             y_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         } else {
             y_bad_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -1383,7 +1383,7 @@ fn fs_main_lighting_textured(@builtin(position) position: vec4<f32>, @location(0
         let _e4323 = fragment_out;
         return _e4323;
     }
-    if !((abs(_e4130) < 100000000000000000000f)) {
+    if !((abs(_e4130) < 1e20f)) {
         z_bad_u002e_sroa_u002e_0_u002e_0_ = 1f;
         let _e4331 = z_bad_u002e_sroa_u002e_0_u002e_0_;
         let _e4336 = select(0f, 1f, (_e928 == 7u));

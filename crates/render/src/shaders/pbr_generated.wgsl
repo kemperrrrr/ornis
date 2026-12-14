@@ -90,62 +90,62 @@ var tex_0_9_: texture_2d<f32>;
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_: u32) -> @location(0) vec4<f32> {
-    var fragment_out: vec4<f32>;
-    var _0_u002e_sroa_u002e_0_u002e_0_u002e_in: u32;
-    var radiance_u002e_sroa_u002e_0_u002e_2_: f32;
-    var radiance_u002e_sroa_u002e_10_u002e_2_: f32;
-    var radiance_u002e_sroa_u002e_15_u002e_2_: f32;
-    var layer_u002e_sroa_u002e_0_u002e_0_: u32;
-    var v_u002e_sroa_u002e_0_u002e_0_: f32;
-    var u_u002e_sroa_u002e_0_u002e_0_: f32;
     var _0_u002e_sroa_u002e_0_u002e_0_: f32;
-    var vis_u002e_sroa_u002e_0_u002e_0_: f32;
-    var tc_u002e_sroa_u002e_0_u002e_0_: f32;
-    var sc_u002e_sroa_u002e_0_u002e_0_: f32;
-    var face_u002e_sroa_u002e_0_u002e_0_: f32;
-    var lo_u002e_sroa_u002e_0_u002e_0_u002e_lcssa: f32;
-    var lo_u002e_sroa_u002e_6_u002e_0_u002e_lcssa: f32;
-    var lo_u002e_sroa_u002e_9_u002e_0_u002e_lcssa: f32;
-    var extinction_u002e_sroa_u002e_0_u002e_0_: f32;
-    var extinction_u002e_sroa_u002e_5_u002e_0_: f32;
-    var extinction_u002e_sroa_u002e_8_u002e_0_: f32;
-    var emission_u002e_sroa_u002e_0_u002e_1_: f32;
-    var emission_u002e_sroa_u002e_7_u002e_1_: f32;
-    var emission_u002e_sroa_u002e_10_u002e_1_: f32;
-    var subsurface_u002e_sroa_u002e_0_u002e_0_: f32;
-    var subsurface_u002e_sroa_u002e_5_u002e_0_: f32;
-    var subsurface_u002e_sroa_u002e_8_u002e_0_: f32;
-    var transmission_u002e_sroa_u002e_0_u002e_0_: f32;
-    var transmission_u002e_sroa_u002e_5_u002e_0_: f32;
-    var transmission_u002e_sroa_u002e_8_u002e_0_: f32;
+    var _0_u002e_sroa_u002e_0_u002e_0_u002e_in: u32;
+    var _2_u002e_sroa_u002e_0_u002e_0_: f32;
+    var _3_u002e_sroa_u002e_0_u002e_0_: f32;
     var _4_u002e_sroa_u002e_0_u002e_0_: f32;
-    var coat_u002e_sroa_u002e_0_u002e_0_: f32;
-    var coat_u002e_sroa_u002e_5_u002e_0_: f32;
-    var coat_u002e_sroa_u002e_8_u002e_0_: f32;
-    var fuzz_u002e_sroa_u002e_0_u002e_0_: f32;
-    var fuzz_u002e_sroa_u002e_5_u002e_0_: f32;
-    var fuzz_u002e_sroa_u002e_8_u002e_0_: f32;
     var coat_darken_u002e_sroa_u002e_0_u002e_0_: f32;
     var coat_darken_u002e_sroa_u002e_5_u002e_0_: f32;
     var coat_darken_u002e_sroa_u002e_7_u002e_0_: f32;
+    var coat_u002e_sroa_u002e_0_u002e_0_: f32;
+    var coat_u002e_sroa_u002e_5_u002e_0_: f32;
+    var coat_u002e_sroa_u002e_8_u002e_0_: f32;
+    var emission_u002e_sroa_u002e_0_u002e_1_: f32;
+    var emission_u002e_sroa_u002e_10_u002e_1_: f32;
+    var emission_u002e_sroa_u002e_7_u002e_1_: f32;
+    var extinction_u002e_sroa_u002e_0_u002e_0_: f32;
+    var extinction_u002e_sroa_u002e_5_u002e_0_: f32;
+    var extinction_u002e_sroa_u002e_8_u002e_0_: f32;
+    var face_u002e_sroa_u002e_0_u002e_0_: f32;
+    var fragment_out: vec4<f32>;
+    var fuzz_u002e_sroa_u002e_0_u002e_0_: f32;
+    var fuzz_u002e_sroa_u002e_5_u002e_0_: f32;
+    var fuzz_u002e_sroa_u002e_8_u002e_0_: f32;
     var k_u002e_sroa_u002e_0_u002e_0_: u32;
-    var lo_u002e_sroa_u002e_9_: f32;
-    var lo_u002e_sroa_u002e_6_: f32;
+    var layer_u002e_sroa_u002e_0_u002e_0_: u32;
     var lo_u002e_sroa_u002e_0_: f32;
-    var _2_u002e_sroa_u002e_0_u002e_0_: f32;
+    var lo_u002e_sroa_u002e_0_u002e_0_u002e_lcssa: f32;
     var lo_u002e_sroa_u002e_0_u002e_1_: f32;
+    var lo_u002e_sroa_u002e_6_: f32;
+    var lo_u002e_sroa_u002e_6_u002e_0_u002e_lcssa: f32;
     var lo_u002e_sroa_u002e_6_u002e_1_: f32;
+    var lo_u002e_sroa_u002e_9_: f32;
+    var lo_u002e_sroa_u002e_9_u002e_0_u002e_lcssa: f32;
     var lo_u002e_sroa_u002e_9_u002e_1_: f32;
-    var radiance_u002e_sroa_u002e_0_u002e_0_: f32;
-    var radiance_u002e_sroa_u002e_10_u002e_0_: f32;
-    var radiance_u002e_sroa_u002e_15_u002e_0_: f32;
-    var radiance_u002e_sroa_u002e_0_u002e_1_: f32;
-    var radiance_u002e_sroa_u002e_10_u002e_1_: f32;
-    var radiance_u002e_sroa_u002e_15_u002e_1_: f32;
-    var _3_u002e_sroa_u002e_0_u002e_0_: f32;
     var out_u002e_lo_u002e_sroa_u002e_0_u002e_1_: f32;
     var out_u002e_lo_u002e_sroa_u002e_6_u002e_1_: f32;
     var out_u002e_lo_u002e_sroa_u002e_9_u002e_1_: f32;
+    var radiance_u002e_sroa_u002e_0_u002e_0_: f32;
+    var radiance_u002e_sroa_u002e_0_u002e_1_: f32;
+    var radiance_u002e_sroa_u002e_0_u002e_2_: f32;
+    var radiance_u002e_sroa_u002e_10_u002e_0_: f32;
+    var radiance_u002e_sroa_u002e_10_u002e_1_: f32;
+    var radiance_u002e_sroa_u002e_10_u002e_2_: f32;
+    var radiance_u002e_sroa_u002e_15_u002e_0_: f32;
+    var radiance_u002e_sroa_u002e_15_u002e_1_: f32;
+    var radiance_u002e_sroa_u002e_15_u002e_2_: f32;
+    var sc_u002e_sroa_u002e_0_u002e_0_: f32;
+    var subsurface_u002e_sroa_u002e_0_u002e_0_: f32;
+    var subsurface_u002e_sroa_u002e_5_u002e_0_: f32;
+    var subsurface_u002e_sroa_u002e_8_u002e_0_: f32;
+    var tc_u002e_sroa_u002e_0_u002e_0_: f32;
+    var transmission_u002e_sroa_u002e_0_u002e_0_: f32;
+    var transmission_u002e_sroa_u002e_5_u002e_0_: f32;
+    var transmission_u002e_sroa_u002e_8_u002e_0_: f32;
+    var u_u002e_sroa_u002e_0_u002e_0_: f32;
+    var v_u002e_sroa_u002e_0_u002e_0_: f32;
+    var vis_u002e_sroa_u002e_0_u002e_0_: f32;
 
     let _e14 = (1f / length(vec3<f32>(in1_.x, in1_.y, in1_.z)));
     let _e15 = (in1_.x * _e14);
@@ -871,7 +871,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
     let _e2760 = select(_e2669, (((_e2597 + (mix(_e98, (_e98 * _e110), _e86) * _e2613)) + _e2669) + (_e2721 * ((_e2699.y * ((mix(_e2677, _e642, _e86) * _e2711.x) + _e2711.y)) + (((_e2715 * _e98) * _e2705.y) * _e2734)))), _e2758);
     let _e2761 = select(_e2671, (((_e2599 + (mix(_e104, (_e104 * _e110), _e86) * _e2617)) + _e2671) + (_e2721 * ((_e2699.z * ((mix(_e2677, _e643, _e86) * _e2711.x) + _e2711.y)) + (((_e2715 * _e104) * _e2705.z) * _e2734)))), _e2758);
     if ((_e2759 <= _e2759) && (0f <= 0f)) {
-        if (abs(_e2759) < 100000000000000000000f) {
+        if (abs(_e2759) < 1e20f) {
             _2_u002e_sroa_u002e_0_u002e_0_ = _e2759;
         } else {
             _2_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -881,7 +881,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
     }
     let _e2775 = _2_u002e_sroa_u002e_0_u002e_0_;
     if ((_e2760 <= _e2760) && (0f <= 0f)) {
-        if (abs(_e2760) < 100000000000000000000f) {
+        if (abs(_e2760) < 1e20f) {
             _3_u002e_sroa_u002e_0_u002e_0_ = _e2760;
         } else {
             _3_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -891,7 +891,7 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) in0_: vec3<f32>,
     }
     let _e2789 = _3_u002e_sroa_u002e_0_u002e_0_;
     if ((_e2761 <= _e2761) && (0f <= 0f)) {
-        if (abs(_e2761) < 100000000000000000000f) {
+        if (abs(_e2761) < 1e20f) {
             _4_u002e_sroa_u002e_0_u002e_0_ = _e2761;
             let _e2799 = _4_u002e_sroa_u002e_0_u002e_0_;
             fragment_out = vec4<f32>(_e2775, _e2789, _e2799, bitcast<f32>(_e425));
