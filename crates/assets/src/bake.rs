@@ -28,8 +28,9 @@
 //!   [`EncoderSource::InProcess`] is [`BakeOrigin::Authored`]; a `PATH` lookup
 //!   that finds nothing is [`BakeOrigin::Downgraded`] and is counted apart,
 //!   including when the RGBA8 container is served from the cache on a later
-//!   import. Each external process is killed after
-//!   [`BakeSettings::encoder_timeout`].
+//!   import. Each external process is killed after its stage budget:
+//!   [`BakeSettings::encoder_timeout`] for the encode and
+//!   [`BakeSettings::probe_timeout`] for the `-version` probe.
 //! - A bake never replaces the source: [`bake_texture`] hands a container back
 //!   only on success, and [`bake_model`] keeps the decoded PNG/JPEG pixels of
 //!   any slot whose bake failed. A host that never calls
@@ -94,12 +95,21 @@ impl BasisMode {
     }
 }
 
-/// Default limit on one `basisu` process (`-version` or the encode).
+/// Default limit on one `basisu` encode process.
 ///
 /// Two minutes covers a large UASTC material on a typical CPU. Edges near
 /// [`MAX_TEXTURE_EDGE`](ornis_texture::MAX_TEXTURE_EDGE) may need a higher
-/// [`BakeSettings::encoder_timeout`].
+/// [`BakeSettings::encoder_timeout`]. The `-version` probe is a separate
+/// stage and is not charged to this limit.
 pub const DEFAULT_ENCODER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default limit on the `-version` probe that identifies the encoder.
+///
+/// A probe only starts the tool and reads one line, but starting a process is
+/// not free: on a loaded macOS a short encode limit was spent before the
+/// script had run at all (issue #334). Ten seconds leaves that startup room
+/// while still bounding a tool that never answers.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where compressed payloads come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,11 +135,22 @@ pub struct BakeSettings {
     pub cache_dir: PathBuf,
     /// Where compressed payloads come from.
     pub encoder: EncoderSource,
-    /// Limit on one external encoder process, including the `-version` probe.
+    /// Limit on one external encode process.
     ///
     /// When it elapses the process is killed and the bake returns
-    /// [`BakeError::TimedOut`]. Nothing from that run is cached.
+    /// [`BakeError::TimedOut`]. Nothing from that run is cached. The
+    /// `-version` probe that identifies the tool is a separate stage with
+    /// [`BakeSettings::probe_timeout`], so a short encode limit cannot turn a
+    /// slow process start into a probe timeout.
     pub encoder_timeout: Duration,
+    /// Limit on the `-version` probe that identifies the encoder.
+    ///
+    /// The probe is killed at this deadline and the bake returns
+    /// [`BakeError::TimedOut`]. It is kept apart from
+    /// [`BakeSettings::encoder_timeout`]: the probe does no encoding work, and
+    /// sharing the encode limit made a loaded machine time out before the tool
+    /// had started.
+    pub probe_timeout: Duration,
 }
 
 impl BakeSettings {
@@ -140,6 +161,7 @@ impl BakeSettings {
             cache_dir: cache_dir.into(),
             encoder: EncoderSource::Path,
             encoder_timeout: DEFAULT_ENCODER_TIMEOUT,
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
         }
     }
 
@@ -259,15 +281,17 @@ pub enum BakeError {
         /// Underlying spawn error.
         source: std::io::Error,
     },
-    /// The encoder was still running when [`BakeSettings::encoder_timeout`] elapsed.
+    /// The encoder or its output pipes outlived their budget.
     ///
-    /// The process was killed. Nothing from this run was cached.
-    #[error("encoder `{program}` timed out after {millis}ms and was killed")]
+    /// The process group was killed. Nothing from this run was cached.
+    #[error("encoder `{program}` {cause} after {millis}ms and was killed")]
     TimedOut {
         /// Program that was killed.
         program: String,
-        /// Deadline that elapsed, in milliseconds.
+        /// Time actually waited before the kill, in milliseconds.
         millis: u128,
+        /// Which stage ran out: the process itself or its output pipes.
+        cause: TimeoutCause,
     },
     /// The encoder ran and exited non-zero.
     #[error("encoder `{program}` exited with code {code}: {stderr}")]
@@ -279,6 +303,30 @@ pub enum BakeError {
         /// Tail of the tool's stderr.
         stderr: String,
     },
+}
+
+/// Why an encoder run was killed at a deadline.
+///
+/// Kept apart so a timeout of the process is not confused with a finished
+/// encoder whose output a descendant still holds open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutCause {
+    /// The encoder process itself was still running at its deadline.
+    Running,
+    /// The encoder exited, but a descendant kept its output pipe open past
+    /// the drain grace.
+    DescendantOutput,
+}
+
+impl std::fmt::Display for TimeoutCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Running => formatter.write_str("timed out"),
+            Self::DescendantOutput => {
+                formatter.write_str("exited but a descendant kept its output open")
+            }
+        }
+    }
 }
 
 /// Bakes `image` for `role`: cache hit, else encoder, else in-process chain.
@@ -1056,10 +1104,16 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
         let Err(error) = failure else {
             panic!("expected a timeout, got {failure:?}");
         };
-        let BakeError::TimedOut { program, millis } = &error else {
+        let BakeError::TimedOut {
+            program,
+            millis,
+            cause,
+        } = &error
+        else {
             panic!("expected a timeout, got {error:?}");
         };
         assert!(program.contains("fake-basisu"), "{program}");
+        assert_eq!(*cause, TimeoutCause::Running);
         assert!(*millis >= 2000, "{millis}");
         let text = error.to_string();
         assert!(text.contains("timed out"), "{text}");
@@ -1071,14 +1125,24 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
         );
     }
 
-    /// Deadline for a wrapper whose grandchild must die with the group.
+    /// Deadline for a wrapper that keeps its leader alive.
     ///
-    /// Generous on purpose: the version probe and the process spawn share it,
-    /// and on a loaded machine a shell can take hundreds of milliseconds to
-    /// start (the earlier 500 ms flaked as `encoder resolves: TimedOut`). The
-    /// fake tools sleep 30 s, so "we killed it" still holds.
+    /// The leader itself has to run to this deadline, so the test pays it in
+    /// full. The fake tool sleeps 30 s, so "we killed it" still holds.
     #[cfg(unix)]
     const GROUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Deadline for a wrapper that leaves a grandchild on the pipe.
+    ///
+    /// Much longer than [`GROUP_TIMEOUT`] on purpose: the call must return at
+    /// the fixed pipe-drain grace, not at this deadline. A budget close to
+    /// process startup would pass for the wrong reason.
+    #[cfg(unix)]
+    const PIPE_HOLD_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A pipe hold must resolve well inside [`PIPE_HOLD_TIMEOUT`].
+    #[cfg(unix)]
+    const PIPE_HOLD_RETURN_LIMIT: Duration = Duration::from_secs(5);
 
     /// The call returns long before the fake tool's own 30 s sleep ends, but
     /// not at a tight wall-clock bound: on a loaded machine the kill, the
@@ -1118,10 +1182,11 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
             elapsed >= GROUP_TIMEOUT && elapsed < GROUP_RETURN_LIMIT,
             "wrapper returned in {elapsed:?}, not near the {GROUP_TIMEOUT:?} deadline"
         );
-        assert!(
-            matches!(failure, Err(BakeError::TimedOut { .. })),
-            "expected a timeout, got {failure:?}"
-        );
+        let Err(BakeError::TimedOut { cause, millis, .. }) = failure else {
+            panic!("expected a timeout, got {failure:?}");
+        };
+        assert_eq!(cause, TimeoutCause::Running);
+        assert!(millis >= GROUP_TIMEOUT.as_millis(), "{millis}");
         let pid = grandchild_pid(&program);
         assert!(
             !super::process::process_still_running(pid),
@@ -1190,25 +1255,87 @@ cp "$(dirname "$0")/payload.ktx2" "$out"
         );
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn a_short_encode_budget_does_not_starve_the_version_probe() {
+        // Starting a shell can take longer than a small encode budget; the
+        // probe must have its own, or the encode never gets a chance to run.
+        let program = install_tool(
+            "slow-probe",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\nsleep 0.3\nprintf '%s\\n' 'fake-basisu 1'\nexit 0\nfi\nexit 0\n",
+            b"",
+        );
+        let settings = BakeSettings {
+            encoder: EncoderSource::Binary(program),
+            encoder_timeout: Duration::from_millis(100),
+            ..BakeSettings::new(cache_dir("slow-probe"))
+        };
+        match super::encoder::plan(&settings, TextureRole::BaseColor) {
+            Ok(_) => {}
+            Err(error) => panic!("the probe inherited the encode budget: {error}"),
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hung_version_probe_is_killed_with_a_probe_timeout() {
+        let program = install_tool(
+            "hang-probe",
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\nexec sleep 30\nfi\nexit 0\n",
+            b"",
+        );
+        let settings = BakeSettings {
+            encoder: EncoderSource::Binary(program),
+            probe_timeout: Duration::from_millis(500),
+            ..BakeSettings::new(cache_dir("hang-probe"))
+        };
+        let started = std::time::Instant::now();
+        let failure = bake_texture(&settings, &checker(), TextureRole::BaseColor);
+        assert!(
+            matches!(
+                failure,
+                Err(BakeError::TimedOut {
+                    cause: TimeoutCause::Running,
+                    ..
+                })
+            ),
+            "expected a probe timeout, got {failure:?}"
+        );
+        assert!(
+            started.elapsed() < GROUP_RETURN_LIMIT,
+            "the hung probe was not killed: {:?}",
+            started.elapsed()
+        );
+    }
+
     /// `body` leaves a grandchild on the pipe. The bake must time out and kill it.
+    ///
+    /// The leader exits at once, so the call is bounded by the pipe-drain
+    /// grace, not by [`PIPE_HOLD_TIMEOUT`]: waiting out the whole encoder
+    /// budget for a descendant would be the bug.
     #[cfg(unix)]
     fn background_hold_times_out(name: &str, body: &str) {
         let program = install_tool(name, body, b"");
         let settings = BakeSettings {
             encoder: EncoderSource::Binary(program.clone()),
-            encoder_timeout: GROUP_TIMEOUT,
+            encoder_timeout: PIPE_HOLD_TIMEOUT,
+            probe_timeout: PIPE_HOLD_TIMEOUT,
             ..BakeSettings::new(cache_dir(name))
         };
         let started = std::time::Instant::now();
         let failure = bake_texture(&settings, &checker(), TextureRole::BaseColor);
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= GROUP_TIMEOUT && elapsed < GROUP_RETURN_LIMIT,
-            "{name} returned in {elapsed:?}, not near the {GROUP_TIMEOUT:?} deadline"
+            elapsed < PIPE_HOLD_RETURN_LIMIT,
+            "{name} waited out the {PIPE_HOLD_TIMEOUT:?} budget instead of the drain grace: {elapsed:?}"
         );
+        let Err(BakeError::TimedOut { cause, millis, .. }) = failure else {
+            panic!("{name}: expected a timeout, got {failure:?}");
+        };
+        assert_eq!(cause, TimeoutCause::DescendantOutput, "{name}");
         assert!(
-            matches!(failure, Err(BakeError::TimedOut { .. })),
-            "{name}: expected a timeout, got {failure:?}"
+            millis < PIPE_HOLD_RETURN_LIMIT.as_millis(),
+            "{name}: reported the configured budget, not the wait: {millis}ms"
         );
         let pid = grandchild_pid(&program);
         assert!(

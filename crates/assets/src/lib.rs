@@ -47,7 +47,8 @@ mod wire;
 #[cfg(feature = "gltf")]
 pub use bake::bake_model;
 pub use bake::{
-    BakeError, BakeOrigin, BakeSettings, BakeStats, Baked, BasisMode, EncoderSource, bake_texture,
+    BakeError, BakeOrigin, BakeSettings, BakeStats, Baked, BasisMode, EncoderSource, TimeoutCause,
+    bake_texture,
 };
 pub use collider::{ColliderDesc, collider_for};
 pub use error::AssetError;
