@@ -19,18 +19,9 @@ const ROW_REACH: f32 = 3.0;
 /// lie at or behind the eye: the pixel test keeps such a meshlet.
 const MIN_W: f32 = 1.0e-6;
 
-/// The upper 3×4 of a model matrix, column-major.
-#[derive(Clone, Copy)]
-pub(crate) struct Model {
-    /// First column (`x` axis).
-    pub(crate) x: (f32, f32, f32),
-    /// Second column.
-    pub(crate) y: (f32, f32, f32),
-    /// Third column.
-    pub(crate) z: (f32, f32, f32),
-    /// Translation.
-    pub(crate) w: (f32, f32, f32),
-}
+/// The upper 3×4 of a model matrix, column-major: the type the LOD test
+/// of `ornis-gpu-cluster-lod` takes too.
+pub(crate) use ornis_gpu_cluster_lod::Model;
 
 /// A meshlet's bounds in object space.
 #[derive(Clone, Copy)]

@@ -4218,6 +4218,7 @@ dependencies = [
 name = "ornis-gpu-meshlet-cull"
 version = "0.1.0"
 dependencies = [
+ "ornis-gpu-cluster-lod",
  "ornis-gpu-hiz",
  "ornis-gpu-shader",
  "ornis-gpu-triangle-cull",

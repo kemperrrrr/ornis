@@ -18,11 +18,14 @@
 //!   the threshold (no division, so no infinity: the parent of a root is
 //!   a negative error, which always shows).
 //!
-//! The siblings of a group and the clusters the group produced read the
-//! same sphere, so every device puts them on the same side of the
-//! threshold: the cut is watertight whatever the rounding, and differs
-//! from the CPU reference only for spheres within rounding of the
-//! threshold.
+//! The siblings of a group read its sphere as their parent, the clusters
+//! the group produced as their own, and nothing in WGSL makes those two
+//! evaluations round alike (a compiler may fuse or inline differently at
+//! each site). Both tests therefore lean toward keeping by [`KEEP_BAND`],
+//! several times the worst rounding of the margin: a sphere within
+//! rounding of the threshold may draw its group at both levels (an
+//! overlap below a pixel's error), never at neither (a hole). The verdict
+//! differs from the CPU reference only within that band of the threshold.
 //!
 //! The verdict goes to the pair's word of the output (`1` drawn, `0` not),
 //! `instance · clusters + cluster`: a dense map the parity gates read back
@@ -52,7 +55,11 @@ use ornis_gpu_shader::gpu_entry;
 
 mod lod;
 
-use lod::{Model, Sphere, error_margin, largest_scale};
+use lod::selected;
+// The pair test of `ornis-gpu-meshlet-cull` runs the same verdict: these
+// are shared kernel arithmetic, not an API of the crate.
+#[doc(hidden)]
+pub use lod::{LodBounds, LodView, Model, Sphere, cut_miss};
 
 /// The dispatch record (`32` bytes, laid out like the host struct): the
 /// eye as a `vec4`, the LOD scale, then [`PARAMS_WORDS`] `u32`s.
@@ -120,6 +127,14 @@ pub const OWN_ERROR_WORD: u32 = 8;
 /// Word of the parent's error.
 pub const PARENT_ERROR_WORD: u32 = 9;
 
+/// Share of the magnitudes a margin sums by which both LOD tests lean
+/// toward keeping a cluster (`2⁻¹⁸`, 64 `f32` ulps of them): the own
+/// error shows that much later, the parent's that much earlier. The
+/// margin rounds by about 20 ulps of its terms at worst (`sqrt` taken at
+/// WGSL's accuracy), so two evaluations of one sphere never disagree past
+/// the band, and the cut overlaps instead of opening a hole.
+pub const KEEP_BAND: f32 = 1.0 / 262_144.0;
+
 /// The output word of a selected pair.
 pub const DRAWN: u32 = 1;
 /// The output word of a pair left out.
@@ -137,19 +152,34 @@ fn load_column<const COLUMN: u32>(
     (objects.load(at), objects.load(at + 1), objects.load(at + 2))
 }
 
-/// The sphere of the record at word `base` whose centre starts at word
-/// `CENTER`, its radius at `RADIUS` and its error at `ERROR`.
-// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/cluster_lod_parity.rs` runs it"
+/// The LOD bounds of the record at word `base` of `lods` (any binding:
+/// `ornis-gpu-meshlet-cull` reads the records after its meshlet bounds).
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
-fn load_sphere<const CENTER: u32, const RADIUS: u32, const ERROR: u32>(
-    lods: &Storage<f32, 0, 2, ReadOnly>,
+pub fn load_lod<const GROUP: u32, const BINDING: u32>(
+    lods: &Storage<f32, GROUP, BINDING, ReadOnly>,
     base: u32,
-) -> Sphere {
-    let at = base + CENTER;
-    Sphere {
-        center: (lods.load(at), lods.load(at + 1), lods.load(at + 2)),
-        radius: lods.load(base + RADIUS),
-        error: lods.load(base + ERROR),
+) -> LodBounds {
+    let sphere = |center: u32, radius: u32, error: u32| Sphere {
+        center: (
+            lods.load(center),
+            lods.load(center + 1),
+            lods.load(center + 2),
+        ),
+        radius: lods.load(radius),
+        error: lods.load(error),
+    };
+    LodBounds {
+        own: sphere(
+            base + OWN_CENTER_WORD,
+            base + OWN_RADIUS_WORD,
+            base + OWN_ERROR_WORD,
+        ),
+        parent: sphere(
+            base + PARENT_CENTER_WORD,
+            base + PARENT_RADIUS_WORD,
+            base + PARENT_ERROR_WORD,
+        ),
     }
 }
 
@@ -159,7 +189,8 @@ fn load_sphere<const CENTER: u32, const RADIUS: u32, const ERROR: u32>(
 ///
 /// Every uniform is read before the first branch, so no read is sunk into
 /// one. Early returns only: a negated or combined `bool` lowers to an `i1`
-/// `xor` WGSL cannot express. Bindings: see the crate docs.
+/// `xor` llvm2gpu cannot translate yet (#430). Bindings: see the crate
+/// docs.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_cluster_lod")]`.
@@ -194,20 +225,9 @@ pub fn cs_main_cluster_lod(
         z: load_column::<Z_COLUMN>(&objects, record),
         w: load_column::<W_COLUMN>(&objects, record),
     };
-    let scale = largest_scale(model);
     let base = (first_cluster + id) * LOD_WORDS;
-    let own = load_sphere::<OWN_CENTER_WORD, OWN_RADIUS_WORD, OWN_ERROR_WORD>(&lods, base);
-    let parent =
-        load_sphere::<PARENT_CENTER_WORD, PARENT_RADIUS_WORD, PARENT_ERROR_WORD>(&lods, base);
-    if error_margin(model, own, (eye, scale, lod_scale)) > 0.0 {
-        out.store(at, SKIPPED);
-        return;
-    }
-    if error_margin(model, parent, (eye, scale, lod_scale)) > 0.0 {
-        out.store(at, DRAWN);
-        return;
-    }
-    out.store(at, SKIPPED);
+    let view = LodView { eye, lod_scale };
+    out.store(at, selected(model, load_lod(&lods, base), view));
 }
 
 #[cfg(test)]

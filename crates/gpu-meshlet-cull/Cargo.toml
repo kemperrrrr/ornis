@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Meshlet culling and index compaction of the shared mesh batch on the llvm2gpu SDK"
 
 [dependencies]
+ornis-gpu-cluster-lod = { path = "../gpu-cluster-lod", version = "0.1.0" }
 ornis-gpu-hiz = { path = "../gpu-hiz", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 ornis-gpu-triangle-cull = { path = "../gpu-triangle-cull", version = "0.1.0" }

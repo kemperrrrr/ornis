@@ -7,8 +7,8 @@
 //! roots. For every pair of a cluster and an instance the kernel's verdict
 //! must be the CPU reference's (`ClusterDag::select` with the eye carried
 //! into the instance's object space) — but for clusters whose own or
-//! parent error lies within a rounding band of the threshold, the only
-//! ones they may differ on. The LOD records sit behind a prefix of
+//! parent error lies within a rounding band of the threshold or within
+//! the kernel's lean toward keeping, the only ones they may differ on. The LOD records sit behind a prefix of
 //! poisoned records (`NaN`), which the kernel must skip through
 //! `first_cluster`. The matrix runs the field at the world origin and
 //! 10⁴ m from it.
@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_assets::cluster_dag::{ClusterDag, DagView, GPU_LOD_WORDS, LodSphere};
+use ornis_gpu_cluster_lod::KEEP_BAND;
 use ornis_render::cluster_lod::{ClusterLodParams, ClusterLodSelect, cluster_lod_output_bytes};
 use ornis_render::mesh::sphere_soup;
 use ornis_render::{PerObjectGpu, read_bytes_back, try_headless_device};
@@ -83,15 +84,22 @@ fn object_view(model: Mat4, eye: Vec3) -> DagView {
 }
 
 /// Whether the error of `sphere` lies within the rounding band of the
-/// threshold seen through `view`, `slack` object units of distance wide
-/// besides the relative band.
-fn near_threshold(view: &DagView, sphere: &LodSphere, slack: f32) -> bool {
+/// threshold seen through `view`, or within the kernel's lean toward
+/// keeping ([`KEEP_BAND`] of every term its margin sums: the reach, the
+/// length, the radius, and per axis the model's terms and the eye and
+/// translation, at most `magnitude` object units).
+fn near_threshold(view: &DagView, sphere: &LodSphere, magnitude: f32) -> bool {
+    /// Axes a margin sums the terms of.
+    const AXES: f32 = 3.0;
     if sphere.error <= 0.0 || sphere.error.is_infinite() {
         return false;
     }
-    let offset = Vec3::from(sphere.center) - Vec3::from(view.eye);
-    let distance = offset.length() - sphere.radius;
+    let center = Vec3::from(sphere.center);
+    let length = (center - Vec3::from(view.eye)).length();
+    let distance = length - sphere.radius;
     let reach = sphere.error * view.pixels_per_unit / view.threshold;
+    let terms = reach + length + sphere.radius + AXES * (center.length() + magnitude);
+    let slack = MAGNITUDE_BAND * magnitude + KEEP_BAND * terms;
     (distance - reach).abs() <= slack + RELATIVE_BAND * (distance.abs() + reach)
 }
 
@@ -185,13 +193,13 @@ fn check_field(origin: Vec3) -> Option<usize> {
             let view = object_view(*model, eye);
             let (scale, _, translation) = model.to_scale_rotation_translation();
             let magnitude = eye.abs().max_element() + translation.abs().max_element() + 1.0;
-            let slack = MAGNITUDE_BAND * magnitude / scale.x;
+            let magnitude = magnitude / scale.x;
             let expected: BTreeSet<u32> = dag.select(&view).into_iter().collect();
             for cluster in expected.symmetric_difference(drawn) {
                 let lod = &dag.lods()[*cluster as usize];
                 assert!(
-                    near_threshold(&view, &lod.own, slack)
-                        || near_threshold(&view, &lod.parent, slack),
+                    near_threshold(&view, &lod.own, magnitude)
+                        || near_threshold(&view, &lod.parent, magnitude),
                     "instance {instance}, eye {eye}: cluster {cluster} off the reference ({lod:?})"
                 );
                 ties += 1;
