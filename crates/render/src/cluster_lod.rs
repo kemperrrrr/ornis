@@ -11,9 +11,11 @@
 //! is `ClusterDag::select` with the eye in the instance's object space;
 //! `tests/cluster_lod_parity.rs` gates the kernel against it.
 //!
-//! This step adds the selection alone; the meshlet culling folds it into
-//! its lists and stage 2 draws the cut in the next steps of #385. The CPU
-//! selection stays the fallback.
+//! The meshlet culling runs the same verdict
+//! (`ornis_gpu_cluster_lod::lod::selected`) inside its pair test over a
+//! DAG's geometry (`MeshletGeometry::of_cluster_dag`), so stage 2 draws
+//! the cut through its lists without this pass's dense map; this pass
+//! stays the standalone selection. The CPU selection stays the fallback.
 
 mod gpu;
 
@@ -56,10 +58,20 @@ pub struct ClusterLodParams {
 /// pixels tall with a vertical field of view of `fov_y` radians, drawing
 /// clusters whose error stays within `threshold` pixels: the
 /// `DagView::pixels_per_unit` of the CPU reference over its `threshold`.
-// qual:api — the view's LOD scale for the GPU selection of #385; the renderer's DAG path computes it in the next step.
+/// The meshlet culling's `meshlet_lod_scale` is the same formula
+/// (`lod_scale_of`) with the `y` scale read off the view-projection.
+// qual:api — the LOD scale from the field of view; the cluster LOD gates and `meshlet_lod_scale`'s test check against it.
 #[must_use]
 pub fn cluster_lod_scale(height: f32, fov_y: f32, threshold: f32) -> f32 {
-    height / (2.0 * (fov_y / 2.0).tan()) / threshold
+    lod_scale_of(1.0 / (fov_y / 2.0).tan(), height, threshold)
+}
+
+/// The one LOD-scale formula: a projection of `y` scale `y_scale`
+/// (`1 / tan(fov_y / 2)` of a perspective one) over a target `height`
+/// pixels tall covers `y_scale · height / 2` pixels per world unit at
+/// distance one, over the `threshold` in pixels.
+pub(crate) fn lod_scale_of(y_scale: f32, height: f32, threshold: f32) -> f32 {
+    y_scale * height / 2.0 / threshold
 }
 
 /// Why a selection was not recorded.

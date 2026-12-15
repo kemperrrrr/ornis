@@ -248,7 +248,6 @@ impl ClusterDag {
 
     /// The clusters, one [`MeshletSet`] level per round, level 0 first;
     /// they index the source vertices.
-    // qual:api — public accessor; the renderer's upload of #385 reads it in a later step.
     #[must_use]
     pub fn clusters(&self) -> &MeshletSet {
         &self.clusters
@@ -256,7 +255,7 @@ impl ClusterDag {
 
     /// The LOD bounds of each cluster of [`Self::clusters`], in cluster
     /// order.
-    // qual:api — public accessor; the renderer's upload of #385 reads it in a later step.
+    // qual:api — public accessor; `ornis-render`'s meshlet culling reference (test-util) reads it.
     #[must_use]
     pub fn lods(&self) -> &[ClusterLod] {
         &self.lods

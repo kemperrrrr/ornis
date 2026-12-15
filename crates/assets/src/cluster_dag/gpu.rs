@@ -47,7 +47,6 @@ impl ClusterLod {
 impl ClusterDag {
     /// The GPU records of every cluster, in cluster order: what the GPU
     /// selection binds as its LOD records.
-    // qual:api — the GPU layout of #385; the renderer's DAG upload reads it.
     #[must_use]
     pub fn gpu_lods(&self) -> Vec<f32> {
         self.lods.iter().flat_map(ClusterLod::gpu_record).collect()

@@ -1,0 +1,142 @@
+//! A cluster DAG as meshlet geometry (#385): every cluster of an
+//! `ornis_assets::cluster_dag::ClusterDag` in the first level, its LOD
+//! records after the meshlet bounds, so the kernel's pair test draws each
+//! listed instance's LOD cut of the DAG.
+//!
+//! The clusters index the DAG's source vertices: the mesh drawn through
+//! them holds those vertices from vertex `0` (its finest level, the one
+//! the DAG was built from). The coarser levels of such a mesh, when it has
+//! any, are empty meshlet levels: their instances keep the instance draw
+//! (the renderer culls only the first level through meshlets), so a mesh
+//! of one level sends every instance through the DAG.
+
+use ornis_assets::cluster_dag::ClusterDag;
+use ornis_assets::meshlets::MeshletSet;
+
+use super::{MeshletGeometry, meshlet_count};
+use crate::cluster_lod::lod_scale_of;
+use crate::detail_cull::perspective;
+
+/// The largest simplification error a drawn cluster may show, in pixels:
+/// the renderer's LOD threshold (#385, one pixel).
+pub const CLUSTER_LOD_THRESHOLD: f32 = 1.0;
+
+/// The [`MeshletView::lod_scale`](super::MeshletView::lod_scale) of
+/// `view_proj` for a target `height` pixels tall and clusters whose error
+/// stays within `threshold` pixels ([`CLUSTER_LOD_THRESHOLD`] in the
+/// renderer); [`None`] when there is none to give.
+///
+/// The pixels one unit covers at distance one come from the
+/// view-projection's vertical scale (`crate::detail_cull::perspective`):
+/// its clip-`y` row with the component along the clip-`w` row removed, so
+/// a TAA jitter or an off-centre projection (a `y` row that also reads the
+/// depth) changes nothing, over the length of the clip-`w` row. For a
+/// perspective projection that is `1 / tan(fov_y / 2)`
+/// (`ornis_render::cluster_lod::cluster_lod_scale` from the field of
+/// view).
+///
+/// [`None`] for an orthographic projection (its `w` row ignores the
+/// position): the LOD test divides the error by the distance, which such
+/// a projection does not. Also [`None`] for a scale that is not finite
+/// and positive (a zero height, a threshold of zero or below, a singular
+/// or non-finite matrix). A DAG's geometry is not culled without a scale
+/// (`MeshletCull::stage`), so no frame falls back to the DAG's roots.
+#[must_use]
+pub fn meshlet_lod_scale(view_proj: glam::Mat4, height: u32, threshold: f32) -> Option<f32> {
+    let (_, y_scale) = perspective(&view_proj)?;
+    let scale = lod_scale_of(y_scale as f32, height as f32, threshold);
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+/// The meshlets of `dag` as a set of `levels` levels (at least one): every
+/// cluster in the first, in cluster order (so meshlet `i` is cluster `i`),
+/// the others empty; [`None`] when the clusters pass `u32` indices.
+#[must_use]
+pub fn cluster_dag_meshlets(dag: &ClusterDag, levels: usize) -> Option<MeshletSet> {
+    let clusters = dag.clusters();
+    let end = u32::try_from(clusters.meshlets.len()).ok()?;
+    let mut ranges: Vec<_> = std::iter::repeat_n(end..end, levels.max(1)).collect();
+    ranges[0].start = 0;
+    Some(MeshletSet {
+        levels: ranges,
+        ..clusters.clone()
+    })
+}
+
+impl MeshletGeometry {
+    /// Uploads the clusters of `dag` as [`cluster_dag_meshlets`]`(dag,
+    /// levels)` with their LOD records (`ClusterDag::gpu_lods`) after the
+    /// bounds: the kernel then keeps a pair only when the instance's LOD
+    /// cut for the view's eye ([`super::MeshletView::lod_scale`]) holds
+    /// the cluster. The geometry and the set it was made of (built once:
+    /// the renderer keeps it for the triangle stream); [`None`] where
+    /// [`Self::new`] gives none (an empty DAG), the set does not fit `u32`
+    /// indices, or the clusters are malformed (`meshlets_in_bounds`; a
+    /// DAG from `ornis-assets` never is).
+    #[must_use]
+    pub fn of_cluster_dag(
+        device: &wgpu::Device,
+        dag: &ClusterDag,
+        levels: usize,
+    ) -> Option<(Self, MeshletSet)> {
+        let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
+        meshlet_count(&set)?;
+        let geometry = Self::upload(device, &set, &dag.gpu_lods())?;
+        Some((geometry, set))
+    }
+
+    /// Whether this geometry carries LOD records (a DAG's): its culling
+    /// needs a view with a LOD cut ([`has_lod_cut`]).
+    pub(crate) fn has_cluster_lod(&self) -> bool {
+        self.lod_first > 0
+    }
+}
+
+/// Whether every meshlet of `set` lies within its arrays, so
+/// [`super::meshlet_indices`] can flatten it: its triangles in
+/// `set.triangles`, its `vertex_count` vertices in `set.vertices`, and
+/// every local vertex of its triangles among those.
+#[must_use]
+pub(crate) fn meshlets_in_bounds(set: &MeshletSet) -> bool {
+    set.meshlets.iter().all(|meshlet| {
+        let triangles = set
+            .triangles
+            .get(meshlet.triangle_offset as usize..)
+            .and_then(|tail| tail.get(..meshlet.triangle_count as usize));
+        let vertices = set
+            .vertices
+            .get(meshlet.vertex_offset as usize..)
+            .and_then(|tail| tail.get(..meshlet.vertex_count as usize));
+        triangles
+            .zip(vertices)
+            .is_some_and(|(triangles, vertices)| {
+                triangles
+                    .iter()
+                    .flatten()
+                    .all(|&local| usize::from(local) < vertices.len())
+            })
+    })
+}
+
+/// Whether a cluster DAG's geometry can be culled under `view`: a finite
+/// eye and a finite LOD scale of zero or more. The host checks it before a
+/// DAG frame, so the kernel's LOD test never sees a NaN or an infinity it
+/// would have to rely on (WGSL lets an implementation assume there are
+/// none).
+#[must_use]
+pub(crate) fn has_lod_cut(view: &super::MeshletView) -> bool {
+    let scale = view
+        .lod_scale
+        .filter(|scale| scale.is_finite() && *scale >= 0.0);
+    view.eye.is_finite() && scale.is_some()
+}
+
+/// Whether `geometry` can be culled under `view`: geometry without LOD
+/// records always, a DAG's only under a LOD cut ([`has_lod_cut`]).
+#[must_use]
+pub(crate) fn culls_under(geometry: &MeshletGeometry, view: &super::MeshletView) -> bool {
+    !geometry.has_cluster_lod() || has_lod_cut(view)
+}
+
+#[cfg(test)]
+mod tests;

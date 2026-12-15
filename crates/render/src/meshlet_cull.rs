@@ -29,7 +29,12 @@
 //! capacity.
 //!
 //! The meshlets come from [`MeshletSet`] (`ornis-assets`), uploaded once
-//! per mesh as a [`MeshletGeometry`]. `meshlet_cull_reference` is the CPU
+//! per mesh as a [`MeshletGeometry`] — or, for the DAG LOD of #385, from
+//! the clusters of a `ClusterDag` ([`MeshletGeometry::of_cluster_dag`]):
+//! every cluster of the DAG in one level, its LOD records after the
+//! bounds, and the kernel draws of each listed instance only the clusters
+//! of its LOD cut for the eye ([`meshlet_lod_scale`]), instead
+//! of whole mesh levels picked per instance. `meshlet_cull_reference` is the CPU
 //! mirror the parity gate holds the kernel to. The renderer draws the
 //! output in the g-buffer pass when meshlet culling is on (stage 2b, see
 //! [`Renderer3D::set_meshlet_culling`]).
@@ -44,6 +49,8 @@
 //! [`meshlet_draws`]: crate::meshlet_cull::meshlet_draws
 //! [`MeshletSet`]: ornis_assets::meshlets::MeshletSet
 //! [`MeshletGeometry`]: crate::meshlet_cull::MeshletGeometry
+//! [`MeshletGeometry::of_cluster_dag`]: crate::meshlet_cull::MeshletGeometry::of_cluster_dag
+//! [`meshlet_lod_scale`]: crate::meshlet_cull::meshlet_lod_scale
 //! [`Renderer3D::set_meshlet_culling`]: crate::Renderer3D::set_meshlet_culling
 
 use std::ops::Range;
@@ -57,11 +64,14 @@ use crate::gpu_culling::{
     cull_params,
 };
 
+mod dag;
 mod gpu;
 #[cfg(any(test, feature = "test-util"))]
 mod reference;
 mod topology;
 
+pub(crate) use dag::culls_under;
+pub use dag::{CLUSTER_LOD_THRESHOLD, cluster_dag_meshlets, meshlet_lod_scale};
 pub use topology::{MeshletTopology, meshlet_topology};
 
 pub(crate) use gpu::MeshletDraws;
@@ -72,7 +82,8 @@ pub use gpu::{MeshletSnapshot, MeshletStreamSnapshot};
 pub(crate) use reference::meshlet_cull_reference;
 #[cfg(feature = "test-util")]
 pub use reference::{
-    MeshletPair, meshlet_cull_reference, meshlet_cull_ties, meshlet_reference_sphere,
+    MeshletPair, MeshletReferenceInput, meshlet_cull_dag_reference, meshlet_cull_dag_ties,
+    meshlet_cull_reference, meshlet_cull_ties, meshlet_reference_sphere,
 };
 
 // The constants below mirror the `ornis-gpu-meshlet-cull` kernel's (a
@@ -92,8 +103,8 @@ pub const MESHLET_DRAW_WORDS: usize = 5;
 /// with the adapter's) when creating the device.
 pub const MESHLET_DRAW_FEATURES: wgpu::Features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
 
-/// `u32` words of [`MeshletParams`] after its leading `vec4`s.
-const PARAMS_WORDS: usize = 12;
+/// Scalar words of [`MeshletParams`] after its leading `vec4`s.
+const PARAMS_WORDS: usize = 16;
 
 /// Columns of a view-projection.
 const VIEW_PROJ_COLUMNS: usize = 4;
@@ -141,6 +152,13 @@ pub struct MeshletParams {
     pub width: u32,
     /// The colour target's height in pixels.
     pub height: u32,
+    /// Word of meshlet `0`'s LOD record in the bounds buffer; `0` skips
+    /// the LOD test (see [`MeshletGeometry::of_cluster_dag`]).
+    pub lod_first: u32,
+    /// The view's LOD scale (see [`MeshletView::lod_scale`]).
+    pub lod_scale: f32,
+    /// Pads the view-projection to a `vec4` boundary.
+    pub padding: [u32; 2],
     /// The view-projection the vertex stage draws with, which the pixel
     /// test projects through (columns).
     pub view_proj: [[f32; 4]; VIEW_PROJ_COLUMNS],
@@ -178,6 +196,14 @@ pub struct MeshletView {
     /// The single-sample target of the pixel test; [`None`] skips it
     /// (multisampled targets).
     pub screen: Option<MeshletScreen>,
+    /// The pixels one world unit covers at distance one over the largest
+    /// error a drawn cluster may show, in pixels: the LOD cut of a cluster
+    /// DAG's geometry (see [`meshlet_lod_scale`]); unused by other
+    /// geometry. A DAG's geometry is not culled under a view without a
+    /// finite one of zero or more ([`None`] is [`MeshletView::of_camera`]'s)
+    /// or without a finite [`eye`](Self::eye): there is no silent fallback
+    /// to its roots. `Some(0.0)` draws the roots on purpose.
+    pub lod_scale: Option<f32>,
 }
 
 impl MeshletView {
@@ -198,6 +224,7 @@ impl MeshletView {
             eye: if finite { eye } else { Vec3::ZERO },
             backface: backface && finite,
             screen: None,
+            lod_scale: None,
         }
     }
 
@@ -233,6 +260,12 @@ pub struct MeshletFrame {
     pub size: (u32, u32),
     /// The pixel test's view-projection (columns).
     pub view_proj: [[f32; 4]; VIEW_PROJ_COLUMNS],
+    /// Word of meshlet `0`'s LOD record in the bounds, `0` without (the
+    /// geometry's, see [`MeshletParams::lod_first`]).
+    pub lod_first: u32,
+    /// The view's LOD scale; `0` without one (only geometry without LOD
+    /// records is culled then).
+    pub lod_scale: f32,
 }
 
 impl MeshletFrame {
@@ -240,7 +273,8 @@ impl MeshletFrame {
     /// its meshlets' lists `list_stride` words apart (at least `region`),
     /// under the workgroup limit every device supports (a device of a
     /// higher one raises [`Self::group_limit`]), every meshlet drawn from
-    /// instance `0` (one multi-draw sets [`Self::base_stride`]).
+    /// instance `0` (one multi-draw sets [`Self::base_stride`]), without
+    /// LOD records (a DAG's geometry sets [`Self::lod_first`]).
     #[must_use]
     pub fn new(view: &MeshletView, region: u32, list_stride: u32) -> Self {
         let screen = view.screen.map_or(((0, 0), Mat4::ZERO), |screen| {
@@ -256,6 +290,8 @@ impl MeshletFrame {
             base_stride: 0,
             size: screen.0,
             view_proj: screen.1.to_cols_array_2d(),
+            lod_first: 0,
+            lod_scale: view.lod_scale.unwrap_or(0.0),
         }
     }
 
@@ -278,6 +314,9 @@ impl MeshletFrame {
             base_stride: self.base_stride,
             width: self.size.0,
             height: self.size.1,
+            lod_first: self.lod_first,
+            lod_scale: self.lod_scale,
+            padding: [0; 2],
             view_proj: self.view_proj,
         }
     }
@@ -376,6 +415,9 @@ pub struct MeshletGeometry {
     /// One past the largest vertex index the meshlets reference: the
     /// vertices a mesh must hold to be drawn through them.
     pub(crate) vertex_span: u32,
+    /// Word of meshlet `0`'s LOD record in [`Self::bounds`]; `0` without
+    /// (see [`Self::of_cluster_dag`]).
+    pub(crate) lod_first: u32,
 }
 
 impl MeshletGeometry {
@@ -393,7 +435,7 @@ impl MeshletGeometry {
     /// When `set` is malformed (see [`meshlet_indices`]).
     #[must_use]
     pub fn new(device: &wgpu::Device, set: &MeshletSet) -> Option<Self> {
-        meshlet_count(set).map(|_| Self::upload(device, set))
+        meshlet_count(set).and_then(|_| Self::upload(device, set, &[]))
     }
 
     /// Uploads the topology of `set` — the set this geometry was made of —
@@ -412,8 +454,10 @@ impl MeshletGeometry {
         self.topology.is_some()
     }
 
-    /// Uploads `set`.
-    fn upload(device: &wgpu::Device, set: &MeshletSet) -> Self {
+    /// Uploads `set`, the LOD records `lods` after its bounds (none: no LOD
+    /// test); [`None`] when the bounds and records pass `u32` words, which
+    /// the kernel indexes them by.
+    fn upload(device: &wgpu::Device, set: &MeshletSet, lods: &[f32]) -> Option<Self> {
         let upload = |label, contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -421,8 +465,14 @@ impl MeshletGeometry {
                 usage,
             })
         };
+        let mut bounds = meshlet_bounds(set);
+        let records_at = u32::try_from(bounds.len()).ok()?;
+        bounds.extend_from_slice(lods);
+        // The kernel indexes every word, the last record's included.
+        u32::try_from(bounds.len()).ok()?;
+        let lod_first = if lods.is_empty() { 0 } else { records_at };
         let indices = meshlet_indices(set);
-        Self {
+        Some(Self {
             indices: upload(
                 "meshlet indices",
                 bytemuck::cast_slice(&indices),
@@ -435,13 +485,14 @@ impl MeshletGeometry {
             ),
             bounds: upload(
                 "meshlet bounds",
-                bytemuck::cast_slice(&meshlet_bounds(set)),
+                bytemuck::cast_slice(&bounds),
                 wgpu::BufferUsages::STORAGE,
             ),
             levels: set.levels.clone(),
             topology: None,
             vertex_span: vertex_span(set),
-        }
+            lod_first,
+        })
     }
 }
 

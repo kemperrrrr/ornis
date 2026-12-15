@@ -43,7 +43,7 @@ use crate::meshlet_cull::{
 };
 
 /// Tessellation of the finest level (24 × 16, then 12 × 8 and 6 × 4).
-const TESSELLATION: (u32, u32) = (24, 16);
+pub(super) const TESSELLATION: (u32, u32) = (24, 16);
 /// Level boundaries of the field: the near spheres draw level 0, the
 /// 30 m one level 1, the 60 m one level 2.
 pub(super) const FIELD_LOD: LodSelection = LodSelection {
@@ -62,16 +62,16 @@ pub(super) const DENSE_SCALE: f32 = 0.12;
 /// Scale of the tiny field's spheres (under a pixel across at 12 m).
 pub(super) const TINY_SCALE: f32 = 0.03;
 /// Eye of the probe camera.
-const EYE: [f32; 3] = [0.0, 2.5, 9.0];
+pub(super) const EYE: [f32; 3] = [0.0, 2.5, 9.0];
 /// Target of the probe camera.
-const TARGET: [f32; 3] = [0.5, 0.0, 0.0];
+pub(super) const TARGET: [f32; 3] = [0.5, 0.0, 0.0];
 /// Vertical field of view of the probe camera in degrees.
 const FOV_Y_DEGREES: f32 = 55.0;
 /// Width over height of the probe frame (320 × 180).
 const ASPECT: f32 = 16.0 / 9.0;
 
 /// 55° perspective from [`EYE`] toward [`TARGET`], 0.1–100 m.
-fn camera_vp() -> Mat4 {
+pub(super) fn camera_vp() -> Mat4 {
     let view = glam::camera::rh::view::look_at_mat4(Vec3::from(EYE), Vec3::from(TARGET), Vec3::Y);
     let proj = glam::camera::rh::proj::directx::perspective(
         FOV_Y_DEGREES.to_radians(),

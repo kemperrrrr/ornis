@@ -205,6 +205,9 @@ impl MeshletCull {
     /// test drops meshlets facing away from `view.eye`, so a pass from
     /// another point (a shadow map, a reflection) needs its own run, or
     /// `backface` off and a frustum covering it.
+    ///
+    /// Also [`false`] for a cluster DAG's geometry under a view without a
+    /// finite eye and LOD scale: its cut is not guessed.
     pub fn stage(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -214,36 +217,13 @@ impl MeshletCull {
     ) -> bool {
         self.advance_readback();
         self.disarm_occlusion();
-        let stride = self.fit_lists(device, culler.region(), geometry);
+        let culls = super::culls_under(geometry, view);
+        let stride = culls.then(|| self.fit_lists(device, culler.region(), geometry));
+        let stride = stride.flatten();
         let staged = stride
             .map(|stride| self.stage_records((device, queue), (culler, geometry, view), stride));
         self.staged = staged.map(|()| geometry.draws.clone());
         self.staged.is_some()
-    }
-
-    /// Grows the lists to `geometry`'s meshlets of the levels up to the
-    /// level limit at a stride holding `region` slots each, and the draw
-    /// buffer to its records; the stride,
-    /// or [`None`] (nothing grown) when the lists pass one storage binding.
-    fn fit_lists(
-        &mut self,
-        device: &wgpu::Device,
-        region: u32,
-        geometry: &MeshletGeometry,
-    ) -> Option<u32> {
-        let stride = self.list_limits.stride(region);
-        let room = drawn_meshlets(&geometry.levels, self.level_limit);
-        let output = self.list_limits.output_bytes(room, stride);
-        output.map(|bytes| {
-            let lists = ("meshlet lists", OUTPUT_USAGE);
-            self.output = grown(device, (&self.output, bytes), lists);
-            // The deferred count of the two-phase culling follows the
-            // records, then the triangle stream's words.
-            let tail = WORD_BYTES + stream::STREAM_TAIL_BYTES;
-            let draws = (&self.draw, geometry.draws.size() + tail);
-            self.draw = grown(device, draws, ("meshlet draws", DRAW_USAGE));
-            stride
-        })
     }
 
     /// Writes the records of the levels `culler` draws, up to the level
@@ -258,6 +238,7 @@ impl MeshletCull {
         let frame = MeshletFrame {
             group_limit: self.group_limit,
             base_stride: self.list_limits.base_stride(stride),
+            lod_first: geometry.lod_first,
             ..MeshletFrame::new(view, culler.region(), stride)
         };
         let levels = culler.drawn_levels().min(self.level_limit);

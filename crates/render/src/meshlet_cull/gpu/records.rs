@@ -80,6 +80,7 @@ mod tests {
             eye: Vec3::ZERO,
             backface: false,
             screen: None,
+            lod_scale: None,
         };
         let frame = MeshletFrame {
             group_limit: 9,
@@ -112,6 +113,7 @@ mod tests {
                 view_proj,
                 size: (640, 480),
             }),
+            lod_scale: None,
         };
         let frame = MeshletFrame::new(&view, 100, 50);
         let records = level_records(&frame, &[0..5, 5..7, 7..9], 3, 2);
