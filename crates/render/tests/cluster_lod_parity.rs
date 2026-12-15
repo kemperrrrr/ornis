@@ -126,9 +126,10 @@ fn gpu_cuts(gpu: &Gpu, dag: &ClusterDag, models: &[Mat4], eye: Vec3) -> Option<V
     } = gpu;
     let records: Vec<PerObjectGpu> = models
         .iter()
-        .map(|model| PerObjectGpu {
-            model: model.to_cols_array_2d(),
-            ..Default::default()
+        .map(|model| {
+            let mut record = PerObjectGpu::default();
+            record.model = model.to_cols_array_2d();
+            record
         })
         .collect();
     let mut lods = vec![f32::NAN; PREFIX as usize * GPU_LOD_WORDS];
