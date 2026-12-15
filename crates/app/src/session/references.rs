@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use editor_backend::remote::ScenePath;
 use ornis_assets::SceneLoadError;
-use ornis_assets::scene::Scene;
+use ornis_assets::scene::{CameraDesc, DEFAULT_AMBIENT, Scene};
 use ornis_core::Entity;
 use ornis_core::hierarchy::set_parent;
 
@@ -445,6 +445,25 @@ fn load_prefab(
     // Parsed once per file even when several instances share it;
     // overrides alone need a private copy.
     let mut prefab = expander.prefab(&key, &instance.scene)?;
+    // The loader materializes a prefab's root environment into entities
+    // (ADR 0002). A prefab is content, not a scene of its own: its
+    // environment is not part of the instance (the root scene owns lights,
+    // camera and ambient), so those entities are dropped before overrides and
+    // spawn. Pre-S5 behavior was a hard rejection of prefab lights/cameras.
+    if prefab
+        .entities
+        .iter()
+        .any(|entity| entity.is_environment_entity())
+    {
+        let mut owned = (*prefab).clone();
+        owned
+            .entities
+            .retain(|entity| !entity.is_environment_entity());
+        owned.lights.clear();
+        owned.camera = CameraDesc::default();
+        owned.ambient = DEFAULT_AMBIENT;
+        prefab = std::sync::Arc::new(owned);
+    }
     if !instance.overrides.is_empty() {
         let mut owned = (*prefab).clone();
         apply_instance_overrides(&mut owned, &instance.overrides, &instance.scene)?;
@@ -716,9 +735,14 @@ mod tests {
         world.save_scene_file(&path).expect("save");
         let on_disk =
             Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
-        assert_eq!(on_disk.entities.len(), 1, "only the container is saved");
+        let authored: Vec<_> = on_disk
+            .entities
+            .iter()
+            .filter(|entity| !entity.is_environment_entity())
+            .collect();
+        assert_eq!(authored.len(), 1, "only the container is saved");
         assert!(
-            on_disk.entities[0]
+            authored[0]
                 .components
                 .contains_key(ornis_assets::ModelRef::NAME),
             "the reference survives"
@@ -854,8 +878,13 @@ mod tests {
         world.save_scene_file(&path).expect("save");
         let first = fs::read_to_string(path.as_path()).unwrap();
         let on_disk = Scene::from_ron(&first).expect("valid RON");
-        assert_eq!(on_disk.entities.len(), 1, "only the container is saved");
-        let instance = on_disk.entities[0].instance.as_ref().expect("reference");
+        let authored: Vec<_> = on_disk
+            .entities
+            .iter()
+            .filter(|entity| !entity.is_environment_entity())
+            .collect();
+        assert_eq!(authored.len(), 1, "only the container is saved");
+        let instance = authored[0].instance.as_ref().expect("reference");
         assert_eq!(instance.scene, "assets/prefabs/guard.ron");
         assert!(instance.overrides.contains_key("Transform"));
         world.save_scene_file(&path).expect("save again");
@@ -1732,7 +1761,11 @@ mod tests {
         let on_disk =
             Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
         assert_eq!(
-            on_disk.entities.len(),
+            on_disk
+                .entities
+                .iter()
+                .filter(|entity| !entity.is_environment_entity())
+                .count(),
             1,
             "still one instance entity on disk"
         );

@@ -1165,6 +1165,13 @@ fn insert_scene_entities(
     let Some(store) = engine.world_mut().store_mut() else {
         return Vec::new();
     };
+    // Environment entities (ADR 0002) carry no render data: the lighting
+    // comes from the `RenderLights` resource, so they are not spawned here
+    // (and must not become default unit spheres).
+    let entities: Vec<_> = entities
+        .iter()
+        .filter(|entity| !entity.is_environment_entity())
+        .collect();
     let mut handles = Vec::with_capacity(entities.len());
     for entity in entities {
         let handle = store.create_entity();

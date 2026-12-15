@@ -391,6 +391,11 @@ impl<Role: SceneRole> GameWorld<Role> {
     /// loader rejects (dangling parent, unknown or runtime-only component,
     /// malformed payload, instance).
     pub fn try_replace_scene(&mut self, scene: &Scene) -> Result<(), ornis_assets::SceneLoadError> {
+        // No environment materialization here: the world must stay 1:1 with
+        // `scene.entities` (the replica applies positional metadata to those
+        // handles). File-loaded scenes already carry their environment as
+        // components; a programmatic root-only scene still renders through
+        // the `RenderLights::from_scene` fallback (ADR 0002).
         let created = insert_scene_entities(&mut self.engine, scene)?;
         let previous = std::mem::take(&mut self.entities);
         if let Some(store) = self.engine.world().store() {
@@ -668,9 +673,16 @@ fn create_scene_entities(
 }
 
 /// Inserts the render lanes of one scene entity.
+///
+/// Environment entities (ADR 0002) carry only `Light`/`Camera`/`Ambient`:
+/// they get a pose (harmless, the extraction order is mesh-driven) but no
+/// default mesh/material, even in a legacy scene where the render view is
+/// otherwise written unconditionally.
 fn insert_entity_lanes(store: &mut SmartStore, handle: Entity, desc: &EntityDesc, legacy: bool) {
     crate::insert_flat_pose(store, handle, &desc.transform);
-    crate::components::insert_render_view(store, handle, desc, legacy);
+    if !desc.is_environment_entity() {
+        crate::components::insert_render_view(store, handle, desc, legacy);
+    }
 }
 
 /// Destroys every still-alive entity of `created` (rollback of a failed
@@ -2097,10 +2109,12 @@ mod tests {
             .iter()
             .find_map(|(entity, parent)| (*parent == root).then_some(*entity))
             .expect("scene root under the synthetic root");
+        // The authored root plus the materialized ambient entity (the file
+        // has no camera root and a non-default ambient).
         assert_eq!(
             pairs.iter().filter(|(_, parent)| *parent == root).count(),
-            1,
-            "only the scene root is attached to the synthetic root"
+            2,
+            "scene roots are attached to the synthetic root"
         );
         let child = pairs
             .iter()
@@ -2128,7 +2142,14 @@ mod tests {
         let mut world = GameWorld::new();
         let handle: ornis_assets::Handle<Scene> =
             world.assets_mut().load(&ron_path).expect("ron loads");
-        let expected = world.assets().get(&handle).expect("loaded").entities.len();
+        let expected = world
+            .assets()
+            .get(&handle)
+            .expect("loaded")
+            .entities
+            .iter()
+            .filter(|entity| !entity.is_environment_entity())
+            .count();
         let root = world.spawn_scene(&handle).expect("ron spawns");
         let meshes = mesh_entities(&world);
         assert_eq!(meshes.len(), expected);

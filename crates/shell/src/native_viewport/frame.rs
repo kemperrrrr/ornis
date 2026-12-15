@@ -159,7 +159,8 @@ impl ViewportFrame {
         self.world.replace_scene(&snapshot.scene);
         mirror_marks(&mut self.world, &snapshot.meta);
         self.world
-            .spawn(OrbitCamera::from_desc(&snapshot.scene.camera));
+            // The active `Camera` component wins over the legacy root camera.
+            .spawn(OrbitCamera::from_desc(&snapshot.scene.view_camera()));
         self.world.frame(0.0);
 
         let upload = self.world.frame_upload();

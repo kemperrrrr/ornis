@@ -224,7 +224,7 @@ cargo xtask quality            # регресс-гейт: падает толь�
 | Сохранение/загрузка сцены (save/load) | ✅ | `save_scene`/`load_scene` через `POST /api/command` (опциональный `{"path": …}`, по умолчанию `editor/scene.ron`): мир сериализуется в RON и пишется атомарно (sibling `*.tmp` + rename), загрузка заменяет мир из файла; результаты — события `scene_saved {path, version}` / `scene_loaded {path, version, entity_count}` / `error` в `GET /api/events`. Формат сцены версионный: компоненты по реестру, иерархия, миграция legacy-файлов при первом сохранении — см. [`docs/scene-format.md`](docs/scene-format.md). В UI — ⌘S / ⌘O и палитра команд, результат в консоли. WASM-canvas рендерит живую сцену: polling `/api/scene` (~1/с), при недоступности сервера — ошибка (требуется `cargo run --features editor-only`) |
 | Remote API (HTTP + WebSocket, порт 3420) | ✅ | `GET /`, `GET /api/status`, `GET /api/scene`, `GET /api/schema`, `GET /api/files?path=<workspace-relative>`, `GET /api/events?after=<sequence>`, WebSocket upgrade на `/api/events`, `POST /api/command`, статика из `editor-v2/` (`/` — лаунчер, `/editor` — редактор одного проекта). `POST /api/command` возвращает `request_id` + `accepted` ACK; engine-wrapped commands завершаются коррелированным `CommandCompleted`; snapshot endpoints получают transport `sequence`; `/api/events` хранит bounded replay window и сообщает `EventGap`; editor предпочитает WebSocket и откатывается к cursor polling; сервер отправляет heartbeat ping и normal close при shutdown. В режиме `editor-only` команды исполняются ECS-миром (`editor-world` поток); в нативном режиме сервер opt-in (`cargo run -- --remote-editor`), а команды там исполняет заглушка-счётчик в игровом цикле |
 | `GET /api/files` (листинг песочницы редактора) | ✅ | один каталог песочницы `<workspace>/assets` + `<workspace>/editor` за запрос (`path` — workspace-relative, пусто = корень); путь вне песочницы — `400`. Ответ — `FileListing` (`path`, `parent`, `entries`: `name`/`path`/`kind`/`size`), абсолютные пути наружу не уходят. Панель Project рисуется из этого листинга; открываемые форматы берёт движок (`ImporterRegistry::extensions()` публикуется в `/api/status`), поэтому новый формат виден во фронтенде без кода в нём |
-| `GET /api/scene` (выгрузка сцены из живого ECS) | ✅ | полный снапшот: `version`, transport `sequence`, `entity_count`, сущности (id, генерация, имя, компоненты, transform/mesh/material), `lights`, `camera`, `ambient`; снапшот публикуется после каждой команды |
+| `GET /api/scene` (выгрузка сцены из живого ECS) | ✅ | полный снапшот: `version`, transport `sequence`, `entity_count`, сущности (id, генерация, имя, компоненты, transform/mesh/material), корневые `lights`, `camera`, `ambient` (производные от компонентов `Light`/`Camera`/`Ambient`, ADR 0002); снапшот публикуется после каждой команды |
 | `GET /api/schema` (схема компонентов движка) | ✅ | снимок реестра: зарегистрированные компоненты, их адресуемые поля (путь, тип, `writable`) и варианты enum-компонентов; версия схемы — хеш содержимого; публикуется движком один раз при старте |
 | Инспектор редактора по схеме | ✅ | секции и строки строятся из `GET /api/schema` (виджет — по JSON-форме значения), запись одного поля — generic-командой `set_field` (`Mutation::SetField`, путь разбирает движок); «Add Component» добавляет компонент целиком значением по умолчанию, которое публикует движок |
 | Нативный UI-крейт | 🗑️ | удалён (август 2026): `crates/ui*`, форки, vello/boa-стек; нативный режим рендерит 3D-сцену без UI-overlay |
@@ -274,7 +274,10 @@ jobs and line-table debug info (debug assertions stay enabled).
 `Time`/`FixedTime`: fixed schedule выполняется bounded 60 Hz accumulator'ом,
 после чего once-per-frame schedule запускается один раз. Native и WASM
 render loops уже используют общий `GameWorld`/`RenderExtract`/`RenderFrame3D`
-контракт после serialization boundary. Свет и клиентская камера ставятся через
+контракт после serialization boundary. Окружение сцены живёт компонентами
+`Light`/`Camera`/`Ambient` (ADR 0002): корневые поля файла только
+материализуются при загрузке, а `RenderLights::from_scene` читает компоненты.
+Свет и клиентская камера ставятся через
 `GameWorld::set_ambient(Color)` и `GameWorld::spawn` (`DirectionalLight`,
 `StudioLights`, `OrbitCamera`). `set_ambient` меняет только ambient: если
 света ещё нет, публикуется риг с пустым списком направленных источников.
@@ -473,7 +476,8 @@ browser `WASD`/`InputState` (WS `POST /api/input` → `apply_browser_input`)
    `editor-only` поток `editor-world` (`crates/app/src/session.rs`, `EditorSession` на `GameWorld`) читает `cmd_rx`
    и исполняет команды из `POST /api/command` на живом editor-only ECS-мире.
 2. ~~**`GET /api/scene`**~~ — ✅ сделано: сцена сериализуется в JSON
-   (version/сущности с transform/mesh/material/lights/camera/ambient),
+   (version/сущности с transform/mesh/material и компонентами окружения;
+   корневые lights/camera/ambient — производные, ADR 0002),
    снапшот кешируется сервером; при старте мир загружает `editor/scene.ron`.
 3. **Связь `editor.js` ↔ REST** — ✅: иерархия и футер живут на
    `/api/scene` и `/api/status` (polling), создание из UI работает;

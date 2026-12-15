@@ -13,7 +13,8 @@ use std::sync::LazyLock;
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
-    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ModelRef, TransformDesc,
+    AmbientDesc, BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ModelRef,
+    TransformDesc,
 };
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
@@ -42,6 +43,7 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<BodyDesc>();
     registry.register_default_component::<LightDesc>();
     registry.register_default_component::<CameraDesc>();
+    registry.register_default_component::<AmbientDesc>();
     registry.register::<ModelRef>(ModelRef::NAME);
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
