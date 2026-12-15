@@ -3035,7 +3035,6 @@ mod contact_scene_tests {
         abs_tol + DUAL_TEST_REL_TOL * actual.abs().max(expected.abs())
     }
 
-    // qual:test_helper — shared scene/host dual oracle used by the real-device tests below.
     fn assert_joint_dual_eq(
         scene: &crate::gpu::GpuContactScene,
         joint: &AvbdJoint,
