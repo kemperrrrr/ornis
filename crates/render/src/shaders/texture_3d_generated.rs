@@ -1,9 +1,10 @@
 //! 3D-texture probe: translated from Rust through LLVM IR.
 //!
-//! The shader lives in `crates/gpu-shaders` (`cs_main_texture_3d`): it samples
-//! a filtered `texture_3d<f32>`, loads one texel and reads the three axes.
+//! The shader lives in `crates/gpu-volume-probe` (`cs_main_texture_3d`): it
+//! samples a filtered `texture_3d<f32>`, loads one texel and reads the three
+//! axes.
 //!
-//! `cargo xtask build-shaders --package ornis-gpu-shaders --entry
+//! `cargo xtask build-shaders --package ornis-gpu-volume-probe --entry
 //! cs_main_texture_3d --artifact crates/render/src/shaders/texture_3d_generated.wgsl`
 //! writes the checked-in artifact; `--check` in CI catches drift.
 

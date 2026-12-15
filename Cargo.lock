@@ -4442,6 +4442,7 @@ dependencies = [
  "ornis-gpu-pbr",
  "ornis-gpu-shader",
  "ornis-gpu-triangle-cull",
+ "ornis-gpu-volume-probe",
  "ornis-macros",
  "ornis-mesh-editor",
  "ornis-schedule",

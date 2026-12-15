@@ -61,6 +61,7 @@ ornis-gpu-pbr = { path = "../gpu-pbr", version = "0.1.0" }
 ornis-gpu-triangle-cull = { path = "../gpu-triangle-cull", version = "0.1.0" }
 ornis-gpu-meshlet-cull = { path = "../gpu-meshlet-cull", version = "0.1.0" }
 ornis-gpu-cluster-lod = { path = "../gpu-cluster-lod", version = "0.1.0" }
+ornis-gpu-volume-probe = { path = "../gpu-volume-probe", version = "0.1.0" }
 ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
 ornis-wasm2gpu-testkit = { path = "../wasm2gpu-testkit", version = "0.1.0" }
 criterion = { version = "0.8", features = ["rayon"] }

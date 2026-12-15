@@ -13,6 +13,7 @@
 #[allow(dead_code)]
 mod common;
 
+use ornis_gpu_volume_probe::OUT_WORDS;
 use ornis_render::shaders::bgl_entry;
 use ornis_render::shaders::bind_group_entries;
 use ornis_render::shaders::texture_3d_generated::{CS_ENTRY, TEXTURE_3D, TEXTURE_3D_RESOURCES};
@@ -28,8 +29,6 @@ const SIZE: VolumeSize = VolumeSize {
 };
 /// Invocations of the probe (one workgroup).
 const INVOCATIONS: u32 = 8;
-/// Words one invocation writes (kernel `OUT_WORDS`).
-const OUT_WORDS: u32 = 5;
 /// Bytes of the output buffer.
 const OUTPUT_BYTES: u64 = (INVOCATIONS * OUT_WORDS * 4) as u64;
 
@@ -91,7 +90,7 @@ fn the_volume_upload_validates_its_input() {
             VolumeSize { width: 0, ..SIZE },
             &[],
         ),
-        Err(TextureUploadError::EmptyDimensions { .. })
+        Err(TextureUploadError::EmptyVolume { .. })
     ));
     let limit = scene.device.limits().max_texture_dimension_3d;
     assert!(matches!(
@@ -104,7 +103,7 @@ fn the_volume_upload_validates_its_input() {
             },
             &[],
         ),
-        Err(TextureUploadError::ImageTooLarge { .. })
+        Err(TextureUploadError::VolumeTooLarge { .. })
     ));
     assert!(matches!(
         upload_texture_3d(&scene.device, &scene.queue, SIZE, &[0; 4]),
