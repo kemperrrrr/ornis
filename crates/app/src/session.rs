@@ -98,7 +98,7 @@ use ornis_core::{
 };
 use ornis_editor::{
     EditorMarks, EditorMode, EditorOnly, GizmoAxis, GizmoHandle, Selected, install_editor,
-    install_gizmo_authoring, is_editor_only, set_selection,
+    install_gizmo_authoring, is_editor_only, layout_gizmo_handles, set_selection,
 };
 use ornis_gameplay::install_gameplay;
 use ornis_physics::RigidBody;
@@ -2333,6 +2333,17 @@ fn status_json(world: &EditorSession) -> String {
 /// Publish `status` + `scene` snapshots so the HTTP server's caches
 /// (`GET /api/status`, `GET /api/scene`) reflect the current world.
 fn publish_state(world: &EditorSession, ev_tx: &Sender<GameEvent>) {
+    // The snapshot is a projection of the current selection, but a command
+    // publishes before the next tick runs the gizmo layout system: re-lay
+    // the handles here so `/api/scene` never carries chrome poses from the
+    // previous selection (the version does not change on a later tick, so
+    // the stale snapshot would otherwise stick until the next command).
+    // Play keeps the pre-play pose, exactly like the gated layout system.
+    if world.mode().chrome_runs()
+        && let Some(store) = world.store()
+    {
+        layout_gizmo_handles(store);
+    }
     emit(ev_tx, "status", world.status_json());
     emit(ev_tx, "scene", world.scene_json());
 }
@@ -4925,6 +4936,56 @@ mod tests {
                 .is_none_or(|lane| lane.entities.is_empty())
         );
         assert_eq!(world.to_scene().entities.len(), 1);
+    }
+
+    /// A select publishes handles already laid out around the new selection:
+    /// the command snapshot is taken before the next tick runs the layout
+    /// system, and a later tick does not bump the version, so stale chrome
+    /// poses would stick in `/api/scene` until the next command.
+    #[test]
+    fn select_snapshot_lays_out_gizmo_handles_around_the_new_selection() {
+        let (mut world, ev_tx, _ev_rx) = world_and_events();
+        world.handle_command(&UiCommand::CreateEntity, &ev_tx);
+        world.handle_command(&UiCommand::CreateEntity, &ev_tx);
+        let mut transform = default_transform();
+        transform.translation = Vec3::new(5.0, 0.0, 0.0);
+        world.handle_command(
+            &set_component(
+                0,
+                Some(0),
+                "Transform",
+                &serde_json::to_string(&transform).unwrap(),
+            ),
+            &ev_tx,
+        );
+        world.handle_command(&select(Some(0), Some(0)), &ev_tx);
+        world.tick(1.0 / 60.0);
+        // Select the other entity (at the origin) and inspect the snapshot
+        // published by that command, without an intervening tick.
+        world.handle_command(&select(Some(1), Some(0)), &ev_tx);
+        let scene: Value = serde_json::from_str(&world.scene_json()).unwrap();
+        let entities = scene["entities"].as_array().unwrap();
+        let selected_id = entities
+            .iter()
+            .find(|entity| entity["editor"]["selected"] == true)
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(selected_id, 1);
+        let x_handle = entities
+            .iter()
+            .find(|entity| {
+                entity["components"]["GizmoHandle"]
+                    == serde_json::json!({"mode": "move", "space": "world", "axis": "x"})
+            })
+            .expect("x handle");
+        let x = x_handle["components"]["Transform"]["translation"][0]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (x - 0.55).abs() < 1e-4,
+            "handle x={x} must sit 0.55 around the origin selection, not the previous one"
+        );
     }
 
     /// A gizmo drag commits exactly like a manual `set_component`: the same
