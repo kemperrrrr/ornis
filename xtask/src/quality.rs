@@ -13,7 +13,7 @@ mod diagnostics;
 mod smoke;
 
 use std::path::Path;
-use std::process::{Command, exit};
+use std::process::{exit, Command};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1921,9 +1921,7 @@ fn coverage_stage(stages: &mut StageList<'_>) {
     let (idx, total) = (stages.n, stages.total);
     let name = "coverage (llvm-cov)";
     eprintln!();
-    eprintln!(
-        "═══ [{idx}/{total}] {name}: cargo llvm-cov --workspace (ratchet vs {COVERAGE_BASELINE}) ═══"
-    );
+    eprintln!("═══ [{idx}/{total}] {name}: cargo llvm-cov --workspace (ratchet vs {COVERAGE_BASELINE}) ═══");
     let summary_path = stages.root.join(COVERAGE_SUMMARY);
     if let Some(parent) = summary_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -3541,11 +3539,10 @@ mod ratchet_tests {
         let b = base_report();
         let c = report_with(json!({"quality_score": 0.1}));
         let o = compare_rustqual_reports(&b, &c).expect("must parse");
-        assert!(
-            o.regressed_reasons
-                .iter()
-                .any(|r| r.contains("quality_score"))
-        );
+        assert!(o
+            .regressed_reasons
+            .iter()
+            .any(|r| r.contains("quality_score")));
     }
 
     #[test]
@@ -3563,11 +3560,10 @@ mod ratchet_tests {
             ]
         }));
         let o = compare_rustqual_reports(&b, &c).expect("must parse");
-        assert!(
-            o.regressed_reasons
-                .iter()
-                .any(|r| r.contains("unsafe_warnings"))
-        );
+        assert!(o
+            .regressed_reasons
+            .iter()
+            .any(|r| r.contains("unsafe_warnings")));
     }
 
     #[test]
@@ -3581,11 +3577,10 @@ mod ratchet_tests {
             ]
         }));
         let o = compare_rustqual_reports(&b, &c).expect("must parse");
-        assert!(
-            o.regressed_reasons
-                .iter()
-                .any(|r| r.contains("new findings"))
-        );
+        assert!(o
+            .regressed_reasons
+            .iter()
+            .any(|r| r.contains("new findings")));
         assert_eq!(
             o.added_findings,
             vec![("c.rs".to_string(), "NEW".to_string())]
@@ -4346,8 +4341,8 @@ mod tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::{
-        COVERAGE_EPS, StageList, Status, coverage_outcome, coverage_rate, coverage_stage,
-        coverage_verdict, load_coverage_floor,
+        coverage_outcome, coverage_rate, coverage_stage, coverage_verdict, load_coverage_floor,
+        StageList, Status, COVERAGE_EPS,
     };
 
     /// Minimal llvm-cov summary shape: totals resolve to rate/covered/total.
