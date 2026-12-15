@@ -25,28 +25,28 @@ var<storage, read_write> storage_0_2_: array<f32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main_row(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
+    var b: array<u32, 6>;
+    var d: array<u32, 6>;
+    var h: array<u32, 36>;
     var h_u002e_sroa_u002e_0_u002e_0_: f32;
+    var l: array<u32, 36>;
+    var na: array<u32, 3>;
+    var ok_u002e_sroa_u002e_0_u002e_0_: f32;
+    var ok_u002e_sroa_u002e_0_u002e_2_u002e_1_: f32;
+    var ok_u002e_sroa_u002e_0_u002e_2_u002e_2_: f32;
+    var ok_u002e_sroa_u002e_0_u002e_2_u002e_3_: f32;
+    var ok_u002e_sroa_u002e_0_u002e_2_u002e_4_: f32;
+    var ok_u002e_sroa_u002e_0_u002e_2_u002e_5_: f32;
     var ok_u002e_sroa_u002e_0_u002e_3_: f32;
     var ok_u002e_sroa_u002e_0_u002e_3_u002e_1_: f32;
     var ok_u002e_sroa_u002e_0_u002e_3_u002e_2_: f32;
     var ok_u002e_sroa_u002e_0_u002e_3_u002e_3_: f32;
     var ok_u002e_sroa_u002e_0_u002e_3_u002e_4_: f32;
     var ok_u002e_sroa_u002e_0_u002e_3_u002e_5_: f32;
-    var ok_u002e_sroa_u002e_0_u002e_0_: f32;
-    var sroa_u002e_0_u002e_0_: u32;
-    var x_u002e_sroa_u002e_0_u002e_0_: u32;
-    var ok_u002e_sroa_u002e_0_u002e_2_u002e_1_: f32;
-    var ok_u002e_sroa_u002e_0_u002e_2_u002e_2_: f32;
-    var ok_u002e_sroa_u002e_0_u002e_2_u002e_3_: f32;
-    var ok_u002e_sroa_u002e_0_u002e_2_u002e_4_: f32;
-    var ok_u002e_sroa_u002e_0_u002e_2_u002e_5_: f32;
-    var d: array<u32, 6>;
-    var l: array<u32, 36>;
-    var ta: array<u32, 3>;
-    var na: array<u32, 3>;
-    var b: array<u32, 6>;
-    var h: array<u32, 36>;
     var out_u002e_ok_u002e_sroa_u002e_0_u002e_2_u002e_5_: f32;
+    var sroa_u002e_0_u002e_0_: u32;
+    var ta: array<u32, 3>;
+    var x_u002e_sroa_u002e_0_u002e_0_: u32;
 
     let _e11 = uniform_struct_0_3_.f0_;
     if (global_invocation_id.x < _e11) {

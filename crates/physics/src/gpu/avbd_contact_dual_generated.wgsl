@@ -298,10 +298,10 @@ fn cs_main_contact_dual(@builtin(global_invocation_id) global_invocation_id: vec
         }
         let _e916 = f_u002e_sroa_u002e_5_u002e_0_;
         let _e918 = f_u002e_sroa_u002e_9_u002e_0_;
-        if !((sqrt(dot(vec2<f32>(_e864, _e864), vec2<f32>(_e866, _e866))) <= (max(_e356, _e361) * abs(_e862)))) {
+        if !((sqrt(dot(vec2<f32>(_e864, _e866), vec2<f32>(_e864, _e866))) <= (max(_e356, _e361) * abs(_e862)))) {
             _57_u002e_sroa_u002e_0_u002e_0_ = 0f;
         } else {
-            if (sqrt(dot(vec2<f32>(_e812, _e812), vec2<f32>(_e856, _e856))) < 0.00001f) {
+            if (sqrt(dot(vec2<f32>(_e812, _e856), vec2<f32>(_e812, _e856))) < 0.00001f) {
                 _57_u002e_sroa_u002e_0_u002e_0_ = 1f;
             } else {
                 _57_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -334,7 +334,7 @@ fn cs_main_contact_dual(@builtin(global_invocation_id) global_invocation_id: vec
             let _e978 = (_e864 / _e970);
             let _e979 = (_e866 / _e972);
             if _e457 {
-                if !((dot(vec2<f32>(_e978, _e978), vec2<f32>(_e979, _e979)) <= 1f)) {
+                if !((dot(vec2<f32>(_e978, _e979), vec2<f32>(_e978, _e979)) <= 1f)) {
                     pen_u002e_sroa_u002e_8_u002e_0_ = _e526;
                     pen_u002e_sroa_u002e_5_u002e_0_ = _e521;
                     lam_u002e_sroa_u002e_9_u002e_0_ = _e918;

@@ -420,6 +420,12 @@ fn negate6(v: &[f32; DOF]) -> [f32; DOF] {
     out
 }
 
+/// Squared length of a two-lane vector using the SDK's operand order.
+#[inline(always)]
+fn length2_squared(x: f32, y: f32) -> f32 {
+    dot2(x, y, x, y)
+}
+
 /// Apply the rotation increment `exp(v/2) * q` to `q` and renormalize.
 ///
 /// Mirrors the CPU `quat_integrate` (exact exponential, not the first-order
@@ -445,7 +451,7 @@ fn quat_integrate(
         d[3] * q[2] + d[0] * q[1] - d[1] * q[0] + d[2] * q[3],
         d[3] * q[3] - d[0] * q[0] - d[1] * q[1] - d[2] * q[2],
     ];
-    let total = sqrt(dot2(out[0], out[0], out[1], out[1]) + dot2(out[2], out[2], out[3], out[3]));
+    let total = sqrt(length2_squared(out[0], out[1]) + length2_squared(out[2], out[3]));
     let mut norm = [0.0f32; ROT_LANES as usize];
     if total > VEC_EPS {
         norm[0] = out[0] / total;
@@ -1048,8 +1054,8 @@ impl ContactDual {
         let f = contact_force(cn, pen, lam, [ct1, ct2], self.mu);
         let ft_u = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
         let mu_max = self.mu[0].max(self.mu[1]);
-        let stuck = sqrt(dot2(ft_u[0], ft_u[0], ft_u[1], ft_u[1])) <= abs(f[0]) * mu_max
-            && sqrt(dot2(ct1, ct1, ct2, ct2)) < STICK_THRESH;
+        let stuck = sqrt(length2_squared(ft_u[0], ft_u[1])) <= abs(f[0]) * mu_max
+            && sqrt(length2_squared(ct1, ct2)) < STICK_THRESH;
         scene.store(
             point_base + SCENE_POINT_STUCK,
             if stuck { 1.0 } else { 0.0 },
@@ -1064,9 +1070,8 @@ impl ContactDual {
         }
         let b1 = abs(f[0]) * self.mu[0];
         let b2 = abs(f[0]) * self.mu[1];
-        let within_cone = b1 > 0.0
-            && b2 > 0.0
-            && dot2(ft_u[0] / b1, ft_u[0] / b1, ft_u[1] / b2, ft_u[1] / b2) <= 1.0;
+        let within_cone =
+            b1 > 0.0 && b2 > 0.0 && length2_squared(ft_u[0] / b1, ft_u[1] / b2) <= 1.0;
         if touching {
             lam[1] = f[1];
             lam[2] = f[2];
@@ -1315,7 +1320,6 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
         pair_index += 1;
     }
 }
-
 #[derive(Clone, Copy)]
 struct JointBody {
     side: RowSide,
@@ -1348,6 +1352,8 @@ impl JointBody {
 struct JointDual {
     a: JointBody,
     b: JointBody,
+    a_body: u32,
+    b_body: u32,
     la: [f32; 3],
     lb: [f32; 3],
     dref: [f32; 3],
@@ -1355,10 +1361,38 @@ struct JointDual {
     fixed: f32,
 }
 
+// qual:allow(dry, fragment) reason: "the nine writes are the direct matrix form of the CPU geometric stiffness; a loop would obscure the lane mapping"
+fn geometric_stiffness_ball_socket(k: usize, v: [f32; 3]) -> [[f32; 3]; 3] {
+    let mut m = [[0.0f32; 3]; 3];
+    m[0][0] = -v[k];
+    m[1][1] = -v[k];
+    m[2][2] = -v[k];
+    m[0][k] += v[0];
+    m[1][k] += v[1];
+    m[2][k] += v[2];
+    m
+}
+
+fn diagonalize(m: [[f32; 3]; 3]) -> [f32; 3] {
+    [
+        length3(m[0][0], m[1][0], m[2][0]),
+        length3(m[0][1], m[1][1], m[2][1]),
+        length3(m[0][2], m[1][2], m[2][2]),
+    ]
+}
+
+// qual:allow(test_quality, untested) reason: "basis rows are covered by the fused Ball/Fixed primal and dual oracle"
+fn unit_axis(k: usize) -> [f32; 3] {
+    let mut axis = [0.0f32; 3];
+    axis[k] = 1.0;
+    axis
+}
+
 impl JointDual {
     // qual:allow(test_quality, untested) reason: "Ball/Fixed linear rows are compared with the real CPU dual_update in the device joint oracle"
     #[inline(always)]
     fn update_linear(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
+        // qual:allow(dry, fragment) reason: "dual and primal paths deliberately evaluate the same six live/initial anchor transforms"
         let ra = quat_apply(self.a.q, self.la);
         let rb = quat_apply(self.b.q, self.lb);
         let ra0 = quat_apply(self.a.q0, self.la);
@@ -1390,6 +1424,7 @@ impl JointDual {
     // qual:allow(test_quality, untested) reason: "Fixed angular rows are compared with the real CPU dual_update in the device joint oracle"
     #[inline(always)]
     fn update_fixed_angular(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
+        // qual:allow(dry, fragment) reason: "dual and primal paths deliberately evaluate the same relative quaternion sequence"
         if self.fixed <= FLAG_BIAS {
             return;
         }
@@ -1414,6 +1449,161 @@ impl JointDual {
             lane += 1;
         }
     }
+
+    // qual:allow(test_quality, untested) reason: "device joint primal/dual parity is exercised by the fused Ball/Fixed scene test"
+    fn stamp_linear_rows(
+        &self,
+        scene: &Storage<f32, 0, 7, ReadWrite>,
+        base: u32,
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+    ) -> [f32; 3] {
+        // qual:allow(dry, fragment) reason: "live and initial anchor transforms intentionally mirror JointDual::update_linear"
+        let ra = quat_apply(self.a.q, self.la);
+        let rb = quat_apply(self.b.q, self.lb);
+        let ra0 = quat_apply(self.a.q0, self.la);
+        let rb0 = quat_apply(self.b.q0, self.lb);
+        let dra = quat_apply(self.a.q, self.dref);
+        let dra0 = quat_apply(self.a.q0, self.dref);
+        let offset = if self.fixed > FLAG_BIAS {
+            dra
+        } else {
+            [0.0; LINEAR_DOFS as usize]
+        };
+        let offset0 = if self.fixed > FLAG_BIAS {
+            dra0
+        } else {
+            [0.0; LINEAR_DOFS as usize]
+        };
+        let lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
+        let pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
+        let mut fl = [0.0f32; LINEAR_DOFS as usize];
+        let mut lane = 0u32;
+        while lane < LINEAR_DOFS {
+            let i = lane as usize;
+            let live = self.a.side.pos[i] + ra[i] - self.b.side.pos[i] - rb[i];
+            let initial = self.a.side.pos0[i] + ra0[i] - self.b.side.pos0[i] - rb0[i];
+            let c = live + offset[i] - ALPHA * (initial + offset0[i]);
+            let f = pen[i] * c + lam[i];
+            if row_live(c, f) {
+                fl[i] = f;
+                let (sign, r_side) = if self.a_body == index {
+                    (
+                        1.0,
+                        [ra[0] + offset[0], ra[1] + offset[1], ra[2] + offset[2]],
+                    )
+                } else {
+                    (-1.0, rb)
+                };
+                stamp_contact_row(h, b, unit_axis(i), r_side, sign, pen[i], f);
+            }
+            lane += 1;
+        }
+        fl
+    }
+
+    // qual:allow(test_quality, untested) reason: "geometric ball-socket stiffness is covered by the fused joint trajectory test"
+    fn stamp_geometric_rows(
+        &self,
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+        fl: [f32; 3],
+    ) {
+        let ra = quat_apply(self.a.q, self.la);
+        let rb = quat_apply(self.b.q, self.lb);
+        let dra = quat_apply(self.a.q, self.dref);
+        let offset = if self.fixed > FLAG_BIAS {
+            dra
+        } else {
+            [0.0; LINEAR_DOFS as usize]
+        };
+        let r_a = [ra[0] + offset[0], ra[1] + offset[1], ra[2] + offset[2]];
+        let r_b = [-rb[0], -rb[1], -rb[2]];
+        let mut owner = 0u32;
+        while owner < 2 {
+            let is_a = owner == 0;
+            if (is_a && self.a_body != index) || (!is_a && self.b_body != index) {
+                owner += 1;
+                continue;
+            }
+            let r = if is_a { r_a } else { r_b };
+            let mut h_mat = [[0.0f32; LINEAR_DOFS as usize]; LINEAR_DOFS as usize];
+            let mut k = 0usize;
+            while k < LINEAR_DOFS as usize {
+                let g = geometric_stiffness_ball_socket(k, r);
+                for x in 0..LINEAR_DOFS as usize {
+                    for y in 0..LINEAR_DOFS as usize {
+                        h_mat[x][y] += g[x][y] * fl[k];
+                    }
+                }
+                k += 1;
+            }
+            let hd = diagonalize(h_mat);
+            let mut axis = 0usize;
+            while axis < LINEAR_DOFS as usize {
+                if hd[axis] != 0.0 {
+                    stamp_angular(h, b, unit_axis(axis), hd[axis], 0.0);
+                }
+                axis += 1;
+            }
+            owner += 1;
+        }
+    }
+
+    // qual:allow(test_quality, untested) reason: "Fixed angular primal rows are covered by the fused Fixed trajectory test"
+    fn stamp_fixed_angular_rows(
+        &self,
+        scene: &Storage<f32, 0, 7, ReadWrite>,
+        base: u32,
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+    ) {
+        // qual:allow(dry, fragment) reason: "relative quaternion construction intentionally mirrors the angular dual update"
+        if self.fixed <= FLAG_BIAS {
+            return;
+        }
+        let conj_a = [-self.a.q[0], -self.a.q[1], -self.a.q[2], self.a.q[3]];
+        let conj_a0 = [-self.a.q0[0], -self.a.q0[1], -self.a.q0[2], self.a.q0[3]];
+        let qrel = quat_mul(conj_a, self.b.q);
+        let qrel0 = quat_mul(conj_a0, self.b.q0);
+        let diff = quat_diff(qrel, self.q_ref);
+        let diff0 = quat_diff(qrel0, self.q_ref);
+        let lam = load_vec3(scene, base + SCENE_JOINT_LAM_A);
+        let pen = load_vec3(scene, base + SCENE_JOINT_PEN_A);
+        let mut lane = 0u32;
+        while lane < LINEAR_DOFS {
+            let i = lane as usize;
+            let c = diff[i] - ALPHA * diff0[i];
+            let f = pen[i] * c + lam[i];
+            if row_live(c, f) {
+                let dir = quat_apply(self.a.q, unit_axis(i));
+                let g = if self.a_body == index {
+                    [-dir[0], -dir[1], -dir[2]]
+                } else {
+                    dir
+                };
+                stamp_angular(h, b, g, pen[i], f);
+            }
+            lane += 1;
+        }
+    }
+
+    // qual:allow(test_quality, untested) reason: "complete device joint row assembly is compared with the CPU primal/dual sweep"
+    fn stamp_primal_rows(
+        &self,
+        scene: &Storage<f32, 0, 7, ReadWrite>,
+        base: u32,
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+    ) {
+        let fl = self.stamp_linear_rows(scene, base, index, h, b);
+        self.stamp_geometric_rows(index, h, b, fl);
+        self.stamp_fixed_angular_rows(scene, base, index, h, b);
+    }
 }
 
 /// Device dual update for every supported Ball/Fixed joint record.
@@ -1435,6 +1625,8 @@ pub fn cs_main_joint_dual(
     let dual = JointDual {
         a: JointBody::load(&systems, &poses, a_body),
         b: JointBody::load(&systems, &poses, b_body),
+        a_body,
+        b_body,
         la: load_vec3(&scene, base + SCENE_JOINT_LA),
         lb: load_vec3(&scene, base + SCENE_JOINT_LB),
         dref: load_vec3(&scene, base + SCENE_JOINT_DREF),
@@ -1445,8 +1637,51 @@ pub fn cs_main_joint_dual(
     dual.update_fixed_angular(&scene, base);
 }
 
-/// Rung-3 kernel: rebuild contact rows from the device scene, add host-stamped
-/// joint rows and solve one dense `6×6` LDL per enabled body.
+#[derive(Clone, Copy)]
+struct JointSweep {
+    index: u32,
+    count: u32,
+    offset: u32,
+}
+
+/// Stamp Ball/Fixed joint rows for one body from the packed scene and live poses.
+// qual:allow(srp, max_parameters=6) reason: "three shader resources, the assembled system/residual and one joint sweep context"
+// qual:allow(test_quality, untested) reason: "scene joint assembly is exercised by the fused Ball/Fixed trajectory and three-colour readback tests"
+fn stamp_scene_joint_rows<A: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, ReadWrite>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    sweep: JointSweep,
+) {
+    let mut joint_index = 0u32;
+    while joint_index < sweep.count {
+        let base = sweep.offset + joint_index * SCENE_JOINT_WORDS;
+        let a_body = scene.load(base + SCENE_JOINT_A) as u32;
+        let b_body = scene.load(base + SCENE_JOINT_B) as u32;
+        if a_body != sweep.index && b_body != sweep.index {
+            joint_index += 1;
+            continue;
+        }
+        let dual = JointDual {
+            a: JointBody::load(systems, poses, a_body),
+            b: JointBody::load(systems, poses, b_body),
+            a_body,
+            b_body,
+            la: load_vec3(scene, base + SCENE_JOINT_LA),
+            lb: load_vec3(scene, base + SCENE_JOINT_LB),
+            dref: load_vec3(scene, base + SCENE_JOINT_DREF),
+            q_ref: load_quat(scene, base + SCENE_JOINT_QREF),
+            fixed: scene.load(base + SCENE_JOINT_KIND),
+        };
+        dual.stamp_primal_rows(scene, base, sweep.index, h, b);
+        joint_index += 1;
+    }
+}
+
+/// Rung-3 kernel: rebuild contact and Ball/Fixed joint rows from the device
+/// scene and solve one dense `6×6` LDL per enabled body.
 ///
 /// Contact geometry and residual always use live poses. `solve_enabled = 0`
 /// skips only that body's solve; its mass and geometry remain available to its
@@ -1523,6 +1758,23 @@ pub fn cs_main_multi(
         b[(ANGULAR_START + lane) as usize] = angular[lane as usize] * inv_dt2;
         lane += 1;
     }
+    let joint_count = count.field_u32::<1>();
+    if joint_count > 0 {
+        stamp_scene_joint_rows(
+            &systems,
+            &poses,
+            &scene,
+            &mut h,
+            &mut b,
+            JointSweep {
+                index,
+                count: joint_count,
+                offset: count.field_u32::<DUAL_JOINTS_OFF_SLOT>(),
+            },
+        );
+    }
+    let row_start = systems.load(base + ROW_START_WORD) as u32;
+    let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
     stamp_pair_contacts(
         &systems,
         &poses,
@@ -1538,36 +1790,36 @@ pub fn cs_main_multi(
             points_off: count.field_u32::<2>(),
         },
     );
-    let row_start = systems.load(base + ROW_START_WORD) as u32;
-    let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
-    let mut row_index = 0u32;
-    while row_index < row_count {
-        let row_base = (row_start + row_index) * ROW_WORDS;
-        let sign = rows.load(row_base + ROW_SIGN_OFFSET);
-        let na = [
-            rows.load(row_base) * sign,
-            rows.load(row_base + 1) * sign,
-            rows.load(row_base + 2) * sign,
-        ];
-        let lever = [
-            rows.load(row_base + ROW_LEVER_OFFSET),
-            rows.load(row_base + ROW_LEVER_OFFSET + 1),
-            rows.load(row_base + ROW_LEVER_OFFSET + 2),
-        ];
-        let ta = [
-            lever[1] * na[2] - lever[2] * na[1],
-            lever[2] * na[0] - lever[0] * na[2],
-            lever[0] * na[1] - lever[1] * na[0],
-        ];
-        let pen = rows.load(row_base + ROW_PEN_OFFSET);
-        let force = rows.load(row_base + ROW_FORCE_OFFSET);
-        let kind = rows.load(row_base + ROW_KIND_OFFSET);
-        if kind > FLAG_BIAS {
-            stamp_angular(&mut h, &mut b, na, pen, force);
-        } else {
-            stamp(&mut h, &mut b, na, ta, pen, force);
+    if joint_count == 0 {
+        let mut row_index = 0u32;
+        while row_index < row_count {
+            let row_base = (row_start + row_index) * ROW_WORDS;
+            let sign = rows.load(row_base + ROW_SIGN_OFFSET);
+            let na = [
+                rows.load(row_base) * sign,
+                rows.load(row_base + 1) * sign,
+                rows.load(row_base + 2) * sign,
+            ];
+            let lever = [
+                rows.load(row_base + ROW_LEVER_OFFSET),
+                rows.load(row_base + ROW_LEVER_OFFSET + 1),
+                rows.load(row_base + ROW_LEVER_OFFSET + 2),
+            ];
+            let ta = [
+                lever[1] * na[2] - lever[2] * na[1],
+                lever[2] * na[0] - lever[0] * na[2],
+                lever[0] * na[1] - lever[1] * na[0],
+            ];
+            let pen = rows.load(row_base + ROW_PEN_OFFSET);
+            let force = rows.load(row_base + ROW_FORCE_OFFSET);
+            let kind = rows.load(row_base + ROW_KIND_OFFSET);
+            if kind > FLAG_BIAS {
+                stamp_angular(&mut h, &mut b, na, pen, force);
+            } else {
+                stamp(&mut h, &mut b, na, ta, pen, force);
+            }
+            row_index += 1;
         }
-        row_index += 1;
     }
     let mut x = [0.0f32; DOF];
     // The CPU `solve_body` solves `h · dx = -rhs` (the Newton step against the
@@ -1722,6 +1974,19 @@ mod tests {
             point_count: 2,
             inv_mass_sum: 2.0,
         }
+    }
+
+    #[test]
+    fn length2_squared_uses_matching_operand_lanes() {
+        assert_eq!(length2_squared(3.0, 4.0), 25.0);
+        assert_eq!(length2_squared(-2.0, 5.0), 29.0);
+    }
+
+    #[test]
+    fn quaternion_integration_normalizes_multi_axis_output() {
+        let q = quat_integrate(0.3, -0.2, 0.4, [0.0, 0.0, 0.0, 1.0]);
+        let norm = q.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6, "q={q:?}, norm={norm}");
     }
 
     #[test]

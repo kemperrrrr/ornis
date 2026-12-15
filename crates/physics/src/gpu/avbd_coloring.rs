@@ -138,8 +138,8 @@ mod tests {
     }
 
     /// A chain is 2-colourable; the greedy pass must not spend a third colour
-    /// on it. Fewer colours means fewer dispatches per sweep, and the sweep is
-    /// one round trip per colour.
+    /// on it. Fewer colours means fewer dispatches in the unified sweep, while
+    /// the whole colour sequence still needs only one pose readback.
     #[test]
     fn chain_uses_two_colors() {
         for n in [2usize, 4, 10, 40] {

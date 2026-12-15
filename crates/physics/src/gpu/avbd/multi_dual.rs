@@ -1,9 +1,9 @@
 //! Device contact-dual dispatch and packed-scene readback for the multi solver.
 //!
-//! The primal and dual entries share systems, poses, scene and uniforms. A dual
-//! dispatch changes only contact-point dual state; body poses and host-stamped
-//! joint rows are untouched. Every operation validates the staged scene token so
-//! a stale upload cannot be mutated or downloaded accidentally.
+//! The primal and dual entries share systems, poses, scene and uniforms. Dual
+//! dispatches change only packed contact-point and Ball/Fixed joint dual state;
+//! body poses and compatibility rows are untouched. Every operation validates
+//! the staged scene token so a stale upload cannot be mutated or downloaded.
 
 use super::{
     F32_BYTES, GpuAvbdSceneId, GpuAvbdStagedInput, GpuDispatchError, MultiSweepMode, SceneMetadata,
@@ -80,7 +80,7 @@ impl SceneMetadata {
         })
     }
 
-    fn joints_u32(self) -> Result<u32, GpuDispatchError> {
+    pub(super) fn joints_u32(self) -> Result<u32, GpuDispatchError> {
         u32::try_from(self.joints).map_err(|_| {
             GpuContactSceneError::IndexOverflow {
                 field: "joints",
@@ -253,13 +253,13 @@ impl WgpuAvbdMultiSolver {
 
     /// Download the current packed scene, including device-updated dual state.
     ///
-    /// Only the mutable point region is copied from the device. The returned
-    /// pair prefix comes from the immutable staged upload, preserving the full
-    /// packed-scene result without a second pair-region round trip.
+    /// Only the mutable point/joint region is copied from the device. The
+    /// returned pair prefix comes from the immutable staged upload, preserving
+    /// the full packed-scene result without a second pair-prefix round trip.
     ///
     /// # Errors
     /// Returns an error for a stale token, invalid staged CSR state, or a failed
-    /// point-region readback or device poll.
+    /// mutable-region readback or device poll.
     pub fn download_scene(
         &self,
         scene_id: GpuAvbdSceneId,
@@ -282,6 +282,7 @@ impl WgpuAvbdMultiSolver {
         self.map_contact_dual_scene(metadata)
     }
 
+    // qual:api — public single-colour staged device entry used by low-level callers and parity tests.
     /// Run the last colour's primal and the contact-dual update in one submission.
     ///
     /// The compute-pass boundary makes the integrated poses visible to the dual
