@@ -3953,6 +3953,7 @@ dependencies = [
  "ornis-core",
  "ornis-gltf",
  "ornis-macros",
+ "ornis-meshopt",
  "ornis-texture",
  "ron",
  "rustix 1.1.6",
@@ -4371,6 +4372,13 @@ dependencies = [
  "glam",
  "manifold-rust",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ornis-meshopt"
+version = "0.1.2-git.7b64153"
+dependencies = [
+ "bitflags 2.13.2",
 ]
 
 [[package]]

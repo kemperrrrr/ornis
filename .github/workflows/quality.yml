@@ -117,7 +117,7 @@ jobs:
   #            GPU half and the render `try_device` gates (which the test
   #            shard skips without an adapter); the xtask stages themselves
   #            do not force that variable.
-  #   docs   — doc, wasm-check, build-shaders
+  #   docs   — doc, wasm-check, build-shaders, vendor (third_party/meshopt-rs)
   #   macos  — clippy + test of `-p ornis-shell` on macos-latest: the native
   #            viewport is `cfg(target_os = "macos")`, so nothing else in this
   #            workflow compiles it
@@ -531,7 +531,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p target
-          cargo xtask quality --ci --only doc,wasm-check,build-shaders 2>&1 | tee target/quality-docs.log
+          cargo xtask quality --ci --only doc,wasm-check,build-shaders,vendor 2>&1 | tee target/quality-docs.log
 
       - name: Upload shard log
         if: always()

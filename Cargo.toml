@@ -68,7 +68,10 @@ members = [
 # Vendored rustqual fork: standalone crate with its own lockfile, built via
 # `cargo build --manifest-path third_party/rustqual/Cargo.toml` (never a
 # workspace member — keeps workspace gates and feature unification clean).
-exclude = ["third_party/rustqual"]
+# The vendored meshopt-rs (`ornis-meshopt`, see its FORK.md) is a path
+# dependency of `ornis-assets` but not a member either: the workspace
+# gates do not lint or test vendored code.
+exclude = ["third_party/rustqual", "third_party/meshopt-rs"]
 
 [workspace.lints.rust]
 # Unsafe ops inside `unsafe fn` must be wrapped in an explicit inner
