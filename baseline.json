@@ -1,10 +1,10 @@
 {
   "version": 2,
-  "quality_score": 0.8002917039936462,
-  "iosp_score": 0.975685317311303,
+  "quality_score": 0.8013769845253189,
+  "iosp_score": 0.9758034379671151,
   "violations": 259,
-  "total": 16186,
-  "complexity_warnings": 74,
+  "total": 16261,
+  "complexity_warnings": 73,
   "magic_number_warnings": 202,
   "nesting_depth_warnings": 20,
   "function_length_warnings": 132,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2932,
+  "total_findings": 2930,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -78,7 +78,7 @@
     {
       "name": "EditorSession::default",
       "file": "crates/app/src/session.rs",
-      "line": 406
+      "line": 413
     },
     {
       "name": "PhysicsRuntime::sync_soft_in",
@@ -1318,7 +1318,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2803
+      "line": 2813
     },
     {
       "name": "showcase_engine",

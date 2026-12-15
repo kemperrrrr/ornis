@@ -176,7 +176,8 @@ impl ResourceKind {
             Self::Texture3d => wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D3,
-                multisampled,
+                // A 3D texture has no multisampled form.
+                multisampled: false,
             },
             Self::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             Self::SamplerComparison => {
