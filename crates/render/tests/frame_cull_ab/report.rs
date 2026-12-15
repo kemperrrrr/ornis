@@ -31,10 +31,24 @@ pub(super) struct Writes {
     pub(super) bytes: u64,
 }
 
+/// `p50` of the timings of one block (one round) of an arm, in
+/// milliseconds: the unit of the paired round ratios the in-run gate reads
+/// (the arms of a compared pair run back to back in every round, so a ratio
+/// of two rounds is taken under the same machine load).
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Round {
+    pub(super) cpu: f64,
+    pub(super) upload: f64,
+    /// cpu + gbuffer + shadows wall clock.
+    pub(super) frame: f64,
+}
+
 /// Samples and the latest report of one mode.
 #[derive(Debug, Default)]
 pub(super) struct Series {
     pub(super) samples: Vec<Sample>,
+    /// p50 of every block of this arm, one per round, in run order.
+    pub(super) rounds: Vec<Round>,
     pub(super) stats: FrameCullStats,
     /// Hi-Z counts of the block's last frame, when the test ran.
     pub(super) occlusion: Option<OcclusionCounts>,
@@ -52,6 +66,17 @@ fn percentiles(mut times: Vec<Duration>) -> (f64, f64) {
     times.sort_unstable();
     let rank = |percent: usize| times[(times.len() - 1) * percent / 100].as_secs_f64() * 1e3;
     (rank(50), rank(PERCENTILE))
+}
+
+/// `p50` of `times` in milliseconds (the rank of [`percentiles`]); NaN
+/// when there is no sample.
+pub(super) fn p50(times: impl Iterator<Item = Duration>) -> f64 {
+    let mut times: Vec<Duration> = times.collect();
+    if times.is_empty() {
+        return f64::NAN;
+    }
+    times.sort_unstable();
+    times[(times.len() - 1) / 2].as_secs_f64() * 1e3
 }
 
 /// `p50 p99` of one column in milliseconds.

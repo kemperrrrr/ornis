@@ -37,6 +37,12 @@ renderer (absolute times of a shared runner are reference only):
   of the written bytes happens at submit (inside `gbuffer` wall), so the
   frame must not lose what the upload column wins.
 
+The five ratios are read from the `frame ab <scene> ratios:` line when
+the test prints it: the median over the rounds of the per-round p50 ratio
+(each compared pair runs back to back in a round, so a load spike moves
+one round, not the ratio). The p50 columns above are the fallback for a
+log without that line.
+
 `write cost` lines (`tests/write_buffer_cost.rs`), the `armed` lines of
 the `indirect`, `meshlet_nopx`, `meshlet`, `meshlet_stream`,
 `meshlet_lod_stream`, `meshlet_lod`, `indirect_lod`, `occlusion`,
@@ -73,7 +79,13 @@ RATIO_FRAME = 1.0
 # blocks of 100 records; with last frame's movers settling next to them
 # each block is one run (two at the phase wrap), about 2 % of the frame.
 WRITE_GATED = {"vertex": (0, 0.0), "occluded": (0, 0.0), "cluster": (20, 0.1)}
-RATIO_UPLOAD = 1.15
+# Largest off/off_full upload ratio on the dense scene. Why not 1.15: both
+# paths write the same bytes in the same calls there (the runs merge into
+# the whole frame), so the ratio is bookkeeping plus runner noise. On the CI
+# runner of #410 the paired round medians were 1.117 while the pooled p50s
+# were 1.202, and a historical pooled run failed at 1.19 - a 15 % bound was
+# inside the noise.
+RATIO_UPLOAD = 1.25
 RATIO_UPLOAD_FRAME = 1.15
 # Scenes in the table but outside the gates.
 REPORTED = {"custom", "dense"}
@@ -88,6 +100,12 @@ LINE = re.compile(
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
 WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles|meshlets): .*)")
+# Median-of-rounds ratios: auto/linear CPU, off/off_full upload,
+# linear/off frame, auto/off frame, off/off_full frame.
+RATIOS = re.compile(
+    r"frame ab (\w+) ratios: auto/linear cpu ([0-9.]+); off/off_full upload ([0-9.]+); "
+    r"linear/off frame ([0-9.]+); auto/off frame ([0-9.]+); off/off_full frame ([0-9.]+)"
+)
 
 # Timing columns of a parsed row (p50 at the index, p99 right after it).
 CPU, UPLOAD, GBUFFER, SHADOWS, GBUFFER_GPU, SHADOWS_GPU = 0, 2, 4, 6, 8, 10
@@ -96,10 +114,11 @@ CPU, UPLOAD, GBUFFER, SHADOWS, GBUFFER_GPU, SHADOWS_GPU = 0, 2, 4, 6, 8, 10
 VIEWS, LISTED, CULLED, CALLS, BYTES = 1, 2, 3, 4, 6
 
 
-def parse(lines, notes, costs):
+def parse(lines, notes, costs, ratios):
     """Row per (scene, mode): the twelve timings (None when unmeasured)
     and the eight counters; the timestamp support line of every scene goes
-    to `notes`, the `write cost` lines to `costs`."""
+    to `notes`, the `write cost` lines to `costs`, the median-of-rounds
+    ratio line to `ratios`."""
     rows = {}
     for line in lines:
         stamps = STAMPS.search(line)
@@ -108,6 +127,9 @@ def parse(lines, notes, costs):
         cost = WRITE_COST.search(line)
         if cost:
             costs.append(cost.group(1).strip())
+        ratio = RATIOS.search(line)
+        if ratio:
+            ratios[ratio.group(1)] = tuple(float(value) for value in ratio.groups()[1:])
         found = LINE.search(line)
         if not found:
             continue
@@ -150,22 +172,25 @@ def gate_writes(scene, off, full, failures):
         )
 
 
-def gate_upload(scene, get, failures):
+def gate_upload(scene, get, ratio, failures):
     """The `off` / `off_full` write, upload, and frame checks of one scene."""
     off, full = get("off"), get("off_full")
     if off is None or full is None:
         failures.append(f"{scene}: off or off_full missing")
         return
     gate_writes(scene, off, full, failures)
-    if scene not in WRITE_GATED and off[0][UPLOAD] > RATIO_UPLOAD * full[0][UPLOAD]:
+    if scene not in WRITE_GATED:
+        measured = ratio[1] if ratio else off[0][UPLOAD] / full[0][UPLOAD]
+        if measured > RATIO_UPLOAD:
+            failures.append(
+                f"{scene}: off/off_full upload ratio {measured:.3} > {RATIO_UPLOAD} "
+                f"(off p50 {off[0][UPLOAD]:.3f} ms, off_full {full[0][UPLOAD]:.3f} ms)"
+            )
+    measured = ratio[4] if ratio else frame_p50(off) / frame_p50(full)
+    if measured > RATIO_UPLOAD_FRAME:
         failures.append(
-            f"{scene}: off upload p50 {off[0][UPLOAD]:.3f} ms > {RATIO_UPLOAD} x off_full "
-            f"{full[0][UPLOAD]:.3f} ms"
-        )
-    if frame_p50(off) > RATIO_UPLOAD_FRAME * frame_p50(full):
-        failures.append(
-            f"{scene}: off frame p50 {frame_p50(off):.3f} ms > {RATIO_UPLOAD_FRAME} x "
-            f"off_full {frame_p50(full):.3f} ms"
+            f"{scene}: off/off_full frame ratio {measured:.3} > {RATIO_UPLOAD_FRAME} "
+            f"(off p50 {frame_p50(off):.3f} ms, off_full {frame_p50(full):.3f} ms)"
         )
 
 
@@ -176,8 +201,8 @@ def fmt(value):
 def main():
     source = open(sys.argv[1], encoding="utf-8") if len(sys.argv) > 1 else sys.stdin
     title = sys.argv[2] if len(sys.argv) > 2 else "frame A/B"
-    notes, costs = [], []
-    rows = parse(source, notes, costs)
+    notes, costs, ratios = [], [], {}
+    rows = parse(source, notes, costs, ratios)
     print(f"#### {title} (ms, p50 / p99; writes and bytes per frame, p50 / max)")
     print()
     print("| scene | mode | cpu | upload | gbuffer wall | shadows wall | gbuffer gpu "
@@ -200,17 +225,21 @@ def main():
         if None in (off, linear, auto):
             failures.append(f"{scene}: off, linear, or auto missing")
             continue
-        if scene not in AUTO_UNGATED and auto[0][CPU] > RATIO_AUTO * linear[0][CPU]:
-            failures.append(
-                f"{scene}: auto cpu p50 {auto[0][CPU]:.3f} ms > {RATIO_AUTO} x linear "
-                f"{linear[0][CPU]:.3f} ms"
-            )
-        gate_upload(scene, get, failures)
-        for name, row in (("linear", linear), ("auto", auto)):
-            if frame_p50(row) > RATIO_FRAME * frame_p50(off):
+        ratio = ratios.get(scene)
+        if scene not in AUTO_UNGATED:
+            measured = ratio[0] if ratio else auto[0][CPU] / linear[0][CPU]
+            if measured > RATIO_AUTO:
                 failures.append(
-                    f"{scene}: {name} frame p50 {frame_p50(row):.3f} ms > {RATIO_FRAME} x off "
-                    f"{frame_p50(off):.3f} ms"
+                    f"{scene}: auto/linear cpu ratio {measured:.3} > {RATIO_AUTO} "
+                    f"(auto p50 {auto[0][CPU]:.3f} ms, linear {linear[0][CPU]:.3f} ms)"
+                )
+        gate_upload(scene, get, ratio, failures)
+        for name, row, index in (("linear", linear, 2), ("auto", auto, 3)):
+            measured = ratio[index] if ratio else frame_p50(row) / frame_p50(off)
+            if measured > RATIO_FRAME:
+                failures.append(
+                    f"{scene}: {name}/off frame ratio {measured:.3} > {RATIO_FRAME} "
+                    f"({name} p50 {frame_p50(row):.3f} ms, off {frame_p50(off):.3f} ms)"
                 )
     # One notice per scene: a notice is cut at a few KiB, which one line
     # of every scene's arms passes.

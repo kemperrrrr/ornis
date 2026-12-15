@@ -52,7 +52,7 @@ struct StageResult {
 /// Canonical stage ids in gate order. `--only` selects a subset for CI
 /// sharding; the default (no `--only`) runs everything implied by the
 /// level flags, exactly as before.
-const LEVEL1_IDS: [&str; 16] = [
+const LEVEL1_IDS: [&str; 17] = [
     "fmt",
     "clippy-physics",
     "test-physics",
@@ -62,6 +62,7 @@ const LEVEL1_IDS: [&str; 16] = [
     "rustqual",
     "smoke",
     "test",
+    "test-render",
     "test-lockfree",
     "audit",
     "deny",
@@ -1452,9 +1453,11 @@ fn level1(stages: &mut StageList<'_>) {
         false,
     );
 
-    // Render GPU gates. `cargo test --workspace` in the `test` shard has no
-    // adapter, so every `try_device` test skips silently there; the gpu CI
-    // job runs this stage with ORNIS_REQUIRE_GPU=1 (a missing lavapipe then
+    // Render GPU gates. The workspace `test` shard installs lavapipe too
+    // and sets ORNIS_REQUIRE_GPU=1, so every `try_device` test runs there,
+    // in parallel; this stage runs the named GPU gates serially on the
+    // shared software device (`--test-threads=1`) and is the one the `gpu`
+    // CI job runs with ORNIS_REQUIRE_GPU=1 (a missing lavapipe then
     // panics). The filter keeps the pass whose generated WGSL this branch
     // migrated and whose bin-0/exposure contract used to be asserted on
     // generated identifiers: the parity test compares production
@@ -1568,8 +1571,38 @@ fn level1(stages: &mut StageList<'_>) {
     stages.run(
         "test",
         "test",
-        "cargo test --workspace --no-fail-fast --locked",
-        stages.cargo(&["test", "--workspace", "--no-fail-fast", "--locked"]),
+        "cargo test --workspace --exclude ornis-render --no-fail-fast --locked",
+        stages.cargo(&[
+            "test",
+            "--workspace",
+            "--exclude",
+            "ornis-render",
+            "--no-fail-fast",
+            "--locked",
+        ]),
+        false,
+    );
+
+    // The renderer's own tests run serially, in their own stage: its GPU
+    // gates share one lavapipe device per process (the `gpu` shard already
+    // runs them with `--test-threads=1`), and concurrent device use on the
+    // software driver segfaults intermittently (#410: the `ornis_render`
+    // lib and `frame_cull_parity` test binaries died with signal 11 in the
+    // parallel workspace run, each passing on rerun). The rest of the
+    // workspace keeps the default parallelism.
+    stages.run(
+        "test-render",
+        "test (render serial)",
+        "cargo test -p ornis-render --no-fail-fast --locked -- --test-threads=1",
+        stages.cargo(&[
+            "test",
+            "-p",
+            "ornis-render",
+            "--no-fail-fast",
+            "--locked",
+            "--",
+            "--test-threads=1",
+        ]),
         false,
     );
 
@@ -2894,7 +2927,7 @@ fn quality_usage(code: i32) -> ! {
         "xtask quality — the Ornis quality gate\n\
          \n\
          USAGE:\n  \
-          cargo xtask quality           quick set (level 1): fmt, clippy-physics, test-physics, test-wasm2gpu, test-render-gpu, clippy, rustqual, smoke, test, test-lockfree, audit, deny, outdated, upgrade-check, machete, typos\n  \
+          cargo xtask quality           quick set (level 1): fmt, clippy-physics, test-physics, test-wasm2gpu, test-render-gpu, clippy, rustqual, smoke, test, test-render, test-lockfree, audit, deny, outdated, upgrade-check, machete, typos\n  \
          cargo xtask quality --ci      + rustdoc, wasm32 check and the editor page test (same set GitHub Actions runs)\n  \
          cargo xtask quality --full    + coverage ratchet (llvm-cov --workspace vs coverage-baseline.json), bench compile-check and the cargo-hack feature matrix\n  \
          cargo xtask quality --bench   + full criterion benchmark run (slow)\n  \
