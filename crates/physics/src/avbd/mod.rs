@@ -3026,6 +3026,16 @@ mod contact_scene_tests {
         assert_eq!(after, before, "validation must precede every host write");
     }
 
+    fn joint_dual_tolerance(label: &str, actual: f32, expected: f32) -> f32 {
+        let abs_tol = if label.ends_with("_a") {
+            DUAL_TEST_ANG_ABS_TOL
+        } else {
+            DUAL_TEST_ABS_TOL
+        };
+        abs_tol + DUAL_TEST_REL_TOL * actual.abs().max(expected.abs())
+    }
+
+    // qual:test_helper — shared scene/host dual oracle used by the real-device tests below.
     fn assert_joint_dual_eq(
         scene: &crate::gpu::GpuContactScene,
         joint: &AvbdJoint,
@@ -3040,12 +3050,7 @@ mod contact_scene_tests {
         ] {
             for (axis, expected) in expected.iter().enumerate().take(ANGULAR_OFFSET) {
                 let actual = scene.words[base + offset as usize + axis];
-                let abs_tol = if label.ends_with("_a") {
-                    DUAL_TEST_ANG_ABS_TOL
-                } else {
-                    DUAL_TEST_ABS_TOL
-                };
-                let tolerance = abs_tol + DUAL_TEST_REL_TOL * actual.abs().max(expected.abs());
+                let tolerance = joint_dual_tolerance(label, actual, *expected);
                 assert!(
                     (actual - expected).abs() <= tolerance,
                     "{kind:?} {label}[{axis}]: device {actual} vs CPU {expected}"
@@ -3054,7 +3059,7 @@ mod contact_scene_tests {
         }
     }
 
-    // qual:allow(complexity, max_function_lines=127) reason: "one fixture covers two warm-start iterations, fused primal/dual, pose parity and immutable metadata rejection"
+    // qual:allow(complexity, max_function_lines=132) reason: "one fixture covers two warm-start iterations, fused primal/dual, pose parity and immutable metadata rejection"
     #[test]
     fn device_joint_dual_matches_cpu_for_ball_and_fixed() {
         let Some((device, queue)) = device() else {
@@ -3160,15 +3165,20 @@ mod contact_scene_tests {
             applied
                 .gpu_apply_dual_scene(&updated)
                 .expect("validated joint apply");
-            for (actual, expected) in [
-                (applied.joints[0].lam_l, expected.joints[0].lam_l),
-                (applied.joints[0].pen_l, expected.joints[0].pen_l),
-                (applied.joints[0].lam_a, expected.joints[0].lam_a),
-                (applied.joints[0].pen_a, expected.joints[0].pen_a),
+            for (label, actual, expected) in [
+                ("lam_l", applied.joints[0].lam_l, expected.joints[0].lam_l),
+                ("pen_l", applied.joints[0].pen_l, expected.joints[0].pen_l),
+                ("lam_a", applied.joints[0].lam_a, expected.joints[0].lam_a),
+                ("pen_a", applied.joints[0].pen_a, expected.joints[0].pen_a),
             ] {
                 for axis in 0..ANGULAR_OFFSET {
-                    let tolerance = 1e-4 + 1e-5 * actual[axis].abs().max(expected[axis].abs());
-                    assert!((actual[axis] - expected[axis]).abs() <= tolerance);
+                    let tolerance = joint_dual_tolerance(label, actual[axis], expected[axis]);
+                    assert!(
+                        (actual[axis] - expected[axis]).abs() <= tolerance,
+                        "{kind:?} applied {label}[{axis}]: device {} vs CPU {} (tol {tolerance})",
+                        actual[axis],
+                        expected[axis]
+                    );
                 }
             }
             for h in 0..cpu.body_count() {
