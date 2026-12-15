@@ -79,7 +79,13 @@ RATIO_FRAME = 1.0
 # blocks of 100 records; with last frame's movers settling next to them
 # each block is one run (two at the phase wrap), about 2 % of the frame.
 WRITE_GATED = {"vertex": (0, 0.0), "occluded": (0, 0.0), "cluster": (20, 0.1)}
-RATIO_UPLOAD = 1.15
+# Largest off/off_full upload ratio on the dense scene. Why not 1.15: both
+# paths write the same bytes in the same calls there (the runs merge into
+# the whole frame), so the ratio is bookkeeping plus runner noise. On the CI
+# runner of #410 the paired round medians were 1.117 while the pooled p50s
+# were 1.202, and a historical pooled run failed at 1.19 - a 15 % bound was
+# inside the noise.
+RATIO_UPLOAD = 1.25
 RATIO_UPLOAD_FRAME = 1.15
 # Scenes in the table but outside the gates.
 REPORTED = {"custom", "dense"}
