@@ -52,20 +52,21 @@ fn params(first: u32, clusters: u32, instances: u32) -> ClusterLodParams {
     }
 }
 
+/// A sphere around `center` of `radius` with `error`.
+fn sphere(center: [f32; 3], radius: f32, error: f32) -> LodSphere {
+    LodSphere {
+        center,
+        radius,
+        error,
+    }
+}
+
 /// The record layout of the assets crate matches the kernel's word by
 /// word: a root's record read at the kernel's words gives its bounds.
 #[test]
 fn the_kernel_reads_the_assets_record_words() {
-    let own = LodSphere {
-        center: [1.0, 2.0, 3.0],
-        radius: 4.0,
-        error: 0.5,
-    };
-    let parent = LodSphere {
-        center: [5.0, 6.0, 7.0],
-        radius: 8.0,
-        error: f32::INFINITY,
-    };
+    let own = sphere([1.0, 2.0, 3.0], 4.0, 0.5);
+    let parent = sphere([5.0, 6.0, 7.0], 8.0, f32::INFINITY);
     let words = ClusterLod { own, parent }.gpu_record();
     let at = |word: u32| words[word as usize];
     let lane = |word: u32| [at(word), at(word + 1), at(word + 2)];

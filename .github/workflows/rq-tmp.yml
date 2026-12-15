@@ -1,5 +1,5 @@
 # Temporary (#385): list the rustqual findings in the files this branch
-# touches. Delete after use.
+# touches. Delete after use. (rerun 2)
 name: rustqual probe (temporary)
 on:
   push:

@@ -56,6 +56,7 @@ pub struct ClusterLodParams {
 /// pixels tall with a vertical field of view of `fov_y` radians, drawing
 /// clusters whose error stays within `threshold` pixels: the
 /// `DagView::pixels_per_unit` of the CPU reference over its `threshold`.
+// qual:api — the view's LOD scale for the GPU selection of #385; the renderer's DAG path computes it in the next step.
 #[must_use]
 pub fn cluster_lod_scale(height: f32, fov_y: f32, threshold: f32) -> f32 {
     height / (2.0 * (fov_y / 2.0).tan()) / threshold
@@ -119,19 +120,18 @@ pub fn cluster_lod_check_buffers(
     (objects, lods): (u64, u64),
 ) -> Result<(), ClusterLodError> {
     let records = u64::from(params.instances) * RECORD_BYTES;
-    if objects < records {
-        return Err(ClusterLodError::ShortBuffer {
-            buffer: "PerObject",
-            bytes: objects,
-            needed: records,
-        });
-    }
+    require("PerObject", objects, records)?;
     let clusters = u64::from(params.first_cluster) + u64::from(params.clusters);
-    let needed = clusters * LOD_BYTES;
-    if lods < needed {
+    require("LOD", lods, clusters * LOD_BYTES)
+}
+
+/// [`ClusterLodError::ShortBuffer`] when the `buffer` of `bytes` holds
+/// fewer than `needed`.
+fn require(buffer: &'static str, bytes: u64, needed: u64) -> Result<(), ClusterLodError> {
+    if bytes < needed {
         return Err(ClusterLodError::ShortBuffer {
-            buffer: "LOD",
-            bytes: lods,
+            buffer,
+            bytes,
             needed,
         });
     }
