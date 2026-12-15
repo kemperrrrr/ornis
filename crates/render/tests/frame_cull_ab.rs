@@ -65,12 +65,16 @@
 //! `bvh_audit` block runs the BVH past its first periodic audit round, so
 //! its p99 carries the audit.
 //!
-//! Output: one `frame ab` line per scene and mode (milliseconds), which
-//! `.github/scripts/frame-cull-ab-check.py` turns into the run summary and
-//! the in-run gates (`Auto` against `Linear` CPU time, `off` against
-//! `off_full` written bytes and calls, upload time on the dense scene,
-//! and frame time, `linear` and `auto` frame against `off`). On a CPU
-//! adapter (lavapipe) the GPU columns measure the software rasterizer.
+//! Output: one `frame ab` line per scene and mode (milliseconds), plus one
+//! `frame ab <scene> ratios:` line: the median over the rounds of the
+//! per-round p50 ratios (auto/linear CPU, off/off_full upload, linear/off and
+//! auto/off frame), which `.github/scripts/frame-cull-ab-check.py` gates
+//! instead of a pool of all samples (the arms of a pair run back to back, so
+//! a load spike moves one round, not the ratio). The script turns the lines
+//! into the run summary and the in-run gates (`Auto` against `Linear` CPU
+//! time, `off` against `off_full` written bytes and calls, upload time on the
+//! dense scene, and frame time, `linear` and `auto` frame against `off`). On
+//! a CPU adapter (lavapipe) the GPU columns measure the software rasterizer.
 //!
 //! ```text
 //! cargo test --release -p ornis-render --features test-util --test frame_cull_ab \
@@ -108,7 +112,7 @@ use ornis_render::{
     MeshletDrawStatus, Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
     sphere_lod_meshlets,
 };
-use report::{Sample, Series, Writes, report};
+use report::{Round, Sample, Series, Writes, p50, report};
 use scene::{
     EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, lit_renderer, movers, occluder,
 };
@@ -277,12 +281,21 @@ impl Bench {
         let room = if arm.stream { self.spec.stream_room } else { 0 };
         self.renderer.set_meshlet_triangle_stream(room);
         self.armed = 0;
+        let first = series.samples.len();
         for index in 0..frames {
             let sample = self.frame();
             if index >= WARM_FRAMES {
                 series.samples.push(sample);
             }
         }
+        let block = &series.samples[first..];
+        series.rounds.push(Round {
+            cpu: p50(block.iter().map(|sample| sample.cpu)),
+            upload: p50(block.iter().map(|sample| sample.upload)),
+            frame: p50(block
+                .iter()
+                .map(|sample| sample.cpu + sample.gbuffer + sample.shadows)),
+        });
         series.stats = self.renderer.frame_cull_stats();
         series.occlusion = self
             .renderer
@@ -393,6 +406,36 @@ fn listed_triangles(mesh: &Mesh, listed: usize, levels: &[usize; MAX_LOD_LEVELS]
         .sum()
 }
 
+/// Median of `values` (the mean of the two middle ones for an even count);
+/// NaN when empty.
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    match values.len() % 2 {
+        0 if middle > 0 => (values[middle - 1] + values[middle]) / 2.0,
+        _ => values.get(middle).copied().unwrap_or(f64::NAN),
+    }
+}
+
+/// Median over the rounds of the p50 ratio `a` / `b` of `column`: the arms
+/// of a compared pair run back to back in every round, so one loaded round
+/// cannot move it like a pool of all samples could.
+fn round_ratio(series: &[Series], a: &str, b: &str, column: fn(&Round) -> f64) -> f64 {
+    let index = |name: &str| {
+        ARMS.iter()
+            .position(|arm| arm.name == name)
+            .expect("compared arm")
+    };
+    let (a, b) = (&series[index(a)], &series[index(b)]);
+    median(
+        a.rounds
+            .iter()
+            .zip(&b.rounds)
+            .map(|(a, b)| column(a) / column(b))
+            .collect(),
+    )
+}
+
 /// Runs every mode of `spec` and prints one line per mode.
 fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     let mut bench = Bench::new(device, queue, spec);
@@ -415,6 +458,16 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     for (arm, series) in ARMS.iter().zip(&series) {
         println!("{}", report(spec.label, arm.name, series));
     }
+    println!(
+        "frame ab {} ratios: auto/linear cpu {:.3}; off/off_full upload {:.3}; \
+         linear/off frame {:.3}; auto/off frame {:.3}; off/off_full frame {:.3}",
+        spec.label,
+        round_ratio(&series, "auto", "linear", |round| round.cpu),
+        round_ratio(&series, "off", "off_full", |round| round.upload),
+        round_ratio(&series, "linear", "off", |round| round.frame),
+        round_ratio(&series, "auto", "off", |round| round.frame),
+        round_ratio(&series, "off", "off_full", |round| round.frame),
+    );
     for (arm, series) in ARMS.iter().zip(&series) {
         if arm.mode == FrameCulling::Linear {
             let stats = &series.stats;

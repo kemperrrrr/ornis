@@ -108,7 +108,8 @@ jobs:
   #   clippy-wasm — clippy-wasm: the same lint under the wasm32 target, so
   #            the wasm-only code paths cannot rot unnoticed (#172). Needs
   #            the wasm32 target and no linker (the clippy does not link).
-  #   test   — test, test-lockfree (workspace + ornis-core lock-free lanes)
+  #   test   — test, test-render, test-lockfree (workspace, the renderer's
+  #            serial GPU lane, ornis-core lock-free lanes)
   #   gpu    — test-physics, test-wasm2gpu, test-render-gpu, smoke (all need
   #            lavapipe; the default-suite determinism gates run inside
   #            test-physics, the ignored ones stay in Determinism Nightly).
@@ -408,7 +409,7 @@ jobs:
         run: |
           mkdir -p target
           node --version
-          cargo xtask quality --ci --only test,test-lockfree 2>&1 | tee target/quality-test.log
+          cargo xtask quality --ci --only test,test-render,test-lockfree 2>&1 | tee target/quality-test.log
 
       - name: Upload shard log
         if: always()

@@ -145,7 +145,9 @@ fn scan_cut(
     parts: &mut ScanParts,
     out: &mut Vec<u32>,
 ) {
-    let ScanParts { kept, cuts, lists } = parts;
+    let ScanParts {
+        kept, cuts, lists, ..
+    } = parts;
     let (kept, cuts) = (&*kept, &*cuts);
     lists.resize_with(cuts.len() + 1, Vec::new);
     // Each task pushes into a list moved onto its own stack: the list
@@ -191,14 +193,21 @@ pub struct ScanParts {
     cuts: Vec<usize>,
     /// Slot list of each task, concatenated in order.
     lists: Vec<Vec<u32>>,
+    /// Tasks of the last [`SphereLanes::scan_parallel`] (`0` when it stayed
+    /// on the calling thread).
+    tasks: usize,
 }
 
-#[cfg(test)]
 impl ScanParts {
-    /// Task lists currently allocated (one per chunk of the last parallel
-    /// scan; none when every scan stayed on the calling thread).
-    fn tasks(&self) -> usize {
-        self.lists.len()
+    /// Tasks the last [`SphereLanes::scan_parallel`] handed to the rayon
+    /// pool: `0` when it stayed on the calling thread (the view keeps under
+    /// two [`PARALLEL_SCAN_CHUNK`]s or the pool has one thread), one per
+    /// task range otherwise. The in-run wall-clock gate reads it to tell a
+    /// real parallel scan from the identical single-thread one before it
+    /// compares `auto` against `linear`.
+    #[doc(hidden)]
+    pub fn tasks(&self) -> usize {
+        self.tasks
     }
 }
 
@@ -326,8 +335,12 @@ impl SphereLanes {
         out.clear();
         let kept = self.keep_groups(&planes, slots, &mut parts.kept);
         match scan_tasks(kept, pool_threads()) {
-            0 | 1 => self.scan_kept(&planes, 0..slots, &parts.kept, out),
+            0 | 1 => {
+                parts.tasks = 0;
+                self.scan_kept(&planes, 0..slots, &parts.kept, out);
+            }
             tasks => {
+                parts.tasks = tasks;
                 self.cut_tasks(slots, (kept, tasks), parts);
                 scan_cut(self, &planes, slots, parts, out);
             }

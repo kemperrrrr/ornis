@@ -18,9 +18,16 @@
 //!   listed for context only).
 //!
 //! p50 / p99 / max per path are printed, plus `tighten`: the refit of the
-//! group boxes the jitter widened (part of every upload of the renderer).
-//! CI gates the in-run ratios of `linear` to `scalar` and of `auto` to
-//! `linear` (`.github/scripts/cull-bvh-wall-check.py`).
+//! group boxes the jitter widened (part of every upload of the renderer),
+//! `auto tasks`: the frames the parallel scan actually ran on the pool
+//! (the gate only holds `auto` to the tight ratio against `linear` when it
+//! did; below two kept chunks it is the same single-thread scan plus the
+//! kept-groups pass), and `ratio auto/linear` / `ratio linear/scalar`: the
+//! paired per-frame ratios of the paths timed back to back, whose p50 the
+//! gate reads instead of the ratio of two pooled p50s (a machine drifting
+//! between the paths cannot skew it). CI gates the in-run ratios of
+//! `linear` to `scalar` and of `auto` to `linear`
+//! (`.github/scripts/cull-bvh-wall-check.py`).
 //!
 //! #233 review F1: the million series times `linear` against `auto` on the
 //! uniform cloud (random slot order, so no group is skipped) at 10, 50, and
@@ -218,6 +225,27 @@ fn summary(times: &mut [Duration]) -> String {
     )
 }
 
+/// `p50 / p99 / max / mean` of the per-frame ratios `times / reference`
+/// (both warmup-trimmed), the paired statistic the gate reads: the two
+/// paths run back to back in every frame, so the machine's drift between
+/// them cancels instead of piling into one pooled p50.
+fn ratio_summary(times: &[Duration], reference: &[Duration]) -> String {
+    let mut ratios: Vec<f64> = times
+        .iter()
+        .zip(reference)
+        .map(|(time, reference)| time.as_secs_f64() / reference.as_secs_f64())
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    let rank = |percent: usize| ratios[(ratios.len() - 1) * percent / PERCENT];
+    let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
+    format!(
+        "p50 {:.3} p{PERCENTILE} {:.3} max {:.3} mean {mean:.3}",
+        rank(PERCENT / 2),
+        rank(PERCENTILE),
+        rank(PERCENT)
+    )
+}
+
 /// One drawable sphere entity per position, for the host series.
 fn ecs_scene(positions: &[Vec3]) -> (Engine, Vec<Entity>) {
     let mut engine = Engine::new();
@@ -341,20 +369,27 @@ fn scene_series_report_bvh_against_tuned_linear_passes() {
             let mut series = Series::new(&instances, percent);
             let mut times: [Vec<Duration>; PATHS.len()] = Default::default();
             let mut refits = Vec::new();
+            let mut pool_frames = 0;
             for frame in 0..FRAMES {
                 series.jitter(frame, &mut rng);
                 refits.push(timed(|| series.tighten()));
                 for (index, samples) in times.iter_mut().enumerate() {
                     samples.push(timed(|| series.run(index)));
+                    pool_frames += usize::from(index == 2 && series.parts.tasks() >= 2);
                 }
             }
             series.assert_parity(&label);
+            let auto_vs_linear = ratio_summary(&times[2][WARMUP..], &times[0][WARMUP..]);
+            let linear_vs_scalar = ratio_summary(&times[0][WARMUP..], &times[1][WARMUP..]);
             for (path, samples) in PATHS.iter().zip(&mut times) {
                 let line = summary(&mut samples[WARMUP..]);
                 println!("cull scenes {label} {path:8}: {line}");
             }
             let line = summary(&mut refits[WARMUP..]);
             println!("cull scenes {label} tighten : {line}");
+            println!("cull scenes {label} ratio auto/linear: {auto_vs_linear}");
+            println!("cull scenes {label} ratio linear/scalar: {linear_vs_scalar}");
+            println!("cull scenes {label} auto tasks: {pool_frames} of {FRAMES}");
         }
     }
 }
@@ -368,16 +403,21 @@ fn million_series_report_auto_against_linear() {
         let label = format!("uniform/{MILLION}/{percent}pct");
         let mut series = Series::new(&instances, percent);
         let (mut linear, mut auto, mut refits) = (Vec::new(), Vec::new(), Vec::new());
+        let mut pool_frames = 0;
         for frame in 0..MILLION_FRAMES {
             series.jitter(frame, &mut rng);
             refits.push(timed(|| series.tighten()));
             linear.push(timed(|| series.linear()));
             auto.push(timed(|| series.auto()));
+            if series.parts.tasks() >= 2 {
+                pool_frames += 1;
+            }
         }
         series.auto();
         let listed = series.visible.clone();
         series.linear();
         assert_eq!(series.visible, listed, "{label}");
+        let auto_vs_linear = ratio_summary(&auto[WARMUP..], &linear[WARMUP..]);
         for (path, samples) in [
             ("linear", &mut linear),
             ("auto", &mut auto),
@@ -386,6 +426,8 @@ fn million_series_report_auto_against_linear() {
             let line = summary(&mut samples[WARMUP..]);
             println!("cull scenes {label} {path:8}: {line}");
         }
+        println!("cull scenes {label} ratio auto/linear: {auto_vs_linear}");
+        println!("cull scenes {label} auto tasks: {pool_frames} of {MILLION_FRAMES}");
     }
 }
 
