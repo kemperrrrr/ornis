@@ -212,7 +212,7 @@ pub(crate) fn an_inline_counter_is_dropped_from_a_local_name() {
 #[test]
 pub(crate) fn sample_imports_name_their_shape_and_mip_source() {
     use SampleMip::{Auto, Operand, Zero};
-    use SampleShape::{Cube, Plane};
+    use SampleShape::{Cube, Plane, Volume};
     assert_eq!(
         sample_import("texture_sample_level_cube_f32x4"),
         Some((Cube, Operand))
@@ -229,6 +229,17 @@ pub(crate) fn sample_imports_name_their_shape_and_mip_source() {
         sample_import("texture_sample_level_2d_f32x4"),
         Some((Plane, Zero))
     );
+    assert_eq!(
+        sample_import("texture_sample_level_3d_f32x4"),
+        Some((Volume, Zero)),
+        "a volume samples with a vec3 coordinate at an explicit level"
+    );
+    assert_eq!(
+        Volume.dimension(),
+        naga::ImageDimension::D3,
+        "the volume binding is a texture_3d"
+    );
+    assert_eq!(Volume.coordinate_lanes(), VEC3_LANES as usize);
     assert_eq!(sample_import("texture_load_2d_f32x4"), None);
     assert_eq!(Cube.coordinate_lanes(), VEC3_LANES as usize);
     assert_eq!(Plane.coordinate_lanes(), VEC2_LANES as usize);

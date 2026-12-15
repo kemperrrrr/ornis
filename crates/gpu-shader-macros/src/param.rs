@@ -30,6 +30,7 @@ pub(super) enum Kind {
     Texture2dU32,
     /// Sampled `texture_cube<f32>` — the IBL environment maps.
     TextureCube,
+    Texture3d,
     /// `texture_depth_2d`.
     DepthTexture2d,
     /// `texture_depth_2d_array` — the shadow-map pool.
@@ -51,11 +52,29 @@ impl Kind {
             Self::Texture2d => "Texture2d",
             Self::Texture2dU32 => "Texture2dU32",
             Self::TextureCube => "TextureCube",
+            Self::Texture3d => "Texture3d",
             Self::DepthTexture2d => "DepthTexture2d",
             Self::DepthTexture2dArray => "DepthTexture2dArray",
             Self::DepthCubeArray => "DepthCubeArray",
             Self::ComparisonSampler => "ComparisonSampler",
             Self::Sampler => "Sampler",
+        }
+    }
+
+    /// Attribute spelling of the kind (`texture_3d`).
+    fn attr_name(self) -> &'static str {
+        match self {
+            Self::Uniform => "uniform",
+            Self::StorageBuffer => "storage_buffer",
+            Self::Texture2d => "texture_2d",
+            Self::Texture2dU32 => "texture_2d_u32",
+            Self::TextureCube => "texture_cube",
+            Self::Texture3d => "texture_3d",
+            Self::DepthTexture2d => "depth_texture_2d",
+            Self::DepthTexture2dArray => "depth_texture_2d_array",
+            Self::DepthCubeArray => "depth_texture_cube_array",
+            Self::ComparisonSampler => "comparison_sampler",
+            Self::Sampler => "sampler",
         }
     }
 
@@ -66,6 +85,7 @@ impl Kind {
             Self::Texture2d
                 | Self::Texture2dU32
                 | Self::TextureCube
+                | Self::Texture3d
                 | Self::DepthTexture2d
                 | Self::DepthTexture2dArray
                 | Self::DepthCubeArray
@@ -122,6 +142,9 @@ pub(super) fn parse(attr: &Attribute, ty: &Type) -> syn::Result<Option<Param>> {
         if meta.path.is_ident("texture_cube") {
             return set_kind(&mut kind, Kind::TextureCube, &meta);
         }
+        if meta.path.is_ident("texture_3d") {
+            return set_kind(&mut kind, Kind::Texture3d, &meta);
+        }
         if meta.path.is_ident("depth_texture_2d") {
             return set_kind(&mut kind, Kind::DepthTexture2d, &meta);
         }
@@ -151,7 +174,7 @@ pub(super) fn parse(attr: &Attribute, ty: &Type) -> syn::Result<Option<Param>> {
         }
         Err(meta.error(
             "expected `uniform`, `storage_buffer`, `texture_2d`, `texture_2d_u32`, \
-             `texture_cube`, `depth_texture_2d`, `depth_texture_2d_array`, \
+             `texture_cube`, `texture_3d`, `depth_texture_2d`, `depth_texture_2d_array`, \
              `depth_texture_cube_array`, `comparison_sampler`, `sampler`, `read_only`, \
              `group = N`, or `binding = N`",
         ))
@@ -160,7 +183,7 @@ pub(super) fn parse(attr: &Attribute, ty: &Type) -> syn::Result<Option<Param>> {
         syn::Error::new_spanned(
             attr,
             "expected `uniform`, `storage_buffer`, `texture_2d`, `texture_2d_u32`, \
-             `texture_cube`, `depth_texture_2d`, `depth_texture_2d_array`, \
+             `texture_cube`, `texture_3d`, `depth_texture_2d`, `depth_texture_2d_array`, \
              `depth_texture_cube_array`, `comparison_sampler`, or `sampler` in the gpu \
              attribute",
         )
@@ -229,18 +252,7 @@ fn resolve(
             ty,
             format!(
                 "a `{}` parameter must be `{}`, not `{}`",
-                match kind {
-                    Kind::Uniform => "uniform",
-                    Kind::StorageBuffer => "storage_buffer",
-                    Kind::Texture2d => "texture_2d",
-                    Kind::Texture2dU32 => "texture_2d_u32",
-                    Kind::TextureCube => "texture_cube",
-                    Kind::DepthTexture2d => "depth_texture_2d",
-                    Kind::DepthTexture2dArray => "depth_texture_2d_array",
-                    Kind::DepthCubeArray => "depth_texture_cube_array",
-                    Kind::ComparisonSampler => "comparison_sampler",
-                    Kind::Sampler => "sampler",
-                },
+                kind.attr_name(),
                 kind.type_name(),
                 segment.ident
             ),
@@ -275,6 +287,7 @@ fn resolve(
         Kind::Texture2d
         | Kind::Texture2dU32
         | Kind::TextureCube
+        | Kind::Texture3d
         | Kind::DepthTexture2d
         | Kind::DepthTexture2dArray
         | Kind::DepthCubeArray
@@ -306,17 +319,7 @@ fn resolve_texture(ty: &Type, kind: Kind, group: u32, binding: u32) -> syn::Resu
             ty,
             format!(
                 "a `{}` parameter must be `{}`, not `{}`",
-                match kind {
-                    Kind::Texture2d => "texture_2d",
-                    Kind::Texture2dU32 => "texture_2d_u32",
-                    Kind::TextureCube => "texture_cube",
-                    Kind::DepthTexture2d => "depth_texture_2d",
-                    Kind::DepthTexture2dArray => "depth_texture_2d_array",
-                    Kind::DepthCubeArray => "depth_texture_cube_array",
-                    Kind::ComparisonSampler => "comparison_sampler",
-                    Kind::Sampler => "sampler",
-                    Kind::Uniform | Kind::StorageBuffer => kind.type_name(),
-                },
+                kind.attr_name(),
                 kind.type_name(),
                 segment.ident
             ),

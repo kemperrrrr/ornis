@@ -19,6 +19,8 @@ pub(crate) enum SampleShape {
     Plane,
     /// `texture_cube<f32>`, sampled with a direction `vec3<f32>`.
     Cube,
+    /// `texture_3d<f32>`, sampled with a `vec3<f32>` in `[0, 1]`.
+    Volume,
 }
 
 impl SampleShape {
@@ -27,6 +29,7 @@ impl SampleShape {
         match self {
             Self::Plane => naga::ImageDimension::D2,
             Self::Cube => naga::ImageDimension::Cube,
+            Self::Volume => naga::ImageDimension::D3,
         }
     }
 
@@ -34,7 +37,7 @@ impl SampleShape {
     pub(crate) fn coordinate_lanes(self) -> usize {
         match self {
             Self::Plane => VEC2_LANES as usize,
-            Self::Cube => VEC3_LANES as usize,
+            Self::Cube | Self::Volume => VEC3_LANES as usize,
         }
     }
 }
@@ -59,11 +62,13 @@ pub(crate) enum SampleMip {
 /// carries no meaning.
 pub(crate) fn sample_import(callee: &str) -> Option<(SampleShape, SampleMip)> {
     use ornis_gpu_abi::symbols::{
-        TEXTURE_SAMPLE_2D_F32X4, TEXTURE_SAMPLE_CUBE_F32X4, TEXTURE_SAMPLE_LEVEL_CUBE_F32X4,
+        TEXTURE_SAMPLE_2D_F32X4, TEXTURE_SAMPLE_CUBE_F32X4, TEXTURE_SAMPLE_LEVEL_3D_F32X4,
+        TEXTURE_SAMPLE_LEVEL_CUBE_F32X4,
     };
     const LEVEL_2D: &str = "texture_sample_level_2d_f32x4";
     match symbol::imported(callee) {
         TEXTURE_SAMPLE_LEVEL_CUBE_F32X4 => Some((SampleShape::Cube, SampleMip::Operand)),
+        TEXTURE_SAMPLE_LEVEL_3D_F32X4 => Some((SampleShape::Volume, SampleMip::Zero)),
         TEXTURE_SAMPLE_CUBE_F32X4 => Some((SampleShape::Cube, SampleMip::Auto)),
         LEVEL_2D => Some((SampleShape::Plane, SampleMip::Zero)),
         TEXTURE_SAMPLE_2D_F32X4 => Some((SampleShape::Plane, SampleMip::Auto)),

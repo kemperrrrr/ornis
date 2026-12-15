@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "quality_score": 0.7981313092077329,
-  "iosp_score": 0.9754618664140218,
+  "quality_score": 0.7991799334323083,
+  "iosp_score": 0.9755591205058035,
   "violations": 259,
-  "total": 16032,
+  "total": 16095,
   "complexity_warnings": 74,
   "magic_number_warnings": 202,
   "nesting_depth_warnings": 20,
@@ -15,8 +15,8 @@
   "dead_type_warnings": 0,
   "fragment_groups": 738,
   "boilerplate_warnings": 332,
-  "srp_struct_warnings": 25,
-  "srp_module_warnings": 108,
+  "srp_struct_warnings": 24,
+  "srp_module_warnings": 107,
   "wildcard_import_warnings": 45,
   "sdp_violations": 0,
   "coupling_warnings": 0,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2927,
+  "total_findings": 2931,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -78,7 +78,7 @@
     {
       "name": "EditorSession::default",
       "file": "crates/app/src/session.rs",
-      "line": 398
+      "line": 392
     },
     {
       "name": "PhysicsRuntime::sync_soft_in",
@@ -1283,17 +1283,17 @@
     {
       "name": "LightDesc::point_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 1004
+      "line": 1012
     },
     {
       "name": "LightDesc::spot_units",
       "file": "crates/assets/src/scene.rs",
-      "line": 1031
+      "line": 1039
     },
     {
       "name": "CameraDesc::validated_framing",
       "file": "crates/assets/src/scene.rs",
-      "line": 1203
+      "line": 1224
     },
     {
       "name": "AssetError::from",

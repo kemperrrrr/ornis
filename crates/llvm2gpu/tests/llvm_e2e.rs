@@ -1262,6 +1262,69 @@ start:
 }
 
 #[test]
+fn a_volume_samples_loads_and_reports_its_three_axes() {
+    // texture_3d: vec3 coordinate for the sample, vec3<i32> texel for the
+    // load, and a three-axis size.
+    let ir = r#"
+declare float @texture_sample_level_3d_f32x4(i32, i32, i32, i32, float, float, float, i32)
+declare float @texture_load_3d_f32x4(i32, i32, i32, i32, i32, i32)
+declare i32 @texture_width_3d_f32x4(i32, i32)
+declare i32 @texture_height_3d_f32x4(i32, i32)
+declare i32 @texture_depth_3d_f32x4(i32, i32)
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %s = call float @texture_sample_level_3d_f32x4(i32 0, i32 1, i32 0, i32 2, float 5.000000e-01, float 5.000000e-01, float 5.000000e-01, i32 0)
+  %l = call float @texture_load_3d_f32x4(i32 0, i32 1, i32 %id, i32 0, i32 0, i32 1)
+  %w = call i32 @texture_width_3d_f32x4(i32 0, i32 1)
+  %h = call i32 @texture_height_3d_f32x4(i32 0, i32 1)
+  %d = call i32 @texture_depth_3d_f32x4(i32 0, i32 1)
+  %wf = uitofp nneg i32 %w to float
+  %hf = uitofp nneg i32 %h to float
+  %df = uitofp nneg i32 %d to float
+  %sum1 = fadd float %s, %l
+  %sum2 = fadd float %sum1, %wf
+  %sum3 = fadd float %sum2, %hf
+  %sum4 = fadd float %sum3, %df
+  call void @storage_write_f32(i32 0, i32 3, i32 %id, float %sum4)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("a volume lowers");
+    let wgsl = &translated.wgsl;
+    assert!(wgsl.contains("texture_3d<f32>"), "{wgsl}");
+    assert!(wgsl.contains("textureSampleLevel("), "{wgsl}");
+    assert!(wgsl.contains("textureLoad("), "{wgsl}");
+    // The size query is a vec3: it comes from textureDimensions and the
+    // depth axis is its third component.
+    assert!(wgsl.contains("textureDimensions("), "{wgsl}");
+    assert!(wgsl.contains(".z"), "the depth axis is read: {wgsl}");
+}
+
+#[test]
+fn a_volume_with_a_bad_operand_or_binding_is_rejected() {
+    let prefix = "declare float @texture_load_3d_f32x4(i32, i32, i32, i32, i32, i32)\n\
+                  declare i32 @texture_width_2d_f32x4(i32, i32)\n\
+                  declare i32 @texture_width_3d_f32x4(i32, i32)\n\
+                  define dso_local void @cs_main(i32 %id) {\nstart:\n";
+    let suffix = "\n  ret void\n}\n";
+    let cases = [
+        // Wrong operand count.
+        "  %a = call float @texture_load_3d_f32x4(i32 0, i32 1, i32 %id, i32 0, i32 0)",
+        // Lane past vec4.
+        "  %a = call float @texture_load_3d_f32x4(i32 0, i32 1, i32 %id, i32 0, i32 0, i32 4)",
+        // Runtime binding index.
+        "  %a = call float @texture_load_3d_f32x4(i32 %id, i32 1, i32 0, i32 0, i32 0, i32 0)",
+        // One binding requested as both 2D and 3D.
+        "  %w = call i32 @texture_width_2d_f32x4(i32 0, i32 1)\n  %v = call i32 @texture_width_3d_f32x4(i32 0, i32 1)",
+    ];
+    for body in cases {
+        let ir = format!("{prefix}{body}{suffix}");
+        assert!(translate(&ir).is_err(), "must reject: {body}");
+    }
+}
+
+#[test]
 fn sampled_texture_load_reads_one_lane() {
     let ir = r#"
 declare float @texture_load_2d_f32x4(i32, i32, i32, i32, i32)

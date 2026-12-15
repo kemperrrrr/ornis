@@ -271,16 +271,28 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             return self.texture_load_f32(out, args);
         }
         if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_WIDTH_2D_F32X4 {
-            return self.texture_size(out, args, 0, TextureKind::Sampled);
+            return self.texture_size(out, args, 0, TextureKind::Sampled, naga::ImageDimension::D2);
         }
         if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_HEIGHT_2D_F32X4 {
-            return self.texture_size(out, args, 1, TextureKind::Sampled);
+            return self.texture_size(out, args, 1, TextureKind::Sampled, naga::ImageDimension::D2);
         }
         if symbol::imported(callee) == sym::TEXTURE_WIDTH_2D {
-            return self.texture_size(out, args, 0, TextureKind::Depth);
+            return self.texture_size(out, args, 0, TextureKind::Depth, naga::ImageDimension::D2);
         }
         if symbol::imported(callee) == sym::TEXTURE_HEIGHT_2D {
-            return self.texture_size(out, args, 1, TextureKind::Depth);
+            return self.texture_size(out, args, 1, TextureKind::Depth, naga::ImageDimension::D2);
+        }
+        if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_LOAD_3D_F32X4 {
+            return self.texture_load_volume(out, args);
+        }
+        if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_WIDTH_3D_F32X4 {
+            return self.texture_size(out, args, 0, TextureKind::Sampled, naga::ImageDimension::D3);
+        }
+        if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_HEIGHT_3D_F32X4 {
+            return self.texture_size(out, args, 1, TextureKind::Sampled, naga::ImageDimension::D3);
+        }
+        if symbol::imported(callee) == ornis_gpu_abi::symbols::TEXTURE_DEPTH_3D_F32X4 {
+            return self.texture_size(out, args, 2, TextureKind::Sampled, naga::ImageDimension::D3);
         }
         if symbol::imported(callee) == ornis_gpu_abi::symbols::UNIFORM_NESTED_VEC4_LANE {
             return self.uniform_nested_vec4_lane(out, args);

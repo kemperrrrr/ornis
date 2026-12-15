@@ -111,7 +111,7 @@ pub use ornis_gpu_shader_macros::gpu_entry;
 pub use resource::Storage;
 pub use texture::{
     ComparisonSampler, DepthCubeArray, DepthTexture2d, DepthTexture2dArray, Sampler, Texture2d,
-    Texture2dU32, TextureCube,
+    Texture2dU32, Texture3d, TextureCube,
 };
 pub use uniform::{GpuStruct, Uniform};
 pub use vec3::Vec3;
