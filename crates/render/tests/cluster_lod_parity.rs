@@ -124,11 +124,14 @@ fn gpu_cuts(gpu: &Gpu, dag: &ClusterDag, models: &[Mat4], eye: Vec3) -> Option<V
         queue,
         select,
     } = gpu;
-    let records: Vec<PerObjectGpu> = models
+    // `PerObject` records with the model first and the rest zeroed (the
+    // kernel reads the model alone).
+    let words = std::mem::size_of::<PerObjectGpu>() / std::mem::size_of::<f32>();
+    let records: Vec<f32> = models
         .iter()
-        .map(|model| {
-            let mut record = PerObjectGpu::default();
-            record.model = model.to_cols_array_2d();
+        .flat_map(|model| {
+            let mut record = vec![0.0; words];
+            record[..16].copy_from_slice(&model.to_cols_array());
             record
         })
         .collect();
