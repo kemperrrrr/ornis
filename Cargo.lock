@@ -4129,6 +4129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-cluster-lod"
+version = "0.1.0"
+dependencies = [
+ "ornis-gpu-shader",
+]
+
+[[package]]
 name = "ornis-gpu-composite"
 version = "0.1.0"
 dependencies = [
@@ -4421,6 +4428,7 @@ dependencies = [
  "ornis-core",
  "ornis-gpu-abi",
  "ornis-gpu-cluster",
+ "ornis-gpu-cluster-lod",
  "ornis-gpu-gbuffer",
  "ornis-gpu-meshlet-cull",
  "ornis-gpu-openpbr",

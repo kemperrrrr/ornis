@@ -5,16 +5,18 @@ use super::{ClusterLod, LodSphere, Point};
 
 /// What a cut is selected for, in the mesh's object space.
 ///
-/// Assumes a perspective projection and an instance scaled uniformly (fold
-/// the scale into [`Self::pixels_per_unit`]; with a non-uniform scale, use
-/// its largest factor).
+/// Assumes a perspective projection and an instance scaled uniformly:
+/// with the eye in object space a uniform scale cancels out (the error and
+/// the distance grow alike). With a non-uniform scale, multiply
+/// [`Self::pixels_per_unit`] by its largest factor over its smallest to
+/// err toward detail; the GPU selection (`ornis-gpu-cluster-lod`) works in
+/// the world instead, with the largest factor on both.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DagView {
     /// The eye.
     pub eye: [f32; 3],
-    /// Pixels one object unit covers at distance one: the viewport height
-    /// over `2 · tan(fov_y / 2)`, times the instance's scale. Positive and
-    /// finite.
+    /// Pixels one unit covers at distance one: the viewport height over
+    /// `2 · tan(fov_y / 2)`. Positive and finite.
     pub pixels_per_unit: f32,
     /// The largest error, in pixels, a drawn cluster may show.
     pub threshold: f32,
