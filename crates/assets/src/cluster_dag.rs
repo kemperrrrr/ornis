@@ -165,6 +165,7 @@ impl ClusterLod {
 /// [`Self::lods`] runs parallel to the meshlets of [`Self::clusters`]: the
 /// fields are only readable from outside, so that holds by construction.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // The DAG of #385 is consumed by the renderer upload on supported targets.
 pub struct ClusterDag {
     /// The clusters, one [`MeshletSet`] level per round, level 0 first.
     pub(crate) clusters: MeshletSet,
