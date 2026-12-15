@@ -83,11 +83,13 @@ use std::ops::Range;
 
 use crate::meshlets::{Meshlet, MeshletSet, weld};
 
+mod gpu;
 mod group;
 mod input;
 mod reduce;
 mod select;
 
+pub use gpu::{GPU_LOD_WORDS, GPU_ROOT_ERROR};
 pub use input::DagAttributes;
 pub(crate) use input::DagOptions;
 use input::{ATTRIBUTES, Corner};
@@ -336,7 +338,7 @@ impl ClusterDag {
 
     /// The clusters `view` draws: a cut through the DAG (see the module
     /// docs), in cluster order. The CPU reference of the GPU selection.
-    // qual:api — public CPU reference; the GPU selection of #385 is gated against it in a later step.
+    // qual:api — public CPU reference; `ornis-render`'s cluster LOD parity gate runs against it.
     #[must_use]
     pub fn select(&self, view: &DagView) -> Vec<u32> {
         (0..self.lods.len() as u32)

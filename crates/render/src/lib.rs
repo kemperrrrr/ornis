@@ -14,6 +14,9 @@ pub mod ao;
 pub mod auto_exposure;
 /// Client-side orbit camera and backend-neutral input consumer.
 pub mod camera;
+/// The LOD cut through a cluster DAG on the GPU (#385): per (instance,
+/// cluster) the Nanite-style error test of `ornis_assets::cluster_dag`.
+pub mod cluster_lod;
 /// Final PBR/UI blend pass (legacy path).
 pub mod composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared

@@ -549,3 +549,39 @@ fn split_vertices_keep_every_triangle_on_its_side_of_the_seam() {
         assert!(faces.iter().all(|&face| face == faces[0]), "{triangle:?}");
     }
 }
+
+/// The GPU records follow the clusters: each carries its bounds word for
+/// word, a root's infinite parent error turned negative.
+#[test]
+fn the_gpu_records_carry_the_bounds_in_cluster_order() {
+    let (positions, indices) = cube_sphere(CELLS);
+    let dag = ClusterDag::build(&positions, &indices);
+    let words = dag.gpu_lods();
+    assert_eq!(words.len(), dag.lods.len() * GPU_LOD_WORDS);
+    let roots = roots(&dag);
+    for (cluster, record) in words.chunks_exact(GPU_LOD_WORDS).enumerate() {
+        let lod = &dag.lods[cluster];
+        let [ox, oy, oz] = lod.own.center;
+        let [px, py, pz] = lod.parent.center;
+        let parent_error = if roots.contains(&(cluster as u32)) {
+            GPU_ROOT_ERROR
+        } else {
+            lod.parent.error
+        };
+        let expected = [
+            ox,
+            oy,
+            oz,
+            lod.own.radius,
+            px,
+            py,
+            pz,
+            lod.parent.radius,
+            lod.own.error,
+            parent_error,
+            0.0,
+            0.0,
+        ];
+        assert_eq!(record, expected, "cluster {cluster}");
+    }
+}

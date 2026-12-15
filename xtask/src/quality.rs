@@ -13,7 +13,7 @@ mod diagnostics;
 mod smoke;
 
 use std::path::Path;
-use std::process::{exit, Command};
+use std::process::{Command, exit};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +82,7 @@ const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// Stages the `build-shaders` id reports: the id itself plus one per
 /// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
 /// of the stage counter has to match the `check_shader_artifact` calls below.
-const SHADER_CHECKS: usize = 35;
+const SHADER_CHECKS: usize = 36;
 const BENCH_IDS: [&str; 1] = ["criterion"];
 const DEEP_IDS: [&str; 3] = ["mutants", "fuzz-scene", "fuzz-editor"];
 /// Depth flags for the quality gate.
@@ -1459,8 +1459,9 @@ fn level1(stages: &mut StageList<'_>) {
     // migrated and whose bin-0/exposure contract used to be asserted on
     // generated identifiers: the parity test compares production
     // histogram + adapt against the wasm guest and the CPU reference. The
-    // BVH, frame-culling, detail-culling, Hi-Z occlusion, triangle-culling and
-    // meshlet-culling parity gates (#239, #337, #233, #235) ride along: every one is named `gpu_parity_*`, so the filter
+    // BVH, frame-culling, detail-culling, Hi-Z occlusion, triangle-culling,
+    // meshlet-culling and cluster-LOD parity gates (#239, #337, #233, #235,
+    // #385) ride along: every one is named `gpu_parity_*`, so the filter
     // after `--` selects them in their integration-test binaries (and the
     // GPU compaction parity in the lib) and a renamed gate keeps the prefix
     // (#337 review R11). `motion_history_gpu::` adds the lib gates of the
@@ -1472,7 +1473,7 @@ fn level1(stages: &mut StageList<'_>) {
         "test (render gpu)",
         "cargo test -p ornis-render --features test-util --lib --test cull_bvh_parity \
          --test frame_cull_parity --test detail_cull_parity --test occlusion_parity \
-         --test triangle_cull_parity --test meshlet_cull_parity \
+         --test triangle_cull_parity --test meshlet_cull_parity --test cluster_lod_parity \
          -- --test-threads=1 auto_exposure:: gpu_parity_ motion_history_gpu::",
         stages.cargo(&[
             "test",
@@ -1493,6 +1494,8 @@ fn level1(stages: &mut StageList<'_>) {
             "triangle_cull_parity",
             "--test",
             "meshlet_cull_parity",
+            "--test",
+            "cluster_lod_parity",
             "--",
             "--test-threads=1",
             "auto_exposure::",
@@ -1918,7 +1921,9 @@ fn coverage_stage(stages: &mut StageList<'_>) {
     let (idx, total) = (stages.n, stages.total);
     let name = "coverage (llvm-cov)";
     eprintln!();
-    eprintln!("═══ [{idx}/{total}] {name}: cargo llvm-cov --workspace (ratchet vs {COVERAGE_BASELINE}) ═══");
+    eprintln!(
+        "═══ [{idx}/{total}] {name}: cargo llvm-cov --workspace (ratchet vs {COVERAGE_BASELINE}) ═══"
+    );
     let summary_path = stages.root.join(COVERAGE_SUMMARY);
     if let Some(parent) = summary_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -2534,6 +2539,13 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("all"),
         "crates/render/src/meshlet_cull/cull_generated.wgsl",
         "cargo xtask build-shaders --check (meshlet cull WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-cluster-lod"),
+        Some("cs_main_cluster_lod"),
+        "crates/render/src/cluster_lod/select_generated.wgsl",
+        "cargo xtask build-shaders --check (cluster LOD WGSL drift)",
     );
     check_shader_artifact(
         stages,
@@ -3529,10 +3541,11 @@ mod ratchet_tests {
         let b = base_report();
         let c = report_with(json!({"quality_score": 0.1}));
         let o = compare_rustqual_reports(&b, &c).expect("must parse");
-        assert!(o
-            .regressed_reasons
-            .iter()
-            .any(|r| r.contains("quality_score")));
+        assert!(
+            o.regressed_reasons
+                .iter()
+                .any(|r| r.contains("quality_score"))
+        );
     }
 
     #[test]
@@ -3550,10 +3563,11 @@ mod ratchet_tests {
             ]
         }));
         let o = compare_rustqual_reports(&b, &c).expect("must parse");
-        assert!(o
-            .regressed_reasons
-            .iter()
-            .any(|r| r.contains("unsafe_warnings")));
+        assert!(
+            o.regressed_reasons
+                .iter()
+                .any(|r| r.contains("unsafe_warnings"))
+        );
     }
 
     #[test]
@@ -3567,10 +3581,11 @@ mod ratchet_tests {
             ]
         }));
         let o = compare_rustqual_reports(&b, &c).expect("must parse");
-        assert!(o
-            .regressed_reasons
-            .iter()
-            .any(|r| r.contains("new findings")));
+        assert!(
+            o.regressed_reasons
+                .iter()
+                .any(|r| r.contains("new findings"))
+        );
         assert_eq!(
             o.added_findings,
             vec![("c.rs".to_string(), "NEW".to_string())]
@@ -4331,8 +4346,8 @@ mod tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::{
-        coverage_outcome, coverage_rate, coverage_stage, coverage_verdict, load_coverage_floor,
-        StageList, Status, COVERAGE_EPS,
+        COVERAGE_EPS, StageList, Status, coverage_outcome, coverage_rate, coverage_stage,
+        coverage_verdict, load_coverage_floor,
     };
 
     /// Minimal llvm-cov summary shape: totals resolve to rate/covered/total.
