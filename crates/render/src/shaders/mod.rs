@@ -21,6 +21,7 @@ pub mod math;
 pub mod outline_generated;
 pub mod pbr_generated;
 pub mod quad_vertex_generated;
+pub mod texture_3d_generated;
 
 /// Splice a derived [`WgslStruct`](ornis_macros::WgslStruct) declaration into
 /// assembled WGSL, terminated the way the former handwritten references
@@ -66,6 +67,8 @@ pub enum ResourceKind {
     TextureDepthCubeArray,
     /// `var name: texture_cube<f32>` (prefiltered specular / irradiance).
     TextureCube,
+    /// `var name: texture_3d<f32>` (the volumetric density grid).
+    Texture3d,
     /// `var name: sampler`.
     Sampler,
     /// `var name: sampler_comparison` (shadow PCF).
@@ -86,6 +89,7 @@ impl ResourceKind {
             Self::TextureDepthArray => "texture_depth_2d_array".to_string(),
             Self::TextureDepthCubeArray => "texture_depth_cube_array".to_string(),
             Self::TextureCube => "texture_cube<f32>".to_string(),
+            Self::Texture3d => "texture_3d<f32>".to_string(),
             Self::Sampler => "sampler".to_string(),
             Self::SamplerComparison => "sampler_comparison".to_string(),
         }
@@ -167,6 +171,11 @@ impl ResourceKind {
             Self::TextureCube => wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::Cube,
+                multisampled,
+            },
+            Self::Texture3d => wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
                 multisampled,
             },
             Self::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),

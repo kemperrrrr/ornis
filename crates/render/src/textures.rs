@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=330) reason: "upload, reuse and eviction are one GPU image cache"
+// qual:allow(srp, file_length=402) reason: "upload, reuse and eviction are one GPU image cache"
 //! GPU upload of glTF texture images (`LoadedImage` → `wgpu` texture).
 //!
 //! CPU images and material roles are shared with glTF through `ornis-texture`.
@@ -202,6 +202,110 @@ pub fn upload_texture(
 ) -> Result<GpuTexture, TextureUploadError> {
     let levels = ornis_texture::TextureLevels::from_rgba8(image, role)?;
     crate::texture_upload::upload_levels(device, queue, &levels, role)
+}
+
+/// One uploaded 3D image: texture, view and sampler.
+///
+/// The volume counterpart of [`GpuTexture`]: `texture_3d` is a different view
+/// dimension and image dimension, not a different format.
+pub struct GpuTexture3d {
+    /// Device texture holding the volume.
+    pub texture: wgpu::Texture,
+    /// Default `D3` view of [`Self::texture`].
+    pub view: wgpu::TextureView,
+    /// Filtering sampler (`LinearClamp`).
+    pub sampler: wgpu::Sampler,
+    /// Width in texels (x).
+    pub width: u32,
+    /// Height in texels (y).
+    pub height: u32,
+    /// Depth in texels (z).
+    pub depth: u32,
+    /// Exact sum of uploaded payload bytes.
+    pub payload_bytes: u64,
+}
+
+/// Bytes per RGBA8 texel.
+const RGBA8_BYTES: u32 = 4;
+
+/// Uploads a `width × height × depth` RGBA8 volume.
+///
+/// `data` is row-major: `depth` slices, each `height` rows of `width` RGBA
+/// texels. One `queue.write_texture` writes every slice: `rows_per_image` is
+/// the row pitch and `size.depth_or_array_layers` is the depth.
+///
+/// # Panics
+///
+/// Panics when `data` is not exactly `width * height * depth * 4` bytes.
+pub fn upload_texture_3d(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    depth: u32,
+    data: &[u8],
+) -> GpuTexture3d {
+    let bytes_per_row = width * RGBA8_BYTES;
+    let payload_bytes = u64::from(bytes_per_row) * u64::from(height) * u64::from(depth);
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: depth,
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("volume texture"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("volume view"),
+        dimension: Some(wgpu::TextureViewDimension::D3),
+        ..Default::default()
+    });
+    let sampler = device.create_sampler(&SamplerKind::LinearClamp.descriptor());
+    let volume = GpuTexture3d {
+        texture,
+        view,
+        sampler,
+        width,
+        height,
+        depth,
+        payload_bytes,
+    };
+    write_volume(queue, &volume, data);
+    volume
+}
+
+/// Writes `data` into `volume` (the upload half of
+/// [`upload_texture_3d`], split so a caller can own the texture pool).
+///
+/// # Panics
+///
+/// Panics when `data` is not exactly `width * height * depth * 4` bytes.
+pub fn write_volume(queue: &wgpu::Queue, volume: &GpuTexture3d, data: &[u8]) {
+    let bytes_per_row = volume.width * RGBA8_BYTES;
+    let expected = u64::from(bytes_per_row) * u64::from(volume.height) * u64::from(volume.depth);
+    assert_eq!(data.len() as u64, expected, "volume payload size");
+    queue.write_texture(
+        volume.texture.as_image_copy(),
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(volume.height),
+        },
+        wgpu::Extent3d {
+            width: volume.width,
+            height: volume.height,
+            depth_or_array_layers: volume.depth,
+        },
+    );
 }
 
 /// Handle of one uploaded image in [`TextureCache`]: entry index.

@@ -36,7 +36,9 @@ use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
+use ornis_gpu_shader::Sampler;
 use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::Texture3d;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
 
@@ -248,4 +250,34 @@ pub fn cs_main(
         return;
     }
     dst.store(at, id);
+}
+
+/// Centre of a `[0, 1]` texture coordinate.
+const VOLUME_CENTRE: f32 = 0.5;
+
+/// 3D-texture probe: samples a filtered `texture_3d<f32>`, loads one texel
+/// and reports the three axes.
+///
+/// Not part of the cull: it exists so the `texture_3d` path has a checked-in
+/// translated artifact (registered in `xtask`). One invocation per thread
+/// writes one word.
+#[gpu_entry(compute(threads(4)))]
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_texture_3d")]`.
+pub fn cs_main_texture_3d(
+    id: u32,
+    #[gpu(texture_3d, group = 0, binding = 0)] volume: Texture3d,
+    #[gpu(sampler, group = 0, binding = 1)] volume_sampler: Sampler,
+    #[gpu(storage_buffer, group = 0, binding = 2)] output: Storage<f32, ReadWrite>,
+) {
+    if id >= output.len() {
+        return;
+    }
+    let sampled =
+        volume.sample_lane::<0, 1, 0>(volume_sampler, VOLUME_CENTRE, VOLUME_CENTRE, VOLUME_CENTRE);
+    let texel = volume.load::<0>(id, 0, 0);
+    let width = volume.width() as f32;
+    let height = volume.height() as f32;
+    let depth = volume.depth() as f32;
+    output.store(id, sampled + texel + width + height + depth);
 }
