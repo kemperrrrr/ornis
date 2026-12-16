@@ -1,6 +1,21 @@
 # 006: GPU AVBD primal sweep (DESIGN SPIKE)
 
-> Дизайн-спайк: только документ, прод-кода нет. Правило: `crates/*/src` не трогать.
+> Дизайн-спайк: документ; прод-путь вырос отдельно от него (статус ниже).
+> Правило спайка: `crates/*/src` не трогать.
+
+## Статус (2026-12-16)
+
+Гейт спайка закрыт частично. На master есть rung 1 (`cs_main`,
+`GpuAvbdStub`), rung 2 (`cs_main_row`, `WgpuAvbdSolver`) и rung 3
+(`WgpuAvbdMultiSolver`: CSR-строки на тело, плотный LDL, интеграция
+позы, contact и Ball/Fixed joint dual-update на устройстве, opt-in
+через `set_gpu_multi_solver`). Ядра идут через Rust → llvm2gpu,
+device-тесты живут в `crates/physics/tests/gpu_batches.rs` (шард
+`gpu` CI).
+
+Не закрыто: device-resident цикл всего шага — `ITERS` по-прежнему
+крутит хост, остаются per-colour submissions/readbacks. GPU выключен
+по умолчанию и на M1 медленнее CPU (полный статус и замеры — #296).
 
 ## Вопрос
 
@@ -18,8 +33,9 @@ sweep одного тела как compute kernel (вход — собранны
   (стыковка `wgsl_source()` впереди entry). Пины:
   `macros/tests/compute_dsl.rs` (включая naga-валидацию LDL 3×3) и
   physics `helpers_stitch_ahead_of_main_and_validate`.
-- Реального GPU AVBD-солвера нет. Референс CPU-пути —
-  `AvbdEngine::solve_body` (`crates/physics/src/avbd.rs`): сборка 6×6
+- На момент спайка реального GPU AVBD-солвера не было (что выросло
+  с тех пор — в § «Статус» выше). Референс CPU-пути —
+  `AvbdEngine::solve_body` (`crates/physics/src/avbd/mod.rs`): сборка 6×6
   (`m_dt2` + world-инерция + contact/joint rows), плотный LDL 6×6 без
   пивотинга (`solve_6x6`, `None` при breakdown), primal/dual-цикл,
   последовательный sweep по телам — как авторский `solver.cpp`

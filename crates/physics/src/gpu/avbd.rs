@@ -150,18 +150,20 @@ pub fn avbd_diag_solve_cpu(
     out
 }
 // ---------------------------------------------------------------------------
-// STUB spike-interface: GPU AVBD solver (no device path yet)
+// STUB spike-interface: rung-1 GPU AVBD kernel
 // ---------------------------------------------------------------------------
 
-/// STUB dispatch seam for a future GPU AVBD solver.
+/// STUB dispatch seam for the rung-1 GPU AVBD kernel.
 ///
 /// Rung 1 pins the per-body inertial contract in the shader: the kernel
 /// below assembles the lumped Hessian diagonal from the mass roster and
 /// solves the diagonal LDL system (helpers stitched via `helpers(...)`).
-/// Contact rows, the dense 6x6 LDL and device execution stay future work.
-/// Stepping always falls back to the CPU [`AvbdEngine`]; the kernel moves
-/// no engine state yet. Honest by construction: `runs_on_device` returns
-/// `false` until a real dispatch lands.
+/// Contact rows, the dense 6x6 LDL and device execution are not part of
+/// this seam: they live in the rung-2 [`WgpuAvbdSolver`] and rung-3
+/// [`WgpuAvbdMultiSolver`] below. Stepping through the stub always falls
+/// back to the CPU [`AvbdEngine`]; the kernel moves no engine state yet.
+/// Honest by construction: `runs_on_device` returns `false` until a real
+/// dispatch lands here.
 ///
 /// Unwired spike surface (no engine holds one yet), hence `allow(dead_code)`.
 #[allow(dead_code)]
