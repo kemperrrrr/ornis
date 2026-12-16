@@ -267,6 +267,11 @@ pub const CONTACT_DUAL_WORKGROUP: u32 = 64;
 pub const JOINT_DUAL_BETA_ANG: f32 = 100.0;
 /// Invocations along X in one `cs_main_joint_dual` workgroup.
 pub const JOINT_DUAL_WORKGROUP: u32 = 64;
+/// Invocations along X in one `cs_main_multi` workgroup.
+///
+/// `gpu_entry` requires a literal thread count; the generated-WGSL regression
+/// test keeps its `threads(64)` attribute tied to this host-dispatch constant.
+pub const MULTI_WORKGROUP: u32 = 64;
 /// Uniform slot carrying the packed joint-region word offset.
 const DUAL_JOINTS_OFF_SLOT: usize = 3;
 
@@ -1685,7 +1690,10 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
 ///
 /// Contact geometry and residual always use live poses. `solve_enabled = 0`
 /// skips only that body's solve; its mass and geometry remain available to its
-/// neighbours. `ok_flags` is `1.0` on success and `0.0` with a zeroed delta.
+/// neighbours. `ok_flags` is `1.0` on success, `0.0` on a dense-LDL breakdown
+/// (with a zeroed delta), and `-1.0` when the body is skipped by the solve gate:
+/// a fused colour sweep reduces slots with `max`, so skipped slots stay neutral
+/// while a real breakdown still clears the body's flag.
 #[gpu_entry(compute(threads(64)))]
 // Eight separate arguments are the fixed wgpu binding ABI, not a Rust data API.
 #[allow(clippy::too_many_arguments)]
@@ -1716,7 +1724,8 @@ pub fn cs_main_multi(
         delta.store(state + ANGULAR_WORD, 0.0);
         delta.store(state + ANGULAR_WORD + 1, 0.0);
         delta.store(state + ANGULAR_WORD + 2, 0.0);
-        ok_flags.store(index, 0.0);
+        // Skipped (not broken): `-1.0` keeps a colour-slot max neutral.
+        ok_flags.store(index, -1.0);
         return;
     }
     let dt = dt_uniform.field_f32::<0>();

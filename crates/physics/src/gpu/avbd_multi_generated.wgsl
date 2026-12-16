@@ -3147,7 +3147,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
         storage_0_2_[(_e8193 | 4u)] = 0f;
         storage_0_2_[(_e8193 | 5u)] = 0f;
         storage_0_2_[(_e8193 | 6u)] = 0f;
-        storage_0_3_[global_invocation_id.x] = 0f;
+        storage_0_3_[global_invocation_id.x] = -1f;
     }
     return;
 }
