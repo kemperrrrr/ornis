@@ -20,13 +20,18 @@ name: Cull BVH
 #   (Off / Linear / Bvh / Auto, Auto with the indirect draw, with its
 #   meshlet culling of #235, both also split by mesh level, and with the
 #   Hi-Z occlusion test, and Off with the whole-frame instance upload;
-#   the `occluded` scene is the #233 occlusion measurement; the
+#   the `occluded` scene is the #233 occlusion measurement; the `dag`
+#   scene, reported only, draws the GPU LOD cut of a cluster DAG against
+#   the mesh LOD chain and times its CPU selection, #385; the
 #   `custom` scene, reported only, draws rigid custom meshes without and
 #   with their generated LOD, #126, each also with the per-triangle
 #   culling of #235) on
 #   macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe, CPU-bound
-#   scenes only: the software rasterizer would spend minutes on every
-#   unculled vertex-bound frame), gated by
+#   scenes, plus `dag`, which has no unculled arm: its heaviest arms,
+#   `indirect` and `meshlet`, draw the frustum's 1274 spheres at full
+#   detail, about 315 ms a frame on lavapipe, and the whole ubuntu job
+#   took 8 minutes of its 60 with it; the software rasterizer would spend
+#   minutes on every unculled vertex-bound frame), gated by
 #   `.github/scripts/frame-cull-ab-check.py` (Auto against Linear CPU
 #   time, Linear against Off frame time, the dirty-run upload against the
 #   whole-frame one by written calls and bytes, #361), plus the `write_buffer` cost model of
@@ -157,9 +162,9 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex,cluster,occluded,dense,custom
+            scenes: cpu,vertex,cluster,occluded,dense,dag,custom
           - os: ubuntu-latest
-            scenes: cpu,cluster,custom
+            scenes: cpu,cluster,dag,custom
     env:
       # A missing adapter fails the job instead of skipping the A/B.
       ORNIS_REQUIRE_GPU: "1"
@@ -180,7 +185,7 @@ jobs:
         with:
           shared-key: frame-ab-${{ matrix.os }}
 
-      - name: Frame A/B (Off / Linear / Auto / Auto+indirect / +meshlets / +triangle stream / +LOD / +Hi-Z / Bvh, Off with the full upload)
+      - name: Frame A/B (Off / Linear / Auto / Auto+indirect / +meshlets / +triangle stream / +LOD / +cluster DAG / +Hi-Z / Bvh, Off with the full upload)
         shell: bash
         run: |
           set -o pipefail

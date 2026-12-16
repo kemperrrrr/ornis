@@ -7,7 +7,7 @@ use ornis_render::{InstanceData, MaterialIdx, OpenPBRMaterial, Renderer3D};
 
 /// Render target size.
 const FRAME_W: u32 = 640;
-const FRAME_H: u32 = 360;
+pub(super) const FRAME_H: u32 = 360;
 /// Grid spacing (m) and instance radius (m).
 pub(super) const SPACING: f32 = 3.0;
 pub(super) const RADIUS: f32 = 0.5;
@@ -56,9 +56,13 @@ pub(super) struct SceneSpec {
     /// above the kept meshlets of the scene's `meshlet` arm, so the stream
     /// draws them all (776 bytes each).
     pub(super) stream_room: u32,
+    /// Whether the sphere's finest level also gets a cluster DAG (#385):
+    /// the scene then runs the `_dag` arms and the arms they are measured
+    /// against (`arms::runs`), and reports the DAG's CPU selection.
+    pub(super) dag: bool,
 }
 
-pub(super) const SCENES: [SceneSpec; 5] = [
+pub(super) const SCENES: [SceneSpec; 6] = [
     SceneSpec {
         label: "vertex",
         count: 1_000_000,
@@ -69,6 +73,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         far: 200.0,
         occluded: false,
         stream_room: 65_536,
+        dag: false,
     },
     SceneSpec {
         label: "cpu",
@@ -80,6 +85,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         far: 120.0,
         occluded: false,
         stream_room: 4_096,
+        dag: false,
     },
     SceneSpec {
         label: "cluster",
@@ -91,6 +97,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         far: 120.0,
         occluded: false,
         stream_room: 4_096,
+        dag: false,
     },
     // #233 M1: the `vertex` view (its footprint fits a quarter of the
     // grid) behind an occluder, so the frustum keeps instances the Hi-Z
@@ -105,6 +112,7 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         far: 200.0,
         occluded: true,
         stream_room: 65_536,
+        dag: false,
     },
     // #235 stage 2b: spheres of ~140 narrow meshlets each, so the cone
     // test has back faces to drop; 40 000 instances keep the instance
@@ -120,6 +128,23 @@ pub(super) const SCENES: [SceneSpec; 5] = [
         far: 120.0,
         occluded: false,
         stream_room: 131_072,
+        dag: false,
+    },
+    // #385: the `dense` grid and camera over 64×32 spheres (a DAG of
+    // several levels, light enough for lavapipe), drawn through the GPU
+    // LOD cut of their cluster DAG against the mesh LOD chain (the
+    // `select` line gives the levels the cut takes, 22 to 158 m away).
+    SceneSpec {
+        label: "dag",
+        count: 40_000,
+        tessellation: (64, 32),
+        motion: Motion::Static,
+        audit: false,
+        all_lights: false,
+        far: 120.0,
+        occluded: false,
+        stream_room: 65_536,
+        dag: true,
     },
 ];
 

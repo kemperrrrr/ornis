@@ -17,6 +17,19 @@
 //!   instance culler keeps whole spheres, the meshlet culling drops the
 //!   half facing away — the case meshlets are for, which the low-poly
 //!   scenes above (a few wide meshlets per sphere) do not have.
+//! - `dag` (#385): the `dense` grid and camera over 64×32 spheres whose
+//!   finest level also has a cluster DAG (`ornis_assets::cluster_dag`).
+//!   It runs the `_dag` arms and the GPU arms they are measured against
+//!   (see `arms::runs`), not the CPU-list arms, and adds three lines: the
+//!   `gbuffer pairs` line (min / median / max over the rounds of the
+//!   g-buffer ratio of each `_dag` arm to its mesh LOD chain arm), the
+//!   `select` line (the DAG's size and checksum, then the CPU selection
+//!   of the DAG for the instances the camera keeps, the fallback the GPU
+//!   cut replaces, with its clusters, triangles, levels, and time), and
+//!   the `quality` line (triangles and screen error of the mesh LOD
+//!   chain's levels against the DAG cut's, see the `dag` module). The
+//!   `_dag` arms' `gbuffer` columns contain the GPU cut: the meshlet
+//!   culling is recorded into the g-buffer encoder.
 //!
 //! Every frame runs the production upload (`upload_instances_with_changes`
 //! through the `profile_upload_changed` hook: changed-only record build,
@@ -49,6 +62,10 @@
 //! and draws only level 0 through meshlets, the coarse levels whole), and
 //! `meshlet_hiz` / `meshlet_lod_hiz`: `meshlet` / `meshlet_lod` with the
 //! Hi-Z occlusion culling, whose two phases the meshlets take over, and
+//! `meshlet_dag` / `meshlet_dag_stream` / `meshlet_dag_hiz` (the `dag`
+//! scene only): `meshlet` / `meshlet_stream` / `meshlet_hiz` over the
+//! clusters of the scene's DAG, each instance's LOD cut chosen on the GPU
+//! in the meshlet culling (#385), and
 //! `meshlet_stream` / `meshlet_lod_stream`: `meshlet` / `meshlet_lod`
 //! with the kept meshlets culled triangle by triangle into one index
 //! stream drawn by a single `draw_indexed_indirect` (#235; the scene's
@@ -85,8 +102,8 @@
 //! `custom` module): rigid custom meshes through the production staging,
 //! drawn at their source mesh (`off`) and at their per-entity LOD (`lod`).
 //!
-//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `occluded`, `dense`, `custom`, a
-//! comma list) runs those scenes only.
+//! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `occluded`, `dense`, `dag`,
+//! `custom`, a comma list) runs those scenes only.
 
 #![cfg(feature = "test-util")]
 
@@ -94,6 +111,10 @@
 mod arms;
 #[path = "frame_cull_ab/custom.rs"]
 mod custom;
+#[path = "frame_cull_ab/dag.rs"]
+mod dag;
+#[path = "frame_cull_ab/ratios.rs"]
+mod ratios;
 #[path = "frame_cull_ab/report.rs"]
 mod report;
 #[path = "frame_cull_ab/scene.rs"]
@@ -103,8 +124,10 @@ mod stamps;
 
 use std::time::{Duration, Instant};
 
-use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order};
+use arms::{ARMS, Arm, BENCH_LOD, BVH, round_order, runs};
 use glam::{Mat4, Vec3};
+use ornis_assets::cluster_dag::ClusterDag;
+use ornis_assets::meshlets::MeshletSet;
 use ornis_core::{ComponentChanges, Entity};
 use ornis_render::gpu_culling::LevelRanges;
 use ornis_render::{
@@ -112,6 +135,7 @@ use ornis_render::{
     MeshletDrawStatus, Renderer3D, ShadowLod, create_sphere_lods, sphere_lod_chain,
     sphere_lod_meshlets,
 };
+use ratios::{pairs_line, ratios_line};
 use report::{Round, Sample, Series, Writes, p50, report};
 use scene::{
     EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, lit_renderer, movers, occluder,
@@ -135,6 +159,13 @@ struct Bench {
     queue: wgpu::Queue,
     renderer: Renderer3D,
     mesh: Mesh,
+    /// The meshlets of the mesh's levels.
+    meshlets: MeshletSet,
+    /// The cluster DAG of the mesh's finest level, on a `dag` scene.
+    dag: Option<ClusterDag>,
+    /// Which meshlets the batch shares ([`None`] before [`Self::new`]
+    /// shares the levels').
+    shared: Option<Shared>,
     instances: Vec<InstanceData>,
     entities: Vec<Entity>,
     spec: SceneSpec,
@@ -143,6 +174,15 @@ struct Bench {
     stamps: Option<Stamps>,
     /// Frames of the current block that drew an armed indirect batch.
     armed: usize,
+}
+
+/// The meshlets the batch shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shared {
+    /// The meshlets of the mesh's levels.
+    Levels,
+    /// The clusters of the scene's DAG.
+    Dag,
 }
 
 /// Wall time from submitting `encoder` to an idle device.
@@ -164,13 +204,14 @@ impl Bench {
         let chain = sphere_lod_chain(spec.tessellation);
         let mesh = create_sphere_lods(&device, 1.0, &chain);
         let meshlets = sphere_lod_meshlets(1.0, &chain);
-        let split = renderer.set_shared_meshlets(&device, &mesh, &meshlets);
-        assert!(split, "{}: the sphere splits into meshlets", spec.label);
         renderer.set_meshlet_stats(true);
         let mut instances = grid(spec.count);
         instances.extend(spec.occluded.then(occluder));
-        Self {
+        let mut bench = Self {
             mesh,
+            meshlets,
+            dag: spec.dag.then(|| dag::sphere_dag(spec.tessellation)),
+            shared: None,
             entities: (0..instances.len() as u32).map(Entity::new).collect(),
             instances,
             stamps: Stamps::new(&device, &queue),
@@ -181,7 +222,9 @@ impl Bench {
             view_proj,
             step: 0,
             armed: 0,
-        }
+        };
+        bench.share(Shared::Levels);
+        bench
     }
 
     /// Moves this frame's 1 % ([`movers`] of the scene's motion,
@@ -263,8 +306,39 @@ impl Bench {
         format!("TIMESTAMP_QUERY {adapter}, period {period} ns")
     }
 
+    /// Shares `meshlets` as the batch's meshlets unless they already are
+    /// (the upload happens before the block's frames, its first frames
+    /// in the warm-up). Panics when the upload is refused, or asked for
+    /// the DAG of a scene without one.
+    fn share(&mut self, meshlets: Shared) {
+        if self.shared == Some(meshlets) {
+            return;
+        }
+        let (device, mesh, label) = (&self.device, &self.mesh, self.spec.label);
+        let shared = match meshlets {
+            Shared::Levels => self
+                .renderer
+                .set_shared_meshlets(device, mesh, &self.meshlets),
+            Shared::Dag => {
+                let cluster_dag = self.dag.as_ref().expect("a scene with a DAG");
+                self.renderer
+                    .set_shared_cluster_dag(device, mesh, cluster_dag)
+            }
+        };
+        assert!(shared, "{label}: {meshlets:?} shared as the meshlets");
+        self.shared = Some(meshlets);
+    }
+
+    /// Meshlet draws a frame through the DAG's clusters records: one per
+    /// cluster; [`None`] without a DAG.
+    fn dag_draws(&self) -> Option<u32> {
+        let dag = self.dag.as_ref()?;
+        u32::try_from(dag.clusters().meshlets.len()).ok()
+    }
+
     /// A block of `frames` frames under `arm`, the warm-up left out.
     fn block(&mut self, arm: Arm, frames: usize, series: &mut Series) {
+        self.share(if arm.dag { Shared::Dag } else { Shared::Levels });
         self.renderer.set_frame_culling(arm.mode);
         self.renderer.profile_force_full_upload(arm.full_upload);
         self.renderer.set_indirect_draw(arm.indirect);
@@ -284,6 +358,9 @@ impl Bench {
         let first = series.samples.len();
         for index in 0..frames {
             let sample = self.frame();
+            if index == WARM_FRAMES {
+                series.first_status = self.renderer.meshlet_draw_status();
+            }
             if index >= WARM_FRAMES {
                 series.samples.push(sample);
             }
@@ -292,6 +369,7 @@ impl Bench {
         series.rounds.push(Round {
             cpu: p50(block.iter().map(|sample| sample.cpu)),
             upload: p50(block.iter().map(|sample| sample.upload)),
+            gbuffer: p50(block.iter().map(|sample| sample.gbuffer)),
             frame: p50(block
                 .iter()
                 .map(|sample| sample.cpu + sample.gbuffer + sample.shadows)),
@@ -314,20 +392,30 @@ impl Bench {
 }
 
 /// Panics unless the block of `arm` drew as its arm asks: a meshlet arm's
-/// last frame through the meshlets (a stream arm's through a stream that
-/// kept triangles), with a readback since the block turned the culling on;
-/// any other arm's through the instance draw.
-fn assert_meshlets(spec: SceneSpec, arm: Arm, series: &Series) {
+/// first measured and last frame through the meshlets (a stream arm's
+/// through a stream that kept triangles), with a readback since the block
+/// turned the culling on — a `_dag` arm's with one draw per cluster of the
+/// DAG (`dag_draws`), so a block that kept the levels' meshlets cannot pass
+/// for the DAG; any other arm's through the instance draw.
+fn assert_meshlets(spec: SceneSpec, arm: Arm, series: &Series, dag_draws: Option<u32>) {
     let expected = match (arm.meshlet, arm.stream) {
         (true, true) => MeshletDrawStatus::Streamed,
         (true, false) => MeshletDrawStatus::Drawn,
         (false, _) => MeshletDrawStatus::Off,
     };
-    let (status, read) = (series.meshlet_status, series.meshlets.is_some());
+    let (first, status) = (series.first_status, series.meshlet_status);
+    let read = series.meshlets.is_some();
     let kept = series.stream.map_or(0, |(_, triangles)| triangles);
     assert!(
-        status == expected && read == arm.meshlet && (kept > 0) == arm.stream,
-        "{} {}: meshlets {status:?}, readback {read}, stream triangles {kept}",
+        first == expected && status == expected && read == arm.meshlet && (kept > 0) == arm.stream,
+        "{} {}: meshlets {first:?} then {status:?}, readback {read}, stream triangles {kept}",
+        spec.label,
+        arm.name
+    );
+    let draws = series.meshlets.map(|stats| stats.meshlets);
+    assert!(
+        !arm.dag || (draws.is_some() && draws == dag_draws),
+        "{} {}: {draws:?} meshlet draws, the DAG has {dag_draws:?} clusters",
         spec.label,
         arm.name
     );
@@ -406,48 +494,35 @@ fn listed_triangles(mesh: &Mesh, listed: usize, levels: &[usize; MAX_LOD_LEVELS]
         .sum()
 }
 
-/// Median of `values` (the mean of the two middle ones for an even count);
-/// NaN when empty.
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let middle = values.len() / 2;
-    match values.len() % 2 {
-        0 if middle > 0 => (values[middle - 1] + values[middle]) / 2.0,
-        _ => values.get(middle).copied().unwrap_or(f64::NAN),
-    }
-}
-
-/// Median over the rounds of the p50 ratio `a` / `b` of `column`: the arms
-/// of a compared pair run back to back in every round, so one loaded round
-/// cannot move it like a pool of all samples could.
-fn round_ratio(series: &[Series], a: &str, b: &str, column: fn(&Round) -> f64) -> f64 {
-    let index = |name: &str| {
-        ARMS.iter()
-            .position(|arm| arm.name == name)
-            .expect("compared arm")
+/// The lines only a scene with a cluster DAG prints: its arms' paired
+/// g-buffer spread ([`pairs_line`]), the CPU selection of its DAG
+/// (`dag::cpu_cut_line`), and the screen error of the DAG cut against the
+/// mesh LOD chain (`dag::quality_line`).
+fn report_dag(bench: &Bench, series: &[Series]) {
+    let Some(cluster_dag) = &bench.dag else {
+        return;
     };
-    let (a, b) = (&series[index(a)], &series[index(b)]);
-    median(
-        a.rounds
-            .iter()
-            .zip(&b.rounds)
-            .map(|(a, b)| column(a) / column(b))
-            .collect(),
-    )
+    let label = bench.spec.label;
+    let camera = dag::DagCamera::new(&bench.instances, bench.view_proj);
+    let mesh = (&bench.mesh, bench.spec.tessellation);
+    println!("{}", pairs_line(label, series));
+    println!("{}", dag::cpu_cut_line(label, cluster_dag, &camera));
+    println!("{}", dag::quality_line(label, cluster_dag, mesh, &camera));
 }
 
-/// Runs every mode of `spec` and prints one line per mode.
+/// Runs every mode of `spec` (its arms, `arms::runs`) and prints one line
+/// per mode.
 fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     let mut bench = Bench::new(device, queue, spec);
     let mut series: [Series; ARMS.len()] = std::array::from_fn(|_| Series::default());
     let mut armed = [0; ARMS.len()];
     for round in 0..ROUNDS {
-        for index in round_order(round) {
+        for index in round_order(round, spec.dag) {
             let arm = ARMS[index];
             bench.block(arm, BLOCK_FRAMES, &mut series[index]);
             assert_engaged(spec, arm, series[index].stats);
             armed[index] += bench.armed;
-            assert_meshlets(spec, arm, &series[index]);
+            assert_meshlets(spec, arm, &series[index], bench.dag_draws());
         }
     }
     println!(
@@ -455,20 +530,15 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
         spec.label,
         bench.timestamp_note()
     );
-    for (arm, series) in ARMS.iter().zip(&series) {
+    let ran = |&(arm, _): &(&Arm, &Series)| runs(arm, spec.dag);
+    for (arm, series) in ARMS.iter().zip(&series).filter(ran) {
         println!("{}", report(spec.label, arm.name, series));
     }
-    println!(
-        "frame ab {} ratios: auto/linear cpu {:.3}; off/off_full upload {:.3}; \
-         linear/off frame {:.3}; auto/off frame {:.3}; off/off_full frame {:.3}",
-        spec.label,
-        round_ratio(&series, "auto", "linear", |round| round.cpu),
-        round_ratio(&series, "off", "off_full", |round| round.upload),
-        round_ratio(&series, "linear", "off", |round| round.frame),
-        round_ratio(&series, "auto", "off", |round| round.frame),
-        round_ratio(&series, "off", "off_full", |round| round.frame),
-    );
-    for (arm, series) in ARMS.iter().zip(&series) {
+    // The gated ratios compare CPU-list arms, which a `dag` scene skips.
+    if !spec.dag {
+        println!("{}", ratios_line(spec.label, &series));
+    }
+    for (arm, series) in ARMS.iter().zip(&series).filter(ran) {
         if arm.mode == FrameCulling::Linear {
             let stats = &series.stats;
             println!(
@@ -484,7 +554,7 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
     }
     let frames = ROUNDS * BLOCK_FRAMES;
     for ((arm, armed), series) in ARMS.iter().zip(armed).zip(&series) {
-        if arm.indirect {
+        if arm.indirect && runs(arm, spec.dag) {
             println!(
                 "frame ab {} {} armed: {armed} of {frames}{}",
                 spec.label,
@@ -493,7 +563,7 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
             );
         }
     }
-    for (arm, series) in ARMS.iter().zip(&series) {
+    for (arm, series) in ARMS.iter().zip(&series).filter(ran) {
         if let (true, Some(stats)) = (arm.meshlet, series.meshlets) {
             println!(
                 "frame ab {} {} meshlets: kept {} draws {}{}",
@@ -505,6 +575,7 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
             );
         }
     }
+    report_dag(&bench, &series);
     if spec.audit {
         let mut audit = Series::default();
         bench.block(BVH, AUDIT_FRAMES, &mut audit);

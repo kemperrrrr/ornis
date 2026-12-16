@@ -39,6 +39,8 @@ pub(super) struct Writes {
 pub(super) struct Round {
     pub(super) cpu: f64,
     pub(super) upload: f64,
+    /// The g-buffer submission's wall clock.
+    pub(super) gbuffer: f64,
     /// cpu + gbuffer + shadows wall clock.
     pub(super) frame: f64,
 }
@@ -56,6 +58,9 @@ pub(super) struct Series {
     pub(super) meshlets: Option<MeshletStats>,
     /// What the block's last g-buffer pass did with the meshlet culling.
     pub(super) meshlet_status: MeshletDrawStatus,
+    /// What the block's first measured g-buffer pass (the first past the
+    /// warm-up) did with it: the warm-up covered the arm switch.
+    pub(super) first_status: MeshletDrawStatus,
     /// The triangle stream of the block's last frame, when it drew one:
     /// its pairs and kept triangles.
     pub(super) stream: Option<(usize, usize)>,

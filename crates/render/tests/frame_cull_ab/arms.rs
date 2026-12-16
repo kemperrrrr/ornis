@@ -13,7 +13,9 @@ use ornis_render::{FrameCulling, LodSelection, ShadowLod};
 /// whether the meshlet culling drops the meshlets that cover no pixel
 /// centre (`pixel`, on but in `meshlet_nopx`), and whether the kept
 /// meshlets are culled triangle by triangle and drawn as one index stream
-/// (`stream`, the scene's room, #235).
+/// (`stream`, the scene's room, #235), and whether the meshlets are the
+/// clusters of the scene's cluster DAG instead of the sphere's levels
+/// (`dag`, #385; only on a scene with a DAG, see [`runs`]).
 #[derive(Clone, Copy)]
 pub(super) struct Arm {
     pub(super) name: &'static str,
@@ -26,6 +28,7 @@ pub(super) struct Arm {
     pub(super) shadow_lod: ShadowLod,
     pub(super) pixel: bool,
     pub(super) stream: bool,
+    pub(super) dag: bool,
 }
 
 /// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
@@ -48,6 +51,7 @@ const fn arm(name: &'static str, mode: FrameCulling, full_upload: bool) -> Arm {
         shadow_lod: ShadowLod::Camera,
         pixel: true,
         stream: false,
+        dag: false,
     }
 }
 
@@ -69,6 +73,7 @@ const INDIRECT: Arm = Arm {
     shadow_lod: ShadowLod::Camera,
     pixel: true,
     stream: false,
+    dag: false,
 };
 
 /// [`INDIRECT`] with the g-buffer drawing the meshlets of the compacted
@@ -158,6 +163,36 @@ const MESHLET_LOD_HIZ: Arm = Arm {
     ..MESHLET_LOD
 };
 
+/// [`MESHLET`] over the clusters of the scene's DAG (#385): each listed
+/// instance's LOD cut for the camera chosen on the GPU in the meshlet
+/// culling, every instance at the mesh's first level (no [`BENCH_LOD`]
+/// split: the DAG is the level of detail). Reported next to
+/// [`MESHLET_LOD`], the mesh LOD chain through the same culling, not
+/// gated.
+const MESHLET_DAG: Arm = Arm {
+    name: "meshlet_dag",
+    dag: true,
+    ..MESHLET
+};
+
+/// [`MESHLET_DAG`] with the triangle stream: the cut's kept clusters
+/// culled triangle by triangle into one stream. Reported next to
+/// [`MESHLET_LOD_STREAM`] and [`MESHLET_DAG`], not gated.
+const MESHLET_DAG_STREAM: Arm = Arm {
+    name: "meshlet_dag_stream",
+    stream: true,
+    ..MESHLET_DAG
+};
+
+/// [`MESHLET_DAG`] plus the Hi-Z occlusion culling: the cut's clusters
+/// through the two phases. Reported next to [`MESHLET_LOD_HIZ`], not
+/// gated.
+const MESHLET_DAG_HIZ: Arm = Arm {
+    name: "meshlet_dag_hiz",
+    occlusion: true,
+    ..MESHLET_DAG
+};
+
 /// `linear` with the camera list split by mesh level (#126, [`BENCH_LOD`]):
 /// the g-buffer draws each level's index range, and the caster lists draw
 /// each caster's camera level ([`ShadowLod::Camera`], #373). Reported
@@ -180,11 +215,15 @@ const LOD_FULL: Arm = Arm {
 /// The interleaved arms, in report order. Each compared pair (`off` /
 /// `off_full`, `lod_full` / `lod`, `lod` / `linear`, `linear` / `auto`,
 /// `auto` / `indirect`, `meshlet_nopx` / `meshlet`, `meshlet` /
-/// `meshlet_stream`, `meshlet_lod_stream` / `meshlet_lod`, `meshlet_lod` /
-/// `indirect_lod`) sits side by side, so it runs back to back in every
-/// round ([`round_order`]); `occlusion` follows right after
-/// `indirect_lod`, the meshlets' Hi-Z arms right after it.
-pub(super) const ARMS: [Arm; 17] = [
+/// `meshlet_stream`, `meshlet_lod_stream` / `meshlet_dag_stream`,
+/// `meshlet_dag_stream` / `meshlet_dag`, `meshlet_dag` / `meshlet_lod`,
+/// `meshlet_lod` / `indirect_lod`, `meshlet_lod_hiz` /
+/// `meshlet_dag_hiz`) sits side by side, so it runs back to back in every
+/// round ([`round_order`]; on a scene without a DAG the `_dag` arms drop
+/// out, which leaves `meshlet_lod_stream` / `meshlet_lod` side by side);
+/// `occlusion` follows right after `indirect_lod`, the meshlets' Hi-Z
+/// arms right after it.
+pub(super) const ARMS: [Arm; 20] = [
     arm("off", FrameCulling::Off, false),
     arm("off_full", FrameCulling::Off, true),
     LOD_FULL,
@@ -196,19 +235,63 @@ pub(super) const ARMS: [Arm; 17] = [
     MESHLET,
     MESHLET_STREAM,
     MESHLET_LOD_STREAM,
+    MESHLET_DAG_STREAM,
+    MESHLET_DAG,
     MESHLET_LOD,
     INDIRECT_LOD,
     OCCLUSION,
     MESHLET_HIZ,
     MESHLET_LOD_HIZ,
+    MESHLET_DAG_HIZ,
     BVH,
 ];
 
-/// Block order of `round`: [`ARMS`] forwards on even rounds, backwards
-/// on odd ones — every arm once, the compared pairs back to back, and
-/// neither side of a pair always first.
-pub(super) fn round_order(round: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..ARMS.len()).collect();
+/// The arms a scene with a cluster DAG runs besides its `_dag` arms: the
+/// GPU paths the DAG is measured against (the full meshlets, the mesh LOD
+/// chain through the same culling, its stream and Hi-Z variants, and the
+/// compaction under both). The CPU-list arms would only repeat `dense`.
+/// The arms themselves, not their names: a renamed arm stays in.
+const DAG_REFERENCES: [Arm; 6] = [
+    INDIRECT,
+    MESHLET,
+    MESHLET_LOD_STREAM,
+    MESHLET_LOD,
+    INDIRECT_LOD,
+    MESHLET_LOD_HIZ,
+];
+
+/// The pairs whose per-round g-buffer ratios a scene with a cluster DAG
+/// reports with their spread: each `_dag` arm against its mesh LOD chain
+/// arm, and the DAG against the compaction of the chain's levels.
+pub(super) const DAG_PAIRS: [(Arm, Arm); 4] = [
+    (MESHLET_DAG, MESHLET_LOD),
+    (MESHLET_DAG_STREAM, MESHLET_LOD_STREAM),
+    (MESHLET_DAG_HIZ, MESHLET_LOD_HIZ),
+    (MESHLET_DAG, INDIRECT_LOD),
+];
+
+/// Whether `arm` runs on a scene with a cluster DAG (`dag`) or without
+/// one: the `_dag` arms and [`DAG_REFERENCES`] on the first, every other
+/// arm on the second.
+pub(super) fn runs(arm: &Arm, dag: bool) -> bool {
+    if dag {
+        arm.dag
+            || DAG_REFERENCES
+                .iter()
+                .any(|reference| reference.name == arm.name)
+    } else {
+        !arm.dag
+    }
+}
+
+/// Block order of `round` on a scene with a cluster DAG or without one
+/// (`dag`, see [`runs`]): its arms of [`ARMS`] forwards on even rounds,
+/// backwards on odd ones — every arm once, the compared pairs back to
+/// back, and neither side of a pair always first.
+pub(super) fn round_order(round: usize, dag: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..ARMS.len())
+        .filter(|&index| runs(&ARMS[index], dag))
+        .collect();
     if !round.is_multiple_of(2) {
         order.reverse();
     }
