@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=330) reason: "upload, reuse and eviction are one GPU image cache"
+// qual:allow(srp, file_length=472) reason: "upload, reuse and eviction are one GPU image cache"
 //! GPU upload of glTF texture images (`LoadedImage` → `wgpu` texture).
 //!
 //! CPU images and material roles are shared with glTF through `ornis-texture`.
@@ -49,6 +49,13 @@
 //!
 //! `KHR_texture_transform` and WebP stay out of scope (the import rejects
 //! WebP before decode).
+
+mod volume;
+
+pub use volume::GpuTexture3d;
+pub use volume::VolumeSize;
+pub use volume::upload_texture_3d;
+pub use volume::write_volume;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};

@@ -4324,6 +4324,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ornis-gpu-volume-probe"
+version = "0.1.0"
+dependencies = [
+ "ornis-gpu-shader",
+]
+
+[[package]]
 name = "ornis-gpu-wave"
 version = "0.1.0"
 
@@ -4435,6 +4442,7 @@ dependencies = [
  "ornis-gpu-pbr",
  "ornis-gpu-shader",
  "ornis-gpu-triangle-cull",
+ "ornis-gpu-volume-probe",
  "ornis-macros",
  "ornis-mesh-editor",
  "ornis-schedule",

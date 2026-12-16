@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=760) reason: "the native textured submit cases share one engine setup and one readback"
+// qual:allow(srp, file_length=973) reason: "the native textured submit cases share one engine setup and one readback"
 //! Native submit and textured draw integration tests.
 
 use super::*;

@@ -33,6 +33,7 @@ members = [
     "crates/gpu-ssao",
     "crates/gpu-blur",
     "crates/gpu-decal",
+    "crates/gpu-volume-probe",
     "crates/gpu-histogram",
     "crates/gpu-hiz",
     "crates/gpu-triangle-cull",

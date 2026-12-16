@@ -469,6 +469,14 @@ mod tests {
                         ..
                     }
                 ),
+                ResourceKind::Texture3d => matches!(
+                    ty.inner,
+                    naga::TypeInner::Image {
+                        class: naga::ImageClass::Sampled { .. },
+                        dim: naga::ImageDimension::D3,
+                        ..
+                    }
+                ),
                 ResourceKind::Sampler | ResourceKind::SamplerComparison => {
                     matches!(ty.inner, naga::TypeInner::Sampler { .. })
                 }
