@@ -51,7 +51,13 @@ use ornis_render::{
 /// converts with `From` at the edges.
 pub struct GameWorld<Role: SceneRole = Authoritative> {
     engine: Engine,
+    /// Authored scene entities: the environment is not part of this list
+    /// (see [`Self::environment_entities`]).
     entities: SceneEntities,
+    /// Loader-owned environment entities spawned from the scene. They live
+    /// in the same store (their components carry the environment) but stay
+    /// out of [`Self::entities`], so gameplay consumers count only content.
+    environment_entities: Vec<Entity>,
     version: SceneVersion,
     /// Asset registry for this world. Users load through [`Self::load`] or
     /// [`Self::assets_mut`] rather than constructing a standalone server.
@@ -271,6 +277,7 @@ impl<Role: SceneRole> GameWorld<Role> {
         Self {
             engine: Engine::new(),
             entities: SceneEntities::new(),
+            environment_entities: Vec::new(),
             version: SceneVersion::ZERO,
             assets: ornis_assets::AssetServer::new(),
             title: "Ornis Engine".to_owned(),
@@ -344,16 +351,22 @@ impl<Role: SceneRole> GameWorld<Role> {
         &mut self.engine
     }
 
-    /// Number of scene entities currently represented in the ECS.
+    /// Number of authored scene entities currently represented in the ECS.
+    ///
+    /// Loader-owned environment entities are not content and are not counted
+    /// ([`Self::environment_entities`] lists them).
     pub fn entity_count(&self) -> usize {
         self.entities.len()
     }
 
-    /// Returns the handles of entities populated from the current scene.
+    /// Returns the handles of authored entities populated from the current
+    /// scene.
     ///
     /// The slice excludes auxiliary entities inserted through
-    /// [`Self::engine_mut`], which lets a platform attach hidden runtime
-    /// components such as physics bodies without changing the scene count.
+    /// [`Self::engine_mut`] (platform-attached physics bodies and the like)
+    /// and the loader-owned environment entities, which have their own
+    /// [`Self::environment_entities`] accessor: a consumer that counts
+    /// renderable/content entities never has to remember a filter.
     pub fn entities(&self) -> &[Entity] {
         self.entities.as_slice()
     }
@@ -365,6 +378,22 @@ impl<Role: SceneRole> GameWorld<Role> {
     /// runtime entities at the type level.
     pub fn scene_entities(&self) -> &SceneEntities {
         &self.entities
+    }
+
+    /// Live handles of the loader-owned environment entities (lights,
+    /// camera, ambient) spawned from the scene.
+    ///
+    /// The separate half of [`Self::entities`]: they exist in the store so
+    /// their components drive the environment, but they are not renderable
+    /// content and do not appear in scene counts or gameplay lists. Despawned
+    /// handles are filtered out, so the iterator only names entities the
+    /// store still knows.
+    pub fn environment_entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        let store = self.engine.world().store();
+        self.environment_entities
+            .iter()
+            .copied()
+            .filter(move |entity| store.is_some_and(|store| store.is_alive(*entity)))
     }
 
     /// Replaces the scene entities with `scene.entities` and publishes the
@@ -391,21 +420,34 @@ impl<Role: SceneRole> GameWorld<Role> {
     /// loader rejects (dangling parent, unknown or runtime-only component,
     /// malformed payload, instance).
     pub fn try_replace_scene(&mut self, scene: &Scene) -> Result<(), ornis_assets::SceneLoadError> {
-        // No environment materialization here: the world must stay 1:1 with
-        // `scene.entities` (the replica applies positional metadata to those
-        // handles). File-loaded scenes already carry their environment as
-        // components; a programmatic root-only scene still renders through
-        // the `RenderLights::from_scene` fallback (ADR 0002).
+        // No environment materialization here: file-loaded scenes already
+        // carry their environment as components; a programmatic root-only
+        // scene still renders through the `RenderLights::from_scene`
+        // fallback (ADR 0002). The authored/service split below keeps
+        // `entities()` positional with the snapshot metadata, which lists
+        // authored entities only.
         let created = insert_scene_entities(&mut self.engine, scene)?;
         let previous = std::mem::take(&mut self.entities);
+        let previous_environment = std::mem::take(&mut self.environment_entities);
         if let Some(store) = self.engine.world().store() {
-            for entity in previous.iter().copied() {
+            for entity in previous.iter().copied().chain(previous_environment) {
                 if store.is_alive(entity) {
                     store.destroy_entity(entity);
                 }
             }
         }
-        self.entities = created.into();
+        // Split at the one definition: the authored list feeds gameplay and
+        // counts, the service list keeps the environment entities reachable
+        // without polluting it.
+        let mut authored = Vec::new();
+        for (entity, desc) in created.into_iter().zip(&scene.entities) {
+            if desc.is_environment_entity() {
+                self.environment_entities.push(entity);
+            } else {
+                authored.push(entity);
+            }
+        }
+        self.entities = authored.into();
         self.publish_render_lights(RenderLights::from_scene(scene));
         self.version.bump();
         Ok(())
@@ -558,8 +600,17 @@ impl<Role: SceneRole> GameWorld<Role> {
             .copied()
             .filter(|entity| store.is_alive(*entity))
             .collect();
-        if live.len() != self.entities.len() {
-            self.entities = live.into();
+        let live_environment: Vec<Entity> = self
+            .environment_entities
+            .iter()
+            .copied()
+            .filter(|entity| store.is_alive(*entity))
+            .collect();
+        let changed = live.len() != self.entities.len()
+            || live_environment.len() != self.environment_entities.len();
+        self.entities = live.into();
+        self.environment_entities = live_environment;
+        if changed {
             self.version.bump();
         }
     }
@@ -620,7 +671,7 @@ fn insert_scene_entities(
 /// with an explicit `Collider`/`Body` at the propagated world pose.
 ///
 /// This is the runtime counterpart of the editor's scene loader, so the
-/// native showcase and the WASM replica read the same format-1 files as the
+/// native showcase and the WASM replica read the same scene files as the
 /// editor. It validates exactly like the editor (ids, hierarchy, registry
 /// names, runtime-only components, payload schema) *before* creating any
 /// entity, so a rejected file leaves the world untouched.
@@ -1556,7 +1607,7 @@ mod tests {
     #[test]
     fn replace_scene_applies_parent_links_and_world_poses() {
         let mut scene = two_sphere_scene();
-        scene.format = ornis_assets::SCENE_FORMAT_V1;
+        scene.format = ornis_assets::SCENE_FORMAT_CURRENT;
         scene.entities[0].id = Some("parent".into());
         scene.entities[0].transform = TransformDesc::from_translation(Vec3::new(5.0, 0.0, 0.0));
         scene.entities[1].id = Some("child".into());
@@ -2146,10 +2197,7 @@ mod tests {
             .assets()
             .get(&handle)
             .expect("loaded")
-            .entities
-            .iter()
-            .filter(|entity| !entity.is_environment_entity())
-            .count();
+            .scene_entity_count();
         let root = world.spawn_scene(&handle).expect("ron spawns");
         let meshes = mesh_entities(&world);
         assert_eq!(meshes.len(), expected);

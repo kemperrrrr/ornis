@@ -49,19 +49,26 @@ const CAMERA_UP_PARALLEL_DOT: f32 = 0.999;
 
 /// Format marker of a scene file. Files without `format` are format 0.
 pub const SCENE_FORMAT_LEGACY: u32 = 0;
-/// Current scene format: stable ids, parent links and a component map.
+/// Format 1: stable ids, parent links and a component map. Read-only since
+/// format 2; a save always upgrades it.
 pub const SCENE_FORMAT_V1: u32 = 1;
+/// Format 2: component-only environment. The root `lights`/`camera`/
+/// `ambient` fields are not written; loader-owned environment entities are
+/// persisted with their [`EntityDesc::environment`] marker instead.
+pub const SCENE_FORMAT_V2: u32 = 2;
+/// Format new files are written as.
+pub const SCENE_FORMAT_CURRENT: u32 = SCENE_FORMAT_V2;
 
 /// Reserved id prefix of loader-owned environment entities.
 ///
-/// A legacy scene keeps its environment in the scene root (`lights` /
-/// `camera` / `ambient`). The loader materializes those roots once into
-/// ordinary entities carrying the matching components, so the live world and
-/// format-1 files have a single source of truth (see
-/// `docs/adr/0002-environment-as-components.md`). The prefix keeps the
-/// generated ids from colliding with authored entities; a save writes them
-/// like any other entity, and the next load finds the components and
-/// materializes nothing.
+/// A scene may keep its environment in the scene root (`lights` / `camera` /
+/// `ambient`). The loader materializes those roots once into entities
+/// carrying the matching components (see
+/// `docs/adr/0002-environment-as-components.md`): format 2 saves write them
+/// with [`EntityDesc::environment`] set, formats 0 and 1 omit them because
+/// their root fields already describe the same environment. The prefix keeps
+/// the generated ids from colliding with authored entities, and the loader
+/// rejects any other entity id that uses it.
 pub const ENVIRONMENT_ENTITY_PREFIX: &str = "__environment";
 
 /// Typed failure while reading or writing a scene file (RON syntax or
@@ -75,7 +82,7 @@ pub enum SceneError {
     #[error("scene RON serialization: {0}")]
     Serialize(#[from] ron::error::Error),
     /// The `format` field is newer than this loader understands.
-    #[error("unsupported scene format {0}; expected 0 or 1")]
+    #[error("unsupported scene format {0}; expected 0, 1 or 2")]
     UnsupportedFormat(u32),
     /// An entity violates the format contract (duplicate id, dangling
     /// parent, cycle, ...). The whole scene is rejected, never applied
@@ -124,7 +131,7 @@ pub struct InstanceDesc {
 
 /// Full scene description in RON format (see `assets/scene.ron`).
 ///
-/// Two on-disk formats are understood and normalized into this one type:
+/// Three on-disk formats are understood and normalized into this one type:
 ///
 /// - **format 0** (`format` absent): the legacy entity with
 ///   `name`/`transform`/`mesh`/`material` and the optional attribute bundles;
@@ -132,12 +139,17 @@ pub struct InstanceDesc {
 ///   optional `parent` id and a `components` map keyed by canonical
 ///   [`ComponentRegistry`](ornis_core::ComponentRegistry) names. Component
 ///   values are the same JSON the editor protocol publishes, so editing the
-///   file and the inspector touch one representation.
+///   file and the inspector touch one representation;
+/// - **format 2** (`format: 2`, the current write format): format 1 plus the
+///   component-only environment. Root `lights`/`camera`/`ambient` are not
+///   written, and loader-owned environment entities are saved with
+///   [`EntityDesc::environment`] instead.
 ///
 /// `resources` is the named-resource header (`ext_resource` analogue) and
 /// `instance` on an entity references another scene with point overrides.
-/// A file serializes back in the format it was loaded as; the editor
-/// promotes to format 1 before saving (`promote_to_v1`).
+/// A legacy format-0 file serializes back as format 0 (byte-stable
+/// fixtures); every other scene is saved as the current format
+/// ([`SCENE_FORMAT_CURRENT`], see `promote_to_current`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     /// Human-readable scene label.
@@ -148,14 +160,15 @@ pub struct Scene {
     /// [`ENVIRONMENT_ENTITY_PREFIX`]).
     pub entities: Vec<EntityDesc>,
     /// Normalized environment lights: the `Light` components in entity
-    /// order. Kept as a view for legacy consumers; format-1 files never
-    /// write it (the components are the source of truth).
+    /// order. Kept as a view for legacy consumers; the current format never
+    /// writes it (the components are the source of truth).
     pub lights: Vec<LightDesc>,
-    /// The active viewing camera (the marked `Camera` component, else the
-    /// first). Kept as a view; format-1 files never write the root camera.
+    /// The active viewing camera (the first marked `Camera` component, else
+    /// the first). Kept as a view; the current format never writes the root
+    /// camera.
     pub camera: CameraDesc,
-    /// Ambient light RGB multiplier (the `Ambient` component's color when
-    /// present). Kept as a view; format-1 files never write it.
+    /// Ambient light RGB multiplier (the first `Ambient` component's color
+    /// when present). Kept as a view; the current format never writes it.
     pub ambient: [f32; 3],
     /// Format this scene was loaded as, or the format to write.
     pub format: u32,
@@ -210,6 +223,16 @@ pub struct EntityDesc {
     /// relative to the attached member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach: Option<String>,
+    /// Loader-owned environment entity (ADR 0002): carries only
+    /// `Light`/`Camera`/`Ambient` (plus `Name`), is not renderable and is
+    /// kept out of the authored views ([`Scene::scene_entities`]).
+    ///
+    /// This is the one definition of a service entity: the id prefix
+    /// [`ENVIRONMENT_ENTITY_PREFIX`] is reserved for these, never inferred
+    /// from the components. Format 2 writes the marker; formats 0 and 1 do
+    /// not write the entity at all.
+    #[serde(default, skip)]
+    pub environment: bool,
 }
 
 impl EntityDesc {
@@ -219,16 +242,15 @@ impl EntityDesc {
         self.parent.as_deref().filter(|id| !id.is_empty())
     }
 
-    /// Whether this is a loader-owned environment entity (its id carries
-    /// [`ENVIRONMENT_ENTITY_PREFIX`]).
+    /// Whether this is a loader-owned environment entity.
     ///
-    /// Such an entity only carries `Light`/`Camera`/`Ambient` (plus `Name`):
-    /// it is not renderable and a legacy save omits it, because the root
-    /// fields already describe the same environment.
+    /// Reads the [`Self::environment`] marker, the one definition shared by
+    /// the file loader, the editor session and the `/api/scene` replica. The
+    /// id prefix is a consequence ([`ENVIRONMENT_ENTITY_PREFIX`]), never the
+    /// test: an authored entity that happens to use the prefix is rejected
+    /// by the loader instead of being silently treated as service state.
     pub fn is_environment_entity(&self) -> bool {
-        self.id
-            .as_deref()
-            .is_some_and(|id| id.starts_with(ENVIRONMENT_ENTITY_PREFIX))
+        self.environment
     }
 
     /// Re-derives the normalized render view from the component map.
@@ -282,8 +304,8 @@ impl Default for Scene {
             camera: CameraDesc::default(),
             ambient: [0.1, 0.1, 0.15],
             // Legacy by default: a struct literal starts from the four render
-            // fields. Writing still flips to format 1 when entities carry a
-            // component map or the scene was promoted.
+            // fields. Writing still flips to the current format when entities
+            // carry a component map or the scene was promoted.
             format: SCENE_FORMAT_LEGACY,
             resources: Vec::new(),
         }
@@ -1143,8 +1165,8 @@ impl LightDesc {
 /// Historically the ambient color lived only in the scene root (`ambient`).
 /// It is now an ordinary component so the environment has one source of
 /// truth (see `docs/adr/0002-environment-as-components.md`): legacy files are
-/// materialized into a service entity on load and format-1 saves never write
-/// the root mirror.
+/// materialized into a service entity on load and current-format saves never
+/// write the root mirror.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, RegisterComponent)]
 #[component(name = "Ambient")]
 pub struct AmbientDesc {
@@ -1452,9 +1474,10 @@ impl CameraDesc {
     }
 }
 
-/// On-disk shape of a scene. Both format 0 (bare four-field entities) and
-/// format 1 (id + components) deserialize into this type; the `Scene` loader
-/// normalizes them so consumers see one representation.
+/// On-disk shape of a scene. Formats 0 (bare four-field entities), 1 and 2
+/// (id + components, the latter with the environment marker) deserialize
+/// into this type; the `Scene` loader normalizes them so consumers see one
+/// representation.
 ///
 /// Named `Scene` on the wire: existing files start with `Scene(` (or a bare
 /// tuple) and must keep parsing.
@@ -1468,16 +1491,16 @@ struct SceneFile {
     resources: Vec<ResourceDesc>,
     #[serde(default)]
     entities: Vec<EntityFile>,
-    /// Legacy root lights. Format-1 saves omit them; a loaded file
+    /// Legacy root lights. Format-2 saves omit them; a loaded file
     /// materializes them into `Light` components (ADR 0002).
     #[serde(default)]
     lights: Vec<LightDesc>,
-    /// Legacy root camera. Optional in format 1 and omitted by new saves.
+    /// Legacy root camera. Optional since format 1 and omitted by format 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera: Option<CameraDesc>,
-    /// Legacy root ambient term. Required in format 0 (old files always
-    /// wrote it) and optional in format 1, where the `Ambient` component is
-    /// the source of truth.
+    /// Legacy root ambient term. Required in formats 0 and 1 (every file of
+    /// those formats was written with it) and optional in format 2, where the
+    /// `Ambient` component is the source of truth.
     #[serde(
         default,
         deserialize_with = "root_ambient",
@@ -1502,6 +1525,13 @@ fn root_ambient<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<[f3
     })
 }
 
+/// `skip_serializing_if` predicate for the environment marker, referenced by
+/// name from the serde attributes (static analysis cannot see that call).
+#[allow(dead_code)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Borrowed on-disk view used by `Serialize`: no field is copied, the
 /// component map is `Cow` (cloned only when a mirror entry must be added).
 #[derive(Serialize)]
@@ -1512,7 +1542,7 @@ struct SceneOut<'a> {
     #[serde(skip_serializing_if = "<[ResourceDesc]>::is_empty")]
     resources: &'a [ResourceDesc],
     entities: Vec<EntityOut<'a>>,
-    /// Only written for legacy output: format 1 carries the environment as
+    /// Only written for legacy output: format 2 carries the environment as
     /// components (ADR 0002) and omits the root lists.
     #[serde(skip_serializing_if = "<[LightDesc]>::is_empty")]
     lights: &'a [LightDesc],
@@ -1543,9 +1573,9 @@ impl Serialize for DisplayName<'_> {
 /// only for format-0 output.
 #[derive(Serialize)]
 struct EntityOut<'a> {
-    /// Only written for legacy output: format 1 keeps the identity in the
-    /// `Name` component alone (one place to rename by hand). Bare string, not
-    /// `Some(...)`, so a plain RON deserializer can read it.
+    /// Only written for legacy output: the component formats keep the
+    /// identity in the `Name` component alone (one place to rename by hand).
+    /// Bare string, not `Some(...)`, so a plain RON deserializer can read it.
     #[serde(skip_serializing_if = "is_absent_name")]
     name: DisplayName<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1558,6 +1588,10 @@ struct EntityOut<'a> {
     instance: Option<&'a InstanceDesc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attach: Option<&'a str>,
+    /// Loader-owned environment marker (format 2 only; see
+    /// [`EntityDesc::environment`]).
+    #[serde(skip_serializing_if = "is_false")]
+    environment: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     transform: Option<&'a TransformDesc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1571,14 +1605,14 @@ struct EntityOut<'a> {
 }
 
 /// On-disk shape of one entity. Legacy render fields are optional here so a
-/// format-1 file can carry only the component map. Unknown fields are
-/// rejected: a mistyped field must not silently load as a root.
+/// component-format file can carry only the component map. Unknown fields
+/// are rejected: a mistyped field must not silently load as a root.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EntityFile {
-    /// Display name. Empty is "absent": format 1 falls back to the `Name`
-    /// component, format 0 requires it. A plain string (not `Option`) so
-    /// files also parse with a plain RON deserializer.
+    /// Display name. Empty is "absent": component formats fall back to the
+    /// `Name` component, format 0 requires it. A plain string (not `Option`)
+    /// so files also parse with a plain RON deserializer.
     #[serde(default)]
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1589,6 +1623,10 @@ struct EntityFile {
     /// [`EntityDesc::attach`]); restored after references are expanded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     attach: Option<String>,
+    /// Loader-owned environment marker (format 2 only; see
+    /// [`EntityDesc::environment`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    environment: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     components: BTreeMap<String, JsonValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1624,10 +1662,11 @@ impl EntityFile {
                 || self.attach.is_some()
                 || !self.components.is_empty()
                 || self.instance.is_some()
+                || self.environment
             {
                 return Err(SceneError::InvalidEntity {
                     entity: label,
-                    message: "legacy format cannot carry `id`/`parent`/`attach`/`components`/`instance`; write `format: 1`".to_owned(),
+                    message: "legacy format cannot carry `id`/`parent`/`attach`/`components`/`instance`/`environment`; write the current format".to_owned(),
                 });
             }
         } else if self.transform.is_some()
@@ -1638,7 +1677,14 @@ impl EntityFile {
         {
             return Err(SceneError::InvalidEntity {
                 entity: label,
-                message: "format 1 entities carry `components`, not the legacy render fields"
+                message: "component entities carry `components`, not the legacy render fields"
+                    .to_owned(),
+            });
+        }
+        if self.environment && format < SCENE_FORMAT_V2 {
+            return Err(SceneError::InvalidEntity {
+                entity: label,
+                message: "`environment` is a format-2 marker; formats 0 and 1 keep the environment in the scene root"
                     .to_owned(),
             });
         }
@@ -1663,7 +1709,7 @@ impl EntityFile {
     }
 
     /// Stable id: derived from the name in legacy format, required (and
-    /// unique) in format 1.
+    /// unique) in the component formats.
     fn resolve_id(
         &mut self,
         legacy: bool,
@@ -1678,10 +1724,60 @@ impl EntityFile {
             (false, _) => {
                 return Err(SceneError::InvalidEntity {
                     entity: label,
-                    message: "format-1 entity is missing a non-empty `id`".to_owned(),
+                    message: "component entity is missing a non-empty `id`".to_owned(),
                 });
             }
         };
+        Ok(())
+    }
+
+    /// Keeps the reserved environment prefix and the environment marker in
+    /// agreement, so an authored id can never alias a service entity and a
+    /// marked entity is never lost by the legacy projections.
+    fn validate_environment_marker(&self) -> Result<(), SceneError> {
+        let id = self.id.as_deref().unwrap_or_default();
+        let reserved = id.starts_with(ENVIRONMENT_ENTITY_PREFIX);
+        if self.environment && !reserved {
+            return Err(SceneError::InvalidEntity {
+                entity: id.to_owned(),
+                message: format!(
+                    "an environment entity needs the reserved `{ENVIRONMENT_ENTITY_PREFIX}` id prefix"
+                ),
+            });
+        }
+        if !self.environment && reserved {
+            return Err(SceneError::InvalidEntity {
+                entity: id.to_owned(),
+                message: format!(
+                    "entity id must not use the reserved `{ENVIRONMENT_ENTITY_PREFIX}` prefix (loader-owned environment); rename it"
+                ),
+            });
+        }
+        if !self.environment {
+            return Ok(());
+        }
+        if self.parent.is_some() || self.attach.is_some() || self.instance.is_some() {
+            return Err(SceneError::InvalidEntity {
+                entity: id.to_owned(),
+                message: "an environment entity is a root without instance/attach links".to_owned(),
+            });
+        }
+        for component in [
+            "Transform",
+            "Mesh",
+            "Material",
+            "MeshAttributes",
+            "MaterialImages",
+        ] {
+            if self.components.contains_key(component) {
+                return Err(SceneError::InvalidEntity {
+                    entity: id.to_owned(),
+                    message: format!(
+                        "an environment entity is not renderable, but carries `{component}`"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -1956,7 +2052,7 @@ impl Scene {
     /// components (ADR 0002) and validate every parent link.
     fn from_file(file: SceneFile) -> Result<Self, SceneError> {
         match file.format {
-            SCENE_FORMAT_LEGACY | SCENE_FORMAT_V1 => {}
+            SCENE_FORMAT_LEGACY | SCENE_FORMAT_V1 | SCENE_FORMAT_V2 => {}
             other => return Err(SceneError::UnsupportedFormat(other)),
         }
         let SceneFile {
@@ -1976,9 +2072,11 @@ impl Scene {
         let ids = resolve_ids(&entities)?;
         validate_parents(&entities, &ids)?;
 
-        // The root camera and ambient term are required by format 0 (old
-        // files always wrote them) and optional in format 1, where the
-        // components are the source of truth (ADR 0002).
+        // The root camera is required by format 0 (old files always wrote
+        // it) and optional since format 1. The ambient term was written by
+        // every format-0/1 file and is optional only in format 2, where the
+        // components are the source of truth (ADR 0002): a format-1 file
+        // without it is truncated, not a new variant.
         let camera = match root_camera {
             Some(camera) => camera,
             None if format == SCENE_FORMAT_LEGACY => {
@@ -1988,7 +2086,7 @@ impl Scene {
         };
         let ambient = match root_ambient {
             Some(ambient) => ambient,
-            None if format == SCENE_FORMAT_LEGACY => {
+            None if format < SCENE_FORMAT_V2 => {
                 return Err(SceneError::MissingField("ambient"));
             }
             None => DEFAULT_AMBIENT,
@@ -2034,10 +2132,12 @@ impl Scene {
         validate_parents(&self.entities, &ids)
     }
 
-    /// Mark this scene as format 1 so the next save writes the component map.
-    /// Ids and component payloads are already present after loading.
-    pub fn promote_to_v1(&mut self) {
-        self.format = SCENE_FORMAT_V1;
+    /// Mark this scene as the current format so the next save writes the
+    /// component map (and, since format 2, the environment entities instead
+    /// of the root mirror). Ids and component payloads are already present
+    /// after loading.
+    pub fn promote_to_current(&mut self) {
+        self.format = SCENE_FORMAT_CURRENT;
         // Seed with every explicit id first: a derived id must not steal a
         // later entity's authored id.
         let mut ids =
@@ -2049,14 +2149,55 @@ impl Scene {
         }
     }
 
-    /// Format actually written: format 1 when the scene was loaded/promoted
-    /// as 1 or an entity carries data only format 1 can represent (ids,
-    /// parents, instances or components beyond the canonical render set).
-    /// Plain legacy scenes stay legacy so old fixtures round-trip
-    /// byte-stably, and programmatic component scenes never lose their map.
+    /// Authored entities of the scene, in file order.
+    ///
+    /// Loader-owned environment entities are excluded; they are service
+    /// state, not scene content, and every consumer that counts, renders or
+    /// saves authored entities goes through this one filter. Read them with
+    /// [`Self::environment_entities`].
+    pub fn scene_entities(&self) -> impl Iterator<Item = &EntityDesc> + '_ {
+        self.entities
+            .iter()
+            .filter(|entity| !entity.is_environment_entity())
+    }
+
+    /// Loader-owned environment entities, in file order.
+    ///
+    /// The separate half of [`Self::scene_entities`]: lights, cameras and
+    /// ambient terms materialized from legacy roots or carried by a
+    /// `/api/scene` snapshot.
+    pub fn environment_entities(&self) -> impl Iterator<Item = &EntityDesc> + '_ {
+        self.entities
+            .iter()
+            .filter(|entity| entity.is_environment_entity())
+    }
+
+    /// Number of authored entities (environment excluded).
+    pub fn scene_entity_count(&self) -> usize {
+        self.scene_entities().count()
+    }
+
+    /// Whether the scene carries loader-owned environment entities.
+    pub fn has_environment_entities(&self) -> bool {
+        self.environment_entities().next().is_some()
+    }
+
+    /// Drops the loader-owned environment entities (used when a prefab's
+    /// environment must not leak into the instance that expands it).
+    pub fn remove_environment_entities(&mut self) {
+        self.entities
+            .retain(|entity| !entity.is_environment_entity());
+    }
+
+    /// Format actually written: the current format when the scene was
+    /// loaded/promoted as a component format or an entity carries data only
+    /// the component formats can represent (ids, parents, instances or
+    /// components beyond the canonical render set). Plain legacy scenes stay
+    /// legacy so old fixtures round-trip byte-stably, and programmatic
+    /// component scenes never lose their map.
     fn write_format(&self) -> u32 {
-        if self.format == SCENE_FORMAT_V1 || self.carries_v1_only_data() {
-            SCENE_FORMAT_V1
+        if self.format >= SCENE_FORMAT_V1 || self.carries_v1_only_data() {
+            SCENE_FORMAT_CURRENT
         } else {
             SCENE_FORMAT_LEGACY
         }
@@ -2066,37 +2207,34 @@ impl Scene {
     ///
     /// Loader-owned environment entities are skipped: a legacy scene
     /// materializes them in memory but still writes the root fields, so they
-    /// must not force a format-1 save.
+    /// must not force a component-format save.
     fn carries_v1_only_data(&self) -> bool {
-        self.entities
-            .iter()
-            .filter(|entity| !entity.is_environment_entity())
-            .any(|entity| {
-                entity.instance.is_some()
-                    || entity.attach.is_some()
-                    || entity.parent_id().is_some()
-                    || entity.components.keys().any(|name| {
-                        !matches!(
-                            name.as_str(),
-                            "Name"
-                                | "Transform"
-                                | "Mesh"
-                                | "Material"
-                                | "MeshAttributes"
-                                | "MaterialImages"
-                        )
-                    })
-            })
+        self.scene_entities().any(|entity| {
+            entity.instance.is_some()
+                || entity.attach.is_some()
+                || entity.parent_id().is_some()
+                || entity.components.keys().any(|name| {
+                    !matches!(
+                        name.as_str(),
+                        "Name"
+                            | "Transform"
+                            | "Mesh"
+                            | "Material"
+                            | "MeshAttributes"
+                            | "MaterialImages"
+                    )
+                })
+        })
     }
 
-    /// Whether writing as format 1 would drop entities without ids.
+    /// Whether writing as a component format would drop entities without ids.
     fn needs_id_normalization(&self) -> bool {
-        self.write_format() == SCENE_FORMAT_V1
+        self.write_format() != SCENE_FORMAT_LEGACY
             && self.entities.iter().any(|entity| entity.id.is_none())
     }
 
     /// Whether a root environment field is not represented by a component
-    /// yet and would be lost by a format-1 save (or a component-only load).
+    /// yet and would be lost by a component-format save (or a component-only load).
     pub fn needs_environment_materialization(&self) -> bool {
         let has = |component: &str| {
             self.entities
@@ -2109,17 +2247,17 @@ impl Scene {
     }
 
     /// The scene normalized for writing: ids and environment components are
-    /// materialized when format 1 needs them. Borrowed when nothing changes.
+    /// materialized when the current format needs them. Borrowed when nothing changes.
     fn normalized_for_write(&self) -> Result<Cow<'_, Self>, SceneError> {
         let needs_ids = self.needs_id_normalization();
         let needs_environment =
-            self.write_format() == SCENE_FORMAT_V1 && self.needs_environment_materialization();
+            self.write_format() != SCENE_FORMAT_LEGACY && self.needs_environment_materialization();
         if !needs_ids && !needs_environment {
             return Ok(Cow::Borrowed(self));
         }
         let mut normalized = self.clone();
         if needs_ids {
-            normalized.promote_to_v1();
+            normalized.promote_to_current();
         }
         if needs_environment {
             normalized.materialize_environment()?;
@@ -2128,8 +2266,9 @@ impl Scene {
     }
 
     /// Borrowed on-disk view. A legacy scene stays legacy (so old fixtures
-    /// round-trip byte-stably); editor saves promote to format 1, which
-    /// writes no root environment (ADR 0002).
+    /// round-trip byte-stably); every other scene is written as the current
+    /// format, which keeps no root environment and persists the service
+    /// entities with their marker instead (ADR 0002).
     fn out(&self) -> SceneOut<'_> {
         let format = self.write_format();
         let legacy = format == SCENE_FORMAT_LEGACY;
@@ -2137,12 +2276,16 @@ impl Scene {
             format,
             name: &self.name,
             resources: &self.resources,
-            entities: self
-                .entities
-                .iter()
-                .filter(|entity| !legacy || !entity.is_environment_entity())
-                .map(|entity| entity.out(format))
-                .collect(),
+            entities: if legacy {
+                self.scene_entities()
+                    .map(|entity| entity.out(format))
+                    .collect()
+            } else {
+                self.entities
+                    .iter()
+                    .map(|entity| entity.out(format))
+                    .collect()
+            },
             lights: if legacy { &self.lights } else { &[] },
             camera: legacy.then_some(&self.camera),
             ambient: legacy.then_some(self.ambient),
@@ -2170,8 +2313,8 @@ impl Scene {
     /// (unreachable for the plain data types used here, kept typed).
     pub fn to_ron(&self) -> Result<String, SceneError> {
         // An entity without an id and an unmaterialized root environment
-        // cannot be read back in format 1: normalize them first (exactly
-        // like `promote_to_v1` / the loader) instead of writing a broken or
+        // cannot be read back in a component format: normalize them first (exactly
+        // like `promote_to_current` / the loader) instead of writing a broken or
         // lossy file.
         let normalized = self.normalized_for_write()?;
         Ok(
@@ -2180,61 +2323,74 @@ impl Scene {
         )
     }
 
+    /// Every `component` payload of the scene, in entity order.
+    fn component_values<T: serde::de::DeserializeOwned>(
+        &self,
+        component: &str,
+    ) -> Result<Vec<T>, SceneError> {
+        let mut values = Vec::new();
+        for entity in &self.entities {
+            if let Some(value) = component_value::<T>(
+                entity.components.get(component),
+                entity_label(entity),
+                component,
+            )? {
+                values.push(value);
+            }
+        }
+        Ok(values)
+    }
+
     /// Environment carried by the components (ADR 0002).
     ///
-    /// The infallible view used by renderers: a malformed payload is
-    /// reported to stderr and the legacy root value is kept instead of
-    /// failing a frame. Loaders validate strictly before a scene enters the
-    /// world.
+    /// The infallible view used by renderers. Degradation is per category:
+    /// a malformed `Light` payload keeps the root lights but does not
+    /// discard a valid camera or ambient term (and vice versa), each fallback
+    /// is reported to stderr. Loaders validate strictly before a scene
+    /// enters the world.
+    ///
+    /// Not for per-frame use: the component payloads are JSON and are parsed
+    /// (and the lights cloned) on every call. Call it once per scene change
+    /// and keep the result.
     pub fn environment(&self) -> EnvironmentDesc {
-        match self.environment_checked() {
-            Ok(environment) => environment,
-            Err(error) => {
-                eprintln!("scene: {error}; keeping the root environment");
-                EnvironmentDesc {
-                    ambient: AmbientDesc {
-                        color: self.ambient,
-                    },
-                    lights: self.lights.clone(),
-                    camera: (self.camera != CameraDesc::default()).then(|| self.camera.clone()),
-                }
-            }
+        let parts = EnvironmentParts::read(self);
+        match parts {
+            EnvironmentParts {
+                lights: Ok(lights),
+                cameras: Ok(cameras),
+                ambients: Ok(ambients),
+            } => EnvironmentDesc {
+                ambient: select_ambient(&ambients).unwrap_or(AmbientDesc {
+                    color: self.ambient,
+                }),
+                lights: if lights.is_empty() {
+                    self.lights.clone()
+                } else {
+                    lights
+                },
+                camera: select_active_camera(&cameras),
+            },
+            parts => parts.lenient(self),
         }
     }
 
     /// Strict environment read: every `Light`/`Camera`/`Ambient` payload is
-    /// parsed and the active-camera invariant is enforced.
+    /// parsed.
+    ///
+    /// Ambiguous singletons (several active cameras, several `Ambient`
+    /// components) follow the live-session rule: the first is used and the
+    /// conflict is reported by [`select_active_camera`]/[`select_ambient`].
     ///
     /// # Errors
     ///
-    /// [`SceneError::InvalidEntity`] for a malformed payload or several
-    /// cameras marked active.
+    /// [`SceneError::InvalidEntity`] for a malformed payload.
     pub fn environment_checked(&self) -> Result<EnvironmentDesc, SceneError> {
-        let mut lights = Vec::new();
-        let mut cameras = Vec::new();
-        let mut ambient = None;
-        for entity in &self.entities {
-            let label = entity_label(entity);
-            if let Some(light) =
-                component_value::<LightDesc>(entity.components.get("Light"), label, "Light")?
-            {
-                lights.push(light);
-            }
-            if let Some(camera) =
-                component_value::<CameraDesc>(entity.components.get("Camera"), label, "Camera")?
-            {
-                cameras.push(camera);
-            }
-            if ambient.is_none() {
-                ambient = component_value::<AmbientDesc>(
-                    entity.components.get("Ambient"),
-                    label,
-                    "Ambient",
-                )?;
-            }
-        }
+        let parts = EnvironmentParts::read(self);
+        let lights = parts.lights?;
+        let cameras = parts.cameras?;
+        let ambients = parts.ambients?;
         Ok(EnvironmentDesc {
-            ambient: ambient.unwrap_or(AmbientDesc {
+            ambient: select_ambient(&ambients).unwrap_or(AmbientDesc {
                 color: self.ambient,
             }),
             // No component at all: the root list is the compatibility input
@@ -2246,19 +2402,25 @@ impl Scene {
             } else {
                 lights
             },
-            camera: active_camera(cameras)?,
+            camera: select_active_camera(&cameras),
         })
     }
 
-    /// Active camera of the scene: the marked `Camera` component, else the
-    /// first in entity order, else `None` (then [`Self::camera`] is the
-    /// legacy default).
+    /// Active camera of the scene: the first marked `Camera` component,
+    /// else the first in entity order, else `None` (then [`Self::camera`] is
+    /// the legacy default).
+    ///
+    /// Same selection rule as the live editor session
+    /// (`environment_from_store`), and not for per-frame use for the same
+    /// reason as [`Self::environment`].
     pub fn active_camera(&self) -> Option<CameraDesc> {
         self.environment().camera
     }
 
     /// Camera the viewport should use: the active component when the scene
     /// has one, else the normalized root camera.
+    ///
+    /// Not for per-frame use: see [`Self::environment`].
     pub fn view_camera(&self) -> CameraDesc {
         self.active_camera().unwrap_or_else(|| self.camera.clone())
     }
@@ -2334,8 +2496,8 @@ impl Scene {
     }
 
     /// Rewrites the normalized view fields from the components, so
-    /// `lights`/`camera`/`ambient` always agree with what a format-1 save
-    /// would keep.
+    /// `lights`/`camera`/`ambient` always agree with what a current-format
+    /// save would keep.
     fn sync_environment_view(&mut self) -> Result<(), SceneError> {
         let environment = self.environment_checked()?;
         self.lights = environment.lights;
@@ -2363,36 +2525,95 @@ fn environment_entity(
         name,
         id: Some(id.to_owned()),
         components,
+        environment: true,
         ..EntityDesc::default()
     })
 }
 
 /// The active camera among the `Camera` components.
 ///
-/// Several cameras are allowed; exactly one is active. If none is marked, the
-/// first in file order wins (documented default). More than one marked is an
-/// error: the viewport would be ambiguous.
-fn active_camera(cameras: Vec<CameraDesc>) -> Result<Option<CameraDesc>, SceneError> {
-    let active: Vec<&CameraDesc> = cameras.iter().filter(|camera| camera.active).collect();
-    match active.as_slice() {
-        [camera] => Ok(Some((*camera).clone())),
-        [] if !cameras.is_empty() => {
-            if cameras.len() > 1 {
-                eprintln!(
-                    "scene: {} Camera components, none active; the first is used",
-                    cameras.len()
-                );
-            }
-            Ok(cameras.into_iter().next())
+/// Several cameras are allowed. The first marked `active` wins; if none is
+/// marked the first in order wins. Several marks are ambiguous: the first is
+/// used and the conflict is reported (the save path rejects it). This is the
+/// one rule shared with the live editor session
+/// (`environment_from_store`), so the file and the world never disagree.
+pub fn select_active_camera(cameras: &[CameraDesc]) -> Option<CameraDesc> {
+    let active = cameras.iter().filter(|camera| camera.active).count();
+    if active > 1 {
+        eprintln!("scene: {active} active cameras; the first marked one is used");
+    }
+    cameras
+        .iter()
+        .find(|camera| camera.active)
+        .or_else(|| cameras.first())
+        .cloned()
+}
+
+/// The ambient term among the `Ambient` components.
+///
+/// `Ambient` is a singleton like the active camera: the first wins and a
+/// duplicate is reported, never silently ignored.
+pub fn select_ambient(ambients: &[AmbientDesc]) -> Option<AmbientDesc> {
+    if ambients.len() > 1 {
+        eprintln!(
+            "scene: {} Ambient components; the first is used",
+            ambients.len()
+        );
+    }
+    ambients.first().copied()
+}
+
+/// Parsed environment components of one scene, one result per category so
+/// a malformed payload degrades only its own category.
+struct EnvironmentParts {
+    lights: Result<Vec<LightDesc>, SceneError>,
+    cameras: Result<Vec<CameraDesc>, SceneError>,
+    ambients: Result<Vec<AmbientDesc>, SceneError>,
+}
+
+impl EnvironmentParts {
+    fn read(scene: &Scene) -> Self {
+        Self {
+            lights: scene.component_values("Light"),
+            cameras: scene.component_values("Camera"),
+            ambients: scene.component_values("Ambient"),
         }
-        [] => Ok(None),
-        _ => Err(SceneError::InvalidEntity {
-            entity: "<camera>".to_owned(),
-            message: format!(
-                "{} Camera components are marked active; only one can be",
-                active.len()
-            ),
-        }),
+    }
+
+    /// The root value of each category whose components did not parse.
+    fn lenient(self, scene: &Scene) -> EnvironmentDesc {
+        let lights = match self.lights {
+            Ok(lights) if !lights.is_empty() => lights,
+            Ok(_) => scene.lights.clone(),
+            Err(error) => {
+                eprintln!("scene: {error}; keeping the root lights");
+                scene.lights.clone()
+            }
+        };
+        let ambient = match self.ambients {
+            Ok(ambients) => select_ambient(&ambients).unwrap_or(AmbientDesc {
+                color: scene.ambient,
+            }),
+            Err(error) => {
+                eprintln!("scene: {error}; keeping the root ambient");
+                AmbientDesc {
+                    color: scene.ambient,
+                }
+            }
+        };
+        let camera = match self.cameras {
+            Ok(cameras) => select_active_camera(&cameras)
+                .or_else(|| (scene.camera != CameraDesc::default()).then(|| scene.camera.clone())),
+            Err(error) => {
+                eprintln!("scene: {error}; keeping the root camera");
+                (scene.camera != CameraDesc::default()).then(|| scene.camera.clone())
+            }
+        };
+        EnvironmentDesc {
+            ambient,
+            lights,
+            camera,
+        }
     }
 }
 
@@ -2463,7 +2684,7 @@ fn validate_parents(entities: &[EntityDesc], ids: &[String]) -> Result<(), Scene
 
 impl EntityDesc {
     /// Normalize one on-disk entity. Format 0 supplies the four legacy
-    /// fields; format 1 supplies the component map.
+    /// fields; the component formats supply the component map.
     fn from_file(
         mut raw: EntityFile,
         format: u32,
@@ -2474,6 +2695,7 @@ impl EntityDesc {
         let label = raw.label();
         let name = raw.resolve_name(legacy, &label)?;
         raw.resolve_id(legacy, &name, ids)?;
+        raw.validate_environment_marker()?;
         let (transform, mesh, material) = raw.normalize_render_view(legacy, &name, &label)?;
         let (mesh_attributes, material_images) = raw.take_attributes(legacy, &label)?;
         Ok(Self {
@@ -2488,15 +2710,16 @@ impl EntityDesc {
             components: std::mem::take(&mut raw.components),
             instance: raw.instance.take(),
             attach: raw.attach.take().filter(|id| !id.is_empty()),
+            environment: raw.environment,
         })
     }
 
     /// Borrowed on-disk view of the normalized entity.
     ///
-    /// In format 1 the component map is the contract, but the public
-    /// normalized view (`transform`/`mesh`/`material`, …) is what a caller
-    /// edits after loading, so an existing entry is rewritten from it; a
-    /// non-default view with no entry is written too. Defaults are never
+    /// In a component format the component map is the contract, but the
+    /// public normalized view (`transform`/`mesh`/`material`, …) is what a
+    /// caller edits after loading, so an existing entry is rewritten from it;
+    /// a non-default view with no entry is written too. Defaults are never
     /// materialized: an absent component keeps its load-time default. The
     /// map is borrowed unless a write is actually needed.
     fn out(&self, format: u32) -> EntityOut<'_> {
@@ -2507,8 +2730,8 @@ impl EntityDesc {
             Cow::Borrowed(&self.components)
         };
         if !legacy {
-            // Format 1 has no `name` field: the `Name` component is the
-            // identity and is always present, even when empty.
+            // Component formats have no `name` field: the `Name` component
+            // is the identity and is always present, even when empty.
             write_view(&mut components, "Name", &self.name, |_| true);
             // Environment entities carry only their environment component:
             // the normalized render view defaults must not be materialized
@@ -2536,6 +2759,7 @@ impl EntityDesc {
             id: if legacy { None } else { self.id.as_deref() },
             parent: self.parent_id(),
             attach: self.attach.as_deref().filter(|id| !id.is_empty()),
+            environment: !legacy && self.environment,
             components: CanonicalComponents(components),
             instance: self.instance.as_ref(),
             transform: legacy.then_some(&self.transform),
@@ -3716,15 +3940,12 @@ Scene(
 "#;
 
     /// ADR 0002: a legacy root environment becomes components once, and a
-    /// format-1 save writes no root lists and reloads without duplicates.
+    /// current-format save writes no root lists and reloads without
+    /// duplicates.
     #[test]
-    fn legacy_environment_materializes_once_and_format_1_saves_component_only() {
+    fn legacy_environment_materializes_once_and_current_format_saves_component_only() {
         let scene = Scene::from_ron(FULL_SCENE_RON).expect("legacy scene");
-        let materialized: Vec<&EntityDesc> = scene
-            .entities
-            .iter()
-            .filter(|entity| entity.is_environment_entity())
-            .collect();
+        let materialized: Vec<&EntityDesc> = scene.environment_entities().collect();
         assert_eq!(
             materialized.len(),
             3,
@@ -3744,10 +3965,10 @@ Scene(
             "no duplicates"
         );
 
-        // A format-1 save carries the environment as components only.
+        // A current-format save carries the environment as components only.
         let mut promoted = scene.clone();
-        promoted.promote_to_v1();
-        let text = promoted.to_ron().expect("format 1 save");
+        promoted.promote_to_current();
+        let text = promoted.to_ron().expect("current-format save");
         for root in ["    lights:", "    camera:", "    ambient:"] {
             assert!(!text.contains(root), "root `{root}` written: {text}");
         }
@@ -3769,7 +3990,7 @@ Scene(
     fn component_only_scene_loads_without_root_lists() {
         let ron = r#"
 Scene(
-    format: 1,
+    format: 2,
     name: "components",
     entities: [
         (id: "key", components: {
@@ -3795,6 +4016,57 @@ Scene(
         assert_eq!(camera.position, Vec3::new(0.0, 2.5, 9.0));
         // Nothing was materialized: the three entities are the authored ones.
         assert_eq!(scene.entities.len(), 3);
+    }
+
+    /// The root `ambient` field has two historical RON shapes: the bare
+    /// array (implicit_some writers) and the explicit `Some(...)`/`None`
+    /// wrapper. Both must read the same through the untagged adapter.
+    #[test]
+    fn root_ambient_reads_bare_and_wrapped_ron_forms() {
+        let scene = |ambient: &str| {
+            Scene::from_ron(&format!(
+                r#"Scene(format: 2, name: "ambient", entities: [], lights: [], {ambient})"#
+            ))
+        };
+        for ambient in ["ambient: (0.1, 0.2, 0.3)", "ambient: Some((0.1, 0.2, 0.3))"] {
+            let parsed = scene(ambient).unwrap_or_else(|error| panic!("{ambient}: {error}"));
+            assert_eq!(parsed.ambient, [0.1, 0.2, 0.3], "{ambient}");
+        }
+        assert_eq!(
+            scene("ambient: None").expect("explicit none").ambient,
+            DEFAULT_AMBIENT
+        );
+        // Round trip: format 2 writes no root mirror, the component keeps the
+        // value, and the reload reads it back.
+        let text = scene("ambient: (0.1, 0.2, 0.3)")
+            .expect("bare ambient")
+            .to_ron()
+            .expect("save");
+        assert!(!text.contains("ambient:"), "no root mirror: {text}");
+        assert_eq!(
+            Scene::from_ron(&text).expect("reload").ambient,
+            [0.1, 0.2, 0.3]
+        );
+    }
+
+    /// The `__environment` prefix is reserved: an authored entity carrying it
+    /// is rejected instead of silently disappearing from a legacy save. A
+    /// marked service entity is accepted and survives the round trip.
+    #[test]
+    fn reserved_environment_prefix_requires_the_marker() {
+        let foreign = r#"Scene(format: 2, name: "x", entities: [(id: "__environment-foo", components: {"Name": "Foo"})], lights: [])"#;
+        let error = Scene::from_ron(foreign).expect_err("unmarked reserved id");
+        assert!(error.to_string().contains("reserved"), "{error}");
+        // Format 0 derives the id from the display name: same rejection.
+        let legacy = r#"Scene(name: "x", entities: [(name: "__environment-foo", transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)), mesh: Sphere(radius: 1.0, segments: 8, rings: 4), material: Dielectric(base_color: (1.0, 1.0, 1.0), roughness: 0.5))], lights: [], camera: (position: (0.0, 2.5, 9.0), target: (0.0, 0.0, 0.0), up: (0.0, 1.0, 0.0), fov: 60.0, near: 0.1, far: 100.0), ambient: (0.1, 0.1, 0.15))"#;
+        assert!(Scene::from_ron(legacy).is_err(), "legacy derived prefix");
+        let marked = r#"Scene(format: 2, name: "x", entities: [(id: "__environment-foo", environment: true, components: {"Name": "Foo", "Ambient": (color: (0.1, 0.2, 0.3))})], lights: [])"#;
+        let scene = Scene::from_ron(marked).expect("marked service entity");
+        assert_eq!(scene.environment_entities().count(), 1);
+        let saved = scene.to_ron().expect("save");
+        let reloaded = Scene::from_ron(&saved).expect("reload");
+        assert_eq!(reloaded.environment_entities().count(), 1);
+        assert_eq!(reloaded.ambient, [0.1, 0.2, 0.3]);
     }
 
     /// The active-camera marker is a component field, so it survives a save.
@@ -3823,7 +4095,7 @@ Scene(
                 ..EntityDesc::default()
             });
         }
-        scene.promote_to_v1();
+        scene.promote_to_current();
         let text = scene.to_ron().expect("save");
         let reparsed = Scene::from_ron(&text).expect("reload");
         assert!(
@@ -3847,10 +4119,16 @@ Scene(
             scene.entities[0].components["Velocity"],
             serde_json::json!([1.0, 2.0, 3.0])
         );
-        let first = scene.to_ron().expect("serialize format 1");
-        let reparsed = Scene::from_ron(&first).expect("re-parse format 1");
+        let first = scene.to_ron().expect("serialize current format");
+        let mut reparsed = Scene::from_ron(&first).expect("re-parse current format");
+        // A format-1 file is upgraded on write; the payload is unchanged.
+        assert_eq!(reparsed.format, SCENE_FORMAT_CURRENT);
+        reparsed.format = scene.format;
         assert_eq!(reparsed, scene);
-        assert_eq!(first, reparsed.to_ron().expect("re-serialize format 1"));
+        assert_eq!(
+            first,
+            reparsed.to_ron().expect("re-serialize current format")
+        );
     }
 
     #[test]
@@ -3865,11 +4143,7 @@ Scene(
             .map(|e| e.id.as_deref().unwrap())
             .collect();
         assert_eq!(ids, ["dielectric", "metal", "coat"]);
-        for entity in old
-            .entities
-            .iter()
-            .filter(|entity| !entity.is_environment_entity())
-        {
+        for entity in old.scene_entities() {
             assert_eq!(entity.parent, None);
             for component in ["Name", "Transform", "Mesh", "Material"] {
                 assert!(entity.components.contains_key(component), "{component}");
@@ -3879,7 +4153,7 @@ Scene(
         let legacy_ron = old.to_ron().expect("legacy serialization");
         assert!(!legacy_ron.contains("format: 1"));
         let mut promoted = old;
-        promoted.promote_to_v1();
+        promoted.promote_to_current();
         let ron = promoted.to_ron().expect("promoted serialization");
         let parsed = Scene::from_ron(&ron).expect("promoted parse");
         // The first write normalizes `f32` decimals (0.9 → "0.9"), so the
@@ -3961,7 +4235,9 @@ Scene(
         let instance = scene.entities[1].instance.as_ref().expect("instance kept");
         assert_eq!(instance.scene, "assets/prefabs/guard.ron");
         assert!(instance.overrides.contains_key("Transform"));
-        let reparsed = Scene::from_ron(&scene.to_ron().unwrap()).expect("round trip");
+        let mut reparsed = Scene::from_ron(&scene.to_ron().unwrap()).expect("round trip");
+        assert_eq!(reparsed.format, SCENE_FORMAT_CURRENT);
+        reparsed.format = scene.format;
         assert_eq!(reparsed, scene);
     }
 
@@ -4251,39 +4527,113 @@ Scene(
         ));
     }
 
+    /// A malformed payload degrades its own category only: the valid
+    /// camera/ambient components survive a broken Light (and the root mirror
+    /// is the fallback of that category). Several Ambient components follow
+    /// the same first-wins rule as several cameras.
+    #[test]
+    fn environment_degrades_per_category_and_handles_duplicate_ambient() {
+        let light = |intensity: f32| {
+            serde_json::from_value(serde_json::json!({
+                "Directional": {"direction": [0.0, 1.0, 0.0], "intensity": intensity, "color": [1.0, 1.0, 1.0]}
+            }))
+            .expect("light payload")
+        };
+        let camera = |y: f32| {
+            serde_json::from_value(serde_json::json!({
+                "position": [0.0, y, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0],
+                "fov": 60.0, "near": 0.1, "far": 100.0
+            }))
+            .expect("camera payload")
+        };
+        let mut scene = Scene {
+            lights: vec![light(1.0)],
+            camera: camera(2.5),
+            ambient: [0.9, 0.9, 0.9],
+            ..Scene::default()
+        };
+        let entity = |id: &str, component: &str, value: serde_json::Value| EntityDesc {
+            id: Some(id.to_owned()),
+            components: [(component.to_owned(), value)].into_iter().collect(),
+            ..EntityDesc::default()
+        };
+        scene
+            .entities
+            .push(entity("broken", "Light", serde_json::json!({"Nope": {}})));
+        scene.entities.push(entity(
+            "view",
+            "Camera",
+            serde_json::json!({
+                "position": [0.0, 4.0, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0],
+                "fov": 60.0, "near": 0.1, "far": 100.0
+            }),
+        ));
+        scene.entities.push(entity(
+            "glow",
+            "Ambient",
+            serde_json::json!({"color": [0.2, 0.3, 0.4]}),
+        ));
+        scene.entities.push(entity(
+            "glow-2",
+            "Ambient",
+            serde_json::json!({"color": [0.5, 0.5, 0.5]}),
+        ));
+
+        assert!(
+            scene.environment_checked().is_err(),
+            "the broken payload is reported"
+        );
+        let environment = scene.environment();
+        assert_eq!(
+            environment.lights, scene.lights,
+            "the broken Light keeps only the root lights"
+        );
+        assert_eq!(
+            environment.camera.expect("valid camera").position,
+            Vec3::new(0.0, 4.0, 9.0),
+            "a broken Light does not discard the camera"
+        );
+        assert_eq!(
+            environment.ambient.color,
+            [0.2, 0.3, 0.4],
+            "the first Ambient wins, like the first camera"
+        );
+    }
+
     #[test]
     fn active_camera_rule_handles_several_cameras() {
-        let camera = |active: &str| {
+        // The two cameras differ by height, so the chosen one is visible.
+        let camera = |active: &str, y: f32| {
             format!(
-                r#""Camera": {{"position": [0.0, 2.5, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0{active}}},"#
+                r#""Camera": {{"position": [0.0, {y}, 9.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 60.0, "near": 0.1, "far": 100.0{active}}},"#
             )
         };
         let two = |first: &str, second: &str| {
             V1_SCENE_RON
                 .replace(
                     "\"Velocity\": [1.0, 2.0, 3.0],",
-                    &format!("{} \"Velocity\": [1.0, 2.0, 3.0],", camera(first)),
+                    &format!("{} \"Velocity\": [1.0, 2.0, 3.0],", camera(first, 2.5)),
                 )
                 .replace(
                     "\"Name\": \"Weapon\",",
-                    &format!("\"Name\": \"Weapon\", {}", camera(second)),
+                    &format!("\"Name\": \"Weapon\", {}", camera(second, 3.5)),
                 )
         };
         // Marked camera wins over the earlier one.
         let scene = Scene::from_ron(&two(r#", "active": false"#, r#", "active": true"#))
             .expect("two cameras");
-        assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));
+        assert_eq!(scene.camera.position, Vec3::new(0.0, 3.5, 9.0));
         // No marker: the first in file order is the documented default.
         let scene = Scene::from_ron(&two("", "")).expect("default");
         assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));
-        // Two markers are ambiguous.
-        let error = Scene::from_ron(&two(r#", "active": true"#, r#", "active": true"#))
-            .expect_err("two active cameras");
-        assert!(error.to_string().contains("active"), "{error}");
+        // Two markers: same rule as the live session, the first marked wins.
+        let scene = Scene::from_ron(&two(r#", "active": true"#, r#", "active": true"#))
+            .expect("first marked wins");
+        assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));
         // One camera stays the scene camera.
         let single = V1_SCENE_RON.replace(
             "\"Velocity\": [1.0, 2.0, 3.0],",
-            &format!("{} \"Velocity\": [1.0, 2.0, 3.0],", camera("")),
+            &format!("{} \"Velocity\": [1.0, 2.0, 3.0],", camera("", 2.5)),
         );
         let scene = Scene::from_ron(&single).expect("one camera");
         assert_eq!(scene.camera.position, Vec3::new(0.0, 2.5, 9.0));

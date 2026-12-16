@@ -112,8 +112,9 @@ use crate::{
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
-    AmbientDesc, BodyDesc, CameraDesc, DEFAULT_AMBIENT, EntityDesc, EnvironmentDesc, LightDesc,
-    MaterialDesc, MeshDesc, Scene, TransformDesc,
+    AmbientDesc, BodyDesc, CameraDesc, DEFAULT_AMBIENT, ENVIRONMENT_ENTITY_PREFIX, EntityDesc,
+    EnvironmentDesc, LightDesc, MaterialDesc, MeshDesc, Scene, TransformDesc, select_active_camera,
+    select_ambient,
 };
 use ornis_audio::{AudioPlugin, bridge::install_gameplay_audio_bridge};
 
@@ -329,6 +330,9 @@ struct PlaySnapshot {
     instance_members: HashSet<Entity>,
     /// Instance references at Play start.
     instance_descs: HashMap<Entity, ornis_assets::InstanceDesc>,
+    /// Loader-owned environment entities at Play start (the environment
+    /// marker of the live entity list).
+    environment_entities: HashSet<Entity>,
     /// Prefab files of the last load at Play start.
     reference_paths: Vec<PathBuf>,
     /// Stable scene ids at Play start; ids created during Play are dropped on Stop.
@@ -360,7 +364,7 @@ pub struct EditorSession {
     /// Scene label round-tripped through `Scene::name` on save/load.
     scene_name: String,
     /// Format of the scene file last loaded or saved. Drives the `migrated`
-    /// flag of `scene_saved`: a legacy file is rewritten as format 1 by its
+    /// flag of `scene_saved`: a legacy file is rewritten as the current format by its
     /// first save, later saves report no migration.
     loaded_format: u32,
     /// Path of that file (`None` for text loads without a path).
@@ -396,6 +400,10 @@ pub struct EditorSession {
     /// Named resource header of the loaded scene file (`ext_resource`
     /// analogue). Kept so a save never drops authored references.
     scene_resources: Vec<ornis_assets::ResourceDesc>,
+    /// Loader-owned environment entities (ADR 0002) among `alive`: the one
+    /// marker that tells service state from authored content. Kept in sync on
+    /// spawn, despawn and Play snapshot restore.
+    environment_entities: HashSet<Entity>,
     /// Entities created by expanding a reference (`Model`, nested scenes):
     /// they replicate and render, but the file keeps only their container's
     /// component, so they are never saved themselves.
@@ -476,7 +484,7 @@ impl Default for EditorSession {
             alive: Vec::new(),
             scene_name: "scene".into(),
             // No file behind a fresh session: a save is not a migration.
-            loaded_format: ornis_assets::SCENE_FORMAT_V1,
+            loaded_format: ornis_assets::SCENE_FORMAT_CURRENT,
             loaded_path: None,
             version: SceneVersion::ZERO,
             last_saved: None,
@@ -487,6 +495,7 @@ impl Default for EditorSession {
             pending_errors: Vec::new(),
             pending_warnings: Vec::new(),
             scene_resources: Vec::new(),
+            environment_entities: HashSet::new(),
             instance_members: HashSet::new(),
             instance_descs: HashMap::new(),
             loaded_assets: Vec::new(),
@@ -598,6 +607,7 @@ impl EditorSession {
                     scene_resources: self.scene_resources.clone(),
                     instance_members: self.instance_members.clone(),
                     instance_descs: self.instance_descs.clone(),
+                    environment_entities: self.environment_entities.clone(),
                     reference_paths: self.reference_paths.clone(),
                     scene_ids: self.scene_ids.clone(),
                     id_entities: self.id_entities.clone(),
@@ -832,6 +842,15 @@ impl EditorSession {
             Some(requested) => requested.to_owned(),
             None => "entity".to_owned(),
         };
+        // `__environment` is reserved for loader-owned service entities: an
+        // authored name must not produce an id the loader rejects on reload.
+        let base = if base.starts_with(ENVIRONMENT_ENTITY_PREFIX)
+            && !self.environment_entities.contains(&entity)
+        {
+            format!("entity-{base}")
+        } else {
+            base
+        };
         let id = self.id_allocator.claim(&base);
         self.id_entities.insert(id.clone(), entity);
         self.scene_ids.insert(entity, id.clone());
@@ -939,6 +958,10 @@ impl EditorSession {
             .retain(|entity| alive.contains(entity));
         self.instance_descs
             .retain(|entity, _| alive.contains(entity));
+        // A destroyed service entity must not keep its marker: handles are
+        // recycled and the next entity with the same id is authored.
+        self.environment_entities
+            .retain(|entity| alive.contains(entity));
         // The allocator mirrors `id_entities`: rebuild after removals so it
         // hands out the smallest free suffix again.
         self.id_allocator =
@@ -1352,7 +1375,7 @@ impl EditorSession {
         self.pending_warnings.extend(warnings);
         // Saves always write the current format, even if the source file was
         // legacy; ids and component payloads were assigned on load.
-        scene.promote_to_v1();
+        scene.promote_to_current();
         // Last line of defense for the active-camera invariant: several
         // cameras are fine, several *active* ones are not (the loader would
         // reject the file). Whatever path set them, it must not reach disk.
@@ -1388,10 +1411,10 @@ impl EditorSession {
         }
         atomic_write(resolved, &ron)?;
         // Rewriting the source (or the first save of a text-loaded scene)
-        // makes format 1 the new on-disk state. A "Save As" elsewhere leaves
+        // makes the current format the new on-disk state. A "Save As" elsewhere leaves
         // the still-legacy source flagged for its own next save.
         if source.as_deref().is_none_or(|source| source == resolved) {
-            self.loaded_format = ornis_assets::SCENE_FORMAT_V1;
+            self.loaded_format = ornis_assets::SCENE_FORMAT_CURRENT;
             self.loaded_path = Some(resolved.to_path_buf());
         }
         self.last_saved = Some(SavedFingerprint::capture(resolved));
@@ -1442,7 +1465,7 @@ impl EditorSession {
         scratch.scene_roots = self.scene_roots.clone();
         scratch.load_scene_file(source)?;
         let mut scene = scratch.baked_scene();
-        scene.promote_to_v1();
+        scene.promote_to_current();
         let ron = scene
             .to_ron()
             .map_err(|e| SceneFileError::Serialize(e.to_string()))?;
@@ -1463,7 +1486,7 @@ impl EditorSession {
         scene
     }
 
-    /// Whether saving to `path` would rewrite a legacy file as format 1
+    /// Whether saving to `path` would rewrite a legacy file as the current format
     /// (same source file, or a text-loaded scene with no path).
     pub fn would_migrate(&self, path: &Path) -> bool {
         self.loaded_format == ornis_assets::SCENE_FORMAT_LEGACY
@@ -1693,9 +1716,9 @@ fn project_scene(world: &EditorSession, projection: Projection) -> (Scene, Vec<S
         resources: world.scene_resources.clone(),
         // The live world is component-shaped: the environment entities are
         // already in `entities`, so the root lists are only a view and a
-        // format-1 write is exact. Default-implicit camera/ambient are not
+        // component-format write is exact. Default-implicit camera/ambient are not
         // re-materialized on the next load.
-        format: ornis_assets::SCENE_FORMAT_V1,
+        format: ornis_assets::SCENE_FORMAT_CURRENT,
     };
     (scene, warnings)
 }
@@ -1839,6 +1862,9 @@ fn spawn_scene_entity(
     };
     let entity = store.create_entity();
     session.alive.push(entity);
+    if desc.is_environment_entity() {
+        session.environment_entities.insert(entity);
+    }
     session.assign_scene_id(entity, Some(id));
     let Some(store) = session.store_mut() else {
         return Err(SceneLoadError::new("editor world has no component store"));
@@ -2053,6 +2079,9 @@ fn entity_desc(
             ..EntityDesc::default()
         },
     };
+    // Service state is a marker on the live entity, not a component guess:
+    // the projection carries it so a save can keep or drop it by format.
+    desc.environment = world.environment_entities.contains(&entity);
     // A skipped parent means the saved link is not the direct one. A member
     // has a stable id, so the precise link is recorded as `attach` and
     // restored on load (the local pose stays member-relative). Chrome and
@@ -2149,6 +2178,9 @@ fn entity_desc_from(
         components,
         instance: None,
         attach: None,
+        // The caller (`entity_desc`/`snapshot_to_scene`) sets the marker from
+        // the live entity set; the store itself does not carry it.
+        environment: false,
     }
 }
 
@@ -2178,6 +2210,7 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
                 instance: snapshot.instance_descs.get(&e).cloned(),
                 ..entity_desc_from(store, e, ids.get(&e).cloned(), parent)
             };
+            desc.environment = snapshot.environment_entities.contains(&e);
             if let Some(direct) = store
                 .read_lane::<ChildOf>()
                 .and_then(|lane| lane.get(e).copied())
@@ -2213,7 +2246,7 @@ fn snapshot_to_scene(snapshot: &PlaySnapshot) -> (Scene, Vec<String>) {
             camera: environment.camera.unwrap_or_default(),
             ambient: environment.ambient.color,
             resources: snapshot.scene_resources.clone(),
-            format: ornis_assets::SCENE_FORMAT_V1,
+            format: ornis_assets::SCENE_FORMAT_CURRENT,
         },
         warnings,
     )
@@ -2262,6 +2295,7 @@ fn restore_play_snapshot(world: &mut EditorSession, snapshot: PlaySnapshot) {
     world.scene_resources = snapshot.scene_resources;
     world.instance_members = snapshot.instance_members;
     world.instance_descs = snapshot.instance_descs;
+    world.environment_entities = snapshot.environment_entities;
     world.reference_paths = snapshot.reference_paths;
 }
 
@@ -2276,7 +2310,13 @@ fn scene_json(world: &EditorSession) -> String {
                     .read_lane::<ChildOf>()
                     .and_then(|lane| lane.get(e).copied())
                     .map(|link| link.parent().id());
-                entity_json(store, e, parent, world.instance_members.contains(&e))
+                entity_json(
+                    store,
+                    e,
+                    parent,
+                    world.instance_members.contains(&e),
+                    world.environment_entities.contains(&e),
+                )
             })
         })
         .collect();
@@ -2890,19 +2930,12 @@ fn environment_from_store(store: &SmartStore, alive: &[Entity]) -> EnvironmentDe
     drop(lights_lane);
     drop(camera_lane);
     drop(ambient_lane);
-    let active = cameras.iter().filter(|camera| camera.active).count();
-    if active > 1 {
-        eprintln!("scene: {active} active cameras; the first marked one is used");
-    }
-    let camera = cameras
-        .iter()
-        .find(|camera| camera.active)
-        .or_else(|| cameras.first())
-        .cloned();
+    let ambients: Vec<AmbientDesc> = ambient.into_iter().collect();
     EnvironmentDesc {
-        ambient: ambient.unwrap_or_default(),
+        ambient: select_ambient(&ambients).unwrap_or_default(),
         lights,
-        camera,
+        // The one camera rule, shared with `Scene::environment_checked`.
+        camera: select_active_camera(&cameras),
     }
 }
 
@@ -3114,7 +3147,7 @@ fn handle_custom(
                 }
             };
             // The first save of a legacy scene rewrites the whole file in
-            // format 1; announce that instead of leaving it a silent diff.
+            // the current format; announce that instead of leaving it a silent diff.
             // "Save As" to another path is not a migration of the source.
             let migrated = world.would_migrate(path.as_path());
             match world.save_scene_file(&path) {
@@ -3348,6 +3381,7 @@ fn entity_json(
     entity: Entity,
     parent: Option<u32>,
     instance_member: bool,
+    environment: bool,
 ) -> Value {
     let mut components = serde_json::Map::new();
     for meta in REGISTRY.iter() {
@@ -3369,6 +3403,11 @@ fn entity_json(
     // Same shape as `EntitySnapshot` (the field is skipped when false).
     if instance_member {
         object.insert("instance_member".to_owned(), Value::Bool(true));
+    }
+    // The one environment marker travels to replica clients, so they never
+    // have to guess it from the components.
+    if environment {
+        object.insert("environment".to_owned(), Value::Bool(true));
     }
     Value::Object(object)
 }
@@ -3655,7 +3694,7 @@ fn scene_file_path() -> PathBuf {
 }
 
 /// Backup file of a scene: `<name>.bak` next to it (written once before a
-/// legacy → format 1 migration).
+/// legacy → current-format migration).
 fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".bak");
@@ -5555,7 +5594,7 @@ mod tests {
 
         let on_disk =
             Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
-        assert_eq!(on_disk.format, ornis_assets::SCENE_FORMAT_V1);
+        assert_eq!(on_disk.format, ornis_assets::SCENE_FORMAT_CURRENT);
         for component in ["Collider", "Body", "Velocity"] {
             assert!(
                 on_disk.entities[0].components.contains_key(component),
@@ -5804,7 +5843,7 @@ mod tests {
         );
         let on_disk =
             Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
-        assert_eq!(on_disk.format, ornis_assets::SCENE_FORMAT_V1);
+        assert_eq!(on_disk.format, ornis_assets::SCENE_FORMAT_CURRENT);
 
         world.handle_command(
             &custom("save_scene", r#"{"path":"editor/scene.ron"}"#),
@@ -5813,7 +5852,10 @@ mod tests {
         let events = drain_all(&ev_rx);
         let saved: Value =
             serde_json::from_str(&custom_events(&events, "scene_saved")[0]).expect("payload");
-        assert_eq!(saved["migrated"], false, "the file is format 1 now");
+        assert_eq!(
+            saved["migrated"], false,
+            "the file is the current format now"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6037,7 +6079,7 @@ mod tests {
     }
 
     /// ADR 0002: a legacy file materializes its environment once; saving as
-    /// format 1 writes no root lists and reloading adds no duplicate entities.
+    /// the current format writes no root lists and reloading adds no duplicate entities.
     #[test]
     fn legacy_environment_materializes_once_across_save_and_reload() {
         let ron = fs::read_to_string(scene_file_path()).expect("editor/scene.ron readable");
@@ -6052,7 +6094,10 @@ mod tests {
             "authored entities plus the materialized environment"
         );
 
-        let saved = world.to_scene().to_ron().expect("save as format 1");
+        let saved = world
+            .to_scene()
+            .to_ron()
+            .expect("save as the current format");
         for root in ["    lights:", "    camera:", "    ambient:"] {
             assert!(!saved.contains(root), "root `{root}` written: {saved}");
         }

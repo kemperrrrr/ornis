@@ -225,8 +225,8 @@ pub(crate) fn parse_scene_components(
 /// does not already carry: the map is authoritative at spawn, so a parsed
 /// component is never overwritten by the (possibly stale) view field.
 ///
-/// `legacy` keeps format-0 behavior (the four fields are the file). In
-/// format 1 a *default* value the file does not carry is skipped: a group,
+/// `legacy` keeps format-0 behavior (the four fields are the file). In a
+/// component format a *default* value the file does not carry is skipped: a group,
 /// an empty entity or a light-only entity must not become a visible unit
 /// sphere, and `load → save` must keep the same component set. Non-default
 /// values (a scene built in code) are still written.

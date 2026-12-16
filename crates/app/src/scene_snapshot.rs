@@ -36,9 +36,11 @@ pub struct SceneSnapshot {
     pub sequence: u64,
     /// Renderable scene description reconstructed from the snapshot.
     pub scene: Scene,
-    /// Server identity and editor marks, in the same order as
-    /// [`scene.entities`](Scene::entities). The replica applies the marks
-    /// to its local handles and uses the ids to address the server.
+    /// Server identity and editor marks, in the same order as the authored
+    /// entities ([`Scene::scene_entities`]). Loader-owned environment
+    /// entities are spawned but not addressable, so they have no entry here;
+    /// the replica applies the marks to its local handles and uses the ids to
+    /// address the server.
     pub meta: Vec<SnapshotEntityMeta>,
 }
 
@@ -87,11 +89,16 @@ struct ApiScene {
     #[serde(default)]
     pub entities: Vec<ApiEntity>,
     /// Legacy root mirrors. The components on the entities are the source of
-    /// truth (ADR 0002); the fields are kept for older servers and
-    /// materialized into components when no entity carries them yet.
+    /// truth (ADR 0002); the fields are kept for older servers and read as
+    /// the fallback when no entity carries them yet.
+    ///
+    /// `camera` stays required on purpose: a truncated payload (`{}`,
+    /// `{"version":1}`) must fail here instead of parsing as an empty scene,
+    /// because the caller uses the error as its fallback signal. The
+    /// placeholder `camera: null` of the backend is rejected for the same
+    /// reason.
     #[serde(default)]
     pub lights: Vec<LightDesc>,
-    #[serde(default)]
     pub camera: CameraDesc,
     #[serde(default)]
     pub ambient: [f32; 3],
@@ -116,6 +123,11 @@ struct ApiEntity {
     pub parent: Option<u32>,
     #[serde(default)]
     pub editor: EditorMarks,
+    /// Loader-owned environment entity, published by the server from the
+    /// same [`EntityDesc::environment`] marker the file loader uses.
+    /// Absent (false) for content entities and for older servers.
+    #[serde(default)]
+    pub environment: bool,
     pub components: RenderComponents,
 }
 
@@ -149,17 +161,6 @@ struct RenderComponents {
 }
 
 impl RenderComponents {
-    /// Whether this entity is a loader-owned environment carrier: it has an
-    /// environment component and none of the render triple. Such entities
-    /// keep a reserved scene id so renderers skip them (a mesh lamp has both
-    /// a `Light` and a `Mesh` and is not one).
-    fn is_environment_only(&self) -> bool {
-        (self.light.is_some() || self.camera.is_some() || self.ambient.is_some())
-            && self.transform.is_none()
-            && self.mesh.is_none()
-            && self.material.is_none()
-    }
-
     /// The entity's registry components as JSON, keyed by canonical name.
     ///
     /// Every component travels in the map (the server publishes the registry
@@ -244,6 +245,7 @@ fn entity_entry(
         generation,
         parent,
         editor,
+        environment,
         components,
     } = entity;
     let wire_parent = parent.filter(|parent| scene_ids.contains_key(parent));
@@ -260,6 +262,7 @@ fn entity_entry(
         components: component_map,
         id: entity_id,
         parent,
+        environment,
         ..EntityDesc::default()
     };
     let meta = SnapshotEntityMeta {
@@ -277,31 +280,22 @@ impl ApiScene {
         // A parent that is not part of this snapshot (filtered or omitted)
         // would make the replica reject the whole scene and freeze on the
         // last frame. Degrade to a root instead; ids are unique per snapshot.
-        //
-        // Environment entities get a reserved id (the transport otherwise
-        // only carries the numeric handle): the replica loader and the
-        // render-only world recognize them and never draw them as spheres.
         let scene_ids: std::collections::HashMap<u32, String> = self
             .entities
             .iter()
-            .filter_map(|entity| {
-                let id = entity.id?;
-                Some((
-                    id,
-                    if entity.components.is_environment_only() {
-                        format!("{}-{id}", ornis_assets::scene::ENVIRONMENT_ENTITY_PREFIX)
-                    } else {
-                        format!("e{id}")
-                    },
-                ))
-            })
+            .filter_map(|entity| entity.id.map(|id| (id, format!("e{id}"))))
             .collect();
         let mut entities = Vec::with_capacity(self.entities.len());
         let mut meta = Vec::with_capacity(self.entities.len());
         for entity in self.entities {
             let (desc, entry) = entity_entry(entity, &scene_ids);
+            // The service entities are spawned (their components drive the
+            // environment) but carry no addressable mark: `meta` stays
+            // positional with the authored view of the replica world.
+            if !desc.is_environment_entity() {
+                meta.push(entry);
+            }
             entities.push(desc);
-            meta.push(entry);
         }
         let scene = Scene {
             name: "live".to_string(),
@@ -312,7 +306,7 @@ impl ApiScene {
             lights: self.lights,
             camera: self.camera,
             ambient: self.ambient,
-            format: ornis_assets::SCENE_FORMAT_V1,
+            format: ornis_assets::SCENE_FORMAT_CURRENT,
             ..Scene::default()
         };
         SceneSnapshot {
@@ -349,11 +343,7 @@ mod tests {
     /// Authored entities of a parsed snapshot: the materialized environment
     /// entities are loader-owned and counted separately.
     fn authored(scene: &Scene) -> usize {
-        scene
-            .entities
-            .iter()
-            .filter(|entity| !entity.is_environment_entity())
-            .count()
+        scene.scene_entity_count()
     }
 
     #[test]

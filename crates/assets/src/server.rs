@@ -495,14 +495,12 @@ impl AssetServer {
     pub fn instantiate(&self, engine: &mut Engine, id: AssetId) -> Option<Vec<Entity>> {
         let scene = self.scenes.get(&id)?;
         let store = engine.world_mut().store_mut()?;
-        let mut out = Vec::with_capacity(scene.entities.len());
+        // Only authored entities become render assets (the environment is
+        // consumed through its components).
+        let mut out = Vec::with_capacity(scene.scene_entity_count());
         // Environment entities (ADR 0002) are not renderable assets: the
         // lighting is consumed through the components, never a unit sphere.
-        for desc in scene
-            .entities
-            .iter()
-            .filter(|desc| !desc.is_environment_entity())
-        {
+        for desc in scene.scene_entities() {
             out.push(insert_asset_entity(store, desc));
         }
         Some(out)
@@ -666,11 +664,7 @@ mod tests {
         assert!(server.contains(id));
         let scene = server.get_scene(id).expect("stored");
         assert_eq!(
-            scene
-                .entities
-                .iter()
-                .filter(|entity| !entity.is_environment_entity())
-                .count(),
+            scene.scene_entity_count(),
             5,
             "authored entities; the environment is materialized separately"
         );
@@ -693,11 +687,7 @@ mod tests {
         let scene = server.get_scene(id).expect("stored");
         assert_eq!(scene.name, "demo_showcase");
         assert_eq!(
-            scene
-                .entities
-                .iter()
-                .filter(|entity| !entity.is_environment_entity())
-                .count(),
+            scene.scene_entity_count(),
             7,
             "authored entities; the environment is materialized separately"
         );
@@ -796,14 +786,7 @@ mod tests {
         let id = server.load_scene_ron(DEMO_RON).expect("demo scene loads");
         let serialized = server.scene_ron(id).expect("re-serialize");
         let reparsed = parse_scene_ron(&serialized).expect("re-parse");
-        assert_eq!(
-            reparsed
-                .entities
-                .iter()
-                .filter(|entity| !entity.is_environment_entity())
-                .count(),
-            5
-        );
+        assert_eq!(reparsed.scene_entity_count(), 5);
         assert_eq!(reparsed.name, "demo");
         let reserialized = reparsed.to_ron().expect("re-serialize twice");
         assert_eq!(serialized, reserialized);
@@ -1134,16 +1117,7 @@ mod tests {
         let path = temp_file("scene.RON", DEMO_RON.as_bytes());
         let mut server = AssetServer::new();
         let handle: Handle<Scene> = server.load(&path).expect("ron loads");
-        assert_eq!(
-            server
-                .get(&handle)
-                .expect("stored")
-                .entities
-                .iter()
-                .filter(|entity| !entity.is_environment_entity())
-                .count(),
-            5
-        );
+        assert_eq!(server.get(&handle).expect("stored").scene_entity_count(), 5);
         assert_eq!(server.path(handle.id()), Some(path.as_path()));
         assert!(server.scene_ron(handle.id()).is_some());
         // Same path → same handle, no re-import and no second event.
