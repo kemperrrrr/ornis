@@ -499,7 +499,6 @@ pub(crate) fn nested_vec4_lane(
 /// Lane `lane` of a `vec4` field of an element of an array nested one struct
 /// deep: `outer.inner[index].element_field[lane]`.
 // qual:allow(srp, max_parameters=8) reason: "one parameter per import operand; only the element index is a value"
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn nested_array_vec4_lane(
     group: u32,
@@ -807,7 +806,6 @@ pub(crate) fn texture_sample_auto(
 /// One lane of `textureSampleLevel(cube, sampler, dir, lod)`.
 // qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
 // qual:allow(srp, max_parameters=9) reason: "one operand per import argument: two binding pairs, three direction lanes, the level and the lane"
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn texture_sample_level_cube(
     group: u32,
@@ -836,7 +834,6 @@ pub(crate) fn texture_sample_level_cube(
 /// One lane of `textureSample(cube, sampler, dir)`.
 // qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
 // qual:allow(srp, max_parameters=8) reason: "the explicit-level twin minus the level; the translator reads the operands positionally"
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn texture_sample_cube(
     group: u32,
@@ -931,7 +928,6 @@ pub(crate) fn texture_depth_volume(group: u32, binding: u32) -> i32 {
 /// Depth compare through `textureSampleCompare` on a 2D layer stack.
 // qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
 // qual:allow(srp, max_parameters=8) reason: "one operand per import argument: two binding pairs, uv, the layer and the reference"
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn texture_sample_compare_2d_array(
     group: u32,
@@ -958,7 +954,6 @@ pub(crate) fn texture_sample_compare_2d_array(
 /// Depth compare through `textureSampleCompare` on a cube layer stack.
 // qual:allow(test_quality, untested) reason: "wasm import shim; the translator test lowers the same call from LLVM IR"
 // qual:allow(srp, max_parameters=9) reason: "the 2D twin plus the direction's third lane; the translator reads the operands positionally"
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn texture_sample_compare_cube_array(
     group: u32,
