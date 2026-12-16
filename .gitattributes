@@ -2,3 +2,4 @@
 # kernels in crates/gpu-*: collapse them in diffs and language stats. The
 # matching *_generated.rs files are hand-written host tables, not generated.
 crates/render/src/shaders/*_generated.wgsl linguist-generated=true
+crates/physics/src/gpu/*_generated.wgsl linguist-generated=true

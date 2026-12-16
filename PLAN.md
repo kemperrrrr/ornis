@@ -1741,7 +1741,8 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   dual-update на устройстве ✅; все colours и duals записываются в одну
   submission с одним pose readback на итерацию ✅. Остаток — device-resident
   loop всего `ITERS`-шага без host readbacks между итерациями и отдельные
-  benchmarks с медианой/разбросом; ускорение не заявляется до замеров.
+  benchmarks с медианой/разбросом (включая время создания pipeline и загрузки
+  модуля ядра); ускорение не заявляется до замеров.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),
