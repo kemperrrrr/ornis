@@ -55,7 +55,7 @@ fn sphere(lod: &LodSphere) -> ([f32; 3], f32) {
 /// its group, and spheres and errors that hold everything below.
 fn check_bvh(dag: &ClusterDag) {
     let bvh = dag.bvh();
-    let nodes = bvh.nodes();
+    let nodes = &bvh.nodes;
     let mut parents = vec![0; nodes.len()];
     let mut depths = vec![1; nodes.len()];
     let mut seen = vec![0; dag.lods.len()];
@@ -75,7 +75,7 @@ fn check_bvh(dag: &ClusterDag) {
                 }
             }
             BvhChildren::Clusters(range) => {
-                let members = &bvh.clusters()[range.start as usize..range.end as usize];
+                let members = &bvh.clusters[range.start as usize..range.end as usize];
                 let parent = members.first().map(|&c| dag.lods[c as usize].parent);
                 let parent = parent.expect("a leaf holds a cluster");
                 assert!(
@@ -108,14 +108,14 @@ fn check_bvh(dag: &ClusterDag) {
         seen.iter().all(|&count| count == 1),
         "every cluster in one leaf"
     );
-    assert_eq!(bvh.depth(), depths.into_iter().max().unwrap_or(0));
+    assert_eq!(bvh.depth, depths.into_iter().max().unwrap_or(0));
 }
 
 /// Checks that walking `dag` under `view` finds the flat cut.
 fn check_walk(dag: &ClusterDag, view: &DagView) {
     let walk = dag.walk(view);
     assert_eq!(walk.clusters, dag.select(view), "{view:?}");
-    assert!(walk.tested <= dag.lods.len() && walk.nodes <= dag.bvh().nodes().len());
+    assert!(walk.tested <= dag.lods.len() && walk.nodes <= dag.bvh().nodes.len());
 }
 
 /// Views whose eye lies, along each test direction, where the parent error
@@ -147,7 +147,7 @@ fn threshold_views(dag: &ClusterDag) -> Vec<DagView> {
 fn the_hierarchy_holds_every_cluster_once_under_bounds_that_grow_upwards() {
     for dag in dags() {
         check_bvh(&dag);
-        assert!(dag.bvh().depth() > 1, "{} clusters", dag.lods.len());
+        assert!(dag.bvh().depth > 1, "{} clusters", dag.lods.len());
     }
 }
 
@@ -206,9 +206,9 @@ fn empty_and_single_cluster_dags_have_trivial_hierarchies() {
     assert_eq!(empty.walk(&view(DISTANCES[0], SHARP)), DagWalk::default());
     let (positions, indices) = cube_sphere(1);
     let one = ClusterDag::build(&positions, &indices);
-    assert_eq!(one.bvh().clusters(), [0]);
-    assert_eq!(one.bvh().depth(), 1);
-    assert_eq!(one.bvh().nodes()[0].children, BvhChildren::Clusters(0..1));
+    assert_eq!(one.bvh().clusters, [0]);
+    assert_eq!(one.bvh().depth, 1);
+    assert_eq!(one.bvh().nodes[0].children, BvhChildren::Clusters(0..1));
     for pixels in [SHARP, BLURRED] {
         assert_eq!(one.walk(&view(DISTANCES[0], pixels)).clusters, [0]);
     }
