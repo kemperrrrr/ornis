@@ -100,7 +100,7 @@ v2 — ветка `master` до v2b; v2b — текущая ветка; ручн
   (`L::Field` vs `f32`), инлайн тела в замыкание регрессирует. Link и
   `t.field` идут gather-путём (заимствование колонки и store). Замеры с
   шумом до ±20%.
-- **`physics_push` не мигрирован.** Система вставляет `Position`, если его
+- **`physics_push` не мигрирован** (см. #444). Система вставляет `Position`, если его
   нет. Pack-тело не вставляет отсутствующие записи, поэтому перенос меняет
   поведение. Решение владельца.
 - **Семантика набора сущностей.** v2 выбирал владельцев всего бандла. v2b
@@ -450,7 +450,7 @@ active-100k) и #112.
   честно помечен STUB); рабочий путь — `AutoLane` + typed `GpuLanes` в
   `ornis-wgpu-backend` (`4440843`, `3c06af6`) и GPU bulk dispatch v2 физики
   (`f5fa4c4`). Ограничение **актуально частично**: API-граница
-  задокументирована верно, доделывать надо не stub, а покрытие AutoLane.
+  задокументирована верно, доделывать надо не stub, а покрытие AutoLane (см. #456).
 - **Редактор — WebSocket есть, polling остался fallback'ом.**
   `serve_websocket` в `crates/editor-backend/src/remote.rs`, reconnect +
   polling fallback в `editor/editor.js:676`. Плюс icon set (`44d4d2e`,
@@ -469,14 +469,14 @@ active-100k) и #112.
   `Dispatcher::decide` остался как чистое решение по порогу,
   `SmartDispatcher` — CPU-only. Рабочий GPU-путь —
   `AutoLane`/`GpuLanes` + physics bulk dispatch v2. Открыто: покрытие
-  AutoLane вне доказанных kernel'ов.
+  AutoLane вне доказанных kernel'ов (см. #456).
 - ~~Физический API ограничен набором форм~~ — **неактуально:**
   8 форм включая TriMesh/BVH-GJK, CCD всех видов, джойнты с
   limits/motors, анизотропное трение, contact events. 100k активных
   тел в real-time на CPU не цель (недостижимо); закрыто решением Юры 3 ноя 2026.
 - ~~Нет gameplay consumers~~ — **частично неактуально:** референсная
   тройка `player_input`/`physics_push`/`transform_update` зарегистрирована
-  в `Engine`; нет полноценного cross-domain runtime с контентом.
+  в `Engine`; нет полноценного cross-domain runtime с контентом (см. #455).
 - ~~Render идёт через промежуточные snapshots~~ — **неактуально для
   native** (S5e extract-free); осталась намеренная server↔browser
   boundary. Открыто: browser physics за boundary (намеренно), полный

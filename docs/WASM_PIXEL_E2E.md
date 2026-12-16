@@ -63,6 +63,6 @@ headless playwright-chromium gets no WebGPU adapter (the CLI cannot
 forward `--enable-unsafe-swiftshader`; only the system-chromium path
 carries SwiftShader flags). Next step: software-WebGPU provisioning for
 the playwright path (or a node-driven launch with explicit args), then
-re-run → visual sign-off → promote. The harness already waits for a
+re-run → visual sign-off → promote (see #457). The harness already waits for a
 published non-empty scene before shooting, so the empty-scene failure
 mode is closed regardless.

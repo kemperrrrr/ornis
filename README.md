@@ -211,7 +211,7 @@ cargo xtask quality            # регресс-гейт: падает толь�
 | Component Packing (`#[derive(Pack)]`) | ✅ | генерируются wrapper-ленты и `Pack::for_each_packed` (packed-аналог `for_each_entity!`); wrapper-ленты — обычные компоненты и напрямую совместимы с `for_each_entity!` (`crates/core/tests/pack_integration.rs`) |
 | `#[smart_system]` (функция для одного объекта; доступ по полям, пакетные gather/scatter) | ✅ | `crates/macros/src/smart_system*.rs`, `crates/core/tests/smart_system.rs`; замеры — `crates/core/benches/smart_system_bench.rs` |
 | `#[smart_system]`: отложенные структурные операции (R4, #115) | ✅ | `StructuralWriter<FixedStep>` → `FixedStructuralQueue` (дренаж **после каждого fixed-тика**, в т.ч. в `Engine::run_fixed_step` — replay/rollback) и `StructuralWriter<FrameStep>` → `FrameStructuralQueue` (раз за кадр, перед `Stage::Last`); `crates/core/src/system_param/structural.rs`, `mutation.rs`. Пара «стадия ↔ вид writer'а» проверяется при регистрации (`Schedule::add_system`/`prepend_system`) **и** перед каждым кадром в `run_frame`/`run_fixed_step` — роль хранит движок, поэтому замена расписания через `*_schedule_mut` её не обходит. Queue-writer'ы декларируют `writes::<своя очередь>()` → сериализуются в порядке регистрации; `Res`/`ResMut` очередей и дубликаты writer'а одного вида — ошибки компиляции; `enqueue`/`drain` непубличны (`QueueRef::enqueue` — `pub(crate)`, строит только `StructuralWriter`). Гейты: `structural_defer.rs` (паритет с ручным lane-циклом, FIFO, `remove`/`despawn`), `structural_fixed_boundary.rs` (тик-граница, нарезка кадров, `run_fixed_step`), `structural_frame_boundary.rs` (граница кадра, `Last`-задержка, `spawn_deferred`, lock-free `remove`), `structural_registration_guard.rs` (все пути регистрации + подмена расписания: `= Schedule::new()`, `mem::take`, `with_plan_role(Standalone)`, оба entry point), `confluence_structural.rs` (1-vs-32 на отдельных `rayon::ThreadPool`), trybuild `smart_system_*structural*` |
-| SmartBuffer (ручной примитив residency CPU↔GPU) + `AutoLane`/`GpuLanes` (автослой) | 🟡 | `SmartBuffer` — ручной примитив (dirty-флаги); автоматический слой — `AutoLane` (`ornis-wgpu-backend`: политика + residency + CPU-фолбэк) и typed `GpuLanes`-мост; покрытие вне доказанных kernel'ов — открыто |
+| SmartBuffer (ручной примитив residency CPU↔GPU) + `AutoLane`/`GpuLanes` (автослой) | 🟡 | `SmartBuffer` — ручной примитив (dirty-флаги); автоматический слой — `AutoLane` (`ornis-wgpu-backend`: политика + residency + CPU-фолбэк) и typed `GpuLanes`-мост; покрытие вне доказанных kernel'ов — открыто (см. #456) |
 
 ### Рендер и материалы
 
@@ -276,9 +276,9 @@ jobs and line-table debug info (debug assertions stay enabled).
 ### Не начато
 
 - **Мутации мира (бывшая фаза 6 «Скриптинг», унифицирована 2026-09-22)**: реестр компонентов (F0) ✅ (`ComponentRegistry` + `#[derive(RegisterComponent)]`; derive отклоняет serde-опции, меняющие форму JSON — пути схемы следуют именам полей, иначе редактор адресовал бы значения, которых нет на проводе); единый протокол записи контента — `Mutation` + `apply_mutations` + `MutationBus` (`crates/core/src/mutation.rs`): редактор (`set_component`) и вычислительные продюсеры (будущие языки) говорят одним языком, отчёт один (`MutationReport`); продюсеры дренируются `mutation_tick` в PostFrame. Полевый уровень (2026-09-27): `FieldPath`/`FieldMeta`, `Mutation::SetField`, `RigidBody`-поверхность и generic sync-harness в `ornis-app` (parity с типовыми мостами; SI hot path остаётся типизированным). Языковые адаптеры Rhai/Rune/Python и вендоренный `third_party/rustpython-vm` **удалены** (ноль prod-потребителей; шов под язык — `MutationProducer`, подключится когда появится контент). История фазы — в git и [audit-2026-08-22](docs/quality/audit-2026-08-22.md) (решения F0/D1)
-- **Asset Pipeline (фаза 7)**: build-time сканирование ассетов — ❌; hot reload сцены ✅ (`FileWatch`, mtime `editor/scene.ron`, без `notify`)
+- **Asset Pipeline (фаза 7)**: build-time сканирование ассетов — ❌ (см. #437); hot reload сцены ✅ (`FileWatch`, mtime `editor/scene.ron`, без `notify`)
 - **NUMA-aware allocation** — ❌ не делаем (решение 2026-10-01, `PLAN.md` «Не делать»)
-- **BendRT как compute-бэкенд** — ❌ не портируем (свой компилятор, Metal/CUDA-only, bimodal); открыт только спайк cube-scheduler для однородных фаз (IDEAS §24.3)
+- **BendRT как compute-бэкенд** — ❌ не портируем (свой компилятор, Metal/CUDA-only, bimodal); открыт только спайк cube-scheduler для однородных фаз (IDEAS §24.3; см. #440)
 - **Мультиплатформенные тесты/miri (фаза 11)** — ❓ не верифицировано
 
 ## Roadmap
@@ -527,8 +527,8 @@ browser `WASD`/`InputState` (WS `POST /api/input` → `apply_browser_input`)
 
 ### Фаза 7 — Asset Pipeline
 
-Build-time сканирование `/assets` (парсинг CSS/SVG/HTML/MTLX, генерация
-Rust-структур и бинарных слепков для Sparse Sets) — позже. Runtime hot
+Build-time сканирование `/assets` и бинарные слепки для Sparse Sets —
+см. #437. Runtime hot
 reload сцены уже есть: editor-world следит за mtime `editor/scene.ron`
 (`SceneFileWatch`, без `notify`) и перезагружает мир; фронтенд подхватывает
 новую версию через `/api/scene`.

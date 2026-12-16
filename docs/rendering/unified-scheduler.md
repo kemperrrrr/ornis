@@ -520,7 +520,7 @@ scheduler'ом», соблюдает контракт:
 `ornis-render::RenderExtract` и `RenderFrame3D`/`FramePlan`. `Engine` также
 предоставляет bounded `FixedTime` schedule; physics systems в editor-only и
 native showcase используют этот host-level accumulator. Gameplay systems и
-cross-domain physics/render/input ещё впереди. `RenderExtract` остаётся
+cross-domain physics/render/input ещё впереди (см. #455). `RenderExtract` остаётся
 явной переходной serialization/ECS boundary — критерий «без отдельной
 extract-фазы» относится только к будущему полному unified scheduler, а не к
 текущему runtime.
