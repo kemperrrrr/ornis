@@ -46,14 +46,15 @@ log without that line.
 `write cost` lines (`tests/write_buffer_cost.rs`), the `armed` lines of
 the `indirect`, `meshlet_nopx`, `meshlet`, `meshlet_stream`,
 `meshlet_lod_stream`, `meshlet_lod`, `indirect_lod`, `occlusion`,
-`meshlet_hiz`, and `meshlet_lod_hiz` arms (`occlusion` with the Hi-Z
+`meshlet_hiz`, `meshlet_lod_hiz`, and the three `_dag` arms (`occlusion` with the Hi-Z
 early/deferred/late/culled counts, #233), the `meshlets` lines of the
 meshlet arms (the kept pairs of the block's last readback and that
-frame's meshlet draws, #235, the two `_stream` arms with their triangle
-stream's pairs and triangles; one notice of their own, apart from the
-other notes),
-and the `triangles` lines of `lod_full`, `lod`, and `linear` (camera and
-shadow triangles per mesh level, #126, #373) are copied into the summary
+frame's meshlet draws, #235, the `_stream` arms with their triangle
+stream's pairs and triangles; a notice of their own per scene, apart
+from the other notes),
+the `triangles` lines of `lod_full`, `lod`, and `linear` (camera and
+shadow triangles per mesh level, #126, #373), and the `select` line of the
+`dag` scene (the CPU selection of its cluster DAG, #385) are copied into the summary
 as they are; `indirect`, the meshlet arms, `indirect_lod`,
 `occlusion`, the `_hiz` arms, `lod_full`, and `lod` themselves are
 reported, not gated.
@@ -64,6 +65,9 @@ per-triangle culling of #235 (`off_tri`, `lod_tri`), with its
 `triangles` lines; it has no culling modes to gate.
 The `dense` scene (REPORTED, #235 stage 2b) is the meshlet measurement:
 finely tessellated spheres whose back halves the meshlet culling drops.
+The `dag` scene (REPORTED, #385) is the cluster DAG measurement: the
+GPU LOD cut of the `_dag` arms against the mesh LOD chain (`meshlet_lod`,
+`indirect_lod`) and the CPU selection; it runs no CPU-list arm to gate.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -88,7 +92,7 @@ WRITE_GATED = {"vertex": (0, 0.0), "occluded": (0, 0.0), "cluster": (20, 0.1)}
 RATIO_UPLOAD = 1.25
 RATIO_UPLOAD_FRAME = 1.15
 # Scenes in the table but outside the gates.
-REPORTED = {"custom", "dense"}
+REPORTED = {"custom", "dag", "dense"}
 
 NUM = r"([0-9.]+)"
 PAIR = rf"{NUM} {NUM}"
@@ -99,7 +103,7 @@ LINE = re.compile(
     r"writes (\d+) (\d+) bytes (\d+) (\d+)"
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
-WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles|meshlets): .*)")
+WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles|meshlets|select): .*)")
 # Median-of-rounds ratios: auto/linear CPU, off/off_full upload,
 # linear/off frame, auto/off frame, off/off_full frame.
 RATIOS = re.compile(
@@ -261,8 +265,12 @@ def main():
     notes_only = [cost for cost in costs if " meshlets: " not in cost]
     if notes_only:
         print(f"::notice title={title} notes::{'; '.join(notes_only)}")
-    if kept:
-        print(f"::notice title={title} meshlets::{'; '.join(kept)}")
+    # One meshlets notice per scene too, for the same cut.
+    by_scene = {}
+    for cost in kept:
+        by_scene.setdefault(cost.split()[2], []).append(cost)
+    for scene, lines in by_scene.items():
+        print(f"::notice title={title} meshlets {scene}::{'; '.join(lines)}")
     for failure in failures:
         print(f"::error title={title} gate::{failure}")
     if not rows:
