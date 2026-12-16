@@ -78,7 +78,7 @@ pub use gizmo::{
     layout as gizmo_layout, plane_directions,
 };
 pub use gizmo_drag::GizmoDrag;
-pub use gizmo_host::{apply_gizmo_visibility, install_gizmo_authoring};
+pub use gizmo_host::{apply_gizmo_visibility, install_gizmo_authoring, layout_gizmo_handles};
 pub use gizmo_runtime::{GizmoRuntime, GizmoTarget, PressEdge};
 pub use grid::{PlaneGrid, plane_grid};
 pub use mode::EditorMode;

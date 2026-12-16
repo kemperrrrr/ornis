@@ -63,6 +63,18 @@ fn selection_transform(store: &SmartStore) -> Option<TransformDesc> {
     store.read_lane::<TransformDesc>()?.get(selected).cloned()
 }
 
+/// Lays every handle out around the current selection (all modes/spaces).
+///
+/// The layout system calls this every frame, and the authoritative session
+/// calls it again before publishing a snapshot: a command that changed the
+/// selection or the selected transform publishes immediately, before the
+/// next tick, so without the extra pass `/api/scene` would carry handle
+/// poses of the previous frame until the version changes again.
+pub fn layout_gizmo_handles(store: &SmartStore) {
+    let selection = selection_transform(store);
+    write_layouts(store, selection.as_ref(), |_| true);
+}
+
 /// Installs the authoritative gizmo layout system.
 ///
 /// The session calls this once; the replica does not (its handles arrive
@@ -102,8 +114,7 @@ impl System for GizmoMaintain {
         let Some(store) = resources.get::<SmartStore>() else {
             return;
         };
-        let selection = selection_transform(store);
-        write_layouts(store, selection.as_ref(), |_| true);
+        layout_gizmo_handles(store);
     }
 }
 
