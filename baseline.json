@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "quality_score": 0.8024569956579525,
-  "iosp_score": 0.975931604869436,
+  "quality_score": 0.8032570516435705,
+  "iosp_score": 0.9760384864464798,
   "violations": 259,
-  "total": 16350,
+  "total": 16415,
   "complexity_warnings": 73,
   "magic_number_warnings": 201,
   "nesting_depth_warnings": 20,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2931,
+  "total_findings": 2930,
   "violation_details": [
     {
       "name": "EventLog::push",
