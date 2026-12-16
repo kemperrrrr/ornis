@@ -861,7 +861,6 @@ impl Renderer3D {
     /// [MAX_FRAME_DT_SECONDS](crate::auto_exposure::MAX_FRAME_DT_SECONDS)` and
     /// non-finite input is ignored (a stored `NaN` step would black out every
     /// later frame).
-    // qual:api — public renderer entry; in-tree callers are the unit tests.
     pub fn set_frame_time(&self, dt_seconds: f32) {
         if !dt_seconds.is_finite() {
             return;
