@@ -36,6 +36,10 @@ pub struct RenderBackendConfig {
     /// `Renderer3D::set_lights_full` (via [`create_render_backend`]);
     /// `1.0` is the exact no-op.
     pub exposure: f32,
+    /// Color grading of the HDR composite (#164): tonemapper, 3D LUT and the
+    /// display-space grade. The default is disabled, so the composite keeps
+    /// the master ACES path bit-identical.
+    pub color_grading: crate::color_grading::ColorGrading,
     /// Upper bound on instances per frame (sized into GPU buffers).
     pub max_objects: u32,
     /// Upper bound on materials per frame.
@@ -235,6 +239,7 @@ impl Default for RenderBackendConfig {
             },
             sample_count: 1,
             exposure: 1.0,
+            color_grading: crate::color_grading::ColorGrading::default(),
             max_objects: 256,
             max_materials: 64,
             indirect_draw: false,
@@ -348,6 +353,7 @@ pub fn create_render_backend(
     let mut renderer =
         crate::renderer::Renderer3D::new(device, &config.surface_config, config.sample_count);
     renderer.set_exposure(config.exposure);
+    renderer.set_color_grading(config.color_grading.clone());
     renderer.set_indirect_draw(config.indirect_draw);
     renderer.set_occlusion_culling(config.occlusion_culling);
     renderer.set_clustered_lights(config.clustered_lights);

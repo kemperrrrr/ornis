@@ -57,6 +57,7 @@ use ornis_core::{ComponentChanges, Resources, SmartStore, System, SystemAccess};
 
 use crate::antialias::MotionValidity;
 use crate::camera::camera_view_projection;
+use crate::color_grading::ColorGrading;
 use crate::extraction::{
     ExtractionStats, FrameUpload, RenderLights, cull_and_cap_decals, extract_render_data,
     extract_render_data_cached, extract_textured_cached, images_have_textures, max_mesh_params,
@@ -847,6 +848,7 @@ impl System for RenderSubmit {
             .reads_lane::<JointPose>()
             .reads::<Mutex<crate::camera::OrbitCamera>>()
             .reads::<RenderLights>()
+            .reads::<ColorGrading>()
             .writes::<Mutex<GpuFrameState>>()
             .writes::<GpuCustomMeshes>()
             .writes::<GpuTexturedMaterials>()
@@ -979,6 +981,11 @@ impl System for RenderSubmit {
             lights.ambient.to_linear_rgb().as_array(),
             &lights.set_lights_args(),
         );
+        // Optional color-grade resource (#164): absent keeps the default
+        // disabled settings, so the composite stays on the master path.
+        if let Some(grading) = resources.get::<ColorGrading>() {
+            fs.renderer.set_color_grading(grading.clone());
+        }
         // Explicit weight overwrites only `ibl_weight`. `None` leaves the
         // automatic 0/1 that `set_image_based_light` stored. The cube
         // textures and `ibl_max_mip` stay.

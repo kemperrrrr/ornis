@@ -10,6 +10,7 @@ mod common;
 
 use common::parity::{gradient, linear_sampler, mismatched_pixels, upload_rgba8};
 use common::sized::{FrameSpec, render_and_readback};
+use wgpu::util::DeviceExt as _;
 
 /// The DSL fragment module this pass was assembled from.
 const DSL_FRAGMENT: &str = include_str!("data/hdr_composite_dsl.wgsl");
@@ -42,6 +43,10 @@ fn translated_hdr_composite_matches_the_dsl_pixels() {
     });
     // `BloomParams` mode word picks the layer mix; intensity and exposure scale
     // what follows, so each mode exercises a different arithmetic path.
+    // The grade uniform stays at zero (disabled): the translated shader must
+    // reproduce the master ACES path bit for bit.
+    let grade = create_grade_params(&device);
+    let lut = placeholder_lut(&device);
     for (mode, intensity, exposure) in [(0u32, 1.0f32, 1.0f32), (1, 0.5, 2.0), (2, 0.25, 0.5)] {
         let params = create_params(&device, &queue, intensity, mode, exposure);
         let reference = render(
@@ -50,6 +55,7 @@ fn translated_hdr_composite_matches_the_dsl_pixels() {
             &dsl,
             [&deferred, &forward, &bloom],
             &params,
+            None,
         );
         let new = render(
             &device,
@@ -57,10 +63,41 @@ fn translated_hdr_composite_matches_the_dsl_pixels() {
             &translated,
             [&deferred, &forward, &bloom],
             &params,
+            Some((&grade, &lut)),
         );
         let mismatches = mismatched_pixels(&reference, &new);
         assert_eq!(mismatches, 0, "mode {mode}: {mismatches} pixels differ");
     }
+}
+
+/// The zeroed 96-byte grade uniform: the disabled master path.
+fn create_grade_params(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("grade params"),
+        contents: &[0u8; 96],
+        usage: wgpu::BufferUsages::UNIFORM,
+    })
+}
+
+/// A 1x1x1 LUT: never sampled while the grade is disabled, but the translated
+/// shader declares the binding.
+fn placeholder_lut(device: &wgpu::Device) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("placeholder LUT"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 /// The two DSL modules as one: the pass keeps its stages apart at runtime, and
@@ -107,12 +144,14 @@ fn create_params(
 }
 
 /// Draw the fullscreen quad through `wgsl` and return the read-back pixels.
+// qual:allow(srp, max_parameters=6) reason: "device, queue, shader, the three input images, the two uniforms and the optional grade bindings; one gate owns the whole draw"
 fn render(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     wgsl: &str,
     textures: [&[u8]; 3],
     params: &[wgpu::Buffer; 2],
+    grade: Option<(&wgpu::Buffer, &wgpu::TextureView)>,
 ) -> Vec<u8> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("hdr composite parity"),
@@ -151,35 +190,46 @@ fn render(
         .map(|pixels| upload_rgba8(device, queue, "hdr composite input", SIZE, pixels))
         .collect();
     let sampler = linear_sampler(device);
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&views[0]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::TextureView(&views[1]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::Sampler(&sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(&views[2]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 4,
+            resource: params[0].as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 5,
+            resource: params[1].as_entire_binding(),
+        },
+    ];
+    if let Some((grade, lut)) = grade {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 6,
+            resource: grade.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 7,
+            resource: wgpu::BindingResource::TextureView(lut),
+        });
+    }
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("hdr composite parity"),
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&views[0]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&views[1]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&views[2]),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: params[0].as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: params[1].as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     });
     render_and_readback(
         device,

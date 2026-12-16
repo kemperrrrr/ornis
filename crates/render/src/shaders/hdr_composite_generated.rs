@@ -13,6 +13,7 @@
 
 use super::{Resource, ResourceKind};
 use crate::auto_exposure::{EXPOSURE_WGSL_NAME, ExposureParams};
+use crate::color_grading::GradeUniform;
 use crate::renderer::BloomUniform;
 
 /// Vertex entry point of the translated module.
@@ -36,7 +37,7 @@ pub fn wgsl_vertex_source() -> String {
 /// Resource layout of the HDR composite pass (what `create_composite_pass`
 /// builds its layout from). The uniform carries the explicit minimum size
 /// the handwritten layout spelled.
-pub const HDR_RESOURCES: [Resource; 6] = [
+pub const HDR_RESOURCES: [Resource; 8] = [
     Resource {
         group: 0,
         binding: 0,
@@ -84,6 +85,22 @@ pub const HDR_RESOURCES: [Resource; 6] = [
         name: "exposure_params",
         kind: ResourceKind::Uniform(EXPOSURE_WGSL_NAME),
         min_size: Some(std::mem::size_of::<ExposureParams>() as u64),
+    },
+    Resource {
+        group: 0,
+        binding: 6,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "grade_params",
+        kind: ResourceKind::Uniform(GradeUniform::WGSL_NAME),
+        min_size: Some(std::mem::size_of::<GradeUniform>() as u64),
+    },
+    Resource {
+        group: 0,
+        binding: 7,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "color_lut",
+        kind: ResourceKind::Texture3d,
+        min_size: None,
     },
 ];
 
@@ -138,7 +155,7 @@ mod tests {
     fn hdr_resources_cover_shader_and_layout() {
         let module = naga::front::wgsl::parse_str(&wgsl_source()).expect("parse");
         let bindings = super::super::declared_bindings(&module);
-        assert_eq!(HDR_RESOURCES.len(), 6);
+        assert_eq!(HDR_RESOURCES.len(), bindings.len());
         for resource in HDR_RESOURCES {
             assert!(
                 bindings.contains(&(resource.group, resource.binding)),
