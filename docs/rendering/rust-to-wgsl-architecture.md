@@ -49,6 +49,12 @@
 
 ## 1. Текущее состояние (факт, сверено с кодом)
 
+> **Исторический снимок DSL.** Раздел описывает состояние до миграции:
+> `#[stage]`, `Context<Bundle>`, `wgsl_source()` и сам DSL удалены на этапе 5
+> #263 (2026-11-22), см. запись выше. Сейчас entry объявляются
+> `#[gpu_entry]` в Rust-крейтах `crates/gpu-*` и переводятся llvm2gpu в
+> checked-in `*_generated.wgsl`.
+
 ```rust
 #[stage(vertex)]
 fn vs_main(

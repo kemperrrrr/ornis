@@ -314,8 +314,11 @@
 поддерживает bounded replay по cursor и сообщает об eviction через `EventGap`;
 WebSocket server-push реализован; connection handles отслеживаются, idle
 соединения получают heartbeat ping, shutdown отправляет normal close. Polling
-остаётся fallback для старых proxy/server окружений, чтение client close frames
-пока не завершено.
+остаётся fallback для старых proxy/server окружений. Client close frames
+читаются (с 2026-09-29, переход на tungstenite): `poll_inbound` в
+`crates/editor-backend/src/remote.rs` на `Message::Close` сбрасывает ответный
+close (`flush`) и закрывает соединение; тест
+`remote_editor_websocket_client_close_is_echoed_and_closes`.
 
 ### b. Живой ECS в браузере
 
@@ -863,7 +866,13 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
 
 ### k. 2D-игры как вырожденный 3D (план, подход Unreal Paper2D)
 
-> Зафиксировано 2026-10-01, не начато. Тезис: отдельного 2D-движка
+> Зафиксировано 2026-10-01. **Статус 2026-12-16:** срезы K0–K2
+> сделаны — K0a орто-камера (#56: `CameraProjection::Orthographic`,
+> пиксельный гейт `crates/render/tests/ortho_parity.rs`), K0b unlit-спрайт
+> (#55: `MeshDesc::Quad` + `ShadingMode::Unlit`, гейт
+> `crates/render/tests/unlit_sprite.rs`), K1 планарная физика (#92:
+> `crates/physics/src/planar.rs`, `MotionPlane`), K2 редактор в плоскости,
+> фазы A и B (#97). Тезис: отдельного 2D-движка
 > не строим и `*_2d`-дубли компонентов не заводим (путь Balaur:
 > `body2d/collider2d/shape2d/sprite/tilemap` — не наш); 2D-игра — это
 > 3D-сцена с орто-камерой и планарной физикой. Рендер уже держит

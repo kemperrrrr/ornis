@@ -773,6 +773,9 @@ active-100k) и #112.
      правила для нового API. Каноничность render-шэйдеров зафиксирована:
      мёртвый `shader.rs` удалён, но полный Rust→WGSL перевод render ещё не
      выполнен.
+   - **Позже (2026-11-22, #263):** полный перевод выполнен — весь
+     production GPU-код, включая render-пассы, собирается stable Rust →
+     LLVM IR → WGSL через `llvm2gpu`, DSL удалён (см. `README.md`).
 
 ## Ближайший приоритет (переписан 2026-09-12)
 
@@ -1000,6 +1003,10 @@ broadphase/narrowphase/solver и persistent `DynamicAabbTree`; adaptive policy
 > Adaptive routing (SAP↔grid↔tree по паттерну) — будущая работа. bca/clippy/fmt
 > чисты, 113 тестов физики проходят. План broadphase (п.3–п.6) закрыт.
 ### 2. GPU-диспетчеризация в `ornis-core` всё ещё заглушка
+
+> По коду на 2026-12-16: core `GpuExecutor`-STUB удалён решением владельца
+> 2026-09-21 (см. «Главные ограничения сейчас»); `SmartDispatcher` —
+> CPU-only, рабочий GPU-путь — `ornis-wgpu-backend`.
 
 В [`crates/core/src/dispatcher.rs`](crates/core/src/dispatcher.rs):
 
@@ -1306,6 +1313,11 @@ guards в WASM/editor UI. `/api/events?after=<sequence>` даёт bounded replay
 cursor/event contract. Сервер отслеживает connection handles, отправляет
 normal close при shutdown и heartbeat ping на idle connections; остаётся
 browser reconnect test и полноценное чтение client close frames.
+
+> По коду на 2026-12-16: client close frames читаются — `poll_inbound` в
+> `crates/editor-backend/src/remote.rs` обрабатывает `Message::Close`
+> (flush ответного close и закрытие соединения; с 2026-09-29), тест
+> `remote_editor_websocket_client_close_is_echoed_and_closes`.
 
 ### Приоритет 3 — physics scaling
 
@@ -2045,6 +2057,10 @@ PreUpdate
 `Engine::schedule` для once-per-frame работы; отдельные `PreUpdate`,
 `Gameplay`, `PostFrame` и backend render stages ещё не выделены.
 
+> По коду на 2026-12-16: именованные стадии выделены — `enum Stage`
+> (`PreUpdate`, `Input`, `Gameplay`, `PostFrame`, `Last`) в
+> `crates/core/src/engine.rs` (2026-09-21).
+
 При этом Physics и Render должны быть **потребителями данных из World**, а не независимыми владельцами параллельных копий состояния.
 
 Именно это — следующий большой архитектурный шаг проекта. Сейчас все необходимые строительные блоки уже существуют, но **их интеграция в единый runtime ещё не выполнена**.
@@ -2612,6 +2628,9 @@ pub struct GameRuntime {
 7. ✅ перевести WASM loop на тот же `RenderWorld`/`Engine`/`RenderExtract`/`FramePlan` contract после serialization boundary;
 8. завершить browser/gameplay input consumers и собрать полноценный cross-domain runtime поверх общего fixed host; browser physics остаётся за serialization boundary;
 9. добавить `AssetServer` и handles;
+   (по коду на 2026-12-16: `AssetServer` есть — `crates/assets/src/server.rs`,
+   типизированные `Handle`; отдельные handle-лейны на сущностях удалены
+   2026-09-23 как неиспользуемые, см. `//!` в `server.rs`);
 10. только после этого развивать WebSocket, scripting и сложный hot reload.
 
 ### Quality gate: BCA → rustqual (2026-08-30)
