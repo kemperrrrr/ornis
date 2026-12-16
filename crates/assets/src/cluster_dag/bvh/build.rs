@@ -195,9 +195,9 @@ impl Builder<'_> {
     /// The tree under the draft `root`, breadth first.
     fn flatten(&self, root: usize) -> DagBvh {
         let mut bvh = DagBvh::default();
-        let mut order = vec![(root, 1)];
+        let mut order = vec![root];
         let mut next = 0;
-        while let Some(&(draft, depth)) = order.get(next) {
+        while let Some(&draft) = order.get(next) {
             next += 1;
             let Draft { lod, bounds, below } = &self.drafts[draft];
             let children = match below {
@@ -208,11 +208,10 @@ impl Builder<'_> {
                 }
                 Below::Nodes(children) => {
                     let first = order.len() as u32;
-                    order.extend(children.iter().map(|&child| (child, depth + 1)));
+                    order.extend(children);
                     BvhChildren::Nodes(first..order.len() as u32)
                 }
             };
-            bvh.depth = bvh.depth.max(depth);
             bvh.nodes.push(BvhNode {
                 lod: *lod,
                 center: bounds.center,

@@ -82,10 +82,11 @@
 //! # The hierarchy
 //!
 //! The build also records which groups simplified, and hangs them in a
-//! bounding volume hierarchy ([`DagBvh`], see `cluster_dag::bvh`): a view
-//! finds its cut by walking down from the root and skipping every subtree
-//! whose groups' parent errors cannot show ([`ClusterDag::walk`]), instead
-//! of testing every cluster.
+//! bounding volume hierarchy ([`DagBvh`](crate::cluster_dag::DagBvh)): a
+//! view finds its cut by walking down from the root and skipping every
+//! subtree whose groups' parent errors cannot show
+//! ([`ClusterDag::walk`](crate::cluster_dag::ClusterDag::walk)), instead of
+//! testing every cluster.
 
 use std::ops::Range;
 

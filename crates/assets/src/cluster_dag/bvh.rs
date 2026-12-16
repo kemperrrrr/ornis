@@ -74,8 +74,6 @@ pub struct DagBvh {
     pub(crate) nodes: Vec<BvhNode>,
     /// The clusters of the leaves, leaf after leaf.
     pub(crate) clusters: Vec<u32>,
-    /// Nodes on the longest path from the root to a leaf, both counted.
-    pub(crate) depth: u32,
 }
 
 impl DagBvh {
@@ -97,10 +95,20 @@ impl DagBvh {
 
     /// Nodes on the longest path from the root to a leaf, both counted:
     /// the passes a breadth-first GPU walk takes; `0` when empty.
-    // qual:api — public accessor; the GPU walk of #385 sizes its passes from it in a later step.
+    // qual:api — the GPU walk of #385 sizes its passes from it in a later step.
     #[must_use]
     pub fn depth(&self) -> u32 {
-        self.depth
+        let mut depths = vec![0; self.nodes.len()];
+        if let Some(root) = depths.first_mut() {
+            *root = 1;
+        }
+        for (node, index) in self.nodes.iter().zip(0..) {
+            if let BvhChildren::Nodes(children) = &node.children {
+                let below = depths[index] + 1;
+                depths[children.start as usize..children.end as usize].fill(below);
+            }
+        }
+        depths.into_iter().max().unwrap_or(0)
     }
 }
 
