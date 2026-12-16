@@ -6,9 +6,10 @@
 //! builtin — so the lowerer emits the builtin and the closure never lowers (or
 //! even has to link) the software implementation.
 //!
-//! `sincosf` is deliberately absent: its `{ float, float }` result is the
-//! aggregate return of issue #292, and until that lands the call is rejected
-//! rather than folded into one of the two results.
+//! `sincosf` is deliberately absent: its `{ float, float }` result is an
+//! aggregate return. Aggregates landed with issue #292, but `sincosf` is not
+//! lowered to the `sin`/`cos` pair yet, so the call is rejected rather than
+//! folded into one of the two results.
 //!
 //! # Replacement contract
 //!
@@ -219,8 +220,8 @@ fn call_of(name: &str) -> Option<MathCall> {
         "atan2f" => Some(MathCall::Atan2),
         "fmodf" => Some(MathCall::Fmod),
         "floorf" => Some(MathCall::Floor),
-        // TODO(#292): `sincosf` returns a `{ float, float }` pair; lower it
-        // to `sin` and `cos` once aggregate returns land.
+        // TODO: `sincosf` returns a `{ float, float }` pair; lower it to
+        // `sin` and `cos` on top of the aggregate support from #292.
         _ => None,
     }
 }

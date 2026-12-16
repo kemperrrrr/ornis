@@ -16,7 +16,7 @@
   генерационными индексами, bitset-пересечения, страничный sparse,
   ZST-диспетчеризация лент (`b39db39`, `b8e0a54`).
 - **Процедурные макросы**: `derive(PipelineConfig)` (статический профайлер,
-  `afc5fab`), `derive(Pack)` (SoA-пакинг, `14bca2e`), `kernel`,
+  `afc5fab`), `derive(Pack)` (SoA-пакинг, `14bca2e`), `kernel` (удалён 2026-11-22 вместе с DSL, #263),
   `for_each_entity`, `#[smart_system]` (v2: доступ из типов параметров,
   попольный доступ — #112). Макрос автопараллелизации циклов по лейнам
   удалён (#246).
@@ -79,7 +79,8 @@
   bounded 60 Hz fixed host, browser gameplay consumers и полный cross-domain
   runtime пока не завершены.
 - **Remote Editor**: REST, обработчик команд в `editor-only`, `GET /api/scene`,
-  подключение `editor.js` к `/api/scene`/`/api/status`, generic
+  подключение фронтенда (сейчас Dioxus `crates/editor-web`; `editor.js` удалён
+  в #268) к `/api/scene`/`/api/status`, generic
   `set_component`, а также save/load сцены — ✅. Рендер получает живые
   snapshot'ы через polling; WASM отбрасывает устаревшие версии до применения,
   API возвращает explicit `request_id`/`accepted` ACK, а engine emits
@@ -119,7 +120,8 @@
   CPU-only или отдельный fixed-point путь. Остатки G7: angular sweep в CCD,
   per-iteration interleaving joints/contacts и полная масштабируемость
   broadphase.
-- **Temporal coherency sort (IDEAS §22, бэклог, не начато)**: переупорядочивание
+- **Temporal coherency sort (IDEAS §22) — ❌ не планируется (#109 закрыт как
+  not planned)**. Исходная идея: переупорядочивание
   dense-массивов под горячие кластеры (игрок + окрестность) поверх нынешнего
   `defrag` (тот лишь восстанавливает id-порядок). Обязательно stable +
   детерминированный tiebreak по id, иначе конфликт со Strong Confluence.
@@ -128,8 +130,10 @@
   (reverb/EQ/compression) чистыми функциями + стриминг длинной музыки через
   кольцевой буфер; GPU-аудио (свёртка/FFT) — только после, если вообще.
   База (`AudioSource`/`AudioListener`, cpal/Web Audio, symphonia) есть.
-- **Анимация (фаза E, фоллоу-апы; проверено по коду 2026-10-19 на `55f1b0a`)**
-  — модель готова и покрыта тестами, прод-доступность нет:
+- **Анимация (фаза E, фоллоу-апы; исходный аудит 2026-10-19 на `55f1b0a`,
+  статусы пунктов сверены с кодом 2026-12-16 на `a12e1021`; работа влита
+  PR #180 2026-10-29)** — пункты ниже идут хронологически, итог — в их
+  последних пометках:
   1. **Прод-доступность фазы E.** У `Animator::play_crossfade`, `SkelLayer`,
      `JointMask` и `AnimFade` нет ни одного нетестового вызывателя — только
      регистрация лейнов (`crates/app/src/anim_wiring.rs:395-400`). Поэтому
@@ -139,9 +143,9 @@
      `anim_wiring::play_crossfade`), `qual:api` с `Animator::play_crossfade`
      снят; `SkelLayer`/`JointMask` прод-вызывателя пока не имеют (ждут шага 3).
      **Шаг 3 (2026-10-22, #180):** стек `SkelLayerStack` сделан (п. 3),
-     `set_skel_layers` ставит весь стек через типизированный вход фасада;
-     прод-вызыватель у слоёв по-прежнему не появился — `set_skel_layers`
-     остаётся хост-API с `qual:api`.
+     `set_skel_layers` ставит весь стек через типизированный вход фасада.
+     Нетестовый вызыватель есть: `examples/anim.rs` ставит слой жеста
+     через `set_skel_layers` (верхний слой `Idle_Talking_Loop` с маской).
   2. **Общий `Animator`-фасад для объектов.** `Animator`
      (`crates/animation/src/animator.rs:105-223`) работает только со скелетным
      плейлистом (`play`/`play_crossfade`/`pause`/`stop`/`set_looping`); у
@@ -163,8 +167,10 @@
      locomotion и любые комбинации из нескольких слоёв; `set_skel_layers`
      ставит весь стек сразу (замена, не добавление), вход типизированный
      через фасад (`anim_wiring`).
-  4. **Кампания «события/IK/ретаргет/root motion» — в работе (#180
-     слоями, модель — `docs/animation-design.md` §8).** Бленд-дерево и
+  4. **Кампания «события/IK/ретаргет/root motion» — ✅ сделано (#180,
+     влит 2026-10-29; модель — `docs/animation-design.md` §8; модули
+     `events.rs`, `ik.rs`/`ik_ccd.rs`/`ik_solve.rs`, `retarget.rs`,
+     `root_motion.rs` в `crates/animation/src`).** Бленд-дерево и
      state machine уже сделаны (п. 7); порядок срезов: события по ключам →
      IK → ретаргет → root motion (гейт B закрыт: дельта на хоста).
      Ретаргет играет и деревья; root motion собирает кроссфейд, листья
@@ -172,7 +178,8 @@
      (`docs/animation-design.md` §8.3–§8.4). Motion matching, дистанция
      и warp — §8.5. Язык эффекторов (`Effector::TwoBone` | `LookAt`) —
      §8.6; full-body IK и control rig в этот слой не входят. Морфы —
-     #153, остаются отложенными.
+     #153, ✅ сделаны отдельно (`crates/animation/src/morph.rs`,
+     GPU-препасс `crates/gpu-morph`).
   5. **Перф-бэклог горячего пути. ✅ Сделано (2026-10-21).** `tick_fades` —
      `frozen.contains` на каждую запись, O(fades × physics bodies) на кадр
      (`crates/animation/src/lib.rs:1891`); скелетный путь даёт ~5–7 пер-кадровых
@@ -193,7 +200,7 @@
      Перф-аудит ядра анимации (2026-10-28, статическая проверка горячего
      пути + границы сложности) —
      `docs/quality/anim-core-perf-audit-2026-10-28.md`.
-  6. **Ragdoll — в работе (PR #180, коммиты слоями). Срез 1 ✅ (модель +
+  6. **Ragdoll — ✅ срезы 1–6 сделаны (PR #180, коммиты слоями). Срез 1 ✅ (модель +
      привязка), срез 2 ✅ (физика → анимация), срез 3 ✅ (анимация →
      физика: фикс-тик ABA, приводы `w < 1`, переходы весов, точечный
      вес), срез 4 ✅ (контракт: полный набор типизированных отказов
@@ -225,9 +232,9 @@
      `JointKind::Revolute`, `PhysicsRuntime::add_joint_between`, общий
      шов `sample_local_into`); контакты/верёвки — на G5, skinned-pose —
      на ABA (ragdoll-design §11).
-  7. **Animation tree (бленд-дерево / граф переходов) — в работе (PR #180,
+  7. **Animation tree (бленд-дерево / граф переходов) — ✅ сделано (PR #180,
      коммиты слоями).** Модель: `docs/animation-design.md` §7. Граф нод
-     (`TreeNodeDef`: `Clip`/`Blend1d`/`Blend2d`/`Machine`/`Switch`, порядок нод =
+     (`TreeNodeDef`: `Clip`/`Blend1d`/`Blend2d`/`Freeform2d`/`Machine`/`Switch`, порядок нод =
      порядок вычисления, последняя нода — корень), горячее состояние на
      корне (`SkelTreePlayer`: параметры + курсоры листьев + курсоры машин),
      детерминированные веса blend1d (не более двух соседей) и blend2d
@@ -300,7 +307,8 @@
 ### a. Протокол движок ↔ редактор
 
 ✅ Реализованы обработчик команд в `editor-only`, `GET /api/scene`,
-подключение `editor.js` к REST, generic `set_component`, сохранение/загрузка
+подключение фронтенда к REST (сейчас Dioxus `crates/editor-web`; `editor.js`
+удалён в #268), generic `set_component`, сохранение/загрузка
 сцены, explicit command ACK (`request_id`/`accepted`), коррелированные
 `CommandCompleted` events и transport sequence для snapshots. `/api/events`
 поддерживает bounded replay по cursor и сообщает об eviction через `EventGap`;
@@ -459,7 +467,8 @@ MSAA 4x доделано (pool wiring, шелл на negotiate, гейты зе�
 починен skills-gap натива: `initialize` не конфигурировал surface,
 `render_submit`/`render_present` не декларировали skinned-лейны.
 Скриншот: оранжевый манекен в T-позе, освещение корректно.
-✅ **2026-10-01 — нативный viewer (`--demo-anim`, `src/demo.rs`).**
+✅ **2026-10-01 — нативный viewer (`--demo-anim`, `src/demo.rs`; позже
+перенесён в `cargo run --example anim`, см. запись выше).**
 Стартер-персонаж с первым клипом вместо сфер + `--frames N` для
 smoke-прогонов; по пути пойманы два незадекларированных чтения
 `SkinnedMesh`/`Skeleton`/`JointPose` в `render_submit`/`render_present`
@@ -748,8 +757,8 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
 > `Local` композится как `delta·R` (свип вокруг локальной оси).
 > Outline регистрируется только в single-sample планах: в MSAA-плане нет
 > single-sample depth, поэтому выбор там не подсвечивается (wasm работает
-> на Fxaa). Тезис ниже — исторический; фронтенд по умолчанию —
-> `editor-v2/` (issue #214), `editor/` остаётся легаси.
+> на Fxaa). Тезис ниже — исторический; статика фронтенда — `editor-v2/`
+> (issue #214), в `editor/` осталась только сцена по умолчанию `scene.ron`.
 > Вьюпорт-домен редактора
 > (селекция, picking, гизмо, сетка) живёт в движке как системы поверх
 > authoritative-мира; панели/инспектор остаются вебом (нативный UI-стек
@@ -883,7 +892,12 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
 **Не-цели:** отдельный 2D-солвер/рендер, порт Box2D; виртуальный
 текстуринг и NURBS сюда не относятся (см. B3-шаг 3 и «Не делать»).
 
-### l. Мультиплеер (необходимость зафиксирована, не начато)
+### l. Мультиплеер (дизайн готов, код не начат)
+
+> **Статус 2026-12-16:** изучение практики и дизайн v1 сделаны —
+> [`docs/networking-design.md`](docs/networking-design.md) (срез L-design,
+> #108). Кода netcode нет: крейтов `crates/net`/`crates/net-quic` ещё нет,
+> G8 не начат. Текст ниже — исходная постановка 2026-10-01.
 
 > Зафиксировано 2026-10-01. Отсутствие сетевого слоя — серьёзный пробел:
 > `GameWorld<Authoritative/Replica>`, serialization boundary, fixed 60 Hz
@@ -895,7 +909,8 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
 **Обязательное условие перед реализацией — изучить практику других движков,**
 чтобы не повторить критические ошибки (полу-состояния, смешение транспорта
 и симуляции, wall-clock в тике, состояние вместо инпутов на проводе):
-разобрать `docs/PLAN-networking.md` и rollback-модуль Balaur, input-only
+разобрать `docs/PLAN-networking.md` (в репозитории его нет — см.
+`docs/networking-design.md` §1.1) и rollback-модуль Balaur, input-only
 подход Photon Quantum, анти-паттерны Amethyst (бесконечный рерайт вместо
 релизов), replication/RPC-практики Godot и экосистему Bevy
 (renet/lightyear) — и только потом фиксировать дизайн.
@@ -1054,7 +1069,14 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
   (очередь структурных опсов до `Last` готова).
 - **Волна 4: R7** — только после успеха cube-спайка из §g.
 
-### n. Пользовательские структуры в GPU DSL `#[kernel]` (план, 2026-10-13)
+### n. Пользовательские структуры в GPU DSL `#[kernel]` (план, 2026-10-13) — ❄️ снят
+
+> **Исторический план, неактуален.** DSL `#[kernel]` и валидатор
+> `crates/macros/src/kernel_types.rs` удалены 2026-11-22 (#263, этап 5
+> миграции на llvm2gpu). Шейдеры теперь — stable Rust в `crates/gpu-*`,
+> перевод — `crates/llvm2gpu` (см. `AGENTS.md` «Шейдеры» и
+> [`docs/rendering/rust-to-wgsl-architecture.md`](docs/rendering/rust-to-wgsl-architecture.md)).
+> Текст ниже — запись исходного плана.
 
 Сейчас (после #85) валидатор `crates/macros/src/kernel_types.rs` пропускает
 только `f32`/`u32`/`i32`/`bool`, glam-векторы/матрицы и массивы из них;
@@ -1178,7 +1200,9 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
   6 — отладка (heatmap), метрики, бенч 1000 источников.
   **Статус 2026-10-18**: фазы 1–3 ✅ (#130; `renderer/clusters*`,
   флаг `RenderBackendConfig::clustered_lights`, off = бит-в-бит);
-  CSM закрыт раньше в #121; фазы 4/6 — не начаты.
+  CSM закрыт раньше в #121. Фаза 4 ✅ opt-in: атлас теней point/spot
+  с бюджетом и кэшем статики (`renderer/shadow_atlas.rs`, PR #307;
+  issue #161 ещё открыт); фаза 6 (heatmap, метрики, бенч) — не начата.
   Разбор, гейты и риски:
   [`docs/rendering/clustered-lighting.md`](docs/rendering/clustered-lighting.md).
 

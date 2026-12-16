@@ -19,7 +19,7 @@ Broadphase-ядро закрыто (Auto + adaptive + incremental + bucketing + 
 
 Источники: `docs/quality/perf-baseline-2026-08-27.md`,
 `docs/quality/perf-baseline-2026-09-02.md`, `PLAN.md` Этап B (~строки 563–574),
-`crates/physics/src/broadphase.rs:58–109` (`StepTiming`, `StepBudget`),
+`crates/physics/src/broadphase.rs:58–109` (`StepTiming`, `StepBudget`; сейчас — `crates/physics/src/collision/broadphase.rs`),
 `crates/physics/examples/probe_100k.rs`, `crates/physics/examples/perf_probe.rs`,
 `crates/physics/benches/solver_bench.rs`.
 

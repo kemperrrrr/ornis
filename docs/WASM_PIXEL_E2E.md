@@ -1,7 +1,7 @@
 # WASM pixel e2e — status and manual runbook
 
-Live pixel e2e chain: editor scene → `GET /api/scene` → WASM `RenderWorld`
-→ rendered frame → screenshot → golden compare.
+Live pixel e2e chain: editor scene → `GET /api/scene` → WASM replica `GameWorld`
+(formerly `RenderWorld`) → rendered frame → screenshot → golden compare.
 
 ## Status
 

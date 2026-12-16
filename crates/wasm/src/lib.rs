@@ -381,7 +381,7 @@ pub fn input_snapshot_json(input: &InputState) -> String {
 }
 
 /// Builds the `/api/events` WebSocket URL from the page location, mirroring
-/// the editor's event-stream client (`editor/editor.js`): same origin,
+/// the editor's event-stream client (`crates/editor-web` `transport.rs`): same origin,
 /// `ws:`/`wss:` by page scheme.
 pub fn ws_events_url(page_protocol: &str, host: &str) -> String {
     let scheme = if page_protocol == "https:" {
@@ -483,7 +483,7 @@ fn post_select_command(body: String, ticket: u64) {
 /// with a success status.
 ///
 /// The body is JSON and the header is `Content-Type: application/json`,
-/// matching `editor/editor.js`. Without that header the browser sends
+/// matching the editor frontend (`crates/editor-web`). Without that header the browser sends
 /// `text/plain` and the server answers 415. Network errors and non-success
 /// statuses are logged and reported as `false`.
 // qual:allow(test_quality, untested) reason: "browser fetch edge; callers' JSON bodies are host-tested, the transport itself needs a window"

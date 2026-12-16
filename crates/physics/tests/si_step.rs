@@ -69,13 +69,12 @@ fn rotational_energy(body: &RigidBody) -> f32 {
     0.5 * body.inertia.dot(w * w)
 }
 
-/// Canonical cross-platform determinism snapshot (Box3D-level claim):
-/// a fixed heterogeneous scene (stack, sphere, fast drop, jointed
-/// pendulum) stepped 120 times, compared bit-for-bit against the
-/// checked-in `tests/data/determinism_snapshot.hex` generated on ARM.
-/// CI runs this on x86_64: any float-contraction or codegen drift
-/// (including LLVM fusing mul+add into fma, which stable rustc cannot
-/// disable) fails loudly here instead of silently diverging.
+/// Canonical determinism snapshot scene: a fixed heterogeneous scene
+/// (stack, sphere, fast drop, jointed pendulum) stepped 120 times and
+/// compared bit-for-bit against the checked-in snapshot for the target
+/// arch (`tests/data/determinism_snapshot.{aarch64,x86_64}.hex`, see
+/// `CANONICAL_SNAPSHOT`): codegen drift within an arch fails loudly here
+/// instead of silently diverging.
 /// Re-baseline ONLY for intentional solver changes: run
 /// `determinism_snapshot_regenerate` (ignored), inspect the diff, commit.
 fn determinism_snapshot_scene() -> SequentialImpulseEngine {

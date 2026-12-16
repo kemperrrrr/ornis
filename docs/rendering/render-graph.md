@@ -6,6 +6,11 @@
 > `PLAN.md`, `README.md` и актуальными именами (`RenderFrame3D` /
 > `SystemSet` / `TransientPool` / `FrameExecutor`).
 > Дата исходного дизайна: 2026-08-10; обновлено 2026-09-07 после d4.
+> Пути в тексте — на момент дизайна: `renderer.rs` разрезан на модуль
+> `crates/render/src/renderer/`, `render_graph.rs` (позже `frame_plan.rs`)
+> растворён в `system.rs`/`transient_pool.rs`, `examples/render_graph_probe.rs`
+> переименован и удалён; пиксельные пробы сейчас —
+> `crates/render/examples/{frame3d_probe,render_probe,technique_probe}.rs`.
 > Источник: исследование Hermes (дисциплина web-research), первоисточники в разделе «Источники».
 >
 > **Интеграция 2026-08-27 / 2026-09-07:** native и WASM render loops используют

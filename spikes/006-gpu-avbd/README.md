@@ -2,6 +2,17 @@
 
 > Дизайн-спайк: только документ, прод-кода нет. Правило: `crates/*/src` не трогать.
 
+> **Статус на 2026-12-16 (спайк исторический).** GPU AVBD с тех пор в коде:
+> ядра — stable Rust в `crates/gpu-avbd` (llvm2gpu), хост — `crates/physics/src/gpu/avbd.rs`
+> и соседние `avbd_*.rs`: rung 1 (инерциальная диагональ), rung 2 (контактная
+> строка + плотный LDL 6×6 с флагом breakdown, `WgpuAvbdSolver`), rung 3
+> (много строк на тело, `WgpuAvbdMultiSolver`, dual контактов и Ball/Fixed
+> суставов на устройстве, раскраска графа для параллельного sweep). Это opt-in
+> путь, авторитетный фолбэк — CPU. Полного GPU-шага `AvbdEngine::step` нет:
+> device-resident цикл итераций и шаг одной отправкой открыты; паритет с CPU —
+> #347. DSL-предусловия ниже (`#[gpu_pipeline]`, `helpers(...)`,
+> `compute_dsl.rs`) удалены вместе с DSL в #263. Текст ниже — исходный дизайн.
+
 ## Вопрос
 
 Given закрытые в M2 GPU-предусловия AVBD, when оформляем один primal
@@ -18,14 +29,17 @@ sweep одного тела как compute kernel (вход — собранны
   (стыковка `wgsl_source()` впереди entry). Пины:
   `macros/tests/compute_dsl.rs` (включая naga-валидацию LDL 3×3) и
   physics `helpers_stitch_ahead_of_main_and_validate`.
-- Реального GPU AVBD-солвера нет. Референс CPU-пути —
-  `AvbdEngine::solve_body` (`crates/physics/src/avbd.rs`): сборка 6×6
+- На момент спайка реального GPU AVBD-солвера не было (сейчас — см. статус
+  выше). Референс CPU-пути —
+  `AvbdEngine::solve_body` (тогда `crates/physics/src/avbd.rs`, сейчас
+  `crates/physics/src/avbd/assembly.rs`): сборка 6×6
   (`m_dt2` + world-инерция + contact/joint rows), плотный LDL 6×6 без
   пивотинга (`solve_6x6`, `None` при breakdown), primal/dual-цикл,
   последовательный sweep по телам — как авторский `solver.cpp`
   (`savant117/avbd-demo3d`, Giles SIGGRAPH'25), портированный в M0
   (`spikes/001-avbd-stack`).
-- В проекте уже есть GPU bulk v2 для builtin (`crates/physics/src/gpu.rs`,
+- В проекте уже есть GPU bulk v2 для builtin (тогда `crates/physics/src/gpu.rs`,
+  сейчас `crates/physics/src/gpu/mod.rs`;
   шапка + `WgpuContactSolver::solve`): все итерации — back-to-back
   compute-проходы в ОДНОМ энкодере (per-pass params через dynamic uniform
   offsets, один upload / один submit / один blocking wait), модель —

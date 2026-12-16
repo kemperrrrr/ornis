@@ -4,8 +4,10 @@
 > `renderer/clusters.rs` + `clusters/{wgsl,gpu,cpu}.rs`; включается
 > флагом `RenderBackendConfig::clustered_lights` /
 > `Renderer3D::set_clustered_lights`, по умолчанию выключено — кадр
-> бит-в-бит как legacy-окно на 8 источников). Фазы 4–6 (атлас теней,
-> CSM уже закрыт отдельно в #121, отладка/метрики) — не начаты. Пункт
+> бит-в-бит как legacy-окно на 8 источников). Фаза 4 (атлас теней) —
+> opt-in в коде (`renderer/shadow_atlas.rs`, `set_shadow_atlas`, PR #307;
+> issue #161 открыт). Фаза 5 (CSM) закрыта отдельно в #121. Фаза 6
+> (отладка, метрики, бенч) — не начата. Пункт
 > PLAN.md «Приложение B → B1 → R8». Реализация легла в отдельные файлы
 > (`renderer/clusters.rs` и подмодули) после разреза `renderer.rs` на
 > модуль `renderer/`.

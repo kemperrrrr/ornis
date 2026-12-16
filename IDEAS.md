@@ -114,7 +114,7 @@ pub struct ComponentStore<T> {
 ## 4. Унифицированные вычисления CPU ↔ GPU (Auto-Compute)
 
 - **Идея**: один и тот же код на Rust компилируется либо в многопоточный CPU-конвейер (rayon/SIMD), либо в WGSL-шейдер для GPU, в зависимости от макроса или эвристик.
-- **DSL-подмножество (Compute-Subset)**: вместо попытки транслировать весь Rust в WGSL (что привело к стагнации проекта Rust-GPU), создаётся строгое embedded DSL внутри макроса `#[kernel]`.
+- **DSL-подмножество (Compute-Subset)**: вместо попытки транслировать весь Rust в WGSL (что привело к стагнации проекта Rust-GPU), создаётся строгое embedded DSL внутри макроса `#[kernel]` (был реализован, затем заменён путём llvm2gpu и удалён в #263 — см. §4.5).
   - Разрешено: арифметика, векторная математика, условия без сложного control flow.
   - Запрещено: `Vec`, `String`, `Box`, рекурсия, динамическая аллокация. Макрос выдаёт понятную ошибку компиляции: *«операция `String::push` не поддерживается в контексте kernel»*.
   - DSL проверяется на этапе компиляции, и только валидный код транслируется в WGSL.
@@ -188,6 +188,11 @@ pub struct ComponentStore<T> {
 ---
 
 ## 4.5 Rust → WGSL: типизированный контекст и собственный IR
+
+> **Итог 2026-11-22 (#263):** внедрён путь llvm2gpu — stable rustc →
+> LLVM IR → naga → WGSL (`crates/llvm2gpu`, шейдеры — Rust в `crates/gpu-*`);
+> собственный IR/DSL (`#[kernel]`, `#[gpu_pipeline]`, `shader-lang`) удалён.
+> Текст ниже — история решения.
 
 Принятое решение и план миграции вынесены в отдельный документ:
 [`docs/rendering/rust-to-wgsl-architecture.md`](docs/rendering/rust-to-wgsl-architecture.md).
@@ -427,6 +432,9 @@ Rust линкуется статически, поэтому любая библ
 
 ## 22. Temporal Coherency Sort (физика/рендеринг)
 
+> **Статус:** ❌ не планируется — #109 (RAT-32) закрыт как not planned.
+> Ниже — исторический текст идеи.
+
 - **Проблема**: сущности созданы хаотично. Физика и рендеринг обрабатывают их последовательно, кэш не «привыкает».
 - **Решение**: после N кадров анализировать «горячие кластеры» (игрок + 50 ближайших врагов) и перемещать их данные в начало dense-массива.
 - **Прирост**: 20–40% на сценах с фокусом (камера видит 100 объектов из 100k).
@@ -553,7 +561,7 @@ Rust линкуется статически, поэтому любая библ
 - **Звук как компонент**: `AudioSource { clip_id, volume, pitch, spatial, playing }` и `AudioListener { gain }` — обычные ленты в `SmartStore`. Сущность со звуком = `Entity { Position, AudioSource }`.
 - **Spatial audio**: система читает `Position` сущности + `Position` камеры (из `AudioListener`), считает rolloff и панораму — всё через `for_each_entity!` и `rayon`.
 - **Аудиограф**: микшер в реальном потоке (OS-тред с высоким приоритетом). DSP-эффекты (reverb, EQ, compression) — цепочка чистых функций, читающих из лент.
-- **GPU Audio (future)**: свёртка, FFT, спектральный анализ — через `#[kernel]` на wgpu. Латентность 5–10 мс приемлема для музыки и окружения.
+- **GPU Audio (future)**: свёртка, FFT, спектральный анализ — через compute-ядро на wgpu (сейчас — Rust-шейдер в `crates/gpu-*` через llvm2gpu; DSL `#[kernel]` удалён в #263). Латентность 5–10 мс приемлема для музыки и окружения.
 - **Бэкенды**: `cpal` (Desktop: ALSA/WASAPI/CoreAudio), Web Audio API (WASM), выделенный real-time поток.
 - **Ассеты**: `.wav`/`.ogg`/`.mp3` через `symphonia` → `AssetStorage`. Стриминг длинной музыки через кольцевой буфер.
 
@@ -602,7 +610,7 @@ Rust линкуется статически, поэтому любая библ
 
 ## 30. GPU Physics — single-point WGPU solver (оценка 2026-09-01)
 
-- **Что есть:** `crates/physics/src/gpu.rs` G7 — `WgpuContactSolver` (feature `gpu`): Rust→WGSL compute, workgroup 4× `WideBatch` для single-point контактов, CPU SIMD-wide fallback (`wide.rs`). Hybrid в `engine.rs`: GPU для single-point islands, CPU для multi-point/joints. Написан на Rust, транслируется макросами `gpu_pipeline`/`WgslStruct`, проверен naga+lavapipe в quality-гейте.
+- **Что есть:** `crates/physics/src/gpu.rs` (сейчас `crates/physics/src/gpu/mod.rs`) G7 — `WgpuContactSolver` (feature `gpu`): Rust→WGSL compute, workgroup 4× `WideBatch` для single-point контактов, CPU SIMD-wide fallback (`wide.rs`). Hybrid в `engine.rs`: GPU для single-point islands, CPU для multi-point/joints. Написан на Rust, транслируется макросами `gpu_pipeline`/`WgslStruct`, проверен naga+lavapipe в quality-гейте.
 - **Замер после B (2026-09-01):** tiled 10k — broad 4.86мс + narrow 8.01мс + solver 2.95мс = 15.8мс (63 FPS). Solver 18% кадра, не бутылка. Narrow+BF доминируют. На hetero/many_islands solver ещё меньше.
 - **Вывод:** GPU solver отложен до п1–п2 (incremental broadphase 4.8→1мс + narrow cache 1×/кадр 8→2мс → цель ~10мс/100 FPS). Тогда single-point выигрыш проявится на 10k+ сценах; сейчас оптимизировать GPU-солвер — преждевременно (Amdahl). Прицельно включать только когда islands >70% single-point.
 - **След. шаг:** п1 incremental UniformGrid (грязные ячейки), п2 narrow cache (кэш par SAT). После них — повторный замер и решение о GPU по профилю.
@@ -666,7 +674,7 @@ Rust линкуется статически, поэтому любая библ
 
 Ключевое: **графа как структуры данных нет**. Граф — проекция типов. Добавить пасс = написать систему с правильной сигнатурой. Валидация в основном compile-time, runtime нужен только для аллокации и barrier'ов.
 
-**Что меняется в Ornis**: `RenderGraph` (imperative builder с узлами/рёбрами/slot'ами, `crates/render/src/render_graph.rs:312`) и `PassBuilder` постепенно сворачиваются в **набор систем с типизированными ресурсами** в одном `Schedule`. `RenderGraph3D::new_with(...)` и `add_pass("gbuffer").write(ids.albedo)...` уходят; пасс = функция с сигнатурой.
+**Что меняется в Ornis**: `RenderGraph` (imperative builder с узлами/рёбрами/slot'ами, `crates/render/src/render_graph.rs:312` на момент записи; позже `frame_plan.rs`, затем растворён в `system.rs`/`transient_pool.rs` — PLAN Прил. C, S6) и `PassBuilder` постепенно сворачиваются в **набор систем с типизированными ресурсами** в одном `Schedule`. `RenderGraph3D::new_with(...)` и `add_pass("gbuffer").write(ids.albedo)...` уходят; пасс = функция с сигнатурой.
 
 ### 28.2 Один мир, без Extract-фазы
 
@@ -700,7 +708,7 @@ Rust линкуется статически, поэтому любая библ
 
 **Идея**: scheduler принимает `Budget { gpu_textures: 64.mb, transient_pool: 32.mb, … }` и при компиляции графа минимизирует **пиковое использование памяти** в рамках бюджета. NP-трудная задача в общем случае, но для дерева фаз с фиксированным порядком (как сейчас в Ornis) — полиномиальная (interval partitioning + цветовое кодирование).
 
-**Что меняется в Ornis**: `GraphExecutor::texture_budget()` (`crates/render/src/graph_frame.rs:75`), который сейчас просто суммирует байты, становится **входным параметром scheduler'а**. Планировщик говорит, какой G-buffer и в каком порядке пулить, чтобы уложиться в бюджет. Можно проверять на этапе `build()`: «при таком размере пула у тебя composite не поместится — увеличь бюджет или убери SSAO».
+**Что меняется в Ornis**: `GraphExecutor::texture_budget()` (`crates/render/src/graph_frame.rs:75` на момент записи; сейчас `FrameExecutor::texture_budget` в `crates/render/src/frame_exec.rs`), который сейчас просто суммирует байты, становится **входным параметром scheduler'а**. Планировщик говорит, какой G-buffer и в каком порядке пулить, чтобы уложиться в бюджет. Можно проверять на этапе `build()`: «при таком размере пула у тебя composite не поместится — увеличь бюджет или убери SSAO».
 
 ### Честная оценка стоимости
 
@@ -727,6 +735,7 @@ Rust линкуется статически, поэтому любая библ
 ## 30. GPU Physics — Bulk Single-Point Solver (WgpuContactSolver) — оценка пути
 
 > **Статус (2026-09-01):** реализовано как гибрид, отложено до п1–п2. §29 (AVBD/XPBD) сохранён без изменений.
+> **Пути на 2026-12-16:** модуль — `crates/physics/src/gpu/mod.rs`; ядро `contact_solver` теперь stable Rust в `crates/gpu-si`, переводится llvm2gpu (макросы `gpu_pipeline` удалены в #263); гибридная диспетчеризация и `set_gpu_solver` — в `crates/physics/src/sequential_impulse/`. Пути и номера строк ниже — на 2026-09-01.
 > **Исходники:** `crates/physics/src/gpu.rs` (≤150 строк — Rust→WGSL, `WgslStruct`/`gpu_pipeline`), `crates/physics/src/engine.rs:1543–1651` (`gpu_solver: Option<WgpuContactSolver>` + `set_gpu_solver`), `crates/physics/src/engine/contacts.rs:254–399` (hybrid dispatch).
 
 ### Что реализовано
@@ -756,6 +765,9 @@ Rust линкуется статически, поэтому любая библ
 
 ## 31. SPMD-кодогенерация для `kernel` (ISPC-подобный путь)
 
+> **Итог:** ❌ won't-do — #113 закрыт (замеры ниже: автовекторизация ≥ 90%
+> явного SIMD), а DSL `kernel` удалён в #263.
+>
 > **Статус (2026-10-09):** идея для трека «Ядро и платформа», не начата.
 > Связано с §1 (невидимый ECS), §20 (Component Packing / SoA) и G7 (`crates/physics/src/wide.rs`).
 >

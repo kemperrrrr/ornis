@@ -5,8 +5,9 @@
 инструкциям — 2026-10-29; указатели на storage через `storage_base` +
 `i32.load` / `i32.store` — 2026-10-29).
 
-Не принято как замена текущему пути Rust → Shader IR → WGSL
-(`rust-to-wgsl-architecture.md`). Фиксирует идею «Virtual Memory Space
+Не принято как замена текущему пути Rust → WGSL (на момент записи — Shader IR
+DSL, с #263 — llvm2gpu: stable Rust → LLVM IR → WGSL;
+`rust-to-wgsl-architecture.md`). Фиксирует идею «Virtual Memory Space
 Translation / Software-Managed Memory Paging» поверх Wasm linear memory и
 предложения по ABI надстройки. Research-прототип (не production path) —
 `crates/gpu-abi` (`GpuRef` + `GpuSafeLayout`, `unsafe` только в `gpu_abi`)

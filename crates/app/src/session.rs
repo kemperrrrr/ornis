@@ -5151,7 +5151,7 @@ mod tests {
         let (mut world, ev_tx, ev_rx) = world_and_events();
         world.handle_command(&custom("create_entity", ""), &ev_tx);
         // Full replace: the payload is the whole component, field-level
-        // merging is the client's job (editor.js keeps the snapshot).
+        // merging is the client's job (the browser editor keeps the snapshot).
         world.handle_command(
             &set_component(0, Some(0), "Transform", FULL_TRANSFORM),
             &ev_tx,

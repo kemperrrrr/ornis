@@ -49,7 +49,8 @@ mermaid-проектор отладочных диаграмм (`MermaidDiagram`
   TLS-enforcement объявленных доступов; кеш — `PlanCache`
   (ленивая инвалидация); отладочная проекция — `Schedule::mermaid()`
   (срез 1b).
-- `crates/render/src/frame_plan.rs` (`FramePlan`) — пассы над пулом
+- `crates/render/src/frame_plan.rs` (`FramePlan`; файл удалён, механика
+  растворена в `system.rs`/`transient_pool.rs` — см. ниже) — пассы над пулом
   текстур: ключи — `ResourceId`; пул/лайфтаймы/бюджет S4/layout-кеш S1 —
   доменные данные, уровни и рёбра — движок; исполнение записи команд —
   `run_levels` на обоих таргетах (на wasm движковый путь последователен,

@@ -283,9 +283,9 @@ impl Expander {
             return Ok(std::sync::Arc::clone(cached));
         }
         let fail = |error: &dyn std::fmt::Display| instance_error(source, error);
-        // TODO(#340): prefabs are read with `fs`, not through AssetServer, so
-        // editing a prefab does not hot-reload its instances; reloading the
-        // root scene re-expands them. The canonical key is read to shrink the
+        // Prefabs are read with `fs`, not through AssetServer: an edit reaches
+        // the instances through the host's prefab watches (#404), which
+        // reload the root scene and re-expand it. The canonical key is read to shrink the
         // TOCTOU window (narrowed, not closed; the threat model is a local
         // editor, and the sandbox allows symlinks inside the workspace).
         // Bounded read: one descriptor for the size check and the read, so a

@@ -10,17 +10,20 @@
 
 ## 0. Что уже есть (точки опоры)
 
-- `crates/render/src/scene.rs:39-46` — `TransformDesc { translation, rotation (x,y,z,w), scale }`.
+> Снимок точек опоры на момент дизайна (октябрь 2026). Номера строк не
+> поддерживаются; пути, которые с тех пор переехали, обновлены 2026-12-16.
+
+- `crates/assets/src/scene.rs` (тогда `crates/render/src/scene.rs`) — `TransformDesc { translation, rotation (x,y,z,w), scale }`.
   Единственный placement, который видит рендер.
-- `crates/render/src/scene.rs:50-91` — `MeshDesc` (Sphere/Box/Plane/Cylinder/Custom);
+- `crates/assets/src/scene.rs` — `MeshDesc` (Sphere/Box/Plane/Cylinder/Custom);
   `as_custom` (`scene.rs:100-108`) — единственный путь нестандартной геометрии.
-- `crates/render/src/extraction.rs:332-342` — экстракция читает три лейна
+- `crates/render/src/extraction/` (тогда один файл `extraction.rs`) — экстракция читает три лейна
   (`TransformDesc`, `MeshDesc`, `MaterialDesc`); некомплект скипается, стаба нет.
   `model = T·R·S` собирается в `extraction.rs:378-382,429-433`,
   rotation нормализуется (`normalized_rotation`, `extraction.rs:673-681`).
-- `crates/render/src/renderer.rs:198-205` — `InstanceData { model_matrix, normal_matrix, material_index }`:
+- `crates/render/src/renderer/buffers.rs` (тогда `renderer.rs`) — `InstanceData { model_matrix, normal_matrix, material_index }`:
   объектная анимация укладывается в существующий инстансинг без изменений шейдеров.
-- `crates/core/src/gameplay.rs:46-52` — `Position(Vec3)` (gameplay-перемещение),
+- `crates/gameplay/src/lib.rs` (тогда `crates/core/src/gameplay.rs`) — `Position(Vec3)` (gameplay-перемещение),
   `Velocity` (`gameplay.rs:31-37`); `physics_push` (`gameplay.rs:268-296`, fixed)
   и `transform_update` (`gameplay.rs:305-351`, frame, сейчас residual=0) пишут
   только `Position`, никогда `TransformDesc`.
@@ -44,8 +47,9 @@
 - Аплоад мешей: `upload_mesh_data` (`crates/render/src/mesh_upload.rs:85-106`),
   `custom_vertices` (`mesh_upload.rs:147-151`), per-frame кеш по `soup_hash`
   (`mesh_upload.rs:159-197`). CPU-скиннинг ляжет на этот же путь.
-- Слот лоадера: `PROJECT_REVIEW.md:2184` — `.gltf → MeshLoader` (пока пусто;
-  `gltf`/`Skeleton`/`skin` в `crates/` отсутствуют — проверено grep).
+- Слот лоадера: `PROJECT_REVIEW.md` («Единый Asset Pipeline») — `.gltf → MeshLoader`.
+  На момент дизайна был пуст; сейчас импорт — `crates/gltf` (`ornis-gltf`),
+  связка glTF → сцена — `crates/assets` (фича `gltf`), стык с анимацией — §4.
 - Хранилище: `SmartStore` (`crates/core/src/smart_store.rs:119-123`) —
   hot-лейны (`RwLock<ComponentStore>`, dense `data/entities`, `component_store.rs:36-44`),
   cold-лейны (`smart_store.rs:180-238`), `Pack` (`smart_store.rs:363-384`).
@@ -317,8 +321,8 @@ writes_lane: JointPose`. Уровни: после `anim_sample` (разные л
      locomotion и любые комбинации из нескольких слоёв; `set_skel_layers`
      ставит весь стек сразу (замена, не добавление), вход типизированный
      через фасад (`anim_wiring`).
-  4. **Кампания «события/IK/ретаргет/root motion» — в работе (2026-10-25,
-     #180 слоями).** Бленд-дерево и state machine из этого списка уже
+  4. **Кампания «события/IK/ретаргет/root motion» — ✅ сделано (начата
+     2026-10-25, #180 слоями, влит 2026-10-29).** Бленд-дерево и state machine из этого списка уже
      сделаны (п. 7); размороженный остаток идёт по §8 (порядок: события →
      IK → ретаргет → root motion, гейт B закрыт). Ретаргет играет деревья;
      root motion собирает кроссфейд, листья и слои (§8.3–§8.4). **Морфы (#153)
