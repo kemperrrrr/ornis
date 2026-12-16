@@ -20,6 +20,7 @@ use ornis_app::session::clamp_frame_dt;
 use ornis_core::InputState;
 use ornis_render::{
     AntiAliasMode, AoMethod, AoSettings, AoWiring, DetailCulling, FrameCulling, LodSelection,
+    PointerDpr,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -587,6 +588,17 @@ struct GameContext {
     stats: Option<stats::StatsWindow>,
 }
 
+/// Pointer scale published to the orbit camera for a window scale factor.
+///
+/// Native pointer events ([`WindowEvent::CursorMoved`]) arrive in physical
+/// pixels, so the camera must divide their deltas by the display scale to
+/// rotate at the same speed on 1x and HiDPI screens. The window scale factor
+/// is exactly that ratio; the camera itself also treats a degenerate value as
+/// `1.0`.
+fn pointer_dpr(scale_factor: f64) -> PointerDpr {
+    PointerDpr(scale_factor as f32)
+}
+
 impl GameApp {
     fn context(&mut self) -> Option<&mut GameContext> {
         self.context.as_mut()
@@ -769,6 +781,14 @@ impl GameApp {
         );
 
         let (mut runtime, entity_count) = build();
+        // Native pointer deltas are physical pixels: publish the window scale
+        // so the orbit camera rotates at the same speed on HiDPI and 1x
+        // displays (refreshed on `ScaleFactorChanged`).
+        runtime
+            .engine_mut()
+            .world_mut()
+            .resources_mut()
+            .insert(pointer_dpr(window.scale_factor()));
         // S7: GPU state lives as Engine resources, RenderSubmit/RenderPresent run in schedule.
         {
             use ornis_render::gpu_resources::{
@@ -1170,6 +1190,14 @@ impl ApplicationHandler for GameApp {
                     input.set_mouse_button(code, pressed);
                 });
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                // Pointer deltas stay physical pixels; only the divisor moves.
+                ctx.runtime
+                    .engine_mut()
+                    .world_mut()
+                    .resources_mut()
+                    .insert(pointer_dpr(scale_factor));
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 Self::update_input(ctx, |input| {
                     input.set_pointer_position([position.x as f32, position.y as f32]);
@@ -1215,7 +1243,7 @@ mod tests {
     use super::{
         AntiAliasMode, AoMethod, AoSettings, DetailCulling, FrameCulling, LodSelection,
         NATIVE_USAGE, NativeAoError, NativeOptions, anti_alias_by_name, cull_debug_requested,
-        known_detail_culling, known_frame_culling, known_lod, textured_deferred_plan,
+        known_detail_culling, known_frame_culling, known_lod, pointer_dpr, textured_deferred_plan,
         validate_ao_options, validate_textured_options,
     };
 
@@ -1435,5 +1463,51 @@ mod tests {
         assert!(!parsed.is_off());
         assert_eq!(known_lod("off"), Some(LodSelection::OFF));
         assert_eq!(known_lod("near"), None, "a typo falls back");
+    }
+
+    /// The same drag measured in CSS pixels rotates the orbit camera by the
+    /// same angle on a 1x and a 2x display. `CursorMoved` keeps delivering
+    /// physical pixels, so the runner publishes the window scale factor as
+    /// `PointerDpr` and the camera divides by it: 80 device px at 2x must
+    /// match 40 device px at 1x. Without the published scale the 2x drag
+    /// would rotate twice as far and the eye positions would differ.
+    #[test]
+    fn orbit_speed_is_independent_of_display_scale() {
+        let eye_after_drag = |scale_factor: f64, device_dx: f32| {
+            let mut engine = ornis_core::Engine::new();
+            ornis_render::install_orbit_camera(
+                &mut engine,
+                ornis_render::OrbitCamera::looking_at(
+                    glam::Vec3::new(0.0, 0.0, 5.0),
+                    glam::Vec3::ZERO,
+                ),
+            );
+            engine
+                .world_mut()
+                .resources_mut()
+                .insert(pointer_dpr(scale_factor));
+            {
+                let input = engine
+                    .world_mut()
+                    .resources_mut()
+                    .get_mut::<ornis_core::InputState>()
+                    .expect("engine input resource");
+                input.set_mouse_button(0, true);
+                input.set_pointer_anchor([0.0, 0.0]);
+                input.set_pointer_position([device_dx, 0.0]);
+            }
+            engine.run_frame(0.0);
+            ornis_render::read_orbit_camera(&engine)
+                .expect("camera resource")
+                .position()
+        };
+
+        let one_x = eye_after_drag(1.0, 40.0);
+        let two_x = eye_after_drag(2.0, 80.0);
+        assert_ne!(one_x, eye_after_drag(1.0, 0.0), "the drag must rotate");
+        assert!(
+            (one_x - two_x).length() < 1e-5,
+            "40 CSS px at 1x put the eye at {one_x}, the same drag at 2x at {two_x}"
+        );
     }
 }

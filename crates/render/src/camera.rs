@@ -14,20 +14,17 @@ use ornis_assets::scene::{CameraDesc, CameraProjection};
 
 /// Device pixel ratio of the pointer backend feeding [`OrbitCamera`].
 ///
-/// Browser adapters deliver pointer deltas in device pixels, while orbit
-/// rotation is anchored to CSS pixels: on a hidpi surface (dpr 2) one CSS
-/// pixel of mouse movement arrives as two device pixels, and without this
-/// resource the rotation would spin twice as fast as on a 1x display.
-/// The wasm render loop publishes the window's `devicePixelRatio`; the
-/// world without the resource falls back to [`PointerDpr::default`]
-/// (`1.0`). Note this default matches native only on 1x displays: the
-/// native showcase feeds `CursorMoved` physical pixels and never inserts
-/// this resource, so the camera divides them by `1.0` instead of the
-/// display scale — on a HiDPI native monitor the orbit rotates
-/// `scale_factor` times faster than on a 1x display (pre-existing native
-/// behaviour, tracked separately by the render track — not a regression
-/// of this type). Wheel zoom is not scaled — it is a discrete gesture,
-/// not a positional delta.
+/// Pointer deltas arrive in device (physical) pixels, while orbit rotation is
+/// anchored to logical (CSS) pixels: on a hidpi surface (dpr 2) one CSS pixel
+/// of mouse movement arrives as two device pixels, and without this resource
+/// the rotation would spin twice as fast as on a 1x display. Every platform
+/// adapter that feeds physical coordinates publishes its scale: the wasm
+/// render loop inserts the window's `devicePixelRatio`, the native runner
+/// inserts `window.scale_factor()` (refreshed on `ScaleFactorChanged`), and
+/// the macOS shell viewport inserts the webview scale. A world without the
+/// resource falls back to [`PointerDpr::default`] (`1.0`), which is correct
+/// for backends that already deliver logical pixels. Wheel zoom is not scaled
+/// — it is a discrete gesture, not a positional delta.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerDpr(pub f32);
 
