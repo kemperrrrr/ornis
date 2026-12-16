@@ -34,7 +34,7 @@ impl Instr {
             Self::SRem { dst, a, b } => render_binary(out, "srem", dst, a, b),
             Self::And { dst, a, b } => render_binary(out, "and", dst, a, b),
             Self::Or { dst, a, b } => render_binary(out, "or", dst, a, b),
-            Self::Xor { dst, a, b } => render_binary(out, "xor", dst, a, b),
+            Self::Xor { dst, a, b, .. } => render_binary(out, "xor", dst, a, b),
             Self::Shl { dst, a, b } => render_binary(out, "shl", dst, a, b),
             Self::LShr { dst, a, b } => render_binary(out, "lshr", dst, a, b),
             Self::AShr { dst, a, b } => render_binary(out, "ashr", dst, a, b),
