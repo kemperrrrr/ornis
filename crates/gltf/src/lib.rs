@@ -2,18 +2,19 @@
 //!
 //! This is the first step of the asset pipeline: static triangle geometry
 //! plus node transforms, scalar PBR factors, and decoded texture pixels.
-//! Skeletal data and animations are a separate track
-//! (see `docs/animation-design.md`) and GPU texture upload is a later step
-//! — both are skipped honestly here, never stubbed.
+//! Skeletal data and animations are imported here too
+//! ([`LoadedSkin`], [`Model::skel_clips`], [`Model::anim_clips`];
+//! see `docs/animation-design.md`). GPU texture upload lives in
+//! `ornis-render`, not in this crate.
 //!
 //! The crate is intentionally `std`-only plus the `gltf` crate: no `wgpu`,
 //! no `ornis-render` dependency. Outputs mirror the render transport shapes
 //! field-for-field so wiring is mechanical (see the mapping table); the
-//! actual `Scene` assembly in the editor happens later.
+//! `Scene` assembly from the imported model is `crates/assets/src/import.rs`.
 //!
 //! # Mapping (glTF 2.0 → this crate → `ornis-render` wiring)
 //!
-//! | glTF source | Output here | Later wiring (`crates/render/src/scene.rs`) |
+//! | glTF source | Output here | Wiring (`crates/assets/src/scene.rs`) |
 //! |---|---|---|
 //! | default scene, else first scene | [`Model::name`] | `Scene.name` |
 //! | every scene node, including mesh-less | one [`ModelNode`] (local TRS, parent) | one entity per node at spawn (Core track) |

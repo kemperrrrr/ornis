@@ -181,7 +181,7 @@ impl ClusterDag {
     /// [`MeshletSet::push_level`] cannot split (indices out of range or not
     /// whole triangles, positions that are not finite, no triangle left)
     /// gives an empty DAG.
-    // qual:api — public builder; the renderer's upload of #385 consumes it in a later step.
+    // qual:api — public builder; `ornis-render` meshlet culling and cluster LOD consume it.
     #[must_use]
     pub fn build(positions: &[[f32; 3]], indices: &[u32]) -> Self {
         let attributes = DagAttributes::default();
@@ -194,7 +194,7 @@ impl ClusterDag {
     /// (scaled by each group's extent, meshoptimizer's convention). Bad
     /// attributes (another count than `positions`, values that are not
     /// finite) give an empty DAG.
-    // qual:api — public builder; the renderer's upload of #385 consumes it in a later step.
+    // qual:api — public builder; `ornis-render` meshlet culling and cluster LOD consume it.
     #[must_use]
     pub fn build_with_attributes(
         positions: &[[f32; 3]],
@@ -263,7 +263,7 @@ impl ClusterDag {
     }
 
     /// The clusters at level `level`, or [`None`] past the last level.
-    // qual:api — public accessor of the levels; the renderer's upload of #385 reads it in a later step.
+    // qual:api — public accessor of the clusters at one DAG level.
     #[must_use]
     pub fn level(&self, level: usize) -> Option<Range<u32>> {
         self.clusters.levels.get(level).cloned()
