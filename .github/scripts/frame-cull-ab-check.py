@@ -50,8 +50,7 @@ the `indirect`, `meshlet_nopx`, `meshlet`, `meshlet_stream`,
 early/deferred/late/culled counts, #233), the `meshlets` lines of the
 meshlet arms (the kept pairs of the block's last readback and that
 frame's meshlet draws, #235, the `_stream` arms with their triangle
-stream's pairs and triangles; a notice of their own per scene, apart
-from the other notes),
+stream's pairs and triangles),
 the `triangles` lines of `lod_full`, `lod`, and `linear` (camera and
 shadow triangles per mesh level, #126, #373), and the `select` line of the
 `dag` scene (the CPU selection of its cluster DAG, #385) are copied into the summary
@@ -91,6 +90,9 @@ WRITE_GATED = {"vertex": (0, 0.0), "occluded": (0, 0.0), "cluster": (20, 0.1)}
 # inside the noise.
 RATIO_UPLOAD = 1.25
 RATIO_UPLOAD_FRAME = 1.15
+# Notices GitHub keeps per step, and the characters it keeps of each.
+NOTICES = 10
+NOTICE_CHARS = 4096
 # Scenes in the table but outside the gates.
 REPORTED = {"custom", "dag", "dense"}
 
@@ -245,8 +247,11 @@ def main():
                     f"{scene}: {name}/off frame ratio {measured:.3} > {RATIO_FRAME} "
                     f"({name} p50 {frame_p50(row):.3f} ms, off {frame_p50(off):.3f} ms)"
                 )
-    # One notice per scene: a notice is cut at a few KiB, which one line
-    # of every scene's arms passes.
+    # One notice per scene, and at most NOTICES in all: GitHub keeps ten
+    # notices of a step and cuts each at NOTICE_CHARS. A scene's notice
+    # carries its arms, then its `meshlets` and `select` lines, then its
+    # `armed` and `triangles` lines (the first to go past the cut); the
+    # timestamps and the `write cost` lines get one notice each.
     summaries = {}
     for (scene, mode), (t, c) in rows.items():
         summaries.setdefault(scene, []).append(
@@ -255,22 +260,24 @@ def main():
             f"gpu {fmt(t[GBUFFER_GPU])}/{fmt(t[SHADOWS_GPU])} "
             f"writes {c[CALLS + 1]} bytes {c[BYTES + 1]}"
         )
+    scene_costs = [cost for cost in costs if cost.startswith("frame ab ")]
+    for rank in (" meshlets: ", " select: ", ""):
+        for cost in scene_costs:
+            first = next(key for key in (" meshlets: ", " select: ", "") if key in cost)
+            if first == rank:
+                summaries.setdefault(cost.split()[2], []).append(cost)
     for scene, summary in summaries.items():
-        print(f"::notice title={title} {scene}::{'; '.join(summary)}")
+        print(f"::notice title={title} {scene}::{'; '.join(summary)[:NOTICE_CHARS]}")
     if not summaries:
         print(f"::notice title={title}::no frame ab line parsed")
     if notes:
         print(f"::notice title={title} timestamps::{'; '.join(notes)}")
-    kept = [cost for cost in costs if " meshlets: " in cost]
-    notes_only = [cost for cost in costs if " meshlets: " not in cost]
+    notes_only = [cost for cost in costs if not cost.startswith("frame ab ")]
     if notes_only:
-        print(f"::notice title={title} notes::{'; '.join(notes_only)}")
-    # One meshlets notice per scene too, for the same cut.
-    by_scene = {}
-    for cost in kept:
-        by_scene.setdefault(cost.split()[2], []).append(cost)
-    for scene, lines in by_scene.items():
-        print(f"::notice title={title} meshlets {scene}::{'; '.join(lines)}")
+        print(f"::notice title={title} notes::{'; '.join(notes_only)[:NOTICE_CHARS]}")
+    count = len(summaries) + bool(notes) + bool(notes_only)
+    if count > NOTICES:
+        print(f"::warning title={title}::{count} notices, GitHub shows {NOTICES}")
     for failure in failures:
         print(f"::error title={title} gate::{failure}")
     if not rows:
