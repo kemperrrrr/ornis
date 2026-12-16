@@ -23,6 +23,25 @@ pub(crate) enum Verdict {
     Detail,
 }
 
+/// Color of a kept slot in the debug overlays.
+const VISIBLE_COLOR: [f32; 4] = [0.1, 1.0, 0.2, 1.0];
+/// Color of a slot outside the frustum.
+const FRUSTUM_COLOR: [f32; 4] = [1.0, 0.15, 0.1, 1.0];
+/// Color of a slot dropped by the detail test.
+const DETAIL_COLOR: [f32; 4] = [1.0, 0.85, 0.1, 1.0];
+
+impl Verdict {
+    /// Linear RGBA of the verdict in the debug overlays (culling spheres
+    /// and culled/visible AABBs share it).
+    pub(crate) fn color(self) -> [f32; 4] {
+        match self {
+            Self::Visible => VISIBLE_COLOR,
+            Self::Frustum => FRUSTUM_COLOR,
+            Self::Detail => DETAIL_COLOR,
+        }
+    }
+}
+
 impl FrameCull {
     /// Calls `each` with the sphere and the [`Verdict`] of every mirrored
     /// shared-batch slot under the camera `view_proj`; nothing while no

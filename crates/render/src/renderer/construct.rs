@@ -223,6 +223,7 @@ impl Renderer3D {
             triangle_cull: std::sync::Mutex::default(),
             meshlet_draw: std::sync::Mutex::default(),
             cull_debug: std::sync::Mutex::default(),
+            debug_draw: std::sync::Mutex::default(),
             lighting_pass,
             forward_pass,
             textured_forward: None,

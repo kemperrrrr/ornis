@@ -200,6 +200,25 @@ pub fn cull_debug_from_env() -> bool {
     cull_debug_for(std::env::var(CULL_DEBUG_ENV).ok().as_deref())
 }
 
+/// Environment variable that turns the immediate-mode debug draw overlay
+/// on (#163; `1` / `true` / `yes`, case-insensitive): see
+/// [`crate::debug_draw::DebugDraw::set_enabled`]. Anything else keeps it
+/// off.
+pub const DEBUG_DRAW_ENV: &str = "ORNIS_DEBUG_DRAW";
+
+/// Whether a [`DEBUG_DRAW_ENV`] value turns the debug draw on.
+#[must_use]
+pub fn debug_draw_for(value: Option<&str>) -> bool {
+    switch_on(value)
+}
+
+/// The debug draw overlay switch every host applies at renderer
+/// installation: on when [`DEBUG_DRAW_ENV`] asks for it.
+#[must_use]
+pub fn debug_draw_from_env() -> bool {
+    debug_draw_for(std::env::var(DEBUG_DRAW_ENV).ok().as_deref())
+}
+
 impl Default for RenderBackendConfig {
     fn default() -> Self {
         Self {
@@ -335,6 +354,9 @@ pub fn create_render_backend(
     renderer.set_frame_culling(config.frame_culling);
     renderer.set_detail_culling(config.detail_culling);
     renderer.set_cull_debug(cull_debug_from_env());
+    let debug_draw = crate::debug_draw::DebugDraw::new();
+    debug_draw.set_enabled(debug_draw_from_env());
+    renderer.set_debug_draw(debug_draw);
     renderer.set_material_anisotropy(device, config.material_anisotropy);
     Box::new(renderer)
 }

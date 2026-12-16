@@ -1061,6 +1061,7 @@ impl CompositeMode for CompositeDeferredBloom {
             bloom: views.get::<Bloom0>()?,
             bloom_intensity: Self::BLOOM.intensity(),
             mode: Self::TECHNIQUE.shader_mode(),
+            depth: views.get::<Depth>(),
         })
     }
 }
@@ -1084,6 +1085,7 @@ impl CompositeMode for CompositeDeferred {
             bloom: hdr,
             bloom_intensity: Self::BLOOM.intensity(),
             mode: Self::TECHNIQUE.shader_mode(),
+            depth: views.get::<Depth>(),
         })
     }
 }
@@ -1108,6 +1110,7 @@ impl CompositeMode for CompositeHybridBloom {
             bloom: views.get::<Bloom0>()?,
             bloom_intensity: Self::BLOOM.intensity(),
             mode: Self::TECHNIQUE.shader_mode(),
+            depth: views.get::<Depth>(),
         })
     }
 }
@@ -1133,6 +1136,7 @@ impl CompositeMode for CompositeHybrid {
             bloom: hdr_fwd,
             bloom_intensity: Self::BLOOM.intensity(),
             mode: Self::TECHNIQUE.shader_mode(),
+            depth: views.get::<Depth>(),
         })
     }
 }
@@ -1158,6 +1162,7 @@ impl CompositeMode for CompositeForwardBloom {
             bloom: views.get::<Bloom0>()?,
             bloom_intensity: Self::BLOOM.intensity(),
             mode: Self::TECHNIQUE.shader_mode(),
+            depth: views.get::<Depth>(),
         })
     }
 }
@@ -1183,6 +1188,7 @@ impl CompositeMode for CompositeForward {
             bloom: hdr_fwd,
             bloom_intensity: Self::BLOOM.intensity(),
             mode: Self::TECHNIQUE.shader_mode(),
+            depth: views.get::<Depth>(),
         })
     }
 }

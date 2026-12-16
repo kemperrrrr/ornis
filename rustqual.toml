@@ -110,6 +110,7 @@ paths = [
     "crates/gpu-meshlet-cull/**",
     "crates/gpu-cluster-lod/**",
     "crates/gpu-cull-debug/**",
+    "crates/gpu-debug-draw/**",
     "crates/gpu-adapt/**",
     "crates/gpu-ssao/**",
     "crates/gpu-blur/**",

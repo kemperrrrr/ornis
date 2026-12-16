@@ -141,6 +141,7 @@ pub(super) fn offscreen_frame(
             bloom: &renderer.pbr_texture_view,
             bloom_intensity: 0.0,
             mode: 0,
+            depth: Some(g.depth),
         },
         crate::auto_exposure::DEFAULT_FRAME_DT_SECONDS,
     );

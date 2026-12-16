@@ -483,3 +483,14 @@ fn cull_debug_defaults_off_and_env_reads_a_switch() {
     let env = std::env::var(CULL_DEBUG_ENV).ok();
     assert_eq!(cull_debug_from_env(), cull_debug_for(env.as_deref()));
 }
+
+#[test]
+fn debug_draw_defaults_off_and_env_reads_a_switch() {
+    use crate::render_backend::{DEBUG_DRAW_ENV, debug_draw_for, debug_draw_from_env};
+    assert!(!debug_draw_for(None));
+    assert!(!debug_draw_for(Some("off")));
+    assert!(debug_draw_for(Some(" Yes ")));
+    assert!(debug_draw_for(Some("1")));
+    let env = std::env::var(DEBUG_DRAW_ENV).ok();
+    assert_eq!(debug_draw_from_env(), debug_draw_for(env.as_deref()));
+}
