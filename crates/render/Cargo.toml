@@ -54,6 +54,9 @@ png = "0.18"
 proptest = "1"
 wgpu = "31"
 glam = "0.34"
+# #385: the frame A/B's `dag` scene builds its cluster DAG from a sphere
+# computed with libm's `sinf` / `cosf`, the same bits on every runner.
+libm = "0.2"
 ornis-gpu-cluster = { path = "../gpu-cluster", version = "0.1.0" }
 ornis-gpu-gbuffer = { path = "../gpu-gbuffer", version = "0.1.0" }
 ornis-gpu-openpbr = { path = "../gpu-openpbr", version = "0.1.0" }

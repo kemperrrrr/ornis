@@ -27,9 +27,11 @@ name: Cull BVH
 #   with their generated LOD, #126, each also with the per-triangle
 #   culling of #235) on
 #   macos-latest (Apple M1) and ubuntu-latest (x86, lavapipe, CPU-bound
-#   scenes and `dag`, whose arms all cull on the GPU: the software
-#   rasterizer would spend minutes on every unculled vertex-bound frame),
-#   gated by
+#   scenes, plus `dag`, which has no unculled arm: its heaviest arms,
+#   `indirect` and `meshlet`, draw the frustum's 1274 spheres at full
+#   detail, about 315 ms a frame on lavapipe, and the whole ubuntu job
+#   took 8 minutes of its 60 with it; the software rasterizer would spend
+#   minutes on every unculled vertex-bound frame), gated by
 #   `.github/scripts/frame-cull-ab-check.py` (Auto against Linear CPU
 #   time, Linear against Off frame time, the dirty-run upload against the
 #   whole-frame one by written calls and bytes, #361), plus the `write_buffer` cost model of

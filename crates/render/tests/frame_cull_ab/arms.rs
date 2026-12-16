@@ -250,13 +250,24 @@ pub(super) const ARMS: [Arm; 20] = [
 /// GPU paths the DAG is measured against (the full meshlets, the mesh LOD
 /// chain through the same culling, its stream and Hi-Z variants, and the
 /// compaction under both). The CPU-list arms would only repeat `dense`.
-const DAG_REFERENCES: [&str; 6] = [
-    "indirect",
-    "meshlet",
-    "meshlet_lod_stream",
-    "meshlet_lod",
-    "indirect_lod",
-    "meshlet_lod_hiz",
+/// The arms themselves, not their names: a renamed arm stays in.
+const DAG_REFERENCES: [Arm; 6] = [
+    INDIRECT,
+    MESHLET,
+    MESHLET_LOD_STREAM,
+    MESHLET_LOD,
+    INDIRECT_LOD,
+    MESHLET_LOD_HIZ,
+];
+
+/// The pairs whose per-round g-buffer ratios a scene with a cluster DAG
+/// reports with their spread: each `_dag` arm against its mesh LOD chain
+/// arm, and the DAG against the compaction of the chain's levels.
+pub(super) const DAG_PAIRS: [(Arm, Arm); 4] = [
+    (MESHLET_DAG, MESHLET_LOD),
+    (MESHLET_DAG_STREAM, MESHLET_LOD_STREAM),
+    (MESHLET_DAG_HIZ, MESHLET_LOD_HIZ),
+    (MESHLET_DAG, INDIRECT_LOD),
 ];
 
 /// Whether `arm` runs on a scene with a cluster DAG (`dag`) or without
@@ -264,7 +275,10 @@ const DAG_REFERENCES: [&str; 6] = [
 /// arm on the second.
 pub(super) fn runs(arm: &Arm, dag: bool) -> bool {
     if dag {
-        arm.dag || DAG_REFERENCES.contains(&arm.name)
+        arm.dag
+            || DAG_REFERENCES
+                .iter()
+                .any(|reference| reference.name == arm.name)
     } else {
         !arm.dag
     }

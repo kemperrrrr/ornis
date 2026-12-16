@@ -52,8 +52,8 @@ meshlet arms (the kept pairs of the block's last readback and that
 frame's meshlet draws, #235, the `_stream` arms with their triangle
 stream's pairs and triangles),
 the `triangles` lines of `lod_full`, `lod`, and `linear` (camera and
-shadow triangles per mesh level, #126, #373), and the `select` line of the
-`dag` scene (the CPU selection of its cluster DAG, #385) are copied into the summary
+shadow triangles per mesh level, #126, #373), and the `gbuffer pairs`,
+`select`, and `quality` lines of the `dag` scene (#385) are copied into the summary
 as they are; `indirect`, the meshlet arms, `indirect_lod`,
 `occlusion`, the `_hiz` arms, `lod_full`, and `lod` themselves are
 reported, not gated.
@@ -66,7 +66,10 @@ The `dense` scene (REPORTED, #235 stage 2b) is the meshlet measurement:
 finely tessellated spheres whose back halves the meshlet culling drops.
 The `dag` scene (REPORTED, #385) is the cluster DAG measurement: the
 GPU LOD cut of the `_dag` arms against the mesh LOD chain (`meshlet_lod`,
-`indirect_lod`) and the CPU selection; it runs no CPU-list arm to gate.
+`indirect_lod`) and the CPU selection, with its `gbuffer pairs`,
+`select`, and `quality` lines; it runs no CPU-list arm to gate, so it
+prints no `ratios` line (the gates read `ratios` of the gated scenes only:
+a REPORTED scene may lack it).
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -105,7 +108,7 @@ LINE = re.compile(
     r"writes (\d+) (\d+) bytes (\d+) (\d+)"
 )
 STAMPS = re.compile(r"frame ab (\w+) timestamps: (.*)")
-WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles|meshlets|select): .*)")
+WRITE_COST = re.compile(r"(write cost .*|frame ab \w+ \w+ (?:armed|triangles|meshlets|select|pairs|quality): .*)")
 # Median-of-rounds ratios: auto/linear CPU, off/off_full upload,
 # linear/off frame, auto/off frame, off/off_full frame.
 RATIOS = re.compile(
@@ -200,6 +203,29 @@ def gate_upload(scene, get, ratio, failures):
         )
 
 
+# Order of a scene's extra lines in its notice: the DAG measurement and the
+# kept meshlets first, the `armed` and `triangles` lines last (the first
+# past the cut). `sorted` is stable, so lines of one rank keep their order.
+NOTICE_ORDER = (" pairs: ", " quality: ", " select: ", " meshlets: ")
+
+
+def notice_rank(line):
+    """Rank of `line` in a scene's notice (NOTICE_ORDER, the rest last)."""
+    return next((rank for rank, key in enumerate(NOTICE_ORDER) if key in line), len(NOTICE_ORDER))
+
+
+def fit_notice(parts):
+    """`parts` joined by `; `, cut at a part boundary to NOTICE_CHARS, with
+    the parts left out counted at the end."""
+    kept, length = [], 0
+    for part in parts:
+        if length + len(part) + 2 > NOTICE_CHARS - 40:
+            return "; ".join(kept) + f"; ... {len(parts) - len(kept)} more in the summary"
+        kept.append(part)
+        length += len(part) + 2
+    return "; ".join(kept)
+
+
 def fmt(value):
     return "-" if value is None else f"{value:.3f}"
 
@@ -261,20 +287,17 @@ def main():
             f"writes {c[CALLS + 1]} bytes {c[BYTES + 1]}"
         )
     scene_costs = [cost for cost in costs if cost.startswith("frame ab ")]
-    for rank in (" meshlets: ", " select: ", ""):
-        for cost in scene_costs:
-            first = next(key for key in (" meshlets: ", " select: ", "") if key in cost)
-            if first == rank:
-                summaries.setdefault(cost.split()[2], []).append(cost)
+    for cost in sorted(scene_costs, key=notice_rank):
+        summaries.setdefault(cost.split()[2], []).append(cost)
     for scene, summary in summaries.items():
-        print(f"::notice title={title} {scene}::{'; '.join(summary)[:NOTICE_CHARS]}")
+        print(f"::notice title={title} {scene}::{fit_notice(summary)}")
     if not summaries:
         print(f"::notice title={title}::no frame ab line parsed")
     if notes:
-        print(f"::notice title={title} timestamps::{'; '.join(notes)}")
+        print(f"::notice title={title} timestamps::{fit_notice(notes)}")
     notes_only = [cost for cost in costs if not cost.startswith("frame ab ")]
     if notes_only:
-        print(f"::notice title={title} notes::{'; '.join(notes_only)[:NOTICE_CHARS]}")
+        print(f"::notice title={title} notes::{fit_notice(notes_only)}")
     count = len(summaries) + bool(notes) + bool(notes_only)
     if count > NOTICES:
         print(f"::warning title={title}::{count} notices, GitHub shows {NOTICES}")
