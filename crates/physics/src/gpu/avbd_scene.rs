@@ -69,6 +69,7 @@ pub(crate) const POINT_PEN: usize = ornis_gpu_avbd::SCENE_POINT_PEN as usize;
 pub(crate) const POINT_STUCK: usize = ornis_gpu_avbd::SCENE_POINT_STUCK as usize;
 /// Reserved offset of rolling/torsion dual memory for device-side dual updates.
 pub(crate) const POINT_ROLL_LAM: usize = ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize;
+use super::avbd_joint::{GpuJoint, JOINT_WORDS};
 
 /// Why a contact scene cannot cross the packed `f32`/`u32` device ABI.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -109,6 +110,24 @@ pub enum GpuContactSceneError {
         points_off: usize,
         /// Actual packed word count.
         words: usize,
+    },
+    /// A packed joint record is truncated or contains a non-integer endpoint.
+    #[error("packed joint record {joint} is malformed")]
+    MalformedJoint {
+        /// Joint record index.
+        joint: usize,
+    },
+    /// A joint endpoint is outside the staged body roster.
+    #[error("joint {joint} endpoints ({a}, {b}) exceed the staged body count {bodies}")]
+    JointBodyIndexOutOfBounds {
+        /// Joint record index.
+        joint: usize,
+        /// Body A index.
+        a: u32,
+        /// Body B index.
+        b: u32,
+        /// Number of staged systems.
+        bodies: usize,
     },
     /// A packed pair record is truncated or contains a non-integer endpoint.
     #[error("packed pair record {pair} is malformed")]
@@ -169,7 +188,7 @@ pub enum GpuContactSceneError {
     Adjacency(#[from] ornis_wgpu_backend::CsrError),
 }
 
-fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {
+pub(crate) fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {
     if value > F32_EXACT_MAX {
         return Err(GpuContactSceneError::IndexNotExact { field, value });
     }
@@ -212,7 +231,7 @@ pub struct GpuContactPair {
     pub point_count: u32,
 }
 
-/// Packed contact scene: pairs plus their points.
+/// Packed contact scene: pairs, points and supported joint records.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuContactScene {
     /// Packed `f32` words: pairs then points.
@@ -223,6 +242,27 @@ pub struct GpuContactScene {
     pub pairs: usize,
     /// Number of points.
     pub points: usize,
+    /// Word offset of the Ball/Fixed joint region.
+    pub joints_off: usize,
+    /// Number of supported joint records.
+    pub joints: usize,
+}
+
+fn validate_scene_inputs(
+    pairs: &[GpuContactPair],
+    points: &[GpuContactPoint],
+    joints: &[GpuJoint],
+) -> Result<(), GpuContactSceneError> {
+    f32_index(pairs.len(), "pairs")?;
+    f32_index(points.len(), "points")?;
+    f32_index(joints.len(), "joints")?;
+    for pair in pairs {
+        validate_pair(pair, points.len())?;
+    }
+    for joint in joints {
+        super::avbd_joint::validate_joint(joint)?;
+    }
+    Ok(())
 }
 
 impl GpuContactScene {
@@ -238,11 +278,20 @@ impl GpuContactScene {
         pairs: &[GpuContactPair],
         points: &[GpuContactPoint],
     ) -> Result<Self, GpuContactSceneError> {
-        f32_index(pairs.len(), "pairs")?;
-        f32_index(points.len(), "points")?;
-        for pair in pairs {
-            validate_pair(pair, points.len())?;
-        }
+        Self::pack_with_joints(pairs, points, &[])
+    }
+
+    /// Pack contact pairs/points followed by Ball/Fixed joint records.
+    ///
+    /// # Errors
+    /// Returns an error for invalid point ranges, self-contacts/joints, indices
+    /// that are inexact in `f32`, or word offsets outside the shader `u32` ABI.
+    pub fn pack_with_joints(
+        pairs: &[GpuContactPair],
+        points: &[GpuContactPoint],
+        joints: &[GpuJoint],
+    ) -> Result<Self, GpuContactSceneError> {
+        validate_scene_inputs(pairs, points, joints)?;
         let points_off = pairs
             .len()
             .checked_mul(PAIR_WORDS)
@@ -251,8 +300,15 @@ impl GpuContactScene {
             .len()
             .checked_mul(POINT_WORDS)
             .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
-        let total_words = points_off
+        let joints_off = points_off
             .checked_add(point_words)
+            .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
+        let joint_words = joints
+            .len()
+            .checked_mul(JOINT_WORDS)
+            .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
+        let total_words = joints_off
+            .checked_add(joint_words)
             .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
         u32::try_from(total_words)
             .map_err(|_| GpuContactSceneError::WordOffsetOverflow(total_words))?;
@@ -280,7 +336,7 @@ impl GpuContactScene {
                     0.0
                 };
         }
-        words.resize(total_words, 0.0);
+        words.resize(joints_off, 0.0);
         for (index, point) in points.iter().enumerate() {
             let base = points_off + index * POINT_WORDS;
             words[base + POINT_RA] = point.ra[0];
@@ -300,11 +356,15 @@ impl GpuContactScene {
             words[base + POINT_ROLL_LAM + 1] = point.roll_lam[1];
             words[base + POINT_ROLL_LAM + 2] = point.roll_lam[2];
         }
+        words.resize(total_words, 0.0);
+        super::avbd_joint::write_joints(&mut words, joints_off, joints)?;
         Ok(Self {
             words,
             points_off,
             pairs: pairs.len(),
             points: points.len(),
+            joints_off,
+            joints: joints.len(),
         })
     }
 
@@ -316,6 +376,16 @@ impl GpuContactScene {
     pub fn points_off_u32(&self) -> Result<u32, GpuContactSceneError> {
         u32::try_from(self.points_off)
             .map_err(|_| GpuContactSceneError::WordOffsetOverflow(self.points_off))
+    }
+
+    /// Joint-region offset in the shader's `u32` uniform ABI.
+    ///
+    /// # Errors
+    /// Returns [`GpuContactSceneError::WordOffsetOverflow`] for a manually
+    /// constructed scene whose offset does not fit `u32`.
+    pub fn joints_off_u32(&self) -> Result<u32, GpuContactSceneError> {
+        u32::try_from(self.joints_off)
+            .map_err(|_| GpuContactSceneError::WordOffsetOverflow(self.joints_off))
     }
 }
 
@@ -341,7 +411,7 @@ fn validate_pair(pair: &GpuContactPair, points: usize) -> Result<(), GpuContactS
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn pair(a: u32, b: u32, start: u32, count: u32) -> GpuContactPair {
@@ -356,7 +426,7 @@ mod tests {
         }
     }
 
-    fn point() -> GpuContactPoint {
+    pub(crate) fn point() -> GpuContactPoint {
         GpuContactPoint {
             ra: [0.1, 0.0, 0.0],
             rb: [-0.1, 0.0, 0.0],
