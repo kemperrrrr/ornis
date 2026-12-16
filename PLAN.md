@@ -1740,9 +1740,11 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   Ball/Fixed joint rows из live poses в упакованной device scene ✅, оба
   dual-update на устройстве ✅; все colours и duals записываются в одну
   submission с одним pose readback на итерацию ✅. Остаток — device-resident
-  loop всего `ITERS`-шага без host readbacks между итерациями и отдельные
-  benchmarks с медианой/разбросом (включая время создания pipeline и загрузки
-  модуля ядра); ускорение не заявляется до замеров.
+  loop всего `ITERS`-шага без host readbacks между итерациями. PR D #434 дал
+  медиану/разброс (включая время создания pipeline и загрузки модуля ядра):
+  M1 **21.326 ms** против CPU **0.416 ms** (**51.21× slower**),
+  Linux/lavapipe **3.241 ms** против **0.615 ms** (**5.27× slower**), fallback
+  **0/605**; ускорения нет, default off.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),
