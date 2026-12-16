@@ -3,6 +3,12 @@
 
 use super::{ClusterLod, LodSphere, Point};
 
+/// Lean of [`DagView::may_show`] toward showing, per unit of the
+/// magnitudes its margin sums (`2⁻¹⁶`): far above the rounding of
+/// [`DagView::projected_error`] in `f32` and of the merged spheres of the
+/// hierarchy.
+const SHOW_BAND: f64 = 1.0 / 65_536.0;
+
 /// What a cut is selected for, in the mesh's object space.
 ///
 /// Assumes a perspective projection and an instance scaled uniformly:
@@ -46,6 +52,40 @@ impl DagView {
             return f32::INFINITY;
         }
         sphere.error / distance * self.pixels_per_unit
+    }
+
+    /// Whether the error of `sphere` may show: `false` only when it surely
+    /// does not, so a hierarchy node it bounds can be skipped (see
+    /// `cluster_dag::bvh`).
+    ///
+    /// The test of [`Self::projected_error`] as a margin in `f64`, `error ·
+    /// pixels_per_unit − threshold · (distance − radius)`, leaning toward
+    /// showing by `SHOW_BAND` (`2⁻¹⁶`) of the magnitudes it sums: any sphere
+    /// inside `sphere` with at most its error whose projected error passes
+    /// the threshold shows here too, rounding included. An infinite error
+    /// always shows, and so does everything under a threshold that is
+    /// negative or NaN (no cut to skip toward).
+    #[must_use]
+    pub fn may_show(&self, sphere: &LodSphere) -> bool {
+        let threshold = f64::from(self.threshold);
+        if sphere.error.is_infinite() || threshold.is_nan() || threshold < 0.0 {
+            return true;
+        }
+        let wide = |lane: usize| {
+            let (center, eye) = (sphere.center[lane], self.eye[lane]);
+            let offset = f64::from(center) - f64::from(eye);
+            (
+                offset * offset,
+                f64::from(center.abs()) + f64::from(eye.abs()),
+            )
+        };
+        let lanes = [0, 1, 2].map(wide);
+        let length = lanes.iter().map(|(squared, _)| squared).sum::<f64>().sqrt();
+        let magnitudes = lanes.iter().map(|(_, magnitude)| magnitude).sum::<f64>();
+        let radius = f64::from(sphere.radius);
+        let reach = f64::from(sphere.error) * f64::from(self.pixels_per_unit);
+        let terms = reach + threshold * (length + radius + magnitudes);
+        reach - threshold * (length - radius) + SHOW_BAND * terms > 0.0
     }
 
     /// Whether the view draws the cluster of `lod`: its own error is within

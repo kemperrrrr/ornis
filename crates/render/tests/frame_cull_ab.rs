@@ -25,7 +25,8 @@
 //!   g-buffer ratio of each `_dag` arm to its mesh LOD chain arm), the
 //!   `select` line (the DAG's size and checksum, then the CPU selection
 //!   of the DAG for the instances the camera keeps, the fallback the GPU
-//!   cut replaces, with its clusters, triangles, levels, and time), and
+//!   cut replaces, with its clusters, triangles, levels, and time, flat
+//!   and through the DAG's hierarchy with what that walk tested), and
 //!   the `quality` line (triangles and screen error of the mesh LOD
 //!   chain's levels against the DAG cut's, see the `dag` module). The
 //!   `_dag` arms' `gbuffer` columns contain the GPU cut: the meshlet
