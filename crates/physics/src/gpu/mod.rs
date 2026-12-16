@@ -72,8 +72,8 @@ pub(crate) use avbd::GPU_BOOL_THRESHOLD;
 pub use avbd::{
     AVBD_CONTACT_DUAL_ENTRY, AVBD_JOINT_DUAL_ENTRY, AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY,
     AVBD_STUB_ENTRY, GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE,
-    GpuAvbdDispatch, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneId,
-    GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdStub, GpuAvbdSystem,
+    GpuAvbdColorInput, GpuAvbdDispatch, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow,
+    GpuAvbdSceneId, GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdStub, GpuAvbdSystem,
     MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_contact_dual_wgsl,
     avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_joint_dual_wgsl, avbd_ldl_6x6_cpu,
     avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
