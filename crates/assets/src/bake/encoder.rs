@@ -117,7 +117,7 @@ impl EncodePlan {
 /// # Errors
 ///
 /// [`BakeError::TimedOut`] when `-version` exceeds
-/// [`BakeSettings::encoder_timeout`]. [`BakeError::Spawn`] when a configured
+/// [`BakeSettings::probe_timeout`]. [`BakeError::Spawn`] when a configured
 /// binary can neither be started nor be read for the content-hash fallback.
 /// A missing `basisu` on `PATH` is not an error: the plan is the in-process
 /// writer with [`BakeOrigin::Downgraded`].
@@ -148,7 +148,7 @@ fn tool_plan(
     settings: &BakeSettings,
 ) -> Result<EncodePlan, BakeError> {
     let mode = settings.mode_of(role);
-    let identity = tool_identity(&program, settings.encoder_timeout)?;
+    let identity = tool_identity(&program, settings.probe_timeout)?;
     Ok(EncodePlan {
         program: Some(program),
         origin: BakeOrigin::Encoded,
