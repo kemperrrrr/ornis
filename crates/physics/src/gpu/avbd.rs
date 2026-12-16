@@ -1583,10 +1583,10 @@ impl ColorSlots {
 // element aligned, and the minimum capacity already satisfies the 256-byte
 // binding-offset alignment most devices report.
 const _: () = {
-    assert!(GPU_AVBD_MULTI_SYSTEM_STRIDE % 16 == 0);
-    assert!(GPU_AVBD_ROW_STRIDE % 16 == 0);
-    assert!((MIN_BUFFER_CAP as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE) % 256 == 0);
-    assert!((MIN_BUFFER_CAP as u64 * GPU_AVBD_ROW_STRIDE) % 256 == 0);
+    assert!(GPU_AVBD_MULTI_SYSTEM_STRIDE.is_multiple_of(16));
+    assert!(GPU_AVBD_ROW_STRIDE.is_multiple_of(16));
+    assert!((MIN_BUFFER_CAP as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE).is_multiple_of(256));
+    assert!((MIN_BUFFER_CAP as u64 * GPU_AVBD_ROW_STRIDE).is_multiple_of(256));
 };
 
 /// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
