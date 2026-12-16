@@ -1,0 +1,17 @@
+[package]
+name = "ornis-gpu-volume-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "3D-texture probe kernel for the llvm2gpu path (test artifact, not a render pass)"
+
+[dependencies]
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true

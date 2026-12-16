@@ -295,6 +295,28 @@ pub enum TextureUploadError {
     /// Basis transcoding or native block decoding failed.
     #[error("texture transcoding failed")]
     Transcode,
+    /// A volume axis is zero.
+    #[error("volume has an empty axis ({width}x{height}x{depth})")]
+    EmptyVolume {
+        /// Width.
+        width: u32,
+        /// Height.
+        height: u32,
+        /// Depth.
+        depth: u32,
+    },
+    /// A volume axis exceeds the device's 3D texture limit.
+    #[error("volume too large ({width}x{height}x{depth}, limit {limit})")]
+    VolumeTooLarge {
+        /// Width.
+        width: u32,
+        /// Height.
+        height: u32,
+        /// Depth.
+        depth: u32,
+        /// The device's `max_texture_dimension_3d`.
+        limit: u32,
+    },
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ use ornis_editor::EditorMarks;
 #[cfg(test)]
 use ornis_editor::GizmoAxis;
 use ornis_editor::{
-    EditorMode, GizmoDrag, GizmoGrab, GizmoHandle, GizmoMode, GizmoRuntime, GizmoSpace,
+    EditorMode, EditorOnly, GizmoDrag, GizmoGrab, GizmoHandle, GizmoMode, GizmoRuntime, GizmoSpace,
     GizmoTarget, Hovered, PlaneCamera, PressEdge, Selected, ViewportCamera, apply_gizmo_visibility,
     install_editor, install_plane_camera, pick_gizmo, pick_ray, read_plane_camera, set_selection,
 };
@@ -727,9 +727,9 @@ struct ServerEntityId {
 }
 
 /// Applies one snapshot's editor marks to the freshly rebuilt replica:
-/// attaches [`ServerEntityId`] and the chrome's [`GizmoHandle`], mirrors
-/// `Selected`/`Hovered`, and returns the sorted selected local ids (for the
-/// echo guard in `LAST_SELECTED`).
+/// attaches [`ServerEntityId`] and the chrome's [`GizmoHandle`]/[`EditorOnly`],
+/// mirrors `Selected`/`Hovered`, and returns the sorted selected local ids
+/// (for the echo guard in `LAST_SELECTED`).
 ///
 /// The authoritative world owns the selection: the replica takes the first
 /// `selected` mark as the exclusive choice, so a malformed multi-selected
@@ -763,14 +763,28 @@ fn apply_live_marks(world: &mut ReplicaGameWorld, meta: &[SnapshotEntityMeta]) -
         // the gizmo-first pick would grab a chrome the snapshot no longer
         // describes.
         clear_lane::<GizmoHandle>(store);
+        clear_lane::<EditorOnly>(store);
         return Vec::new();
     }
+    mirror_server_ids(store, &handles, meta);
+    mirror_chrome(store, &handles, meta);
+    let selected = handles
+        .iter()
+        .zip(meta)
+        .find(|(_, meta)| meta.editor.selected)
+        .map(|(entity, _)| *entity);
+    set_selection(store, selected);
+    mirror_hover(store, &handles, meta);
+    selected_snapshot(store)
+}
+
+/// Attaches [`ServerEntityId`] to every replicated entity the snapshot can
+/// address; an entity without an authoritative handle loses the id of an
+/// earlier snapshot (never invent server entity 0).
+fn mirror_server_ids(store: &mut SmartStore, handles: &[Entity], meta: &[SnapshotEntityMeta]) {
     for (entity, meta) in handles.iter().zip(meta) {
         match meta.server_handle() {
             Some((id, generation)) => store.insert(*entity, ServerEntityId { id, generation }),
-            // No authoritative id in the snapshot: the entity is not
-            // addressable (never invent server entity 0), and any id left
-            // from an earlier snapshot is dropped.
             None => {
                 if let Some(mut lane) = store.write_lane::<ServerEntityId>() {
                     lane.remove(*entity);
@@ -778,30 +792,44 @@ fn apply_live_marks(world: &mut ReplicaGameWorld, meta: &[SnapshotEntityMeta]) -
             }
         }
     }
-    // Editor chrome: attach the handle identity so the viewport can show
-    // only the active tool set and pick handles before scene content.
+}
+
+/// Mirrors the snapshot's chrome markers: the [`GizmoHandle`] identity and
+/// [`EditorOnly`].
+///
+/// The chrome marker is what makes a handle pickable as a gizmo and keeps
+/// it out of the scene click. Without it a handle is ordinary scene
+/// content: the gizmo-first pick misses it and a click selects the handle
+/// itself instead of starting a drag.
+fn mirror_chrome(store: &mut SmartStore, handles: &[Entity], meta: &[SnapshotEntityMeta]) {
     for (entity, meta) in handles.iter().zip(meta) {
-        if let Some(handle) = meta.gizmo {
-            store.insert(*entity, handle);
-        } else if let Some(mut lane) = store.write_lane::<GizmoHandle>() {
+        match meta.gizmo {
+            Some(handle) => store.insert(*entity, handle),
+            None => {
+                if let Some(mut lane) = store.write_lane::<GizmoHandle>() {
+                    lane.remove(*entity);
+                }
+            }
+        }
+        if meta.editor.editor_only {
+            store.insert(*entity, EditorOnly);
+        } else if let Some(mut lane) = store.write_lane::<EditorOnly>() {
             lane.remove(*entity);
         }
     }
-    let selected = handles
-        .iter()
-        .zip(meta)
-        .find(|(_, meta)| meta.editor.selected)
-        .map(|(entity, _)| *entity);
-    set_selection(store, selected);
+}
+
+/// Rebuilds the [`Hovered`] lane from the snapshot's hover marks.
+fn mirror_hover(store: &SmartStore, handles: &[Entity], meta: &[SnapshotEntityMeta]) {
     clear_lane::<Hovered>(store);
-    if let Some(mut lane) = store.write_lane::<Hovered>() {
-        for (entity, meta) in handles.iter().zip(meta) {
-            if meta.editor.hovered {
-                lane.insert(*entity, Hovered);
-            }
+    let Some(mut lane) = store.write_lane::<Hovered>() else {
+        return;
+    };
+    for (entity, meta) in handles.iter().zip(meta) {
+        if meta.editor.hovered {
+            lane.insert(*entity, Hovered);
         }
     }
-    selected_snapshot(store)
 }
 
 /// Server target of the replica's current selection: `None` when the store
@@ -2529,6 +2557,7 @@ mod integration_tests {
                 axis: GizmoAxis::X,
             },
         );
+        store.insert(entity, EditorOnly);
         assert!(
             store
                 .read_lane::<GizmoHandle>()
@@ -2545,6 +2574,12 @@ mod integration_tests {
                 .read_lane::<GizmoHandle>()
                 .is_none_or(|lane| lane.entities.is_empty()),
             "a mismatched snapshot must clear every gizmo handle"
+        );
+        assert!(
+            store
+                .read_lane::<EditorOnly>()
+                .is_none_or(|lane| lane.entities.is_empty()),
+            "a mismatched snapshot must clear every chrome marker"
         );
     }
 
@@ -3019,6 +3054,180 @@ mod integration_tests {
             }
         }
         None
+    }
+
+    /// Snapshot JSON for the gizmo tests: a selected sphere at the origin,
+    /// a second sphere at -2.8 and two move/world handles whose stored poses
+    /// still sit around the second sphere (the stale snapshot the replica
+    /// must override).
+    fn gizmo_snapshot_json() -> String {
+        use serde_json::json;
+        let sphere = |x: f32| {
+            json!({
+                "Transform": {"translation":[x,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]},
+                "Mesh": {"Sphere": {"radius":1.0,"segments":8,"rings":6}},
+                "Material": {"Dielectric": {"base_color":[1,1,1],"roughness":0.5}}
+            })
+        };
+        let handle = |axis: &str, t: [f32; 3]| {
+            json!({
+                "Transform": {"translation":t,"rotation":[0,0,0,1],"scale":[0.7,0.045,0.045]},
+                "Mesh": {"Sphere": {"radius":1.0,"segments":8,"rings":6}},
+                "Material": {"Dielectric": {"base_color":[1,1,1],"roughness":0.5}},
+                "GizmoHandle": {"mode":"move","space":"world","axis":axis}
+            })
+        };
+        json!({
+            "version": 1,
+            "entities": [
+                {"id":0,"generation":0,"editor":{"editor_only":false,"selected":true,"hovered":false},
+                 "components": sphere(0.0)},
+                {"id":1,"generation":0,"editor":{"editor_only":false,"selected":false,"hovered":false},
+                 "components": sphere(-2.8)},
+                {"id":2,"generation":0,"editor":{"editor_only":true,"selected":false,"hovered":false},
+                 "components": handle("x", [-2.25, 0.0, 0.0])},
+                {"id":3,"generation":0,"editor":{"editor_only":true,"selected":false,"hovered":false},
+                 "components": handle("y", [-2.8, 0.55, 0.0])},
+            ],
+            "lights": [],
+            "camera": {"position":[0,2.5,9],"target":[0,0,0],"up":[0,1,0],"fov":60.0,"near":0.1,"far":100.0},
+            "ambient": [0.1, 0.1, 0.1]
+        })
+        .to_string()
+    }
+
+    /// Screen position of `point` for the perspective camera the gizmo tests
+    /// aim rays with: eye `(0, 2.5, 9)`, looking at the origin, 60° fov.
+    fn screen_of(point: glam::Vec3, viewport: [f32; 2]) -> [f32; 2] {
+        let view = glam::camera::rh::view::look_at_mat4(
+            glam::Vec3::new(0.0, 2.5, 9.0),
+            glam::Vec3::ZERO,
+            glam::Vec3::Y,
+        );
+        let projection = glam::camera::rh::proj::directx::perspective(
+            60.0_f32.to_radians(),
+            viewport[0] / viewport[1],
+            0.1,
+            100.0,
+        );
+        let clip = projection * view * point.extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        [
+            (ndc.x * 0.5 + 0.5) * viewport[0],
+            (0.5 - ndc.y * 0.5) * viewport[1],
+        ]
+    }
+
+    /// A handle is chrome on the replica: `pick_gizmo` hits it, the scene
+    /// click skips it, and a press on it starts a drag that moves the
+    /// selection. Regression: `editor_only` was not mirrored, so the handle
+    /// was ordinary scene content — no drag began and a click selected the
+    /// handle itself.
+    #[test]
+    fn a_handle_press_starts_a_drag_that_moves_the_selection() {
+        use glam::Vec3;
+        let live =
+            ornis_app::parse_scene_json(&gizmo_snapshot_json()).expect("gizmo snapshot parses");
+        let mut world = ReplicaGameWorld::from_scene_replica(&live.scene);
+        install_editor(world.engine_mut());
+        let entities: Vec<Entity> = world.scene_entities().iter().copied().collect();
+        apply_live_marks(&mut world, &live.meta);
+        let store = world.engine_mut().world_mut().store_mut().expect("store");
+        apply_gizmo_visibility(store, GizmoMode::Move, GizmoSpace::World);
+        let lane = store.read_lane::<TransformDesc>().expect("transforms");
+        let x_pose = lane.get(entities[2]).expect("x handle").translation;
+        assert!(
+            (x_pose - Vec3::new(0.55, 0.0, 0.0)).length() < 1e-5,
+            "handle must follow the selection, got {x_pose:?}"
+        );
+        let selection = lane.get(entities[0]).expect("selection transform").clone();
+        drop(lane);
+        let chrome = store.read_lane::<EditorOnly>().expect("chrome lane");
+        assert!(chrome.contains(entities[2]), "a handle is editor chrome");
+        assert!(
+            !chrome.contains(entities[0]),
+            "the selected scene entity is not chrome"
+        );
+        drop(chrome);
+
+        let viewport = [800.0_f32, 600.0_f32];
+        let camera = ViewportCamera::new(
+            Vec3::new(0.0, 2.5, 9.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            60.0,
+            0.1,
+            100.0,
+            viewport,
+        )
+        .expect("valid gizmo camera");
+        let press_pointer = screen_of(x_pose, viewport);
+        let press_ray = pick_ray(&camera, press_pointer).expect("press ray");
+        let hit = pick_gizmo(store, &press_ray, GizmoMode::Move, GizmoSpace::World)
+            .expect("gizmo pick")
+            .expect("a handle under the press");
+        let scene_hit =
+            ornis_editor::pick_closest(store, &press_ray, ornis_editor::ChromePolicy::SkipChrome)
+                .expect("scene pick")
+                .expect("the selected sphere under the same ray");
+        assert_eq!(scene_hit.entity(), entities[0], "chrome is skipped");
+        let handle = store
+            .read_lane::<GizmoHandle>()
+            .and_then(|lane| lane.get(hit.entity()).copied())
+            .expect("hit carries a handle");
+        assert_eq!(handle.axis, GizmoAxis::X);
+
+        let drag = GizmoDrag::begin(&selection, handle, &press_ray).expect("drag begins");
+        let release_pointer = [press_pointer[0] + 100.0, press_pointer[1]];
+        let release_ray = pick_ray(&camera, release_pointer).expect("release ray");
+        let moved = drag.update(&release_ray).expect("drag updates");
+        assert!(
+            (moved.translation - selection.translation).length() > 1e-3,
+            "100 px along X must move the selection, got {:?}",
+            moved.translation
+        );
+    }
+
+    /// The chrome mark is mirrored, not just added: a later snapshot that no
+    /// longer calls the entity chrome drops the marker again.
+    #[test]
+    fn live_marks_drop_editor_only_when_the_snapshot_stops_marking_chrome() {
+        let live =
+            ornis_app::parse_scene_json(&gizmo_snapshot_json()).expect("gizmo snapshot parses");
+        let mut world = ReplicaGameWorld::from_scene_replica(&live.scene);
+        install_editor(world.engine_mut());
+        let entities: Vec<Entity> = world.scene_entities().iter().copied().collect();
+        apply_live_marks(&mut world, &live.meta);
+        assert!(
+            world
+                .engine()
+                .world()
+                .store()
+                .expect("store")
+                .read_lane::<EditorOnly>()
+                .is_some_and(|lane| lane.contains(entities[2])),
+            "precondition: the handle is chrome"
+        );
+        let not_chrome = vec![
+            SnapshotEntityMeta {
+                editor: EditorMarks {
+                    selected: true,
+                    ..EditorMarks::default()
+                },
+                ..SnapshotEntityMeta::default()
+            },
+            SnapshotEntityMeta::default(),
+            SnapshotEntityMeta::default(),
+            SnapshotEntityMeta::default(),
+        ];
+        apply_live_marks(&mut world, &not_chrome);
+        let store = world.engine().world().store().expect("store");
+        assert!(
+            store
+                .read_lane::<EditorOnly>()
+                .is_none_or(|lane| !lane.contains(entities[2])),
+            "a non-chrome snapshot entry must drop the stale marker"
+        );
     }
 
     #[test]

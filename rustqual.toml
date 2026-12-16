@@ -115,6 +115,7 @@ paths = [
     "crates/gpu-blur/**",
     "crates/gpu-blit/**",
     "crates/gpu-decal/**",
+    "crates/gpu-volume-probe/**",
     "crates/gpu-shader/**",
     "crates/gpu-shader-macros/**",
     "crates/gltf/**",
