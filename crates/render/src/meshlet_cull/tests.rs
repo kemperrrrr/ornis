@@ -56,10 +56,12 @@ const _: () = {
     assert!(offset_of!(MeshletParams, base_stride) == field(kernel::BASE_STRIDE_FIELD));
     assert!(offset_of!(MeshletParams, width) == field(kernel::WIDTH_FIELD));
     assert!(offset_of!(MeshletParams, height) == field(kernel::HEIGHT_FIELD));
+    assert!(offset_of!(MeshletParams, lod_first) == field(kernel::LOD_FIRST_FIELD));
+    assert!(offset_of!(MeshletParams, lod_scale) == field(kernel::LOD_SCALE_FIELD));
     assert!(offset_of!(MeshletParams, view_proj) == field(kernel::VIEW_PROJ_FIELD));
     assert!(
         kernel::VIEW_PROJ_FIELD == kernel::EYE_FIELD + 1 + kernel::PARAMS_WORDS,
-        "the columns follow the `u32` fields"
+        "the columns follow the scalar fields"
     );
     assert!(
         kernel::BOUNDS_WORDS == 8,
@@ -100,6 +102,7 @@ fn view_towards(eye: Vec3, target: Vec3, backface: bool) -> MeshletView {
         eye,
         backface,
         screen: None,
+        lod_scale: None,
     }
 }
 
@@ -222,6 +225,27 @@ fn the_level_record_matches_the_kernel_layout() {
         LEVEL_ARGS_WORDS as u64 * INDIRECT_ARGS_WORD_BYTES,
         level_args_offset(1)
     );
+    assert_eq!(
+        at(kernel::LOD_FIRST_FIELD),
+        0,
+        "no LOD records, no LOD test"
+    );
+    let lod = MeshletFrame {
+        lod_first: 96,
+        ..MeshletFrame::new(
+            &MeshletView {
+                lod_scale: Some(540.0),
+                ..view
+            },
+            100,
+            128,
+        )
+    };
+    let record = lod.level(0, &(0..1));
+    let words: &[u32] = bytemuck::cast_slice(bytemuck::bytes_of(&record));
+    let at = |index: usize| words[field(index) / WORD];
+    assert_eq!(at(kernel::LOD_FIRST_FIELD), 96);
+    assert_eq!(at(kernel::LOD_SCALE_FIELD), 540.0_f32.to_bits());
 }
 
 /// The triangle `corners` rotated to start at its lowest corner (the same

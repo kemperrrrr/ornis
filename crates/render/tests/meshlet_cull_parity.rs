@@ -31,12 +31,19 @@
 //! `meshlet_reference_sphere`) but within a rounding band of the sphere's
 //! reach — and without an early pyramid nothing is deferred.
 //!
+//! The DAG LOD of #385 (the `cluster_lod` module) runs the field over a
+//! sphere's cluster DAG with the view's LOD scale set: the kernel must
+//! keep exactly the reference's pairs, each instance drawing its LOD cut,
+//! but for ties.
+//!
 //! The pixel test (the `pixel` module) runs the field into a 16 × 12
 //! target, where most meshlets cover no pixel centre: the kernel must drop
 //! exactly the reference's, at the origin and 10⁴ m from it.
 
 #![cfg(feature = "test-util")]
 
+#[path = "meshlet_cull_parity/cluster_lod.rs"]
+mod cluster_lod;
 #[path = "meshlet_cull_parity/occlusion.rs"]
 mod occlusion;
 #[path = "meshlet_cull_parity/pixel.rs"]
@@ -142,6 +149,7 @@ fn view(offset: Vec3, backface: bool) -> MeshletView {
         eye,
         backface,
         screen: None,
+        lod_scale: None,
     }
 }
 

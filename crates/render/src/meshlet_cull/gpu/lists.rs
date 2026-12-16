@@ -17,8 +17,10 @@
 use std::num::NonZeroU64;
 
 use super::occlusion::PAIR_WORDS;
-use super::{WORD_BYTES, WORKGROUP};
+use super::wiring::grown;
+use super::{DRAW_USAGE, MeshletCull, OUTPUT_USAGE, WORD_BYTES, WORKGROUP};
 use crate::meshlet_cull::MESHLET_DRAW_FEATURES;
+use crate::meshlet_cull::MeshletGeometry;
 
 /// How one frame lays out the instance lists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -135,6 +137,33 @@ pub(super) fn drawn_meshlets(levels: &[std::ops::Range<u32>], drawn: u32) -> u32
         .map(|meshlets| meshlets.end)
         .max()
         .unwrap_or(0)
+}
+
+impl MeshletCull {
+    /// Grows the lists to `geometry`'s meshlets of the levels up to the
+    /// level limit at a stride holding `region` slots each, and the draw
+    /// buffer to its records; the stride,
+    /// or [`None`] (nothing grown) when the lists pass one storage binding.
+    pub(super) fn fit_lists(
+        &mut self,
+        device: &wgpu::Device,
+        region: u32,
+        geometry: &MeshletGeometry,
+    ) -> Option<u32> {
+        let stride = self.list_limits.stride(region);
+        let room = drawn_meshlets(&geometry.levels, self.level_limit);
+        let output = self.list_limits.output_bytes(room, stride);
+        output.map(|bytes| {
+            let lists = ("meshlet lists", OUTPUT_USAGE);
+            self.output = grown(device, (&self.output, bytes), lists);
+            // The deferred count of the two-phase culling follows the
+            // records, then the triangle stream's words.
+            let tail = WORD_BYTES + super::stream::STREAM_TAIL_BYTES;
+            let draws = (&self.draw, geometry.draws.size() + tail);
+            self.draw = grown(device, draws, ("meshlet draws", DRAW_USAGE));
+            stride
+        })
+    }
 }
 
 #[cfg(test)]

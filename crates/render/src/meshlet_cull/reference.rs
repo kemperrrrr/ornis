@@ -4,11 +4,13 @@
 //! blocks against it.
 
 use glam::{Mat4, Vec3};
+use ornis_assets::cluster_dag::ClusterLod;
 use ornis_assets::meshlets::{Meshlet, MeshletSet};
 
 use super::MeshletView;
 use crate::gpu_culling::cull_params;
 
+mod lod;
 mod pixel;
 
 /// Growth of a world sphere's radius (`SPHERE_SLACK` of the kernel).
@@ -24,6 +26,12 @@ pub(super) const SNAP_SLACK: f32 = 0.0625;
 /// may reach the other verdict ([`meshlet_cull_ties`]): `2⁻¹⁴`, 512
 /// roundings of an `f32` term.
 pub(super) const TIE_BAND: f32 = 1.0 / 16_384.0;
+/// Share of the magnitudes a LOD margin sums by which the kernel's LOD
+/// tests lean toward keeping (`ornis_gpu_cluster_lod::KEEP_BAND`): `2⁻¹⁸`.
+pub(super) const KEEP_BAND: f32 = 1.0 / 262_144.0;
+
+/// The LOD bounds of a set that is not a DAG's: no LOD test.
+const NO_LODS: &[ClusterLod] = &[];
 
 /// A kept pair: the instance's `PerObject` index and the meshlet's index
 /// in its [`MeshletSet`] (one slot record of the kernel's output).
@@ -158,7 +166,29 @@ fn listed_pairs<'a>(
 }
 
 /// What one reference run reads: the meshlets, the models by `PerObject`
-/// index, the view and its planes.
+/// index, the instances listed per level, the view, and the meshlets' LOD
+/// bounds when they are a DAG's clusters.
+///
+/// `#[doc(hidden)]`: public only for the device gate, not a stable API.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct MeshletReferenceInput<'a> {
+    /// The meshlets.
+    pub set: &'a MeshletSet,
+    /// The LOD bounds of each meshlet, in meshlet order, when the meshlets
+    /// are a cluster DAG's clusters (`ClusterDag::lods`); empty skips the
+    /// LOD test.
+    pub lods: &'a [ClusterLod],
+    /// Model of each `PerObject` index.
+    pub models: &'a [Mat4],
+    /// The instances listed per level, by `PerObject` index.
+    pub listed: &'a [Vec<u32>],
+    /// The view; with LOD bounds it has to carry a LOD scale.
+    pub view: &'a MeshletView,
+}
+
+/// A reference run: the meshlets, the models, the view and its planes,
+/// and the LOD test's bounds and view when it runs.
 struct Scene<'a> {
     /// The meshlets.
     set: &'a MeshletSet,
@@ -168,6 +198,39 @@ struct Scene<'a> {
     view: &'a MeshletView,
     /// Its normalized planes.
     planes: [[f32; 4]; crate::gpu_culling::FRUSTUM_PLANE_COUNT],
+    /// The LOD bounds of each meshlet and the view's LOD cut; [`None`]
+    /// skips the LOD test.
+    lod: Option<(&'a [ClusterLod], lod::LodView)>,
+}
+
+impl<'a> Scene<'a> {
+    /// The run of `input`.
+    ///
+    /// # Panics
+    ///
+    /// When `input` has LOD bounds but not one per meshlet, or its view no
+    /// finite eye and LOD scale (`has_lod_cut`): the reference
+    /// does not skip the test on bad data.
+    fn new(input: &MeshletReferenceInput<'a>) -> Self {
+        let MeshletReferenceInput {
+            set, lods, view, ..
+        } = *input;
+        let lod = (!lods.is_empty()).then(|| {
+            assert_eq!(lods.len(), set.meshlets.len(), "one LOD bound per meshlet");
+            let cut = super::dag::has_lod_cut(view);
+            assert!(cut, "a DAG's view carries a finite eye and LOD scale");
+            let lod_scale = view.lod_scale.unwrap_or_default();
+            let eye = view.eye;
+            (lods, lod::LodView { eye, lod_scale })
+        });
+        Self {
+            set,
+            models: input.models,
+            view,
+            planes: cull_params(&view.view_proj, 0).planes,
+            lod,
+        }
+    }
 }
 
 impl Scene<'_> {
@@ -185,25 +248,24 @@ impl Scene<'_> {
             .screen
             .map_or(0.0, |screen| pixel::pixel_gap(sphere, &screen, band));
         let frame = (sphere.centre, sphere.reach);
-        // A NaN gap keeps, like the kernel's `gap · switch > 0`.
-        survives(&self.planes, frame, cone, (self.view.backface, band))
+        let cut = self
+            .lod
+            .is_none_or(|(lods, view)| lod::draws(model, &lods[pair.meshlet as usize], view, band));
+        // Only a positive gap drops, as in the kernel (`gap · switch > 0`);
+        // the host's finite inputs make no NaN gap.
+        cut && survives(&self.planes, frame, cone, (self.view.backface, band))
             && (gap.is_nan() || gap <= 0.0)
     }
 }
 
-/// The listed pairs of `set` (see [`meshlet_cull_reference`]) that
-/// `select` picks from the scene, sorted.
+/// The listed pairs of `input` (see [`meshlet_cull_reference`]) that
+/// `select` picks from its scene, sorted.
 fn sorted_pairs(
-    (set, models, listed, view): (&MeshletSet, &[Mat4], &[Vec<u32>], &MeshletView),
+    input: &MeshletReferenceInput<'_>,
     select: impl Fn(&Scene<'_>, MeshletPair) -> bool,
 ) -> Vec<MeshletPair> {
-    let scene = Scene {
-        set,
-        models,
-        view,
-        planes: cull_params(&view.view_proj, 0).planes,
-    };
-    let mut pairs: Vec<MeshletPair> = listed_pairs(set, listed)
+    let scene = Scene::new(input);
+    let mut pairs: Vec<MeshletPair> = listed_pairs(input.set, input.listed)
         .filter(|&pair| select(&scene, pair))
         .collect();
     pairs.sort_unstable();
@@ -224,9 +286,7 @@ pub fn meshlet_cull_reference(
     listed: &[Vec<u32>],
     view: &MeshletView,
 ) -> Vec<MeshletPair> {
-    sorted_pairs((set, models, listed, view), |scene, pair| {
-        scene.keeps(pair, 0.0)
-    })
+    sorted_pairs(&without_lods(set, models, listed, view), is_kept)
 }
 
 /// The pairs of [`meshlet_cull_reference`]'s input that lie so close to a
@@ -244,7 +304,64 @@ pub fn meshlet_cull_ties(
     listed: &[Vec<u32>],
     view: &MeshletView,
 ) -> Vec<MeshletPair> {
-    sorted_pairs((set, models, listed, view), |scene, pair| {
-        scene.keeps(pair, TIE_BAND) && !scene.keeps(pair, -TIE_BAND)
-    })
+    sorted_pairs(&without_lods(set, models, listed, view), is_tie)
+}
+
+/// The input of a set that is not a DAG's: no LOD test.
+fn without_lods<'a>(
+    set: &'a MeshletSet,
+    models: &'a [Mat4],
+    listed: &'a [Vec<u32>],
+    view: &'a MeshletView,
+) -> MeshletReferenceInput<'a> {
+    MeshletReferenceInput {
+        set,
+        lods: NO_LODS,
+        models,
+        listed,
+        view,
+    }
+}
+
+/// [`meshlet_cull_reference`] with the LOD test of `input.lods` (the
+/// geometry of `crate::meshlet_cull::cluster_dag_meshlets`, every cluster
+/// in the first level): the pairs the kernel keeps, each listed instance
+/// drawing only the clusters of its LOD cut for the view.
+///
+/// `#[doc(hidden)]`: public only for the device gate, not a stable API.
+///
+/// # Panics
+///
+/// When `input.lods` is not empty and not one bound per meshlet, or the
+/// view carries no finite eye and LOD scale with them.
+#[doc(hidden)]
+#[must_use]
+pub fn meshlet_cull_dag_reference(input: &MeshletReferenceInput<'_>) -> Vec<MeshletPair> {
+    sorted_pairs(input, is_kept)
+}
+
+/// [`meshlet_cull_ties`] of [`meshlet_cull_dag_reference`]'s input: the
+/// LOD test's thresholds move by the band too.
+///
+/// `#[doc(hidden)]`: public only for the device gate, not a stable API.
+///
+/// # Panics
+///
+/// As [`meshlet_cull_dag_reference`].
+#[doc(hidden)]
+#[must_use]
+pub fn meshlet_cull_dag_ties(input: &MeshletReferenceInput<'_>) -> Vec<MeshletPair> {
+    sorted_pairs(input, is_tie)
+}
+
+/// Whether the kernel keeps `pair` of `scene`.
+fn is_kept(scene: &Scene<'_>, pair: MeshletPair) -> bool {
+    scene.keeps(pair, 0.0)
+}
+
+/// Whether the kernel may decide `pair` of `scene` either way: kept with
+/// the thresholds [`TIE_BAND`] toward keeping, dropped with them as far
+/// toward dropping.
+fn is_tie(scene: &Scene<'_>, pair: MeshletPair) -> bool {
+    scene.keeps(pair, TIE_BAND) && !scene.keeps(pair, -TIE_BAND)
 }

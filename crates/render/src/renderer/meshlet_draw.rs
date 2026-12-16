@@ -57,6 +57,16 @@
 //! Hi-Z phases (about 6 % off the `dense` scene's g-buffer on Apple M1,
 //! see the `stream` module).
 //!
+//! With a cluster DAG uploaded instead
+//! ([`set_shared_cluster_dag`](Renderer3D::set_shared_cluster_dag), #385)
+//! the meshlets are the DAG's clusters, all in the first level, and the
+//! culling also runs the DAG's LOD test per pair: each listed instance
+//! draws only the clusters of its LOD cut for the camera — whose
+//! simplification error stays under
+//! [`CLUSTER_LOD_THRESHOLD`](crate::meshlet_cull::CLUSTER_LOD_THRESHOLD)
+//! pixels on the g-buffer and whose parent's does not — through the same
+//! lists, draws and triangle stream.
+//!
 //! It pays off where whole visible instances still draw many back-facing
 //! triangles: the frame A/B's `dense` scene (40 000 spheres of ~140
 //! meshlets at level 0) draws its g-buffer about 20 % faster on Apple M1.
@@ -71,11 +81,12 @@ use super::{BatchDraw, Renderer3D, read_lock};
 use crate::gpu_culling::Culler;
 use crate::mesh::{LodLevel, Mesh};
 use crate::meshlet_cull::{
-    MeshletCull, MeshletDraws, MeshletGeometry, MeshletOcclusionView, MeshletScreen, MeshletStats,
-    MeshletView,
+    CLUSTER_LOD_THRESHOLD, MeshletCull, MeshletDraws, MeshletGeometry, MeshletOcclusionView,
+    MeshletScreen, MeshletStats, MeshletView, culls_under, meshlet_lod_scale,
 };
 
 mod draw;
+mod share;
 mod stream;
 
 use stream::{StreamBatch, StreamPipelines};
@@ -110,6 +121,11 @@ pub enum MeshletDrawStatus {
     /// The instance draw instead: the batch drew another mesh than the one
     /// the meshlets were uploaded for.
     OtherMesh,
+    /// The instance draw instead (the mesh's own LOD levels): the
+    /// meshlets are a cluster DAG's and the camera gives no LOD scale (an
+    /// orthographic projection, a zero-sized target), so their cut is not
+    /// guessed.
+    NoLodScale,
 }
 
 /// The shared batch mesh's meshlets and what identifies that mesh.
@@ -201,9 +217,14 @@ type MeshletGroups<'a> = (
     Vec<wgpu::BindGroup>,
 );
 
-/// What a meshlet frame is culled under: the camera's `view_proj`, the
-/// Hi-Z pyramid of the two phases, and the pixel test's target.
-type MeshletViews = (Mat4, Option<MeshletOcclusionView>, Option<MeshletScreen>);
+/// What a meshlet frame is culled under: the camera's view (its LOD scale
+/// set for the g-buffer), the Hi-Z pyramid of the two phases, and the
+/// pixel test's target.
+type MeshletViews = (
+    MeshletView,
+    Option<MeshletOcclusionView>,
+    Option<MeshletScreen>,
+);
 
 /// The g-buffer's group-0 layout and sample count, which the triangle
 /// stream's pipelines are built for.
@@ -226,7 +247,7 @@ fn meshlet_culler(batch: BatchDraw<'_>, (armed, listed): (bool, bool)) -> Option
 }
 
 impl MeshletDraw {
-    /// Stages the culling under `view_proj` when it is on, has meshlets and
+    /// Stages the culling under the `camera` view when it is on, has meshlets and
     /// `culler` exists, arming it, with the two Hi-Z phases against the
     /// pyramid `occlusion` describes when there is one; the status until
     /// the record.
@@ -234,7 +255,7 @@ impl MeshletDraw {
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (culler, gbuffer): (Option<&Culler>, GbufferFormat<'_>),
-        (view_proj, occlusion, screen): MeshletViews,
+        (camera, occlusion, screen): MeshletViews,
     ) -> MeshletDrawStatus {
         let stream = match self.enabled {
             true => self.stage_stream(device, gbuffer),
@@ -248,7 +269,9 @@ impl MeshletDraw {
         cull.set_stats(self.stats);
         cull.set_triangle_stream(stream);
         cull.set_level_limit(MESHLET_LEVELS);
-        let camera = MeshletView::of_camera(view_proj, BACKFACE);
+        if !culls_under(&shared.geometry, &camera) {
+            return MeshletDrawStatus::NoLodScale;
+        }
         let screen = screen.filter(|_| !self.keep_sub_pixel);
         let view = screen.map_or(camera, |screen| camera.with_screen(screen));
         self.armed = cull.stage((device, queue), culler, &shared.geometry, &view);
@@ -354,7 +377,7 @@ impl Renderer3D {
     /// [`create_sphere_lods`](crate::create_sphere_lods)); whether they
     /// took. They do not when [`MeshletGeometry::new`] refuses `set`, or
     /// when it has another level count than `mesh` or references vertices
-    /// past its end; the previous meshlets are dropped either way. A frame
+    /// past its end, and then the previous meshlets stay shared. A frame
     /// whose batch draws another mesh (another vertex buffer or other
     /// levels) keeps the instance draw
     /// ([`MeshletDrawStatus::OtherMesh`]).
@@ -365,18 +388,8 @@ impl Renderer3D {
         mesh: &Mesh,
         set: &MeshletSet,
     ) -> bool {
-        let geometry =
-            MeshletGeometry::new(device, set).filter(|geometry| fits_mesh(geometry, mesh));
-        let shared = geometry.map(|geometry| SharedMeshlets {
-            geometry,
-            vertices: mesh.vertex_buffer.clone(),
-            lods: mesh.lods.clone(),
-            set: set.clone(),
-            stream_uniform: None,
-        });
-        let uploaded = shared.is_some();
-        self.meshlet_state().shared = shared;
-        uploaded
+        let uploaded = MeshletGeometry::new(device, set).map(|geometry| (geometry, set.clone()));
+        self.share_meshlets(mesh, uploaded)
     }
 
     /// The last completed readback of the meshlet culling: the pairs one
@@ -425,9 +438,13 @@ impl Renderer3D {
         let occlusion = self.meshlet_occlusion_view(view_proj);
         let screen = self.meshlet_screen();
         let culler = read_lock(&self.culler);
+        let camera = MeshletView {
+            lod_scale: meshlet_lod_scale(view_proj, self.height, CLUSTER_LOD_THRESHOLD),
+            ..MeshletView::of_camera(view_proj, BACKFACE)
+        };
         let mut state = self.meshlet_state();
         (state.armed, state.occluded) = (false, false);
-        let view = (view_proj, occlusion, screen);
+        let view = (camera, occlusion, screen);
         let gbuffer = (&self.gbuffer_bind_group_layout, self.sample_count);
         state.status = state.stage((device, queue), (culler.as_ref(), gbuffer), view);
     }

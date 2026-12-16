@@ -17,6 +17,18 @@
 //!   pipelines cull back faces ([`BACKFACE_FIELD`]), and never for a
 //!   mirrored instance (negative determinant: the rasterizer sees its
 //!   winding flipped);
+//! * **is not in the LOD cut** — with a cluster DAG's LOD records
+//!   ([`LOD_FIRST_FIELD`] nonzero), the meshlet is a cluster of
+//!   `ornis_assets::cluster_dag::ClusterDag` and the pair is dropped
+//!   unless the instance draws it for the eye: its own simplification
+//!   error does not show and its parent's does (#385, the verdict of
+//!   `ornis-gpu-cluster-lod`, its `cut_miss`). The meshlets of a DAG are
+//!   all of its clusters in one level; the cut picks one of them per
+//!   patch of surface. Both of its tests lean toward keeping by
+//!   [`ornis_gpu_cluster_lod::KEEP_BAND`], so the siblings of a group and
+//!   the clusters it produced, which test the same sphere at different
+//!   call sites, overlap rather than open a hole where their rounding
+//!   differs;
 //! * **covers no pixel centre** — the screen rectangle of the world sphere
 //!   under the vertex stage's view-projection ([`VIEW_PROJ_FIELD`]) holds
 //!   no pixel centre `k + 1/2` on one axis, so no triangle of the meshlet
@@ -89,7 +101,7 @@
 //! | 0 | 2 | the instance culler's visible slots |
 //! | 0 | 3 | the instance culler's indirect args (the level's count) |
 //! | 0 | 4 | the two-phase entries only: [`occlusion::MeshletOcclusion`] uniform |
-//! | 0 | 5 | meshlet bounds: [`BOUNDS_WORDS`] `f32`s per meshlet |
+//! | 0 | 5 | meshlet bounds: [`BOUNDS_WORDS`] `f32`s per meshlet, then (a cluster DAG) the LOD records from word [`LOD_FIRST_FIELD`] |
 //! | 0 | 6 | one draw record per meshlet (atomic; `cs_main_meshlet_args` resets the counts), then the deferred count |
 //! | 0 | 7 | output: one instance list per meshlet |
 //! | 0 | 8 | the args entries only: dispatch args, [`DISPATCH_WORDS`] per record |
@@ -104,6 +116,7 @@ use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::TYPE_TAG_F32;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
@@ -112,6 +125,7 @@ use ornis_gpu_shader::gpu_entry;
 mod geometry;
 
 use geometry::{Bounds, Model, Screen};
+use ornis_gpu_cluster_lod::{LOD_WORDS, LodView, cut_miss, load_lod};
 
 /// Lane of clip `x` in a view-projection column.
 const X_LANE: usize = 0;
@@ -122,15 +136,16 @@ const W_LANE: usize = 3;
 /// One half: a target's half size maps NDC `[-1, 1]` onto its pixels.
 const HALF: f32 = 0.5;
 
-/// One level's dispatch record (`224` bytes, laid out like the host struct):
-/// six frustum planes and the eye as `vec4`s, [`PARAMS_WORDS`] `u32`s, then
-/// the vertex stage's view-projection as four `vec4` columns.
+/// One level's dispatch record (`240` bytes, laid out like the host struct):
+/// six frustum planes and the eye as `vec4`s, [`PARAMS_WORDS`] scalar
+/// fields (`u32`s but for the LOD scale, two of them padding), then the
+/// vertex stage's view-projection as four `vec4` columns.
 pub struct MeshletParams;
 
 impl GpuStruct for MeshletParams {
     /// The per-level uniform is struct 0.
     const ID: u32 = 0;
-    /// Seven `vec4`s, the `u32` fields, then four `vec4` columns.
+    /// Seven `vec4`s, the scalar fields, then four `vec4` columns.
     const FIELD_TAGS: &'static [u8] = &[
         TYPE_TAG_VEC4,
         TYPE_TAG_VEC4,
@@ -151,6 +166,10 @@ impl GpuStruct for MeshletParams {
         TYPE_TAG_U32,
         TYPE_TAG_U32,
         TYPE_TAG_U32,
+        TYPE_TAG_U32,
+        TYPE_TAG_F32,
+        TYPE_TAG_U32,
+        TYPE_TAG_U32,
         TYPE_TAG_VEC4,
         TYPE_TAG_VEC4,
         TYPE_TAG_VEC4,
@@ -158,8 +177,9 @@ impl GpuStruct for MeshletParams {
     ];
 }
 
-/// `u32` fields after the seven leading `vec4`s of [`MeshletParams`].
-pub const PARAMS_WORDS: usize = 12;
+/// Scalar fields after the seven leading `vec4`s of [`MeshletParams`]
+/// (the last two pad the view-projection to a `vec4` boundary).
+pub const PARAMS_WORDS: usize = 16;
 /// Field of the world-space eye (`vec4`, `w` unused); fields `0..6` are the
 /// normalized frustum planes (`xyz` normal, `w` distance).
 pub const EYE_FIELD: usize = 6;
@@ -195,10 +215,19 @@ pub const BASE_STRIDE_FIELD: usize = 16;
 pub const WIDTH_FIELD: usize = 17;
 /// Field of the colour target's height in pixels.
 pub const HEIGHT_FIELD: usize = 18;
+/// Field of the word of meshlet `0`'s LOD record in the bounds binding
+/// (records of `ornis_gpu_cluster_lod::LOD_WORDS` `f32`s, meshlet after
+/// meshlet, after the bounds): `0` skips the LOD test (meshlets that are
+/// not a cluster DAG's).
+pub const LOD_FIRST_FIELD: usize = 19;
+/// Field of the LOD scale (`f32`): the pixels one world unit covers at
+/// distance one over the largest error a drawn cluster may show, in pixels
+/// (`ornis_gpu_cluster_lod::LOD_SCALE_FIELD`).
+pub const LOD_SCALE_FIELD: usize = 20;
 /// Field of the first of the four columns of the view-projection the
 /// vertex stage draws the meshlets with (jittered when the frame is), which
 /// the pixel test projects the world sphere through.
-pub const VIEW_PROJ_FIELD: usize = 19;
+pub const VIEW_PROJ_FIELD: usize = 23;
 
 /// Invocations of one `cs_main_meshlet` workgroup (along `x`, listed instances).
 pub const WORKGROUP: u32 = 64;
@@ -325,11 +354,12 @@ fn append(
 
 /// Reads the pair of listed instance `$id` and meshlet `y` of the level
 /// record `$params` and returns from the enclosing entry unless it lies in
-/// the record and survives the frustum, cone and pixel tests; else evaluates to
-/// `(object, meshlet, model, bounds, list_stride)`. Every uniform of the
-/// record is read before the first branch, so no read is sunk into one.
-/// Early returns and nested `if`s only: a negated or combined `bool`
-/// lowers to an `i1` `xor` WGSL cannot express.
+/// the record and survives the LOD, frustum, cone and pixel tests; else
+/// evaluates to `(object, meshlet, model, bounds, list_stride)`. Every
+/// uniform of the record is read before the first branch, so no read is
+/// sunk into one. Early returns and nested `if`s only: a negated or
+/// combined `bool` lowers to an `i1` `xor` llvm2gpu cannot translate yet
+/// (#430).
 macro_rules! visible_pair {
     ($id:expr, $params:expr, ($objects:expr, $visible:expr, $counts:expr, $bounds:expr)) => {{
         let region_first = $params.field_u32::<{ $crate::REGION_FIRST_FIELD }>();
@@ -345,6 +375,8 @@ macro_rules! visible_pair {
             $params.vec4_lane::<{ $crate::EYE_FIELD }, 2>(),
         );
         let (screen, subpixel) = $crate::load_screen(&$params);
+        let lod_first = $params.field_u32::<{ $crate::LOD_FIRST_FIELD }>();
+        let lod_scale = $params.field_f32::<{ $crate::LOD_SCALE_FIELD }>();
         let local = ::ornis_gpu_shader::global_invocation_lane::<1>();
         if local >= meshlet_count {
             return;
@@ -358,8 +390,23 @@ macro_rules! visible_pair {
         let object = $visible.load(region_first + $id);
         let meshlet = first_meshlet + local;
         let model = $crate::load_model(&$objects, object * $crate::RECORD_WORDS);
+        // Only with LOD records (a DAG's geometry): without them nothing
+        // of the LOD test runs and no record is read. The arm only yields
+        // the verdict, tested with the frustum's once the arms join: a
+        // `return` inside it would make the function's exit the branch's
+        // merge, and llvm2gpu would emit every later test once per arm. The
+        // frustum work in the join also keeps LLVM from threading the
+        // `0.0` arm past the test, which would bring that shape back.
+        let lod_miss = if lod_first > 0 {
+            let lod = $crate::load_lod(&$bounds, lod_first + meshlet * $crate::LOD_WORDS);
+            let view = $crate::LodView { eye, lod_scale };
+            $crate::cut_miss(model, lod, view)
+        } else {
+            0.0
+        };
         let shape = $crate::load_bounds(&$bounds, meshlet * $crate::BOUNDS_WORDS);
-        if $crate::geometry::outside_frustum(&$params, model, shape) {
+        let outside = $crate::geometry::outside_frustum(&$params, model, shape);
+        if outside || lod_miss > 0.0 {
             return;
         }
         // The switch scales the margin: `0` (both faces drawn) never drops.

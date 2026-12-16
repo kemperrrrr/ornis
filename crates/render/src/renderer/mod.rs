@@ -1254,6 +1254,10 @@ mod indirect_draw_gpu;
 mod indirect_lod_gpu;
 
 #[cfg(test)]
+#[path = "../meshlet_dag_gpu.rs"]
+mod meshlet_dag_gpu;
+
+#[cfg(test)]
 #[path = "../meshlet_draw_gpu.rs"]
 mod meshlet_draw_gpu;
 
