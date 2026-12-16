@@ -872,6 +872,26 @@ impl Renderer3D {
         );
     }
 
+    /// Host hook for the frame delta: stores the measured time through
+    /// [`set_frame_time`](Self::set_frame_time) only while
+    /// [`ExposureMode::Auto`](crate::auto_exposure::ExposureMode::Auto) is
+    /// active, because the manual composite never runs the adapt pass and
+    /// would only overwrite the value the first Auto frame needs.
+    ///
+    /// Returns whether the measurement was stored. Hosts call this once per
+    /// frame with their measured elapsed time; the clamp and non-finite
+    /// contract is [`set_frame_time`](Self::set_frame_time)'s.
+    pub fn set_frame_time_if_auto(&self, dt_seconds: f32) -> bool {
+        if !matches!(
+            self.exposure_mode(),
+            crate::auto_exposure::ExposureMode::Auto(_)
+        ) {
+            return false;
+        }
+        self.set_frame_time(dt_seconds);
+        true
+    }
+
     /// Deferred lighting debug term. Stored across [`set_lights`](Self::set_lights);
     /// the next light upload writes it into `debug_view`. [`ShadingDebug::Beauty`]
     /// keeps the frame unchanged. Forward draws ignore the selector.
@@ -1164,9 +1184,11 @@ mod tests {
     /// [`Renderer3D::set_frame_time`] is the host hook the frame-plan
     /// composite hands to the adapt pass: the measurement is clamped to the
     /// documented window and non-finite input is ignored instead of poisoning
-    /// the stored step.
+    /// the stored step. [`Renderer3D::set_frame_time_if_auto`] stores it only
+    /// while [`ExposureMode::Auto`](crate::auto_exposure::ExposureMode::Auto)
+    /// is active, because the manual composite never runs the adapt pass.
     #[test]
-    fn set_frame_time_clamps_the_measurement_to_the_documented_window() {
+    fn set_frame_time_honors_the_window_and_the_auto_gate() {
         let Some((device, queue)) = test_util::try_device() else {
             eprintln!("SKIPPED (set_frame_time clamp): no wgpu adapter");
             return;
@@ -1204,6 +1226,22 @@ mod tests {
         assert_eq!(renderer.frame_dt_seconds(), MAX_FRAME_DT_SECONDS);
         renderer.set_frame_time(f32::INFINITY);
         assert_eq!(renderer.frame_dt_seconds(), MAX_FRAME_DT_SECONDS);
+
+        // The host hook stores a measurement only in Auto mode: manual
+        // exposure never runs the adapt pass and must not overwrite the value
+        // the first Auto frame needs.
+        use crate::auto_exposure::{AutoExposureSettings, ExposureMode};
+        assert!(!renderer.set_frame_time_if_auto(1.0 / 30.0));
+        assert_eq!(renderer.frame_dt_seconds(), MAX_FRAME_DT_SECONDS);
+        renderer.set_exposure_mode(ExposureMode::Auto(AutoExposureSettings::default()));
+        assert!(renderer.set_frame_time_if_auto(1.0 / 30.0));
+        assert_eq!(renderer.frame_dt_seconds(), 1.0 / 30.0);
+        // The hook keeps the set_frame_time contract: non-finite is ignored.
+        assert!(renderer.set_frame_time_if_auto(f32::NAN));
+        assert_eq!(renderer.frame_dt_seconds(), 1.0 / 30.0);
+        renderer.set_exposure_mode(ExposureMode::Manual { multiplier: 1.0 });
+        assert!(!renderer.set_frame_time_if_auto(1.0 / 60.0));
+        assert_eq!(renderer.frame_dt_seconds(), 1.0 / 30.0);
     }
 
     /// [`Renderer3D::set_exposure`] stores finite multipliers and ignores
