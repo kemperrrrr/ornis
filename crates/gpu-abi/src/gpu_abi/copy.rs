@@ -192,7 +192,7 @@ pub(super) fn wasm_storage_base<const G: u32, const B: u32>() -> u32 {
 #[inline(always)]
 pub(super) fn ptr_load<T: GpuSafeLayout>(addr: u32) -> T {
     if core::mem::size_of::<T>() != F32_SIZE as usize {
-        return crate::gpu_abi::contract_breach("pointer load supports 4-byte values");
+        crate::gpu_abi::contract_breach("pointer load supports 4-byte values");
     }
     ptr_read!(T, addr)
 }

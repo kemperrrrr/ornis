@@ -16,24 +16,37 @@ use web_sys::{
 
 use crate::source::{MixInput, SpatialParams};
 
+/// Identifier of a playing source in [`AudioBackend`].
 type SourceId = usize;
 
+/// One playing source: its id, source node, gain node and optional panner.
+type ActiveSource = (
+    SourceId,
+    AudioBufferSourceNode,
+    GainNode,
+    Option<PannerNode>,
+);
+
+/// Shared list of playing sources; single-threaded, hence `Rc<RefCell<_>>`.
+type ActiveSources = Rc<RefCell<Vec<ActiveSource>>>;
+
+/// Web Audio mixer backend for the wasm target.
+///
+/// Owns one [`AudioContext`] and the chain of sources currently playing
+/// through it; dropped sources are removed when their buffer ends.
 pub struct AudioBackend {
     context: AudioContext,
-    active: Rc<
-        RefCell<
-            Vec<(
-                SourceId,
-                AudioBufferSourceNode,
-                GainNode,
-                Option<PannerNode>,
-            )>,
-        >,
-    >,
+    active: ActiveSources,
     next_id: Rc<RefCell<SourceId>>,
 }
 
 impl AudioBackend {
+    /// Create a backend on a fresh [`AudioContext`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the browser refuses to create the context
+    /// (for example before a user gesture on autoplay-restricted pages).
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let context = AudioContext::new().map_err(|_| "failed to create AudioContext")?;
         Ok(Self {
@@ -43,6 +56,10 @@ impl AudioBackend {
         })
     }
 
+    /// Start playing `input` through the context.
+    ///
+    /// Silently does nothing when the buffer cannot be decoded or the
+    /// source chain cannot be created; a failed `start()` is logged.
     pub fn play(&self, input: MixInput) {
         let Some(audio_buffer) = self.decode_stereo(&input) else {
             return;
@@ -64,10 +81,7 @@ impl AudioBackend {
         }
 
         if let Err(e) = source.start() {
-            let _ = web_sys::console::error_1(&JsValue::from_str(&format!(
-                "Audio start error: {:?}",
-                e
-            )));
+            web_sys::console::error_1(&JsValue::from_str(&format!("Audio start error: {:?}", e)));
             return;
         }
 
@@ -116,7 +130,7 @@ impl AudioBackend {
         source.set_buffer(Some(audio_buffer));
 
         let gain = self.context.create_gain().ok()?;
-        let _ = gain.gain().set_value(1.0);
+        gain.gain().set_value(1.0);
 
         let panner = input.spatial.as_ref().and_then(|sp| {
             let panner = self.context.create_panner().ok();
@@ -149,6 +163,7 @@ impl AudioBackend {
         }
     }
 
+    /// Stop the source at `index` in the active list, if it still exists.
     pub fn stop(&self, index: usize) {
         let active = self.active.borrow();
         if let Some((_, source, _, _)) = active.get(index) {
@@ -158,13 +173,15 @@ impl AudioBackend {
         }
     }
 
+    /// Set the gain of the source at `index`, clamped to `0.0..=1.0`.
     pub fn set_volume(&self, index: usize, volume: f32) {
         let active = self.active.borrow();
         if let Some((_, _, gain, _)) = active.get(index) {
-            let _ = gain.gain().set_value(volume.max(0.0).min(1.0));
+            gain.gain().set_value(volume.clamp(0.0, 1.0));
         }
     }
 
+    /// Stop every active source and empty the active list.
     pub fn clear(&self) {
         let mut active = self.active.borrow_mut();
         for (_, source, _, _) in active.iter() {
@@ -194,34 +211,21 @@ fn configure_panner(p: &web_sys::PannerNode, sp: &SpatialParams) {
     let x = sp.distance * sp.azimuth.sin() * cos_el;
     let y = sp.distance * sp.elevation.sin();
     let z = -sp.distance * sp.azimuth.cos() * cos_el;
-    let _ = p.position_x().set_value(x);
-    let _ = p.position_y().set_value(y);
-    let _ = p.position_z().set_value(z);
+    p.position_x().set_value(x);
+    p.position_y().set_value(y);
+    p.position_z().set_value(z);
 
     // Linear model mirrors native distance_attenuation():
     // gain = ref / (ref + rolloff * max(0, dist - ref)) is close to linear
     // falloff from full gain at <= reference_distance.
-    let _ = p.set_distance_model(web_sys::DistanceModelType::Linear);
-    let _ = p.set_ref_distance(sp.reference_distance as f64);
-    let _ = p.set_rolloff_factor(sp.rolloff_factor as f64);
+    p.set_distance_model(web_sys::DistanceModelType::Linear);
+    p.set_ref_distance(sp.reference_distance as f64);
+    p.set_rolloff_factor(sp.rolloff_factor as f64);
 }
 
 /// Register an `onended` callback that removes the finished source from the
 /// active list (identified by `stop_id`).
-fn attach_on_ended(
-    source: &AudioBufferSourceNode,
-    active: &Rc<
-        RefCell<
-            Vec<(
-                SourceId,
-                AudioBufferSourceNode,
-                GainNode,
-                Option<PannerNode>,
-            )>,
-        >,
-    >,
-    stop_id: SourceId,
-) {
+fn attach_on_ended(source: &AudioBufferSourceNode, active: &ActiveSources, stop_id: SourceId) {
     let active_weak = Rc::downgrade(active);
     let on_ended = Closure::wrap(Box::new(move || {
         if let Some(active) = active_weak.upgrade() {

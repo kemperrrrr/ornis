@@ -3,6 +3,13 @@
 //! procedural meshes and the WGSL shader assembly. Scene description types
 //! live in `ornis-assets`; this crate only projects them.
 #![warn(missing_docs)]
+// The wasm bundle (`ornis-wasm`) drives only a subset of this crate through
+// `Renderer3D` (mesh, camera, extraction, AA wiring): the
+// deferred-renderer, meshlet, occlusion and triangle-cull internals are
+// native-only, so under wasm32 they are unreachable and would bury the wasm
+// clippy gate in `dead_code`. Native clippy still reports real dead code;
+// wasm-only items are rare enough to review by hand.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 /// Anti-aliasing: the mode selection, the temporal jitter and the CPU
 /// reference of the resolve kernels (TAA, FXAA, SMAA).
 pub mod antialias;
