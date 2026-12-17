@@ -100,9 +100,7 @@ v2 — ветка `master` до v2b; v2b — текущая ветка; ручн
   (`L::Field` vs `f32`), инлайн тела в замыкание регрессирует. Link и
   `t.field` идут gather-путём (заимствование колонки и store). Замеры с
   шумом до ±20%.
-- **`physics_push` не мигрирован** (см. #444). Система вставляет `Position`, если его
-  нет. Pack-тело не вставляет отсутствующие записи, поэтому перенос меняет
-  поведение. Решение владельца.
+- **`physics_push` не мигрирован** — см. #444. Решение владельца.
 - **Семантика набора сущностей.** v2 выбирал владельцев всего бандла. v2b
   выбирает владельцев затронутых обязательных полей. Для бандлов, созданных
   через `pack_insert`, разницы нет; для частично заполненных бандлов тело
@@ -439,7 +437,7 @@ active-100k) и #112.
   `player_input` → `physics_push` → `transform_update` через
   `GameplayPlugin` в едином `Engine` schedule. Формулировка «gameplay
   consumers ещё не собраны» **частично неактуальна**: референсные системы
-  есть, полноценного cross-domain runtime с контентом нет.
+  есть; полноценный cross-domain runtime с контентом — см. #455.
 - **Мутации мира (бывшая фаза 6 «Скриптинг») — унифицирована 2026-09-22:**
   одна сущность `MutationBus` (`crates/core/src/mutation.rs`) вместо
   `ScriptEngine`-шва с тремя адаптерами (`crates/{rhai,rune,python}` +
@@ -450,7 +448,7 @@ active-100k) и #112.
   честно помечен STUB); рабочий путь — `AutoLane` + typed `GpuLanes` в
   `ornis-wgpu-backend` (`4440843`, `3c06af6`) и GPU bulk dispatch v2 физики
   (`f5fa4c4`). Ограничение **актуально частично**: API-граница
-  задокументирована верно, доделывать надо не stub, а покрытие AutoLane (см. #456).
+  задокументирована верно, доделывать надо не stub, а покрытие AutoLane — см. #456.
 - **Редактор — WebSocket есть, polling остался fallback'ом.**
   `serve_websocket` в `crates/editor-backend/src/remote.rs`, reconnect +
   polling fallback в `editor/editor.js:676`. Плюс icon set (`44d4d2e`,
@@ -469,18 +467,18 @@ active-100k) и #112.
   `Dispatcher::decide` остался как чистое решение по порогу,
   `SmartDispatcher` — CPU-only. Рабочий GPU-путь —
   `AutoLane`/`GpuLanes` + physics bulk dispatch v2. Открыто: покрытие
-  AutoLane вне доказанных kernel'ов (см. #456).
+  AutoLane вне доказанных kernel'ов — см. #456.
 - ~~Физический API ограничен набором форм~~ — **неактуально:**
   8 форм включая TriMesh/BVH-GJK, CCD всех видов, джойнты с
   limits/motors, анизотропное трение, contact events. 100k активных
   тел в real-time на CPU не цель (недостижимо); закрыто решением Юры 3 ноя 2026.
 - ~~Нет gameplay consumers~~ — **частично неактуально:** референсная
   тройка `player_input`/`physics_push`/`transform_update` зарегистрирована
-  в `Engine`; нет полноценного cross-domain runtime с контентом (см. #455).
+  в `Engine`; полноценный cross-domain runtime с контентом — см. #455.
 - ~~Render идёт через промежуточные snapshots~~ — **неактуально для
   native** (S5e extract-free); осталась намеренная server↔browser
-  boundary. Открыто: browser physics за boundary (намеренно), полный
-  gameplay-кадр во всех режимах.
+  boundary. Browser physics за boundary (намеренно); полный
+  gameplay-кадр во всех режимах — см. #455.
 - Scheduler един для нативного кадра (staged `Engine`-расписания;
   уровни `[[Mesh,Submit],[Present],[Flush]]`, `mutation_tick` — PostFrame,
   граница кадра — осознанный императив) — **закрыт 2026-09-21**
@@ -510,7 +508,7 @@ active-100k) и #112.
 ## План дальнейшей работы
 
 1. ~~**Закончить вертикальный сценарий редактора**~~ — ✅ закрыт (2026-08-26);
-   следующий этап — довести cross-domain runtime поверх `ornis_core::World`.
+   следующий этап — cross-domain runtime поверх `ornis_core::World`: см. #455.
 
    Создание entity → изменение Transform/Material → обновление WASM-сцены →
    сохранение и загрузка сцены (`save_scene`/`load_scene` через
@@ -791,8 +789,7 @@ bucketing + sleep), референсные gameplay-системы зареги�
    (multi-solver, дорого).
 2. **Достроить единый scheduler**: остаток physics step + render/gameplay на
    общий DAG (`run_levels` уже покрывает narrowphase/islands).
-3. **Полноценный cross-domain runtime с контентом** поверх готовых
-   `GameplayPlugin` + extract-free рендера; browser physics остаётся за
+3. **Полноценный cross-domain runtime с контентом** — см. #455; browser physics остаётся за
    boundary намеренно.
    ✅ **Аудио-домен заведён в DAG 2026-09-12:** `AudioPlugin`/`AudioHost`/
    `audio_step` (`crates/audio/src/schedule.rs`, native backend стал
@@ -1335,7 +1332,7 @@ browser reconnect test и полноценное чтение client close frame
 Экспериментальные или незавершённые поверхности API нужно **не прятать, а явно помечать** в документации, rustdoc и по возможности в именах/модулях. В первую очередь это касается:
 
 - core GPU executor stub;
-- незавершённого automatic SmartBuffer residency;
+- незавершённого automatic SmartBuffer residency (см. #456);
 - experimental scheduler integration;
 - speculative scripting interfaces.
 
@@ -1652,7 +1649,7 @@ struct GameContext {
 Native rendering и physics уже получают данные через ECS/World schedule;
 `Engine` владеет bounded fixed 60 Hz accumulator, а physics systems получают
 фиксированный шаг через `FixedTime`. Полный набор gameplay stages и
-cross-domain frame contract ещё не подключён; отдельный render extraction и
+cross-domain frame contract — см. #455; отдельный render extraction и
 backend-owned GPU lifecycle остаются переходными границами.
 
 ##### WASM RenderWorld и GPU adapter
@@ -1817,7 +1814,7 @@ ECS component changed
 → physics or render consumes same authoritative data
 ```
 
-`SmartBuffer` и residency infrastructure существуют, но автоматическая полноценная синхронизация пока не завершена.
+`SmartBuffer` и residency infrastructure существуют; автоматическая полноценная синхронизация — см. #456.
 
 ### 6. Существует ли игровой цикл?
 
@@ -1887,7 +1884,7 @@ fixed schedule (physics + future fixed gameplay)
 - physics step в browser-side RenderWorld (это намеренно отдельный snapshot client);
 - post-frame systems;
 - frame statistics;
-- deterministic cross-domain update stage beyond the bounded fixed host.
+- deterministic cross-domain update stage beyond the bounded fixed host — см. #455.
 
 #### Editor-only mode
 
@@ -2014,8 +2011,8 @@ resize
 `Resources` + `SmartStore`, а `ornis_core::Engine` — как минимальный
 backend-neutral frame host с `Time`/`FixedTime` и двумя schedule-планами.
 Editor-only physics, native showcase physics и native/WASM render extraction
-уже используют этот host. Нужен следующий слой, который доведёт
-интеграцию до общего cross-domain physics/render/input pipeline;
+уже используют этот host. Следующий слой — общий cross-domain
+physics/render/input pipeline: см. #455;
 serialization boundary server↔browser при этом сохраняется:
 
 ```rust
@@ -2626,7 +2623,7 @@ pub struct GameRuntime {
 5. ✅ перевести native showcase loop на общий `RenderWorld::run_frame` для ECS-backed extraction и shared OrbitCamera;
 6. ✅ подключить `RenderFrame3D`/`FramePlan` к native render path;
 7. ✅ перевести WASM loop на тот же `RenderWorld`/`Engine`/`RenderExtract`/`FramePlan` contract после serialization boundary;
-8. завершить browser/gameplay input consumers и собрать полноценный cross-domain runtime поверх общего fixed host; browser physics остаётся за serialization boundary;
+8. browser/gameplay input consumers и полноценный cross-domain runtime поверх общего fixed host — см. #455; browser physics остаётся за serialization boundary;
 9. добавить `AssetServer` и handles;
    (по коду на 2026-12-16: `AssetServer` есть — `crates/assets/src/server.rs`,
    типизированные `Handle`; отдельные handle-лейны на сущностях удалены

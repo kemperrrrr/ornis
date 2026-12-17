@@ -76,8 +76,8 @@
   (до 2026-09-19 — library-level `RenderWorld` + `FramePlan`). Backend-neutral
   `InputState` уже публикуется Engine и native winit/WASM orbit adapters его
   заполняют; native showcase и editor-only physics подключены к общему
-  bounded 60 Hz fixed host, browser gameplay consumers и полный cross-domain
-  runtime пока не завершены (см. #455).
+  bounded 60 Hz fixed host; browser gameplay consumers и полный cross-domain
+  runtime — см. #455.
 - **Remote Editor**: REST, обработчик команд в `editor-only`, `GET /api/scene`,
   подключение фронтенда (сейчас Dioxus `crates/editor-web`; `editor.js` удалён
   в #268) к `/api/scene`/`/api/status`, generic
@@ -94,8 +94,8 @@
   serialization boundary — общей памяти между ними нет.
 - **Command-Based Sync**: CPU-очередь + residency tracker и базовое
   GPU-исполнение (compute dispatch + flush, есть тест) — есть;
-  автоматической data residency «копировать только при необходимости»
-  (SmartBuffer) — нет (см. #456).
+  автоматическая data residency «копировать только при необходимости»
+  (SmartBuffer) — см. #456.
 - **Линтер параллелизуемости**: удалён вместе с макросом автопараллелизации
   циклов по лейнам (#246). Расширяемого набора правил нет; системы —
   `#[smart_system]`.
@@ -328,8 +328,8 @@ serialization snapshot восстанавливается в browser-инста�
 `RenderFrame3D` исполняет `SystemSet`-реестр. Orbit pointer/wheel input уже проходит
 через этот ресурс и scheduled `OrbitCamera` consumer. Общий `Engine` уже
 предоставляет `FixedTime` и
-bounded fixed schedule; WebSocket server-push уже добавлен. Остаются
-browser/gameplay consumers и полный cross-domain runtime; серверный
+bounded fixed schedule; WebSocket server-push уже добавлен. Остаток
+(browser/gameplay consumers и полный cross-domain runtime) — см. #455; серверный
 `GameWorld` (authoritative) и browser-side copy намеренно не делят память.
 
 ### c. Фаза 6 — Мутации мира (бывший «Скриптинг»; унифицирована 2026-09-22)
@@ -612,23 +612,12 @@ stale не затирает newer preview),
 render extraction остаётся явной переходной boundary-стадией до полного
 cross-domain scheduler. Общий `FixedTime`/fixed schedule уже является
 host-level orchestration для подключённых physics systems; полноценные
-системы gameplay и остальные cross-domain consumers ещё впереди (см. #455).
+системы gameplay и остальные cross-domain consumers — см. #455.
 Physics живёт в production editor-only и native showcase циклах;
 browser-side physics остаётся за serialization boundary. Полный unified
 runtime без отдельной extract-фазы — будущая цель, не текущий статус.
 
-**Спайк cube-scheduler (IDEAS §24.3):** см. #440. Источник — Taelin et al.,
-«BendRT: A Parallel Runtime for CPUs and GPUs» (§The Task Cube):
-фиксированная решётка lock-free FIFO-колец 128×128, фазы grow/work вместо
-work-stealing, отдельный executor рядом с rayon-`run_levels`
-(`crates/schedule`), не замена. Условия приёма: равные сплиты (контракт
-пейпера; skewed-нагрузка молча теряет параллелизм — stealing нет) +
-confluence 1-vs-N. Обязательное условие честности спайка — замер на
-**нерегулярной** нагрузке (острова физики) против rayon, а не только
-uniform-микробенч (пейпер: divergent проигрывает 16 тредам). «CPU и GPU
-никогда не вместе» из пейпера не импортируем (конфликт с G8) — берём
-только CPU-половину. При успехе — executor-choice как R7 макро-трека
-(однородное → куб, динамическое → rayon).
+**Спайк cube-scheduler (IDEAS §24.3):** см. #440.
 
 > **Прогресс 2026-08-28:** `ornis_core::Engine` с `Time`/`FixedTime`/`InputState`
 > исполняет native showcase и browser-side `RenderWorld` frames; общий
@@ -638,7 +627,7 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
 > native showcase исполняют physics sync/step/sync-out через него. Native
 > winit и WASM orbit adapters записывают input в ресурс. Остаются полноценные
 > gameplay consumers, расширение orchestration на остальные домены и единый
-> cross-domain runtime (см. #455); serialization boundary между сервером и браузером
+> cross-domain runtime — см. #455; serialization boundary между сервером и браузером
 > сохраняется намеренно.
 >
 > **Прогресс 2026-09-06 (роспуск оболочки FramePlan, стадия 1):** hot-path
@@ -900,34 +889,7 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
 > **Статус 2026-12-16:** изучение практики и дизайн v1 сделаны —
 > [`docs/networking-design.md`](docs/networking-design.md) (срез L-design,
 > #108). Кода netcode нет: крейтов `crates/net`/`crates/net-quic` ещё нет (реализация — см. #441),
-> G8 не начат (см. #442). Текст ниже — исходная постановка 2026-10-01.
-
-> Зафиксировано 2026-10-01. Отсутствие сетевого слоя — серьёзный пробел:
-> `GameWorld<Authoritative/Replica>`, serialization boundary, fixed 60 Hz
-> accumulator, Strong Confluence и `MutationBus` уже дают фундамент, но
-> самого netcode (обмен инпутами, rollback, десинк-детект, запись сессий)
-> нет. Предусловие — детерминизм authoritative-пути (Strong Confluence +
-> G8 для гибрида CPU+GPU): без него rollback невозможен в принципе.
-
-**Обязательное условие перед реализацией — изучить практику других движков,**
-чтобы не повторить критические ошибки (полу-состояния, смешение транспорта
-и симуляции, wall-clock в тике, состояние вместо инпутов на проводе):
-разобрать `docs/PLAN-networking.md` (в репозитории его нет — см.
-`docs/networking-design.md` §1.1) и rollback-модуль Balaur, input-only
-подход Photon Quantum, анти-паттерны Amethyst (бесконечный рерайт вместо
-релизов), replication/RPC-практики Godot и экосистему Bevy
-(renet/lightyear) — и только потом фиксировать дизайн.
-
-**Срезы v1 (малые сессии, lockstep/rollback — не MMO-репликация):**
-- **L0 — delivery model:** сетевые arrivals входят в симуляцию раз в тик
-  в начале кадра в порядке прибытия и записываются; реплей идёт без сети.
-- **L1 — rollback:** снапшот-рестор + пересимуляция, обмен только инпутами,
-  per-tick digest для ловли десинка.
-- **L2 — запись сессий:** `record/replay --verify` для баг-репортов
-  (образец — Balaur Recordings-панель).
-
-**Вне скоупа v1:** полноценная репликация состояния, RPC, WebRTC,
-браузерный WebTransport-бэкенд, raw UDP (покрывается QUIC-датаграмами).
+> G8 не начат (см. #442).
 
 ### m. Макро-трек: вывод доступов и executor-choice (IDEAS §1)
 
@@ -986,8 +948,7 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
   > трогает только `Option`-поля, — ошибка компиляции (разреженные лейны
   > перечисляют только существующие записи). Замеры и гейты — в
   > PROJECT_REVIEW «Актуализация 2026-10-18». **`physics_push` всё ещё не
-  > переведён** (см. там же; теперь #444): он вставляет `Position`, если его нет, а
-  > pack-тело не может вставлять отсутствующие записи.
+  > переведён** — см. #444.
 - **R4 — структурные опсы** (`add`/`remove`/`spawn`) → auto-defer / ошибка
   в параллельном контексте.
   > **Сделано (2026-11-04, #115), пересмотрено по ревью (2026-11-05).**
@@ -1105,8 +1066,8 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
   редактор живёт в браузере. Не возвращаться.
 - **BendRT как compute-бэкенд** — не портируем (решение 2026-09-23, разбор в
   IDEAS §24.3: ownership/пулинг уже есть, musttail nightly-only, единый CPU/GPU-source
-  требует своего компилятора); открыт только спайк cube-scheduler для однородных фаз,
-  активной работы нет.
+  требует своего компилятора); открыт только спайк cube-scheduler —
+  см. #440.
 - **Формальная верификация** — отложено бессрочно; вместо неё
   proptest + mutants + fuzz.
 - **Внешние физические движки (Rapier/Jolt/PhysX-адаптеры)** — не делаем
@@ -1242,21 +1203,12 @@ uniform-микробенч (пейпер: divergent проигрывает 16 т
 
 **Качество на каждом этапе (обязательный гейт):** сценарии (стек из N бокстов стоит N сек без дрифта; сфера спокойно покоится; sleep/пробуждение корректны), proptest-инварианты (после settle нет проникновения; сохранение импульса; детерминизм `RAYON_NUM_THREADS=1` vs `=32`); fuzz (нет NaN/паник); mutants на солвер. Согласуется с философией Strong Confluence.
 
-**G8 — single-platform детерминизм CPU+GPU (план, зафиксировано 2026-10-01, не начато; см. #442):**
-гарантия «тот же бинарник + то же железо + тот же драйвер/браузер → тот же
-результат» при задействованных CPU и GPU одновременно, без потери перфа.
+**G8 — single-platform детерминизм CPU+GPU (план, зафиксировано 2026-10-01):** см. #442.
 Кроссплатформенная бит-идентичность (один хэш на ARM и x86, единый `libm`,
 запрет FMA/FTZ везде) сознательно НЕ требуется — это снимает самые дорогие
-налоги. Условия: single-writer (батчи уже идут поверх disjoint bodies —
-`gpu/si_batches.rs`, не сломать; никаких float-`atomicAdd` в одну точку),
-роутинг CPU↔GPU — чистая функция состояния (острова + фиксированный порядок
-combine, без тайминг-зависимых фолбэков «GPU не успел — досчитал CPU»),
-фиксированная геометрия диспатчей, в сим-пути нет `HashMap`-итераций,
-wall-clock и энтропии; CPU-сторона остаётся Strong-Confluence. Гейт:
-N прогонов одного сценария с форсированным GPU-роутингом при
-`RAYON_NUM_THREADS=1` vs `=N` — хэш состояния после K шагов обязан совпасть.
-Не-цели: бит-идентичность CPU vs GPU на разных машинах, переживание
-обновления драйвера, fixed-point (только если спайк покажет нужду).
+налоги.
+Инвариант: single-writer (батчи уже идут поверх disjoint bodies —
+`gpu/si_batches.rs`, не сломать).
 
 **Логика порядка**: G1 (ориентация) — фундамент, без него невозможны ни joints, ни настоящие манифолды; G2-G3 — стабильность/качество; G4 — производительность; G5-G6 — поверхность; G7 — peak-производ.
 
@@ -1278,7 +1230,7 @@ N прогонов одного сценария с форсированным G
 - **SIMD-wide контактный путь** (2026-08-16): `WideBatch` — SoA-пакет из ≤4 single-point контактов с дизъюнктными телами, решаемых лейнами в порядке глобального GS. Прекомпьютинг K⁻¹, матриц инерции, факторов применения; каждая лейна — скалярное арифметическое выражение, идентичное скалярному пути в пределах ±1 ulp (матричная инерция вместо кватернионных вращений). Встраивание: `build_solver_steps(bodies, manifolds, states) → Vec<SolverStep>` — жадная упаковка последовательных контактов с непересекающимися телами в батчи по 4; шаги исполняются в исходном порядке манифолдов. Реституция: `WideBatch::solve_restitution()` — одноразовый поститерационный пасс на тех же лейнах. Config: `set_wide_solver(bool)` (default true); отключение возвращает чистый скалярный путь для бит-точного воспроизведения. Бенчмарк: `cargo bench -p ornis-physics` на сцене spheres_grid (оценка SPEEDUP wide vs scalar). Тесты: `wide_batch_matches_scalar_single_point` (две независимые пары, точность 1e-4), `batch_groups_disjoint_consecutive_contacts`.
 - **GPU-перенос wide-контактного солвера** (2026-08-16, обновлён 2026-08-17): модуль `gpu.rs` (`#[cfg(feature = "gpu")]`). Compute шейдер (4 лейны/workgroup, один батч/диспатч): нормальный + фрикционный импульс, реституция. Шейдер **написан на Rust**: `#[gpu_pipeline(...)]` генерирует WGSL из тела Rust-функции (bindings/builtins/workgroup size — в атрибутах макроса), `#[derive(WgslStruct)]` генерирует WGSL-структуры из Rust-раскладок и compile-time ассертит `offset_of!`/`size_of` против правил WGSL — рукописного WGSL в физике больше нет (идея №4 «CPU↔GPU из одного Rust-кода»). Заодно исправлены расхождения раскладок, накопленные при ручной синхронизации: явный паддинг после `vec3` (WGSL выравнивает `vec3<f32>` на 16 байт) и страйды буферов из `size_of::<T>()` вместо устаревшей константы 2144. `WgpuContactSolver` — wgpu-буферы (body state 32 байта/тело, batch 1248 байт/батч), пайплайн, `upload/download/solve` методы. Пэкер `pack_single_point_batches` — CPU-side упаковка состояний в GPU-батчи (та же стратегия дизъюнктных тел). Интеграция через `solve_contacts_velocity_gpu` (гибрид: single-point → GPU, multi-point → CPU острова, Jacobi/GS hybrid — не бит-идентичен CPU). Аттач: `BuiltinPhysicsEngine::set_gpu_solver(solver)`. Детерминизм: GPU-путь не бит-идентичен CPU (разные ассоциации fma/rounding); документировано. Тесты: `gpu_pack_produces_disjoint_batches` (чистый CPU), валидация сгенерированного WGSL через naga (без устройства), `gpu_solver_single_contact_matches_analytic` и `gpu_solver_tracks_cpu_engine` (прогон на реальном адаптере; на CI — mesa/lavapipe, без адаптера — skip). Зависимости: wgpu, bytemuck (feature gate `gpu`), ornis-macros; dev: naga, pollster. `cargo test -p ornis-physics --features gpu` + clippy — отдельные стадии гейта `cargo xtask quality`. Обновление 2026-09-19/20 (`5c0e0c8`, `a688fda`): `WgpuContactSolver` → `GpuSequentialImpulse`, модуль `gpu.rs` → `gpu/{mod,si_batches,avbd}`, изотропная SI-строка — `contact_math.rs` (единый источник CPU/GPU, тест `gpu_contact_row` — побитовое согласие по slip); аттач — `SequentialImpulseEngine::set_gpu_solver` (до 2026-09-19 — `BuiltinPhysicsEngine`).
 - **Gather/scatter**: инструкции `Vec::with_capacity` добавлены; пулинг аллокаций не реализован (тривиально, даёт <1% прироста).
-- **High-stack rocking** (качество, не производительность): 32-стек подрагивает, 24/33 спит — остаётся как issue для будущей работы (физически корректно, визуально приемлемо; см. #454).
+- **High-stack rocking** (качество, не производительность): см. #454.
 - **Извлечение хелперов**: `build_manifold_state` (единый преамбул), `partition_into_islands`, `dispatch_islands_velocity` — переиспользуются CPU и GPU путём. Итог: 25 тестов, clippy/fmt/AST проверено (в среде без Rust toolchain — код написан, полная компиляция при следующем `cargo test -p ornis-physics`).
 
 **Physics API follow-up (2026-08-28):** `RigidBody` теперь имеет
@@ -1600,22 +1552,9 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   Осталось честно открытым: limits/motors/springs XPBD-джойнтов,
   Wheel/Gear/SixDof → `None`, острова для soft, shear/bend через разрыв
   продолжают сшивать губы.
-- **D2 — Жидкости: Position Based Fluids (план, IDEAS §29; см. #447):** тот же
-  XPBD-ядро `Δλ = (−C − α̃λ)/(w + α̃)` из `crates/physics/src/xpbd.rs`,
-  но констрейнт плотности `C = ρ/ρ₀ − 1` с Poly6/Spiky-ядрами +
-  XSPH-вязкость/завихренность (Macklin–Müller 2013; после пересмотра
-  §29 2026-12-07 рекомендация для жидкостей та же: «брать XPBD
-  Мюллера, не AVBD»). Шаги: (1) `fluid.rs` +
-  `FluidBody { particles, rest_density, smoothing_radius }`; (2) соседский
-  поиск расширением `soft_self.rs`-грида (сейчас `cell=2r` под
-  self-collision — вернуть пары для SPH-сумм); (3) density-пасс в том же
-  сабстеп-цикле + двусторонний coupling с rigid (сейчас
-  `discover_soft_contacts` — только частицы-как-сферы, давление в обе
-  стороны — следующий шаг); (4) рендер через существующий soup-путь
-  `sync_soft_out → MeshDesc::Custom` (сначала screen-space/metaballs,
-  marching cubes позже). Бюджет: 1–5k частиц на CPU, дальше — `gpu/` +
-  compute-DSL. Гейт каждого шага: юнит-тесты + отсутствие регресса
-  physics-сьюта.
+- **D2 — Жидкости: Position Based Fluids (план, IDEAS §29):** см. #447.
+  После пересмотра §29 2026-12-07 рекомендация для жидкостей: брать XPBD
+  Мюллера, не AVBD.
 - **D3 — Газы/дым (план, отдельно от XPBD):** SPH-газом не надо —
   расточительно. Либо эйлеров semi-Lagrangian грид (Stam) для дыма, либо
   читерный curl-noise + спрайты. Это отдельный грид-модуль + рендер
@@ -1628,89 +1567,24 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   T-junction ghost-значения, ребалансировка каждый кадр, сложный
   multigrid-прекондиционер (поэтому в real-time чаще uniform-грид +
   частицы, не полный AMR).
-- **D4 — Гибриды (план, после D2; см. #448):** `FLIP` (Zhu–Bridson: P2G → давление
-  на временной сетке → G2P с `v += Δv_grid`), `APIC` (Jiang: аффинный
-  дескриптор `C` вместо скорости), `MPM` (MLS-MPM, Hu: частицы несут
-  деформацию `F`, сетка решает импульс с конститутивной моделью — один
-  солвер на песок/снег/плавление/разрушение сменой модели). Для Ornis:
-  частицы остаются, добавляется фоновая MAC-сетка только как scratch на
-  шаг + P2G/G2P; фазовые переходы — сменой жёсткости/модели. Чистый Эйлер
-  отдельно имеет смысл только под дым/газы (D3).
-- **D5 — IPC-семейство с гарантиями (план, после D2; см. #449):** классический IPC
-  (Li et al. 2020: барьерный контакт + точный CCD + Ньютон с line search)
-  — не realtime (минуты на кадр), в лоб не берём: конфликтует с нынешним
-  discrete-подходом (speculative margin + TOI-clamp), требует Hessian
-  assembly + CCD внутри каждой итерации. Кандидаты по нарастанию цены:
-  (1) **ABD — Affine Body Dynamics** (Lan, Kaufman et al. 2022: тела как
-  аффинные 12-DOF, барьер IPC сохранён, шаг realtime) — ложится четвёртым
-  `SolverKind` рядом с SI/AVBD/XPBD, первый шаг трека; (2) **Rigid-IPC**
-  (Ferguson et al.) — дешевле полного deformable, но не 60 FPS;
-  (3) **GPU-варианты** (GIPC и наследники: полный IPC до интерактивных
-  rates) — требуют GPU-инфраструктуры шире нынешней `gpu/` + точного CCD
-  в цикле. Полный deformable-IPC — только офлайн/GPU-перспектива.
-  Гейт (1): стек-боксы и hinge-пины без единого пересечения на
-  CCD-стресс сценах + отсутствие регресса physics-сьюта.
-- **D6 — Physics-guided cloth LOD + мешлеты (план, Zhang et al., см. #450;
-  SIGGRAPH '25):** разрешение ткани заранее из физики, а не из пресима
-  или динамического ремешинга (ремешинг последователен, не GPU-friendly,
-  даёт осцилляции — замер §5.3.2 статьи): `λ ∼ (B/K)^{1/4}`
-  (Cerda–Mahadevan) + дистанция перехода `Lw` (Vandeparre/wrinklons) →
-  sizing map → Poisson + Delaunay. Продолжение в духе Nanite: sizing map
-  как physics-driven LOD-селектор мешлетов вместо screen-space метрики —
-  sim-сетка грубая и равномерная (дешёвый XPBD-шаг), render-сетка из
-  мешлетов (~64–128 tris) с предпросчитанной иерархией, `Lw`-переход шьёт
-  границы заранее. Оговорки: кластеризация фиксирована в UV-пространстве
-  ткани (иерархия под деформацией каждый кадр не перестраивается);
-  render-LOD не лечит locking грубой sim-сетки — нужна двухуровневость
-  (Müller–Chentanez «Wrinkle Meshes» 2010: coarse-sim + constrained
-  fine-patch; зародыш уже есть — `surface` отделена от constraint-топологии
-  в `soft.rs`); анизотропия (§4.1.2: уток мелко, основа крупно) —
-  прямоугольными кластерами вдоль нитей. Шаги: (1) `r_opt` из уже лежащих
-  compliance (`Structural`/`Shear`/`Bend` у `DeformConstraint` — те же
-  `B`/`E`, переписать в физические единицы); (2) sizing map как поле на
-  ткани + нерегулярный `cloth_grid`-билдeр; (3) партиция `surface` на
-  мешлеты + LOD-ступени; (4) селектор уровня по sizing map в
-  `sync_soft_out`. Гейт: cantilever/stretch-тесты статьи (рис. 16/18 —
-  6 складок против 7 у fine, а не 4 у coarse).
+- **D4 — Гибриды (план, после D2):** см. #448.
+- **D5 — IPC-семейство с гарантиями (план, после D2):** см. #449.
+  Классический IPC (Li et al. 2020: барьерный контакт + точный CCD +
+  Ньютон с line search) — не realtime (минуты на кадр), в лоб не берём.
+- **D6 — Physics-guided cloth LOD + мешлеты (план, Zhang et al.,
+  SIGGRAPH '25):** см. #450.
 
 ### B3. Геометрия (`ornis-geometry`, будущий листовой крейт) — план
 
-> Зафиксировано 2026-09-28, не начато (см. #451). Мотивация двойная: диета физики
-> (самый раздутый угол — `collision/` + запросы) и гигиена DAG: когда
-> рендеру понадобятся пересечения (picking/viewport-select), он не должен
-> зависеть от `ornis-physics`. Целевой DAG: `physics → geometry ← render`,
-> `mesh-editor → geometry`. Только `glam` + `bytemuck` в зависимостях.
-> Статус-кво на дату записи: рейкаст/шейпкаст ест только физика (три
-> движка + `queries.rs`, вне physics — ноль использований); суп
-> `MeshDesc::Custom` конвертируется трижды тремя конвертерами
-> (`mesh_upload::to_vertices`, `MeshData`, `to_physics_arrays`).
+> Зафиксировано 2026-09-28, не начато — см. #451.
 
 - **Шаг 1 — швы сейчас, без крейта.** `TriMesh::from_indexed` уже шов;
   запросы (`raycast`/`shapecast`/shape-локальные пересечения) держать
   чистыми свободными функциями, сгруппированными в `collision/`
-  (так и есть). Тройную конвертацию супа зафиксировать как долг:
-  общий soup-тип (позиции + индексы + опциональные нормали/uv —
-  по сути нынешний `MeshData` как interchange-hub) убьёт её при выносе.
-- **Шаг 2 — триггер: click-to-select во вьюпорте редактора.** Первый
-  запрос, касающийся обоих доменов. По триггеру — вынос: примитивы +
-  `Ray`/`RaycastHit`, shape-локальные пересечения, `distance*`/`gjk`,
-  BVH (median-split из trimesh — тот же понадобится рендеру под
-  кластеры), сэмплинг heightfield, суп-хаб. В физике остаются солвер,
-  острова, джойнты, сон, CCD-оркестрация (дергает геометрию как
-  библиотеку) и связка плотность→масса (Mirtich-как-функция может жить
-  в геометрии, масса — в физике). Критерий из AGENTS.md: шов готовится
-  под будущую волатильность, упаковка режется по триггеру.
+  (так и есть).
 - **Шаг 3 — мешлеты сразу в `geometry`, текстурный LOD — нет.**
-  Виртуализированная геометрия (кластеры ~64/126, cone-culling данные,
-  кластерный BVH, построение + селекция + чистая математика
-  screen-space error) — общая: рендер рисует, физика колизится о
-  кластерный BVH/прокси, picking и culling едят тот же BVH.
-  Динамическое разрешение текстур (virtual texturing/mip streaming) —
-  другой домен, живёт в рендере (`TextureCache`); общее только метрика
-  и бюджет. Крейт `dynamic_lod` НЕ создавать (grab-bag: низкая когезия
-  кластеров и тайлов); если понадобится единый бюджетник — тонкий
-  селектор чистыми функциями поверх метрики, без знания о кластерах
-  и текстурах.
+  Крейт `dynamic_lod` НЕ создавать (grab-bag: низкая когезия
+  кластеров и тайлов).
   **Как рисуются мешлеты (решение 2026-10-10).** Основной путь —
   GPU-driven на обычном compute, без mesh shaders: compute-проход
   отсекает кластеры (frustum, cone, затем occlusion по Hi-Z), сжимает
@@ -1724,27 +1598,11 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   с тестом «тот же набор видимых кластеров, что у compute-пути».
   Данные мешлетов (кластеры, bounds, конусы, иерархия LOD) не зависят
   от выбора пути.
-- **Шаг 4 — SDF в `geometry` (зафиксировано 2026-09-30).** SDF —
-  естественный interchange: analytic-примитивы под `Shape`-набор
-  (sphere/box/capsule/cylinder/cone/torus/plane) + CSG (`min`/`max`/
-  `smin` — гладкие бленды там, где B-rep булеаны мрут на касаниях) +
-  запекание в меш (marching cubes/surface nets → готовый
-  `MeshDesc::Custom`-суп). Зародыши уже размазаны по коду:
-  `distance*` в физике (знаковые дистанции без единого типа),
-  heightfield (частный случай сэмплированного поля), `level_set` из
-  manifold (§h). Едят обе стороны: физика (запросы, бейк коллайдеров),
-  рендер (превью). Ограничение: sphere-tracing в узкую фазу солвера
-  не тащить (дорого на сабстеп) — для физики SDF бейкается в меш,
+- **Шаг 4 — SDF в `geometry`.** Ограничение: sphere-tracing в узкую фазу
+  солвера не тащить (дорого на сабстеп) — для физики SDF бейкается в меш,
   analytic остаётся для запросов/пикинга.
-- **Шаг 5 — кривые: Безье да, NURBS-ядра нет (2026-09-30).** Кривые
-  Безье — дешёвый path-компонент (камера, траектории, дороги/реки),
-  экструзия профиля вдоль кривой, tube-геометрия; консьюмеры gameplay
-  и анимация уже стоят. Живут в `geometry` (параметрика — геометрия).
-  Полноценное CAD-ядро (B-rep NURBS-тела, trimming) НЕ строить
-  (уровень OpenCASCADE, человеко-десятилетия): нужны только
-  evaluation+tessellation — и то по требованию первого импорт-
-  консьюмера (STEP нет даже в плане, glTF NURBS не везёт);
-  lathe/loft-инструменты — через Безье-патчи без NURBS.
+- **Шаг 5 — кривые: Безье да, NURBS-ядра нет (2026-09-30).**
+  Полноценное CAD-ядро (B-rep NURBS-тела, trimming) НЕ строить.
 
 ## Выполнение 2026-09-30 (волны D1 + старый фон)
 
@@ -1889,7 +1747,7 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   частично: зависание `step()` снято (EPA в `gjk.rs` обрывается на
   64 гранях или когда горизонт длиннее числа граней; тест
   `epa_cylinder_box_overlap_returns`). Стек 200:1 всё ещё не
-  держится: лёгкая коробка съезжает, цилиндр проваливается (см. #452).
+  держится — см. #452.
   `heavy_cylinder_on_light_box_stack_holds` остаётся `#[ignore]`.
   Нужен другой бюджет итераций или солвер; глобальный подъём бюджета
   сдвинет покоящиеся сцены.
@@ -1943,8 +1801,8 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
 > extraction; `RenderWorld`/`RenderExtract` вынесены в `ornis-render`, а
 > `RenderFrame3D`/`FramePlan` используются обоими render loops. Общий
 > `Engine` fixed host уже подключает physics systems в editor-only и native
-> showcase; полный cross-domain runtime с gameplay/input consumers всё ещё не
-> подключён (см. #455).
+> showcase; полный cross-domain runtime с gameplay/input consumers —
+> см. #455.
 
 > План по [`IDEAS.md`](IDEAS.md) §28 («третий путь» между Frostbite
 > FrameGraph и Bevy 0.19: один scheduler + автоматический lifetime/aliasing +

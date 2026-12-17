@@ -61,8 +61,6 @@ warm published scene (5 entities, v5) after `#bevy` + 3 s settle, so the
 golden is deliberately NOT bootstrapped from those shots. Probable cause:
 headless playwright-chromium gets no WebGPU adapter (the CLI cannot
 forward `--enable-unsafe-swiftshader`; only the system-chromium path
-carries SwiftShader flags). Next step: software-WebGPU provisioning for
-the playwright path (or a node-driven launch with explicit args), then
-re-run → visual sign-off → promote (see #457). The harness already waits for a
+carries SwiftShader flags). Next step: see #457. The harness already waits for a
 published non-empty scene before shooting, so the empty-scene failure
 mode is closed regardless.
