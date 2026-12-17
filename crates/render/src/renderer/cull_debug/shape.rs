@@ -23,12 +23,6 @@ const Y_BIT: usize = 2;
 /// Corner bit of the far plane.
 const Z_BIT: usize = 4;
 
-/// Colour of an instance in the camera list.
-const VISIBLE: [f32; 4] = [0.1, 1.0, 0.2, 1.0];
-/// Colour of an instance outside the camera frustum.
-const FRUSTUM_CULLED: [f32; 4] = [1.0, 0.15, 0.1, 1.0];
-/// Colour of an instance dropped by the distance or screen-size test.
-const DETAIL_CULLED: [f32; 4] = [1.0, 0.85, 0.1, 1.0];
 /// Colour of a shadow view's frustum.
 pub(super) const SHADOW_FRUSTUM: [f32; 4] = [0.1, 0.8, 1.0, 1.0];
 
@@ -46,14 +40,9 @@ pub(super) struct DebugInstance {
 impl DebugInstance {
     /// The overlay record of a culled sphere with its verdict's colour.
     pub(super) fn of((center, radius): (Vec3, f32), verdict: Verdict) -> Self {
-        let color = match verdict {
-            Verdict::Visible => VISIBLE,
-            Verdict::Frustum => FRUSTUM_CULLED,
-            Verdict::Detail => DETAIL_CULLED,
-        };
         Self {
             sphere: [center.x, center.y, center.z, radius],
-            color,
+            color: verdict.color(),
         }
     }
 
@@ -164,14 +153,14 @@ mod tests {
         let sphere = (Vec3::new(1.0, 2.0, 3.0), 0.5);
         let visible = DebugInstance::of(sphere, Verdict::Visible);
         assert_eq!(visible.sphere, [1.0, 2.0, 3.0, 0.5]);
-        assert_eq!(visible.color, VISIBLE);
+        assert_eq!(visible.color, Verdict::Visible.color());
         assert_eq!(
             DebugInstance::of(sphere, Verdict::Frustum).color,
-            FRUSTUM_CULLED
+            Verdict::Frustum.color()
         );
         assert_eq!(
             DebugInstance::of(sphere, Verdict::Detail).color,
-            DETAIL_CULLED
+            Verdict::Detail.color()
         );
         assert_eq!(
             DebugInstance::unit(SHADOW_FRUSTUM).sphere,

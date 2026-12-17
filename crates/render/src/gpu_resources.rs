@@ -539,6 +539,13 @@ pub fn install_gpu_resources(
     let _ = engine.world_mut().insert(GpuQueue(queue));
     let _ = engine.world_mut().insert(GpuSurface(Mutex::new(surface)));
     let _ = engine.world_mut().insert(surface_state);
+    // Immediate-mode debug geometry (#163): one queue as an ECS resource,
+    // shared with the renderer that drains it. Off unless `ORNIS_DEBUG_DRAW`
+    // asks for it; hosts and systems enable it (and queue lines) through the
+    // resource handle.
+    let debug_draw = crate::debug_draw::install_debug_draw(engine.world_mut().resources_mut());
+    debug_draw.set_enabled(crate::render_backend::debug_draw_from_env());
+    frame_state.renderer.set_debug_draw(debug_draw);
     let _ = engine.world_mut().insert(Mutex::new(frame_state));
     let _ = engine.world_mut().insert(GpuCustomMeshes::default());
     let _ = engine.world_mut().insert(FramePresentTarget::default());

@@ -462,6 +462,7 @@ impl Renderer3D {
                 bloom: &self.pbr_texture_view,
                 bloom_intensity: 0.0,
                 mode: 0,
+                depth: Some(g.depth),
             },
             self.frame_dt_seconds(),
         );
@@ -500,6 +501,7 @@ impl Renderer3D {
                 bloom: &self.pbr_texture_view,
                 bloom_intensity: 0.0,
                 mode: 0,
+                depth: Some(g.depth),
             },
             self.frame_dt_seconds(),
         );
@@ -576,6 +578,7 @@ impl Renderer3D {
                 bloom_intensity: 0.0,
                 // Legacy path always runs the hybrid mix.
                 mode: 2,
+                depth: Some(g.depth),
             },
             self.frame_dt_seconds(),
         );

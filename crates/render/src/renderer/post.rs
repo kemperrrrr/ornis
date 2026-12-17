@@ -30,6 +30,12 @@ pub struct CompositeInputs<'a> {
     pub bloom_intensity: f32,
     /// Layer mix selector in the shader: 0 = deferred-only, 1 = forward-only, 2 = hybrid.
     pub mode: u32,
+    /// Opaque depth view of the frame, for the depth-tested half of the
+    /// debug draw overlay (#163). `None` records only the over-everything
+    /// half; the view must be `Depth32Float` at the target's sample count
+    /// (the overlay checks, and skips the tested half under MSAA where no
+    /// depth resolve exists).
+    pub depth: Option<&'a wgpu::TextureView>,
 }
 
 /// Composite color attachment: the fullscreen mix clears the target first.
@@ -517,6 +523,7 @@ impl Renderer3D {
         self.draw_composite(&mut rpass, &bind_group, false);
         drop(rpass);
         self.record_cull_debug(device, encoder, inputs.target);
+        self.record_debug_draw(device, encoder, &inputs);
     }
 
     /// Composite plus the editor outline overlay in one render pass: the
@@ -562,6 +569,7 @@ impl Renderer3D {
             },
         );
         self.record_cull_debug(device, encoder, inputs.target);
+        self.record_debug_draw(device, encoder, &inputs);
     }
 
     /// Exposure + bloom params + composite bind group (shared by both
@@ -1256,6 +1264,7 @@ mod tests {
                     bloom: hdr,
                     bloom_intensity: 0.0,
                     mode: 0,
+                    depth: None,
                 },
                 1.0 / 60.0,
             );
@@ -1345,6 +1354,7 @@ mod tests {
                     bloom: &scene,
                     bloom_intensity: 0.0,
                     mode: 0,
+                    depth: None,
                 },
                 1.0 / 60.0,
             );

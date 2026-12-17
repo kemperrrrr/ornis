@@ -83,7 +83,7 @@ const FULL_IDS: [&str; 3] = ["coverage", "bench-compile", "hack-check"];
 /// Stages the `build-shaders` id reports: the id itself plus one per
 /// checked-in WGSL artifact. Kept next to [`CI_IDS`] because the denominator
 /// of the stage counter has to match the `check_shader_artifact` calls below.
-const SHADER_CHECKS: usize = 36;
+const SHADER_CHECKS: usize = 38;
 const BENCH_IDS: [&str; 1] = ["criterion"];
 const DEEP_IDS: [&str; 3] = ["mutants", "fuzz-scene", "fuzz-editor"];
 /// Depth flags for the quality gate.
@@ -185,7 +185,8 @@ impl QualityFlags {
         // artifact: cull, clusters, gtao, histogram, adapt, ssao, gtao 4x,
         // ssao 4x, the AO blur, the translated post passes (composite, hdr,
         // fog 1x/4x, bloom, aa edge, aa taa 1x/4x, gbuffer, gbuffer
-        // vertex-only), the stats blit and the cross-crate fixture.
+        // vertex-only), the debug draw lines, the stats blit and the
+        // cross-crate fixture.
         let shader_checks =
             (SHADER_CHECKS - 1) * usize::from(self.ci && self.enabled("build-shaders"));
         // The `clippy`, `wasm-check` and `audit` stages run two commands
@@ -2547,6 +2548,20 @@ fn ci_stages(stages: &mut StageList<'_>) {
         Some("fs_main"),
         "crates/render/src/renderer/cull_debug/fragment_generated.wgsl",
         "cargo xtask build-shaders --check (cull debug fragment WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-debug-draw"),
+        Some("vs_main"),
+        "crates/render/src/renderer/debug_draw/vertex_generated.wgsl",
+        "cargo xtask build-shaders --check (debug draw vertex WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-debug-draw"),
+        Some("fs_main"),
+        "crates/render/src/renderer/debug_draw/fragment_generated.wgsl",
+        "cargo xtask build-shaders --check (debug draw fragment WGSL drift)",
     );
     check_shader_artifact(
         stages,

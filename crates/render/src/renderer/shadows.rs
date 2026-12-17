@@ -2050,6 +2050,7 @@ mod tests {
                     bloom: &renderer.pbr_texture_view,
                     bloom_intensity: 0.0,
                     mode: 0,
+                    depth: Some(g.depth),
                 },
                 0.0,
             );

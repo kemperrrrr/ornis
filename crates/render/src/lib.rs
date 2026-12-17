@@ -29,6 +29,9 @@ pub mod composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared
 /// visibility queries for camera, shadow, and probe culling.
 pub mod cull_bvh;
+/// Immediate-mode debug geometry (#163): lines, AABBs, spheres and
+/// frusta queued from any code and drained once per frame by the renderer.
+pub mod debug_draw;
 /// Projected decals: oriented boxes painted into the deferred g-buffer.
 pub mod decal;
 /// Distance and screen-size culling of the camera view (#233), off by
@@ -306,6 +309,11 @@ pub use cull_bvh::{
     CullSyncStats, CullUpdateOutcome, LightShadowViews, PARALLEL_SCAN_CHUNK, SPHERE_LANES,
     ScanParts, ShadowRig, SphereLanes, VisibilityVolume, probe_views, shadow_views,
 };
+pub use debug_draw::{
+    AABB_EDGES, BOX_CORNERS, DebugDepth, DebugDraw, DebugLifetime, DebugLine, DebugStyle,
+    FRUSTUM_EDGES, SPHERE_CIRCLES, SPHERE_SEGMENTS, aabb_edges, frustum_corners, frustum_edges,
+    install_debug_draw, sphere_edges,
+};
 pub use detail_cull::{DetailCulling, DetailView};
 pub use extraction::{
     ExtractionStats, FrameUpload, MeshPose, RenderLights, RenderWorld, SkinInfluences,
@@ -350,10 +358,11 @@ pub use ornis_core::{OPENPBR_MATERIAL_SIZE, OPENPBR_MATERIAL_VEC4_COUNT, OpenPBR
 pub use ornis_schedule::OrderError;
 pub use pass_profiler::{FrameGpuTimes, PassGpuTime};
 pub use render_backend::{
-    CULL_DEBUG_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, LOD_ENV, NO_VSYNC_ENV, RenderBackend,
-    RenderBackendConfig, RenderContext, create_render_backend, cull_debug_for, cull_debug_from_env,
-    detail_culling_for, detail_culling_from_env, frame_culling_for, frame_culling_from_env,
-    lod_selection_for, lod_selection_from_env, present_mode_for, surface_present_mode,
+    CULL_DEBUG_ENV, DEBUG_DRAW_ENV, DETAIL_CULLING_ENV, FRAME_CULLING_ENV, LOD_ENV, NO_VSYNC_ENV,
+    RenderBackend, RenderBackendConfig, RenderContext, create_render_backend, cull_debug_for,
+    cull_debug_from_env, debug_draw_for, debug_draw_from_env, detail_culling_for,
+    detail_culling_from_env, frame_culling_for, frame_culling_from_env, lod_selection_for,
+    lod_selection_from_env, present_mode_for, surface_present_mode,
 };
 pub use renderer::{
     AoBlurInputs, AoRawInputs, BlendMode, CameraUniform, CompositeInputs, CompositePass,

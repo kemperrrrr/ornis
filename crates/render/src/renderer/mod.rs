@@ -36,6 +36,7 @@ mod construct;
 mod cull_debug;
 mod culling;
 mod custom_lod;
+mod debug_draw;
 mod decal;
 mod deferred;
 mod forward;
@@ -548,6 +549,9 @@ pub struct Renderer3D {
     /// Culling debug overlay switch and pipelines (#241; see
     /// [`set_cull_debug`](Self::set_cull_debug)).
     cull_debug: std::sync::Mutex<cull_debug::CullDebug>,
+    /// Immediate-mode debug geometry queue and its pipelines (#163; see
+    /// [`set_debug_draw`](Self::set_debug_draw)).
+    debug_draw: std::sync::Mutex<debug_draw::DebugDrawOverlay>,
     lighting_pass: LightingPass,
     forward_pass: ForwardPass,
     /// Textured-forward pipeline plus fallbacks, built on demand by
