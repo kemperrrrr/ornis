@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "quality_score": 0.8046371708992759,
-  "iosp_score": 0.9761685682738315,
+  "quality_score": 0.80573335688029,
+  "iosp_score": 0.97635998539613,
   "violations": 259,
-  "total": 16500,
+  "total": 16578,
   "complexity_warnings": 73,
   "magic_number_warnings": 201,
   "nesting_depth_warnings": 20,
@@ -11,7 +11,7 @@
   "unsafe_warnings": 12,
   "error_handling_warnings": 19,
   "duplicate_groups": 90,
-  "dead_code_warnings": 391,
+  "dead_code_warnings": 390,
   "dead_type_warnings": 0,
   "fragment_groups": 738,
   "boilerplate_warnings": 332,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2924,
+  "total_findings": 2923,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -128,22 +128,22 @@
     {
       "name": "GameApp::process_remote_commands",
       "file": "crates/runner/src/lib.rs",
-      "line": 860
+      "line": 911
     },
     {
       "name": "GameApp::window_event",
       "file": "crates/runner/src/lib.rs",
-      "line": 1051
+      "line": 1102
     },
     {
       "name": "GameApp::about_to_wait",
       "file": "crates/runner/src/lib.rs",
-      "line": 1194
+      "line": 1253
     },
     {
       "name": "RenderSubmit::run",
       "file": "crates/render/src/gpu_resources.rs",
-      "line": 853
+      "line": 860
     },
     {
       "name": "Renderer3D::stage_custom_meshes",
@@ -1318,7 +1318,7 @@
     {
       "name": "quality",
       "file": "xtask/src/quality.rs",
-      "line": 2853
+      "line": 2866
     },
     {
       "name": "showcase_engine",
