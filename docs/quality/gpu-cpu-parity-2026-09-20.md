@@ -89,7 +89,10 @@ vs CPU wide batch и vs аналитика; engine-level settled-state
 (гибрид расходится сверх любого жёсткого допуска — зафиксировано в
 комментарии к `gpu_solver_tracks_cpu_engine`, проверяется только
 стабильный стек); прямое GPU-vs-CPU сравнение времени; device-путь
-AVBD (пока только CPU-stub + layout); GPU-масштабирование broadphase;
+AVBD (на 2026-09-20 был только CPU-stub + layout; сейчас rung 2 и
+rung 3 исполняются на устройстве, rung 3 подключается к движку opt-in
+через `set_gpu_multi_solver`, но device-resident цикла всего шага ещё
+нет); GPU-масштабирование broadphase;
 рендерный GPU-паритет (чужой трек).
 
 ## Вывод
