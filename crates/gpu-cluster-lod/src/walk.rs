@@ -251,7 +251,6 @@ fn draw_members(
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_dag_walk_args")]`.
-// qual:allow(iosp) reason: "a kernel entry: the uniforms are read and the idle invocations leave before the one call that sizes the record"
 pub fn cs_main_dag_walk_args(
     id: u32,
     #[gpu(uniform, group = 0, binding = 0)] params: Uniform<DagWalkParams>,
@@ -281,7 +280,6 @@ pub fn cs_main_dag_walk_args(
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_dag_walk")]`.
 // qual:allow(srp, max_parameters=9) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_dag_walk(i32)`"
-// qual:allow(iosp) reason: "a kernel entry: the uniforms are read and the entry and node guards return before the calls that visit the node"
 #[allow(clippy::too_many_arguments)]
 pub fn cs_main_dag_walk(
     id: u32,
