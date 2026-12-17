@@ -1784,6 +1784,7 @@ mod tests {
                     bloom: &bloom,
                     bloom_intensity: 0.0,
                     mode: 1,
+                    depth: None,
                 },
                 1.0 / 60.0,
             );
