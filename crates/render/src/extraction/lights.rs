@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::renderer::LightUploadStats;
 use crate::renderer::count_light_drops;
+use ornis_assets::scene::DEFAULT_AMBIENT;
 use ornis_assets::scene::LightDesc;
 use ornis_assets::scene::Scene;
 use ornis_assets::scene::ShadowCast;
@@ -68,7 +69,8 @@ fn default_ibl_factor() -> Lux {
 /// The lighting rig `RenderSubmit` hardcoded before X3 — the resource
 /// default, so a runtime that never loads a scene renders exactly as it
 /// did (gate: zero pixel differences).
-const LEGACY_AMBIENT: Color = Color::linear_rgb(0.10, 0.10, 0.15);
+const LEGACY_AMBIENT: Color =
+    Color::linear_rgb(DEFAULT_AMBIENT[0], DEFAULT_AMBIENT[1], DEFAULT_AMBIENT[2]);
 /// Legacy key light (`(1, 1, 1)` direction, stored normalized).
 fn legacy_key_light() -> LightDesc {
     LightDesc::Directional {
@@ -108,7 +110,10 @@ impl RenderLights {
     /// never per frame. Per-frame callers stay silent and read
     /// [`Self::light_upload_stats`] instead.
     pub fn from_scene(scene: &Scene) -> Self {
-        let stats = count_light_drops(&scene.lights);
+        // The environment comes from the components (ADR 0002), never the
+        // legacy root lists: a despawned light is not resurrected here.
+        let environment = scene.environment();
+        let stats = count_light_drops(&environment.lights);
         if stats.dropped_lights > 0 || stats.dropped_shadows > 0 {
             eprintln!(
                 "RenderLights: scene '{}' drops {} light(s) and {} shadow(s) \
@@ -117,8 +122,8 @@ impl RenderLights {
             );
         }
         Self {
-            ambient: Color::from(scene.ambient_units()),
-            lights: scene.lights.clone(),
+            ambient: Color::from(environment.ambient.units()),
+            lights: environment.lights,
             ambient_intensity: default_ibl_factor(),
             exposure: default_ibl_factor(),
             environment_weight: None,
@@ -187,6 +192,43 @@ mod tests {
                 },
             ] if *key == 0.6 && *fill == 0.3 && *key_d == key_dir && *fill_d == fill_dir
         ));
+    }
+
+    /// ADR 0002: the rig comes from `Light`/`Ambient` components; the root
+    /// fields are only a fallback for scenes without any component.
+    #[test]
+    fn scene_rig_prefers_components_over_root_lists() {
+        let scene = Scene::from_ron(
+            r#"
+Scene(
+    format: 1,
+    name: "components",
+    entities: [
+        (id: "env", components: {
+            "Name": "Env",
+            "Light": {"Directional": (direction: (1.0, 0.0, 0.0), intensity: 2.0, color: (1.0, 0.0, 0.0))},
+            "Ambient": (color: (0.2, 0.3, 0.4)),
+        }),
+    ],
+    lights: [Directional(direction: (0.0, 1.0, 0.0), intensity: 9.0, color: (0.0, 0.0, 1.0))],
+    camera: (position: (0.0, 2.5, 9.0), target: (0.0, 0.0, 0.0), up: (0.0, 1.0, 0.0), fov: 60.0, near: 0.1, far: 100.0),
+    ambient: (0.9, 0.9, 0.9),
+)
+"#,
+        )
+        .expect("scene");
+        let rig = RenderLights::from_scene(&scene);
+        assert_eq!(rig.ambient, Color::linear_rgb(0.2, 0.3, 0.4));
+        assert!(
+            matches!(rig.lights.as_slice(), [LightDesc::Directional { intensity, .. }] if *intensity == 2.0),
+            "the component light wins: {:?}",
+            rig.lights
+        );
+
+        // No component at all: the root values still drive the rig.
+        let rig = RenderLights::from_scene(&Scene::default());
+        assert_eq!(rig.ambient, Color::linear_rgb(0.10, 0.10, 0.15));
+        assert!(rig.lights.is_empty());
     }
 
     #[test]

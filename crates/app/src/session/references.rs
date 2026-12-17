@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use editor_backend::remote::ScenePath;
 use ornis_assets::SceneLoadError;
-use ornis_assets::scene::Scene;
+use ornis_assets::scene::{CameraDesc, DEFAULT_AMBIENT, Scene};
 use ornis_core::Entity;
 use ornis_core::hierarchy::set_parent;
 
@@ -445,6 +445,19 @@ fn load_prefab(
     // Parsed once per file even when several instances share it;
     // overrides alone need a private copy.
     let mut prefab = expander.prefab(&key, &instance.scene)?;
+    // The loader materializes a prefab's root environment into entities
+    // (ADR 0002). A prefab is content, not a scene of its own: its
+    // environment is not part of the instance (the root scene owns lights,
+    // camera and ambient), so those entities are dropped before overrides and
+    // spawn. Pre-S5 behavior was a hard rejection of prefab lights/cameras.
+    if prefab.has_environment_entities() {
+        let mut owned = (*prefab).clone();
+        owned.remove_environment_entities();
+        owned.lights.clear();
+        owned.camera = CameraDesc::default();
+        owned.ambient = DEFAULT_AMBIENT;
+        prefab = std::sync::Arc::new(owned);
+    }
     if !instance.overrides.is_empty() {
         let mut owned = (*prefab).clone();
         apply_instance_overrides(&mut owned, &instance.overrides, &instance.scene)?;
@@ -454,7 +467,7 @@ fn load_prefab(
     // would bypass the single-camera rule and the environment derivation.
     // The instance+Model rule applies to prefabs exactly as to the root
     // scene (an override may have introduced either).
-    for entity in &prefab.entities {
+    for entity in prefab.scene_entities() {
         crate::components::reject_instance_and_model(entity)?;
         for name in ["Light", "Camera"] {
             if entity.components.contains_key(name) {
@@ -716,9 +729,10 @@ mod tests {
         world.save_scene_file(&path).expect("save");
         let on_disk =
             Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
-        assert_eq!(on_disk.entities.len(), 1, "only the container is saved");
+        let authored: Vec<_> = on_disk.scene_entities().collect();
+        assert_eq!(authored.len(), 1, "only the container is saved");
         assert!(
-            on_disk.entities[0]
+            authored[0]
                 .components
                 .contains_key(ornis_assets::ModelRef::NAME),
             "the reference survives"
@@ -854,8 +868,9 @@ mod tests {
         world.save_scene_file(&path).expect("save");
         let first = fs::read_to_string(path.as_path()).unwrap();
         let on_disk = Scene::from_ron(&first).expect("valid RON");
-        assert_eq!(on_disk.entities.len(), 1, "only the container is saved");
-        let instance = on_disk.entities[0].instance.as_ref().expect("reference");
+        let authored: Vec<_> = on_disk.scene_entities().collect();
+        assert_eq!(authored.len(), 1, "only the container is saved");
+        let instance = authored[0].instance.as_ref().expect("reference");
         assert_eq!(instance.scene, "assets/prefabs/guard.ron");
         assert!(instance.overrides.contains_key("Transform"));
         world.save_scene_file(&path).expect("save again");
@@ -1587,6 +1602,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The prefab's environment never competes with the root scene's camera:
+    /// the prefab materializes its root camera into a service entity, the
+    /// expansion drops it (with the prefab roots), and the scene's active
+    /// camera stays the only one. A `Camera` component on a prefab member is
+    /// rejected instead (see `invalid_prefabs_are_rejected`).
+    #[test]
+    fn prefab_environment_does_not_displace_the_scene_camera() {
+        let (mut world, dir) = sandboxed_session("prefab-camera");
+        fs::create_dir_all(dir.join("assets/prefabs")).expect("prefab dir");
+        fs::write(
+            dir.join("assets/prefabs/view.ron"),
+            r#"Scene(format: 1, name: "view", entities: [(id: "body", components: {"Name": "Body"})],
+                lights: [],
+                camera: (position: (0.0, 5.0, 5.0), target: (0.0, 0.0, 0.0), up: (0.0, 1.0, 0.0), fov: 60.0, near: 0.1, far: 100.0, active: true),
+                ambient: (0.9, 0.9, 0.9))"#,
+        )
+        .expect("write prefab");
+        let path = world.scene_path("editor/scene.ron").expect("sandboxed");
+        fs::write(
+            path.as_path(),
+            r#"Scene(format: 1, name: "level", entities: [(id: "npc", components: {"Name": "Npc"}, instance: (scene: "assets/prefabs/view.ron", overrides: {}))],
+                lights: [],
+                camera: (position: (0.0, 2.5, 9.0), target: (0.0, 0.0, 0.0), up: (0.0, 1.0, 0.0), fov: 60.0, near: 0.1, far: 100.0, active: true),
+                ambient: (0.1, 0.1, 0.15))"#,
+        )
+        .expect("write scene");
+        world.load_scene_file(&path).expect("loads");
+        let environment = world.environment().expect("environment");
+        let camera = environment.camera.clone();
+        assert_eq!(
+            camera.position,
+            Vec3::new(0.0, 2.5, 9.0),
+            "the root scene camera is the active one"
+        );
+        assert_eq!(
+            environment.ambient,
+            [0.1, 0.1, 0.15],
+            "the prefab ambient is not inherited"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn override_keys_split_at_the_last_dot() {
         let (mut world, dir) = sandboxed_session("override-dot");
@@ -1732,7 +1789,7 @@ mod tests {
         let on_disk =
             Scene::from_ron(&fs::read_to_string(path.as_path()).unwrap()).expect("valid RON");
         assert_eq!(
-            on_disk.entities.len(),
+            on_disk.scene_entity_count(),
             1,
             "still one instance entity on disk"
         );

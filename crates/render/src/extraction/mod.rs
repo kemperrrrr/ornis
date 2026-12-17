@@ -226,7 +226,7 @@ impl RenderWorld {
                 }
             }
         }
-        self.entities = insert_scene_entities(&mut self.engine, &scene.entities);
+        self.entities = insert_scene_entities(&mut self.engine, scene);
         let _ = self
             .engine
             .world_mut()
@@ -1158,13 +1158,15 @@ pub fn max_mesh_params(store: &SmartStore) -> (u32, u32) {
             | MeshDesc::Cylinder { .. } => params,
         })
 }
-fn insert_scene_entities(
-    engine: &mut Engine,
-    entities: &[ornis_assets::scene::EntityDesc],
-) -> Vec<Entity> {
+fn insert_scene_entities(engine: &mut Engine, scene: &Scene) -> Vec<Entity> {
     let Some(store) = engine.world_mut().store_mut() else {
         return Vec::new();
     };
+    // Environment entities (ADR 0002) carry no render data: the lighting
+    // comes from the `RenderLights` resource, so they are not spawned here
+    // (and must not become default unit spheres). The authored view is the
+    // one filter point shared with every other consumer.
+    let entities: Vec<_> = scene.scene_entities().collect();
     let mut handles = Vec::with_capacity(entities.len());
     for entity in entities {
         let handle = store.create_entity();

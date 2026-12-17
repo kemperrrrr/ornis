@@ -27,9 +27,9 @@ pub(super) fn install_scene_bodies(runtime: &mut GameWorld, scene: &Scene) -> Ve
     };
     entities
         .into_iter()
+        .zip(scene.scene_entities())
         .enumerate()
-        .filter_map(|(index, entity)| {
-            let description = scene.entities.get(index)?;
+        .filter_map(|(index, (entity, description))| {
             let collider = store
                 .read_lane::<ColliderDesc>()
                 .and_then(|lane| lane.get(entity).cloned());

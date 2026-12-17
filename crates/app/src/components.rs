@@ -13,7 +13,8 @@ use std::sync::LazyLock;
 use ornis_assets::SceneLoadError;
 use ornis_assets::collider::ColliderDesc;
 use ornis_assets::scene::{
-    BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ModelRef, TransformDesc,
+    AmbientDesc, BodyDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, ModelRef,
+    TransformDesc,
 };
 use ornis_core::{ComponentRegistry, Entity, GlobalTransform, Name, SmartStore};
 use ornis_editor::GizmoHandle;
@@ -42,6 +43,7 @@ pub(crate) static REGISTRY: LazyLock<ComponentRegistry> = LazyLock::new(|| {
     registry.register_default_component::<BodyDesc>();
     registry.register_default_component::<LightDesc>();
     registry.register_default_component::<CameraDesc>();
+    registry.register_default_component::<AmbientDesc>();
     registry.register::<ModelRef>(ModelRef::NAME);
     registry.register_component::<Velocity>();
     registry.register_component::<Position>();
@@ -223,8 +225,8 @@ pub(crate) fn parse_scene_components(
 /// does not already carry: the map is authoritative at spawn, so a parsed
 /// component is never overwritten by the (possibly stale) view field.
 ///
-/// `legacy` keeps format-0 behavior (the four fields are the file). In
-/// format 1 a *default* value the file does not carry is skipped: a group,
+/// `legacy` keeps format-0 behavior (the four fields are the file). In a
+/// component format a *default* value the file does not carry is skipped: a group,
 /// an empty entity or a light-only entity must not become a visible unit
 /// sphere, and `load → save` must keep the same component set. Non-default
 /// values (a scene built in code) are still written.

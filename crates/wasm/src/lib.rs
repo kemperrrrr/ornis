@@ -1192,7 +1192,7 @@ async fn load_initial_scene() -> Result<SceneSnapshot, JsValue> {
                 live.version,
                 live.sequence,
                 live.scene.entities.len(),
-                live.scene.lights.len()
+                live.scene.environment().lights.len()
             )
             .into(),
         );
@@ -1928,7 +1928,8 @@ pub async fn start_renderer(canvas_id: String) -> Result<(), JsValue> {
     // then the same `GameWorld` frame contract as native is used locally
     // through the `Replica` role.
     let mut render_world = ReplicaGameWorld::from_scene_replica(&scene);
-    render_world.spawn(OrbitCamera::from_desc(&scene.camera));
+    // The active `Camera` component wins over the legacy root camera.
+    render_world.spawn(OrbitCamera::from_desc(&scene.view_camera()));
     init_editor_replica(&mut render_world, &meta, &canvas);
     let gpu_scene = build_gpu_scene(&ctx.device, &render_world, &scene);
 
@@ -2714,9 +2715,11 @@ mod integration_tests {
         let direct = ornis_render::extract_render_data(
             render_world.engine().world().store().expect("store"),
         );
+        // One renderable authored entity: the materialized environment
+        // entities carry no mesh/material.
         assert_eq!(snapshot.mesh_params, (32, 24));
-        assert_eq!(snapshot.instances.len(), live.scene.entities.len());
-        assert_eq!(snapshot.materials.len(), live.scene.entities.len());
+        assert_eq!(snapshot.instances.len(), 1);
+        assert_eq!(snapshot.materials.len(), 1);
         assert_eq!(direct.instances.len(), snapshot.instances.len());
         assert_eq!(
             direct.instances[0].model_matrix,
@@ -2728,12 +2731,17 @@ mod integration_tests {
             .resources()
             .get::<RenderLights>()
             .expect("replace_scene publishes scene lighting");
-        assert_eq!(lights.lights.len(), live.scene.lights.len());
+        assert_eq!(lights.lights.len(), live.scene.environment().lights.len());
 
         // Replacing with an empty scene destroys the previous entities
-        // before the next extraction — no stale instances survive.
+        // before the next extraction — no stale instances survive. The
+        // environment view is cleared too, or the compatibility
+        // materialization would turn it back into components.
         let mut empty = live.scene.clone();
         empty.entities.clear();
+        empty.lights.clear();
+        empty.camera = ornis_assets::scene::CameraDesc::default();
+        empty.ambient = ornis_assets::scene::DEFAULT_AMBIENT;
         render_world.replace_scene(&empty);
         render_world.frame(0.0);
         assert_eq!(render_world.entity_count(), 0);

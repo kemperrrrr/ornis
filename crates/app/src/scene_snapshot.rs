@@ -21,7 +21,7 @@
 //! is the sole source of truth).
 
 use ornis_assets::scene::{
-    CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene, TransformDesc,
+    AmbientDesc, CameraDesc, EntityDesc, LightDesc, MaterialDesc, MeshDesc, Scene, TransformDesc,
 };
 use ornis_editor::{EditorMarks, GizmoHandle};
 use serde::Deserialize;
@@ -36,9 +36,11 @@ pub struct SceneSnapshot {
     pub sequence: u64,
     /// Renderable scene description reconstructed from the snapshot.
     pub scene: Scene,
-    /// Server identity and editor marks, in the same order as
-    /// [`scene.entities`](Scene::entities). The replica applies the marks
-    /// to its local handles and uses the ids to address the server.
+    /// Server identity and editor marks, in the same order as the authored
+    /// entities ([`Scene::scene_entities`]). Loader-owned environment
+    /// entities are spawned but not addressable, so they have no entry here;
+    /// the replica applies the marks to its local handles and uses the ids to
+    /// address the server.
     pub meta: Vec<SnapshotEntityMeta>,
 }
 
@@ -86,6 +88,15 @@ struct ApiScene {
     pub sequence: u64,
     #[serde(default)]
     pub entities: Vec<ApiEntity>,
+    /// Legacy root mirrors. The components on the entities are the source of
+    /// truth (ADR 0002); the fields are kept for older servers and read as
+    /// the fallback when no entity carries them yet.
+    ///
+    /// `camera` stays required on purpose: a truncated payload (`{}`,
+    /// `{"version":1}`) must fail here instead of parsing as an empty scene,
+    /// because the caller uses the error as its fallback signal. The
+    /// placeholder `camera: null` of the backend is rejected for the same
+    /// reason.
     #[serde(default)]
     pub lights: Vec<LightDesc>,
     pub camera: CameraDesc,
@@ -112,28 +123,156 @@ struct ApiEntity {
     pub parent: Option<u32>,
     #[serde(default)]
     pub editor: EditorMarks,
+    /// Loader-owned environment entity, published by the server from the
+    /// same [`EntityDesc::environment`] marker the file loader uses.
+    /// Absent (false) for content entities and for older servers.
+    #[serde(default)]
+    pub environment: bool,
     pub components: RenderComponents,
 }
 
-/// The components the renderer needs. They are mandatory: an entity
-/// without them means the server has no live world, and the parse error
-/// is the fallback signal. Other registry entries (`Name`, future types)
-/// are ignored by serde.
+/// The components the renderer needs. The render triple is optional: an
+/// entity carrying only environment components (`Light`/`Camera`/`Ambient`)
+/// or editor chrome is legal in a live snapshot. Other registry entries
+/// (`Name`, future types) are ignored by serde.
 #[derive(Debug, Clone, Deserialize)]
 struct RenderComponents {
-    #[serde(rename = "Transform")]
-    pub transform: TransformDesc,
-    #[serde(rename = "Mesh")]
-    pub mesh: MeshDesc,
-    #[serde(rename = "Material")]
-    pub material: MaterialDesc,
+    #[serde(rename = "Transform", default)]
+    pub transform: Option<TransformDesc>,
+    #[serde(rename = "Mesh", default)]
+    pub mesh: Option<MeshDesc>,
+    #[serde(rename = "Material", default)]
+    pub material: Option<MaterialDesc>,
     #[serde(rename = "MeshAttributes", default)]
     pub mesh_attributes: Option<ornis_assets::scene::MeshAttributes>,
     #[serde(rename = "MaterialImages", default)]
     pub material_images: Option<ornis_assets::material_images::MaterialImages>,
+    /// Environment components: they are the source of truth for lights,
+    /// cameras and ambient (ADR 0002) and travel in the entity map.
+    #[serde(rename = "Light", default)]
+    pub light: Option<LightDesc>,
+    #[serde(rename = "Camera", default)]
+    pub camera: Option<CameraDesc>,
+    #[serde(rename = "Ambient", default)]
+    pub ambient: Option<AmbientDesc>,
     /// Gizmo handle identity, present only on editor chrome.
     #[serde(rename = "GizmoHandle", default)]
     pub gizmo: Option<GizmoHandle>,
+}
+
+impl RenderComponents {
+    /// The entity's registry components as JSON, keyed by canonical name.
+    ///
+    /// Every component travels in the map (the server publishes the registry
+    /// as JSON): the replica reads the same representation as the editor and
+    /// a scene file, instead of the normalized fields or a root mirror. A
+    /// default value must stay in the map too — an absent `Mesh` means "not
+    /// renderable", not "the default sphere".
+    fn component_map(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let mut map = std::collections::BTreeMap::new();
+        let mut put = |name: &str, value: Option<serde_json::Value>| {
+            if let Some(value) = value {
+                map.insert(name.to_owned(), value);
+            }
+        };
+        put(
+            "Transform",
+            self.transform
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "Mesh",
+            self.mesh
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "Material",
+            self.material
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "MeshAttributes",
+            self.mesh_attributes
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "MaterialImages",
+            self.material_images
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "Light",
+            self.light
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "Camera",
+            self.camera
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        put(
+            "Ambient",
+            self.ambient
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
+        );
+        map
+    }
+}
+
+/// One wire entity as the replica's scene entry plus its transport meta.
+///
+/// The meta keeps the numeric wire handles; the scene links use the mapped
+/// string ids. A parent outside this snapshot is dropped (degrade to a root
+/// instead of freezing the replica). The wire addresses entities by live id;
+/// scene-level links use the stable string form so the replica loader can
+/// match them after spawning (same convention for id and parent). Ids are
+/// unique within one snapshot; the generation is not encoded, so these
+/// strings are not stable across snapshots.
+fn entity_entry(
+    entity: ApiEntity,
+    scene_ids: &std::collections::HashMap<u32, String>,
+) -> (EntityDesc, SnapshotEntityMeta) {
+    let ApiEntity {
+        id,
+        generation,
+        parent,
+        editor,
+        environment,
+        components,
+    } = entity;
+    let wire_parent = parent.filter(|parent| scene_ids.contains_key(parent));
+    let parent = wire_parent.and_then(|parent| scene_ids.get(&parent).cloned());
+    let entity_id = id.and_then(|id| scene_ids.get(&id).cloned());
+    let component_map = components.component_map();
+    let desc = EntityDesc {
+        name: String::new(),
+        transform: components.transform.unwrap_or_default(),
+        mesh: components.mesh.unwrap_or_default(),
+        material: components.material.unwrap_or_default(),
+        mesh_attributes: components.mesh_attributes,
+        material_images: components.material_images,
+        components: component_map,
+        id: entity_id,
+        parent,
+        environment,
+        ..EntityDesc::default()
+    };
+    let meta = SnapshotEntityMeta {
+        id,
+        generation,
+        parent: wire_parent,
+        editor,
+        gizmo: components.gizmo,
+    };
+    (desc, meta)
 }
 
 impl ApiScene {
@@ -141,57 +280,39 @@ impl ApiScene {
         // A parent that is not part of this snapshot (filtered or omitted)
         // would make the replica reject the whole scene and freeze on the
         // last frame. Degrade to a root instead; ids are unique per snapshot.
-        let live_ids: std::collections::HashSet<u32> = self
+        let scene_ids: std::collections::HashMap<u32, String> = self
             .entities
             .iter()
-            .filter_map(|entity| entity.id)
+            .filter_map(|entity| entity.id.map(|id| (id, format!("e{id}"))))
             .collect();
         let mut entities = Vec::with_capacity(self.entities.len());
         let mut meta = Vec::with_capacity(self.entities.len());
         for entity in self.entities {
-            let ApiEntity {
-                id,
-                generation,
-                parent,
-                editor,
-                components,
-            } = entity;
-            let parent = parent.filter(|parent| live_ids.contains(parent));
-            entities.push(EntityDesc {
-                name: String::new(),
-                transform: components.transform,
-                mesh: components.mesh,
-                material: components.material,
-                mesh_attributes: components.mesh_attributes,
-                material_images: components.material_images,
-                // The wire addresses entities by live id; scene-level links
-                // use the stable string form so the replica loader can match
-                // them after spawning (same convention for id and parent).
-                // Ids are unique within one snapshot; the generation is not
-                // encoded, so these strings are not stable across snapshots.
-                id: id.map(|id| format!("e{id}")),
-                parent: parent.map(|parent| format!("e{parent}")),
-                ..EntityDesc::default()
-            });
-            meta.push(SnapshotEntityMeta {
-                id,
-                generation,
-                parent,
-                editor,
-                gizmo: components.gizmo,
-            });
+            let (desc, entry) = entity_entry(entity, &scene_ids);
+            // The service entities are spawned (their components drive the
+            // environment) but carry no addressable mark: `meta` stays
+            // positional with the authored view of the replica world.
+            if !desc.is_environment_entity() {
+                meta.push(entry);
+            }
+            entities.push(desc);
         }
+        let scene = Scene {
+            name: "live".to_string(),
+            entities,
+            // Older servers send only the root mirror; `Scene::environment`
+            // reads it as the fallback, while a component-carrying snapshot
+            // is read from the entity map (ADR 0002).
+            lights: self.lights,
+            camera: self.camera,
+            ambient: self.ambient,
+            format: ornis_assets::SCENE_FORMAT_CURRENT,
+            ..Scene::default()
+        };
         SceneSnapshot {
             version: self.version,
             sequence: self.sequence,
-            scene: Scene {
-                name: "live".to_string(),
-                entities,
-                lights: self.lights,
-                camera: self.camera,
-                ambient: self.ambient,
-                ..Scene::default()
-            },
+            scene,
             meta,
         }
     }
@@ -219,12 +340,18 @@ mod tests {
     /// against the *same bytes* — one copy, no drift between the two crates.
     pub(crate) const FULL_CONTRACT: &str = include_str!("../tests/fixtures/api_scene.json");
 
+    /// Authored entities of a parsed snapshot: the materialized environment
+    /// entities are loader-owned and counted separately.
+    fn authored(scene: &Scene) -> usize {
+        scene.scene_entity_count()
+    }
+
     #[test]
     fn parses_full_contract() {
         let live = parse_scene_json(FULL_CONTRACT).expect("full contract must parse");
         assert_eq!(live.version, 5);
         assert_eq!(live.sequence, 12);
-        assert_eq!(live.scene.entities.len(), 1);
+        assert_eq!(authored(&live.scene), 1);
         assert_eq!(
             live.meta,
             vec![SnapshotEntityMeta {
@@ -414,7 +541,7 @@ mod tests {
         }"#;
         let live = parse_scene_json(json).expect("coat/metal payload must parse");
         assert_eq!(live.version, 7);
-        assert_eq!(live.scene.entities.len(), 2);
+        assert_eq!(authored(&live.scene), 2);
         // Missing identity/marks default instead of failing the parse.
         assert_eq!(
             live.meta,
@@ -540,7 +667,7 @@ mod tests {
         }"#;
         let live =
             parse_scene_json(json).expect("box/plane/cylinder + emission payload must parse");
-        assert_eq!(live.scene.entities.len(), 3);
+        assert_eq!(authored(&live.scene), 3);
         assert!(matches!(
             live.scene.entities[0].mesh,
             MeshDesc::Box { size } if size.map(PositiveF32::get) == [2.0, 4.0, 6.0]

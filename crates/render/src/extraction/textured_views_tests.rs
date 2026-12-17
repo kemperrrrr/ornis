@@ -89,7 +89,7 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     assert!((baseline.0[0].normal[2] - 2.0 * inv).abs() < 1e-6);
 
     let mut engine = Engine::new();
-    let entity = insert_scene_entities(&mut engine, &scene.entities)[0];
+    let entity = insert_scene_entities(&mut engine, &scene)[0];
     let store = engine.world().store().unwrap();
     let disabled = extract_render_data(store);
     let original = &disabled.custom_meshes[0];
@@ -189,7 +189,7 @@ fn textured_morph_lanes_follow_the_selected_topology() {
     split.positions.extend_from_within(2..3);
     view.morph_targets.push(split);
     let mut engine = Engine::new();
-    let entity = insert_scene_entities(&mut engine, &scene.entities)[0];
+    let entity = insert_scene_entities(&mut engine, &scene)[0];
     let store = engine.world_mut().store_mut().unwrap();
     store.insert_cold(
         entity,
@@ -232,7 +232,7 @@ fn skinned_extraction_keeps_the_original_topology() {
     let scene = ornis_assets::scene_from_model(&model);
     let source = &model.primitives[0].mesh;
     let mut engine = Engine::new();
-    let entity = insert_scene_entities(&mut engine, &scene.entities)[0];
+    let entity = insert_scene_entities(&mut engine, &scene)[0];
     let store = engine.world_mut().store_mut().unwrap();
     let root = store.create_entity();
     store.insert(

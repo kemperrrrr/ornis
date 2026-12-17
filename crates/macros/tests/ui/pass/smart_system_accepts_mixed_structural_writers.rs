@@ -9,7 +9,7 @@ use ornis_core::mutation::{
     FixedStructuralQueue, FrameStructuralQueue, StructuralQueue, apply_fixed_structural_queue,
     apply_frame_structural_queue,
 };
-use ornis_core::{Entity, FrameStep, Pack, Resources, Schedule, SmartStore, StructuralWriter};
+use ornis_core::{Pack, Resources, Schedule, SmartStore};
 use ornis_macros::smart_system;
 
 #[derive(Clone, Debug, PartialEq, ornis_macros::Pack)]
@@ -27,9 +27,9 @@ struct FrameMark(u32);
 #[smart_system]
 fn mixed(
     u: &mut Unit,
-    #[entity] e: Entity,
-    fixed: StructuralWriter<'_, ornis_core::FixedStep>,
-    frame: StructuralWriter<'_, FrameStep>,
+    #[entity] e: ornis_core::Entity,
+    fixed: ornis_core::StructuralWriter<'_, ornis_core::FixedStep>,
+    frame: ornis_core::StructuralWriter<'_, ornis_core::FrameStep>,
 ) {
     u.hp += 1.0;
     fixed.insert(e, FixedMark(1));
