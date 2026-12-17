@@ -1,16 +1,18 @@
 //! Host checks of the GPU cluster LOD selection (#385): the dispatch
 //! record and the records it reads against the `ornis-gpu-cluster-lod`
-//! kernel's layout, and the dispatch arithmetic. The kernel itself is
-//! pinned by `tests/cluster_lod_parity.rs`.
+//! kernel's layout, and the dispatch arithmetic; the same for the walk.
+//! The kernels themselves are pinned by `tests/cluster_lod_parity.rs`.
 
 use std::mem::{offset_of, size_of};
 
 use ornis_assets::cluster_dag::{ClusterLod, GPU_LOD_WORDS, GPU_ROOT_ERROR, LodSphere};
 use ornis_gpu_cluster_lod as kernel;
+use ornis_gpu_cluster_lod::walk;
 
 use super::{
-    CLUSTER_LOD_WORKGROUP, ClusterLodError, ClusterLodParams, cluster_lod_check_buffers,
-    cluster_lod_output_bytes, cluster_lod_scale, cluster_lod_workgroups,
+    CLUSTER_LOD_WORKGROUP, ClusterLodError, ClusterLodParams, DagWalkPlan,
+    cluster_lod_check_buffers, cluster_lod_output_bytes, cluster_lod_scale, cluster_lod_workgroups,
+    dag_walk_check_buffers, dag_walk_plan, dag_walk_queue_bytes,
 };
 use crate::PerObjectGpu;
 
@@ -138,4 +140,88 @@ fn short_buffers_are_refused() {
 fn the_output_holds_a_word_per_pair() {
     assert_eq!(cluster_lod_output_bytes(&params(0, 3, 4)), 12 * WORD as u64);
     assert_eq!(cluster_lod_output_bytes(&params(0, 0, 4)), WORD as u64);
+}
+
+// The walk reads its pass record by field and the hierarchy's records by
+// word: pin them against the kernel and the assets crate.
+const _: () = {
+    use super::{DISPATCH_BYTES, DagWalkPass, ENTRY_WORDS, QUEUE_REGIONS};
+    use ornis_assets::cluster_dag::{GPU_LEAF_BIT, GPU_LINK_WORDS, GPU_NODE_WORDS};
+    use walk::{
+        DEPTH_FIELD, DISPATCH_WORDS, LEAF_BIT, LINK_WORDS, NODE_WORDS, ROOM_FIELD, ROW_FIELD,
+        WALK_CLUSTERS_FIELD, WALK_FIRST_CLUSTER_FIELD, WALK_WORDS,
+    };
+    assert!(size_of::<DagWalkPass>() == VEC4 + (1 + WALK_WORDS) * WORD + 2 * WORD);
+    assert!(size_of::<DagWalkPass>().is_multiple_of(VEC4));
+    assert!(offset_of!(DagWalkPass, eye) == kernel::EYE_FIELD * VEC4);
+    assert!(offset_of!(DagWalkPass, lod_scale) == field(kernel::LOD_SCALE_FIELD));
+    assert!(offset_of!(DagWalkPass, first_cluster) == field(WALK_FIRST_CLUSTER_FIELD));
+    assert!(offset_of!(DagWalkPass, clusters) == field(WALK_CLUSTERS_FIELD));
+    assert!(offset_of!(DagWalkPass, row) == field(ROW_FIELD));
+    assert!(offset_of!(DagWalkPass, room) == field(ROOM_FIELD));
+    assert!(offset_of!(DagWalkPass, depth) == field(DEPTH_FIELD));
+    assert!(GPU_NODE_WORDS == NODE_WORDS as usize);
+    assert!(GPU_LINK_WORDS == LINK_WORDS as usize);
+    assert!(GPU_LEAF_BIT == LEAF_BIT);
+    assert!(ENTRY_WORDS == walk::ENTRY_WORDS as u64);
+    assert!(QUEUE_REGIONS == 2);
+    assert!(DISPATCH_BYTES == DISPATCH_WORDS as u64 * WORD as u64);
+};
+
+/// A walk of `instances` instances, the mesh of `clusters` clusters.
+fn walk_params(clusters: u32, instances: u32) -> ClusterLodParams {
+    params(0, clusters, instances)
+}
+
+/// A region holds an entry per instance and node of the widest depth, the
+/// dispatch rows of a full region fit the device, and the queue its
+/// storage binding.
+#[test]
+fn a_walk_queues_the_widest_depth_within_the_device() {
+    let plan = dag_walk_plan(&walk_params(9, 10), &[1, 8, 5], 8, 1 << 20);
+    assert_eq!(plan, Ok(DagWalkPlan { room: 80, row: 2 }));
+    let empty = dag_walk_plan(&walk_params(0, 10), &[], 8, 1 << 20);
+    assert_eq!(empty, Ok(DagWalkPlan { room: 0, row: 1 }));
+    // 64 · 8 · 8 entries take exactly 8 rows of 8 workgroups; one more does not fit.
+    let full = dag_walk_plan(&walk_params(9, 64 * 8), &[8], 8, 1 << 20);
+    assert_eq!(
+        full,
+        Ok(DagWalkPlan {
+            room: 64 * 64,
+            row: 8
+        })
+    );
+    let over = dag_walk_plan(&walk_params(9, 64 * 8 + 1), &[8], 8, 1 << 20);
+    assert!(matches!(
+        over,
+        Err(ClusterLodError::TooLarge { limit: 8, .. })
+    ));
+    // 80 entries per region, two regions of two words of four bytes.
+    assert_eq!(dag_walk_queue_bytes(80), 80 * 2 * 2 * 4);
+    let tight = dag_walk_plan(&walk_params(9, 10), &[1, 8, 5], 8, 80 * 16 - 1);
+    assert_eq!(
+        tight,
+        Err(ClusterLodError::QueueTooLarge {
+            entries: 80,
+            bytes: 80 * 16,
+            limit: 80 * 16 - 1,
+        })
+    );
+    assert_eq!(dag_walk_queue_bytes(0), WORD as u64);
+}
+
+/// The node records and the tree must hold a record and a link per node.
+#[test]
+fn short_hierarchy_buffers_are_refused() {
+    let record = (ornis_assets::cluster_dag::GPU_NODE_WORDS * WORD) as u64;
+    let link = (ornis_assets::cluster_dag::GPU_LINK_WORDS * WORD) as u64;
+    assert_eq!(dag_walk_check_buffers(3, (3 * record, 3 * link)), Ok(()));
+    assert!(matches!(
+        dag_walk_check_buffers(3, (3 * record - 1, 3 * link)),
+        Err(ClusterLodError::ShortBuffer { buffer: "node", .. })
+    ));
+    assert!(matches!(
+        dag_walk_check_buffers(3, (3 * record, 3 * link - 1)),
+        Err(ClusterLodError::ShortBuffer { buffer: "tree", .. })
+    ));
 }

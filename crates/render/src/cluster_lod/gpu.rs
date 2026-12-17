@@ -27,7 +27,7 @@ const LODS_BINDING: u32 = 2;
 const OUT_BINDING: u32 = 3;
 
 /// A compute buffer binding at `binding`, read-only unless `written`.
-fn storage_entry(binding: u32, written: bool) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn storage_entry(binding: u32, written: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -42,22 +42,27 @@ fn storage_entry(binding: u32, written: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// A compute uniform binding at `binding` of a record of `bytes`.
+pub(super) fn uniform_entry(binding: u32, bytes: u64) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: NonZeroU64::new(bytes),
+        },
+        count: None,
+    }
+}
+
 /// The bind group layout of the kernel (see its bindings).
 fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let params_bytes = std::mem::size_of::<ClusterLodParams>() as u64;
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("cluster lod layout"),
         entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: PARAMS_BINDING,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: NonZeroU64::new(params_bytes),
-                },
-                count: None,
-            },
+            uniform_entry(PARAMS_BINDING, params_bytes),
             storage_entry(OBJECTS_BINDING, false),
             storage_entry(LODS_BINDING, false),
             storage_entry(OUT_BINDING, true),

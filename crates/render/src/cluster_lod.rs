@@ -16,10 +16,20 @@
 //! DAG's geometry (`MeshletGeometry::of_cluster_dag`), so stage 2 draws
 //! the cut through its lists without this pass's dense map; this pass
 //! stays the standalone selection. The CPU selection stays the fallback.
+//!
+//! [`ClusterDagWalk`] finds the same cut by walking the DAG's hierarchy
+//! ([`ClusterDag::gpu_bvh`](ornis_assets::cluster_dag::ClusterDag::gpu_bvh))
+//! from the root down, one pass per depth (`ornis_gpu_cluster_lod::walk`,
+//! built into `cluster_lod/walk_generated.wgsl` and
+//! `cluster_lod/walk_args_generated.wgsl`): only the clusters of groups
+//! whose parent error may show are tested. It writes the same dense map;
+//! the CPU reference is `ClusterDag::walk`.
 
 mod gpu;
+mod walk;
 
 pub use gpu::ClusterLodSelect;
+pub use walk::{ClusterDagWalk, DagWalkInput, DagWalkOutput};
 
 /// Invocations of one workgroup along the clusters (the kernel's
 /// `WORKGROUP`).
@@ -34,6 +44,25 @@ const LOD_BYTES: u64 =
 
 /// Bytes of one output word.
 const WORD_BYTES: u64 = std::mem::size_of::<u32>() as u64;
+
+/// Bytes of one hierarchy node's GPU record.
+const NODE_BYTES: u64 =
+    (ornis_assets::cluster_dag::GPU_NODE_WORDS * std::mem::size_of::<f32>()) as u64;
+
+/// Bytes of one hierarchy node's GPU link.
+const LINK_BYTES: u64 =
+    (ornis_assets::cluster_dag::GPU_LINK_WORDS * std::mem::size_of::<u32>()) as u64;
+
+/// Words of one walk queue entry (the kernel's `ENTRY_WORDS`): the
+/// instance, then the node.
+const ENTRY_WORDS: u64 = 2;
+
+/// Regions of the walk queue: one pass reads one, writes the other.
+const QUEUE_REGIONS: u64 = 2;
+
+/// Bytes of one `dispatch_workgroups_indirect` record (the kernel's
+/// `DISPATCH_WORDS` words).
+const DISPATCH_BYTES: u64 = 3 * WORD_BYTES;
 
 /// The dispatch record of one selection, laid out like the kernel's
 /// `ClusterLodParams`.
@@ -52,6 +81,97 @@ pub struct ClusterLodParams {
     pub clusters: u32,
     /// Instances: instance `i` is the `i`-th `PerObject` record.
     pub instances: u32,
+}
+
+/// The pass record of one walk pass, laid out like the kernel's
+/// `DagWalkParams` (`48` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct DagWalkPass {
+    /// World-space eye (`w` unused).
+    pub(crate) eye: [f32; 4],
+    /// As [`ClusterLodParams::lod_scale`].
+    pub(crate) lod_scale: f32,
+    /// As [`ClusterLodParams::first_cluster`].
+    pub(crate) first_cluster: u32,
+    /// As [`ClusterLodParams::clusters`]: the length of an output row.
+    pub(crate) clusters: u32,
+    /// Workgroups per row of the walk dispatch.
+    pub(crate) row: u32,
+    /// Entries one queue region holds.
+    pub(crate) room: u32,
+    /// The pass: the depth of its nodes, its count's word, its dispatch
+    /// record.
+    pub(crate) depth: u32,
+    /// Up to a `vec4`.
+    pub(crate) padding: [u32; 2],
+}
+
+/// The queue and dispatch shape of one walk: the same for every pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DagWalkPlan {
+    /// Entries one queue region holds: an entry per instance and node of
+    /// the widest depth.
+    pub room: u32,
+    /// Workgroups per row of a walk dispatch.
+    pub row: u32,
+}
+
+/// The plan of a walk of `params` over a hierarchy of `widths` nodes per
+/// depth, on a device of `limit` workgroups per dimension whose storage
+/// bindings hold at most `max_bytes`.
+///
+/// # Errors
+///
+/// [`ClusterLodError::QueueTooLarge`] when the queue exceeds `max_bytes`
+/// (or `u32` entries), [`ClusterLodError::TooLarge`] when a full region's
+/// dispatch exceeds `limit` rows.
+pub fn dag_walk_plan(
+    params: &ClusterLodParams,
+    widths: &[u32],
+    limit: u32,
+    max_bytes: u64,
+) -> Result<DagWalkPlan, ClusterLodError> {
+    let widest = widths.iter().copied().max().unwrap_or(0);
+    let entries = u64::from(params.instances) * u64::from(widest);
+    let bytes = dag_walk_queue_bytes(entries);
+    let room = u32::try_from(entries).ok().filter(|_| bytes <= max_bytes);
+    let room = room.ok_or(ClusterLodError::QueueTooLarge {
+        entries,
+        bytes,
+        limit: max_bytes,
+    })?;
+    let groups = room.div_ceil(CLUSTER_LOD_WORKGROUP);
+    let row = groups.clamp(1, limit.max(1));
+    if groups.div_ceil(row) > limit {
+        return Err(ClusterLodError::TooLarge {
+            clusters: params.clusters,
+            instances: params.instances,
+            limit,
+        });
+    }
+    Ok(DagWalkPlan { room, row })
+}
+
+/// Bytes of a walk queue whose regions hold `room` entries each (at least
+/// one word: a buffer is never empty).
+#[must_use]
+pub fn dag_walk_queue_bytes(room: u64) -> u64 {
+    (room * ENTRY_WORDS * QUEUE_REGIONS).max(1) * WORD_BYTES
+}
+
+/// Checks that the walk's node records and tree (sizes in bytes) hold a
+/// record and a link for each of `nodes` nodes.
+///
+/// # Errors
+///
+/// [`ClusterLodError::ShortBuffer`] naming the first short buffer.
+pub fn dag_walk_check_buffers(
+    nodes: u64,
+    (records, tree): (u64, u64),
+) -> Result<(), ClusterLodError> {
+    require("node", records, nodes * NODE_BYTES)?;
+    require("tree", tree, nodes * LINK_BYTES)
 }
 
 /// The [`ClusterLodParams::lod_scale`] of a perspective view `height`
@@ -87,6 +207,17 @@ pub enum ClusterLodError {
         instances: u32,
         /// The device's limit.
         limit: u32,
+    },
+    /// A walk's queue would exceed the device's storage binding size (or
+    /// `u32` entries per region).
+    #[error("a walk queue of {entries} entries per region takes {bytes} bytes, past {limit}")]
+    QueueTooLarge {
+        /// Entries per region: instances × the widest depth's nodes.
+        entries: u64,
+        /// Bytes of the queue.
+        bytes: u64,
+        /// The device's storage binding size.
+        limit: u64,
     },
     /// A bound buffer is shorter than the selection reads.
     #[error("the {buffer} buffer holds {bytes} bytes, the selection reads {needed}")]
