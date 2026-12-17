@@ -75,7 +75,10 @@
 #![no_std]
 #![warn(missing_docs)]
 
+// One parameter per import operand; the wasm shims are internal and
+// never called from Rust on the host.
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)]
 mod abi;
 mod access;
 mod builtin;

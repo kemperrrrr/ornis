@@ -2222,23 +2222,21 @@ fn ci_stages(stages: &mut StageList<'_>) {
     // looks "used" on the host and its wasm twin rots unnoticed (the dead
     // constants of `editor-backend` were the first case).
     //
-    // `--no-deps` keeps the lint on the named crates only: the wasm
-    // closure of `ornis-wasm` (the native renderer, the audio backend)
-    // has its own wasm-only lint debt and is tracked separately — linting
-    // it here would bury the editor crates under it.
+    // No `--no-deps` (#325): the whole wasm closure is linted, so wasm-only
+    // rot in the dependencies of `ornis-wasm` (the renderer, the audio
+    // backend, the gpu crates) is caught too, not only in the named crates.
     //
-    // The foundation crates are named explicitly: `--no-deps` would leave
-    // them out, but `editor-protocol`, `ornis-core` and `ornis-assets` are
-    // wasm-facing too (the editor and the wasm bundle pull them in), so
-    // their wasm-only lint rot would stay invisible.
+    // The `-p` list stays because the editor crates are not in
+    // `ornis-wasm`'s closure, and `editor-protocol`, `ornis-core` and
+    // `ornis-assets` are named explicitly so the foundation crates stay
+    // covered even if a dependency edge changes.
     if wasm_target_installed() {
         stages.run(
             "clippy-wasm",
             "clippy-wasm",
-            "cargo clippy --no-deps -p ornis-wasm -p ornis-editor-web -p ornis-editor -p editor-backend -p editor-protocol -p ornis-core -p ornis-assets --target wasm32-unknown-unknown -- -D warnings",
+            "cargo clippy -p ornis-wasm -p ornis-editor-web -p ornis-editor -p editor-backend -p editor-protocol -p ornis-core -p ornis-assets --target wasm32-unknown-unknown -- -D warnings",
             stages.cargo(&[
                 "clippy",
-                "--no-deps",
                 "-p",
                 "ornis-wasm",
                 "-p",

@@ -36,7 +36,12 @@ mod snapshot;
 mod tests;
 
 use std::ops::Range;
-use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc as SharedFrame;
+// wasm runs the renderer on one thread; `Arc` there only trips
+// `arc_with_non_send_sync` because wgpu handles are not `Send`/`Sync`.
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc as SharedFrame;
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -190,7 +195,7 @@ pub(crate) struct TriangleCull {
     /// Pipeline, buffers and bind groups, built on first use.
     gpu: Option<gpu::TriangleCullGpu>,
     /// The current frame's copies.
-    frame: Option<Arc<CulledFrame>>,
+    frame: Option<SharedFrame<CulledFrame>>,
 }
 
 /// What one frame's culling depends on besides the draws: the camera, the
@@ -222,7 +227,7 @@ impl TriangleCull {
         frame_buffers: (&wgpu::Buffer, &wgpu::Buffer),
         customs: &[CustomGbufferDraw<'_>],
         inputs: FrameInputs,
-    ) -> Option<Arc<CulledFrame>> {
+    ) -> Option<SharedFrame<CulledFrame>> {
         Some(self.mode).filter(|mode| *mode == TriangleCulling::On)?;
         let (jobs, draws, words) = plan_frame(customs, inputs.target, inputs.max_bytes);
         let jobs = Some(jobs)
@@ -232,7 +237,7 @@ impl TriangleCull {
             .gpu
             .get_or_insert_with(|| gpu::TriangleCullGpu::new(device));
         let buffer = gpu.record((device, encoder), frame_buffers, &jobs, words)?;
-        Some(Arc::new(CulledFrame {
+        Some(SharedFrame::new(CulledFrame {
             buffer,
             view_proj: inputs.view_proj,
             target: inputs.target,
@@ -418,7 +423,7 @@ impl Renderer3D {
 
     /// This frame's culled copies, when they were culled under the current
     /// camera for a target of `texture`'s size and sample count.
-    pub(crate) fn culled_frame(&self, texture: &wgpu::Texture) -> Option<Arc<CulledFrame>> {
+    pub(crate) fn culled_frame(&self, texture: &wgpu::Texture) -> Option<SharedFrame<CulledFrame>> {
         let view_proj = Mat4::from_cols_array_2d(&read_lock(&self.camera_cpu).view_proj);
         let target = CullTarget::of(texture);
         self.triangle_cull_state()
