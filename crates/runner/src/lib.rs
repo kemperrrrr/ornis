@@ -599,6 +599,33 @@ fn pointer_dpr(scale_factor: f64) -> PointerDpr {
     PointerDpr(scale_factor as f32)
 }
 
+/// Publishes the measured frame delta to the renderer's auto-exposure
+/// smoothing (see [`Renderer3D::set_frame_time_if_auto`]).
+///
+/// Only [`ExposureMode::Auto`] consumes the value: the adapt pass runs in EV
+/// per second, so without the real delta its speed would follow the FPS.
+/// Manual exposure ignores it, and the hook drops it there. A world without
+/// GPU resources (headless tests) is a no-op.
+///
+/// [`Renderer3D::set_frame_time_if_auto`]:
+///     ornis_render::Renderer3D::set_frame_time_if_auto
+/// [`ExposureMode::Auto`]: ornis_render::auto_exposure::ExposureMode::Auto
+fn publish_frame_time(runtime: &mut GameWorld, dt_seconds: f32) {
+    let Some(frame_state) = runtime
+        .engine_mut()
+        .world_mut()
+        .resources_mut()
+        .get_mut::<std::sync::Mutex<ornis_render::gpu_resources::GpuFrameState>>()
+    else {
+        return;
+    };
+    frame_state
+        .get_mut()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .renderer
+        .set_frame_time_if_auto(dt_seconds);
+}
+
 impl GameApp {
     fn context(&mut self) -> Option<&mut GameContext> {
         self.context.as_mut()
@@ -846,12 +873,16 @@ impl GameApp {
         // fixed accumulator absorbs the residual jitter.
         let elapsed = ctx.last_frame.elapsed();
         ctx.last_frame = Instant::now();
+        let delta = clamp_frame_dt(elapsed);
+        // Auto exposure adapts in EV per second: hand it the same measured,
+        // clamped delta the simulation gets (manual mode ignores it).
+        publish_frame_time(&mut ctx.runtime, delta.get());
         let Some(stats) = ctx.stats.as_mut() else {
-            ctx.runtime.frame_secs(clamp_frame_dt(elapsed));
+            ctx.runtime.frame_secs(delta);
             return;
         };
         let work = Instant::now();
-        ctx.runtime.frame_secs(clamp_frame_dt(elapsed));
+        ctx.runtime.frame_secs(delta);
         let work = work.elapsed();
         let stages = ctx.runtime.engine_mut().take_stage_timings();
         let cull = stats::CullSnapshot::of_engine(ctx.runtime.engine());
@@ -1243,8 +1274,8 @@ mod tests {
     use super::{
         AntiAliasMode, AoMethod, AoSettings, DetailCulling, FrameCulling, LodSelection,
         NATIVE_USAGE, NativeAoError, NativeOptions, anti_alias_by_name, cull_debug_requested,
-        known_detail_culling, known_frame_culling, known_lod, pointer_dpr, textured_deferred_plan,
-        validate_ao_options, validate_textured_options,
+        known_detail_culling, known_frame_culling, known_lod, pointer_dpr, publish_frame_time,
+        textured_deferred_plan, validate_ao_options, validate_textured_options,
     };
 
     fn options(args: &[&str]) -> NativeOptions {
@@ -1423,6 +1454,15 @@ mod tests {
             assert_eq!(anti_alias_by_name(name), Some(expected));
         }
         assert_eq!(anti_alias_by_name("unknown"), None);
+    }
+
+    #[test]
+    fn publish_frame_time_without_gpu_resources_is_a_noop() {
+        // A world that never installed the renderer (headless/editor-only)
+        // must not panic on the per-frame hook; with GPU resources the
+        // renderer's own test pins the Auto gate and the stored delta.
+        let mut world = ornis_app::GameWorld::new();
+        publish_frame_time(&mut world, 1.0 / 30.0);
     }
 
     #[test]
