@@ -244,3 +244,57 @@ fn may_show_errs_toward_showing_around_the_threshold() {
         "no cut to skip toward"
     );
 }
+
+/// The GPU records of the hierarchy hold every node's spheres and error
+/// (a root's below as [`GPU_ROOT_ERROR`]) and links that resolve to its
+/// children or members; the widths give the nodes of each depth, every
+/// node's children at the next.
+#[test]
+fn the_gpu_records_mirror_the_hierarchy() {
+    for dag in dags() {
+        let (bvh, gpu) = (dag.bvh(), dag.gpu_bvh());
+        assert_eq!(gpu.nodes.len(), bvh.nodes.len() * GPU_NODE_WORDS);
+        assert_eq!(gpu.widths.len(), bvh.depth as usize);
+        let mut starts = vec![0_u32];
+        starts.extend(gpu.widths.iter().scan(0, |sum, width| {
+            *sum += width;
+            Some(*sum)
+        }));
+        assert_eq!(starts.last().copied(), Some(bvh.nodes.len() as u32));
+        let depth_of = |node: u32| starts.iter().rposition(|&start| start <= node);
+        for (index, node) in (0_u32..).zip(&bvh.nodes) {
+            let record = &gpu.nodes[index as usize * GPU_NODE_WORDS..][..GPU_NODE_WORDS];
+            let error = if node.lod.error.is_finite() {
+                node.lod.error
+            } else {
+                GPU_ROOT_ERROR
+            };
+            assert_eq!(
+                record[..4],
+                [node.lod.center.as_slice(), &[node.lod.radius]].concat()
+            );
+            assert_eq!(
+                record[4..8],
+                [node.center.as_slice(), &[node.radius]].concat()
+            );
+            assert_eq!(record[8], error, "node {index}");
+            let link = &gpu.tree[index as usize * GPU_LINK_WORDS..][..GPU_LINK_WORDS];
+            let (first, span) = (link[0], link[1] & !GPU_LEAF_BIT);
+            match &node.children {
+                BvhChildren::Nodes(range) => {
+                    assert_eq!(link[1] & GPU_LEAF_BIT, 0, "node {index}");
+                    assert_eq!(first..first + span, *range, "node {index}");
+                    let below = depth_of(index).map(|depth| depth + 1);
+                    assert!(range.clone().all(|child| depth_of(child) == below));
+                }
+                BvhChildren::Clusters(range) => {
+                    assert_eq!(link[1] & GPU_LEAF_BIT, GPU_LEAF_BIT, "leaf {index}");
+                    let members = &gpu.tree[first as usize..(first + span) as usize];
+                    let expected = &bvh.clusters[range.start as usize..range.end as usize];
+                    assert_eq!(members, expected, "leaf {index}");
+                }
+            }
+        }
+    }
+    assert_eq!(ClusterDag::build(&[], &[]).gpu_bvh(), GpuBvh::default());
+}

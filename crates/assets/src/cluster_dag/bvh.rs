@@ -81,6 +81,31 @@ pub struct DagBvh {
     pub depth: u32,
 }
 
+impl DagBvh {
+    /// Nodes at each depth, the root's first (one entry per pass of a
+    /// breadth-first walk, `depth` in all): the nodes of a depth are the
+    /// children of the depth above, next to each other.
+    #[must_use]
+    pub fn widths(&self) -> Vec<u32> {
+        let mut widths = Vec::new();
+        let mut level = 0..self.nodes.len().min(1);
+        while !level.is_empty() {
+            widths.push((level.end - level.start) as u32);
+            let below = self.nodes[level]
+                .iter()
+                .filter_map(|node| match &node.children {
+                    BvhChildren::Nodes(range) => Some(range.start as usize..range.end as usize),
+                    BvhChildren::Clusters(_) => None,
+                });
+            let (start, end) = below.fold((usize::MAX, 0), |(start, end), range| {
+                (start.min(range.start), end.max(range.end))
+            });
+            level = start..end;
+        }
+        widths
+    }
+}
+
 /// What a walk of the hierarchy found and what it cost.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DagWalk {

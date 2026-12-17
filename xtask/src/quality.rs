@@ -2607,6 +2607,20 @@ fn ci_stages(stages: &mut StageList<'_>) {
     );
     check_shader_artifact(
         stages,
+        Some("ornis-gpu-cluster-lod"),
+        Some("cs_main_dag_walk"),
+        "crates/render/src/cluster_lod/walk_generated.wgsl",
+        "cargo xtask build-shaders --check (DAG walk WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
+        Some("ornis-gpu-cluster-lod"),
+        Some("cs_main_dag_walk_args"),
+        "crates/render/src/cluster_lod/walk_args_generated.wgsl",
+        "cargo xtask build-shaders --check (DAG walk sizing WGSL drift)",
+    );
+    check_shader_artifact(
+        stages,
         Some("ornis-gpu-adapt"),
         Some("cs_main"),
         "crates/render/src/shaders/adapt_generated.wgsl",

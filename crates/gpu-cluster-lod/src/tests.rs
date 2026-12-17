@@ -1,5 +1,8 @@
-use crate::lod::{LodBounds, LodView, Model, Sphere, error_margin, largest_scale, selected};
-use crate::{DRAWN, KEEP_BAND, SKIPPED};
+use crate::lod::{
+    LodBounds, LodView, Model, Sphere, error_margin, largest_scale, node_misses, selected,
+};
+use crate::walk::walk_dispatch;
+use crate::{DRAWN, KEEP_BAND, SKIPPED, WORKGROUP};
 
 /// The parent error of a root in the GPU records (`GPU_ROOT_ERROR`).
 const ROOT_PARENT: f32 = -1.0;
@@ -202,4 +205,150 @@ fn a_few_ulps_of_disagreement_never_open_a_hole() {
     };
     assert_eq!(holes(KEEP_BAND), 0, "the band closes every hole");
     assert!(holes(0.0) > 0, "without it the rounding opens some");
+}
+
+/// A deterministic stream of `f32`s in `[0, 1)` (a 32-bit LCG).
+struct Lcg(u32);
+
+impl Lcg {
+    /// The next value.
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 8) as f32 / (1 << 24) as f32
+    }
+
+    /// The next value in `[low, high)`.
+    fn within(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.next()
+    }
+
+    /// The next point in the cube of half width `half` around `center`.
+    fn around(&mut self, center: (f32, f32, f32), half: f32) -> (f32, f32, f32) {
+        (
+            center.0 + self.within(-half, half),
+            center.1 + self.within(-half, half),
+            center.2 + self.within(-half, half),
+        )
+    }
+}
+
+/// A model rotating by `angle` about `z`, scaling the axes by `scales`,
+/// then moving by `shift`.
+fn placed(angle: f32, scales: (f32, f32, f32), shift: (f32, f32, f32)) -> Model {
+    let (sin, cos) = angle.sin_cos();
+    Model {
+        x: (cos * scales.0, sin * scales.0, 0.0),
+        y: (-sin * scales.1, cos * scales.1, 0.0),
+        z: (0.0, 0.0, scales.2),
+        w: shift,
+    }
+}
+
+/// Whenever the cluster test's parent lean sees a group's error, a node
+/// holding the group's sphere with at least its error is not skipped: over
+/// groups at the brink of the threshold, inside nodes up to touching
+/// them, under rotated, non-uniformly scaled instances near and far from
+/// the origin.
+#[test]
+fn a_node_never_misses_a_group_the_cluster_test_draws() {
+    let mut random = Lcg(7);
+    let (mut shown, mut hidden) = (0_usize, 0_usize);
+    for case in 0..20_000 {
+        let far = if case % 2 == 0 { 0.0 } else { 1.0e4 };
+        let model = placed(
+            random.within(0.0, 6.0),
+            (
+                random.within(0.2, 3.0),
+                random.within(0.2, 3.0),
+                random.within(0.2, 3.0),
+            ),
+            random.around((far, 0.0, -far), 50.0),
+        );
+        let node = Sphere {
+            center: random.around((0.0, 0.0, 0.0), 10.0),
+            radius: random.within(0.1, 5.0),
+            error: random.within(0.001, 0.1),
+        };
+        // A group inside the node, at most touching its surface: every
+        // fourth one is the node's sphere, every third one has its error.
+        let radius = node.radius * if case % 4 == 0 { 1.0 } else { random.next() };
+        let reach = (node.radius - radius) / 3.0_f32.sqrt() * random.next();
+        let share = if case % 3 == 0 {
+            1.0
+        } else {
+            random.within(0.5, 1.0)
+        };
+        let group = Sphere {
+            center: random.around(node.center, reach),
+            radius,
+            error: node.error * share,
+        };
+        // The eye where the group's error projects to the threshold, give
+        // or take a few keep bands (or a tenth, every fifth case).
+        let scale = largest_scale(model);
+        let world = placed_point(model, group.center);
+        let distance = (group.error * LOD_SCALE + radius) * scale;
+        let spread = if case % 5 == 0 { 0.1 } else { 16.0 * KEEP_BAND };
+        let eye = (
+            world.0 + distance * random.within(1.0 - spread, 1.0 + spread),
+            world.1,
+            world.2,
+        );
+        let view = LodView {
+            eye,
+            lod_scale: LOD_SCALE,
+        };
+        if error_margin(model, group, view, scale, KEEP_BAND) > 0.0 {
+            shown += 1;
+            assert!(!node_misses(model, node, view), "case {case}");
+        } else {
+            hidden += 1;
+        }
+    }
+    // The eyes straddle the threshold.
+    assert!(
+        shown > 1000 && hidden > 1000,
+        "{shown} shown, {hidden} hidden"
+    );
+}
+
+/// `model · point` with the translation.
+fn placed_point(model: Model, (x, y, z): (f32, f32, f32)) -> (f32, f32, f32) {
+    (
+        model.x.0 * x + model.y.0 * y + model.z.0 * z + model.w.0,
+        model.x.1 * x + model.y.1 * y + model.z.1 * z + model.w.1,
+        model.x.2 * x + model.y.2 * y + model.z.2 * z + model.w.2,
+    )
+}
+
+/// A node with a root below never misses, one without error always
+/// does, and one whose error shows from afar is not skipped.
+#[test]
+fn nodes_with_roots_below_never_miss_and_flat_ones_always_do() {
+    let identity = uniform(1.0, 0.0);
+    let far = LodView {
+        eye: (1.0e6, 0.0, 0.0),
+        lod_scale: LOD_SCALE,
+    };
+    assert!(!node_misses(identity, sphere(ROOT_PARENT), far));
+    assert!(node_misses(identity, sphere(0.0), from_five()));
+    assert!(!node_misses(identity, sphere(0.1), from_five()));
+    assert!(node_misses(identity, sphere(0.01), from_five()));
+}
+
+/// A pass's dispatch covers its entries in whole workgroups, at most
+/// `row` per row, and nothing for no entries.
+#[test]
+fn a_walk_pass_dispatches_whole_workgroups_over_its_entries() {
+    assert_eq!(walk_dispatch(0, 8), (0, 0));
+    assert_eq!(walk_dispatch(1, 8), (1, 1));
+    assert_eq!(walk_dispatch(64, 8), (1, 1));
+    assert_eq!(walk_dispatch(65, 8), (2, 1));
+    assert_eq!(walk_dispatch(64 * 8, 8), (8, 1));
+    assert_eq!(walk_dispatch(64 * 8 + 1, 8), (8, 2));
+    for count in [3, 640, 4_097, 100_000] {
+        let (x, y) = walk_dispatch(count, 16);
+        assert!(x * y * WORKGROUP >= count && x <= 16, "{count}");
+        assert!((x * (y - 1)) * WORKGROUP < count, "{count}: no idle row");
+    }
 }

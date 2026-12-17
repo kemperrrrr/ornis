@@ -1,8 +1,9 @@
-//! The DAG's LOD bounds as the GPU selection reads them
+//! The DAG's LOD bounds and hierarchy as the GPU reads them
 //! (`ornis-gpu-cluster-lod`): one record of [`GPU_LOD_WORDS`] `f32`s per
-//! cluster, in cluster order.
+//! cluster, in cluster order, and the walk's records of the hierarchy
+//! ([`GpuBvh`]).
 
-use super::{ClusterDag, ClusterLod, LodSphere};
+use super::{BvhChildren, BvhNode, ClusterDag, ClusterLod, LodSphere};
 
 /// `f32` words of one cluster's record: the own sphere's centre and
 /// radius, the parent sphere's centre and radius, the own error, the
@@ -14,8 +15,49 @@ pub const GPU_LOD_WORDS: usize = 12;
 /// "always shows".
 pub const GPU_ROOT_ERROR: f32 = -1.0;
 
-/// Padding words at the end of a record.
+/// `f32` words of one hierarchy node's record: the LOD sphere's centre
+/// and radius, the bounds' centre and radius, the LOD error (negative with
+/// a root below, like [`GPU_ROOT_ERROR`]), three words of padding (three
+/// `vec4`s).
+pub const GPU_NODE_WORDS: usize = 12;
+
+/// `u32` words of one node's link at the head of [`GpuBvh::tree`]: its
+/// first child and its child count. A node's children are nodes, the
+/// first one its index; a leaf's are its members, the first one the word
+/// of the tree holding it, and its count carries [`GPU_LEAF_BIT`].
+pub const GPU_LINK_WORDS: usize = 2;
+
+/// The bit of a leaf's child count in its link.
+pub const GPU_LEAF_BIT: u32 = 1 << 31;
+
+/// Padding words at the end of a cluster's record.
 const PADDING: [f32; 2] = [0.0; 2];
+
+/// Padding words at the end of a node's record.
+const NODE_PADDING: [f32; 3] = [0.0; 3];
+
+/// The hierarchy of a DAG (`ClusterDag::bvh`) as the GPU walk binds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuBvh {
+    /// One record of [`GPU_NODE_WORDS`] per node, breadth first.
+    pub nodes: Vec<f32>,
+    /// One link of [`GPU_LINK_WORDS`] per node, then the members of every
+    /// leaf, leaf after leaf.
+    pub tree: Vec<u32>,
+    /// Nodes at each depth, the root's first: a breadth-first walk's
+    /// passes and the most entries each can queue per instance.
+    pub widths: Vec<u32>,
+}
+
+/// An error as a GPU record holds it: infinite ones (a root's parent)
+/// become [`GPU_ROOT_ERROR`].
+fn gpu_error(error: f32) -> f32 {
+    if error.is_finite() {
+        error
+    } else {
+        GPU_ROOT_ERROR
+    }
+}
 
 impl ClusterLod {
     /// The GPU record of these bounds (see [`GPU_LOD_WORDS`]).
@@ -25,15 +67,10 @@ impl ClusterLod {
             let [x, y, z] = sphere.center;
             [x, y, z, sphere.radius]
         };
-        let parent_error = if self.parent.error.is_finite() {
-            self.parent.error
-        } else {
-            GPU_ROOT_ERROR
-        };
         let words = sphere(&self.own)
             .into_iter()
             .chain(sphere(&self.parent))
-            .chain([self.own.error, parent_error])
+            .chain([self.own.error, gpu_error(self.parent.error)])
             .chain(PADDING);
         let mut record = [0.0; GPU_LOD_WORDS];
         record
@@ -44,11 +81,56 @@ impl ClusterLod {
     }
 }
 
+impl BvhNode {
+    /// The GPU record of this node (see [`GPU_NODE_WORDS`]).
+    #[must_use]
+    pub fn gpu_record(&self) -> [f32; GPU_NODE_WORDS] {
+        let [x, y, z] = self.lod.center;
+        let [bx, by, bz] = self.center;
+        let words = [x, y, z, self.lod.radius, bx, by, bz, self.radius]
+            .into_iter()
+            .chain([gpu_error(self.lod.error)])
+            .chain(NODE_PADDING);
+        let mut record = [0.0; GPU_NODE_WORDS];
+        record
+            .iter_mut()
+            .zip(words)
+            .for_each(|(slot, word)| *slot = word);
+        record
+    }
+
+    /// The GPU link of this node (see [`GPU_LINK_WORDS`]), the members of
+    /// the leaves starting at word `members_at` of the tree.
+    fn gpu_link(&self, members_at: u32) -> [u32; GPU_LINK_WORDS] {
+        match &self.children {
+            BvhChildren::Nodes(range) => [range.start, range.end - range.start],
+            BvhChildren::Clusters(range) => [
+                members_at + range.start,
+                (range.end - range.start) | GPU_LEAF_BIT,
+            ],
+        }
+    }
+}
+
 impl ClusterDag {
     /// The GPU records of every cluster, in cluster order: what the GPU
     /// selection binds as its LOD records.
     #[must_use]
     pub fn gpu_lods(&self) -> Vec<f32> {
         self.lods.iter().flat_map(ClusterLod::gpu_record).collect()
+    }
+
+    /// The hierarchy as the GPU walk binds it (see [`GpuBvh`]).
+    // qual:api — the GPU walk's records; `ornis-render`'s walk gate uploads them, the meshlet culling in the next step of #385.
+    #[must_use]
+    pub fn gpu_bvh(&self) -> GpuBvh {
+        let nodes = &self.bvh.nodes;
+        let members_at = (nodes.len() * GPU_LINK_WORDS) as u32;
+        let links = nodes.iter().flat_map(|node| node.gpu_link(members_at));
+        GpuBvh {
+            nodes: nodes.iter().flat_map(BvhNode::gpu_record).collect(),
+            tree: links.chain(self.bvh.clusters.iter().copied()).collect(),
+            widths: self.bvh.widths(),
+        }
     }
 }

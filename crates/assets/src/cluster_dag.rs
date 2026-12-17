@@ -101,7 +101,9 @@ mod select;
 
 use bvh::SimplifiedGroup;
 pub use bvh::{BVH_WIDTH, BvhChildren, BvhNode, DagBvh, DagWalk};
-pub use gpu::{GPU_LOD_WORDS, GPU_ROOT_ERROR};
+pub use gpu::{
+    GPU_LEAF_BIT, GPU_LINK_WORDS, GPU_LOD_WORDS, GPU_NODE_WORDS, GPU_ROOT_ERROR, GpuBvh,
+};
 pub use input::DagAttributes;
 pub(crate) use input::DagOptions;
 use input::{ATTRIBUTES, Corner};
