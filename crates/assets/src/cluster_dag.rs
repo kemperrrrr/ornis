@@ -78,17 +78,29 @@
 //! only grows along the chain, from `0` to infinity. Exactly one cluster of
 //! every chain is drawn, so the selection is a cut through the DAG, and
 //! the locked borders make that cut watertight.
+//!
+//! # The hierarchy
+//!
+//! The build also records which groups simplified, and hangs them in a
+//! bounding volume hierarchy ([`DagBvh`](crate::cluster_dag::DagBvh)): a
+//! view finds its cut by walking down from the root and skipping every
+//! subtree whose groups' parent errors cannot show
+//! ([`ClusterDag::walk`](crate::cluster_dag::ClusterDag::walk)), instead of
+//! testing every cluster.
 
 use std::ops::Range;
 
 use crate::meshlets::{Meshlet, MeshletSet, weld};
 
+mod bvh;
 mod gpu;
 mod group;
 mod input;
 mod reduce;
 mod select;
 
+use bvh::SimplifiedGroup;
+pub use bvh::{BVH_WIDTH, BvhChildren, BvhNode, DagBvh, DagWalk};
 pub use gpu::{GPU_LOD_WORDS, GPU_ROOT_ERROR};
 pub use input::DagAttributes;
 pub(crate) use input::DagOptions;
@@ -171,6 +183,8 @@ pub struct ClusterDag {
     pub(crate) clusters: MeshletSet,
     /// The LOD bounds of each cluster of [`Self::clusters`].
     pub(crate) lods: Vec<ClusterLod>,
+    /// The hierarchy over the groups (see `cluster_dag::bvh`).
+    pub(crate) bvh: DagBvh,
 }
 
 impl ClusterDag {
@@ -235,15 +249,17 @@ impl ClusterDag {
             options,
         };
         let mut pending: Vec<u32> = leaves.collect();
+        let mut simplified = Vec::new();
         for _ in 1..options.max_levels {
             if pending.len() <= 1 {
                 break;
             }
-            let Some(next) = dag.round(&source, &pending) else {
+            let Some(next) = dag.round(&source, &pending, &mut simplified) else {
                 break;
             };
             pending = next;
         }
+        dag.bvh = DagBvh::build(&dag, simplified);
         dag
     }
 
@@ -271,16 +287,25 @@ impl ClusterDag {
 
     /// One round over the `pending` clusters (see the module docs): the
     /// next round's clusters, the new level first, then the clusters of the
-    /// groups that did not simplify; [`None`] when no group simplified.
-    fn round(&mut self, source: &Source<'_>, pending: &[u32]) -> Option<Vec<u32>> {
+    /// groups that did not simplify; [`None`] when no group simplified. The
+    /// groups that simplified go to `simplified`.
+    fn round(
+        &mut self,
+        source: &Source<'_>,
+        pending: &[u32],
+        simplified: &mut Vec<SimplifiedGroup>,
+    ) -> Option<Vec<u32>> {
         let size = source.options.group_size;
         let groups = group::partition(&self.clusters, source.weld, pending, size);
         let locked = group::borders(&self.clusters, source.weld, &groups, source.rim);
         let first = self.clusters.meshlets.len() as u32;
+        let level = self.clusters.levels.len();
         let mut stuck = Vec::new();
-        for members in &groups {
-            if !self.reduce(source, &locked, members) {
-                stuck.extend_from_slice(members);
+        for members in groups {
+            if self.reduce(source, &locked, &members) {
+                simplified.push(SimplifiedGroup { level, members });
+            } else {
+                stuck.extend(members);
             }
         }
         let level = first..self.clusters.meshlets.len() as u32;

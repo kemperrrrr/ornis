@@ -12,7 +12,7 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 use glam::{Mat4, Vec3};
-use ornis_assets::cluster_dag::{ClusterDag, DagView, LodSphere};
+use ornis_assets::cluster_dag::{ClusterDag, DagView, DagWalk, LodSphere};
 use ornis_render::camera::Frustum;
 use ornis_render::meshlet_cull::{CLUSTER_LOD_THRESHOLD, meshlet_lod_scale};
 use ornis_render::{InstanceData, LodView, Mesh, sphere_lod_chain, sphere_soup};
@@ -162,10 +162,13 @@ impl DagCamera {
 /// checksum, then the CPU selection (`ClusterDag::select`) of `dag` for
 /// every instance `camera` keeps — the clusters and triangles of their
 /// cuts and the cuts' clusters per DAG level — and the p50 wall times, on
-/// one thread, of the object-space eyes (`eyes`) and of the selection from
-/// those eyes (`select`) over [`SELECT_RUNS`] runs after a warm-up. The
-/// selection writes into a reused list of cuts; each cut is still the
-/// `Vec` `select` returns.
+/// one thread, of the object-space eyes (`eyes`), of the selection from
+/// those eyes (`select`, every cluster tested) and of the walk of the
+/// DAG's hierarchy (`walk`, `ClusterDag::walk`) over [`SELECT_RUNS`] runs
+/// after a warm-up, with the nodes and clusters the walks tested against
+/// the flat selection's instances × clusters. The walks must find the
+/// flat cuts. Both write into reused lists; each cut is still the `Vec`
+/// `select` or `walk` returns.
 pub(super) fn cpu_cut_line(label: &str, dag: &ClusterDag, camera: &DagCamera) -> String {
     let mut eyes = Vec::new();
     let eye_time = timed(&mut || eyes = std::hint::black_box(camera.eyes()));
@@ -175,7 +178,21 @@ pub(super) fn cpu_cut_line(label: &str, dag: &ClusterDag, camera: &DagCamera) ->
         cuts.extend(eyes.iter().map(|&eye| dag.select(&camera.view(eye))));
         let _ = std::hint::black_box(&cuts);
     });
+    let mut walks: Vec<DagWalk> = Vec::with_capacity(eyes.len());
+    let walk_time = timed(&mut || {
+        walks.clear();
+        walks.extend(eyes.iter().map(|&eye| dag.walk(&camera.view(eye))));
+        let _ = std::hint::black_box(&walks);
+    });
+    let same = walks
+        .iter()
+        .zip(&cuts)
+        .all(|(walk, cut)| walk.clusters == *cut);
+    assert!(same, "{label}: the walks find the flat cuts");
+    let walked_nodes: usize = walks.iter().map(|walk| walk.nodes).sum();
+    let walked_clusters: usize = walks.iter().map(|walk| walk.tested).sum();
     let set = dag.clusters();
+    let flat = eyes.len() * set.meshlets.len();
     let clusters: Vec<u32> = cuts.into_iter().flatten().collect();
     let levels: Vec<usize> = set
         .levels
@@ -188,7 +205,8 @@ pub(super) fn cpu_cut_line(label: &str, dag: &ClusterDag, camera: &DagCamera) ->
     format!(
         "frame ab {label} cpu_cut select: dag clusters {} levels {} hash {:016x}; \
          instances {} of {} clusters {} triangles {} levels {levels:?}; \
-         cpu p50 eyes {eye_time:.3} ms select {select_time:.3} ms",
+         cpu p50 eyes {eye_time:.3} ms select {select_time:.3} ms walk {walk_time:.3} ms; \
+         walk tested nodes {walked_nodes} clusters {walked_clusters} of {flat}",
         set.meshlets.len(),
         set.levels.len(),
         dag_hash(dag),

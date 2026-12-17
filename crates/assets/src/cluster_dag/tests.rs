@@ -585,3 +585,5 @@ fn the_gpu_records_carry_the_bounds_in_cluster_order() {
         assert_eq!(record, expected, "cluster {cluster}");
     }
 }
+
+mod bvh;
