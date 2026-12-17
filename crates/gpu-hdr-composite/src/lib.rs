@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=410) reason: "one pass: the composite kernel, its source mix and the grade entry points"
+// qual:allow(srp, file_length=440) reason: "one pass: the composite kernel, its source mix and the grade entry points (tone-curve selection, display-space grade, LUT domain)"
 //! HDR composite pass on the stable Rust → LLVM IR → WGSL path.
 //!
 //! The pass draws one fullscreen quad, mixes the deferred and forward layers by
@@ -67,6 +67,10 @@ const GRADE_GAMMA_GAIN: usize = 3;
 const GRADE_GAIN_VIGNETTE: usize = 4;
 /// Field index of the grain/aberration slot in [`GradeParams`].
 const GRADE_EXTRAS: usize = 5;
+/// Field index of the LUT-domain slot in [`GradeParams`].
+const GRADE_LUT_DOMAIN: usize = 6;
+/// Field index of the LUT-range slot in [`GradeParams`].
+const GRADE_LUT_RANGE: usize = 7;
 
 /// Lane of the enabled flag.
 const ENABLED_LANE: usize = 0;
@@ -87,6 +91,8 @@ const GAIN_R_LANE: usize = 3;
 const VIGNETTE_INTENSITY_LANE: usize = 2;
 /// Lane of the vignette softness in the gain slot.
 const VIGNETTE_SOFTNESS_LANE: usize = 3;
+/// Lane of the LUT edge length in the LUT-domain slot.
+const LUT_SIZE_LANE: usize = 3;
 /// Lane of the grain amount.
 const GRAIN_AMOUNT_LANE: usize = 0;
 /// Lane of the grain seed.
@@ -179,12 +185,16 @@ impl GpuStruct for ExposureParams {
 /// slot 2 `[lift r, g, b, saturation]`;
 /// slot 3 `[1/gamma r, g, b, gain r]`;
 /// slot 4 `[gain g, b, vignette intensity, vignette softness]`;
-/// slot 5 `[grain amount, grain seed, chromatic aberration, reserved]`.
+/// slot 5 `[grain amount, grain seed, chromatic aberration, reserved]`;
+/// slot 6 `[LUT domain min r, g, b, LUT edge length]`;
+/// slot 7 `[LUT domain scale r, g, b, reserved]`.
 pub struct GradeParams;
 
 impl GpuStruct for GradeParams {
     const ID: u32 = 2;
     const FIELD_TAGS: &'static [u8] = &[
+        ornis_gpu_shader::TYPE_TAG_VEC4,
+        ornis_gpu_shader::TYPE_TAG_VEC4,
         ornis_gpu_shader::TYPE_TAG_VEC4,
         ornis_gpu_shader::TYPE_TAG_VEC4,
         ornis_gpu_shader::TYPE_TAG_VEC4,
@@ -306,17 +316,47 @@ fn grade_pre(params: &Uniform<GradeParams, 0, 6>, color: Vec3) -> Vec3 {
     )
 }
 
+/// Normalized texture coordinate of a `.cube` input.
+///
+/// The `.cube` nodes sit at `i / (N - 1)`, while hardware texel centers sit
+/// at `(i + 0.5) / N`: the node address `c * (N - 1)` converts to the
+/// coordinate `(c * (N - 1) + 0.5) / N`. Without the shift a non-identity LUT
+/// is slightly compressed toward the center.
+#[inline(always)]
+fn lut_coordinate(normalized: f32, size: f32) -> f32 {
+    let last = size - 1.0;
+    (clamp(normalized, 0.0, 1.0) * last + HALF) / size
+}
+
 /// Trilinear LUT fetch in normalized texture coordinates.
+///
+/// The input is first normalized by the `.cube` domain from the uniform
+/// (slot 6 holds `min`, slot 7 the reciprocal span), then mapped to the
+/// texel-center coordinate of [`lut_coordinate`].
 // qual:allow(test_quality, untested) reason: "samples the 3D LUT; the composite parity gate in ornis-render runs it"
 #[inline(always)]
 fn lut_sample(
+    params: &Uniform<GradeParams, 0, 6>,
     lut: &Texture3d<0, { COLOR_LUT }>,
     sampler: Sampler<0, { COMPOSITE_SAMPLER }>,
     color: Vec3,
 ) -> Vec3 {
-    let u = clamp(color.x, 0.0, 1.0);
-    let v = clamp(color.y, 0.0, 1.0);
-    let w = clamp(color.z, 0.0, 1.0);
+    let size = params.vec4_lane::<GRADE_LUT_DOMAIN, LUT_SIZE_LANE>();
+    let u = lut_coordinate(
+        (color.x - params.vec4_lane::<GRADE_LUT_DOMAIN, 0>())
+            * params.vec4_lane::<GRADE_LUT_RANGE, 0>(),
+        size,
+    );
+    let v = lut_coordinate(
+        (color.y - params.vec4_lane::<GRADE_LUT_DOMAIN, 1>())
+            * params.vec4_lane::<GRADE_LUT_RANGE, 1>(),
+        size,
+    );
+    let w = lut_coordinate(
+        (color.z - params.vec4_lane::<GRADE_LUT_DOMAIN, 2>())
+            * params.vec4_lane::<GRADE_LUT_RANGE, 2>(),
+        size,
+    );
     Vec3::new(
         lut.sample_lane::<0, { COMPOSITE_SAMPLER }, 0>(sampler, u, v, w),
         lut.sample_lane::<0, { COMPOSITE_SAMPLER }, 1>(sampler, u, v, w),
@@ -337,23 +377,34 @@ fn grade_post(
     v: f32,
 ) -> Vec3 {
     let tonemapped = tonemap_color(params.vec4_lane::<GRADE_FLAGS, TONEMAPPER_LANE>(), color);
+    // Contrast and saturation run in sRGB-encoded display space, the same
+    // space as the LUT: there the 0.5 pivot is display mid-grey, while in
+    // linear light it sits far above 18% grey and a contrast above one would
+    // crush the shadows.
+    let encoded = Vec3::new(
+        srgb_encode_lane(tonemapped.x),
+        srgb_encode_lane(tonemapped.y),
+        srgb_encode_lane(tonemapped.z),
+    );
     let contrast = params.vec4_lane::<GRADE_WHITE_BALANCE, CONTRAST_LANE>();
-    let cr = (tonemapped.x - HALF) * contrast + HALF;
-    let cg = (tonemapped.y - HALF) * contrast + HALF;
-    let cb = (tonemapped.z - HALF) * contrast + HALF;
+    let cr = (encoded.x - HALF) * contrast + HALF;
+    let cg = (encoded.y - HALF) * contrast + HALF;
+    let cb = (encoded.z - HALF) * contrast + HALF;
     let luma = LUMA_R * cr + LUMA_G * cg + LUMA_B * cb;
     let saturation = params.vec4_lane::<GRADE_LIFT_SATURATION, SATURATION_LANE>();
     let sr = luma + (cr - luma) * saturation;
     let sg = luma + (cg - luma) * saturation;
     let sb = luma + (cb - luma) * saturation;
-    let mut graded = Vec3::new(sr, sg, sb);
+    let graded_encoded = Vec3::new(sr, sg, sb);
+    // The LUT reads and returns sRGB-encoded values; without one the graded
+    // value is decoded directly so vignette and grain stay in linear light.
+    let mut graded = Vec3::new(
+        srgb_decode_lane(sr),
+        srgb_decode_lane(sg),
+        srgb_decode_lane(sb),
+    );
     if params.vec4_lane::<GRADE_FLAGS, LUT_LANE>() > HALF {
-        let encoded = Vec3::new(
-            srgb_encode_lane(sr),
-            srgb_encode_lane(sg),
-            srgb_encode_lane(sb),
-        );
-        let sampled = lut_sample(lut, sampler, encoded);
+        let sampled = lut_sample(params, lut, sampler, graded_encoded);
         graded = Vec3::new(
             srgb_decode_lane(sampled.x),
             srgb_decode_lane(sampled.y),
@@ -380,7 +431,13 @@ fn grade_post(
             graded.z + (noise - GRAIN_MIDPOINT) * amount,
         );
     }
-    graded
+    // The enabled chain is display-referred: clamp so grain (or a LUT that
+    // overshoots) cannot depend on whether the target format clamps.
+    Vec3::new(
+        clamp(graded.x, 0.0, 1.0),
+        clamp(graded.y, 0.0, 1.0),
+        clamp(graded.z, 0.0, 1.0),
+    )
 }
 
 /// Full enabled chain: linear-light pre-grade, tone curve, display-space grade.
@@ -440,53 +497,52 @@ pub fn fs_main(
         u,
         v,
     );
-    let (intensity, exposure) = bloom_exposure(&bloom_params, &exposure_params);
-    // The master path: unchanged from before #164, so a disabled grade is
-    // bit-identical to master.
-    let combined_r = layer_mix(
-        deferred_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 0>(composite_sampler, u, v),
-        forward_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 0>(composite_sampler, u, v) * alpha,
-        deferred_weight,
-        forward_weight,
-    );
-    let combined_g = layer_mix(
-        deferred_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 1>(composite_sampler, u, v),
-        forward_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 1>(composite_sampler, u, v) * alpha,
-        deferred_weight,
-        forward_weight,
-    );
-    let combined_b = layer_mix(
-        deferred_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 2>(composite_sampler, u, v),
-        forward_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 2>(composite_sampler, u, v) * alpha,
-        deferred_weight,
-        forward_weight,
-    );
-    let master_r = aces_lane(
-        (combined_r
-            + bloom_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 0>(composite_sampler, u, v)
-                * intensity)
-            * exposure,
-    );
-    let master_g = aces_lane(
-        (combined_g
-            + bloom_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 1>(composite_sampler, u, v)
-                * intensity)
-            * exposure,
-    );
-    let master_b = aces_lane(
-        (combined_b
-            + bloom_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 2>(composite_sampler, u, v)
-                * intensity)
-            * exposure,
-    );
     let enabled = grade_params.vec4_lane::<GRADE_FLAGS, ENABLED_LANE>();
     let r;
     let g;
     let b;
     if enabled < HALF {
-        r = master_r;
-        g = master_g;
-        b = master_b;
+        // The master path: unchanged from before #164, so a disabled grade
+        // is bit-identical to master. It is computed only on this branch;
+        // the enabled branch samples the same layers through `source_lane`
+        // (once per channel), so an enabled frame never reads them twice.
+        let (intensity, exposure) = bloom_exposure(&bloom_params, &exposure_params);
+        let combined_r = layer_mix(
+            deferred_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 0>(composite_sampler, u, v),
+            forward_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 0>(composite_sampler, u, v) * alpha,
+            deferred_weight,
+            forward_weight,
+        );
+        let combined_g = layer_mix(
+            deferred_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 1>(composite_sampler, u, v),
+            forward_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 1>(composite_sampler, u, v) * alpha,
+            deferred_weight,
+            forward_weight,
+        );
+        let combined_b = layer_mix(
+            deferred_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 2>(composite_sampler, u, v),
+            forward_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 2>(composite_sampler, u, v) * alpha,
+            deferred_weight,
+            forward_weight,
+        );
+        r = aces_lane(
+            (combined_r
+                + bloom_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 0>(composite_sampler, u, v)
+                    * intensity)
+                * exposure,
+        );
+        g = aces_lane(
+            (combined_g
+                + bloom_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 1>(composite_sampler, u, v)
+                    * intensity)
+                * exposure,
+        );
+        b = aces_lane(
+            (combined_b
+                + bloom_tex.sample_lane::<0, { COMPOSITE_SAMPLER }, 2>(composite_sampler, u, v)
+                    * intensity)
+                * exposure,
+        );
     } else {
         // Chromatic aberration offsets the per-channel source sample
         // radially; zero offset is the exact same coordinate.
@@ -549,7 +605,7 @@ pub fn fs_main(
 
 #[cfg(test)]
 mod tests {
-    use super::{aces_lane, layer_mix, srgb_decode_lane, srgb_encode_lane};
+    use super::{aces_lane, layer_mix, lut_coordinate, srgb_decode_lane, srgb_encode_lane};
 
     /// Layer mixing is a weighted sum: both weights zero is black, a full
     /// single-layer weight passes that layer through untouched.
@@ -568,6 +624,23 @@ mod tests {
             let expected = value * (2.51 * value + 0.03) / (value * (2.43 * value + 0.59) + 0.14);
             assert_eq!(aces_lane(value), expected);
         }
+    }
+
+    /// The half-texel correction lands every `.cube` node on a texel center:
+    /// node `i / (N - 1)` becomes address exactly `i` in `(i + 0.5) / N`.
+    #[test]
+    fn lut_coordinate_maps_nodes_to_texel_centers() {
+        let size = 32.0;
+        for node in 0..32 {
+            let coordinate = lut_coordinate(node as f32 / (size - 1.0), size);
+            let address = coordinate * size - 0.5;
+            assert!(
+                (address - node as f32).abs() < 1e-5,
+                "node {node} landed at address {address}"
+            );
+        }
+        assert_eq!(lut_coordinate(-1.0, size), 0.5 / size, "clamped low");
+        assert_eq!(lut_coordinate(2.0, size), 1.0 - 0.5 / size, "clamped high");
     }
 
     /// The sRGB pair is the LUT domain round trip.

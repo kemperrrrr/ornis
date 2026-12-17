@@ -866,7 +866,10 @@ impl Renderer3D {
     ///
     /// Non-finite numbers are sanitized when the settings are packed, so a
     /// bad value can never poison the frame. The attached LUT (if any) is
-    /// uploaded on the next composite, once per `Arc` identity.
+    /// uploaded on the next composite, once per `Arc` identity. The
+    /// tonemapper (and every other field) only applies while
+    /// [`ColorGrading::enabled`](crate::color_grading::ColorGrading::enabled)
+    /// is set: a disabled chain is the master ACES path bit for bit.
     pub fn set_color_grading(&self, settings: crate::color_grading::ColorGrading) {
         *write_lock(&self.color_grading_settings) = settings;
     }

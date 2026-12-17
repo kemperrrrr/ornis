@@ -167,7 +167,7 @@ pub struct BloomPass {
 
 /// Color-grade uniform and 3D LUT read by the composite (#164).
 ///
-/// The 96-byte `GradeParams` uniform is rewritten every frame (like the bloom
+/// The 128-byte `GradeParams` uniform is rewritten every frame (like the bloom
 /// params). The LUT volume is created at the loaded cube's edge length and
 /// re-uploaded only when the attached [`Arc<Lut3d>`] changes, so a steady
 /// setting costs no texture traffic.
@@ -1792,9 +1792,28 @@ mod tests {
             readback_rgba8(&device, &queue, &target, W, H)
         };
 
-        // 1 LSB of the 8-bit target plus the f32 rounding difference between
-        // the CPU pow/exp2 and the GPU instructions.
-        const TOLERANCE: i32 = 1;
+        // One LSB of the 8-bit target plus the f32 rounding difference
+        // between the CPU pow/exp2 and the GPU instructions. AgX (log2, a
+        // degree-6 polynomial, pow 2.2) and the LUT (f16 texture, hardware
+        // trilinear filtering) get two: Metal, Vulkan and lavapipe differ in
+        // the last bit of those instructions.
+        const TONEMAP_TOLERANCE: i32 = 1;
+        const AGX_TOLERANCE: i32 = 2;
+        const LUT_TOLERANCE: i32 = 2;
+        let center_uv = [(W / 2) as f32 + 0.5, (H / 2) as f32 + 0.5];
+        let center_uv = [center_uv[0] / W as f32, center_uv[1] / H as f32];
+        let assert_center = |settings: &ColorGrading, pixels: &[u8], tolerance: i32| {
+            let center = ((H / 2 * W + W / 2) * 4) as usize;
+            let cpu = settings.grade_pixel(HDR, center_uv);
+            for channel in 0..3 {
+                let expected = (srgb_encode(cpu[channel].clamp(0.0, 1.0)) * 255.0).round() as i32;
+                let actual = i32::from(pixels[center + channel]);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "{settings:?} channel {channel}: gpu={actual} cpu={expected} (cpu linear {cpu:?})"
+                );
+            }
+        };
         for tonemapper in [
             Tonemapper::Aces,
             Tonemapper::AgX,
@@ -1807,18 +1826,12 @@ mod tests {
                 ..ColorGrading::default()
             };
             let pixels = render_case(&settings);
-            let (x, y) = (W / 2, H / 2);
-            let index = ((y * W + x) * 4) as usize;
-            let uv = [(x as f32 + 0.5) / W as f32, (y as f32 + 0.5) / H as f32];
-            let cpu = settings.grade_pixel(HDR, uv);
-            for channel in 0..3 {
-                let expected = (srgb_encode(cpu[channel].clamp(0.0, 1.0)) * 255.0).round() as i32;
-                let actual = i32::from(pixels[index + channel]);
-                assert!(
-                    (actual - expected).abs() <= TOLERANCE,
-                    "{tonemapper:?} channel {channel}: gpu={actual} cpu={expected} (cpu linear {cpu:?})"
-                );
-            }
+            let tolerance = if tonemapper == Tonemapper::AgX {
+                AGX_TOLERANCE
+            } else {
+                TONEMAP_TOLERANCE
+            };
+            assert_center(&settings, &pixels, tolerance);
         }
 
         // Full chain: white balance, lift/gamma/gain, contrast, saturation
@@ -1841,21 +1854,7 @@ mod tests {
             },
             ..ColorGrading::default()
         };
-        let pixels = render_case(&full);
-        let center = ((H / 2 * W + W / 2) * 4) as usize;
-        let uv = [
-            ((W / 2) as f32 + 0.5) / W as f32,
-            ((H / 2) as f32 + 0.5) / H as f32,
-        ];
-        let cpu = full.grade_pixel(HDR, uv);
-        for channel in 0..3 {
-            let expected = (srgb_encode(cpu[channel].clamp(0.0, 1.0)) * 255.0).round() as i32;
-            let actual = i32::from(pixels[center + channel]);
-            assert!(
-                (actual - expected).abs() <= TOLERANCE,
-                "full grade channel {channel}: gpu={actual} cpu={expected} (cpu linear {cpu:?})"
-            );
-        }
+        assert_center(&full, &render_case(&full), AGX_TOLERANCE);
 
         // Identity LUT: the fast path treats it as absent, so the frame is
         // bit-identical to the no-LUT frame.
@@ -1887,18 +1886,21 @@ mod tests {
         let with_inverted_settings = base.clone().with_lut(Some(inverted));
         let with_inverted = render_case(&with_inverted_settings);
         assert_ne!(without_lut, with_inverted, "a real LUT must apply");
-        let center_index = ((H / 2 * W + W / 2) * 4) as usize;
-        let center_uv = [(W / 2) as f32 + 0.5, (H / 2) as f32 + 0.5];
-        let center_uv = [center_uv[0] / W as f32, center_uv[1] / H as f32];
-        let cpu = with_inverted_settings.grade_pixel(HDR, center_uv);
-        for channel in 0..3 {
-            let expected = (srgb_encode(cpu[channel].clamp(0.0, 1.0)) * 255.0).round() as i32;
-            let actual = i32::from(with_inverted[center_index + channel]);
-            assert!(
-                (actual - expected).abs() <= TOLERANCE,
-                "LUT channel {channel}: gpu={actual} cpu={expected}"
-            );
-        }
+        assert_center(&with_inverted_settings, &with_inverted, LUT_TOLERANCE);
+
+        // A non-unit DOMAIN_MIN/MAX travels in the grade uniform and is
+        // applied before the half-texel correction on both sides.
+        let domained = Arc::new(
+            crate::color_grading::Lut3d::from_cube(
+                "LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n\
+                 1 1 1\n0 1 1\n1 0 1\n0 0 1\n\
+                 1 1 0\n0 1 0\n1 0 0\n0 0 0\n",
+            )
+            .expect("domain LUT"),
+        );
+        let domained_settings = base.clone().with_lut(Some(domained));
+        let domained_pixels = render_case(&domained_settings);
+        assert_center(&domained_settings, &domained_pixels, LUT_TOLERANCE);
 
         // Vignette darkens the corner more than the center.
         let vignetted = render_case(&ColorGrading {

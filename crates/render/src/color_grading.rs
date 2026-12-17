@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=680) reason: "one module: the CPU reference chain, its settings types and the LUT loader mirror the single GPU pass"
+// qual:allow(srp, file_length=710) reason: "one module: the CPU reference chain, its settings types and the LUT loader mirror the single GPU pass (half-texel sampling, domain and display-space order included)"
 //! Color grading of the final HDR image (#164): tonemapper selection, a 3D
 //! LUT, white balance, lift/gamma/gain, contrast, saturation and vignette.
 //!
@@ -17,7 +17,9 @@
 //! linear color is encoded, looked up, and decoded again before the
 //! surface's own sRGB encode. Sampling in log space would need to know which
 //! log curve a given LUT was authored for, which the `.cube` format does not
-//! carry.
+//! carry. Contrast and saturation run in that same encoded space (their 0.5
+//! pivot is display mid-grey there); the enabled chain clamps its output to
+//! `[0, 1]` so grain cannot depend on the target format.
 //!
 //! [`tonemap`]: crate::color_grading::tonemap
 //! [`vignette_factor`]: crate::color_grading::vignette_factor
@@ -42,7 +44,12 @@ pub const DEFAULT_LUT_SIZE: u32 = 32;
 /// Smallest accepted LUT edge (a `2³` cube still interpolates).
 const MIN_LUT_SIZE: u32 = 2;
 /// Largest accepted LUT edge (guards the allocation against a bad header).
-const MAX_LUT_SIZE: u32 = 256;
+///
+/// 65³ is the largest `.cube` grid seen in practice, and it keeps the host
+/// vectors plus the f16 upload well under a few MiB; a 256³ cube would hold
+/// 16.7 million texels (over 450 MiB across the f32 source, the f16 upload
+/// and the texture).
+const MAX_LUT_SIZE: u32 = 65;
 
 /// Relative tolerance under which a LUT counts as the identity grid.
 const IDENTITY_EPSILON: f32 = 1e-4;
@@ -272,10 +279,14 @@ pub struct ColorGrading {
     /// Opt into the grading chain. `false` renders the master ACES path.
     pub enabled: bool,
     /// Tone curve applied before the display-space grade.
+    ///
+    /// Only used when [`enabled`](Self::enabled) is set: the disabled path is
+    /// the master ACES expression, bit for bit.
     pub tonemapper: Tonemapper,
     /// White balance applied in linear light before the tone curve.
     pub white_balance: WhiteBalance,
-    /// Contrast around display mid-grey (`1` is neutral).
+    /// Contrast around display mid-grey in sRGB-encoded space (`1` is
+    /// neutral).
     pub contrast: f32,
     /// Saturation around Rec.709 luma (`1` is neutral).
     pub saturation: f32,
@@ -350,6 +361,23 @@ impl ColorGrading {
                 1.0
             }
         });
+        // The shader normalizes the LUT input by the `.cube` domain and needs
+        // the edge length for the half-texel correction; without a LUT the
+        // neutral `[0, 1]` domain and a 1³ size keep the lanes finite.
+        let (domain_min, domain_max) = self
+            .lut
+            .as_deref()
+            .map(Lut3d::domain)
+            .unwrap_or(([0.0; CHANNELS], [1.0; CHANNELS]));
+        let domain_scale: [f32; CHANNELS] = std::array::from_fn(|channel| {
+            let span = domain_max[channel] - domain_min[channel];
+            if span.abs() > MIN_DOMAIN_SPAN {
+                1.0 / span
+            } else {
+                0.0
+            }
+        });
+        let lut_size = self.lut.as_deref().map_or(1, Lut3d::size) as f32;
         GradeUniform {
             flags: [
                 f32::from(u8::from(self.enabled)),
@@ -385,6 +413,8 @@ impl ColorGrading {
                 finite_or(self.chromatic_aberration, 0.0).clamp(0.0, 1.0),
                 0.0,
             ],
+            lut_domain: [domain_min[0], domain_min[1], domain_min[2], lut_size],
+            lut_range: [domain_scale[0], domain_scale[1], domain_scale[2], 0.0],
         }
     }
 
@@ -422,6 +452,9 @@ impl ColorGrading {
                 .powf(inv_gamma[channel]);
         }
         color = tonemap(self.tonemapper, color);
+        // Contrast and saturation are display-space operations, like the LUT:
+        // encode first so the 0.5 pivot is display mid-grey, not linear 0.5.
+        color = color.map(srgb_encode);
         for channel in &mut color {
             *channel = (*channel - HALF) * contrast + HALF;
         }
@@ -429,12 +462,13 @@ impl ColorGrading {
         for channel in &mut color {
             *channel = luma + (*channel - luma) * saturation;
         }
+        let encoded = color;
         if p.flags[2] > HALF
             && let Some(lut) = self.lut.as_deref()
         {
-            let encoded = color.map(srgb_encode);
-            let graded = lut.sample(encoded);
-            color = graded.map(srgb_decode);
+            color = lut.sample(encoded).map(srgb_decode);
+        } else {
+            color = encoded.map(srgb_decode);
         }
         if p.flags[3] > HALF {
             let factor = vignette_factor(
@@ -452,7 +486,9 @@ impl ColorGrading {
         for channel in &mut color {
             *channel += grain;
         }
-        color
+        // The enabled chain is display-referred: clamp so grain (or a LUT that
+        // overshoots) cannot depend on whether the target format clamps.
+        color.map(|channel| channel.clamp(0.0, 1.0))
     }
 }
 
@@ -546,9 +582,10 @@ fn kelvin_rgb(kelvin: f32) -> [f32; 3] {
 
 /// Vignette multiplier at `uv`: `1` in the center, falling toward the corners.
 ///
-/// `radius²` is measured from the frame center (corners at `0.5`), so the
-/// falloff is elliptical on non-square targets. Monotone in the radius for
-/// every `intensity > 0`.
+/// `radius²` is measured from the frame center in UV space (corners at
+/// `0.5`), so the falloff is elliptical on non-square targets by design: an
+/// aspect-corrected circular vignette would need the target aspect in the
+/// grade uniform. Monotone in the radius for every `intensity > 0`.
 #[must_use]
 pub fn vignette_factor(vignette: Vignette, uv: [f32; 2]) -> f32 {
     let intensity = finite_or(vignette.intensity, 0.0).clamp(0.0, 1.0);
@@ -606,40 +643,46 @@ const AGX_MIN_EV: f32 = -12.473_93;
 /// Highest log2 exposure the AgX curve maps to one.
 const AGX_MAX_EV: f32 = 4.026_069;
 
+// The reference implementation (three.js) lists both AgX matrices in GLSL
+// `mat3(...)` order, which is column-major. The constants below are the
+// transpose of that literal list, i.e. the mathematical matrix in row-major
+// order: every row sums to one so white stays white, and a neutral grey maps
+// to a neutral grey.
+
 /// AgX inset matrix row 0, column 0 (linear sRGB → AgX working space).
 const AGX_INSET_00: f32 = 0.856_627_15;
 /// AgX inset matrix row 0, column 1.
-const AGX_INSET_01: f32 = 0.137_318_97;
+const AGX_INSET_01: f32 = 0.095_121_24;
 /// AgX inset matrix row 0, column 2.
-const AGX_INSET_02: f32 = 0.111_898_21;
+const AGX_INSET_02: f32 = 0.048_251_61;
 /// AgX inset matrix row 1, column 0.
-const AGX_INSET_10: f32 = 0.095_121_24;
+const AGX_INSET_10: f32 = 0.137_318_97;
 /// AgX inset matrix row 1, column 1.
 const AGX_INSET_11: f32 = 0.761_242;
 /// AgX inset matrix row 1, column 2.
-const AGX_INSET_12: f32 = 0.076_799_42;
+const AGX_INSET_12: f32 = 0.101_439_04;
 /// AgX inset matrix row 2, column 0.
-const AGX_INSET_20: f32 = 0.048_251_61;
+const AGX_INSET_20: f32 = 0.111_898_21;
 /// AgX inset matrix row 2, column 1.
-const AGX_INSET_21: f32 = 0.101_439_04;
+const AGX_INSET_21: f32 = 0.076_799_42;
 /// AgX inset matrix row 2, column 2.
 const AGX_INSET_22: f32 = 0.811_302_37;
 /// AgX outset matrix row 0, column 0 (AgX working space → linear sRGB).
 const AGX_OUTSET_00: f32 = 1.127_100_6;
 /// AgX outset matrix row 0, column 1.
-const AGX_OUTSET_01: f32 = -0.141_329_76;
+const AGX_OUTSET_01: f32 = -0.110_606_64;
 /// AgX outset matrix row 0, column 2.
-const AGX_OUTSET_02: f32 = -0.141_329_76;
+const AGX_OUTSET_02: f32 = -0.016_493_94;
 /// AgX outset matrix row 1, column 0.
-const AGX_OUTSET_10: f32 = -0.110_606_64;
+const AGX_OUTSET_10: f32 = -0.141_329_76;
 /// AgX outset matrix row 1, column 1.
 const AGX_OUTSET_11: f32 = 1.157_823_7;
 /// AgX outset matrix row 1, column 2.
-const AGX_OUTSET_12: f32 = -0.110_606_64;
+const AGX_OUTSET_12: f32 = -0.016_493_94;
 /// AgX outset matrix row 2, column 0.
-const AGX_OUTSET_20: f32 = -0.016_493_94;
+const AGX_OUTSET_20: f32 = -0.141_329_76;
 /// AgX outset matrix row 2, column 1.
-const AGX_OUTSET_21: f32 = -0.016_493_94;
+const AGX_OUTSET_21: f32 = -0.110_606_64;
 /// AgX outset matrix row 2, column 2.
 const AGX_OUTSET_22: f32 = 1.251_936_4;
 
@@ -779,6 +822,13 @@ impl Lut3d {
                 "DOMAIN_MIN" => domain_min = parse_triple(&mut words, index)?,
                 "DOMAIN_MAX" => domain_max = parse_triple(&mut words, index)?,
                 _ => {
+                    // The size is validated before any texel is read, and a
+                    // file with more entries than `size³` stops here instead
+                    // of growing without bound.
+                    let declared = size.ok_or(LutError::MissingSize)?;
+                    if texels.len() >= entry_count(declared) {
+                        return Err(entry_count_error(declared, texels.len() + 1));
+                    }
                     let mut triple = [0.0_f32; CHANNELS];
                     triple[0] = first
                         .parse()
@@ -794,13 +844,8 @@ impl Lut3d {
             }
         }
         let size = size.ok_or(LutError::MissingSize)?;
-        let expected = (size as usize) * (size as usize) * (size as usize);
-        if texels.len() != expected {
-            return Err(LutError::EntryCount {
-                size,
-                expected,
-                found: texels.len(),
-            });
+        if texels.len() != entry_count(size) {
+            return Err(entry_count_error(size, texels.len()));
         }
         Ok(Self {
             size,
@@ -857,12 +902,16 @@ impl Lut3d {
         })
     }
 
-    /// Trilinear sample with the hardware's normalized-coordinate convention:
-    /// texel centers sit at `(i + 0.5) / N`, so the address of `input` is
-    /// `input * N - 0.5`, clamped to the cube (edge texels replicate).
+    /// Trilinear sample in node space: the `.cube` nodes sit at `i / (N - 1)`,
+    /// so the address of `input` is `input * (N - 1)` after domain
+    /// normalization, clamped to the cube (edge texels replicate).
+    ///
+    /// The shader reads the same volume through a `texture_3d`, whose texel
+    /// centers sit at `(i + 0.5) / N`; it converts this node address to
+    /// `(address + 0.5) / N` before the fetch, so both sides agree on the
+    /// value at every node.
     #[must_use]
     pub fn sample(&self, input: [f32; 3]) -> [f32; 3] {
-        let n = self.size as f32;
         let last = (self.size - 1) as f32;
         let mut coordinate = [0.0_f32; CHANNELS];
         for (channel, coordinate) in coordinate.iter_mut().enumerate() {
@@ -872,7 +921,7 @@ impl Lut3d {
             } else {
                 0.0
             };
-            *coordinate = (normalized * n - HALF).clamp(0.0, last);
+            *coordinate = (normalized * last).clamp(0.0, last);
         }
         let base = coordinate.map(|value| value.floor());
         let fraction = [
@@ -904,17 +953,40 @@ impl Lut3d {
     }
 }
 
-/// Parse three floats for a `DOMAIN_MIN`/`DOMAIN_MAX` line.
+/// Number of grid points an `N³` cube holds.
+fn entry_count(size: u32) -> usize {
+    (size as usize) * (size as usize) * (size as usize)
+}
+
+/// [`LutError::EntryCount`] for a cube of `size` that carried `found`
+/// entries; the streaming bound and the final check share it so they cannot
+/// disagree on the count.
+fn entry_count_error(size: u32, found: usize) -> LutError {
+    LutError::EntryCount {
+        size,
+        expected: entry_count(size),
+        found,
+    }
+}
+
+/// Parse three finite floats for a `DOMAIN_MIN`/`DOMAIN_MAX` line.
+///
+/// A non-finite domain would poison the packed uniform, so it is rejected
+/// like a malformed header.
 fn parse_triple<'a>(
     words: &mut impl Iterator<Item = &'a str>,
     index: usize,
 ) -> Result<[f32; 3], LutError> {
     let mut triple = [0.0_f32; CHANNELS];
     for channel in &mut triple {
-        *channel = words
+        let value: f32 = words
             .next()
             .and_then(|word| word.parse().ok())
             .ok_or(LutError::MalformedHeader { line: index + 1 })?;
+        if !value.is_finite() {
+            return Err(LutError::MalformedHeader { line: index + 1 });
+        }
+        *channel = value;
     }
     Ok(triple)
 }
@@ -937,8 +1009,8 @@ pub enum LutError {
     /// The file carries no `LUT_3D_SIZE`.
     #[error("LUT has no LUT_3D_SIZE header")]
     MissingSize,
-    /// The declared edge is outside `[2, 256]`.
-    #[error("LUT size {size} is outside [2, 256]")]
+    /// The declared edge is outside `[2, 65]`.
+    #[error("LUT size {size} is outside [2, 65]")]
     SizeOutOfRange {
         /// Declared edge length.
         size: u32,
@@ -979,6 +1051,10 @@ pub(crate) struct GradeUniform {
     pub(crate) gain_vignette: [f32; 4],
     /// `[grain amount, grain seed, chromatic aberration, reserved]`.
     pub(crate) extras: [f32; 4],
+    /// `[LUT domain min r, g, b, LUT edge length]`.
+    pub(crate) lut_domain: [f32; 4],
+    /// `[LUT domain scale r, g, b, reserved]` (reciprocal of `max - min`).
+    pub(crate) lut_range: [f32; 4],
 }
 
 #[cfg(test)]
@@ -1053,6 +1129,28 @@ mod tests {
                 "{tonemapper:?} must compress 16.0, got {bright}"
             );
             assert!(bright > 0.5, "{tonemapper:?} must not crush 16.0 to black");
+        }
+    }
+
+    /// Every curve keeps a neutral grey neutral: the channels of `[g; 3]`
+    /// stay within 1e-3 over the HDR ramp. This is the check a transposed AgX
+    /// matrix fails (grey picks up a blue tint).
+    #[test]
+    fn every_tonemapper_preserves_neutral_grey() {
+        for tonemapper in [
+            Tonemapper::Aces,
+            Tonemapper::AgX,
+            Tonemapper::KhronosNeutral,
+            Tonemapper::None,
+        ] {
+            for step in 1..=1600 {
+                let value = step as f32 * 0.01;
+                let mapped = tonemap(tonemapper, [value; 3]);
+                assert!(
+                    close(mapped[0], mapped[1], 1e-3) && close(mapped[1], mapped[2], 1e-3),
+                    "{tonemapper:?} tints neutral {value}: {mapped:?}"
+                );
+            }
         }
     }
 
@@ -1138,24 +1236,45 @@ mod tests {
     fn identity_lut_is_detected_and_sampled_as_identity() {
         let lut = Lut3d::identity(DEFAULT_LUT_SIZE);
         assert!(lut.is_identity());
-        // At the texel centers the hardware-coordinate sample reproduces the
-        // grid exactly; between them the `i / (N - 1)` grid is only close to
-        // the `(i + 0.5) / N` address, which is why identity is skipped.
-        for i in 0..DEFAULT_LUT_SIZE {
-            let center = (i as f32 + 0.5) / DEFAULT_LUT_SIZE as f32;
-            let sampled = lut.sample([center; 3]);
-            assert_close(sampled, [(i as f32) / 31.0; 3], 1e-5);
-        }
-        for value in [0.1, 0.25, 0.5, 0.75, 0.9] {
+        // The node-space address puts every node on its texel: sampling the
+        // identity grid is the identity at the nodes and between them.
+        for value in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
             let sampled = lut.sample([value; 3]);
-            assert_close(sampled, [value; 3], 0.02);
+            assert_close(sampled, [value; 3], 1e-5);
         }
         let grading = ColorGrading {
             enabled: true,
             lut: Some(Arc::new(lut)),
             ..ColorGrading::default()
         };
-        assert!(!grading.lut_enabled(), "identity LUT must be skipped");
+        assert!(
+            !grading.lut_enabled(),
+            "identity LUT is still skipped as an optimization"
+        );
+    }
+
+    /// A `.cube` domain other than `[0, 1]` normalizes the input on the CPU
+    /// reference (the GPU reads the same domain from the packed uniform).
+    #[test]
+    fn lut_domain_normalizes_the_input() {
+        let text = "\
+LUT_3D_SIZE 2
+DOMAIN_MIN 0 0 0
+DOMAIN_MAX 2 2 2
+0 0 0
+0.5 0 0
+0 0.5 0
+0.5 0.5 0
+0 0 0.5
+0.5 0 0.5
+0 0.5 0.5
+0.5 0.5 0.5
+";
+        let lut = Lut3d::from_cube(text).expect("domain LUT");
+        assert_eq!(lut.domain(), ([0.0; 3], [2.0; 3]));
+        assert_close(lut.sample([0.0; 3]), [0.0; 3], 1e-6);
+        assert_close(lut.sample([1.0; 3]), [0.25; 3], 1e-6);
+        assert_close(lut.sample([2.0; 3]), [0.5; 3], 1e-6);
     }
 
     #[test]
@@ -1209,6 +1328,10 @@ LUT_3D_SIZE 2
             Lut3d::from_cube("LUT_3D_SIZE 1\n"),
             Err(LutError::SizeOutOfRange { .. })
         ));
+        assert!(matches!(
+            Lut3d::from_cube("LUT_3D_SIZE 2\nDOMAIN_MAX 1 1 inf\n"),
+            Err(LutError::MalformedHeader { .. })
+        ));
     }
 
     #[test]
@@ -1243,6 +1366,25 @@ LUT_3D_SIZE 2
         assert_close(grading.grade_pixel(color, [0.5, 0.5]), reference, 1e-3);
     }
 
+    /// The enabled chain is display-referred: a strong contrast, grain or LUT
+    /// overshoot still lands in `[0, 1]`, independent of the target format.
+    #[test]
+    fn enabled_chain_clamps_to_the_display_range() {
+        let grading = ColorGrading {
+            enabled: true,
+            contrast: 3.0,
+            film_grain: 2.0,
+            ..ColorGrading::default()
+        };
+        for value in [0.0, 0.05, 0.5, 1.0, 16.0] {
+            let pixel = grading.grade_pixel([value; 3], [0.3, 0.7]);
+            assert!(
+                pixel.iter().all(|channel| (0.0..=1.0).contains(channel)),
+                "out of range at {value}: {pixel:?}"
+            );
+        }
+    }
+
     #[test]
     fn zero_saturation_yields_gray() {
         let grading = ColorGrading {
@@ -1256,17 +1398,70 @@ LUT_3D_SIZE 2
     }
 
     #[test]
-    fn pack_layout_is_six_vec4_slots() {
-        assert_eq!(std::mem::size_of::<GradeUniform>(), 96);
+    fn pack_layout_is_eight_vec4_slots() {
+        assert_eq!(std::mem::size_of::<GradeUniform>(), 128);
         assert_eq!(std::mem::offset_of!(GradeUniform, flags), 0);
         assert_eq!(std::mem::offset_of!(GradeUniform, white_balance), 16);
         assert_eq!(std::mem::offset_of!(GradeUniform, lift_saturation), 32);
         assert_eq!(std::mem::offset_of!(GradeUniform, gamma_gain), 48);
         assert_eq!(std::mem::offset_of!(GradeUniform, gain_vignette), 64);
         assert_eq!(std::mem::offset_of!(GradeUniform, extras), 80);
+        assert_eq!(std::mem::offset_of!(GradeUniform, lut_domain), 96);
+        assert_eq!(std::mem::offset_of!(GradeUniform, lut_range), 112);
         let packed = ColorGrading::default().pack();
         assert_eq!(packed.flags[0], 0.0, "default grading is disabled");
         assert_eq!(packed.white_balance[3], 1.0, "neutral contrast");
+        assert_eq!(packed.lut_domain, [0.0, 0.0, 0.0, 1.0], "no LUT");
+        assert_eq!(packed.lut_range, [1.0, 1.0, 1.0, 0.0], "unit domain");
+    }
+
+    /// The packed LUT domain is the `.cube` domain and its reciprocal span,
+    /// plus the edge length the shader needs for the half-texel correction.
+    #[test]
+    fn pack_carries_the_lut_domain_and_size() {
+        let text = "\
+LUT_3D_SIZE 2
+DOMAIN_MIN -1 -1 -1
+DOMAIN_MAX 1 1 3
+0 0 0
+1 0 0
+0 1 0
+1 1 0
+0 0 1
+1 0 1
+0 1 1
+1 1 1
+";
+        let lut = Lut3d::from_cube(text).expect("domain LUT");
+        let packed = ColorGrading {
+            lut: Some(Arc::new(lut)),
+            ..ColorGrading::default()
+        }
+        .pack();
+        assert_eq!(packed.lut_domain, [-1.0, -1.0, -1.0, 2.0]);
+        assert_eq!(packed.lut_range, [0.5, 0.5, 0.25, 0.0]);
+    }
+
+    /// The declared size is validated before any texel is read, and a file
+    /// with more entries than `size³` stops at the first excess line.
+    #[test]
+    fn lut_size_is_capped_before_reading_entries() {
+        assert_eq!(
+            Lut3d::from_cube("LUT_3D_SIZE 66\n"),
+            Err(LutError::SizeOutOfRange { size: 66 })
+        );
+        let mut text = String::from("LUT_3D_SIZE 2\n");
+        for _ in 0..9 {
+            text.push_str("0 0 0\n");
+        }
+        assert_eq!(
+            Lut3d::from_cube(&text),
+            Err(LutError::EntryCount {
+                size: 2,
+                expected: 8,
+                found: 9
+            })
+        );
     }
 
     #[test]

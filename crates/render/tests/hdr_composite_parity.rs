@@ -70,11 +70,11 @@ fn translated_hdr_composite_matches_the_dsl_pixels() {
     }
 }
 
-/// The zeroed 96-byte grade uniform: the disabled master path.
+/// The zeroed 128-byte grade uniform: the disabled master path.
 fn create_grade_params(device: &wgpu::Device) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("grade params"),
-        contents: &[0u8; 96],
+        contents: &[0u8; 128],
         usage: wgpu::BufferUsages::UNIFORM,
     })
 }

@@ -3,8 +3,10 @@
 //! The shader lives in `crates/gpu-hdr-composite`: `#[gpu_entry(vertex)]` draws
 //! the shared fullscreen quad, and `#[gpu_entry(fragment)]` mixes the deferred
 //! and forward layers by the bloom mode word, adds the bloom layer scaled by its
-//! intensity, applies the auto-exposure multiplier, and tone maps with the ACES
-//! fit. `xtask build-shaders --package ornis-gpu-hdr-composite --entry all`
+//! intensity, applies the auto-exposure multiplier, and tone maps with the
+//! selected curve (ACES on the master path; #164 adds AgX, Khronos PBR Neutral
+//! and none plus the optional color-grade chain).
+//! `xtask build-shaders --package ornis-gpu-hdr-composite --entry all`
 //! compiles the crate and writes the checked-in `hdr_composite_generated.wgsl`
 //! beside this file; `--check` in CI catches drift.
 //!
