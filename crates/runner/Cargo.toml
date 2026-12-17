@@ -22,5 +22,9 @@ winit = "0.30"
 # The WGSL itself is the checked-in artifact, not the crate.
 ornis-gpu-blit = { path = "../gpu-blit", version = "0.1.0" }
 
+[dev-dependencies]
+# The orbit-speed test builds a camera from world-space vectors.
+glam = "0.34"
+
 [lints]
 workspace = true
