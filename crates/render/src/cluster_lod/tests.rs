@@ -149,9 +149,9 @@ const _: () = {
     use ornis_assets::cluster_dag::{GPU_LEAF_BIT, GPU_LINK_WORDS, GPU_NODE_WORDS};
     use walk::{
         DEPTH_FIELD, DISPATCH_WORDS, LEAF_BIT, LINK_WORDS, NODE_WORDS, ROOM_FIELD, ROW_FIELD,
-        WALK_CLUSTERS_FIELD, WALK_FIRST_CLUSTER_FIELD, WALK_WORDS,
+        WALK_CLUSTERS_FIELD, WALK_FIRST_CLUSTER_FIELD,
     };
-    assert!(size_of::<DagWalkPass>() == VEC4 + (1 + WALK_WORDS) * WORD + 2 * WORD);
+    assert!(size_of::<DagWalkPass>() == field(DEPTH_FIELD + 1) + 2 * WORD);
     assert!(size_of::<DagWalkPass>().is_multiple_of(VEC4));
     assert!(offset_of!(DagWalkPass, eye) == kernel::EYE_FIELD * VEC4);
     assert!(offset_of!(DagWalkPass, lod_scale) == field(kernel::LOD_SCALE_FIELD));

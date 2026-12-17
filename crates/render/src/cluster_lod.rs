@@ -17,7 +17,8 @@
 //! the cut through its lists without this pass's dense map; this pass
 //! stays the standalone selection. The CPU selection stays the fallback.
 //!
-//! [`ClusterDagWalk`] finds the same cut by walking the DAG's hierarchy
+//! [`ClusterDagWalk`](crate::cluster_lod::ClusterDagWalk) finds the same
+//! cut by walking the DAG's hierarchy
 //! ([`ClusterDag::gpu_bvh`](ornis_assets::cluster_dag::ClusterDag::gpu_bvh))
 //! from the root down, one pass per depth (`ornis_gpu_cluster_lod::walk`,
 //! built into `cluster_lod/walk_generated.wgsl` and

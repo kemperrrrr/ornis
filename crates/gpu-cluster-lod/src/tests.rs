@@ -278,11 +278,10 @@ fn a_node_never_misses_a_group_the_cluster_test_draws() {
         } else {
             random.within(0.5, 1.0)
         };
-        let group = Sphere {
-            center: random.around(node.center, reach),
-            radius,
-            error: node.error * share,
-        };
+        let mut group = node;
+        group.center = random.around(node.center, reach);
+        group.radius = radius;
+        group.error *= share;
         // The eye where the group's error projects to the threshold, give
         // or take a few keep bands (or a tenth, every fifth case).
         let scale = largest_scale(model);

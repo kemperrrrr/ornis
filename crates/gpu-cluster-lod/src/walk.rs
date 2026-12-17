@@ -61,8 +61,8 @@ use crate::lod::{LodView, Model, Sphere, node_misses, selected};
 use crate::{DRAWN, EYE_FIELD, LOD_SCALE_FIELD, LOD_WORDS, WORKGROUP, load_lod, load_model};
 
 /// The pass record (`48` bytes, laid out like the host struct): the eye
-/// as a `vec4`, the LOD scale, then [`WALK_WORDS`] `u32`s (padded to a
-/// `vec4`).
+/// as a `vec4`, the LOD scale, then `u32`s up to [`DEPTH_FIELD`] (padded
+/// to a `vec4`).
 pub struct DagWalkParams;
 
 impl GpuStruct for DagWalkParams {
@@ -80,8 +80,6 @@ impl GpuStruct for DagWalkParams {
     ];
 }
 
-/// `u32` fields after the eye and the LOD scale of [`DagWalkParams`].
-pub const WALK_WORDS: usize = 5;
 /// Field of the first cluster's record in the LOD records (the eye and
 /// the LOD scale are the selection's fields [`EYE_FIELD`] and
 /// [`LOD_SCALE_FIELD`]).

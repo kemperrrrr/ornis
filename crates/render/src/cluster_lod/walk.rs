@@ -197,7 +197,7 @@ impl ClusterDagWalk {
             walk_layout,
             args_layout,
             limit: limits.max_compute_workgroups_per_dimension,
-            max_bytes: u64::from(limits.max_storage_buffer_binding_size),
+            max_bytes: limits.max_storage_buffer_binding_size,
         }
     }
 
