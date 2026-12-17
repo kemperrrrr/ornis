@@ -139,8 +139,16 @@ pub(super) enum Instr {
     And { dst: Name, a: Operand, b: Operand },
     /// `or i32 %a, %b`
     Or { dst: Name, a: Operand, b: Operand },
-    /// `xor i32 %a, %b`
-    Xor { dst: Name, a: Operand, b: Operand },
+    /// `xor i1 %a, %b` / `xor i32 %a, %b`.
+    ///
+    /// The type decides the meaning: `i1` is a boolean xor, which WGSL spells
+    /// as `!`/`!=`, every wider integer one is bitwise.
+    Xor {
+        dst: Name,
+        ty: Ty,
+        a: Operand,
+        b: Operand,
+    },
     /// `shl i32 %a, %b`
     Shl { dst: Name, a: Operand, b: Operand },
     /// `lshr i32 %a, %b`
@@ -1553,6 +1561,7 @@ fn parse_instr(line: &str) -> Result<Option<Instr>, TranslateError> {
                 },
                 "xor" => Instr::Xor {
                     dst: dst.clone(),
+                    ty,
                     a,
                     b,
                 },
@@ -2248,7 +2257,7 @@ impl Instr {
             | Self::SRem { dst, a, b }
             | Self::And { dst, a, b }
             | Self::Or { dst, a, b }
-            | Self::Xor { dst, a, b }
+            | Self::Xor { dst, a, b, .. }
             | Self::Shl { dst, a, b }
             | Self::LShr { dst, a, b }
             | Self::AShr { dst, a, b }
@@ -2491,10 +2500,10 @@ impl Instr {
             | Self::SRem { .. }
             | Self::And { .. }
             | Self::Or { .. }
-            | Self::Xor { .. }
             | Self::Shl { .. }
             | Self::LShr { .. }
             | Self::AShr { .. } => Some(Ty::I32),
+            Self::Xor { ty, .. } => Some(*ty),
             Self::Fptoui { to, .. } | Self::Fptosi { to, .. } => Some(*to),
             Self::Fcmp { .. } | Self::Icmp { .. } => Some(Ty::I1),
             Self::ExtractValue { .. } => Some(Ty::Float),

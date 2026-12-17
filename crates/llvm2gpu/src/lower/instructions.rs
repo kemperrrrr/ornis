@@ -52,9 +52,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Instr::Or { dst, a, b } => {
                 self.assign_binary(dst, naga::BinaryOperator::InclusiveOr, a, b, out)?
             }
-            Instr::Xor { dst, a, b } => {
-                self.assign_binary(dst, naga::BinaryOperator::ExclusiveOr, a, b, out)?
-            }
+            Instr::Xor { dst, a, b, ty } => self.assign_xor(dst, *ty, a, b, out)?,
             Instr::Shl { dst, a, b } => {
                 self.assign_binary(dst, naga::BinaryOperator::ShiftLeft, a, b, out)?
             }

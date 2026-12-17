@@ -2937,6 +2937,100 @@ fn freeze_keeps_the_value_and_lowers_to_nothing() {
     }
 }
 
+/// `xor i1` is a boolean xor: `x ^ true` is `!x` and `x ^ y` is `x != y`.
+///
+/// WGSL has no `^` on `bool`, so the bitwise lowering emitted a shader naga
+/// refuses. The result branches (the `!` value) and selects (the `!=` one), so
+/// both paths a bool takes are exercised.
+const BOOL_XOR_IR: &str = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %is_zero = icmp eq i32 %id, 0
+  %in_range = icmp ult i32 %id, 3
+  %not_zero = xor i1 %is_zero, true
+  %either = xor i1 %is_zero, %in_range
+  %either_f = select i1 %either, float 2.000000e+00, float 0.000000e+00
+  br i1 %not_zero, label %nonzero, label %zero
+nonzero:
+  br label %merge
+zero:
+  br label %merge
+merge:
+  %neg_f = phi float [ 1.000000e+00, %nonzero ], [ 0.000000e+00, %zero ]
+  %sum = fadd float %neg_f, %either_f
+  ret float %sum
+}
+"#;
+
+#[test]
+fn boolean_xor_lowers_to_not_and_not_equal() {
+    let translated = translate(BOOL_XOR_IR).expect("a boolean xor lowers");
+    let wgsl = &translated.wgsl;
+    assert!(
+        wgsl.contains('!'),
+        "the xor with true is a negation: {wgsl}"
+    );
+    assert!(wgsl.contains("!="), "the xor of two bools is `!=`: {wgsl}");
+    assert!(!wgsl.contains('^'), "no bitwise xor is left: {wgsl}");
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    // 1·!is_zero + 2·(is_zero ^ in_range), ids 0..3.
+    assert_eq!(outputs, vec![0.0, 3.0, 3.0, 1.0], "{wgsl}");
+}
+
+/// A bool xor result that leaves a loop is spilled into a `bool` slot.
+///
+/// The spill's type comes from the defining instruction; while `xor` claimed
+/// `i32`, the slot was a `u32` and storing the bool into it failed validation.
+#[test]
+fn a_boolean_xor_spills_out_of_a_loop_as_a_bool() {
+    let ir = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  br label %header
+header:
+  %i = phi i32 [ 0, %start ], [ %next, %latch ]
+  %flag = phi i1 [ false, %start ], [ %flipped, %latch ]
+  %next = add i32 %i, 1
+  %odd = icmp eq i32 %next, 2
+  %flipped = xor i1 %flag, %odd
+  %done = icmp ugt i32 %next, 3
+  br i1 %done, label %exit, label %latch
+latch:
+  br label %header
+exit:
+  %value = select i1 %flipped, float 1.000000e+00, float 0.000000e+00
+  ret float %value
+}
+"#;
+    let translated = translate(ir).expect("a bool xor live out of a loop");
+    assert!(translated.wgsl.contains("bool"), "{}", translated.wgsl);
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    assert_eq!(outputs, vec![1.0, 1.0, 1.0, 1.0], "{}", translated.wgsl);
+}
+
+/// Integer xor keeps the bitwise operator: `i1` is the only boolean width.
+#[test]
+fn integer_xor_stays_bitwise() {
+    let ir = r#"
+define dso_local float @cs_main(i32 %id) {
+start:
+  %masked = xor i32 %id, 1
+  %value = uitofp i32 %masked to float
+  ret float %value
+}
+"#;
+    let translated = translate(ir).expect("an integer xor lowers");
+    assert!(translated.wgsl.contains('^'), "{}", translated.wgsl);
+    let Some(outputs) = gpu_outputs(&translated) else {
+        return;
+    };
+    assert_eq!(outputs, vec![1.0, 0.0, 3.0, 2.0], "{}", translated.wgsl);
+}
+
 /// An `i8` is carried as the low byte of a zero-extended word.
 ///
 /// `trunc` drops the upper bytes, `zext` masks to the byte and `sext` copies

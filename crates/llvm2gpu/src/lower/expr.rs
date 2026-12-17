@@ -4,7 +4,7 @@ use super::emit::push_emit;
 use super::emit::scalar;
 use super::lowerer::Lowerer;
 use crate::error::TranslateError;
-use crate::parse::Operand;
+use crate::parse::{Operand, Ty};
 
 impl<'a, 'b> Lowerer<'a, 'b> {
     pub(crate) fn assign_binary(
@@ -20,6 +20,37 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let v = self.expr(out, naga::Expression::Binary { op, left, right });
         self.bind(dst, v, out);
         Ok(())
+    }
+
+    /// `xor`: bitwise for integers, boolean for `i1`.
+    ///
+    /// WGSL has no `^` on `bool`, so `x ^ true` lowers to `!x` and `x ^ y` to
+    /// `x != y`. `!=` is also the vector form: on `vecN<bool>` it yields
+    /// `vecN<bool>` lane by lane, and `!` takes a bool vector directly.
+    pub(crate) fn assign_xor(
+        &mut self,
+        dst: &str,
+        ty: Ty,
+        a: &Operand,
+        b: &Operand,
+        out: &mut naga::Block,
+    ) -> Result<(), TranslateError> {
+        if ty != Ty::I1 {
+            return self.assign_binary(dst, naga::BinaryOperator::ExclusiveOr, a, b, out);
+        }
+        // `x ^ true` is `!x`: negate the other operand.
+        let negated = match (a, b) {
+            (_, Operand::Bool(true)) => Some(a),
+            (Operand::Bool(true), _) => Some(b),
+            _ => None,
+        };
+        if let Some(value) = negated {
+            let value = self.operand(out, value)?;
+            let value = self.negate(out, value);
+            self.bind(dst, value, out);
+            return Ok(());
+        }
+        self.assign_binary(dst, naga::BinaryOperator::NotEqual, a, b, out)
     }
 
     /// Signed `i32` binary op: bitcast the operands to `i32`, apply the
