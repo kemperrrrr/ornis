@@ -18,6 +18,9 @@
 //! surface's own sRGB encode. Sampling in log space would need to know which
 //! log curve a given LUT was authored for, which the `.cube` format does not
 //! carry.
+//!
+//! [`tonemap`]: crate::color_grading::tonemap
+//! [`vignette_factor`]: crate::color_grading::vignette_factor
 
 use std::sync::Arc;
 
@@ -833,8 +836,8 @@ impl Lut3d {
         &self.texels
     }
 
-    /// Whether every texel sits on the identity grid (within
-    /// [`IDENTITY_EPSILON`]); such a LUT is skipped by the composite.
+    /// Whether every texel sits on the identity grid (within a small
+    /// relative tolerance); such a LUT is skipped by the composite.
     #[must_use]
     pub fn is_identity(&self) -> bool {
         if self.domain_min != [0.0; CHANNELS] || self.domain_max != [1.0; CHANNELS] {
