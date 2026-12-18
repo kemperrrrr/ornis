@@ -24,15 +24,12 @@ fn cs_main_dag_walk_args(@builtin(global_invocation_id) global_invocation_id: ve
         return;
     }
     let _e12 = storage_0_6_[_e7];
-    if (_e4 == 0u) {
-        return;
-    } else {
-        let _e24 = ((_e12 >> 6u) + select(0u, 1u, ((_e12 & 63u) != 0u)));
-        let _e26 = (_e24 / _e4);
-        let _e36 = (_e7 * 3u);
-        storage_0_8_[_e36] = min(_e24, _e4);
-        storage_0_8_[(_e36 + 1u)] = (_e26 + select(0u, 1u, ((_e24 - (_e26 * _e4)) != 0u)));
-        storage_0_8_[(_e36 + 2u)] = 1u;
-        return;
-    }
+    let _e14 = max(_e4, 1u);
+    let _e24 = ((_e12 >> 6u) + select(0u, 1u, ((_e12 & 63u) != 0u)));
+    let _e26 = (_e24 / _e14);
+    let _e36 = (_e7 * 3u);
+    storage_0_8_[_e36] = min(_e24, _e14);
+    storage_0_8_[(_e36 + 1u)] = (_e26 + select(0u, 1u, ((_e24 - (_e26 * _e14)) != 0u)));
+    storage_0_8_[(_e36 + 2u)] = 1u;
+    return;
 }
