@@ -39,6 +39,13 @@
 //! | 0 | 1 | `PerObject` records, read as `f32` words ([`RECORD_WORDS`] each) |
 //! | 0 | 2 | LOD records: [`LOD_WORDS`] `f32`s per cluster |
 //! | 0 | 3 | output: one word per pair |
+//!
+//! # The walk
+//!
+//! [`walk`] finds the same cut from the root of the DAG's hierarchy down,
+//! one pass per depth ([`walk::cs_main_dag_walk_args`] and
+//! [`walk::cs_main_dag_walk`]), testing only the clusters of the groups
+//! whose parent error may show.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -54,6 +61,7 @@ use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
 
 mod lod;
+pub mod walk;
 
 use lod::selected;
 // The pair test of `ornis-gpu-meshlet-cull` runs the same verdict: these
@@ -152,6 +160,19 @@ fn load_column<const COLUMN: u32>(
     (objects.load(at), objects.load(at + 1), objects.load(at + 2))
 }
 
+/// The model matrix of the `PerObject` record of `instance`.
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/cluster_lod_parity.rs` runs it"
+#[inline(always)]
+pub(crate) fn load_model(objects: &Storage<f32, 0, 1, ReadOnly>, instance: u32) -> Model {
+    let record = instance * RECORD_WORDS;
+    Model {
+        x: load_column::<X_COLUMN>(objects, record),
+        y: load_column::<Y_COLUMN>(objects, record),
+        z: load_column::<Z_COLUMN>(objects, record),
+        w: load_column::<W_COLUMN>(objects, record),
+    }
+}
+
 /// The LOD bounds of the record at word `base` of `lods` (any binding:
 /// `ornis-gpu-meshlet-cull` reads the records after its meshlet bounds).
 // qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
@@ -218,13 +239,7 @@ pub fn cs_main_cluster_lod(
         return;
     }
     let at = instance * clusters + id;
-    let record = instance * RECORD_WORDS;
-    let model = Model {
-        x: load_column::<X_COLUMN>(&objects, record),
-        y: load_column::<Y_COLUMN>(&objects, record),
-        z: load_column::<Z_COLUMN>(&objects, record),
-        w: load_column::<W_COLUMN>(&objects, record),
-    };
+    let model = load_model(&objects, instance);
     let base = (first_cluster + id) * LOD_WORDS;
     let view = LodView { eye, lod_scale };
     out.store(at, selected(model, load_lod(&lods, base), view));

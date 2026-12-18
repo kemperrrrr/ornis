@@ -11,6 +11,7 @@
 use ornis_gpu_shader::abs;
 use ornis_gpu_shader::sqrt;
 
+use crate::walk::NODE_BAND;
 use crate::{DRAWN, KEEP_BAND, SKIPPED};
 
 /// The upper 3×4 of a model matrix, column-major.
@@ -196,4 +197,17 @@ pub(crate) fn selected(model: Model, lod: LodBounds, view: LodView) -> u32 {
     } else {
         DRAWN
     }
+}
+
+/// Whether a hierarchy node whose LOD sphere is `lod` surely holds nothing
+/// the view draws for an instance placed by `model`: its error does not
+/// show even leaning toward showing by [`NODE_BAND`] (see
+/// `error_margin`). A node's sphere holds the parent sphere of every group
+/// below with at least their error, so when it misses, the parent test of
+/// [`cut_miss`] fails for every cluster below. A node with a root below
+/// (a negative error) never misses, one without error always does.
+#[inline(always)]
+pub(crate) fn node_misses(model: Model, lod: Sphere, view: LodView) -> bool {
+    let margin = || error_margin(model, lod, view, largest_scale(model), NODE_BAND);
+    margin() <= 0.0
 }

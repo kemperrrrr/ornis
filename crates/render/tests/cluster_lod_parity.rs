@@ -1,5 +1,6 @@
 //! Headless GPU gates for the cluster LOD selection (#385,
-//! [`ClusterLodSelect`]).
+//! [`ClusterLodSelect`]) and the walk of the DAG's hierarchy
+//! ([`ClusterDagWalk`]).
 //!
 //! A UV sphere is built into a cluster DAG, and a field of instances —
 //! moved, rotated and scaled uniformly by different factors — is seen
@@ -12,6 +13,12 @@
 //! poisoned records (`NaN`), which the kernel must skip through
 //! `first_cluster`. The matrix runs the field at the world origin and
 //! 10⁴ m from it.
+//!
+//! The walk must draw the selection's pairs — but for the same rounding
+//! band, the two kernels being separate shader modules — while testing
+//! fewer nodes than the selection tests pairs once the eyes recede, and
+//! at least the nodes the CPU walk (`ClusterDag::walk`) tests (the GPU
+//! node test leans toward keeping).
 
 #![cfg(feature = "test-util")]
 
@@ -20,7 +27,9 @@ use std::collections::BTreeSet;
 use glam::{Mat4, Quat, Vec3};
 use ornis_assets::cluster_dag::{ClusterDag, DagView, GPU_LOD_WORDS, LodSphere};
 use ornis_gpu_cluster_lod::KEEP_BAND;
-use ornis_render::cluster_lod::{ClusterLodParams, ClusterLodSelect, cluster_lod_output_bytes};
+use ornis_render::cluster_lod::{
+    ClusterDagWalk, ClusterLodParams, ClusterLodSelect, DagWalkInput, cluster_lod_output_bytes,
+};
 use ornis_render::mesh::sphere_soup;
 use ornis_render::{PerObjectGpu, read_bytes_back, try_headless_device};
 
@@ -103,112 +112,234 @@ fn near_threshold(view: &DagView, sphere: &LodSphere, magnitude: f32) -> bool {
     (distance - reach).abs() <= slack + RELATIVE_BAND * (distance.abs() + reach)
 }
 
-/// The headless device and the selection's pipeline on it.
+/// The headless device and the pipelines on it.
 struct Gpu {
     /// The device.
     device: wgpu::Device,
     /// Its queue.
     queue: wgpu::Queue,
-    /// The pipeline under test.
+    /// The selection under test.
     select: ClusterLodSelect,
+    /// The walk under test.
+    walk: ClusterDagWalk,
 }
 
 /// The device of a gate, `None` without an adapter.
 fn gpu() -> Option<Gpu> {
     let (device, queue) = try_headless_device()?;
     let select = ClusterLodSelect::new(&device);
+    let walk = ClusterDagWalk::new(&device);
     Some(Gpu {
         device,
         queue,
         select,
+        walk,
     })
 }
 
-/// The kernel's verdicts for `models` seen from `eye`: per instance, the
-/// clusters it draws. `None` when the readback fails.
-fn gpu_cuts(gpu: &Gpu, dag: &ClusterDag, models: &[Mat4], eye: Vec3) -> Option<Vec<BTreeSet<u32>>> {
+/// A storage buffer of `contents` on `device`.
+fn storage(device: &wgpu::Device, label: &str, contents: &[u8]) -> wgpu::Buffer {
+    wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: wgpu::BufferUsages::STORAGE,
+        },
+    )
+}
+
+/// What both kernels read: the instances of `models`, the LOD records of
+/// `dag` behind [`PREFIX`] poisoned ones, and its hierarchy.
+struct Scene {
+    /// The `PerObject` records, the model first and the rest zeroed (the
+    /// kernels read the model alone).
+    objects: wgpu::Buffer,
+    /// The LOD records.
+    lods: wgpu::Buffer,
+    /// The hierarchy's node records.
+    nodes: wgpu::Buffer,
+    /// The hierarchy's tree.
+    tree: wgpu::Buffer,
+    /// Its nodes per depth.
+    widths: Vec<u32>,
+    /// The dispatch record of the view from the world-space eye (set per
+    /// eye).
+    params: ClusterLodParams,
+}
+
+impl Scene {
+    /// The scene of `dag` and `models` on `device`, seen from the origin.
+    fn new(device: &wgpu::Device, dag: &ClusterDag, models: &[Mat4]) -> Self {
+        let words = std::mem::size_of::<PerObjectGpu>() / std::mem::size_of::<f32>();
+        let records: Vec<f32> = models
+            .iter()
+            .flat_map(|model| {
+                let mut record = vec![0.0; words];
+                record[..16].copy_from_slice(&model.to_cols_array());
+                record
+            })
+            .collect();
+        let mut lods = vec![f32::NAN; PREFIX as usize * GPU_LOD_WORDS];
+        lods.extend(dag.gpu_lods());
+        let bvh = dag.gpu_bvh();
+        Self {
+            objects: storage(device, "objects", bytemuck::cast_slice(&records)),
+            lods: storage(device, "lods", bytemuck::cast_slice(&lods)),
+            nodes: storage(device, "nodes", bytemuck::cast_slice(&bvh.nodes)),
+            tree: storage(device, "tree", bytemuck::cast_slice(&bvh.tree)),
+            widths: bvh.widths,
+            params: ClusterLodParams {
+                eye: [0.0; 4],
+                lod_scale: PIXELS_PER_UNIT / THRESHOLD,
+                first_cluster: PREFIX,
+                clusters: dag.lods().len() as u32,
+                instances: models.len() as u32,
+            },
+        }
+    }
+
+    /// This scene seen from `eye`.
+    fn seen_from(mut self, eye: Vec3) -> Self {
+        self.params.eye = eye.extend(0.0).to_array();
+        self
+    }
+}
+
+/// Per instance, the clusters a dense map of `scene`'s pairs draws.
+fn cuts(scene: &Scene, words: &[u32]) -> Vec<BTreeSet<u32>> {
+    let clusters = scene.params.clusters;
+    let cut = |row: &[u32]| -> BTreeSet<u32> {
+        (0..clusters).filter(|&c| row[c as usize] == 1).collect()
+    };
+    words.chunks_exact(clusters as usize).map(cut).collect()
+}
+
+/// The selection's verdicts on `scene`: per instance, the clusters it
+/// draws. `None` when the readback fails.
+fn gpu_cuts(gpu: &Gpu, scene: &Scene) -> Option<Vec<BTreeSet<u32>>> {
     let Gpu {
         device,
         queue,
         select,
+        ..
     } = gpu;
-    // `PerObject` records with the model first and the rest zeroed (the
-    // kernel reads the model alone).
-    let words = std::mem::size_of::<PerObjectGpu>() / std::mem::size_of::<f32>();
-    let records: Vec<f32> = models
-        .iter()
-        .flat_map(|model| {
-            let mut record = vec![0.0; words];
-            record[..16].copy_from_slice(&model.to_cols_array());
-            record
-        })
-        .collect();
-    let mut lods = vec![f32::NAN; PREFIX as usize * GPU_LOD_WORDS];
-    lods.extend(dag.gpu_lods());
-    let storage = |label: &str, contents: &[u8]| {
-        wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        )
-    };
-    let objects = storage("objects", bytemuck::cast_slice(&records));
-    let lods = storage("lods", bytemuck::cast_slice(&lods));
-    let clusters = dag.lods().len() as u32;
-    let params = ClusterLodParams {
-        eye: eye.extend(0.0).to_array(),
-        lod_scale: PIXELS_PER_UNIT / THRESHOLD,
-        first_cluster: PREFIX,
-        clusters,
-        instances: models.len() as u32,
-    };
+    let params = &scene.params;
     let mut encoder = device.create_command_encoder(&Default::default());
     let out = select
-        .record(device, &mut encoder, (&objects, &lods), &params)
+        .record(device, &mut encoder, (&scene.objects, &scene.lods), params)
         .expect("the field fits the device");
     queue.submit(std::iter::once(encoder.finish()));
-    let bytes = read_bytes_back(device, queue, &out, cluster_lod_output_bytes(&params))?;
-    let words: &[u32] = bytemuck::cast_slice(&bytes);
-    let cut = |row: &[u32]| -> BTreeSet<u32> {
-        (0..clusters).filter(|&c| row[c as usize] == 1).collect()
-    };
-    Some(words.chunks_exact(clusters as usize).map(cut).collect())
+    let bytes = read_bytes_back(device, queue, &out, cluster_lod_output_bytes(params))?;
+    Some(cuts(scene, bytemuck::cast_slice(&bytes)))
 }
 
-/// Runs the field around `origin` from every eye and checks each pair
-/// against the reference. Returns the distinct cuts seen, or `None`
-/// without a device.
+/// The walk's verdicts on `scene` and the nodes it tested (all instances
+/// together). `None` when a readback fails.
+fn walk_cuts(gpu: &Gpu, scene: &Scene) -> Option<(Vec<BTreeSet<u32>>, u32)> {
+    let Gpu {
+        device,
+        queue,
+        walk,
+        ..
+    } = gpu;
+    let params = &scene.params;
+    let input = DagWalkInput {
+        objects: &scene.objects,
+        lods: &scene.lods,
+        nodes: &scene.nodes,
+        tree: &scene.tree,
+        widths: &scene.widths,
+    };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let out = walk
+        .record(device, &mut encoder, input, params)
+        .expect("the walk fits the device");
+    queue.submit(std::iter::once(encoder.finish()));
+    let bytes = read_bytes_back(device, queue, &out.drawn, cluster_lod_output_bytes(params))?;
+    let counts = read_bytes_back(device, queue, &out.counts, out.counts.size())?;
+    let counts: &[u32] = bytemuck::cast_slice(&counts);
+    let tested = counts[..scene.widths.len()].iter().sum();
+    Some((cuts(scene, bytemuck::cast_slice(&bytes)), tested))
+}
+
+/// Checks the cuts `drawn` of `models` seen from `eye` against the CPU
+/// reference: every difference near the threshold. Returns the
+/// differences.
+fn check_cuts(dag: &ClusterDag, models: &[Mat4], eye: Vec3, drawn: &[BTreeSet<u32>]) -> usize {
+    let mut ties = 0;
+    for (instance, (model, drawn)) in models.iter().zip(drawn).enumerate() {
+        let view = object_view(*model, eye);
+        let (scale, _, translation) = model.to_scale_rotation_translation();
+        let magnitude = eye.abs().max_element() + translation.abs().max_element() + 1.0;
+        let magnitude = magnitude / scale.x;
+        let expected: BTreeSet<u32> = dag.select(&view).into_iter().collect();
+        for cluster in expected.symmetric_difference(drawn) {
+            let lod = &dag.lods()[*cluster as usize];
+            assert!(
+                near_threshold(&view, &lod.own, magnitude)
+                    || near_threshold(&view, &lod.parent, magnitude),
+                "instance {instance}, eye {eye}: cluster {cluster} off the reference ({lod:?})"
+            );
+            ties += 1;
+        }
+    }
+    ties
+}
+
+/// The nodes the CPU walk (`ClusterDag::walk`) tests for `models` seen
+/// from `eye`; the GPU walk leans toward keeping a node, so it tests at
+/// least these.
+fn cpu_walk_nodes(dag: &ClusterDag, models: &[Mat4], eye: Vec3) -> u32 {
+    let nodes = |model: &Mat4| dag.walk(&object_view(*model, eye)).nodes as u32;
+    models.iter().map(nodes).sum()
+}
+
+/// Runs the field around `origin` from every eye and checks each pair of
+/// both kernels against the reference, and the walk against the
+/// selection. Returns the distinct cuts seen, or `None` without a device.
 fn check_field(origin: Vec3) -> Option<usize> {
     let gpu = gpu()?;
     let dag = dag();
     let models = field(origin);
+    let mut scene = Scene::new(&gpu.device, &dag, &models);
     let mut cuts = BTreeSet::new();
-    let (mut pairs, mut ties) = (0_usize, 0_usize);
+    let (mut ties, mut apart, mut tested) = (0_usize, 0_usize, Vec::new());
     for eye in eyes(origin) {
-        let drawn = gpu_cuts(&gpu, &dag, &models, eye)?;
-        for (instance, (model, drawn)) in models.iter().zip(&drawn).enumerate() {
-            let view = object_view(*model, eye);
-            let (scale, _, translation) = model.to_scale_rotation_translation();
-            let magnitude = eye.abs().max_element() + translation.abs().max_element() + 1.0;
-            let magnitude = magnitude / scale.x;
-            let expected: BTreeSet<u32> = dag.select(&view).into_iter().collect();
-            for cluster in expected.symmetric_difference(drawn) {
-                let lod = &dag.lods()[*cluster as usize];
-                assert!(
-                    near_threshold(&view, &lod.own, magnitude)
-                        || near_threshold(&view, &lod.parent, magnitude),
-                    "instance {instance}, eye {eye}: cluster {cluster} off the reference ({lod:?})"
-                );
-                ties += 1;
-            }
-            pairs += dag.lods().len();
-            cuts.insert(drawn.iter().copied().collect::<Vec<_>>());
-        }
+        scene = scene.seen_from(eye);
+        let drawn = gpu_cuts(&gpu, &scene)?;
+        let (walked, nodes) = walk_cuts(&gpu, &scene)?;
+        ties += check_cuts(&dag, &models, eye, &drawn);
+        check_cuts(&dag, &models, eye, &walked);
+        let both = drawn.iter().zip(&walked);
+        apart += both
+            .map(|(a, b)| a.symmetric_difference(b).count())
+            .sum::<usize>();
+        cuts.extend(
+            drawn
+                .iter()
+                .map(|cut| cut.iter().copied().collect::<Vec<_>>()),
+        );
+        let floor = cpu_walk_nodes(&dag, &models, eye);
+        assert!(
+            nodes >= floor,
+            "eye {eye}: the GPU walk tests {nodes} nodes, the CPU {floor}"
+        );
+        tested.push(nodes);
     }
+    let pairs = DISTANCES.len() * models.len() * dag.lods().len();
     assert!(ties * 100 <= pairs, "{ties} ties of {pairs} pairs");
+    assert!(
+        apart * 1000 <= pairs,
+        "the walk and the selection part on {apart} pairs"
+    );
+    // The farthest eye leaves the fine levels at their top nodes.
+    let flat = (models.len() * dag.lods().len()) as u32;
+    let farthest = tested.last().copied().unwrap_or(flat);
+    assert!(
+        farthest * 4 < flat,
+        "the walk tests {tested:?} nodes, the selection {flat} pairs"
+    );
     Some(cuts.len())
 }
 
@@ -231,7 +362,8 @@ fn gpu_parity_cluster_lod_far_from_the_origin() {
 }
 
 /// An eye just off the surface draws level-0 clusters before it, a far
-/// one only the roots: the cut spans the DAG.
+/// one only the roots: the cut spans the DAG, for the selection and the
+/// walk alike.
 #[test]
 fn gpu_parity_cluster_lod_spans_level_zero_to_the_roots() {
     let Some(gpu) = gpu() else {
@@ -240,17 +372,40 @@ fn gpu_parity_cluster_lod_spans_level_zero_to_the_roots() {
     let dag = dag();
     assert!(dag.level(1).is_some(), "the sphere simplifies");
     let model = [Mat4::IDENTITY];
-    let near = gpu_cuts(&gpu, &dag, &model, Vec3::new(0.0, 0.0, 1.05)).expect("a readback");
+    let near_eye = Vec3::new(0.0, 0.0, 1.05);
+    let scene = Scene::new(&gpu.device, &dag, &model).seen_from(near_eye);
+    let near = gpu_cuts(&gpu, &scene).expect("a readback");
+    let (near_walk, _) = walk_cuts(&gpu, &scene).expect("a readback");
     let leaves: BTreeSet<u32> = dag.level(0).expect("level 0").collect();
     assert!(
         near[0].intersection(&leaves).next().is_some(),
         "{:?}",
         near[0]
     );
-    let far = gpu_cuts(&gpu, &dag, &model, Vec3::new(0.0, 0.0, 1.0e6)).expect("a readback");
+    // Near the eye the cut is dense with ties: the walk must agree with the
+    // reference, not bit for bit with the selection.
+    check_cuts(&dag, &model, near_eye, &near_walk);
+    assert!(near_walk[0].intersection(&leaves).next().is_some());
+    let far_eye = Vec3::new(0.0, 0.0, 1.0e6);
+    let scene = scene.seen_from(far_eye);
+    let far = gpu_cuts(&gpu, &scene).expect("a readback");
+    let (far_walk, tested) = walk_cuts(&gpu, &scene).expect("a readback");
     let roots: BTreeSet<u32> = (0..dag.lods().len() as u32)
         .filter(|&c| dag.lods()[c as usize].parent.error.is_infinite())
         .collect();
     assert_eq!(far[0], roots);
+    assert_eq!(far_walk, far);
     assert!(near[0].len() > far[0].len());
+    // From afar the walk stops at the top of every level but the roots'.
+    let nodes = dag.bvh().nodes.len() as u32;
+    assert!(tested < nodes, "{tested} of {nodes} nodes tested");
+    let cpu = dag.walk(&object_view(Mat4::IDENTITY, far_eye));
+    assert_eq!(
+        far_walk[0],
+        cpu.clusters.into_iter().collect::<BTreeSet<u32>>()
+    );
+    assert_eq!(
+        tested as usize, cpu.nodes,
+        "nothing lies near the threshold from afar"
+    );
 }
