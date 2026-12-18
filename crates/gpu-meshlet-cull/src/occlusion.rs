@@ -127,17 +127,21 @@ pub fn cs_main_meshlet_early(
     let count_word = occlusion.field_u32::<DEFERRED_WORD_FIELD>();
     let (object, meshlet, model, shape, list_stride) =
         visible_pair!(id, params, (objects, visible, counts, bounds));
-    let sinks = Sinks {
-        draw,
-        out,
-        deferred,
-    };
     let kept = Kept {
         pair: (object, meshlet),
         sphere: world_sphere(model, shape),
         list_stride,
     };
-    defer_or_append((occlusion, pyramid), sinks, kept, (room, count_word));
+    defer_or_append(
+        (occlusion, pyramid),
+        Sinks {
+            draw,
+            out,
+            deferred,
+        },
+        kept,
+        (room, count_word),
+    );
 }
 
 /// The bindings a kept pair of the first phase goes to: the draw records,
@@ -225,17 +229,21 @@ pub fn cs_main_meshlet_pairs_early(
     let count_word = occlusion.field_u32::<DEFERRED_WORD_FIELD>();
     let (object, meshlet, model, shape, list_stride) =
         walked_pair!(id, (params, walk), (objects, bounds, walked));
-    let sinks = Sinks {
-        draw,
-        out,
-        deferred,
-    };
     let kept = Kept {
         pair: (object, meshlet),
         sphere: world_sphere(model, shape),
         list_stride,
     };
-    defer_or_append((occlusion, pyramid), sinks, kept, (room, count_word));
+    defer_or_append(
+        (occlusion, pyramid),
+        Sinks {
+            draw,
+            out,
+            deferred,
+        },
+        kept,
+        (room, count_word),
+    );
 }
 
 /// Clamps the deferred count to the room, stores it after the room's

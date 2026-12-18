@@ -426,13 +426,8 @@ fn assert_meshlets(spec: SceneSpec, arm: Arm, series: &Series, dag_draws: Option
         spec.label,
         arm.name
     );
-    assert_eq!(
-        series.walked,
-        arm.dag && !arm.flat,
-        "{} {}: walked the DAG's hierarchy",
-        spec.label,
-        arm.name
-    );
+    let walk = arm.dag && !arm.flat;
+    assert_eq!(series.walked, walk, "{} {}: walked", spec.label, arm.name);
 }
 
 /// Panics unless `arm` culled with nothing disengaged (`Off`: never

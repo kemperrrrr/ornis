@@ -2,7 +2,9 @@ use std::mem::{offset_of, size_of};
 
 use ornis_gpu_meshlet_cull::walk as kernel;
 
-use super::{ENTRY_WORDS, PairSink, WORD_BYTES, WORKGROUP, WalkParams, walk_plan, walk_records};
+use super::super::{WORD_BYTES, WORKGROUP};
+use super::PairSink;
+use super::plan::{ENTRY_WORDS, WalkParams, walk_plan, walk_records};
 
 /// A region of the gate's size.
 const REGION: u32 = 100;

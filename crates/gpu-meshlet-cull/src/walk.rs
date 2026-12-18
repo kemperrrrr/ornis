@@ -20,7 +20,7 @@
 //!    a listed instance (its `PerObject` index) and a node — at depth `0`
 //!    each listed instance with the root. A node whose LOD sphere's error
 //!    surely does not show leaves nothing the cut draws below it, and the
-//!    entry ends there (`ornis_gpu_cluster_lod::node_misses`). Otherwise
+//!    entry ends there (`ornis_gpu_cluster_lod::walk::walk_node`). Otherwise
 //!    a node queues its children for the next pass, and a leaf tests each
 //!    member as `cs_main_meshlet`'s LOD test does (`cut_miss`), appending
 //!    the instance and each cluster of its cut to the pairs.
@@ -61,10 +61,8 @@
 //! | 0 | 18 | the walk buffer: the queue regions, the pairs, the passes' counts |
 //! | 0 | 19 | the walk's counts (atomic) |
 
-use ornis_gpu_cluster_lod::walk::{
-    Children, LEAF_BIT, LINK_WORDS, Queue, load_node, queue_children, walk_dispatch,
-};
-use ornis_gpu_cluster_lod::{LOD_WORDS, LodView, cut_miss, load_lod, node_misses};
+use ornis_gpu_cluster_lod::walk::{Children, NodeVisit, Queue, walk_dispatch, walk_node};
+use ornis_gpu_cluster_lod::{LOD_WORDS, LodView, cut_miss, load_lod};
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
 use ornis_gpu_shader::ReadOnly;
@@ -282,33 +280,23 @@ pub fn cs_main_meshlet_walk(
     } else {
         (visible.load(region_first + entry), 0)
     };
-    let model = load_model(&objects, object * RECORD_WORDS);
-    let view = LodView { eye, lod_scale };
-    if node_misses(model, load_node(&nodes, node), view) {
-        return;
-    }
-    let link = node * LINK_WORDS;
-    let first = tree.load(link);
-    let span = tree.load(link + 1);
-    if span < LEAF_BIT {
-        let next = Queue {
+    let node_visit = NodeVisit {
+        instance: object,
+        node,
+        model: load_model(&objects, object * RECORD_WORDS),
+        view: LodView { eye, lod_scale },
+        next: Queue {
             count_word: depth + 1,
             region: region - here,
             room,
-        };
-        let children = Children { first, count: span };
-        queue_children(&walked, &counts, object, children, next);
-        return;
-    }
+        },
+    };
+    let members = walk_node(node_visit, &nodes, &tree, &walked, &counts);
     let visit = Visit {
-        view,
-        model,
+        view: node_visit.view,
+        model: node_visit.model,
         object,
         lod_first,
-    };
-    let members = Children {
-        first,
-        count: span - LEAF_BIT,
     };
     let pairs = Pairs {
         count_word: passes,

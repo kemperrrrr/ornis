@@ -26,11 +26,15 @@
 use std::num::NonZeroU64;
 
 use super::args::DISPATCH_BYTES;
-use super::records::record_offset;
 use super::stage::{GroupEntry, Stage, StorageBinding, UniformBinding};
 use super::wiring::{buffer, grown, module};
-use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES, WORKGROUP};
+use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES};
 use crate::meshlet_cull::MeshletGeometry;
+use passes::WalkPasses;
+use plan::{WALK_BYTES, WalkPlan, walk_plan, walk_records};
+
+mod passes;
+mod plan;
 
 /// Entry sizing each pass's dispatch.
 const ARGS_ENTRY: &str = "cs_main_meshlet_walk_args";
@@ -62,12 +66,6 @@ const TREE_BINDING: u32 = 17;
 const WALKED_BINDING: u32 = 18;
 /// Binding of the walk's counts.
 const COUNTS_BINDING: u32 = 19;
-/// Words of one queue entry and of one pair (the kernel's `ENTRY_WORDS`).
-const ENTRY_WORDS: u32 = 2;
-/// Queue regions: the pass's entries and the next pass's.
-const REGIONS: u32 = 2;
-/// Bytes of one pass record.
-const WALK_BYTES: u64 = std::mem::size_of::<WalkParams>() as u64;
 /// Uniforms of every walk entry: the level records and the pass records
 /// (both at a dynamic offset).
 const UNIFORMS: [UniformBinding; 2] = [
@@ -115,90 +113,6 @@ const COUNTS_USAGE: wgpu::BufferUsages =
 /// Usage of the passes' dispatch args.
 const DISPATCH_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::INDIRECT);
-
-/// One pass record, laid out like the kernel's `MeshletWalk`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-struct WalkParams {
-    /// Workgroups per row of a pass's dispatch.
-    row: u32,
-    /// Entries one queue region holds.
-    room: u32,
-    /// The pass: its depth, the word of its count, its dispatch record.
-    depth: u32,
-    /// The hierarchy's depths: the index of the pair pass.
-    passes: u32,
-    /// First word of the pairs in the walk buffer.
-    pairs_at: u32,
-    /// First word of the passes' clamped counts.
-    kept_at: u32,
-    /// Pairs the walk buffer holds.
-    pair_room: u32,
-    /// Most entries the pass visits.
-    cap: u32,
-}
-
-/// The walk buffer's layout and the dispatches of one frame's walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WalkPlan {
-    /// Every pass record but the pass and its cap.
-    record: WalkParams,
-    /// Words of the walk buffer.
-    words: u32,
-}
-
-/// The walk of a culler region of `region` slots over a hierarchy of
-/// `widths` nodes per depth and `clusters` clusters, at most `rows`
-/// workgroups per row (the device's limit per dimension, or the gate's
-/// lower one) and `group_limit` rows; [`None`] when the walk buffer passes
-/// `max_bytes` or `u32` words, or a pass's dispatch the rows.
-fn walk_plan(
-    region: u32,
-    (widths, clusters): (&[u32], u32),
-    (rows, group_limit): (u32, u32),
-    max_bytes: u64,
-) -> Option<WalkPlan> {
-    let passes = u32::try_from(widths.len())
-        .ok()
-        .filter(|&passes| passes > 0)?;
-    let widest = widths.iter().copied().max()?;
-    let room = region.checked_mul(widest)?;
-    let pair_room = region.checked_mul(clusters)?;
-    let pairs_at = room.checked_mul(REGIONS * ENTRY_WORDS)?;
-    let kept_at = pairs_at.checked_add(pair_room.checked_mul(ENTRY_WORDS)?)?;
-    let words = kept_at.checked_add(passes + 1)?;
-    let fits = u64::from(words) * WORD_BYTES <= max_bytes;
-    let groups = room.max(pair_room).div_ceil(WORKGROUP);
-    let row = groups.clamp(1, rows.max(1));
-    let dispatchable = groups.div_ceil(row) <= group_limit;
-    let record = WalkParams {
-        row,
-        room,
-        depth: 0,
-        passes,
-        pairs_at,
-        kept_at,
-        pair_room,
-        cap: room,
-    };
-    (fits && dispatchable).then_some(WalkPlan { record, words })
-}
-
-/// The pass records of `plan`: one per depth, capped at a queue region,
-/// then the pair pass's, capped at the pairs.
-fn walk_records(plan: &WalkPlan) -> Vec<WalkParams> {
-    let passes = plan.record.passes;
-    (0..=passes)
-        .map(|depth| {
-            let mut record = plan.record;
-            record.depth = depth;
-            if depth == passes {
-                record.cap = record.pair_room;
-            }
-            record
-        })
-        .collect()
-}
 
 /// Where the pair pass sends the pairs it keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,44 +257,6 @@ impl DagWalk {
     }
 }
 
-/// The bound passes of one frame's walk (see [`WalkPasses::record`]).
-pub(super) struct WalkPasses {
-    /// The args entry's pipeline and group.
-    args: (wgpu::ComputePipeline, wgpu::BindGroup),
-    /// The walk entry's.
-    walk: (wgpu::ComputePipeline, wgpu::BindGroup),
-    /// The pair entry's.
-    pairs: (wgpu::ComputePipeline, wgpu::BindGroup),
-    /// The passes' dispatch args.
-    dispatch: wgpu::Buffer,
-    /// The hierarchy's depths: the index of the pair pass.
-    passes: u32,
-    /// Bytes between two pass records.
-    stride: u64,
-}
-
-impl WalkPasses {
-    /// Records every pass into `pass` (after the args dispatches resetting
-    /// the instance counts): per depth, then for the pairs, the args entry
-    /// and the pass's entry dispatched from it. The level records bind at
-    /// record `0`, the first level's first.
-    pub(super) fn record(&self, pass: &mut wgpu::ComputePass<'_>) {
-        for depth in 0..=self.passes {
-            let offsets = [0, record_offset(depth as usize, self.stride)];
-            pass.set_pipeline(&self.args.0);
-            pass.set_bind_group(0, &self.args.1, &offsets);
-            pass.dispatch_workgroups(1, 1, 1);
-            let (pipeline, group) = match depth < self.passes {
-                true => &self.walk,
-                false => &self.pairs,
-            };
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &offsets);
-            pass.dispatch_workgroups_indirect(&self.dispatch, u64::from(depth) * DISPATCH_BYTES);
-        }
-    }
-}
-
 impl MeshletCull {
     /// Walks a cluster DAG's hierarchy instead of testing every pair of a
     /// listed instance and a cluster (see the `walk` module docs), or
@@ -445,6 +321,7 @@ impl MeshletCull {
         (borrowed, geometry): ([&wgpu::Buffer; BORROWED_COUNT], &MeshletGeometry),
         (sink, pyramid): (PairSink, Option<&wgpu::Buffer>),
     ) -> Option<WalkPasses> {
+        self.walk.walked = false;
         let Self {
             walk,
             occlusion,
@@ -454,7 +331,6 @@ impl MeshletCull {
             output,
             ..
         } = self;
-        walk.walked = false;
         let tree = geometry.tree.as_ref()?;
         let built = walk.built.as_mut()?;
         let passes = built.staged.take()?;

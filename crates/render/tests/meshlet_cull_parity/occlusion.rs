@@ -233,17 +233,25 @@ pub(super) fn assert_two_phases(
     (deferred.len(), shown.len())
 }
 
-#[test]
-fn gpu_parity_meshlet_occlusion_matches_the_reference_in_both_phases() {
+/// Runs both phases over the field against `pyramids` and asserts them
+/// ([`assert_two_phases`]); the phases and the deferred and shown counts,
+/// [`None`] without an adapter.
+fn checked_field(pyramids: (Option<&[f32]>, &[f32])) -> Option<(Phases, (usize, usize))> {
     let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
-    let (early, late) = (wall_pyramid(EARLY_WALL), wall_pyramid(LATE_WALL));
-    let pyramids = (Some(early.as_slice()), late.as_slice());
-    let Some((phases, set)) = run_occluded(&instances, &view, pyramids) else {
-        return;
-    };
+    let (phases, set) = run_occluded(&instances, &view, pyramids)?;
     let scene = (&set, instances.as_slice(), &view);
     let (reference, ties) = plain_reference(&phases, scene);
-    let (deferred, shown) = assert_two_phases(&phases, scene, pyramids, (&reference, &ties));
+    let counts = assert_two_phases(&phases, scene, pyramids, (&reference, &ties));
+    Some((phases, counts))
+}
+
+#[test]
+fn gpu_parity_meshlet_occlusion_matches_the_reference_in_both_phases() {
+    let (early, late) = (wall_pyramid(EARLY_WALL), wall_pyramid(LATE_WALL));
+    let pyramids = (Some(early.as_slice()), late.as_slice());
+    let Some((phases, (deferred, shown))) = checked_field(pyramids) else {
+        return;
+    };
     assert!(deferred > 0, "the early wall hides pairs");
     assert!(shown > 0, "the narrower late wall shows some of them");
     assert!(shown < deferred, "and still hides others");
@@ -255,15 +263,10 @@ fn gpu_parity_meshlet_occlusion_matches_the_reference_in_both_phases() {
 
 #[test]
 fn gpu_parity_meshlet_occlusion_without_a_previous_pyramid_lists_every_pair_early() {
-    let (instances, view) = (field(Vec3::ZERO), view(Vec3::ZERO, true));
     let late = wall_pyramid(LATE_WALL);
-    let pyramids = (None, late.as_slice());
-    let Some((phases, set)) = run_occluded(&instances, &view, pyramids) else {
+    let Some((phases, (deferred, shown))) = checked_field((None, late.as_slice())) else {
         return;
     };
-    let scene = (&set, instances.as_slice(), &view);
-    let (reference, ties) = plain_reference(&phases, scene);
-    let (deferred, shown) = assert_two_phases(&phases, scene, pyramids, (&reference, &ties));
     assert_eq!((deferred, shown), (0, 0), "nothing deferred, nothing late");
     assert!(!phases.early.pairs.is_empty(), "every survivor draws early");
 }
