@@ -40,6 +40,17 @@ impl Renderer3D {
         self.share_meshlets(mesh, uploaded)
     }
 
+    /// Whether the meshlet culling of a cluster DAG shared with
+    /// [`set_shared_cluster_dag`](Self::set_shared_cluster_dag) walks the
+    /// DAG's hierarchy from the root down, testing only the pairs of each
+    /// instance's LOD cut, or tests every pair of a listed instance and a
+    /// cluster (`MeshletCull::set_dag_walk`): the same pairs either way.
+    /// Default on; off is the in-run reference of the frame A/B.
+    // qual:api — public switch; the frame A/B (separate crate root) turns it off for its reference arm.
+    pub fn set_meshlet_dag_walk(&self, enabled: bool) {
+        self.meshlet_state().flat_dag = !enabled;
+    }
+
     /// Shares `uploaded` — a geometry and the set it was uploaded from —
     /// as the meshlets of `mesh` when it fits the mesh; whether it did.
     /// When it does not, the previous meshlets stay: a refused upload

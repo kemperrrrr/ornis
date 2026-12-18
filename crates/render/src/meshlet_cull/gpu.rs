@@ -35,6 +35,7 @@ use args::DispatchArgs;
 use lists::{ListLayout, ListLimits, drawn_meshlets};
 use readback::KeptReadback;
 use records::{level_records, record_bytes, record_stride, records_bytes};
+use walk::PairSink;
 use wiring::{buffer, dispatch, grown, module, pipeline, storage_entry};
 
 pub(crate) use draw::MeshletDraws;
@@ -142,6 +143,8 @@ pub struct MeshletCull {
     occlusion: Option<occlusion::OcclusionCull>,
     /// The triangle stream ([`Self::set_triangle_stream`]).
     stream: stream::StreamSlot,
+    /// The hierarchy walk of a cluster DAG ([`Self::set_dag_walk`]).
+    walk: walk::WalkSlot,
 }
 
 /// The buffers of a group that can change between two frames.
@@ -189,6 +192,7 @@ impl MeshletCull {
             deferred_word: 0,
             occlusion: None,
             stream: stream::StreamSlot::default(),
+            walk: walk::WalkSlot::default(),
         }
     }
 
@@ -247,6 +251,7 @@ impl MeshletCull {
         self.args.fit(device, records.len());
         queue.write_buffer(&self.params, 0, &record_bytes(&records, self.stride));
         self.records = records;
+        self.stage_walk((device, queue), geometry, culler.region());
         let template_words = geometry.draws.size() / WORD_BYTES;
         self.deferred_word = u32::try_from(template_words).unwrap_or(u32::MAX);
         self.stage_stream((device, queue), geometry);
@@ -308,6 +313,12 @@ impl MeshletCull {
         let vertices = vertices.filter(|_| early.is_none());
         let streamed = vertices
             .and_then(|vertices| self.stream_passes(device, borrowed, (geometry, vertices)));
+        let sink = PairSink::of(early.is_some(), streamed.is_some());
+        let walked = self.walk_passes(
+            (device, &mut *encoder),
+            (borrowed, geometry),
+            (sink, pyramid),
+        );
         let (pipeline, group) = early
             .or_else(|| streamed.as_ref().map(|passes| passes.cull.clone()))
             .unwrap_or_else(|| (self.pipeline.clone(), group));
@@ -321,12 +332,15 @@ impl MeshletCull {
             &self.records,
             self.stride,
         );
-        dispatch(
-            (&mut pass, &pipeline, &group),
-            &self.records,
-            self.stride,
-            self.args.dispatches(),
-        );
+        match &walked {
+            Some(walked) => walked.record(&mut pass),
+            None => dispatch(
+                (&mut pass, &pipeline, &group),
+                &self.records,
+                self.stride,
+                self.args.dispatches(),
+            ),
+        }
         if let Some(passes) = &streamed {
             passes.record_tail(&mut pass);
         }
@@ -444,6 +458,7 @@ mod records;
 mod snapshot;
 mod stage;
 mod stream;
+mod walk;
 mod wiring;
 
 #[cfg(feature = "test-util")]
