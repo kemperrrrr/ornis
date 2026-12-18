@@ -51,6 +51,19 @@ impl Renderer3D {
         self.meshlet_state().flat_dag = !enabled;
     }
 
+    /// Whether the last frame's meshlet culling walked a cluster DAG's
+    /// hierarchy (`MeshletCull::walked`): off with
+    /// [`set_meshlet_dag_walk`](Self::set_meshlet_dag_walk) off, without
+    /// a DAG shared, and when the walk did not fit the device (the
+    /// culling then tests every pair).
+    // qual:api — public status; the frame A/B (separate crate root) checks it.
+    pub fn meshlet_dag_walked(&self) -> bool {
+        self.meshlet_state()
+            .cull
+            .as_ref()
+            .is_some_and(crate::meshlet_cull::MeshletCull::walked)
+    }
+
     /// Shares `uploaded` — a geometry and the set it was uploaded from —
     /// as the meshlets of `mesh` when it fits the mesh; whether it did.
     /// When it does not, the previous meshlets stay: a refused upload

@@ -64,6 +64,8 @@ pub(super) struct Series {
     /// The triangle stream of the block's last frame, when it drew one:
     /// its pairs and kept triangles.
     pub(super) stream: Option<(usize, usize)>,
+    /// Whether the block's last frame walked the DAG's hierarchy.
+    pub(super) walked: bool,
 }
 
 /// `p50 / p99` of `times` in milliseconds.

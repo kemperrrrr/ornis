@@ -66,7 +66,9 @@
 //! `meshlet_dag` / `meshlet_dag_stream` / `meshlet_dag_hiz` (the `dag`
 //! scene only): `meshlet` / `meshlet_stream` / `meshlet_hiz` over the
 //! clusters of the scene's DAG, each instance's LOD cut chosen on the GPU
-//! in the meshlet culling (#385), and
+//! in the meshlet culling (#385) by walking the DAG's hierarchy, and
+//! their `_flat` arms testing every pair instead (the walk's reference),
+//! and
 //! `meshlet_stream` / `meshlet_lod_stream`: `meshlet` / `meshlet_lod`
 //! with the kept meshlets culled triangle by triangle into one index
 //! stream drawn by a single `draw_indexed_indirect` (#235; the scene's
@@ -355,6 +357,7 @@ impl Bench {
         self.renderer.set_shadow_lod(arm.shadow_lod);
         let room = if arm.stream { self.spec.stream_room } else { 0 };
         self.renderer.set_meshlet_triangle_stream(room);
+        self.renderer.set_meshlet_dag_walk(!arm.flat);
         self.armed = 0;
         let first = series.samples.len();
         for index in 0..frames {
@@ -381,6 +384,7 @@ impl Bench {
             .read_occlusion_counts(&self.device, &self.queue);
         series.meshlets = self.renderer.meshlet_stats();
         series.meshlet_status = self.renderer.meshlet_draw_status();
+        series.walked = self.renderer.meshlet_dag_walked();
         // Only the meshlet culling records a stream (a meshlet arm without
         // one must have dropped it).
         let stream = arm
@@ -397,7 +401,9 @@ impl Bench {
 /// through a stream that kept triangles), with a readback since the block
 /// turned the culling on — a `_dag` arm's with one draw per cluster of the
 /// DAG (`dag_draws`), so a block that kept the levels' meshlets cannot pass
-/// for the DAG; any other arm's through the instance draw.
+/// for the DAG, through the hierarchy walk unless it is `flat` (so a walk
+/// that fell back cannot pass for one); any other arm's through the
+/// instance draw.
 fn assert_meshlets(spec: SceneSpec, arm: Arm, series: &Series, dag_draws: Option<u32>) {
     let expected = match (arm.meshlet, arm.stream) {
         (true, true) => MeshletDrawStatus::Streamed,
@@ -417,6 +423,13 @@ fn assert_meshlets(spec: SceneSpec, arm: Arm, series: &Series, dag_draws: Option
     assert!(
         !arm.dag || (draws.is_some() && draws == dag_draws),
         "{} {}: {draws:?} meshlet draws, the DAG has {dag_draws:?} clusters",
+        spec.label,
+        arm.name
+    );
+    assert_eq!(
+        series.walked,
+        arm.dag && !arm.flat,
+        "{} {}: walked the DAG's hierarchy",
         spec.label,
         arm.name
     );
