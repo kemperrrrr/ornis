@@ -345,6 +345,8 @@ fn a_walk_pass_dispatches_whole_workgroups_over_its_entries() {
     assert_eq!(walk_dispatch(65, 8), (2, 1));
     assert_eq!(walk_dispatch(64 * 8, 8), (8, 1));
     assert_eq!(walk_dispatch(64 * 8 + 1, 8), (8, 2));
+    // A zero row reads as one: no division by zero on the device.
+    assert_eq!(walk_dispatch(65, 0), walk_dispatch(65, 1));
     for count in [3, 640, 4_097, 100_000] {
         let (x, y) = walk_dispatch(count, 16);
         assert!(x * y * WORKGROUP >= count && x <= 16, "{count}");

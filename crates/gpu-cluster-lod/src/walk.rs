@@ -132,13 +132,15 @@ pub const DISPATCH_WORDS: u32 = 3;
 pub const NODE_BAND: f32 = 1.0 / 4096.0;
 
 /// The workgroups of a walk pass over `count` entries, at most `row` per
-/// row (`row ≥ 1`): `(x, y)` of its dispatch record, `x · y` workgroups
-/// of [`WORKGROUP`] invocations covering every entry. Inlined: the
-/// meshlet culling's walk calls it, and an out-of-line call would link
-/// this crate's module (and its entries' uniform tables) into its own.
+/// row (at least one): `(x, y)` of its dispatch record, `x · y`
+/// workgroups of [`WORKGROUP`] invocations covering every entry. The
+/// clamp keeps the division from a panic path: its call would link the
+/// dependency closure into the meshlet culling's module, whose entries'
+/// uniform struct ids clash with this crate's.
 #[must_use]
 #[inline(always)]
 pub fn walk_dispatch(count: u32, row: u32) -> (u32, u32) {
+    let row = if row > 0 { row } else { 1 };
     let groups = count.div_ceil(WORKGROUP);
     let x = if groups < row { groups } else { row };
     (x, groups.div_ceil(row))
