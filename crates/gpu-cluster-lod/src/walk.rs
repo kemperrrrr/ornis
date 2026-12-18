@@ -158,28 +158,32 @@ struct Visit {
 
 /// A node's children: nodes, or a leaf's members in the tree.
 #[derive(Clone, Copy)]
-struct Children {
+pub struct Children {
     /// The first child (a node index, or the tree word of a member).
-    first: u32,
+    pub first: u32,
     /// How many.
-    count: u32,
+    pub count: u32,
 }
 
 /// Where a pass queues the children it finds.
 #[derive(Clone, Copy)]
-struct Queue {
+pub struct Queue {
     /// The word of the next pass's count.
-    count_word: u32,
+    pub count_word: u32,
     /// The first word of the next pass's region.
-    region: u32,
+    pub region: u32,
     /// Entries a region holds.
-    room: u32,
+    pub room: u32,
 }
 
-/// The LOD sphere of node `node` in the node records.
-// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/cluster_lod_parity.rs` runs it"
+/// The LOD sphere of node `node` in the node records (any binding: the
+/// meshlet culling's walk reads them too).
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
-fn load_node(nodes: &Storage<f32, 0, 3, ReadOnly>, node: u32) -> Sphere {
+pub fn load_node<const GROUP: u32, const BINDING: u32>(
+    nodes: &Storage<f32, GROUP, BINDING, ReadOnly>,
+    node: u32,
+) -> Sphere {
     let base = node * NODE_WORDS;
     let center = base + NODE_CENTER_WORD;
     Sphere {
@@ -193,15 +197,16 @@ fn load_node(nodes: &Storage<f32, 0, 3, ReadOnly>, node: u32) -> Sphere {
     }
 }
 
-/// Queues the instance of `visit` with each of `children` (nodes) for the
-/// next pass: one atomic add for the slots, then the entries. A region
-/// holds the widest depth, so the slots always fit; were they not to,
-/// the entries would be dropped rather than written past it.
-// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gate `tests/cluster_lod_parity.rs` runs it"
+/// Queues `instance` with each of `children` (nodes) for the next pass:
+/// one atomic add for the slots, then the entries. A region holds the
+/// widest depth, so the slots always fit; were they not to, the entries
+/// would be dropped rather than written past it. Any bindings: the
+/// meshlet culling's walk queues its entries the same way.
+// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
-fn queue_children(
-    queue: &Storage<u32, 0, 5, ReadWrite>,
-    counts: &Storage<AtomicU32, 0, 6, ReadWrite>,
+pub fn queue_children<const QUEUE: u32, const COUNTS: u32>(
+    queue: &Storage<u32, 0, QUEUE, ReadWrite>,
+    counts: &Storage<AtomicU32, 0, COUNTS, ReadWrite>,
     instance: u32,
     children: Children,
     next: Queue,

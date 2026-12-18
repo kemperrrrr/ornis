@@ -67,7 +67,7 @@ use lod::selected;
 // The pair test of `ornis-gpu-meshlet-cull` runs the same verdict: these
 // are shared kernel arithmetic, not an API of the crate.
 #[doc(hidden)]
-pub use lod::{LodBounds, LodView, Model, Sphere, cut_miss};
+pub use lod::{LodBounds, LodView, Model, Sphere, cut_miss, node_misses};
 
 /// The dispatch record (`32` bytes, laid out like the host struct): the
 /// eye as a `vec4`, the LOD scale, then [`PARAMS_WORDS`] `u32`s.

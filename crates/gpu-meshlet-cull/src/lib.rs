@@ -92,6 +92,14 @@
 //! *new* pyramid and appends the visible ones to the same lists for a
 //! second draw. See the module docs.
 //!
+//! # Hierarchy walk
+//!
+//! Over a cluster DAG's meshlets with its hierarchy, the [`walk`] entries
+//! find the pairs of the LOD cut from the root of the DAG's hierarchy
+//! down, a pass per depth, and the pair entries run the other tests on
+//! those pairs only, instead of one invocation per listed instance and
+//! cluster (#385). See the module docs.
+//!
 //! # Bindings
 //!
 //! | group | binding | resource |
@@ -107,6 +115,8 @@
 //! | 0 | 8 | the args entries only: dispatch args, [`DISPATCH_WORDS`] per record |
 //! | 0 | 9 | the two-phase entries only: the deferred pairs, then their clamped count |
 //! | 0 | 10 | the two-phase entries only: the Hi-Z pyramid |
+//! | 0 | 11–14 | the stream entries only: see [`stream`] |
+//! | 0 | 15–19 | the walk and pair entries only: see [`walk`] |
 
 #![no_std]
 #![warn(missing_docs)]
@@ -422,8 +432,56 @@ macro_rules! visible_pair {
     }};
 }
 
+/// Reads walk pair `y · row · WORKGROUP + $id` of the pair pass `$walk`
+/// (see [`walk`]) and returns from the enclosing entry unless it is one of
+/// the pass's pairs and survives the frustum, cone and pixel tests of
+/// [`visible_pair!`] under the level record `$params` (the walk ran the
+/// LOD test); else evaluates to `(object, meshlet, model, bounds,
+/// list_stride)`. Every uniform is read before the first branch, so no
+/// read is sunk into one.
+macro_rules! walked_pair {
+    ($id:expr, ($params:expr, $walk:expr), ($objects:expr, $bounds:expr, $walked:expr)) => {{
+        let list_stride = $params.field_u32::<{ $crate::LIST_STRIDE_FIELD }>();
+        let backface = $params.field_u32::<{ $crate::BACKFACE_FIELD }>() as f32;
+        let eye = (
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 0>(),
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 1>(),
+            $params.vec4_lane::<{ $crate::EYE_FIELD }, 2>(),
+        );
+        let (screen, subpixel) = $crate::load_screen(&$params);
+        let row = $walk.field_u32::<{ $crate::walk::ROW_FIELD }>();
+        let depth = $walk.field_u32::<{ $crate::walk::DEPTH_FIELD }>();
+        let pairs_at = $walk.field_u32::<{ $crate::walk::PAIRS_AT_FIELD }>();
+        let kept_at = $walk.field_u32::<{ $crate::walk::KEPT_AT_FIELD }>();
+        let pair =
+            ::ornis_gpu_shader::global_invocation_lane::<1>() * row * $crate::WORKGROUP + $id;
+        if pair >= $walked.load(kept_at + depth) {
+            return;
+        }
+        let at = pairs_at + pair * $crate::walk::ENTRY_WORDS;
+        let object = $walked.load(at);
+        let meshlet = $walked.load(at + 1);
+        let model = $crate::load_model(&$objects, object * $crate::RECORD_WORDS);
+        let shape = $crate::load_bounds(&$bounds, meshlet * $crate::BOUNDS_WORDS);
+        if $crate::geometry::outside_frustum(&$params, model, shape) {
+            return;
+        }
+        // The switch scales the margin: `0` (both faces drawn) never drops.
+        if $crate::geometry::cone_margin(model, shape, eye) * backface > 0.0 {
+            return;
+        }
+        // So does the pixel switch: `0` (multisampled targets) never drops.
+        let sphere = $crate::geometry::world_sphere(model, shape);
+        if $crate::geometry::pixel_gap(sphere, screen) * subpixel > 0.0 {
+            return;
+        }
+        (object, meshlet, model, shape, list_stride)
+    }};
+}
+
 pub mod occlusion;
 pub mod stream;
+pub mod walk;
 
 /// Cull the pair of listed instance `id` and meshlet `y` of one level, and
 /// append the instance to the meshlet's list when it stays.

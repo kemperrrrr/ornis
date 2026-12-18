@@ -207,7 +207,7 @@ pub(crate) fn selected(model: Model, lod: LodBounds, view: LodView) -> u32 {
 /// [`cut_miss`] fails for every cluster below. A node with a root below
 /// (a negative error) never misses, one without error always does.
 #[inline(always)]
-pub(crate) fn node_misses(model: Model, lod: Sphere, view: LodView) -> bool {
+pub fn node_misses(model: Model, lod: Sphere, view: LodView) -> bool {
     let margin = || error_margin(model, lod, view, largest_scale(model), NODE_BAND);
     margin() <= 0.0
 }

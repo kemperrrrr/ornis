@@ -11,6 +11,8 @@
 //!    [`DEFERRED_WORD_FIELD`] of the draw buffer (past the draw records; the
 //!    host zeroes it before the phase). A pair past the deferred room
 //!    ([`ROOM_FIELD`]) is drawn instead: it errs toward drawing.
+//!    `cs_main_meshlet_pairs_early` does the same over the pairs of the
+//!    hierarchy walk ([`crate::walk`], bindings 15 and 18).
 //! 2. The host draws the lists and rebuilds the pyramid from that depth.
 //! 3. `cs_main_meshlet_late_args` (one invocation) clamps the deferred
 //!    count to the room, stores it after the deferred pairs, and sizes the
@@ -40,7 +42,8 @@ use ornis_gpu_shader::TYPE_TAG_VEC4;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
 
-use crate::geometry::world_sphere;
+use crate::geometry::{Sphere, world_sphere};
+use crate::walk::MeshletWalk;
 use crate::{
     BOUNDS_WORDS, DISPATCH_WORDS, MeshletParams, RECORD_WORDS, append, listed_groups, load_bounds,
     load_model,
@@ -124,18 +127,115 @@ pub fn cs_main_meshlet_early(
     let count_word = occlusion.field_u32::<DEFERRED_WORD_FIELD>();
     let (object, meshlet, model, shape, list_stride) =
         visible_pair!(id, params, (objects, visible, counts, bounds));
-    let sphere = world_sphere(model, shape);
+    let sinks = Sinks {
+        draw,
+        out,
+        deferred,
+    };
+    let kept = Kept {
+        pair: (object, meshlet),
+        sphere: world_sphere(model, shape),
+        list_stride,
+    };
+    defer_or_append((occlusion, pyramid), sinks, kept, (room, count_word));
+}
+
+/// The bindings a kept pair of the first phase goes to: the draw records,
+/// the lists, the deferred pairs.
+#[derive(Clone, Copy)]
+struct Sinks {
+    /// The draw buffer (the instance counts, the deferred count).
+    draw: Storage<AtomicU32, 0, 6, ReadWrite>,
+    /// The instance lists.
+    out: Storage<u32, 0, 7, ReadWrite>,
+    /// The deferred pairs.
+    deferred: Storage<u32, 0, 9, ReadWrite>,
+}
+
+/// A pair the frustum and cone tests kept.
+#[derive(Clone, Copy)]
+struct Kept {
+    /// The `PerObject` index and the meshlet.
+    pair: (u32, u32),
+    /// The meshlet's world sphere.
+    sphere: Sphere,
+    /// Words between two meshlets' lists.
+    list_stride: u32,
+}
+
+/// Defers `kept` when the previous frame's `pyramid` hides its sphere and
+/// the deferred room (`room` pairs, counted at word `count_word` of the
+/// draw buffer) has a slot, else appends it to its meshlet's list.
+// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gate `tests/meshlet_cull_parity/occlusion.rs` runs it"
+#[inline(always)]
+fn defer_or_append(
+    (occlusion, pyramid): (
+        Uniform<MeshletOcclusion, 0, 4>,
+        Storage<f32, 0, 10, ReadOnly>,
+    ),
+    sinks: Sinks,
+    kept: Kept,
+    (room, count_word): (u32, u32),
+) {
+    let (object, meshlet) = kept.pair;
+    let sphere = kept.sphere;
     let center = (sphere.x, sphere.y, sphere.z);
     if occluded(occlusion, pyramid, center, sphere.reach) {
         // A pair past the room is drawn early instead.
-        let slot = draw.atomic_add(count_word, 1);
+        let slot = sinks.draw.atomic_add(count_word, 1);
         if slot < room {
-            deferred.store(slot * PAIR_WORDS, object);
-            deferred.store(slot * PAIR_WORDS + 1, meshlet);
+            sinks.deferred.store(slot * PAIR_WORDS, object);
+            sinks.deferred.store(slot * PAIR_WORDS + 1, meshlet);
             return;
         }
     }
-    append((&draw, &out), (meshlet, object), list_stride);
+    append(
+        (&sinks.draw, &sinks.out),
+        (meshlet, object),
+        kept.list_stride,
+    );
+}
+
+/// `cs_main_meshlet_early` over the pairs of the hierarchy walk
+/// ([`crate::walk`]): culls walk pair `y · row · WORKGROUP + id` as
+/// `cs_main_meshlet_pairs` does, then defers it or appends it to its
+/// meshlet's list as the early entry does.
+///
+/// Every uniform is read before the first branch, so no read is sunk into
+/// one. Bindings: see the crate docs.
+#[gpu_entry(compute(threads(64)))]
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_pairs_early")]`.
+// qual:allow(srp, max_parameters=11) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_pairs_early(i32)`"
+#[allow(clippy::too_many_arguments)]
+pub fn cs_main_meshlet_pairs_early(
+    id: u32,
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<MeshletParams>,
+    #[gpu(uniform, group = 0, binding = 4)] occlusion: Uniform<MeshletOcclusion>,
+    #[gpu(uniform, group = 0, binding = 15)] walk: Uniform<MeshletWalk>,
+    #[gpu(storage_buffer, group = 0, binding = 1, read_only)] objects: Storage<f32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 5, read_only)] bounds: Storage<f32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 6)] draw: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 7)] out: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 9)] deferred: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 10, read_only)] pyramid: Storage<f32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
+) {
+    let room = occlusion.field_u32::<ROOM_FIELD>();
+    let count_word = occlusion.field_u32::<DEFERRED_WORD_FIELD>();
+    let (object, meshlet, model, shape, list_stride) =
+        walked_pair!(id, (params, walk), (objects, bounds, walked));
+    let sinks = Sinks {
+        draw,
+        out,
+        deferred,
+    };
+    let kept = Kept {
+        pair: (object, meshlet),
+        sphere: world_sphere(model, shape),
+        list_stride,
+    };
+    defer_or_append((occlusion, pyramid), sinks, kept, (room, count_word));
 }
 
 /// Clamps the deferred count to the room, stores it after the room's
