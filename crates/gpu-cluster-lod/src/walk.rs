@@ -197,7 +197,7 @@ pub struct NodeVisit {
 }
 
 /// Visits a queue entry: drops it when its node's error surely does not
-/// show ([`node_misses`]), queues the instance with each child of an
+/// show (`node_misses`), queues the instance with each child of an
 /// inner node for the next pass, and gives a leaf's members — none for a
 /// dropped or an inner node. Any bindings: the meshlet culling's walk
 /// visits its entries the same way.
