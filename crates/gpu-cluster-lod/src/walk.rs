@@ -133,8 +133,11 @@ pub const NODE_BAND: f32 = 1.0 / 4096.0;
 
 /// The workgroups of a walk pass over `count` entries, at most `row` per
 /// row (`row ≥ 1`): `(x, y)` of its dispatch record, `x · y` workgroups
-/// of [`WORKGROUP`] invocations covering every entry.
+/// of [`WORKGROUP`] invocations covering every entry. Inlined: the
+/// meshlet culling's walk calls it, and an out-of-line call would link
+/// this crate's module (and its entries' uniform tables) into its own.
 #[must_use]
+#[inline(always)]
 pub fn walk_dispatch(count: u32, row: u32) -> (u32, u32) {
     let groups = count.div_ceil(WORKGROUP);
     let x = if groups < row { groups } else { row };
