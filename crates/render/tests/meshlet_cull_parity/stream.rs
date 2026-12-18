@@ -21,8 +21,8 @@ use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MeshletSet};
 use ornis_render::InstanceData;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    MeshletPair, MeshletScreen, MeshletStreamSnapshot, MeshletView, TriangleStreamConfig,
-    meshlet_cull_reference,
+    MeshletCull, MeshletPair, MeshletScreen, MeshletStreamSnapshot, MeshletView,
+    TriangleStreamConfig, meshlet_cull_reference,
 };
 use ornis_render::triangle_cull_reference;
 use wgpu::util::DeviceExt;
@@ -34,18 +34,18 @@ use super::{
 /// The target of the stream gates: a pixel spans about 8 cm 9 m away, so
 /// the near spheres' triangles cover pixel centres and the far ones'
 /// often do not.
-const TARGET: (u32, u32) = (160, 120);
+pub(super) const TARGET: (u32, u32) = (160, 120);
 /// Samples per pixel of the target (the pixel test needs one).
 const SINGLE_SAMPLE: u32 = 1;
 /// Words of one vertex row of the gate: the position only.
 const POSITION_WORDS: u32 = 3;
 /// A room for every kept pair of the field.
-const ROOMY: u32 = 4096;
+pub(super) const ROOMY: u32 = 4096;
 /// A room for a few kept pairs only: the rest go to the lists.
 const SMALL_ROOM: u32 = 16;
 /// At most one triangle verdict in this many (plus one) may differ from
 /// the reference's (a rounding tie of a test's threshold).
-const TIE_RATIO: usize = 1000;
+pub(super) const TIE_RATIO: usize = 1000;
 /// Corners of one triangle.
 const CORNERS: usize = 3;
 
@@ -69,31 +69,43 @@ fn tested_view(offset: Vec3) -> MeshletView {
 }
 
 /// One stream run: the culling's lists, the stream and the meshlets.
-struct StreamRun {
+pub(super) struct StreamRun {
     /// The lists' output and the listed instances.
-    run: Run,
+    pub(super) run: Run,
     /// The stream's output.
-    stream: MeshletStreamSnapshot,
+    pub(super) stream: MeshletStreamSnapshot,
     /// The meshlets.
-    set: MeshletSet,
+    pub(super) set: MeshletSet,
+    /// Whether the culling walked a DAG's hierarchy.
+    pub(super) walked: bool,
 }
 
 /// Runs `instances` under `view` through the culling with a stream of
 /// `room` pairs; [`None`] without an adapter.
 fn run_stream(instances: &[InstanceData], view: &MeshletView, room: u32) -> Option<StreamRun> {
-    let mut bench = Bench::new(instances)?;
+    let bench = Bench::new(instances)?;
+    let cull = bench.cull((ALL_ROWS, ALL_LEVELS));
+    stream_run((bench, cull), (instances, view, room), &positions())
+}
+
+/// [`run_stream`] on `bench` through `cull`, the drawn mesh's vertices at
+/// `positions`; [`None`] when a readback failed.
+pub(super) fn stream_run(
+    (mut bench, mut cull): (Bench, MeshletCull),
+    (instances, view, room): (&[InstanceData], &MeshletView, u32),
+    positions: &[[f32; 3]],
+) -> Option<StreamRun> {
     assert!(
         bench.geometry.upload_topology(&bench.device, &bench.set),
-        "the sphere's meshlets fit the stream"
+        "the meshlets fit the stream"
     );
     let vertices = bench
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("stream gate vertices"),
-            contents: bytemuck::cast_slice(&positions()),
+            contents: bytemuck::cast_slice(positions),
             usage: wgpu::BufferUsages::STORAGE,
         });
-    let mut cull = bench.cull((ALL_ROWS, ALL_LEVELS));
     cull.set_triangle_stream(Some(TriangleStreamConfig {
         room,
         stride: POSITION_WORDS,
@@ -107,6 +119,7 @@ fn run_stream(instances: &[InstanceData], view: &MeshletView, room: u32) -> Opti
         run,
         stream,
         set: bench.set,
+        walked: cull.walked(),
     })
 }
 
@@ -157,14 +170,14 @@ fn meshlet_triangles(set: &MeshletSet, meshlet: u32) -> Vec<[u32; CORNERS]> {
         .collect()
 }
 
-/// Per stream pair, the kernel's kept triangles against the reference's:
-/// `(triangles, dropped, differing)` over the whole stream.
-fn triangle_verdicts(
+/// Per stream pair, the kernel's kept triangles against the reference's
+/// over the mesh's `positions`: `(triangles, dropped, differing)` over
+/// the whole stream.
+pub(super) fn triangle_verdicts(
     run: &StreamRun,
-    instances: &[InstanceData],
+    (instances, positions): (&[InstanceData], &[[f32; 3]]),
     view: &MeshletView,
 ) -> (usize, usize, usize) {
-    let positions = positions();
     let mut kept: Vec<BTreeSet<[u32; CORNERS]>> = vec![BTreeSet::new(); run.stream.pairs.len()];
     for &(slot, corners) in &run.stream.triangles {
         let pair = run.stream.pairs[slot as usize];
@@ -182,7 +195,7 @@ fn triangle_verdicts(
         let model = instances[pair.object as usize].model_matrix;
         let target = (TARGET, SINGLE_SAMPLE);
         let reference =
-            triangle_cull_reference((&positions, 0), &indices, (model, view.view_proj), target);
+            triangle_cull_reference((positions, 0), &indices, (model, view.view_proj), target);
         triangles += source.len();
         dropped += source.len() - kept.len();
         differ += source
@@ -197,7 +210,7 @@ fn triangle_verdicts(
 /// Asserts the draw record of `run`'s stream of `room` pairs: whole
 /// triangles, at most its pairs' triangles and the room's slots, nothing
 /// written past it (when nothing was listed), one instance from index 0.
-fn assert_record(run: &StreamRun, room: u32) {
+pub(super) fn assert_record(run: &StreamRun, room: u32) {
     let stream = &run.stream;
     let [count, instances, first, base, first_instance] = stream.draw;
     let count = count as usize;
@@ -246,7 +259,7 @@ fn stream_field(offset: Vec3, room: u32) -> Option<FieldCounts> {
     let view = tested_view(offset);
     let run = run_stream(&instances, &view, room)?;
     let streamed = assert_pairs(&run, &instances, (&view, room)).len();
-    let (triangles, dropped, differ) = triangle_verdicts(&run, &instances, &view);
+    let (triangles, dropped, differ) = triangle_verdicts(&run, (&instances, &positions()), &view);
     assert!(
         differ <= triangles / TIE_RATIO + 1,
         "{differ} of {triangles} verdicts differ"

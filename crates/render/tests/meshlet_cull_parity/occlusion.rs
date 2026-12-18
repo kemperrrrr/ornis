@@ -20,9 +20,9 @@ const DEPTH_SIZE: (u32, u32) = (64, 48);
 /// instance of the field (the nearest lies about 5 m away).
 const WALL_DEPTH: f32 = 0.9;
 /// Share of the screen's columns the early pyramid's wall covers.
-const EARLY_WALL: f32 = 0.5;
+pub(super) const EARLY_WALL: f32 = 0.5;
 /// Share the late pyramid's wall covers: some deferred pairs show.
-const LATE_WALL: f32 = 0.25;
+pub(super) const LATE_WALL: f32 = 0.25;
 /// Relative change of a sphere's reach inside which the Hi-Z test may
 /// decide either way (the kernel's and the reference's centres differ by
 /// roundings).
@@ -31,13 +31,13 @@ const HIZ_BAND: f32 = 1.0 / 256.0;
 /// What one two-phase run left: the early phase's output (its lists and
 /// the deferred pairs), the late phase's (its lists), and the instances
 /// the culler listed per level.
-struct Phases {
+pub(super) struct Phases {
     /// After the early phase.
-    early: MeshletSnapshot,
+    pub(super) early: MeshletSnapshot,
     /// After the late phase.
-    late: MeshletSnapshot,
+    pub(super) late: MeshletSnapshot,
     /// Per culled level, the `PerObject` indices the culler listed.
-    listed: Vec<Vec<u32>>,
+    pub(super) listed: Vec<Vec<u32>>,
 }
 
 /// Levels of the pyramid of a `size` depth: halved (rounded up) down to
@@ -54,7 +54,7 @@ fn level_count((mut width, mut height): (u32, u32)) -> u32 {
 /// The pyramid of a [`DEPTH_SIZE`] depth holding the wall at
 /// [`WALL_DEPTH`] over the share `edge` of its columns from the left,
 /// nothing (`1`) elsewhere.
-fn wall_pyramid(edge: f32) -> Vec<f32> {
+pub(super) fn wall_pyramid(edge: f32) -> Vec<f32> {
     let (width, height) = DEPTH_SIZE;
     let wall = edge * width as f32;
     let depth: Vec<f32> = (0..height)
@@ -78,10 +78,21 @@ fn upload(device: &wgpu::Device, pyramid: &[f32]) -> wgpu::Buffer {
 fn run_occluded(
     instances: &[InstanceData],
     view: &MeshletView,
-    (early, late): (Option<&[f32]>, &[f32]),
+    pyramids: (Option<&[f32]>, &[f32]),
 ) -> Option<(Phases, MeshletSet)> {
     let bench = Bench::new(instances)?;
     let mut cull = MeshletCull::new(&bench.device);
+    let phases = two_phases((&bench, &mut cull), (instances, view), pyramids)?;
+    Some((phases, bench.set))
+}
+
+/// [`run_occluded`] on `bench` through `cull`; [`None`] when a readback
+/// failed.
+pub(super) fn two_phases(
+    (bench, cull): (&Bench, &mut MeshletCull),
+    (instances, view): (&[InstanceData], &MeshletView),
+    (early, late): (Option<&[f32]>, &[f32]),
+) -> Option<Phases> {
     let levels = level_count(DEPTH_SIZE);
     let early_buffer = upload(&bench.device, early.unwrap_or(late));
     let late_buffer = upload(&bench.device, late);
@@ -94,7 +105,7 @@ fn run_occluded(
     let (device, queue) = (&bench.device, &bench.queue);
     let mut after_early = None;
     for _ in 0..FRAMES {
-        let mut encoder = bench.stage(&mut cull, view, instances);
+        let mut encoder = bench.stage(cull, view, instances);
         assert!(cull.stage_occlusion((device, queue), &occlusion), "staged");
         let scene = (&bench.culler, &bench.geometry);
         let recorded = cull.record_early((device, &mut encoder), scene, &early_buffer);
@@ -107,12 +118,11 @@ fn run_occluded(
         assert!(recorded, "the late phase records");
         queue.submit([encoder.finish()]);
     }
-    let phases = Phases {
+    Some(Phases {
         early: after_early?,
         late: cull.snapshot(device, queue)?,
-        listed: bench.listed(&cull)?,
-    };
-    Some((phases, bench.set))
+        listed: bench.listed(cull)?,
+    })
 }
 
 /// Whether the reference's Hi-Z test hides `pair` of the scene (`set`
@@ -163,13 +173,26 @@ fn unique(pairs: &[MeshletPair]) -> BTreeSet<MeshletPair> {
     set
 }
 
+/// The reference's survivors of the frustum and cone tests among the pairs
+/// `phases` listed, and their ties.
+fn plain_reference(
+    phases: &Phases,
+    (set, instances, view): (&MeshletSet, &[InstanceData], &MeshletView),
+) -> (BTreeSet<MeshletPair>, BTreeSet<MeshletPair>) {
+    let reference = meshlet_cull_reference(set, &models(instances), &phases.listed, view);
+    let ties = ties(&phases.listed, set, instances, view);
+    (reference.into_iter().collect(), ties)
+}
+
 /// Asserts both phases of `phases` match the reference against the
-/// `early` (none: no previous frame) and the `late` pyramid; the deferred
-/// pairs and those the late phase listed.
-fn assert_two_phases(
+/// `early` (none: no previous frame) and the `late` pyramid, the early
+/// phase's survivors `reference` but for `ties`; the deferred pairs and
+/// those the late phase listed.
+pub(super) fn assert_two_phases(
     phases: &Phases,
     (set, instances, view): (&MeshletSet, &[InstanceData], &MeshletView),
     (early, late): (Option<&[f32]>, &[f32]),
+    (reference, ties): (&BTreeSet<MeshletPair>, &BTreeSet<MeshletPair>),
 ) -> (usize, usize) {
     let models: &[Mat4] = &models(instances);
     let listed = unique(&phases.early.pairs);
@@ -185,11 +208,8 @@ fn assert_two_phases(
     );
     // Together they are the frustum and cone tests' survivors.
     let survivors: BTreeSet<MeshletPair> = listed.union(&deferred).copied().collect();
-    let reference = meshlet_cull_reference(set, models, &phases.listed, view);
-    let reference: BTreeSet<MeshletPair> = reference.into_iter().collect();
-    let ties = ties(&phases.listed, set, instances, view);
     let stray: Vec<&MeshletPair> = survivors
-        .symmetric_difference(&reference)
+        .symmetric_difference(reference)
         .filter(|pair| !ties.contains(pair))
         .collect();
     assert!(stray.is_empty(), "the frustum and cone tests: {stray:?}");
@@ -221,7 +241,9 @@ fn gpu_parity_meshlet_occlusion_matches_the_reference_in_both_phases() {
     let Some((phases, set)) = run_occluded(&instances, &view, pyramids) else {
         return;
     };
-    let (deferred, shown) = assert_two_phases(&phases, (&set, &instances, &view), pyramids);
+    let scene = (&set, instances.as_slice(), &view);
+    let (reference, ties) = plain_reference(&phases, scene);
+    let (deferred, shown) = assert_two_phases(&phases, scene, pyramids, (&reference, &ties));
     assert!(deferred > 0, "the early wall hides pairs");
     assert!(shown > 0, "the narrower late wall shows some of them");
     assert!(shown < deferred, "and still hides others");
@@ -239,7 +261,9 @@ fn gpu_parity_meshlet_occlusion_without_a_previous_pyramid_lists_every_pair_earl
     let Some((phases, set)) = run_occluded(&instances, &view, pyramids) else {
         return;
     };
-    let (deferred, shown) = assert_two_phases(&phases, (&set, &instances, &view), pyramids);
+    let scene = (&set, instances.as_slice(), &view);
+    let (reference, ties) = plain_reference(&phases, scene);
+    let (deferred, shown) = assert_two_phases(&phases, scene, pyramids, (&reference, &ties));
     assert_eq!((deferred, shown), (0, 0), "nothing deferred, nothing late");
     assert!(!phases.early.pairs.is_empty(), "every survivor draws early");
 }
