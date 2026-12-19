@@ -1,0 +1,173 @@
+name: Fuzz Nightly
+
+# Long fuzzing sessions for the external-input parsers (scene.ron, .mtlx,
+# the HTTP /api/command payload). The per-push Quality gate only runs a
+# 200-run smoke (`fuzz-scene` / `fuzz-editor` in `cargo xtask quality
+# --everything`); growing the corpus and finding deeper crashes needs
+# minutes per target, so it runs here overnight.
+#
+# Every target file in `fuzz/fuzz_targets/` is discovered by the
+# `targets` job and fuzzed in its own matrix leg (`cargo fuzz list` is
+# not used: discovery must not depend on the fuzz toolchain being
+# installed in a job that only reads the tree).
+#
+# Corpus: the seeded corpus is committed under `fuzz/corpus/<target>`.
+# Each run restores the newest cached corpus, appends its new inputs and
+# saves it back under a fresh key (cache entries are immutable, so a
+# per-run key + `restore-keys` prefix is the standard rolling pattern).
+# The corpus and any crash inputs are also uploaded as artifacts: a
+# crash artifact is the regression-test input (`cargo fuzz tmin`, then a
+# committed test), the corpus is the next run's starting point even
+# after the cache expires.
+#
+# Bounded budget: `-max_total_time` caps each leg; the job timeout is the
+# backstop for a hung input (`-timeout` bounds a single input).
+
+on:
+  schedule:
+    - cron: '0 4 * * *' # 04:00 UTC daily, after the other nightlies
+  workflow_dispatch:
+
+# A manual dispatch on top of the nightly run must not start a second
+# long fuzz session for the same target — queue behind it instead.
+concurrency:
+  group: fuzz-nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned by date, same policy as miri-nightly.yml: a floating nightly
+  # silently changes meaning on a toolchain regression. Bump deliberately.
+  NIGHTLY_TOOLCHAIN: nightly-2026-10-09
+  # Seconds per target; three targets run in parallel matrix legs.
+  FUZZ_SECONDS: '600'
+
+permissions:
+  contents: read
+
+jobs:
+  # Reads the target list from the tree so a new `fuzz_targets/*.rs`
+  # (plus its `[[bin]]` entry in fuzz/Cargo.toml) is picked up with no
+  # workflow edit. Output is a JSON array for `fromJSON` in the matrix.
+  targets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - id: list
+        name: Discover fuzz targets
+        shell: bash
+        run: |
+          # No targets yet must yield an empty matrix, not the literal glob.
+          shopt -s nullglob
+          list="$(
+            for f in fuzz/fuzz_targets/*.rs; do
+              basename "$f" .rs
+            done | sort | jq -R -s -c 'split("\n") | map(select(length > 0))'
+          )"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "fuzz targets: $list"
+
+  fuzz:
+    needs: targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      # One crashing target must not hide the others' results.
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.list) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      # The action SHA must come from dtolnay's `master`: per-version
+      # branches hard-code their toolchain and ignore the input (see the
+      # long note in miri-nightly.yml).
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master (honours the `toolchain` input)
+        with:
+          toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
+
+      # cargo-fuzz is not a workspace member (own lockfile under fuzz/),
+      # so the fuzz target dir is declared explicitly for the cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: fuzz-nightly
+          workspaces: |
+            . -> target
+            fuzz -> target
+
+      # Not on taiki-e/install-action: cargo-fuzz is not in its tool
+      # manifest. Pinned like every other CI tool for reproducibility.
+      # The compiled binary is cached across runs (same pattern as critcmp
+      # in performance.yml): a cache hit skips the rebuild in every leg.
+      - name: Cache cargo-fuzz binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-fuzz
+        shell: bash
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            cargo install cargo-fuzz --locked --version 0.13.2
+          fi
+          cargo fuzz --version
+
+      - name: Restore corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          # Fresh key per run => a new entry is saved; restore-keys finds
+          # the newest previous one. Immutable entries, rolling prefix.
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Fuzz ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p target
+          cargo +"$NIGHTLY_TOOLCHAIN" fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="$FUZZ_SECONDS" \
+            -timeout=60 \
+            -rss_limit_mb=4096 \
+            2>&1 | tee "target/fuzz-${{ matrix.target }}.log"
+
+      # Always: a crash ends the step above with a non-zero exit, and the
+      # reproducer written to fuzz/artifacts/<target>/ is exactly what the
+      # next regression test needs.
+      - name: Upload crash artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Upload corpus
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload fuzz log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-log-${{ matrix.target }}
+          path: target/fuzz-${{ matrix.target }}.log
+          retention-days: 14
+          if-no-files-found: warn

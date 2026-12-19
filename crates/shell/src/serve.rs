@@ -138,6 +138,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // Dropping the read bit is a POSIX permission model; Windows has no
+    // `PermissionsExt`/`from_mode`, so the test is Unix-only (the branch it
+    // covers is still compiled and exercised on Linux/macOS CI).
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_file_answers_500() {
         use std::os::unix::fs::PermissionsExt;

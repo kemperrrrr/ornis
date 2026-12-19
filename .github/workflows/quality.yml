@@ -122,6 +122,9 @@ jobs:
   #   macos  — clippy + test of `-p ornis-shell` on macos-latest: the native
   #            viewport is `cfg(target_os = "macos")`, so nothing else in this
   #            workflow compiles it
+  #   windows — conservative Windows gate (issue #439): workspace `cargo check
+  #            --all-targets` plus unit tests of platform-neutral, non-GPU
+  #            crates; limits are listed in the job
   fast:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -664,6 +667,74 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      # No rustfmt/clippy components: this job runs neither (fmt is in
+      # `fast`, clippy in `clippy`/`clippy-wasm`).
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: windows
+
+      # Deliberately conservative (issue #439): this is the first Windows
+      # gate, so it proves the whole workspace *compiles* for the Windows
+      # target (every crate, every target: libs, bins, tests, benches)
+      # before promising a full test matrix.
+      - name: Compile check (workspace, all targets)
+        shell: bash
+        run: |
+          mkdir -p target
+          cargo check --workspace --all-targets --locked 2>&1 | tee target/quality-windows.log
+
+      # Unit tests only for crates whose test harness is platform-neutral:
+      # no GPU adapter, no window, no wasm32 target and no Unix-only
+      # fixtures. Excluded on purpose (the compile check above still covers
+      # them):
+      # - ornis-render / ornis-wgpu-backend / gpu-*: need a GPU adapter;
+      #   parity gates run on lavapipe in the Linux `gpu` shard.
+      # - ornis-physics / ornis-animation: dev-deps pull the GPU backend
+      #   (test-util), so a Windows runner with a software adapter could run
+      #   device tests that are tuned for lavapipe.
+      # - ornis-shell / ornis-app / ornis-audio / ornis-editor* /
+      #   ornis-wasm / ornis-runner: window, webview, audio device, wasm32
+      #   or editor-frontend tooling.
+      # - doctests are skipped here (`--lib --tests`); the Linux shards run
+      #   them.
+      - name: Unit tests (platform-neutral crates)
+        shell: bash
+        run: |
+          cargo test --no-fail-fast --locked --lib --tests \
+            -p ornis-core \
+            -p ornis-assets \
+            -p ornis-materialx \
+            -p editor-backend \
+            -p editor-protocol \
+            -p ornis-gameplay \
+            -p ornis-schedule \
+            -p ornis-input \
+            -p ornis-gltf \
+            -p ornis-mesh-editor \
+            -p ornis-texture \
+            2>&1 | tee -a target/quality-windows.log
+
+      - name: Upload shard log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-log-windows
+          path: target/quality-windows.log
+          retention-days: 7
+          if-no-files-found: warn
+
   # Merges the five shard logs and preserves the old single-job reporting:
   # one digest comment (QUALITY SUMMARY + tail) plus the full merged log as
   # chunked comments. Runs even when shards fail; stays silent on success.
@@ -677,7 +748,7 @@ jobs:
   report:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [fast, clippy, clippy-wasm, test, gpu, docs, macos]
+    needs: [fast, clippy, clippy-wasm, test, gpu, docs, macos, windows]
     # Posts failure-digest PR comments — the only gate job that needs
     # `pull-requests: write`. Explicit `contents: read` because a
     # job-level block replaces the workflow default.
