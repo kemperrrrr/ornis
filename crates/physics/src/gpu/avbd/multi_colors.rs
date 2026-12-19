@@ -5,8 +5,8 @@
 //! and a single final pose readback.
 
 use super::{
-    F32_BYTES, GpuAvbdColorInput, GpuAvbdPose, GpuAvbdSceneId, GpuDispatchError, MAX_COLOR_SLOTS,
-    SceneMetadata, WgpuAvbdMultiSolver, multi_workgroups,
+    F32_BYTES, GpuAvbdColorInput, GpuAvbdPose, GpuAvbdSceneId, GpuDispatchError, GpuSweepProfile,
+    MAX_COLOR_SLOTS, SceneMetadata, WgpuAvbdMultiSolver, multi_workgroups,
 };
 use crate::body::RigidBody;
 use crate::gpu::GpuContactScene;
@@ -167,7 +167,6 @@ impl WgpuAvbdMultiSolver {
     /// buffers beyond the device limits, stale scene tokens, invalid staged
     /// state, an exceeded workgroup limit, or device failures.
     // qual:allow(srp, max_parameters=6) reason: "the colour sweep is one public entry: bodies, poses, colours, scene token, activity mask and dt are all distinct caller inputs"
-    // qual:allow(iosp) reason: "the fused sweep is the integration boundary: it sequences upload, submit and readback of exactly one submission"
     pub fn sweep_body_deltas_dual_staged_colors(
         &self,
         bodies: &mut [RigidBody],
@@ -177,6 +176,50 @@ impl WgpuAvbdMultiSolver {
         active: &[bool],
         dt: f32,
     ) -> Result<GpuContactScene, GpuDispatchError> {
+        self.sweep_colors_impl(bodies, poses, colors, scene_id, active, dt, None)
+    }
+
+    /// Profiling twin of [`Self::sweep_body_deltas_dual_staged_colors`]: the
+    /// same work plus the [`GpuSweepProfile`] wall-clock split. Benchmarks only;
+    /// errors are those of the ordinary sweep.
+    #[doc(hidden)]
+    // qual:allow(srp, max_parameters=6) reason: "profiling twin takes the same six caller inputs as the ordinary sweep"
+    pub fn sweep_body_deltas_dual_staged_colors_profiled(
+        &self,
+        bodies: &mut [RigidBody],
+        poses: &[GpuAvbdPose],
+        colors: &[GpuAvbdColorInput<'_>],
+        scene_id: GpuAvbdSceneId,
+        active: &[bool],
+        dt: f32,
+    ) -> Result<(GpuContactScene, GpuSweepProfile), GpuDispatchError> {
+        let mut profile = GpuSweepProfile::default();
+        let scene = self.sweep_colors_impl(
+            bodies,
+            poses,
+            colors,
+            scene_id,
+            active,
+            dt,
+            Some(&mut profile),
+        )?;
+        Ok((scene, profile))
+    }
+
+    // qual:allow(srp, max_parameters=7) reason: "the implementation adds the optional profile sink to the six caller inputs"
+    // qual:allow(iosp) reason: "the fused sweep is the integration boundary: it sequences upload, submit and readback of exactly one submission"
+    #[allow(clippy::too_many_arguments)]
+    fn sweep_colors_impl(
+        &self,
+        bodies: &mut [RigidBody],
+        poses: &[GpuAvbdPose],
+        colors: &[GpuAvbdColorInput<'_>],
+        scene_id: GpuAvbdSceneId,
+        active: &[bool],
+        dt: f32,
+        mut profile: Option<&mut GpuSweepProfile>,
+    ) -> Result<GpuContactScene, GpuDispatchError> {
+        let started = std::time::Instant::now();
         let bodies_count = self.validate_color_inputs(bodies, active, poses, colors)?;
         if bodies_count == 0 {
             self.dual_update_scene(scene_id)?;
@@ -206,8 +249,10 @@ impl WgpuAvbdMultiSolver {
             0,
             bodies_count as u64 * GpuAvbdPose::STRIDE,
         );
+        let staged = std::time::Instant::now();
         self.queue.submit([encoder.finish()]);
         super::super::wait_for_device(&self.device)?;
+        let submitted = std::time::Instant::now();
         #[cfg(test)]
         if self
             .fail_after_submit
@@ -218,6 +263,11 @@ impl WgpuAvbdMultiSolver {
         let oks = self.map_color_oks(colors.len(), bodies_count)?;
         let scene = self.map_contact_dual_scene(metadata)?;
         self.apply_device_poses(bodies, bodies_count, &oks, active)?;
+        if let Some(profile) = profile.as_mut() {
+            profile.staging += staged.duration_since(started);
+            profile.submit_wait += submitted.duration_since(staged);
+            profile.readback_apply += std::time::Instant::now().duration_since(submitted);
+        }
         Ok(scene)
     }
 }

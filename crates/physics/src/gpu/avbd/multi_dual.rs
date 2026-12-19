@@ -225,6 +225,8 @@ impl WgpuAvbdMultiSolver {
             points: metadata.points,
             joints_off: metadata.joints_off as usize,
             joints: metadata.joints,
+            joint_incidence_off: 0,
+            joint_incidence: 0,
         })
     }
 

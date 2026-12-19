@@ -15,7 +15,7 @@
 //! Micro-sweep and batched-dispatch numbers are secondary submission-cost
 //! diagnostics, not a claim that the whole solver is device-resident.
 
-// qual:allow(srp, file_length=345) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
+// qual:allow(srp, file_length=407) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
 fn main() {
     work::entry();
 }
@@ -23,7 +23,7 @@ fn main() {
 mod work {
     use glam::Vec3;
     use ornis_physics::avbd::AvbdEngine;
-    use ornis_physics::gpu::{GpuAvbdPose, WgpuAvbdMultiSolver};
+    use ornis_physics::gpu::{GpuAvbdPose, GpuStepProfile, WgpuAvbdMultiSolver};
     use ornis_physics::{PhysicsEngine, RigidBody};
     use std::sync::Arc;
     use std::time::Instant;
@@ -51,11 +51,22 @@ mod work {
     /// Independent timed repetitions per measurement (median + spread).
     const RUNS: usize = 5;
     const MS_PER_SEC: f64 = 1e3;
+    /// Percentage scale for the profile share.
+    const PERCENT: f64 = 100.0;
     const DEFAULT_STACKS: usize = 4;
     const DEFAULT_PER_STACK: usize = 8;
     const TOTAL_STEPS: usize = WARMUP_STEPS + RUNS * STEPS;
     // Independent parity gate, matching the existing full-engine test horizon.
     // Longer benchmark runs only report drift; they never weaken this bound.
+    //
+    // These limits are a stability tripwire, not a physical tolerance. They
+    // were chosen from the observed 180-step drift of the settled stack on M1
+    // and lavapipe with at least ~35% headroom over the worst run, then rounded
+    // (position 0.0303 -> 0.05, quaternion 0.0102 -> 0.02, linear velocity
+    // 0.0369 -> 0.05, angular velocity 0.0302 -> 0.1). A box stack is chaotic,
+    // so this gate can flicker on a Mesa or reduction-order change without a
+    // code change; the one-step local error below is printed to separate
+    // solver disagreement from accumulated chaos.
     const PARITY_STEPS: usize = 180;
     const POSITION_LIMIT: f32 = 0.05;
     const ORIENTATION_LIMIT: f32 = 0.02;
@@ -162,13 +173,15 @@ mod work {
             drift.angular_velocity = drift
                 .angular_velocity
                 .max(cpu.angular_velocity.distance(gpu.angular_velocity));
-            for (cpu, gpu) in cpu
-                .orientation
-                .to_array()
-                .into_iter()
-                .zip(gpu.orientation.to_array())
-            {
-                drift.orientation = drift.orientation.max((cpu - gpu).abs());
+            // q and -q are the same rotation: align the sign before comparing
+            // lanes, or a flipped sign would report drift ~2 with zero angular
+            // error.
+            let q_cpu = cpu.orientation.to_array();
+            let q_gpu = gpu.orientation.to_array();
+            let dot: f32 = q_cpu.iter().zip(q_gpu).map(|(a, b)| a * b).sum();
+            let sign = if dot < 0.0 { -1.0 } else { 1.0 };
+            for (cpu, gpu) in q_cpu.into_iter().zip(q_gpu) {
+                drift.orientation = drift.orientation.max((cpu - sign * gpu).abs());
             }
         }
         drift
@@ -228,6 +241,7 @@ mod work {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         capacities: (usize, usize),
+        steps: usize,
     ) -> TrajectoryDrift {
         let (max_rows, scene_words) = capacities;
         let n = initial.body_count();
@@ -242,12 +256,39 @@ mod work {
         let mut cpu = initial.clone();
         let mut gpu = initial.clone();
         gpu.set_gpu_multi_solver(Some(Arc::new(solver)));
-        for _ in 0..PARITY_STEPS {
+        for _ in 0..steps {
             cpu.step(DT);
             gpu.step(DT);
         }
-        assert_eq!(gpu.gpu_fallback_steps(), 0, "parity run must use device");
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "parity run must use device: {:?} {:?}",
+            gpu.gpu_last_fallback_reason(),
+            gpu.gpu_last_fallback_error()
+        );
         trajectory_drift(&cpu, &gpu)
+    }
+
+    /// Long-horizon parity plus the one-step local error from the same input.
+    ///
+    /// The local figure separates solver disagreement from the chaotic
+    /// accumulation the long horizon measures.
+    fn parity_pair(
+        initial: &AvbdEngine,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        capacities: (usize, usize),
+    ) -> (TrajectoryDrift, TrajectoryDrift) {
+        let parity = measure_parity(
+            initial,
+            device.clone(),
+            queue.clone(),
+            capacities,
+            PARITY_STEPS,
+        );
+        let local = measure_parity(initial, device, queue, capacities, 1);
+        (parity, local)
     }
 
     /// End-to-end: unified colour assembly, both dual domains, one pose
@@ -258,7 +299,7 @@ mod work {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         capacities: (usize, usize),
-    ) -> (Sample, u64, AvbdEngine) {
+    ) -> (Sample, u64, AvbdEngine, Option<GpuStepProfile>) {
         let (max_rows, scene_words) = capacities;
         let n = engine.body_count();
         let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
@@ -270,8 +311,12 @@ mod work {
         )
         .expect("engine multi solver");
         engine.set_gpu_multi_solver(Some(Arc::new(solver)));
+        // Profiling adds a few `Instant::now` calls per iteration, negligible
+        // against the millisecond-scale sweep it measures.
+        engine.set_gpu_profile(true);
         let ms = timed(|| engine.step(DT));
-        (ms, engine.gpu_fallback_steps(), engine)
+        let profile = engine.gpu_profile();
+        (ms, engine.gpu_fallback_steps(), engine, profile)
     }
 
     // qual:allow(complexity,error_handling) reason: "benchmark entry: GPU setup and scene generation are prerequisites, not recoverable measurement inputs"
@@ -306,14 +351,14 @@ mod work {
         assert!(solver.runs_on_device(), "multi solver must dispatch");
         assert_eq!(systems.len(), n_bodies, "one system per body");
         let (sweep_ms, two_submit_ms, batch_ms) = measure_sweep(&initial, &solver, n_bodies);
-        let parity = measure_parity(
+        let (parity, local_parity) = parity_pair(
             &initial,
             device.clone(),
             queue.clone(),
             (max_rows, scene_words),
         );
         let (cpu_ms, cpu_engine) = measure_cpu(initial.clone());
-        let (engine_ms, fallbacks, gpu_engine) =
+        let (engine_ms, fallbacks, gpu_engine, profile) =
             measure_engine(initial, device, queue, (max_rows, scene_words));
         let drift = trajectory_drift(&cpu_engine, &gpu_engine);
 
@@ -331,6 +376,8 @@ mod work {
             fallbacks,
             drift,
             parity,
+            local_parity,
+            profile,
         );
         assert_eq!(fallbacks, 0, "the full-step measurement must run on device");
         assert!(parity.position <= POSITION_LIMIT, "parity {parity:?}");
@@ -349,7 +396,7 @@ mod work {
     }
 
     /// Print the measured shapes, each labelled with what it actually measures.
-    // qual:allow(srp, max_parameters=13) reason: "one report prints the adapter, four timing distributions, fallback count and every parity field without hiding measurement context"
+    // qual:allow(srp, max_parameters=16) reason: "one report prints the adapter, four timing distributions, fallback count, every parity field and the step profile without hiding measurement context"
     #[allow(clippy::too_many_arguments)]
     fn report(
         adapter: &str,
@@ -365,6 +412,8 @@ mod work {
         fallbacks: u64,
         drift: TrajectoryDrift,
         parity: TrajectoryDrift,
+        local_parity: TrajectoryDrift,
+        profile: Option<GpuStepProfile>,
     ) {
         println!("adapter: {adapter}");
         println!("scene: {stacks}x{per_stack} boxes, {n_bodies} bodies, {STEPS} steps");
@@ -417,8 +466,51 @@ mod work {
             parity.linear_velocity, parity.angular_velocity
         );
         println!(
+            "one-step local parity drift: position {:.6} m, max quaternion lane {:.6}, linear {:.6} m/s, angular {:.6} rad/s",
+            local_parity.position,
+            local_parity.orientation,
+            local_parity.linear_velocity,
+            local_parity.angular_velocity
+        );
+        print_profile(profile);
+        println!(
             "parity limits: position {POSITION_LIMIT}, quaternion {ORIENTATION_LIMIT}, linear {LINEAR_VELOCITY_LIMIT}, angular {ANGULAR_VELOCITY_LIMIT}"
         );
         println!("(each line: median [min..max] over {RUNS} runs of {STEPS} steps)");
+    }
+
+    /// Print the engine step wall-clock split accumulated over the timed run.
+    fn print_profile(profile: Option<GpuStepProfile>) {
+        let Some(profile) = profile else {
+            return;
+        };
+        let per_step =
+            |value: std::time::Duration| value.as_secs_f64() * MS_PER_SEC / TOTAL_STEPS as f64;
+        let (staging, submit, readback) = (
+            per_step(profile.host_staging),
+            per_step(profile.submit_wait),
+            per_step(profile.readback_apply),
+        );
+        let total = staging + submit + readback;
+        let share = |value: f64| {
+            if total > 0.0 {
+                PERCENT * value / total
+            } else {
+                0.0
+            }
+        };
+        println!("engine step breakdown (ms/step, share of profiled total):");
+        println!(
+            "  host discovery+colouring+staging: {staging:.3} ms ({:.0}%)",
+            share(staging)
+        );
+        println!(
+            "  submit+wait:                      {submit:.3} ms ({:.0}%)",
+            share(submit)
+        );
+        println!(
+            "  readback+apply:                   {readback:.3} ms ({:.0}%)",
+            share(readback)
+        );
     }
 }

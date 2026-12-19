@@ -322,8 +322,9 @@ const ROW_SIGN_OFFSET: u32 = 8;
 /// Word carrying pure-angular kind in scalar-row padding.
 const ROW_KIND_OFFSET: u32 = 9;
 /// Words per rung-3 system record: mass/state (12), row range/shape (4),
-/// inertial/step-start poses (16), pair range (2), solve flag/pad (2).
-const MULTI_SYSTEM_WORDS: u32 = 36;
+/// inertial/step-start poses (16), pair range (2), solve flag/pad (2),
+/// joint range (2), pad (2).
+const MULTI_SYSTEM_WORDS: u32 = 40;
 /// Word of `row_start` inside a rung-3 system record.
 const ROW_START_WORD: u32 = 12;
 /// Word of `row_count` inside a rung-3 system record.
@@ -334,6 +335,10 @@ const PAIR_START_WORD: u32 = 32;
 const PAIR_COUNT_WORD: u32 = 33;
 /// Word of the independent per-dispatch solve gate.
 const SOLVE_ENABLED_WORD: u32 = 34;
+/// Word of this body's first entry in the joint incidence list.
+const JOINT_START_WORD: u32 = 36;
+/// Word of this body's incident joint count.
+const JOINT_COUNT_WORD: u32 = 37;
 
 // Contact scene layout: the host reuses these constants for packing.
 /// Words per packed contact pair.
@@ -1366,6 +1371,23 @@ struct JointDual {
     fixed: f32,
 }
 
+/// Rotated anchors and offsets shared by every joint row domain.
+///
+/// The primal and dual passes evaluate the same six `quat_apply` products for
+/// one joint. Computing them once here keeps that cost per joint instead of per
+/// row domain.
+#[derive(Clone, Copy)]
+struct JointFrames {
+    ra: [f32; 3],
+    rb: [f32; 3],
+    ra0: [f32; 3],
+    rb0: [f32; 3],
+    dra: [f32; 3],
+    dra0: [f32; 3],
+    offset: [f32; LINEAR_DOFS as usize],
+    offset0: [f32; LINEAR_DOFS as usize],
+}
+
 // qual:allow(dry, fragment) reason: "the nine writes are the direct matrix form of the CPU geometric stiffness; a loop would obscure the lane mapping"
 fn geometric_stiffness_ball_socket(k: usize, v: [f32; 3]) -> [[f32; 3]; 3] {
     let mut m = [[0.0f32; 3]; 3];
@@ -1394,25 +1416,48 @@ fn unit_axis(k: usize) -> [f32; 3] {
 }
 
 impl JointDual {
-    // qual:allow(test_quality, untested) reason: "Ball/Fixed linear rows are compared with the real CPU dual_update in the device joint oracle"
+    /// Rotate both bodies' anchors in the live and step-start frames once.
+    ///
+    /// Fixed joints also carry the assembly anchor offset, so the two offsets
+    /// are folded here instead of recomputed per row domain.
     #[inline(always)]
-    fn update_linear(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
-        // qual:allow(dry, fragment) reason: "dual and primal paths deliberately evaluate the same six live/initial anchor transforms"
+    fn frames(&self) -> JointFrames {
         let ra = quat_apply(self.a.q, self.la);
         let rb = quat_apply(self.b.q, self.lb);
         let ra0 = quat_apply(self.a.q0, self.la);
         let rb0 = quat_apply(self.b.q0, self.lb);
         let dra = quat_apply(self.a.q, self.dref);
         let dra0 = quat_apply(self.a.q0, self.dref);
+        let zero = [0.0; LINEAR_DOFS as usize];
+        JointFrames {
+            ra,
+            rb,
+            ra0,
+            rb0,
+            dra,
+            dra0,
+            offset: if self.fixed > FLAG_BIAS { dra } else { zero },
+            offset0: if self.fixed > FLAG_BIAS { dra0 } else { zero },
+        }
+    }
+
+    // qual:allow(test_quality, untested) reason: "Ball/Fixed linear rows are compared with the real CPU dual_update in the device joint oracle"
+    #[inline(always)]
+    fn update_linear(
+        &self,
+        scene: &Storage<f32, 0, 7, ReadWrite>,
+        base: u32,
+        frames: &JointFrames,
+    ) {
         let mut lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
         let mut pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
         let mut lane = 0u32;
         while lane < LINEAR_DOFS {
             let i = lane as usize;
-            let live = self.a.side.pos[i] + ra[i] - self.b.side.pos[i] - rb[i];
-            let initial = self.a.side.pos0[i] + ra0[i] - self.b.side.pos0[i] - rb0[i];
+            let live = self.a.side.pos[i] + frames.ra[i] - self.b.side.pos[i] - frames.rb[i];
+            let initial = self.a.side.pos0[i] + frames.ra0[i] - self.b.side.pos0[i] - frames.rb0[i];
             let c = if self.fixed > FLAG_BIAS {
-                live + dra[i] - ALPHA * (initial + dra0[i])
+                live + frames.dra[i] - ALPHA * (initial + frames.dra0[i])
             } else {
                 live - ALPHA * initial
             };
@@ -1456,6 +1501,7 @@ impl JointDual {
     }
 
     // qual:allow(test_quality, untested) reason: "device joint primal/dual parity is exercised by the fused Ball/Fixed scene test"
+    // qual:allow(srp, max_parameters=6) reason: "row assembly needs the packed scene, joint base, solving body, the shared matrix/residual and the precomputed frames"
     fn stamp_linear_rows(
         &self,
         scene: &Storage<f32, 0, 7, ReadWrite>,
@@ -1463,43 +1509,31 @@ impl JointDual {
         index: u32,
         h: &mut [f32; MATRIX_ELEMS],
         b: &mut [f32; DOF],
+        frames: &JointFrames,
     ) -> [f32; 3] {
-        // qual:allow(dry, fragment) reason: "live and initial anchor transforms intentionally mirror JointDual::update_linear"
-        let ra = quat_apply(self.a.q, self.la);
-        let rb = quat_apply(self.b.q, self.lb);
-        let ra0 = quat_apply(self.a.q0, self.la);
-        let rb0 = quat_apply(self.b.q0, self.lb);
-        let dra = quat_apply(self.a.q, self.dref);
-        let dra0 = quat_apply(self.a.q0, self.dref);
-        let offset = if self.fixed > FLAG_BIAS {
-            dra
-        } else {
-            [0.0; LINEAR_DOFS as usize]
-        };
-        let offset0 = if self.fixed > FLAG_BIAS {
-            dra0
-        } else {
-            [0.0; LINEAR_DOFS as usize]
-        };
         let lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
         let pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
         let mut fl = [0.0f32; LINEAR_DOFS as usize];
         let mut lane = 0u32;
         while lane < LINEAR_DOFS {
             let i = lane as usize;
-            let live = self.a.side.pos[i] + ra[i] - self.b.side.pos[i] - rb[i];
-            let initial = self.a.side.pos0[i] + ra0[i] - self.b.side.pos0[i] - rb0[i];
-            let c = live + offset[i] - ALPHA * (initial + offset0[i]);
+            let live = self.a.side.pos[i] + frames.ra[i] - self.b.side.pos[i] - frames.rb[i];
+            let initial = self.a.side.pos0[i] + frames.ra0[i] - self.b.side.pos0[i] - frames.rb0[i];
+            let c = live + frames.offset[i] - ALPHA * (initial + frames.offset0[i]);
             let f = pen[i] * c + lam[i];
             if row_live(c, f) {
                 fl[i] = f;
                 let (sign, r_side) = if self.a_body == index {
                     (
                         1.0,
-                        [ra[0] + offset[0], ra[1] + offset[1], ra[2] + offset[2]],
+                        [
+                            frames.ra[0] + frames.offset[0],
+                            frames.ra[1] + frames.offset[1],
+                            frames.ra[2] + frames.offset[2],
+                        ],
                     )
                 } else {
-                    (-1.0, rb)
+                    (-1.0, frames.rb)
                 };
                 stamp_contact_row(h, b, unit_axis(i), r_side, sign, pen[i], f);
             }
@@ -1515,17 +1549,14 @@ impl JointDual {
         h: &mut [f32; MATRIX_ELEMS],
         b: &mut [f32; DOF],
         fl: [f32; 3],
+        frames: &JointFrames,
     ) {
-        let ra = quat_apply(self.a.q, self.la);
-        let rb = quat_apply(self.b.q, self.lb);
-        let dra = quat_apply(self.a.q, self.dref);
-        let offset = if self.fixed > FLAG_BIAS {
-            dra
-        } else {
-            [0.0; LINEAR_DOFS as usize]
-        };
-        let r_a = [ra[0] + offset[0], ra[1] + offset[1], ra[2] + offset[2]];
-        let r_b = [-rb[0], -rb[1], -rb[2]];
+        let r_a = [
+            frames.ra[0] + frames.offset[0],
+            frames.ra[1] + frames.offset[1],
+            frames.ra[2] + frames.offset[2],
+        ];
+        let r_b = [-frames.rb[0], -frames.rb[1], -frames.rb[2]];
         let mut owner = 0u32;
         while owner < 2 {
             let is_a = owner == 0;
@@ -1576,6 +1607,11 @@ impl JointDual {
         let qrel0 = quat_mul(conj_a0, self.b.q0);
         let diff = quat_diff(qrel, self.q_ref);
         let diff0 = quat_diff(qrel0, self.q_ref);
+        // The angular lever of each lane is one column of `R(q_a)`; rotate the
+        // three basis axes once instead of once per live lane.
+        let ax = quat_apply(self.a.q, unit_axis(0));
+        let ay = quat_apply(self.a.q, unit_axis(1));
+        let az = quat_apply(self.a.q, unit_axis(2));
         let lam = load_vec3(scene, base + SCENE_JOINT_LAM_A);
         let pen = load_vec3(scene, base + SCENE_JOINT_PEN_A);
         let mut lane = 0u32;
@@ -1584,7 +1620,13 @@ impl JointDual {
             let c = diff[i] - ALPHA * diff0[i];
             let f = pen[i] * c + lam[i];
             if row_live(c, f) {
-                let dir = quat_apply(self.a.q, unit_axis(i));
+                let dir = if i == 0 {
+                    ax
+                } else if i == 1 {
+                    ay
+                } else {
+                    az
+                };
                 let g = if self.a_body == index {
                     [-dir[0], -dir[1], -dir[2]]
                 } else {
@@ -1605,8 +1647,9 @@ impl JointDual {
         h: &mut [f32; MATRIX_ELEMS],
         b: &mut [f32; DOF],
     ) {
-        let fl = self.stamp_linear_rows(scene, base, index, h, b);
-        self.stamp_geometric_rows(index, h, b, fl);
+        let frames = self.frames();
+        let fl = self.stamp_linear_rows(scene, base, index, h, b, &frames);
+        self.stamp_geometric_rows(index, h, b, fl, &frames);
         self.stamp_fixed_angular_rows(scene, base, index, h, b);
     }
 }
@@ -1638,15 +1681,22 @@ pub fn cs_main_joint_dual(
         q_ref: load_quat(&scene, base + SCENE_JOINT_QREF),
         fixed: scene.load(base + SCENE_JOINT_KIND),
     };
-    dual.update_linear(&scene, base);
+    let frames = dual.frames();
+    dual.update_linear(&scene, base, &frames);
     dual.update_fixed_angular(&scene, base);
 }
 
 #[derive(Clone, Copy)]
 struct JointSweep {
     index: u32,
+    /// First entry of this body's CSR range in the joint incidence list.
+    start: u32,
+    /// Number of joints incident to this body.
     count: u32,
-    offset: u32,
+    /// Word offset of the packed joint records.
+    joints_off: u32,
+    /// Word offset of the body→joint incidence list.
+    incidence_off: u32,
 }
 
 /// Stamp Ball/Fixed joint rows for one body from the packed scene and live poses.
@@ -1660,15 +1710,14 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
     b: &mut [f32; DOF],
     sweep: JointSweep,
 ) {
-    let mut joint_index = 0u32;
-    while joint_index < sweep.count {
-        let base = sweep.offset + joint_index * SCENE_JOINT_WORDS;
+    // The host builds the same CSR shape as `attach_pair_ranges`, so a body
+    // visits only the joints it touches instead of scanning the whole scene.
+    let mut entry = 0u32;
+    while entry < sweep.count {
+        let joint_index = scene.load(sweep.incidence_off + sweep.start + entry) as u32;
+        let base = sweep.joints_off + joint_index * SCENE_JOINT_WORDS;
         let a_body = scene.load(base + SCENE_JOINT_A) as u32;
         let b_body = scene.load(base + SCENE_JOINT_B) as u32;
-        if a_body != sweep.index && b_body != sweep.index {
-            joint_index += 1;
-            continue;
-        }
         let dual = JointDual {
             a: JointBody::load(systems, poses, a_body),
             b: JointBody::load(systems, poses, b_body),
@@ -1681,7 +1730,7 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
             fixed: scene.load(base + SCENE_JOINT_KIND),
         };
         dual.stamp_primal_rows(scene, base, sweep.index, h, b);
-        joint_index += 1;
+        entry += 1;
     }
 }
 
@@ -1768,7 +1817,10 @@ pub fn cs_main_multi(
         lane += 1;
     }
     let joint_count = count.field_u32::<1>();
-    if joint_count > 0 {
+    let joints_off = count.field_u32::<DUAL_JOINTS_OFF_SLOT>();
+    let own_joint_start = systems.load(base + JOINT_START_WORD) as u32;
+    let own_joint_count = systems.load(base + JOINT_COUNT_WORD) as u32;
+    if own_joint_count > 0 {
         stamp_scene_joint_rows(
             &systems,
             &poses,
@@ -1777,8 +1829,12 @@ pub fn cs_main_multi(
             &mut b,
             JointSweep {
                 index,
-                count: joint_count,
-                offset: count.field_u32::<DUAL_JOINTS_OFF_SLOT>(),
+                start: own_joint_start,
+                count: own_joint_count,
+                joints_off,
+                // The host appends the incidence list right after the joint
+                // records, so the offset needs no extra uniform slot.
+                incidence_off: joints_off + joint_count * SCENE_JOINT_WORDS,
             },
         );
     }

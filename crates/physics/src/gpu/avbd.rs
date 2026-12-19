@@ -427,6 +427,13 @@ pub struct GpuAvbdMultiSystem {
     /// 1 = body velocities). Scene-enabled uploads reject residual-tagged rows.
     /// Keeping the solve gate separate from mass preserves neighbour reduced mass.
     pub flags: [f32; 2],
+    /// First entry of this body's CSR range in the scene's joint incidence
+    /// list, exactly like [`Self::pair_start`] for contacts.
+    pub joint_start: f32,
+    /// Number of joints incident to this body.
+    pub joint_count: f32,
+    /// Trailing padding to the kernel's 40-word record.
+    pub pad: [f32; 2],
 }
 
 impl GpuAvbdMultiSystem {
@@ -468,6 +475,9 @@ impl GpuAvbdMultiSystem {
             pair_start: 0.0,
             pair_count: 0.0,
             flags: [1.0, 0.0],
+            joint_start: 0.0,
+            joint_count: 0.0,
+            pad: [0.0; 2],
         }
     }
 
@@ -647,6 +657,36 @@ impl<'a> GpuAvbdColorInput<'a> {
     pub fn new(systems: &'a [GpuAvbdMultiSystem], rows: &'a [GpuAvbdRow]) -> Self {
         Self { systems, rows }
     }
+}
+
+/// Wall-clock split of one fused colour sweep.
+///
+/// Collected only by the profiling entry; the ordinary sweep does no timing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuSweepProfile {
+    /// Host staging: pose upload, per-colour metadata, uniform writes and
+    /// command encoding (including queue writes).
+    pub staging: std::time::Duration,
+    /// Command submission and the device wait for the whole colour sequence.
+    pub submit_wait: std::time::Duration,
+    /// Mapping the `ok` flags and dual scene plus applying poses to bodies.
+    pub readback_apply: std::time::Duration,
+}
+
+/// Wall-clock split of the device path inside [`crate::avbd::AvbdEngine::step`].
+///
+/// Accumulated across the whole step call when profiling is enabled; divide by
+/// the step count for a per-step figure. Benchmarks only, not a production
+/// metric.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuStepProfile {
+    /// Host discovery, colouring, scene packing/upload and per-colour system
+    /// staging, plus the solver-internal staging.
+    pub host_staging: std::time::Duration,
+    /// Command submission and device wait.
+    pub submit_wait: std::time::Duration,
+    /// Pose/flag/dual readback and applying it to the host bodies.
+    pub readback_apply: std::time::Duration,
 }
 
 /// Outer product of two 3-arrays (row-major): the same op
@@ -1287,6 +1327,10 @@ struct StagedScene {
     points: usize,
     joints: usize,
     joints_off: u32,
+    /// Length of the CSR body→joint incidence list.
+    joint_incidence: usize,
+    /// The incidence entries themselves (joint indices), for range validation.
+    joint_incidence_words: Vec<f32>,
     words: usize,
 }
 
@@ -1384,6 +1428,12 @@ impl StagedScene {
             points: scene.points,
             joints: scene.joints,
             joints_off,
+            joint_incidence: scene.joint_incidence,
+            joint_incidence_words: scene
+                .words
+                .get(scene.joint_incidence_off..)
+                .unwrap_or_default()
+                .to_vec(),
             words: scene.words.len(),
         })
     }
@@ -1394,6 +1444,8 @@ impl StagedScene {
 struct StagedSystem {
     pair_start: f32,
     pair_count: f32,
+    joint_start: f32,
+    joint_count: f32,
 }
 
 enum MultiSweepMode<'a> {
@@ -1796,6 +1848,54 @@ fn validate_staged_systems(
                 .into());
             }
         }
+        validate_joint_range(body, system, scene)?;
+    }
+    Ok(())
+}
+
+/// Validate one body's CSR joint range against the joint incidence list.
+///
+/// Ranges index the list appended after the joint records; each entry must
+/// name a joint whose endpoints include `body`.
+fn validate_joint_range(
+    body: usize,
+    system: &StagedSystem,
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    let (Some(joint_start), Some(joint_count)) = (
+        super::avbd_scene::exact_u32(system.joint_start),
+        super::avbd_scene::exact_u32(system.joint_count),
+    ) else {
+        return Err(crate::gpu::GpuContactSceneError::JointRangeNotExact { body }.into());
+    };
+    let joint_end = (joint_start as usize)
+        .checked_add(joint_count as usize)
+        .filter(|end| *end <= scene.joint_incidence);
+    let Some(joint_end) = joint_end else {
+        return Err(crate::gpu::GpuContactSceneError::JointRangeOutOfBounds {
+            body,
+            start: joint_start,
+            count: joint_count,
+            incidence: scene.joint_incidence,
+        }
+        .into());
+    };
+    for entry in joint_start as usize..joint_end {
+        let joint = scene
+            .joint_incidence_words
+            .get(entry)
+            .copied()
+            .and_then(super::avbd_scene::exact_u32)
+            .filter(|joint| (*joint as usize) < scene.joint_endpoints.len());
+        let Some(joint) = joint else {
+            return Err(crate::gpu::GpuContactSceneError::MalformedJoint { joint: entry }.into());
+        };
+        let (a, b) = scene.joint_endpoints[joint as usize];
+        if a as usize != body && b as usize != body {
+            return Err(
+                crate::gpu::GpuContactSceneError::JointBodyMismatch { body, joint, a, b }.into(),
+            );
+        }
     }
     Ok(())
 }
@@ -2194,6 +2294,8 @@ impl WgpuAvbdMultiSolver {
             .map(|system| StagedSystem {
                 pair_start: system.pair_start,
                 pair_count: system.pair_count,
+                joint_start: system.joint_start,
+                joint_count: system.joint_count,
             })
             .collect()
     }
