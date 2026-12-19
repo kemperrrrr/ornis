@@ -258,8 +258,9 @@ impl WgpuAvbdMultiSolver {
     ///
     /// Directed pair records share point ranges. The packed ownership flag makes
     /// exactly one record write each range, preserving the CPU dual semantics.
-    /// Contact and supported Ball/Fixed joint records update in two passes over
-    /// the same staged scene and uniform snapshot.
+    /// Contact and supported Ball/Fixed joint records update in one compute
+    /// pass with two dispatches over the same staged scene and uniform
+    /// snapshot.
     ///
     /// # Errors
     /// Returns an error for a stale token, invalid staged CSR state, a pair

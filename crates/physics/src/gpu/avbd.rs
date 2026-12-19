@@ -2651,7 +2651,7 @@ impl WgpuAvbdMultiSolver {
     ///
     /// wgpu-core drains storage barriers before every dispatch, including
     /// dispatches inside one pass, so a caller may record several dependent
-    /// dispatches back to back (see [`Self::encode_primal_pass`]).
+    /// dispatches back to back; the fused colour loop does exactly that.
     fn encode_primal_dispatch(
         &self,
         cpass: &mut wgpu::ComputePass<'_>,
@@ -2950,10 +2950,9 @@ impl WgpuAvbdMultiSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_multi_iters"),
             });
-        // One pass per iteration: wgpu then inserts an explicit storage
-        // barrier between passes, so the next dispatch observes the poses the
-        // previous one wrote. Dispatches inside a single pass get no such
-        // guarantee for read_write storage.
+        // One pass per iteration: wgpu-core drains the needed storage
+        // barriers before each dispatch (also inside a pass), so the next
+        // dispatch observes the poses the previous one wrote.
         let slots = self
             .color_slots
             .lock()
