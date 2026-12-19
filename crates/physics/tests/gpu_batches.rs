@@ -1653,6 +1653,9 @@ fn avbd_multi_scene_capacity_and_host_row_contracts_are_typed_errors() {
             gap: 0.0,
             point_start: 0,
             point_count: 0,
+            t1: [1.0, 0.0, 0.0],
+            mu_roll: 0.0,
+            mu_spin: 0.0,
         }],
         &[],
     )
@@ -1755,6 +1758,9 @@ fn avbd_multi_scene_rejects_out_of_roster_endpoints_and_pair_ranges() {
         gap: 0.0,
         point_start: 0,
         point_count: 0,
+        t1: [1.0, 0.0, 0.0],
+        mu_roll: 0.0,
+        mu_spin: 0.0,
     };
     let out_of_roster = GpuContactScene::pack(&[pair(2)], &[]).expect("packed scene");
     assert!(matches!(
@@ -1955,10 +1961,10 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
     );
 }
 
-/// Contact modes not represented by the device scene must not silently drop
-/// constraints: anisotropic frames and rolling/torsional resistance go to CPU.
+/// Contact friction modes are represented by the packed scene, so they now
+/// dispatch on device instead of forcing the whole step onto the CPU sweep.
 #[test]
-fn avbd_gpu_sweep_falls_back_on_unsupported_contact_modes() {
+fn avbd_gpu_sweep_accepts_contact_friction_modes() {
     let Some((device, queue)) = create_test_device() else {
         return;
     };
@@ -1971,7 +1977,10 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_contact_modes() {
             _ => body.torsion_friction = 0.1,
         }
         engine.add_body(body);
-        assert!(!engine.gpu_scene_supported());
+        assert!(
+            engine.gpu_scene_supported(),
+            "mode {mode} must be supported now"
+        );
         let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(
             device.clone(),
             queue.clone(),
@@ -1982,18 +1991,16 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_contact_modes() {
         .expect("multi solver");
         engine.set_gpu_multi_solver(Some(Arc::new(solver)));
         engine.step(1.0 / 60.0);
-        assert_eq!(engine.gpu_fallback_steps(), 1);
-        assert_eq!(
-            engine.gpu_last_fallback_reason(),
-            Some(ornis_physics::avbd::GpuFallbackReason::UnsupportedScene)
-        );
+        assert_eq!(engine.gpu_fallback_steps(), 0, "mode {mode} fell back");
+        assert_eq!(engine.gpu_last_fallback_reason(), None);
     }
 }
 
-/// Unsupported friction modes keep the full CPU trajectory on a scene with
-/// real contacts; the fallback counter proves the GPU did not silently skip work.
+/// The friction modes that used to force a whole-step CPU fallback now run on
+/// device; the trajectory still tracks the CPU oracle within the device/CPU
+/// tolerance, and zero fallbacks proves the device did the work.
 #[test]
-fn avbd_gpu_unsupported_contact_modes_match_cpu_with_real_contacts() {
+fn avbd_gpu_contact_friction_modes_match_cpu_with_real_contacts() {
     let Some((device, queue)) = create_test_device() else {
         return;
     };
@@ -2021,18 +2028,21 @@ fn avbd_gpu_unsupported_contact_modes_match_cpu_with_real_contacts() {
             cpu.step(1.0 / 60.0);
             gpu.step(1.0 / 60.0);
         }
-        assert!(
-            gpu.gpu_fallback_steps() > 0,
-            "mode {mode} did not fall back"
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "mode {mode} fell back: {:?} {:?}",
+            gpu.gpu_last_fallback_reason(),
+            gpu.gpu_last_fallback_error()
         );
         for h in 0..cpu.body_count() {
             let handle = BodyHandle::from_raw(h as u32);
             let expected = cpu.get_body(handle).unwrap();
             let actual = gpu.get_body(handle).unwrap();
-            assert_eq!(
-                actual.position.to_array(),
-                expected.position.to_array(),
-                "mode {mode}, body {h}: fallback changed the CPU trajectory"
+            let error = actual.position.distance(expected.position);
+            assert!(
+                error <= 1e-3,
+                "mode {mode}, body {h}: device/CPU position drift {error}"
             );
         }
     }

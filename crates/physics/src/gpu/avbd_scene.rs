@@ -18,10 +18,10 @@
 //! Two regions in one `f32` buffer, each body-indexed by a CSR range:
 //!
 //! - `pairs`: `PAIR_WORDS` per contact pair — `[a, b, n.xyz, mu.x, mu.y, gap,
-//!   point_start, point_count, dual_owner, pad]`. Only the first non-empty
-//!   directed record for a point range owns dual writes, so duplicated endpoint
-//!   adjacency cannot accumulate the same multiplier twice. Empty records never
-//!   reserve the range shared with the next manifold.
+//!   point_start, point_count, dual_owner, t1.xyz, mu_roll, mu_spin]`. Only the
+//!   first non-empty directed record for a point range owns dual writes, so
+//!   duplicated endpoint adjacency cannot accumulate the same multiplier twice.
+//!   Empty records never reserve the range shared with the next manifold.
 //! - `points`: `POINT_WORDS` per contact point — `[ra.xyz, rb.xyz, lam.xyz,
 //!   pen.xyz, stuck, roll_lam.xyz]`.
 //!
@@ -60,6 +60,12 @@ pub(crate) const PAIR_POINT_START: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_STAR
 pub(crate) const PAIR_POINT_COUNT: usize = ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize;
 /// Offset of the flag selecting the one directed record that writes dual state.
 pub(crate) const PAIR_DUAL_OWNER: usize = ornis_gpu_avbd::SCENE_PAIR_DUAL_OWNER as usize;
+/// Offset of the friction frame's primary tangent `t1`.
+pub(crate) const PAIR_T1: usize = ornis_gpu_avbd::SCENE_PAIR_T1 as usize;
+/// Offset of the pair's rolling-resistance coefficient.
+pub(crate) const PAIR_MU_ROLL: usize = ornis_gpu_avbd::SCENE_PAIR_MU_ROLL as usize;
+/// Offset of the pair's torsional-resistance coefficient.
+pub(crate) const PAIR_MU_SPIN: usize = ornis_gpu_avbd::SCENE_PAIR_MU_SPIN as usize;
 /// Words per packed contact point.
 pub(crate) const POINT_WORDS: usize = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
 /// Offset of the A-side material anchor.
@@ -266,6 +272,19 @@ pub struct GpuContactPair {
     pub point_start: u32,
     /// Number of points this pair contributes.
     pub point_count: u32,
+    /// Primary friction tangent (unit, in the contact plane); the second
+    /// tangent is `t1 × n`. The host projects the same body-A-wins axis as the
+    /// CPU `friction_frame`, so isotropic pairs get `tangent_basis(n)`.
+    ///
+    /// Precondition: `t1` is finite, unit length and perpendicular to `n`;
+    /// the kernel does not renormalize. It is packed once per upload and stays
+    /// frozen across the device iteration loop (see `SCENE_PAIR_T1` in
+    /// `crates/gpu-avbd`).
+    pub t1: [f32; 3],
+    /// Rolling-resistance coefficient (`max` over both bodies).
+    pub mu_roll: f32,
+    /// Torsional-resistance coefficient (`max` over both bodies).
+    pub mu_spin: f32,
 }
 
 /// Packed contact scene: pairs, points and supported joint records.
@@ -356,48 +375,9 @@ impl GpuContactScene {
             .map_err(|_| GpuContactSceneError::WordOffsetOverflow(total_words))?;
 
         let mut words = vec![0.0f32; points_off];
-        let mut dual_point_ranges = std::collections::HashSet::new();
-        for (index, pair) in pairs.iter().enumerate() {
-            let base = index * PAIR_WORDS;
-            words[base + PAIR_A] = f32_index(pair.a as usize, "pair.a")?;
-            words[base + PAIR_B] = f32_index(pair.b as usize, "pair.b")?;
-            words[base + PAIR_N] = pair.n[0];
-            words[base + PAIR_N + 1] = pair.n[1];
-            words[base + PAIR_N + 2] = pair.n[2];
-            words[base + PAIR_MU] = pair.mu[0];
-            words[base + PAIR_MU + 1] = pair.mu[1];
-            words[base + PAIR_GAP] = pair.gap;
-            words[base + PAIR_POINT_START] =
-                f32_index(pair.point_start as usize, "pair.point_start")?;
-            words[base + PAIR_POINT_COUNT] =
-                f32_index(pair.point_count as usize, "pair.point_count")?;
-            words[base + PAIR_DUAL_OWNER] =
-                if pair.point_count > 0 && dual_point_ranges.insert(pair.point_start) {
-                    1.0
-                } else {
-                    0.0
-                };
-        }
+        pack_pairs(&mut words, pairs)?;
         words.resize(joints_off, 0.0);
-        for (index, point) in points.iter().enumerate() {
-            let base = points_off + index * POINT_WORDS;
-            words[base + POINT_RA] = point.ra[0];
-            words[base + POINT_RA + 1] = point.ra[1];
-            words[base + POINT_RA + 2] = point.ra[2];
-            words[base + POINT_RB] = point.rb[0];
-            words[base + POINT_RB + 1] = point.rb[1];
-            words[base + POINT_RB + 2] = point.rb[2];
-            words[base + POINT_LAM] = point.lam[0];
-            words[base + POINT_LAM + 1] = point.lam[1];
-            words[base + POINT_LAM + 2] = point.lam[2];
-            words[base + POINT_PEN] = point.pen[0];
-            words[base + POINT_PEN + 1] = point.pen[1];
-            words[base + POINT_PEN + 2] = point.pen[2];
-            words[base + POINT_STUCK] = if point.stuck { 1.0 } else { 0.0 };
-            words[base + POINT_ROLL_LAM] = point.roll_lam[0];
-            words[base + POINT_ROLL_LAM + 1] = point.roll_lam[1];
-            words[base + POINT_ROLL_LAM + 2] = point.roll_lam[2];
-        }
+        pack_points(&mut words, points_off, points);
         words.resize(total_words, 0.0);
         super::avbd_joint::write_joints(&mut words, joints_off, joints)?;
         Ok(Self {
@@ -454,6 +434,60 @@ fn validate_pair(pair: &GpuContactPair, points: usize) -> Result<(), GpuContactS
     Ok(())
 }
 
+/// Write the pair region, marking one dual owner per non-empty point range.
+fn pack_pairs(words: &mut [f32], pairs: &[GpuContactPair]) -> Result<(), GpuContactSceneError> {
+    let mut dual_point_ranges = std::collections::HashSet::new();
+    for (index, pair) in pairs.iter().enumerate() {
+        let base = index * PAIR_WORDS;
+        words[base + PAIR_A] = f32_index(pair.a as usize, "pair.a")?;
+        words[base + PAIR_B] = f32_index(pair.b as usize, "pair.b")?;
+        words[base + PAIR_N] = pair.n[0];
+        words[base + PAIR_N + 1] = pair.n[1];
+        words[base + PAIR_N + 2] = pair.n[2];
+        words[base + PAIR_MU] = pair.mu[0];
+        words[base + PAIR_MU + 1] = pair.mu[1];
+        words[base + PAIR_GAP] = pair.gap;
+        words[base + PAIR_T1] = pair.t1[0];
+        words[base + PAIR_T1 + 1] = pair.t1[1];
+        words[base + PAIR_T1 + 2] = pair.t1[2];
+        words[base + PAIR_MU_ROLL] = pair.mu_roll;
+        words[base + PAIR_MU_SPIN] = pair.mu_spin;
+        words[base + PAIR_POINT_START] = f32_index(pair.point_start as usize, "pair.point_start")?;
+        words[base + PAIR_POINT_COUNT] = f32_index(pair.point_count as usize, "pair.point_count")?;
+        words[base + PAIR_DUAL_OWNER] =
+            if pair.point_count > 0 && dual_point_ranges.insert(pair.point_start) {
+                1.0
+            } else {
+                0.0
+            };
+    }
+    Ok(())
+}
+
+/// Write the point region: anchors, normal duals, per-axis penalties, grip
+/// flag and rolling/torsion dual memory.
+fn pack_points(words: &mut [f32], points_off: usize, points: &[GpuContactPoint]) {
+    for (index, point) in points.iter().enumerate() {
+        let base = points_off + index * POINT_WORDS;
+        words[base + POINT_RA] = point.ra[0];
+        words[base + POINT_RA + 1] = point.ra[1];
+        words[base + POINT_RA + 2] = point.ra[2];
+        words[base + POINT_RB] = point.rb[0];
+        words[base + POINT_RB + 1] = point.rb[1];
+        words[base + POINT_RB + 2] = point.rb[2];
+        words[base + POINT_LAM] = point.lam[0];
+        words[base + POINT_LAM + 1] = point.lam[1];
+        words[base + POINT_LAM + 2] = point.lam[2];
+        words[base + POINT_PEN] = point.pen[0];
+        words[base + POINT_PEN + 1] = point.pen[1];
+        words[base + POINT_PEN + 2] = point.pen[2];
+        words[base + POINT_STUCK] = if point.stuck { 1.0 } else { 0.0 };
+        words[base + POINT_ROLL_LAM] = point.roll_lam[0];
+        words[base + POINT_ROLL_LAM + 1] = point.roll_lam[1];
+        words[base + POINT_ROLL_LAM + 2] = point.roll_lam[2];
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -467,6 +501,9 @@ pub(crate) mod tests {
             gap: -0.01,
             point_start: start,
             point_count: count,
+            t1: [1.0, 0.0, 0.0],
+            mu_roll: 0.25,
+            mu_spin: 0.5,
         }
     }
 
@@ -477,7 +514,7 @@ pub(crate) mod tests {
             lam: [-1.0, 0.2, 0.0],
             pen: [100.0, 10.0, 10.0],
             stuck: true,
-            roll_lam: [0.0, 0.0, 0.0],
+            roll_lam: [0.1, -0.2, 0.3],
         }
     }
 
@@ -507,6 +544,21 @@ pub(crate) mod tests {
         assert_eq!(scene.words[p0 + POINT_LAM], -1.0);
         assert_eq!(scene.words[p0 + POINT_PEN], 100.0);
         assert_eq!(scene.words[p0 + POINT_STUCK], 1.0);
+        assert_eq!(scene.words[p0 + POINT_ROLL_LAM], 0.1);
+        assert_eq!(scene.words[p0 + POINT_ROLL_LAM + 2], 0.3);
+    }
+
+    #[test]
+    fn pair_record_carries_the_friction_frame_and_resistance_coefficients() {
+        let scene = GpuContactScene::pack(&[pair(0, 1, 0, 1)], &[point()]).expect("valid scene");
+        assert_eq!(PAIR_WORDS, ornis_gpu_avbd::SCENE_PAIR_WORDS as usize);
+        assert_eq!(
+            scene.words[..PAIR_WORDS],
+            [
+                0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.5, -0.01, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.25, 0.5
+            ],
+            "no two pair fields may share a word"
+        );
     }
 
     #[test]

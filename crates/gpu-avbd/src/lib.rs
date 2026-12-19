@@ -35,7 +35,7 @@ use ornis_gpu_shader::TYPE_TAG_F32;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::abs;
-use ornis_gpu_shader::acos;
+use ornis_gpu_shader::atan2;
 use ornis_gpu_shader::cos;
 use ornis_gpu_shader::dot2;
 use ornis_gpu_shader::dot3;
@@ -241,11 +241,6 @@ const QUAT_W: u32 = 3;
 const HALF: f32 = 0.5;
 /// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
 const VEC_EPS: f32 = 1e-9;
-/// `pi/2`, for the `asin` identity over the SDK's `acos`.
-const PI_HALF: f32 = 1.570_796_4;
-/// Reference-axis dot below which `tangent_basis` picks X instead of Y
-/// (mirrors the CPU `TANGENT_REF_AXIS_DOT`).
-pub const TANGENT_REF_DOT: f32 = 0.9;
 
 /// Contact rows with `|C|` below this carry no fresh violation.
 pub const C_EPS: f32 = 1e-7;
@@ -259,6 +254,9 @@ pub const PENALTY_MAX: f32 = 1.0e10;
 pub const DUAL_BETA: f32 = 10000.0;
 /// Static-friction residual threshold (CPU `STICK_THRESH`).
 pub const STICK_THRESH: f32 = 0.00001;
+/// Fixed penalty of the rolling/torsion rows (CPU `ROLL_PEN`): no dual ramp,
+/// the torque cap shapes the resistance.
+pub const ROLL_PEN: f32 = 100.0;
 /// Invocations along X in one `cs_main_contact_dual` workgroup.
 ///
 /// `gpu_entry` requires a literal thread count; the generated-WGSL regression
@@ -343,7 +341,7 @@ const JOINT_COUNT_WORD: u32 = 37;
 
 // Contact scene layout: the host reuses these constants for packing.
 /// Words per packed contact pair.
-pub const SCENE_PAIR_WORDS: u32 = 12;
+pub const SCENE_PAIR_WORDS: u32 = 16;
 /// Word of body A's index inside a packed pair.
 pub const SCENE_PAIR_A: u32 = 0;
 /// Word of body B's index inside a packed pair.
@@ -360,6 +358,22 @@ pub const SCENE_PAIR_POINT_START: u32 = 8;
 pub const SCENE_PAIR_POINT_COUNT: u32 = 9;
 /// Word marking the one directed pair record that owns dual writes for its point range.
 pub const SCENE_PAIR_DUAL_OWNER: u32 = 10;
+/// First word of the friction frame's primary tangent `t1` (unit, `⊥ n`).
+///
+/// The host projects the same body-A-wins axis the CPU `friction_frame` uses,
+/// so `[t1, t1 × n]` is exactly `tangent_basis(n)` for an isotropic pair.
+///
+/// Approximation: the frame is packed once per scene upload, so it stays
+/// frozen across the device-resident iteration loop, while the CPU recomputes
+/// it from live orientations before every body solve. That is a slow rotation
+/// of the tangent plane over one step's iterations (second-order in the
+/// friction residual), not a dropped constraint. The kernel trusts the lanes:
+/// a non-unit or non-perpendicular `t1` yields a non-orthonormal basis.
+pub const SCENE_PAIR_T1: u32 = 11;
+/// Rolling-resistance coefficient of the pair (`max` over both bodies).
+pub const SCENE_PAIR_MU_ROLL: u32 = 14;
+/// Torsional-resistance coefficient of the pair (`max` over both bodies).
+pub const SCENE_PAIR_MU_SPIN: u32 = 15;
 /// Words per packed contact point.
 pub const SCENE_POINT_WORDS: u32 = 16;
 /// First word of body A's material anchor.
@@ -508,7 +522,9 @@ fn quat_apply(q: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
 
 /// Rotation vector of `a * conj(b)`, short path (`2*asin(|xyz|)`).
 ///
-/// `asin(x) = pi/2 - acos(x)` because the SDK exposes `acos`, not `asin`.
+/// `asin(s) = atan2(s, |w|)` for a quaternion (`s² + w² = 1`): the SDK exposes
+/// `atan2`, and the identity avoids the `pi/2 - acos(s)` cancellation that
+/// loses most of the mantissa for small rotation angles.
 #[inline(always)]
 fn quat_diff(a: [f32; ROT_LANES as usize], b: [f32; ROT_LANES as usize]) -> [f32; 3] {
     let conj = [-b[0], -b[1], -b[2], b[3]];
@@ -521,8 +537,8 @@ fn quat_diff(a: [f32; ROT_LANES as usize], b: [f32; ROT_LANES as usize]) -> [f32
     if s < VEC_EPS {
         return [0.0; 3];
     }
-    let clamped = if s > 1.0 { 1.0 } else { s };
-    let angle = 2.0 * (PI_HALF - acos(clamped));
+    let w = abs(r[3]);
+    let angle = 2.0 * atan2(s, w);
     [xyz[0] * angle / s, xyz[1] * angle / s, xyz[2] * angle / s]
 }
 
@@ -729,6 +745,46 @@ fn stamp_angular(
     }
 }
 
+/// One rolling/torsion couple row: axis, coefficient, relative spin, warm
+/// dual, the fresh normal force that caps it and the endpoint sign.
+#[derive(Clone, Copy)]
+struct RollCouple {
+    axis: [f32; 3],
+    coefficient: f32,
+    wrel: [f32; 3],
+    roll_lam: f32,
+    normal_force: f32,
+    sign: f32,
+}
+
+/// One rolling/torsion row: a pure couple opposing relative spin, capped by
+/// `mu × |normal force|`. Mirrors the CPU contact rolling block, including the
+/// fixed [`ROLL_PEN`] stiffness and the `sign` that flips the couple between
+/// endpoints (the Hessian `outer(g, g)` is sign-invariant).
+// qual:allow(test_quality, untested) reason: "stamped rows are covered end-to-end by the device contact parity tests against the CPU sweep"
+#[inline(always)]
+fn stamp_rolling_row(h: &mut [f32; MATRIX_ELEMS], b: &mut [f32; DOF], row: RollCouple) {
+    if row.coefficient <= 0.0 {
+        return;
+    }
+    let c = dot3(
+        row.wrel[0],
+        row.wrel[1],
+        row.wrel[2],
+        row.axis[0],
+        row.axis[1],
+        row.axis[2],
+    );
+    let cap = row.coefficient * abs(row.normal_force);
+    let fr = (ROLL_PEN * c + row.roll_lam).max(-cap).min(cap);
+    let g = [
+        row.axis[0] * row.sign,
+        row.axis[1] * row.sign,
+        row.axis[2] * row.sign,
+    ];
+    stamp_angular(h, b, g, ROLL_PEN, fr);
+}
+
 /// Dense LDLᵀ solve of the stamped system, mirroring `solve_6x6`: no
 /// pivoting, and a non-positive pivot reports breakdown instead of producing a
 /// usable answer.
@@ -806,32 +862,21 @@ fn solve(h: &[f32; MATRIX_ELEMS], b: &[f32; DOF], out: &mut [f32; DOF]) -> f32 {
     ok
 }
 
-/// Tangent frame for a unit normal `n`: the pair `(t1, t2)` spanning the
-/// plane perpendicular to it. Mirrors the CPU `tangent_basis`.
+/// Friction basis `[t1, t2]` from the packed primary tangent: `t2 = t1 × n`.
+///
+/// The host packs `t1` with the CPU `friction_frame` rule, so an isotropic
+/// pair reproduces `tangent_basis(n)` exactly.
+// qual:allow(test_quality, untested) reason: "the basis feeds both device contact kernels, whose parity tests cover it end-to-end"
 #[inline(always)]
-fn tangent_basis(n: [f32; 3]) -> [[f32; 3]; 2] {
-    // Pick the axis least aligned with `n`, then orthonormalize.
-    let axis = if abs(n[0]) < TANGENT_REF_DOT {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let cross = [
-        n[1] * axis[2] - n[2] * axis[1],
-        n[2] * axis[0] - n[0] * axis[2],
-        n[0] * axis[1] - n[1] * axis[0],
-    ];
-    let len = length3(cross[0], cross[1], cross[2]);
-    let mut t1 = [0.0, 0.0, 1.0];
-    if len > VEC_EPS {
-        t1 = [cross[0] / len, cross[1] / len, cross[2] / len];
-    }
-    let t2 = [
-        t1[1] * n[2] - t1[2] * n[1],
-        t1[2] * n[0] - t1[0] * n[2],
-        t1[0] * n[1] - t1[1] * n[0],
-    ];
-    [t1, t2]
+fn friction_basis(n: [f32; 3], t1: [f32; 3]) -> [[f32; 3]; 2] {
+    [
+        t1,
+        [
+            t1[1] * n[2] - t1[2] * n[1],
+            t1[2] * n[0] - t1[0] * n[2],
+            t1[0] * n[1] - t1[1] * n[0],
+        ],
+    ]
 }
 
 /// Clamped contact force triple: push-only normal plus the elliptical Coulomb
@@ -1074,8 +1119,30 @@ struct ContactDual {
     b: ContactDualBody,
     n: [f32; 3],
     mu: [f32; 2],
+    mu_roll: f32,
+    mu_spin: f32,
     gap: f32,
     basis: [[f32; 3]; 2],
+}
+
+/// One rolling/torsion dual lane: capped pure-couple multiplier from the
+/// relative spin and the fresh normal multiplier. Mirrors the CPU roll dual.
+// qual:allow(test_quality, untested) reason: "the dual lane is compared with the CPU roll dual by the device contact-dual parity test"
+#[inline(always)]
+fn rolling_dual(
+    axis: [f32; 3],
+    coefficient: f32,
+    wrel: [f32; 3],
+    roll_lam: f32,
+    normal_lambda: f32,
+) -> f32 {
+    if coefficient <= 0.0 {
+        return roll_lam;
+    }
+    let c = dot3(wrel[0], wrel[1], wrel[2], axis[0], axis[1], axis[2]);
+    let cap = coefficient * normal_lambda;
+    let fr = ROLL_PEN * c + roll_lam;
+    fr.max(-cap).min(cap)
 }
 
 impl ContactDual {
@@ -1151,10 +1218,34 @@ impl ContactDual {
             scene.store(point_base + SCENE_POINT_PEN + lane, pen[lane as usize]);
             lane += 1;
         }
+        // Rolling/torsion dual: same rows, torque cap from the fresh normal
+        // multiplier. No ramp, no deadband (slow rolling needs small-C
+        // response). Mirrors the CPU roll dual exactly.
+        if touching && (self.mu_roll > 0.0 || self.mu_spin > 0.0) {
+            let mut roll = load_vec3(scene, point_base + SCENE_POINT_ROLL_LAM);
+            let wrel = [
+                self.a.side.spin[0] - self.b.side.spin[0],
+                self.a.side.spin[1] - self.b.side.spin[1],
+                self.a.side.spin[2] - self.b.side.spin[2],
+            ];
+            let normal_lambda = abs(lam[0]);
+            roll[0] = rolling_dual(self.basis[0], self.mu_roll, wrel, roll[0], normal_lambda);
+            roll[1] = rolling_dual(self.basis[1], self.mu_roll, wrel, roll[1], normal_lambda);
+            roll[2] = rolling_dual(self.n, self.mu_spin, wrel, roll[2], normal_lambda);
+            let mut lane = 0u32;
+            while lane < LINEAR_DOFS {
+                scene.store(
+                    point_base + SCENE_POINT_ROLL_LAM + lane,
+                    roll[lane as usize],
+                );
+                lane += 1;
+            }
+        }
     }
 }
 
-/// Device contact dual update for isotropic touching and separated contacts.
+/// Device contact dual update for touching and separated contacts: isotropic
+/// or anisotropic friction, rolling/torsion couples, and the static-grip flag.
 ///
 /// One invocation owns one directed pair record, but only the record marked by
 /// `SCENE_PAIR_DUAL_OWNER` writes the shared point range. This prevents the two
@@ -1178,6 +1269,7 @@ pub fn cs_main_contact_dual(
     let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
     let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
     let n = load_vec3(&scene, pair_base + SCENE_PAIR_N);
+    let t1 = load_vec3(&scene, pair_base + SCENE_PAIR_T1);
     let dual = ContactDual {
         a: ContactDualBody::load(&systems, &poses, a_body),
         b: ContactDualBody::load(&systems, &poses, b_body),
@@ -1186,8 +1278,10 @@ pub fn cs_main_contact_dual(
             scene.load(pair_base + SCENE_PAIR_MU),
             scene.load(pair_base + SCENE_PAIR_MU + 1),
         ],
+        mu_roll: scene.load(pair_base + SCENE_PAIR_MU_ROLL),
+        mu_spin: scene.load(pair_base + SCENE_PAIR_MU_SPIN),
         gap: scene.load(pair_base + SCENE_PAIR_GAP),
-        basis: tangent_basis(n),
+        basis: friction_basis(n, t1),
     };
     let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
     let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
@@ -1211,10 +1305,10 @@ struct PairSweep {
 }
 
 /// Stamp all contact rows for one body's CSR pair range from live poses.
-// qual:allow(complexity, max_cyclomatic=25) reason: "measured pair → point → separated/touching branching after extraction from cs_main_multi"
-// qual:allow(complexity, max_cognitive=81) reason: "measured pair → point → separated/touching branching after extraction from cs_main_multi"
+// qual:allow(complexity, max_cyclomatic=27) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
+// qual:allow(complexity, max_cognitive=86) reason: "measured pair → point → separated/touching → friction/rolling row branching after extraction from cs_main_multi"
 // qual:allow(complexity, max_nesting_depth=5) reason: "measured physical nesting is pair → point → branch → row gate"
-// qual:allow(complexity, max_function_lines=156) reason: "measured full contact-pair assembly, extracted verbatim from the shader entry"
+// qual:allow(complexity, max_function_lines=205) reason: "measured full contact-pair assembly (friction frame plus rolling/torsion couples), extracted verbatim from the shader entry"
 // qual:allow(srp, max_parameters=6) reason: "three shader resources, the assembled system/residual and the live body sweep context"
 // qual:allow(test_quality, untested) reason: "the extracted body is exercised end-to-end by device scene parity tests on Metal and lavapipe"
 #[inline(always)]
@@ -1256,6 +1350,8 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
                 scene.load(pair_base + SCENE_PAIR_MU),
                 scene.load(pair_base + SCENE_PAIR_MU + 1),
             ];
+            let mu_roll = scene.load(pair_base + SCENE_PAIR_MU_ROLL);
+            let mu_spin = scene.load(pair_base + SCENE_PAIR_MU_SPIN);
             let gap = scene.load(pair_base + SCENE_PAIR_GAP);
             let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
             let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
@@ -1300,7 +1396,7 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
                 point_count,
                 inv_mass_sum: inv_mass + systems.load(other_base + INV_MASS_WORD),
             };
-            let basis = tangent_basis(n);
+            let basis = friction_basis(n, load_vec3(scene, pair_base + SCENE_PAIR_T1));
             let mut point_index = 0u32;
             while point_index < point_count {
                 let point_base = scene_points_off + (point_start + point_index) * SCENE_POINT_WORDS;
@@ -1373,6 +1469,45 @@ fn stamp_pair_contacts<A: StorageAccess, S: StorageAccess>(
                     }
                     if row_live(ct2, f[2]) {
                         stamp_contact_row(h, b, t2, r_side_f, sign, pen[2], f[2]);
+                    }
+                    // Rolling + torsional resistance (MuJoCo triple): pure
+                    // couples opposing relative spin, capped by mu x normal
+                    // force. Zero coefficients skip everything.
+                    if mu_roll > 0.0 || mu_spin > 0.0 {
+                        let roll_lam = load_vec3(scene, point_base + SCENE_POINT_ROLL_LAM);
+                        let wrel = [
+                            side_a.spin[0] - side_b.spin[0],
+                            side_a.spin[1] - side_b.spin[1],
+                            side_a.spin[2] - side_b.spin[2],
+                        ];
+                        let base = RollCouple {
+                            axis: t1,
+                            coefficient: mu_roll,
+                            wrel,
+                            roll_lam: roll_lam[0],
+                            normal_force: f[0],
+                            sign,
+                        };
+                        stamp_rolling_row(h, b, base);
+                        stamp_rolling_row(
+                            h,
+                            b,
+                            RollCouple {
+                                axis: t2,
+                                roll_lam: roll_lam[1],
+                                ..base
+                            },
+                        );
+                        stamp_rolling_row(
+                            h,
+                            b,
+                            RollCouple {
+                                axis: n,
+                                coefficient: mu_spin,
+                                roll_lam: roll_lam[2],
+                                ..base
+                            },
+                        );
                     }
                 }
                 point_index += 1;
