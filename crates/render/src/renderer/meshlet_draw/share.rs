@@ -64,6 +64,24 @@ impl Renderer3D {
             .is_some_and(crate::meshlet_cull::MeshletCull::walked)
     }
 
+    /// Test-only readback of the counts of the last frame's hierarchy walk
+    /// (`MeshletCull::walk_counts`): per pass the entries it was queued,
+    /// the last the pairs the walk found; [`None`] when the frame did not
+    /// walk ([`meshlet_dag_walked`](Self::meshlet_dag_walked)).
+    // qual:api — the external consumer is the frame A/B (a separate crate root), invisible to the in-crate call graph.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn read_meshlet_walk_counts(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<Vec<u32>> {
+        self.meshlet_state()
+            .cull
+            .as_ref()?
+            .walk_counts(device, queue)
+    }
+
     /// Shares `uploaded` — a geometry and the set it was uploaded from —
     /// as the meshlets of `mesh` when it fits the mesh; whether it did.
     /// When it does not, the previous meshlets stay: a refused upload

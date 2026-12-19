@@ -67,8 +67,10 @@
 //! scene only): `meshlet` / `meshlet_stream` / `meshlet_hiz` over the
 //! clusters of the scene's DAG, each instance's LOD cut chosen on the GPU
 //! in the meshlet culling (#385) by walking the DAG's hierarchy, and
-//! their `_flat` arms testing every pair instead (the walk's reference),
-//! and
+//! their `_flat` arms testing every pair instead (the walk's reference;
+//! a walking arm's `meshlets` line adds the entries each depth was queued
+//! and the pairs the walk found, fewer than the cuts' with nodes wholly
+//! outside the frustum dropped), and
 //! `meshlet_stream` / `meshlet_lod_stream`: `meshlet` / `meshlet_lod`
 //! with the kept meshlets culled triangle by triangle into one index
 //! stream drawn by a single `draw_indexed_indirect` (#235; the scene's
@@ -139,7 +141,7 @@ use ornis_render::{
     sphere_lod_meshlets,
 };
 use ratios::{pairs_line, ratios_line};
-use report::{Round, Sample, Series, Writes, p50, report};
+use report::{Round, Sample, Series, Writes, p50, report, stream_note};
 use scene::{
     EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, lit_renderer, movers, occluder,
 };
@@ -385,6 +387,9 @@ impl Bench {
         series.meshlets = self.renderer.meshlet_stats();
         series.meshlet_status = self.renderer.meshlet_draw_status();
         series.walked = self.renderer.meshlet_dag_walked();
+        series.walk = self
+            .renderer
+            .read_meshlet_walk_counts(&self.device, &self.queue);
         // Only the meshlet culling records a stream (a meshlet arm without
         // one must have dropped it).
         let stream = arm
@@ -591,17 +596,6 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
         assert_engaged(spec, BVH, audit.stats);
         println!("{}", report(spec.label, "bvh_audit", &audit));
     }
-}
-
-/// The triangle stream of a block's last frame, for its `meshlets` line
-/// (whose `kept` then counts the pairs past the stream's room); empty
-/// without one.
-fn stream_note(series: &Series) -> String {
-    series
-        .stream
-        .map_or_else(String::new, |(pairs, triangles)| {
-            format!(", stream pairs {pairs} triangles {triangles}")
-        })
 }
 
 /// The Hi-Z counts of a block's last frame, for its `armed` line; empty

@@ -66,6 +66,23 @@ pub(super) struct Series {
     pub(super) stream: Option<(usize, usize)>,
     /// Whether the block's last frame walked the DAG's hierarchy.
     pub(super) walked: bool,
+    /// The counts of that walk (`MeshletCull::walk_counts`), when it ran.
+    pub(super) walk: Option<Vec<u32>>,
+}
+
+/// The triangle stream of a block's last frame, for its `meshlets` line
+/// (whose `kept` then counts the pairs past the stream's room), and the
+/// entries its hierarchy walk queued per depth and the pairs it found
+/// (#385); empty without either.
+pub(super) fn stream_note(series: &Series) -> String {
+    let stream = series
+        .stream
+        .map(|(pairs, triangles)| format!(", stream pairs {pairs} triangles {triangles}"));
+    let walk = series.walk.as_ref().and_then(|counts| {
+        let (found, queued) = counts.split_last()?;
+        Some(format!(", walk queued {queued:?} found {found}"))
+    });
+    stream.into_iter().chain(walk).collect()
 }
 
 /// `p50 / p99` of `times` in milliseconds.
