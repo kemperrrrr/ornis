@@ -748,13 +748,13 @@ fn avbd_stub_cpu_fallback_advances() {
     );
 }
 
-/// Rung-1 wiring: the GPU flag defaults off; attaching the stub records
-/// the CPU fallback per completed step while the trajectory stays
-/// bit-identical to the unattached engine (same code path, honest
-/// fallback — unlike the Jacobi/GS GPU contact hybrid, which only
-/// promises tolerance).
+/// Rung-1 wiring: the GPU flag defaults off, and attaching the stub is inert
+/// — it never dispatches, so it must not count a GPU fallback. The trajectory
+/// stays bit-identical to the unattached engine (same code path, honest
+/// counter), unlike the Jacobi/GS GPU contact hybrid, which only promises
+/// tolerance.
 #[test]
-fn avbd_engine_gpu_flag_defaults_off_and_falls_back() {
+fn avbd_engine_gpu_stub_attachment_is_inert_and_counts_no_fallback() {
     use ornis_physics::avbd::AvbdEngine;
     use ornis_physics::engine::PhysicsEngine;
 
@@ -783,7 +783,11 @@ fn avbd_engine_gpu_flag_defaults_off_and_falls_back() {
         plain.step(1.0 / 60.0);
         wired.step(1.0 / 60.0);
     }
-    assert_eq!(wired.gpu_fallback_steps(), 60);
+    assert_eq!(
+        wired.gpu_fallback_steps(),
+        0,
+        "the stub never ran on device"
+    );
     assert_eq!(plain.gpu_fallback_steps(), 0);
     for h in 0usize..2 {
         let (bp, bw) = (
@@ -1587,13 +1591,20 @@ fn avbd_multi_constructor_reports_storage_buffer_limit() {
         return;
     };
     let result = WgpuAvbdMultiSolver::new(Arc::new(context.device), Arc::new(context.queue), 8, 8);
-    assert!(matches!(
-        result,
-        Err(GpuDispatchError::StorageBufferLimit {
-            required: ornis_physics::gpu::MULTI_REQUIRED_STORAGE_BUFFERS,
-            ..
-        })
-    ));
+    let message = match result {
+        Err(
+            error @ GpuDispatchError::StorageBufferLimit {
+                required: ornis_physics::gpu::MULTI_REQUIRED_STORAGE_BUFFERS,
+                ..
+            },
+        ) => error.to_string(),
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("downlevel defaults must not build the multi-row solver"),
+    };
+    assert!(
+        message.contains("max_storage_buffers_per_shader_stage"),
+        "the limit error must say how to raise it, got: {message}"
+    );
 }
 
 #[test]

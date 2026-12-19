@@ -53,6 +53,11 @@ impl WgpuContext {
 
     /// Requests a high-performance adapter and a device with downlevel limits.
     ///
+    /// Callers whose kernels bind more than the downlevel default of four
+    /// storage buffers per shader stage (AVBD multi-row needs six) must use
+    /// [`try_new_with_limits`](Self::try_new_with_limits) with a raised
+    /// `max_storage_buffers_per_shader_stage` instead.
+    ///
     /// Panics if no compatible GPU adapter is found or device creation fails.
     // qual:allow(complexity,error_handling) reason: "infallible construction requires a GPU; callers with a fallback use try_new_with_limits"
     pub async fn new() -> Self {

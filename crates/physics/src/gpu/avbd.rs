@@ -181,13 +181,16 @@ pub trait GpuAvbdDispatch {
     fn runs_on_device(&self) -> bool;
 }
 
-/// STUB GPU AVBD solver: config + CPU fallback, no device path.
+/// STUB GPU AVBD solver: config + CPU reference, no device path.
 ///
 /// Holds only the buffer-size bound a future dispatch will need. Pair with
 /// [`avbd_stub_wgsl`] for the rung-1 kernel source (inertial Hessian
 /// diagonal + diagonal LDL, no contacts yet).
 ///
-/// Unwired spike surface (no engine holds one yet), hence `allow(dead_code)`.
+/// [`AvbdEngine::set_gpu_avbd`] can attach one, but it never dispatches:
+/// `runs_on_device` is always `false`, so attaching is inert and does not
+/// count a GPU fallback. Kept for the dispatch-seam tests; rung-3 device
+/// work uses [`WgpuAvbdMultiSolver`].
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuAvbdStub {
@@ -1000,9 +1003,9 @@ pub const GPU_AVBD_SYSTEM_STRIDE: u64 = std::mem::size_of::<GpuAvbdSystem>() as 
 ///
 /// This is a linear-system device path, not an engine step: discovery,
 /// multi-row manifolds and iteration stay host-side (rung 3), so no
-/// [`AvbdEngine`] holds one yet and [`GpuAvbdDispatch::step_avbd`] is not
-/// implemented here — stepping still falls back to the CPU
-/// ([`GpuAvbdStub`], whose `runs_on_device` stays `false`). This solver's
+/// [`AvbdEngine`] holds one. It is a **test-only reference kernel**:
+/// engine stepping attaches [`WgpuAvbdMultiSolver`] instead, and
+/// [`GpuAvbdDispatch::step_avbd`] is not implemented here. This solver's
 /// own [`WgpuAvbdSolver::runs_on_device`] returns `true`: it really
 /// dispatches, proven by the device round-trip test against
 /// [`avbd_stage_contact_solve`] in tolerance per member plus the flag.
@@ -1314,6 +1317,12 @@ const MULTI_BINDING_SCENE: u32 = 7;
 /// Storage buffers the multi-row shader requires in one shader stage.
 pub const MULTI_REQUIRED_STORAGE_BUFFERS: u32 = 6;
 /// Maximum colour slots in one fused iteration before a typed capacity fallback.
+///
+/// Accepted limit: a graph needing more than 64 colours is declined with
+/// [`GpuDispatchError::CapacityExceeded`] (`resource: "colour slots"`) and the
+/// step keeps the CPU sweep with reason `Capacity`. Greedy colouring of real
+/// scenes stays far below this, and every slot costs a bind-group slot, so the
+/// cap is not grown without a measured need.
 const MAX_COLOR_SLOTS: usize = 64;
 
 /// Opaque identity of one scene upload generation in a multi-row solver.
@@ -1933,6 +1942,14 @@ impl WgpuAvbdMultiSolver {
     /// a packed device scene. This constructor intentionally has no heuristic
     /// for pair/point storage.
     ///
+    /// The multi-row kernel binds six storage buffers in one shader stage
+    /// ([`MULTI_REQUIRED_STORAGE_BUFFERS`]). `WgpuContext::new()` requests
+    /// wgpu's downlevel defaults (four), so a caller wiring this solver must
+    /// raise `max_storage_buffers_per_shader_stage` when creating the device
+    /// (the runner and shell request 8; `WgpuContext::try_new_with_limits`
+    /// accepts explicit limits). A too-low limit is the typed
+    /// [`GpuDispatchError::StorageBufferLimit`], never a silent degrade.
+    ///
     /// # Errors
     /// Returns [`GpuDispatchError::StorageBufferLimit`] when the device cannot
     /// bind all six storage buffers used by the multi-row kernel.
@@ -1949,6 +1966,11 @@ impl WgpuAvbdMultiSolver {
     ///
     /// Use this when contact rows live in a scene buffer rather than in `rows`:
     /// joint-row count alone is not a valid estimate for pair/point storage.
+    ///
+    /// Requires a device with at least [`MULTI_REQUIRED_STORAGE_BUFFERS`]
+    /// storage buffers per shader stage; `WgpuContext::new()`'s downlevel
+    /// defaults are lower, so raise the limit at device creation (see
+    /// [`Self::new`]).
     ///
     /// # Errors
     /// Returns [`GpuDispatchError::StorageBufferLimit`] when the device cannot
@@ -2889,17 +2911,20 @@ impl WgpuAvbdMultiSolver {
 
     /// Run `iters` primal sweeps back to back in **one** command buffer.
     ///
-    /// This is the GPU-driven shape of a rung-3 iteration loop: the device
-    /// keeps assembling and solving from its own state, and the host submits
-    /// once instead of paying a round trip per sweep. One submission is what
-    /// makes the loop cheap — a per-iteration `submit` + `poll` costs ~1 ms
-    /// regardless of scene size, which is more than a whole CPU step at small
-    /// body counts.
+    /// This is a submission-cost probe, **not** an AVBD solver loop: every
+    /// dispatch reuses the same staged systems and rows, and no dual update or
+    /// penalty ramp runs between dispatches. The kernel does rebuild its
+    /// residual from the live pose, so the sweeps keep integrating, but there
+    /// is no convergence guarantee beyond what fixed-penalty primal sweeps
+    /// give. For an actual solve use the engine's fused multi-colour sweep
+    /// ([`WgpuAvbdMultiSolver::sweep_color_iterations`]).
     ///
-    /// Each sweep still reads the **same** staged systems and rows, so this
-    /// measures the floor for a device-resident loop (assembly and the dual
-    /// update are the caller's next steps, not this method's). This method is
-    /// host-rows-only: staged systems must have zero `pair_count`.
+    /// One submission is what makes the batch cheap — a per-iteration
+    /// `submit` + `poll` costs ~1 ms regardless of scene size, which is more
+    /// than a whole CPU step at small body counts.
+    ///
+    /// This method is host-rows-only: staged systems must have zero
+    /// `pair_count`.
     ///
     /// # Errors
     /// Returns [`GpuDispatchError::SceneRequired`] when the last upload contains
@@ -2915,6 +2940,10 @@ impl WgpuAvbdMultiSolver {
     }
 
     /// Run `iters` sweeps in one submission, rebuilding contacts from `scene`.
+    ///
+    /// Same frozen-row caveat as [`Self::solve_iterations`]: this is a
+    /// submission-cost probe, not an AVBD solver loop (no dual update or
+    /// penalty ramp between dispatches).
     ///
     /// # Errors
     /// Returns an error when the packed scene cannot be staged.
