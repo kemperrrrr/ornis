@@ -191,7 +191,7 @@ pub(super) fn regularized_limit(value: f32, initial: f32, bound: f32, lower: boo
 }
 
 /// World-space inertia tensor from a body-frame diagonal and orientation.
-pub(super) fn world_inertia(inertia: Vec3, rot: Quat) -> [[f32; 3]; 3] {
+pub(crate) fn world_inertia(inertia: Vec3, rot: Quat) -> [[f32; 3]; 3] {
     let r = Mat3::from_quat(rot);
     let cols = [r.x_axis, r.y_axis, r.z_axis];
     let mut m = [[0.0f32; ANGULAR_OFFSET]; ANGULAR_OFFSET];

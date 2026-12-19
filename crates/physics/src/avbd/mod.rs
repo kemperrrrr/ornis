@@ -129,13 +129,16 @@ pub(crate) const SPATIAL_DOF: usize = 6;
 /// the lower-right 3x3 of constraint rows): the 3 linear DOFs come first.
 pub(crate) const ANGULAR_OFFSET: usize = 3;
 
-use self::rows::{inverse_symmetric, mat3_vec, pair_allowed, shape_min_dimension, world_inertia};
+use self::rows::{inverse_symmetric, mat3_vec, pair_allowed, shape_min_dimension};
 // The GPU sweep applies a solved 6-vector exactly like `solve_body`, so the
 // pose integrator is shared rather than re-derived on the device path.
 pub(crate) use self::rows::quat_integrate;
 // The device residual reference and `solve_body` must measure the same spin,
 // so they share one implementation instead of two.
 pub(crate) use self::rows::quat_diff_vec;
+// The rung-3 inertial reference assembles the same world block as
+// `solve_body`, so it shares the tensor assembly instead of re-deriving it.
+pub(crate) use self::rows::world_inertia;
 
 use glam::{Quat, Vec3};
 use std::collections::BTreeSet;

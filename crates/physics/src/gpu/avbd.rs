@@ -37,7 +37,7 @@ pub use multi_dual::{
 };
 
 use super::{GpuBodyState, GpuDispatchError};
-use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6};
+use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6, world_inertia};
 use crate::body::{BodyType, RigidBody};
 // `AvbdEngine::step_cpu` is inherent; no `PhysicsEngine` trait import needed.
 use bytemuck::Zeroable as _;
@@ -107,7 +107,9 @@ impl GpuAvbdMass {
 /// (`m/dt²` with `m = 1/inv_mass`); the angular part keeps the body-frame
 /// diagonal and drops the world off-diagonal coupling, so it is exact for
 /// isotropic bodies (spheres/cubes) and a documented approximation
-/// otherwise. Statics (`inv_mass <= 0`) and non-positive `dt` yield zeros.
+/// otherwise. Rung 3 ([`avbd_stage_multi_solve`]) assembles the full world
+/// block instead; this diagonal remains the rung-1/rung-2 contract.
+/// Statics (`inv_mass <= 0`) and non-positive `dt` yield zeros.
 /// Pure (no device) so unit tests pin it without an adapter.
 pub fn avbd_inertial_hessian_diag(inv_mass: f32, inertia: [f32; 3], dt: f32) -> [f32; SPATIAL_DOF] {
     // Non-positive or non-finite inputs assemble nothing (matches the
@@ -845,7 +847,8 @@ pub fn avbd_multi_wgsl() -> String {
 }
 
 /// CPU reference staging for the rung-3 multi-row device dispatch. Mirrors
-/// `cs_main_multi`: per body, assemble the lumped inertial diagonal, stamp
+/// `cs_main_multi`: per body, assemble the inertial block (linear diagonal
+/// plus the full world-space angular tensor `R·diag(I)·Rᵀ/dt²`), stamp
 /// every scalar row in `[row_start, row_start + row_count)`, solve dense 6x6.
 /// Returns `None` if a row range escapes `rows`.
 pub fn avbd_stage_multi_solve(
@@ -927,8 +930,26 @@ fn avbd_stage_multi_solve_one(
     }
     let diag = avbd_inertial_hessian_diag(system.mass.inv_mass, system.mass.inertia, dt);
     let mut lhs = [[0.0f32; SPATIAL_DOF]; SPATIAL_DOF];
-    for (i, row_lhs) in lhs.iter_mut().enumerate() {
+    for (i, row_lhs) in lhs.iter_mut().enumerate().take(ANGULAR_OFFSET) {
         row_lhs[i] = diag[i];
+    }
+    // Angular block `R·diag(I)·Rᵀ/dt²` from the live orientation, exactly as
+    // `solve_body` assembles it: the body-frame diagonal alone misses the
+    // coupling between angular axes of a rotated non-isotropic body.
+    let dt2 = dt * dt;
+    if dt2.is_finite() && dt2 > DEGENERATE_EPS {
+        let q = glam::Quat::from_xyzw(
+            pose.orientation[0],
+            pose.orientation[1],
+            pose.orientation[2],
+            pose.orientation[3],
+        );
+        let iw = world_inertia(glam::Vec3::from_array(system.mass.inertia), q);
+        for a in 0..ANGULAR_OFFSET {
+            for b in 0..ANGULAR_OFFSET {
+                lhs[ANGULAR_OFFSET + a][ANGULAR_OFFSET + b] = iw[a][b] / dt2;
+            }
+        }
     }
     let mut full_rhs = device_residual(system, &pose, dt);
     for row in &rows[start..end] {
@@ -3085,5 +3106,101 @@ mod scene_capacity_tests {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod inertia_parity_tests {
+    use super::*;
+    use crate::avbd::{quat_integrate, world_inertia};
+    use crate::body::RigidBody;
+    use crate::engine::PhysicsEngine;
+    use glam::{Quat, Vec3};
+
+    /// A rotated, non-isotropic body: the rung-3 reference must assemble the
+    /// same world-space angular block `R·diag(I)·Rᵀ/dt²` as `solve_body`, and
+    /// the old body-frame diagonal must be measurably wrong on it.
+    #[test]
+    fn multi_reference_matches_solve_body_on_rotated_anisotropic_body() {
+        let (dt, mut engine) = (1.0 / 60.0, AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0)));
+        let h = engine.add_body(RigidBody::new_box(
+            Vec3::new(0.3, 1.0, -0.2),
+            Vec3::new(0.05, 0.3, 0.6),
+            2.0,
+        ));
+        let q = Quat::from_rotation_z(1.0) * Quat::from_rotation_x(0.6);
+        {
+            let body = engine.get_body_mut(h).expect("body exists");
+            body.orientation = q;
+            body.angular_velocity = Vec3::new(2.0, -3.0, 5.0);
+        }
+        // One step fills the inertial scratch that `solve_body` and the
+        // rung-3 staging both read.
+        engine.step(dt);
+        // A step solves the pose onto its inertial target; displace it again
+        // so the comparison solves a non-trivial residual.
+        engine.get_body_mut(h).expect("body exists").orientation *= Quat::from_rotation_y(0.35);
+
+        let before = engine.get_body(h).expect("body").clone();
+        let mut cpu = engine.clone();
+        cpu.solve_body_for_test(usize::from(h));
+        let cpu_after = cpu.get_body(h).expect("body").clone();
+
+        let system = engine.gpu_avbd_inertial_systems(dt)[usize::from(h)];
+        let pose = GpuAvbdPose::new(before.position.to_array(), before.orientation.to_array());
+        let (full, ok) =
+            avbd_stage_multi_solve(&[system], &[], &[pose], dt).expect("row range valid")[0];
+        assert!(ok, "inertial-only dynamic system must solve");
+
+        let staged_pos = before.position + Vec3::new(full[0], full[1], full[2]);
+        let staged_rot = quat_integrate(
+            before.orientation,
+            Vec3::new(
+                full[ANGULAR_OFFSET],
+                full[ANGULAR_OFFSET + 1],
+                full[ANGULAR_OFFSET + 2],
+            ),
+        );
+        assert!(
+            (staged_pos - cpu_after.position).length() <= 1e-5,
+            "staged position {staged_pos} vs solve_body {}",
+            cpu_after.position
+        );
+        assert!(
+            staged_rot.angle_between(cpu_after.orientation) <= 1e-5,
+            "staged orientation {staged_rot} vs solve_body {}",
+            cpu_after.orientation
+        );
+
+        // The old kernel kept only the body-frame diagonal. Same residual,
+        // diagonal-only Hessian: it must miss the world coupling.
+        let diag = avbd_inertial_hessian_diag(system.mass.inv_mass, system.mass.inertia, dt);
+        let mut lhs = [[0.0f32; SPATIAL_DOF]; SPATIAL_DOF];
+        for (i, row) in lhs.iter_mut().enumerate() {
+            row[i] = diag[i];
+        }
+        let rhs = device_residual(&system, &pose, dt);
+        let (old, old_ok) = avbd_ldl_6x6_cpu(lhs, rhs.map(|v| -v));
+        assert!(old_ok, "the diagonal system still solves");
+        let old_rot = quat_integrate(
+            before.orientation,
+            Vec3::new(
+                old[ANGULAR_OFFSET],
+                old[ANGULAR_OFFSET + 1],
+                old[ANGULAR_OFFSET + 2],
+            ),
+        );
+        let miss = old_rot.angle_between(cpu_after.orientation);
+        // Measured 0.55 rad on this body, far past the device test's 1e-3
+        // orientation tolerance: the old kernel would have failed it.
+        assert!(
+            miss > 1e-2,
+            "the body-frame diagonal must miss the world coupling, got {miss} rad"
+        );
+
+        // Sanity: the world block really is non-diagonal for this body.
+        let iw = world_inertia(before.inertia, before.orientation);
+        let off_diag = iw[0][1].abs() + iw[0][2].abs() + iw[1][2].abs();
+        assert!(off_diag > 1e-3, "test body must have world off-diagonals");
     }
 }
