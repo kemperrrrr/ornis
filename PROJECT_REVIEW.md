@@ -378,9 +378,9 @@ active-100k) и #112.
   Ball/Fixed joint rows, оба dual-update из device scene на устройстве; все
   colours и duals идут одной submission с одним pose readback на итерацию;
   device-resident loop всего `ITERS`-шага пока не завершён. PR D #434:
-  M1 **21.326 ms** против CPU **0.416 ms** (**51.21× slower**),
-  Linux/lavapipe **3.241 ms** против **0.615 ms** (**5.27× slower**),
-  fallback **0/605**; ускорения нет, default off); Custom per-entity
+  M1 **21.3–23.1 ms** против CPU **0.42–0.64 ms** (**34–51× slower**),
+  fallback **0/605** (Linux/lavapipe публикует avbd-bench workflow);
+  ускорения нет, default off); Custom per-entity
   коллайдеры физики открыты (мосты скипают Custom без выдуманной
   сферы-заглушки, `1020931`: `src/main.rs:287-288`,
   `src/editor_world.rs:1004`; render per-entity Custom ✅ `3176c18`).

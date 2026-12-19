@@ -1742,9 +1742,15 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   submission с одним pose readback на итерацию ✅. Остаток — device-resident
   loop всего `ITERS`-шага без host readbacks между итерациями. PR D #434 дал
   медиану/разброс (включая время создания pipeline и загрузки модуля ядра):
-  M1 **21.326 ms** против CPU **0.416 ms** (**51.21× slower**),
-  Linux/lavapipe **3.241 ms** против **0.615 ms** (**5.27× slower**), fallback
-  **0/605**; ускорения нет, default off.
+  M1 **21.3–23.1 ms** против CPU **0.42–0.64 ms** (**34–51× slower**), fallback
+  **0/605**; Linux/lavapipe публикует `.github/workflows/avbd-bench.yml`
+  (до rebase: 3.241 ms против 0.615 ms). Ускорения нет, default off.
+  Профиль шага на M1: **submit+wait ~70%**, host discovery+colouring+staging
+  ~30%, readback+apply ~1% — узкое место не stamping, а один хост-поллинг и
+  readback на итерацию. Критерий включения GPU по умолчанию: медиана полного
+  device-шага стабильно ниже CPU-шага на репрезентативной сцене (не одна
+  выгодная раскладка), fallback 0 и parity-гейт зелёный на M1 и Linux/lavapipe;
+  до этого путь остаётся opt-in.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),
