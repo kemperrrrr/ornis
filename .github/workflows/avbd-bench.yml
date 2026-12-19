@@ -1,0 +1,83 @@
+# AVBD full-step benchmark on Linux/Vulkan (lavapipe).
+#
+# Required vs informational:
+# - REQUIRED correctness gate: the harness asserts zero GPU fallbacks and the
+#   180-step trajectory parity limits. A red run means the device path diverged
+#   or fell back, not that it was slower.
+# - INFORMATIONAL performance report: there is no timing threshold. Step times
+#   depend on the runner and the Mesa/lavapipe version, so they are published
+#   for comparison, never used to fail the job.
+#
+# Results are uploaded as an artifact and mirrored into the job summary.
+name: AVBD trajectory benchmark
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/avbd-bench.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/physics/Cargo.toml'
+      - 'crates/physics/benches/gpu_avbd_trajectory.rs'
+      - 'crates/physics/src/avbd/**'
+      - 'crates/physics/src/gpu/**'
+      - 'crates/gpu-avbd/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: avbd-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-vulkan:
+    # Pinned: the lavapipe/Mesa version changes the measured drift.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      ORNIS_REQUIRE_GPU: "1"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Install Vulkan and build dependencies
+        run: |
+          .github/scripts/apt-install.sh --no-install-recommends pkg-config mesa-vulkan-drivers mold
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Own key: the bench builds a different feature/profile set than the
+          # quality shards and must not evict theirs.
+          shared-key: avbd-bench
+
+      - name: Measure full AVBD engine step on Linux/Vulkan
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p target
+          cargo bench -p ornis-physics --features gpu --bench gpu_avbd_trajectory 2>&1 | tee target/avbd-trajectory.log
+          {
+            echo '## AVBD full-step benchmark (Linux/Vulkan, lavapipe)'
+            echo 'Informational timings; required gate is fallbacks == 0 and 180-step parity.'
+            echo '```'
+            cat target/avbd-trajectory.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: avbd-trajectory-linux-vulkan
+          path: target/avbd-trajectory.log
+          retention-days: 14
+          if-no-files-found: error

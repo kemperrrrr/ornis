@@ -27,6 +27,11 @@
 //!
 //! Per body the system record carries `[pair_start, pair_count]` into `pairs`,
 //! so a body touches only its own pairs instead of scanning the scene.
+//!
+//! Joints get the same treatment: [`GpuContactScene::attach_joint_incidence`]
+//! appends a CSR body→joint list after the joint records, and the system
+//! record carries `[joint_start, joint_count]`. The kernel derives the list
+//! offset from the joint region offset and count already in the uniform.
 
 /// Largest integer exactly representable in an `f32` index lane.
 pub(crate) const F32_EXACT_MAX: usize = 1 << 24;
@@ -177,6 +182,38 @@ pub enum GpuContactSceneError {
         /// Body B index.
         b: u32,
     },
+    /// A body's CSR joint range is not an exact non-negative `f32` integer range.
+    #[error("body {body} has a non-integer or negative joint range")]
+    JointRangeNotExact {
+        /// Body whose range is malformed.
+        body: usize,
+    },
+    /// A body's CSR joint range exceeds the joint incidence list.
+    #[error(
+        "body {body} joint range starting at {start} with count {count} exceeds 0..{incidence}"
+    )]
+    JointRangeOutOfBounds {
+        /// Body whose range is invalid.
+        body: usize,
+        /// First incidence entry.
+        start: u32,
+        /// Number of entries.
+        count: u32,
+        /// Available incidence entries.
+        incidence: usize,
+    },
+    /// A body's CSR joint range names a joint that does not contain that body.
+    #[error("body {body} owns joint {joint} with endpoints ({a}, {b})")]
+    JointBodyMismatch {
+        /// Body whose CSR range is invalid.
+        body: usize,
+        /// Joint record index.
+        joint: u32,
+        /// Body A index.
+        a: u32,
+        /// Body B index.
+        b: u32,
+    },
     /// A contact would constrain a body against itself.
     #[error("self-contact on body {body} is not supported")]
     SelfContact {
@@ -246,6 +283,11 @@ pub struct GpuContactScene {
     pub joints_off: usize,
     /// Number of supported joint records.
     pub joints: usize,
+    /// Word offset of the body→joint incidence list (`joints_off + joints *
+    /// JOINT_WORDS` once attached).
+    pub joint_incidence_off: usize,
+    /// Entries in the body→joint incidence list (two per joint).
+    pub joint_incidence: usize,
 }
 
 fn validate_scene_inputs(
@@ -365,6 +407,8 @@ impl GpuContactScene {
             points: points.len(),
             joints_off,
             joints: joints.len(),
+            joint_incidence_off: total_words,
+            joint_incidence: 0,
         })
     }
 

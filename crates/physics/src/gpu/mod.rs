@@ -74,10 +74,11 @@ pub use avbd::{
     AVBD_STUB_ENTRY, GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE,
     GpuAvbdColorInput, GpuAvbdDispatch, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow,
     GpuAvbdSceneId, GpuAvbdSceneInput, GpuAvbdStagedInput, GpuAvbdStub, GpuAvbdSystem,
-    MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_contact_dual_wgsl,
-    avbd_diag_solve_cpu, avbd_inertial_hessian_diag, avbd_joint_dual_wgsl, avbd_ldl_6x6_cpu,
-    avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
-    avbd_stamp_angular_row_cpu, avbd_stamp_row_cpu, avbd_stub_wgsl,
+    GpuStepProfile, GpuSweepProfile, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver,
+    WgpuAvbdSolver, avbd_contact_dual_wgsl, avbd_diag_solve_cpu, avbd_inertial_hessian_diag,
+    avbd_joint_dual_wgsl, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
+    avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_angular_row_cpu,
+    avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
 pub use avbd_dual::{

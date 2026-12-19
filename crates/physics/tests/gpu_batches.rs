@@ -1251,8 +1251,9 @@ fn avbd_diag_solve_device_round_trip() {
     );
 }
 
-/// Rung-3 multi-row layout + CPU reference. The device record is 64 bytes:
-/// 16-byte mass + 32-byte state + two f32 row-range lanes + two pads.
+/// Rung-3 multi-row layout + CPU reference. The device record is 160 bytes:
+/// 16-byte mass + 32-byte state + row/shape words + inertial poses + pair,
+/// solve and joint range words (see `MULTI_SYSTEM_WORDS`).
 #[test]
 fn avbd_multi_row_layout_and_cpu_reference_match_kernel_inputs() {
     let mass = GpuAvbdMass {
@@ -1263,8 +1264,8 @@ fn avbd_multi_row_layout_and_cpu_reference_match_kernel_inputs() {
         GpuAvbdRow::new(Vec3::Y, 1000.0, Vec3::new(0.3, 0.0, 0.1), -50.0, 1.0),
         GpuAvbdRow::new(Vec3::X, 500.0, Vec3::ZERO, 10.0, 1.0),
     ];
-    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 144);
-    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 144);
+    assert_eq!(GPU_AVBD_MULTI_SYSTEM_STRIDE, 160);
+    assert_eq!(std::mem::size_of::<GpuAvbdMultiSystem>(), 160);
     assert_eq!(GPU_AVBD_ROW_STRIDE, 48);
     assert_eq!(AVBD_MULTI_ENTRY, "cs_main_multi");
     assert!(avbd_multi_wgsl().contains("@compute @workgroup_size(64, 1, 1)"));

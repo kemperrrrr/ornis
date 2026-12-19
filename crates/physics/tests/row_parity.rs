@@ -53,7 +53,7 @@ fn system_record_stride_matches_kernel_words() {
         0,
         0,
     );
-    assert_eq!(std::mem::size_of_val(&record) as u64, 144);
+    assert_eq!(std::mem::size_of_val(&record) as u64, 160);
 
     // `MULTI_SYSTEM_WORDS` is the kernel's `const`; its WGSL spells the record
     // as plain words, so the only thing to compare against on this side is the
@@ -64,8 +64,8 @@ fn system_record_stride_matches_kernel_words() {
         "the exported stride must be the struct's size"
     );
     assert_eq!(
-        GPU_AVBD_MULTI_SYSTEM_STRIDE, 144,
-        "record is 36 f32 words; the kernel's MULTI_SYSTEM_WORDS must say 36 too"
+        GPU_AVBD_MULTI_SYSTEM_STRIDE, 160,
+        "record is 40 f32 words; the kernel's MULTI_SYSTEM_WORDS must say 40 too"
     );
 }
 
@@ -105,5 +105,14 @@ fn system_record_field_offsets_match_kernel_words() {
         word(std::mem::offset_of!(GpuAvbdMultiSystem, flags)),
         34,
         "word 34 is the independent solve gate used by colour staging"
+    );
+    assert_eq!(
+        word(std::mem::offset_of!(GpuAvbdMultiSystem, joint_start)),
+        36,
+        "word 36 is the first entry of the body's joint CSR range"
+    );
+    assert_eq!(
+        word(std::mem::offset_of!(GpuAvbdMultiSystem, joint_count)),
+        37
     );
 }
