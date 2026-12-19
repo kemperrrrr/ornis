@@ -1,0 +1,180 @@
+name: Release
+
+# Tag-triggered packaging: a `v*` tag (or a manual dispatch naming an existing
+# tag) builds the native binaries on every supported platform, bundles the
+# editor frontend, and attaches versioned archives plus `SHA256SUMS.txt` to a
+# GitHub Release. API docs are separate: .github/workflows/docs.yml.
+#
+# Archive layout (one per platform):
+#   ornis-v<version>-<target>.tar.gz
+#     ornis[.exe]          native engine binary
+#     ornis-shell[.exe]    desktop editor shell
+#     editor-v2/          frontend + wasm-pack packages (pkg/, pkg-web/)
+#     README.md, LICENSE-MIT, LICENSE-APACHE
+#
+# The tag is the version source: `v0.1.0` packages as `ornis-v0.1.0-...`.
+# The version is not re-read from Cargo.toml, so tag and workspace version are
+# kept in sync by the person tagging (release checklist, not automation).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to package (for example v0.1.0)"
+        required: true
+        type: string
+
+# Two releases never share a tag; a re-run updates the release in place
+# (`gh release upload --clobber`) instead of racing another run.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+permissions:
+  contents: read
+
+jobs:
+  # The editor frontend is platform-independent wasm; build it once and let
+  # every platform archive carry the same `editor-v2/` payload.
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+        with:
+          targets: wasm32-unknown-unknown
+
+      # wasm-pack pulls its own wasm-bindgen/wasm-opt matching the lockfile.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: wasm-pack
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-wasm
+
+      # Same two wasm-pack invocations as `cargo xtask editor` (that command
+      # couples the build with launching the engine, so it cannot be reused
+      # here); the out dirs are the ones the frontend expects.
+      - name: Build editor frontend
+        run: |
+          wasm-pack build crates/wasm --target web --out-dir "$PWD/editor-v2/pkg"
+          wasm-pack build crates/editor-web --target web --out-dir "$PWD/editor-v2/pkg-web"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: editor-frontend
+          path: editor-v2
+          retention-days: 3
+
+  build:
+    needs: wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 1
+
+      # The native deps need their dev headers (same set as the quality shards).
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: |
+          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: editor-frontend
+          path: editor-v2
+
+      # Host build: the matrix target is the runner's own triple, so no
+      # `--target` (and no cross toolchain) is needed; the triple only names
+      # the archive.
+      - name: Build release binaries
+        shell: bash
+        run: cargo build --release --locked -p ornis -p ornis-shell
+
+      - name: Package archive
+        shell: bash
+        run: |
+          .github/scripts/package-release.sh \
+            --version "${RELEASE_TAG#v}" \
+            --target "${{ matrix.target }}" \
+            --bin-dir target/release \
+            --editor-dir editor-v2 \
+            --out target/dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: target/dist/*.tar.gz
+          retention-days: 7
+
+  # One place for the checksums: hashing the downloaded archives here is
+  # independent of which shell produced them on each platform.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum ./*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists: uploading/replacing assets"
+            gh release upload "$tag" ./dist/* --clobber
+          else
+            gh release create "$tag" ./dist/* \
+              --title "$tag" \
+              --generate-notes \
+              --verify-tag
+          fi

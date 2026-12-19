@@ -1,0 +1,98 @@
+name: API Docs
+
+# Publish the workspace rustdoc to GitHub Pages. The docs build is the same
+# `cargo doc --workspace --no-deps` the quality `doc` stage runs (with
+# `-D warnings`), but this workflow deploys the result instead of only gating
+# it. Releases are separate: .github/workflows/release.yml.
+#
+# One-time owner setup: Settings -> Pages -> Source: GitHub Actions.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+# A Pages deployment is a single mutable site: never cancel one mid-flight.
+concurrency:
+  group: api-docs
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      # Same system libraries as the quality `docs` shard: build scripts of
+      # the native deps (alsa, udev, gtk/webkit) run even though rustdoc does
+      # not link the final artifacts.
+      - name: Install system dependencies
+        timeout-minutes: 20
+        run: |
+          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: docs
+
+      - name: Build API docs
+        env:
+          # Same strictness as `cargo xtask quality --ci --only doc`: a
+          # broken intra-doc link or a missing public doc fails the deploy.
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
+      # `cargo doc --workspace` has no top-level index page; build one from
+      # the crate directories that actually produced docs. `.nojekyll` keeps
+      # rustdoc's underscore-prefixed asset files served as-is.
+      - name: Add landing page
+        run: |
+          touch target/doc/.nojekyll
+          {
+            printf '%s\n' '<!doctype html>' '<meta charset="utf-8">' \
+              '<title>Ornis API docs</title>' \
+              '<h1>Ornis API docs</h1><ul>'
+            for dir in target/doc/*/; do
+              name="$(basename "$dir")"
+              [ -f "$dir/index.html" ] || continue
+              printf '<li><a href="%s/index.html">%s</a></li>\n' "$name" "$name"
+            done
+            printf '%s\n' '</ul>'
+          } > target/doc/index.html
+
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.0
+        with:
+          path: target/doc
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.0
