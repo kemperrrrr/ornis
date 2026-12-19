@@ -122,6 +122,9 @@ jobs:
   #   macos  — clippy + test of `-p ornis-shell` on macos-latest: the native
   #            viewport is `cfg(target_os = "macos")`, so nothing else in this
   #            workflow compiles it
+  #   windows — conservative Windows gate (issue #439): workspace `cargo check
+  #            --all-targets` plus unit tests of platform-neutral, non-GPU
+  #            crates; limits are listed in the job
   fast:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -616,7 +619,7 @@ jobs:
   report:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [fast, clippy, clippy-wasm, test, gpu, docs, macos]
+    needs: [fast, clippy, clippy-wasm, test, gpu, docs, macos, windows]
     # Posts failure-digest PR comments — the only gate job that needs
     # `pull-requests: write`. Explicit `contents: read` because a
     # job-level block replaces the workflow default.
