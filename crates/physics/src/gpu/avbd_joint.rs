@@ -3,7 +3,7 @@
 //! Contacts and joints share one upload token and buffer. This module owns the
 //! joint record ABI while `avbd_scene` owns the surrounding pair/point packing.
 
-use super::avbd_scene::{GpuContactSceneError, f32_index};
+use super::avbd_scene::{GpuContactScene, GpuContactSceneError, f32_index};
 
 /// Words per packed Ball/Fixed joint record.
 pub(crate) const JOINT_WORDS: usize = ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
@@ -66,6 +66,14 @@ pub struct GpuJoint {
     pub pen_a: [f32; 3],
 }
 
+/// Check one joint's own invariants.
+///
+/// The body roster is not known at packing time, so endpoint bounds are
+/// checked where it is: [`GpuContactScene::attach_joint_incidence`] builds the
+/// CSR body→joint list (rejecting endpoints outside the roster), and
+/// `validate_staged_systems` rejects a staged sweep whose joint endpoints or
+/// CSR ranges do not match the systems (`JointBodyIndexOutOfBounds`,
+/// `JointBodyMismatch`).
 pub(super) fn validate_joint(joint: &GpuJoint) -> Result<(), GpuContactSceneError> {
     if joint.a == joint.b {
         return Err(GpuContactSceneError::SelfContact { body: joint.a });
@@ -106,6 +114,38 @@ pub(super) fn write_joints(
         }
     }
     Ok(())
+}
+
+impl GpuContactScene {
+    /// Append the CSR body→joint incidence list after the joint records.
+    ///
+    /// `joints` must be exactly the records packed into this scene. Returns
+    /// `(start, count)` per body, the range the kernel reads from each system
+    /// record. The list is ordered by body, so a joint with two endpoints
+    /// appears once in each endpoint's range.
+    ///
+    /// # Errors
+    /// Returns [`GpuContactSceneError::Adjacency`] when a joint endpoint is
+    /// outside `bodies`, and [`GpuContactSceneError::IndexNotExact`] when a
+    /// joint index does not fit an exact `f32` lane.
+    pub fn attach_joint_incidence(
+        &mut self,
+        bodies: usize,
+        joints: &[GpuJoint],
+    ) -> Result<Vec<(u32, u32)>, GpuContactSceneError> {
+        let edges: Vec<_> = joints.iter().map(|joint| (joint.a, joint.b)).collect();
+        let (order, ranges) = ornis_wgpu_backend::endpoint_adjacency(bodies, &edges)?.into_parts();
+        self.joint_incidence_off = self.words.len();
+        self.joint_incidence = order.len();
+        for index in order {
+            self.words
+                .push(f32_index(index as usize, "joint incidence")?);
+        }
+        Ok(ranges
+            .into_iter()
+            .map(|range| (range.start, range.count))
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -175,5 +215,50 @@ mod tests {
                 joint(GpuJointKind::Fixed).q_ref[lane]
             );
         }
+    }
+
+    #[test]
+    fn joint_incidence_is_csr_indexed_per_body() {
+        let joints = [
+            joint(GpuJointKind::Ball),
+            GpuJoint {
+                a: 1,
+                b: 2,
+                ..joint(GpuJointKind::Fixed)
+            },
+            GpuJoint {
+                a: 1,
+                b: 2,
+                ..joint(GpuJointKind::Ball)
+            },
+        ];
+        let mut scene =
+            GpuContactScene::pack_with_joints(&[], &[], &joints).expect("valid joint scene");
+        let ranges = scene
+            .attach_joint_incidence(3, &joints)
+            .expect("endpoints are in the roster");
+        assert_eq!(scene.joint_incidence, 2 * joints.len());
+        let counts: Vec<_> = ranges.iter().map(|(_, count)| *count).collect();
+        assert_eq!(counts, [1, 3, 2], "body 1 owns all three of its joints");
+        for (body, &(start, count)) in ranges.iter().enumerate() {
+            for entry in start..start + count {
+                let index = scene.words[scene.joint_incidence_off + entry as usize] as usize;
+                assert!(
+                    joints[index].a as usize == body || joints[index].b as usize == body,
+                    "body {body} entry {entry} names joint {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn joint_incidence_rejects_endpoints_outside_the_roster() {
+        let joints = [joint(GpuJointKind::Ball)];
+        let mut scene =
+            GpuContactScene::pack_with_joints(&[], &[], &joints).expect("valid joint scene");
+        assert!(matches!(
+            scene.attach_joint_incidence(1, &joints),
+            Err(GpuContactSceneError::Adjacency(_))
+        ));
     }
 }

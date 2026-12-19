@@ -1738,11 +1738,25 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   волной закрыт только док-долг («rung 1» → «rung 2» в `avbd/mod.rs`).
   Rung 3: CSR-свип, residual и интеграция позы на устройстве ✅, contact и
   Ball/Fixed joint rows из live poses в упакованной device scene ✅, оба
-  dual-update на устройстве ✅; все colours и duals записываются в одну
-  submission с одним pose readback на итерацию ✅. Остаток — device-resident
-  loop всего `ITERS`-шага без host readbacks между итерациями и отдельные
-  benchmarks с медианой/разбросом (включая время создания pipeline и загрузки
-  модуля ядра); ускорение не заявляется до замеров.
+  dual-update на устройстве ✅, device-resident loop всего `ITERS`-шага ✅
+  (#296): все colours, оба dual'а и все итерации кодируются в одну
+  submission, позы и dual state остаются в device-буферах, хост читает их
+  один раз за шаг. PR D #434 дал до этого медиану/разброс (включая время
+  создания pipeline и загрузки модуля ядра):
+  M1 **21.3–23.1 ms** против CPU **0.42–0.64 ms** (**34–51× slower**), Linux/
+  lavapipe **4.475 ms** против **0.958 ms** (**4.67× slower**), fallback
+  **0/605**. После device-loop'а (M1, парный A/B, 3 раунда): device-шаг
+  **5.2–5.8 ms** (медиана **5.5**) против **21.6–26.4 ms** (медиана **21.8**),
+  ~4× быстрее; parity-дрейф тот же (180 шагов: позиция **0.017566 m**,
+  кватернион **0.005578**), fallback **0/605**. CPU в тех же прогонах
+  0.65–1.84 ms (нагрузка машины), поэтому отношение шумное; device-шаг всё
+  ещё **~6.5–8.4× slower** CPU, ускорения над CPU нет, default off.
+  Профиль шага: было **submit+wait ~70%** / staging ~30% / readback ~1%,
+  стало **submit+wait ~94%** / staging ~6% / readback ~0%: одно ожидание
+  одной submission. Критерий включения GPU по умолчанию: медиана полного
+  device-шага стабильно ниже CPU-шага на репрезентативной сцене (не одна
+  выгодная раскладка), fallback 0 и parity-гейт зелёный на M1 и Linux/lavapipe;
+  до этого путь остаётся opt-in.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),

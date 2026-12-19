@@ -64,7 +64,7 @@ fn cs_main_contact_dual(@builtin(global_invocation_id) global_invocation_id: vec
     let _e31 = storage_0_7_[(_e8 | 2u)];
     let _e36 = storage_0_7_[(_e8 | 3u)];
     let _e41 = storage_0_7_[(_e8 + 4u)];
-    let _e43 = (_e20 * 36u);
+    let _e43 = (_e20 * 40u);
     let _e45 = (_e20 << 3u);
     let _e48 = storage_0_6_[_e45];
     let _e53 = storage_0_6_[(_e45 | 1u)];
@@ -104,7 +104,7 @@ fn cs_main_contact_dual(@builtin(global_invocation_id) global_invocation_id: vec
     let _e189 = storage_0_0_[(_e43 + 14u)];
     let _e191 = (_e189 > 0.5f);
     let _e196 = storage_0_0_[(_e43 + 15u)];
-    let _e198 = (_e26 * 36u);
+    let _e198 = (_e26 * 40u);
     let _e200 = (_e26 << 3u);
     let _e203 = storage_0_6_[_e200];
     let _e208 = storage_0_6_[(_e200 | 1u)];

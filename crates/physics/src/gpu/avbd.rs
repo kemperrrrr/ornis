@@ -21,11 +21,11 @@
 //! [`GpuAvbdStub`]/[`GpuAvbdDispatch`] seam, the rung-2 [`WgpuAvbdSolver`],
 //! and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side rung-3 staging lives on
 //! `AvbdEngine` (`gpu_avbd_multi_systems`, `gpu_avbd_coloring`, …). Rung 3 is
-//! **not yet** a full GPU `AvbdEngine::step`: a device-resident iteration loop
-//! and one-submission stepping remain open. The opt-in path runs primal,
-//! isotropic contact dual and Ball/Fixed joint dual on device, keeping the
-//! authoritative fallback on CPU. Moved verbatim from
-//! `gpu.rs` (phase 3); rung 2 added in place; rung-3 infrastructure added.
+//! the full opt-in GPU `AvbdEngine::step`: the device-resident iteration loop
+//! runs every `ITERS` iteration of all colours plus both dual domains in one
+//! submission, keeping poses and dual state in device buffers, and reads poses
+//! back once per step. The authoritative fallback stays on CPU. Moved verbatim
+//! from `gpu.rs` (phase 3); rung 2 added in place; rung-3 infrastructure added.
 
 use ornis_macros::WgslStruct;
 
@@ -37,7 +37,7 @@ pub use multi_dual::{
 };
 
 use super::{GpuBodyState, GpuDispatchError};
-use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6};
+use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6, world_inertia};
 use crate::body::{BodyType, RigidBody};
 // `AvbdEngine::step_cpu` is inherent; no `PhysicsEngine` trait import needed.
 use bytemuck::Zeroable as _;
@@ -107,7 +107,9 @@ impl GpuAvbdMass {
 /// (`m/dt²` with `m = 1/inv_mass`); the angular part keeps the body-frame
 /// diagonal and drops the world off-diagonal coupling, so it is exact for
 /// isotropic bodies (spheres/cubes) and a documented approximation
-/// otherwise. Statics (`inv_mass <= 0`) and non-positive `dt` yield zeros.
+/// otherwise. Rung 3 ([`avbd_stage_multi_solve`]) assembles the full world
+/// block instead; this diagonal remains the rung-1/rung-2 contract.
+/// Statics (`inv_mass <= 0`) and non-positive `dt` yield zeros.
 /// Pure (no device) so unit tests pin it without an adapter.
 pub fn avbd_inertial_hessian_diag(inv_mass: f32, inertia: [f32; 3], dt: f32) -> [f32; SPATIAL_DOF] {
     // Non-positive or non-finite inputs assemble nothing (matches the
@@ -401,7 +403,8 @@ pub struct GpuAvbdMultiSystem {
     /// Sphere shape data the kernel needs for world levers: `[is_sphere,
     /// radius]`. It fills the two words `repr(C, align(16))` would otherwise
     /// leave as implicit padding before the first `vec4` (which `bytemuck::Pod`
-    /// rejects). The full record is 144 bytes including pair and solve ranges.
+    /// rejects). The full record is 160 bytes (40 words) including the pair,
+    /// joint and solve ranges.
     pub shape: [f32; 2],
     /// Inertial target the residual is measured from (`xyz`, pad).
     ///
@@ -427,6 +430,13 @@ pub struct GpuAvbdMultiSystem {
     /// 1 = body velocities). Scene-enabled uploads reject residual-tagged rows.
     /// Keeping the solve gate separate from mass preserves neighbour reduced mass.
     pub flags: [f32; 2],
+    /// First entry of this body's CSR range in the scene's joint incidence
+    /// list, exactly like [`Self::pair_start`] for contacts.
+    pub joint_start: f32,
+    /// Number of joints incident to this body.
+    pub joint_count: f32,
+    /// Trailing padding to the kernel's 40-word record.
+    pub pad: [f32; 2],
 }
 
 impl GpuAvbdMultiSystem {
@@ -468,6 +478,9 @@ impl GpuAvbdMultiSystem {
             pair_start: 0.0,
             pair_count: 0.0,
             flags: [1.0, 0.0],
+            joint_start: 0.0,
+            joint_count: 0.0,
+            pad: [0.0; 2],
         }
     }
 
@@ -649,6 +662,36 @@ impl<'a> GpuAvbdColorInput<'a> {
     }
 }
 
+/// Wall-clock split of one fused colour sweep.
+///
+/// Collected only by the profiling entry; the ordinary sweep does no timing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuSweepProfile {
+    /// Host staging: pose upload, per-colour metadata, uniform writes and
+    /// command encoding (including queue writes).
+    pub staging: std::time::Duration,
+    /// Command submission and the device wait for the whole colour sequence.
+    pub submit_wait: std::time::Duration,
+    /// Mapping the `ok` flags and dual scene plus applying poses to bodies.
+    pub readback_apply: std::time::Duration,
+}
+
+/// Wall-clock split of the device path inside [`crate::avbd::AvbdEngine::step`].
+///
+/// Accumulated across the whole step call when profiling is enabled; divide by
+/// the step count for a per-step figure. Benchmarks only, not a production
+/// metric.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuStepProfile {
+    /// Host discovery, colouring, scene packing/upload and per-colour system
+    /// staging, plus the solver-internal staging.
+    pub host_staging: std::time::Duration,
+    /// Command submission and device wait.
+    pub submit_wait: std::time::Duration,
+    /// Pose/dual readback and applying it to the host bodies.
+    pub readback_apply: std::time::Duration,
+}
+
 /// Outer product of two 3-arrays (row-major): the same op
 /// [`AvbdEngine::solve_body`] builds via `outer` before stamping.
 fn outer3(a: [f32; 3], b: [f32; 3]) -> [[f32; 3]; 3] {
@@ -804,7 +847,8 @@ pub fn avbd_multi_wgsl() -> String {
 }
 
 /// CPU reference staging for the rung-3 multi-row device dispatch. Mirrors
-/// `cs_main_multi`: per body, assemble the lumped inertial diagonal, stamp
+/// `cs_main_multi`: per body, assemble the inertial block (linear diagonal
+/// plus the full world-space angular tensor `R·diag(I)·Rᵀ/dt²`), stamp
 /// every scalar row in `[row_start, row_start + row_count)`, solve dense 6x6.
 /// Returns `None` if a row range escapes `rows`.
 pub fn avbd_stage_multi_solve(
@@ -886,8 +930,26 @@ fn avbd_stage_multi_solve_one(
     }
     let diag = avbd_inertial_hessian_diag(system.mass.inv_mass, system.mass.inertia, dt);
     let mut lhs = [[0.0f32; SPATIAL_DOF]; SPATIAL_DOF];
-    for (i, row_lhs) in lhs.iter_mut().enumerate() {
+    for (i, row_lhs) in lhs.iter_mut().enumerate().take(ANGULAR_OFFSET) {
         row_lhs[i] = diag[i];
+    }
+    // Angular block `R·diag(I)·Rᵀ/dt²` from the live orientation, exactly as
+    // `solve_body` assembles it: the body-frame diagonal alone misses the
+    // coupling between angular axes of a rotated non-isotropic body.
+    let dt2 = dt * dt;
+    if dt2.is_finite() && dt2 > DEGENERATE_EPS {
+        let q = glam::Quat::from_xyzw(
+            pose.orientation[0],
+            pose.orientation[1],
+            pose.orientation[2],
+            pose.orientation[3],
+        );
+        let iw = world_inertia(glam::Vec3::from_array(system.mass.inertia), q);
+        for a in 0..ANGULAR_OFFSET {
+            for b in 0..ANGULAR_OFFSET {
+                lhs[ANGULAR_OFFSET + a][ANGULAR_OFFSET + b] = iw[a][b] / dt2;
+            }
+        }
     }
     let mut full_rhs = device_residual(system, &pose, dt);
     for row in &rows[start..end] {
@@ -1287,6 +1349,10 @@ struct StagedScene {
     points: usize,
     joints: usize,
     joints_off: u32,
+    /// Length of the CSR body→joint incidence list.
+    joint_incidence: usize,
+    /// The incidence entries themselves (joint indices), for range validation.
+    joint_incidence_words: Vec<f32>,
     words: usize,
 }
 
@@ -1384,6 +1450,12 @@ impl StagedScene {
             points: scene.points,
             joints: scene.joints,
             joints_off,
+            joint_incidence: scene.joint_incidence,
+            joint_incidence_words: scene
+                .words
+                .get(scene.joint_incidence_off..)
+                .unwrap_or_default()
+                .to_vec(),
             words: scene.words.len(),
         })
     }
@@ -1394,6 +1466,8 @@ impl StagedScene {
 struct StagedSystem {
     pair_start: f32,
     pair_count: f32,
+    joint_start: f32,
+    joint_count: f32,
 }
 
 enum MultiSweepMode<'a> {
@@ -1595,8 +1669,9 @@ const _: () = {
 /// joints can still supply host-stamped rows.
 ///
 /// Discovery and graph coloring remain on the host. All primal colours plus
-/// contact and supported Ball/Fixed joint dual-updates share one submission and
-/// one final pose readback per iteration.
+/// contact and supported Ball/Fixed joint dual-updates for every solver
+/// iteration share one submission and one final pose readback per step, so
+/// poses and dual state never round-trip through the host inside the loop.
 /// Use [`avbd_stage_multi_solve`] as the host-row CPU reference and the
 /// engine-level parity tests for the device-scene path.
 ///
@@ -1795,6 +1870,54 @@ fn validate_staged_systems(
                 }
                 .into());
             }
+        }
+        validate_joint_range(body, system, scene)?;
+    }
+    Ok(())
+}
+
+/// Validate one body's CSR joint range against the joint incidence list.
+///
+/// Ranges index the list appended after the joint records; each entry must
+/// name a joint whose endpoints include `body`.
+fn validate_joint_range(
+    body: usize,
+    system: &StagedSystem,
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    let (Some(joint_start), Some(joint_count)) = (
+        super::avbd_scene::exact_u32(system.joint_start),
+        super::avbd_scene::exact_u32(system.joint_count),
+    ) else {
+        return Err(crate::gpu::GpuContactSceneError::JointRangeNotExact { body }.into());
+    };
+    let joint_end = (joint_start as usize)
+        .checked_add(joint_count as usize)
+        .filter(|end| *end <= scene.joint_incidence);
+    let Some(joint_end) = joint_end else {
+        return Err(crate::gpu::GpuContactSceneError::JointRangeOutOfBounds {
+            body,
+            start: joint_start,
+            count: joint_count,
+            incidence: scene.joint_incidence,
+        }
+        .into());
+    };
+    for entry in joint_start as usize..joint_end {
+        let joint = scene
+            .joint_incidence_words
+            .get(entry)
+            .copied()
+            .and_then(super::avbd_scene::exact_u32)
+            .filter(|joint| (*joint as usize) < scene.joint_endpoints.len());
+        let Some(joint) = joint else {
+            return Err(crate::gpu::GpuContactSceneError::MalformedJoint { joint: entry }.into());
+        };
+        let (a, b) = scene.joint_endpoints[joint as usize];
+        if a as usize != body && b as usize != body {
+            return Err(
+                crate::gpu::GpuContactSceneError::JointBodyMismatch { body, joint, a, b }.into(),
+            );
         }
     }
     Ok(())
@@ -2048,8 +2171,8 @@ impl WgpuAvbdMultiSolver {
 
     /// Number of pose buffer copy-to-readback operations since construction.
     ///
-    /// Diagnostic only: a fused colour loop increments this once per iteration,
-    /// rather than once per colour.
+    /// Diagnostic only: the fused colour loop increments this once per sweep,
+    /// regardless of how many solver iterations the sweep encodes.
     #[cfg(test)]
     pub fn pose_readback_copies(&self) -> u64 {
         self.pose_readback_copies
@@ -2194,6 +2317,8 @@ impl WgpuAvbdMultiSolver {
             .map(|system| StagedSystem {
                 pair_start: system.pair_start,
                 pair_count: system.pair_count,
+                joint_start: system.joint_start,
+                joint_count: system.joint_count,
             })
             .collect()
     }
@@ -2922,8 +3047,11 @@ impl WgpuAvbdMultiSolver {
         // run several sweeps without returning in between.
         let device_poses = self.read_poses(count)?;
         let mut updated = 0usize;
-        for (h, ok) in oks.iter().take(count).enumerate() {
-            if *ok <= GPU_BOOL_THRESHOLD {
+        for h in 0..count {
+            // An empty `oks` means the caller has no per-body gate: a loop
+            // adopting the pose accumulated over several iterations must keep
+            // a body whose last LDL broke (the kernel left its earlier pose).
+            if oks.get(h).is_some_and(|ok| *ok <= GPU_BOOL_THRESHOLD) {
                 // Device breakdown: the CPU sweep leaves the pose untouched.
                 continue;
             }
@@ -2978,5 +3106,101 @@ mod scene_capacity_tests {
                 ..
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod inertia_parity_tests {
+    use super::*;
+    use crate::avbd::{quat_integrate, world_inertia};
+    use crate::body::RigidBody;
+    use crate::engine::PhysicsEngine;
+    use glam::{Quat, Vec3};
+
+    /// A rotated, non-isotropic body: the rung-3 reference must assemble the
+    /// same world-space angular block `R·diag(I)·Rᵀ/dt²` as `solve_body`, and
+    /// the old body-frame diagonal must be measurably wrong on it.
+    #[test]
+    fn multi_reference_matches_solve_body_on_rotated_anisotropic_body() {
+        let (dt, mut engine) = (1.0 / 60.0, AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0)));
+        let h = engine.add_body(RigidBody::new_box(
+            Vec3::new(0.3, 1.0, -0.2),
+            Vec3::new(0.05, 0.3, 0.6),
+            2.0,
+        ));
+        let q = Quat::from_rotation_z(1.0) * Quat::from_rotation_x(0.6);
+        {
+            let body = engine.get_body_mut(h).expect("body exists");
+            body.orientation = q;
+            body.angular_velocity = Vec3::new(2.0, -3.0, 5.0);
+        }
+        // One step fills the inertial scratch that `solve_body` and the
+        // rung-3 staging both read.
+        engine.step(dt);
+        // A step solves the pose onto its inertial target; displace it again
+        // so the comparison solves a non-trivial residual.
+        engine.get_body_mut(h).expect("body exists").orientation *= Quat::from_rotation_y(0.35);
+
+        let before = engine.get_body(h).expect("body").clone();
+        let mut cpu = engine.clone();
+        cpu.solve_body_for_test(usize::from(h));
+        let cpu_after = cpu.get_body(h).expect("body").clone();
+
+        let system = engine.gpu_avbd_inertial_systems(dt)[usize::from(h)];
+        let pose = GpuAvbdPose::new(before.position.to_array(), before.orientation.to_array());
+        let (full, ok) =
+            avbd_stage_multi_solve(&[system], &[], &[pose], dt).expect("row range valid")[0];
+        assert!(ok, "inertial-only dynamic system must solve");
+
+        let staged_pos = before.position + Vec3::new(full[0], full[1], full[2]);
+        let staged_rot = quat_integrate(
+            before.orientation,
+            Vec3::new(
+                full[ANGULAR_OFFSET],
+                full[ANGULAR_OFFSET + 1],
+                full[ANGULAR_OFFSET + 2],
+            ),
+        );
+        assert!(
+            (staged_pos - cpu_after.position).length() <= 1e-5,
+            "staged position {staged_pos} vs solve_body {}",
+            cpu_after.position
+        );
+        assert!(
+            staged_rot.angle_between(cpu_after.orientation) <= 1e-5,
+            "staged orientation {staged_rot} vs solve_body {}",
+            cpu_after.orientation
+        );
+
+        // The old kernel kept only the body-frame diagonal. Same residual,
+        // diagonal-only Hessian: it must miss the world coupling.
+        let diag = avbd_inertial_hessian_diag(system.mass.inv_mass, system.mass.inertia, dt);
+        let mut lhs = [[0.0f32; SPATIAL_DOF]; SPATIAL_DOF];
+        for (i, row) in lhs.iter_mut().enumerate() {
+            row[i] = diag[i];
+        }
+        let rhs = device_residual(&system, &pose, dt);
+        let (old, old_ok) = avbd_ldl_6x6_cpu(lhs, rhs.map(|v| -v));
+        assert!(old_ok, "the diagonal system still solves");
+        let old_rot = quat_integrate(
+            before.orientation,
+            Vec3::new(
+                old[ANGULAR_OFFSET],
+                old[ANGULAR_OFFSET + 1],
+                old[ANGULAR_OFFSET + 2],
+            ),
+        );
+        let miss = old_rot.angle_between(cpu_after.orientation);
+        // Measured 0.55 rad on this body, far past the device test's 1e-3
+        // orientation tolerance: the old kernel would have failed it.
+        assert!(
+            miss > 1e-2,
+            "the body-frame diagonal must miss the world coupling, got {miss} rad"
+        );
+
+        // Sanity: the world block really is non-diagonal for this body.
+        let iw = world_inertia(before.inertia, before.orientation);
+        let off_diag = iw[0][1].abs() + iw[0][2].abs() + iw[1][2].abs();
+        assert!(off_diag > 1e-3, "test body must have world off-diagonals");
     }
 }
