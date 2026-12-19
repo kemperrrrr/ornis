@@ -1737,7 +1737,7 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   плотный 6×6 LDL, round-trip с допуском, opt-in `set_gpu_avbd`);
   волной закрыт только док-долг («rung 1» → «rung 2» в `avbd/mod.rs`).
   Rung 3: CSR-свип, residual и интеграция позы на устройстве ✅, contact и
-  Ball/Fixed/Revolute/Prismatic joint rows из live poses в упакованной
+  Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring joint rows из live poses в упакованной
   device scene ✅ (лимиты на устройстве), оба dual-update на устройстве ✅,
   device-resident loop всего `ITERS`-шага ✅
   (#296): все colours, оба dual'а и все итерации кодируются в одну

@@ -1998,11 +1998,169 @@ fn avbd_gpu_step_runs_hinge_and_slider_without_fallback() {
     }
 }
 
+/// Every device-supported joint kind in one scene: ball, fixed, hinge, slider,
+/// rod, rope and spring all run through the whole device step with no fallback
+/// and stay on the CPU trajectory.
+#[test]
+fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!(
+            "avbd_gpu_step_runs_every_supported_joint_kind_without_fallback: no adapter — skipped"
+        );
+        return;
+    };
+    use ornis_physics::avbd::AvbdEngine;
+    use ornis_physics::{
+        JointKind, JointMotor, MotorKind, MotorModel, PrismaticLimit, PrismaticMotor,
+        RevoluteLimit, RevoluteMotor, SpringIntegration,
+    };
+
+    /// One static anchor plus one dynamic body, spaced along X per joint.
+    fn spawn(engine: &mut AvbdEngine, x: f32, body_y: f32) -> (BodyHandle, BodyHandle) {
+        let anchor = engine.add_body(RigidBody::new_box(
+            Vec3::new(x, 2.0, 0.0),
+            Vec3::splat(0.2),
+            0.0,
+        ));
+        let body = engine.add_body(RigidBody::new_sphere(Vec3::new(x, body_y, 0.0), 0.15, 1.0));
+        (anchor, body)
+    }
+
+    let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let zero = (Vec3::ZERO, Vec3::ZERO);
+    let (a, b) = spawn(&mut cpu, 0.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Ball {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+        },
+    )
+    .expect("ball joint");
+    let (a, b) = spawn(&mut cpu, 3.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Fixed {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+        },
+    )
+    .expect("fixed joint");
+    let (a, b) = spawn(&mut cpu, 6.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Revolute {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            local_axis_a: Vec3::Y,
+            local_axis_b: Vec3::Y,
+            limit: Some(RevoluteLimit {
+                min: -0.5,
+                max: 0.5,
+            }),
+            motor: Some(RevoluteMotor {
+                target_speed: 1.5,
+                max_torque: 4.0,
+            }),
+        },
+    )
+    .expect("hinge joint");
+    let (a, b) = spawn(&mut cpu, 9.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Prismatic {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            local_axis_a: Vec3::X,
+            local_axis_b: Vec3::X,
+            limit: Some(PrismaticLimit {
+                min: -0.3,
+                max: 0.3,
+            }),
+            motor: Some(PrismaticMotor {
+                target_speed: 0.8,
+                max_force: 6.0,
+            }),
+        },
+    )
+    .expect("slider joint");
+    let (a, b) = spawn(&mut cpu, 12.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Distance {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+        },
+    )
+    .expect("distance joint");
+    let (a, b) = spawn(&mut cpu, 15.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Rope {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            max_distance: 1.5,
+        },
+    )
+    .expect("rope joint");
+    let (a, b) = spawn(&mut cpu, 18.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Spring {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            motor: JointMotor {
+                kind: MotorKind::Position,
+                target_position: 1.0,
+                target_velocity: 0.0,
+                stiffness: 50.0,
+                damping: 1.0,
+                max_force: 1000.0,
+                model: MotorModel::AccelerationBased,
+            },
+            integration: SpringIntegration::Implicit,
+        },
+    )
+    .expect("spring joint");
+    assert!(cpu.gpu_scene_supported(), "all seven kinds are covered");
+    let mut gpu = cpu.clone();
+    // qual:allow(dry, fragment) reason: "the attached-solver setup repeats every device test; extracting it would hide the capacities"
+    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
+        .expect("multi solver");
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    for _ in 0..120 {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+    }
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "every supported joint kind must stay on the device"
+    );
+    for h in 0..cpu.body_count() {
+        let handle = BodyHandle::from_raw(h as u32);
+        let expected = cpu.get_body(handle).unwrap().position;
+        let actual = gpu.get_body(handle).unwrap().position;
+        let drift = expected.distance(actual);
+        assert!(
+            drift < 0.05,
+            "body {h} drifted {drift}: cpu {expected:?} vs gpu {actual:?}"
+        );
+    }
+}
+
 /// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
 ///
-/// Ball, Fixed, Revolute and Prismatic are staged; the remaining kinds would
-/// lose their constraint silently, so the sweep has to decline the scene and
-/// let the counter record it.
+/// Ball, Fixed, Revolute, Prismatic, Distance, Rope and Spring are staged; the
+/// remaining kinds would lose their constraint silently, so the sweep has to
+/// decline the scene and let the counter record it.
 #[test]
 fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
     let Some((device, queue)) = create_test_device() else {
@@ -2026,15 +2184,18 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
         .add_joint(
             a,
             b,
-            JointKind::Distance {
-                local_anchor_a: Vec3::ZERO,
-                local_anchor_b: Vec3::ZERO,
+            JointKind::Motor {
+                linear_target: Vec3::ZERO,
+                angular_target: Vec3::ZERO,
+                max_force: 0.0,
+                max_torque: 0.0,
+                correction: 0.0,
             },
         )
-        .expect("distance joint");
+        .expect("motor joint");
     assert!(
         !engine.gpu_scene_supported(),
-        "a Distance scene must report itself unsupported"
+        "a Motor scene must report itself unsupported"
     );
     let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
         .expect("multi solver");
