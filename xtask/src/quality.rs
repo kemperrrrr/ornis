@@ -1284,6 +1284,36 @@ fn rustqual_stage(stages: &mut StageList<'_>) {
         );
         return;
     }
+    // A PATH `rustqual` is not necessarily the fork: both report 1.8.2, but
+    // upstream lacks the workspace-scope fixes baseline.json is calibrated
+    // with, so it turns a clean tree into a ~540-finding ratchet regression
+    // (#462). The vendored build is trusted by its path; a PATH binary must
+    // answer the fork-only probe before it may decide the gate.
+    if rq == "rustqual" {
+        let is_fork = Command::new(&rq)
+            .arg("--ornis-fork")
+            .output()
+            .map(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).trim() == "rustqual-ornis-fork"
+            })
+            .unwrap_or(false);
+        if !is_fork {
+            let note = "rustqual on PATH is not the Ornis fork (no --ornis-fork marker) — build the vendored fork: cargo build --manifest-path third_party/rustqual/Cargo.toml".to_string();
+            stages.n += 1;
+            eprintln!();
+            eprintln!("═══ [{}/{}] rustqual ═══", stages.n, stages.total);
+            eprintln!("── rustqual: FAIL ({note}) ──");
+            stages.results.push(StageResult {
+                id: "rustqual".into(),
+                name: "rustqual".into(),
+                status: Status::Fail,
+                note,
+                elapsed: Duration::ZERO,
+            });
+            return;
+        }
+    }
     let baseline_path = stages.root.join("baseline.json");
     // The only env reads for the bump guard live here, at stage entry:
     // helpers below take both values as parameters so parallel tests

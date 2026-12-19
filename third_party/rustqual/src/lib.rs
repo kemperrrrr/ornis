@@ -71,9 +71,23 @@ fn normalize_path(path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(path.to_string_lossy().replace('\\', "/"))
 }
 
-/// Early modes that need no loaded config (`--init`, `--completions`); returns
-/// `Some(result)` when one handled the run. Operation: mode checks.
+/// Marker printed by `--ornis-fork`.
+///
+/// The Ornis quality gate uses it to tell this fork from upstream 1.8.2: both
+/// report the same version, but upstream lacks the workspace-scope fixes the
+/// Ornis baseline was calibrated with, so running it produces ~540 phantom
+/// findings (ornis issue #462). Keep the string in sync with
+/// `xtask/src/quality.rs`.
+pub const ORNIS_FORK_MARKER: &str = "rustqual-ornis-fork";
+
+/// Early modes that need no loaded config (`--init`, `--completions`,
+/// `--ornis-fork`); returns `Some(result)` when one handled the run.
+/// Operation: mode checks.
 fn try_preconfig_modes(cli: &Cli) -> Option<Result<(), i32>> {
+    if cli.ornis_fork {
+        println!("{ORNIS_FORK_MARKER}");
+        return Some(Ok(()));
+    }
     if cli.init {
         let content = config::init::prepare_init_content(&cli.path);
         return Some(handle_init(&content));
