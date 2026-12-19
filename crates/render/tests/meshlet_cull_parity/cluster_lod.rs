@@ -11,11 +11,14 @@ use std::collections::BTreeSet;
 
 use glam::Vec3;
 use ornis_assets::cluster_dag::ClusterDag;
+use ornis_assets::meshlets::MeshletSet;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
     CLUSTER_LOD_THRESHOLD, MeshletGeometry, MeshletPair, MeshletReferenceInput, MeshletView,
     cluster_dag_meshlets, meshlet_cull_dag_reference, meshlet_cull_dag_ties, meshlet_lod_scale,
 };
+
+use ornis_render::InstanceData;
 
 use super::{
     ALL_LEVELS, ALL_ROWS, Bench, FEW_ROWS, LEVELS, Run, assert_draws, field, models, view,
@@ -28,25 +31,67 @@ const DAG_SPHERE: (u32, u32) = (64, 48);
 /// spheres draw fine clusters, its far ones coarse ones.
 const HEIGHT: u32 = 720;
 
+/// The unit sphere's soup the DAG is built from.
+pub(super) fn dag_soup() -> (Vec<[f32; 3]>, Vec<u32>) {
+    sphere_soup(1.0, DAG_SPHERE.0, DAG_SPHERE.1)
+}
+
 /// The DAG of the unit sphere.
 fn sphere_dag() -> ClusterDag {
-    let (positions, indices) = sphere_soup(1.0, DAG_SPHERE.0, DAG_SPHERE.1);
+    let (positions, indices) = dag_soup();
     ClusterDag::build(&positions, &indices)
 }
 
-/// Runs the field at the origin over the DAG's geometry under `view`, at
-/// most `rows` workgroup rows per dispatch; [`None`] without an adapter.
-fn dag_run(view: &MeshletView, rows: u32) -> Option<(Run, ClusterDag, Bench)> {
-    let instances = field(Vec3::ZERO);
-    let mut bench = Bench::new(&instances)?;
+/// The bench of `instances` over the DAG's geometry (its hierarchy
+/// uploaded) and the DAG; [`None`] without an adapter.
+pub(super) fn dag_bench(instances: &[InstanceData]) -> Option<(Bench, ClusterDag)> {
+    let mut bench = Bench::new(instances)?;
     let dag = sphere_dag();
     (bench.geometry, bench.set) =
         MeshletGeometry::of_cluster_dag(&bench.device, &dag, LEVELS.len()).expect("the DAG splits");
+    Some((bench, dag))
+}
+
+/// Runs the field at the origin over the DAG's geometry under `view`, at
+/// most `rows` workgroup rows per dispatch, through the hierarchy walk or
+/// (`walk` false) every pair; [`None`] without an adapter.
+fn dag_run(view: &MeshletView, (rows, walk): (u32, bool)) -> Option<(Run, ClusterDag, Bench)> {
+    let instances = field(Vec3::ZERO);
+    let (bench, dag) = dag_bench(&instances)?;
     let mut cull = bench.cull((rows, ALL_LEVELS));
+    cull.set_dag_walk(walk);
     let run = bench.frames(&mut cull, (view, &instances), |cull, encoder| {
         cull.record((&bench.device, encoder), &bench.culler, &bench.geometry)
     })?;
+    assert_eq!(cull.walked(), walk, "the frame walks exactly when asked");
     Some((run, dag, bench))
+}
+
+/// The reference's kept pairs of the DAG's clusters `set` over the
+/// `listed` instances of `instances` under `view`, and their ties,
+/// asserted few.
+pub(super) fn dag_reference(
+    (set, dag): (&MeshletSet, &ClusterDag),
+    (instances, listed): (&[InstanceData], &[Vec<u32>]),
+    view: &MeshletView,
+) -> (Vec<MeshletPair>, BTreeSet<MeshletPair>) {
+    let models = models(instances);
+    let input = MeshletReferenceInput {
+        set,
+        lods: dag.lods(),
+        models: &models,
+        listed,
+        view,
+    };
+    let reference = meshlet_cull_dag_reference(&input);
+    let ties: BTreeSet<MeshletPair> = meshlet_cull_dag_ties(&input).into_iter().collect();
+    assert!(
+        ties.len() * 10 < reference.len().max(10),
+        "few ties: {} of {}",
+        ties.len(),
+        reference.len()
+    );
+    (reference, ties)
 }
 
 /// Asserts the kernel's pairs of `run` differ from the reference's on
@@ -57,16 +102,8 @@ fn assert_dag_parity(
     bench: &Bench,
     view: &MeshletView,
 ) -> Vec<MeshletPair> {
-    let models = models(&field(Vec3::ZERO));
-    let input = MeshletReferenceInput {
-        set: &bench.set,
-        lods: dag.lods(),
-        models: &models,
-        listed: &run.listed,
-        view,
-    };
-    let reference = meshlet_cull_dag_reference(&input);
-    let ties: BTreeSet<MeshletPair> = meshlet_cull_dag_ties(&input).into_iter().collect();
+    let instances = field(Vec3::ZERO);
+    let (reference, ties) = dag_reference((&bench.set, dag), (&instances, &run.listed), view);
     let gpu: BTreeSet<MeshletPair> = run.snapshot.pairs.iter().copied().collect();
     assert_eq!(
         gpu.len(),
@@ -85,19 +122,13 @@ fn assert_dag_parity(
         cpu.len(),
         ties.len()
     );
-    assert!(
-        ties.len() * 10 < cpu.len().max(10),
-        "few ties: {} of {}",
-        ties.len(),
-        cpu.len()
-    );
     assert_draws(&run.snapshot, &bench.set, run.listed.len());
     reference
 }
 
 /// The view of the field with the cone test on and the LOD scale of a
 /// [`HEIGHT`]-pixel target.
-fn lod_view() -> MeshletView {
+pub(super) fn lod_view() -> MeshletView {
     let view = view(Vec3::ZERO, true);
     MeshletView {
         lod_scale: meshlet_lod_scale(view.view_proj, HEIGHT, CLUSTER_LOD_THRESHOLD),
@@ -108,7 +139,7 @@ fn lod_view() -> MeshletView {
 #[test]
 fn gpu_parity_meshlet_cull_draws_the_dag_lod_cut() {
     let view = lod_view();
-    let Some((run, dag, bench)) = dag_run(&view, ALL_ROWS) else {
+    let Some((run, dag, bench)) = dag_run(&view, (ALL_ROWS, true)) else {
         return;
     };
     let kept = assert_dag_parity(&run, &dag, &bench, &view);
@@ -157,7 +188,7 @@ fn gpu_parity_meshlet_cull_draws_the_dag_lod_cut() {
 #[test]
 fn gpu_parity_meshlet_cull_draws_the_dag_lod_cut_in_chunks() {
     let view = lod_view();
-    let Some((run, dag, bench)) = dag_run(&view, FEW_ROWS) else {
+    let Some((run, dag, bench)) = dag_run(&view, (FEW_ROWS, true)) else {
         return;
     };
     assert!(
@@ -165,6 +196,20 @@ fn gpu_parity_meshlet_cull_draws_the_dag_lod_cut_in_chunks() {
         "the DAG level takes several dispatches"
     );
     assert_dag_parity(&run, &dag, &bench, &view);
+}
+
+#[test]
+fn gpu_parity_meshlet_cull_draws_the_dag_lod_cut_without_the_walk() {
+    // The fallback: every pair of a listed instance and a cluster tested,
+    // in the same chunks — the same cut as the walk's.
+    let view = lod_view();
+    for rows in [ALL_ROWS, FEW_ROWS] {
+        let Some((run, dag, bench)) = dag_run(&view, (rows, false)) else {
+            return;
+        };
+        let kept = assert_dag_parity(&run, &dag, &bench, &view);
+        assert!(!kept.is_empty(), "the field draws clusters");
+    }
 }
 
 #[test]

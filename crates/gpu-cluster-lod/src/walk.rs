@@ -132,10 +132,15 @@ pub const DISPATCH_WORDS: u32 = 3;
 pub const NODE_BAND: f32 = 1.0 / 4096.0;
 
 /// The workgroups of a walk pass over `count` entries, at most `row` per
-/// row (`row ≥ 1`): `(x, y)` of its dispatch record, `x · y` workgroups
-/// of [`WORKGROUP`] invocations covering every entry.
+/// row (at least one): `(x, y)` of its dispatch record, `x · y`
+/// workgroups of [`WORKGROUP`] invocations covering every entry. The
+/// clamp keeps the division from a panic path: its call would link the
+/// dependency closure into the meshlet culling's module, whose entries'
+/// uniform struct ids clash with this crate's.
 #[must_use]
+#[inline(always)]
 pub fn walk_dispatch(count: u32, row: u32) -> (u32, u32) {
+    let row = if row > 0 { row } else { 1 };
     let groups = count.div_ceil(WORKGROUP);
     let x = if groups < row { groups } else { row };
     (x, groups.div_ceil(row))
@@ -158,28 +163,80 @@ struct Visit {
 
 /// A node's children: nodes, or a leaf's members in the tree.
 #[derive(Clone, Copy)]
-struct Children {
+pub struct Children {
     /// The first child (a node index, or the tree word of a member).
-    first: u32,
+    pub first: u32,
     /// How many.
-    count: u32,
+    pub count: u32,
 }
 
 /// Where a pass queues the children it finds.
 #[derive(Clone, Copy)]
-struct Queue {
+pub struct Queue {
     /// The word of the next pass's count.
-    count_word: u32,
+    pub count_word: u32,
     /// The first word of the next pass's region.
-    region: u32,
+    pub region: u32,
     /// Entries a region holds.
-    room: u32,
+    pub room: u32,
 }
 
-/// The LOD sphere of node `node` in the node records.
-// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gate `tests/cluster_lod_parity.rs` runs it"
+/// One queue entry under visit by a walk pass (see [`walk_node`]).
+#[derive(Clone, Copy)]
+pub struct NodeVisit {
+    /// The instance the entry walks (as the queue numbers it).
+    pub instance: u32,
+    /// The node.
+    pub node: u32,
+    /// The instance's model matrix.
+    pub model: Model,
+    /// The view of the walk.
+    pub view: LodView,
+    /// Where the pass queues the node's children.
+    pub next: Queue,
+}
+
+/// Visits a queue entry: drops it when its node's error surely does not
+/// show (`node_misses`), queues the instance with each child of an
+/// inner node for the next pass, and gives a leaf's members — none for a
+/// dropped or an inner node. Any bindings: the meshlet culling's walk
+/// visits its entries the same way.
+// qual:allow(test_quality, untested) reason: "reads and writes GPU bindings; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
-fn load_node(nodes: &Storage<f32, 0, 3, ReadOnly>, node: u32) -> Sphere {
+pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUNTS: u32>(
+    visit: NodeVisit,
+    nodes: &Storage<f32, 0, NODES, ReadOnly>,
+    tree: &Storage<u32, 0, TREE, ReadOnly>,
+    queue: &Storage<u32, 0, QUEUE, ReadWrite>,
+    counts: &Storage<AtomicU32, 0, COUNTS, ReadWrite>,
+) -> Children {
+    let none = Children { first: 0, count: 0 };
+    let node_culled = || node_misses(visit.model, load_node(nodes, visit.node), visit.view);
+    let queue_up = |children| queue_children(queue, counts, visit.instance, children, visit.next);
+    if node_culled() {
+        return none;
+    }
+    let link = visit.node * LINK_WORDS;
+    let first = tree.load(link);
+    let span = tree.load(link + 1);
+    if span < LEAF_BIT {
+        queue_up(Children { first, count: span });
+        return none;
+    }
+    Children {
+        first,
+        count: span - LEAF_BIT,
+    }
+}
+
+/// The LOD sphere of node `node` in the node records (any binding, for
+/// [`walk_node`]).
+// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
+#[inline(always)]
+fn load_node<const GROUP: u32, const BINDING: u32>(
+    nodes: &Storage<f32, GROUP, BINDING, ReadOnly>,
+    node: u32,
+) -> Sphere {
     let base = node * NODE_WORDS;
     let center = base + NODE_CENTER_WORD;
     Sphere {
@@ -193,15 +250,16 @@ fn load_node(nodes: &Storage<f32, 0, 3, ReadOnly>, node: u32) -> Sphere {
     }
 }
 
-/// Queues the instance of `visit` with each of `children` (nodes) for the
-/// next pass: one atomic add for the slots, then the entries. A region
-/// holds the widest depth, so the slots always fit; were they not to,
-/// the entries would be dropped rather than written past it.
-// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gate `tests/cluster_lod_parity.rs` runs it"
+/// Queues `instance` with each of `children` (nodes) for the next pass:
+/// one atomic add for the slots, then the entries. A region holds the
+/// widest depth, so the slots always fit; were they not to, the entries
+/// would be dropped rather than written past it. Any bindings, for
+/// [`walk_node`].
+// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
-fn queue_children(
-    queue: &Storage<u32, 0, 5, ReadWrite>,
-    counts: &Storage<AtomicU32, 0, 6, ReadWrite>,
+fn queue_children<const QUEUE: u32, const COUNTS: u32>(
+    queue: &Storage<u32, 0, QUEUE, ReadWrite>,
+    counts: &Storage<AtomicU32, 0, COUNTS, ReadWrite>,
     instance: u32,
     children: Children,
     next: Queue,
@@ -312,35 +370,24 @@ pub fn cs_main_dag_walk(
     let here = (depth & 1) * region;
     let at = here + entry * ENTRY_WORDS;
     let instance = queue.load(at);
-    let node = queue.load(at + 1);
-    let model = load_model(&objects, instance);
-    let view = LodView { eye, lod_scale };
-    if node_misses(model, load_node(&nodes, node), view) {
-        return;
-    }
-    let link = node * LINK_WORDS;
-    let first = tree.load(link);
-    let span = tree.load(link + 1);
-    if span < LEAF_BIT {
-        let next = Queue {
+    let node_visit = NodeVisit {
+        instance,
+        node: queue.load(at + 1),
+        model: load_model(&objects, instance),
+        view: LodView { eye, lod_scale },
+        next: Queue {
             count_word: depth + 1,
             region: region - here,
             room,
-        };
-        let children = Children { first, count: span };
-        queue_children(&queue, &counts, instance, children, next);
-        return;
-    }
+        },
+    };
+    let members = walk_node(node_visit, &nodes, &tree, &queue, &counts);
     let visit = Visit {
-        view,
-        model,
+        view: node_visit.view,
+        model: node_visit.model,
         instance,
         first_cluster,
         clusters,
-    };
-    let members = Children {
-        first,
-        count: span - LEAF_BIT,
     };
     draw_members(visit, members, &lods, &tree, &out);
 }

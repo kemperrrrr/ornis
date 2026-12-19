@@ -32,7 +32,7 @@ use ornis_assets::meshlets::{MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES};
 
 use super::args::DISPATCH_BYTES;
 use super::occlusion::PAIR_WORDS;
-use super::stage::{Stage, StorageBinding, UniformBinding};
+use super::stage::{GroupEntry, Stage, StorageBinding, UniformBinding};
 use super::wiring::{buffer, grown, module};
 use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES};
 
@@ -115,6 +115,11 @@ const RECORD_UNIFORMS: [UniformBinding; 2] = [
 ];
 /// Uniforms of the args entry: the stream's.
 const ARGS_UNIFORMS: [UniformBinding; 1] = [(STREAM_BINDING, false, STREAM_BYTES)];
+/// Storage bindings the walk's stream pair entry adds to the pair entry's:
+/// the stream's pairs.
+pub(super) const PAIR_SINK_STORAGE: [StorageBinding; 1] = [(PAIRS_BINDING, true)];
+/// The uniform it adds: the stream's.
+pub(super) const PAIR_SINK_UNIFORM: UniformBinding = ARGS_UNIFORMS[0];
 /// Usage of the stream's uniform.
 const UNIFORM_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
@@ -313,6 +318,19 @@ impl TriangleStream {
         self.indices = grown(device, (&self.indices, indices), label);
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&frame));
         self.frame = Some(frame);
+    }
+}
+
+impl StreamSlot {
+    /// The group entries the walk's stream pair entry adds: the stream's
+    /// uniform and pairs (see [`PAIR_SINK_STORAGE`] and
+    /// [`PAIR_SINK_UNIFORM`]); [`None`] before the stream was built.
+    pub(super) fn pair_sink(&self) -> Option<[GroupEntry<'_>; 2]> {
+        let stream = self.built.as_ref()?;
+        Some([
+            (STREAM_BINDING, &stream.params, None),
+            (PAIRS_BINDING, &stream.pairs, None),
+        ])
     }
 }
 

@@ -34,7 +34,10 @@
 //! The DAG LOD of #385 (the `cluster_lod` module) runs the field over a
 //! sphere's cluster DAG with the view's LOD scale set: the kernel must
 //! keep exactly the reference's pairs, each instance drawing its LOD cut,
-//! but for ties.
+//! but for ties — through the hierarchy walk and through the fallback
+//! testing every pair alike. The `dag_walk` module sends the walk's pairs
+//! to the first Hi-Z phase and to the triangle stream: the sinks must
+//! split the same cut as they split the flat test's pairs.
 //!
 //! The pixel test (the `pixel` module) runs the field into a 16 × 12
 //! target, where most meshlets cover no pixel centre: the kernel must drop
@@ -44,6 +47,8 @@
 
 #[path = "meshlet_cull_parity/cluster_lod.rs"]
 mod cluster_lod;
+#[path = "meshlet_cull_parity/dag_walk.rs"]
+mod dag_walk;
 #[path = "meshlet_cull_parity/occlusion.rs"]
 mod occlusion;
 #[path = "meshlet_cull_parity/pixel.rs"]

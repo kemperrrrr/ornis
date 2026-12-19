@@ -418,6 +418,9 @@ pub struct MeshletGeometry {
     /// Word of meshlet `0`'s LOD record in [`Self::bounds`]; `0` without
     /// (see [`Self::of_cluster_dag`]).
     pub(crate) lod_first: u32,
+    /// A cluster DAG's hierarchy, which the culling walks (see
+    /// [`Self::of_cluster_dag`]).
+    pub(crate) tree: Option<dag::DagTree>,
 }
 
 impl MeshletGeometry {
@@ -492,6 +495,7 @@ impl MeshletGeometry {
             topology: None,
             vertex_span: vertex_span(set),
             lod_first,
+            tree: None,
         })
     }
 }

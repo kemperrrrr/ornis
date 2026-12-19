@@ -161,6 +161,9 @@ pub(super) struct MeshletDraw {
     /// Whether the culling keeps the meshlets that cover no pixel centre
     /// ([`Renderer3D::set_meshlet_pixel_culling`] off).
     keep_sub_pixel: bool,
+    /// Whether a cluster DAG's culling tests every pair instead of walking
+    /// its hierarchy ([`Renderer3D::set_meshlet_dag_walk`] off).
+    flat_dag: bool,
     /// The shared batch mesh's meshlets.
     shared: Option<SharedMeshlets>,
     /// The culling, created by the first staged frame, dropped (its lists
@@ -269,6 +272,7 @@ impl MeshletDraw {
         cull.set_stats(self.stats);
         cull.set_triangle_stream(stream);
         cull.set_level_limit(MESHLET_LEVELS);
+        cull.set_dag_walk(!self.flat_dag);
         if !culls_under(&shared.geometry, &camera) {
             return MeshletDrawStatus::NoLodScale;
         }
