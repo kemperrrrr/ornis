@@ -63,6 +63,7 @@
 //! | 0 | 12 | the triangles only: the meshlets' topology |
 //! | 0 | 13 | the triangles only: the vertex rows, read as `f32` words |
 //! | 0 | 14 | the triangles only: the stream's indices |
+//! | 0 | 15, 18 | `cs_main_meshlet_pairs_stream` only: the walk's pair pass (see [`crate::walk`]) |
 
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
@@ -77,6 +78,7 @@ use ornis_gpu_triangle_cull::{
     outside_frustum, to_pixel, world_point,
 };
 
+use crate::walk::MeshletWalk;
 use crate::{
     DISPATCH_WORDS, HALF, MeshletParams, RECORD_WORDS, ROUNDING, W_LANE, WORKGROUP, X_LANE, Y_LANE,
     append, view_proj_row,
@@ -175,14 +177,73 @@ pub fn cs_main_meshlet_stream(
     let count_word = stream.field_u32::<COUNT_WORD_FIELD>();
     let (object, meshlet, _, _, list_stride) =
         visible_pair!(id, params, (objects, visible, counts, bounds));
+    let pair = (object, meshlet, list_stride);
+    stream_or_append(StreamSinks { draw, out, pairs }, pair, (room, count_word));
+}
+
+/// Appends the kept pair `(object, meshlet, list_stride)` to the stream's
+/// pairs while the room (`room` pairs, counted at word `count_word` of the
+/// draw buffer) has a slot, else to its meshlet's list.
+// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gate `tests/meshlet_cull_parity/stream.rs` runs it"
+#[inline(always)]
+fn stream_or_append(
+    sinks: StreamSinks,
+    (object, meshlet, list_stride): (u32, u32, u32),
+    (room, count_word): (u32, u32),
+) {
     // A pair past the room is drawn through its meshlet's list instead.
-    let slot = draw.atomic_add(count_word, 1);
+    let slot = sinks.draw.atomic_add(count_word, 1);
     if slot < room {
-        pairs.store(slot * PAIR_WORDS, object);
-        pairs.store(slot * PAIR_WORDS + 1, meshlet);
+        sinks.pairs.store(slot * PAIR_WORDS, object);
+        sinks.pairs.store(slot * PAIR_WORDS + 1, meshlet);
         return;
     }
-    append((&draw, &out), (meshlet, object), list_stride);
+    append((&sinks.draw, &sinks.out), (meshlet, object), list_stride);
+}
+
+/// The bindings a kept pair of the stream entries goes to: the draw
+/// records (the instance counts, the pair count), the lists, the stream's
+/// pairs.
+#[derive(Clone, Copy)]
+struct StreamSinks {
+    /// The draw buffer.
+    draw: Storage<AtomicU32, 0, 6, ReadWrite>,
+    /// The instance lists.
+    out: Storage<u32, 0, 7, ReadWrite>,
+    /// The stream's pairs.
+    pairs: Storage<u32, 0, 11, ReadWrite>,
+}
+
+/// `cs_main_meshlet_stream` over the pairs of the hierarchy walk
+/// ([`crate::walk`]): culls walk pair `y · row · WORKGROUP + id` as
+/// `cs_main_meshlet_pairs` does, then appends it to the stream's pairs or
+/// its meshlet's list as the stream entry does.
+///
+/// Every uniform is read before the first branch, so no read is sunk into
+/// one. Bindings: see the module docs.
+#[gpu_entry(compute(threads(64)))]
+// qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
+// attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_pairs_stream")]`.
+// qual:allow(srp, max_parameters=10) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_pairs_stream(i32)`"
+#[allow(clippy::too_many_arguments)]
+pub fn cs_main_meshlet_pairs_stream(
+    id: u32,
+    #[gpu(uniform, group = 0, binding = 0)] params: Uniform<MeshletParams>,
+    #[gpu(uniform, group = 0, binding = 4)] stream: Uniform<MeshletStream>,
+    #[gpu(uniform, group = 0, binding = 15)] walk: Uniform<MeshletWalk>,
+    #[gpu(storage_buffer, group = 0, binding = 1, read_only)] objects: Storage<f32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 5, read_only)] bounds: Storage<f32, ReadOnly>,
+    #[gpu(storage_buffer, group = 0, binding = 6)] draw: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 7)] out: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 11)] pairs: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
+) {
+    let room = stream.field_u32::<ROOM_FIELD>();
+    let count_word = stream.field_u32::<COUNT_WORD_FIELD>();
+    let (object, meshlet, _, _, list_stride) =
+        walked_pair!(id, (params, walk), (objects, bounds, walked));
+    let pair = (object, meshlet, list_stride);
+    stream_or_append(StreamSinks { draw, out, pairs }, pair, (room, count_word));
 }
 
 /// Sets word `at` of the draw buffer to `value`: an atomic add of `0`

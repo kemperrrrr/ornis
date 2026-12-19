@@ -27,7 +27,7 @@ use std::num::NonZeroU64;
 use glam::Mat4;
 
 use super::args::DISPATCH_BYTES;
-use super::stage::{Stage, StorageBinding, UniformBinding};
+use super::stage::{GroupEntry, Stage, StorageBinding, UniformBinding};
 use super::wiring::{buffer, grown, module};
 use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTES};
 
@@ -96,6 +96,12 @@ const EARLY_UNIFORMS: [UniformBinding; 2] = [
 ];
 /// Uniforms of the late entries: the phase's.
 const LATE_UNIFORMS: [UniformBinding; 1] = [(OCCLUSION_BINDING, false, OCCLUSION_BYTES)];
+/// Storage bindings the walk's early pair entry adds to the pair entry's:
+/// the deferred pairs and the pyramid.
+pub(super) const PAIR_SINK_STORAGE: [StorageBinding; 2] =
+    [(DEFERRED_BINDING, true), (PYRAMID_BINDING, false)];
+/// The uniform it adds: the early phase's.
+pub(super) const PAIR_SINK_UNIFORM: UniformBinding = LATE_UNIFORMS[0];
 /// Usage of a phase's uniform.
 const UNIFORM_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
@@ -215,6 +221,17 @@ impl OcclusionCull {
             armed: false,
             pending: None,
         }
+    }
+
+    /// The group entries the walk's early pair entry adds for the first
+    /// phase against `pyramid`: the early uniform, the deferred pairs, the
+    /// pyramid (see [`PAIR_SINK_STORAGE`] and [`PAIR_SINK_UNIFORM`]).
+    pub(super) fn pair_sink<'a>(&'a self, pyramid: &'a wgpu::Buffer) -> [GroupEntry<'a>; 3] {
+        [
+            (OCCLUSION_BINDING, &self.params[0], None),
+            (DEFERRED_BINDING, &self.deferred, None),
+            (PYRAMID_BINDING, pyramid, None),
+        ]
     }
 
     /// Forgets the frame's progress (a frame staged without occlusion).

@@ -46,7 +46,8 @@ log without that line.
 `write cost` lines (`tests/write_buffer_cost.rs`), the `armed` lines of
 the `indirect`, `meshlet_nopx`, `meshlet`, `meshlet_stream`,
 `meshlet_lod_stream`, `meshlet_lod`, `indirect_lod`, `occlusion`,
-`meshlet_hiz`, `meshlet_lod_hiz`, and the three `_dag` arms (`occlusion` with the Hi-Z
+`meshlet_hiz`, `meshlet_lod_hiz`, the three `_dag` arms and their `_flat`
+references (`occlusion` with the Hi-Z
 early/deferred/late/culled counts, #233), the `meshlets` lines of the
 meshlet arms (the kept pairs of the block's last readback and that
 frame's meshlet draws, #235, the `_stream` arms with their triangle
@@ -66,7 +67,8 @@ The `dense` scene (REPORTED, #235 stage 2b) is the meshlet measurement:
 finely tessellated spheres whose back halves the meshlet culling drops.
 The `dag` scene (REPORTED, #385) is the cluster DAG measurement: the
 GPU LOD cut of the `_dag` arms against the mesh LOD chain (`meshlet_lod`,
-`indirect_lod`) and the CPU selection, with its `gbuffer pairs`,
+`indirect_lod`), against their `_flat` arms (every pair tested instead
+of the hierarchy walk, #385 step 5c) and the CPU selection, with its `gbuffer pairs`,
 `select`, and `quality` lines; it runs no CPU-list arm to gate, so it
 prints no `ratios` line (the gates read `ratios` of the gated scenes only:
 a REPORTED scene may lack it).

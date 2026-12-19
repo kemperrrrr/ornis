@@ -10,8 +10,9 @@
 //! (the renderer culls only the first level through meshlets), so a mesh
 //! of one level sends every instance through the DAG.
 
-use ornis_assets::cluster_dag::ClusterDag;
+use ornis_assets::cluster_dag::{ClusterDag, GpuBvh};
 use ornis_assets::meshlets::MeshletSet;
+use wgpu::util::DeviceExt;
 
 use super::{MeshletGeometry, meshlet_count};
 use crate::cluster_lod::lod_scale_of;
@@ -81,7 +82,8 @@ impl MeshletGeometry {
     ) -> Option<(Self, MeshletSet)> {
         let set = cluster_dag_meshlets(dag, levels).filter(meshlets_in_bounds)?;
         meshlet_count(&set)?;
-        let geometry = Self::upload(device, &set, &dag.gpu_lods())?;
+        let mut geometry = Self::upload(device, &set, &dag.gpu_lods())?;
+        geometry.tree = DagTree::upload(device, &dag.gpu_bvh());
         Some((geometry, set))
     }
 
@@ -89,6 +91,40 @@ impl MeshletGeometry {
     /// needs a view with a LOD cut ([`has_lod_cut`]).
     pub(crate) fn has_cluster_lod(&self) -> bool {
         self.lod_first > 0
+    }
+}
+
+/// A cluster DAG's hierarchy on the device (`ClusterDag::gpu_bvh`): the
+/// meshlet culling walks it from the root down instead of testing every
+/// pair of a listed instance and a cluster (`MeshletCull::set_dag_walk`).
+pub(crate) struct DagTree {
+    /// The node records.
+    pub(crate) nodes: wgpu::Buffer,
+    /// The nodes' links, then the leaves' members.
+    pub(crate) links: wgpu::Buffer,
+    /// Nodes at each depth, the root's first: one walk pass each.
+    pub(crate) widths: Vec<u32>,
+}
+
+impl DagTree {
+    /// Uploads `bvh`; [`None`] unless it has one root, node `0` (the walk
+    /// starts there), or when its words pass `u32` indices — the culling
+    /// then tests every pair.
+    fn upload(device: &wgpu::Device, bvh: &GpuBvh) -> Option<Self> {
+        let rooted = bvh.widths.first() == Some(&1) && !bvh.nodes.is_empty();
+        let fits = u32::try_from(bvh.nodes.len().max(bvh.tree.len())).is_ok();
+        let upload = |label, contents: &[u8]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        (rooted && fits).then(|| Self {
+            nodes: upload("cluster DAG nodes", bytemuck::cast_slice(&bvh.nodes)),
+            links: upload("cluster DAG tree", bytemuck::cast_slice(&bvh.tree)),
+            widths: bvh.widths.clone(),
+        })
     }
 }
 
