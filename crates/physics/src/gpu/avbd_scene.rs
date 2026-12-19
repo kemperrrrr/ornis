@@ -298,7 +298,7 @@ pub struct GpuContactScene {
     pub pairs: usize,
     /// Number of points.
     pub points: usize,
-    /// Word offset of the Ball/Fixed joint region.
+    /// Word offset of the joint region.
     pub joints_off: usize,
     /// Number of supported joint records.
     pub joints: usize,
@@ -342,7 +342,7 @@ impl GpuContactScene {
         Self::pack_with_joints(pairs, points, &[])
     }
 
-    /// Pack contact pairs/points followed by Ball/Fixed joint records.
+    /// Pack contact pairs/points followed by joint records.
     ///
     /// # Errors
     /// Returns an error for invalid point ranges, self-contacts/joints, indices

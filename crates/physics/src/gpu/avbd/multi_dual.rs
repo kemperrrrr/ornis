@@ -1,7 +1,7 @@
 //! Device contact-dual dispatch and packed-scene readback for the multi solver.
 //!
 //! The primal and dual entries share systems, poses, scene and uniforms. Dual
-//! dispatches change only packed contact-point and Ball/Fixed joint dual state;
+//! dispatches change only packed contact-point and joint dual state;
 //! body poses and compatibility rows are untouched. Every operation validates
 //! the staged scene token so a stale upload cannot be mutated or downloaded.
 
@@ -20,7 +20,7 @@ pub fn avbd_contact_dual_wgsl() -> &'static str {
     include_str!("../avbd_contact_dual_generated.wgsl")
 }
 
-/// Entry point of the translated Ball/Fixed joint-dual kernel.
+/// Entry point of the translated joint-dual kernel.
 pub const AVBD_JOINT_DUAL_ENTRY: &str = "cs_main_joint_dual";
 
 /// Joint-dual WGSL translated from Rust through LLVM IR.
@@ -258,9 +258,8 @@ impl WgpuAvbdMultiSolver {
     ///
     /// Directed pair records share point ranges. The packed ownership flag makes
     /// exactly one record write each range, preserving the CPU dual semantics.
-    /// Contact and supported Ball/Fixed joint records update in one compute
-    /// pass with two dispatches over the same staged scene and uniform
-    /// snapshot.
+    /// Contact and supported joint records update in one compute pass with
+    /// two dispatches over the same staged scene and uniform snapshot.
     ///
     /// # Errors
     /// Returns an error for a stale token, invalid staged CSR state, a pair

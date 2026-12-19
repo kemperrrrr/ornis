@@ -1,11 +1,13 @@
-//! Packed Ball/Fixed joint metadata and dual-state layout for AVBD scenes.
+//! Packed joint metadata and dual-state layout for AVBD scenes.
 //!
 //! Contacts and joints share one upload token and buffer. This module owns the
 //! joint record ABI while `avbd_scene` owns the surrounding pair/point packing.
+//! The kernel assembles Ball, Fixed, Revolute and Prismatic rows from these
+//! records; every other kind keeps the CPU sweep.
 
 use super::avbd_scene::{GpuContactScene, GpuContactSceneError, f32_index};
 
-/// Words per packed Ball/Fixed joint record.
+/// Words per packed joint record.
 pub(crate) const JOINT_WORDS: usize = ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
 /// Offset of body A's index in a joint record.
 pub(crate) const JOINT_A: usize = ornis_gpu_avbd::SCENE_JOINT_A as usize;
@@ -29,6 +31,26 @@ pub(crate) const JOINT_PEN_L: usize = ornis_gpu_avbd::SCENE_JOINT_PEN_L as usize
 pub(crate) const JOINT_LAM_A: usize = ornis_gpu_avbd::SCENE_JOINT_LAM_A as usize;
 /// Offset of angular penalties.
 pub(crate) const JOINT_PEN_A: usize = ornis_gpu_avbd::SCENE_JOINT_PEN_A as usize;
+/// Offset of the travel reference (hinge twist / slide length).
+pub(crate) const JOINT_REF: usize = ornis_gpu_avbd::SCENE_JOINT_REF as usize;
+/// Offset of the limit window lower bound.
+pub(crate) const JOINT_LIM_LO: usize = ornis_gpu_avbd::SCENE_JOINT_LIM_LO as usize;
+/// Offset of the limit window upper bound.
+pub(crate) const JOINT_LIM_HI: usize = ornis_gpu_avbd::SCENE_JOINT_LIM_HI as usize;
+/// Offset of body A's local hinge/slide axis.
+pub(crate) const JOINT_AX_A: usize = ornis_gpu_avbd::SCENE_JOINT_AX_A as usize;
+/// Offset of body B's local hinge/slide axis.
+pub(crate) const JOINT_AX_B: usize = ornis_gpu_avbd::SCENE_JOINT_AX_B as usize;
+/// Offset of the motor target speed.
+pub(crate) const JOINT_MOT_TARGET: usize = ornis_gpu_avbd::SCENE_JOINT_MOT_TARGET as usize;
+/// Offset of the motor force/torque budget.
+pub(crate) const JOINT_MOT_MAX: usize = ornis_gpu_avbd::SCENE_JOINT_MOT_MAX as usize;
+/// Offset of the per-kind linear equality row count.
+pub(crate) const JOINT_LIN_ROWS: usize = ornis_gpu_avbd::SCENE_JOINT_LIN_ROWS as usize;
+/// Offset of the per-kind angular equality row count.
+pub(crate) const JOINT_ANG_ROWS: usize = ornis_gpu_avbd::SCENE_JOINT_ANG_ROWS as usize;
+/// Offset of the one-sided limit accumulator.
+pub(crate) const JOINT_LIMIT_DUAL: usize = ornis_gpu_avbd::SCENE_JOINT_LIMIT_DUAL as usize;
 
 /// Joint kinds whose complete dual state can be updated on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,9 +59,51 @@ pub enum GpuJointKind {
     Ball,
     /// Three linear and three angular equality constraints.
     Fixed,
+    /// Hinge: three linear anchor rows, two angular rows perpendicular to the
+    /// hinge axis, and an optional one-sided angular limit.
+    Revolute,
+    /// Slider: two linear rows perpendicular to the slide axis, two angular
+    /// rows, and an optional one-sided linear limit.
+    Prismatic,
 }
 
-/// One Ball/Fixed joint and all metadata needed by its device dual update.
+/// Rows of the three-lane constraint domains (anchor linear, weld angular).
+const FULL_ROWS: f32 = 3.0;
+/// Rows in the plane perpendicular to a hinge/slide axis.
+const TANGENT_ROWS: f32 = 2.0;
+
+impl GpuJointKind {
+    /// Device kind code (`SCENE_JOINT_KIND`).
+    // qual:allow(dry, boilerplate) reason: "one arm per kind is the ABI mapping itself; a table would not be shorter"
+    fn code(self) -> f32 {
+        let code = match self {
+            Self::Ball => ornis_gpu_avbd::JOINT_KIND_BALL,
+            Self::Fixed => ornis_gpu_avbd::JOINT_KIND_FIXED,
+            Self::Revolute => ornis_gpu_avbd::JOINT_KIND_REVOLUTE,
+            Self::Prismatic => ornis_gpu_avbd::JOINT_KIND_PRISMATIC,
+        };
+        code as f32
+    }
+
+    /// Linear equality rows this kind stamps (`SCENE_JOINT_LIN_ROWS`).
+    fn linear_rows(self) -> f32 {
+        match self {
+            Self::Ball | Self::Fixed | Self::Revolute => FULL_ROWS,
+            Self::Prismatic => TANGENT_ROWS,
+        }
+    }
+
+    /// Angular equality rows this kind stamps (`SCENE_JOINT_ANG_ROWS`).
+    fn angular_rows(self) -> f32 {
+        match self {
+            Self::Ball => 0.0,
+            Self::Fixed => FULL_ROWS,
+            Self::Revolute | Self::Prismatic => TANGENT_ROWS,
+        }
+    }
+}
+
+/// One packed joint and all metadata needed by its device primal/dual update.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuJoint {
     /// Body A index.
@@ -56,6 +120,22 @@ pub struct GpuJoint {
     pub dref: [f32; 3],
     /// Fixed assembly relative quaternion `qa⁻¹qb` (`xyzw`).
     pub q_ref: [f32; 4],
+    /// Hinge/slide axis on body A, in A's local frame.
+    pub ax_a: [f32; 3],
+    /// Hinge/slide axis on body B, in B's local frame.
+    pub ax_b: [f32; 3],
+    /// Travel reference: hinge twist (rad) or slide length (m).
+    pub ref_val: f32,
+    /// Travel window `[min, max]`; `None` = unlimited.
+    pub lim: Option<[f32; 2]>,
+    /// Motor `[target_speed, max_force]`; `None` = unpowered. Host-only
+    /// metadata: the deadbeat impulse runs on the host before the sweep, so
+    /// the kernel never reads it; it is packed so the host can validate a
+    /// downloaded record against the live joint.
+    pub motor: Option<[f32; 2]>,
+    /// One-sided limit accumulator (`acc_lim` for a hinge, `lim_dual` for a
+    /// slider).
+    pub limit_dual: f32,
     /// Linear dual multipliers.
     pub lam_l: [f32; 3],
     /// Linear penalties.
@@ -92,14 +172,13 @@ pub(super) fn write_joints(
         let base = joints_off + index * JOINT_WORDS;
         words[base + JOINT_A] = f32_index(joint.a as usize, "joint.a")?;
         words[base + JOINT_B] = f32_index(joint.b as usize, "joint.b")?;
-        words[base + JOINT_KIND] = match joint.kind {
-            GpuJointKind::Ball => 0.0,
-            GpuJointKind::Fixed => 1.0,
-        };
+        words[base + JOINT_KIND] = joint.kind.code();
         for (offset, values) in [
             (JOINT_LA, joint.la),
             (JOINT_LB, joint.lb),
             (JOINT_DREF, joint.dref),
+            (JOINT_AX_A, joint.ax_a),
+            (JOINT_AX_B, joint.ax_b),
             (JOINT_LAM_L, joint.lam_l),
             (JOINT_PEN_L, joint.pen_l),
             (JOINT_LAM_A, joint.lam_a),
@@ -112,6 +191,16 @@ pub(super) fn write_joints(
         for lane in 0..joint.q_ref.len() {
             words[base + JOINT_QREF + lane] = joint.q_ref[lane];
         }
+        let [lim_lo, lim_hi] = joint.lim.unwrap_or([0.0, -1.0]);
+        let [mot_target, mot_max] = joint.motor.unwrap_or([0.0, 0.0]);
+        words[base + JOINT_REF] = joint.ref_val;
+        words[base + JOINT_LIM_LO] = lim_lo;
+        words[base + JOINT_LIM_HI] = lim_hi;
+        words[base + JOINT_MOT_TARGET] = mot_target;
+        words[base + JOINT_MOT_MAX] = mot_max;
+        words[base + JOINT_LIN_ROWS] = joint.kind.linear_rows();
+        words[base + JOINT_ANG_ROWS] = joint.kind.angular_rows();
+        words[base + JOINT_LIMIT_DUAL] = joint.limit_dual;
     }
     Ok(())
 }
@@ -180,6 +269,12 @@ mod tests {
             lb: [-0.1, -0.2, -0.3],
             dref: [0.4, 0.5, 0.6],
             q_ref: [0.1, 0.2, 0.3, 0.9],
+            ax_a: [0.0, 1.0, 0.0],
+            ax_b: [0.0, 0.0, 1.0],
+            ref_val: 0.25,
+            lim: Some([-0.5, 0.75]),
+            motor: Some([2.0, 30.0]),
+            limit_dual: -7.0,
             lam_l: [-1.0, -2.0, -3.0],
             pen_l: [100.0, 200.0, 300.0],
             lam_a: [-4.0, -5.0, -6.0],
@@ -203,6 +298,8 @@ mod tests {
             (JOINT_LA, [0.1, 0.2, 0.3]),
             (JOINT_LB, [-0.1, -0.2, -0.3]),
             (JOINT_DREF, [0.4, 0.5, 0.6]),
+            (JOINT_AX_A, [0.0, 1.0, 0.0]),
+            (JOINT_AX_B, [0.0, 0.0, 1.0]),
             (JOINT_LAM_L, [-1.0, -2.0, -3.0]),
             (JOINT_PEN_L, [100.0, 200.0, 300.0]),
             (JOINT_LAM_A, [-4.0, -5.0, -6.0]),
@@ -217,6 +314,46 @@ mod tests {
                 scene.words[base + JOINT_QREF + lane],
                 joint(GpuJointKind::Fixed).q_ref[lane]
             );
+        }
+        assert_eq!(scene.words[base + JOINT_REF], 0.25);
+        assert_eq!(scene.words[base + JOINT_LIM_LO], -0.5);
+        assert_eq!(scene.words[base + JOINT_LIM_HI], 0.75);
+        assert_eq!(scene.words[base + JOINT_MOT_TARGET], 2.0);
+        assert_eq!(scene.words[base + JOINT_MOT_MAX], 30.0);
+        assert_eq!(scene.words[base + JOINT_LIMIT_DUAL], -7.0);
+    }
+
+    #[test]
+    fn kind_codes_row_counts_and_absent_slots_are_explicit() {
+        let expected = [
+            (GpuJointKind::Ball, 0.0, 3.0, 0.0),
+            (GpuJointKind::Fixed, 1.0, 3.0, 3.0),
+            (GpuJointKind::Revolute, 2.0, 3.0, 2.0),
+            (GpuJointKind::Prismatic, 3.0, 2.0, 2.0),
+        ];
+        for (kind, code, linear, angular) in expected {
+            let record = GpuJoint {
+                lim: None,
+                motor: None,
+                ..joint(kind)
+            };
+            let scene =
+                GpuContactScene::pack_with_joints(&[], &[], &[record]).expect("valid joint scene");
+            let base = scene.joints_off;
+            assert_eq!(scene.words[base + JOINT_KIND], code, "{kind:?} kind code");
+            assert_eq!(
+                scene.words[base + JOINT_LIN_ROWS],
+                linear,
+                "{kind:?} linear rows"
+            );
+            assert_eq!(
+                scene.words[base + JOINT_ANG_ROWS],
+                angular,
+                "{kind:?} angular rows"
+            );
+            // `lo > hi` encodes "no limit"; a zeroed motor carries no budget.
+            assert!(scene.words[base + JOINT_LIM_LO] > scene.words[base + JOINT_LIM_HI]);
+            assert_eq!(scene.words[base + JOINT_MOT_MAX], 0.0);
         }
     }
 

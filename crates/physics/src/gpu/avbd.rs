@@ -622,8 +622,8 @@ impl<'a> GpuAvbdSceneInput<'a> {
 pub struct GpuAvbdStagedInput<'a> {
     /// Per-body mass, metadata, solve gate and CSR ranges.
     pub systems: &'a [GpuAvbdMultiSystem],
-    /// Compatibility rows for scenes without packed joints. Packed Ball/Fixed
-    /// joints and contacts are assembled from the uploaded scene on the device.
+    /// Compatibility rows for scenes without packed joints. Packed joint
+    /// records and contacts are assembled from the uploaded scene on the device.
     pub rows: &'a [GpuAvbdRow],
     /// Live body poses integrated by the kernel.
     pub poses: &'a [GpuAvbdPose],
@@ -1672,7 +1672,7 @@ const _: () = {
 /// joints can still supply host-stamped rows.
 ///
 /// Discovery and graph coloring remain on the host. All primal colours plus
-/// contact and supported Ball/Fixed joint dual-updates for every solver
+/// contact and supported joint dual-updates for every solver
 /// iteration share one submission and one final pose readback per step, so
 /// poses and dual state never round-trip through the host inside the loop.
 /// Use [`avbd_stage_multi_solve`] as the host-row CPU reference and the
