@@ -379,7 +379,7 @@ active-100k) и #112.
   colours и duals идут одной submission с одним pose readback на итерацию;
   device-resident loop всего `ITERS`-шага пока не завершён. PR D #434:
   M1 **21.3–23.1 ms** против CPU **0.42–0.64 ms** (**34–51× slower**),
-  fallback **0/605** (Linux/lavapipe публикует avbd-bench workflow);
+  fallback **0/605** (Linux/lavapipe **4.475 ms** против **0.958 ms**, **4.67× slower**);
   ускорения нет, default off); Custom per-entity
   коллайдеры физики открыты (мосты скипают Custom без выдуманной
   сферы-заглушки, `1020931`: `src/main.rs:287-288`,
