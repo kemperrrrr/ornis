@@ -4064,6 +4064,11 @@ mod contact_scene_tests {
                     (penalty, point.pen[axis], "penalty"),
                     (roll, point.roll_lam[axis], "roll"),
                 ] {
+                    // `lambda = pen * C + lambda_prev`: device and CPU evaluate
+                    // C with different f32 association (driver FMA contraction,
+                    // `atan2` vs `asin`), and the penalty multiplies that
+                    // rounding, so the tolerance scales with the magnitude
+                    // instead of pretending both sides are bit-identical.
                     let tolerance = 1e-3 + 1e-4 * actual.abs().max(expected.abs());
                     assert!(
                         (actual - expected).abs() <= tolerance,

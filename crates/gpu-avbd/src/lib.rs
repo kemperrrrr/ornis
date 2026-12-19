@@ -35,7 +35,7 @@ use ornis_gpu_shader::TYPE_TAG_F32;
 use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::abs;
-use ornis_gpu_shader::acos;
+use ornis_gpu_shader::atan2;
 use ornis_gpu_shader::cos;
 use ornis_gpu_shader::dot2;
 use ornis_gpu_shader::dot3;
@@ -241,8 +241,6 @@ const QUAT_W: u32 = 3;
 const HALF: f32 = 0.5;
 /// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
 const VEC_EPS: f32 = 1e-9;
-/// `pi/2`, for the `asin` identity over the SDK's `acos`.
-const PI_HALF: f32 = 1.570_796_4;
 
 /// Contact rows with `|C|` below this carry no fresh violation.
 pub const C_EPS: f32 = 1e-7;
@@ -524,7 +522,9 @@ fn quat_apply(q: [f32; ROT_LANES as usize], v: [f32; 3]) -> [f32; 3] {
 
 /// Rotation vector of `a * conj(b)`, short path (`2*asin(|xyz|)`).
 ///
-/// `asin(x) = pi/2 - acos(x)` because the SDK exposes `acos`, not `asin`.
+/// `asin(s) = atan2(s, |w|)` for a quaternion (`s² + w² = 1`): the SDK exposes
+/// `atan2`, and the identity avoids the `pi/2 - acos(s)` cancellation that
+/// loses most of the mantissa for small rotation angles.
 #[inline(always)]
 fn quat_diff(a: [f32; ROT_LANES as usize], b: [f32; ROT_LANES as usize]) -> [f32; 3] {
     let conj = [-b[0], -b[1], -b[2], b[3]];
@@ -537,8 +537,8 @@ fn quat_diff(a: [f32; ROT_LANES as usize], b: [f32; ROT_LANES as usize]) -> [f32
     if s < VEC_EPS {
         return [0.0; 3];
     }
-    let clamped = if s > 1.0 { 1.0 } else { s };
-    let angle = 2.0 * (PI_HALF - acos(clamped));
+    let w = abs(r[3]);
+    let angle = 2.0 * atan2(s, w);
     [xyz[0] * angle / s, xyz[1] * angle / s, xyz[2] * angle / s]
 }
 
