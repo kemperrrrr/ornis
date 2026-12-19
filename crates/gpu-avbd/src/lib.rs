@@ -814,6 +814,96 @@ fn friction_levers(
     ]
 }
 
+/// Add one entry to the lower triangle of the dense `6×6` Hessian.
+///
+/// The LDL solve only ever reads `h[row][col]` with `col <= row`, so the
+/// mirrored upper entries are dead. Callers pass literal indices: the
+/// unrolled rows are what lets the backend scalarize the array into
+/// registers instead of thread-local memory.
+#[inline(always)]
+fn h_add(h: &mut [f32; MATRIX_ELEMS], row: u32, col: u32, value: f32) {
+    h[(row * DOF as u32 + col) as usize] += value;
+}
+
+/// Add one row's force term to the residual: `f·linear` then `f·angular`.
+#[inline(always)]
+fn add_force(b: &mut [f32; DOF], force: f32, linear: [f32; 3], angular: [f32; 3]) {
+    b[0] += force * linear[0];
+    b[1] += force * linear[1];
+    b[2] += force * linear[2];
+    add_angular_force(b, force, angular);
+}
+
+/// Add a pure couple's force term to the angular half of the residual.
+#[inline(always)]
+fn add_angular_force(b: &mut [f32; DOF], force: f32, axis: [f32; 3]) {
+    b[ANGULAR_START as usize] += force * axis[0];
+    b[ANGULAR_START as usize + 1] += force * axis[1];
+    b[ANGULAR_START as usize + 2] += force * axis[2];
+}
+
+/// Copy the lower triangle of the `6×6` system, entry by entry with literal
+/// indices.
+///
+/// Used to move a hot path's accumulator in and out of the dense array while
+/// keeping every access constant-indexed (see the contact scratch in
+/// `cs_main_multi`). The upper triangle is never read by the LDL solve and is
+/// not copied.
+#[inline(always)]
+fn copy_lower(dst: &mut [f32; MATRIX_ELEMS], src: &[f32; MATRIX_ELEMS]) {
+    put(dst, 0, 0, at(src, 0, 0));
+    put(dst, 1, 0, at(src, 1, 0));
+    put(dst, 1, 1, at(src, 1, 1));
+    put(dst, 2, 0, at(src, 2, 0));
+    put(dst, 2, 1, at(src, 2, 1));
+    put(dst, 2, 2, at(src, 2, 2));
+    put(dst, ANGULAR_START, 0, at(src, ANGULAR_START, 0));
+    put(dst, ANGULAR_START, 1, at(src, ANGULAR_START, 1));
+    put(dst, ANGULAR_START, 2, at(src, ANGULAR_START, 2));
+    put(
+        dst,
+        ANGULAR_START,
+        ANGULAR_START,
+        at(src, ANGULAR_START, ANGULAR_START),
+    );
+    put(dst, ANGULAR_START + 1, 0, at(src, ANGULAR_START + 1, 0));
+    put(dst, ANGULAR_START + 1, 1, at(src, ANGULAR_START + 1, 1));
+    put(dst, ANGULAR_START + 1, 2, at(src, ANGULAR_START + 1, 2));
+    put(
+        dst,
+        ANGULAR_START + 1,
+        ANGULAR_START,
+        at(src, ANGULAR_START + 1, ANGULAR_START),
+    );
+    put(
+        dst,
+        ANGULAR_START + 1,
+        ANGULAR_START + 1,
+        at(src, ANGULAR_START + 1, ANGULAR_START + 1),
+    );
+    put(dst, ANGULAR_START + 2, 0, at(src, ANGULAR_START + 2, 0));
+    put(dst, ANGULAR_START + 2, 1, at(src, ANGULAR_START + 2, 1));
+    put(dst, ANGULAR_START + 2, 2, at(src, ANGULAR_START + 2, 2));
+    put(
+        dst,
+        ANGULAR_START + 2,
+        ANGULAR_START,
+        at(src, ANGULAR_START + 2, ANGULAR_START),
+    );
+    put(
+        dst,
+        ANGULAR_START + 2,
+        ANGULAR_START + 1,
+        at(src, ANGULAR_START + 2, ANGULAR_START + 1),
+    );
+    put(
+        dst,
+        ANGULAR_START + 2,
+        ANGULAR_START + 2,
+        at(src, ANGULAR_START + 2, ANGULAR_START + 2),
+    );
+}
+
 /// One contact row stamped into the dense 6×6 system, exactly as
 /// `avbd_stamp_row_cpu` does: `nn = sign·axis`, `t = lever × nn`, and the
 /// penalty couples each (linear, angular) pair both ways.
@@ -826,39 +916,39 @@ fn stamp(
     pen: f32,
     force: f32,
 ) {
-    let mut x = 0u32;
-    while x < LINEAR_DOFS {
-        let mut y = 0u32;
-        while y < LINEAR_DOFS {
-            let nx = na[x as usize];
-            let ny = na[y as usize];
-            let tx = ta[x as usize];
-            let ty = ta[y as usize];
-            put(h, x, y, at(h, x, y) + pen * nx * ny);
-            put(
-                h,
-                ANGULAR_START + x,
-                ANGULAR_START + y,
-                at(h, ANGULAR_START + x, ANGULAR_START + y) + pen * tx * ty,
-            );
-            put(
-                h,
-                x,
-                ANGULAR_START + y,
-                at(h, x, ANGULAR_START + y) + pen * nx * ty,
-            );
-            put(
-                h,
-                ANGULAR_START + x,
-                y,
-                at(h, ANGULAR_START + x, y) + pen * tx * ny,
-            );
-            y += 1;
-        }
-        b[x as usize] += force * na[x as usize];
-        b[(ANGULAR_START + x) as usize] += force * ta[x as usize];
-        x += 1;
-    }
+    // h is symmetric and the LDL solve reads only its lower triangle, so
+    // only h[x][y] (x >= y), h[3+x][3+y] (x >= y) and h[3+x][y] are stored.
+    // Rows are unrolled: every index below is a constant.
+    let (n0, n1, n2) = (na[0], na[1], na[2]);
+    let (t0, t1, t2) = (ta[0], ta[1], ta[2]);
+    stamp_angular_outer(h, ta, pen);
+    h_add(h, 0, 0, pen * n0 * n0);
+    h_add(h, ANGULAR_START, 0, pen * t0 * n0);
+    h_add(h, ANGULAR_START, 1, pen * t0 * n1);
+    h_add(h, ANGULAR_START, 2, pen * t0 * n2);
+    h_add(h, 1, 0, pen * n1 * n0);
+    h_add(h, 1, 1, pen * n1 * n1);
+    h_add(h, ANGULAR_START + 1, 0, pen * t1 * n0);
+    h_add(h, ANGULAR_START + 1, 1, pen * t1 * n1);
+    h_add(h, ANGULAR_START + 1, 2, pen * t1 * n2);
+    h_add(h, 2, 0, pen * n2 * n0);
+    h_add(h, 2, 1, pen * n2 * n1);
+    h_add(h, 2, 2, pen * n2 * n2);
+    h_add(h, ANGULAR_START + 2, 0, pen * t2 * n0);
+    h_add(h, ANGULAR_START + 2, 1, pen * t2 * n1);
+    h_add(h, ANGULAR_START + 2, 2, pen * t2 * n2);
+    add_force(b, force, na, ta);
+}
+
+/// Add `pen · outer(v, v)` to the lower triangle of the angular block.
+#[inline(always)]
+fn stamp_angular_outer(h: &mut [f32; MATRIX_ELEMS], v: [f32; 3], pen: f32) {
+    h_add(h, ANGULAR_START, ANGULAR_START, pen * v[0] * v[0]);
+    h_add(h, ANGULAR_START + 1, ANGULAR_START, pen * v[1] * v[0]);
+    h_add(h, ANGULAR_START + 1, ANGULAR_START + 1, pen * v[1] * v[1]);
+    h_add(h, ANGULAR_START + 2, ANGULAR_START, pen * v[2] * v[0]);
+    h_add(h, ANGULAR_START + 2, ANGULAR_START + 1, pen * v[2] * v[1]);
+    h_add(h, ANGULAR_START + 2, ANGULAR_START + 2, pen * v[2] * v[2]);
 }
 
 /// Pure angular row: no linear term; `h = outer(axis, axis)`, rhs adds `f*axis`.
@@ -870,23 +960,8 @@ fn stamp_angular(
     pen: f32,
     force: f32,
 ) {
-    let mut x = 0u32;
-    while x < LINEAR_DOFS {
-        let mut y = 0u32;
-        while y < LINEAR_DOFS {
-            let i = ANGULAR_START + x;
-            let j = ANGULAR_START + y;
-            put(
-                h,
-                i,
-                j,
-                at(h, i, j) + pen * axis[x as usize] * axis[y as usize],
-            );
-            y += 1;
-        }
-        b[(ANGULAR_START + x) as usize] += force * axis[x as usize];
-        x += 1;
-    }
+    stamp_angular_outer(h, axis, pen);
+    add_angular_force(b, force, axis);
 }
 
 /// One rolling/torsion couple row: axis, coefficient, relative spin, warm
@@ -2622,11 +2697,18 @@ pub fn cs_main_multi(
     }
     let row_start = systems.load(base + ROW_START_WORD) as u32;
     let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
+    // Contact rows are the hot path, and the dense `h` below stays a
+    // thread-local array because the LDL indexes it dynamically. Stamp them
+    // into a scratch copy that is only touched with constant indices (so the
+    // backend scalarizes it into registers) and fold it back afterwards. The
+    // copy in/out keeps the accumulation order of every entry unchanged.
+    let mut contact_h = [0.0f32; MATRIX_ELEMS];
+    copy_lower(&mut contact_h, &h);
     stamp_pair_contacts(
         &systems,
         &poses,
         &scene,
-        &mut h,
+        &mut contact_h,
         &mut b,
         PairSweep {
             index,
@@ -2637,6 +2719,7 @@ pub fn cs_main_multi(
             points_off: count.field_u32::<2>(),
         },
     );
+    copy_lower(&mut h, &contact_h);
     if joint_count == 0 {
         let mut row_index = 0u32;
         while row_index < row_count {
@@ -2892,5 +2975,110 @@ mod tests {
             x += 1;
         }
         assert!(at(&h, 3, 4).abs() > 1e-3);
+    }
+
+    /// Reference entry of the full symmetric row the CPU `stamp_row` builds.
+    fn row_entry(na: [f32; 3], ta: [f32; 3], pen: f32, row: u32, col: u32) -> f32 {
+        let (r, c) = (row as usize, col as usize);
+        let ang = ANGULAR_START as usize;
+        if row < LINEAR_DOFS && col < LINEAR_DOFS {
+            pen * na[r] * na[c]
+        } else if row >= ANGULAR_START && col >= ANGULAR_START {
+            pen * ta[r - ang] * ta[c - ang]
+        } else if row >= ANGULAR_START {
+            pen * ta[r - ang] * na[c]
+        } else {
+            pen * na[r] * ta[c - ang]
+        }
+    }
+
+    #[test]
+    fn stamp_matches_the_symmetric_row_on_the_lower_triangle() {
+        let na = [0.3f32, -0.5, 0.8];
+        let ta = [0.2f32, 0.7, -0.4];
+        let (pen, force) = (3.5f32, -1.25f32);
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        let mut b = [0.0f32; DOF];
+        stamp(&mut h, &mut b, na, ta, pen, force);
+        let mut row = 0u32;
+        while row < DOF as u32 {
+            let mut col = 0u32;
+            while col < DOF as u32 {
+                if col <= row {
+                    let want = row_entry(na, ta, pen, row, col);
+                    assert!((at(&h, row, col) - want).abs() < 1e-6, "h[{row}][{col}]");
+                } else {
+                    // The LDL solve reads only the lower triangle: the mirror
+                    // entries stay untouched instead of being written twice.
+                    assert_eq!(at(&h, row, col), 0.0, "upper h[{row}][{col}] is dead");
+                }
+                col += 1;
+            }
+            let dir = if row < LINEAR_DOFS {
+                na[row as usize]
+            } else {
+                ta[(row - ANGULAR_START) as usize]
+            };
+            assert_eq!(b[row as usize], force * dir);
+            row += 1;
+        }
+    }
+
+    #[test]
+    fn stamp_angular_writes_only_the_lower_angular_block() {
+        let axis = [0.6f32, -0.8, 0.25];
+        let (pen, force) = (2.5f32, 0.75f32);
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        let mut b = [0.0f32; DOF];
+        stamp_angular(&mut h, &mut b, axis, pen, force);
+        let mut row = 0u32;
+        while row < DOF as u32 {
+            let mut col = 0u32;
+            while col < DOF as u32 {
+                if row >= ANGULAR_START && col >= ANGULAR_START && col <= row {
+                    let want = pen
+                        * axis[(row - ANGULAR_START) as usize]
+                        * axis[(col - ANGULAR_START) as usize];
+                    assert!((at(&h, row, col) - want).abs() < 1e-6, "h[{row}][{col}]");
+                } else {
+                    assert_eq!(at(&h, row, col), 0.0, "h[{row}][{col}] must stay zero");
+                }
+                col += 1;
+            }
+            row += 1;
+        }
+        assert_eq!(b[3], force * axis[0]);
+        assert_eq!(b[4], force * axis[1]);
+        assert_eq!(b[5], force * axis[2]);
+    }
+
+    #[test]
+    fn copy_lower_moves_only_the_lower_triangle() {
+        let mut src = [0.0f32; MATRIX_ELEMS];
+        let mut row = 0u32;
+        while row < DOF as u32 {
+            let mut col = 0u32;
+            while col <= row {
+                src[(row * DOF as u32 + col) as usize] = (row * DOF as u32 + col) as f32 + 1.0;
+                col += 1;
+            }
+            row += 1;
+        }
+        let marker = 7.0f32;
+        let mut dst = [marker; MATRIX_ELEMS];
+        copy_lower(&mut dst, &src);
+        let mut row = 0u32;
+        while row < DOF as u32 {
+            let mut col = 0u32;
+            while col < DOF as u32 {
+                if col <= row {
+                    assert_eq!(at(&dst, row, col), at(&src, row, col));
+                } else {
+                    assert_eq!(at(&dst, row, col), marker, "upper entry must not move");
+                }
+                col += 1;
+            }
+            row += 1;
+        }
     }
 }

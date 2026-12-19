@@ -990,12 +990,11 @@ fn avbd_row_kernel_is_the_translated_artifact() {
     }
     assert!(source.contains("@compute @workgroup_size(64, 1, 1)"));
     assert!(source.contains(&format!("fn {}(", AVBD_ROW_ENTRY)));
-    // The LDL is two loops (factorize/solve plus back substitution) over the
-    // 36-word scratch the translator lowers local arrays into.
-    assert!(
-        source.matches("loop {").count() >= 2,
-        "expected the dense solve's loops"
-    );
+    // The LDL's factorization loop over the 36-word scratch the translator
+    // lowers local arrays into; the inner loops (and now the forward/back
+    // substitution) unroll at the canonical opt level once the row vectors are
+    // scalarized, so only the outer loop is guaranteed to survive as a loop.
+    assert!(source.contains("loop {"), "expected the dense solve's loop");
     assert!(source.contains("array<u32, 36>"), "no 6x6 scratch");
     // Both breakdown arms write the flag and the delta.
     assert!(source.contains("1f") && source.contains("0f"));
