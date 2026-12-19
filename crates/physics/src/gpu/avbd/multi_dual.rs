@@ -155,7 +155,7 @@ impl WgpuAvbdMultiSolver {
         Ok(())
     }
 
-    fn encode_dual(
+    pub(super) fn encode_dual(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         slots: &ColorSlots,
@@ -165,7 +165,7 @@ impl WgpuAvbdMultiSolver {
         self.encode_joint_dual(encoder, slots, metadata)
     }
 
-    fn encode_dual_state_readback(
+    pub(super) fn encode_dual_state_readback(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         metadata: SceneMetadata,

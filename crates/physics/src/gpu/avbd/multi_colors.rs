@@ -1,11 +1,13 @@
-//! Fused multi-colour AVBD sweeps with one pose readback per iteration.
+//! Fused multi-colour AVBD sweeps with one pose readback per sweep.
 //!
 //! Each colour owns a system/row slot in the shared buffers. Primal passes run
 //! in colour order in one command encoder, followed by contact and joint duals
-//! and a single final pose readback.
+//! and a single final pose readback. A sweep can repeat that sequence for every
+//! solver iteration inside **one** submission: poses and dual state stay in
+//! their device buffers, so the host pays no per-iteration round trip.
 
 use super::{
-    F32_BYTES, GpuAvbdColorInput, GpuAvbdPose, GpuAvbdSceneId, GpuDispatchError, GpuSweepProfile,
+    GpuAvbdColorInput, GpuAvbdPose, GpuAvbdSceneId, GpuDispatchError, GpuSweepProfile,
     MAX_COLOR_SLOTS, SceneMetadata, WgpuAvbdMultiSolver, multi_workgroups,
 };
 use crate::body::RigidBody;
@@ -71,36 +73,6 @@ impl WgpuAvbdMultiSolver {
         Ok(bodies_count)
     }
 
-    fn map_color_oks(&self, slots: usize, bodies: usize) -> Result<Vec<f32>, GpuDispatchError> {
-        let color_slots = self
-            .color_slots
-            .lock()
-            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
-        let span = slots as u64 * self.max_bodies as u64 * F32_BYTES;
-        let slice = color_slots.readback_ok.slice(0..span);
-        super::super::await_map(&self.device, &slice)?;
-        // `-1.0` is "skipped in this slot"; a real breakdown writes `0.0`, so a
-        // body's own colour still clears the reduced flag.
-        let mut oks = vec![-1.0f32; bodies];
-        match slice.get_mapped_range() {
-            Ok(view) => {
-                let staged: &[f32] = bytemuck::cast_slice(&view);
-                for slot in 0..slots {
-                    for (body, ok) in oks.iter_mut().enumerate() {
-                        *ok = ok.max(staged[slot * self.max_bodies + body]);
-                    }
-                }
-                drop(view);
-            }
-            Err(error) => {
-                color_slots.readback_ok.unmap();
-                return Err(error.into());
-            }
-        }
-        color_slots.readback_ok.unmap();
-        Ok(oks)
-    }
-
     /// Stage every colour's systems metadata in one locked transition.
     // qual:allow(iosp) reason: "staging is one locked state transition over a short loop; splitting the loop from the lock would stage half a colour list"
     fn stage_colour_metadata(
@@ -123,14 +95,20 @@ impl WgpuAvbdMultiSolver {
         Ok(())
     }
 
-    /// Encode every colour's primal pass and `ok`-flag copy, then both duals.
-    fn encode_colour_primals(
+    /// Encode `iters` rounds of every colour's primal pass plus both duals.
+    ///
+    /// Systems, rows and the packed scene are staged once: between iterations
+    /// the kernel carries its whole mutable state in the pose buffer and the
+    /// scene dual region, so re-staging the same words would only repeat
+    /// uploads. One pass per dispatch keeps wgpu's storage barrier between
+    /// colours and between the primal and dual domains.
+    fn encode_color_iterations(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         colors: &[GpuAvbdColorInput<'_>],
-        bodies_count: usize,
         groups: u32,
         metadata: SceneMetadata,
+        iters: u32,
     ) -> Result<(), GpuDispatchError> {
         let mut slots = self
             .color_slots
@@ -139,35 +117,33 @@ impl WgpuAvbdMultiSolver {
         slots.ensure(&self.device, self.max_bodies, self.max_rows, colors.len())?;
         for (slot, color) in colors.iter().enumerate() {
             self.write_color_systems(&slots, slot, color.systems, color.rows);
-            let bind_group = self.color_bind_group(&slots, slot);
-            self.encode_primal_pass(encoder, bind_group, groups);
-            encoder.copy_buffer_to_buffer(
-                &self.ok_buf,
-                0,
-                &slots.readback_ok,
-                slot as u64 * self.max_bodies as u64 * F32_BYTES,
-                bodies_count as u64 * F32_BYTES,
-            );
         }
-        self.encode_contact_dual_readback(encoder, &slots, metadata)
+        for _ in 0..iters {
+            for slot in 0..colors.len() {
+                let bind_group = self.color_bind_group(&slots, slot);
+                self.encode_primal_pass(encoder, bind_group, groups);
+            }
+            self.encode_dual(encoder, &slots, metadata)?;
+        }
+        Ok(())
     }
 
-    /// Run every colour and both dual domains in one submission and one pose readback.
+    /// Run `iters` fused colour iterations in **one** submission.
     ///
-    /// All colours share one initial pose upload and one scene token. Systems and
-    /// rows occupy per-colour slots, so no host pose download is needed between
-    /// colours. Slots grow on demand with the colour count (up to 64) and are
-    /// rejected with a typed capacity error when the device buffer limit cannot
-    /// hold them. `ok` flags are reduced with max across slots before poses are
-    /// adopted; a skipped slot stays neutral (`-1`) and a real breakdown (`0`)
-    /// still keeps the body's original pose.
+    /// Device-resident iteration loop: every iteration's colours, contact dual
+    /// and joint dual are encoded back to back, poses stay in the pose buffer
+    /// and dual state stays in the packed scene. The host pays one submission,
+    /// one device wait, one pose readback and one dual-scene readback per call
+    /// instead of one round trip per iteration. `iters = 1` is one fused
+    /// colour sweep.
     ///
     /// # Errors
     /// Returns an error for mismatched rosters/poses, more than 64 colours,
     /// buffers beyond the device limits, stale scene tokens, invalid staged
     /// state, an exceeded workgroup limit, or device failures.
-    // qual:allow(srp, max_parameters=6) reason: "the colour sweep is one public entry: bodies, poses, colours, scene token, activity mask and dt are all distinct caller inputs"
-    pub fn sweep_body_deltas_dual_staged_colors(
+    // qual:allow(srp, max_parameters=7) reason: "the loop entry adds the iteration count to the six sweep inputs"
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_color_iterations(
         &self,
         bodies: &mut [RigidBody],
         poses: &[GpuAvbdPose],
@@ -175,16 +151,16 @@ impl WgpuAvbdMultiSolver {
         scene_id: GpuAvbdSceneId,
         active: &[bool],
         dt: f32,
+        iters: u32,
     ) -> Result<GpuContactScene, GpuDispatchError> {
-        self.sweep_colors_impl(bodies, poses, colors, scene_id, active, dt, None)
+        self.sweep_colors_impl(bodies, poses, colors, scene_id, active, dt, iters, None)
     }
 
-    /// Profiling twin of [`Self::sweep_body_deltas_dual_staged_colors`]: the
-    /// same work plus the [`GpuSweepProfile`] wall-clock split. Benchmarks only;
-    /// errors are those of the ordinary sweep.
+    /// Profiling twin of [`Self::sweep_color_iterations`]. Benchmarks only.
     #[doc(hidden)]
-    // qual:allow(srp, max_parameters=6) reason: "profiling twin takes the same six caller inputs as the ordinary sweep"
-    pub fn sweep_body_deltas_dual_staged_colors_profiled(
+    // qual:allow(srp, max_parameters=7) reason: "profiling twin takes the same loop inputs plus the profile sink"
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_color_iterations_profiled(
         &self,
         bodies: &mut [RigidBody],
         poses: &[GpuAvbdPose],
@@ -192,6 +168,7 @@ impl WgpuAvbdMultiSolver {
         scene_id: GpuAvbdSceneId,
         active: &[bool],
         dt: f32,
+        iters: u32,
     ) -> Result<(GpuContactScene, GpuSweepProfile), GpuDispatchError> {
         let mut profile = GpuSweepProfile::default();
         let scene = self.sweep_colors_impl(
@@ -201,12 +178,13 @@ impl WgpuAvbdMultiSolver {
             scene_id,
             active,
             dt,
+            iters,
             Some(&mut profile),
         )?;
         Ok((scene, profile))
     }
 
-    // qual:allow(srp, max_parameters=7) reason: "the implementation adds the optional profile sink to the six caller inputs"
+    // qual:allow(srp, max_parameters=8) reason: "the implementation adds the iteration count and the optional profile sink to the six caller inputs"
     // qual:allow(iosp) reason: "the fused sweep is the integration boundary: it sequences upload, submit and readback of exactly one submission"
     #[allow(clippy::too_many_arguments)]
     fn sweep_colors_impl(
@@ -217,12 +195,17 @@ impl WgpuAvbdMultiSolver {
         scene_id: GpuAvbdSceneId,
         active: &[bool],
         dt: f32,
+        iters: u32,
         mut profile: Option<&mut GpuSweepProfile>,
     ) -> Result<GpuContactScene, GpuDispatchError> {
         let started = std::time::Instant::now();
         let bodies_count = self.validate_color_inputs(bodies, active, poses, colors)?;
         if bodies_count == 0 {
-            self.dual_update_scene(scene_id)?;
+            // Degenerate roster: nothing to fuse, but every iteration still
+            // advances the packed dual state, so run the dual loop iters times.
+            for _ in 0..iters.max(1) {
+                self.dual_update_scene(scene_id)?;
+            }
             return self.download_scene(scene_id);
         }
         self.upload_poses(poses);
@@ -238,7 +221,8 @@ impl WgpuAvbdMultiSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_fused_colour_loop"),
             });
-        self.encode_colour_primals(&mut encoder, colors, bodies_count, groups, metadata)?;
+        self.encode_color_iterations(&mut encoder, colors, groups, metadata, iters)?;
+        self.encode_dual_state_readback(&mut encoder, metadata)?;
         #[cfg(test)]
         self.pose_readback_copies
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -260,9 +244,10 @@ impl WgpuAvbdMultiSolver {
         {
             return Err(GpuDispatchError::CallbackLost);
         }
-        let oks = self.map_color_oks(colors.len(), bodies_count)?;
         let scene = self.map_contact_dual_scene(metadata)?;
-        self.apply_device_poses(bodies, bodies_count, &oks, active)?;
+        // No `ok` gate: the pose buffer holds the pose accumulated over every
+        // iteration, and the kernel never writes a body whose LDL broke.
+        self.apply_device_poses(bodies, bodies_count, &[], active)?;
         if let Some(profile) = profile.as_mut() {
             profile.staging += staged.duration_since(started);
             profile.submit_wait += submitted.duration_since(staged);
