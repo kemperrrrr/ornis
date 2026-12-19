@@ -364,6 +364,13 @@ pub const SCENE_PAIR_DUAL_OWNER: u32 = 10;
 ///
 /// The host projects the same body-A-wins axis the CPU `friction_frame` uses,
 /// so `[t1, t1 × n]` is exactly `tangent_basis(n)` for an isotropic pair.
+///
+/// Approximation: the frame is packed once per scene upload, so it stays
+/// frozen across the device-resident iteration loop, while the CPU recomputes
+/// it from live orientations before every body solve. That is a slow rotation
+/// of the tangent plane over one step's iterations (second-order in the
+/// friction residual), not a dropped constraint. The kernel trusts the lanes:
+/// a non-unit or non-perpendicular `t1` yields a non-orthonormal basis.
 pub const SCENE_PAIR_T1: u32 = 11;
 /// Rolling-resistance coefficient of the pair (`max` over both bodies).
 pub const SCENE_PAIR_MU_ROLL: u32 = 14;

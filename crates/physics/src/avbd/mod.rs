@@ -1813,7 +1813,7 @@ impl AvbdEngine {
         if !supported {
             self.gpu_record_fallback(
                 GpuFallbackReason::UnsupportedScene,
-                "joint or contact mode is not represented by the device scene",
+                "joint kind is not represented by the device scene",
             );
         }
         supported
@@ -3591,6 +3591,7 @@ mod contact_scene_tests {
         assert_eq!(super::BETA, ornis_gpu_avbd::DUAL_BETA);
         assert_eq!(super::BETA_ANG, ornis_gpu_avbd::JOINT_DUAL_BETA_ANG);
         assert_eq!(super::STICK_THRESH, ornis_gpu_avbd::STICK_THRESH);
+        assert_eq!(super::ROLL_PEN, ornis_gpu_avbd::ROLL_PEN);
         let cases = [
             ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0], [0.5, 0.5]),
             (
@@ -4123,7 +4124,7 @@ mod contact_scene_tests {
             }
             cpu.dual_update();
             assert!(
-                gpu.gpu_colored_sweep().is_some(),
+                gpu.gpu_colored_sweep(1).is_some(),
                 "iteration {iteration}: the device must own the friction-mode scene"
             );
             gpu.dual_update();

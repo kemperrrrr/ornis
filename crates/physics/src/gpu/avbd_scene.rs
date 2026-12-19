@@ -275,6 +275,11 @@ pub struct GpuContactPair {
     /// Primary friction tangent (unit, in the contact plane); the second
     /// tangent is `t1 × n`. The host projects the same body-A-wins axis as the
     /// CPU `friction_frame`, so isotropic pairs get `tangent_basis(n)`.
+    ///
+    /// Precondition: `t1` is finite, unit length and perpendicular to `n`;
+    /// the kernel does not renormalize. It is packed once per upload and stays
+    /// frozen across the device iteration loop (see `SCENE_PAIR_T1` in
+    /// `crates/gpu-avbd`).
     pub t1: [f32; 3],
     /// Rolling-resistance coefficient (`max` over both bodies).
     pub mu_roll: f32,
