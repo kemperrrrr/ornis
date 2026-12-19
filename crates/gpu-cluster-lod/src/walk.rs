@@ -201,7 +201,6 @@ pub struct NodeVisit {
 /// inner node for the next pass, and gives a leaf's members — none for a
 /// dropped or an inner node. Any bindings: the meshlet culling's walk
 /// visits its entries the same way.
-// qual:allow(test_quality, untested) reason: "reads and writes GPU bindings; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
 pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUNTS: u32>(
     visit: NodeVisit,
@@ -231,7 +230,6 @@ pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUN
 
 /// The LOD sphere of node `node` in the node records (any binding, for
 /// [`walk_node`]).
-// qual:allow(test_quality, untested) reason: "reads a GPU binding; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
 fn load_node<const GROUP: u32, const BINDING: u32>(
     nodes: &Storage<f32, GROUP, BINDING, ReadOnly>,
@@ -255,7 +253,6 @@ fn load_node<const GROUP: u32, const BINDING: u32>(
 /// widest depth, so the slots always fit; were they not to, the entries
 /// would be dropped rather than written past it. Any bindings, for
 /// [`walk_node`].
-// qual:allow(test_quality, untested) reason: "writes GPU bindings; the device gates `tests/cluster_lod_parity.rs` and `tests/meshlet_cull_parity.rs` run it"
 #[inline(always)]
 fn queue_children<const QUEUE: u32, const COUNTS: u32>(
     queue: &Storage<u32, 0, QUEUE, ReadWrite>,

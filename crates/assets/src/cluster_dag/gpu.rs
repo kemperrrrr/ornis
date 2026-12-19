@@ -121,7 +121,6 @@ impl ClusterDag {
     }
 
     /// The hierarchy as the GPU walk binds it (see [`GpuBvh`]).
-    // qual:api — the GPU walk's records; `ornis-render`'s walk gate uploads them, the meshlet culling in the next step of #385.
     #[must_use]
     pub fn gpu_bvh(&self) -> GpuBvh {
         let nodes = &self.bvh.nodes;
