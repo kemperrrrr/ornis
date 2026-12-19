@@ -137,9 +137,10 @@ cargo xtask quality            # регресс-гейт: падает толь�
   - **Актуально на 2026-09-09 (adaptive broadphase):** `BroadPhaseKind::Auto` — analytic SAP↔Grid↔Tree routing с гистерезисом (≤512 тел → sweep, sparse → tree, ≥1500 плотные → grid cell 8.0); `tiled 10k` → grid (~14–16мс steady-state, бюджет 60 FPS держится), `sparse 10k` → tree (10.4мс), settled `tiled 10k` tree 20.2→~12мс (бьёт grid-8 16.1мс); липкая cell 8.0 + уход по плотности (`raw<3` → 2.0, `raw>12` → 16.0). 100k tiled активный шаг — вне real-time (~8 с/шаг на Grid; M0–M3 закрыты, см. `PLAN.md`), settled — ~2–3 мс (fully-sleeping fast path, `74b6424`);
   - история замеров и `BroadPhaseStats`: [`docs/quality/perf-baseline-2026-08-27.md`](docs/quality/perf-baseline-2026-08-27.md).
 - **API docs** (`.github/workflows/docs.yml`) — `cargo doc --workspace --no-deps`
-  с `RUSTDOCFLAGS=-D warnings` на push в `master` (и вручную), публикация
-  статики в GitHub Pages. Разово владельцу: Settings → Pages →
-  Source: GitHub Actions.
+  с `RUSTDOCFLAGS=-D warnings` на push в `master` (и вручную); готовые доки
+  всегда уходят workflow-артефактом. Публикация в GitHub Pages опциональна:
+  только при repository variable `PAGES_ENABLED=true` (плюс разовая настройка
+  Settings → Pages → Source: GitHub Actions), иначе workflow не падает.
 - **Release** (`.github/workflows/release.yml`) — по тегу `v*` (или вручную
   с указанием существующего тега): matrix ubuntu/macos/windows собирает
   `ornis` и `ornis-shell` в release, отдельный job собирает `editor-v2/`
