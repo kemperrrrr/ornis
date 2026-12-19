@@ -1658,13 +1658,14 @@ fn avbd_multi_fused_colours_validate_snapshots_and_slot_capacity() {
         GpuAvbdColorInput::new(&systems, &rows),
     ];
     assert!(matches!(
-        solver.sweep_body_deltas_dual_staged_colors(
+        solver.sweep_color_iterations(
             &mut bodies,
             &poses,
             &empty_first,
             scene_id,
             &[true],
             1.0 / 60.0,
+            1,
         ),
         Err(GpuDispatchError::SceneSnapshotMismatch)
     ));
@@ -1675,13 +1676,14 @@ fn avbd_multi_fused_colours_validate_snapshots_and_slot_capacity() {
     let two_poses = [poses[0], poses[0]];
     let one_color = [GpuAvbdColorInput::new(&systems, &rows)];
     assert!(matches!(
-        solver.sweep_body_deltas_dual_staged_colors(
+        solver.sweep_color_iterations(
             &mut bodies,
             &two_poses,
             &one_color,
             scene_id,
             &[true],
             1.0 / 60.0,
+            1,
         ),
         Err(GpuDispatchError::SceneSnapshotMismatch)
     ));
@@ -1690,13 +1692,14 @@ fn avbd_multi_fused_colours_validate_snapshots_and_slot_capacity() {
         .map(|_| GpuAvbdColorInput::new(&systems, &rows))
         .collect();
     assert!(matches!(
-        solver.sweep_body_deltas_dual_staged_colors(
+        solver.sweep_color_iterations(
             &mut bodies,
             &poses,
             &too_many,
             scene_id,
             &[true],
             1.0 / 60.0,
+            1,
         ),
         Err(GpuDispatchError::CapacityExceeded {
             resource: "colour slots",

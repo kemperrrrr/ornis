@@ -21,11 +21,11 @@
 //! [`GpuAvbdStub`]/[`GpuAvbdDispatch`] seam, the rung-2 [`WgpuAvbdSolver`],
 //! and the rung-3 [`WgpuAvbdMultiSolver`]. Host-side rung-3 staging lives on
 //! `AvbdEngine` (`gpu_avbd_multi_systems`, `gpu_avbd_coloring`, …). Rung 3 is
-//! **not yet** a full GPU `AvbdEngine::step`: a device-resident iteration loop
-//! and one-submission stepping remain open. The opt-in path runs primal,
-//! isotropic contact dual and Ball/Fixed joint dual on device, keeping the
-//! authoritative fallback on CPU. Moved verbatim from
-//! `gpu.rs` (phase 3); rung 2 added in place; rung-3 infrastructure added.
+//! the full opt-in GPU `AvbdEngine::step`: the device-resident iteration loop
+//! runs every `ITERS` iteration of all colours plus both dual domains in one
+//! submission, keeping poses and dual state in device buffers, and reads poses
+//! back once per step. The authoritative fallback stays on CPU. Moved verbatim
+//! from `gpu.rs` (phase 3); rung 2 added in place; rung-3 infrastructure added.
 
 use ornis_macros::WgslStruct;
 
@@ -686,7 +686,7 @@ pub struct GpuStepProfile {
     pub host_staging: std::time::Duration,
     /// Command submission and device wait.
     pub submit_wait: std::time::Duration,
-    /// Pose/flag/dual readback and applying it to the host bodies.
+    /// Pose/dual readback and applying it to the host bodies.
     pub readback_apply: std::time::Duration,
 }
 
@@ -1648,8 +1648,9 @@ const _: () = {
 /// joints can still supply host-stamped rows.
 ///
 /// Discovery and graph coloring remain on the host. All primal colours plus
-/// contact and supported Ball/Fixed joint dual-updates share one submission and
-/// one final pose readback per iteration.
+/// contact and supported Ball/Fixed joint dual-updates for every solver
+/// iteration share one submission and one final pose readback per step, so
+/// poses and dual state never round-trip through the host inside the loop.
 /// Use [`avbd_stage_multi_solve`] as the host-row CPU reference and the
 /// engine-level parity tests for the device-scene path.
 ///
@@ -2149,8 +2150,8 @@ impl WgpuAvbdMultiSolver {
 
     /// Number of pose buffer copy-to-readback operations since construction.
     ///
-    /// Diagnostic only: a fused colour loop increments this once per iteration,
-    /// rather than once per colour.
+    /// Diagnostic only: the fused colour loop increments this once per sweep,
+    /// regardless of how many solver iterations the sweep encodes.
     #[cfg(test)]
     pub fn pose_readback_copies(&self) -> u64 {
         self.pose_readback_copies
@@ -3025,8 +3026,11 @@ impl WgpuAvbdMultiSolver {
         // run several sweeps without returning in between.
         let device_poses = self.read_poses(count)?;
         let mut updated = 0usize;
-        for (h, ok) in oks.iter().take(count).enumerate() {
-            if *ok <= GPU_BOOL_THRESHOLD {
+        for h in 0..count {
+            // An empty `oks` means the caller has no per-body gate: a loop
+            // adopting the pose accumulated over several iterations must keep
+            // a body whose last LDL broke (the kernel left its earlier pose).
+            if oks.get(h).is_some_and(|ok| *ok <= GPU_BOOL_THRESHOLD) {
                 // Device breakdown: the CPU sweep leaves the pose untouched.
                 continue;
             }

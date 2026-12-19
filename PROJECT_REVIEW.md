@@ -375,12 +375,15 @@ active-100k) и #112.
   Quality-гейт шардирован (fast/clippy/test/gpu/docs + сводный report);
   локально то же самое — `cargo xtask quality --ci`.
 - **Остаток по solver-треку:** GPU AVBD rung 3 (residual, поза, contact и
-  Ball/Fixed joint rows, оба dual-update из device scene на устройстве; все
-  colours и duals идут одной submission с одним pose readback на итерацию;
-  device-resident loop всего `ITERS`-шага пока не завершён. PR D #434:
-  M1 **21.3–23.1 ms** против CPU **0.42–0.64 ms** (**34–51× slower**),
-  fallback **0/605** (Linux/lavapipe **4.475 ms** против **0.958 ms**, **4.67× slower**);
-  ускорения нет, default off); Custom per-entity
+  Ball/Fixed joint rows, оба dual-update из device scene на устройстве;
+  device-resident loop всего `ITERS`-шага ✅ (#296): все colours, duals и
+  итерации идут одной submission, позы и dual state читаются один раз за
+  шаг. PR D #434 до loop'а: M1 **21.3–23.1 ms** против CPU
+  **0.42–0.64 ms** (**34–51× slower**), fallback **0/605** (Linux/lavapipe
+  **4.475 ms** против **0.958 ms**, **4.67× slower**); после loop'а на M1
+  **5.5 ms** медиана (парный A/B 21.8 → 5.5 ms, ~4×), parity-дрейф тот же,
+  fallback **0/605**, но всё ещё ~7× медленнее CPU — ускорения над CPU нет,
+  default off); Custom per-entity
   коллайдеры физики открыты (мосты скипают Custom без выдуманной
   сферы-заглушки, `1020931`: `src/main.rs:287-288`,
   `src/editor_world.rs:1004`; render per-entity Custom ✅ `3176c18`).

@@ -10,10 +10,11 @@
 //! makes a missing adapter a failure.
 //!
 //! The main measurement is the **full engine step**, CPU versus the attached
-//! unified device solver on the same settled initial scene. The report includes
+//! unified device solver on the same settled initial scene. The device solver
+//! runs the whole solver iteration loop in one submission. The report includes
 //! median/min/max timing, exact fallback counts and final trajectory drift.
 //! Micro-sweep and batched-dispatch numbers are secondary submission-cost
-//! diagnostics, not a claim that the whole solver is device-resident.
+//! diagnostics.
 
 // qual:allow(srp, file_length=413) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
 fn main() {
@@ -292,7 +293,7 @@ mod work {
     }
 
     /// End-to-end: unified colour assembly, both dual domains, one pose
-    /// readback per iteration and all remaining host work in `AvbdEngine::step`.
+    /// readback per step and all remaining host work in `AvbdEngine::step`.
     // qual:allow(complexity,error_handling) reason: "benchmark-only GPU setup: failure to construct the measured solver must stop the run"
     fn measure_engine(
         mut engine: AvbdEngine,
