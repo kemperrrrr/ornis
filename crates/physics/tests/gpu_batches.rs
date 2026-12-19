@@ -31,6 +31,30 @@ fn poses_from(bodies: &[RigidBody]) -> Vec<GpuAvbdPose> {
         .collect()
 }
 
+/// Create a rung-3 solver and run one `cs_main_multi` sweep over already-staged
+/// inputs, writing the solved deltas back into `bodies`.
+fn sweep_staged(
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    systems: &[GpuAvbdMultiSystem],
+    rows: &[GpuAvbdRow],
+    active: &[bool],
+    bodies: &mut [RigidBody],
+    dt: f32,
+) {
+    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
+        .expect("multi solver");
+    let poses = poses_from(bodies);
+    solver
+        .sweep_body_deltas(
+            bodies,
+            GpuAvbdSceneInput::new(systems, rows, &poses, &GpuContactScene::default()),
+            active,
+            dt,
+        )
+        .expect("device sweep");
+}
+
 /// Ground plus `extra + 1` dynamic boxes, optionally separated by `gap`.
 fn avbd_stack(extra: usize, gap: f32) -> ornis_physics::avbd::AvbdEngine {
     let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
@@ -2069,17 +2093,7 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
     let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
     let active = engine.gpu_active_bodies();
     let mut bodies = engine.bodies_for_test();
-    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
-        .expect("multi solver");
-    let poses_bodies = poses_from(&bodies);
-    solver
-        .sweep_body_deltas(
-            &mut bodies,
-            GpuAvbdSceneInput::new(&systems, &rows, &poses_bodies, &GpuContactScene::default()),
-            &active,
-            dt,
-        )
-        .expect("device sweep");
+    sweep_staged(device, queue, &systems, &rows, &active, &mut bodies, dt);
     let gpu_delta = bodies[usize::from(b)].position - before_b;
 
     let err = (cpu_delta - gpu_delta).length();
@@ -2087,6 +2101,76 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
     assert!(
         err <= 1e-3 * scale + 1e-4,
         "device delta {gpu_delta:?} vs solve_body {cpu_delta:?} (err {err})"
+    );
+}
+
+/// Rotated non-isotropic body: the world angular Hessian `R·diag(I)·Rᵀ/dt²`
+/// couples the angular axes, so the old body-frame-diagonal kernel diverges
+/// from `solve_body` here. The unit test
+/// `multi_reference_matches_solve_body_on_rotated_anisotropic_body` asserts
+/// that the diagonal-only block would have missed; this pins the device.
+#[test]
+#[allow(deprecated)] // host-row-only parity deliberately exercises the compatibility API
+fn avbd_multi_sweep_matches_solve_body_on_rotated_anisotropic_body() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!(
+            "avbd_multi_sweep_matches_solve_body_on_rotated_anisotropic_body: no adapter — skipped"
+        );
+        return;
+    };
+    use glam::Quat;
+    use ornis_physics::avbd::AvbdEngine;
+
+    let (dt, mut engine) = (1.0 / 60.0, AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0)));
+    let h = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.3, 1.0, -0.2),
+        Vec3::new(0.05, 0.3, 0.6),
+        2.0,
+    ));
+    {
+        let body = engine.get_body_mut(h).expect("body exists");
+        body.orientation = Quat::from_rotation_z(1.0) * Quat::from_rotation_x(0.6);
+        body.angular_velocity = Vec3::new(2.0, -3.0, 5.0);
+    }
+    // Let the step fill the inertial scratch, then displace the pose from its
+    // inertial target so the solve has a non-trivial residual to correct.
+    for _ in 0..3 {
+        engine.step(dt);
+    }
+    engine.get_body_mut(h).expect("body exists").orientation *= Quat::from_rotation_y(0.35);
+
+    // CPU reference: one body's sweep on its own.
+    let before_rot = engine.get_body(h).expect("body").orientation;
+    let mut cpu = engine.clone();
+    cpu.solve_body_for_test(usize::from(h));
+    let cpu_solved = cpu.get_body(h).expect("body").clone();
+
+    // Device: the same staged system, one dispatch, applied to the same body.
+    let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
+    let active = engine.gpu_active_bodies();
+    let mut bodies = engine.bodies_for_test();
+    sweep_staged(device, queue, &systems, &rows, &active, &mut bodies, dt);
+    let gpu_after = &bodies[usize::from(h)];
+
+    let pos_err = (gpu_after.position - cpu_solved.position).length();
+    assert!(
+        pos_err <= 1e-4,
+        "device position {:?} vs solve_body {:?} (err {pos_err})",
+        gpu_after.position,
+        cpu_solved.position
+    );
+    let rot_err = gpu_after.orientation.angle_between(cpu_solved.orientation);
+    assert!(
+        rot_err <= 1e-3,
+        "device orientation {:?} vs solve_body {:?} (err {rot_err} rad)",
+        gpu_after.orientation,
+        cpu_solved.orientation
+    );
+    // The pose the sweep started from is not the pose it ended on: the solve
+    // really moved the body.
+    assert!(
+        before_rot.angle_between(gpu_after.orientation) > 1e-2,
+        "the sweep must rotate the body"
     );
 }
 

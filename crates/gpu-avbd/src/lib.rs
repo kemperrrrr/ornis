@@ -90,13 +90,14 @@ fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
     h
 }
 
-/// Angular Hessian entry `I_lane/dt²`, or `0.0` for a degenerate `dt`.
+/// Hessian entry `value/dt²` (one angular diagonal or world-block entry), or
+/// `0.0` for a degenerate `dt`.
 #[inline(always)]
-fn hessian_ang(inertia: f32, dt: f32) -> f32 {
+fn hessian_ang(value: f32, dt: f32) -> f32 {
     let dt2 = dt * dt;
     let mut h = 0.0;
     if dt2 > DEGENERATE_DT2 {
-        h = inertia / dt2;
+        h = value / dt2;
     }
     h
 }
@@ -537,6 +538,56 @@ fn world_inertia_apply(inertia: [f32; 3], rot: [f32; ROT_LANES as usize], v: [f3
         local[2] * inertia[2],
     ];
     quat_apply(rot, scaled)
+}
+
+/// Stamp the angular inertial block `R·diag(I)·Rᵀ/dt²` into `h`.
+///
+/// The full world tensor, not the body-frame diagonal: a rotated
+/// non-isotropic body couples the angular axes, and the residual already
+/// uses the world tensor. Mirrors the CPU `world_inertia`: column `k` of `R`
+/// is `q` applied to the k-th basis axis, and entry `(a, b)` is
+/// `Σ_k R[a][k]·I_k·R[b][k]` in the same association order.
+#[inline(always)]
+fn stamp_world_inertia(
+    h: &mut [f32; MATRIX_ELEMS],
+    inertia: [f32; 3],
+    rot: [f32; ROT_LANES as usize],
+    dt: f32,
+) {
+    let cols = [
+        quat_apply(rot, [1.0, 0.0, 0.0]),
+        quat_apply(rot, [0.0, 1.0, 0.0]),
+        quat_apply(rot, [0.0, 0.0, 1.0]),
+    ];
+    let mut a = 0u32;
+    while a < LINEAR_DOFS {
+        let ca = [
+            cols[0][a as usize],
+            cols[1][a as usize],
+            cols[2][a as usize],
+        ];
+        let mut b = 0u32;
+        while b < LINEAR_DOFS {
+            let cb = [
+                cols[0][b as usize],
+                cols[1][b as usize],
+                cols[2][b as usize],
+            ];
+            put(
+                h,
+                ANGULAR_START + a,
+                ANGULAR_START + b,
+                hessian_ang(
+                    ca[0] * inertia[0] * cb[0]
+                        + ca[1] * inertia[1] * cb[1]
+                        + ca[2] * inertia[2] * cb[2],
+                    dt,
+                ),
+            );
+            b += 1;
+        }
+        a += 1;
+    }
 }
 
 /// World-space contact lever for one body side.
@@ -1779,26 +1830,24 @@ pub fn cs_main_multi(
     }
     let dt = dt_uniform.field_f32::<0>();
     let linear = hessian_lin(systems.load(base + INV_MASS_WORD), dt);
+    let pose_base = index * POSE_STRIDE;
+    let q = load_quat(&poses, pose_base + POSE_ROT_OFFSET);
+    let inertia = load_vec3(&systems, base);
     let mut h = [0.0f32; MATRIX_ELEMS];
     let mut lane = 0u32;
     while lane < LINEAR_DOFS {
-        // Linear diagonal `m/dt²`, angular diagonal `I_x,y,z/dt²`.
         put(&mut h, lane, lane, linear);
-        put(
-            &mut h,
-            ANGULAR_START + lane,
-            ANGULAR_START + lane,
-            hessian_ang(systems.load(base + lane), dt),
-        );
         lane += 1;
     }
+    // Angular inertial block `R·diag(I)·Rᵀ/dt²` — the full world tensor, not
+    // its body-frame diagonal: a rotated non-isotropic body couples the
+    // angular axes, and the residual below already uses the world tensor.
+    stamp_world_inertia(&mut h, inertia, q, dt);
     // Rebuild the residual from the LIVE pose, not from a staged snapshot:
     // `m/dt²·(pos − inertial)` and `I⁻¹/dt²·rotvec(q, q_inertial)`. Without
     // this the second iteration solves the same linearisation again, so ten
     // batched dispatches produce exactly the first iteration's answer.
-    let pose_base = index * POSE_STRIDE;
     let pos = load_vec3(&poses, pose_base);
-    let q = load_quat(&poses, pose_base + POSE_ROT_OFFSET);
     let inertial = load_vec3(&systems, base + INERTIAL_WORD);
     let q_inertial = load_quat(&systems, base + INERTIAL_ROT_WORD);
     let mut b = [0.0f32; DOF];
@@ -1808,7 +1857,6 @@ pub fn cs_main_multi(
         lane += 1;
     }
     let spin = quat_diff(q, q_inertial);
-    let inertia = load_vec3(&systems, base);
     let angular = world_inertia_apply(inertia, q, spin);
     let inv_dt2 = 1.0 / (dt * dt);
     let mut lane = 0u32;
@@ -2071,5 +2119,44 @@ mod tests {
         contact.inv_mass_sum = 0.0;
         let (live, _, _) = separated_damper(contact, -0.01);
         assert!(!live);
+    }
+
+    #[test]
+    fn world_inertia_block_is_symmetric_and_rotates_the_diagonal() {
+        let inertia = [1.0f32, 2.0, 4.0];
+        // 90° about Z maps body X→world Y, Y→−X, Z→Z.
+        let rot = [
+            0.0f32,
+            0.0,
+            core::f32::consts::FRAC_1_SQRT_2,
+            core::f32::consts::FRAC_1_SQRT_2,
+        ];
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        // Unit timestep: the block's structure is what this pins, not the
+        // `1/dt²` scale.
+        stamp_world_inertia(&mut h, inertia, rot, 1.0);
+        // R·diag(1,2,4)·Rᵀ = diag(2,1,4) for this rotation.
+        assert!((at(&h, 3, 3) - 2.0).abs() < 1e-5);
+        assert!((at(&h, 4, 4) - 1.0).abs() < 1e-5);
+        assert!((at(&h, 5, 5) - 4.0).abs() < 1e-5);
+        assert!(at(&h, 3, 4).abs() < 1e-6);
+        assert!(at(&h, 3, 5).abs() < 1e-6);
+        assert!(at(&h, 4, 5).abs() < 1e-6);
+
+        // A generic rotation keeps the block symmetric with a non-zero
+        // off-diagonal (the diagonal-only assembly could never produce it).
+        let q = [0.2f32, -0.3, 0.1, 0.927_361_9];
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        stamp_world_inertia(&mut h, inertia, q, 1.0);
+        let mut x = 3u32;
+        while x < 6 {
+            let mut y = 3u32;
+            while y < 6 {
+                assert!((at(&h, x, y) - at(&h, y, x)).abs() < 1e-6);
+                y += 1;
+            }
+            x += 1;
+        }
+        assert!(at(&h, 3, 4).abs() > 1e-3);
     }
 }
