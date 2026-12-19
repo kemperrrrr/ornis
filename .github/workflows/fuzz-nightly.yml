@@ -63,6 +63,8 @@ jobs:
         name: Discover fuzz targets
         shell: bash
         run: |
+          # No targets yet must yield an empty matrix, not the literal glob.
+          shopt -s nullglob
           list="$(
             for f in fuzz/fuzz_targets/*.rs; do
               basename "$f" .rs
@@ -103,12 +105,24 @@ jobs:
 
       # Not on taiki-e/install-action: cargo-fuzz is not in its tool
       # manifest. Pinned like every other CI tool for reproducibility.
+      # The compiled binary is cached across runs (same pattern as critcmp
+      # in performance.yml): a cache hit skips the rebuild in every leg.
+      - name: Cache cargo-fuzz binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install cargo-fuzz
         shell: bash
-        run: cargo install cargo-fuzz --locked --version 0.13.2
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            cargo install cargo-fuzz --locked --version 0.13.2
+          fi
+          cargo fuzz --version
 
       - name: Restore corpus
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
           # Fresh key per run => a new entry is saved; restore-keys finds

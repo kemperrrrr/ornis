@@ -2223,8 +2223,14 @@ mod tests {
         ));
 
         let absolute = root.join("outside.bin");
-        let (json, _) =
-            fixtures::build_external_parts_with_uri(absolute.to_str().expect("utf-8 temp path"));
+        // URIs use `/`: a raw Windows path (`C:\...`) would inject invalid
+        // JSON escapes into the hand-built fixture. Normalized, Windows is
+        // rejected by the drive check and Unix by the leading slash.
+        let uri = absolute
+            .to_str()
+            .expect("utf-8 temp path")
+            .replace('\\', "/");
+        let (json, _) = fixtures::build_external_parts_with_uri(&uri);
         std::fs::write(assets.join("abs.gltf"), json).expect("write gltf");
         assert!(matches!(
             load_path(&assets.join("abs.gltf")),
