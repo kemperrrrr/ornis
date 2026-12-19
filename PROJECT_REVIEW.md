@@ -374,10 +374,11 @@ active-100k) и #112.
 - **CI — 5 шардов (`28e7301`, поверх мержа PR #13 `0a26089`).**
   Quality-гейт шардирован (fast/clippy/test/gpu/docs + сводный report);
   локально то же самое — `cargo xtask quality --ci`.
-- **Остаток по solver-треку:** GPU AVBD rung 3 (residual, поза, контактные
-  строки и contact dual-update из device scene на устройстве; последний colour
-  primal+dual объединён в одну submission; Ball/Fixed joint dual-update тоже
-  на устройстве; device-resident loop всего шага пока не завершён); Custom per-entity
+- **Остаток по solver-треку:** GPU AVBD rung 3 (residual, поза, contact и
+  Ball/Fixed joint rows, оба dual-update из device scene на устройстве; все
+  colours и duals идут одной submission с одним pose readback на итерацию;
+  device-resident loop всего `ITERS`-шага и измерения производительности пока
+  не завершены); Custom per-entity
   коллайдеры физики открыты (мосты скипают Custom без выдуманной
   сферы-заглушки, `1020931`: `src/main.rs:287-288`,
   `src/editor_world.rs:1004`; render per-entity Custom ✅ `3176c18`).

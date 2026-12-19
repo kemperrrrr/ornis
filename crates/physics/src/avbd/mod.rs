@@ -896,9 +896,9 @@ impl AvbdEngine {
     /// Runs the primal sweep, isotropic contact dual-update and Ball/Fixed
     /// joint dual-update on the device, ordered by graph colour
     /// (`AvbdEngine::gpu_colored_sweep`) so it reproduces the CPU sweep's
-    /// Gauss–Seidel coupling rather than a Jacobi approximation. The last colour
-    /// and both dual domains share one submission; packed dual state is restaged
-    /// between iterations.
+    /// Gauss–Seidel coupling rather than a Jacobi approximation. All colours
+    /// and both dual domains share one submission; poses are read back once per
+    /// iteration, and packed dual state is restaged between iterations.
     ///
     /// Scenes the staging cannot express are declined, not silently degraded:
     /// a joint kind other than `Ball`/`Fixed` (see
@@ -907,11 +907,11 @@ impl AvbdEngine {
     /// [`AvbdEngine::gpu_fallback_steps`]. Bodies the CPU sweep would skip
     /// (static, kinematic, sleeping) are masked out and never written back.
     ///
-    /// **Default stays off.** Correctness still costs one submission/readback
-    /// per colour per iteration; fusing the last colour with contact dual does
-    /// not make this a device-resident step. A device-resident loop with one
-    /// submission per step remains future work, so this path proves the math,
-    /// not a performance improvement over CPU.
+    /// **Default stays off.** One iteration uses one submission and one pose
+    /// readback for at most 64 populated colours. Host discovery, colouring,
+    /// system assembly and scene staging still run every iteration, and all
+    /// solver iterations are not yet device-resident. No performance advantage
+    /// over CPU is implied without the separate benchmark results.
     #[cfg(feature = "gpu")]
     pub fn set_gpu_multi_solver(
         &mut self,
@@ -933,19 +933,17 @@ impl AvbdEngine {
     /// dynamics, not a different implementation of the same one.
     ///
     /// Sweeping one colour at a time restores the coupling: bodies in a colour
-    /// share no edge, so they can solve in parallel, and each colour is staged
-    /// from the poses the previous colour wrote. Colour grouping can converge
+    /// share no edge, so they can solve in parallel. Per-colour bind-group slots
+    /// keep systems and rows distinct while one shared device pose buffer carries
+    /// each colour's results into the next. Colour grouping can converge
     /// differently from the CPU's reverse sequential order, so the contract is
     /// trajectory parity in tolerance rather than an identical iteration trace.
     ///
-    /// Costs one dispatch + readback per colour instead of one per iteration,
-    /// so a scene with many colours pays more round trips — which is exactly
-    /// what the device-resident loop would remove.
-    ///
-    /// If any colour fails after earlier colours succeeded, the sweep restores
-    /// the iteration-start poses and velocities before returning `None`. The
-    /// subsequent CPU sweep is therefore reproducible and independent of which
-    /// colour failed; the fallback is counted once in `gpu_fallback_steps`.
+    /// The whole colour sequence and both dual domains use one submission; only
+    /// the final poses and per-colour status flags return to the host. If dispatch
+    /// or readback fails, the sweep restores iteration-start poses and velocities
+    /// before returning `None`. The subsequent CPU sweep is reproducible and the
+    /// fallback is counted once in `gpu_fallback_steps`.
     #[cfg(feature = "gpu")]
     #[allow(deprecated)] // engine intentionally uses its joint-only compatibility staging
     fn gpu_colored_sweep(&mut self) -> Option<GpuColoredSweep> {
@@ -961,7 +959,7 @@ impl AvbdEngine {
             return Some(GpuColoredSweep::HostDual);
         }
         // Pair/point data and dual state stay unchanged between colours. Pack
-        // and upload them once per iteration; only systems and poses refresh.
+        // and upload them once per iteration; only per-colour systems differ.
         let (scene, ranges) = self
             .gpu_contact_scene()
             .map_err(|error| {
@@ -975,10 +973,10 @@ impl AvbdEngine {
                 self.gpu_record_fallback(reason, error.to_string());
             })
             .ok()?;
-        // A failure after one or more successful colours must not leak their
-        // device poses into the authoritative CPU sweep. Keep velocities too:
-        // they are part of the next separated-damper snapshot even though the
-        // current primal kernel does not write them directly.
+        // A failure after upload or dispatch must not leak device poses into
+        // the authoritative CPU sweep. Keep velocities too: they are part of
+        // the next separated-damper snapshot even though the primal kernel does
+        // not write them directly.
         let rollback: Vec<_> = self
             .bodies
             .iter()
@@ -992,21 +990,19 @@ impl AvbdEngine {
             })
             .collect();
         let color_of = coloring.colors().to_vec();
-        let Some(last_color) = (0..colors).rev().find(|color| color_of.contains(color)) else {
-            self.gpu_record_fallback(
-                GpuFallbackReason::Invariant,
-                "active colouring has no populated last colour",
-            );
-            return None;
-        };
+        let poses: Vec<crate::gpu::GpuAvbdPose> = self
+            .bodies
+            .iter()
+            .map(|b| crate::gpu::GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array()))
+            .collect();
         let result = (|| -> Result<crate::gpu::GpuContactScene, (GpuFallbackReason, String)> {
-            let mut dual_scene = None;
+            let mut staged = Vec::new();
             for color in 0..colors {
                 let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
                 if !in_color.iter().any(|c| *c) {
                     continue;
                 }
-                let (systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
+                let (mut systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
                 if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
                     return Err((
                         GpuFallbackReason::Capacity,
@@ -1017,51 +1013,29 @@ impl AvbdEngine {
                         ),
                     ));
                 }
-                // Stage each body's live pose; the kernel integrates the solved
-                // delta into it and the sweep adopts the result.
-                let poses: Vec<crate::gpu::GpuAvbdPose> = self
-                    .bodies
-                    .iter()
-                    .map(|b| {
-                        crate::gpu::GpuAvbdPose::new(
-                            b.position.to_array(),
-                            b.orientation.to_array(),
-                        )
-                    })
-                    .collect();
-                // Stamp the CSR pair range onto the systems so the kernel reads
-                // only this body's own constraints.
-                let mut systems = systems;
                 attach_pair_ranges(&mut systems, &ranges, Some(&in_color));
-                let input = crate::gpu::GpuAvbdStagedInput::new(&systems, &rows, &poses);
-                let result = if color == last_color {
-                    solver
-                        .sweep_body_deltas_dual_staged_scene(
-                            &mut self.bodies,
-                            input,
-                            scene_id,
-                            &active,
-                            DT_STEP,
-                        )
-                        .map(|scene| dual_scene = Some(scene))
-                } else {
-                    solver
-                        .sweep_body_deltas_staged_scene(
-                            &mut self.bodies,
-                            input,
-                            scene_id,
-                            &active,
-                            DT_STEP,
-                        )
-                        .map(|_| ())
-                };
-                result
-                    .map_err(|error| (gpu_dispatch_fallback_reason(&error), error.to_string()))?;
+                staged.push((systems, rows));
             }
-            dual_scene.ok_or((
-                GpuFallbackReason::Invariant,
-                "last colour completed without a dual scene".to_owned(),
-            ))
+            if staged.is_empty() {
+                return Err((
+                    GpuFallbackReason::Invariant,
+                    "active colouring has no populated colour".to_owned(),
+                ));
+            }
+            let colors: Vec<_> = staged
+                .iter()
+                .map(|(systems, rows)| crate::gpu::GpuAvbdColorInput::new(systems, rows))
+                .collect();
+            solver
+                .sweep_body_deltas_dual_staged_colors(
+                    &mut self.bodies,
+                    &poses,
+                    &colors,
+                    scene_id,
+                    &active,
+                    DT_STEP,
+                )
+                .map_err(|error| (gpu_dispatch_fallback_reason(&error), error.to_string()))
         })();
         let scene = match result {
             Ok(scene) => scene,
@@ -1475,13 +1449,13 @@ impl AvbdEngine {
         // Main loop: primal sweep in reverse handle order (official sweeps
         // its body list head-first, i.e. reverse creation order), then duals.
         //
-        // An attached device solver runs each primal sweep as one
-        // `cs_main_multi` dispatch over per-body CSR row ranges. The last colour
-        // shares its submission with `cs_main_contact_dual` and
-        // `cs_main_joint_dual`. Joint rows and the packed scene are restaged
-        // every iteration because their dual state changed. A scene
-        // the device cannot take falls back to the authoritative CPU sweep;
-        // the step-level counter is bumped once, never per iteration/substep.
+        // An attached device solver runs each colour's `cs_main_multi` dispatch
+        // over per-body CSR row ranges, followed by `cs_main_contact_dual` and
+        // `cs_main_joint_dual`, in one submission with one final pose readback.
+        // Systems and the packed scene are restaged every iteration because
+        // poses and dual state changed. A scene the device cannot take falls back to
+        // the authoritative CPU sweep; the step-level counter is bumped once,
+        // never per iteration/substep.
         #[cfg(feature = "gpu")]
         let mut gpu_sweep = self.gpu_sweep_attached;
         for _ in 0..ITERS {
@@ -1695,7 +1669,6 @@ impl AvbdEngine {
     }
 
     /// Current contact + joint graph colored for parallel GPU primal sweeps.
-    // qual:api — public graph-coloring entry for low-level device callers and tests.
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_coloring(&self) -> crate::gpu::GpuAvbdColoring {
         crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &self.gpu_avbd_edges())
@@ -2104,11 +2077,10 @@ impl AvbdEngine {
         Vec<crate::gpu::GpuAvbdRow>,
     ) {
         let mut systems = self.gpu_avbd_inertial_systems(dt);
-        // Contacts are stamped on the DEVICE from `GpuContactScene` (their
-        // geometry depends on live poses, so host rows would go stale within
-        // the iteration loop). Joints are still host-stamped here: they are
-        // not in the scene buffer yet, and stamping them twice (here and from
-        // a scene) would double-count the constraint.
+        // Contacts and packed joints are stamped on the DEVICE from
+        // `GpuContactScene` because their geometry depends on live poses. This
+        // deprecated staging half still returns compatibility joint rows; the
+        // packed-scene path ignores them whenever `joint_count > 0`.
         let joint_rows = self.gpu_avbd_joint_rows_by_body();
         let mut flat_rows = Vec::new();
         for (h, system) in systems.iter_mut().enumerate() {
@@ -2127,8 +2099,8 @@ impl AvbdEngine {
         (systems, flat_rows)
     }
 
-    /// Stage host-resident joint rows and the device-built contact scene as one
-    /// coherent input bundle for [`crate::gpu::WgpuAvbdMultiSolver`].
+    /// Stage compatibility joint rows and the device-built contact/joint scene
+    /// as one coherent input bundle for [`crate::gpu::WgpuAvbdMultiSolver`].
     ///
     /// Use this instead of attaching pair ranges manually: every returned system
     /// already points at its own incident pairs in the returned scene.
@@ -2175,10 +2147,10 @@ impl AvbdEngine {
     /// Stage one colour's worth of the scene for a colour-ordered sweep.
     ///
     /// The body list keeps scene indices so writeback lands on the right body.
-    /// Only the selected colour receives host-stamped joint rows; contact rows
-    /// come from the device scene attached by `gpu_colored_sweep`. Bodies outside
-    /// the colour retain real mass, shape and pose for their neighbours, but
-    /// their independent solve gate is disabled.
+    /// Only the selected colour receives compatibility joint rows; contact and
+    /// packed Ball/Fixed joint rows are rebuilt on device. Bodies outside the
+    /// colour retain real mass, shape and pose for their neighbours, but their
+    /// independent solve gate is disabled.
     #[cfg(feature = "gpu")]
     #[deprecated(note = "joint rows only; pair ranges require the device-scene API")]
     #[must_use]
@@ -2191,7 +2163,8 @@ impl AvbdEngine {
         Vec<crate::gpu::GpuAvbdRow>,
     ) {
         let mut systems = self.gpu_avbd_inertial_systems(dt);
-        // Contacts come from `GpuContactScene`; only joints remain host-stamped.
+        // Build the same compatibility-row oracle used by the CPU comparison;
+        // packed-scene dispatches rebuild these rows from live poses instead.
         let joint_rows = self.gpu_avbd_joint_rows_by_body();
         let mut flat_rows = Vec::new();
         for (h, system) in systems.iter_mut().enumerate() {
@@ -2758,6 +2731,10 @@ mod contact_scene_tests {
     const DUAL_TEST_ABS_TOL: f32 = 1e-3;
     const DUAL_TEST_REL_TOL: f32 = 1e-4;
     const DUAL_TEST_ANG_ABS_TOL: f32 = 0.02;
+    const COLOUR_FIXTURE_BODIES: usize = 3;
+    const COLOUR_FIXTURE_HALF_EXTENT: f32 = 0.2;
+    const COLOUR_FIXTURE_LINEAR_SPEED: f32 = 0.05;
+    const COLOUR_FIXTURE_ANGULAR_SPEED: f32 = 0.03;
 
     fn stack(extra: usize, gap: f32) -> AvbdEngine {
         let mut engine = AvbdEngine::new(glam::Vec3::new(0.0, GRAVITY_Y, 0.0));
@@ -2784,6 +2761,78 @@ mod contact_scene_tests {
             std::sync::Arc::new(context.device),
             std::sync::Arc::new(context.queue),
         ))
+    }
+
+    // qual:test_helper — builds the real-device three-colour parity and rollback fixture.
+    fn three_colour_fixed_engine(end_duplicates: usize) -> AvbdEngine {
+        let mut engine = AvbdEngine::new(glam::Vec3::ZERO);
+        for index in 0..COLOUR_FIXTURE_BODIES {
+            let mut body = crate::body::RigidBody::new_box(
+                glam::Vec3::new(index as f32 * 2.0, 0.0, 0.0),
+                glam::Vec3::splat(COLOUR_FIXTURE_HALF_EXTENT),
+                1.0,
+            );
+            body.velocity =
+                glam::Vec3::new(COLOUR_FIXTURE_LINEAR_SPEED * (index + 1) as f32, 0.0, 0.0);
+            body.angular_velocity =
+                glam::Vec3::new(0.0, COLOUR_FIXTURE_ANGULAR_SPEED * (index + 1) as f32, 0.0);
+            engine.add_body(body);
+        }
+        for (a, b, count) in [(0usize, 1usize, 1usize), (0, 2, 1), (1, 2, end_duplicates)] {
+            for _ in 0..count {
+                let added = engine.add_joint(
+                    crate::body::BodyHandle::from_raw(a as u32),
+                    crate::body::BodyHandle::from_raw(b as u32),
+                    crate::joint::JointKind::Fixed {
+                        local_anchor_a: glam::Vec3::ZERO,
+                        local_anchor_b: glam::Vec3::ZERO,
+                    },
+                );
+                assert!(added.is_ok(), "fixed joint");
+            }
+        }
+        // Force one live linear row per joint without changing the topology.
+        for joint in &mut engine.joints {
+            joint.lam_l = [-1.0, -1.0, -1.0];
+        }
+        assert_eq!(engine.gpu_avbd_coloring().colors(), &[0, 1, 2]);
+        engine
+    }
+
+    // qual:test_helper — one CPU sweep in the device's colour order.
+    // qual:allow(iosp) reason: "test helper mirrors the device colour order: one nested loop, no independent operations to split"
+    fn cpu_colour_solve(engine: &mut AvbdEngine) {
+        let coloring = engine.gpu_avbd_coloring();
+        let active = engine.gpu_active_bodies();
+        for color in 0..coloring.color_count() {
+            for h in coloring.bodies_in_color(color) {
+                if active[h] {
+                    engine.solve_body(h);
+                }
+            }
+        }
+    }
+
+    // qual:test_helper — compares complete authoritative body and dual state after forced fallback.
+    fn assert_cpu_fallback_eq(cpu: &AvbdEngine, gpu: &AvbdEngine) {
+        for (actual, expected) in gpu.bodies.iter().zip(&cpu.bodies) {
+            assert_eq!(actual.position.to_array(), expected.position.to_array());
+            assert_eq!(
+                actual.orientation.to_array(),
+                expected.orientation.to_array()
+            );
+            assert_eq!(actual.velocity.to_array(), expected.velocity.to_array());
+            assert_eq!(
+                actual.angular_velocity.to_array(),
+                expected.angular_velocity.to_array()
+            );
+        }
+        for (actual, expected) in gpu.joints.iter().zip(&cpu.joints) {
+            assert_eq!(actual.lam_l, expected.lam_l);
+            assert_eq!(actual.pen_l, expected.pen_l);
+            assert_eq!(actual.lam_a, expected.lam_a);
+            assert_eq!(actual.pen_a, expected.pen_a);
+        }
     }
 
     #[test]
@@ -2837,45 +2886,18 @@ mod contact_scene_tests {
 
     #[test]
     #[allow(deprecated)] // the fixture measures the compatibility staging's capacity contract
-    fn second_colour_capacity_failure_restores_the_cpu_step() {
+    fn colour_capacity_preflight_restores_the_cpu_step_without_dispatch() {
         let Some((device, queue)) = device() else {
             return;
         };
-        let mut engine = AvbdEngine::new(glam::Vec3::ZERO);
-        for index in 0..3 {
-            let mut body = crate::body::RigidBody::new_box(
-                glam::Vec3::new(index as f32 * 2.0, 0.0, 0.0),
-                glam::Vec3::splat(0.2),
-                1.0,
-            );
-            body.velocity = glam::Vec3::new(0.05 * (index + 1) as f32, 0.0, 0.0);
-            body.angular_velocity = glam::Vec3::new(0.0, 0.03 * (index + 1) as f32, 0.0);
-            engine.add_body(body);
-        }
-        for (a, b, count) in [(0usize, 1usize, 1usize), (0, 2, 1), (1, 2, 20)] {
-            for _ in 0..count {
-                engine
-                    .add_joint(
-                        crate::body::BodyHandle::from_raw(a as u32),
-                        crate::body::BodyHandle::from_raw(b as u32),
-                        crate::joint::JointKind::Fixed {
-                            local_anchor_a: glam::Vec3::ZERO,
-                            local_anchor_b: glam::Vec3::ZERO,
-                        },
-                    )
-                    .expect("fixed joint");
-            }
-        }
-        // Force one live linear row per joint without changing the topology or
-        // injecting a device-only failure. Colour 0 fits max_rows=64; colour 1
-        // exceeds it after colour 0 has already completed a real dispatch.
-        for joint in &mut engine.joints {
-            joint.lam_l = [-1.0, -1.0, -1.0];
-        }
-        assert_eq!(engine.gpu_avbd_coloring().colors(), &[0, 1, 2]);
-        let row_counts: Vec<_> = (0..3)
+        let engine = three_colour_fixed_engine(20);
+        // Colour 0 fits max_rows=64 and colour 1 exceeds it. Unified staging
+        // must reject the whole iteration before any colour reaches the device.
+        let row_counts: Vec<_> = (0..COLOUR_FIXTURE_BODIES)
             .map(|color| {
-                let mask: Vec<_> = (0..3).map(|body| body == color).collect();
+                let mask: Vec<_> = (0..COLOUR_FIXTURE_BODIES)
+                    .map(|body| body == color)
+                    .collect();
                 engine
                     .gpu_avbd_colored_systems(super::DT_STEP, &mask)
                     .1
@@ -2887,10 +2909,11 @@ mod contact_scene_tests {
 
         let mut cpu = engine.clone();
         let mut gpu = engine;
-        gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(
+        let solver = std::sync::Arc::new(
             crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 1024)
                 .expect("multi solver"),
-        )));
+        );
+        gpu.set_gpu_multi_solver(Some(solver.clone()));
         cpu.step(super::DT_STEP);
         gpu.step(super::DT_STEP);
 
@@ -2902,23 +2925,106 @@ mod contact_scene_tests {
         assert!(
             gpu.gpu_last_fallback_error()
                 .is_some_and(|error| error.contains("colour 1")),
-            "fallback must happen after colour 0, got {:?}",
+            "fallback must identify the preflight colour, got {:?}",
             gpu.gpu_last_fallback_error()
         );
-        for handle in 0..cpu.body_count() {
-            let handle = crate::body::BodyHandle::from_raw(handle as u32);
-            let expected = cpu.get_body(handle).expect("CPU body");
-            let actual = gpu.get_body(handle).expect("GPU body");
-            assert_eq!(actual.position.to_array(), expected.position.to_array());
-            assert_eq!(
-                actual.orientation.to_array(),
-                expected.orientation.to_array()
+        assert_eq!(solver.pose_readback_copies(), 0);
+        assert_cpu_fallback_eq(&cpu, &gpu);
+    }
+
+    #[test]
+    #[allow(deprecated)] // reuse the three-colour compatibility fixture for readback instrumentation
+    fn fused_colour_loop_copies_poses_once_per_iteration() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut engine = three_colour_fixed_engine(1);
+        engine.ensure_scratch();
+        let mut cpu = engine.clone();
+        cpu_colour_solve(&mut cpu);
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 1024, 1024)
+                .expect("multi solver"),
+        );
+        engine.set_gpu_multi_solver(Some(solver.clone()));
+        let before = solver.pose_readback_copies();
+        assert!(engine.gpu_colored_sweep().is_some());
+        assert_eq!(solver.pose_readback_copies(), before + 1);
+        assert_eq!(engine.gpu_fallback_steps(), 0);
+        for h in 0..cpu.body_count() {
+            let position_error = cpu.bodies[h].position.distance(engine.bodies[h].position);
+            assert!(
+                position_error <= 1e-4,
+                "body {h}: fused device joint position error {position_error}"
             );
-            assert_eq!(actual.velocity.to_array(), expected.velocity.to_array());
-            assert_eq!(
-                actual.angular_velocity.to_array(),
-                expected.angular_velocity.to_array()
+            for axis in 0..4 {
+                let orientation_error = (cpu.bodies[h].orientation.to_array()[axis]
+                    - engine.bodies[h].orientation.to_array()[axis])
+                    .abs();
+                assert!(
+                    orientation_error <= 1e-4,
+                    "body {h} quaternion lane {axis}: fused device joint error {orientation_error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn post_submit_failure_restores_poses_velocities_and_dual_state() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let engine = three_colour_fixed_engine(20);
+        let mut cpu = engine.clone();
+        let mut gpu = engine;
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 1024, 1024)
+                .expect("multi solver"),
+        );
+        gpu.set_gpu_multi_solver(Some(solver.clone()));
+        solver.fail_after_submit_once();
+
+        cpu.step(super::DT_STEP);
+        gpu.step(super::DT_STEP);
+
+        assert_eq!(solver.pose_readback_copies(), 1);
+        assert_eq!(gpu.gpu_fallback_steps(), 1);
+        assert_eq!(
+            gpu.gpu_last_fallback_reason(),
+            Some(super::GpuFallbackReason::Dispatch)
+        );
+        assert_cpu_fallback_eq(&cpu, &gpu);
+
+        // The failed submission already mutated the device dual state (lambda
+        // and penalties), but the host scene is authoritative: the next sweep
+        // re-uploads it in full. A second step must therefore run on device and
+        // match the CPU again instead of reading the mutated device state.
+        let copies = solver.pose_readback_copies();
+        cpu.step(super::DT_STEP);
+        gpu.step(super::DT_STEP);
+        assert_eq!(gpu.gpu_fallback_steps(), 1, "no new fallback");
+        assert!(
+            solver.pose_readback_copies() > copies,
+            "the second step must dispatch on device again"
+        );
+        // The second step really ran on device, so its float contraction is
+        // only tolerance-equal to the CPU trajectory (the fallback step above
+        // was exact because the CPU did the work).
+        for (h, (actual, expected)) in gpu.bodies.iter().zip(&cpu.bodies).enumerate() {
+            let error = actual.position.distance(expected.position);
+            assert!(
+                error <= 1e-3,
+                "body {h} position error {error} after re-upload"
             );
+            for axis in 0..4 {
+                let error = (actual.orientation.to_array()[axis]
+                    - expected.orientation.to_array()[axis])
+                    .abs();
+                assert!(
+                    error <= 1e-3,
+                    "body {h} quaternion lane {axis} error {error} after re-upload"
+                );
+            }
         }
     }
 
@@ -3058,138 +3164,164 @@ mod contact_scene_tests {
         }
     }
 
-    // qual:allow(complexity, max_function_lines=132) reason: "one fixture covers two warm-start iterations, fused primal/dual, pose parity and immutable metadata rejection"
+    // qual:allow(complexity, max_cognitive=33) reason: "one oracle covers both endpoint sides, free-body incidence, warm starts, fused primal/dual and metadata rejection"
+    // qual:allow(complexity, max_function_lines=157) reason: "one oracle covers both endpoint sides, free-body incidence, warm starts, fused primal/dual and metadata rejection"
     #[test]
     fn device_joint_dual_matches_cpu_for_ball_and_fixed() {
         let Some((device, queue)) = device() else {
             return;
         };
         for kind in [AvbdJointKind::Ball, AvbdJointKind::Fixed] {
-            let mut cpu = AvbdEngine::new(Vec3::ZERO);
-            let a = cpu.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 0.0));
-            let b = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
-            cpu.add_joint(
-                a,
-                b,
-                JointKind::Ball {
-                    local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
-                    local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
-                },
-            )
-            .expect("joint fixture");
-            cpu.joints[0].kind = kind;
-            cpu.ensure_scratch();
-            cpu.joints[0].lam_l = [-1.0, 0.2, 0.3];
-            cpu.joints[0].pen_l = [100.0, 200.0, 300.0];
-            cpu.joints[0].lam_a = [-0.4, 0.5, -0.6];
-            cpu.joints[0].pen_a = [400.0, 500.0, 600.0];
-            cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
-            cpu.bodies[1].position = Vec3::new(2.07, 0.04, -0.03);
-            cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
-            cpu.bodies[1].orientation = Quat::from_rotation_z(-0.4);
-            let (systems, rows, scene) = cpu
-                .gpu_avbd_multi_scene_systems(DT_STEP)
-                .expect("joint scene");
-            assert_eq!(scene.joints, 1);
-            assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
-            let poses: Vec<_> = cpu
-                .bodies
-                .iter()
-                .map(|body| {
-                    crate::gpu::GpuAvbdPose::new(
-                        body.position.to_array(),
-                        body.orientation.to_array(),
-                    )
-                })
-                .collect();
-            let solver = crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
-                device.clone(),
-                queue.clone(),
-                8,
-                128,
-                1024,
-            )
-            .expect("multi solver");
-            solver.upload(&systems, &rows).expect("systems upload");
-            solver.upload_poses(&poses);
-            let scene_id = solver.upload_scene(&scene).expect("scene upload");
-            for _ in 0..2 {
-                cpu.dual_update();
-                solver
-                    .dual_update_scene(scene_id)
-                    .expect("device joint dual");
-            }
-            let updated = solver.download_scene(scene_id).expect("scene download");
-            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
-
-            cpu.joints[0].lam_l = [0.0; ANGULAR_OFFSET];
-            cpu.joints[0].pen_l = [1.0; ANGULAR_OFFSET];
-            cpu.joints[0].lam_a = [0.0; ANGULAR_OFFSET];
-            cpu.joints[0].pen_a = [1.0; ANGULAR_OFFSET];
-            let mut applied = cpu.clone();
-            let (systems, rows, scene) = cpu
-                .gpu_avbd_multi_scene_systems(DT_STEP)
-                .expect("restaged joint scene");
-            let poses: Vec<_> = cpu
-                .bodies
-                .iter()
-                .map(|body| {
-                    crate::gpu::GpuAvbdPose::new(
-                        body.position.to_array(),
-                        body.orientation.to_array(),
-                    )
-                })
-                .collect();
-            let active = applied.gpu_active_bodies();
-            for h in (0..cpu.body_count()).rev() {
-                if cpu.solvable(h) {
-                    cpu.solve_body(h);
-                }
-            }
-            solver.upload(&systems, &rows).expect("systems restage");
-            solver.upload_poses(&poses);
-            let scene_id = solver.upload_scene(&scene).expect("scene restage");
-            let updated = solver
-                .sweep_body_deltas_dual_staged_scene(
-                    &mut applied.bodies,
-                    crate::gpu::GpuAvbdStagedInput::new(&systems, &rows, &poses),
-                    scene_id,
-                    &active,
-                    DT_STEP,
+            for dynamic_side in 0..2 {
+                let mut cpu = AvbdEngine::new(Vec3::ZERO);
+                let a_mass = if dynamic_side == 0 { 1.0 } else { 0.0 };
+                let b_mass = if dynamic_side == 1 { 1.0 } else { 0.0 };
+                let a = cpu.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, a_mass));
+                let b = cpu.add_body(RigidBody::new_sphere(
+                    Vec3::new(2.0, 0.0, 0.0),
+                    0.25,
+                    b_mass,
+                ));
+                cpu.add_body(RigidBody::new_sphere(Vec3::new(5.0, 0.0, 0.0), 0.25, 1.0));
+                cpu.add_joint(
+                    a,
+                    b,
+                    JointKind::Ball {
+                        local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
+                        local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
+                    },
                 )
-                .expect("fused primal and dual");
-            let mut expected = applied.clone();
-            expected.dual_update();
-            assert_joint_dual_eq(&updated, &expected.joints[0], kind);
-            applied
-                .gpu_apply_dual_scene(&updated)
-                .expect("validated joint apply");
-            for (label, actual, expected) in [
-                ("lam_l", applied.joints[0].lam_l, expected.joints[0].lam_l),
-                ("pen_l", applied.joints[0].pen_l, expected.joints[0].pen_l),
-                ("lam_a", applied.joints[0].lam_a, expected.joints[0].lam_a),
-                ("pen_a", applied.joints[0].pen_a, expected.joints[0].pen_a),
-            ] {
-                for axis in 0..ANGULAR_OFFSET {
-                    let tolerance = joint_dual_tolerance(label, actual[axis], expected[axis]);
-                    assert!(
-                        (actual[axis] - expected[axis]).abs() <= tolerance,
-                        "{kind:?} applied {label}[{axis}]: device {} vs CPU {} (tol {tolerance})",
-                        actual[axis],
-                        expected[axis]
-                    );
+                .expect("joint fixture");
+                cpu.joints[0].kind = kind;
+                cpu.ensure_scratch();
+                cpu.joints[0].lam_l = [-1.0, 0.2, 0.3];
+                cpu.joints[0].pen_l = [100.0, 200.0, 300.0];
+                cpu.joints[0].lam_a = [-0.4, 0.5, -0.6];
+                cpu.joints[0].pen_a = [400.0, 500.0, 600.0];
+                cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
+                cpu.bodies[1].position = Vec3::new(2.07, 0.04, -0.03);
+                cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
+                cpu.bodies[1].orientation = Quat::from_rotation_z(-0.4);
+                let (systems, rows, scene) = cpu
+                    .gpu_avbd_multi_scene_systems(DT_STEP)
+                    .expect("joint scene");
+                assert_eq!(scene.joints, 1);
+                assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
+                let poses: Vec<_> = cpu
+                    .bodies
+                    .iter()
+                    .map(|body| {
+                        crate::gpu::GpuAvbdPose::new(
+                            body.position.to_array(),
+                            body.orientation.to_array(),
+                        )
+                    })
+                    .collect();
+                let solver = crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                    device.clone(),
+                    queue.clone(),
+                    8,
+                    128,
+                    1024,
+                )
+                .expect("multi solver");
+                solver.upload(&systems, &rows).expect("systems upload");
+                solver.upload_poses(&poses);
+                let scene_id = solver.upload_scene(&scene).expect("scene upload");
+                for _ in 0..2 {
+                    cpu.dual_update();
+                    solver
+                        .dual_update_scene(scene_id)
+                        .expect("device joint dual");
                 }
-            }
-            for h in 0..cpu.body_count() {
-                let error = cpu.bodies[h].position.distance(applied.bodies[h].position);
-                assert!(error <= 1e-4, "{kind:?} body {h} fused pose error {error}");
-            }
+                let updated = solver.download_scene(scene_id).expect("scene download");
+                assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
 
-            let mut corrupted = updated.clone();
-            corrupted.words[corrupted.joints_off + ornis_gpu_avbd::SCENE_JOINT_LA as usize] += 1.0;
-            let before = applied.joints[0].lam_l;
-            assert!(applied.gpu_apply_dual_scene(&corrupted).is_err());
-            assert_eq!(applied.joints[0].lam_l, before);
+                cpu.joints[0].lam_l = [0.0; ANGULAR_OFFSET];
+                cpu.joints[0].pen_l = [1.0; ANGULAR_OFFSET];
+                cpu.joints[0].lam_a = [0.0; ANGULAR_OFFSET];
+                cpu.joints[0].pen_a = [1.0; ANGULAR_OFFSET];
+                let mut applied = cpu.clone();
+                let (systems, host_rows, scene) = cpu
+                    .gpu_avbd_multi_scene_systems(DT_STEP)
+                    .expect("restaged joint scene");
+                // Dropping the compatibility rows makes this a true device-joint
+                // oracle: the kernel must assemble every primal row from the scene.
+                let device_rows: [crate::gpu::GpuAvbdRow; 0] = [];
+                assert!(!host_rows.is_empty(), "fixture needs a CPU row oracle");
+                let poses: Vec<_> = cpu
+                    .bodies
+                    .iter()
+                    .map(|body| {
+                        crate::gpu::GpuAvbdPose::new(
+                            body.position.to_array(),
+                            body.orientation.to_array(),
+                        )
+                    })
+                    .collect();
+                let active = applied.gpu_active_bodies();
+                for h in (0..cpu.body_count()).rev() {
+                    if cpu.solvable(h) {
+                        cpu.solve_body(h);
+                    }
+                }
+                solver
+                    .upload(&systems, &device_rows)
+                    .expect("systems restage");
+                solver.upload_poses(&poses);
+                let scene_id = solver.upload_scene(&scene).expect("scene restage");
+                let updated = solver
+                    .sweep_body_deltas_dual_staged_scene(
+                        &mut applied.bodies,
+                        crate::gpu::GpuAvbdStagedInput::new(&systems, &device_rows, &poses),
+                        scene_id,
+                        &active,
+                        DT_STEP,
+                    )
+                    .expect("fused primal and dual");
+                let mut expected = applied.clone();
+                expected.dual_update();
+                assert_joint_dual_eq(&updated, &expected.joints[0], kind);
+                applied
+                    .gpu_apply_dual_scene(&updated)
+                    .expect("validated joint apply");
+                for (label, actual, expected) in [
+                    ("lam_l", applied.joints[0].lam_l, expected.joints[0].lam_l),
+                    ("pen_l", applied.joints[0].pen_l, expected.joints[0].pen_l),
+                    ("lam_a", applied.joints[0].lam_a, expected.joints[0].lam_a),
+                    ("pen_a", applied.joints[0].pen_a, expected.joints[0].pen_a),
+                ] {
+                    for axis in 0..ANGULAR_OFFSET {
+                        let tolerance = joint_dual_tolerance(label, actual[axis], expected[axis]);
+                        assert!(
+                            (actual[axis] - expected[axis]).abs() <= tolerance,
+                            "{kind:?} applied {label}[{axis}]: device {} vs CPU {} (tol {tolerance})",
+                            actual[axis],
+                            expected[axis]
+                        );
+                    }
+                }
+                for h in 0..cpu.body_count() {
+                    let error = cpu.bodies[h].position.distance(applied.bodies[h].position);
+                    assert!(error <= 1e-4, "{kind:?} body {h} fused pose error {error}");
+                    for axis in 0..4 {
+                        let error = (cpu.bodies[h].orientation.to_array()[axis]
+                            - applied.bodies[h].orientation.to_array()[axis])
+                            .abs();
+                        assert!(
+                            error <= 1e-4,
+                            "{kind:?} body {h} quaternion lane {axis} fused pose error {error}"
+                        );
+                    }
+                }
+
+                let mut corrupted = updated.clone();
+                corrupted.words[corrupted.joints_off + ornis_gpu_avbd::SCENE_JOINT_LA as usize] +=
+                    1.0;
+                let before = applied.joints[0].lam_l;
+                assert!(applied.gpu_apply_dual_scene(&corrupted).is_err());
+                assert_eq!(applied.joints[0].lam_l, before);
+            }
         }
     }
 
@@ -3281,15 +3413,7 @@ mod contact_scene_tests {
             crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 256)
                 .expect("multi solver");
         gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
-        let coloring = cpu.gpu_avbd_coloring();
-        let active = cpu.gpu_active_bodies();
-        for color in 0..coloring.color_count() {
-            for h in coloring.bodies_in_color(color) {
-                if active[h] {
-                    cpu.solve_body(h);
-                }
-            }
-        }
+        cpu_colour_solve(&mut cpu);
         assert!(gpu.gpu_colored_sweep().is_some());
         for h in 0..cpu.body_count() {
             let handle = crate::body::BodyHandle::from_raw(h as u32);
@@ -3422,5 +3546,236 @@ mod contact_scene_tests {
             let stuck = updated.words[base + ornis_gpu_avbd::SCENE_POINT_STUCK as usize];
             assert_eq!(stuck > 0.5, point.stuck, "point {index} stuck flag");
         }
+    }
+
+    // qual:test_helper — three fully-connected bodies: contacts on 0-1 and 1-2, Ball joint on 0-2.
+    fn three_colour_contact_ball_engine() -> AvbdEngine {
+        let mut engine = AvbdEngine::new(glam::Vec3::ZERO);
+        for index in 0..COLOUR_FIXTURE_BODIES {
+            let mut body = crate::body::RigidBody::new_box(
+                glam::Vec3::new(index as f32 * 0.25, 0.0, 0.0),
+                glam::Vec3::splat(COLOUR_FIXTURE_HALF_EXTENT),
+                1.0,
+            );
+            body.velocity =
+                glam::Vec3::new(COLOUR_FIXTURE_LINEAR_SPEED * (index + 1) as f32, 0.0, 0.0);
+            body.angular_velocity =
+                glam::Vec3::new(0.0, COLOUR_FIXTURE_ANGULAR_SPEED * (index + 1) as f32, 0.0);
+            engine.add_body(body);
+        }
+        let added = engine.add_joint(
+            crate::body::BodyHandle::from_raw(0),
+            crate::body::BodyHandle::from_raw(2),
+            crate::joint::JointKind::Ball {
+                local_anchor_a: glam::Vec3::ZERO,
+                local_anchor_b: glam::Vec3::ZERO,
+            },
+        );
+        assert!(added.is_ok(), "ball joint");
+        engine
+    }
+
+    #[test]
+    fn fused_colour_loop_with_contacts_and_ball_joint_matches_cpu() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut engine = three_colour_contact_ball_engine();
+        engine.ensure_scratch();
+        // One full CPU step generates the live contacts the next sweep stages.
+        engine.step(DT_STEP);
+        assert!(!engine.pairs.is_empty(), "fixture needs live contacts");
+        assert_eq!(engine.gpu_avbd_coloring().color_count(), 3);
+        let mut cpu = engine.clone();
+        cpu_colour_solve(&mut cpu);
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 1024, 1024)
+                .expect("multi solver"),
+        );
+        engine.set_gpu_multi_solver(Some(solver.clone()));
+        assert!(engine.gpu_colored_sweep().is_some());
+        assert_eq!(engine.gpu_fallback_steps(), 0);
+        assert_eq!(solver.pose_readback_copies(), 1);
+        for h in 0..cpu.body_count() {
+            let position_error = cpu.bodies[h].position.distance(engine.bodies[h].position);
+            assert!(
+                position_error <= 1e-4,
+                "body {h}: contact+Ball fused position error {position_error}"
+            );
+            for axis in 0..4 {
+                let orientation_error = (cpu.bodies[h].orientation.to_array()[axis]
+                    - engine.bodies[h].orientation.to_array()[axis])
+                    .abs();
+                assert!(
+                    orientation_error <= 1e-4,
+                    "body {h} quaternion lane {axis}: contact+Ball fused error {orientation_error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn middle_colour_breakdown_leaves_the_pose_unchanged_for_the_next_colour() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let solver =
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 64)
+                .expect("multi solver");
+        let scene_id = solver
+            .upload_scene(&crate::gpu::GpuContactScene::default())
+            .expect("empty scene");
+        let mass = crate::gpu::GpuAvbdMass {
+            inertia: [1.0; 3],
+            inv_mass: 1.0,
+        };
+        let singular = crate::gpu::GpuAvbdMass {
+            inertia: [0.0; 3],
+            inv_mass: 0.0,
+        };
+        let poses = [
+            crate::gpu::GpuAvbdPose::new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+            crate::gpu::GpuAvbdPose::new([0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+            crate::gpu::GpuAvbdPose::new([0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        ];
+        let initial: Vec<_> = poses
+            .iter()
+            .map(|pose| {
+                crate::body::RigidBody::new_sphere(glam::Vec3::from_array(pose.position), 0.5, 1.0)
+            })
+            .collect();
+        let colour_systems: Vec<Vec<crate::gpu::GpuAvbdMultiSystem>> = (0..3)
+            .map(|slot| {
+                let entry = if slot == 1 { singular } else { mass };
+                (0..3)
+                    .map(|body| {
+                        let mut system = crate::gpu::GpuAvbdMultiSystem::from_body_state(
+                            entry,
+                            &initial[body],
+                            0,
+                            0,
+                        );
+                        if body != slot {
+                            system.disable_solve();
+                        }
+                        system
+                    })
+                    .collect()
+            })
+            .collect();
+        let rows: [crate::gpu::GpuAvbdRow; 0] = [];
+        let colours: Vec<_> = colour_systems
+            .iter()
+            .map(|systems| crate::gpu::GpuAvbdColorInput::new(systems, &rows))
+            .collect();
+        let dt = DT_STEP;
+        let mut bodies = initial.clone();
+        solver
+            .sweep_body_deltas_dual_staged_colors(
+                &mut bodies,
+                &poses,
+                &colours,
+                scene_id,
+                &[true; 3],
+                dt,
+            )
+            .expect("fused three-colour sweep");
+        // The middle colour broke down: its body keeps the pose the first
+        // colour left (untouched, because it was disabled there).
+        assert_eq!(bodies[1].position, glam::Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(bodies[1].orientation, glam::Quat::IDENTITY);
+        // The next colour starts from that unchanged pose: a lone colour-2
+        // sweep from the same uploads must produce the identical result.
+        let mut reference = initial.clone();
+        solver
+            .sweep_body_deltas_dual_staged_colors(
+                &mut reference,
+                &poses,
+                &colours[2..],
+                scene_id,
+                &[true; 3],
+                dt,
+            )
+            .expect("reference sweep");
+        assert_eq!(bodies[2].position, reference[2].position);
+        assert_eq!(bodies[2].orientation, reference[2].orientation);
+        assert_ne!(bodies[0].position, glam::Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn sixty_four_colours_stage_and_sixty_five_fail_before_device_work() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let solver =
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 64)
+                .expect("multi solver");
+        let scene_id = solver
+            .upload_scene(&crate::gpu::GpuContactScene::default())
+            .expect("empty scene");
+        let mass = crate::gpu::GpuAvbdMass {
+            inertia: [1.0; 3],
+            inv_mass: 1.0,
+        };
+        let mut bodies = [crate::body::RigidBody::new_sphere(
+            glam::Vec3::ZERO,
+            0.5,
+            1.0,
+        )];
+        let poses = [crate::gpu::GpuAvbdPose::new([0.0; 3], [0.0, 0.0, 0.0, 1.0])];
+        // Only slot 0 solve-enables the body; every other slot is skipped.
+        let systems: Vec<Vec<crate::gpu::GpuAvbdMultiSystem>> = (0..65)
+            .map(|slot| {
+                let mut system =
+                    crate::gpu::GpuAvbdMultiSystem::from_body_state(mass, &bodies[0], 0, 0);
+                if slot != 0 {
+                    system.disable_solve();
+                }
+                vec![system]
+            })
+            .collect();
+        let rows: [crate::gpu::GpuAvbdRow; 0] = [];
+        let exactly_64: Vec<_> = systems[..64]
+            .iter()
+            .map(|systems| crate::gpu::GpuAvbdColorInput::new(systems, &rows))
+            .collect();
+        solver
+            .sweep_body_deltas_dual_staged_colors(
+                &mut bodies,
+                &poses,
+                &exactly_64,
+                scene_id,
+                &[true],
+                DT_STEP,
+            )
+            .expect("64 colour slots fit");
+        assert_eq!(solver.pose_readback_copies(), 1);
+        let after_64 = bodies[0].position;
+        let poses_after = [crate::gpu::GpuAvbdPose::new(
+            after_64.to_array(),
+            bodies[0].orientation.to_array(),
+        )];
+        let too_many: Vec<_> = systems
+            .iter()
+            .map(|systems| crate::gpu::GpuAvbdColorInput::new(systems, &rows))
+            .collect();
+        assert!(matches!(
+            solver.sweep_body_deltas_dual_staged_colors(
+                &mut bodies,
+                &poses_after,
+                &too_many,
+                scene_id,
+                &[true],
+                DT_STEP,
+            ),
+            Err(crate::gpu::GpuDispatchError::CapacityExceeded {
+                resource: "colour slots",
+                needed: 65,
+                capacity: 64,
+            })
+        ));
+        // The 65th colour is rejected before any dispatch or readback.
+        assert_eq!(solver.pose_readback_copies(), 1);
+        assert_eq!(bodies[0].position, after_64);
     }
 }

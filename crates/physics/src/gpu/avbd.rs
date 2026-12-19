@@ -12,7 +12,8 @@
 //! (`crate::gpu::avbd_dual_wgsl`, `avbd_dual_generated.wgsl`) is the scalar
 //! dual update (`crate::gpu::WgpuAvbdDualSolver`), while
 //! `cs_main_contact_dual` applies the full isotropic contact gates in a packed
-//! scene and can share the last colour's primal submission. This module owns what the
+//! scene and shares the unified colour-loop submission with primal and joint
+//! dual work. This module owns what the
 //! kernels read and what the host stages: [`GpuAvbdMass`] and the CPU
 //! references ([`avbd_inertial_hessian_diag`], [`avbd_diag_solve_cpu`],
 //! [`avbd_stamp_row_cpu`], [`avbd_stamp_angular_row_cpu`],
@@ -28,6 +29,7 @@
 
 use ornis_macros::WgslStruct;
 
+mod multi_colors;
 mod multi_dual;
 
 pub use multi_dual::{
@@ -604,7 +606,8 @@ impl<'a> GpuAvbdSceneInput<'a> {
 pub struct GpuAvbdStagedInput<'a> {
     /// Per-body mass, metadata, solve gate and CSR ranges.
     pub systems: &'a [GpuAvbdMultiSystem],
-    /// Host-stamped joint rows; contact rows come from the uploaded scene.
+    /// Compatibility rows for scenes without packed joints. Packed Ball/Fixed
+    /// joints and contacts are assembled from the uploaded scene on the device.
     pub rows: &'a [GpuAvbdRow],
     /// Live body poses integrated by the kernel.
     pub poses: &'a [GpuAvbdPose],
@@ -623,6 +626,26 @@ impl<'a> GpuAvbdStagedInput<'a> {
             rows,
             poses,
         }
+    }
+}
+
+/// Borrowed systems and rows for one colour of a fused colour sweep.
+///
+/// Poses are staged once for the whole sweep, not per colour: every colour
+/// integrates into the same pose buffer, so a per-colour pose copy would only
+/// duplicate data (and invite the O(colours × bodies) equality check).
+pub struct GpuAvbdColorInput<'a> {
+    /// Per-body mass, metadata, solve gate and CSR ranges for this colour.
+    pub systems: &'a [GpuAvbdMultiSystem],
+    /// Scalar rows for this colour.
+    pub rows: &'a [GpuAvbdRow],
+}
+
+impl<'a> GpuAvbdColorInput<'a> {
+    /// Bundle one colour's systems and rows.
+    #[must_use]
+    pub fn new(systems: &'a [GpuAvbdMultiSystem], rows: &'a [GpuAvbdRow]) -> Self {
+        Self { systems, rows }
     }
 }
 
@@ -1213,6 +1236,8 @@ impl WgpuAvbdSolver {
 // Rung-3 device solver: multi-row systems over `cs_main_multi`
 // ---------------------------------------------------------------------------
 
+/// Bind-group slot for per-body solve status flags in `cs_main_multi`.
+const MULTI_BINDING_OK: u32 = 3;
 /// Bind-group slot for the body-count uniform in `cs_main_multi`.
 const MULTI_BINDING_COUNT: u32 = 4;
 /// Bind-group slot for the dt uniform in `cs_main_multi`.
@@ -1223,6 +1248,8 @@ const MULTI_BINDING_POSES: u32 = 6;
 const MULTI_BINDING_SCENE: u32 = 7;
 /// Storage buffers the multi-row shader requires in one shader stage.
 pub const MULTI_REQUIRED_STORAGE_BUFFERS: u32 = 6;
+/// Maximum colour slots in one fused iteration before a typed capacity fallback.
+const MAX_COLOR_SLOTS: usize = 64;
 
 /// Opaque identity of one scene upload generation in a multi-row solver.
 ///
@@ -1400,7 +1427,9 @@ struct MultiSweepReadback {
 /// One coherent owner for systems and scene staging metadata.
 #[derive(Default)]
 struct StagedState {
-    systems: Vec<StagedSystem>,
+    /// Staged systems grouped per colour slot; single-colour uploads store one
+    /// group. Every group is validated against the scene once per sweep.
+    systems: Vec<Vec<StagedSystem>>,
     scene_pairs_staged: bool,
     scene: Option<StagedScene>,
     next_generation: u64,
@@ -1408,13 +1437,166 @@ struct StagedState {
 
 static NEXT_SCENE_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
-/// [`GpuAvbdMultiSystem`] records, host-stamped joint rows and a packed contact
-/// scene whose rows are rebuilt from live device poses.
+/// Initial number of per-colour staging slots.
 ///
-/// Discovery and graph coloring remain on the host. Contact and supported
-/// Ball/Fixed joint dual-updates run on the device, fused with the last colour's
-/// primal sweep.
+/// Slots grow on demand up to [`MAX_COLOR_SLOTS`], so a one- or three-colour
+/// scene pays for the colours it stages instead of reserving the worst case
+/// (64x) up front.
+const INITIAL_COLOR_SLOTS: usize = 1;
+
+/// Per-colour staging buffers, grown on demand by [`ColorSlots::ensure`].
+///
+/// One slot holds the systems and rows of one colour plus that colour's
+/// `ok`-flag readback. Every bind group that references these buffers lives
+/// here too: growth recreates the buffers, so cached bind groups from the
+/// previous generation must be dropped with them.
+struct ColorSlots {
+    /// Number of colour slots `sys_buf`, `row_buf` and `readback_ok` hold.
+    capacity: usize,
+    sys_buf: wgpu::Buffer,
+    row_buf: wgpu::Buffer,
+    readback_ok: wgpu::Buffer,
+    /// One lazily built bind group per slot; created on first use and kept for
+    /// the lifetime of the buffers.
+    bind_groups: Vec<std::sync::OnceLock<wgpu::BindGroup>>,
+    /// Dual-kernel bind group: reads the slot-0 systems by body index.
+    contact_dual_bind_group: std::sync::OnceLock<wgpu::BindGroup>,
+}
+
+fn slot_bytes(
+    per_slot: u64,
+    slots: usize,
+    limit: u64,
+    resource: &'static str,
+) -> Result<u64, GpuDispatchError> {
+    match per_slot.checked_mul(slots as u64) {
+        Some(needed) if needed <= limit => Ok(needed),
+        overflow => Err(GpuDispatchError::CapacityExceeded {
+            resource,
+            needed: overflow.unwrap_or(u64::MAX),
+            capacity: limit,
+        }),
+    }
+}
+
+impl ColorSlots {
+    fn new(
+        device: &wgpu::Device,
+        max_bodies: usize,
+        max_rows: usize,
+        capacity: usize,
+    ) -> Result<Self, GpuDispatchError> {
+        let limits = device.limits();
+        let buffer_limit = limits.max_buffer_size;
+        let binding_limit = limits.max_storage_buffer_binding_size;
+        let systems_per_slot = max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE;
+        let rows_per_slot = max_rows as u64 * GPU_AVBD_ROW_STRIDE;
+        let oks_per_slot = max_bodies as u64 * F32_BYTES;
+        // Each slot is bound as its own buffer range, so the per-slot size is
+        // what `max_storage_buffer_binding_size` limits.
+        for (resource, per_slot) in [
+            ("systems binding size", systems_per_slot),
+            ("rows binding size", rows_per_slot),
+        ] {
+            if per_slot > binding_limit {
+                return Err(GpuDispatchError::CapacityExceeded {
+                    resource,
+                    needed: per_slot,
+                    capacity: binding_limit,
+                });
+            }
+        }
+        // Slot offsets are `slot * per_slot`; every per-slot stride must be a
+        // multiple of the device's storage-buffer offset alignment or the
+        // second slot's binding is invalid.
+        let alignment = limits.min_storage_buffer_offset_alignment as u64;
+        debug_assert_eq!(
+            systems_per_slot % alignment,
+            0,
+            "systems slot stride {systems_per_slot} is not a multiple of {alignment}"
+        );
+        debug_assert_eq!(
+            rows_per_slot % alignment,
+            0,
+            "rows slot stride {rows_per_slot} is not a multiple of {alignment}"
+        );
+        let allocate = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let storage_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
+        let sys_buf = allocate(
+            "physics_avbd_multi_systems",
+            slot_bytes(systems_per_slot, capacity, buffer_limit, "colour systems")?,
+            storage_usage,
+        );
+        let row_buf = allocate(
+            "physics_avbd_multi_rows",
+            slot_bytes(rows_per_slot, capacity, buffer_limit, "colour rows")?,
+            storage_usage,
+        );
+        let readback_ok = allocate(
+            "physics_avbd_multi_ok_readback",
+            slot_bytes(oks_per_slot, capacity, buffer_limit, "colour ok flags")?,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        Ok(Self {
+            capacity,
+            sys_buf,
+            row_buf,
+            readback_ok,
+            bind_groups: (0..capacity).map(|_| std::sync::OnceLock::new()).collect(),
+            contact_dual_bind_group: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Grow to at least `needed` slots, bounded by [`MAX_COLOR_SLOTS`].
+    ///
+    /// Sizes are checked against `max_buffer_size` before allocation, so an
+    /// oversized request is a typed [`GpuDispatchError::CapacityExceeded`]
+    /// instead of a wgpu validation panic.
+    // qual:allow(iosp) reason: "one grow-or-keep decision; buffer validation and creation stay in the constructor it delegates to"
+    fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        max_bodies: usize,
+        max_rows: usize,
+        needed: usize,
+    ) -> Result<(), GpuDispatchError> {
+        if needed <= self.capacity {
+            return Ok(());
+        }
+        debug_assert!(needed <= MAX_COLOR_SLOTS);
+        let capacity = needed.next_power_of_two().min(MAX_COLOR_SLOTS);
+        *self = Self::new(device, max_bodies, max_rows, capacity)?;
+        Ok(())
+    }
+}
+
+// Slot buffers are WGSL storage arrays: 16-byte-aligned records keep every
+// element aligned, and the minimum capacity already satisfies the 256-byte
+// binding-offset alignment most devices report.
+const _: () = {
+    assert!(GPU_AVBD_MULTI_SYSTEM_STRIDE.is_multiple_of(16));
+    assert!(GPU_AVBD_ROW_STRIDE.is_multiple_of(16));
+    assert!((MIN_BUFFER_CAP as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE).is_multiple_of(256));
+    assert!((MIN_BUFFER_CAP as u64 * GPU_AVBD_ROW_STRIDE).is_multiple_of(256));
+};
+
+/// Multi-row GPU AVBD solver: dispatches `cs_main_multi` over staged
+/// [`GpuAvbdMultiSystem`] records and a packed contact/joint scene whose rows
+/// are rebuilt from live device poses. Compatibility scenes without packed
+/// joints can still supply host-stamped rows.
+///
+/// Discovery and graph coloring remain on the host. All primal colours plus
+/// contact and supported Ball/Fixed joint dual-updates share one submission and
+/// one final pose readback per iteration.
 /// Use [`avbd_stage_multi_solve`] as the host-row CPU reference and the
 /// engine-level parity tests for the device-scene path.
 ///
@@ -1429,8 +1611,8 @@ pub struct WgpuAvbdMultiSolver {
     pipeline: wgpu::ComputePipeline,
     contact_dual_pipeline: wgpu::ComputePipeline,
     joint_dual_pipeline: wgpu::ComputePipeline,
-    bind_group: wgpu::BindGroup,
-    contact_dual_bind_group: wgpu::BindGroup,
+    bind_group_layout: wgpu::BindGroupLayout,
+    contact_dual_layout: wgpu::BindGroupLayout,
     /// Owning staging state: the sweep writes `sys_buf`/`row_buf` and maps the
     /// readback buffers through `&self`, so two *concurrent* sweeps on one
     /// solver would overwrite each other's staging and re-map a live readback.
@@ -1445,8 +1627,13 @@ pub struct WgpuAvbdMultiSolver {
     /// prevents. A per-clone staging pool is the fix if that ever becomes a
     /// real usage; it is not worth the per-sweep cost today.
     _staging_note: std::marker::PhantomData<()>,
-    sys_buf: wgpu::Buffer,
-    row_buf: wgpu::Buffer,
+    /// Per-colour staging buffers, grown on demand to the colour count in use.
+    color_slots: std::sync::Mutex<ColorSlots>,
+    /// Per-slot systems binding size (`max_bodies × stride`); non-zero because
+    /// both caps are normalised to at least `MIN_BUFFER_CAP`.
+    systems_binding: std::num::NonZeroU64,
+    /// Per-slot rows binding size (`max_rows × stride`).
+    rows_binding: std::num::NonZeroU64,
     delta_buf: wgpu::Buffer,
     ok_buf: wgpu::Buffer,
     pose_buf: wgpu::Buffer,
@@ -1460,9 +1647,14 @@ pub struct WgpuAvbdMultiSolver {
     count_buf: wgpu::Buffer,
     dt_buf: wgpu::Buffer,
     readback_delta: wgpu::Buffer,
-    readback_ok: wgpu::Buffer,
     readback_poses: wgpu::Buffer,
     readback_scene: wgpu::Buffer,
+    /// Number of pose buffer copy-to-readback operations, for loop diagnostics.
+    #[cfg(test)]
+    pose_readback_copies: std::sync::atomic::AtomicU64,
+    /// Unit-test fault injection after the fused submission has completed.
+    #[cfg(test)]
+    fail_after_submit: std::sync::atomic::AtomicBool,
     /// Maximum bodies one dispatch covers.
     pub max_bodies: usize,
     /// Maximum scalar rows across all bodies one dispatch covers.
@@ -1494,6 +1686,18 @@ fn checked_pow2(value: usize, resource: &'static str) -> Result<usize, GpuDispat
             needed: value as u64,
             capacity: usize::MAX as u64,
         })
+}
+
+/// Workgroups along X for one primal multi dispatch.
+fn multi_workgroups(count: u32, limit: u32) -> Result<u32, GpuDispatchError> {
+    let required = count.div_ceil(ornis_gpu_avbd::MULTI_WORKGROUP);
+    if required > limit {
+        return Err(GpuDispatchError::WorkgroupLimit {
+            required,
+            actual: limit,
+        });
+    }
+    Ok(required)
 }
 
 fn compile_avbd_shader<'a>(
@@ -1671,7 +1875,7 @@ impl WgpuAvbdMultiSolver {
             storage(0, true),
             storage(1, true),
             storage(2, false),
-            storage(3, false),
+            storage(MULTI_BINDING_OK, false),
             storage(MULTI_BINDING_POSES, false),
             storage(MULTI_BINDING_SCENE, true),
             uniform(MULTI_BINDING_COUNT),
@@ -1740,7 +1944,21 @@ impl WgpuAvbdMultiSolver {
         let max_bodies = checked_pow2(max_bodies, "max_bodies")?.max(MIN_BUFFER_CAP);
         let max_rows = checked_pow2(max_rows, "max_rows")?.max(MIN_BUFFER_CAP);
         let cap = max_bodies as u64;
-        let row_cap = max_rows as u64;
+        let systems_binding = std::num::NonZeroU64::new(
+            max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE,
+        )
+        .ok_or(GpuDispatchError::CapacityExceeded {
+            resource: "systems binding size",
+            needed: 1,
+            capacity: 0,
+        })?;
+        let rows_binding = std::num::NonZeroU64::new(max_rows as u64 * GPU_AVBD_ROW_STRIDE).ok_or(
+            GpuDispatchError::CapacityExceeded {
+                resource: "rows binding size",
+                needed: 1,
+                capacity: 0,
+            },
+        )?;
         let storage_buf = |label: &str, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -1751,11 +1969,7 @@ impl WgpuAvbdMultiSolver {
                 mapped_at_creation: false,
             })
         };
-        let sys_buf = storage_buf(
-            "physics_avbd_multi_systems",
-            cap * GPU_AVBD_MULTI_SYSTEM_STRIDE,
-        );
-        let row_buf = storage_buf("physics_avbd_multi_rows", row_cap * GPU_AVBD_ROW_STRIDE);
+        let color_slots = ColorSlots::new(&device, max_bodies, max_rows, INITIAL_COLOR_SLOTS)?;
         let delta_buf = storage_buf("physics_avbd_multi_delta", cap * super::GPU_BODY_STRIDE);
         let ok_buf = storage_buf("physics_avbd_multi_ok", cap * F32_BYTES);
         // The kernel integrates into the pose buffer, so it needs COPY_SRC for
@@ -1789,72 +2003,22 @@ impl WgpuAvbdMultiSolver {
             "physics_avbd_multi_delta_readback",
             cap * super::GPU_BODY_STRIDE,
         );
-        let readback_ok = readback("physics_avbd_multi_ok_readback", cap * F32_BYTES);
         let readback_poses = readback(
             "physics_avbd_multi_poses_readback",
             cap * GpuAvbdPose::STRIDE,
         );
         let readback_scene = readback("physics_avbd_multi_scene_readback", scene_cap);
-        let make_bind_group = |label, layout: &wgpu::BindGroupLayout, count_offset: u64| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: sys_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: row_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: delta_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: ok_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: MULTI_BINDING_COUNT,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &count_buf,
-                            offset: count_offset,
-                            size: std::num::NonZeroU64::new(UNIFORM_BLOCK_BYTES),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: MULTI_BINDING_POSES,
-                        resource: pose_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: MULTI_BINDING_SCENE,
-                        resource: scene_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: MULTI_BINDING_DT,
-                        resource: dt_buf.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-        let bind_group = make_bind_group("physics_avbd_multi_bg", &bind_group_layout, 0);
-        let contact_dual_bind_group = make_bind_group(
-            "physics_avbd_contact_dual_bg",
-            &contact_dual_layout,
-            dual_count_offset,
-        );
         Ok(Self {
             device,
             queue,
             pipeline,
             contact_dual_pipeline,
             joint_dual_pipeline,
-            bind_group,
-            contact_dual_bind_group,
-            sys_buf,
-            row_buf,
+            bind_group_layout,
+            contact_dual_layout,
+            color_slots: std::sync::Mutex::new(color_slots),
+            systems_binding,
+            rows_binding,
             delta_buf,
             ok_buf,
             pose_buf,
@@ -1865,9 +2029,12 @@ impl WgpuAvbdMultiSolver {
             count_buf,
             dt_buf,
             readback_delta,
-            readback_ok,
             readback_poses,
             readback_scene,
+            #[cfg(test)]
+            pose_readback_copies: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            fail_after_submit: std::sync::atomic::AtomicBool::new(false),
             max_bodies,
             max_rows,
             _staging_note: std::marker::PhantomData,
@@ -1877,6 +2044,23 @@ impl WgpuAvbdMultiSolver {
     /// Whether dispatching touches the device. Always `true` for this solver.
     pub fn runs_on_device(&self) -> bool {
         true
+    }
+
+    /// Number of pose buffer copy-to-readback operations since construction.
+    ///
+    /// Diagnostic only: a fused colour loop increments this once per iteration,
+    /// rather than once per colour.
+    #[cfg(test)]
+    pub fn pose_readback_copies(&self) -> u64 {
+        self.pose_readback_copies
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Fail once after the fused submission, before any host pose is adopted.
+    #[cfg(test)]
+    pub(crate) fn fail_after_submit_once(&self) {
+        self.fail_after_submit
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether `systems`/`rows` fit the buffers this solver allocated.
@@ -1898,6 +2082,162 @@ impl WgpuAvbdMultiSolver {
         scene.words.len() as u64 * F32_BYTES <= self.scene_cap
     }
 
+    /// Bind-group entries shared by the primal and dual layouts.
+    ///
+    /// Both kernels read `systems`/`rows` by body index (slot 0), the same
+    /// poses and the same scene; only the count-uniform offset and the layout's
+    /// access qualifiers differ.
+    // qual:allow(dry, boilerplate) reason: "the eight-entry wgpu binding table is the GPU ABI; one helper keeps primal and dual layouts from drifting apart"
+    fn colour_bind_group_entries<'a>(
+        &'a self,
+        slots: &'a ColorSlots,
+        slot: usize,
+        count_offset: u64,
+    ) -> [wgpu::BindGroupEntry<'a>; 8] {
+        [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &slots.sys_buf,
+                    offset: slot as u64 * self.max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE,
+                    size: Some(self.systems_binding),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &slots.row_buf,
+                    offset: slot as u64 * self.max_rows as u64 * GPU_AVBD_ROW_STRIDE,
+                    size: Some(self.rows_binding),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: self.delta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: MULTI_BINDING_OK,
+                resource: self.ok_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: MULTI_BINDING_COUNT,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &self.count_buf,
+                    offset: count_offset,
+                    size: std::num::NonZeroU64::new(UNIFORM_BLOCK_BYTES),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: MULTI_BINDING_POSES,
+                resource: self.pose_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: MULTI_BINDING_SCENE,
+                resource: self.scene_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: MULTI_BINDING_DT,
+                resource: self.dt_buf.as_entire_binding(),
+            },
+        ]
+    }
+
+    /// Per-slot primal bind group, created once and cached for the buffer
+    /// generation. `slots` must hold `slot` (guaranteed by `ensure`).
+    fn color_bind_group<'a>(&self, slots: &'a ColorSlots, slot: usize) -> &'a wgpu::BindGroup {
+        slots.bind_groups[slot].get_or_init(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("physics_avbd_multi_colour_bg"),
+                layout: &self.bind_group_layout,
+                entries: &self.colour_bind_group_entries(slots, slot, 0),
+            })
+        })
+    }
+
+    /// Dual-kernel bind group, cached with the slot buffers it references.
+    ///
+    /// The dual kernels read `systems` by body index (mass only, identical in
+    /// every colour slot), so slot 0's range is bound. The group lives in
+    /// [`ColorSlots`] so growing the slots cannot leave a stale binding behind.
+    fn contact_dual_bind_group<'a>(&self, slots: &'a ColorSlots) -> &'a wgpu::BindGroup {
+        slots.contact_dual_bind_group.get_or_init(|| {
+            let count_offset = self.device.limits().min_uniform_buffer_offset_alignment as u64;
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("physics_avbd_contact_dual_bg"),
+                layout: &self.contact_dual_layout,
+                entries: &self.colour_bind_group_entries(slots, 0, count_offset),
+            })
+        })
+    }
+
+    fn check_staging(
+        &self,
+        systems: &[GpuAvbdMultiSystem],
+        rows: &[GpuAvbdRow],
+    ) -> Result<(), GpuDispatchError> {
+        if systems.len() > self.max_bodies {
+            return Err(capacity_error("systems", systems.len(), self.max_bodies));
+        }
+        if rows.len() > self.max_rows {
+            return Err(capacity_error("rows", rows.len(), self.max_rows));
+        }
+        let scene_pairs_staged = systems.iter().any(|system| system.pair_count != 0.0);
+        if scene_pairs_staged && systems.iter().any(|system| system.flags[1] != 1.0) {
+            return Err(GpuDispatchError::StateKindMismatch);
+        }
+        Ok(())
+    }
+
+    fn system_metadata(systems: &[GpuAvbdMultiSystem]) -> Vec<StagedSystem> {
+        systems
+            .iter()
+            .map(|system| StagedSystem {
+                pair_start: system.pair_start,
+                pair_count: system.pair_count,
+            })
+            .collect()
+    }
+
+    fn stage_systems_metadata(
+        &self,
+        systems: &[GpuAvbdMultiSystem],
+        rows: &[GpuAvbdRow],
+    ) -> Result<(), GpuDispatchError> {
+        self.check_staging(systems, rows)?;
+        let metadata = Self::system_metadata(systems);
+        let scene_pairs_staged = systems.iter().any(|system| system.pair_count != 0.0);
+        let mut staged = self
+            .staged_state
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+        staged.systems = vec![metadata];
+        staged.scene_pairs_staged = scene_pairs_staged;
+        Ok(())
+    }
+
+    /// Upload one colour's systems and rows into its slot.
+    ///
+    /// The caller holds the [`ColorSlots`] guard and has ensured the slot
+    /// exists; metadata is staged separately for the whole colour list.
+    fn write_color_systems(
+        &self,
+        slots: &ColorSlots,
+        slot: usize,
+        systems: &[GpuAvbdMultiSystem],
+        rows: &[GpuAvbdRow],
+    ) {
+        self.queue.write_buffer(
+            &slots.sys_buf,
+            slot as u64 * self.max_bodies as u64 * GPU_AVBD_MULTI_SYSTEM_STRIDE,
+            bytemuck::cast_slice(systems),
+        );
+        self.queue.write_buffer(
+            &slots.row_buf,
+            slot as u64 * self.max_rows as u64 * GPU_AVBD_ROW_STRIDE,
+            bytemuck::cast_slice(rows),
+        );
+    }
+
     /// Upload staged systems and flattened scalar rows.
     ///
     /// Writes exactly the live prefix, not the padded capacity: the kernel is
@@ -1911,40 +2251,12 @@ impl WgpuAvbdMultiSolver {
         systems: &[GpuAvbdMultiSystem],
         rows: &[GpuAvbdRow],
     ) -> Result<(), GpuDispatchError> {
-        if systems.len() > self.max_bodies {
-            return Err(capacity_error("systems", systems.len(), self.max_bodies));
-        }
-        if rows.len() > self.max_rows {
-            return Err(capacity_error("rows", rows.len(), self.max_rows));
-        }
-        let scene_pairs_staged = systems.iter().any(|system| system.pair_count != 0.0);
-        // A colour can clear pair_count on out-of-colour neighbours even though
-        // the kernel reads their velocities. If any body owns scene pairs, every
-        // record in the roster must therefore carry body-state velocities.
-        if scene_pairs_staged && systems.iter().any(|system| system.flags[1] != 1.0) {
-            return Err(GpuDispatchError::StateKindMismatch);
-        }
-        let metadata: Vec<_> = systems
-            .iter()
-            .map(|system| StagedSystem {
-                pair_start: system.pair_start,
-                pair_count: system.pair_count,
-            })
-            .collect();
-        let mut staged = self
-            .staged_state
+        self.stage_systems_metadata(systems, rows)?;
+        let slots = self
+            .color_slots
             .lock()
             .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
-        if !systems.is_empty() {
-            self.queue
-                .write_buffer(&self.sys_buf, 0, bytemuck::cast_slice(systems));
-        }
-        if !rows.is_empty() {
-            self.queue
-                .write_buffer(&self.row_buf, 0, bytemuck::cast_slice(rows));
-        }
-        staged.systems = metadata;
-        staged.scene_pairs_staged = scene_pairs_staged;
+        self.write_color_systems(&slots, 0, systems, rows);
         Ok(())
     }
 
@@ -1959,8 +2271,7 @@ impl WgpuAvbdMultiSolver {
     /// Returns `SceneRequired` when the last upload contains device-scene pairs.
     pub fn solve(&self, count: u32, dt: f32) -> Result<(), GpuDispatchError> {
         self.ensure_host_rows_only()?;
-        self.solve_with_points_off(count, 0, dt);
-        Ok(())
+        self.solve_with_points_off(count, 0, dt)
     }
 
     fn ensure_host_rows_only(&self) -> Result<(), GpuDispatchError> {
@@ -1986,26 +2297,34 @@ impl WgpuAvbdMultiSolver {
     ) -> Result<(), GpuDispatchError> {
         let scene_id = self.upload_scene(scene)?;
         let points_off = self.validate_staged_scene(scene_id)?;
-        self.solve_with_points_off(count, points_off, dt);
-        Ok(())
+        self.solve_with_points_off(count, points_off, dt)
     }
 
-    fn solve_with_points_off(&self, count: u32, points_off: u32, dt: f32) {
+    fn solve_with_points_off(
+        &self,
+        count: u32,
+        points_off: u32,
+        dt: f32,
+    ) -> Result<(), GpuDispatchError> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         assert!(
             usize::try_from(count).unwrap_or(usize::MAX) <= self.max_bodies,
             "solve count {count} exceeds max_bodies {}",
             self.max_bodies
         );
+        let groups = multi_workgroups(
+            count,
+            self.device.limits().max_compute_workgroups_per_dimension,
+        )?;
         self.write_params(count, points_off, dt);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_multi"),
             });
-        self.encode_dispatch(&mut encoder, count);
+        self.encode_dispatch(&mut encoder, groups)?;
         self.queue.submit([encoder.finish()]);
         self.device
             .poll(wgpu::PollType::Wait {
@@ -2013,6 +2332,7 @@ impl WgpuAvbdMultiSolver {
                 timeout: None,
             })
             .ok();
+        Ok(())
     }
 
     /// Upload each body's live pose into the pose buffer.
@@ -2090,7 +2410,9 @@ impl WgpuAvbdMultiSolver {
         if scene.id != scene_id {
             return Err(GpuDispatchError::SceneSnapshotMismatch);
         }
-        validate_staged_systems(&staged.systems, scene)?;
+        for systems in &staged.systems {
+            validate_staged_systems(systems, scene)?;
+        }
         Ok(SceneMetadata {
             id: scene.id,
             pairs: scene.id.pairs,
@@ -2158,28 +2480,74 @@ impl WgpuAvbdMultiSolver {
         Ok(scene_id)
     }
 
-    /// Write the two uniforms the kernel reads.
+    /// Write host-row-only uniforms; zero joints selects the compatibility path.
     fn write_params(&self, count: u32, points_off: u32, dt: f32) {
-        // Pairs start at word zero. Word 1 is reserved for a future scene atlas;
-        // word 2 carries the checked point-region offset.
+        self.write_params_with_joints(count, 0, points_off, 0, dt);
+    }
+
+    /// Write uniforms for a packed scene, including device joint row assembly.
+    fn write_packed_params(
+        &self,
+        count: u32,
+        metadata: SceneMetadata,
+        dt: f32,
+    ) -> Result<(), GpuDispatchError> {
+        self.write_params_with_joints(
+            count,
+            metadata.joints_u32()?,
+            metadata.points_off,
+            metadata.joints_off,
+            dt,
+        );
+        Ok(())
+    }
+
+    fn write_params_with_joints(
+        &self,
+        count: u32,
+        joints: u32,
+        points_off: u32,
+        joints_off: u32,
+        dt: f32,
+    ) {
         self.queue.write_buffer(
             &self.count_buf,
             0,
-            bytemuck::cast_slice(&[count, 0, points_off, 0]),
+            bytemuck::cast_slice(&[count, joints, points_off, joints_off]),
         );
         self.queue
             .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
     }
 
-    /// Record the dispatch pass into `encoder`.
-    fn encode_dispatch(&self, encoder: &mut wgpu::CommandEncoder, count: u32) {
+    /// Record one primal dispatch into `encoder`.
+    fn encode_primal_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bind_group: &wgpu::BindGroup,
+        groups: u32,
+    ) {
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("physics_avbd_multi_pass"),
             timestamp_writes: None,
         });
         cpass.set_pipeline(&self.pipeline);
-        cpass.set_bind_group(0, &self.bind_group, &[]);
-        cpass.dispatch_workgroups(count.div_ceil(MIN_BUFFER_CAP as u32), 1, 1);
+        cpass.set_bind_group(0, bind_group, &[]);
+        cpass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    /// Record the slot-0 dispatch, used by the single-colour entries.
+    fn encode_dispatch(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        groups: u32,
+    ) -> Result<(), GpuDispatchError> {
+        let slots = self
+            .color_slots
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+        let bind_group = self.color_bind_group(&slots, 0);
+        self.encode_primal_pass(encoder, bind_group, groups);
+        Ok(())
     }
 
     /// One full sweep round trip in a **single submission**: upload, dispatch
@@ -2241,17 +2609,45 @@ impl WgpuAvbdMultiSolver {
         self.upload(systems, rows)?;
         self.upload_poses(poses);
         let (scene_id, dual_metadata) = mode.stage(self)?;
-        let points_off = self.validate_staged_scene(scene_id)?;
-        self.write_params(count as u32, points_off, dt);
+        let scene_metadata = self.staged_scene_metadata(scene_id)?;
+        self.write_packed_params(count as u32, scene_metadata, dt)?;
+        let groups = multi_workgroups(
+            count as u32,
+            self.device.limits().max_compute_workgroups_per_dimension,
+        )?;
         let live = count as u64;
+        self.submit_round_trip(live, groups, dual_metadata)?;
+        let (deltas, oks) = self.read_round_trip(live)?;
+        let dual_scene = dual_metadata
+            .map(|metadata| self.map_contact_dual_scene(metadata))
+            .transpose()?;
+        Ok(MultiSweepReadback {
+            deltas,
+            oks,
+            dual_scene,
+        })
+    }
+
+    /// Encode one primal pass, the optional duals and the readbacks, then submit.
+    fn submit_round_trip(
+        &self,
+        live: u64,
+        groups: u32,
+        dual_metadata: Option<SceneMetadata>,
+    ) -> Result<(), GpuDispatchError> {
+        let slots = self
+            .color_slots
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_multi_round_trip"),
             });
-        self.encode_dispatch(&mut encoder, count as u32);
+        let bind_group = self.color_bind_group(&slots, 0);
+        self.encode_primal_pass(&mut encoder, bind_group, groups);
         if let Some(metadata) = dual_metadata {
-            self.encode_contact_dual_readback(&mut encoder, metadata)?;
+            self.encode_contact_dual_readback(&mut encoder, &slots, metadata)?;
         }
         // Copy only the live prefix: the deltas the kernel wrote and their flags.
         encoder.copy_buffer_to_buffer(
@@ -2261,9 +2657,12 @@ impl WgpuAvbdMultiSolver {
             0,
             live * super::GPU_BODY_STRIDE,
         );
-        encoder.copy_buffer_to_buffer(&self.ok_buf, 0, &self.readback_ok, 0, live * F32_BYTES);
+        encoder.copy_buffer_to_buffer(&self.ok_buf, 0, &slots.readback_ok, 0, live * F32_BYTES);
         // The kernel integrated the pose; this copy is the once-per-step
         // readback the device loop is built around.
+        #[cfg(test)]
+        self.pose_readback_copies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         encoder.copy_buffer_to_buffer(
             &self.pose_buf,
             0,
@@ -2272,10 +2671,21 @@ impl WgpuAvbdMultiSolver {
             live * GpuAvbdPose::STRIDE,
         );
         self.queue.submit([encoder.finish()]);
-        super::wait_for_device(&self.device)?;
+        super::wait_for_device(&self.device)
+    }
+
+    /// Map the delta and `ok` readbacks of the last [`Self::submit_round_trip`].
+    fn read_round_trip(
+        &self,
+        live: u64,
+    ) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
+        let slots = self
+            .color_slots
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
         let delta_span = live * super::GPU_BODY_STRIDE;
         let delta_slice = self.readback_delta.slice(0..delta_span);
-        let ok_slice = self.readback_ok.slice(0..live * F32_BYTES);
+        let ok_slice = slots.readback_ok.slice(0..live * F32_BYTES);
         super::await_map(&self.device, &delta_slice)?;
         if let Err(e) = super::await_map(&self.device, &ok_slice) {
             self.readback_delta.unmap();
@@ -2291,20 +2701,13 @@ impl WgpuAvbdMultiSolver {
             }
             _ => {
                 self.readback_delta.unmap();
-                self.readback_ok.unmap();
+                slots.readback_ok.unmap();
                 return Err(GpuDispatchError::CallbackLost);
             }
         };
         self.readback_delta.unmap();
-        self.readback_ok.unmap();
-        let dual_scene = dual_metadata
-            .map(|metadata| self.map_contact_dual_scene(metadata))
-            .transpose()?;
-        Ok(MultiSweepReadback {
-            deltas,
-            oks,
-            dual_scene,
-        })
+        slots.readback_ok.unmap();
+        Ok((deltas, oks))
     }
 
     /// Download per-body deltas + breakdown flags. See [`WgpuAvbdSolver::try_download`].
@@ -2312,52 +2715,34 @@ impl WgpuAvbdMultiSolver {
     /// # Errors
     /// [`GpuDispatchError`] when either device mapping or either mapped-range view fails.
     pub fn try_download(&self) -> Result<(Vec<GpuBodyState>, Vec<f32>), GpuDispatchError> {
-        let delta_size =
-            self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64 * super::GPU_BODY_STRIDE;
-        let ok_size = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64 * F32_BYTES;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("physics_avbd_multi_dl"),
-            });
-        encoder.copy_buffer_to_buffer(&self.delta_buf, 0, &self.readback_delta, 0, delta_size);
-        encoder.copy_buffer_to_buffer(&self.ok_buf, 0, &self.readback_ok, 0, ok_size);
-        self.queue.submit([encoder.finish()]);
+        let live = self.max_bodies.next_power_of_two().max(MIN_BUFFER_CAP) as u64;
+        {
+            let slots = self
+                .color_slots
+                .lock()
+                .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("physics_avbd_multi_dl"),
+                });
+            encoder.copy_buffer_to_buffer(
+                &self.delta_buf,
+                0,
+                &self.readback_delta,
+                0,
+                live * super::GPU_BODY_STRIDE,
+            );
+            encoder.copy_buffer_to_buffer(&self.ok_buf, 0, &slots.readback_ok, 0, live * F32_BYTES);
+            self.queue.submit([encoder.finish()]);
+        }
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: None,
             })
             .ok();
-        let delta_slice = self.readback_delta.slice(..);
-        let ok_slice = self.readback_ok.slice(..);
-        super::await_map(&self.device, &delta_slice)?;
-        if let Err(e) = super::await_map(&self.device, &ok_slice) {
-            self.readback_delta.unmap();
-            return Err(e);
-        }
-        match (delta_slice.get_mapped_range(), ok_slice.get_mapped_range()) {
-            (Ok(delta_mapped), Ok(ok_mapped)) => {
-                let deltas = bytemuck::cast_slice(&delta_mapped).to_vec();
-                drop(delta_mapped);
-                self.readback_delta.unmap();
-                let oks = bytemuck::cast_slice(&ok_mapped).to_vec();
-                drop(ok_mapped);
-                self.readback_ok.unmap();
-                Ok((deltas, oks))
-            }
-            (Ok(delta_mapped), Err(e)) => {
-                drop(delta_mapped);
-                self.readback_delta.unmap();
-                Err(e.into())
-            }
-            (Err(e), Ok(ok_mapped)) => {
-                drop(ok_mapped);
-                self.readback_ok.unmap();
-                Err(e.into())
-            }
-            (Err(e), Err(_)) => Err(e.into()),
-        }
+        self.read_round_trip(live)
     }
 
     /// Run `iters` primal sweeps back to back in **one** command buffer.
@@ -2384,8 +2769,7 @@ impl WgpuAvbdMultiSolver {
         iters: u32,
     ) -> Result<(), GpuDispatchError> {
         self.ensure_host_rows_only()?;
-        self.solve_iterations_with_points_off(count, dt, iters, 0);
-        Ok(())
+        self.solve_iterations_with_points_off(count, dt, iters, 0)
     }
 
     /// Run `iters` sweeps in one submission, rebuilding contacts from `scene`.
@@ -2401,14 +2785,23 @@ impl WgpuAvbdMultiSolver {
     ) -> Result<(), GpuDispatchError> {
         let scene_id = self.upload_scene(scene)?;
         let points_off = self.validate_staged_scene(scene_id)?;
-        self.solve_iterations_with_points_off(count, dt, iters, points_off);
-        Ok(())
+        self.solve_iterations_with_points_off(count, dt, iters, points_off)
     }
 
-    fn solve_iterations_with_points_off(&self, count: u32, dt: f32, iters: u32, points_off: u32) {
+    fn solve_iterations_with_points_off(
+        &self,
+        count: u32,
+        dt: f32,
+        iters: u32,
+        points_off: u32,
+    ) -> Result<(), GpuDispatchError> {
         if count == 0 || iters == 0 {
-            return;
+            return Ok(());
         }
+        let groups = multi_workgroups(
+            count,
+            self.device.limits().max_compute_workgroups_per_dimension,
+        )?;
         self.write_params(count, points_off, dt);
         let mut encoder = self
             .device
@@ -2419,16 +2812,15 @@ impl WgpuAvbdMultiSolver {
         // barrier between passes, so the next dispatch observes the poses the
         // previous one wrote. Dispatches inside a single pass get no such
         // guarantee for read_write storage.
-        let groups = count.div_ceil(MIN_BUFFER_CAP as u32);
+        let slots = self
+            .color_slots
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+        let bind_group = self.color_bind_group(&slots, 0);
         for _ in 0..iters {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("physics_avbd_multi_iters_pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.pipeline);
-            cpass.set_bind_group(0, &self.bind_group, &[]);
-            cpass.dispatch_workgroups(groups, 1, 1);
+            self.encode_primal_pass(&mut encoder, bind_group, groups);
         }
+        drop(slots);
         self.queue.submit([encoder.finish()]);
         self.device
             .poll(wgpu::PollType::Wait {
@@ -2436,6 +2828,7 @@ impl WgpuAvbdMultiSolver {
                 timeout: None,
             })
             .ok();
+        Ok(())
     }
 
     /// Run one AVBD primal sweep on the device and fold the solved deltas
@@ -2450,8 +2843,9 @@ impl WgpuAvbdMultiSolver {
     /// reported breakdown.
     ///
     /// The host still owns the iterations; this primal-only API leaves any dual
-    /// update to the caller (the fused staged-scene API combines the last colour
-    /// with contact dual). The point of the slice is one sweep with **per-body CSR row ranges**
+    /// update to the caller. The single-colour staged API combines primal with
+    /// contact/joint duals, and the engine uses the unified multi-colour entry.
+    /// The point of this slice is one sweep with **per-body CSR row ranges**
     /// (`row_start`/`row_count`), so a body touches only its own rows instead
     /// of scanning every constraint in the scene.
     ///
@@ -2469,6 +2863,7 @@ impl WgpuAvbdMultiSolver {
         self.sweep_body_deltas_impl(bodies, input, active, dt)
     }
 
+    // qual:api — public single-colour staged compatibility entry used by low-level callers and tests.
     /// Apply one sweep using a scene already staged by [`Self::upload_scene`].
     ///
     /// Systems and poses are still refreshed for the current colour. This
@@ -2554,11 +2949,34 @@ impl WgpuAvbdMultiSolver {
 
 #[cfg(test)]
 mod scene_capacity_tests {
+    use super::*;
+
     #[test]
     fn rounding_is_clamped_to_the_device_limit() {
         let cap = super::scene_buffer_cap(200, 200 * super::F32_BYTES)
             .expect("the unrounded scene fits exactly");
         assert_eq!(cap, 200 * super::F32_BYTES);
         assert!(super::scene_buffer_cap(201, 200 * super::F32_BYTES).is_err());
+    }
+
+    #[test]
+    fn colour_slot_bytes_report_typed_capacity_errors() {
+        assert_eq!(slot_bytes(100, 2, 250, "slots").unwrap(), 200);
+        assert!(matches!(
+            slot_bytes(100, 3, 250, "slots"),
+            Err(GpuDispatchError::CapacityExceeded {
+                resource: "slots",
+                needed: 300,
+                capacity: 250,
+            })
+        ));
+        assert!(matches!(
+            slot_bytes(u64::MAX, 2, u64::MAX, "slots"),
+            Err(GpuDispatchError::CapacityExceeded {
+                resource: "slots",
+                needed: u64::MAX,
+                ..
+            })
+        ));
     }
 }

@@ -1736,11 +1736,13 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
 - **GPU AVBD rung 2 ✅ уже был** (`bd3bad1`: `avbd_row_kernel`,
   плотный 6×6 LDL, round-trip с допуском, opt-in `set_gpu_avbd`);
   волной закрыт только док-долг («rung 1» → «rung 2» в `avbd/mod.rs`).
-  Rung 3: CSR-свип, residual и интеграция позы на устройстве ✅, контактные
-  строки из упакованной device scene ✅, contact dual-update и Ball/Fixed joint
-  dual-update на устройстве ✅; последний colour primal+contact dual+joint dual
-  записывается в одну submission ✅. Остаток — device-resident loop всего шага
-  без per-colour host readbacks.
+  Rung 3: CSR-свип, residual и интеграция позы на устройстве ✅, contact и
+  Ball/Fixed joint rows из live poses в упакованной device scene ✅, оба
+  dual-update на устройстве ✅; все colours и duals записываются в одну
+  submission с одним pose readback на итерацию ✅. Остаток — device-resident
+  loop всего `ITERS`-шага без host readbacks между итерациями и отдельные
+  benchmarks с медианой/разбросом (включая время создания pipeline и загрузки
+  модуля ядра); ускорение не заявляется до замеров.
 - **Cross-solver joints ✅ v1** (`joint.rs`/`split.rs`/`lib.rs`):
   `pin_body_solver` + coupling-пасс (`couple_cross_joints`: PBD-проекция
   4 релаксации + velocity-импульс, канонический порядок, mass-restore),

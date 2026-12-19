@@ -1,13 +1,13 @@
 //! Device contact-dual dispatch and packed-scene readback for the multi solver.
 //!
-//! The primal and dual entries share systems, poses, scene and uniforms. A dual
-//! dispatch changes only contact-point dual state; body poses and host-stamped
-//! joint rows are untouched. Every operation validates the staged scene token so
-//! a stale upload cannot be mutated or downloaded accidentally.
+//! The primal and dual entries share systems, poses, scene and uniforms. Dual
+//! dispatches change only packed contact-point and Ball/Fixed joint dual state;
+//! body poses and compatibility rows are untouched. Every operation validates
+//! the staged scene token so a stale upload cannot be mutated or downloaded.
 
 use super::{
-    F32_BYTES, GpuAvbdSceneId, GpuAvbdStagedInput, GpuDispatchError, MultiSweepMode, SceneMetadata,
-    WgpuAvbdMultiSolver,
+    ColorSlots, F32_BYTES, GpuAvbdSceneId, GpuAvbdStagedInput, GpuDispatchError, MultiSweepMode,
+    SceneMetadata, WgpuAvbdMultiSolver,
 };
 use crate::body::RigidBody;
 use crate::gpu::{GpuContactScene, GpuContactSceneError};
@@ -80,7 +80,7 @@ impl SceneMetadata {
         })
     }
 
-    fn joints_u32(self) -> Result<u32, GpuDispatchError> {
+    pub(super) fn joints_u32(self) -> Result<u32, GpuDispatchError> {
         u32::try_from(self.joints).map_err(|_| {
             GpuContactSceneError::IndexOverflow {
                 field: "joints",
@@ -110,6 +110,7 @@ impl WgpuAvbdMultiSolver {
     pub(super) fn encode_contact_dual(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        slots: &ColorSlots,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
         let pairs = metadata.pairs_u32()?;
@@ -125,7 +126,7 @@ impl WgpuAvbdMultiSolver {
             timestamp_writes: None,
         });
         cpass.set_pipeline(&self.contact_dual_pipeline);
-        cpass.set_bind_group(0, &self.contact_dual_bind_group, &[]);
+        cpass.set_bind_group(0, self.contact_dual_bind_group(slots), &[]);
         cpass.dispatch_workgroups(groups, 1, 1);
         Ok(())
     }
@@ -133,6 +134,7 @@ impl WgpuAvbdMultiSolver {
     fn encode_joint_dual(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        slots: &ColorSlots,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
         let joints = metadata.joints_u32()?;
@@ -148,7 +150,7 @@ impl WgpuAvbdMultiSolver {
             timestamp_writes: None,
         });
         cpass.set_pipeline(&self.joint_dual_pipeline);
-        cpass.set_bind_group(0, &self.contact_dual_bind_group, &[]);
+        cpass.set_bind_group(0, self.contact_dual_bind_group(slots), &[]);
         cpass.dispatch_workgroups(groups, 1, 1);
         Ok(())
     }
@@ -156,10 +158,11 @@ impl WgpuAvbdMultiSolver {
     fn encode_dual(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        slots: &ColorSlots,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
-        self.encode_contact_dual(encoder, metadata)?;
-        self.encode_joint_dual(encoder, metadata)
+        self.encode_contact_dual(encoder, slots, metadata)?;
+        self.encode_joint_dual(encoder, slots, metadata)
     }
 
     fn encode_dual_state_readback(
@@ -184,9 +187,10 @@ impl WgpuAvbdMultiSolver {
     pub(super) fn encode_contact_dual_readback(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        slots: &ColorSlots,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
-        self.encode_dual(encoder, metadata)?;
+        self.encode_dual(encoder, slots, metadata)?;
         self.encode_dual_state_readback(encoder, metadata)
     }
 
@@ -240,12 +244,17 @@ impl WgpuAvbdMultiSolver {
         if metadata.pairs == 0 && metadata.joints == 0 {
             return Ok(());
         }
+        let slots = self
+            .color_slots
+            .lock()
+            .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_avbd_contact_dual"),
             });
-        self.encode_dual(&mut encoder, metadata)?;
+        self.encode_dual(&mut encoder, &slots, metadata)?;
+        drop(slots);
         self.queue.submit([encoder.finish()]);
         super::super::wait_for_device(&self.device)?;
         Ok(())
@@ -253,13 +262,13 @@ impl WgpuAvbdMultiSolver {
 
     /// Download the current packed scene, including device-updated dual state.
     ///
-    /// Only the mutable point region is copied from the device. The returned
-    /// pair prefix comes from the immutable staged upload, preserving the full
-    /// packed-scene result without a second pair-region round trip.
+    /// Only the mutable point/joint region is copied from the device. The
+    /// returned pair prefix comes from the immutable staged upload, preserving
+    /// the full packed-scene result without a second pair-prefix round trip.
     ///
     /// # Errors
     /// Returns an error for a stale token, invalid staged CSR state, or a failed
-    /// point-region readback or device poll.
+    /// mutable-region readback or device poll.
     pub fn download_scene(
         &self,
         scene_id: GpuAvbdSceneId,
@@ -282,6 +291,7 @@ impl WgpuAvbdMultiSolver {
         self.map_contact_dual_scene(metadata)
     }
 
+    // qual:api — public single-colour staged device entry used by low-level callers and parity tests.
     /// Run the last colour's primal and the contact-dual update in one submission.
     ///
     /// The compute-pass boundary makes the integrated poses visible to the dual

@@ -12,14 +12,14 @@ use ornis_physics::engine::{
 use ornis_physics::gpu::{
     AVBD_MULTI_ENTRY, AVBD_ROW_ENTRY, AVBD_STUB_ENTRY, DispatchReport,
     GPU_AVBD_MULTI_SYSTEM_STRIDE, GPU_AVBD_ROW_STRIDE, GPU_AVBD_SYSTEM_STRIDE, GPU_BATCH_STRIDE,
-    GPU_BODY_STRIDE, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass, GpuAvbdMultiSystem, GpuAvbdPose,
-    GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem, GpuBatch, GpuBodyState,
-    GpuContactPair, GpuContactScene, GpuContactSceneError, GpuDispatchError, GpuSequentialImpulse,
-    LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver, WgpuAvbdMultiSolver, WgpuAvbdSolver,
-    avbd_diag_solve_cpu, avbd_dual_update_scalar, avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu,
-    avbd_multi_wgsl, avbd_row_wgsl, avbd_stage_contact_solve, avbd_stage_multi_solve,
-    avbd_stamp_row_cpu, avbd_stub_wgsl, contact_solver_wgsl, pack_single_point_batches,
-    solve_params_bool,
+    GPU_BODY_STRIDE, GpuAvbdColorInput, GpuAvbdDispatch, GpuAvbdDual, GpuAvbdMass,
+    GpuAvbdMultiSystem, GpuAvbdPose, GpuAvbdRow, GpuAvbdSceneInput, GpuAvbdStub, GpuAvbdSystem,
+    GpuBatch, GpuBodyState, GpuContactPair, GpuContactScene, GpuContactSceneError,
+    GpuDispatchError, GpuSequentialImpulse, LaneInput, SI_CONTACT_ENTRY, WgpuAvbdDualSolver,
+    WgpuAvbdMultiSolver, WgpuAvbdSolver, avbd_diag_solve_cpu, avbd_dual_update_scalar,
+    avbd_inertial_hessian_diag, avbd_ldl_6x6_cpu, avbd_multi_wgsl, avbd_row_wgsl,
+    avbd_stage_contact_solve, avbd_stage_multi_solve, avbd_stamp_row_cpu, avbd_stub_wgsl,
+    contact_solver_wgsl, pack_single_point_batches, solve_params_bool,
 };
 use std::sync::Arc;
 
@@ -1637,6 +1637,73 @@ fn avbd_multi_scene_capacity_and_host_row_contracts_are_typed_errors() {
         solver.sweep_round_trip_staged_scene(&[system], &[], &[], empty_scene, 1.0 / 60.0),
         Err(GpuDispatchError::SceneSnapshotMismatch)
     ));
+}
+
+#[test]
+fn avbd_multi_fused_colours_validate_snapshots_and_slot_capacity() {
+    let Some((solver, mass)) = multi_scene_contract_fixture() else {
+        return;
+    };
+    let systems = [GpuAvbdMultiSystem::from_residual(mass, [0.0; 6], 0, 0)];
+    let rows: [GpuAvbdRow; 0] = [];
+    let poses = [GpuAvbdPose::new([0.0; 3], [0.0, 0.0, 0.0, 1.0])];
+    let scene_id = solver
+        .upload_scene(&GpuContactScene::default())
+        .expect("empty scene");
+    let mut bodies = [RigidBody::new_sphere(Vec3::ZERO, 0.5, 1.0)];
+    let empty_systems: [GpuAvbdMultiSystem; 0] = [];
+    let empty_first = [
+        GpuAvbdColorInput::new(&empty_systems, &rows),
+        GpuAvbdColorInput::new(&systems, &rows),
+    ];
+    assert!(matches!(
+        solver.sweep_body_deltas_dual_staged_colors(
+            &mut bodies,
+            &poses,
+            &empty_first,
+            scene_id,
+            &[true],
+            1.0 / 60.0,
+        ),
+        Err(GpuDispatchError::SceneSnapshotMismatch)
+    ));
+    assert_eq!(bodies[0].position, Vec3::ZERO);
+
+    // Poses are staged once for the whole sweep, so their roster must match
+    // the per-colour systems roster.
+    let two_poses = [poses[0], poses[0]];
+    let one_color = [GpuAvbdColorInput::new(&systems, &rows)];
+    assert!(matches!(
+        solver.sweep_body_deltas_dual_staged_colors(
+            &mut bodies,
+            &two_poses,
+            &one_color,
+            scene_id,
+            &[true],
+            1.0 / 60.0,
+        ),
+        Err(GpuDispatchError::SceneSnapshotMismatch)
+    ));
+
+    let too_many: Vec<_> = (0..65)
+        .map(|_| GpuAvbdColorInput::new(&systems, &rows))
+        .collect();
+    assert!(matches!(
+        solver.sweep_body_deltas_dual_staged_colors(
+            &mut bodies,
+            &poses,
+            &too_many,
+            scene_id,
+            &[true],
+            1.0 / 60.0,
+        ),
+        Err(GpuDispatchError::CapacityExceeded {
+            resource: "colour slots",
+            needed: 65,
+            capacity: 64,
+        })
+    ));
+    assert_eq!(bodies[0].position, Vec3::ZERO);
 }
 
 #[test]
