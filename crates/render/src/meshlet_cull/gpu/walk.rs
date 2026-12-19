@@ -182,6 +182,7 @@ pub(super) struct DagWalk {
     /// record.
     staged: Option<u32>,
     /// The passes of the last recorded walk, for its counts' readback.
+    #[cfg(feature = "test-util")]
     recorded: Option<u32>,
 }
 
@@ -224,6 +225,7 @@ impl DagWalk {
                 DISPATCH_USAGE,
             ),
             staged: None,
+            #[cfg(feature = "test-util")]
             recorded: None,
         }
     }
@@ -387,13 +389,17 @@ impl MeshletCull {
             passes,
             stride: built.stride,
         };
-        built.recorded = Some(passes.passes);
+        #[cfg(feature = "test-util")]
+        {
+            built.recorded = Some(passes.passes);
+        }
         walk.walked = true;
         Some(passes)
     }
 
     /// The walk's counts and the last walk's passes (the pair pass's
     /// index); [`None`] when the last culling did not walk.
+    #[cfg(feature = "test-util")]
     pub(super) fn walk_readback(&self) -> Option<(&wgpu::Buffer, u32)> {
         let built = self.walk.built.as_ref().filter(|_| self.walk.walked)?;
         Some((&built.counts, built.recorded?))
