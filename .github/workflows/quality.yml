@@ -380,7 +380,8 @@ jobs:
       - name: Install system dependencies
         timeout-minutes: 20
         run: |
-          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mesa-vulkan-drivers mold \
+          # gdb: native-stack backtrace of a crashing test binary (#410).
+          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config mesa-vulkan-drivers mold gdb \
             libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
 
       - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
@@ -398,6 +399,28 @@ jobs:
         with:
           shared-key: quality
 
+      # Diagnostics for the SIGSEGV of #410: the crash is in the native
+      # Vulkan stack (Mesa lavapipe), so it leaves no Rust panic or
+      # backtrace. Record the driver version and let the kernel write cores
+      # into target/cores; the failure-only step below unwinds them.
+      # Everything here is best effort and must never fail the job.
+      - name: Record Vulkan driver and enable core dumps
+        shell: bash
+        run: |
+          mkdir -p target/cores
+          {
+            dpkg-query -W -f='${Package} ${Version}\n' mesa-vulkan-drivers libvulkan1 2>/dev/null || true
+            for icd in /usr/share/vulkan/icd.d/*.json; do
+              [ -f "$icd" ] && { echo "ICD $icd:"; cat "$icd"; }
+            done || true
+          } | tee target/vulkan-driver.txt
+          # Test subprocesses inherit this together with the gate step's
+          # `ulimit -c unlimited`, so a native crash writes its core to one
+          # known directory. Absolute on purpose: independent of the
+          # crashing process's CWD.
+          sudo sysctl -w "kernel.core_pattern=$PWD/target/cores/core.%e.%p.%t" || true
+          echo "core_pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo '?')"
+
       - name: Quality gate (test shard)
         id: gate
         shell: bash
@@ -409,14 +432,52 @@ jobs:
         run: |
           mkdir -p target
           node --version
+          # The driver version goes into the shard log so the crash
+          # artifact carries it even when the raw job output is gone (#410).
+          cat target/vulkan-driver.txt 2>/dev/null || true
+          # A crashing test subprocess inherits this, so its core lands in
+          # target/cores (see kernel.core_pattern above). Guarded: a
+          # refused limit must never fail the gate before the tests run.
+          ulimit -c unlimited || echo "ulimit -c unlimited refused (limit: $(ulimit -c))"
           cargo xtask quality --ci --only test,test-render,test-lockfree 2>&1 | tee target/quality-test.log
+
+      # Best effort only: missing cores, gdb or symbols just shorten the
+      # report, they never fail the job (#410). A core exists only when a
+      # native crash happened, so this normally prints "no core file".
+      - name: Core dump backtrace (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p target/cores
+          # `|| true`: find may hit unreadable dirs and the runner shell is
+          # `bash -e -o pipefail`; this step must never fail the job.
+          cores="$(find "$PWD" /tmp -maxdepth 5 -type f -name 'core.*' 2>/dev/null | sort -u || true)"
+          if [ -z "$cores" ]; then
+            echo "no core file found (core_pattern: $(cat /proc/sys/kernel/core_pattern 2>/dev/null || echo '?'))"
+            exit 0
+          fi
+          report="$PWD/target/cores/gdb-backtrace.txt"
+          : > "$report"
+          for core in $cores; do
+            {
+              echo "=== core: $core ==="
+              # -c only: gdb loads the executable from the core's own notes
+              # when it still exists at the original path.
+              timeout 180 gdb -batch -nx -ex 'set pagination off' \
+                -ex 'info sharedlibrary' -ex 'thread apply all bt' -c "$core"
+            } >> "$report" 2>&1 || true
+          done
+          tail -n 400 "$report" || true
 
       - name: Upload shard log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quality-log-test
-          path: target/quality-test.log
+          path: |
+            target/quality-test.log
+            target/vulkan-driver.txt
+            target/cores/
           retention-days: 7
           if-no-files-found: warn
 
