@@ -2647,7 +2647,23 @@ impl WgpuAvbdMultiSolver {
             .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
     }
 
-    /// Record one primal dispatch into `encoder`.
+    /// Record one primal dispatch into an already open compute pass.
+    ///
+    /// wgpu-core drains storage barriers before every dispatch, including
+    /// dispatches inside one pass, so a caller may record several dependent
+    /// dispatches back to back (see [`Self::encode_primal_pass`]).
+    fn encode_primal_dispatch(
+        &self,
+        cpass: &mut wgpu::ComputePass<'_>,
+        bind_group: &wgpu::BindGroup,
+        groups: u32,
+    ) {
+        cpass.set_pipeline(&self.pipeline);
+        cpass.set_bind_group(0, bind_group, &[]);
+        cpass.dispatch_workgroups(groups, 1, 1);
+    }
+
+    /// Record one primal dispatch in its own compute pass.
     fn encode_primal_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2658,9 +2674,7 @@ impl WgpuAvbdMultiSolver {
             label: Some("physics_avbd_multi_pass"),
             timestamp_writes: None,
         });
-        cpass.set_pipeline(&self.pipeline);
-        cpass.set_bind_group(0, bind_group, &[]);
-        cpass.dispatch_workgroups(groups, 1, 1);
+        self.encode_primal_dispatch(&mut cpass, bind_group, groups);
     }
 
     /// Record the slot-0 dispatch, used by the single-colour entries.
