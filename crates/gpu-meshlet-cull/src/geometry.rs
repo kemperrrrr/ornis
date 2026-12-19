@@ -233,17 +233,46 @@ const FAR: usize = 5;
 /// Lane of a plane's distance term.
 const W: usize = 3;
 
-/// Whether the meshlet's world sphere ([`world_sphere`]) lies wholly
-/// beyond one of the six planes. Every plane is read unconditionally and
-/// the six distances fold into one minimum: no boolean crosses a branch.
+/// The world sphere of a hierarchy node's bounds (`center`, `radius` in
+/// object space: they hold the sphere of every meshlet below) —
+/// [`world_sphere`], grown once more by [`SPHERE_SLACK`] of its reach and
+/// by [`ROUNDING`] times the magnitudes of its centre's terms. A node
+/// [`sphere_outside`] drops then holds only meshlets [`outside_frustum`]
+/// drops, as computed and not only in exact arithmetic (for models
+/// without shear, as the meshlet's own test assumes): the meshlet's own
+/// slack already covers the rounding of its centre apart from the node's,
+/// and the growth is a margin on top for the rounding the device's plane
+/// dot may add (fused or reordered sums).
 #[inline(always)]
-pub(crate) fn outside_frustum(
-    params: &Uniform<MeshletParams, 0, 0>,
-    model: Model,
-    bounds: Bounds,
-) -> bool {
+pub(crate) fn node_sphere(model: Model, center: (f32, f32, f32), radius: f32) -> Sphere {
+    let bounds = Bounds {
+        center,
+        radius,
+        axis: (0.0, 0.0, 0.0),
+        cutoff: 1.0,
+    };
     let sphere = world_sphere(model, bounds);
-    let at = |distance: f32, offset: f32| distance + sphere.reach + ROUNDING * abs(offset);
+    let (size_x, size_y, size_z) = sphere.size;
+    Sphere {
+        reach: sphere.reach + sphere.reach * SPHERE_SLACK + ROUNDING * (size_x + size_y + size_z),
+        ..sphere
+    }
+}
+
+/// How far `sphere` may reach to the inner side of a plane its centre
+/// lies `distance` in front of, `offset` the plane's distance term (its
+/// rounding bound): negative when the sphere surely lies wholly beyond.
+#[inline(always)]
+pub(crate) fn plane_reach(sphere: Sphere, distance: f32, offset: f32) -> f32 {
+    distance + sphere.reach + ROUNDING * abs(offset)
+}
+
+/// Whether `sphere` lies wholly beyond one of the six planes
+/// ([`plane_reach`]). Every plane is read unconditionally and the six
+/// reaches fold into one minimum: no boolean crosses a branch.
+#[inline(always)]
+pub(crate) fn sphere_outside(params: &Uniform<MeshletParams, 0, 0>, sphere: Sphere) -> bool {
+    let at = |distance: f32, offset: f32| plane_reach(sphere, distance, offset);
     let (x, y, z) = (sphere.x, sphere.y, sphere.z);
     let left = at(
         params.plane_distance::<LEFT>(x, y, z),
@@ -273,4 +302,15 @@ pub(crate) fn outside_frustum(
         lesser(lesser(left, right), lesser(bottom, top)),
         lesser(near, far),
     ) < 0.0
+}
+
+/// Whether the meshlet's world sphere ([`world_sphere`]) lies wholly
+/// beyond one of the six planes ([`sphere_outside`]).
+#[inline(always)]
+pub(crate) fn outside_frustum(
+    params: &Uniform<MeshletParams, 0, 0>,
+    model: Model,
+    bounds: Bounds,
+) -> bool {
+    sphere_outside(params, world_sphere(model, bounds))
 }

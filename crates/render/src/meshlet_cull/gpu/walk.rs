@@ -107,9 +107,10 @@ const PARAMS_USAGE: wgpu::BufferUsages =
 /// Usage of the walk buffer: only the kernel writes and reads it.
 const WALKED_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE;
 /// Usage of the walk's counts: the kernel counts into them, the host
-/// zeroes them before every walk.
-const COUNTS_USAGE: wgpu::BufferUsages =
-    wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
+/// zeroes them before every walk, the device gates read them back.
+const COUNTS_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_DST)
+    .union(wgpu::BufferUsages::COPY_SRC);
 /// Usage of the passes' dispatch args.
 const DISPATCH_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::INDIRECT);
@@ -180,6 +181,8 @@ pub(super) struct DagWalk {
     /// The passes of the staged frame (the pair pass's index), until the
     /// record.
     staged: Option<u32>,
+    /// The passes of the last recorded walk, for its counts' readback.
+    recorded: Option<u32>,
 }
 
 impl DagWalk {
@@ -221,6 +224,7 @@ impl DagWalk {
                 DISPATCH_USAGE,
             ),
             staged: None,
+            recorded: None,
         }
     }
 
@@ -383,8 +387,16 @@ impl MeshletCull {
             passes,
             stride: built.stride,
         };
+        built.recorded = Some(passes.passes);
         walk.walked = true;
         Some(passes)
+    }
+
+    /// The walk's counts and the last walk's passes (the pair pass's
+    /// index); [`None`] when the last culling did not walk.
+    pub(super) fn walk_readback(&self) -> Option<(&wgpu::Buffer, u32)> {
+        let built = self.walk.built.as_ref().filter(|_| self.walk.walked)?;
+        Some((&built.counts, built.recorded?))
     }
 }
 

@@ -103,6 +103,11 @@ pub const NODE_WORDS: u32 = 12;
 const NODE_CENTER_WORD: u32 = 0;
 /// Word of the LOD sphere's radius.
 const NODE_RADIUS_WORD: u32 = 3;
+/// Word of the bounds' centre in a node's record: the sphere of every
+/// cluster below, for the meshlet culling's frustum test of the node.
+pub const NODE_BOUNDS_WORD: u32 = 4;
+/// Word of the bounds' radius.
+pub const NODE_BOUNDS_RADIUS_WORD: u32 = 7;
 /// Word of the LOD error.
 const NODE_ERROR_WORD: u32 = 8;
 

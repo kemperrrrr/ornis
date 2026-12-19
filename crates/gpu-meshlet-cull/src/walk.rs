@@ -18,9 +18,11 @@
 //!    `depth`, [`ROW_FIELD`] workgroups per row.
 //! 2. [`cs_main_meshlet_walk`] visits one entry per invocation: a pair of
 //!    a listed instance (its `PerObject` index) and a node — at depth `0`
-//!    each listed instance with the root. A node whose LOD sphere's error
-//!    surely does not show leaves nothing the cut draws below it, and the
-//!    entry ends there (`ornis_gpu_cluster_lod::walk::walk_node`). Otherwise
+//!    each listed instance with the root. A node whose bounds lie wholly
+//!    outside the frustum holds no meshlet `cs_main_meshlet`'s frustum
+//!    test keeps, and one whose LOD sphere's error surely does not show
+//!    leaves nothing the cut draws below it: either way the entry ends
+//!    there (`node_outside`, `ornis_gpu_cluster_lod::walk::walk_node`). Otherwise
 //!    a node queues its children for the next pass, and a leaf tests each
 //!    member as `cs_main_meshlet`'s LOD test does (`cut_miss`), appending
 //!    the instance and each cluster of its cut to the pairs.
@@ -46,7 +48,8 @@
 //! overflows. The node test leans toward showing by
 //! `ornis_gpu_cluster_lod::NODE_BAND`, so the walk finds exactly the pairs
 //! whose LOD test `cs_main_meshlet` passes, but for rounding between the
-//! two entries.
+//! two entries, less those of nodes wholly outside the frustum — pairs the
+//! pair pass would drop anyway.
 //!
 //! # Bindings
 //!
@@ -61,7 +64,10 @@
 //! | 0 | 18 | the walk buffer: the queue regions, the pairs, the passes' counts |
 //! | 0 | 19 | the walk's counts (atomic) |
 
-use ornis_gpu_cluster_lod::walk::{Children, NodeVisit, Queue, walk_dispatch, walk_node};
+use ornis_gpu_cluster_lod::walk::{
+    Children, NODE_BOUNDS_RADIUS_WORD, NODE_BOUNDS_WORD, NODE_WORDS, NodeVisit, Queue,
+    walk_dispatch, walk_node,
+};
 use ornis_gpu_cluster_lod::{LOD_WORDS, LodView, cut_miss, load_lod};
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
@@ -72,7 +78,7 @@ use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
 
-use crate::geometry::Model;
+use crate::geometry::{Model, node_sphere, sphere_outside};
 use crate::{
     COUNT_WORD_FIELD, DISPATCH_WORDS, EYE_FIELD, LOD_FIRST_FIELD, LOD_SCALE_FIELD, MeshletParams,
     RECORD_WORDS, REGION_FIELD, REGION_FIRST_FIELD, WORKGROUP, append, load_model,
@@ -147,6 +153,24 @@ struct Pairs {
     at: u32,
     /// Pairs the walk buffer holds.
     room: u32,
+}
+
+/// Whether node `node` of `instance`'s model lies wholly outside the
+/// frustum of `params`: its bounds ([`NODE_BOUNDS_WORD`]) hold the sphere
+/// of every meshlet below, and the grown sphere ([`node_sphere`]) drops
+/// only nodes whose every meshlet `cs_main_meshlet`'s frustum test drops.
+// qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
+#[inline(always)]
+fn node_outside(
+    params: &Uniform<MeshletParams, 0, 0>,
+    nodes: &Storage<f32, 0, 16, ReadOnly>,
+    model: Model,
+    node: u32,
+) -> bool {
+    let at = node * NODE_WORDS + NODE_BOUNDS_WORD;
+    let center = (nodes.load(at), nodes.load(at + 1), nodes.load(at + 2));
+    let radius = nodes.load(node * NODE_WORDS + NODE_BOUNDS_RADIUS_WORD);
+    sphere_outside(params, node_sphere(model, center, radius))
 }
 
 /// Tests each member of a leaf as `cs_main_meshlet`'s LOD test does and
@@ -229,7 +253,8 @@ pub fn cs_main_meshlet_walk_args(
 }
 
 /// Visits entry `y · row · WORKGROUP + id` of pass `depth`: drops it when
-/// its node's error surely does not show, else queues the node's children
+/// its node lies wholly outside the frustum (`node_outside`) or its
+/// error surely does not show, else queues the node's children
 /// for the next pass or, for a leaf, appends the instance with each member
 /// in its cut to the pairs.
 ///
@@ -291,6 +316,9 @@ pub fn cs_main_meshlet_walk(
             room,
         },
     };
+    if node_outside(&params, &nodes, node_visit.model, node) {
+        return;
+    }
     let members = walk_node(node_visit, &nodes, &tree, &walked, &counts);
     let visit = Visit {
         view: node_visit.view,

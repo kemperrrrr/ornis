@@ -3,6 +3,8 @@ use ornis_gpu_shader::abs;
 use crate::geometry::{Bounds, Model, Screen, cone_margin, pixel_gap, world_sphere};
 use crate::{CONE_SLACK, ROUNDING, SPHERE_SLACK, WORKGROUP, listed_groups};
 
+mod node;
+
 /// A model scaling by `scale` per axis, then moving by `w`.
 fn scaled(scale: (f32, f32, f32), w: (f32, f32, f32)) -> Model {
     Model {

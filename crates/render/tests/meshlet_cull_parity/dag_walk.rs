@@ -2,11 +2,13 @@
 //! field (the `cluster_lod` module's) culled through the walk into the
 //! first Hi-Z phase's deferred pairs and into the triangle stream. Either
 //! way the walk's pairs together must be the DAG reference's but for its
-//! ties, and the sink must split them as it splits the flat test's.
+//! ties, and the sink must split them as it splits the flat test's. The
+//! walk's frustum test of a node must drop pairs, never one the pair test
+//! keeps.
 
 use std::collections::BTreeSet;
 
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use ornis_render::meshlet_cull::{MeshletPair, MeshletScreen, MeshletView};
 
 use super::cluster_lod::{dag_bench, dag_reference, dag_soup, lod_view};
@@ -91,4 +93,59 @@ fn gpu_parity_meshlet_walk_streams_the_dag_cut() {
     );
     assert!(dropped < triangles, "the stream keeps triangles");
     assert_record(&run, ROOMY);
+}
+
+/// Shrink of clip `x` and `y` that widens the field's 55° view to 160°
+/// (`tan 27.5° / tan 80°`): from the same eye, the frustum then holds
+/// every listed instance whole.
+const WIDEN: f32 = 0.091_79;
+
+#[test]
+fn gpu_parity_meshlet_walk_drops_the_nodes_outside_the_frustum() {
+    let instances = field(Vec3::ZERO);
+    let view = lod_view();
+    let Some((bench, dag)) = dag_bench(&instances) else {
+        return;
+    };
+    let mut cull = bench.cull((ALL_ROWS, ALL_LEVELS));
+    let frame = bench.frames(&mut cull, (&view, &instances), |cull, encoder| {
+        cull.record((&bench.device, encoder), &bench.culler, &bench.geometry)
+    });
+    let (Some(run), Some(counts)) = (frame, cull.walk_counts(&bench.device, &bench.queue)) else {
+        return;
+    };
+    assert!(cull.walked(), "the frame walks the hierarchy");
+    let found = counts.last().copied().unwrap_or(0) as usize;
+    let scene = (
+        (&bench.set, &dag),
+        (instances.as_slice(), run.listed.as_slice()),
+    );
+    // Every pair inside the frustum (the cone test off) is found...
+    let frustum = MeshletView {
+        backface: false,
+        ..view
+    };
+    let (inside, inside_ties) = dag_reference(scene.0, scene.1, &frustum);
+    assert!(
+        found + inside_ties.len() >= inside.len(),
+        "the walk found {found} pairs, the frustum holds {} ({} ties)",
+        inside.len(),
+        inside_ties.len()
+    );
+    // ...but not every pair of the instances' LOD cuts: those of nodes
+    // wholly outside the frustum are dropped before their leaves.
+    let wide = MeshletView {
+        view_proj: Mat4::from_scale(Vec3::new(WIDEN, WIDEN, 1.0)) * view.view_proj,
+        ..frustum
+    };
+    let (cut, cut_ties) = dag_reference(scene.0, scene.1, &wide);
+    assert!(
+        found + cut_ties.len() < cut.len(),
+        "the walk found {found} of the cuts' {} pairs ({} ties): no node dropped",
+        cut.len(),
+        cut_ties.len()
+    );
+    let (reference, ties) = dag_reference(scene.0, scene.1, &view);
+    let gpu: BTreeSet<MeshletPair> = run.snapshot.pairs.iter().copied().collect();
+    assert_cut(&gpu, (&reference, &ties), "lists");
 }
