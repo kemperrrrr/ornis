@@ -1,0 +1,114 @@
+name: API Docs
+
+# Build the workspace rustdoc and upload it as a workflow artifact. The
+# build is the same `cargo doc --workspace --no-deps` the quality `doc` stage
+# runs (with `-D warnings`). Publishing to GitHub Pages is optional: it only
+# runs when the repository variable PAGES_ENABLED is 'true' (Settings ->
+# Pages -> Source: GitHub Actions must be configured first; Pages may not be
+# available on every plan). Releases are separate: release.yml.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+# A Pages deployment is a single mutable site: never cancel one mid-flight.
+concurrency:
+  group: api-docs
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 4
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      # Same system libraries as the quality `docs` shard: build scripts of
+      # the native deps (alsa, udev, gtk/webkit) run even though rustdoc does
+      # not link the final artifacts.
+      - name: Install system dependencies
+        timeout-minutes: 20
+        run: |
+          .github/scripts/apt-install.sh --no-install-recommends libasound2-dev libudev-dev pkg-config libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: docs
+
+      - name: Build API docs
+        env:
+          # Same strictness as `cargo xtask quality --ci --only doc`: a
+          # broken intra-doc link or a missing public doc fails the deploy.
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
+      # `cargo doc --workspace` has no top-level index page; build one from
+      # the crate directories that actually produced docs. `.nojekyll` keeps
+      # rustdoc's underscore-prefixed asset files served as-is.
+      - name: Add landing page
+        run: |
+          touch target/doc/.nojekyll
+          {
+            printf '%s\n' '<!doctype html>' '<meta charset="utf-8">' \
+              '<title>Ornis API docs</title>' \
+              '<h1>Ornis API docs</h1><ul>'
+            for dir in target/doc/*/; do
+              name="$(basename "$dir")"
+              [ -f "$dir/index.html" ] || continue
+              printf '<li><a href="%s/index.html">%s</a></li>\n' "$name" "$name"
+            done
+            printf '%s\n' '</ul>'
+          } > target/doc/index.html
+
+      # Always published as a workflow artifact; the Pages deploy below is
+      # opt-in because GitHub Pages may be unavailable (billing/plan).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustdoc
+          path: target/doc
+          retention-days: 14
+
+  # Opt-in: set the repository variable PAGES_ENABLED=true only where Pages
+  # is actually enabled (Settings -> Pages -> Source: GitHub Actions). Without
+  # it the docs still build and are downloadable from the build job artifact,
+  # and no Pages action runs (configure-pages fails when Pages is disabled).
+  deploy:
+    needs: build
+    if: vars.PAGES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rustdoc
+          path: target/doc
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.0
+        with:
+          path: target/doc
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.0
