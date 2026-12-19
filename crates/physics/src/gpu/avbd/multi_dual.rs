@@ -10,7 +10,7 @@ use super::{
     SceneMetadata, WgpuAvbdMultiSolver,
 };
 use crate::body::RigidBody;
-use crate::gpu::{GpuContactScene, GpuContactSceneError};
+use crate::gpu::{GpuContactScene, GpuContactSceneError, JOINT_WORDS};
 
 /// Entry point of the translated isotropic contact-dual kernel.
 pub const AVBD_CONTACT_DUAL_ENTRY: &str = "cs_main_contact_dual";
@@ -218,6 +218,21 @@ impl WgpuAvbdMultiSolver {
             }
             self.readback_scene.unmap();
         }
+        // The mutable region runs to the end of the packed scene, so it also
+        // carries the CSR incidence list when the upload attached one
+        // (`attach_joint_incidence`); without it the list is empty and the
+        // offset is the end of the joint records.
+        let joint_incidence_off = metadata
+            .joints
+            .checked_mul(JOINT_WORDS)
+            .and_then(|words| (metadata.joints_off as usize).checked_add(words))
+            .ok_or(GpuContactSceneError::WordOffsetOverflow(usize::MAX))?;
+        let joint_incidence = metadata.words.checked_sub(joint_incidence_off).ok_or(
+            GpuContactSceneError::MalformedPointRegion {
+                points_off: joint_incidence_off,
+                words: metadata.words,
+            },
+        )?;
         Ok(GpuContactScene {
             words,
             points_off: metadata.points_off as usize,
@@ -225,8 +240,8 @@ impl WgpuAvbdMultiSolver {
             points: metadata.points,
             joints_off: metadata.joints_off as usize,
             joints: metadata.joints,
-            joint_incidence_off: 0,
-            joint_incidence: 0,
+            joint_incidence_off,
+            joint_incidence,
         })
     }
 

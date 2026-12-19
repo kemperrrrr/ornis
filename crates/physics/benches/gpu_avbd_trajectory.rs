@@ -15,7 +15,7 @@
 //! Micro-sweep and batched-dispatch numbers are secondary submission-cost
 //! diagnostics, not a claim that the whole solver is device-resident.
 
-// qual:allow(srp, file_length=407) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
+// qual:allow(srp, file_length=413) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
 fn main() {
     work::entry();
 }

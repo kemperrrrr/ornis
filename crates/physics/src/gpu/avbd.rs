@@ -401,7 +401,8 @@ pub struct GpuAvbdMultiSystem {
     /// Sphere shape data the kernel needs for world levers: `[is_sphere,
     /// radius]`. It fills the two words `repr(C, align(16))` would otherwise
     /// leave as implicit padding before the first `vec4` (which `bytemuck::Pod`
-    /// rejects). The full record is 144 bytes including pair and solve ranges.
+    /// rejects). The full record is 160 bytes (40 words) including the pair,
+    /// joint and solve ranges.
     pub shape: [f32; 2],
     /// Inertial target the residual is measured from (`xyz`, pad).
     ///
