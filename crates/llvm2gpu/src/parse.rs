@@ -2299,8 +2299,12 @@ impl Instr {
             Self::RetVoid => {}
             Self::Phi { dst, incoming, .. } => {
                 define(dst);
-                for (value, _) in incoming {
+                for (value, predecessor) in incoming {
                     apply(value)?;
+                    // Predecessors are blocks of the callee: they always move
+                    // into the inlined namespace. Leaving them unprefixed made
+                    // the edge from the prefixed latch unfindable at lowering.
+                    *predecessor = format!("{prefix}{predecessor}");
                 }
             }
             Self::Alloca { dst, .. } => define(dst),

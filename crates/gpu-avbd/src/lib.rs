@@ -283,7 +283,7 @@ pub const MULTI_WORKGROUP: u32 = 64;
 const DUAL_JOINTS_OFF_SLOT: usize = 3;
 
 /// Words per packed joint record.
-pub const SCENE_JOINT_WORDS: u32 = 44;
+pub const SCENE_JOINT_WORDS: u32 = 48;
 /// Joint body A index.
 pub const SCENE_JOINT_A: u32 = 0;
 /// Joint body B index.
@@ -306,8 +306,8 @@ pub const SCENE_JOINT_PEN_L: u32 = 20;
 pub const SCENE_JOINT_LAM_A: u32 = 23;
 /// Angular penalties (limit slot 2 for a revolute joint).
 pub const SCENE_JOINT_PEN_A: u32 = 26;
-/// Travel reference: revolute reference twist (rad), prismatic reference
-/// length (m); unused by ball/fixed.
+/// Travel reference: revolute reference twist (rad), prismatic/distance/spring
+/// reference length (m), rope maximum length (m); unused by ball/fixed.
 pub const SCENE_JOINT_REF: u32 = 29;
 /// Limit window lower bound (revolute rad / prismatic m).
 pub const SCENE_JOINT_LIM_LO: u32 = 30;
@@ -334,6 +334,13 @@ pub const SCENE_JOINT_LIN_ROWS: u32 = 40;
 pub const SCENE_JOINT_ANG_ROWS: u32 = 41;
 /// One-sided limit accumulator: revolute `acc_lim` or prismatic `lim_dual`.
 pub const SCENE_JOINT_LIMIT_DUAL: u32 = 42;
+/// Spring stiffness (force/length or 1/s², see [`SCENE_JOINT_SPRING_MODEL`]).
+pub const SCENE_JOINT_SPRING_STIFFNESS: u32 = 44;
+/// Spring damping coefficient (same model split as the stiffness).
+pub const SCENE_JOINT_SPRING_DAMPING: u32 = 45;
+/// Spring model: `0` = force-based, `1` = acceleration-based (the CPU
+/// `MotorModel` split).
+pub const SCENE_JOINT_SPRING_MODEL: u32 = 46;
 
 /// Joint kind code for a ball joint (three linear anchor rows).
 pub const JOINT_KIND_BALL: u32 = 0;
@@ -345,6 +352,20 @@ pub const JOINT_KIND_REVOLUTE: u32 = 2;
 /// Joint kind code for a prismatic/slider joint (two linear + two angular
 /// rows, plus a one-sided linear limit row when limited).
 pub const JOINT_KIND_PRISMATIC: u32 = 3;
+/// Joint kind code for a distance rod (one linear row along the anchor
+/// delta, equality).
+pub const JOINT_KIND_DISTANCE: u32 = 4;
+/// Joint kind code for a rope (one one-sided linear row along the anchor
+/// delta, pulls only past the maximum).
+pub const JOINT_KIND_ROPE: u32 = 5;
+/// Joint kind code for a spring (one fixed-penalty linear row about the rest
+/// length, no dual state).
+pub const JOINT_KIND_SPRING: u32 = 6;
+
+/// Spring model code for force-based stiffness/damping.
+pub const SPRING_MODEL_FORCE: u32 = 0;
+/// Spring model code for acceleration-based stiffness/damping.
+pub const SPRING_MODEL_ACCEL: u32 = 1;
 
 /// Angular travel slop of a revolute limit (CPU `LIMIT_SLOP_ANG`).
 pub const LIMIT_SLOP_ANG: f32 = 0.005;
@@ -1799,6 +1820,11 @@ struct JointDual {
     lim_lo: f32,
     lim_hi: f32,
     limit_dual: f32,
+    spring_stiffness: f32,
+    spring_damping: f32,
+    spring_model: u32,
+    inv_mass_a: f32,
+    inv_mass_b: f32,
 }
 
 /// Rotated anchors and offsets shared by every joint row domain.
@@ -1886,6 +1912,11 @@ impl JointDual {
             lim_lo: scene.load(base + SCENE_JOINT_LIM_LO),
             lim_hi: scene.load(base + SCENE_JOINT_LIM_HI),
             limit_dual: scene.load(base + SCENE_JOINT_LIMIT_DUAL),
+            spring_stiffness: scene.load(base + SCENE_JOINT_SPRING_STIFFNESS),
+            spring_damping: scene.load(base + SCENE_JOINT_SPRING_DAMPING),
+            spring_model: scene.load(base + SCENE_JOINT_SPRING_MODEL) as u32,
+            inv_mass_a: systems.load(a_body * MULTI_SYSTEM_WORDS + INV_MASS_WORD),
+            inv_mass_b: systems.load(b_body * MULTI_SYSTEM_WORDS + INV_MASS_WORD),
         }
     }
 
@@ -1909,6 +1940,7 @@ impl JointDual {
     /// are folded here instead of recomputed per row domain.
     #[inline(always)]
     fn frames(&self) -> JointFrames {
+        // qual:allow(dry, fragment) reason: "live and step-start anchors are the same rotation twice; naming each would hide the pairing"
         let ra = quat_apply(self.a.q, self.la);
         let rb = quat_apply(self.b.q, self.lb);
         let ra0 = quat_apply(self.a.q0, self.la);
@@ -1929,6 +1961,8 @@ impl JointDual {
     }
 
     // qual:allow(test_quality, untested) reason: "Ball/Fixed/Revolute/Prismatic linear rows are compared with the real CPU dual_update in the device joint oracle"
+    // qual:allow(complexity, max_cognitive=23) reason: "one branch per linear joint family (anchor, slider tangent, rod/rope) mirrors the CPU match"
+    // qual:allow(complexity, max_function_lines=104) reason: "the families share the lam/pen load-store prologue; splitting would duplicate it"
     #[inline(always)]
     fn update_linear(
         &self,
@@ -1938,6 +1972,42 @@ impl JointDual {
     ) {
         let mut lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
         let mut pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
+        if self.kind == JOINT_KIND_SPRING {
+            // Fixed-penalty spring: no dual state (CPU `Spring`).
+            return;
+        }
+        if self.kind == JOINT_KIND_DISTANCE || self.kind == JOINT_KIND_ROPE {
+            let live = [
+                self.a.side.pos[0] + frames.ra[0] - self.b.side.pos[0] - frames.rb[0],
+                self.a.side.pos[1] + frames.ra[1] - self.b.side.pos[1] - frames.rb[1],
+                self.a.side.pos[2] + frames.ra[2] - self.b.side.pos[2] - frames.rb[2],
+            ];
+            let initial = [
+                self.a.side.pos0[0] + frames.ra0[0] - self.b.side.pos0[0] - frames.rb0[0],
+                self.a.side.pos0[1] + frames.ra0[1] - self.b.side.pos0[1] - frames.rb0[1],
+                self.a.side.pos0[2] + frames.ra0[2] - self.b.side.pos0[2] - frames.rb0[2],
+            ];
+            let len = length3(live[0], live[1], live[2]);
+            let len0 = length3(initial[0], initial[1], initial[2]);
+            if self.kind == JOINT_KIND_ROPE && len <= self.ref_val {
+                // Slack rope carries no compression memory (CPU zeroes lam).
+                scene.store(base + SCENE_JOINT_LAM_L, 0.0);
+                return;
+            }
+            let c = (len - self.ref_val) - ALPHA * (len0 - self.ref_val);
+            if abs(c) >= C_EPS {
+                if self.kind == JOINT_KIND_ROPE {
+                    lam[0] = (lam[0] + pen[0] * c).max(0.0);
+                    pen[0] = (pen[0] + DUAL_BETA * abs(c)).min(LIMIT_PEN_MAX);
+                } else {
+                    lam[0] += pen[0] * c;
+                    pen[0] = (pen[0] + DUAL_BETA * abs(c)).min(PENALTY_MAX);
+                }
+            }
+            scene.store(base + SCENE_JOINT_LAM_L, lam[0]);
+            scene.store(base + SCENE_JOINT_PEN_L, pen[0]);
+            return;
+        }
         if self.kind == JOINT_KIND_PRISMATIC {
             // Two rows perpendicular to the live slide axis (CPU `Prismatic`).
             let wa = self.world_axis_a();
@@ -2179,7 +2249,8 @@ impl JointDual {
 
     // qual:allow(test_quality, untested) reason: "device joint primal/dual parity is exercised by the fused Ball/Fixed scene test"
     // qual:allow(srp, max_parameters=6) reason: "row assembly needs the packed scene, joint base, solving body, the shared matrix/residual and the precomputed frames"
-    // qual:allow(complexity, max_function_lines=83) reason: "anchor rows for ball/hinge/weld and the tangent rows of a slider share one frame setup"
+    // qual:allow(complexity, max_function_lines=120) reason: "anchor rows for ball/hinge/weld, the tangent rows of a slider and the rod/rope row share one frame setup"
+    // qual:allow(complexity, max_cognitive=29) reason: "one branch per linear joint family mirrors the CPU match"
     fn stamp_linear_rows(
         &self,
         scene: &Storage<f32, 0, 7, ReadWrite>,
@@ -2192,6 +2263,43 @@ impl JointDual {
         let lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
         let pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
         let mut fl = [0.0f32; LINEAR_DOFS as usize];
+        if self.kind == JOINT_KIND_DISTANCE || self.kind == JOINT_KIND_ROPE {
+            let live = [
+                self.a.side.pos[0] + frames.ra[0] - self.b.side.pos[0] - frames.rb[0],
+                self.a.side.pos[1] + frames.ra[1] - self.b.side.pos[1] - frames.rb[1],
+                self.a.side.pos[2] + frames.ra[2] - self.b.side.pos[2] - frames.rb[2],
+            ];
+            let initial = [
+                self.a.side.pos0[0] + frames.ra0[0] - self.b.side.pos0[0] - frames.rb0[0],
+                self.a.side.pos0[1] + frames.ra0[1] - self.b.side.pos0[1] - frames.rb0[1],
+                self.a.side.pos0[2] + frames.ra0[2] - self.b.side.pos0[2] - frames.rb0[2],
+            ];
+            let len = length3(live[0], live[1], live[2]);
+            let len0 = length3(initial[0], initial[1], initial[2]);
+            // A slack rope never pushes (CPU gates the row on `len > max`).
+            if self.kind == JOINT_KIND_ROPE && len <= self.ref_val {
+                return fl;
+            }
+            let dir = if len > VEC_EPS {
+                [live[0] / len, live[1] / len, live[2] / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let c = (len - self.ref_val) - ALPHA * (len0 - self.ref_val);
+            let f = pen[0] * c + lam[0];
+            if row_live(c, f) {
+                let (sign, r_side) = if self.a_body == index {
+                    (1.0, frames.ra)
+                } else {
+                    (-1.0, frames.rb)
+                };
+                stamp_contact_row(h, b, dir, r_side, sign, pen[0], f);
+                fl[0] = dir[0] * f;
+                fl[1] = dir[1] * f;
+                fl[2] = dir[2] * f;
+            }
+            return fl;
+        }
         if self.kind == JOINT_KIND_PRISMATIC {
             // Two rows perpendicular to the live slide axis; the slide itself
             // is free. C is the projection of the anchor delta (CPU
@@ -2521,7 +2629,89 @@ impl JointDual {
         }
     }
 
+    /// Position-level spring row about the rest length: fixed penalty from
+    /// the stiffness, velocity damping from the step delta, no dual state
+    /// (CPU `Spring`). Returns the linear force for the geometric block.
+    // qual:allow(test_quality, untested) reason: "spring primal rows are covered by the fused joint trajectory oracle"
+    fn stamp_spring_row(
+        &self,
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+        dt: f32,
+    ) -> [f32; 3] {
+        // qual:allow(dry, fragment) reason: "live and step-start anchors are the same rotation twice; naming each would hide the pairing"
+        let mut fl = [0.0f32; LINEAR_DOFS as usize];
+        let la = quat_apply(self.a.q, self.la);
+        let lb = quat_apply(self.b.q, self.lb);
+        let la0 = quat_apply(self.a.q0, self.la);
+        let lb0 = quat_apply(self.b.q0, self.lb);
+        let live = [
+            self.a.side.pos[0] + la[0] - self.b.side.pos[0] - lb[0],
+            self.a.side.pos[1] + la[1] - self.b.side.pos[1] - lb[1],
+            self.a.side.pos[2] + la[2] - self.b.side.pos[2] - lb[2],
+        ];
+        let initial = [
+            self.a.side.pos0[0] + la0[0] - self.b.side.pos0[0] - lb0[0],
+            self.a.side.pos0[1] + la0[1] - self.b.side.pos0[1] - lb0[1],
+            self.a.side.pos0[2] + la0[2] - self.b.side.pos0[2] - lb0[2],
+        ];
+        let len = length3(live[0], live[1], live[2]);
+        let len0 = length3(initial[0], initial[1], initial[2]);
+        // Branchless unit direction: divide by a safe length, then replace
+        // the degenerate result (keeps the divisions out of an `if` arm).
+        let safe_len = if len > VEC_EPS { len } else { 1.0 };
+        let raw = [live[0] / safe_len, live[1] / safe_len, live[2] / safe_len];
+        let dir = if len > VEC_EPS { raw } else { [0.0, 1.0, 0.0] };
+        let rest = self.ref_val;
+        let s = len - rest;
+        let s0 = len0 - rest;
+        let ka = self.inv_mass_a;
+        let kb = self.inv_mass_b;
+        // Reduced linear mass (CPU wheel parity: lever terms ride the
+        // stamped gradient, not the penalty).
+        let m = if ka + kb > VEC_EPS {
+            1.0 / (ka + kb)
+        } else {
+            0.0
+        };
+        if m <= 0.0 {
+            return fl;
+        }
+        let (stiff, dampc) = if self.spring_model == SPRING_MODEL_ACCEL {
+            (self.spring_stiffness * m, self.spring_damping * m)
+        } else {
+            (self.spring_stiffness, self.spring_damping)
+        };
+        if stiff <= 0.0 && dampc <= 0.0 {
+            return fl;
+        }
+        let (sign, r_side) = if self.a_body == index {
+            (1.0, la)
+        } else {
+            (-1.0, lb)
+        };
+        // Violation form: positive `f` pushes along +dir, against +C.
+        if stiff > 0.0 {
+            let f = stiff * s + dampc * (s - s0) / dt;
+            stamp_contact_row(h, b, dir, r_side, sign, stiff, f);
+            fl[0] = dir[0] * f;
+            fl[1] = dir[1] * f;
+            fl[2] = dir[2] * f;
+        } else {
+            // Pure damper: viscous row only (explicit-Euler bound, CPU).
+            let pen_v = dampc / dt;
+            let f = dampc * (s - s0) / dt;
+            stamp_contact_row(h, b, dir, r_side, sign, pen_v, f);
+            fl[0] = dir[0] * f;
+            fl[1] = dir[1] * f;
+            fl[2] = dir[2] * f;
+        }
+        fl
+    }
+
     // qual:allow(test_quality, untested) reason: "complete device joint row assembly is compared with the CPU primal/dual sweep"
+    // qual:allow(srp, max_parameters=6) reason: "row assembly adds the timestep the spring damping needs to the five joint/frame inputs"
     fn stamp_primal_rows(
         &self,
         scene: &Storage<f32, 0, 7, ReadWrite>,
@@ -2529,9 +2719,14 @@ impl JointDual {
         index: u32,
         h: &mut [f32; MATRIX_ELEMS],
         b: &mut [f32; DOF],
+        dt: f32,
     ) {
         let frames = self.frames();
-        let fl = self.stamp_linear_rows(scene, base, index, h, b, &frames);
+        let fl = if self.kind == JOINT_KIND_SPRING {
+            self.stamp_spring_row(index, h, b, dt)
+        } else {
+            self.stamp_linear_rows(scene, base, index, h, b, &frames)
+        };
         self.stamp_geometric_rows(index, h, b, fl, &frames);
         self.stamp_fixed_angular_rows(scene, base, index, h, b);
         self.stamp_tangent_angular_rows(scene, base, index, h, b);
@@ -2569,6 +2764,8 @@ struct JointSweep {
     joints_off: u32,
     /// Word offset of the body→joint incidence list.
     incidence_off: u32,
+    /// Timestep, for the spring row's damping term.
+    dt: f32,
 }
 
 /// Stamp joint rows for one body from the packed scene and live poses.
@@ -2589,7 +2786,7 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
         let joint_index = scene.load(sweep.incidence_off + sweep.start + entry) as u32;
         let base = sweep.joints_off + joint_index * SCENE_JOINT_WORDS;
         let dual = JointDual::load(systems, poses, scene, base);
-        dual.stamp_primal_rows(scene, base, sweep.index, h, b);
+        dual.stamp_primal_rows(scene, base, sweep.index, h, b, sweep.dt);
         entry += 1;
     }
 }
@@ -2692,6 +2889,7 @@ pub fn cs_main_multi(
                 // The host appends the incidence list right after the joint
                 // records, so the offset needs no extra uniform slot.
                 incidence_off: joints_off + joint_count * SCENE_JOINT_WORDS,
+                dt,
             },
         );
     }

@@ -2,8 +2,8 @@
 //!
 //! Contacts and joints share one upload token and buffer. This module owns the
 //! joint record ABI while `avbd_scene` owns the surrounding pair/point packing.
-//! The kernel assembles Ball, Fixed, Revolute and Prismatic rows from these
-//! records; every other kind keeps the CPU sweep.
+//! The kernel assembles Ball, Fixed, Revolute, Prismatic, Distance, Rope and
+//! Spring rows from these records; every other kind keeps the CPU sweep.
 
 use super::avbd_scene::{GpuContactScene, GpuContactSceneError, f32_index};
 
@@ -51,8 +51,15 @@ pub(crate) const JOINT_LIN_ROWS: usize = ornis_gpu_avbd::SCENE_JOINT_LIN_ROWS as
 pub(crate) const JOINT_ANG_ROWS: usize = ornis_gpu_avbd::SCENE_JOINT_ANG_ROWS as usize;
 /// Offset of the one-sided limit accumulator.
 pub(crate) const JOINT_LIMIT_DUAL: usize = ornis_gpu_avbd::SCENE_JOINT_LIMIT_DUAL as usize;
+/// Offset of the spring stiffness.
+pub(crate) const JOINT_SPRING_STIFFNESS: usize =
+    ornis_gpu_avbd::SCENE_JOINT_SPRING_STIFFNESS as usize;
+/// Offset of the spring damping coefficient.
+pub(crate) const JOINT_SPRING_DAMPING: usize = ornis_gpu_avbd::SCENE_JOINT_SPRING_DAMPING as usize;
+/// Offset of the spring model selector.
+pub(crate) const JOINT_SPRING_MODEL: usize = ornis_gpu_avbd::SCENE_JOINT_SPRING_MODEL as usize;
 
-/// Joint kinds whose complete dual state can be updated on the device.
+/// Joint kinds whose complete primal/dual state is handled on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuJointKind {
     /// Three linear anchor constraints; no angular equality rows.
@@ -65,6 +72,12 @@ pub enum GpuJointKind {
     /// Slider: two linear rows perpendicular to the slide axis, two angular
     /// rows, and an optional one-sided linear limit.
     Prismatic,
+    /// Distance rod: one linear equality row along the anchor delta.
+    Distance,
+    /// Rope: one one-sided linear row that pulls only past the maximum.
+    Rope,
+    /// Spring: one fixed-penalty linear row about the rest length, no dual.
+    Spring,
 }
 
 /// Rows of the three-lane constraint domains (anchor linear, weld angular).
@@ -81,6 +94,9 @@ impl GpuJointKind {
             Self::Fixed => ornis_gpu_avbd::JOINT_KIND_FIXED,
             Self::Revolute => ornis_gpu_avbd::JOINT_KIND_REVOLUTE,
             Self::Prismatic => ornis_gpu_avbd::JOINT_KIND_PRISMATIC,
+            Self::Distance => ornis_gpu_avbd::JOINT_KIND_DISTANCE,
+            Self::Rope => ornis_gpu_avbd::JOINT_KIND_ROPE,
+            Self::Spring => ornis_gpu_avbd::JOINT_KIND_SPRING,
         };
         code as f32
     }
@@ -90,13 +106,14 @@ impl GpuJointKind {
         match self {
             Self::Ball | Self::Fixed | Self::Revolute => FULL_ROWS,
             Self::Prismatic => TANGENT_ROWS,
+            Self::Distance | Self::Rope | Self::Spring => 1.0,
         }
     }
 
     /// Angular equality rows this kind stamps (`SCENE_JOINT_ANG_ROWS`).
     fn angular_rows(self) -> f32 {
         match self {
-            Self::Ball => 0.0,
+            Self::Ball | Self::Distance | Self::Rope | Self::Spring => 0.0,
             Self::Fixed => FULL_ROWS,
             Self::Revolute | Self::Prismatic => TANGENT_ROWS,
         }
@@ -124,7 +141,8 @@ pub struct GpuJoint {
     pub ax_a: [f32; 3],
     /// Hinge/slide axis on body B, in B's local frame.
     pub ax_b: [f32; 3],
-    /// Travel reference: hinge twist (rad) or slide length (m).
+    /// Travel reference: hinge twist (rad), slide length (m), distance rest
+    /// length (m), rope maximum (m) or spring rest length (m).
     pub ref_val: f32,
     /// Travel window `[min, max]`; `None` = unlimited.
     pub lim: Option<[f32; 2]>,
@@ -136,6 +154,12 @@ pub struct GpuJoint {
     /// One-sided limit accumulator (`acc_lim` for a hinge, `lim_dual` for a
     /// slider).
     pub limit_dual: f32,
+    /// Spring stiffness (force/length or 1/s² depending on the model).
+    pub spring_stiffness: f32,
+    /// Spring damping coefficient.
+    pub spring_damping: f32,
+    /// Spring stiffness/damping interpretation.
+    pub spring_model: crate::joint::MotorModel,
     /// Linear dual multipliers.
     pub lam_l: [f32; 3],
     /// Linear penalties.
@@ -201,6 +225,14 @@ pub(super) fn write_joints(
         words[base + JOINT_LIN_ROWS] = joint.kind.linear_rows();
         words[base + JOINT_ANG_ROWS] = joint.kind.angular_rows();
         words[base + JOINT_LIMIT_DUAL] = joint.limit_dual;
+        words[base + JOINT_SPRING_STIFFNESS] = joint.spring_stiffness;
+        words[base + JOINT_SPRING_DAMPING] = joint.spring_damping;
+        words[base + JOINT_SPRING_MODEL] = match joint.spring_model {
+            crate::joint::MotorModel::ForceBased => ornis_gpu_avbd::SPRING_MODEL_FORCE as f32,
+            crate::joint::MotorModel::AccelerationBased => {
+                ornis_gpu_avbd::SPRING_MODEL_ACCEL as f32
+            }
+        };
     }
     Ok(())
 }
@@ -275,6 +307,9 @@ mod tests {
             lim: Some([-0.5, 0.75]),
             motor: Some([2.0, 30.0]),
             limit_dual: -7.0,
+            spring_stiffness: 42.0,
+            spring_damping: 3.0,
+            spring_model: crate::joint::MotorModel::ForceBased,
             lam_l: [-1.0, -2.0, -3.0],
             pen_l: [100.0, 200.0, 300.0],
             lam_a: [-4.0, -5.0, -6.0],
@@ -321,6 +356,12 @@ mod tests {
         assert_eq!(scene.words[base + JOINT_MOT_TARGET], 2.0);
         assert_eq!(scene.words[base + JOINT_MOT_MAX], 30.0);
         assert_eq!(scene.words[base + JOINT_LIMIT_DUAL], -7.0);
+        assert_eq!(scene.words[base + JOINT_SPRING_STIFFNESS], 42.0);
+        assert_eq!(scene.words[base + JOINT_SPRING_DAMPING], 3.0);
+        assert_eq!(
+            scene.words[base + JOINT_SPRING_MODEL],
+            ornis_gpu_avbd::SPRING_MODEL_FORCE as f32
+        );
     }
 
     #[test]
@@ -330,6 +371,9 @@ mod tests {
             (GpuJointKind::Fixed, 1.0, 3.0, 3.0),
             (GpuJointKind::Revolute, 2.0, 3.0, 2.0),
             (GpuJointKind::Prismatic, 3.0, 2.0, 2.0),
+            (GpuJointKind::Distance, 4.0, 1.0, 0.0),
+            (GpuJointKind::Rope, 5.0, 1.0, 0.0),
+            (GpuJointKind::Spring, 6.0, 1.0, 0.0),
         ];
         for (kind, code, linear, angular) in expected {
             let record = GpuJoint {
