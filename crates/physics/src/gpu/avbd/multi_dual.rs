@@ -107,9 +107,10 @@ impl WgpuAvbdMultiSolver {
         Ok(metadata)
     }
 
-    pub(super) fn encode_contact_dual(
+    /// Record the contact-dual dispatch into an already open compute pass.
+    pub(super) fn encode_contact_dual_dispatch(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        cpass: &mut wgpu::ComputePass<'_>,
         slots: &ColorSlots,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
@@ -121,19 +122,16 @@ impl WgpuAvbdMultiSolver {
             pairs,
             self.device.limits().max_compute_workgroups_per_dimension,
         )?;
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("physics_avbd_contact_dual_pass"),
-            timestamp_writes: None,
-        });
         cpass.set_pipeline(&self.contact_dual_pipeline);
         cpass.set_bind_group(0, self.contact_dual_bind_group(slots), &[]);
         cpass.dispatch_workgroups(groups, 1, 1);
         Ok(())
     }
 
-    fn encode_joint_dual(
+    /// Record the joint-dual dispatch into an already open compute pass.
+    fn encode_joint_dual_dispatch(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        cpass: &mut wgpu::ComputePass<'_>,
         slots: &ColorSlots,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
@@ -145,24 +143,35 @@ impl WgpuAvbdMultiSolver {
             joints,
             self.device.limits().max_compute_workgroups_per_dimension,
         )?;
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("physics_avbd_joint_dual_pass"),
-            timestamp_writes: None,
-        });
         cpass.set_pipeline(&self.joint_dual_pipeline);
         cpass.set_bind_group(0, self.contact_dual_bind_group(slots), &[]);
         cpass.dispatch_workgroups(groups, 1, 1);
         Ok(())
     }
 
+    /// Record contact and joint duals into one already open compute pass.
+    pub(super) fn encode_dual_dispatch(
+        &self,
+        cpass: &mut wgpu::ComputePass<'_>,
+        slots: &ColorSlots,
+        metadata: SceneMetadata,
+    ) -> Result<(), GpuDispatchError> {
+        self.encode_contact_dual_dispatch(cpass, slots, metadata)?;
+        self.encode_joint_dual_dispatch(cpass, slots, metadata)
+    }
+
+    /// Encode contact and joint duals in one compute pass of their own.
     pub(super) fn encode_dual(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         slots: &ColorSlots,
         metadata: SceneMetadata,
     ) -> Result<(), GpuDispatchError> {
-        self.encode_contact_dual(encoder, slots, metadata)?;
-        self.encode_joint_dual(encoder, slots, metadata)
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("physics_avbd_dual_pass"),
+            timestamp_writes: None,
+        });
+        self.encode_dual_dispatch(&mut cpass, slots, metadata)
     }
 
     pub(super) fn encode_dual_state_readback(
@@ -249,8 +258,9 @@ impl WgpuAvbdMultiSolver {
     ///
     /// Directed pair records share point ranges. The packed ownership flag makes
     /// exactly one record write each range, preserving the CPU dual semantics.
-    /// Contact and supported Ball/Fixed joint records update in two passes over
-    /// the same staged scene and uniform snapshot.
+    /// Contact and supported Ball/Fixed joint records update in one compute
+    /// pass with two dispatches over the same staged scene and uniform
+    /// snapshot.
     ///
     /// # Errors
     /// Returns an error for a stale token, invalid staged CSR state, a pair

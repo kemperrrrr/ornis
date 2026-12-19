@@ -1,10 +1,11 @@
 //! Fused multi-colour AVBD sweeps with one pose readback per sweep.
 //!
-//! Each colour owns a system/row slot in the shared buffers. Primal passes run
-//! in colour order in one command encoder, followed by contact and joint duals
-//! and a single final pose readback. A sweep can repeat that sequence for every
-//! solver iteration inside **one** submission: poses and dual state stay in
-//! their device buffers, so the host pays no per-iteration round trip.
+//! Each colour owns a system/row slot in the shared buffers. One compute pass
+//! per iteration records the primal dispatches in colour order, then the
+//! contact and joint duals; a sweep repeats that pass for every solver
+//! iteration inside **one** submission, followed by a single final pose
+//! readback. Poses and dual state stay in their device buffers, so the host
+//! pays no per-iteration round trip.
 
 use super::{
     GpuAvbdColorInput, GpuAvbdPose, GpuAvbdSceneId, GpuDispatchError, GpuSweepProfile,
@@ -100,8 +101,11 @@ impl WgpuAvbdMultiSolver {
     /// Systems, rows and the packed scene are staged once: between iterations
     /// the kernel carries its whole mutable state in the pose buffer and the
     /// scene dual region, so re-staging the same words would only repeat
-    /// uploads. One pass per dispatch keeps wgpu's storage barrier between
-    /// colours and between the primal and dual domains.
+    /// uploads. Each iteration is one compute pass; wgpu-core drains the
+    /// storage barriers between its dispatches (colour by colour, then contact
+    /// and joint duals) exactly as it did between the former per-dispatch
+    /// passes, so dispatch order and bind groups are unchanged and only the
+    /// pass floor disappears.
     fn encode_color_iterations(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -119,11 +123,15 @@ impl WgpuAvbdMultiSolver {
             self.write_color_systems(&slots, slot, color.systems, color.rows);
         }
         for _ in 0..iters {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physics_avbd_fused_colour_iteration"),
+                timestamp_writes: None,
+            });
             for slot in 0..colors.len() {
                 let bind_group = self.color_bind_group(&slots, slot);
-                self.encode_primal_pass(encoder, bind_group, groups);
+                self.encode_primal_dispatch(&mut cpass, bind_group, groups);
             }
-            self.encode_dual(encoder, &slots, metadata)?;
+            self.encode_dual_dispatch(&mut cpass, &slots, metadata)?;
         }
         Ok(())
     }
