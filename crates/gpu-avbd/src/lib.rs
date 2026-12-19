@@ -39,6 +39,7 @@ use ornis_gpu_shader::atan2;
 use ornis_gpu_shader::cos;
 use ornis_gpu_shader::dot2;
 use ornis_gpu_shader::dot3;
+use ornis_gpu_shader::floor;
 use ornis_gpu_shader::global_invocation_lane;
 use ornis_gpu_shader::gpu_entry;
 use ornis_gpu_shader::length3;
@@ -241,6 +242,13 @@ const QUAT_W: u32 = 3;
 const HALF: f32 = 0.5;
 /// Lengths below this are treated as zero (matches the CPU `NEAR_ZERO`).
 const VEC_EPS: f32 = 1e-9;
+/// Full turn split, for the angle wrap (CPU `wrap_pi` uses `PI`/`TAU`).
+const PI: f32 = core::f32::consts::PI;
+/// One full turn, twice [`PI`].
+const TAU: f32 = core::f32::consts::TAU;
+/// Reference-axis dot below which the joint tangent frame picks X instead of Y
+/// (mirrors the CPU `TANGENT_REF_AXIS_DOT`).
+pub const TANGENT_REF_DOT: f32 = 0.9;
 
 /// Contact rows with `|C|` below this carry no fresh violation.
 pub const C_EPS: f32 = 1e-7;
@@ -274,13 +282,13 @@ pub const MULTI_WORKGROUP: u32 = 64;
 /// Uniform slot carrying the packed joint-region word offset.
 const DUAL_JOINTS_OFF_SLOT: usize = 3;
 
-/// Words per packed Ball/Fixed joint record.
-pub const SCENE_JOINT_WORDS: u32 = 32;
+/// Words per packed joint record.
+pub const SCENE_JOINT_WORDS: u32 = 44;
 /// Joint body A index.
 pub const SCENE_JOINT_A: u32 = 0;
 /// Joint body B index.
 pub const SCENE_JOINT_B: u32 = 1;
-/// Joint kind: `0` = Ball, `1` = Fixed.
+/// Joint kind: see [`JOINT_KIND_BALL`] and friends.
 pub const SCENE_JOINT_KIND: u32 = 2;
 /// Local anchor on body A.
 pub const SCENE_JOINT_LA: u32 = 4;
@@ -290,14 +298,61 @@ pub const SCENE_JOINT_LB: u32 = 7;
 pub const SCENE_JOINT_DREF: u32 = 10;
 /// Fixed assembly relative quaternion `qa⁻¹qb` (`xyzw`).
 pub const SCENE_JOINT_QREF: u32 = 13;
-/// Linear dual multipliers.
+/// Linear dual multipliers (limit slot 2 for a prismatic joint).
 pub const SCENE_JOINT_LAM_L: u32 = 17;
-/// Linear penalties.
+/// Linear penalties (limit slot 2 for a prismatic joint).
 pub const SCENE_JOINT_PEN_L: u32 = 20;
-/// Angular dual multipliers.
+/// Angular dual multipliers (limit slot 2 for a revolute joint).
 pub const SCENE_JOINT_LAM_A: u32 = 23;
-/// Angular penalties.
+/// Angular penalties (limit slot 2 for a revolute joint).
 pub const SCENE_JOINT_PEN_A: u32 = 26;
+/// Travel reference: revolute reference twist (rad), prismatic reference
+/// length (m); unused by ball/fixed.
+pub const SCENE_JOINT_REF: u32 = 29;
+/// Limit window lower bound (revolute rad / prismatic m).
+pub const SCENE_JOINT_LIM_LO: u32 = 30;
+/// Limit window upper bound; `lo > hi` encodes "no limit".
+pub const SCENE_JOINT_LIM_HI: u32 = 31;
+/// Hinge/slide axis on body A, in A's local frame.
+pub const SCENE_JOINT_AX_A: u32 = 32;
+/// Hinge/slide axis on body B, in B's local frame.
+pub const SCENE_JOINT_AX_B: u32 = 35;
+/// Motor target speed (rad/s or m/s). Host-only metadata: the deadbeat motor
+/// impulse runs on the host before the sweep, so the kernel never reads it;
+/// it is packed so the host can validate a downloaded record against the live
+/// joint.
+pub const SCENE_JOINT_MOT_TARGET: u32 = 38;
+/// Motor maximum force/torque. Host-only metadata, see
+/// [`SCENE_JOINT_MOT_TARGET`].
+pub const SCENE_JOINT_MOT_MAX: u32 = 39;
+/// Linear equality row count of this joint kind. Host-only metadata: the
+/// kernel branches on [`SCENE_JOINT_KIND`], which implies the counts; packed
+/// for low-level consumers and layout validation.
+pub const SCENE_JOINT_LIN_ROWS: u32 = 40;
+/// Angular equality row count of this joint kind. Host-only metadata, see
+/// [`SCENE_JOINT_LIN_ROWS`].
+pub const SCENE_JOINT_ANG_ROWS: u32 = 41;
+/// One-sided limit accumulator: revolute `acc_lim` or prismatic `lim_dual`.
+pub const SCENE_JOINT_LIMIT_DUAL: u32 = 42;
+
+/// Joint kind code for a ball joint (three linear anchor rows).
+pub const JOINT_KIND_BALL: u32 = 0;
+/// Joint kind code for a fixed joint (three linear + three angular rows).
+pub const JOINT_KIND_FIXED: u32 = 1;
+/// Joint kind code for a revolute/hinge joint (three linear + two angular
+/// rows, plus a one-sided angular limit row when limited).
+pub const JOINT_KIND_REVOLUTE: u32 = 2;
+/// Joint kind code for a prismatic/slider joint (two linear + two angular
+/// rows, plus a one-sided linear limit row when limited).
+pub const JOINT_KIND_PRISMATIC: u32 = 3;
+
+/// Angular travel slop of a revolute limit (CPU `LIMIT_SLOP_ANG`).
+pub const LIMIT_SLOP_ANG: f32 = 0.005;
+/// Slide travel slop of a prismatic limit (CPU `LIMIT_SLOP_LIN`).
+pub const LIMIT_SLOP_LIN: f32 = 0.002;
+/// Cap on limit-row penalties (CPU `LIM_PEN_MAX`): a limit holds a
+/// persistent bias, so an uncapped ramp would cross explicit stability.
+pub const LIMIT_PEN_MAX: f32 = 1.0e4;
 
 // System-record words the row builder needs.
 /// Word of `pos0.x` inside a rung-3 system record.
@@ -540,6 +595,95 @@ fn quat_diff(a: [f32; ROT_LANES as usize], b: [f32; ROT_LANES as usize]) -> [f32
     let w = abs(r[3]);
     let angle = 2.0 * atan2(s, w);
     [xyz[0] * angle / s, xyz[1] * angle / s, xyz[2] * angle / s]
+}
+
+/// Cross product of two 3-vectors.
+// qual:allow(dry, duplicate) reason: "three-line cross product is the direct form; the CPU mirror is intentionally identical"
+#[inline(always)]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Normalize `v`, returning `fallback` when its length is numerically zero.
+#[inline(always)]
+fn normalize_or(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = length3(v[0], v[1], v[2]);
+    if len > VEC_EPS {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+/// Wrap an angle to `[-PI, PI]` (CPU `wrap_pi`).
+///
+/// `rem_euclid` without an `f32` remainder (the translator has no `frem`):
+/// `x - TAU·floor((x + PI)/TAU)` is the same reduction for a positive modulus.
+#[inline(always)]
+fn wrap_pi(x: f32) -> f32 {
+    x - TAU * floor((x + PI) / TAU)
+}
+
+/// Twist component of a relative rotation about a local axis (CPU
+/// `quat_twist`): `2·atan2(q.xyz·axis, q.w)`, wrapped to `[-PI, PI]`.
+#[inline(always)]
+fn quat_twist(q: [f32; ROT_LANES as usize], axis: [f32; 3]) -> f32 {
+    let t = 2.0 * atan2(dot3(q[0], q[1], q[2], axis[0], axis[1], axis[2]), q[3]);
+    wrap_pi(t)
+}
+
+/// Twist of B relative to A about A's hinge axis (CPU `hinge_twist`).
+#[inline(always)]
+fn hinge_twist(
+    qa: [f32; ROT_LANES as usize],
+    qb: [f32; ROT_LANES as usize],
+    axis: [f32; 3],
+) -> f32 {
+    let conj = [-qa[0], -qa[1], -qa[2], qa[3]];
+    quat_twist(quat_mul(conj, qb), axis)
+}
+
+/// Which travel bound a joint violates: `0` = free, `1` = lower, `2` = upper
+/// (CPU `limit_state`).
+#[inline(always)]
+fn limit_state(value: f32, lo: f32, hi: f32, slop: f32) -> u32 {
+    if value <= lo + slop {
+        1
+    } else if value >= hi - slop {
+        2
+    } else {
+        0
+    }
+}
+
+/// A projected inequality stays active while its multiplier unwinds, even
+/// after the pose re-enters the window (CPU `warm_limit_state`).
+#[inline(always)]
+fn warm_limit_state(value: f32, lo: f32, hi: f32, slop: f32, force: f32) -> u32 {
+    let state = limit_state(value, lo, hi, slop);
+    if state != 0 {
+        return state;
+    }
+    if force < 0.0 {
+        1
+    } else if force > 0.0 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Relax only pre-existing penetration, not free travel inside a limit
+/// (CPU `regularized_limit`).
+#[inline(always)]
+fn regularized_limit(value: f32, initial: f32, bound: f32, lower: bool) -> f32 {
+    let old = initial - bound;
+    let violation = if lower { old.min(0.0) } else { old.max(0.0) };
+    value - bound - ALPHA * violation
 }
 
 /// Apply the world inertia tensor `R·diag(I)·Rᵀ` to `v`, without forming the
@@ -877,6 +1021,25 @@ fn friction_basis(n: [f32; 3], t1: [f32; 3]) -> [[f32; 3]; 2] {
             t1[0] * n[1] - t1[1] * n[0],
         ],
     ]
+}
+
+/// Tangent frame for a joint axis: the pair `(t1, t2)` spanning the plane
+/// perpendicular to it. Mirrors the CPU `tangent_basis`.
+#[inline(always)]
+fn tangent_basis(n: [f32; 3]) -> [[f32; 3]; 2] {
+    // Pick the axis least aligned with `n`, then orthonormalize.
+    let axis = if abs(n[0]) < TANGENT_REF_DOT {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let cross = cross3(n, axis);
+    let len = length3(cross[0], cross[1], cross[2]);
+    let mut t1 = [0.0, 0.0, 1.0];
+    if len > VEC_EPS {
+        t1 = [cross[0] / len, cross[1] / len, cross[2] / len];
+    }
+    [t1, cross3(t1, n)]
 }
 
 /// Clamped contact force triple: push-only normal plus the elliptical Coulomb
@@ -1554,7 +1717,13 @@ struct JointDual {
     lb: [f32; 3],
     dref: [f32; 3],
     q_ref: [f32; ROT_LANES as usize],
-    fixed: f32,
+    kind: u32,
+    ax_a: [f32; 3],
+    ax_b: [f32; 3],
+    ref_val: f32,
+    lim_lo: f32,
+    lim_hi: f32,
+    limit_dual: f32,
 }
 
 /// Rotated anchors and offsets shared by every joint row domain.
@@ -1602,6 +1771,63 @@ fn unit_axis(k: usize) -> [f32; 3] {
 }
 
 impl JointDual {
+    /// Whether this is a fixed joint (assembly anchor offset + angular
+    /// quaternion rows).
+    #[inline(always)]
+    fn is_fixed(&self) -> bool {
+        self.kind == JOINT_KIND_FIXED
+    }
+
+    /// Whether a travel window is attached (`lo > hi` encodes "none").
+    // qual:allow(test_quality, untested) reason: "shader helper; device joint limit parity tests run the generated WGSL"
+    #[inline(always)]
+    fn has_limit(&self) -> bool {
+        self.lim_lo <= self.lim_hi
+    }
+
+    /// Read one packed joint record and both endpoint poses.
+    #[inline(always)]
+    fn load<A: StorageAccess, S: StorageAccess>(
+        systems: &Storage<f32, 0, 0, A>,
+        poses: &Storage<f32, 0, 6, ReadWrite>,
+        scene: &Storage<f32, 0, 7, S>,
+        base: u32,
+    ) -> Self {
+        let a_body = scene.load(base + SCENE_JOINT_A) as u32;
+        let b_body = scene.load(base + SCENE_JOINT_B) as u32;
+        Self {
+            a: JointBody::load(systems, poses, a_body),
+            b: JointBody::load(systems, poses, b_body),
+            a_body,
+            b_body,
+            la: load_vec3(scene, base + SCENE_JOINT_LA),
+            lb: load_vec3(scene, base + SCENE_JOINT_LB),
+            dref: load_vec3(scene, base + SCENE_JOINT_DREF),
+            q_ref: load_quat(scene, base + SCENE_JOINT_QREF),
+            kind: scene.load(base + SCENE_JOINT_KIND) as u32,
+            ax_a: load_vec3(scene, base + SCENE_JOINT_AX_A),
+            ax_b: load_vec3(scene, base + SCENE_JOINT_AX_B),
+            ref_val: scene.load(base + SCENE_JOINT_REF),
+            lim_lo: scene.load(base + SCENE_JOINT_LIM_LO),
+            lim_hi: scene.load(base + SCENE_JOINT_LIM_HI),
+            limit_dual: scene.load(base + SCENE_JOINT_LIMIT_DUAL),
+        }
+    }
+
+    /// World slide/hinge axis from body A's live orientation (CPU `wa`).
+    // qual:allow(test_quality, untested) reason: "shader helper; device joint parity tests run the generated WGSL"
+    #[inline(always)]
+    fn world_axis_a(&self) -> [f32; 3] {
+        normalize_or(quat_apply(self.a.q, self.ax_a), [0.0, 0.0, 1.0])
+    }
+
+    /// World slide/hinge axis from body A's step-start orientation.
+    // qual:allow(test_quality, untested) reason: "shader helper; device joint parity tests run the generated WGSL"
+    #[inline(always)]
+    fn world_axis_a0(&self) -> [f32; 3] {
+        normalize_or(quat_apply(self.a.q0, self.ax_a), [0.0, 0.0, 1.0])
+    }
+
     /// Rotate both bodies' anchors in the live and step-start frames once.
     ///
     /// Fixed joints also carry the assembly anchor offset, so the two offsets
@@ -1622,12 +1848,12 @@ impl JointDual {
             rb0,
             dra,
             dra0,
-            offset: if self.fixed > FLAG_BIAS { dra } else { zero },
-            offset0: if self.fixed > FLAG_BIAS { dra0 } else { zero },
+            offset: if self.is_fixed() { dra } else { zero },
+            offset0: if self.is_fixed() { dra0 } else { zero },
         }
     }
 
-    // qual:allow(test_quality, untested) reason: "Ball/Fixed linear rows are compared with the real CPU dual_update in the device joint oracle"
+    // qual:allow(test_quality, untested) reason: "Ball/Fixed/Revolute/Prismatic linear rows are compared with the real CPU dual_update in the device joint oracle"
     #[inline(always)]
     fn update_linear(
         &self,
@@ -1637,12 +1863,58 @@ impl JointDual {
     ) {
         let mut lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
         let mut pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
+        if self.kind == JOINT_KIND_PRISMATIC {
+            // Two rows perpendicular to the live slide axis (CPU `Prismatic`).
+            let wa = self.world_axis_a();
+            let basis = tangent_basis(wa);
+            let mut lane = 0u32;
+            while lane < 2 {
+                let ax = if lane == 0 { basis[0] } else { basis[1] };
+                // Anchor delta, not centre delta: the rows constrain the
+                // joint anchors (CPU `live`/`c0v` are `pa - pb`).
+                let c = dot3(
+                    ax[0],
+                    ax[1],
+                    ax[2],
+                    self.a.side.pos[0] + frames.ra[0]
+                        - self.b.side.pos[0]
+                        - frames.rb[0]
+                        - ALPHA
+                            * (self.a.side.pos0[0] + frames.ra0[0]
+                                - self.b.side.pos0[0]
+                                - frames.rb0[0]),
+                    self.a.side.pos[1] + frames.ra[1]
+                        - self.b.side.pos[1]
+                        - frames.rb[1]
+                        - ALPHA
+                            * (self.a.side.pos0[1] + frames.ra0[1]
+                                - self.b.side.pos0[1]
+                                - frames.rb0[1]),
+                    self.a.side.pos[2] + frames.ra[2]
+                        - self.b.side.pos[2]
+                        - frames.rb[2]
+                        - ALPHA
+                            * (self.a.side.pos0[2] + frames.ra0[2]
+                                - self.b.side.pos0[2]
+                                - frames.rb0[2]),
+                );
+                let i = lane as usize;
+                if abs(c) >= C_EPS {
+                    lam[i] += pen[i] * c;
+                    pen[i] = (pen[i] + DUAL_BETA * abs(c)).min(PENALTY_MAX);
+                }
+                scene.store(base + SCENE_JOINT_LAM_L + lane, lam[i]);
+                scene.store(base + SCENE_JOINT_PEN_L + lane, pen[i]);
+                lane += 1;
+            }
+            return;
+        }
         let mut lane = 0u32;
         while lane < LINEAR_DOFS {
             let i = lane as usize;
             let live = self.a.side.pos[i] + frames.ra[i] - self.b.side.pos[i] - frames.rb[i];
             let initial = self.a.side.pos0[i] + frames.ra0[i] - self.b.side.pos0[i] - frames.rb0[i];
-            let c = if self.fixed > FLAG_BIAS {
+            let c = if self.is_fixed() {
                 live + frames.dra[i] - ALPHA * (initial + frames.dra0[i])
             } else {
                 live - ALPHA * initial
@@ -1661,7 +1933,7 @@ impl JointDual {
     #[inline(always)]
     fn update_fixed_angular(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
         // qual:allow(dry, fragment) reason: "dual and primal paths deliberately evaluate the same relative quaternion sequence"
-        if self.fixed <= FLAG_BIAS {
+        if !self.is_fixed() {
             return;
         }
         let conj_a = [-self.a.q[0], -self.a.q[1], -self.a.q[2], self.a.q[3]];
@@ -1686,8 +1958,153 @@ impl JointDual {
         }
     }
 
+    /// Hinge/slide angular equality rows: two rows in the plane
+    /// perpendicular to A's step-start axis (CPU `Revolute | Prismatic`).
+    // qual:allow(test_quality, untested) reason: "Revolute/Prismatic angular rows are compared with the real CPU dual_update in the device joint oracle"
+    // qual:allow(dry, fragment) reason: "the live and step-start dot products are the C and C0 of one row; naming a helper for each would obscure the sign"
+    #[inline(always)]
+    fn update_tangent_angular(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
+        if self.kind != JOINT_KIND_REVOLUTE && self.kind != JOINT_KIND_PRISMATIC {
+            return;
+        }
+        let axa = quat_apply(self.a.q, self.ax_a);
+        let axb = quat_apply(self.b.q, self.ax_b);
+        let axa0 = quat_apply(self.a.q0, self.ax_a);
+        let axb0 = quat_apply(self.b.q0, self.ax_b);
+        let basis = tangent_basis(axa0);
+        let mut lam = load_vec3(scene, base + SCENE_JOINT_LAM_A);
+        let mut pen = load_vec3(scene, base + SCENE_JOINT_PEN_A);
+        let mut lane = 0u32;
+        while lane < 2 {
+            let t = if lane == 0 { basis[0] } else { basis[1] };
+            let c = dot3(
+                t[0],
+                t[1],
+                t[2],
+                axa[0] - axb[0],
+                axa[1] - axb[1],
+                axa[2] - axb[2],
+            ) - ALPHA
+                * dot3(
+                    t[0],
+                    t[1],
+                    t[2],
+                    axa0[0] - axb0[0],
+                    axa0[1] - axb0[1],
+                    axa0[2] - axb0[2],
+                );
+            if abs(c) >= C_EPS {
+                let i = lane as usize;
+                let f = pen[i] * c + lam[i];
+                lam[i] = f;
+                pen[i] = (pen[i] + JOINT_DUAL_BETA_ANG * abs(c)).min(PENALTY_MAX);
+            }
+            let i = lane as usize;
+            scene.store(base + SCENE_JOINT_LAM_A + lane, lam[i]);
+            scene.store(base + SCENE_JOINT_PEN_A + lane, pen[i]);
+            lane += 1;
+        }
+    }
+
+    /// One-sided limit accumulator (CPU `acc_lim` for a hinge, `lim_dual`
+    /// for a slider): clamped one-sided, penalty ramp capped at
+    /// [`LIMIT_PEN_MAX`], zeroed while the window is clear.
+    // qual:allow(test_quality, untested) reason: "limit rows are compared with the real CPU dual_update in the device joint oracle"
+    // qual:allow(complexity, max_cognitive=26) reason: "hinge and slider limit branches mirror the two CPU accumulators (acc_lim / lim_dual) side by side"
+    #[inline(always)]
+    fn update_limit(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32) {
+        if !self.has_limit() {
+            return;
+        }
+        if self.kind == JOINT_KIND_REVOLUTE {
+            let angle = wrap_pi(hinge_twist(self.a.q, self.b.q, self.ax_a) - self.ref_val);
+            let state = warm_limit_state(
+                angle,
+                self.lim_lo,
+                self.lim_hi,
+                LIMIT_SLOP_ANG,
+                self.limit_dual,
+            );
+            if state == 0 {
+                scene.store(base + SCENE_JOINT_LIMIT_DUAL, 0.0);
+                return;
+            }
+            let lower = state == 1;
+            let initial = wrap_pi(hinge_twist(self.a.q0, self.b.q0, self.ax_a) - self.ref_val);
+            let bound = if lower { self.lim_lo } else { self.lim_hi };
+            let c = regularized_limit(angle, initial, bound, lower);
+            if abs(c) >= C_EPS {
+                let pen = scene.load(base + SCENE_JOINT_PEN_A + 2);
+                let f = pen * c + self.limit_dual;
+                let dual = if lower { f.min(0.0) } else { f.max(0.0) };
+                scene.store(base + SCENE_JOINT_LIMIT_DUAL, dual);
+                scene.store(
+                    base + SCENE_JOINT_PEN_A + 2,
+                    (pen + JOINT_DUAL_BETA_ANG * abs(c)).min(LIMIT_PEN_MAX),
+                );
+            }
+        } else if self.kind == JOINT_KIND_PRISMATIC {
+            let wa = self.world_axis_a();
+            let ra = quat_apply(self.a.q, self.la);
+            let rb = quat_apply(self.b.q, self.lb);
+            let s = dot3(
+                wa[0],
+                wa[1],
+                wa[2],
+                self.b.side.pos[0] + rb[0] - self.a.side.pos[0] - ra[0],
+                self.b.side.pos[1] + rb[1] - self.a.side.pos[1] - ra[1],
+                self.b.side.pos[2] + rb[2] - self.a.side.pos[2] - ra[2],
+            ) - self.ref_val;
+            let state =
+                warm_limit_state(s, self.lim_lo, self.lim_hi, LIMIT_SLOP_LIN, self.limit_dual);
+            if state == 0 {
+                scene.store(base + SCENE_JOINT_LIMIT_DUAL, 0.0);
+                return;
+            }
+            let lower = state == 1;
+            let axis0 = self.world_axis_a0();
+            let ra0 = quat_apply(self.a.q0, self.la);
+            let rb0 = quat_apply(self.b.q0, self.lb);
+            let initial = dot3(
+                axis0[0],
+                axis0[1],
+                axis0[2],
+                self.b.side.pos0[0] + rb0[0] - self.a.side.pos0[0] - ra0[0],
+                self.b.side.pos0[1] + rb0[1] - self.a.side.pos0[1] - ra0[1],
+                self.b.side.pos0[2] + rb0[2] - self.a.side.pos0[2] - ra0[2],
+            ) - self.ref_val;
+            let bound = if lower { self.lim_lo } else { self.lim_hi };
+            let c = regularized_limit(s, initial, bound, lower);
+            if abs(c) >= C_EPS {
+                let pen = scene.load(base + SCENE_JOINT_PEN_L + 2);
+                let f_raw = pen * c + self.limit_dual;
+                let dual = if lower {
+                    f_raw.min(0.0)
+                } else {
+                    f_raw.max(0.0)
+                };
+                scene.store(base + SCENE_JOINT_LIMIT_DUAL, dual);
+                scene.store(
+                    base + SCENE_JOINT_PEN_L + 2,
+                    (pen + DUAL_BETA * abs(c)).min(LIMIT_PEN_MAX),
+                );
+            }
+        }
+    }
+
+    /// Every dual domain of one joint record.
+    // qual:allow(test_quality, untested) reason: "shader helper; the device joint dual oracle covers every domain it dispatches"
+    #[inline(always)]
+    fn update_all(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32, frames: &JointFrames) {
+        self.update_linear(scene, base, frames);
+        self.update_fixed_angular(scene, base);
+        self.update_tangent_angular(scene, base);
+        self.update_limit(scene, base);
+    }
+
     // qual:allow(test_quality, untested) reason: "device joint primal/dual parity is exercised by the fused Ball/Fixed scene test"
     // qual:allow(srp, max_parameters=6) reason: "row assembly needs the packed scene, joint base, solving body, the shared matrix/residual and the precomputed frames"
+    // qual:allow(complexity, max_function_lines=83) reason: "anchor rows for ball/hinge/weld and the tangent rows of a slider share one frame setup"
     fn stamp_linear_rows(
         &self,
         scene: &Storage<f32, 0, 7, ReadWrite>,
@@ -1700,6 +2117,58 @@ impl JointDual {
         let lam = load_vec3(scene, base + SCENE_JOINT_LAM_L);
         let pen = load_vec3(scene, base + SCENE_JOINT_PEN_L);
         let mut fl = [0.0f32; LINEAR_DOFS as usize];
+        if self.kind == JOINT_KIND_PRISMATIC {
+            // Two rows perpendicular to the live slide axis; the slide itself
+            // is free. C is the projection of the anchor delta (CPU
+            // `Prismatic`).
+            let basis = tangent_basis(self.world_axis_a());
+            let mut lane = 0u32;
+            while lane < 2 {
+                let i = lane as usize;
+                let ax = if lane == 0 { basis[0] } else { basis[1] };
+                // Anchor delta, not centre delta.
+                let c = dot3(
+                    ax[0],
+                    ax[1],
+                    ax[2],
+                    self.a.side.pos[0] + frames.ra[0]
+                        - self.b.side.pos[0]
+                        - frames.rb[0]
+                        - ALPHA
+                            * (self.a.side.pos0[0] + frames.ra0[0]
+                                - self.b.side.pos0[0]
+                                - frames.rb0[0]),
+                    self.a.side.pos[1] + frames.ra[1]
+                        - self.b.side.pos[1]
+                        - frames.rb[1]
+                        - ALPHA
+                            * (self.a.side.pos0[1] + frames.ra0[1]
+                                - self.b.side.pos0[1]
+                                - frames.rb0[1]),
+                    self.a.side.pos[2] + frames.ra[2]
+                        - self.b.side.pos[2]
+                        - frames.rb[2]
+                        - ALPHA
+                            * (self.a.side.pos0[2] + frames.ra0[2]
+                                - self.b.side.pos0[2]
+                                - frames.rb0[2]),
+                );
+                let f = pen[i] * c + lam[i];
+                if row_live(c, f) {
+                    fl[0] += ax[0] * f;
+                    fl[1] += ax[1] * f;
+                    fl[2] += ax[2] * f;
+                    let (sign, r_side) = if self.a_body == index {
+                        (1.0, frames.ra)
+                    } else {
+                        (-1.0, frames.rb)
+                    };
+                    stamp_contact_row(h, b, ax, r_side, sign, pen[i], f);
+                }
+                lane += 1;
+            }
+            return fl;
+        }
         let mut lane = 0u32;
         while lane < LINEAR_DOFS {
             let i = lane as usize;
@@ -1784,7 +2253,7 @@ impl JointDual {
         b: &mut [f32; DOF],
     ) {
         // qual:allow(dry, fragment) reason: "relative quaternion construction intentionally mirrors the angular dual update"
-        if self.fixed <= FLAG_BIAS {
+        if !self.is_fixed() {
             return;
         }
         let conj_a = [-self.a.q[0], -self.a.q[1], -self.a.q[2], self.a.q[3]];
@@ -1824,6 +2293,159 @@ impl JointDual {
         }
     }
 
+    /// Hinge/slide angular equality rows: two rows in the plane
+    /// perpendicular to A's step-start axis (CPU `Revolute | Prismatic`).
+    // qual:allow(test_quality, untested) reason: "Revolute/Prismatic angular primal rows are covered by the fused joint trajectory oracle"
+    fn stamp_tangent_angular_rows(
+        &self,
+        scene: &Storage<f32, 0, 7, ReadWrite>,
+        base: u32,
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+    ) {
+        if self.kind != JOINT_KIND_REVOLUTE && self.kind != JOINT_KIND_PRISMATIC {
+            return;
+        }
+        let axa = quat_apply(self.a.q, self.ax_a);
+        let axb = quat_apply(self.b.q, self.ax_b);
+        let axa0 = quat_apply(self.a.q0, self.ax_a);
+        let axb0 = quat_apply(self.b.q0, self.ax_b);
+        let basis = tangent_basis(axa0);
+        let lam = load_vec3(scene, base + SCENE_JOINT_LAM_A);
+        let pen = load_vec3(scene, base + SCENE_JOINT_PEN_A);
+        let mut lane = 0u32;
+        while lane < 2 {
+            let t = if lane == 0 { basis[0] } else { basis[1] };
+            let c = dot3(
+                t[0],
+                t[1],
+                t[2],
+                axa[0] - axb[0],
+                axa[1] - axb[1],
+                axa[2] - axb[2],
+            ) - ALPHA
+                * dot3(
+                    t[0],
+                    t[1],
+                    t[2],
+                    axa0[0] - axb0[0],
+                    axa0[1] - axb0[1],
+                    axa0[2] - axb0[2],
+                );
+            let i = lane as usize;
+            let f = pen[i] * c + lam[i];
+            if row_live(c, f) {
+                // Torque arm of a rotation-only row (CPU `g_ang`).
+                let g = if self.a_body == index {
+                    cross3(axa, t)
+                } else {
+                    let arm = cross3(axb, t);
+                    [-arm[0], -arm[1], -arm[2]]
+                };
+                stamp_angular(h, b, g, pen[i], f);
+            }
+            lane += 1;
+        }
+    }
+
+    /// One-sided limit row: angular for a hinge, linear for a slider (CPU
+    /// order: after the angular equality rows, warm-started from the dual).
+    // qual:allow(test_quality, untested) reason: "limit primal rows are covered by the fused joint trajectory oracle"
+    // qual:allow(complexity, max_cognitive=31) reason: "hinge and slider limit rows mirror the two CPU accumulators side by side"
+    // qual:allow(complexity, max_function_lines=84) reason: "both limit domains share the warm/regularize/project sequence and stay readable in one place"
+    fn stamp_limit_row(
+        &self,
+        scene: &Storage<f32, 0, 7, ReadWrite>,
+        base: u32,
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+    ) {
+        if !self.has_limit() {
+            return;
+        }
+        if self.kind == JOINT_KIND_REVOLUTE {
+            let wa = self.world_axis_a();
+            let angle = wrap_pi(hinge_twist(self.a.q, self.b.q, self.ax_a) - self.ref_val);
+            let state = warm_limit_state(
+                angle,
+                self.lim_lo,
+                self.lim_hi,
+                LIMIT_SLOP_ANG,
+                self.limit_dual,
+            );
+            if state == 0 {
+                return;
+            }
+            let lower = state == 1;
+            let initial = wrap_pi(hinge_twist(self.a.q0, self.b.q0, self.ax_a) - self.ref_val);
+            let bound = if lower { self.lim_lo } else { self.lim_hi };
+            let c = regularized_limit(angle, initial, bound, lower);
+            let pen = scene.load(base + SCENE_JOINT_PEN_A + 2);
+            let f_raw = pen * c + self.limit_dual;
+            let f = if lower {
+                f_raw.min(0.0)
+            } else {
+                f_raw.max(0.0)
+            };
+            if row_live(c, f) {
+                let g = if self.a_body == index {
+                    [-wa[0], -wa[1], -wa[2]]
+                } else {
+                    wa
+                };
+                stamp_angular(h, b, g, pen, f);
+            }
+        } else if self.kind == JOINT_KIND_PRISMATIC {
+            let wa = self.world_axis_a();
+            let ra = quat_apply(self.a.q, self.la);
+            let rb = quat_apply(self.b.q, self.lb);
+            let s = dot3(
+                wa[0],
+                wa[1],
+                wa[2],
+                self.b.side.pos[0] + rb[0] - self.a.side.pos[0] - ra[0],
+                self.b.side.pos[1] + rb[1] - self.a.side.pos[1] - ra[1],
+                self.b.side.pos[2] + rb[2] - self.a.side.pos[2] - ra[2],
+            ) - self.ref_val;
+            let state =
+                warm_limit_state(s, self.lim_lo, self.lim_hi, LIMIT_SLOP_LIN, self.limit_dual);
+            if state == 0 {
+                return;
+            }
+            let lower = state == 1;
+            let axis0 = self.world_axis_a0();
+            let ra0 = quat_apply(self.a.q0, self.la);
+            let rb0 = quat_apply(self.b.q0, self.lb);
+            let initial = dot3(
+                axis0[0],
+                axis0[1],
+                axis0[2],
+                self.b.side.pos0[0] + rb0[0] - self.a.side.pos0[0] - ra0[0],
+                self.b.side.pos0[1] + rb0[1] - self.a.side.pos0[1] - ra0[1],
+                self.b.side.pos0[2] + rb0[2] - self.a.side.pos0[2] - ra0[2],
+            ) - self.ref_val;
+            let bound = if lower { self.lim_lo } else { self.lim_hi };
+            let c = regularized_limit(s, initial, bound, lower);
+            let pen = scene.load(base + SCENE_JOINT_PEN_L + 2);
+            let f_raw = pen * c + self.limit_dual;
+            let f = if lower {
+                f_raw.min(0.0)
+            } else {
+                f_raw.max(0.0)
+            };
+            if row_live(c, f) {
+                let (sign, r_side) = if self.a_body == index {
+                    (-1.0, quat_apply(self.a.q, self.la))
+                } else {
+                    (1.0, quat_apply(self.b.q, self.lb))
+                };
+                stamp_contact_row(h, b, wa, r_side, sign, pen, f);
+            }
+        }
+    }
+
     // qual:allow(test_quality, untested) reason: "complete device joint row assembly is compared with the CPU primal/dual sweep"
     fn stamp_primal_rows(
         &self,
@@ -1837,10 +2459,12 @@ impl JointDual {
         let fl = self.stamp_linear_rows(scene, base, index, h, b, &frames);
         self.stamp_geometric_rows(index, h, b, fl, &frames);
         self.stamp_fixed_angular_rows(scene, base, index, h, b);
+        self.stamp_tangent_angular_rows(scene, base, index, h, b);
+        self.stamp_limit_row(scene, base, index, h, b);
     }
 }
 
-/// Device dual update for every supported Ball/Fixed joint record.
+/// Device dual update for every supported joint record.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`.
 pub fn cs_main_joint_dual(
@@ -1854,22 +2478,9 @@ pub fn cs_main_joint_dual(
         return;
     }
     let base = count.field_u32::<DUAL_JOINTS_OFF_SLOT>() + index * SCENE_JOINT_WORDS;
-    let a_body = scene.load(base + SCENE_JOINT_A) as u32;
-    let b_body = scene.load(base + SCENE_JOINT_B) as u32;
-    let dual = JointDual {
-        a: JointBody::load(&systems, &poses, a_body),
-        b: JointBody::load(&systems, &poses, b_body),
-        a_body,
-        b_body,
-        la: load_vec3(&scene, base + SCENE_JOINT_LA),
-        lb: load_vec3(&scene, base + SCENE_JOINT_LB),
-        dref: load_vec3(&scene, base + SCENE_JOINT_DREF),
-        q_ref: load_quat(&scene, base + SCENE_JOINT_QREF),
-        fixed: scene.load(base + SCENE_JOINT_KIND),
-    };
+    let dual = JointDual::load(&systems, &poses, &scene, base);
     let frames = dual.frames();
-    dual.update_linear(&scene, base, &frames);
-    dual.update_fixed_angular(&scene, base);
+    dual.update_all(&scene, base, &frames);
 }
 
 #[derive(Clone, Copy)]
@@ -1885,7 +2496,7 @@ struct JointSweep {
     incidence_off: u32,
 }
 
-/// Stamp Ball/Fixed joint rows for one body from the packed scene and live poses.
+/// Stamp joint rows for one body from the packed scene and live poses.
 // qual:allow(srp, max_parameters=6) reason: "three shader resources, the assembled system/residual and one joint sweep context"
 // qual:allow(test_quality, untested) reason: "scene joint assembly is exercised by the fused Ball/Fixed trajectory and three-colour readback tests"
 fn stamp_scene_joint_rows<A: StorageAccess>(
@@ -1902,26 +2513,14 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
     while entry < sweep.count {
         let joint_index = scene.load(sweep.incidence_off + sweep.start + entry) as u32;
         let base = sweep.joints_off + joint_index * SCENE_JOINT_WORDS;
-        let a_body = scene.load(base + SCENE_JOINT_A) as u32;
-        let b_body = scene.load(base + SCENE_JOINT_B) as u32;
-        let dual = JointDual {
-            a: JointBody::load(systems, poses, a_body),
-            b: JointBody::load(systems, poses, b_body),
-            a_body,
-            b_body,
-            la: load_vec3(scene, base + SCENE_JOINT_LA),
-            lb: load_vec3(scene, base + SCENE_JOINT_LB),
-            dref: load_vec3(scene, base + SCENE_JOINT_DREF),
-            q_ref: load_quat(scene, base + SCENE_JOINT_QREF),
-            fixed: scene.load(base + SCENE_JOINT_KIND),
-        };
+        let dual = JointDual::load(systems, poses, scene, base);
         dual.stamp_primal_rows(scene, base, sweep.index, h, b);
         entry += 1;
     }
 }
 
-/// Rung-3 kernel: rebuild contact and Ball/Fixed joint rows from the device
-/// scene and solve one dense `6×6` LDL per enabled body.
+/// Rung-3 kernel: rebuild contact and joint rows from the device scene and
+/// solve one dense `6×6` LDL per enabled body.
 ///
 /// Contact geometry and residual always use live poses. `solve_enabled = 0`
 /// skips only that body's solve; its mass and geometry remain available to its

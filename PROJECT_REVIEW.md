@@ -375,7 +375,8 @@ active-100k) и #112.
   Quality-гейт шардирован (fast/clippy/test/gpu/docs + сводный report);
   локально то же самое — `cargo xtask quality --ci`.
 - **Остаток по solver-треку:** GPU AVBD rung 3 (residual, поза, contact и
-  Ball/Fixed joint rows, оба dual-update из device scene на устройстве;
+  Ball/Fixed/Revolute/Prismatic joint rows (лимиты включительно), оба
+  dual-update из device scene на устройстве;
   device-resident loop всего `ITERS`-шага ✅ (#296): все colours, duals и
   итерации идут одной submission, позы и dual state читаются один раз за
   шаг. PR D #434 до loop'а: M1 **21.3–23.1 ms** против CPU

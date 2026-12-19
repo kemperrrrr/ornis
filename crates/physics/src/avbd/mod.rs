@@ -920,7 +920,7 @@ impl AvbdEngine {
 
     /// Attach (`Some`) or detach (`None`) the opt-in rung-3 device solver.
     ///
-    /// Runs the primal sweep, isotropic contact dual-update and Ball/Fixed
+    /// Runs the primal sweep, isotropic contact dual-update and supported
     /// joint dual-update on the device, ordered by graph colour
     /// (`AvbdEngine::gpu_colored_sweep`) so it reproduces the CPU sweep's
     /// Gauss–Seidel coupling rather than a Jacobi approximation. All colours,
@@ -928,7 +928,7 @@ impl AvbdEngine {
     /// poses and dual state are read back once per step.
     ///
     /// Scenes the staging cannot express are declined, not silently degraded:
-    /// a joint kind other than `Ball`/`Fixed` (see
+    /// a joint kind outside the staged set (see
     /// [`AvbdEngine::gpu_scene_supported`]), a dispatch failure, or a scene that
     /// outgrows the solver's buffers all keep the CPU sweep and bump
     /// [`AvbdEngine::gpu_fallback_steps`]. Bodies the CPU sweep would skip
@@ -1159,8 +1159,10 @@ impl AvbdEngine {
         for (index, joint) in self.joints.iter().enumerate() {
             let base = scene.joints_off + index * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
             let kind = match joint.kind {
-                AvbdJointKind::Ball => 0.0,
-                AvbdJointKind::Fixed => 1.0,
+                AvbdJointKind::Ball => ornis_gpu_avbd::JOINT_KIND_BALL as f32,
+                AvbdJointKind::Fixed => ornis_gpu_avbd::JOINT_KIND_FIXED as f32,
+                AvbdJointKind::Revolute => ornis_gpu_avbd::JOINT_KIND_REVOLUTE as f32,
+                AvbdJointKind::Prismatic => ornis_gpu_avbd::JOINT_KIND_PRISMATIC as f32,
                 _ => return Err(format!("unsupported host joint kind at joint {index}")),
             };
             let indices_match = [
@@ -1174,6 +1176,8 @@ impl AvbdEngine {
                 (ornis_gpu_avbd::SCENE_JOINT_LA, joint.la.to_array()),
                 (ornis_gpu_avbd::SCENE_JOINT_LB, joint.lb.to_array()),
                 (ornis_gpu_avbd::SCENE_JOINT_DREF, joint.dref.to_array()),
+                (ornis_gpu_avbd::SCENE_JOINT_AX_A, joint.ax_a.to_array()),
+                (ornis_gpu_avbd::SCENE_JOINT_AX_B, joint.ax_b.to_array()),
             ]
             .into_iter()
             .all(|(offset, expected)| {
@@ -1185,7 +1189,18 @@ impl AvbdEngine {
                 scene.words[base + ornis_gpu_avbd::SCENE_JOINT_QREF as usize + axis]
                     == expected_q[axis]
             });
-            if !(indices_match && anchors_match && rotation_matches) {
+            let [lim_lo, lim_hi] = joint.lim.unwrap_or([0.0, -1.0]);
+            let [mot_target, mot_max] = joint.mot.unwrap_or([0.0, 0.0]);
+            let scalar_match = [
+                (ornis_gpu_avbd::SCENE_JOINT_REF, joint.ref_val),
+                (ornis_gpu_avbd::SCENE_JOINT_LIM_LO, lim_lo),
+                (ornis_gpu_avbd::SCENE_JOINT_LIM_HI, lim_hi),
+                (ornis_gpu_avbd::SCENE_JOINT_MOT_TARGET, mot_target),
+                (ornis_gpu_avbd::SCENE_JOINT_MOT_MAX, mot_max),
+            ]
+            .into_iter()
+            .all(|(offset, expected)| scene.words[base + offset as usize] == expected);
+            if !(indices_match && anchors_match && rotation_matches && scalar_match) {
                 return Err(format!("device joint metadata mismatch at joint {index}"));
             }
         }
@@ -1261,6 +1276,14 @@ impl AvbdEngine {
                     scene.words[base + ornis_gpu_avbd::SCENE_JOINT_LAM_A as usize + axis];
                 joint.pen_a[axis] =
                     scene.words[base + ornis_gpu_avbd::SCENE_JOINT_PEN_A as usize + axis];
+            }
+            // One shared accumulator slot: hinge limits keep `acc_lim`, slide
+            // limits keep `lim_dual` (CPU discipline).
+            let limit_dual = scene.words[base + ornis_gpu_avbd::SCENE_JOINT_LIMIT_DUAL as usize];
+            match joint.kind {
+                AvbdJointKind::Prismatic => joint.lim_dual = limit_dual,
+                AvbdJointKind::Revolute => joint.acc_lim = limit_dual,
+                _ => {}
             }
         }
         Ok(())
@@ -1791,16 +1814,24 @@ impl AvbdEngine {
 
     /// Whether every constraint in the scene is one the GPU staging can emit.
     ///
-    /// `gpu_avbd_joint_rows_by_body` ports `Ball` and `Fixed`. Contact rows
+    /// `gpu_joint_scene` ports `Ball`, `Fixed`, `Revolute` and `Prismatic`
+    /// (the latter two including their one-sided limits and limit duals; motor
+    /// impulses run on the host before the sweep for every kind). Contact rows
     /// (including the anisotropic friction frame and rolling/torsion couples)
     /// are rebuilt on device from the packed scene, so every contact mode is
     /// represented. Joint kinds without a device record must keep the CPU
     /// sweep rather than silently losing constraints.
     #[cfg(feature = "gpu")]
     pub fn gpu_scene_supported(&self) -> bool {
-        self.joints
-            .iter()
-            .all(|j| matches!(j.kind, AvbdJointKind::Ball | AvbdJointKind::Fixed))
+        self.joints.iter().all(|j| {
+            matches!(
+                j.kind,
+                AvbdJointKind::Ball
+                    | AvbdJointKind::Fixed
+                    | AvbdJointKind::Revolute
+                    | AvbdJointKind::Prismatic
+            )
+        })
     }
 
     #[cfg(feature = "gpu")]
@@ -1950,6 +1981,11 @@ impl AvbdEngine {
             let kind = match joint.kind {
                 AvbdJointKind::Ball => GpuJointKind::Ball,
                 AvbdJointKind::Fixed => GpuJointKind::Fixed,
+                AvbdJointKind::Revolute => GpuJointKind::Revolute,
+                AvbdJointKind::Prismatic => GpuJointKind::Prismatic,
+                // G14: the low-level staging silently drops other kinds; the
+                // engine preflight (`gpu_scene_supported`) never reaches here
+                // with one, and a dropped record is caught on readback.
                 _ => continue,
             };
             joints.push(GpuJoint {
@@ -1970,6 +2006,15 @@ impl AvbdEngine {
                 lb: joint.lb.to_array(),
                 dref: joint.dref.to_array(),
                 q_ref: joint.q_ref.to_array(),
+                ax_a: joint.ax_a.to_array(),
+                ax_b: joint.ax_b.to_array(),
+                ref_val: joint.ref_val,
+                lim: joint.lim,
+                motor: joint.mot,
+                limit_dual: match joint.kind {
+                    AvbdJointKind::Prismatic => joint.lim_dual,
+                    _ => joint.acc_lim,
+                },
                 lam_l: joint.lam_l,
                 pen_l: joint.pen_l,
                 lam_a: joint.lam_a,
@@ -2075,69 +2120,112 @@ impl AvbdEngine {
 
     /// Basic joint scalar rows per body for GPU multi-row staging.
     ///
-    /// Currently emits `Ball` and `Fixed` linear + angular equality rows with
-    /// ALPHA regularization, duals, per-axis penalties and ball-socket
-    /// geometric stiffness. Every other joint kind is declined by
+    /// Emits the primal rows of `Ball`, `Fixed`, `Revolute` and `Prismatic`
+    /// with ALPHA regularization, duals, per-axis penalties, ball-socket
+    /// geometric stiffness, hinge/slide angular rows and one-sided limits,
+    /// mirroring `AvbdEngine::solve_body`. Other joint kinds are declined by
     /// [`AvbdEngine::gpu_scene_supported`], so the scene keeps the CPU sweep
-    /// rather than losing the constraint.
+    /// rather than losing the constraint. The packed-scene device path ignores
+    /// these compatibility rows (`joint_count > 0`); they remain the staged
+    /// host reference for `avbd_stage_multi_solve`.
     ///
     /// **Keep in sync with `AvbdEngine::solve_body`** (`avbd/assembly.rs`).
     #[cfg(feature = "gpu")]
+    // qual:allow(complexity, max_cognitive=226) reason: "one match per row domain mirrors the CPU solve_body assembly; splitting would duplicate the shared frame setup"
+    // qual:allow(complexity, max_cyclomatic=56) reason: "each row domain (linear, geometric, angular, limit) branches per kind exactly like solve_body"
+    // qual:allow(complexity, max_nesting_depth=7) reason: "joint -> row domain -> kind -> side is the physical nesting of one joint assembly"
+    // qual:allow(complexity, max_function_lines=271) reason: "the compatibility oracle keeps every kind's rows next to the CPU assembly it mirrors"
     pub fn gpu_avbd_joint_rows_by_body(&self) -> Vec<Vec<crate::gpu::GpuAvbdRow>> {
         let mut per_body = vec![Vec::new(); self.bodies.len()];
         for joint in &self.joints {
-            if !matches!(joint.kind, AvbdJointKind::Ball | AvbdJointKind::Fixed) {
+            if !matches!(
+                joint.kind,
+                AvbdJointKind::Ball
+                    | AvbdJointKind::Fixed
+                    | AvbdJointKind::Revolute
+                    | AvbdJointKind::Prismatic
+            ) {
                 continue;
             }
             let a = &self.bodies[joint.a];
             let b = &self.bodies[joint.b];
+            let rot0_a = self.rot0.get(joint.a).copied().unwrap_or(a.orientation);
+            let rot0_b = self.rot0.get(joint.b).copied().unwrap_or(b.orientation);
             let pa = a.position + a.orientation * joint.la;
             let pb = b.position + b.orientation * joint.lb;
-            let pa0 = self.pos0.get(joint.a).copied().unwrap_or(a.position)
-                + self.rot0.get(joint.a).copied().unwrap_or(a.orientation) * joint.la;
-            let pb0 = self.pos0.get(joint.b).copied().unwrap_or(b.position)
-                + self.rot0.get(joint.b).copied().unwrap_or(b.orientation) * joint.lb;
+            let pa0 = self.pos0.get(joint.a).copied().unwrap_or(a.position) + rot0_a * joint.la;
+            let pb0 = self.pos0.get(joint.b).copied().unwrap_or(b.position) + rot0_b * joint.lb;
             let live = pa - pb;
             let c0v = pa0 - pb0;
             let mut fl = Vec3::ZERO;
-            for k in 0..ANGULAR_OFFSET {
-                let mut axis = [0.0f32; ANGULAR_OFFSET];
-                axis[k] = 1.0;
-                let axis = Vec3::from_array(axis);
-                let (live, initial) = if joint.kind == AvbdJointKind::Fixed {
-                    (
-                        live + a.orientation * joint.dref,
-                        c0v + self.rot0.get(joint.a).copied().unwrap_or(a.orientation) * joint.dref,
-                    )
-                } else {
-                    (live, c0v)
-                };
-                let c = live[k] - ALPHA * initial[k];
-                let f = joint.pen_l[k] * c + joint.lam_l[k];
-                if !rows::row_live(c, f) {
-                    continue;
+            match joint.kind {
+                AvbdJointKind::Prismatic => {
+                    // Two rows perpendicular to the live slide axis.
+                    let wa = (a.orientation * joint.ax_a).normalize_or(Vec3::Z);
+                    let (u, v) = crate::math::tangent_basis(wa);
+                    for (axis, li) in [(u, 0usize), (v, 1)] {
+                        let c = (live - ALPHA * c0v).dot(axis);
+                        let f = joint.pen_l[li] * c + joint.lam_l[li];
+                        if !rows::row_live(c, f) {
+                            continue;
+                        }
+                        fl += axis * f;
+                        let r_side_a = a.orientation * joint.la;
+                        let r_side_b = b.orientation * joint.lb;
+                        for side in [joint.a, joint.b] {
+                            let is_a = side == joint.a;
+                            let sign = if is_a { 1.0 } else { -1.0 };
+                            let r_side = if is_a { r_side_a } else { r_side_b };
+                            if let Some(rows_for_side) = per_body.get_mut(side) {
+                                rows_for_side.push(crate::gpu::GpuAvbdRow::new(
+                                    axis,
+                                    joint.pen_l[li],
+                                    r_side,
+                                    f,
+                                    sign,
+                                ));
+                            }
+                        }
+                    }
                 }
-                let r_side_a = a.orientation
-                    * (joint.la
-                        + if joint.kind == AvbdJointKind::Fixed {
-                            joint.dref
+                _ => {
+                    for k in 0..ANGULAR_OFFSET {
+                        let mut axis = [0.0f32; ANGULAR_OFFSET];
+                        axis[k] = 1.0;
+                        let axis = Vec3::from_array(axis);
+                        let (live, initial) = if joint.kind == AvbdJointKind::Fixed {
+                            (live + a.orientation * joint.dref, c0v + rot0_a * joint.dref)
                         } else {
-                            Vec3::ZERO
-                        });
-                let r_side_b = b.orientation * joint.lb;
-                fl[k] = f;
-                for side in [joint.a, joint.b] {
-                    let is_a = side == joint.a;
-                    let sign = if is_a { 1.0 } else { -1.0 };
-                    let r_side = if is_a { r_side_a } else { r_side_b };
-                    if let Some(rows_for_side) = per_body.get_mut(side) {
-                        rows_for_side.push(crate::gpu::GpuAvbdRow::new(
-                            axis,
-                            joint.pen_l[k],
-                            r_side,
-                            f,
-                            sign,
-                        ));
+                            (live, c0v)
+                        };
+                        let c = live[k] - ALPHA * initial[k];
+                        let f = joint.pen_l[k] * c + joint.lam_l[k];
+                        if !rows::row_live(c, f) {
+                            continue;
+                        }
+                        let r_side_a = a.orientation
+                            * (joint.la
+                                + if joint.kind == AvbdJointKind::Fixed {
+                                    joint.dref
+                                } else {
+                                    Vec3::ZERO
+                                });
+                        let r_side_b = b.orientation * joint.lb;
+                        fl[k] = f;
+                        for side in [joint.a, joint.b] {
+                            let is_a = side == joint.a;
+                            let sign = if is_a { 1.0 } else { -1.0 };
+                            let r_side = if is_a { r_side_a } else { r_side_b };
+                            if let Some(rows_for_side) = per_body.get_mut(side) {
+                                rows_for_side.push(crate::gpu::GpuAvbdRow::new(
+                                    axis,
+                                    joint.pen_l[k],
+                                    r_side,
+                                    f,
+                                    sign,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2171,29 +2259,148 @@ impl AvbdEngine {
                     }
                 }
             }
-            if joint.kind == AvbdJointKind::Fixed {
-                let qrel = a.orientation.conjugate() * b.orientation;
-                let diff = rows::quat_diff_vec(qrel, joint.q_ref);
-                let rot0_a = self.rot0.get(joint.a).copied().unwrap_or(a.orientation);
-                let rot0_b = self.rot0.get(joint.b).copied().unwrap_or(b.orientation);
-                let diff0 = rows::quat_diff_vec(rot0_a.conjugate() * rot0_b, joint.q_ref);
-                for k in 0..ANGULAR_OFFSET {
-                    let c = diff[k] - ALPHA * diff0[k];
-                    let f = joint.pen_a[k] * c + joint.lam_a[k];
-                    if !rows::row_live(c, f) {
-                        continue;
-                    }
-                    let dir = a.orientation * SIXDOF_FRAME[k];
-                    for side in [joint.a, joint.b] {
-                        let g = if side == joint.a { -dir } else { dir };
-                        if let Some(rows_for_side) = per_body.get_mut(side) {
-                            rows_for_side.push(crate::gpu::GpuAvbdRow::angular(
-                                g,
-                                joint.pen_a[k],
-                                f,
-                            ));
+            match joint.kind {
+                AvbdJointKind::Fixed => {
+                    let qrel = a.orientation.conjugate() * b.orientation;
+                    let diff = rows::quat_diff_vec(qrel, joint.q_ref);
+                    let diff0 = rows::quat_diff_vec(rot0_a.conjugate() * rot0_b, joint.q_ref);
+                    for k in 0..ANGULAR_OFFSET {
+                        let c = diff[k] - ALPHA * diff0[k];
+                        let f = joint.pen_a[k] * c + joint.lam_a[k];
+                        if !rows::row_live(c, f) {
+                            continue;
+                        }
+                        let dir = a.orientation * SIXDOF_FRAME[k];
+                        for side in [joint.a, joint.b] {
+                            let g = if side == joint.a { -dir } else { dir };
+                            if let Some(rows_for_side) = per_body.get_mut(side) {
+                                rows_for_side.push(crate::gpu::GpuAvbdRow::angular(
+                                    g,
+                                    joint.pen_a[k],
+                                    f,
+                                ));
+                            }
                         }
                     }
+                }
+                AvbdJointKind::Revolute | AvbdJointKind::Prismatic => {
+                    let axa = a.orientation * joint.ax_a;
+                    let axb = b.orientation * joint.ax_b;
+                    let axa0 = rot0_a * joint.ax_a;
+                    let axb0 = rot0_b * joint.ax_b;
+                    let (t1, t2) = crate::math::tangent_basis(axa0);
+                    for (t, li) in [(t1, 0usize), (t2, 1)] {
+                        let c = t.dot(axa - axb) - ALPHA * t.dot(axa0 - axb0);
+                        let f = joint.pen_a[li] * c + joint.lam_a[li];
+                        if !rows::row_live(c, f) {
+                            continue;
+                        }
+                        for side in [joint.a, joint.b] {
+                            let g = if side == joint.a {
+                                axa.cross(t)
+                            } else {
+                                -(axb.cross(t))
+                            };
+                            if let Some(rows_for_side) = per_body.get_mut(side) {
+                                rows_for_side.push(crate::gpu::GpuAvbdRow::angular(
+                                    g,
+                                    joint.pen_a[li],
+                                    f,
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // One-sided limit row (Box2D order: after the equality rows).
+            if let Some([lo, hi]) = joint.lim {
+                match joint.kind {
+                    AvbdJointKind::Revolute => {
+                        let wa = (a.orientation * joint.ax_a).normalize_or(Vec3::Z);
+                        let angle = rows::wrap_pi(
+                            crate::engine::joints::hinge_twist(
+                                a.orientation,
+                                b.orientation,
+                                joint.ax_a,
+                            ) - joint.ref_val,
+                        );
+                        if let Some(lower) =
+                            rows::warm_limit_state(angle, lo, hi, LIMIT_SLOP_ANG, joint.acc_lim)
+                        {
+                            let initial = rows::wrap_pi(
+                                crate::engine::joints::hinge_twist(rot0_a, rot0_b, joint.ax_a)
+                                    - joint.ref_val,
+                            );
+                            let c = rows::regularized_limit(
+                                angle,
+                                initial,
+                                if lower { lo } else { hi },
+                                lower,
+                            );
+                            let f_raw = joint.pen_a[2] * c + joint.acc_lim;
+                            let f = if lower {
+                                f_raw.min(0.0)
+                            } else {
+                                f_raw.max(0.0)
+                            };
+                            if rows::row_live(c, f) {
+                                for side in [joint.a, joint.b] {
+                                    let g = if side == joint.a { -wa } else { wa };
+                                    if let Some(rows_for_side) = per_body.get_mut(side) {
+                                        rows_for_side.push(crate::gpu::GpuAvbdRow::angular(
+                                            g,
+                                            joint.pen_a[2],
+                                            f,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    AvbdJointKind::Prismatic => {
+                        let wa = (a.orientation * joint.ax_a).normalize_or(Vec3::Z);
+                        let s = (pb - pa).dot(wa) - joint.ref_val;
+                        if let Some(lower) =
+                            rows::warm_limit_state(s, lo, hi, LIMIT_SLOP_LIN, joint.lim_dual)
+                        {
+                            let axis0 = (rot0_a * joint.ax_a).normalize_or(Vec3::Z);
+                            let initial = (pb0 - pa0).dot(axis0) - joint.ref_val;
+                            let c = rows::regularized_limit(
+                                s,
+                                initial,
+                                if lower { lo } else { hi },
+                                lower,
+                            );
+                            let f_raw = joint.pen_l[2] * c + joint.lim_dual;
+                            let f = if lower {
+                                f_raw.min(0.0)
+                            } else {
+                                f_raw.max(0.0)
+                            };
+                            if rows::row_live(c, f) {
+                                for side in [joint.a, joint.b] {
+                                    let is_a = side == joint.a;
+                                    let r_side = if is_a {
+                                        a.orientation * joint.la
+                                    } else {
+                                        b.orientation * joint.lb
+                                    };
+                                    let lsign = if is_a { -1.0 } else { 1.0 };
+                                    if let Some(rows_for_side) = per_body.get_mut(side) {
+                                        rows_for_side.push(crate::gpu::GpuAvbdRow::new(
+                                            wa,
+                                            joint.pen_l[2],
+                                            r_side,
+                                            f,
+                                            lsign,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2292,7 +2499,7 @@ impl AvbdEngine {
     ///
     /// The body list keeps scene indices so writeback lands on the right body.
     /// Only the selected colour receives compatibility joint rows; contact and
-    /// packed Ball/Fixed joint rows are rebuilt on device. Bodies outside the
+    /// packed joint rows are rebuilt on device. Bodies outside the
     /// colour retain real mass, shape and pose for their neighbours, but their
     /// independent solve gate is disabled.
     #[cfg(feature = "gpu")]
@@ -3105,21 +3312,19 @@ mod contact_scene_tests {
             return;
         };
         let mut engine = three_colour_fixed_engine(1);
-        // Revolute has no device joint record: the preflight must decline the
-        // whole sweep before staging or dispatch, not discover it on readback.
+        // Distance has no device joint record yet: the preflight must decline
+        // the whole sweep before staging or dispatch, not discover it on
+        // readback. (Revolute/Prismatic are staged; the remaining kinds are
+        // the typed fallback.)
         let added = engine.add_joint(
             crate::body::BodyHandle::from_raw(0),
             crate::body::BodyHandle::from_raw(1),
-            crate::joint::JointKind::Revolute {
+            crate::joint::JointKind::Distance {
                 local_anchor_a: glam::Vec3::ZERO,
                 local_anchor_b: glam::Vec3::ZERO,
-                local_axis_a: glam::Vec3::Y,
-                local_axis_b: glam::Vec3::Y,
-                limit: None,
-                motor: None,
             },
         );
-        assert!(added.is_ok(), "revolute joint");
+        assert!(added.is_ok(), "distance joint");
 
         let mut cpu = engine.clone();
         let mut gpu = engine;
@@ -3582,6 +3787,261 @@ mod contact_scene_tests {
         }
     }
 
+    /// Hinge/slider device dual: two device passes (linear + tangent angular +
+    /// one-sided limit accumulator) must match the real CPU `dual_update`
+    /// term by term, with the limit active on both kinds.
+    #[test]
+    fn device_joint_dual_matches_cpu_for_revolute_and_prismatic() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        use crate::joint::{PrismaticLimit, RevoluteLimit};
+        for kind in [AvbdJointKind::Revolute, AvbdJointKind::Prismatic] {
+            let mut cpu = AvbdEngine::new(Vec3::ZERO);
+            let a = cpu.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 1.0));
+            let b = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
+            cpu.add_body(RigidBody::new_sphere(Vec3::new(5.0, 0.0, 0.0), 0.25, 1.0));
+            let spec = match kind {
+                AvbdJointKind::Revolute => JointKind::Revolute {
+                    local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
+                    local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
+                    local_axis_a: Vec3::Y,
+                    local_axis_b: Vec3::Y,
+                    limit: Some(RevoluteLimit {
+                        min: -0.1,
+                        max: 0.1,
+                    }),
+                    motor: None,
+                },
+                _ => JointKind::Prismatic {
+                    local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
+                    local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
+                    local_axis_a: Vec3::X,
+                    local_axis_b: Vec3::X,
+                    limit: Some(PrismaticLimit {
+                        min: -0.1,
+                        max: 0.1,
+                    }),
+                    motor: None,
+                },
+            };
+            cpu.add_joint(a, b, spec).expect("joint fixture");
+            cpu.ensure_scratch();
+            cpu.joints[0].lam_l = [-1.0, 0.2, 0.3];
+            cpu.joints[0].pen_l = [100.0, 200.0, 300.0];
+            cpu.joints[0].lam_a = [-0.4, 0.5, -0.6];
+            cpu.joints[0].pen_a = [400.0, 500.0, 600.0];
+            cpu.joints[0].acc_lim = 7.0;
+            cpu.joints[0].lim_dual = 7.0;
+            cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
+            cpu.bodies[1].position = Vec3::new(2.07, 0.04, -0.03);
+            cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
+            cpu.bodies[1].orientation = Quat::from_rotation_z(-0.4);
+            // Push the joint past its upper bound so the limit row is active.
+            if kind == AvbdJointKind::Revolute {
+                cpu.bodies[1].orientation = Quat::from_rotation_y(0.5) * cpu.bodies[1].orientation;
+            } else {
+                cpu.bodies[1].position += Vec3::X * 0.5;
+            }
+            let (systems, rows, scene) = cpu
+                .gpu_avbd_multi_scene_systems(DT_STEP)
+                .expect("joint scene");
+            assert_eq!(scene.joints, 1);
+            assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
+            let poses: Vec<_> = cpu
+                .bodies
+                .iter()
+                .map(|body| {
+                    crate::gpu::GpuAvbdPose::new(
+                        body.position.to_array(),
+                        body.orientation.to_array(),
+                    )
+                })
+                .collect();
+            let solver = crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device.clone(),
+                queue.clone(),
+                8,
+                128,
+                1024,
+            )
+            .expect("multi solver");
+            solver.upload(&systems, &rows).expect("systems upload");
+            solver.upload_poses(&poses);
+            let scene_id = solver.upload_scene(&scene).expect("scene upload");
+            for _ in 0..2 {
+                cpu.dual_update();
+                solver
+                    .dual_update_scene(scene_id)
+                    .expect("device joint dual");
+            }
+            let updated = solver.download_scene(scene_id).expect("scene download");
+            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+            let expected_limit = match kind {
+                AvbdJointKind::Revolute => cpu.joints[0].acc_lim,
+                _ => cpu.joints[0].lim_dual,
+            };
+            assert_ne!(expected_limit, 0.0, "{kind:?} limit must be active");
+            let actual_limit =
+                updated.words[updated.joints_off + ornis_gpu_avbd::SCENE_JOINT_LIMIT_DUAL as usize];
+            let tolerance = joint_dual_tolerance("limit_dual", actual_limit, expected_limit);
+            assert!(
+                (actual_limit - expected_limit).abs() <= tolerance,
+                "{kind:?} limit dual: device {actual_limit} vs CPU {expected_limit}"
+            );
+        }
+    }
+
+    /// Hinge and slider primal rows (linear, tangent angular, limits) track the
+    /// real CPU sweep in the same colour order, iteration after iteration.
+    #[test]
+    // qual:allow(complexity, max_cognitive=25) reason: "the fixture plus one iteration loop compares poses and every joint dual lane of two joints"
+    fn device_iterations_track_colored_cpu_for_hinge_and_slider() {
+        use crate::joint::{PrismaticLimit, PrismaticMotor, RevoluteLimit, RevoluteMotor};
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        let mut handles = Vec::new();
+        for (position, mass) in [
+            (Vec3::new(0.0, 2.0, 0.0), 0.0),
+            (Vec3::new(0.0, 1.4, 0.0), 1.0),
+            (Vec3::new(0.8, 1.4, 0.0), 1.0),
+        ] {
+            // Spheres keep the fixture's inertia isotropic; the full-step
+            // integration test next door owns the box anisotropy.
+            handles.push(cpu.add_body(RigidBody::new_sphere(position, 0.2, mass)));
+        }
+        let (anchor, hinge, slider) = (handles[0], handles[1], handles[2]);
+        let joints = [
+            (
+                anchor,
+                hinge,
+                JointKind::Revolute {
+                    local_anchor_a: Vec3::ZERO,
+                    local_anchor_b: Vec3::ZERO,
+                    local_axis_a: Vec3::Y,
+                    local_axis_b: Vec3::Y,
+                    limit: Some(RevoluteLimit {
+                        min: -0.1,
+                        max: 0.1,
+                    }),
+                    motor: Some(RevoluteMotor {
+                        target_speed: 1.5,
+                        max_torque: 4.0,
+                    }),
+                },
+            ),
+            (
+                hinge,
+                slider,
+                JointKind::Prismatic {
+                    local_anchor_a: Vec3::ZERO,
+                    local_anchor_b: Vec3::ZERO,
+                    local_axis_a: Vec3::X,
+                    local_axis_b: Vec3::X,
+                    limit: Some(PrismaticLimit {
+                        min: -0.05,
+                        max: 0.05,
+                    }),
+                    motor: Some(PrismaticMotor {
+                        target_speed: 0.8,
+                        max_force: 6.0,
+                    }),
+                },
+            ),
+        ];
+        for (a, b, spec) in joints {
+            cpu.add_joint(a, b, spec).expect("joint fixture");
+        }
+        for _ in 0..5 {
+            cpu.step(DT_STEP);
+        }
+        // Drive both joints past their upper bounds so the limit rows engage
+        // from the first iteration (the 5 steps alone may stay inside).
+        cpu.bodies[1].orientation = Quat::from_rotation_y(0.6) * cpu.bodies[1].orientation;
+        cpu.bodies[2].position += Vec3::X * 0.4;
+        let mut gpu = cpu.clone();
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device, queue, 64, 4096, 16_384,
+            )
+            .expect("multi solver"),
+        );
+        gpu.set_gpu_multi_solver(Some(solver));
+        let mut limit_active = false;
+        for iteration in 0..10 {
+            let coloring = cpu.gpu_avbd_coloring();
+            let active = cpu.gpu_active_bodies();
+            for color in 0..coloring.color_count() {
+                for h in coloring.bodies_in_color(color) {
+                    if active[h] {
+                        cpu.solve_body(h);
+                    }
+                }
+            }
+            cpu.dual_update();
+            let staged = gpu.gpu_colored_sweep(1).expect("iteration {iteration}");
+            let super::GpuColoredSweep::DeviceScene { scene, .. } = staged else {
+                panic!("iteration {iteration}: hinge+slider must run on the device");
+            };
+            // Apply the device dual state itself (limit accumulator included)
+            // instead of re-running the host dual on the read-back poses.
+            gpu.gpu_apply_dual_scene(&scene)
+                .expect("validated joint dual apply");
+            limit_active |= cpu
+                .joints
+                .iter()
+                .any(|joint| joint.acc_lim != 0.0 || joint.lim_dual != 0.0);
+            for h in 0..cpu.body_count() {
+                let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+                assert!(
+                    error <= 1e-3,
+                    "iteration {iteration} body {h}: position error {error}"
+                );
+                for axis in 0..4 {
+                    let error = (cpu.bodies[h].orientation.to_array()[axis]
+                        - gpu.bodies[h].orientation.to_array()[axis])
+                        .abs();
+                    assert!(
+                        error <= 1e-3,
+                        "iteration {iteration} body {h} quaternion lane {axis}: error {error}"
+                    );
+                }
+            }
+            for (index, (joint, device_joint)) in cpu.joints.iter().zip(&gpu.joints).enumerate() {
+                for axis in 0..ANGULAR_OFFSET {
+                    for (label, actual, expected) in [
+                        ("lam_l", device_joint.lam_l[axis], joint.lam_l[axis]),
+                        ("pen_l", device_joint.pen_l[axis], joint.pen_l[axis]),
+                        ("lam_a", device_joint.lam_a[axis], joint.lam_a[axis]),
+                        ("pen_a", device_joint.pen_a[axis], joint.pen_a[axis]),
+                    ] {
+                        let error = (actual - expected).abs();
+                        let tolerance = 1e-2 + 1e-3 * expected.abs();
+                        assert!(
+                            error <= tolerance,
+                            "iteration {iteration} joint {index} {label}[{axis}]: device {actual} vs CPU {expected}"
+                        );
+                    }
+                }
+                let (actual, expected) = match joint.kind {
+                    AvbdJointKind::Revolute => (device_joint.acc_lim, joint.acc_lim),
+                    _ => (device_joint.lim_dual, joint.lim_dual),
+                };
+                let tolerance = 1e-2 + 1e-3 * expected.abs();
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "iteration {iteration} joint {index} limit dual: device {actual} vs CPU {expected}"
+                );
+            }
+        }
+        assert!(
+            limit_active,
+            "the fixture must engage at least one limit so the limit rows are covered"
+        );
+    }
+
     #[test]
     fn kernel_constants_and_contact_force_match_cpu_and_stay_in_cone() {
         assert_eq!(super::ALPHA, ornis_gpu_avbd::ALPHA);
@@ -3592,6 +4052,13 @@ mod contact_scene_tests {
         assert_eq!(super::BETA_ANG, ornis_gpu_avbd::JOINT_DUAL_BETA_ANG);
         assert_eq!(super::STICK_THRESH, ornis_gpu_avbd::STICK_THRESH);
         assert_eq!(super::ROLL_PEN, ornis_gpu_avbd::ROLL_PEN);
+        assert_eq!(super::LIMIT_SLOP_ANG, ornis_gpu_avbd::LIMIT_SLOP_ANG);
+        assert_eq!(super::LIMIT_SLOP_LIN, ornis_gpu_avbd::LIMIT_SLOP_LIN);
+        assert_eq!(super::LIM_PEN_MAX, ornis_gpu_avbd::LIMIT_PEN_MAX);
+        assert_eq!(
+            crate::math::TANGENT_REF_AXIS_DOT,
+            ornis_gpu_avbd::TANGENT_REF_DOT
+        );
         let cases = [
             ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0], [0.5, 0.5]),
             (
@@ -3875,6 +4342,7 @@ mod contact_scene_tests {
         )
         .expect("multi solver");
         solver.upload(&systems, &rows).expect("systems upload");
+        // qual:allow(dry, fragment) reason: "the upload sequence repeats the device-oracle staging; each call names its buffer"
         solver.upload_poses(&poses);
         let scene_id = solver.upload_scene(&scene).expect("scene upload");
 
