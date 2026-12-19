@@ -30,3 +30,9 @@ offered upstream.
 Build: `cargo build --manifest-path third_party/rustqual/Cargo.toml`
 (standalone crate, own lockfile, excluded from the workspace). The gate
 uses `./third_party/rustqual/target/debug/rustqual` (release for CI).
+
+Fork marker: `rustqual --ornis-fork` prints `rustqual-ornis-fork`.
+`xtask quality` probes it whenever it has to fall back to a `rustqual`
+on PATH, because upstream 1.8.2 reports the same version but lacks the
+fixes above and produced ~540 phantom findings on a clean tree
+(ornis issue #462). The flag is hidden and exits before any analysis.

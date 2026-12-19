@@ -9,6 +9,21 @@ fn cargo_bin() -> Command {
 }
 
 #[test]
+fn test_ornis_fork_marker() {
+    // The Ornis quality gate probes this flag to tell the fork from upstream
+    // 1.8.2 when only a PATH binary is available (ornis issue #462).
+    let output = cargo_bin()
+        .arg("--ornis-fork")
+        .output()
+        .expect("Failed to execute");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "rustqual-ornis-fork"
+    );
+}
+
+#[test]
 fn test_self_analysis_no_violations() {
     // Must run with "." (not "src/") as the analysis root. Architecture
     // rule globs (e.g. `src/adapters/**`) match against paths relative

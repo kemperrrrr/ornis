@@ -92,6 +92,13 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub fail_on_warnings: bool,
 
+    /// Print the Ornis fork marker and exit.
+    ///
+    /// Hidden probe for the Ornis quality gate: upstream 1.8.2 rejects it,
+    /// so its presence identifies the vendored fork (see FORK.md).
+    #[arg(long, hide = true)]
+    pub ornis_fork: bool,
+
     /// Generate a default rustqual.toml configuration file.
     #[arg(long)]
     pub init: bool,
