@@ -231,6 +231,10 @@ impl Renderer3D {
             composite_pass,
             composite_sampler,
             bloom_pass,
+            color_grading: ColorGradingPass::new(device),
+            color_grading_settings: std::sync::RwLock::new(
+                crate::color_grading::ColorGrading::default(),
+            ),
             auto_exposure: crate::auto_exposure::AutoExposure::new(device),
             exposure_mode: std::sync::RwLock::new(crate::auto_exposure::ExposureMode::default()),
             frame_dt_seconds: std::sync::RwLock::new(

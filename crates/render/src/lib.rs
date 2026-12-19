@@ -24,6 +24,9 @@ pub mod camera;
 /// The LOD cut through a cluster DAG on the GPU (#385): per (instance,
 /// cluster) the Nanite-style error test of `ornis_assets::cluster_dag`.
 pub mod cluster_lod;
+/// Color grading of the final HDR image (#164): tonemapper selection, 3D LUT,
+/// white balance, lift/gamma/gain, contrast, saturation and vignette.
+pub mod color_grading;
 /// Final PBR/UI blend pass (legacy path).
 pub mod composite;
 /// Dynamic CPU bounding-volume hierarchy ([`cull_bvh::CullBvh`]) and shared
@@ -119,6 +122,7 @@ pub use ao::{
     bilateral_weight, gtao_clamp_horizon, gtao_falloff, gtao_sample, half_extent,
     linear_view_depth, ssao_sample,
 };
+pub use color_grading::{ColorGrading, Lut3d, LutError, Tonemapper, Vignette, WhiteBalance};
 /// Whether GPU-gated tests and benches must fail instead of skipping on
 /// adapter-less hosts: set when `ORNIS_REQUIRE_GPU` is non-empty and not
 /// `"0"` (the CI GPU lane exports it, so a missing adapter surfaces as red

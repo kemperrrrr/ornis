@@ -1,6 +1,7 @@
 //! Post-processing: composite blend, bloom down/upsample chain, and the opt-in distance-fog pass.
 use super::*;
 use crate::auto_exposure::{ExposureFrame, ExposureMode};
+use std::sync::Arc;
 
 /// Final blend pass mixing deferred HDR, forward HDR and bloom into the output.
 pub struct CompositePass {
@@ -36,6 +37,23 @@ pub struct CompositeInputs<'a> {
     /// (the overlay checks, and skips the tested half under MSAA where no
     /// depth resolve exists).
     pub depth: Option<&'a wgpu::TextureView>,
+}
+
+/// Bind-group layout of one pass resource table: the table is the single
+/// source of truth for binding numbers and kinds.
+fn create_layout(
+    device: &wgpu::Device,
+    label: &str,
+    resources: &[shaders::Resource],
+) -> wgpu::BindGroupLayout {
+    let entries: Vec<wgpu::BindGroupLayoutEntry> = resources
+        .iter()
+        .map(|resource| shaders::bgl_entry(resource, false))
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
 }
 
 /// Composite color attachment: the fullscreen mix clears the target first.
@@ -147,6 +165,144 @@ pub struct BloomPass {
     params_buffer: wgpu::Buffer,
 }
 
+/// Color-grade uniform and 3D LUT read by the composite (#164).
+///
+/// The 128-byte `GradeParams` uniform is rewritten every frame (like the bloom
+/// params). The LUT volume is created at the loaded cube's edge length and
+/// re-uploaded only when the attached [`Arc<Lut3d>`] changes, so a steady
+/// setting costs no texture traffic.
+pub(crate) struct ColorGradingPass {
+    /// `GradeParams` uniform the composite reads at binding 6.
+    pub(crate) params_buffer: wgpu::Buffer,
+    /// Current LUT texture/view plus the last uploaded LUT.
+    lut: std::sync::Mutex<LutState>,
+}
+
+/// Uploaded LUT volume and the source it was built from.
+struct LutState {
+    /// Last LUT written to `texture` (`Arc` identity is the change check).
+    uploaded: Option<Arc<crate::color_grading::Lut3d>>,
+    /// LUT volume, `size³` `Rgba16Float` texels.
+    texture: wgpu::Texture,
+    /// View bound by the composite.
+    view: wgpu::TextureView,
+    /// Edge length of `texture`.
+    size: u32,
+}
+
+impl ColorGradingPass {
+    /// Edge of the placeholder volume bound before any LUT is attached.
+    const PLACEHOLDER_SIZE: u32 = 1;
+
+    /// Builds the uniform (neutral grade) and the placeholder LUT.
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("color grade params buffer"),
+            contents: bytemuck::bytes_of(&crate::color_grading::ColorGrading::default().pack()),
+            usage: CPU_UNIFORM_USAGE,
+        });
+        let (texture, view) = Self::create_lut_texture(device, Self::PLACEHOLDER_SIZE);
+        Self {
+            params_buffer,
+            lut: std::sync::Mutex::new(LutState {
+                uploaded: None,
+                texture,
+                view,
+                size: Self::PLACEHOLDER_SIZE,
+            }),
+        }
+    }
+
+    /// One `size³` `Rgba16Float` LUT volume with its default 3D view.
+    fn create_lut_texture(device: &wgpu::Device, size: u32) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("color grade LUT"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: size,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    /// Writes the packed uniform and, on a LUT change, the LUT volume.
+    /// Returns the view the composite binds.
+    // qual:allow(iosp) reason: "one LUT transition: pack the uniform, then keep the identity fast path, the unchanged Arc and the resized volume in one place"
+    pub(super) fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        settings: &crate::color_grading::ColorGrading,
+    ) -> wgpu::TextureView {
+        queue.write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&settings.pack()));
+        let mut state = self
+            .lut
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(lut) = settings.lut.as_ref().filter(|_| settings.lut_enabled()) else {
+            return state.view.clone();
+        };
+        if state
+            .uploaded
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, lut))
+        {
+            return state.view.clone();
+        }
+        if state.size != lut.size() {
+            let (texture, view) = Self::create_lut_texture(device, lut.size());
+            state.texture = texture;
+            state.view = view;
+            state.size = lut.size();
+        }
+        let size = lut.size();
+        let data = lut_rgba16f(lut);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &state.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 8),
+                rows_per_image: Some(size),
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: size,
+            },
+        );
+        state.uploaded = Some(Arc::clone(lut));
+        state.view.clone()
+    }
+}
+
+/// `Rgba16Float` bytes of a LUT, red fastest (the `.cube` order).
+fn lut_rgba16f(lut: &crate::color_grading::Lut3d) -> Vec<u8> {
+    /// Four `f16` channels per texel.
+    const TEXEL_BYTES: usize = 8;
+    let mut bytes = Vec::with_capacity(lut.texels().len() * TEXEL_BYTES);
+    for texel in lut.texels() {
+        for channel in [texel[0], texel[1], texel[2], 1.0] {
+            bytes.extend_from_slice(&crate::ibl::f32_to_f16(channel).to_le_bytes());
+        }
+    }
+    bytes
+}
+
 /// Opt-in distance-fog fullscreen pass (see [`crate::shaders::fog_generated`]).
 ///
 /// Reads the deferred HDR layer plus the g-buffer depth buffer, mixes toward
@@ -167,6 +323,8 @@ pub struct CompositeResources {
 }
 
 impl Renderer3D {
+    /// Create the composite pipeline against `surface_format`.
+    // qual:allow(complexity, max_function_lines=90) reason: "one pipeline pair: the shader modules, the resource-table layout and the two depth variants"
     pub(super) fn create_composite_pass(
         device: &wgpu::Device,
         surface_format: wgpu::TextureFormat,
@@ -182,15 +340,11 @@ impl Renderer3D {
         });
 
         // The composite pass runs the HDR shaders: entries from that table.
-        let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> =
-            shaders::hdr_composite_generated::HDR_RESOURCES
-                .iter()
-                .map(|r| shaders::bgl_entry(r, false))
-                .collect();
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("composite bind group layout"),
-            entries: &bgl_entries,
-        });
+        let bind_group_layout = create_layout(
+            device,
+            "composite bind group layout",
+            &shaders::hdr_composite_generated::HDR_RESOURCES,
+        );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("composite pipeline layout"),
@@ -273,15 +427,11 @@ impl Renderer3D {
         let vs_module = &bloom_module;
 
         // Layout entries come from the pass resource table.
-        let bgl_entries: Vec<wgpu::BindGroupLayoutEntry> =
-            shaders::bloom_generated::BLOOM_RESOURCES
-                .iter()
-                .map(|r| shaders::bgl_entry(r, false))
-                .collect();
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bloom bind group layout"),
-            entries: &bgl_entries,
-        });
+        let bind_group_layout = create_layout(
+            device,
+            "bloom bind group layout",
+            &shaders::bloom_generated::BLOOM_RESOURCES,
+        );
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bloom pipeline layout"),
@@ -587,6 +737,11 @@ impl Renderer3D {
         // HDR target and adapts the exposure — both into the same uniform the
         // fragment stage reads at binding 5.
         self.apply_exposure(device, queue, encoder, inputs, dt_seconds);
+        // The color-grade uniform is refreshed here too; the LUT volume only
+        // when the attached settings changed.
+        let grade_settings = read_lock(&self.color_grading_settings);
+        let lut_view = self.color_grading.prepare(device, queue, &grade_settings);
+        drop(grade_settings);
         // The bloom view is bound unconditionally; a zero intensity makes the
         // contribution null, so the legacy path (`render_scene`) stays
         // pixel-identical to the plan path with bloom culled.
@@ -622,6 +777,10 @@ impl Renderer3D {
                             .exposure_buffer()
                             .as_entire_buffer_binding(),
                     )),
+                    "grade_params" => Some(wgpu::BindingResource::Buffer(
+                        self.color_grading.params_buffer.as_entire_buffer_binding(),
+                    )),
+                    "color_lut" => Some(wgpu::BindingResource::TextureView(&lut_view)),
                     _ => None,
                 },
             )
@@ -1530,6 +1689,236 @@ mod tests {
         assert!(
             (ratio - 2.0).abs() < 0.05,
             "doubling the frame time must double the EV step: {slow} -> {fast} (ratio {ratio})"
+        );
+    }
+
+    /// GPU/CPU parity of the color-grade chain through the real composite:
+    /// a constant HDR forward layer is graded on the GPU and compared with
+    /// [`crate::color_grading::ColorGrading::grade_pixel`], one tonemapper
+    /// per case. Also pins the LUT fast path (identity == no LUT, bit for
+    /// bit) and the monotone vignette.
+    #[test]
+    // qual:allow(complexity, max_function_lines=225) reason: "one gate: the tonemapper parity loop, the full-grade case, the LUT fast path and the vignette share one device and one render helper"
+    fn color_grading_gpu_matches_the_cpu_reference() {
+        use crate::color_grading::{ColorGrading, Tonemapper, Vignette, WhiteBalance, srgb_encode};
+
+        const W: u32 = 8;
+        const H: u32 = 2;
+        const HDR: [f32; 3] = [2.0, 0.5, 0.25];
+
+        let Some((device, queue)) = try_device() else {
+            eprintln!("no GPU adapter; skipping color grading");
+            return;
+        };
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: W,
+            height: H,
+            present_mode: wgpu::PresentMode::AutoNoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let renderer = Renderer3D::new(&device, &surface_config, 1);
+
+        let extent = wgpu::Extent3d {
+            width: W,
+            height: H,
+            depth_or_array_layers: 1,
+        };
+        let hdr_texture = |value: [f32; 3]| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("grade parity hdr"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let mut data = Vec::new();
+            for _ in 0..W * H {
+                for channel in [value[0], value[1], value[2], 1.0] {
+                    data.extend_from_slice(&crate::ibl::f32_to_f16(channel).to_le_bytes());
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W * 8),
+                    rows_per_image: Some(H),
+                },
+                extent,
+            );
+            texture.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let forward = hdr_texture(HDR);
+        let deferred = hdr_texture([0.0; 3]);
+        let bloom = hdr_texture([0.0; 3]);
+
+        let render_case = |settings: &ColorGrading| -> Vec<u8> {
+            renderer.set_color_grading(settings.clone());
+            let (target, target_view) = offscreen_target(&device, W, H);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("grade parity encoder"),
+            });
+            renderer.render_composite(
+                &device,
+                &queue,
+                &mut encoder,
+                CompositeInputs {
+                    target: &target_view,
+                    hdr: &deferred,
+                    hdr_fwd: &forward,
+                    bloom: &bloom,
+                    bloom_intensity: 0.0,
+                    mode: 1,
+                    depth: None,
+                },
+                1.0 / 60.0,
+            );
+            queue.submit([encoder.finish()]);
+            readback_rgba8(&device, &queue, &target, W, H)
+        };
+
+        // One LSB of the 8-bit target plus the f32 rounding difference
+        // between the CPU pow/exp2 and the GPU instructions. AgX (log2, a
+        // degree-6 polynomial, pow 2.2) and the LUT (f16 texture, hardware
+        // trilinear filtering) get two: Metal, Vulkan and lavapipe differ in
+        // the last bit of those instructions.
+        const TONEMAP_TOLERANCE: i32 = 1;
+        const AGX_TOLERANCE: i32 = 2;
+        const LUT_TOLERANCE: i32 = 2;
+        let center_uv = [(W / 2) as f32 + 0.5, (H / 2) as f32 + 0.5];
+        let center_uv = [center_uv[0] / W as f32, center_uv[1] / H as f32];
+        let assert_center = |settings: &ColorGrading, pixels: &[u8], tolerance: i32| {
+            let center = ((H / 2 * W + W / 2) * 4) as usize;
+            let cpu = settings.grade_pixel(HDR, center_uv);
+            for channel in 0..3 {
+                let expected = (srgb_encode(cpu[channel].clamp(0.0, 1.0)) * 255.0).round() as i32;
+                let actual = i32::from(pixels[center + channel]);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "{settings:?} channel {channel}: gpu={actual} cpu={expected} (cpu linear {cpu:?})"
+                );
+            }
+        };
+        for tonemapper in [
+            Tonemapper::Aces,
+            Tonemapper::AgX,
+            Tonemapper::KhronosNeutral,
+            Tonemapper::None,
+        ] {
+            let settings = ColorGrading {
+                enabled: true,
+                tonemapper,
+                ..ColorGrading::default()
+            };
+            let pixels = render_case(&settings);
+            let tolerance = if tonemapper == Tonemapper::AgX {
+                AGX_TOLERANCE
+            } else {
+                TONEMAP_TOLERANCE
+            };
+            assert_center(&settings, &pixels, tolerance);
+        }
+
+        // Full chain: white balance, lift/gamma/gain, contrast, saturation
+        // and vignette against the same CPU reference.
+        let full = ColorGrading {
+            enabled: true,
+            tonemapper: Tonemapper::AgX,
+            white_balance: WhiteBalance {
+                temperature: 4000.0,
+                tint: 0.2,
+            },
+            contrast: 1.3,
+            saturation: 0.7,
+            lift: [0.01, -0.02, 0.03],
+            gamma: [1.1, 0.9, 1.2],
+            gain: [1.1, 0.95, 1.05],
+            vignette: Vignette {
+                intensity: 0.8,
+                softness: 0.7,
+            },
+            ..ColorGrading::default()
+        };
+        assert_center(&full, &render_case(&full), AGX_TOLERANCE);
+
+        // Identity LUT: the fast path treats it as absent, so the frame is
+        // bit-identical to the no-LUT frame.
+        let base = ColorGrading {
+            enabled: true,
+            tonemapper: Tonemapper::AgX,
+            contrast: 1.2,
+            saturation: 1.1,
+            ..ColorGrading::default()
+        };
+        let without_lut = render_case(&base);
+        let with_identity = render_case(
+            &base
+                .clone()
+                .with_lut(Some(Arc::new(crate::color_grading::Lut3d::identity(32)))),
+        );
+        assert_eq!(without_lut, with_identity, "identity LUT must be a no-op");
+
+        // A non-identity LUT actually changes the frame and its trilinear
+        // lookup matches the CPU reference.
+        let inverted = Arc::new(
+            crate::color_grading::Lut3d::from_cube(
+                "LUT_3D_SIZE 2\n\
+                 1 1 1\n0 1 1\n1 0 1\n0 0 1\n\
+                 1 1 0\n0 1 0\n1 0 0\n0 0 0\n",
+            )
+            .expect("inverted LUT"),
+        );
+        let with_inverted_settings = base.clone().with_lut(Some(inverted));
+        let with_inverted = render_case(&with_inverted_settings);
+        assert_ne!(without_lut, with_inverted, "a real LUT must apply");
+        assert_center(&with_inverted_settings, &with_inverted, LUT_TOLERANCE);
+
+        // A non-unit DOMAIN_MIN/MAX travels in the grade uniform and is
+        // applied before the half-texel correction on both sides.
+        let domained = Arc::new(
+            crate::color_grading::Lut3d::from_cube(
+                "LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n\
+                 1 1 1\n0 1 1\n1 0 1\n0 0 1\n\
+                 1 1 0\n0 1 0\n1 0 0\n0 0 0\n",
+            )
+            .expect("domain LUT"),
+        );
+        let domained_settings = base.clone().with_lut(Some(domained));
+        let domained_pixels = render_case(&domained_settings);
+        assert_center(&domained_settings, &domained_pixels, LUT_TOLERANCE);
+
+        // Vignette darkens the corner more than the center.
+        let vignetted = render_case(&ColorGrading {
+            enabled: true,
+            tonemapper: Tonemapper::Aces,
+            vignette: Vignette {
+                intensity: 1.0,
+                softness: 1.0,
+            },
+            ..ColorGrading::default()
+        });
+        let center = ((H / 2 * W + W / 2) * 4) as usize;
+        let corner = 0usize;
+        let center_luma: u32 = (0..3).map(|c| u32::from(vignetted[center + c])).sum();
+        let corner_luma: u32 = (0..3).map(|c| u32::from(vignetted[corner + c])).sum();
+        assert!(
+            corner_luma < center_luma,
+            "corner {corner_luma} must be darker than center {center_luma}"
         );
     }
 }

@@ -108,6 +108,7 @@ pub use meshes::{
     CustomGbufferDraw, StagedCustomMesh, custom_draw_items, upload_custom_mesh,
     upload_skinned_mesh, upload_vertex_rows,
 };
+pub(crate) use post::ColorGradingPass;
 pub use post::{BloomPass, CompositeInputs, CompositePass, CompositeResources, FogInputs};
 pub(crate) use post::{BloomUniform, FogPipeline, FogUniform};
 pub use shadows::{
@@ -566,6 +567,12 @@ pub struct Renderer3D {
     composite_sampler: wgpu::Sampler,
     /// Bloom chain pipelines and params buffer.
     bloom_pass: BloomPass,
+    /// Color-grade uniform + LUT read by the composite (#164; see
+    /// [`set_color_grading`](Self::set_color_grading)).
+    color_grading: ColorGradingPass,
+    /// Current color-grade settings, packed into the uniform on every
+    /// composite.
+    color_grading_settings: std::sync::RwLock<crate::color_grading::ColorGrading>,
     /// GPU auto-exposure (histogram + adapt compute) and the shared exposure
     /// uniform the composite reads (see [`crate::auto_exposure`]); the manual
     /// path writes the constant multiplier into the same uniform.
@@ -840,6 +847,31 @@ impl Renderer3D {
     // qual:api — public renderer entry; in-tree callers are the unit tests.
     pub fn set_exposure_mode(&self, mode: crate::auto_exposure::ExposureMode) {
         *write_lock(&self.exposure_mode) = mode;
+    }
+
+    /// Color-grade settings the composite applies (#164): tonemapper, 3D
+    /// LUT, white balance, lift/gamma/gain, contrast, saturation, vignette,
+    /// chromatic aberration and grain.
+    ///
+    /// The default ([`crate::color_grading::ColorGrading::default`]) is
+    /// disabled, which keeps the master ACES path bit-identical. Hosts drive
+    /// it from the [`crate::color_grading::ColorGrading`] ECS resource or
+    /// [`crate::render_backend::RenderBackendConfig::color_grading`]; the
+    /// settings are packed into the composite uniform on the next frame.
+    pub fn color_grading(&self) -> crate::color_grading::ColorGrading {
+        read_lock(&self.color_grading_settings).clone()
+    }
+
+    /// Replace the color-grade settings applied by future composites.
+    ///
+    /// Non-finite numbers are sanitized when the settings are packed, so a
+    /// bad value can never poison the frame. The attached LUT (if any) is
+    /// uploaded on the next composite, once per `Arc` identity. The
+    /// tonemapper (and every other field) only applies while
+    /// [`ColorGrading::enabled`](crate::color_grading::ColorGrading::enabled)
+    /// is set: a disabled chain is the master ACES path bit for bit.
+    pub fn set_color_grading(&self, settings: crate::color_grading::ColorGrading) {
+        *write_lock(&self.color_grading_settings) = settings;
     }
 
     /// Measured frame delta time (seconds) used by the auto-exposure
