@@ -1242,6 +1242,8 @@ impl AvbdEngine {
                         scene.words[base + ornis_gpu_avbd::SCENE_POINT_LAM as usize + axis];
                     point.pen[axis] =
                         scene.words[base + ornis_gpu_avbd::SCENE_POINT_PEN as usize + axis];
+                    point.roll_lam[axis] =
+                        scene.words[base + ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize + axis];
                 }
                 point.stuck = scene.words[base + ornis_gpu_avbd::SCENE_POINT_STUCK as usize]
                     > crate::gpu::GPU_BOOL_THRESHOLD;
@@ -1789,22 +1791,16 @@ impl AvbdEngine {
 
     /// Whether every constraint in the scene is one the GPU staging can emit.
     ///
-    /// `gpu_avbd_joint_rows_by_body` ports `Ball` and `Fixed`. Device contact
-    /// rows currently use the isotropic tangent basis and do not emit rolling or
-    /// torsional resistance. Those modes must keep the CPU sweep rather than
-    /// silently losing constraints.
+    /// `gpu_avbd_joint_rows_by_body` ports `Ball` and `Fixed`. Contact rows
+    /// (including the anisotropic friction frame and rolling/torsion couples)
+    /// are rebuilt on device from the packed scene, so every contact mode is
+    /// represented. Joint kinds without a device record must keep the CPU
+    /// sweep rather than silently losing constraints.
     #[cfg(feature = "gpu")]
     pub fn gpu_scene_supported(&self) -> bool {
-        let joints_ok = self
-            .joints
+        self.joints
             .iter()
-            .all(|j| matches!(j.kind, AvbdJointKind::Ball | AvbdJointKind::Fixed));
-        let contacts_ok = self.bodies.iter().all(|body| {
-            body.friction_dir.is_none()
-                && body.rolling_friction <= 0.0
-                && body.torsion_friction <= 0.0
-        });
-        joints_ok && contacts_ok
+            .all(|j| matches!(j.kind, AvbdJointKind::Ball | AvbdJointKind::Fixed))
     }
 
     #[cfg(feature = "gpu")]
@@ -2023,6 +2019,11 @@ impl AvbdEngine {
                     roll_lam: pt.roll_lam,
                 });
             }
+            // The kernel rebuilds the friction frame from the packed tangent:
+            // project the same body-A-wins axis the CPU `friction_frame` uses.
+            let (t1, _, _) =
+                rows::friction_frame(&self.bodies[pair.a], &self.bodies[pair.b], pair.n);
+            let (ba, bb) = (&self.bodies[pair.a], &self.bodies[pair.b]);
             pairs.push(GpuContactPair {
                 a: u32::try_from(pair.a).map_err(|_| {
                     crate::gpu::GpuContactSceneError::IndexOverflow {
@@ -2046,6 +2047,10 @@ impl AvbdEngine {
                         value: pair.points.len(),
                     }
                 })?,
+                t1: t1.to_array(),
+                // Same `max`-across-the-pair rule as the CPU rows.
+                mu_roll: ba.rolling_friction.max(bb.rolling_friction),
+                mu_spin: ba.torsion_friction.max(bb.torsion_friction),
             });
         }
 
@@ -2883,6 +2888,20 @@ mod contact_scene_tests {
     const COLOUR_FIXTURE_HALF_EXTENT: f32 = 0.2;
     const COLOUR_FIXTURE_LINEAR_SPEED: f32 = 0.05;
     const COLOUR_FIXTURE_ANGULAR_SPEED: f32 = 0.03;
+    /// Rolling coefficient of the friction-mode fixture.
+    const FRICTION_MODE_ROLL: f32 = 0.5;
+    /// Torsion coefficient of the friction-mode fixture.
+    const FRICTION_MODE_SPIN: f32 = 0.7;
+    /// Second (transverse) friction coefficient: makes the cone elliptical.
+    const FRICTION_MODE_TRANSVERSE: f32 = 0.9;
+    /// Steps to settle the friction-mode fixture before perturbing it.
+    const FRICTION_MODE_SETTLE_STEPS: usize = 5;
+    /// Live tangential offset applied after settling.
+    const FRICTION_MODE_OFFSET: f32 = 0.01;
+    /// Tilt about X applied after settling (relative spin input).
+    const FRICTION_MODE_TILT_X: f32 = 0.1;
+    /// Tilt about Z applied after settling (relative spin input).
+    const FRICTION_MODE_TILT_Z: f32 = 0.05;
 
     fn stack(extra: usize, gap: f32) -> AvbdEngine {
         let mut engine = AvbdEngine::new(glam::Vec3::new(0.0, GRAVITY_Y, 0.0));
@@ -3572,10 +3591,6 @@ mod contact_scene_tests {
         assert_eq!(super::BETA, ornis_gpu_avbd::DUAL_BETA);
         assert_eq!(super::BETA_ANG, ornis_gpu_avbd::JOINT_DUAL_BETA_ANG);
         assert_eq!(super::STICK_THRESH, ornis_gpu_avbd::STICK_THRESH);
-        assert_eq!(
-            crate::math::TANGENT_REF_AXIS_DOT,
-            ornis_gpu_avbd::TANGENT_REF_DOT
-        );
         let cases = [
             ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0], [0.5, 0.5]),
             (
@@ -3896,6 +3911,268 @@ mod contact_scene_tests {
             }
             let stuck = updated.words[base + ornis_gpu_avbd::SCENE_POINT_STUCK as usize];
             assert_eq!(stuck > 0.5, point.stuck, "point {index} stuck flag");
+        }
+    }
+
+    /// Poses for a device sweep, one per engine body.
+    // qual:test_helper — shared by the friction-mode device parity tests.
+    fn gpu_poses(engine: &AvbdEngine) -> Vec<crate::gpu::GpuAvbdPose> {
+        engine
+            .bodies
+            .iter()
+            .map(|body| {
+                crate::gpu::GpuAvbdPose::new(body.position.to_array(), body.orientation.to_array())
+            })
+            .collect()
+    }
+
+    /// Opt-in multi solver sized for the friction-mode parity scenes.
+    // qual:test_helper — one solver factory keeps the device tests' capacities in sync.
+    fn friction_mode_solver(
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
+    ) -> std::sync::Arc<crate::gpu::WgpuAvbdMultiSolver> {
+        std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device, queue, 16, 4096, 16_384,
+            )
+            .expect("multi solver"),
+        )
+    }
+
+    /// Contact fixture with every device friction mode live: an anisotropic
+    /// frame on the dynamic bodies, rolling resistance and torsional
+    /// resistance.
+    // qual:test_helper — one fixture feeds the packing, dual and primal parity tests.
+    // qual:allow(iosp) reason: "fixture construction is a short setup sequence; splitting it would scatter one scene across helpers"
+    fn friction_mode_engine() -> AvbdEngine {
+        let mut engine = stack(1, 0.0);
+        for body in &mut engine.bodies {
+            body.rolling_friction = FRICTION_MODE_ROLL;
+            body.torsion_friction = FRICTION_MODE_SPIN;
+        }
+        for body in engine.bodies.iter_mut().skip(1) {
+            assert!(
+                body.set_friction_axis(Vec3::X).is_ok(),
+                "unit friction axis"
+            );
+            body.friction_transverse = FRICTION_MODE_TRANSVERSE;
+        }
+        for _ in 0..FRICTION_MODE_SETTLE_STEPS {
+            engine.step(DT_STEP);
+        }
+        // Tangential offset and relative spin after the step: the friction
+        // rows see a live violation, the couple lanes see relative rotation,
+        // and the packed anisotropic frame differs from `tangent_basis(n)`.
+        for body in engine.bodies.iter_mut().skip(1) {
+            body.position += Vec3::new(FRICTION_MODE_OFFSET, 0.0, 0.0);
+            body.orientation = Quat::from_rotation_x(FRICTION_MODE_TILT_X)
+                * Quat::from_rotation_z(FRICTION_MODE_TILT_Z)
+                * body.orientation;
+        }
+        engine
+    }
+
+    /// Regression: these contact modes used to make `gpu_scene_supported`
+    /// decline the whole sweep. The packed scene now carries the friction
+    /// frame, the second coefficient and the rolling/torsion coefficients.
+    #[test]
+    fn gpu_scene_supported_accepts_anisotropic_rolling_and_torsion_contacts() {
+        let engine = friction_mode_engine();
+        assert!(
+            engine.gpu_scene_supported(),
+            "anisotropic/rolling/torsion contact must go to the device scene"
+        );
+    }
+
+    #[test]
+    fn packed_scene_carries_the_anisotropic_frame_and_resistance_coefficients() {
+        let engine = friction_mode_engine();
+        let (_, _, scene) = engine
+            .gpu_avbd_multi_scene_systems(DT_STEP)
+            .expect("contact scene");
+        assert_eq!(scene.pairs, 2 * engine.pairs.len());
+        assert_eq!(engine.pairs.len(), 2, "two stacked contacts");
+        assert!(scene.points > 0);
+        let t1 = [
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_T1 as usize],
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_T1 as usize + 1],
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_T1 as usize + 2],
+        ];
+        let n = [
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_N as usize],
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_N as usize + 1],
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_N as usize + 2],
+        ];
+        assert!(
+            t1[0] > 0.99,
+            "the packed frame must follow body B's projected X axis, got {t1:?}"
+        );
+        assert!(t1[0] * n[0] + t1[1] * n[1] + t1[2] * n[2] < 1e-5);
+        assert_eq!(
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_MU as usize + 1],
+            FRICTION_MODE_TRANSVERSE,
+            "the transverse coefficient reaches the elliptical cone"
+        );
+        assert_eq!(
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_MU_ROLL as usize],
+            FRICTION_MODE_ROLL
+        );
+        assert_eq!(
+            scene.words[ornis_gpu_avbd::SCENE_PAIR_MU_SPIN as usize],
+            FRICTION_MODE_SPIN
+        );
+    }
+
+    #[test]
+    fn device_contact_dual_matches_cpu_for_rolling_and_torsion() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = friction_mode_engine();
+        let (systems, rows, scene) = cpu
+            .gpu_avbd_multi_scene_systems(DT_STEP)
+            .expect("contact scene");
+        let poses = gpu_poses(&cpu);
+        let solver = friction_mode_solver(device, queue);
+        solver.upload(&systems, &rows).expect("systems upload");
+        solver.upload_poses(&poses);
+        let scene_id = solver.upload_scene(&scene).expect("scene upload");
+        for _ in 0..2 {
+            cpu.dual_update();
+            solver.dual_update_scene(scene_id).expect("device dual");
+        }
+        let updated = solver.download_scene(scene_id).expect("scene download");
+        let expected: Vec<_> = cpu
+            .pairs
+            .iter()
+            .flat_map(|pair| pair.points.iter())
+            .collect();
+        assert_eq!(expected.len(), scene.points);
+        let mut roll_live = false;
+        for (index, point) in expected.into_iter().enumerate() {
+            let base = updated.points_off + index * ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
+            for axis in 0..ANGULAR_OFFSET {
+                let lambda = updated.words[base + ornis_gpu_avbd::SCENE_POINT_LAM as usize + axis];
+                let penalty = updated.words[base + ornis_gpu_avbd::SCENE_POINT_PEN as usize + axis];
+                let roll =
+                    updated.words[base + ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize + axis];
+                roll_live |= roll != 0.0;
+                for (actual, expected, label) in [
+                    (lambda, point.lam[axis], "lambda"),
+                    (penalty, point.pen[axis], "penalty"),
+                    (roll, point.roll_lam[axis], "roll"),
+                ] {
+                    let tolerance = 1e-3 + 1e-4 * actual.abs().max(expected.abs());
+                    assert!(
+                        (actual - expected).abs() <= tolerance,
+                        "point {index} axis {axis} {label}: device {actual} vs CPU {expected}"
+                    );
+                }
+            }
+            let stuck = updated.words[base + ornis_gpu_avbd::SCENE_POINT_STUCK as usize];
+            assert_eq!(stuck > 0.5, point.stuck, "point {index} stuck flag");
+        }
+        assert!(
+            roll_live,
+            "the fixture must exercise the rolling/torsion dual"
+        );
+        // The host apply must carry the device roll memory back, or the next
+        // stage would drop it.
+        let mut applied = cpu.clone();
+        applied
+            .gpu_apply_dual_scene(&updated)
+            .expect("validated apply");
+        for (index, point) in applied
+            .pairs
+            .iter()
+            .flat_map(|pair| pair.points.iter())
+            .enumerate()
+        {
+            let base = updated.points_off + index * ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
+            for axis in 0..ANGULAR_OFFSET {
+                assert_eq!(
+                    point.roll_lam[axis],
+                    updated.words[base + ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize + axis],
+                    "point {index} roll lane {axis} must be applied to the host"
+                );
+            }
+        }
+    }
+
+    /// Device primal iterations track the CPU sweep with anisotropic friction
+    /// and rolling/torsion couples live. Before the gate was narrowed, the
+    /// sweep declined the scene and this loop never dispatched.
+    #[test]
+    fn device_iterations_track_colored_cpu_with_friction_modes() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = friction_mode_engine();
+        let mut gpu = cpu.clone();
+        gpu.set_gpu_multi_solver(Some(friction_mode_solver(device, queue)));
+        for iteration in 0..10 {
+            let coloring = cpu.gpu_avbd_coloring();
+            let active = cpu.gpu_active_bodies();
+            for color in 0..coloring.color_count() {
+                for h in coloring.bodies_in_color(color) {
+                    if active[h] {
+                        cpu.solve_body(h);
+                    }
+                }
+            }
+            cpu.dual_update();
+            assert!(
+                gpu.gpu_colored_sweep().is_some(),
+                "iteration {iteration}: the device must own the friction-mode scene"
+            );
+            gpu.dual_update();
+            for h in 0..cpu.body_count() {
+                let position_error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+                assert!(
+                    position_error <= 1e-4,
+                    "iteration {iteration} body {h}: position error {position_error}"
+                );
+                for axis in 0..4 {
+                    let orientation_error = (cpu.bodies[h].orientation.to_array()[axis]
+                        - gpu.bodies[h].orientation.to_array()[axis])
+                        .abs();
+                    assert!(
+                        orientation_error <= 1e-4,
+                        "iteration {iteration} body {h} quaternion lane {axis}: error {orientation_error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A full step with these contact modes stays on the device: the fallback
+    /// counter (which the old gate bumped every step) stays zero.
+    #[test]
+    fn friction_mode_contacts_run_a_full_device_step_without_fallback() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = friction_mode_engine();
+        let mut gpu = cpu.clone();
+        gpu.set_gpu_multi_solver(Some(friction_mode_solver(device, queue)));
+        for _ in 0..10 {
+            cpu.step(DT_STEP);
+            gpu.step(DT_STEP);
+        }
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "device step fell back: {:?} {:?}",
+            gpu.gpu_last_fallback_reason(),
+            gpu.gpu_last_fallback_error()
+        );
+        for h in 0..cpu.body_count() {
+            let position_error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+            assert!(
+                position_error <= 1e-3,
+                "body {h}: device/CPU position drift {position_error}"
+            );
         }
     }
 

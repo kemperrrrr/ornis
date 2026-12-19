@@ -12,7 +12,7 @@ use super::{
 use crate::body::RigidBody;
 use crate::gpu::{GpuContactScene, GpuContactSceneError, JOINT_WORDS};
 
-/// Entry point of the translated isotropic contact-dual kernel.
+/// Entry point of the translated contact-dual kernel.
 pub const AVBD_CONTACT_DUAL_ENTRY: &str = "cs_main_contact_dual";
 
 /// Contact-dual WGSL translated from Rust through LLVM IR.

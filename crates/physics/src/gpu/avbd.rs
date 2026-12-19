@@ -11,7 +11,8 @@
 //! included) with dense 6x6 LDL; `cs_main_dual`
 //! (`crate::gpu::avbd_dual_wgsl`, `avbd_dual_generated.wgsl`) is the scalar
 //! dual update (`crate::gpu::WgpuAvbdDualSolver`), while
-//! `cs_main_contact_dual` applies the full isotropic contact gates in a packed
+//! `cs_main_contact_dual` applies the full contact gates (elliptical Coulomb
+//! cone on the packed friction frame, rolling/torsion couples) in a packed
 //! scene and shares the unified colour-loop submission with primal and joint
 //! dual work. This module owns what the
 //! kernels read and what the host stages: [`GpuAvbdMass`] and the CPU
@@ -24,8 +25,10 @@
 //! the full opt-in GPU `AvbdEngine::step`: the device-resident iteration loop
 //! runs every `ITERS` iteration of all colours plus both dual domains in one
 //! submission, keeping poses and dual state in device buffers, and reads poses
-//! back once per step. The authoritative fallback stays on CPU. Moved verbatim
-//! from `gpu.rs` (phase 3); rung 2 added in place; rung-3 infrastructure added.
+//! back once per step. The contact dual covers anisotropic friction and
+//! rolling/torsion couples. The authoritative fallback stays on CPU. Moved
+//! verbatim from `gpu.rs` (phase 3); rung 2 added in place; rung-3
+//! infrastructure added.
 
 use ornis_macros::WgslStruct;
 

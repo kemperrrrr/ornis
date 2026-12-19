@@ -163,6 +163,9 @@ mod tests {
             gap: -0.01,
             point_start: 0,
             point_count: 1,
+            t1: [1.0, 0.0, 0.0],
+            mu_roll: 0.0,
+            mu_spin: 0.0,
         }
     }
 
