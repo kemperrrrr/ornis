@@ -12,7 +12,7 @@ use crate::ik_solve::{axis_ok, fk_model, fold_chain, parent_model_rot};
 use crate::{JointId, JointTrs};
 
 pub use crate::ik_ccd::solve_ccd_ik;
-pub use crate::ik_solve::{FkScratch, solve_look_at, solve_two_bone_ik};
+pub use crate::ik_solve::{FkScratch, solve_look_at, solve_two_bone_ik, solve_two_bone_pole};
 
 /// One two-bone IK constraint (design §8.2): aim the `root → mid → end`
 /// chain (knee/elbow chains) at `target`.
@@ -70,6 +70,27 @@ impl CcdIk {
     }
 }
 
+/// Two-bone chain with an explicit bend plane (design §8.10): the `pole`
+/// point (model space of the root) picks the side the hinge bends to,
+/// instead of the pose's own current plane.
+///
+/// A pole on the root→target line carries no side information: the solver
+/// then keeps the pose's plane, exactly like [`TwoBoneIk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TwoBonePole {
+    /// Chain and goal (its `target` is the goal the hinge reaches with).
+    pub chain: TwoBoneIk,
+    /// Point the bend plane aims at, in the skeleton model space of the root.
+    pub pole: Vec3,
+}
+
+impl TwoBonePole {
+    /// In-range distinct joints, a finite target and a finite pole.
+    fn installable(&self, joints: usize) -> bool {
+        self.chain.installable(joints) && self.pole.is_finite()
+    }
+}
+
 /// One authored aim on a skeleton root (design §8.6).
 ///
 /// `TwoBone` folds a knee/elbow chain; `LookAt` turns one joint so a
@@ -79,6 +100,8 @@ impl CcdIk {
 pub enum Effector {
     /// Two-bone chain (knee/elbow), design §8.2.
     TwoBone(TwoBoneIk),
+    /// Two-bone chain with an explicit bend plane, design §8.10.
+    PoleTwoBone(TwoBonePole),
     /// Single joint aiming a local axis at a point, design §8.6.
     LookAt(LookAt),
     /// Tail chain of any length reaching a point, design §8.6.
@@ -93,6 +116,7 @@ impl Effector {
     pub fn installable(&self, joints: usize) -> bool {
         match self {
             Self::TwoBone(chain) => chain.installable(joints),
+            Self::PoleTwoBone(pole) => pole.installable(joints),
             Self::LookAt(look) => look.installable(joints),
             Self::Ccd(chain) => chain.installable(joints),
         }
@@ -221,6 +245,17 @@ impl ControlRig {
                     aim: look.aim,
                     weight: look.weight,
                 }),
+                Effector::PoleTwoBone(pole) => Effector::PoleTwoBone(TwoBonePole {
+                    chain: TwoBoneIk {
+                        root: pole.chain.root,
+                        mid: pole.chain.mid,
+                        end: pole.chain.end,
+                        target: to_model.transform_point3(pole.chain.target),
+                        weight: pole.chain.weight,
+                    },
+                    // The pole is a point of the same model space.
+                    pole: to_model.transform_point3(pole.pole),
+                }),
                 Effector::Ccd(chain) => Effector::Ccd(CcdIk {
                     root: chain.root,
                     end: chain.end,
@@ -253,7 +288,10 @@ fn base_shift(
     for effector in effectors {
         let chain = match effector {
             Effector::TwoBone(chain) => chain,
-            Effector::LookAt(_) | Effector::Ccd(_) => continue,
+            // Pole chains, look-at and CCD never pull in this version (the
+            // GPU kernel mirrors this): only the plain two-bone shortfall
+            // counts into the base mean.
+            Effector::PoleTwoBone(_) | Effector::LookAt(_) | Effector::Ccd(_) => continue,
         };
         let strength = chain.weight.get();
         let triple = (chain.root.index(), chain.mid.index(), chain.end.index());
@@ -311,6 +349,9 @@ fn apply_effector(
     match effector {
         Effector::TwoBone(constraint) => {
             solve_two_bone_ik(trs, parents, constraint, fk);
+        }
+        Effector::PoleTwoBone(pole) => {
+            solve_two_bone_pole(trs, parents, pole, fk);
         }
         Effector::LookAt(look) => {
             solve_look_at(trs, parents, look, fk);
@@ -936,6 +977,50 @@ mod tests {
         assert_eq!(trs[0].translation, Vec3::ZERO);
         assert_eq!(trs[1].rotation, Quat::IDENTITY);
     }
+    #[test]
+    fn the_pole_picks_the_bend_side() {
+        let target = Vec3::new(0.5, 1.2, 0.0);
+        let constraint = TwoBoneIk {
+            root: JointId::from_raw(0),
+            mid: JointId::from_raw(1),
+            end: JointId::from_raw(2),
+            target,
+            weight: Clamped01::ONE,
+        };
+        let solve = |pole: Vec3| {
+            let (mut trs, parents) = chain(3);
+            let moved = solve_two_bone_pole(
+                &mut trs,
+                &parents,
+                &TwoBonePole {
+                    chain: constraint,
+                    pole,
+                },
+                &mut FkScratch::default(),
+            );
+            (trs, moved)
+        };
+        let (forward, moved) = solve(Vec3::Z);
+        assert!(moved);
+        let (backward, _) = solve(-Vec3::Z);
+        assert!(model_position(&forward, 1).z > 0.0, "pole +Z bends +Z");
+        assert!(model_position(&backward, 1).z < 0.0, "pole -Z bends -Z");
+        for trs in [&forward, &backward] {
+            assert!((model_position(trs, 2) - target).length() < 1e-4);
+        }
+        // A pole on the target line carries no side: the pose's own plane
+        // is kept, matching the implicit solver exactly.
+        let (mut implicit, parents) = chain(3);
+        assert!(solve_two_bone_ik(
+            &mut implicit,
+            &parents,
+            &constraint,
+            &mut FkScratch::default()
+        ));
+        let (on_line, _) = solve(target);
+        assert!(on_line[1].rotation.abs_diff_eq(implicit[1].rotation, 1e-4));
+    }
+
     /// A walk-stance leg: hip at the origin, knee bent forward (+Z) of
     /// the hip→ankle line, ankle trailing behind.
     fn trailing_leg() -> (Vec<JointTrs>, Vec<Option<JointId>>) {

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=347) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
+// qual:allow(srp, file_length=403) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
 //! GPU-IK contract (design `docs/animation-design.md` §8.9): the mode
 //! switch, the POD records a compute pass reads, and the admission gate.
 //!
@@ -27,7 +27,7 @@
 
 use glam::{Mat4, Vec3};
 
-use crate::{IkStack, JointId, JointTrs, Skeleton};
+use crate::{IkStack, JointId, JointLimits, JointTrs, Skeleton};
 
 /// How a skeleton root's IK runs: on the host or in the GPU compute pass.
 ///
@@ -146,9 +146,18 @@ impl IkEffectorGpu {
     pub const KIND_TWO_BONE: u32 = 0;
     /// Single-joint look-at, design §8.6.
     pub const KIND_LOOK_AT: u32 = 1;
-    /// Tail CCD, design §8.6 — reserved: not admitted on the GPU in the
-    /// first version (iterative solver with early exit).
+    /// Tail CCD, design §8.6.
     pub const KIND_CCD: u32 = 2;
+    /// Two-bone with an explicit bend plane, design §8.10 (`aim` carries the
+    /// pole point).
+    pub const KIND_POLE_TWO_BONE: u32 = 3;
+    /// Hinge limit, design §8.10 (`aim` = axis, `target.xy` = min/max).
+    pub const KIND_HINGE: u32 = 4;
+    /// Cone limit, design §8.10 (`aim` = axis, `target.x` = half angle).
+    pub const KIND_CONE: u32 = 5;
+    /// Swing-twist limit, design §8.10 (`aim` = twist axis, `target.xy` =
+    /// swing/twist bounds).
+    pub const KIND_SWING_TWIST: u32 = 6;
 
     /// Packs one effector (`joints` is the solver-order chain).
     // qual:allow(dry, boilerplate) reason: "three record variants share one layout; a per-arm helper would be more code than the repeated fields"
@@ -176,6 +185,19 @@ impl IkEffectorGpu {
                 target: chain.target.extend(0.0).to_array(),
                 aim: NO_AIM,
                 weight: chain.weight.get(),
+                _pad: NO_PAD,
+            },
+            crate::Effector::PoleTwoBone(pole) => Self {
+                kind: Self::KIND_POLE_TWO_BONE,
+                joints: [
+                    pole.chain.root.as_u32(),
+                    pole.chain.mid.as_u32(),
+                    pole.chain.end.as_u32(),
+                ],
+                target: pole.chain.target.extend(0.0).to_array(),
+                // The pole rides the aim lane: both are model-space points.
+                aim: pole.pole.extend(0.0).to_array(),
+                weight: pole.chain.weight.get(),
                 _pad: NO_PAD,
             },
         }
@@ -562,6 +584,57 @@ pub fn pack_ik_skeleton(skeleton: &Skeleton, out: &mut Vec<u32>) -> Result<u32, 
 fn extend_record<T: bytemuck::Pod>(out: &mut Vec<u32>, record: &T) {
     let words = bytemuck::cast_slice(std::slice::from_ref(record));
     out.extend_from_slice(words);
+}
+
+/// Packs joint limits as effector records, in `JointLimits` order (hinge,
+/// cone, swing-twist): the same order the CPU stage applies them in.
+///
+/// The record carries the limit's parameters in the fields the solver reads:
+/// `aim` is the local axis, `target` the scalar bounds. Returns the record
+/// count.
+// qual:allow(dry, boilerplate) reason: "three limit kinds share one record layout; one helper per kind would repeat the same field list"
+pub fn pack_ik_limits(limits: &JointLimits, out: &mut Vec<u32>) -> u32 {
+    let start = out.len();
+    for limit in &limits.hinges {
+        extend_record(
+            out,
+            &IkEffectorGpu {
+                kind: IkEffectorGpu::KIND_HINGE,
+                joints: [limit.joint.as_u32(), IK_JOINT_NONE, IK_JOINT_NONE],
+                target: [limit.min, limit.max, 0.0, 0.0],
+                aim: limit.axis.extend(0.0).to_array(),
+                weight: 0.0,
+                _pad: NO_PAD,
+            },
+        );
+    }
+    for limit in &limits.cones {
+        extend_record(
+            out,
+            &IkEffectorGpu {
+                kind: IkEffectorGpu::KIND_CONE,
+                joints: [limit.joint.as_u32(), IK_JOINT_NONE, IK_JOINT_NONE],
+                target: [limit.half_angle, 0.0, 0.0, 0.0],
+                aim: limit.axis.extend(0.0).to_array(),
+                weight: 0.0,
+                _pad: NO_PAD,
+            },
+        );
+    }
+    for limit in &limits.swings {
+        extend_record(
+            out,
+            &IkEffectorGpu {
+                kind: IkEffectorGpu::KIND_SWING_TWIST,
+                joints: [limit.joint.as_u32(), IK_JOINT_NONE, IK_JOINT_NONE],
+                target: [limit.swing, limit.twist, 0.0, 0.0],
+                aim: limit.twist_axis.extend(0.0).to_array(),
+                weight: 0.0,
+                _pad: NO_PAD,
+            },
+        );
+    }
+    ((out.len() - start) / IK_EFFECTOR_WORDS as usize) as u32
 }
 
 /// The model-space root matrix of one skeleton root: its propagated

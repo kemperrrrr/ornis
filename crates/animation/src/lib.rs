@@ -79,19 +79,21 @@ use events::{CursorStep, emit_step};
 mod ik;
 use ik::apply_ik_stack;
 pub use ik::{
-    BasePull, CcdIk, ControlRig, Effector, FkScratch, IkStack, LookAt, TwoBoneIk, solve_ccd_ik,
-    solve_look_at, solve_two_bone_ik,
+    BasePull, CcdIk, ControlRig, Effector, FkScratch, IkStack, LookAt, TwoBoneIk, TwoBonePole,
+    solve_ccd_ik, solve_look_at, solve_two_bone_ik, solve_two_bone_pole,
 };
 
 mod ik_ccd;
 mod ik_gpu;
+mod ik_limits;
 mod ik_solve;
 pub use ik_gpu::{
     IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE, IK_ROOT_META_WORDS,
     IK_SKELETON_JOINT_WORDS, IkBasePullGpu, IkEffectorGpu, IkGpuFallback, IkGpuPlan, IkGpuRequest,
     IkJointLocal, IkLocalPose, IkMode, IkRootMeta, IkSkeletonJointGpu, pack_ik_effectors,
-    pack_ik_joint_locals, pack_ik_skeleton, parents_ordered, root_model_matrix,
+    pack_ik_joint_locals, pack_ik_limits, pack_ik_skeleton, parents_ordered, root_model_matrix,
 };
+pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
 
 mod retarget;
 pub use retarget::RetargetMap;
@@ -2259,6 +2261,7 @@ impl System for SkelSampleSystem {
             .reads_lane::<SkelTree>()
             .reads_lane::<IkStack>()
             .reads_lane::<IkMode>()
+            .reads_lane::<JointLimits>()
             .reads_lane::<RetargetMap>()
             .writes_lane::<SkelPlayer>()
             .writes_lane::<SkelLayerStack>()
@@ -2942,6 +2945,7 @@ struct SampleLanes<'a> {
     tree_players: Option<&'a ComponentStore<SkelTreePlayer>>,
     ik: Option<&'a ComponentStore<IkStack>>,
     ik_mode: Option<&'a ComponentStore<IkMode>>,
+    limits: Option<&'a ComponentStore<JointLimits>>,
     retarget: Option<&'a ColdComponentStore<RetargetMap>>,
 }
 
@@ -2968,6 +2972,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     let tree_players = store.read_lane::<SkelTreePlayer>();
     let ik = store.read_lane::<IkStack>();
     let ik_mode = store.read_lane::<IkMode>();
+    let limits = store.read_lane::<JointLimits>();
     let retarget = store.read_cold_lane::<RetargetMap>();
     // Blend lane: per-entity writes (drive targets of §4.2); a second lane guard never nests on the same lock.
     let mut ragdolls = store.write_lane::<RagdollBlend>();
@@ -2986,6 +2991,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         tree_players: tree_players.as_deref(),
         ik: ik.as_deref(),
         ik_mode: ik_mode.as_deref(),
+        limits: limits.as_deref(),
         retarget: retarget.as_deref(),
     };
     for (entity, player) in players.entities.iter().zip(players.data.iter()) {
@@ -3154,6 +3160,11 @@ fn finish_pose(
             stack,
             &mut scratch.ik_fk,
         );
+    }
+    // §8.10: joint limits clamp the solved pose before the ragdoll blend
+    // (physics still wins) and before the model-matrix compose.
+    if let Some(limits) = lanes.limits.and_then(|lane| lane.get(entity)) {
+        apply_joint_limits(&mut scratch.pose_a.trs, limits);
     }
     apply_ragdoll(blend, &mut scratch.pose_a);
     scratch.skel_locals.clear();

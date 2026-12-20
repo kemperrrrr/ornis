@@ -92,6 +92,16 @@ pub const KIND_TWO_BONE: u32 = 0;
 pub const KIND_LOOK_AT: u32 = 1;
 /// Solver kind: tail CCD.
 pub const KIND_CCD: u32 = 2;
+/// Solver kind: two-bone with an explicit bend plane (the `aim` lane
+/// carries the pole point).
+pub const KIND_POLE_TWO_BONE: u32 = 3;
+/// Solver kind: hinge limit (the `aim` lane is the axis, the target holds
+/// the min/max angle).
+pub const KIND_HINGE: u32 = 4;
+/// Solver kind: cone limit (the `aim` lane is the axis, the target holds
+/// the half angle).
+pub const KIND_CONE: u32 = 5;
+/// target holds the swing and twist bounds).
 /// Joint sentinel: no joint.
 pub const JOINT_NONE: u32 = u32::MAX;
 

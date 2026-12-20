@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=947) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+// qual:allow(srp, file_length=1111) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
 //! The IK → FK → palette compute pass.
 //!
 //! One invocation per root record. The pass copies the root's pre-IK local
@@ -19,12 +19,12 @@ use ornis_gpu_shader::gpu_entry;
 
 use crate::layout::{
     COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS, EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT,
-    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_LOOK_AT,
-    KIND_TWO_BONE, LAST_LANE, LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT,
-    META_EFFECTOR_COUNT, META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET,
-    META_MODELS_OFFSET, META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET,
-    PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES,
-    ROOT_META_WORDS, ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT,
+    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_CONE, KIND_HINGE,
+    KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_TWO_BONE, LAST_LANE, LOCALS, META_BASE_ENABLED,
+    META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT, META_EFFECTOR_OFFSET, META_JOINT_COUNT,
+    META_LOCALS_OFFSET, META_MODELS_OFFSET, META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT,
+    META_SLOT_LIST_OFFSET, PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS,
+    PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT,
     SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT, SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION,
     SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION, SCRATCH_SCALE, SCRATCH_TRANSLATION,
     SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS, SKELETON_PARENT, SLOTS,
@@ -35,6 +35,8 @@ use crate::math::{M4, Quat, V3, V4, abs_f32, finite};
 const ZERO_LENGTH: f32 = 1e-6;
 /// Squared length below which a vector is not a direction.
 const AIM_EPSILON_SQ: f32 = 1e-12;
+/// Half a turn: the cone bound.
+const PI: f32 = core::f32::consts::PI;
 
 /// `a` when `a > b`, else `b`.
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
@@ -349,7 +351,7 @@ fn axis_ok(value: V3) -> u32 {
 /// `llvm.memcpy` from a constant address, which the translator rejects.
 #[allow(clippy::too_many_arguments)]
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
-// qual:allow(srp, max_parameters=9) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+// qual:allow(srp, max_parameters=11) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
 // qual:allow(complexity, max_cyclomatic=22) reason: "the solver mirrors the CPU reference branch for branch; each guard is a documented no-op case"
 // qual:allow(complexity, max_function_lines=85) reason: "one solver stage: the CPU reference is one function too, and splitting it would duplicate the fold"
 // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
@@ -363,6 +365,8 @@ fn fold_chain(
     chain: (u32, u32, u32),
     target: V3,
     weight: f32,
+    pole: V3,
+    has_pole: u32,
 ) -> u32 {
     let (root, mid, end) = chain;
     if root >= joint_count
@@ -407,6 +411,11 @@ fn fold_chain(
     }
     let dir_t = to_target.scale(1.0 / d_raw);
     let mut side = dir_t.cross(u.cross(v).div(l1 * l2));
+    if has_pole != 0 {
+        // The explicit plane (design §8.10): the pole's component off the
+        // target line, exactly like the CPU `fold_chain_side`.
+        side = pole.sub(dir_t.scale(pole.dot(dir_t)));
+    }
     // The pose's own bend side, bone by bone (the CPU loop over `[u/l1, v/l2]`,
     // unrolled: a local array would need a dynamic index).
     let bone = u.div(l1);
@@ -492,12 +501,13 @@ fn write_aim(
     set_local_rotation(scratch, base, mid, mid_value);
 }
 
-/// Solves one two-bone effector (the CPU `solve_two_bone_ik`). Returns
+/// Solves one two-bone effector (the CPU `solve_two_bone_ik`), with an
+/// optional explicit bend plane (the CPU `solve_two_bone_pole`). Returns
 /// whether the pose changed.
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
 // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-// qual:allow(srp, max_parameters=7) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
-fn solve_two_bone(
+// qual:allow(srp, max_parameters=7) reason: "the scratch, skeleton and effector addresses: one solve's whole input"
+fn solve_chain(
     scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
     base: u32,
     skeleton: &Storage<u32, 0, SKELETON>,
@@ -513,7 +523,14 @@ fn solve_two_bone(
     );
     fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
     let weight = load_f32(effectors, effector + EFFECTOR_WEIGHT);
-    // qual:allow(dry, fragment) reason: "the storage word loop is the direct form; a shared helper would only move the same three statements"
+    // The pole variant carries its point in the aim lane; the plain chain
+    // never reads it.
+    let has_pole = if effectors.load(effector + EFFECTOR_KIND) == KIND_POLE_TWO_BONE {
+        1
+    } else {
+        0
+    };
+    let pole = load_v3(effectors, effector + EFFECTOR_AIM);
     let aim_base = base + joint_count * SCRATCH_JOINT_WORDS;
     let valid = fold_chain(
         scratch,
@@ -525,6 +542,8 @@ fn solve_two_bone(
         chain,
         load_v3(effectors, effector + EFFECTOR_TARGET),
         weight,
+        pole,
+        has_pole,
     );
     if valid == 0 {
         return 0;
@@ -821,6 +840,173 @@ fn solve_ccd(
     1
 }
 
+/// One limit record: clamps its joint's local rotation in place. Returns
+/// whether a limit ran (the CPU stage counts the same way).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn apply_limit(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+) -> u32 {
+    let kind = effectors.load(effector + EFFECTOR_KIND);
+    let joint = effectors.load(effector + EFFECTOR_JOINTS);
+    if joint >= joint_count {
+        return 0;
+    }
+    let axis = load_v3(effectors, effector + EFFECTOR_AIM);
+    let bounds = load_v3(effectors, effector + EFFECTOR_TARGET);
+    if kind == KIND_HINGE {
+        limit_hinge(scratch, base, joint, axis, bounds.x, bounds.y)
+    } else if kind == KIND_CONE {
+        limit_cone(scratch, base, joint, axis, bounds.x)
+    } else {
+        limit_swing_twist(scratch, base, joint, axis, bounds.x, bounds.y)
+    }
+}
+
+/// Hinge clamp (the CPU `hinge`): clamp the signed angle about `axis`.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=6) reason: "the joint, its axis and the two bounds"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn limit_hinge(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    joint: u32,
+    axis: V3,
+    min: f32,
+    max: f32,
+) -> u32 {
+    let axis = axis.normalize_or_zero();
+    if axis == V3::ZERO || finite(min) == 0 || finite(max) == 0 || min > max {
+        return 0;
+    }
+    let rotation = local_rotation(scratch, base, joint);
+    let vector = V3::new(rotation.x, rotation.y, rotation.z);
+    let angle = 2.0 * ornis_gpu_shader::atan2(vector.dot(axis), rotation.w);
+    let clamped = clamp_f32(angle, min, max);
+    set_local_rotation(scratch, base, joint, Quat::from_axis_angle(axis, clamped));
+    1
+}
+
+/// Cone clamp (the CPU `cone`): bring the rotated axis back onto the cone.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// The bound check stays two comparisons: `RangeInclusive::contains` is host
+// sugar the shader subset does not need to lower.
+#[allow(clippy::manual_range_contains)]
+fn limit_cone(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    joint: u32,
+    axis: V3,
+    half_angle: f32,
+) -> u32 {
+    let axis = axis.normalize_or_zero();
+    if axis == V3::ZERO || finite(half_angle) == 0 || half_angle < 0.0 || half_angle > PI {
+        return 0;
+    }
+    let rotation = local_rotation(scratch, base, joint);
+    let current = rotation.rotate(axis).normalize_or_zero();
+    if current == V3::ZERO {
+        return 0;
+    }
+    let cosine = clamp_f32(current.dot(axis), -1.0, 1.0);
+    let half_sin = ornis_gpu_shader::sin(half_angle);
+    let half_cos = ornis_gpu_shader::cos(half_angle);
+    if cosine >= half_cos {
+        return 1;
+    }
+    let perpendicular = current.sub(axis.scale(cosine)).normalize_or_zero();
+    if perpendicular == V3::ZERO {
+        return 0;
+    }
+    let boundary = axis.scale(half_cos).add(perpendicular.scale(half_sin));
+    set_local_rotation(
+        scratch,
+        base,
+        joint,
+        Quat::from_rotation_arc(current, boundary).mul(rotation),
+    );
+    1
+}
+
+/// Swing-twist clamp (the CPU `swing_twist`): clamp both parts.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=6) reason: "the joint, its twist axis and the two bounds"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn limit_swing_twist(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    joint: u32,
+    twist_axis: V3,
+    swing_limit: f32,
+    twist_limit: f32,
+) -> u32 {
+    let axis = twist_axis.normalize_or_zero();
+    if axis == V3::ZERO
+        || finite(swing_limit) == 0
+        || finite(twist_limit) == 0
+        || swing_limit < 0.0
+        || twist_limit < 0.0
+    {
+        return 0;
+    }
+    let rotation = local_rotation(scratch, base, joint);
+    let vector = V3::new(rotation.x, rotation.y, rotation.z);
+    let projected = vector.dot(axis);
+    // Twist: the vector part along the axis; scalar lanes, so the fallback
+    // never becomes a constant aggregate phi.
+    let mut tx = axis.x * projected;
+    let mut ty = axis.y * projected;
+    let mut tz = axis.z * projected;
+    let mut tw = rotation.w;
+    let twist_length_squared = tx * tx + ty * ty + tz * tz + tw * tw;
+    if twist_length_squared > AIM_EPSILON_SQ {
+        let reciprocal = 1.0 / ornis_gpu_shader::sqrt(twist_length_squared);
+        tx *= reciprocal;
+        ty *= reciprocal;
+        tz *= reciprocal;
+        tw *= reciprocal;
+    } else {
+        tx = 0.0;
+        ty = 0.0;
+        tz = 0.0;
+        tw = 1.0;
+    }
+    let swing_part = rotation.mul(Quat::from_xyzw(-tx, -ty, -tz, tw));
+    let swing_axis = V3::new(swing_part.x, swing_part.y, swing_part.z);
+    let swing_angle = 2.0 * ornis_gpu_shader::atan2(swing_axis.length(), abs_f32(swing_part.w));
+    let mut sx = swing_part.x;
+    let mut sy = swing_part.y;
+    let mut sz = swing_part.z;
+    let mut sw = swing_part.w;
+    if swing_angle > swing_limit {
+        let direction = swing_axis.normalize_or_zero();
+        if direction == V3::ZERO {
+            return 0;
+        }
+        let half = swing_limit / 2.0;
+        let sine = ornis_gpu_shader::sin(half);
+        sx = direction.x * sine;
+        sy = direction.y * sine;
+        sz = direction.z * sine;
+        sw = ornis_gpu_shader::cos(half);
+    }
+    let twist_angle = 2.0 * ornis_gpu_shader::atan2(projected, rotation.w);
+    let twist_clamped =
+        Quat::from_axis_angle(axis, clamp_f32(twist_angle, -twist_limit, twist_limit));
+    set_local_rotation(
+        scratch,
+        base,
+        joint,
+        Quat::from_xyzw(sx, sy, sz, sw).mul(twist_clamped),
+    );
+    1
+}
+
 /// One two-bone effector's pull contribution: writes the pull vector and
 /// its strength, and answers `0` when the solver would not run it (the CPU
 /// `base_shift` filter).
@@ -849,7 +1035,6 @@ fn pull_contribution(
         effectors.load(effector + EFFECTOR_JOINTS + 1),
         effectors.load(effector + EFFECTOR_JOINTS + 2),
     );
-    // qual:allow(dry, fragment) reason: "the storage word loop is the direct form; a shared helper would only move the same three statements"
     let aim_base = base + joint_count * SCRATCH_JOINT_WORDS;
     let valid = fold_chain(
         scratch,
@@ -861,6 +1046,11 @@ fn pull_contribution(
         triple,
         load_v3(effectors, effector + EFFECTOR_TARGET),
         strength,
+        // The pull never uses an explicit plane (`has_pole = 0`); the lane is
+        // passed as a runtime value because a constant aggregate cannot cross
+        // the inlined helper's pointer parameter.
+        load_v3(effectors, effector + EFFECTOR_AIM),
+        0,
     );
     if valid == 0 {
         return 0;
@@ -968,8 +1158,8 @@ fn apply_effectors(
     while index < effector_count {
         let effector = effector_offset + index * EFFECTOR_WORDS;
         let kind = effectors.load(effector + EFFECTOR_KIND);
-        if kind == KIND_TWO_BONE {
-            solve_two_bone(
+        if kind == KIND_TWO_BONE || kind == KIND_POLE_TWO_BONE {
+            solve_chain(
                 scratch,
                 base,
                 skeleton,
@@ -998,6 +1188,10 @@ fn apply_effectors(
                 effector,
                 effectors,
             );
+        } else if kind >= KIND_HINGE {
+            // §8.10 limits: the local-rotation clamp needs no FK, and the
+            // records follow the stack so they run after every effector.
+            apply_limit(scratch, base, joint_count, effector, effectors);
         }
         index += 1;
     }

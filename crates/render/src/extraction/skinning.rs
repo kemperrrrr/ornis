@@ -418,8 +418,9 @@ pub(super) fn gpu_ik_entry(
     palette_fits: bool,
 ) -> Option<crate::ik::IkEntry> {
     use ornis_animation::{
-        IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkRootMeta, IkStack, RagdollBlend,
-        RetargetMap, pack_ik_effectors, pack_ik_joint_locals, pack_ik_skeleton, root_model_matrix,
+        IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkRootMeta, IkStack, JointLimits,
+        RagdollBlend, RetargetMap, pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits,
+        pack_ik_skeleton, root_model_matrix,
     };
     let skeletons = store.read_lane::<Skeleton>()?;
     let skeleton = skeletons.get(skin.skeleton)?;
@@ -459,12 +460,20 @@ pub(super) fn gpu_ik_entry(
     let mut entry = crate::ik::IkEntry::default();
     pack_ik_joint_locals(&pose.locals, &mut entry.locals);
     pack_ik_skeleton(skeleton, &mut entry.skeleton).ok()?;
-    pack_ik_effectors(stack, &mut entry.effectors);
+    let mut effector_count = pack_ik_effectors(stack, &mut entry.effectors);
+    // §8.10: limits follow the stack in the same record stream, so the GPU
+    // applies them after every effector exactly like the sample stage.
+    if let Some(limits) = store
+        .read_lane::<JointLimits>()
+        .and_then(|lane| lane.get(skin.skeleton).cloned())
+    {
+        effector_count += pack_ik_limits(&limits, &mut entry.effectors);
+    }
     let globals = store.read_lane::<ornis_core::GlobalTransform>();
     let transforms = store.read_lane::<TransformDesc>();
     let root = root_model_matrix(globals.as_deref(), transforms.as_deref(), skin.skeleton);
     let base = IkBasePullGpu::pack(stack.base.as_ref());
-    let meta = IkRootMeta::new(root, 0, 0, 0, 0, plan.effectors, plan.joints, 0, base);
+    let meta = IkRootMeta::new(root, 0, 0, 0, 0, effector_count, plan.joints, 0, base);
     let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&meta));
     entry.roots.extend_from_slice(words);
     entry.scratch_words =

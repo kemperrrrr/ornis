@@ -6,7 +6,7 @@
 
 use glam::{Quat, Vec3};
 
-use crate::ik::{LookAt, TwoBoneIk};
+use crate::ik::{LookAt, TwoBoneIk, TwoBonePole};
 use crate::{JointId, JointTrs};
 
 /// Bone-length floor for the solver: degenerate chains never move.
@@ -87,13 +87,28 @@ pub(crate) fn fk_model(trs: &[JointTrs], parents: &[Option<JointId>], buf: &mut 
 /// target line flips the hinge whenever the bone crosses that line
 /// (knees bending backwards under foot goals). Straight poses fall
 /// back to those projections, then to a deterministic arbitrary plane.
-// qual:allow(complexity, max_function_lines=84) reason: "validation, the chain walk, the bend side and the aim are the CPU reference's one function; the GPU mirrors it statement for statement"
 pub(crate) fn fold_chain(
     fk: &FkScratch,
     parents: &[Option<JointId>],
     chain: (usize, usize, usize),
     target: Vec3,
     weight: f32,
+) -> Option<Aim> {
+    fold_chain_side(fk, parents, chain, target, weight, None)
+}
+
+/// [`fold_chain`] with an optional explicit bend side (design §8.10): a
+/// `pole` point replaces the pose's own plane, projected perpendicular to
+/// the root→target direction. A degenerate projection falls back to the
+/// pose's plane (the same gates as the implicit form).
+// qual:allow(complexity, max_function_lines=88) reason: "validation, the chain walk, the bend side and the aim are the CPU reference's one function; the GPU mirrors it statement for statement"
+pub(crate) fn fold_chain_side(
+    fk: &FkScratch,
+    parents: &[Option<JointId>],
+    chain: (usize, usize, usize),
+    target: Vec3,
+    weight: f32,
+    pole: Option<Vec3>,
 ) -> Option<Aim> {
     let (root, mid, end) = chain;
     let bound = root.max(mid).max(end);
@@ -142,6 +157,10 @@ pub(crate) fn fold_chain(
     }
     let dir_t = to_target / d_raw;
     let mut side = dir_t.cross(u.cross(v) / (l1 * l2));
+    if let Some(pole) = pole {
+        // The explicit plane: the pole's component off the target line.
+        side = pole - dir_t * pole.dot(dir_t);
+    }
     for bone in [u / l1, v / l2] {
         if side.length_squared() <= ZERO_LENGTH * ZERO_LENGTH {
             side = bone - dir_t * bone.dot(dir_t);
@@ -254,6 +273,39 @@ pub fn solve_two_bone_ik(
         chain,
         constraint.target,
         constraint.weight.get(),
+    );
+    let Some(aim) = aim else {
+        return false;
+    };
+    write_aim(trs, chain, aim);
+    true
+}
+
+/// Solves one two-bone constraint with an explicit bend plane (design
+/// §8.10).
+///
+/// Same as [`solve_two_bone_ik`], except the hinge bends toward
+/// `constraint.pole` (projected off the root→target line) instead of the
+/// pose's current plane. Degenerate input is the same strict no-op.
+pub fn solve_two_bone_pole(
+    trs: &mut [JointTrs],
+    parents: &[Option<JointId>],
+    constraint: &TwoBonePole,
+    fk: &mut FkScratch,
+) -> bool {
+    let chain = (
+        constraint.chain.root.index(),
+        constraint.chain.mid.index(),
+        constraint.chain.end.index(),
+    );
+    fk_model(trs, parents, fk);
+    let aim = fold_chain_side(
+        fk,
+        parents,
+        chain,
+        constraint.chain.target,
+        constraint.chain.weight.get(),
+        Some(constraint.pole),
     );
     let Some(aim) = aim else {
         return false;
