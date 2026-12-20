@@ -4,12 +4,13 @@
 //! Parallel tests that each created their own instance and device race the
 //! Vulkan loader's global logical-device list on lavapipe (issue #143: a
 //! SIGSEGV in `vkGetDeviceProcAddr` inside `vkCreateDevice`, about one run in
-//! ten). One instance, one adapter and one cached device per request remove
-//! both sides of that race: `vkCreateDevice` runs at most once per request
-//! under [`DEVICE_LOCK`], and no device is torn down while the test binary
-//! runs because the caches are process-lifetime `OnceLock`s. A
-//! `wgpu::Device` is a cloneable handle, so dropping a test's copy never
-//! destroys the underlying device.
+//! ten). One instance, one adapter and one cached device per successful
+//! request remove both sides of that race: the whole device acquisition
+//! (cache lookup and `vkCreateDevice`) runs under [`DEVICE_LOCK`], and no
+//! device is torn down while the test binary runs because the caches are
+//! process-lifetime `OnceLock`s. A `wgpu::Device` is a cloneable handle, so
+//! dropping a test's copy never destroys the underlying device. A failed
+//! request is not cached: the next caller retries it.
 //!
 //! `WGPU_BACKEND` is honoured through [`wgpu::Backends::from_env`] (falling
 //! back to all backends when it is unset or names none), so a Vulkan request
@@ -50,12 +51,13 @@ struct DeviceKey {
 
 static CONTEXT: OnceLock<Result<GpuContext, String>> = OnceLock::new();
 
-/// Serializes `request_device` (the `vkCreateDevice` side of the loader
-/// race) across every cached device request in this process.
+/// Serializes the whole device acquisition (cache lookup and the
+/// `vkCreateDevice` side of the loader race) across every GPU test in this
+/// process.
 static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Created devices by request, behind one mutex.
-type DeviceCache = Mutex<HashMap<DeviceKey, Result<DevicePair, String>>>;
+/// Created devices by request; only successful requests are cached.
+type DeviceCache = Mutex<HashMap<DeviceKey, DevicePair>>;
 
 /// Cached devices, kept for the whole process so a test dropping its handle
 /// never destroys the device while another test is creating one.
@@ -77,9 +79,10 @@ pub(crate) fn adapter() -> Result<&'static wgpu::Adapter, &'static str> {
 /// A cached device for `wanted` features (intersected with the adapter's)
 /// and the requested limits, or the request error.
 ///
-/// The first request for a key creates the device under [`DEVICE_LOCK`];
-/// every later request clones the same handle. The device is never dropped
-/// during the run, so creation cannot race a teardown.
+/// The whole acquisition runs under [`DEVICE_LOCK`]: a successful device is
+/// cached and every later request clones the same handle, while a failed
+/// request is returned and retried by the next caller. The device is never
+/// dropped during the run, so creation cannot race a teardown.
 pub(crate) fn device(
     wanted: wgpu::Features,
     raise_storage_limit: bool,
@@ -88,16 +91,18 @@ pub(crate) fn device(
         features: wanted,
         raise_storage_limit,
     };
+    let _guard = DEVICE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let cache = DEVICES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let entry = cache.entry(key).or_insert_with(|| {
-        #[cfg(test)]
-        record_creation(key);
-        let _guard = DEVICE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        let context = context().map_err(str::to_owned)?;
-        create_device(context, wanted, raise_storage_limit)
-    });
-    entry.clone().map(DevicePair::into_pair)
+    if let Some(pair) = cache.get(&key) {
+        return Ok(pair.clone().into_pair());
+    }
+    #[cfg(test)]
+    record_creation(key);
+    let context = context().map_err(str::to_owned)?;
+    let pair = create_device(context, wanted, raise_storage_limit)?;
+    cache.insert(key, pair.clone());
+    Ok(pair.into_pair())
 }
 
 fn create_context() -> Result<GpuContext, String> {
@@ -203,10 +208,15 @@ mod tests {
 
     #[test]
     fn gpu_context_is_shared_by_every_test() {
-        let Ok(first) = context() else {
+        if let Err(error) = context() {
+            assert!(
+                !crate::gpu_required(),
+                "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {error}"
+            );
             return; // no adapter on this host
-        };
-        let second = context().expect("a cached context cannot fail the second time");
+        }
+        let first = context().expect("a cached context cannot fail the second time");
+        let second = context().expect("a cached context cannot fail the third time");
         assert!(
             std::ptr::eq(first, second),
             "every GPU test must share one instance/adapter"
@@ -220,7 +230,11 @@ mod tests {
             features: wanted,
             raise_storage_limit: false,
         };
-        if device(wanted, false).is_err() {
+        if let Err(error) = device(wanted, false) {
+            assert!(
+                !crate::gpu_required(),
+                "ORNIS_REQUIRE_GPU is set but no wgpu device: {error}"
+            );
             return; // no device on this host
         }
         assert_eq!(creations(key), 1, "the first request creates one device");

@@ -147,7 +147,8 @@ pub fn gpu_required() -> bool {
 /// they share one code path instead of three near-copies. The instance and
 /// adapter are cached per process and device creation is serialized by a
 /// global lock (see the `gpu_test` module); `WGPU_BACKEND` selects the
-/// instance backends, falling back to all of them when unset. When
+/// instance backends, falling back to all of them when it is unset, empty,
+/// or names no known backend. When
 /// [`gpu_required`] holds (`ORNIS_REQUIRE_GPU` — non-empty, not `"0"`; the
 /// CI `test` shard sets `=1`) a missing adapter or device panics instead of
 /// returning `None`, so it can never turn a GPU gate into a pass; unset or
