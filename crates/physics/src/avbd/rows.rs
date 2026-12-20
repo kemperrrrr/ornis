@@ -1048,11 +1048,13 @@ impl AvbdEngine {
                         })
                         .collect(),
                 });
+                self.pair_csr.invalidate();
             }
         }
         for idx in (0..seen.len()).rev() {
             if !seen[idx] {
                 self.pairs.swap_remove(idx);
+                self.pair_csr.invalidate();
             }
         }
         for (a, b) in wake {
