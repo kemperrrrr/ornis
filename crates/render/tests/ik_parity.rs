@@ -1,0 +1,439 @@
+//! GPU-IK palette parity (issue #381): the compute pass `IK → FK →
+//! palette` must write the same `SkinJoint` records as the CPU reference
+//! `apply_ik_stack` → `compose_model_matrices` → `skinning_matrices` →
+//! `joint_normal_matrix`, within [`CPU_GPU_TOLERANCE`].
+//!
+//! The scene runs the real sample stage in [`IkMode::Gpu`] (so the pre-IK
+//! pose lane is published *and* the CPU reference pose is solved), extracts
+//! through the production extraction, stages the entry with the production
+//! upload, and dispatches the generated kernel on a headless device. Only
+//! the test reads the palette back.
+//!
+//! Skip contract: returns early with a note when no wgpu adapter exists
+//! (same as the other headless gates; CI provides lavapipe).
+
+// The harness is shared across the gate binaries; this gate uses only the
+// adapter acquisition.
+#[allow(dead_code)]
+mod common;
+
+use glam::{Mat4, Quat, Vec3};
+use ornis_animation::{
+    BasePull, CPU_GPU_TOLERANCE, ClipId, Effector, IkLocalPose, IkMode, IkStack, JointId,
+    JointPose, JointTrack, Key, KeyTrack, LookAt, SkelClip, SkelPlayer, SkelSampleSystem, Skeleton,
+    SkinnedMesh, TwoBoneIk, joint_normal_matrix, skinning_matrices,
+};
+use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
+use ornis_core::units::{Clamped01, Seconds};
+use ornis_core::{Entity, SmartStore};
+use ornis_render::extraction::extract_render_data;
+use ornis_render::ik::{IkCompute, stage_ik_draw};
+use ornis_render::skinning::{PALETTE_BYTE_SIZE, PaletteHandle, SkinJoint};
+
+/// Joints of the test skeleton: a five-link chain.
+const JOINTS: usize = 5;
+/// Palette slot the entry is staged at (the pass must honour the meta slot).
+const SLOT: u32 = 1;
+
+/// Rest pose: joint `i > 0` offset one unit along +X, non-uniform scale on
+/// joint 1 (the palette must use the inverse transpose).
+fn rest() -> Vec<ornis_animation::JointTrs> {
+    (0..JOINTS)
+        .map(|index| ornis_animation::JointTrs {
+            translation: if index == 0 { Vec3::ZERO } else { Vec3::X },
+            rotation: Quat::IDENTITY,
+            scale: if index == 1 {
+                Vec3::new(2.0, 0.5, 1.5)
+            } else {
+                Vec3::ONE
+            },
+        })
+        .collect()
+}
+
+/// Chain skeleton with non-identity bind inverses (palette ≠ model).
+fn skeleton() -> Skeleton {
+    Skeleton::new(
+        (0..JOINTS)
+            .map(|index| {
+                if index == 0 {
+                    None
+                } else {
+                    Some(JointId::from_raw((index - 1) as u32))
+                }
+            })
+            .collect(),
+        (0..JOINTS)
+            .map(|index| Mat4::from_translation(Vec3::X * index as f32))
+            .collect(),
+        (0..JOINTS).map(|index| format!("joint{index}")).collect(),
+    )
+    .with_rest(rest())
+}
+
+/// Constant translation track.
+fn translation(value: Vec3) -> KeyTrack<Vec3> {
+    KeyTrack::linear(vec![Key { time: 0.0, value }])
+}
+
+/// Constant rotation track.
+fn rotation(value: Quat) -> KeyTrack<Quat> {
+    KeyTrack::linear(vec![Key { time: 0.0, value }])
+}
+
+/// The IK stack under test: base pull, a two-bone chain and a look-at, all
+/// on the same weight.
+fn stack(weight: f32, target: Vec3) -> IkStack {
+    IkStack {
+        effectors: vec![
+            Effector::TwoBone(TwoBoneIk {
+                root: JointId::from_raw(0),
+                mid: JointId::from_raw(1),
+                end: JointId::from_raw(2),
+                target,
+                weight: Clamped01::new(weight),
+            }),
+            Effector::LookAt(LookAt {
+                joint: JointId::from_raw(3),
+                target: Vec3::new(2.0, 1.0, -1.0),
+                aim: Vec3::X,
+                weight: Clamped01::new(weight),
+            }),
+        ],
+        base: Some(BasePull {
+            joint: JointId::from_raw(0),
+            weight: Clamped01::new(weight),
+        }),
+    }
+}
+
+/// Registers every lane the IK scene touches.
+fn register(store: &mut SmartStore) {
+    store.register::<SkelPlayer>();
+    store.register::<Skeleton>();
+    store.register::<JointPose>();
+    store.register::<IkStack>();
+    store.register::<IkMode>();
+    store.register::<IkLocalPose>();
+    store.register::<SkinnedMesh>();
+    store.register::<TransformDesc>();
+    store.register_cold::<SkelClip>();
+}
+
+/// One skinned triangle driven by the IK skeleton at `weight`.
+fn world(weight: f32, target: Vec3) -> (ornis_core::Engine, Entity, Entity) {
+    let mut engine = ornis_core::Engine::new();
+    let store = engine.world_mut().store_mut().expect("store");
+    register(store);
+    let playlist = store.create_entity();
+    store.insert_cold(
+        playlist,
+        SkelClip {
+            name: "ik".to_string(),
+            duration: 10.0,
+            tracks: vec![
+                JointTrack {
+                    joint: JointId::from_raw(0),
+                    node: None,
+                    translation: translation(Vec3::new(0.25, 0.0, 0.0)),
+                    rotation: KeyTrack::linear(Vec::new()),
+                    scale: KeyTrack::linear(Vec::new()),
+                },
+                JointTrack {
+                    joint: JointId::from_raw(1),
+                    node: None,
+                    translation: KeyTrack::linear(Vec::new()),
+                    rotation: rotation(Quat::from_rotation_z(0.4)),
+                    scale: KeyTrack::linear(Vec::new()),
+                },
+            ],
+        },
+    );
+    let root = store.create_entity();
+    store.insert(root, TransformDesc::IDENTITY);
+    store.insert(root, skeleton());
+    store.insert(root, JointPose::identity(JOINTS));
+    store.insert(
+        root,
+        SkelPlayer {
+            clip: ClipId(playlist),
+            time: Seconds::ZERO,
+            speed: Seconds::new(1.0),
+            weight: Clamped01::ONE,
+            playing: true,
+            looping: true,
+        },
+    );
+    store.insert(root, stack(weight, target));
+    store.insert(root, IkMode::Gpu);
+    store.insert(root, IkLocalPose::default());
+    let mesh = store.create_entity();
+    store.insert(mesh, TransformDesc::IDENTITY);
+    store.insert(
+        mesh,
+        MeshDesc::Custom {
+            positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            indices: vec![0, 1, 2],
+        },
+    );
+    store.insert(
+        mesh,
+        MaterialDesc::Dielectric {
+            base_color: [0.5, 0.5, 0.5],
+            roughness: Clamped01::new(0.5),
+            emission: [0.0, 0.0, 0.0],
+            metallic: ornis_core::Metallic::new(0.0),
+        },
+    );
+    store.insert(
+        mesh,
+        SkinnedMesh::new(
+            root,
+            vec![[0, 1, 0, 0], [1, 2, 0, 0], [2, 3, 0, 0]],
+            vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![[0.0, 0.0]; 3],
+            vec![0, 1, 2],
+        ),
+    );
+    (engine, root, mesh)
+}
+
+/// The CPU reference palette of `root`: post-IK pose times bind inverse.
+fn reference_palette(store: &SmartStore, root: Entity) -> Vec<Mat4> {
+    let skeleton = store
+        .read_lane::<Skeleton>()
+        .and_then(|lane| lane.get(root).cloned())
+        .expect("skeleton");
+    let pose = store
+        .read_lane::<JointPose>()
+        .and_then(|lane| lane.get(root).cloned())
+        .expect("pose");
+    skinning_matrices(&pose.matrices, &skeleton.inverse_bind)
+}
+
+/// Runs the compute pass for one extracted entry and reads its palette slot.
+fn run_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    entry: &ornis_render::extraction::CustomMeshEntry,
+) -> Vec<SkinJoint> {
+    let ik = entry.ik.as_ref().expect("the root is admitted");
+    assert_eq!(ik.root_count, 1, "one root record");
+    assert_eq!(ik.roots.len(), 32, "one meta record");
+    let palette = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ik palette"),
+        size: u64::from(SLOT + 1) * PALETTE_BYTE_SIZE as u64,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let draw = stage_ik_draw(device, ik, PaletteHandle::from_raw(SLOT), None);
+    let compute = IkCompute::new(device);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    compute.record(device, &mut encoder, &draw, &palette);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ik readback"),
+        size: PALETTE_BYTE_SIZE as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let offset = u64::from(SLOT) * PALETTE_BYTE_SIZE as u64;
+    encoder.copy_buffer_to_buffer(&palette, offset, &readback, 0, PALETTE_BYTE_SIZE as u64);
+    queue.submit(Some(encoder.finish()));
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll readback");
+    let data = slice.get_mapped_range().expect("mapped range");
+    bytemuck::cast_slice::<u8, SkinJoint>(&data[..JOINTS * std::mem::size_of::<SkinJoint>()])
+        .to_vec()
+}
+
+/// One weight's full path: sample, extract, dispatch, compare.
+fn expect_parity(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    weight: f32,
+    target: Vec3,
+    tolerance: f32,
+) {
+    let (mut engine, root, _mesh) = world(weight, target);
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        let pose = store
+            .read_lane::<JointPose>()
+            .and_then(|lane| lane.get(root).cloned())
+            .expect("pose");
+        let local = store
+            .read_lane::<IkLocalPose>()
+            .and_then(|lane| lane.get(root).cloned())
+            .expect("pre-ik lane");
+        assert_eq!(local.locals.len(), JOINTS, "pre-ik pose published");
+        // The CPU reference really solved the stack: the post-IK pose differs
+        // from the published pre-IK input.
+        assert!(
+            pose.matrices
+                .iter()
+                .zip(local.locals.iter())
+                .any(|(model, trs)| !model.abs_diff_eq(
+                    Mat4::from_scale_rotation_translation(trs.scale, trs.rotation, trs.translation),
+                    1e-5
+                )),
+            "weight {weight}: the stack must move the pose"
+        );
+        extract_render_data(store)
+    };
+    let entry = &upload.custom_meshes[0];
+    assert_eq!(
+        entry.skinning,
+        ornis_animation::SkinningMode::Gpu,
+        "weight {weight}: the entry draws through the GPU skin path"
+    );
+    assert!(
+        entry.joint_palette.is_none(),
+        "weight {weight}: no host palette for a GPU-IK root"
+    );
+    assert_eq!(entry.motion_valid, ornis_render::MotionValidity::Invalid);
+    let gpu = run_gpu(device, queue, entry);
+    let reference = {
+        let store = engine.world().store().expect("store");
+        reference_palette(store, root)
+    };
+    for (index, (joint, expected)) in gpu.iter().zip(reference.iter()).enumerate() {
+        let got = Mat4::from_cols_array_2d(&joint.matrix);
+        let drift = (got - *expected)
+            .to_cols_array()
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            drift < tolerance,
+            "weight {weight}, joint {index}: skin matrix drifts {drift}\n\
+             gpu {got:?}\n cpu {expected:?}"
+        );
+        let expected_normal = joint_normal_matrix(expected);
+        let got_normal = Mat4::from_cols_array_2d(&joint.normal_matrix);
+        let normal_drift = (got_normal - expected_normal)
+            .to_cols_array()
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            normal_drift < tolerance,
+            "weight {weight}, joint {index}: normal matrix drifts {normal_drift}"
+        );
+    }
+}
+
+#[test]
+fn gpu_ik_palette_matches_the_cpu_reference() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    // Weight 0 is the strict no-op, 0.5 the half blend, 1 the full solve.
+    for weight in [0.0, 0.5, 1.0] {
+        expect_parity(
+            &device,
+            &queue,
+            weight,
+            Vec3::new(1.0, 1.0, 0.5),
+            CPU_GPU_TOLERANCE,
+        );
+    }
+}
+
+/// Tolerance at full extension: the `acos` singularity amplifies the
+/// independent rounding of the GPU and libm transcendentals.
+const EXTENDED_FOLD_TOLERANCE: f32 = 1e-3;
+
+#[test]
+fn near_full_extension_matches_within_the_wider_fold_tolerance() {
+    // A target past the chain reach clamps `d` to `l1 + l2`, where
+    // `cos_root → 1` and `acos`' derivative is unbounded: an ulp of the dot
+    // product becomes a visible angle difference. Both sides still solve;
+    // only the comparison widens.
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    expect_parity(
+        &device,
+        &queue,
+        1.0,
+        Vec3::new(3.0, 0.5, 0.0),
+        EXTENDED_FOLD_TOLERANCE,
+    );
+}
+
+#[test]
+fn every_inadmissible_root_stays_on_the_cpu_path() {
+    use ornis_animation::CcdIk;
+    // No device needed: admission is a pure extraction decision.
+    let mut cases: Vec<Vec<Effector>> = vec![vec![Effector::Ccd(CcdIk {
+        root: JointId::from_raw(0),
+        end: JointId::from_raw(2),
+        target: Vec3::X,
+        weight: Clamped01::ONE,
+    })]];
+    // A two-bone effector past the palette limit is inadmissible too.
+    cases.push(vec![Effector::TwoBone(TwoBoneIk {
+        root: JointId::from_raw(0),
+        mid: JointId::from_raw(1),
+        end: JointId::from_raw(2),
+        target: Vec3::X,
+        weight: Clamped01::ONE,
+    })]);
+    for (index, effectors) in cases.into_iter().enumerate() {
+        let (mut engine, root, _mesh) = world(1.0, Vec3::new(1.0, 1.0, 0.5));
+        {
+            let store = engine.world_mut().store_mut().expect("store");
+            let base = if index == 0 {
+                None
+            } else {
+                // Over-limit skeleton: a 129-joint skeleton cannot stage.
+                let mut skeleton = skeleton();
+                let over = ornis_animation::JointLimit::GPU.index() + 1;
+                skeleton.parents = std::sync::Arc::from(vec![None; over]);
+                skeleton.inverse_bind = std::sync::Arc::from(vec![Mat4::IDENTITY; over]);
+                skeleton.rest =
+                    std::sync::Arc::from(vec![ornis_animation::JointTrs::IDENTITY; over]);
+                skeleton.joint_names = std::sync::Arc::from(
+                    (0..over).map(|i| format!("joint{i}")).collect::<Vec<_>>(),
+                );
+                store.insert(root, skeleton);
+                Some(BasePull {
+                    joint: JointId::from_raw(0),
+                    weight: Clamped01::ONE,
+                })
+            };
+            store.insert(root, IkStack { effectors, base });
+        }
+        engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+        engine.run_frame(1.0 / 60.0);
+        let upload = {
+            let store = engine.world().store().expect("store");
+            extract_render_data(store)
+        };
+        let entry = &upload.custom_meshes[0];
+        assert!(entry.ik.is_none(), "case {index}: stays on the CPU");
+        if index == 0 {
+            assert!(
+                entry.joint_palette.is_some(),
+                "case {index}: the CPU palette still stages as the fallback"
+            );
+        } else {
+            assert_eq!(
+                entry.skinning,
+                ornis_animation::SkinningMode::Cpu,
+                "case {index}: an over-limit skeleton cannot stage a palette"
+            );
+        }
+    }
+}

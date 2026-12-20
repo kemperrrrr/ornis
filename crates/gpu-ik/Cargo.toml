@@ -1,0 +1,17 @@
+[package]
+name = "ornis-gpu-ik"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GPU IK → FK → skin palette compute pass on the llvm2gpu SDK"
+
+[dependencies]
+ornis-gpu-shader = { path = "../gpu-shader", version = "0.1.0" }
+
+[dev-dependencies]
+glam = "0.34"
+
+[lints]
+workspace = true

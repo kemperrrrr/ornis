@@ -55,6 +55,7 @@ pub use snapshot::TriangleCullSnapshot;
 use super::{CustomGbufferDraw, Renderer3D, SkinnedDraw, read_lock};
 use crate::mesh::LodLevel;
 use crate::morph::VERTEX_WORDS;
+use crate::skinning::PALETTE_BYTE_SIZE;
 
 /// Triangles below which a custom draw is not culled: a dispatch per tiny
 /// mesh costs more than its triangles.
@@ -375,8 +376,9 @@ impl Renderer3D {
     }
 
     /// Records the per-frame compute pre-passes of the custom draws: the
-    /// morph pass (`render_morph_prepass`),
-    /// then the triangle culling of #235 when it is on.
+    /// morph pass (`render_morph_prepass`), the IK pass
+    /// (`render_ik_prepass`, issue #381), then the triangle culling of #235
+    /// when it is on.
     ///
     /// Call **after the camera and instance uploads and before any pass
     /// that draws custom geometry**, with the custom draws the passes will
@@ -391,7 +393,50 @@ impl Renderer3D {
         customs: &[CustomGbufferDraw<'_>],
     ) {
         self.render_morph_prepass(device, encoder, customs);
+        self.render_ik_prepass(device, encoder, customs);
         self.record_triangle_cull(device, encoder, customs);
+    }
+
+    /// Records every entry's IK compute pre-pass into `encoder` (issue
+    /// #381): the pass writes each GPU-IK entry's palette slot, so it must
+    /// be ordered before the shadow and g-buffer passes that bind it.
+    ///
+    /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing.
+    fn render_ik_prepass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        let palette = read_lock(&self.palette_buffer);
+        let previous = read_lock(&self.previous_palette_buffer);
+        let history = read_lock(&self.palette_history);
+        let slot_bytes = u64::from(PALETTE_BYTE_SIZE as u32);
+        for custom in customs {
+            let (Some(ik), SkinnedDraw::Gpu(_)) = (custom.ik, custom.draw) else {
+                continue;
+            };
+            // The previous palette of this slot lives only in the history
+            // buffer: bring it back before the solve overwrites the slot.
+            if let Some((from, to)) = ik.history {
+                encoder.copy_buffer_to_buffer(
+                    &history,
+                    u64::from(from) * slot_bytes,
+                    &previous,
+                    u64::from(to) * slot_bytes,
+                    slot_bytes,
+                );
+            }
+            self.ik_compute.record(device, encoder, ik, &palette);
+            // Publish this frame's result for the next frame's history copy.
+            encoder.copy_buffer_to_buffer(
+                &palette,
+                u64::from(ik.slot) * slot_bytes,
+                &history,
+                u64::from(ik.slot) * slot_bytes,
+                slot_bytes,
+            );
+        }
     }
 
     /// Plans and records this frame's culling dispatches and keeps the

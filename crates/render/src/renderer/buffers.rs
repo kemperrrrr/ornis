@@ -476,6 +476,15 @@ impl Renderer3D {
                 mapped_at_creation: false,
             });
             *write_lock(&self.previous_palette_buffer) = previous;
+            let history = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("skin palette history buffer (grown)"),
+                size: (PALETTE_BYTE_SIZE as u64) * slots,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            *write_lock(&self.palette_history) = history;
         }
     }
 

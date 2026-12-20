@@ -12,6 +12,8 @@ ornis-assets = { path = "../assets", version = "0.1.0" }
 ornis-core = { path = "../core", version = "0.1.0" }
 ornis-gameplay = { path = "../gameplay", version = "0.1.0" }
 glam = "0.34"
+# GPU-IK POD records: `#[repr(C)]` layouts the shader reads as words.
+bytemuck = { version = "1", features = ["derive"] }
 # Phase D: typed skinning errors (`SkinError` derives).
 thiserror = "2.0"
 

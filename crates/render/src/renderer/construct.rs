@@ -120,6 +120,7 @@ impl Renderer3D {
             Self::create_shadow_pipeline(device, &gbuffer_bind_group_layout, true);
         let palette_buffer = Self::create_palette_buffer(device, 1);
         let previous_palette_buffer = Self::create_palette_buffer(device, 1);
+        let palette_history = Self::create_palette_buffer(device, 1);
         let (skinned_pipeline, skinned_motion_pipeline, skinned_bind_group_layout) =
             Self::create_skinned_pipeline(
                 device,
@@ -208,10 +209,13 @@ impl Renderer3D {
             skinned_shadow_cube_pipeline,
             palette_buffer: std::sync::RwLock::new(palette_buffer),
             previous_palette_buffer: std::sync::RwLock::new(previous_palette_buffer),
+            palette_history: std::sync::RwLock::new(palette_history),
+            previous_ik_slots: std::sync::RwLock::new(std::collections::HashMap::new()),
             previous_skin_palettes: std::sync::RwLock::new(std::collections::HashMap::new()),
             custom_mesh_cache: std::sync::RwLock::new(super::mesh_cache::CustomMeshCache::default()),
             plain_geometry: std::sync::Mutex::default(),
             morph_compute: crate::morph::MorphCompute::new(device),
+            ik_compute: crate::ik::IkCompute::new(device),
             max_palettes: std::sync::atomic::AtomicU32::new(1),
             palette_count: std::sync::atomic::AtomicU32::new(0),
             culler: std::sync::RwLock::new(None),
@@ -554,7 +558,11 @@ impl Renderer3D {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin palette buffer"),
             size: (PALETTE_BYTE_SIZE as u64) * (slots.max(1) as u64),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // `COPY_SRC` feeds the GPU-IK motion history (a palette that never
+            // reaches the host); the other two paths only need the CPU upload.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }

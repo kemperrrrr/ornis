@@ -1,0 +1,888 @@
+// qual:allow(srp, file_length=710) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+//! The IK → FK → palette compute pass.
+//!
+//! One invocation per root record. The pass copies the root's pre-IK local
+//! pose into scratch, runs the §8.7 base pull, applies every effector in
+//! order (each solver refills FK first, exactly like the CPU reference),
+//! then composes model matrices with the root transform and full local
+//! matrices and writes `SkinJoint` records (skin matrix + inverse
+//! transpose) into the root's palette slot.
+//!
+//! Every stage mirrors `ornis-animation`'s CPU solvers operation for
+//! operation; see [`crate::math`] for why the formulation is copied rather
+//! than re-derived.
+
+use ornis_gpu_shader::ReadOnly;
+use ornis_gpu_shader::ReadWrite;
+use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::gpu_entry;
+
+use crate::layout::{
+    COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS, EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT,
+    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_LOOK_AT, KIND_TWO_BONE,
+    LAST_LANE, LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
+    META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET,
+    META_PALETTE_SLOT, META_ROOT, META_SKELETON_OFFSET, PALETTE_JOINT_WORDS, PALETTE_MATRIX,
+    PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH,
+    SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT,
+    SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION,
+    SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS,
+    SKELETON_PARENT,
+};
+use crate::math::{M4, Quat, V3, V4, abs_f32, finite};
+
+/// Bone-length floor: degenerate chains never move.
+const ZERO_LENGTH: f32 = 1e-6;
+/// Squared length below which a vector is not a direction.
+const AIM_EPSILON_SQ: f32 = 1e-12;
+
+/// `a` when `a > b`, else `b`.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// `value` clamped to `low..=high` with the SDK's comparison order.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn clamp_f32(value: f32, low: f32, high: f32) -> f32 {
+    ornis_gpu_shader::clamp(value, low, high)
+}
+
+/// Reads an `f32` word.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn load_f32<const B: u32, A: ornis_gpu_shader::StorageAccess>(
+    source: &Storage<u32, 0, B, A>,
+    at: u32,
+) -> f32 {
+    f32::from_bits(source.load(at))
+}
+
+/// Writes an `f32` word.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn store_f32<const B: u32>(dest: &Storage<u32, 0, B, ReadWrite>, at: u32, value: f32) {
+    dest.store(at, value.to_bits());
+}
+
+/// Reads three lanes at `at` (`at + 2` last).
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn load_v3<const B: u32, A: ornis_gpu_shader::StorageAccess>(
+    source: &Storage<u32, 0, B, A>,
+    at: u32,
+) -> V3 {
+    V3::new(
+        load_f32(source, at),
+        load_f32(source, at + 1),
+        load_f32(source, at + 2),
+    )
+}
+
+/// Writes three lanes at `at`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn store_v3<const B: u32>(dest: &Storage<u32, 0, B, ReadWrite>, at: u32, value: V3) {
+    store_f32(dest, at, value.x);
+    store_f32(dest, at + 1, value.y);
+    store_f32(dest, at + 2, value.z);
+}
+
+/// Reads a quaternion `xyzw` at `at`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn load_quat<const B: u32, A: ornis_gpu_shader::StorageAccess>(
+    source: &Storage<u32, 0, B, A>,
+    at: u32,
+) -> Quat {
+    Quat::from_xyzw(
+        load_f32(source, at),
+        load_f32(source, at + 1),
+        load_f32(source, at + 2),
+        load_f32(source, at + LAST_LANE),
+    )
+}
+
+/// Writes a quaternion `xyzw` at `at`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn store_quat<const B: u32>(dest: &Storage<u32, 0, B, ReadWrite>, at: u32, value: Quat) {
+    store_f32(dest, at, value.x);
+    store_f32(dest, at + 1, value.y);
+    store_f32(dest, at + 2, value.z);
+    store_f32(dest, at + LAST_LANE, value.w);
+}
+
+/// Reads a column-major 4×4 matrix at `at`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn load_m4<const B: u32, A: ornis_gpu_shader::StorageAccess>(
+    source: &Storage<u32, 0, B, A>,
+    at: u32,
+) -> M4 {
+    let column = |index: u32| {
+        V4::new(
+            load_f32(source, at + index * COLUMN_WORDS),
+            load_f32(source, at + index * COLUMN_WORDS + 1),
+            load_f32(source, at + index * COLUMN_WORDS + 2),
+            load_f32(source, at + index * COLUMN_WORDS + LAST_LANE),
+        )
+    };
+    M4::from_cols(column(0), column(1), column(2), column(LAST_LANE))
+}
+
+/// Writes a column-major 4×4 matrix at `at`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn store_m4<const B: u32>(dest: &Storage<u32, 0, B, ReadWrite>, at: u32, value: M4) {
+    let columns = [value.x_axis, value.y_axis, value.z_axis, value.w_axis];
+    let mut index = 0u32;
+    while index < COLUMN_WORDS {
+        let column = columns[index as usize];
+        let base = at + index * COLUMN_WORDS;
+        store_f32(dest, base, column.x);
+        store_f32(dest, base + 1, column.y);
+        store_f32(dest, base + 2, column.z);
+        store_f32(dest, base + LAST_LANE, column.w);
+        index += 1;
+    }
+}
+
+/// Working local rotation of `joint`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn local_rotation(scratch: &Storage<u32, 0, SCRATCH, ReadWrite>, base: u32, joint: u32) -> Quat {
+    load_quat(
+        scratch,
+        base + joint * SCRATCH_JOINT_WORDS + SCRATCH_ROTATION,
+    )
+}
+
+/// Overwrites the working local rotation of `joint`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn set_local_rotation(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    joint: u32,
+    value: Quat,
+) {
+    store_quat(
+        scratch,
+        base + joint * SCRATCH_JOINT_WORDS + SCRATCH_ROTATION,
+        value,
+    );
+}
+
+/// Working local translation of `joint`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn local_translation(scratch: &Storage<u32, 0, SCRATCH, ReadWrite>, base: u32, joint: u32) -> V3 {
+    load_v3(
+        scratch,
+        base + joint * SCRATCH_JOINT_WORDS + SCRATCH_TRANSLATION,
+    )
+}
+
+/// Adds `delta` to the working local translation of `joint`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn add_local_translation(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    joint: u32,
+    delta: V3,
+) {
+    let at = base + joint * SCRATCH_JOINT_WORDS + SCRATCH_TRANSLATION;
+    store_v3(scratch, at, load_v3(scratch, at).add(delta));
+}
+
+/// Working local scale of `joint`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn local_scale(scratch: &Storage<u32, 0, SCRATCH, ReadWrite>, base: u32, joint: u32) -> V3 {
+    load_v3(scratch, base + joint * SCRATCH_JOINT_WORDS + SCRATCH_SCALE)
+}
+
+/// FK model-space position of `joint`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn model_position(scratch: &Storage<u32, 0, SCRATCH, ReadWrite>, base: u32, joint: u32) -> V3 {
+    load_v3(
+        scratch,
+        base + joint * SCRATCH_JOINT_WORDS + SCRATCH_FK_POSITION,
+    )
+}
+
+/// FK model-space rotation of `joint`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn model_rotation(scratch: &Storage<u32, 0, SCRATCH, ReadWrite>, base: u32, joint: u32) -> Quat {
+    load_quat(
+        scratch,
+        base + joint * SCRATCH_JOINT_WORDS + SCRATCH_FK_ROTATION,
+    )
+}
+
+/// Parent index of `joint` (`JOINT_NONE` at a root).
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn parent_of(skeleton: &Storage<u32, 0, SKELETON>, skeleton_base: u32, joint: u32) -> u32 {
+    skeleton.load(skeleton_base + joint * SKELETON_JOINT_WORDS + SKELETON_PARENT)
+}
+
+/// Model-space rotation of `index`'s parent (`IDENTITY` at a root or an
+/// out-of-range link), the CPU `parent_model_rot`.
+#[inline(always)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn parent_model_rotation(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    index: u32,
+) -> Quat {
+    let parent = parent_of(skeleton, skeleton_base, index);
+    // One construction point (see `fk_refill`): a phi over quaternions would
+    // lower to a rejected `memcpy`.
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let mut z = 0.0;
+    let mut w = 1.0;
+    if parent != JOINT_NONE && parent < index {
+        let rotation = model_rotation(scratch, base, parent);
+        x = rotation.x;
+        y = rotation.y;
+        z = rotation.z;
+        w = rotation.w;
+    }
+    Quat::from_xyzw(x, y, z, w)
+}
+
+/// Forward kinematics into scratch: model rotations and positions of every
+/// joint, parents before children (the CPU `fk_model`, scale ignored).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn fk_refill(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+) {
+    let mut joint = 0u32;
+    while joint < joint_count {
+        let parent = parent_of(skeleton, skeleton_base, joint);
+        let local_t = local_translation(scratch, base, joint);
+        let local_r = local_rotation(scratch, base, joint);
+        // Scalar locals, no aggregate phi: a struct selected across a branch
+        // lowers to a `memcpy` the translator rejects.
+        let mut rotation = local_r;
+        let mut origin = local_t;
+        if parent != JOINT_NONE && parent < joint {
+            let parent_r = model_rotation(scratch, base, parent);
+            rotation = parent_r.mul(local_r);
+            origin = model_position(scratch, base, parent).add(parent_r.rotate(local_t));
+        }
+        let at = base + joint * SCRATCH_JOINT_WORDS;
+        store_quat(scratch, at + SCRATCH_FK_ROTATION, rotation);
+        store_v3(scratch, at + SCRATCH_FK_POSITION, origin);
+        joint += 1;
+    }
+}
+
+/// Whether `value` is a usable direction (finite, longer than the
+/// epsilon): `1` or `0`.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn axis_ok(value: V3) -> u32 {
+    if finite(value.x) * finite(value.y) * finite(value.z) == 1 && value.dot(value) > AIM_EPSILON_SQ
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// The aim that puts the `root → mid → end` chain on `target`: writes the
+/// four aim quaternions at `aim_base` and answers `1`, or answers `0` for a
+/// non-chain or degenerate geometry (the CPU `fold_chain`).
+///
+/// The aim travels through the scratch storage rather than an aggregate
+/// local: a struct local initialized from a constant lowers to an
+/// `llvm.memcpy` from a constant address, which the translator rejects.
+#[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=9) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+// qual:allow(complexity, max_cyclomatic=22) reason: "the solver mirrors the CPU reference branch for branch; each guard is a documented no-op case"
+// qual:allow(complexity, max_function_lines=85) reason: "one solver stage: the CPU reference is one function too, and splitting it would duplicate the fold"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn fold_chain(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    aim_base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    chain: (u32, u32, u32),
+    target: V3,
+    weight: f32,
+) -> u32 {
+    let (root, mid, end) = chain;
+    if root >= joint_count
+        || mid >= joint_count
+        || end >= joint_count
+        || finite(target.x) == 0
+        || finite(target.y) == 0
+        || finite(target.z) == 0
+        || weight <= 0.0
+    {
+        return 0;
+    }
+    // Chain check: the walk from `end` upward passes `mid`, then `root`.
+    let mut found_mid = 0u32;
+    let mut found_root = 0u32;
+    let mut cursor = parent_of(skeleton, skeleton_base, end);
+    let mut step = 0u32;
+    while step < joint_count && cursor != JOINT_NONE && cursor < joint_count {
+        if cursor == mid {
+            found_mid = 1;
+        }
+        if cursor == root && found_mid == 1 {
+            found_root = 1;
+        }
+        cursor = parent_of(skeleton, skeleton_base, cursor);
+        step += 1;
+    }
+    if found_root == 0 {
+        return 0;
+    }
+    let root_position = model_position(scratch, base, root);
+    let u = model_position(scratch, base, mid).sub(root_position);
+    let v = model_position(scratch, base, end).sub(model_position(scratch, base, mid));
+    let (l1, l2) = (u.length(), v.length());
+    if l1 <= ZERO_LENGTH || l2 <= ZERO_LENGTH {
+        return 0;
+    }
+    let to_target = target.sub(root_position);
+    let d_raw = to_target.length();
+    if d_raw <= ZERO_LENGTH {
+        return 0;
+    }
+    let dir_t = to_target.scale(1.0 / d_raw);
+    let mut side = dir_t.cross(u.cross(v).div(l1 * l2));
+    // The pose's own bend side, bone by bone (the CPU loop over `[u/l1, v/l2]`,
+    // unrolled: a local array would need a dynamic index).
+    let bone = u.div(l1);
+    if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
+        side = bone.sub(dir_t.scale(bone.dot(dir_t)));
+    }
+    let bone = v.div(l2);
+    if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
+        side = bone.sub(dir_t.scale(bone.dot(dir_t)));
+    }
+    if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
+        side = dir_t.any_orthonormal_vector();
+    }
+    let side = side.normalize();
+    let min_reach = abs_f32(l1 - l2) + ZERO_LENGTH;
+    let d = clamp_f32(d_raw, min_reach, max_f32(l1 + l2 - ZERO_LENGTH, min_reach));
+    let cos_root = clamp_f32((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d), -1.0, 1.0);
+    let angle = ornis_gpu_shader::acos(cos_root);
+    let sin_root = ornis_gpu_shader::sin(angle);
+    let cos_root = ornis_gpu_shader::cos(angle);
+    let u_desired = dir_t.scale(cos_root).add(side.scale(sin_root));
+    let v_desired = dir_t.scale(d).sub(u_desired.scale(l1)).normalize_or_zero();
+    if v_desired == V3::ZERO {
+        return 0;
+    }
+    let delta_root = Quat::from_rotation_arc(u.div(l1), u_desired);
+    let delta_mid = Quat::from_rotation_arc(delta_root.rotate(v.div(l2)), v_desired);
+    store_quat(scratch, aim_base + SCRATCH_AIM_DELTA_ROOT, delta_root);
+    store_quat(scratch, aim_base + SCRATCH_AIM_DELTA_MID, delta_mid);
+    store_quat(
+        scratch,
+        aim_base + SCRATCH_AIM_PARENT_ROOT,
+        parent_model_rotation(scratch, base, skeleton, skeleton_base, root),
+    );
+    store_quat(
+        scratch,
+        aim_base + SCRATCH_AIM_PARENT_MID,
+        parent_model_rotation(scratch, base, skeleton, skeleton_base, mid),
+    );
+    1
+}
+
+/// Writes a solved aim back as local rotations of the chain base and hinge,
+/// slerped by the aim weight (the CPU `write_aim`).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn write_aim(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    aim_base: u32,
+    chain: (u32, u32, u32),
+    weight: f32,
+) {
+    let (root, mid, _end) = chain;
+    let root_frame = load_quat(scratch, aim_base + SCRATCH_AIM_PARENT_ROOT);
+    let mid_frame = load_quat(scratch, aim_base + SCRATCH_AIM_DELTA_ROOT)
+        .mul(load_quat(scratch, aim_base + SCRATCH_AIM_PARENT_MID));
+    let delta_root = load_quat(scratch, aim_base + SCRATCH_AIM_DELTA_ROOT);
+    let delta_mid = load_quat(scratch, aim_base + SCRATCH_AIM_DELTA_MID);
+    let root_local = local_rotation(scratch, base, root);
+    let mid_local = local_rotation(scratch, base, mid);
+    let solved_root = root_frame
+        .inverse()
+        .mul(delta_root)
+        .mul(root_frame)
+        .mul(root_local);
+    let solved_mid = mid_frame
+        .inverse()
+        .mul(delta_mid)
+        .mul(mid_frame)
+        .mul(mid_local);
+    let root_value = if weight >= 1.0 {
+        solved_root
+    } else {
+        root_local.slerp(solved_root, weight)
+    };
+    let mid_value = if weight >= 1.0 {
+        solved_mid
+    } else {
+        mid_local.slerp(solved_mid, weight)
+    };
+    set_local_rotation(scratch, base, root, root_value);
+    set_local_rotation(scratch, base, mid, mid_value);
+}
+
+/// Solves one two-bone effector (the CPU `solve_two_bone_ik`). Returns
+/// whether the pose changed.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=7) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+fn solve_two_bone(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+) -> u32 {
+    let chain = (
+        effectors.load(effector + EFFECTOR_JOINTS),
+        effectors.load(effector + EFFECTOR_JOINTS + 1),
+        effectors.load(effector + EFFECTOR_JOINTS + 2),
+    );
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    let weight = load_f32(effectors, effector + EFFECTOR_WEIGHT);
+    // qual:allow(dry, fragment) reason: "the storage word loop is the direct form; a shared helper would only move the same three statements"
+    let aim_base = base + joint_count * SCRATCH_JOINT_WORDS;
+    let valid = fold_chain(
+        scratch,
+        base,
+        aim_base,
+        skeleton,
+        skeleton_base,
+        joint_count,
+        chain,
+        load_v3(effectors, effector + EFFECTOR_TARGET),
+        weight,
+    );
+    if valid == 0 {
+        return 0;
+    }
+    write_aim(scratch, base, aim_base, chain, weight);
+    1
+}
+
+/// Solves one look-at effector (the CPU `solve_look_at`). Returns whether
+/// the pose changed.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=7) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+fn solve_look_at(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+) -> u32 {
+    let index = effectors.load(effector + EFFECTOR_JOINTS);
+    let weight = load_f32(effectors, effector + EFFECTOR_WEIGHT);
+    let target = load_v3(effectors, effector + EFFECTOR_TARGET);
+    let aim = load_v3(effectors, effector + EFFECTOR_AIM);
+    if index >= joint_count
+        || weight <= 0.0
+        || finite(target.x) == 0
+        || finite(target.y) == 0
+        || finite(target.z) == 0
+    {
+        return 0;
+    }
+    if axis_ok(aim) == 0 {
+        return 0;
+    }
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    let offset = target.sub(model_position(scratch, base, index));
+    let current = model_rotation(scratch, base, index).rotate(aim);
+    if axis_ok(offset) == 0 || axis_ok(current) == 0 {
+        return 0;
+    }
+    let delta = Quat::from_rotation_arc(current.normalize(), offset.normalize());
+    let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, index);
+    let solved = parent
+        .inverse()
+        .mul(delta)
+        .mul(model_rotation(scratch, base, index));
+    let local = local_rotation(scratch, base, index);
+    let value = if weight >= 1.0 {
+        solved
+    } else {
+        local.slerp(solved, weight)
+    };
+    set_local_rotation(scratch, base, index, value);
+    1
+}
+
+/// One two-bone effector's pull contribution: writes the pull vector and
+/// its strength, and answers `0` when the solver would not run it (the CPU
+/// `base_shift` filter).
+// qual:allow(srp, max_parameters=6) reason: "the scratch, skeleton and effector addresses plus two outputs"
+#[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=9) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+fn pull_contribution(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+    pull: &mut V3,
+    weight_out: &mut f32,
+) -> u32 {
+    let strength = load_f32(effectors, effector + EFFECTOR_WEIGHT);
+    if strength <= 0.0 {
+        return 0;
+    }
+    let triple = (
+        effectors.load(effector + EFFECTOR_JOINTS),
+        effectors.load(effector + EFFECTOR_JOINTS + 1),
+        effectors.load(effector + EFFECTOR_JOINTS + 2),
+    );
+    // qual:allow(dry, fragment) reason: "the storage word loop is the direct form; a shared helper would only move the same three statements"
+    let aim_base = base + joint_count * SCRATCH_JOINT_WORDS;
+    let valid = fold_chain(
+        scratch,
+        base,
+        aim_base,
+        skeleton,
+        skeleton_base,
+        joint_count,
+        triple,
+        load_v3(effectors, effector + EFFECTOR_TARGET),
+        strength,
+    );
+    if valid == 0 {
+        return 0;
+    }
+    let (root, mid, end) = triple;
+    let reach = model_position(scratch, base, mid)
+        .sub(model_position(scratch, base, root))
+        .length()
+        + model_position(scratch, base, end)
+            .sub(model_position(scratch, base, mid))
+            .length();
+    let to_target =
+        load_v3(effectors, effector + EFFECTOR_TARGET).sub(model_position(scratch, base, root));
+    let distance = to_target.length();
+    if reach <= 0.0 || distance <= 0.0 {
+        return 0;
+    }
+    *pull = to_target
+        .div(distance)
+        .scale(max_f32(distance - reach, 0.0) * strength);
+    *weight_out = strength;
+    1
+}
+
+/// Runs the §8.7 base pull (the CPU `pull_base`): the base joint's local
+/// translation takes the weighted mean shortfall, written in its parent
+/// frame.
+// qual:allow(srp, max_parameters=6) reason: "the root's buffers and block offsets: one stage's whole input"
+#[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=10) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+fn pull_base(
+    roots: &Storage<u32, 0, ROOTS>,
+    meta: u32,
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+    effector_offset: u32,
+    effector_count: u32,
+) {
+    let base_joint = roots.load(meta + META_BASE_JOINT);
+    let base_weight = load_f32(roots, meta + META_BASE_WEIGHT);
+    if base_joint >= joint_count || base_weight <= 0.0 {
+        return;
+    }
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    let mut total = V3::ZERO;
+    let mut weight_sum = 0.0f32;
+    let mut index = 0u32;
+    while index < effector_count {
+        let effector = effector_offset + index * EFFECTOR_WORDS;
+        if effectors.load(effector + EFFECTOR_KIND) == KIND_TWO_BONE {
+            let mut pull = V3::ZERO;
+            let mut strength = 0.0f32;
+            let pulled = pull_contribution(
+                scratch,
+                base,
+                skeleton,
+                skeleton_base,
+                joint_count,
+                effector,
+                effectors,
+                &mut pull,
+                &mut strength,
+            );
+            if pulled != 0 {
+                total = total.add(pull);
+                weight_sum += strength;
+            }
+        }
+        index += 1;
+    }
+    if weight_sum <= 0.0 {
+        return;
+    }
+    let shift = total.div(weight_sum).scale(base_weight);
+    if shift.is_finite() == 0 {
+        return;
+    }
+    let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, base_joint);
+    add_local_translation(scratch, base, base_joint, parent.inverse().rotate(shift));
+}
+
+/// Applies every effector in order (the CPU `apply_ik_stack` tail).
+// qual:allow(srp, max_parameters=6) reason: "the root's buffers and block offsets: one stage's whole input"
+#[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=8) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+fn apply_effectors(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+    effector_offset: u32,
+    effector_count: u32,
+) {
+    let mut index = 0u32;
+    while index < effector_count {
+        let effector = effector_offset + index * EFFECTOR_WORDS;
+        let kind = effectors.load(effector + EFFECTOR_KIND);
+        if kind == KIND_TWO_BONE {
+            solve_two_bone(
+                scratch,
+                base,
+                skeleton,
+                skeleton_base,
+                joint_count,
+                effector,
+                effectors,
+            );
+        } else if kind == KIND_LOOK_AT {
+            solve_look_at(
+                scratch,
+                base,
+                skeleton,
+                skeleton_base,
+                joint_count,
+                effector,
+                effectors,
+            );
+        }
+        // CCD (reserved) is never admitted: the CPU reference keeps it.
+        index += 1;
+    }
+}
+
+/// Local matrix `T·R·S` of one working joint.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn local_matrix(scratch: &Storage<u32, 0, SCRATCH, ReadWrite>, base: u32, joint: u32) -> M4 {
+    M4::from_scale_rotation_translation(
+        local_scale(scratch, base, joint),
+        local_rotation(scratch, base, joint),
+        local_translation(scratch, base, joint),
+    )
+}
+
+/// Composes model matrices with the root transform and writes the palette
+/// (`model * inverse_bind` and its inverse transpose) for every joint.
+///
+/// The first loop stores each model matrix in the palette's matrix slot
+/// (parents precede children, so the parent is already there); the second
+/// multiplies by the bind inverse in place. Nothing else reads the slot in
+/// between, so no second matrix buffer is needed.
+// qual:allow(srp, max_parameters=6) reason: "the root record, its buffers and block offsets: the palette stage's whole input"
+#[allow(clippy::too_many_arguments)]
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=9) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+fn write_palette(
+    roots: &Storage<u32, 0, ROOTS>,
+    meta: u32,
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    palettes: &Storage<u32, 0, PALETTES, ReadWrite>,
+    palette_base: u32,
+    joint_count: u32,
+) {
+    let root = load_m4(roots, meta + META_ROOT);
+    let mut joint = 0u32;
+    while joint < joint_count {
+        let local = local_matrix(scratch, base, joint);
+        let parent = parent_of(skeleton, skeleton_base, joint);
+        let model = if parent != JOINT_NONE && parent < joint {
+            load_m4(
+                palettes,
+                palette_base + parent * PALETTE_JOINT_WORDS + PALETTE_MATRIX,
+            )
+            .mul(local)
+        } else {
+            root.mul(local)
+        };
+        store_m4(
+            palettes,
+            palette_base + joint * PALETTE_JOINT_WORDS + PALETTE_MATRIX,
+            model,
+        );
+        joint += 1;
+    }
+    joint = 0u32;
+    while joint < joint_count {
+        let at = palette_base + joint * PALETTE_JOINT_WORDS;
+        let model = load_m4(palettes, at + PALETTE_MATRIX);
+        let inverse_bind = load_m4(
+            skeleton,
+            skeleton_base + joint * SKELETON_JOINT_WORDS + SKELETON_INVERSE_BIND,
+        );
+        let skin = model.mul(inverse_bind);
+        store_m4(palettes, at + PALETTE_MATRIX, skin);
+        store_m4(palettes, at + PALETTE_NORMAL, skin.normal_matrix());
+        joint += 1;
+    }
+}
+
+/// Copies one root's local pose from the extraction buffer into scratch.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn stage_locals(
+    locals: &Storage<u32, 0, LOCALS>,
+    locals_offset: u32,
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    joint_count: u32,
+) {
+    let mut joint = 0u32;
+    while joint < joint_count {
+        let source = locals_offset + joint * JOINT_LOCAL_WORDS;
+        let dest = base + joint * SCRATCH_JOINT_WORDS;
+        let mut word = 0u32;
+        while word < JOINT_LOCAL_WORDS {
+            scratch.store(dest + word, locals.load(source + word));
+            word += 1;
+        }
+        joint += 1;
+    }
+}
+
+/// GPU IK → FK → palette for one root record.
+///
+/// Bindings are the word layouts of [`crate::layout`]: root records,
+/// pre-IK locals, skeleton topology, effectors, solver scratch and the
+/// joint palette. One invocation per root; `id` past the root count is a
+/// no-op.
+#[gpu_entry(compute(threads(64)))]
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=7) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+pub fn cs_main(
+    id: u32,
+    #[gpu(storage_buffer, group = 0, binding = 0, read_only)] roots: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 1, read_only)] locals: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 2, read_only)] skeleton: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 3, read_only)] effectors: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 4)] scratch: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 5)] palettes: Storage<u32, ReadWrite>,
+) {
+    let root_count = roots.len() / ROOT_META_WORDS;
+    if id >= root_count {
+        return;
+    }
+    let meta = id * ROOT_META_WORDS;
+    let locals_offset = roots.load(meta + META_LOCALS_OFFSET);
+    let skeleton_base = roots.load(meta + META_SKELETON_OFFSET);
+    let base = roots.load(meta + META_MODELS_OFFSET);
+    let effector_offset = roots.load(meta + META_EFFECTOR_OFFSET);
+    let effector_count = roots.load(meta + META_EFFECTOR_COUNT);
+    let joint_count = roots.load(meta + META_JOINT_COUNT);
+    let palette_base = roots.load(meta + META_PALETTE_SLOT) * PALETTE_SLOT_WORDS;
+    stage_locals(&locals, locals_offset, &scratch, base, joint_count);
+    if roots.load(meta + META_BASE_ENABLED) != 0 {
+        pull_base(
+            &roots,
+            meta,
+            &scratch,
+            base,
+            &skeleton,
+            skeleton_base,
+            joint_count,
+            &effectors,
+            effector_offset,
+            effector_count,
+        );
+    }
+    apply_effectors(
+        &scratch,
+        base,
+        &skeleton,
+        skeleton_base,
+        joint_count,
+        &effectors,
+        effector_offset,
+        effector_count,
+    );
+    write_palette(
+        &roots,
+        meta,
+        &scratch,
+        base,
+        &skeleton,
+        skeleton_base,
+        &palettes,
+        palette_base,
+        joint_count,
+    );
+}
+
+const _: () = {
+    // The entry reads these as `Storage<u32>` words; a record wider than the
+    // scratch stride would overlap the next joint.
+    assert!(SCRATCH_MODEL + 16 <= SCRATCH_JOINT_WORDS);
+    assert!(PALETTE_JOINT_WORDS * 128 == PALETTE_SLOT_WORDS);
+};

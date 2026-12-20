@@ -26,9 +26,9 @@ use std::time::Instant;
 
 use glam::{Mat4, Vec3};
 use ornis_animation::{
-    AnimClip, AnimFade, AnimPlayer, AnimSampleSystem, AnimTrack, ClipId, JointId, JointMask,
-    JointPose, JointTrack, JointTrs, Key, KeyTrack, MaskId, SkelClip, SkelFade, SkelPlayer,
-    SkelSampleSystem, Skeleton,
+    AnimClip, AnimFade, AnimPlayer, AnimSampleSystem, AnimTrack, BasePull, ClipId, Effector,
+    IkLocalPose, IkMode, IkStack, JointId, JointMask, JointPose, JointTrack, JointTrs, Key,
+    KeyTrack, MaskId, SkelClip, SkelFade, SkelPlayer, SkelSampleSystem, Skeleton, TwoBoneIk,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::units::{Clamped01, PositiveF32};
@@ -76,6 +76,9 @@ fn engine() -> Engine {
             store.register::<SkelFade>();
             store.register::<Skeleton>();
             store.register::<JointPose>();
+            store.register::<IkStack>();
+            store.register::<IkMode>();
+            store.register::<IkLocalPose>();
             store.register::<AnimPlayer>();
             store.register::<AnimFade>();
             store.register::<TransformDesc>();
@@ -427,6 +430,56 @@ fn build_full_mix() -> Engine {
     }
 }
 
+/// Adds `rigs` skeletons with a live two-bone IK stack in GPU mode: the
+/// sample stage solves the CPU reference and publishes the pre-IK pose
+/// lane, the per-root cost the GPU path trades against the palette build.
+fn add_ik_scene(engine: &mut Engine, rigs: usize, joints: usize) {
+    {
+        let clip = add_skel_clip(engine, skel_clip(joints));
+        for _ in 0..rigs {
+            let root = spawn_rig(engine, joints);
+            let store = store_mut(engine);
+            store.insert(root, skel_player(clip));
+            store.insert(
+                root,
+                IkStack {
+                    effectors: vec![Effector::TwoBone(TwoBoneIk {
+                        root: JointId::from_raw(0),
+                        mid: JointId::from_raw(1),
+                        end: JointId::from_raw(2),
+                        target: Vec3::new(1.0, 1.0, 0.0),
+                        weight: Clamped01::ONE,
+                    })],
+                    base: Some(BasePull {
+                        joint: JointId::from_raw(0),
+                        weight: Clamped01::ONE,
+                    }),
+                },
+            );
+            store.insert(root, IkMode::Gpu);
+            store.insert(root, IkLocalPose::default());
+        }
+    }
+}
+
+/// IK at 100 skeletons (the issue's first benchmark size).
+fn build_ik_100() -> Engine {
+    {
+        let mut engine = engine();
+        add_ik_scene(&mut engine, 100, 64);
+        engine
+    }
+}
+
+/// IK at 1000 skeletons (the issue's second benchmark size).
+fn build_ik_1000() -> Engine {
+    {
+        let mut engine = engine();
+        add_ik_scene(&mut engine, 1000, 64);
+        engine
+    }
+}
+
 /// Per-frame wall times of `run_frame` after `WARMUP` warm-up frames.
 fn measure(engine: &mut Engine) -> Vec<f64> {
     {
@@ -461,7 +514,7 @@ fn stats(times: &[f64]) -> (f64, f64, f64, f64) {
 #[ignore = "frame-level benchmark — run with --ignored --nocapture"]
 fn frame_hot_path() {
     {
-        let scenes: [Scene; 7] = [
+        let scenes: [Scene; 9] = [
             ("empty", build_empty),
             ("small", build_small),
             ("skel_heavy", build_skel_heavy),
@@ -469,6 +522,8 @@ fn frame_hot_path() {
             ("machine_heavy", build_machine_heavy),
             ("object_heavy", build_object_heavy),
             ("full_mix", build_full_mix),
+            ("ik_100", build_ik_100),
+            ("ik_1000", build_ik_1000),
         ];
         let mut measured = 0usize;
         for (name, build) in scenes {
@@ -483,6 +538,6 @@ fn frame_hot_path() {
             );
             measured += 1;
         }
-        assert_eq!(measured, 7, "every scenario reports a measurement");
+        assert_eq!(measured, 9, "every scenario reports a measurement");
     }
 }

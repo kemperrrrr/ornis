@@ -21,6 +21,7 @@ use ornis_animation::SkinningMode;
 use ornis_animation::SkinningResources;
 use ornis_animation::canonical_staged_weights;
 use ornis_animation::skinning_matrices;
+use ornis_assets::scene::TransformDesc;
 use ornis_core::SmartStore;
 use std::sync::Arc;
 
@@ -97,6 +98,15 @@ pub struct CustomMeshEntry {
     /// Where the entry's detail levels come from (#126, see
     /// [`Renderer3D::select_custom_lods`](crate::Renderer3D::select_custom_lods)).
     pub lod: CustomLod,
+    /// Packed GPU-IK inputs of this entry (issue #381): `Some` exactly when the
+    /// root runs `IK → FK → palette` in the compute pass, so `joint_palette` is
+    /// `None` and the palette slot this entry gets is written by the GPU
+    /// pre-pass instead of the host upload.
+    ///
+    /// The CPU path (pre-skinned rows plus a `JointPose`-built palette) is the
+    /// fallback for every failed admission (see
+    /// [`IkGpuFallback`](ornis_animation::IkGpuFallback)).
+    pub ik: Option<crate::ik::IkEntry>,
 }
 
 /// Where a custom entry's detail levels come from (#126, step 3).
@@ -130,10 +140,12 @@ impl CustomMeshEntry {
     pub fn draw(&self, handle: Option<PaletteHandle>) -> Result<SkinnedDraw, SkinBindError> {
         match self.skinning {
             SkinningMode::Cpu => Ok(SkinnedDraw::Cpu),
-            SkinningMode::Gpu => match (self.joint_palette.is_some(), handle) {
-                (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
-                _ => Err(SkinBindError::MissingPalette),
-            },
+            SkinningMode::Gpu => {
+                match (self.joint_palette.is_some() || self.ik.is_some(), handle) {
+                    (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
+                    _ => Err(SkinBindError::MissingPalette),
+                }
+            }
         }
     }
 
@@ -150,10 +162,12 @@ impl CustomMeshEntry {
     pub fn shadow_draw(&self, handle: Option<PaletteHandle>) -> Result<SkinnedDraw, SkinBindError> {
         match self.skinning {
             SkinningMode::Cpu => Ok(SkinnedDraw::Cpu),
-            SkinningMode::Gpu => match (self.joint_palette.is_some(), handle) {
-                (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
-                _ => Err(SkinBindError::ShadowWithoutPalette),
-            },
+            SkinningMode::Gpu => {
+                match (self.joint_palette.is_some() || self.ik.is_some(), handle) {
+                    (true, Some(handle)) => Ok(SkinnedDraw::Gpu(handle)),
+                    _ => Err(SkinBindError::ShadowWithoutPalette),
+                }
+            }
         }
     }
 
@@ -332,6 +346,32 @@ pub(super) fn bind_pose_entry(
     ))
 }
 
+/// Whether the skeleton lanes of one [`SkinnedMesh`] entity are ready for a
+/// GPU palette at all: skeleton present and valid, pose fresh, every joint
+/// index inside it.
+///
+/// Shared by the CPU-built palette ([`gpu_joint_palette`]) and the GPU-IK
+/// admission (which needs the same verdict without building the bytes).
+pub(super) fn palette_ready(store: &SmartStore, mesh: &SkinnedMesh) -> Option<()> {
+    let skeletons = store.read_lane::<Skeleton>()?;
+    let poses = store.read_lane::<JointPose>()?;
+    let skeleton = skeletons.get(mesh.skeleton)?;
+    let count = skeleton.validate().ok()?;
+    let pose = poses.get(mesh.skeleton)?;
+    if pose.matrices.len() != count {
+        return None;
+    }
+    if mesh
+        .joints
+        .iter()
+        .flatten()
+        .any(|index| (*index as usize) >= count)
+    {
+        return None;
+    }
+    Some(())
+}
+
 /// Stages the GPU joint palette of one [`SkinnedMesh`] entity: final joint
 /// matrices (`model * inverse_bind`) as column-major arrays.
 ///
@@ -344,27 +384,14 @@ pub(super) fn gpu_joint_palette(
     store: &SmartStore,
     mesh: &SkinnedMesh,
 ) -> Option<Vec<[[f32; 4]; 4]>> {
-    let skeletons = store.read_lane::<Skeleton>()?;
-    let poses = store.read_lane::<JointPose>()?;
-    let skeleton = skeletons.get(mesh.skeleton)?;
-    let count = skeleton.validate().ok()?;
-    let pose = poses.get(mesh.skeleton)?;
-    if pose.matrices.len() != count {
-        return None;
-    }
+    palette_ready(store, mesh)?;
+    let skeleton = store.read_lane::<Skeleton>()?.get(mesh.skeleton).cloned()?;
+    let pose = store.read_lane::<JointPose>()?.get(mesh.skeleton)?.clone();
     let staged = SkinningResources::build(
         &skinning_matrices(&pose.matrices, &skeleton.inverse_bind),
         SkinningMode::Gpu,
     )
     .ok()?;
-    if mesh
-        .joints
-        .iter()
-        .flatten()
-        .any(|index| (*index as usize) >= count)
-    {
-        return None;
-    }
     Some(
         staged
             .palette_matrices()
@@ -372,6 +399,70 @@ pub(super) fn gpu_joint_palette(
             .map(Mat4::to_cols_array_2d)
             .collect(),
     )
+}
+
+/// Packs one root's GPU-IK inputs, or [`None`] when the root stays on the CPU
+/// path (mode off, failed admission, missing lanes, packing refusal).
+///
+/// `palette_fits` is the [`palette_ready`] verdict of the same entry: the
+/// issue's first admission condition (its meshes can render through the GPU
+/// skin path). The packed root record carries `palette_slot = 0`; the upload
+/// patches the real slot before the compute pass runs.
+pub(super) fn gpu_ik_entry(
+    store: &SmartStore,
+    skin: &SkinnedMesh,
+    palette_fits: bool,
+) -> Option<crate::ik::IkEntry> {
+    use ornis_animation::{
+        IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkRootMeta, IkStack, RagdollBlend,
+        RetargetMap, pack_ik_effectors, pack_ik_joint_locals, pack_ik_skeleton, root_model_matrix,
+    };
+    let skeletons = store.read_lane::<Skeleton>()?;
+    let skeleton = skeletons.get(skin.skeleton)?;
+    let mode = store
+        .read_lane::<IkMode>()
+        .and_then(|lane| lane.get(skin.skeleton).copied())
+        .unwrap_or_default();
+    if !mode.is_gpu() {
+        return None;
+    }
+    let stacks = store.read_lane::<IkStack>();
+    let stack = stacks.as_ref().and_then(|lane| lane.get(skin.skeleton));
+    let poses = store.read_lane::<IkLocalPose>();
+    let pose = poses.as_ref().and_then(|lane| lane.get(skin.skeleton));
+    let ragdoll = store
+        .read_lane::<RagdollBlend>()
+        .is_some_and(|lane| lane.contains(skin.skeleton));
+    let retargeted = store
+        .read_cold_lane::<RetargetMap>()
+        .is_some_and(|lane| lane.contains(skin.skeleton));
+    let request = IkGpuRequest {
+        mode,
+        stack,
+        pose,
+        skeleton,
+        ragdoll,
+        retargeted,
+        palette_fits,
+    };
+    let plan = request.admit().ok()?;
+    let stack = stack?;
+    let pose = pose?;
+    let mut entry = crate::ik::IkEntry::default();
+    pack_ik_joint_locals(&pose.locals, &mut entry.locals);
+    pack_ik_skeleton(skeleton, &mut entry.skeleton).ok()?;
+    pack_ik_effectors(stack, &mut entry.effectors);
+    let globals = store.read_lane::<ornis_core::GlobalTransform>();
+    let transforms = store.read_lane::<TransformDesc>();
+    let root = root_model_matrix(globals.as_deref(), transforms.as_deref(), skin.skeleton);
+    let base = IkBasePullGpu::pack(stack.base.as_ref());
+    let meta = IkRootMeta::new(root, 0, 0, 0, 0, plan.effectors, plan.joints, 0, base);
+    let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&meta));
+    entry.roots.extend_from_slice(words);
+    entry.scratch_words =
+        plan.joints * crate::ik::SCRATCH_JOINT_WORDS + crate::ik::SCRATCH_AIM_WORDS;
+    entry.root_count = 1;
+    Some(entry)
 }
 
 /// Morph payload of one entity: the target list plus its staged record.

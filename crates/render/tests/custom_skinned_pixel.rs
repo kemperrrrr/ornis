@@ -215,3 +215,178 @@ fn unified_custom_path_keeps_spheres_pixel_identical() {
         );
     });
 }
+
+/// Three-joint chain with rest offsets, a driving clip and an IK stack, plus
+/// one skinned triangle. Returns the engine; `mode` selects the IK path.
+fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
+    use ornis_animation::{
+        BasePull, ClipId, Effector, IkLocalPose, IkMode, IkStack, JointTrack, Key, KeyTrack,
+        SkelClip, SkelPlayer, TwoBoneIk,
+    };
+    use ornis_core::Stage;
+    use ornis_core::units::Seconds;
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<Skeleton>();
+        store.register::<JointPose>();
+        store.register::<SkinnedMesh>();
+        store.register::<IkStack>();
+        store.register::<IkMode>();
+        store.register::<IkLocalPose>();
+        store.register::<SkelPlayer>();
+        store.register_cold::<SkelClip>();
+    }
+    let root = {
+        let store = engine.world_mut().store_mut().expect("store");
+        let playlist = store.create_entity();
+        store.insert_cold(
+            playlist,
+            SkelClip {
+                name: "ik".to_string(),
+                duration: 10.0,
+                tracks: vec![JointTrack {
+                    joint: JointId::from_raw(1),
+                    node: None,
+                    translation: KeyTrack::linear(Vec::new()),
+                    rotation: KeyTrack::linear(vec![Key {
+                        time: 0.0,
+                        value: glam::Quat::from_rotation_z(0.5),
+                    }]),
+                    scale: KeyTrack::linear(Vec::new()),
+                }],
+            },
+        );
+        let root = store.create_entity();
+        let rest = (0..3)
+            .map(|index| ornis_animation::JointTrs {
+                translation: if index == 0 {
+                    glam::Vec3::ZERO
+                } else {
+                    glam::Vec3::new(1.0, 0.0, 0.0)
+                },
+                rotation: glam::Quat::IDENTITY,
+                scale: glam::Vec3::ONE,
+            })
+            .collect();
+        store.insert(
+            root,
+            Skeleton::new(
+                vec![None, Some(JointId::from_raw(0)), Some(JointId::from_raw(1))],
+                vec![Mat4::IDENTITY; 3],
+                vec!["root".to_string(), "mid".to_string(), "end".to_string()],
+            )
+            .with_rest(rest),
+        );
+        store.insert(root, JointPose::identity(3));
+        store.insert(
+            root,
+            SkelPlayer {
+                clip: ClipId(playlist),
+                time: Seconds::ZERO,
+                speed: Seconds::new(1.0),
+                weight: Clamped01::ONE,
+                playing: true,
+                looping: true,
+            },
+        );
+        store.insert(
+            root,
+            IkStack {
+                effectors: vec![Effector::TwoBone(TwoBoneIk {
+                    root: JointId::from_raw(0),
+                    mid: JointId::from_raw(1),
+                    end: JointId::from_raw(2),
+                    target: glam::Vec3::new(1.0, 1.0, 0.0),
+                    weight: Clamped01::ONE,
+                })],
+                base: Some(BasePull {
+                    joint: JointId::from_raw(0),
+                    weight: Clamped01::ONE,
+                }),
+            },
+        );
+        store.insert(root, IkMode::Cpu);
+        store.insert(root, IkLocalPose::default());
+        root
+    };
+    if mode.is_gpu() {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.insert(root, mode);
+    }
+    let positions = vec![[-1.5, -1.5, 0.0], [1.5, -1.5, 0.0], [0.0, 1.5, 0.0]];
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        let mesh = store.create_entity();
+        store.insert(mesh, TransformDesc::IDENTITY);
+        store.insert(
+            mesh,
+            MeshDesc::Custom {
+                positions: positions.clone(),
+                indices: vec![0, 1, 2],
+            },
+        );
+        store.insert(mesh, orange_dielectric());
+        store.insert(
+            mesh,
+            SkinnedMesh::new(
+                root,
+                vec![[0, 1, 0, 0], [1, 2, 0, 0], [2, 0, 0, 0]],
+                vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                positions,
+                vec![[0.0, 0.0, 1.0]; 3],
+                vec![[0.0, 0.0]; 3],
+                vec![0, 1, 2],
+            ),
+        );
+    }
+    engine.add_stage_system(Stage::PostFrame, ornis_animation::SkelSampleSystem::new());
+}
+
+/// Pixels of one frame of the IK scene in `mode`.
+fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec<u8> {
+    let mut engine = Engine::new();
+    push_ik_triangle(&mut engine, mode);
+    engine.run_frame(1.0 / 60.0);
+    let upload = ornis_render::extract_render_data(engine.world().store().expect("store"));
+    assert_eq!(upload.custom_meshes.len(), 1, "one skinned entry");
+    let staged =
+        scene
+            .renderer
+            .stage_custom_meshes(&scene.device, &scene.queue, &upload.custom_meshes);
+    assert_eq!(staged.len(), 1, "valid entry stages");
+    scene
+        .renderer
+        .upload_materials(&scene.device, &scene.queue, &upload.materials);
+    let instances: Vec<ornis_render::InstanceData> =
+        staged.iter().map(|entry| entry.instance).collect();
+    scene
+        .renderer
+        .upload_instances(&scene.device, &scene.queue, &instances);
+    let items = ornis_render::custom_draw_items(&staged, 0);
+    common::render_frame_pixels(scene, |plan, context| {
+        plan.render_with_custom(context, &scene.renderer, &scene.mesh, 0, &items);
+    })
+}
+
+#[test]
+fn gpu_ik_entry_renders_like_the_cpu_reference() {
+    use ornis_animation::IkMode;
+    common::with_headless_scene(|scene| {
+        // Bit-identical is the promise for a static camera and a deterministic
+        // scene; the palette parity keeps the difference at the last ulp, so
+        // allow a handful of edge pixels (driver FMA ordering).
+        let cpu = ik_frame(scene, IkMode::Cpu);
+        let gpu = ik_frame(scene, IkMode::Gpu);
+        assert!(nonblack_count(&cpu) > 100, "the CPU IK scene draws");
+        let differing = cpu
+            .chunks_exact(4)
+            .zip(gpu.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 2))
+            .count();
+        let total = cpu.len() / 4;
+        assert!(
+            differing * 100 < total,
+            "GPU IK frame differs from the CPU reference on {differing} of {total} pixels"
+        );
+    });
+}

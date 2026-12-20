@@ -90,7 +90,9 @@ pub(crate) fn images_have_textures(images: &MaterialImages) -> bool {
 use self::materials::MaterialKey;
 use self::materials::deduped_material_index;
 use self::skinning::bind_pose_entry;
+use self::skinning::gpu_ik_entry;
 use self::skinning::gpu_joint_palette;
+use self::skinning::palette_ready;
 use self::skinning::skinned_entry;
 use self::skinning::skinned_morph_stage;
 use self::skinning::stage_morphs;
@@ -763,9 +765,21 @@ fn extract_with_stats(
                 entity_layer(layers_guard.as_deref(), entity),
                 &mut stats,
             );
-            let (skinning, joint_palette) = match gpu_joint_palette(store, skin) {
-                Some(palette) => (SkinningMode::Gpu, Some(palette)),
-                None => (SkinningMode::Cpu, None),
+            let palette_fits = palette_ready(store, skin).is_some();
+            let ik = if palette_fits {
+                gpu_ik_entry(store, skin, palette_fits)
+            } else {
+                None
+            };
+            let (skinning, joint_palette) = if ik.is_some() {
+                // The palette slot is produced by the IK compute pass, so
+                // the host stages no joint bytes from `JointPose`.
+                (SkinningMode::Gpu, None)
+            } else {
+                match gpu_joint_palette(store, skin) {
+                    Some(palette) => (SkinningMode::Gpu, Some(palette)),
+                    None => (SkinningMode::Cpu, None),
+                }
             };
             // GPU entries carry bind-pose rows for the skinned vertex
             // stage (one-line switch now that the draw path binds the
@@ -795,6 +809,14 @@ fn extract_with_stats(
             let morph_targets: std::sync::Arc<[MorphTarget]> = skin.morph_targets.clone().into();
             let morph_stage =
                 skinned_morph_stage(store, entity, &morph_targets, skinning, vertices.len());
+            // A GPU-IK entry has no host palette to reproject from: its
+            // previous palette lives only on the GPU, so temporal history
+            // stays invalid in this version (the pass draws the current pose).
+            let motion_valid = if ik.is_some() {
+                MotionValidity::Invalid
+            } else {
+                skin_motion_validity(skinning)
+            };
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices: vertices.into(),
@@ -804,9 +826,10 @@ fn extract_with_stats(
                     normal_matrix: Mat4::IDENTITY,
                     material_index,
                 },
-                motion_valid: skin_motion_validity(skinning),
+                motion_valid,
                 skinning,
                 joint_palette,
+                ik,
                 pose,
                 morph_targets,
                 morph_stage,
@@ -1155,6 +1178,7 @@ fn push_static_custom<'a>(
         // Classic soup path: bind-pose geometry, never pre-skinned.
         skinning: SkinningMode::Cpu,
         joint_palette: None,
+        ik: None,
         pose: MeshPose::Skinned,
         morph_targets,
         morph_stage,
