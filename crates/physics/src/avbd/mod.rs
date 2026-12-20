@@ -1178,6 +1178,7 @@ impl AvbdEngine {
     }
 
     #[cfg(feature = "gpu")]
+    // qual:allow(complexity, max_function_lines=109) reason: "one pass compares every immutable word of a joint record; splitting by field group would re-read the same record"
     fn gpu_validate_joint_dual_metadata(
         &self,
         scene: &crate::gpu::GpuContactScene,
@@ -1192,6 +1193,8 @@ impl AvbdEngine {
                 AvbdJointKind::Distance => ornis_gpu_avbd::JOINT_KIND_DISTANCE as f32,
                 AvbdJointKind::Rope => ornis_gpu_avbd::JOINT_KIND_ROPE as f32,
                 AvbdJointKind::Spring => ornis_gpu_avbd::JOINT_KIND_SPRING as f32,
+                AvbdJointKind::Wheel => ornis_gpu_avbd::JOINT_KIND_WHEEL as f32,
+                AvbdJointKind::Motor => ornis_gpu_avbd::JOINT_KIND_MOTOR as f32,
                 _ => return Err(format!("unsupported host joint kind at joint {index}")),
             };
             let indices_match = [
@@ -1207,6 +1210,8 @@ impl AvbdEngine {
                 (ornis_gpu_avbd::SCENE_JOINT_DREF, joint.dref.to_array()),
                 (ornis_gpu_avbd::SCENE_JOINT_AX_A, joint.ax_a.to_array()),
                 (ornis_gpu_avbd::SCENE_JOINT_AX_B, joint.ax_b.to_array()),
+                (ornis_gpu_avbd::SCENE_JOINT_BX_A, joint.bx_a.to_array()),
+                (ornis_gpu_avbd::SCENE_JOINT_BX_B, joint.bx_b.to_array()),
             ]
             .into_iter()
             .all(|(offset, expected)| {
@@ -1242,10 +1247,44 @@ impl AvbdEngine {
                 ),
                 (ornis_gpu_avbd::SCENE_JOINT_SPRING_DAMPING, spring_damping),
                 (ornis_gpu_avbd::SCENE_JOINT_SPRING_MODEL, spring_model),
+                (ornis_gpu_avbd::SCENE_JOINT_SUSP_FREQ, joint.susp[0]),
+                (ornis_gpu_avbd::SCENE_JOINT_SUSP_DAMPING, joint.susp[1]),
             ]
             .into_iter()
             .all(|(offset, expected)| scene.words[base + offset as usize] == expected);
-            if !(indices_match && anchors_match && rotation_matches && scalar_match) {
+            let mut six_match = true;
+            for axis in 0..ANGULAR_OFFSET {
+                for (config, code, min, max) in [
+                    (
+                        joint.six_lin[axis],
+                        ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_CODE,
+                        ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_MIN,
+                        ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_MAX,
+                    ),
+                    (
+                        joint.six_ang[axis],
+                        ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_CODE,
+                        ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_MIN,
+                        ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_MAX,
+                    ),
+                ] {
+                    let (code_value, lo, hi) = match config {
+                        crate::joint::AxisConfig::Free => {
+                            (ornis_gpu_avbd::SIX_AXIS_FREE as f32, 0.0, 0.0)
+                        }
+                        crate::joint::AxisConfig::Locked => {
+                            (ornis_gpu_avbd::SIX_AXIS_LOCKED as f32, 0.0, 0.0)
+                        }
+                        crate::joint::AxisConfig::Limited { min, max } => {
+                            (ornis_gpu_avbd::SIX_AXIS_LIMITED as f32, min, max)
+                        }
+                    };
+                    six_match &= scene.words[base + code as usize + axis] == code_value
+                        && scene.words[base + min as usize + axis] == lo
+                        && scene.words[base + max as usize + axis] == hi;
+                }
+            }
+            if !(indices_match && anchors_match && rotation_matches && scalar_match && six_match) {
                 return Err(format!("device joint metadata mismatch at joint {index}"));
             }
         }
@@ -1253,6 +1292,7 @@ impl AvbdEngine {
     }
 
     #[cfg(feature = "gpu")]
+    // qual:allow(complexity, max_function_lines=86) reason: "layout validation, point apply and joint apply share one record walk"
     fn gpu_apply_dual_scene(&mut self, scene: &crate::gpu::GpuContactScene) -> Result<(), String> {
         let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
         let expected_points = self
@@ -1329,6 +1369,12 @@ impl AvbdEngine {
                 AvbdJointKind::Prismatic => joint.lim_dual = limit_dual,
                 AvbdJointKind::Revolute => joint.acc_lim = limit_dual,
                 _ => {}
+            }
+            if joint.kind == AvbdJointKind::SixDof {
+                for lane in 0..SPATIAL_DOF {
+                    joint.sacc[lane] =
+                        scene.words[base + ornis_gpu_avbd::SCENE_JOINT_SACC as usize + lane];
+                }
             }
         }
         Ok(())
@@ -1861,12 +1907,21 @@ impl AvbdEngine {
     /// Whether every constraint in the scene is one the GPU staging can emit.
     ///
     /// `gpu_joint_scene` ports `Ball`, `Fixed`, `Revolute`, `Prismatic`,
-    /// `Distance`, `Rope` and `Spring` (hinge/slider limits and limit duals
-    /// included; motor impulses run on the host before the sweep for every
-    /// kind). Contact rows (including the anisotropic friction frame and
-    /// rolling/torsion couples) are rebuilt on device from the packed scene,
-    /// so every contact mode is represented. Joint kinds without a device
-    /// record must keep the CPU sweep rather than silently losing constraints.
+    /// `Distance`, `Rope`, `Spring`, `Wheel` and `Motor` (hinge/slider limits
+    /// and limit duals included; motor impulses run on the host before the
+    /// sweep for every kind, and `Motor` has no device rows at all). Contact
+    /// rows (including the anisotropic friction frame and rolling/torsion
+    /// couples) are rebuilt on device from the packed scene, so every contact
+    /// mode is represented.
+    ///
+    /// Two kinds stay on the CPU, by decision rather than omission:
+    /// - `SixDof`: its per-axis dual is implemented in the kernel but was
+    ///   measured to diverge from CPU `dual_update` (isolated oracle:
+    ///   `lam_l[0]` 7461 vs 0.833 with identical staged inputs), so it is not
+    ///   dispatched until that is root-caused;
+    /// - `Gear`: it coordinates two other joints and carries engine-held
+    ///   continuous phase memory, which the per-joint device record does not
+    ///   express.
     #[cfg(feature = "gpu")]
     pub fn gpu_scene_supported(&self) -> bool {
         self.joints.iter().all(|j| {
@@ -1879,6 +1934,8 @@ impl AvbdEngine {
                     | AvbdJointKind::Distance
                     | AvbdJointKind::Rope
                     | AvbdJointKind::Spring
+                    | AvbdJointKind::Wheel
+                    | AvbdJointKind::Motor
             )
         })
     }
@@ -2035,6 +2092,8 @@ impl AvbdEngine {
                 AvbdJointKind::Distance => GpuJointKind::Distance,
                 AvbdJointKind::Rope => GpuJointKind::Rope,
                 AvbdJointKind::Spring => GpuJointKind::Spring,
+                AvbdJointKind::Wheel => GpuJointKind::Wheel,
+                AvbdJointKind::Motor => GpuJointKind::Motor,
                 // G14: never drop a constraint silently. The engine preflight
                 // (`gpu_scene_supported`) keeps such a scene on the CPU, but a
                 // low-level caller of this public staging API gets a typed
@@ -2082,6 +2141,12 @@ impl AvbdEngine {
                 spring_stiffness,
                 spring_damping,
                 spring_model,
+                bx_a: joint.bx_a.to_array(),
+                bx_b: joint.bx_b.to_array(),
+                susp: joint.susp,
+                six_lin: joint.six_lin,
+                six_ang: joint.six_ang,
+                sacc: joint.sacc,
                 lam_l: joint.lam_l,
                 pen_l: joint.pen_l,
                 lam_a: joint.lam_a,
@@ -3377,22 +3442,38 @@ mod contact_scene_tests {
             return;
         };
         let mut engine = three_colour_fixed_engine(1);
-        // A free motor has no device joint record: the preflight must decline
-        // the whole sweep before staging or dispatch, not discover it on
-        // readback. (Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring are
-        // staged; the remaining kinds are the typed fallback.)
+        // A gear coordinates two other joints with engine-held phase memory
+        // and has no device joint record: the preflight must decline the whole
+        // sweep before staging or dispatch, not discover it on readback.
+        // (Every other joint kind is staged.)
+        let hinge = |engine: &mut AvbdEngine, a, b| {
+            engine
+                .add_joint(
+                    crate::body::BodyHandle::from_raw(a),
+                    crate::body::BodyHandle::from_raw(b),
+                    crate::joint::JointKind::Revolute {
+                        local_anchor_a: glam::Vec3::ZERO,
+                        local_anchor_b: glam::Vec3::ZERO,
+                        local_axis_a: glam::Vec3::Y,
+                        local_axis_b: glam::Vec3::Y,
+                        limit: None,
+                        motor: None,
+                    },
+                )
+                .expect("hinge joint")
+        };
+        let first = hinge(&mut engine, 0, 1);
+        let second = hinge(&mut engine, 1, 2);
         let added = engine.add_joint(
             crate::body::BodyHandle::from_raw(0),
-            crate::body::BodyHandle::from_raw(1),
-            crate::joint::JointKind::Motor {
-                linear_target: glam::Vec3::ZERO,
-                angular_target: glam::Vec3::ZERO,
-                max_force: 0.0,
-                max_torque: 0.0,
-                correction: 0.0,
+            crate::body::BodyHandle::from_raw(2),
+            crate::joint::JointKind::Gear {
+                joint_a: first,
+                joint_b: second,
+                ratio: 2.0,
             },
         );
-        assert!(added.is_ok(), "motor joint");
+        assert!(added.is_ok(), "gear joint");
 
         let mut cpu = engine.clone();
         let mut gpu = engine;
@@ -3636,18 +3717,17 @@ mod contact_scene_tests {
             .add_joint(
                 a,
                 b,
-                JointKind::Motor {
-                    linear_target: Vec3::ZERO,
-                    angular_target: Vec3::ZERO,
-                    max_force: 1.0,
-                    max_torque: 1.0,
-                    correction: 0.0,
+                JointKind::SixDof {
+                    local_anchor_a: Vec3::ZERO,
+                    local_anchor_b: Vec3::ZERO,
+                    linear: [crate::joint::AxisConfig::Free; 3],
+                    angular: [crate::joint::AxisConfig::Free; 3],
                 },
             )
-            .expect("motor joint");
+            .expect("six-DOF joint");
         match engine.gpu_contact_scene() {
             Err(crate::gpu::GpuContactSceneError::UnsupportedJointKind { joint, kind }) => {
-                assert_eq!((joint, kind), (0, "Motor"));
+                assert_eq!((joint, kind), (0, "SixDof"));
             }
             other => panic!("expected a typed unsupported-joint error, got {other:?}"),
         }
@@ -4232,7 +4312,6 @@ mod contact_scene_tests {
             0.0,
         ));
         let rod = cpu.add_body(RigidBody::new_sphere(Vec3::new(0.0, 1.0, 0.0), 0.15, 1.0));
-        // qual:allow(dry, fragment) reason: "the fixture repeats the per-body constructor shape; extracting it would hide the values under test"
         let rope = cpu.add_body(RigidBody::new_sphere(Vec3::new(1.0, 1.0, 0.0), 0.15, 1.0));
         let spring = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 1.0, 0.0), 0.15, 1.0));
         let zero = (Vec3::ZERO, Vec3::ZERO);
@@ -4340,6 +4419,13 @@ mod contact_scene_tests {
         assert_eq!(super::BETA_ANG, ornis_gpu_avbd::JOINT_DUAL_BETA_ANG);
         assert_eq!(super::STICK_THRESH, ornis_gpu_avbd::STICK_THRESH);
         assert_eq!(super::ROLL_PEN, ornis_gpu_avbd::ROLL_PEN);
+        assert_eq!(super::LIMIT_SLOP_ANG, ornis_gpu_avbd::LIMIT_SLOP_ANG);
+        assert_eq!(super::LIMIT_SLOP_LIN, ornis_gpu_avbd::LIMIT_SLOP_LIN);
+        assert_eq!(super::LIM_PEN_MAX, ornis_gpu_avbd::LIMIT_PEN_MAX);
+        assert_eq!(
+            crate::math::TANGENT_REF_AXIS_DOT,
+            ornis_gpu_avbd::TANGENT_REF_DOT
+        );
         assert_eq!(super::LIMIT_SLOP_ANG, ornis_gpu_avbd::LIMIT_SLOP_ANG);
         assert_eq!(super::LIMIT_SLOP_LIN, ornis_gpu_avbd::LIMIT_SLOP_LIN);
         assert_eq!(super::LIM_PEN_MAX, ornis_gpu_avbd::LIMIT_PEN_MAX);
@@ -5163,5 +5249,227 @@ mod contact_scene_tests {
         // The 65th colour is rejected before any dispatch or readback.
         assert_eq!(solver.pose_readback_copies(), 1);
         assert_eq!(bodies[0].position, after_64);
+    }
+    /// Wheel and Motor device records: the axle angular rows and the
+    /// zero-frequency rigid slide slot must match the real CPU `dual_update`
+    /// term by term, and the row-less Motor record round-trips unchanged.
+    #[test]
+    fn device_joint_dual_matches_cpu_for_wheel_and_motor() {
+        use crate::joint::WheelSuspension;
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        for kind in [AvbdJointKind::Wheel, AvbdJointKind::Motor] {
+            let mut cpu = AvbdEngine::new(Vec3::ZERO);
+            let a = cpu.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 1.0));
+            let b = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
+            cpu.add_body(RigidBody::new_sphere(Vec3::new(5.0, 0.0, 0.0), 0.25, 1.0));
+            let spec = match kind {
+                AvbdJointKind::Wheel => JointKind::Wheel {
+                    local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
+                    local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
+                    local_suspension_a: Vec3::Y,
+                    local_suspension_b: Vec3::Y,
+                    local_axle_a: Vec3::X,
+                    local_axle_b: Vec3::X,
+                    // Zero frequency: the rigid slide row owns slot 2.
+                    suspension: WheelSuspension {
+                        frequency_hz: 0.0,
+                        damping_ratio: 0.0,
+                    },
+                    motor: None,
+                },
+                _ => JointKind::Motor {
+                    linear_target: Vec3::new(0.1, 0.0, 0.0),
+                    angular_target: Vec3::new(0.0, 0.2, 0.0),
+                    max_force: 1.0,
+                    max_torque: 1.0,
+                    correction: 0.3,
+                },
+            };
+            cpu.add_joint(a, b, spec).expect("joint fixture");
+            cpu.ensure_scratch();
+            cpu.joints[0].lam_l = [-1.0, 0.2, 0.3];
+            cpu.joints[0].pen_l = [100.0, 200.0, 300.0];
+            cpu.joints[0].lam_a = [-0.4, 0.5, -0.6];
+            cpu.joints[0].pen_a = [400.0, 500.0, 600.0];
+            cpu.joints[0].sacc = [1.0, -2.0, 3.0, -4.0, 5.0, -6.0];
+            cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
+            cpu.bodies[1].position = Vec3::new(2.07, 0.04, -0.03);
+            cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
+            cpu.bodies[1].orientation = Quat::from_rotation_z(-0.4);
+            // Push the limited axes past their windows.
+            cpu.bodies[1].position += Vec3::Y * 0.3;
+            cpu.bodies[1].orientation = Quat::from_rotation_y(0.5) * cpu.bodies[1].orientation;
+            let (systems, rows, scene) = cpu
+                .gpu_avbd_multi_scene_systems(DT_STEP)
+                .expect("joint scene");
+            assert_eq!(scene.joints, 1);
+            assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
+            let poses: Vec<_> = cpu
+                .bodies
+                .iter()
+                .map(|body| {
+                    crate::gpu::GpuAvbdPose::new(
+                        body.position.to_array(),
+                        body.orientation.to_array(),
+                    )
+                })
+                .collect();
+            let solver = crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device.clone(),
+                queue.clone(),
+                8,
+                128,
+                1024,
+            )
+            .expect("multi solver");
+            solver.upload(&systems, &rows).expect("systems upload");
+            solver.upload_poses(&poses);
+            let scene_id = solver.upload_scene(&scene).expect("scene upload");
+            for _ in 0..1 {
+                cpu.dual_update();
+                solver
+                    .dual_update_scene(scene_id)
+                    .expect("device joint dual");
+            }
+            let updated = solver.download_scene(scene_id).expect("scene download");
+            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+            let base = updated.joints_off;
+            for lane in 0..cpu.joints[0].sacc.len() {
+                let actual = updated.words[base + ornis_gpu_avbd::SCENE_JOINT_SACC as usize + lane];
+                let expected = cpu.joints[0].sacc[lane];
+                let tolerance = joint_dual_tolerance("sacc", actual, expected);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "{kind:?} sacc[{lane}]: device {actual} vs CPU {expected}"
+                );
+            }
+        }
+    }
+
+    /// Wheel (axle angular + suspension spring) and Motor (no device rows)
+    /// track the real CPU colour-ordered sweep with the device dual applied.
+    #[test]
+    // qual:allow(complexity, max_cognitive=36) reason: "fixture plus one iteration loop comparing poses and every dual lane of two joints"
+    // qual:allow(complexity, max_function_lines=154) reason: "fixture, device dual apply and the pose/dual comparison loops are one oracle"
+    fn device_iterations_track_colored_cpu_for_wheel_and_motor() {
+        use crate::joint::{RevoluteMotor, WheelSuspension};
+        // qual:allow(dry, fragment) reason: "the device handle guard repeats every GPU test; it is the skip contract"
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        // qual:allow(dry, fragment) reason: "the fixture setup repeats the other joint oracle; the joint specs below are the subject"
+        let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        let anchor = cpu.add_body(RigidBody::new_box(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::splat(0.2),
+            0.0,
+        ));
+        let wheel = cpu.add_body(RigidBody::new_sphere(Vec3::new(0.0, 2.0, 0.0), 0.15, 1.0));
+        let motor = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 1.0, 0.0), 0.15, 1.0));
+        cpu.add_joint(
+            anchor,
+            wheel,
+            JointKind::Wheel {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_suspension_a: Vec3::Y,
+                local_suspension_b: Vec3::Y,
+                local_axle_a: Vec3::X,
+                local_axle_b: Vec3::X,
+                suspension: WheelSuspension {
+                    frequency_hz: 2.0,
+                    damping_ratio: 0.7,
+                },
+                motor: Some(RevoluteMotor {
+                    target_speed: 1.0,
+                    max_torque: 2.0,
+                }),
+            },
+        )
+        .expect("wheel joint");
+        cpu.add_joint(
+            anchor,
+            motor,
+            JointKind::Motor {
+                linear_target: Vec3::new(0.1, 0.0, 0.0),
+                angular_target: Vec3::new(0.0, 0.2, 0.0),
+                max_force: 1.0,
+                max_torque: 1.0,
+                correction: 0.3,
+            },
+        )
+        .expect("motor joint");
+        for _ in 0..5 {
+            cpu.step(DT_STEP);
+        }
+        let mut gpu = cpu.clone();
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device, queue, 64, 4096, 32_768,
+            )
+            .expect("multi solver"),
+        );
+        gpu.set_gpu_multi_solver(Some(solver));
+        for iteration in 0..5 {
+            let coloring = cpu.gpu_avbd_coloring();
+            let active = cpu.gpu_active_bodies();
+            for color in 0..coloring.color_count() {
+                for h in coloring.bodies_in_color(color) {
+                    if active[h] {
+                        cpu.solve_body(h);
+                    }
+                }
+            }
+            cpu.dual_update();
+            let staged = gpu.gpu_colored_sweep(1).expect("device sweep");
+            let super::GpuColoredSweep::DeviceScene { scene, .. } = staged else {
+                panic!("iteration {iteration}: wheel/motor must run on the device");
+            };
+            gpu.gpu_apply_dual_scene(&scene)
+                .expect("validated joint dual apply");
+            for h in 0..cpu.body_count() {
+                let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+                assert!(
+                    error <= 1e-3,
+                    "iteration {iteration} body {h}: position error {error}"
+                );
+                for axis in 0..4 {
+                    let error = (cpu.bodies[h].orientation.to_array()[axis]
+                        - gpu.bodies[h].orientation.to_array()[axis])
+                        .abs();
+                    assert!(
+                        error <= 1e-3,
+                        "iteration {iteration} body {h} quaternion lane {axis}: error {error}"
+                    );
+                }
+            }
+            for (index, (joint, device_joint)) in cpu.joints.iter().zip(&gpu.joints).enumerate() {
+                for axis in 0..ANGULAR_OFFSET {
+                    for (label, actual, expected) in [
+                        ("lam_l", device_joint.lam_l[axis], joint.lam_l[axis]),
+                        ("pen_l", device_joint.pen_l[axis], joint.pen_l[axis]),
+                        ("lam_a", device_joint.lam_a[axis], joint.lam_a[axis]),
+                        ("pen_a", device_joint.pen_a[axis], joint.pen_a[axis]),
+                    ] {
+                        let tolerance = 1e-2 + 1e-3 * expected.abs();
+                        assert!(
+                            (actual - expected).abs() <= tolerance,
+                            "iteration {iteration} joint {index} {label}[{axis}]: device {actual} vs CPU {expected}"
+                        );
+                    }
+                }
+                for lane in 0..joint.sacc.len() {
+                    let tolerance = 1e-2 + 1e-3 * joint.sacc[lane].abs();
+                    assert!(
+                        (device_joint.sacc[lane] - joint.sacc[lane]).abs() <= tolerance,
+                        "iteration {iteration} joint {index} sacc[{lane}]: device {} vs CPU {}",
+                        device_joint.sacc[lane],
+                        joint.sacc[lane]
+                    );
+                }
+            }
+        }
     }
 }

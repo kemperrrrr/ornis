@@ -375,7 +375,7 @@ active-100k) и #112.
   Quality-гейт шардирован (fast/clippy/test/gpu/docs + сводный report);
   локально то же самое — `cargo xtask quality --ci`.
 - **Остаток по solver-треку:** GPU AVBD rung 3 (residual, поза, contact и
-  Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring joint rows (лимиты
+  Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring/Wheel/Motor joint rows (лимиты
   включительно), оба
   dual-update из device scene на устройстве;
   device-resident loop всего `ITERS`-шага ✅ (#296): все colours, duals и

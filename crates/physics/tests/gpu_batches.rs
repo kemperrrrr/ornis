@@ -2013,6 +2013,7 @@ fn avbd_gpu_step_runs_hinge_and_slider_without_fallback() {
 /// rod, rope and spring all run through the whole device step with no fallback
 /// and stay on the CPU trajectory.
 #[test]
+// qual:allow(complexity, max_function_lines=188) reason: "one scene builds every supported kind and compares the whole trajectory; splitting would hide the roster"
 fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     let Some((device, queue)) = create_test_device() else {
         eprintln!(
@@ -2023,7 +2024,7 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     use ornis_physics::avbd::AvbdEngine;
     use ornis_physics::{
         JointKind, JointMotor, MotorKind, MotorModel, PrismaticLimit, PrismaticMotor,
-        RevoluteLimit, RevoluteMotor, SpringIntegration,
+        RevoluteLimit, RevoluteMotor, SpringIntegration, WheelSuspension,
     };
 
     /// One static anchor plus one dynamic body, spaced along X per joint.
@@ -2140,7 +2141,42 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
         },
     )
     .expect("spring joint");
-    assert!(cpu.gpu_scene_supported(), "all seven kinds are covered");
+    let (a, b) = spawn(&mut cpu, 21.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Wheel {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            local_suspension_a: Vec3::Y,
+            local_suspension_b: Vec3::Y,
+            local_axle_a: Vec3::X,
+            local_axle_b: Vec3::X,
+            suspension: WheelSuspension {
+                frequency_hz: 2.0,
+                damping_ratio: 0.7,
+            },
+            motor: Some(RevoluteMotor {
+                target_speed: 1.0,
+                max_torque: 2.0,
+            }),
+        },
+    )
+    .expect("wheel joint");
+    let (a, b) = spawn(&mut cpu, 27.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Motor {
+            linear_target: Vec3::new(0.1, 0.0, 0.0),
+            angular_target: Vec3::new(0.0, 0.2, 0.0),
+            max_force: 1.0,
+            max_torque: 1.0,
+            correction: 0.3,
+        },
+    )
+    .expect("motor joint");
+    assert!(cpu.gpu_scene_supported(), "every staged kind is covered");
     let mut gpu = cpu.clone();
     // qual:allow(dry, fragment) reason: "the attached-solver setup repeats every device test; extracting it would hide the capacities"
     let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
@@ -2169,9 +2205,9 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
 
 /// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
 ///
-/// Ball, Fixed, Revolute, Prismatic, Distance, Rope and Spring are staged; the
-/// remaining kinds would lose their constraint silently, so the sweep has to
-/// decline the scene and let the counter record it.
+/// Gear and SixDof are not staged (gear coordinates two other joints with
+/// engine-held phase memory; six-DOF's device dual is not dispatched yet), so
+/// the sweep has to decline the scene and let the counter record it.
 #[test]
 fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
     let Some((device, queue)) = create_test_device() else {
@@ -2191,22 +2227,43 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
         Vec3::splat(0.2),
         1.0,
     ));
+    let c = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    let hinge = |engine: &mut ornis_physics::avbd::AvbdEngine, x, y| {
+        engine
+            .add_joint(
+                x,
+                y,
+                JointKind::Revolute {
+                    local_anchor_a: Vec3::ZERO,
+                    local_anchor_b: Vec3::ZERO,
+                    local_axis_a: Vec3::Y,
+                    local_axis_b: Vec3::Y,
+                    limit: None,
+                    motor: None,
+                },
+            )
+            .expect("hinge joint")
+    };
+    let first = hinge(&mut engine, a, b);
+    let second = hinge(&mut engine, b, c);
     engine
         .add_joint(
             a,
-            b,
-            JointKind::Motor {
-                linear_target: Vec3::ZERO,
-                angular_target: Vec3::ZERO,
-                max_force: 0.0,
-                max_torque: 0.0,
-                correction: 0.0,
+            c,
+            JointKind::Gear {
+                joint_a: first,
+                joint_b: second,
+                ratio: 2.0,
             },
         )
-        .expect("motor joint");
+        .expect("gear joint");
     assert!(
         !engine.gpu_scene_supported(),
-        "a Motor scene must report itself unsupported"
+        "a Gear scene must report itself unsupported"
     );
     let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
         .expect("multi solver");
