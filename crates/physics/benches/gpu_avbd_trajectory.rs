@@ -6,6 +6,16 @@
 //! ORNIS_AVBD_STACKS=4 ORNIS_AVBD_PER_STACK=8 cargo bench ...
 //! ```
 //!
+//! Scaling knobs (all optional, defaults are the small 4x8 scene above):
+//! `ORNIS_AVBD_STACKS` x `ORNIS_AVBD_PER_STACK` sets the grid layout (one
+//! vertical stack of boxes per column), `ORNIS_AVBD_STEPS` the timed steps per
+//! run, `ORNIS_AVBD_SETTLE_STEPS` the settle steps before timing,
+//! `ORNIS_AVBD_WARMUP_STEPS` the untimed steps per run, `ORNIS_AVBD_RUNS` the
+//! timed repetitions and `ORNIS_AVBD_PARITY_STEPS` the horizon of the
+//! correctness gate. Large scenes (4k-10k bodies) need small values, e.g.
+//! `ORNIS_AVBD_STACKS=1000 ORNIS_AVBD_PER_STACK=4 ORNIS_AVBD_STEPS=20
+//! ORNIS_AVBD_SETTLE_STEPS=20 ORNIS_AVBD_RUNS=3 ORNIS_AVBD_PARITY_STEPS=20`.
+//!
 //! Without an adapter prints a note and exits zero; `ORNIS_REQUIRE_GPU=1`
 //! makes a missing adapter a failure.
 //!
@@ -16,7 +26,7 @@
 //! Micro-sweep and batched-dispatch numbers are secondary submission-cost
 //! diagnostics.
 
-// qual:allow(srp, file_length=413) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
+// qual:allow(srp, file_length=456) reason: "one benchmark binary keeps scene construction, timing and the human-readable parity report together; no production API is added"
 fn main() {
     work::entry();
 }
@@ -41,22 +51,21 @@ mod work {
     const GROUND: Vec3 = Vec3::new(8.0, GROUND_HALF, 8.0);
     const GRAVITY_Y: f32 = -9.81;
     const DT: f32 = 1.0 / 60.0;
-    const STEPS: usize = 120;
+    const DEFAULT_STEPS: usize = 120;
     /// Steps to run before timing: the first ones touch cold caches.
-    const WARMUP_STEPS: usize = 5;
+    const DEFAULT_WARMUP_STEPS: usize = 5;
     /// AVBD iterations per step, same count as the CPU `ITERS`.
     const ITERS: u32 = 10;
     /// Steps to settle a fresh scene before staging it: a falling stack has no
     /// contacts yet, so staging it immediately would measure an empty scene.
-    const SETTLE_STEPS: usize = 90;
+    const DEFAULT_SETTLE_STEPS: usize = 90;
     /// Independent timed repetitions per measurement (median + spread).
-    const RUNS: usize = 5;
+    const DEFAULT_RUNS: usize = 5;
     const MS_PER_SEC: f64 = 1e3;
     /// Percentage scale for the profile share.
     const PERCENT: f64 = 100.0;
     const DEFAULT_STACKS: usize = 4;
     const DEFAULT_PER_STACK: usize = 8;
-    const TOTAL_STEPS: usize = WARMUP_STEPS + RUNS * STEPS;
     // Independent parity gate, matching the existing full-engine test horizon.
     // Longer benchmark runs only report drift; they never weaken this bound.
     //
@@ -68,11 +77,52 @@ mod work {
     // so this gate can flicker on a Mesa or reduction-order change without a
     // code change; the one-step local error below is printed to separate
     // solver disagreement from accumulated chaos.
-    const PARITY_STEPS: usize = 180;
+    const DEFAULT_PARITY_STEPS: usize = 180;
     const POSITION_LIMIT: f32 = 0.05;
     const ORIENTATION_LIMIT: f32 = 0.02;
     const LINEAR_VELOCITY_LIMIT: f32 = 0.05;
     const ANGULAR_VELOCITY_LIMIT: f32 = 0.1;
+
+    /// One benchmark configuration: scene shape plus the run lengths.
+    ///
+    /// Every field has an environment override so large scenes can trade
+    /// horizon for wall clock without editing the file; defaults reproduce the
+    /// committed 4x8 scene and its 120-step measurement exactly.
+    #[derive(Clone, Copy)]
+    struct Config {
+        stacks: usize,
+        per_stack: usize,
+        steps: usize,
+        warmup_steps: usize,
+        runs: usize,
+        settle_steps: usize,
+        parity_steps: usize,
+    }
+
+    impl Config {
+        fn from_env() -> Self {
+            let steps = env_usize("ORNIS_AVBD_STEPS", DEFAULT_STEPS).max(1);
+            let runs = env_usize("ORNIS_AVBD_RUNS", DEFAULT_RUNS).max(1);
+            Self {
+                stacks: env_usize("ORNIS_AVBD_STACKS", DEFAULT_STACKS),
+                per_stack: env_usize("ORNIS_AVBD_PER_STACK", DEFAULT_PER_STACK),
+                steps,
+                warmup_steps: env_usize("ORNIS_AVBD_WARMUP_STEPS", DEFAULT_WARMUP_STEPS),
+                runs,
+                settle_steps: env_usize("ORNIS_AVBD_SETTLE_STEPS", DEFAULT_SETTLE_STEPS),
+                parity_steps: env_usize("ORNIS_AVBD_PARITY_STEPS", DEFAULT_PARITY_STEPS).max(1),
+            }
+        }
+
+        fn bodies(self) -> usize {
+            1 + self.stacks * self.per_stack
+        }
+
+        /// Steps the engine measurement runs in total (untimed + timed).
+        fn total_steps(self) -> usize {
+            self.warmup_steps + self.runs * self.steps
+        }
+    }
 
     #[derive(Clone, Copy, Debug, Default)]
     struct TrajectoryDrift {
@@ -119,24 +169,23 @@ mod work {
         Some((Arc::new(context.device), Arc::new(context.queue), adapter))
     }
 
-    /// Time `f` over [`STEPS`] calls after [`WARMUP_STEPS`] untimed ones.
-    /// Time `f` over [`STEPS`] calls, repeated [`RUNS`] times, and report the
-    /// **median** with the min/max spread.
+    /// Time `f` over [`Config::steps`] calls, repeated [`Config::runs`] times,
+    /// and report the **median** with the min/max spread.
     ///
     /// A single run was not trustworthy: the same code measured 0.77, 1.38 and
     /// 5.3 ms per sweep back to back on an idle machine. The spread is as much
     /// a result as the median, so it is printed instead of hidden.
-    fn timed(mut f: impl FnMut()) -> Sample {
-        for _ in 0..WARMUP_STEPS {
+    fn timed(config: Config, mut f: impl FnMut()) -> Sample {
+        for _ in 0..config.warmup_steps {
             f();
         }
-        let mut runs = Vec::with_capacity(RUNS);
-        for _ in 0..RUNS {
+        let mut runs = Vec::with_capacity(config.runs);
+        for _ in 0..config.runs {
             let t = Instant::now();
-            for _ in 0..STEPS {
+            for _ in 0..config.steps {
                 f();
             }
-            runs.push(t.elapsed().as_secs_f64() * MS_PER_SEC / STEPS as f64);
+            runs.push(t.elapsed().as_secs_f64() * MS_PER_SEC / config.steps as f64);
         }
         runs.sort_by(|a, b| a.partial_cmp(b).expect("finite timings"));
         let median = runs[runs.len() / 2];
@@ -154,8 +203,8 @@ mod work {
     }
 
     /// CPU reference on a clone of the exact initial scene used by the device.
-    fn measure_cpu(mut engine: AvbdEngine) -> (Sample, AvbdEngine) {
-        let sample = timed(|| engine.step(DT));
+    fn measure_cpu(config: Config, mut engine: AvbdEngine) -> (Sample, AvbdEngine) {
+        let sample = timed(config, || engine.step(DT));
         (sample, engine)
     }
 
@@ -191,6 +240,7 @@ mod work {
     /// One staged primal sweep per iteration: the unit the device repeats.
     // qual:allow(complexity,error_handling) reason: "benchmark-only dispatch: a device failure invalidates the measurement and must stop the run"
     fn measure_sweep(
+        config: Config,
         cpu: &AvbdEngine,
         solver: &WgpuAvbdMultiSolver,
         n_bodies: usize,
@@ -204,7 +254,7 @@ mod work {
         // A/B in one run: two-submission shape vs the single-submission
         // `sweep_round_trip`. Both see the same machine noise, so the
         // comparison does not depend on how loaded the host happens to be.
-        let two_submit = timed(|| {
+        let two_submit = timed(config, || {
             solver.upload(&systems, &all_rows).expect("systems upload");
             solver.solve_scene(count, &scene, DT).expect("scene solve");
             let _ = solver.try_download().expect("download must map");
@@ -217,7 +267,7 @@ mod work {
                     .unwrap_or_else(|| GpuAvbdPose::new([0.0; 3], [0.0, 0.0, 0.0, 1.0]))
             })
             .collect();
-        let sweep_ms = timed(|| {
+        let sweep_ms = timed(config, || {
             let _ = solver
                 .sweep_round_trip(&systems, &all_rows, &poses, &scene, DT)
                 .expect("round trip");
@@ -225,7 +275,7 @@ mod work {
         // Batch: the same staged state, `ITERS` dispatches in one submission.
         // This bounds submission cost only — it does not re-stage rows or write
         // poses, so it is NOT the cost of an iteration loop.
-        let batch_ms = timed(|| {
+        let batch_ms = timed(config, || {
             solver.upload(&systems, &all_rows).expect("systems upload");
             solver
                 .solve_iterations_scene(count, DT, ITERS, &scene)
@@ -280,13 +330,14 @@ mod work {
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
         capacities: (usize, usize),
+        config: Config,
     ) -> (TrajectoryDrift, TrajectoryDrift) {
         let parity = measure_parity(
             initial,
             device.clone(),
             queue.clone(),
             capacities,
-            PARITY_STEPS,
+            config.parity_steps,
         );
         let local = measure_parity(initial, device, queue, capacities, 1);
         (parity, local)
@@ -296,6 +347,7 @@ mod work {
     /// readback per step and all remaining host work in `AvbdEngine::step`.
     // qual:allow(complexity,error_handling) reason: "benchmark-only GPU setup: failure to construct the measured solver must stop the run"
     fn measure_engine(
+        config: Config,
         mut engine: AvbdEngine,
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
@@ -315,24 +367,24 @@ mod work {
         // Profiling adds a few `Instant::now` calls per iteration, negligible
         // against the millisecond-scale sweep it measures.
         engine.set_gpu_profile(true);
-        let ms = timed(|| engine.step(DT));
+        let ms = timed(config, || engine.step(DT));
         let profile = engine.gpu_profile();
         (ms, engine.gpu_fallback_steps(), engine, profile)
     }
 
     // qual:allow(complexity,error_handling) reason: "benchmark entry: GPU setup and scene generation are prerequisites, not recoverable measurement inputs"
     pub fn entry() {
-        let stacks = env_usize("ORNIS_AVBD_STACKS", DEFAULT_STACKS);
-        let per_stack = env_usize("ORNIS_AVBD_PER_STACK", DEFAULT_PER_STACK);
+        let config = Config::from_env();
+        let (stacks, per_stack) = (config.stacks, config.per_stack);
         let Some((device, queue, adapter)) = create_device() else {
             return;
         };
 
-        let n_bodies = 1 + stacks * per_stack;
+        let n_bodies = config.bodies();
         // Both full-step measurements and the micro-sweep diagnostics start
         // from this same settled snapshot, never from different scene phases.
         let mut initial = build(stacks, per_stack);
-        for _ in 0..SETTLE_STEPS {
+        for _ in 0..config.settle_steps {
             initial.step(DT);
         }
         let (systems, rows, packed) = initial
@@ -351,22 +403,23 @@ mod work {
         .expect("benchmark multi solver");
         assert!(solver.runs_on_device(), "multi solver must dispatch");
         assert_eq!(systems.len(), n_bodies, "one system per body");
-        let (sweep_ms, two_submit_ms, batch_ms) = measure_sweep(&initial, &solver, n_bodies);
+        let (sweep_ms, two_submit_ms, batch_ms) =
+            measure_sweep(config, &initial, &solver, n_bodies);
         let (parity, local_parity) = parity_pair(
             &initial,
             device.clone(),
             queue.clone(),
             (max_rows, scene_words),
+            config,
         );
-        let (cpu_ms, cpu_engine) = measure_cpu(initial.clone());
+        let (cpu_ms, cpu_engine) = measure_cpu(config, initial.clone());
         let (engine_ms, fallbacks, gpu_engine, profile) =
-            measure_engine(initial, device, queue, (max_rows, scene_words));
+            measure_engine(config, initial, device, queue, (max_rows, scene_words));
         let drift = trajectory_drift(&cpu_engine, &gpu_engine);
 
         report(
             &adapter,
-            stacks,
-            per_stack,
+            config,
             n_bodies,
             rows.len(),
             cpu_ms,
@@ -397,12 +450,11 @@ mod work {
     }
 
     /// Print the measured shapes, each labelled with what it actually measures.
-    // qual:allow(srp, max_parameters=16) reason: "one report prints the adapter, four timing distributions, fallback count, every parity field and the step profile without hiding measurement context"
+    // qual:allow(srp, max_parameters=14) reason: "one report prints the adapter, four timing distributions, fallback count, every parity field and the step profile without hiding measurement context"
     #[allow(clippy::too_many_arguments)]
     fn report(
         adapter: &str,
-        stacks: usize,
-        per_stack: usize,
+        config: Config,
         n_bodies: usize,
         rows: usize,
         cpu_ms: Sample,
@@ -417,7 +469,10 @@ mod work {
         profile: Option<GpuStepProfile>,
     ) {
         println!("adapter: {adapter}");
-        println!("scene: {stacks}x{per_stack} boxes, {n_bodies} bodies, {STEPS} steps");
+        println!(
+            "scene: {}x{} boxes, {n_bodies} bodies, {} steps x {} runs",
+            config.stacks, config.per_stack, config.steps, config.runs
+        );
         println!("rows staged: {rows}");
         println!(
             "workgroups: {} of {MIN_CAP} threads — below ~{} bodies this measures \
@@ -449,7 +504,10 @@ mod work {
             fmt_ms(engine_ms)
         );
         println!("comparable ratio (device / CPU): {ratio:.2}x");
-        println!("fallbacks: {fallbacks} of {TOTAL_STEPS} complete steps");
+        println!(
+            "fallbacks: {fallbacks} of {} complete steps",
+            config.total_steps()
+        );
         println!(
             "final drift: position {:.6} m, max quaternion lane {:.6}",
             drift.position, drift.orientation
@@ -459,12 +517,12 @@ mod work {
             drift.linear_velocity, drift.angular_velocity
         );
         println!(
-            "{PARITY_STEPS}-step parity drift: position {:.6} m, max quaternion lane {:.6}",
-            parity.position, parity.orientation
+            "{}-step parity drift: position {:.6} m, max quaternion lane {:.6}",
+            config.parity_steps, parity.position, parity.orientation
         );
         println!(
-            "{PARITY_STEPS}-step parity velocity drift: linear {:.6} m/s, angular {:.6} rad/s",
-            parity.linear_velocity, parity.angular_velocity
+            "{}-step parity velocity drift: linear {:.6} m/s, angular {:.6} rad/s",
+            config.parity_steps, parity.linear_velocity, parity.angular_velocity
         );
         println!(
             "one-step local parity drift: position {:.6} m, max quaternion lane {:.6}, linear {:.6} m/s, angular {:.6} rad/s",
@@ -473,20 +531,24 @@ mod work {
             local_parity.linear_velocity,
             local_parity.angular_velocity
         );
-        print_profile(profile);
+        print_profile(profile, config);
         println!(
             "parity limits: position {POSITION_LIMIT}, quaternion {ORIENTATION_LIMIT}, linear {LINEAR_VELOCITY_LIMIT}, angular {ANGULAR_VELOCITY_LIMIT}"
         );
-        println!("(each line: median [min..max] over {RUNS} runs of {STEPS} steps)");
+        println!(
+            "(each line: median [min..max] over {} runs of {} steps)",
+            config.runs, config.steps
+        );
     }
 
     /// Print the engine step wall-clock split accumulated over the timed run.
-    fn print_profile(profile: Option<GpuStepProfile>) {
+    fn print_profile(profile: Option<GpuStepProfile>, config: Config) {
         let Some(profile) = profile else {
             return;
         };
-        let per_step =
-            |value: std::time::Duration| value.as_secs_f64() * MS_PER_SEC / TOTAL_STEPS as f64;
+        let per_step = |value: std::time::Duration| {
+            value.as_secs_f64() * MS_PER_SEC / config.total_steps() as f64
+        };
         let (staging, submit, readback) = (
             per_step(profile.host_staging),
             per_step(profile.submit_wait),
