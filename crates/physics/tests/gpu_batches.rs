@@ -2010,10 +2010,10 @@ fn avbd_gpu_step_runs_hinge_and_slider_without_fallback() {
 }
 
 /// Every device-supported joint kind in one scene: ball, fixed, hinge, slider,
-/// rod, rope and spring all run through the whole device step with no fallback
-/// and stay on the CPU trajectory.
+/// rod, rope, spring, wheel, motor and six-DOF all run through the whole device
+/// step with no fallback and stay on the CPU trajectory.
 #[test]
-// qual:allow(complexity, max_function_lines=188) reason: "one scene builds every supported kind and compares the whole trajectory; splitting would hide the roster"
+// qual:allow(complexity, max_function_lines=214) reason: "one scene builds every supported kind and compares the whole trajectory; splitting would hide the roster"
 fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     let Some((device, queue)) = create_test_device() else {
         eprintln!(
@@ -2023,7 +2023,7 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     };
     use ornis_physics::avbd::AvbdEngine;
     use ornis_physics::{
-        JointKind, JointMotor, MotorKind, MotorModel, PrismaticLimit, PrismaticMotor,
+        AxisConfig, JointKind, JointMotor, MotorKind, MotorModel, PrismaticLimit, PrismaticMotor,
         RevoluteLimit, RevoluteMotor, SpringIntegration, WheelSuspension,
     };
 
@@ -2176,6 +2176,32 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
         },
     )
     .expect("motor joint");
+    let (a, b) = spawn(&mut cpu, 30.0, 1.5);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::SixDof {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            linear: [
+                AxisConfig::Locked,
+                AxisConfig::Limited {
+                    min: -0.1,
+                    max: 0.1,
+                },
+                AxisConfig::Free,
+            ],
+            angular: [
+                AxisConfig::Free,
+                AxisConfig::Limited {
+                    min: -0.2,
+                    max: 0.2,
+                },
+                AxisConfig::Locked,
+            ],
+        },
+    )
+    .expect("six-DOF joint");
     assert!(cpu.gpu_scene_supported(), "every staged kind is covered");
     let mut gpu = cpu.clone();
     // qual:allow(dry, fragment) reason: "the attached-solver setup repeats every device test; extracting it would hide the capacities"
@@ -2205,9 +2231,9 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
 
 /// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
 ///
-/// Gear and SixDof are not staged (gear coordinates two other joints with
-/// engine-held phase memory; six-DOF's device dual is not dispatched yet), so
-/// the sweep has to decline the scene and let the counter record it.
+/// Gear is not staged (it coordinates two other joints with engine-held phase
+/// memory), so the sweep has to decline the scene and let the counter record
+/// it.
 #[test]
 fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
     let Some((device, queue)) = create_test_device() else {
