@@ -101,6 +101,11 @@
 //!   attractor) is knife-edge sensitive: hot-loop code motion alone flips
 //!   the slider outcome. Don't churn the limit rows cosmetically; M2 must
 //!   robustify (damp) the chase itself.
+//! - Deformables (#348, S1-S3): 3-DOF particles swept by vertex block
+//!   descent in the same iteration loop, with StVK cloth membrane +
+//!   dihedral bending and Neo-Hookean tets (see `deform`). Pins are exact
+//!   (zero inverse mass). No rigid<->particle rows yet (S4), no particle
+//!   contacts (see #349), and the sweep is CPU-only (#350).
 //! - Orientation integrates with the exact exponential map
 //!   (`exp(v/2)*q`, not chord Euler — the chord loses ~|w·dt|²/2 of angle
 //!   per step, i.e. 0.25%/step spin decay at 10 rad/s) and differentiates
@@ -109,10 +114,13 @@
 //!   renormalizes).
 
 mod assembly;
+mod deform;
 mod joints_ext;
 mod pair_csr;
 mod rows;
 mod sleep;
+
+pub use deform::{ClothDesc, DeformHandle, DeformableBody, TetDesc};
 
 #[cfg(test)]
 mod contact_tests;
@@ -530,6 +538,9 @@ fn gpu_dispatch_fallback_reason(error: &crate::gpu::GpuDispatchError) -> GpuFall
 pub struct AvbdEngine {
     gravity: Vec3,
     bodies: Vec<RigidBody>,
+    /// Deformable bodies (cloth/tets): a registry independent of the rigid
+    /// table, swept by vertex block descent inside the iteration loop.
+    deformables: Vec<DeformableBody>,
     pairs: Vec<AvbdPair>,
     /// Body→pair CSR over `pairs`, rebuilt lazily after any pair-list change
     /// so the primal sweep visits only a body's own rows.
@@ -1749,6 +1760,11 @@ impl AvbdEngine {
             self.bodies[h].position = self.inertial[h];
             self.bodies[h].orientation = self.inertial_rot[h];
         }
+        // Deformable particles share the inertial prediction and are then
+        // swept by vertex block descent inside the same iteration loop.
+        for body in &mut self.deformables {
+            body.begin_step(DT_STEP, self.gravity);
+        }
         // Main loop: primal sweep in reverse handle order (official sweeps
         // its body list head-first, i.e. reverse creation order), then duals.
         //
@@ -1761,8 +1777,19 @@ impl AvbdEngine {
         // A scene the device cannot take falls back to the authoritative CPU
         // sweep; the step-level counter is bumped once, never per
         // iteration/substep.
+        // Deformables are CPU-only until #350: an attached device solver is
+        // declined as an unsupported scene (one counted fallback per step,
+        // the #350 design rule) rather than staging a partial scene.
         #[cfg(feature = "gpu")]
-        let plan = if self.gpu_sweep_attached {
+        if self.gpu_sweep_attached && !self.deformables.is_empty() {
+            self.gpu_record_fallback(
+                GpuFallbackReason::UnsupportedScene,
+                "deformables are CPU-only until #350",
+            );
+            self.gpu_step_fell_back = true;
+        }
+        #[cfg(feature = "gpu")]
+        let plan = if self.gpu_sweep_attached && self.deformables.is_empty() {
             match self.gpu_colored_sweep(ITERS as u32) {
                 Some(GpuColoredSweep::HostDual) => IterationPlan::HostDual,
                 Some(GpuColoredSweep::DeviceScene { scene, rollback }) => {
@@ -1818,6 +1845,10 @@ impl AvbdEngine {
                 spin / DT_STEP
             };
             b.orientation = b.orientation.normalize();
+        }
+        // Deformable BDF1 velocities from the solved positions.
+        for body in &mut self.deformables {
+            body.end_step(DT_STEP);
         }
         // Sleep bookkeeping (builtin parity, per body instead of per island):
         // slow dynamics accumulate quiet time and freeze; motion resets.
@@ -1895,6 +1926,11 @@ impl AvbdEngine {
                     self.solve_body(h);
                 }
             }
+            // One VBD sweep per solver iteration, in the same loop as the
+            // rigid primal (the shared iteration budget of the issue).
+            for body in &mut self.deformables {
+                body.solve_sweep(DT_STEP);
+            }
             self.dual_update();
         }
     }
@@ -1905,6 +1941,7 @@ impl AvbdEngine {
         Self {
             gravity,
             bodies: Vec::new(),
+            deformables: Vec::new(),
             pairs: Vec::new(),
             pair_csr: pair_csr::PairCsr::default(),
             joints: Vec::new(),
@@ -1948,6 +1985,49 @@ impl AvbdEngine {
     /// Number of registered bodies.
     pub fn body_count(&self) -> usize {
         self.bodies.len()
+    }
+
+    /// Number of registered deformable bodies.
+    // qual:api
+    pub fn deformable_count(&self) -> usize {
+        self.deformables.len()
+    }
+
+    /// Register a deformable body (cloth sheet or tet solid) and return its
+    /// handle.
+    ///
+    /// Deformables live in their own dense registry, parallel to the rigid
+    /// body table: they step by vertex block descent in the same iteration
+    /// loop as the rigid AVBD sweep, but no rigid<->particle rows exist yet
+    /// (issue #348 scope S1-S3; attachment and particle contacts are S4 and
+    /// #349). Scenes without deformables pay nothing.
+    // qual:api
+    pub fn add_deformable(&mut self, body: DeformableBody) -> DeformHandle {
+        self.deformables.push(body);
+        DeformHandle::from_index(self.deformables.len() - 1)
+    }
+
+    /// Remove a deformable body (swap-remove, like rigid handles: only the
+    /// removed and moved handles change). No-op for a stale handle.
+    // qual:api
+    pub fn remove_deformable(&mut self, handle: DeformHandle) {
+        let index = handle.index();
+        if index < self.deformables.len() {
+            self.deformables.swap_remove(index);
+        }
+    }
+
+    /// Read access to a deformable body.
+    // qual:api
+    pub fn deformable(&self, handle: DeformHandle) -> Option<&DeformableBody> {
+        self.deformables.get(handle.index())
+    }
+
+    /// Mutable access to a deformable body (external position edits and
+    /// pinning between steps).
+    // qual:api
+    pub fn deformable_mut(&mut self, handle: DeformHandle) -> Option<&mut DeformableBody> {
+        self.deformables.get_mut(handle.index())
     }
 
     /// Bodies a joint's row acts on, deduplicated.
@@ -3984,6 +4064,36 @@ mod contact_scene_tests {
                 );
             }
         }
+    }
+
+    /// A deformable scene is declined by the device path as an unsupported
+    /// scene (#350 seam): one counted fallback per step, and the cloth still
+    /// steps on the CPU.
+    #[test]
+    fn deformable_scene_declines_device_with_unsupported_reason() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
+        let cloth = engine.add_deformable(super::DeformableBody::cloth_grid(
+            super::ClothDesc::new(Vec3::ZERO, 2, 2),
+        ));
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 4096)
+                .expect("multi solver"),
+        );
+        engine.set_gpu_multi_solver(Some(solver));
+        engine.step(super::DT_STEP);
+        assert_eq!(engine.gpu_fallback_steps(), 1);
+        assert_eq!(
+            engine.gpu_last_fallback_reason(),
+            Some(super::GpuFallbackReason::UnsupportedScene)
+        );
+        assert!(
+            engine.deformable(cloth).is_some(),
+            "cloth still steps on the CPU"
+        );
     }
 
     #[test]
