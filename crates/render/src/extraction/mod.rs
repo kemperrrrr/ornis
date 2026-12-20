@@ -739,7 +739,7 @@ fn extract_with_stats(
     // (the pass solves once and writes every mesh's palette slot).
     let mut ik_roots: std::collections::HashMap<
         Entity,
-        Option<std::sync::Arc<crate::ik::IkEntry>>,
+        Option<crate::ik::Shared<crate::ik::IkEntry>>,
     > = std::collections::HashMap::new();
     extracted
         .custom_meshes
@@ -776,7 +776,7 @@ fn extract_with_stats(
                 ik_roots
                     .entry(skin.skeleton)
                     .or_insert_with(|| {
-                        gpu_ik_entry(store, skin, palette_fits).map(std::sync::Arc::new)
+                        gpu_ik_entry(store, skin, palette_fits).map(crate::ik::Shared::new)
                     })
                     .clone()
             } else {

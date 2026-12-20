@@ -198,7 +198,7 @@ pub struct StagedCustomMesh {
     /// inputs whose solve writes this entry's palette slot before any draw
     /// reads it. [`None`] for entries on the CPU IK path. Shared across the
     /// meshes of one skeleton root.
-    pub ik: Option<std::sync::Arc<crate::ik::IkDraw>>,
+    pub ik: Option<crate::ik::Shared<crate::ik::IkDraw>>,
     /// Model/normal matrices plus the merged-material-table index.
     pub instance: InstanceData,
     /// Reliability of the previous vertex position for TAA reprojection.
@@ -704,7 +704,7 @@ impl Renderer3D {
             });
             groups[position].1.push((index, slot.get()));
         }
-        let mut ik_draws: Vec<Option<std::sync::Arc<crate::ik::IkDraw>>> =
+        let mut ik_draws: Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>> =
             (0..entries.len()).map(|_| None).collect();
         for (input, members) in groups {
             let slots: Vec<u32> = members.iter().map(|(_, slot)| *slot).collect();
@@ -717,10 +717,10 @@ impl Renderer3D {
                     .ik_buffer_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::sync::Arc::new(ik_cache.stage(device, queue, input, &slots, history))
+                crate::ik::Shared::new(ik_cache.stage(device, queue, input, &slots, history))
             };
             for (index, _) in members {
-                ik_draws[index] = Some(std::sync::Arc::clone(&draw));
+                ik_draws[index] = Some(crate::ik::Shared::clone(&draw));
             }
         }
         let mut staged = Vec::with_capacity(entries.len());

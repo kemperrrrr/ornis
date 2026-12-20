@@ -66,7 +66,7 @@ impl V3 {
 
     /// Uniform scale.
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-    pub fn scale(self, factor: f32) -> Self {
+    pub fn scale_v3(self, factor: f32) -> Self {
         Self::new(self.x * factor, self.y * factor, self.z * factor)
     }
 
@@ -80,10 +80,10 @@ impl V3 {
     /// Normalizes unless the vector is zero or non-finite (glam's
     /// `normalize_or_zero`).
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-    pub fn normalize_or_zero(self) -> Self {
+    pub fn v3_normalize_or_zero(self) -> Self {
         let length = self.length();
         if length > 0.0 && finite(length) == 1 {
-            self.scale(1.0 / length)
+            self.scale_v3(1.0 / length)
         } else {
             Self::ZERO
         }
@@ -103,11 +103,11 @@ impl V3 {
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
     pub fn normalize(self) -> Self {
         let reciprocal = 1.0 / self.length();
-        self.scale(reciprocal)
+        self.scale_v3(reciprocal)
     }
 
     /// Cross product.
-    pub fn cross(self, other: Self) -> Self {
+    pub fn cross3(self, other: Self) -> Self {
         Self::new(
             cross_lane::<0>(self.x, self.y, self.z, other.x, other.y, other.z),
             cross_lane::<1>(self.x, self.y, self.z, other.x, other.y, other.z),
@@ -184,7 +184,7 @@ impl Quat {
 
     /// glam's `inverse`: conjugate divided by the squared length.
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-    pub fn inverse(self) -> Self {
+    pub fn quat_inverse(self) -> Self {
         let squared = self.dot(self);
         Self::from_xyzw(
             -self.x / squared,
@@ -213,9 +213,9 @@ impl Quat {
         let b = V3::new(self.x, self.y, self.z);
         let b2 = b.dot(b);
         vector
-            .scale(w * w - b2)
-            .add(b.scale(vector.dot(b) * 2.0))
-            .add(b.cross(vector).scale(w * 2.0))
+            .scale_v3(w * w - b2)
+            .add(b.scale_v3(vector.dot(b) * 2.0))
+            .add(b.cross3(vector).scale_v3(w * 2.0))
     }
 
     /// Rotation of `angle` radians about `axis` (must be unit).
@@ -232,7 +232,7 @@ impl Quat {
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
     pub fn from_rotation_arc(from: V3, to: V3) -> Self {
         let dot = from.dot(to);
-        let c = from.cross(to);
+        let c = from.cross3(to);
         // Scalar locals with one final construction: returning a struct from
         // several branches lowers to a `memcpy` the translator rejects.
         let mut x = c.x;
@@ -245,7 +245,7 @@ impl Quat {
             z = 0.0;
             w = 1.0;
         } else if dot < -ONE_MINUS_TWO_EPS {
-            let axis = from.any_orthonormal_vector();
+            let axis = from.v3_orthonormal();
             let half = PI * HALF;
             let s = sin(half);
             x = axis.x * s;
@@ -259,7 +259,7 @@ impl Quat {
     /// Spherical interpolation (glam's `slerp`: shortest path, normalized
     /// lerp above the dot threshold).
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-    pub fn slerp(self, end: Self, s: f32) -> Self {
+    pub fn quat_slerp(self, end: Self, s: f32) -> Self {
         let mut dot = self.dot(end);
         let mut ex = end.x;
         let mut ey = end.y;
@@ -296,17 +296,6 @@ impl Quat {
         }
         Self::from_xyzw(x, y, z, w)
     }
-
-    /// Uniform scale of every lane.
-    // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-    pub fn scale(self, factor: f32) -> Self {
-        Self::from_xyzw(
-            self.x * factor,
-            self.y * factor,
-            self.z * factor,
-            self.w * factor,
-        )
-    }
 }
 
 #[allow(clippy::should_implement_trait)]
@@ -314,7 +303,7 @@ impl V3 {
     /// Any unit vector orthogonal to this one (glam's
     /// `any_orthonormal_vector`, the Pixar branchless basis).
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-    pub fn any_orthonormal_vector(self) -> Self {
+    pub fn v3_orthonormal(self) -> Self {
         // Rust `signum`: `-1` for a negative value, including `-0.0` (the
         // sign bit), `1` otherwise. WGSL `sign` would return `0` at zero
         // and flip the basis; the bit test keeps the host rule.
@@ -412,15 +401,15 @@ impl M4 {
     /// `self · rhs`, columns transformed one by one (glam's order).
     pub fn mul(self, rhs: Self) -> Self {
         Self::from_cols(
-            self.transform(rhs.x_axis),
-            self.transform(rhs.y_axis),
-            self.transform(rhs.z_axis),
-            self.transform(rhs.w_axis),
+            self.transform_v4(rhs.x_axis),
+            self.transform_v4(rhs.y_axis),
+            self.transform_v4(rhs.z_axis),
+            self.transform_v4(rhs.w_axis),
         )
     }
 
     /// `self · vector` (glam's `transform_vect`).
-    pub fn transform(self, vector: V4) -> V4 {
+    pub fn transform_v4(self, vector: V4) -> V4 {
         V4::new(
             self.x_axis.x * vector.x
                 + self.y_axis.x * vector.y
@@ -457,15 +446,15 @@ impl M4 {
     // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
     pub fn normal_matrix(self) -> Self {
         let (a, b, c) = self.linear_columns();
-        let ab = a.cross(b);
+        let ab = a.cross3(b);
         let determinant = ab.dot(c);
         let mut reciprocal = 0.0;
         if finite(determinant) == 1 && abs_f32(determinant) >= DEGENERATE_DETERMINANT {
             reciprocal = 1.0 / determinant;
         }
-        let bc = b.cross(c).scale(reciprocal);
-        let ca = c.cross(a).scale(reciprocal);
-        let ab = ab.scale(reciprocal);
+        let bc = b.cross3(c).scale_v3(reciprocal);
+        let ca = c.cross3(a).scale_v3(reciprocal);
+        let ab = ab.scale_v3(reciprocal);
         // Degenerate: the identity basis. Scalars, then one construction
         // point: a branch returning `Self::IDENTITY` lowers to a `memcpy`
         // from a constant that the translator rejects.
@@ -612,12 +601,12 @@ mod tests {
         close(divided.x, expected.x);
         close(divided.y, expected.y);
         close(divided.z, expected.z);
-        let normalized = v(a).normalize_or_zero();
+        let normalized = v(a).v3_normalize_or_zero();
         let expected = a.normalize_or_zero();
         close(normalized.x, expected.x);
         close(normalized.y, expected.y);
         close(normalized.z, expected.z);
-        assert_eq!(V3::ZERO.normalize_or_zero(), V3::ZERO);
+        assert_eq!(V3::ZERO.v3_normalize_or_zero(), V3::ZERO);
         assert_eq!(v(a).is_finite(), 1);
         assert_eq!(V3::new(f32::NAN, 0.0, 0.0).is_finite(), 0);
         assert_eq!(V3::new(f32::INFINITY, 0.0, 0.0).is_finite(), 0);
@@ -637,7 +626,7 @@ mod tests {
         ] {
             close(lane, want);
         }
-        let inverse = q(a).inverse();
+        let inverse = q(a).quat_inverse();
         for (lane, want) in [
             (inverse.x, a.inverse().x),
             (inverse.y, a.inverse().y),
@@ -689,7 +678,7 @@ mod tests {
         let a = GQuat::from_rotation_z(0.2);
         let b = GQuat::from_rotation_x(1.4);
         for t in [0.0, 0.25, 0.5, 0.9, 1.0] {
-            let got = q(a).slerp(q(b), t);
+            let got = q(a).quat_slerp(q(b), t);
             let expected = a.slerp(b, t);
             close(got.x, expected.x);
             close(got.y, expected.y);
@@ -698,7 +687,7 @@ mod tests {
         }
         // Nearly parallel: the normalized-lerp branch.
         let near = GQuat::from_rotation_z(0.2 + 1e-7);
-        let got = q(a).slerp(q(near), 0.5);
+        let got = q(a).quat_slerp(q(near), 0.5);
         let expected = a.slerp(near, 0.5);
         close(got.x, expected.x);
         close(got.w, expected.w);

@@ -21,8 +21,8 @@ use glam::{Mat4, Quat, Vec3};
 use ornis_animation::{
     BasePull, CPU_GPU_TOLERANCE, CcdIk, ClipId, ConeLimit, Effector, HingeLimit, IkLocalPose,
     IkMode, IkStack, JointId, JointLimits, JointPose, JointTrack, Key, KeyTrack, LookAt, SkelClip,
-    SkelPlayer, SkelSampleSystem, Skeleton, SkinnedMesh, SwingTwistLimit, TwoBoneIk, TwoBonePole,
-    joint_normal_matrix, skinning_matrices,
+    SkelPlayer, SkelSampleSystem, Skeleton, SkinnedMesh, SwingTwistLimit, ThreeBoneIk, TwoBoneIk,
+    TwoBonePole, joint_normal_matrix, skinning_matrices,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::units::{Clamped01, Seconds};
@@ -485,7 +485,7 @@ fn meshes_of_one_root_share_one_ik_record() {
     let first = upload.custom_meshes[0].ik.as_ref().expect("admitted");
     let second = upload.custom_meshes[1].ik.as_ref().expect("admitted");
     assert!(
-        std::sync::Arc::ptr_eq(first, second),
+        std::ptr::eq(first.as_ref(), second.as_ref()),
         "one packed record per root, shared by its meshes"
     );
     assert_eq!(first.root, root);
@@ -517,6 +517,48 @@ fn a_pole_only_stack_matches_the_cpu_reference() {
         base: None,
     };
     expect_parity(&device, &queue, pole, CPU_GPU_TOLERANCE);
+}
+
+/// Three-bone stack: two analytic chains (the second with a non-unit bend
+/// ratio, so the ratio lane is exercised) and a base pull that must not
+/// move (a three-bone chain never pulls).
+fn three_bone_stack(weight: f32) -> IkStack {
+    let mut second = ThreeBoneIk::new(
+        JointId::from_raw(1),
+        JointId::from_raw(2),
+        JointId::from_raw(3),
+        JointId::from_raw(4),
+        Vec3::new(0.5, -1.0, 0.75),
+        Clamped01::new(weight),
+    );
+    second.ratio = 0.5;
+    IkStack {
+        effectors: vec![
+            Effector::ThreeBone(ThreeBoneIk::new(
+                JointId::from_raw(0),
+                JointId::from_raw(1),
+                JointId::from_raw(2),
+                JointId::from_raw(3),
+                Vec3::new(1.2, 1.0, 0.4),
+                Clamped01::new(weight),
+            )),
+            Effector::ThreeBone(second),
+        ],
+        base: Some(BasePull {
+            joint: JointId::from_raw(0),
+            weight: Clamped01::ONE,
+        }),
+    }
+}
+
+#[test]
+fn a_three_bone_stack_matches_the_cpu_reference() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    for weight in [0.0, 0.5, 1.0] {
+        expect_parity(&device, &queue, three_bone_stack(weight), CPU_GPU_TOLERANCE);
+    }
 }
 
 #[test]

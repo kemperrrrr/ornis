@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=403) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
+// qual:allow(srp, file_length=412) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
 //! GPU-IK contract (design `docs/animation-design.md` §8.9): the mode
 //! switch, the POD records a compute pass reads, and the admission gate.
 //!
@@ -115,20 +115,23 @@ impl IkJointLocal {
 
 /// One IK effector as a storage record.
 ///
-/// `kind` selects the solver (`KIND_TWO_BONE`, `KIND_LOOK_AT`; `KIND_CCD`
-/// is reserved and never admitted in the first version). `joints` names the
-/// chain in solver order (`[root, mid, end]`, `[joint, NONE, NONE]` for
-/// look-at); `target` is the model-space goal (`xyz`), `aim` the local axis
-/// of look-at, `weight` the blend strength. Unused lanes are `0`.
+/// `kind` selects the solver ([`Self::KIND_TWO_BONE`],
+/// [`Self::KIND_THREE_BONE`], [`Self::KIND_LOOK_AT`], [`Self::KIND_CCD`];
+/// the limit kinds share the layout). `joints` names the chain in solver
+/// order (`[root, mid, end]`, `[joint, NONE, NONE]` for look-at); `target`
+/// is the model-space goal (`xyz`; the three-bone kind puts its tip index in
+/// `w`), `aim` the local axis of look-at (the pole point, three-bone ratio
+/// or limit axis for their kinds), `weight` the blend strength. Unused
+/// lanes are `0`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct IkEffectorGpu {
-    /// Solver kind ([`Self::KIND_TWO_BONE`], [`Self::KIND_LOOK_AT`],
-    /// [`Self::KIND_CCD`]).
+    /// Solver kind ([`Self::KIND_TWO_BONE`], [`Self::KIND_THREE_BONE`],
+    /// [`Self::KIND_LOOK_AT`], [`Self::KIND_CCD`]).
     pub kind: u32,
     /// Chain joints in solver order; unused slots are [`IK_JOINT_NONE`].
     pub joints: [u32; 3],
-    /// Model-space goal (`xyz`, `w = 0`).
+    /// Model-space goal (`xyz`; `w` carries the three-bone tip).
     pub target: [f32; 4],
     /// Look-at local axis (`xyz`, `w = 0`); zero for other kinds.
     pub aim: [f32; 4],
@@ -158,6 +161,10 @@ impl IkEffectorGpu {
     /// Swing-twist limit, design §8.10 (`aim` = twist axis, `target.xy` =
     /// swing/twist bounds).
     pub const KIND_SWING_TWIST: u32 = 6;
+    /// Three-bone analytic chain, design §8.2: `joints = [root, mid, end]`,
+    /// `target.w` carries the tip joint index as a float, `aim.x` the
+    /// second-to-first bend ratio.
+    pub const KIND_THREE_BONE: u32 = 7;
 
     /// Packs one effector (`joints` is the solver-order chain).
     // qual:allow(dry, boilerplate) reason: "three record variants share one layout; a per-arm helper would be more code than the repeated fields"
@@ -198,6 +205,17 @@ impl IkEffectorGpu {
                 // The pole rides the aim lane: both are model-space points.
                 aim: pole.pole.extend(0.0).to_array(),
                 weight: pole.chain.weight.get(),
+                _pad: NO_PAD,
+            },
+            crate::Effector::ThreeBone(chain) => Self {
+                kind: Self::KIND_THREE_BONE,
+                joints: [chain.root.as_u32(), chain.mid.as_u32(), chain.end.as_u32()],
+                // The tip has no joint lane left: it rides `target.w` (an
+                // exact integer below 2^24, read back as `u32` by the kernel).
+                target: chain.target.extend(chain.tip.as_u32() as f32).to_array(),
+                // The ratio rides the aim lane (the kind has no aim axis).
+                aim: [chain.ratio, 0.0, 0.0, 0.0],
+                weight: chain.weight.get(),
                 _pad: NO_PAD,
             },
         }
@@ -457,7 +475,6 @@ impl IkGpuRequest<'_> {
     ///
     /// Returns the first violated condition as [`IkGpuFallback`]; the
     /// caller then keeps the whole root on the CPU path.
-    // qual:api reason: the admission gate is the cross-crate decision the renderer calls
     pub fn admit(&self) -> Result<IkGpuPlan, IkGpuFallback> {
         if !self.mode.is_gpu() {
             return Err(IkGpuFallback::ModeCpu);
@@ -665,7 +682,7 @@ mod tests {
 
     use super::*;
     use crate::Clamped01;
-    use crate::{BasePull, Effector, LookAt, TwoBoneIk};
+    use crate::{BasePull, Effector, LookAt, ThreeBoneIk, TwoBoneIk};
 
     fn skeleton(joints: usize) -> Skeleton {
         Skeleton::new(
@@ -805,6 +822,34 @@ mod tests {
         let base = IkBasePullGpu::pack(stack.base.as_ref());
         assert_eq!((base.joint, base.enabled, base.weight), (0, 1, 0.25));
         assert_eq!(IkBasePullGpu::pack(None), IkBasePullGpu::NONE);
+    }
+
+    #[test]
+    fn three_bone_packing_carries_the_tip_and_ratio() {
+        let mut chain = ThreeBoneIk::new(
+            JointId::from_raw(0),
+            JointId::from_raw(1),
+            JointId::from_raw(2),
+            JointId::from_raw(3),
+            Vec3::new(1.0, 2.0, 3.0),
+            Clamped01::ONE,
+        );
+        chain.ratio = 0.5;
+        let stack = IkStack {
+            effectors: vec![Effector::ThreeBone(chain)],
+            base: None,
+        };
+        let mut words = Vec::new();
+        assert_eq!(pack_ik_effectors(&stack, &mut words), 1);
+        let records: &[IkEffectorGpu] = bytemuck::cast_slice(&words);
+        assert_eq!(records[0].kind, IkEffectorGpu::KIND_THREE_BONE);
+        assert_eq!(records[0].joints, [0, 1, 2]);
+        // The tip rides `target.w`, the ratio `aim.x`.
+        assert_eq!(records[0].target, [1.0, 2.0, 3.0, 3.0]);
+        assert_eq!(records[0].aim, [0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(records[0].weight, 1.0);
+        // The record keeps its layout: one kind, three joints, four lanes.
+        assert_eq!(records[0]._pad, NO_PAD);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=140) reason: "one cohesive module: the three limit kinds and their one application stage"
+// qual:allow(srp, file_length=145) reason: "one cohesive module: the three limit kinds and their one application stage"
 //! Joint-angle limits (design §8.10): hinge, cone and swing-twist clamps
 //! applied to the solved local pose.
 //!
@@ -94,6 +94,7 @@ impl JointLimits {
 /// One pass per limit in [`JointLimits`] order. A joint outside the pose,
 /// a degenerate axis or a non-finite parameter is skipped (not counted);
 /// a limit whose clamp leaves the rotation unchanged still counts as run.
+// qual:allow(iosp) reason: "the three limit passes are the stage: each walks its list and clamps through a helper, and splitting them would duplicate the pose write"
 pub fn apply_joint_limits(trs: &mut [crate::JointTrs], limits: &JointLimits) -> u32 {
     let mut applied = 0;
     for limit in &limits.hinges {
@@ -138,6 +139,7 @@ fn unit_axis(axis: Vec3) -> Option<Vec3> {
 }
 
 /// The hinge clamp, or [`None`] for a no-op input.
+// qual:allow(iosp) reason: "the clamp is the branch: validate, project and rebuild one rotation"
 fn hinge(rotation: Quat, axis: Vec3, min: f32, max: f32) -> Option<Quat> {
     let axis = unit_axis(axis)?;
     if !min.is_finite() || !max.is_finite() || min > max {
@@ -149,6 +151,7 @@ fn hinge(rotation: Quat, axis: Vec3, min: f32, max: f32) -> Option<Quat> {
 }
 
 /// The cone clamp, or [`None`] for a no-op input.
+// qual:allow(iosp) reason: "the clamp is the branch: validate, project the axis and rebuild one rotation"
 fn cone(rotation: Quat, axis: Vec3, half_angle: f32) -> Option<Quat> {
     let axis = unit_axis(axis)?;
     if !half_angle.is_finite() || !(0.0..=std::f32::consts::PI).contains(&half_angle) {
@@ -172,6 +175,7 @@ fn cone(rotation: Quat, axis: Vec3, half_angle: f32) -> Option<Quat> {
 }
 
 /// The swing-twist clamp, or [`None`] for a no-op input.
+// qual:allow(iosp) reason: "the clamp is the branch: decompose the swing and twist, clamp each and rebuild"
 fn swing_twist(rotation: Quat, twist_axis: Vec3, swing: f32, twist: f32) -> Option<Quat> {
     let axis = unit_axis(twist_axis)?;
     if !swing.is_finite() || !twist.is_finite() || swing < 0.0 || twist < 0.0 {

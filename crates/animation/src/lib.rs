@@ -79,8 +79,9 @@ use events::{CursorStep, emit_step};
 mod ik;
 use ik::apply_ik_stack;
 pub use ik::{
-    BasePull, CcdIk, ControlRig, Effector, FkScratch, IkStack, LookAt, TwoBoneIk, TwoBonePole,
-    solve_ccd_ik, solve_look_at, solve_two_bone_ik, solve_two_bone_pole,
+    BasePull, CcdIk, ControlRig, Effector, FkScratch, IkStack, LookAt, ThreeBoneIk, TwoBoneIk,
+    TwoBonePole, solve_ccd_ik, solve_look_at, solve_three_bone_ik, solve_two_bone_ik,
+    solve_two_bone_pole,
 };
 
 mod ik_ccd;
@@ -3137,6 +3138,8 @@ fn apply_ragdoll(blend: Option<&mut RagdollBlend>, pose: &mut BlendedPose) {
 /// Composes the entity's model matrices from the blended pose and routes
 /// node writes, committing the pose. Shared tail of [`sample_entity`] and
 /// [`sample_tree_entity`].
+// qual:allow(srp, max_parameters=7) reason: "the entity, the read lanes, the scratch, the pose stores and the ragdoll blend: one sample's whole tail"
+// qual:allow(iosp) reason: "the tail is the pipeline itself: solve, blend, compose and route, each a call between two decisions"
 fn finish_pose(
     entity: Entity,
     lanes: &SampleLanes<'_>,

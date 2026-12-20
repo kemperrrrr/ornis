@@ -12,7 +12,9 @@ use crate::ik_solve::{axis_ok, fk_model, fold_chain, parent_model_rot};
 use crate::{JointId, JointTrs};
 
 pub use crate::ik_ccd::solve_ccd_ik;
-pub use crate::ik_solve::{FkScratch, solve_look_at, solve_two_bone_ik, solve_two_bone_pole};
+pub use crate::ik_solve::{
+    FkScratch, solve_look_at, solve_three_bone_ik, solve_two_bone_ik, solve_two_bone_pole,
+};
 
 /// One two-bone IK constraint (design §8.2): aim the `root → mid → end`
 /// chain (knee/elbow chains) at `target`.
@@ -91,15 +93,82 @@ impl TwoBonePole {
     }
 }
 
+/// Three-bone analytic chain (design §8.2 extension): the
+/// `root → mid → end → tip` chain (hip/knee/ankle/toe,
+/// shoulder/elbow/wrist) reaching `target` with a closed-form planar fold.
+///
+/// `ratio` shapes the fold: the bend written at `end` is `ratio` times the
+/// bend at `mid` (`0` keeps `end` straight with `mid`, `1` doubles it).
+/// Pure data: [`solve_three_bone_ik`] is a stateless function of
+/// `(pose, target, ratio)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThreeBoneIk {
+    /// Chain base joint; the first the solver rotates.
+    pub root: JointId,
+    /// First hinge joint (knee/elbow); takes the first bend.
+    pub mid: JointId,
+    /// Second hinge joint (ankle/wrist); takes the second bend.
+    pub end: JointId,
+    /// Effector joint the target is reached with; never rotated itself.
+    pub tip: JointId,
+    /// Goal position of `tip`, in the skeleton model space of the root
+    /// (the seam to world space is the host's, as with [`TwoBoneIk::target`]).
+    pub target: Vec3,
+    /// Blend strength in `[0, 1]`, as [`TwoBoneIk::weight`].
+    pub weight: Clamped01,
+    /// Second bend relative to the first: `0` keeps `end` straight with
+    /// `mid`, `1` bends it twice as far.
+    pub ratio: f32,
+}
+
+impl ThreeBoneIk {
+    /// A constraint with both hinges bending equally (`ratio = 1`).
+    // qual:allow(srp, max_parameters=6) reason: "the six pieces of one constraint: four joints, the goal and the blend"
+    pub fn new(
+        root: JointId,
+        mid: JointId,
+        end: JointId,
+        tip: JointId,
+        target: Vec3,
+        weight: Clamped01,
+    ) -> Self {
+        Self {
+            root,
+            mid,
+            end,
+            tip,
+            target,
+            weight,
+            ratio: 1.0,
+        }
+    }
+
+    /// In-range pairwise distinct joints, a finite target and a finite
+    /// ratio. Chain ancestry is checked when the solver runs.
+    fn installable(&self, joints: usize) -> bool {
+        let chain = [self.root, self.mid, self.end, self.tip];
+        chain.iter().all(|joint| joint.index() < joints)
+            && chain
+                .iter()
+                .enumerate()
+                .all(|(index, joint)| chain[index + 1..].iter().all(|other| joint != other))
+            && self.target.is_finite()
+            && self.ratio.is_finite()
+    }
+}
+
 /// One authored aim on a skeleton root (design §8.6).
 ///
-/// `TwoBone` folds a knee/elbow chain; `LookAt` turns one joint so a
-/// local axis points at a target; `Ccd` reaches a tail chain of any
-/// length at a point. [`IkStack`] applies them in order.
+/// `TwoBone` folds a knee/elbow chain; `ThreeBone` the longer
+/// hip/knee/ankle chain; `LookAt` turns one joint so a local axis points at
+/// a target; `Ccd` reaches a tail chain of any length at a point.
+/// [`IkStack`] applies them in order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Effector {
     /// Two-bone chain (knee/elbow), design §8.2.
     TwoBone(TwoBoneIk),
+    /// Three-bone chain (hip/knee/ankle), design §8.2.
+    ThreeBone(ThreeBoneIk),
     /// Two-bone chain with an explicit bend plane, design §8.10.
     PoleTwoBone(TwoBonePole),
     /// Single joint aiming a local axis at a point, design §8.6.
@@ -116,6 +185,7 @@ impl Effector {
     pub fn installable(&self, joints: usize) -> bool {
         match self {
             Self::TwoBone(chain) => chain.installable(joints),
+            Self::ThreeBone(chain) => chain.installable(joints),
             Self::PoleTwoBone(pole) => pole.installable(joints),
             Self::LookAt(look) => look.installable(joints),
             Self::Ccd(chain) => chain.installable(joints),
@@ -239,6 +309,15 @@ impl ControlRig {
                     target: to_model.transform_point3(chain.target),
                     weight: chain.weight,
                 }),
+                Effector::ThreeBone(chain) => Effector::ThreeBone(ThreeBoneIk {
+                    root: chain.root,
+                    mid: chain.mid,
+                    end: chain.end,
+                    tip: chain.tip,
+                    target: to_model.transform_point3(chain.target),
+                    weight: chain.weight,
+                    ratio: chain.ratio,
+                }),
                 Effector::LookAt(look) => Effector::LookAt(LookAt {
                     joint: look.joint,
                     target: to_model.transform_point3(look.target),
@@ -288,10 +367,13 @@ fn base_shift(
     for effector in effectors {
         let chain = match effector {
             Effector::TwoBone(chain) => chain,
-            // Pole chains, look-at and CCD never pull in this version (the
-            // GPU kernel mirrors this): only the plain two-bone shortfall
-            // counts into the base mean.
-            Effector::PoleTwoBone(_) | Effector::LookAt(_) | Effector::Ccd(_) => continue,
+            // Pole chains, three-bone chains, look-at and CCD never pull in
+            // this version (the GPU kernel mirrors this): only the plain
+            // two-bone shortfall counts into the base mean.
+            Effector::PoleTwoBone(_)
+            | Effector::ThreeBone(_)
+            | Effector::LookAt(_)
+            | Effector::Ccd(_) => continue,
         };
         let strength = chain.weight.get();
         let triple = (chain.root.index(), chain.mid.index(), chain.end.index());
@@ -349,6 +431,9 @@ fn apply_effector(
     match effector {
         Effector::TwoBone(constraint) => {
             solve_two_bone_ik(trs, parents, constraint, fk);
+        }
+        Effector::ThreeBone(constraint) => {
+            solve_three_bone_ik(trs, parents, constraint, fk);
         }
         Effector::PoleTwoBone(pole) => {
             solve_two_bone_pole(trs, parents, pole, fk);
@@ -484,6 +569,233 @@ mod tests {
         assert!(moved);
         let halfway = Quat::IDENTITY.slerp(full[0].rotation, 0.5);
         assert!(half[0].rotation.abs_diff_eq(halfway, 1e-4));
+    }
+
+    /// A 4-joint chain (3 unit bones: root, mid, end, tip) solved to
+    /// `target` at `weight` with bend `ratio`.
+    fn solve_three_to(
+        target: Vec3,
+        weight: f32,
+        ratio: f32,
+    ) -> (Vec<JointTrs>, Vec<Option<JointId>>, bool) {
+        let (mut trs, parents) = chain(4);
+        let mut constraint = ThreeBoneIk::new(
+            JointId::from_raw(0),
+            JointId::from_raw(1),
+            JointId::from_raw(2),
+            JointId::from_raw(3),
+            target,
+            Clamped01::new(weight),
+        );
+        constraint.ratio = ratio;
+        let moved = solve_three_bone_ik(&mut trs, &parents, &constraint, &mut FkScratch::default());
+        (trs, parents, moved)
+    }
+
+    #[test]
+    fn a_three_bone_target_aims_the_tip_at_it() {
+        let target = Vec3::new(1.5, 1.0, 0.5);
+        let (trs, _parents, moved) = solve_three_to(target, 1.0, 1.0);
+        assert!(moved);
+        let tip = model_position(&trs, 3);
+        assert!((tip - target).length() < 1e-3, "tip at {tip:?}");
+        // The constructor's ratio keeps mid and end bends equal.
+        assert_eq!(
+            ThreeBoneIk::new(
+                JointId::from_raw(0),
+                JointId::from_raw(1),
+                JointId::from_raw(2),
+                JointId::from_raw(3),
+                target,
+                Clamped01::ONE,
+            )
+            .ratio,
+            1.0
+        );
+    }
+
+    #[test]
+    fn three_bone_bone_lengths_survive_the_solver() {
+        let (trs, _parents, _) = solve_three_to(Vec3::new(0.5, 1.2, -0.3), 1.0, 0.5);
+        for joint in 1..4 {
+            let length = (model_position(&trs, joint) - model_position(&trs, joint - 1)).length();
+            assert!((length - 1.0).abs() < 1e-4, "bone {joint} at {length}");
+        }
+    }
+
+    /// A pose-bent chain (the bend side comes from its own plane, not a
+    /// fallback) still reaches the target with its bone lengths.
+    #[test]
+    fn a_bent_three_bone_chain_reaches_the_target() {
+        let joint = |translation| JointTrs {
+            translation,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        };
+        let offsets = [
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.5, 0.8, 0.2),
+            Vec3::new(0.4, 0.6, -0.3),
+        ];
+        let mut trs: Vec<JointTrs> = offsets.iter().copied().map(joint).collect();
+        trs[1].rotation = Quat::from_rotation_z(0.4);
+        trs[2].rotation = Quat::from_rotation_x(-0.3);
+        let parents = vec![
+            None,
+            Some(JointId::from_raw(0)),
+            Some(JointId::from_raw(1)),
+            Some(JointId::from_raw(2)),
+        ];
+        let target = Vec3::new(0.6, 1.4, 0.5);
+        let constraint = ThreeBoneIk::new(
+            JointId::from_raw(0),
+            JointId::from_raw(1),
+            JointId::from_raw(2),
+            JointId::from_raw(3),
+            target,
+            Clamped01::ONE,
+        );
+        assert!(solve_three_bone_ik(
+            &mut trs,
+            &parents,
+            &constraint,
+            &mut FkScratch::default()
+        ));
+        let tip = model_position(&trs, 3);
+        assert!((tip - target).length() < 1e-3, "tip at {tip:?}");
+        for (joint, offset) in offsets.iter().enumerate().skip(1) {
+            let length = (model_position(&trs, joint) - model_position(&trs, joint - 1)).length();
+            let rest = offset.length();
+            assert!((length - rest).abs() < 1e-3, "bone {joint} at {length}");
+        }
+    }
+
+    #[test]
+    fn three_bone_zero_weight_is_a_noop() {
+        let (trs, _parents, moved) = solve_three_to(Vec3::new(1.5, 1.0, 0.5), 0.0, 1.0);
+        assert!(!moved);
+        assert_eq!(trs[0].rotation, Quat::IDENTITY);
+        assert_eq!(trs[3].rotation, Quat::IDENTITY);
+    }
+
+    #[test]
+    fn an_unreachable_three_bone_target_stretches_to_full_reach() {
+        // Far along +X: the chain straightens onto the target line.
+        let (trs, _parents, moved) = solve_three_to(Vec3::new(10.0, 0.0, 0.0), 1.0, 1.0);
+        assert!(moved);
+        let tip = model_position(&trs, 3);
+        assert!((tip - Vec3::X * 3.0).length() < 1e-3, "tip at {tip:?}");
+    }
+
+    /// The ratio shapes the fold: with `0` the end bone stays parallel to
+    /// the mid one, with `1` it bends twice as far (a different solve).
+    #[test]
+    fn the_three_bone_ratio_shapes_the_fold() {
+        let target = Vec3::new(1.0, 1.5, 0.0);
+        let (straight, _parents, _) = solve_three_to(target, 1.0, 0.0);
+        let (doubled, _parents, _) = solve_three_to(target, 1.0, 1.0);
+        let end_of =
+            |trs: &[JointTrs]| (model_position(trs, 3) - model_position(trs, 2)).normalize();
+        let mid_of =
+            |trs: &[JointTrs]| (model_position(trs, 2) - model_position(trs, 1)).normalize();
+        assert!(
+            end_of(&straight).dot(mid_of(&straight)) > 0.999,
+            "ratio 0 keeps the end straight"
+        );
+        assert!(
+            end_of(&doubled).dot(mid_of(&doubled)) < 0.999,
+            "ratio 1 bends the end"
+        );
+    }
+
+    #[test]
+    fn a_broken_three_bone_chain_never_moves() {
+        let mut fk = FkScratch::default();
+        // Tip is not a descendant of end (a fork).
+        let (mut trs, mut parents) = chain(4);
+        parents[3] = Some(JointId::from_raw(1));
+        let constraint = ThreeBoneIk::new(
+            JointId::from_raw(0),
+            JointId::from_raw(1),
+            JointId::from_raw(2),
+            JointId::from_raw(3),
+            Vec3::new(1.0, 1.0, 0.0),
+            Clamped01::ONE,
+        );
+        assert!(!solve_three_bone_ik(
+            &mut trs,
+            &parents,
+            &constraint,
+            &mut fk
+        ));
+        assert_eq!(trs[0].rotation, Quat::IDENTITY);
+        // A zero-length bone is degenerate too.
+        let (mut trs, parents) = chain(4);
+        trs[2].translation = Vec3::ZERO;
+        assert!(!solve_three_bone_ik(
+            &mut trs,
+            &parents,
+            &constraint,
+            &mut fk
+        ));
+        assert_eq!(trs[1].rotation, Quat::IDENTITY);
+        // And a non-finite ratio is gated out.
+        let (mut trs, parents) = chain(4);
+        let mut bad = constraint;
+        bad.ratio = f32::NAN;
+        assert!(!solve_three_bone_ik(&mut trs, &parents, &bad, &mut fk));
+    }
+
+    /// The §8.7 base pull: a three-bone effector never pulls the base.
+    #[test]
+    fn a_three_bone_effector_never_pulls_the_base() {
+        let (mut trs, parents) = chain(4);
+        let stack = IkStack {
+            effectors: vec![Effector::ThreeBone(ThreeBoneIk::new(
+                JointId::from_raw(0),
+                JointId::from_raw(1),
+                JointId::from_raw(2),
+                JointId::from_raw(3),
+                Vec3::new(10.0, 0.0, 0.0),
+                Clamped01::ONE,
+            ))],
+            base: Some(BasePull {
+                joint: JointId::from_raw(0),
+                weight: Clamped01::ONE,
+            }),
+        };
+        apply_ik_stack(&mut trs, &parents, &stack, &mut FkScratch::default());
+        assert_eq!(trs[0].translation, Vec3::ZERO);
+    }
+
+    #[test]
+    fn a_three_bone_goal_maps_through_the_control_rig() {
+        let rig = ControlRig {
+            goals: vec![Effector::ThreeBone(ThreeBoneIk::new(
+                JointId::from_raw(0),
+                JointId::from_raw(1),
+                JointId::from_raw(2),
+                JointId::from_raw(3),
+                Vec3::new(10.0, 2.0, 0.0),
+                Clamped01::ONE,
+            ))],
+            base: None,
+        };
+        let root_world =
+            Mat4::from_rotation_translation(Quat::from_rotation_z(FRAC_PI_2), Vec3::X * 10.0);
+        let stack = rig.into_stack(root_world);
+        let chain = match stack.effectors[0] {
+            Effector::ThreeBone(chain) => chain,
+            _ => panic!("the goal stays a three-bone chain"),
+        };
+        // World (10, 2, 0) against a root at (10, 0, 0) turned 90° about Z.
+        assert!(
+            (chain.target - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-4,
+            "chain at {:?}",
+            chain.target
+        );
+        assert_eq!(chain.tip, JointId::from_raw(3));
     }
 
     /// A 5-joint tail (4 unit bones) solved to `target` at `weight`.

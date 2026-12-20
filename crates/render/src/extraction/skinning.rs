@@ -110,7 +110,7 @@ pub struct CustomMeshEntry {
     /// The CPU path (pre-skinned rows plus a `JointPose`-built palette) is the
     /// fallback for every failed admission (see
     /// [`IkGpuFallback`](ornis_animation::IkGpuFallback)).
-    pub ik: Option<std::sync::Arc<crate::ik::IkEntry>>,
+    pub ik: Option<crate::ik::Shared<crate::ik::IkEntry>>,
 }
 
 /// Where a custom entry's detail levels come from (#126, step 3).

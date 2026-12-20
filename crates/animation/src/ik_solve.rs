@@ -6,7 +6,7 @@
 
 use glam::{Quat, Vec3};
 
-use crate::ik::{LookAt, TwoBoneIk, TwoBonePole};
+use crate::ik::{LookAt, ThreeBoneIk, TwoBoneIk, TwoBonePole};
 use crate::{JointId, JointTrs};
 
 /// Bone-length floor for the solver: degenerate chains never move.
@@ -379,5 +379,230 @@ pub fn solve_look_at(
     } else {
         trs[index].rotation.slerp(solved, weight)
     };
+    true
+}
+
+// ── Three-bone analytic IK (design §8.2) ─────────────────────────────
+
+/// Bend-parameter grid of the three-bone search: samples over `[0, π]`,
+/// endpoints included. The GPU kernel repeats the count: both sides must
+/// search the same grid for the same fold.
+const THREE_BONE_GRID: usize = 16;
+
+/// Bisection steps after the bracketing grid sample (the GPU repeats it).
+const THREE_BONE_BISECTIONS: usize = 12;
+
+/// Grid angle of sample `index`: `[0, π]` endpoints included.
+fn three_bone_grid(index: usize) -> f32 {
+    std::f32::consts::PI * index as f32 / (THREE_BONE_GRID - 1) as f32
+}
+
+/// The planar chain vector at bend `phi`, in the frame of the first bone:
+/// `x` along it, `y` toward the bend side.
+fn three_bone_vector(phi: f32, l1: f32, l2: f32, l3: f32, ratio: f32) -> (f32, f32) {
+    let a2 = phi;
+    let a3 = phi * (1.0 + ratio);
+    let x = l1 + l2 * a2.cos() + l3 * a3.cos();
+    let y = l2 * a2.sin() + l3 * a3.sin();
+    (x, y)
+}
+
+/// Chain radius at bend `phi`: the length of the root→tip vector when the
+/// bones leave the first at angles `0`, `phi`, `phi·(1 + ratio)`.
+fn three_bone_radius(phi: f32, l1: f32, l2: f32, l3: f32, ratio: f32) -> f32 {
+    let (x, y) = three_bone_vector(phi, l1, l2, l3, ratio);
+    (x * x + y * y).sqrt()
+}
+
+/// Angle of the chain vector at bend `phi` relative to the first bone;
+/// `0` for a fully folded vector, where `atan2` is indeterminate.
+fn three_bone_psi(phi: f32, l1: f32, l2: f32, l3: f32, ratio: f32) -> f32 {
+    let (x, y) = three_bone_vector(phi, l1, l2, l3, ratio);
+    if x * x + y * y <= ZERO_LENGTH * ZERO_LENGTH {
+        0.0
+    } else {
+        y.atan2(x)
+    }
+}
+
+/// Whether the walk from `tip` upward passes `end`, then `mid`, then
+/// `root` — the three-bone form of [`fold_chain`]'s ancestry check.
+fn three_bone_chain(parents: &[Option<JointId>], chain: (usize, usize, usize, usize)) -> bool {
+    let (root, mid, end, tip) = chain;
+    let mut stage = 0u32;
+    let mut cursor = parents.get(tip).copied().flatten();
+    for _ in 0..parents.len() {
+        let Some(id) = cursor else {
+            return false;
+        };
+        let index = id.index();
+        if stage == 0 && index == end {
+            stage = 1;
+        } else if stage == 1 && index == mid {
+            stage = 2;
+        } else if stage == 2 && index == root {
+            return true;
+        }
+        if index >= parents.len() {
+            return false;
+        }
+        cursor = parents[index];
+    }
+    false
+}
+
+/// The in-plane bend side of the three-bone chain, perpendicular to
+/// `dir_t`: the pose's own plane turned into the plane, with the
+/// [`fold_chain`] fallbacks (first bone, second bone, arbitrary axis).
+fn three_bone_side(fk: &FkScratch, chain: (usize, usize, usize, usize), dir_t: Vec3) -> Vec3 {
+    let (root, mid, end, tip) = chain;
+    let b1 = (fk.model_pos[mid] - fk.model_pos[root]).normalize();
+    let b2 = (fk.model_pos[end] - fk.model_pos[mid]).normalize();
+    let chord = (fk.model_pos[tip] - fk.model_pos[mid]).normalize_or_zero();
+    let mut side = dir_t.cross(b1.cross(chord));
+    for bone in [b1, b2] {
+        if side.length_squared() <= ZERO_LENGTH * ZERO_LENGTH {
+            side = bone - dir_t * bone.dot(dir_t);
+        }
+    }
+    if side.length_squared() <= ZERO_LENGTH * ZERO_LENGTH {
+        side = dir_t.any_orthonormal_vector();
+    }
+    side.normalize()
+}
+
+/// The planar fold of the three-bone chain: the bend `phi` whose shape
+/// radius matches `distance` closest.
+///
+/// The reach `R(phi)` is sampled on [`THREE_BONE_GRID`] points; the target
+/// distance is clamped to the sampled range, bracketed by the sign change
+/// of `R - d` with the closest endpoints, then bisected
+/// [`THREE_BONE_BISECTIONS`] times. Every step is a plain arithmetic
+/// comparison so the GPU kernel reproduces it exactly.
+fn three_bone_phi(l1: f32, l2: f32, l3: f32, ratio: f32, distance: f32) -> f32 {
+    let mut min_r = three_bone_radius(0.0, l1, l2, l3, ratio);
+    let mut max_r = min_r;
+    let mut nearest = 0.0;
+    let mut nearest_err = (min_r - distance).abs();
+    for index in 1..THREE_BONE_GRID {
+        let phi = three_bone_grid(index);
+        let r = three_bone_radius(phi, l1, l2, l3, ratio);
+        min_r = min_r.min(r);
+        max_r = max_r.max(r);
+        let err = (r - distance).abs();
+        if err < nearest_err {
+            nearest_err = err;
+            nearest = phi;
+        }
+    }
+    let d = distance.clamp(min_r, max_r);
+    // Bracket: the grid interval with a sign change of `R - d` whose
+    // endpoints are closest to `d` (the first wins ties).
+    let mut best: Option<(f32, f32, f32)> = None;
+    let mut lo = 0.0;
+    let mut lo_sign = three_bone_radius(0.0, l1, l2, l3, ratio) - d;
+    for index in 1..THREE_BONE_GRID {
+        let hi = three_bone_grid(index);
+        let hi_sign = three_bone_radius(hi, l1, l2, l3, ratio) - d;
+        if lo_sign * hi_sign <= 0.0 {
+            let err = lo_sign.abs().min(hi_sign.abs());
+            if best.is_none_or(|(best_err, _, _)| err < best_err) {
+                best = Some((err, lo, hi));
+            }
+        }
+        lo = hi;
+        lo_sign = hi_sign;
+    }
+    let (mut lo, mut hi) = best.map_or((nearest, nearest), |(_, lo, hi)| (lo, hi));
+    let mut lo_sign = three_bone_radius(lo, l1, l2, l3, ratio) - d;
+    for _ in 0..THREE_BONE_BISECTIONS {
+        let mid = (lo + hi) / 2.0;
+        let mid_sign = three_bone_radius(mid, l1, l2, l3, ratio) - d;
+        if mid_sign * lo_sign <= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+            lo_sign = mid_sign;
+        }
+    }
+    (lo + hi) / 2.0
+}
+
+/// Solves one three-bone constraint against a local-TRS pose.
+///
+/// Rotates `root`, `mid` and `end` in their local frames so `tip` reaches
+/// `constraint.target` (clamped to the chain's reach), slerped by the
+/// constraint weight. The chain folds to the planar shape `phi`, the
+/// target direction fixed, and every bone is aimed at its shape direction
+/// in order (FK refreshed before each write, as the two-bone aim does).
+/// `parents` is the skeleton parent chain (parents before children);
+/// `fk` is the caller's reusable [`FkScratch`]. Returns whether the pose
+/// changed; degenerate input (bad joints, non-chain, zero-length bones,
+/// zero-length target offset, weight `0`) is a strict no-op.
+// qual:allow(iosp) reason: "one solver: validation, the planar fold and the three aims are the algorithm; there is no host state to split out"
+pub fn solve_three_bone_ik(
+    trs: &mut [JointTrs],
+    parents: &[Option<JointId>],
+    constraint: &ThreeBoneIk,
+    fk: &mut FkScratch,
+) -> bool {
+    let chain = (
+        constraint.root.index(),
+        constraint.mid.index(),
+        constraint.end.index(),
+        constraint.tip.index(),
+    );
+    let weight = constraint.weight.get();
+    fk_model(trs, parents, fk);
+    let bound = chain.0.max(chain.1).max(chain.2).max(chain.3);
+    if bound >= fk.model_pos.len()
+        || parents.len() != fk.model_pos.len()
+        || !constraint.target.is_finite()
+        || !constraint.ratio.is_finite()
+        || weight <= 0.0
+        || !three_bone_chain(parents, chain)
+    {
+        return false;
+    }
+    let (root, mid, end, tip) = chain;
+    let (p0, p1, p2, p3) = (
+        fk.model_pos[root],
+        fk.model_pos[mid],
+        fk.model_pos[end],
+        fk.model_pos[tip],
+    );
+    let (l1, l2, l3) = ((p1 - p0).length(), (p2 - p1).length(), (p3 - p2).length());
+    if l1 <= ZERO_LENGTH || l2 <= ZERO_LENGTH || l3 <= ZERO_LENGTH {
+        return false;
+    }
+    let to_target = constraint.target - p0;
+    let distance = to_target.length();
+    if distance <= ZERO_LENGTH {
+        return false;
+    }
+    let dir_t = to_target / distance;
+    let e1 = three_bone_side(fk, chain, dir_t);
+    let phi = three_bone_phi(l1, l2, l3, constraint.ratio, distance);
+    let psi = three_bone_psi(phi, l1, l2, l3, constraint.ratio);
+    // Bone directions of the fold: the first cancels the chain-vector angle,
+    // the others add their bend on top.
+    let angle = |theta: f32| dir_t * theta.cos() + e1 * theta.sin();
+    let aims = [
+        (root, mid, angle(-psi)),
+        (mid, end, angle(phi - psi)),
+        (end, tip, angle(phi * (1.0 + constraint.ratio) - psi)),
+    ];
+    for (joint, child, desired) in aims {
+        fk_model(trs, parents, fk);
+        let current = (fk.model_pos[child] - fk.model_pos[joint]).normalize();
+        let delta = arc_rotation(current, desired);
+        let frame = parent_model_rot(&fk.model_rot[..], parents, joint);
+        let solved = frame.inverse() * delta * frame * trs[joint].rotation;
+        trs[joint].rotation = if weight >= 1.0 {
+            solved
+        } else {
+            trs[joint].rotation.slerp(solved, weight)
+        };
+    }
     true
 }

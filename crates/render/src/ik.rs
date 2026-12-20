@@ -175,7 +175,9 @@ impl IkBuffers {
 /// Per-root buffer cache of the IK pre-pass: one [`IkBuffers`] per skeleton
 /// root, reused while the frame's data fits.
 #[derive(Default)]
-pub struct IkBufferCache(std::collections::HashMap<ornis_core::Entity, std::sync::Arc<IkBuffers>>);
+pub struct IkBufferCache(
+    std::collections::HashMap<ornis_core::Entity, crate::ik::Shared<IkBuffers>>,
+);
 
 impl IkBufferCache {
     /// Stages one root group: patches the record's slot list, uploads the
@@ -213,11 +215,11 @@ impl IkBufferCache {
         let buffers = self
             .0
             .entry(entry.root)
-            .or_insert_with(|| std::sync::Arc::new(IkBuffers::with_sizes(device, &bytes)));
+            .or_insert_with(|| crate::ik::Shared::new(IkBuffers::with_sizes(device, &bytes)));
         if !buffers.fits(&bytes) {
-            *buffers = std::sync::Arc::new(IkBuffers::with_sizes(device, &bytes));
+            *buffers = crate::ik::Shared::new(IkBuffers::with_sizes(device, &bytes));
         }
-        let buffers = std::sync::Arc::clone(buffers);
+        let buffers = crate::ik::Shared::clone(buffers);
         // An empty block (an effector-less stack) has nothing to upload;
         // `write_buffer` rejects empty data.
         let write = |buffer: &wgpu::Buffer, words: &[u32]| {
@@ -242,7 +244,7 @@ impl IkBufferCache {
 /// Uploaded GPU buffers of one entry's IK pass.
 pub struct IkDraw {
     /// The root's cached buffers.
-    pub buffers: std::sync::Arc<IkBuffers>,
+    pub buffers: Shared<IkBuffers>,
     /// Root records to dispatch.
     pub root_count: u32,
     /// Palette slots the solve writes, in slot order.
@@ -262,6 +264,15 @@ fn storage(read_only: bool) -> wgpu::BindingType {
         min_binding_size: None,
     }
 }
+
+/// Shared ownership of a staged record: `Arc` on native (the frame can record
+/// passes in parallel), `Rc` on wasm (one thread there, and wgpu handles are
+/// not `Send`/`Sync`, which only trips `arc_with_non_send_sync`).
+#[cfg(not(target_arch = "wasm32"))]
+pub type Shared<T> = std::sync::Arc<T>;
+/// Single-threaded twin of the native `Arc` alias (wasm: one render thread).
+#[cfg(target_arch = "wasm32")]
+pub type Shared<T> = std::rc::Rc<T>;
 
 /// The IK compute pass: pipeline plus bind-group layout.
 pub struct IkCompute {

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1111) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+// qual:allow(srp, file_length=1490) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
 //! The IK → FK → palette compute pass.
 //!
 //! One invocation per root record. The pass copies the root's pre-IK local
@@ -20,14 +20,15 @@ use ornis_gpu_shader::gpu_entry;
 use crate::layout::{
     COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS, EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT,
     EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_CONE, KIND_HINGE,
-    KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_TWO_BONE, LAST_LANE, LOCALS, META_BASE_ENABLED,
-    META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT, META_EFFECTOR_OFFSET, META_JOINT_COUNT,
-    META_LOCALS_OFFSET, META_MODELS_OFFSET, META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT,
-    META_SLOT_LIST_OFFSET, PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS,
-    PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT,
-    SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT, SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION,
-    SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION, SCRATCH_SCALE, SCRATCH_TRANSLATION,
-    SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS, SKELETON_PARENT, SLOTS,
+    KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_THREE_BONE, KIND_TWO_BONE, LAST_LANE, LOCALS,
+    META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
+    META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET, META_ROOT,
+    META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET, PALETTE_JOINT_WORDS,
+    PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH,
+    SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT,
+    SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION,
+    SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS,
+    SKELETON_PARENT, SLOTS,
 };
 use crate::math::{M4, Quat, V3, V4, abs_f32, finite};
 
@@ -50,7 +51,7 @@ fn max_f32(a: f32, b: f32) -> f32 {
 // The swaps are written out: `core::mem::swap` lowers to pointer arguments
 // the translator rejects, while scalar moves stay in the supported subset.
 #[allow(clippy::manual_swap)]
-fn triangle_area(a: f32, b: f32, c: f32) -> f32 {
+fn ik_triangle_area(a: f32, b: f32, c: f32) -> f32 {
     let mut a = a;
     let mut b = b;
     let mut c = c;
@@ -409,25 +410,25 @@ fn fold_chain(
     if d_raw <= ZERO_LENGTH {
         return 0;
     }
-    let dir_t = to_target.scale(1.0 / d_raw);
-    let mut side = dir_t.cross(u.cross(v).div(l1 * l2));
+    let dir_t = to_target.scale_v3(1.0 / d_raw);
+    let mut side = dir_t.cross3(u.cross3(v).div(l1 * l2));
     if has_pole != 0 {
         // The explicit plane (design §8.10): the pole's component off the
         // target line, exactly like the CPU `fold_chain_side`.
-        side = pole.sub(dir_t.scale(pole.dot(dir_t)));
+        side = pole.sub(dir_t.scale_v3(pole.dot(dir_t)));
     }
     // The pose's own bend side, bone by bone (the CPU loop over `[u/l1, v/l2]`,
     // unrolled: a local array would need a dynamic index).
     let bone = u.div(l1);
     if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
-        side = bone.sub(dir_t.scale(bone.dot(dir_t)));
+        side = bone.sub(dir_t.scale_v3(bone.dot(dir_t)));
     }
     let bone = v.div(l2);
     if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
-        side = bone.sub(dir_t.scale(bone.dot(dir_t)));
+        side = bone.sub(dir_t.scale_v3(bone.dot(dir_t)));
     }
     if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
-        side = dir_t.any_orthonormal_vector();
+        side = dir_t.v3_orthonormal();
     }
     let side = side.normalize();
     let min_reach = abs_f32(l1 - l2) + ZERO_LENGTH;
@@ -435,9 +436,12 @@ fn fold_chain(
     let cos_root = clamp_f32((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d), -1.0, 1.0);
     // Kahan's stable area for the sine (see the CPU `triangle_area`): near
     // full extension the angle is ill-conditioned while the area is not.
-    let sin_root = (2.0 * triangle_area(l1, l2, d)) / (l1 * d);
-    let u_desired = dir_t.scale(cos_root).add(side.scale(sin_root));
-    let v_desired = dir_t.scale(d).sub(u_desired.scale(l1)).normalize_or_zero();
+    let sin_root = (2.0 * ik_triangle_area(l1, l2, d)) / (l1 * d);
+    let u_desired = dir_t.scale_v3(cos_root).add(side.scale_v3(sin_root));
+    let v_desired = dir_t
+        .scale_v3(d)
+        .sub(u_desired.scale_v3(l1))
+        .v3_normalize_or_zero();
     if v_desired == V3::ZERO {
         return 0;
     }
@@ -478,24 +482,24 @@ fn write_aim(
     let root_local = local_rotation(scratch, base, root);
     let mid_local = local_rotation(scratch, base, mid);
     let solved_root = root_frame
-        .inverse()
+        .quat_inverse()
         .mul(delta_root)
         .mul(root_frame)
         .mul(root_local);
     let solved_mid = mid_frame
-        .inverse()
+        .quat_inverse()
         .mul(delta_mid)
         .mul(mid_frame)
         .mul(mid_local);
     let root_value = if weight >= 1.0 {
         solved_root
     } else {
-        root_local.slerp(solved_root, weight)
+        root_local.quat_slerp(solved_root, weight)
     };
     let mid_value = if weight >= 1.0 {
         solved_mid
     } else {
-        mid_local.slerp(solved_mid, weight)
+        mid_local.quat_slerp(solved_mid, weight)
     };
     set_local_rotation(scratch, base, root, root_value);
     set_local_rotation(scratch, base, mid, mid_value);
@@ -569,7 +573,7 @@ fn aimed_local(
     let delta = Quat::from_rotation_arc(current.normalize(), target.normalize());
     let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, joint);
     parent
-        .inverse()
+        .quat_inverse()
         .mul(delta)
         .mul(model_rotation(scratch, base, joint))
 }
@@ -622,7 +626,7 @@ fn solve_look_at(
     let value = if weight >= 1.0 {
         solved
     } else {
-        local.slerp(solved, weight)
+        local.quat_slerp(solved, weight)
     };
     set_local_rotation(scratch, base, index, value);
     1
@@ -828,7 +832,7 @@ fn solve_ccd(
         while running == 1 && cursor != JOINT_NONE && cursor < joint_count && step < joint_count {
             let original = load_quat(scratch, base + cursor * SCRATCH_JOINT_WORDS + SCRATCH_MODEL);
             let current = local_rotation(scratch, base, cursor);
-            set_local_rotation(scratch, base, cursor, original.slerp(current, weight));
+            set_local_rotation(scratch, base, cursor, original.quat_slerp(current, weight));
             if cursor == root {
                 running = 0;
             } else {
@@ -837,6 +841,282 @@ fn solve_ccd(
             step += 1;
         }
     }
+    1
+}
+
+/// Bend-parameter grid of the three-bone search (the CPU reference's
+/// `THREE_BONE_GRID`): both sides search the same samples.
+const THREE_BONE_GRID: u32 = 16;
+/// Bisection steps after the bracketing grid sample (the CPU reference's).
+const THREE_BONE_BISECTIONS: u32 = 12;
+
+/// Grid angle of sample `index`: `[0, π]` endpoints included.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn three_bone_grid(index: u32) -> f32 {
+    PI * (index as f32) / ((THREE_BONE_GRID - 1) as f32)
+}
+
+/// The planar chain vector at bend `phi` in the first bone's frame (`x`
+/// along it, `y` toward the bend side; `z` unused) — the CPU
+/// `three_bone_vector`.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn three_bone_vector(phi: f32, l1: f32, l2: f32, l3: f32, ratio: f32) -> V3 {
+    let a2 = phi;
+    let a3 = phi * (1.0 + ratio);
+    let x = l1 + l2 * ornis_gpu_shader::cos(a2) + l3 * ornis_gpu_shader::cos(a3);
+    let y = l2 * ornis_gpu_shader::sin(a2) + l3 * ornis_gpu_shader::sin(a3);
+    V3::new(x, y, 0.0)
+}
+
+/// Chain radius at bend `phi` (the CPU `three_bone_radius`).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn three_bone_radius(phi: f32, l1: f32, l2: f32, l3: f32, ratio: f32) -> f32 {
+    let vector = three_bone_vector(phi, l1, l2, l3, ratio);
+    ornis_gpu_shader::sqrt(vector.x * vector.x + vector.y * vector.y)
+}
+
+/// Chain-vector angle at bend `phi`, relative to the first bone (the CPU
+/// `three_bone_psi`); `0` for a fully folded vector, where `atan2` is
+/// indeterminate.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn three_bone_psi(phi: f32, l1: f32, l2: f32, l3: f32, ratio: f32) -> f32 {
+    let vector = three_bone_vector(phi, l1, l2, l3, ratio);
+    let mut angle = 0.0;
+    if vector.x * vector.x + vector.y * vector.y > ZERO_LENGTH * ZERO_LENGTH {
+        angle = ornis_gpu_shader::atan2(vector.y, vector.x);
+    }
+    angle
+}
+
+/// The bend `phi` whose chain radius matches `distance` closest (the CPU
+/// `three_bone_phi`): grid bracket, then bisection.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn three_bone_phi(l1: f32, l2: f32, l3: f32, ratio: f32, distance: f32) -> f32 {
+    let mut min_r = three_bone_radius(0.0, l1, l2, l3, ratio);
+    let mut max_r = min_r;
+    let mut nearest = 0.0;
+    let mut nearest_err = abs_f32(min_r - distance);
+    let mut index = 1u32;
+    while index < THREE_BONE_GRID {
+        let phi = three_bone_grid(index);
+        let r = three_bone_radius(phi, l1, l2, l3, ratio);
+        if r < min_r {
+            min_r = r;
+        }
+        if r > max_r {
+            max_r = r;
+        }
+        let err = abs_f32(r - distance);
+        if err < nearest_err {
+            nearest_err = err;
+            nearest = phi;
+        }
+        index += 1;
+    }
+    let d = clamp_f32(distance, min_r, max_r);
+    let mut best_lo = 0.0;
+    let mut best_hi = 0.0;
+    let mut best_err = f32::MAX;
+    let mut found = 0u32;
+    let mut lo = 0.0;
+    let mut lo_sign = three_bone_radius(0.0, l1, l2, l3, ratio) - d;
+    index = 1;
+    while index < THREE_BONE_GRID {
+        let hi = three_bone_grid(index);
+        let hi_sign = three_bone_radius(hi, l1, l2, l3, ratio) - d;
+        if lo_sign * hi_sign <= 0.0 {
+            let lo_err = abs_f32(lo_sign);
+            let hi_err = abs_f32(hi_sign);
+            let err = if lo_err < hi_err { lo_err } else { hi_err };
+            if found == 0 || err < best_err {
+                best_err = err;
+                best_lo = lo;
+                best_hi = hi;
+                found = 1;
+            }
+        }
+        lo = hi;
+        lo_sign = hi_sign;
+        index += 1;
+    }
+    if found == 0 {
+        best_lo = nearest;
+        best_hi = nearest;
+    }
+    let mut lo = best_lo;
+    let mut hi = best_hi;
+    let mut lo_sign = three_bone_radius(lo, l1, l2, l3, ratio) - d;
+    let mut step = 0u32;
+    while step < THREE_BONE_BISECTIONS {
+        let mid = (lo + hi) / 2.0;
+        let mid_sign = three_bone_radius(mid, l1, l2, l3, ratio) - d;
+        if mid_sign * lo_sign <= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+            lo_sign = mid_sign;
+        }
+        step += 1;
+    }
+    (lo + hi) / 2.0
+}
+
+/// Aims `joint`'s bone (the segment toward `child`) at `desired` in the
+/// joint's parent frame, blended by `weight` (the CPU three-bone write).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=8) reason: "the buffers and offsets plus the joint, its child, the desired direction and the blend"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+#[allow(clippy::too_many_arguments)]
+fn aim_bone(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint: u32,
+    child: u32,
+    desired: V3,
+    weight: f32,
+) {
+    let current = model_position(scratch, base, child)
+        .sub(model_position(scratch, base, joint))
+        .normalize();
+    let delta = Quat::from_rotation_arc(current, desired);
+    let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, joint);
+    let local = local_rotation(scratch, base, joint);
+    let solved = parent.quat_inverse().mul(delta).mul(parent).mul(local);
+    let value = if weight >= 1.0 {
+        solved
+    } else {
+        local.quat_slerp(solved, weight)
+    };
+    set_local_rotation(scratch, base, joint, value);
+}
+
+/// Solves one three-bone effector (the CPU `solve_three_bone_ik`): fold the
+/// chain to the planar shape `phi`, then aim every bone at its shape
+/// direction in order. Returns whether the pose changed.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=7) reason: "the scratch, skeleton and effector addresses: one solve's whole input"
+// qual:allow(complexity, max_cyclomatic=26) reason: "the solver mirrors the CPU reference guard for guard; each one is a documented no-op case"
+// qual:allow(complexity, max_function_lines=110) reason: "one solver stage: the CPU reference is one function too, and splitting it would duplicate the fold"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn solve_three_bone(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+) -> u32 {
+    let root = effectors.load(effector + EFFECTOR_JOINTS);
+    let mid = effectors.load(effector + EFFECTOR_JOINTS + 1);
+    let end = effectors.load(effector + EFFECTOR_JOINTS + 2);
+    // The tip has no joint lane: `target.w` carries it as a float.
+    let tip_value = load_f32(effectors, effector + EFFECTOR_TARGET + LAST_LANE);
+    let weight = load_f32(effectors, effector + EFFECTOR_WEIGHT);
+    // The ratio rides the aim lane.
+    let ratio = load_f32(effectors, effector + EFFECTOR_AIM);
+    let target = load_v3(effectors, effector + EFFECTOR_TARGET);
+    if root >= joint_count
+        || mid >= joint_count
+        || end >= joint_count
+        || finite(tip_value) == 0
+        || tip_value < 0.0
+        || tip_value >= (joint_count as f32)
+        || finite(target.x) * finite(target.y) * finite(target.z) == 0
+        || finite(ratio) == 0
+        || weight <= 0.0
+    {
+        return 0;
+    }
+    let tip = tip_value as u32;
+    // Chain check: the walk from `tip` upward passes `end`, then `mid`,
+    // then `root`.
+    let mut stage = 0u32;
+    let mut cursor = parent_of(skeleton, skeleton_base, tip);
+    let mut step = 0u32;
+    let mut valid = 0u32;
+    while step < joint_count && cursor != JOINT_NONE && cursor < joint_count {
+        if stage == 0 && cursor == end {
+            stage = 1;
+        } else if stage == 1 && cursor == mid {
+            stage = 2;
+        } else if stage == 2 && cursor == root {
+            valid = 1;
+            stage = 3;
+        }
+        cursor = parent_of(skeleton, skeleton_base, cursor);
+        step += 1;
+    }
+    if valid == 0 {
+        return 0;
+    }
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    let p0 = model_position(scratch, base, root);
+    let p1 = model_position(scratch, base, mid);
+    let p2 = model_position(scratch, base, end);
+    let p3 = model_position(scratch, base, tip);
+    let b1 = p1.sub(p0);
+    let b2 = p2.sub(p1);
+    let b3 = p3.sub(p2);
+    let (l1, l2, l3) = (b1.length(), b2.length(), b3.length());
+    if l1 <= ZERO_LENGTH || l2 <= ZERO_LENGTH || l3 <= ZERO_LENGTH {
+        return 0;
+    }
+    let to_target = target.sub(p0);
+    let distance = to_target.length();
+    if distance <= ZERO_LENGTH {
+        return 0;
+    }
+    let dir_t = to_target.div(distance);
+    // Bend side: the pose's plane turned into the plane, then the CPU
+    // fallbacks (first bone, second bone, arbitrary axis).
+    let chord = p3.sub(p1);
+    let bone1 = b1.normalize();
+    let bone2 = b2.normalize();
+    let mut side = dir_t.cross3(bone1.cross3(chord.v3_normalize_or_zero()));
+    if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
+        side = bone1.sub(dir_t.scale_v3(bone1.dot(dir_t)));
+    }
+    if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
+        side = bone2.sub(dir_t.scale_v3(bone2.dot(dir_t)));
+    }
+    if side.dot(side) <= ZERO_LENGTH * ZERO_LENGTH {
+        side = dir_t.v3_orthonormal();
+    }
+    let e1 = side.normalize();
+    let phi = three_bone_phi(l1, l2, l3, ratio, distance);
+    let psi = three_bone_psi(phi, l1, l2, l3, ratio);
+    // Bone directions of the fold: the first cancels the chain-vector
+    // angle, the others add their bend on top.
+    let a1 = -psi;
+    let a2 = phi - psi;
+    let a3 = phi * (1.0 + ratio) - psi;
+    let u1 = dir_t
+        .scale_v3(ornis_gpu_shader::cos(a1))
+        .add(e1.scale_v3(ornis_gpu_shader::sin(a1)));
+    let u2 = dir_t
+        .scale_v3(ornis_gpu_shader::cos(a2))
+        .add(e1.scale_v3(ornis_gpu_shader::sin(a2)));
+    let u3 = dir_t
+        .scale_v3(ornis_gpu_shader::cos(a3))
+        .add(e1.scale_v3(ornis_gpu_shader::sin(a3)));
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    aim_bone(
+        scratch,
+        base,
+        skeleton,
+        skeleton_base,
+        root,
+        mid,
+        u1,
+        weight,
+    );
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    aim_bone(scratch, base, skeleton, skeleton_base, mid, end, u2, weight);
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    aim_bone(scratch, base, skeleton, skeleton_base, end, tip, u3, weight);
     1
 }
 
@@ -879,7 +1159,7 @@ fn limit_hinge(
     min: f32,
     max: f32,
 ) -> u32 {
-    let axis = axis.normalize_or_zero();
+    let axis = axis.v3_normalize_or_zero();
     if axis == V3::ZERO || finite(min) == 0 || finite(max) == 0 || min > max {
         return 0;
     }
@@ -904,12 +1184,12 @@ fn limit_cone(
     axis: V3,
     half_angle: f32,
 ) -> u32 {
-    let axis = axis.normalize_or_zero();
+    let axis = axis.v3_normalize_or_zero();
     if axis == V3::ZERO || finite(half_angle) == 0 || half_angle < 0.0 || half_angle > PI {
         return 0;
     }
     let rotation = local_rotation(scratch, base, joint);
-    let current = rotation.rotate(axis).normalize_or_zero();
+    let current = rotation.rotate(axis).v3_normalize_or_zero();
     if current == V3::ZERO {
         return 0;
     }
@@ -919,11 +1199,13 @@ fn limit_cone(
     if cosine >= half_cos {
         return 1;
     }
-    let perpendicular = current.sub(axis.scale(cosine)).normalize_or_zero();
+    let perpendicular = current.sub(axis.scale_v3(cosine)).v3_normalize_or_zero();
     if perpendicular == V3::ZERO {
         return 0;
     }
-    let boundary = axis.scale(half_cos).add(perpendicular.scale(half_sin));
+    let boundary = axis
+        .scale_v3(half_cos)
+        .add(perpendicular.scale_v3(half_sin));
     set_local_rotation(
         scratch,
         base,
@@ -945,7 +1227,7 @@ fn limit_swing_twist(
     swing_limit: f32,
     twist_limit: f32,
 ) -> u32 {
-    let axis = twist_axis.normalize_or_zero();
+    let axis = twist_axis.v3_normalize_or_zero();
     if axis == V3::ZERO
         || finite(swing_limit) == 0
         || finite(twist_limit) == 0
@@ -984,7 +1266,7 @@ fn limit_swing_twist(
     let mut sz = swing_part.z;
     let mut sw = swing_part.w;
     if swing_angle > swing_limit {
-        let direction = swing_axis.normalize_or_zero();
+        let direction = swing_axis.v3_normalize_or_zero();
         if direction == V3::ZERO {
             return 0;
         }
@@ -1070,7 +1352,7 @@ fn pull_contribution(
     }
     *pull = to_target
         .div(distance)
-        .scale(max_f32(distance - reach, 0.0) * strength);
+        .scale_v3(max_f32(distance - reach, 0.0) * strength);
     *weight_out = strength;
     1
 }
@@ -1130,12 +1412,17 @@ fn pull_base(
     if weight_sum <= 0.0 {
         return;
     }
-    let shift = total.div(weight_sum).scale(base_weight);
+    let shift = total.div(weight_sum).scale_v3(base_weight);
     if shift.is_finite() == 0 {
         return;
     }
     let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, base_joint);
-    add_local_translation(scratch, base, base_joint, parent.inverse().rotate(shift));
+    add_local_translation(
+        scratch,
+        base,
+        base_joint,
+        parent.quat_inverse().rotate(shift),
+    );
 }
 
 /// Applies every effector in order (the CPU `apply_ik_stack` tail).
@@ -1180,6 +1467,16 @@ fn apply_effectors(
             );
         } else if kind == KIND_CCD {
             solve_ccd(
+                scratch,
+                base,
+                skeleton,
+                skeleton_base,
+                joint_count,
+                effector,
+                effectors,
+            );
+        } else if kind == KIND_THREE_BONE {
+            solve_three_bone(
                 scratch,
                 base,
                 skeleton,
