@@ -4087,12 +4087,16 @@ mod contact_scene_tests {
     }
 
     /// SixDof device dual: per-axis locked (linear X, angular Z) and limited
-    /// (linear Y, angular Y) rows plus the dual-owned `sacc` accumulators must
-    /// match the real CPU `dual_update` term by term over two passes.
+    /// (linear Y upper, angular Y lower) rows plus the dual-owned `sacc`
+    /// accumulators must match the real CPU `dual_update` term by term over
+    /// two passes.
     ///
-    /// The fixture warms every dual lane and pushes both limited axes past
-    /// their windows, so the locked equality, the one-sided limit state and
-    /// its penalty ramp are all exercised.
+    /// The fixture warms every dual lane and moves both limited axes clearly
+    /// outside their windows (upper for linear Y, lower for angular Y), so the
+    /// regularized violation stays far from the `C_EPS` deadband, where driver
+    /// `atan2` rounding could otherwise decide the update. The locked
+    /// equality, the one-sided limit state and its penalty ramp are all
+    /// exercised.
     #[test]
     fn device_joint_dual_matches_cpu_for_sixdof() {
         use crate::joint::AxisConfig;
@@ -4136,26 +4140,20 @@ mod contact_scene_tests {
         cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
         cpu.bodies[1].position = Vec3::new(2.07, 0.34, -0.03);
         cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
-        cpu.bodies[1].orientation = Quat::from_rotation_y(0.5) * Quat::from_rotation_z(-0.4);
+        // Relative Y twist ≈ -1.2 rad: the angular Y window (-0.2..0.2) is
+        // left by a wide margin, so rounding cannot flip the limit decision.
+        cpu.bodies[1].orientation = Quat::from_rotation_y(-0.9) * Quat::from_rotation_z(-0.4);
         let (systems, rows, scene) = cpu
             .gpu_avbd_multi_scene_systems(DT_STEP)
             .expect("joint scene");
         assert_eq!(scene.joints, 1);
         assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
-        // qual:allow(dry, fragment) reason: "pose staging repeats every device joint oracle; the dual fixture values are the subject"
-        let poses: Vec<_> = cpu
-            .bodies
-            .iter()
-            .map(|body| {
-                crate::gpu::GpuAvbdPose::new(body.position.to_array(), body.orientation.to_array())
-            })
-            .collect();
-        // qual:allow(dry, fragment) reason: "solver setup repeats every device joint oracle; the packed SixDof record is the subject"
+        let poses = gpu_poses(&cpu);
         let solver =
             crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 128, 1024)
                 .expect("multi solver");
-        solver.upload(&systems, &rows).expect("systems upload");
         solver.upload_poses(&poses);
+        solver.upload(&systems, &rows).expect("systems upload");
         let scene_id = solver.upload_scene(&scene).expect("scene upload");
         for pass in 0..2 {
             cpu.dual_update();
@@ -4176,9 +4174,20 @@ mod contact_scene_tests {
                 );
             }
         }
+        // Only the limited lanes commit one-sided forces: linear Y (upper,
+        // index 1, positive) and angular Y (lower, index 4, negative). The
+        // other lanes are pre-seeded, so they cannot prove engagement. The
+        // magnitude gate rules out a deadband-only update: with the axes well
+        // outside their windows the committed force is O(1e2), not rounding.
         assert!(
-            cpu.joints[0].sacc.iter().any(|value| *value != 0.0),
-            "the six-DOF fixture must engage a limited axis"
+            cpu.joints[0].sacc[1] > 1.0,
+            "upper-limited linear Y must commit a positive force, sacc = {:?}",
+            cpu.joints[0].sacc
+        );
+        assert!(
+            cpu.joints[0].sacc[4] < -1.0,
+            "lower-limited angular Y must commit a negative force, sacc = {:?}",
+            cpu.joints[0].sacc
         );
     }
 
