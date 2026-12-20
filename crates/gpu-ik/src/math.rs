@@ -566,8 +566,10 @@ const ACOS_C3: f32 = -0.050_174_303;
 const ACOS_C2: f32 = 0.088_978_99;
 /// Minimax coefficient, `x`.
 const ACOS_C1: f32 = -0.214_598_8;
-/// Minimax coefficient, the constant term (`π/2`).
-const ACOS_C0: f32 = core::f32::consts::FRAC_PI_2;
+/// Minimax coefficient, the constant term (`π/2`, one ulp below the f32
+/// `FRAC_PI_2` constant: glam's literal is what the CPU rounds with).
+#[allow(clippy::approx_constant)]
+const ACOS_C0: f32 = 1.570_796_3;
 
 #[cfg(test)]
 mod tests {
