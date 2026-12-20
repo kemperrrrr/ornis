@@ -3,9 +3,11 @@
 //! Contacts and joints share one upload token and buffer. This module owns the
 //! joint record ABI while `avbd_scene` owns the surrounding pair/point packing.
 //! The kernel assembles Ball, Fixed, Revolute, Prismatic, Distance, Rope,
-//! Spring, Wheel, SixDof and Motor records from these; Gear keeps the CPU
-//! sweep (its coordination pass reads other joints and engine-level phase
-//! memory).
+//! Spring, Wheel and Motor records from these. Gear keeps the CPU sweep (its
+//! coordination pass reads other joints and engine-level phase memory), and
+//! SixDof also stays on the CPU for now: its record layout exists, but the
+//! measured device dual diverges from the CPU (see
+//! [`crate::avbd::AvbdEngine::gpu_scene_supported`]).
 
 use super::avbd_scene::{GpuContactScene, GpuContactSceneError, f32_index};
 
@@ -141,7 +143,9 @@ impl GpuJointKind {
     fn linear_rows(self) -> f32 {
         match self {
             Self::Ball | Self::Fixed | Self::Revolute => FULL_ROWS,
-            Self::Prismatic | Self::Wheel => TANGENT_ROWS,
+            // Two perpendicular rows plus the suspension/rigid-slide row.
+            Self::Wheel => FULL_ROWS,
+            Self::Prismatic => TANGENT_ROWS,
             Self::Distance | Self::Rope | Self::Spring => 1.0,
             Self::SixDof => FULL_ROWS,
             Self::Motor => 0.0,
@@ -483,6 +487,9 @@ mod tests {
         for (axis, expected) in [0.0, 0.0, 1.0].into_iter().enumerate() {
             assert_eq!(scene.words[base + JOINT_BX_A + axis], expected);
         }
+        for (axis, expected) in [1.0, 0.0, 0.0].into_iter().enumerate() {
+            assert_eq!(scene.words[base + JOINT_BX_B + axis], expected);
+        }
         // Axis configs: locked/free/limited linear, free/limited/locked angular.
         for (axis, code) in [1.0, 0.0, 2.0].into_iter().enumerate() {
             assert_eq!(scene.words[base + JOINT_SIX_LIN_CODE + axis], code);
@@ -511,7 +518,7 @@ mod tests {
             (GpuJointKind::Rope, 5.0, 1.0, 0.0),
             (GpuJointKind::Spring, 6.0, 1.0, 0.0),
             (GpuJointKind::Motor, 7.0, 0.0, 0.0),
-            (GpuJointKind::Wheel, 8.0, 2.0, 2.0),
+            (GpuJointKind::Wheel, 8.0, 3.0, 2.0),
             (GpuJointKind::SixDof, 9.0, 3.0, 3.0),
         ];
         for (kind, code, linear, angular) in expected {

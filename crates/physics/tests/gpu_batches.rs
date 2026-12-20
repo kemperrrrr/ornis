@@ -2205,9 +2205,9 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
 
 /// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
 ///
-/// Every kind but Gear is staged; a gear coordinates two other joints with
-/// engine-held phase memory, so the sweep has to decline the scene and let the
-/// counter record it.
+/// Gear and SixDof are not staged (gear coordinates two other joints with
+/// engine-held phase memory; six-DOF's device dual is not dispatched yet), so
+/// the sweep has to decline the scene and let the counter record it.
 #[test]
 fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
     let Some((device, queue)) = create_test_device() else {

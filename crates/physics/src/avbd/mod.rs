@@ -4312,7 +4312,6 @@ mod contact_scene_tests {
             0.0,
         ));
         let rod = cpu.add_body(RigidBody::new_sphere(Vec3::new(0.0, 1.0, 0.0), 0.15, 1.0));
-        // qual:allow(dry, fragment) reason: "the fixture repeats the per-body constructor shape; extracting it would hide the values under test"
         let rope = cpu.add_body(RigidBody::new_sphere(Vec3::new(1.0, 1.0, 0.0), 0.15, 1.0));
         let spring = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 1.0, 0.0), 0.15, 1.0));
         let zero = (Vec3::ZERO, Vec3::ZERO);
@@ -5352,7 +5351,6 @@ mod contact_scene_tests {
     /// Wheel (axle angular + suspension spring) and Motor (no device rows)
     /// track the real CPU colour-ordered sweep with the device dual applied.
     #[test]
-    // qual:allow(dry, fragment) reason: "the fixture and comparison loops repeat the other joint oracle; extracting them would hide the per-kind assertions"
     // qual:allow(complexity, max_cognitive=36) reason: "fixture plus one iteration loop comparing poses and every dual lane of two joints"
     // qual:allow(complexity, max_function_lines=154) reason: "fixture, device dual apply and the pose/dual comparison loops are one oracle"
     fn device_iterations_track_colored_cpu_for_wheel_and_motor() {
@@ -5427,47 +5425,10 @@ mod contact_scene_tests {
             cpu.dual_update();
             let staged = gpu.gpu_colored_sweep(1).expect("device sweep");
             let super::GpuColoredSweep::DeviceScene { scene, .. } = staged else {
-                panic!("iteration {iteration}: wheel/six-DOF/motor must run on the device");
+                panic!("iteration {iteration}: wheel/motor must run on the device");
             };
             gpu.gpu_apply_dual_scene(&scene)
                 .expect("validated joint dual apply");
-            if iteration == 0 {
-                let j = &cpu.joints[1];
-                let a = &cpu.bodies[j.a];
-                let b = &cpu.bodies[j.b];
-                let pa = a.position + a.orientation * j.la;
-                let pb = b.position + b.orientation * j.lb;
-                let pa0 = cpu.pos0[j.a] + cpu.rot0[j.a] * j.la;
-                let pb0 = cpu.pos0[j.b] + cpu.rot0[j.b] * j.lb;
-                for axis in 0..3 {
-                    let e = [Vec3::X, Vec3::Y, Vec3::Z][axis];
-                    let dir = (a.orientation * e).normalize_or(e);
-                    let dir0 = (cpu.rot0[j.a] * e).normalize_or(e);
-                    let live = pb - pa - a.orientation * j.dref;
-                    let start = pb0 - pa0 - cpu.rot0[j.a] * j.dref;
-                    eprintln!(
-                        "six axis {axis}: live={} start={} code={:?}",
-                        live.dot(dir),
-                        start.dot(dir0),
-                        j.six_lin[axis]
-                    );
-                }
-                for (index, (joint, device_joint)) in cpu.joints.iter().zip(&gpu.joints).enumerate()
-                {
-                    eprintln!(
-                        "j{index} dev lam_l={:?} pen_l={:?} lam_a={:?} pen_a={:?} sacc={:?}",
-                        device_joint.lam_l,
-                        device_joint.pen_l,
-                        device_joint.lam_a,
-                        device_joint.pen_a,
-                        device_joint.sacc
-                    );
-                    eprintln!(
-                        "j{index} cpu lam_l={:?} pen_l={:?} lam_a={:?} pen_a={:?} sacc={:?}",
-                        joint.lam_l, joint.pen_l, joint.lam_a, joint.pen_a, joint.sacc
-                    );
-                }
-            }
             for h in 0..cpu.body_count() {
                 let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
                 assert!(
