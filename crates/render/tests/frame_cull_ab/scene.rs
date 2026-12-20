@@ -60,9 +60,12 @@ pub(super) struct SceneSpec {
     /// the scene then runs the `_dag` arms and the arms they are measured
     /// against (`arms::runs`), and reports the DAG's CPU selection.
     pub(super) dag: bool,
+    /// Scale of the instances and of the grid's spacing ([`RADIUS`] and
+    /// [`SPACING`] times it).
+    pub(super) scale: f32,
 }
 
-pub(super) const SCENES: [SceneSpec; 6] = [
+pub(super) const SCENES: [SceneSpec; 7] = [
     SceneSpec {
         label: "vertex",
         count: 1_000_000,
@@ -74,6 +77,7 @@ pub(super) const SCENES: [SceneSpec; 6] = [
         occluded: false,
         stream_room: 65_536,
         dag: false,
+        scale: 1.0,
     },
     SceneSpec {
         label: "cpu",
@@ -86,6 +90,7 @@ pub(super) const SCENES: [SceneSpec; 6] = [
         occluded: false,
         stream_room: 4_096,
         dag: false,
+        scale: 1.0,
     },
     SceneSpec {
         label: "cluster",
@@ -98,6 +103,7 @@ pub(super) const SCENES: [SceneSpec; 6] = [
         occluded: false,
         stream_room: 4_096,
         dag: false,
+        scale: 1.0,
     },
     // #233 M1: the `vertex` view (its footprint fits a quarter of the
     // grid) behind an occluder, so the frustum keeps instances the Hi-Z
@@ -113,6 +119,7 @@ pub(super) const SCENES: [SceneSpec; 6] = [
         occluded: true,
         stream_room: 65_536,
         dag: false,
+        scale: 1.0,
     },
     // #235 stage 2b: spheres of ~140 narrow meshlets each, so the cone
     // test has back faces to drop; 40 000 instances keep the instance
@@ -129,6 +136,7 @@ pub(super) const SCENES: [SceneSpec; 6] = [
         occluded: false,
         stream_room: 131_072,
         dag: false,
+        scale: 1.0,
     },
     // #385: the `dense` grid and camera over 64×32 spheres (a DAG of
     // several levels, light enough for lavapipe), drawn through the GPU
@@ -145,6 +153,24 @@ pub(super) const SCENES: [SceneSpec; 6] = [
         occluded: false,
         stream_room: 65_536,
         dag: true,
+        scale: 1.0,
+    },
+    // The `dag` scene's grid at 8× the size under the same camera (#385
+    // step 5d): spheres of 4 m, many of them straddling the frame's
+    // edges, where the DAG walk's frustum test of a node drops the parts
+    // of the cut outside the frame (`walk queued … found`).
+    SceneSpec {
+        label: "dag_large",
+        count: 4_096,
+        tessellation: (64, 32),
+        motion: Motion::Static,
+        audit: false,
+        all_lights: false,
+        far: 240.0,
+        occluded: false,
+        stream_room: 65_536,
+        dag: true,
+        scale: 8.0,
     },
 ];
 
@@ -176,13 +202,15 @@ fn instance_at(center: Vec3, radius: f32) -> InstanceData {
     }
 }
 
-/// `count` instances on a square grid in the `y = 0` plane.
-pub(super) fn grid(count: usize) -> Vec<InstanceData> {
+/// `count` instances on a square grid in the `y = 0` plane, the spheres
+/// and their spacing `scale` times [`RADIUS`] and [`SPACING`].
+pub(super) fn grid(count: usize, scale: f32) -> Vec<InstanceData> {
     let side = (count as f64).sqrt().ceil() as usize;
+    let spacing = SPACING * scale;
     (0..count)
         .map(|index| {
             let (x, z) = ((index % side) as f32, (index / side) as f32);
-            instance_at(Vec3::new(x * SPACING, 0.0, z * SPACING), RADIUS)
+            instance_at(Vec3::new(x * spacing, 0.0, z * spacing), RADIUS * scale)
         })
         .collect()
 }

@@ -319,3 +319,21 @@ fn the_reference_refuses_lod_bounds_that_miss_meshlets() {
     let short = one_instance(&set, &dag.lods()[1..], &listed, &view);
     let _ = meshlet_cull_dag_reference(&short);
 }
+
+/// The meshlet walk reads a node's bounds (its frustum test) at the
+/// kernel's words of the hierarchy's records: there the assets crate must
+/// write the sphere bounding every cluster below.
+#[test]
+fn the_walk_reads_each_node_s_bounds_from_its_record() {
+    use ornis_gpu_cluster_lod::walk::{NODE_BOUNDS_RADIUS_WORD, NODE_BOUNDS_WORD, NODE_WORDS};
+    let dag = sphere_dag();
+    let records = dag.gpu_bvh().nodes;
+    let nodes = &dag.bvh().nodes;
+    assert!(nodes.len() > 1, "the sphere's hierarchy has inner nodes");
+    assert_eq!(records.len(), nodes.len() * NODE_WORDS as usize);
+    for (record, node) in records.chunks(NODE_WORDS as usize).zip(nodes) {
+        let at = NODE_BOUNDS_WORD as usize;
+        assert_eq!(record[at..at + 3], node.center);
+        assert_eq!(record[NODE_BOUNDS_RADIUS_WORD as usize], node.radius);
+    }
+}

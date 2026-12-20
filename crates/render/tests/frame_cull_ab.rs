@@ -31,6 +31,10 @@
 //!   chain's levels against the DAG cut's, see the `dag` module). The
 //!   `_dag` arms' `gbuffer` columns contain the GPU cut: the meshlet
 //!   culling is recorded into the g-buffer encoder.
+//! - `dag_large` (#385 step 5d): the `dag` scene at 8× the size (4 m
+//!   spheres, the grid's spacing too) under the same camera, many of them
+//!   straddling the frame's edges: what the walk's frustum test of a node
+//!   drops shows as `found` below the `select` line's clusters.
 //!
 //! Every frame runs the production upload (`upload_instances_with_changes`
 //! through the `profile_upload_changed` hook: changed-only record build,
@@ -67,8 +71,10 @@
 //! scene only): `meshlet` / `meshlet_stream` / `meshlet_hiz` over the
 //! clusters of the scene's DAG, each instance's LOD cut chosen on the GPU
 //! in the meshlet culling (#385) by walking the DAG's hierarchy, and
-//! their `_flat` arms testing every pair instead (the walk's reference),
-//! and
+//! their `_flat` arms testing every pair instead (the walk's reference;
+//! a walking arm's `meshlets` line adds the entries each depth was queued
+//! and the pairs the walk found, fewer than the cuts' with nodes wholly
+//! outside the frustum dropped), and
 //! `meshlet_stream` / `meshlet_lod_stream`: `meshlet` / `meshlet_lod`
 //! with the kept meshlets culled triangle by triangle into one index
 //! stream drawn by a single `draw_indexed_indirect` (#235; the scene's
@@ -106,7 +112,7 @@
 //! drawn at their source mesh (`off`) and at their per-entity LOD (`lod`).
 //!
 //! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `occluded`, `dense`, `dag`,
-//! `custom`, a comma list) runs those scenes only.
+//! `dag_large`, `custom`, a comma list) runs those scenes only.
 
 #![cfg(feature = "test-util")]
 
@@ -139,7 +145,7 @@ use ornis_render::{
     sphere_lod_meshlets,
 };
 use ratios::{pairs_line, ratios_line};
-use report::{Round, Sample, Series, Writes, p50, report};
+use report::{Round, Sample, Series, Writes, meshlets_note, p50, report};
 use scene::{
     EYE, RADIUS, SCENES, SPACING, SceneSpec, camera, grid, lights, lit_renderer, movers, occluder,
 };
@@ -208,7 +214,7 @@ impl Bench {
         let mesh = create_sphere_lods(&device, 1.0, &chain);
         let meshlets = sphere_lod_meshlets(1.0, &chain);
         renderer.set_meshlet_stats(true);
-        let mut instances = grid(spec.count);
+        let mut instances = grid(spec.count, spec.scale);
         instances.extend(spec.occluded.then(occluder));
         let mut bench = Self {
             mesh,
@@ -385,6 +391,9 @@ impl Bench {
         series.meshlets = self.renderer.meshlet_stats();
         series.meshlet_status = self.renderer.meshlet_draw_status();
         series.walked = self.renderer.meshlet_dag_walked();
+        series.walk = self
+            .renderer
+            .read_meshlet_walk_counts(&self.device, &self.queue);
         // Only the meshlet culling records a stream (a meshlet arm without
         // one must have dropped it).
         let stream = arm
@@ -580,7 +589,7 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
                 arm.name,
                 stats.kept,
                 stats.meshlets,
-                stream_note(series)
+                meshlets_note(series)
             );
         }
     }
@@ -591,17 +600,6 @@ fn run_scene(device: wgpu::Device, queue: wgpu::Queue, spec: SceneSpec) {
         assert_engaged(spec, BVH, audit.stats);
         println!("{}", report(spec.label, "bvh_audit", &audit));
     }
-}
-
-/// The triangle stream of a block's last frame, for its `meshlets` line
-/// (whose `kept` then counts the pairs past the stream's room); empty
-/// without one.
-fn stream_note(series: &Series) -> String {
-    series
-        .stream
-        .map_or_else(String::new, |(pairs, triangles)| {
-            format!(", stream pairs {pairs} triangles {triangles}")
-        })
 }
 
 /// The Hi-Z counts of a block's last frame, for its `armed` line; empty
@@ -659,16 +657,19 @@ fn frame_ab_reports_the_custom_mesh_lod() {
 
 #[test]
 fn grid_and_camera_keep_the_scene_premises() {
-    let instances = grid(40_000);
+    let instances = grid(40_000, 1.0);
     let edge = 199.0 * SPACING;
     let last = instances[39_999].model_matrix.w_axis;
     assert_eq!((last.x, last.z), (edge, edge));
     for spec in SCENES {
+        let count = spec.count.min(40_000);
+        let instances = grid(count, spec.scale);
+        let edge = ((count as f64).sqrt().ceil() as f32 - 1.0) * SPACING * spec.scale;
         let frustum = ornis_render::camera::Frustum::from_view_proj(&camera(spec.far));
         let visible: Vec<Vec3> = instances
             .iter()
             .map(|instance| instance.model_matrix.w_axis.truncate())
-            .filter(|&center| frustum.sphere_visible(center, RADIUS))
+            .filter(|&center| frustum.sphere_visible(center, RADIUS * spec.scale))
             .collect();
         assert!(
             !visible.is_empty(),

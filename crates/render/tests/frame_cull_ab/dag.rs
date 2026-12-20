@@ -19,7 +19,7 @@ use ornis_render::{InstanceData, LodView, Mesh, sphere_lod_chain, sphere_soup};
 
 use super::arms::BENCH_LOD;
 use super::report::p50;
-use super::scene::{EYE, FRAME_H, RADIUS};
+use super::scene::{EYE, FRAME_H};
 
 /// Timed runs of the CPU selection (after one warm-up run); the `select`
 /// line reports their p50.
@@ -120,6 +120,12 @@ pub(super) struct DagCamera {
     view_proj: Mat4,
 }
 
+/// The radius of the unit sphere `model` places (the scenes scale their
+/// spheres uniformly).
+fn radius(model: &Mat4) -> f32 {
+    model.x_axis.truncate().length()
+}
+
 impl DagCamera {
     /// The instances of `instances` that `view_proj` keeps.
     pub(super) fn new(instances: &[InstanceData], view_proj: Mat4) -> Self {
@@ -129,7 +135,7 @@ impl DagCamera {
         let models = instances
             .iter()
             .map(|instance| instance.model_matrix)
-            .filter(|model| frustum.sphere_visible(model.w_axis.truncate(), RADIUS))
+            .filter(|model| frustum.sphere_visible(model.w_axis.truncate(), radius(model)))
             .collect();
         Self {
             models,
@@ -293,7 +299,8 @@ pub(super) fn quality_line(
     let (mut chain_errors, mut dag_errors) = (Vec::new(), Vec::new());
     for (model, eye) in camera.models.iter().zip(camera.eyes()) {
         let view = camera.view(eye);
-        let level = usize::from(lod.level(model.w_axis.truncate(), RADIUS, 0)).min(chain.len() - 1);
+        let level = usize::from(lod.level(model.w_axis.truncate(), radius(model), 0));
+        let level = level.min(chain.len() - 1);
         levels[level] += 1;
         chain_triangles += u64::from(mesh.lod(level).triangles());
         chain_errors.push(sphere_error(&view, facet_depth(chain[level]) - finest));
