@@ -401,7 +401,11 @@ impl Renderer3D {
     /// #381): the pass writes each GPU-IK entry's palette slot, so it must
     /// be ordered before the shadow and g-buffer passes that bind it.
     ///
-    /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing.
+    /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing. The
+    /// motion history rotates here (previous slot in, solved slot out), so
+    /// it assumes one call per frame — the shipped schedule's single
+    /// `RenderFrame3D::render`; a second call in the same frame would
+    /// rotate the history one frame early.
     fn render_ik_prepass(
         &self,
         device: &wgpu::Device,

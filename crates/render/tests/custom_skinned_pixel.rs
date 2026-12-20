@@ -218,6 +218,7 @@ fn unified_custom_path_keeps_spheres_pixel_identical() {
 
 /// Three-joint chain with rest offsets, a driving clip and an IK stack, plus
 /// one skinned triangle. Returns the engine; `mode` selects the IK path.
+// qual:allow(complexity, max_function_lines=127) reason: "one fixture: lanes, one root, one mesh; splitting it would only spread the setup of a single scene"
 fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
     use ornis_animation::{
         BasePull, ClipId, Effector, IkLocalPose, IkMode, IkStack, JointTrack, Key, KeyTrack,
@@ -349,6 +350,7 @@ fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec
     engine.run_frame(1.0 / 60.0);
     let upload = ornis_render::extract_render_data(engine.world().store().expect("store"));
     assert_eq!(upload.custom_meshes.len(), 1, "one skinned entry");
+    // qual:allow(dry, fragment) reason: "the staging/upload sequence is the production call order every gate in this file repeats; a harness helper would hide it"
     let staged =
         scene
             .renderer

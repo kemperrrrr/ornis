@@ -485,6 +485,9 @@ impl Renderer3D {
                 mapped_at_creation: false,
             });
             *write_lock(&self.palette_history) = history;
+            // The history buffer was just recreated empty: a remembered slot
+            // would reproject from zeros, so the next frame starts historyless.
+            write_lock(&self.previous_ik_slots).clear();
         }
     }
 

@@ -81,8 +81,9 @@ fn rotation(value: Quat) -> KeyTrack<Quat> {
     KeyTrack::linear(vec![Key { time: 0.0, value }])
 }
 
-/// The IK stack under test: base pull, a two-bone chain and a look-at, all
-/// on the same weight.
+/// The IK stack under test: base pull, two two-bone chains (the pull's
+/// weighted mean and effector sequencing) and a look-at, all on the same
+/// weight.
 fn stack(weight: f32, target: Vec3) -> IkStack {
     IkStack {
         effectors: vec![
@@ -91,6 +92,13 @@ fn stack(weight: f32, target: Vec3) -> IkStack {
                 mid: JointId::from_raw(1),
                 end: JointId::from_raw(2),
                 target,
+                weight: Clamped01::new(weight),
+            }),
+            Effector::TwoBone(TwoBoneIk {
+                root: JointId::from_raw(1),
+                mid: JointId::from_raw(2),
+                end: JointId::from_raw(3),
+                target: target + Vec3::new(0.5, -0.5, 0.25),
                 weight: Clamped01::new(weight),
             }),
             Effector::LookAt(LookAt {
@@ -214,6 +222,7 @@ fn reference_palette(store: &SmartStore, root: Entity) -> Vec<Mat4> {
 }
 
 /// Runs the compute pass for one extracted entry and reads its palette slot.
+// qual:allow(dry, boilerplate) reason: "the wgpu buffer/encoder boilerplate is the direct form of a one-shot dispatch"
 fn run_gpu(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
