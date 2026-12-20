@@ -481,6 +481,13 @@ enum GpuColoredSweep {
     },
 }
 
+/// One staged colour: per-body systems and flattened compatibility rows.
+#[cfg(feature = "gpu")]
+type StagedColour = (
+    Vec<crate::gpu::GpuAvbdMultiSystem>,
+    Vec<crate::gpu::GpuAvbdRow>,
+);
+
 /// How one step's solver iteration loop is executed.
 #[cfg(feature = "gpu")]
 enum IterationPlan {
@@ -1001,7 +1008,6 @@ impl AvbdEngine {
     /// subsequent CPU sweep is reproducible and the fallback is counted once in
     /// `gpu_fallback_steps`.
     #[cfg(feature = "gpu")]
-    #[allow(deprecated)] // engine intentionally uses its joint-only compatibility staging
     fn gpu_colored_sweep(&mut self, iters: u32) -> Option<GpuColoredSweep> {
         let started = std::time::Instant::now();
         let profiling = self.gpu_profile.is_some();
@@ -1048,7 +1054,6 @@ impl AvbdEngine {
                 )
             })
             .collect();
-        let color_of = coloring.colors().to_vec();
         let poses: Vec<crate::gpu::GpuAvbdPose> = self
             .bodies
             .iter()
@@ -1056,32 +1061,7 @@ impl AvbdEngine {
             .collect();
         let mut measured = None;
         let result = (|| -> Result<crate::gpu::GpuContactScene, (GpuFallbackReason, String)> {
-            let mut staged = Vec::new();
-            for color in 0..colors {
-                let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
-                if !in_color.iter().any(|c| *c) {
-                    continue;
-                }
-                let (mut systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
-                if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
-                    return Err((
-                        GpuFallbackReason::Capacity,
-                        format!(
-                            "colour {color}: {} systems and {} rows exceed allocated capacity",
-                            systems.len(),
-                            rows.len()
-                        ),
-                    ));
-                }
-                attach_scene_ranges(&mut systems, &pair_ranges, &joint_ranges, Some(&in_color));
-                staged.push((systems, rows));
-            }
-            if staged.is_empty() {
-                return Err((
-                    GpuFallbackReason::Invariant,
-                    "active colouring has no populated colour".to_owned(),
-                ));
-            }
+            let staged = self.gpu_stage_colours(&solver, &coloring, &pair_ranges, &joint_ranges)?;
             let colors: Vec<_> = staged
                 .iter()
                 .map(|(systems, rows)| crate::gpu::GpuAvbdColorInput::new(systems, rows))
@@ -1131,6 +1111,56 @@ impl AvbdEngine {
             profile.readback_apply += sweep.readback_apply;
         }
         Some(GpuColoredSweep::DeviceScene { scene, rollback })
+    }
+
+    /// Stage every populated colour's systems and rows for one fused sweep.
+    ///
+    /// Colour-independent inputs are built once: inertial systems and
+    /// compatibility joint rows are shared, and a colour only gates its solve,
+    /// attaches its row range and its share of the scene's CSR ranges.
+    #[cfg(feature = "gpu")]
+    // qual:allow(iosp) reason: "one colour list is the staging unit: the loop interleaves mask, capacity check and scene-range attach per colour; splitting would hand out half a colour"
+    fn gpu_stage_colours(
+        &self,
+        solver: &crate::gpu::WgpuAvbdMultiSolver,
+        coloring: &crate::gpu::GpuAvbdColoring,
+        pair_ranges: &[(u32, u32)],
+        joint_ranges: &[(u32, u32)],
+    ) -> Result<Vec<StagedColour>, (GpuFallbackReason, String)> {
+        // Inertial systems and compatibility joint rows are colour-independent:
+        // both are pure functions of the engine state, and a colour only gates
+        // its solve and attaches its row range. Build them once per step
+        // instead of once per colour (bit-identical records either way).
+        let base_systems = self.gpu_avbd_inertial_systems(DT_STEP);
+        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        let mut staged = Vec::new();
+        for color in 0..coloring.color_count() {
+            let in_color: Vec<bool> = coloring.colors().iter().map(|c| *c == color).collect();
+            if !in_color.iter().any(|c| *c) {
+                continue;
+            }
+            let (mut systems, rows) =
+                Self::gpu_avbd_colored_systems_from(&base_systems, &joint_rows, &in_color);
+            if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
+                return Err((
+                    GpuFallbackReason::Capacity,
+                    format!(
+                        "colour {color}: {} systems and {} rows exceed allocated capacity",
+                        systems.len(),
+                        rows.len()
+                    ),
+                ));
+            }
+            attach_scene_ranges(&mut systems, pair_ranges, joint_ranges, Some(&in_color));
+            staged.push((systems, rows));
+        }
+        if staged.is_empty() {
+            return Err((
+                GpuFallbackReason::Invariant,
+                "active colouring has no populated colour".to_owned(),
+            ));
+        }
+        Ok(staged)
     }
 
     #[cfg(feature = "gpu")]
@@ -2630,28 +2660,23 @@ impl AvbdEngine {
         self.solve_body(h);
     }
 
-    /// Stage one colour's worth of the scene for a colour-ordered sweep.
+    /// Derive one colour's systems from the step's shared base records.
     ///
-    /// The body list keeps scene indices so writeback lands on the right body.
-    /// Only the selected colour receives compatibility joint rows; contact and
-    /// packed joint rows are rebuilt on device. Bodies outside the
-    /// colour retain real mass, shape and pose for their neighbours, but their
-    /// independent solve gate is disabled.
+    /// `base` is [`Self::gpu_avbd_inertial_systems`] and `joint_rows` is
+    /// [`Self::gpu_avbd_joint_rows_by_body`] for the same engine state. Both
+    /// are colour-independent pure functions of `&self`, so a colour only
+    /// gates its solve and attaches its row range: rebuilding them per colour
+    /// repeats identical work with bit-identical output.
     #[cfg(feature = "gpu")]
-    #[deprecated(note = "joint rows only; pair ranges require the device-scene API")]
-    #[must_use]
-    pub fn gpu_avbd_colored_systems(
-        &self,
-        dt: f32,
+    fn gpu_avbd_colored_systems_from(
+        base: &[crate::gpu::GpuAvbdMultiSystem],
+        joint_rows: &[Vec<crate::gpu::GpuAvbdRow>],
         in_color: &[bool],
     ) -> (
         Vec<crate::gpu::GpuAvbdMultiSystem>,
         Vec<crate::gpu::GpuAvbdRow>,
     ) {
-        let mut systems = self.gpu_avbd_inertial_systems(dt);
-        // Build the same compatibility-row oracle used by the CPU comparison;
-        // packed-scene dispatches rebuild these rows from live poses instead.
-        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        let mut systems = base.to_vec();
         let mut flat_rows = Vec::new();
         for (h, system) in systems.iter_mut().enumerate() {
             if !in_color.get(h).copied().unwrap_or(false) {
@@ -2670,6 +2695,31 @@ impl AvbdEngine {
             system.row_count = count as f32;
         }
         (systems, flat_rows)
+    }
+
+    /// Stage one colour's worth of the scene for a colour-ordered sweep.
+    ///
+    /// The body list keeps scene indices so writeback lands on the right body.
+    /// Only the selected colour receives compatibility joint rows; contact and
+    /// packed joint rows are rebuilt on device. Bodies outside the
+    /// colour retain real mass, shape and pose for their neighbours, but their
+    /// independent solve gate is disabled.
+    #[cfg(feature = "gpu")]
+    #[deprecated(note = "joint rows only; pair ranges require the device-scene API")]
+    #[must_use]
+    pub fn gpu_avbd_colored_systems(
+        &self,
+        dt: f32,
+        in_color: &[bool],
+    ) -> (
+        Vec<crate::gpu::GpuAvbdMultiSystem>,
+        Vec<crate::gpu::GpuAvbdRow>,
+    ) {
+        let base = self.gpu_avbd_inertial_systems(dt);
+        // Build the same compatibility-row oracle used by the CPU comparison;
+        // packed-scene dispatches rebuild these rows from live poses instead.
+        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        Self::gpu_avbd_colored_systems_from(&base, &joint_rows, in_color)
     }
 
     fn ensure_scratch(&mut self) {
@@ -3385,6 +3435,40 @@ mod contact_scene_tests {
             .unwrap();
         assert_eq!(engine.joints.len(), 2);
         assert_eq!(engine.gpu_coloring_cached().colors(), &[0, 1, 1]);
+    }
+
+    /// Reusing the step's base systems across colours must be bit-identical to
+    /// the public per-colour staging entry, which rebuilds both inputs.
+    #[test]
+    fn shared_colour_base_is_bit_identical_to_a_per_colour_rebuild() {
+        let mut engine = stack(2, 0.0);
+        // One CPU step fills the inertial scratch the staging reads.
+        engine.step(DT_STEP);
+        let coloring = engine.gpu_avbd_coloring();
+        let base = engine.gpu_avbd_inertial_systems(DT_STEP);
+        let joint_rows = engine.gpu_avbd_joint_rows_by_body();
+        for color in 0..coloring.color_count() {
+            let in_color: Vec<bool> = (0..engine.body_count())
+                .map(|h| coloring.colors()[h] == color)
+                .collect();
+            if !in_color.iter().any(|&inside| inside) {
+                continue;
+            }
+            let (shared, shared_rows) =
+                AvbdEngine::gpu_avbd_colored_systems_from(&base, &joint_rows, &in_color);
+            #[allow(deprecated)] // the per-colour entry is the reference being replaced
+            let (fresh, fresh_rows) = engine.gpu_avbd_colored_systems(DT_STEP, &in_color);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(shared.as_slice()),
+                bytemuck::cast_slice::<_, u8>(fresh.as_slice()),
+                "colour {color} systems"
+            );
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(shared_rows.as_slice()),
+                bytemuck::cast_slice::<_, u8>(fresh_rows.as_slice()),
+                "colour {color} rows"
+            );
+        }
     }
 
     #[test]
