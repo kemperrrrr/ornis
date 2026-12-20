@@ -1,4 +1,5 @@
-//! GPU-IK palette parity (issue #381): the compute pass `IK → FK →
+// qual:allow(srp, file_length=580) reason: "one gate binary: the scene, the reference and the readback are one test file; splitting it would duplicate the harness"
+//! GPU-IK palette parity (issue #381): the compute pass `IK → FK →`
 //! palette` must write the same `SkinJoint` records as the CPU reference
 //! `apply_ik_stack` → `compose_model_matrices` → `skinning_matrices` →
 //! `joint_normal_matrix`, within [`CPU_GPU_TOLERANCE`].

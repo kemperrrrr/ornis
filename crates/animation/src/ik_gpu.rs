@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=412) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
+// qual:allow(srp, file_length=491) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
 //! GPU-IK contract (design `docs/animation-design.md` §8.9): the mode
 //! switch, the POD records a compute pass reads, and the admission gate.
 //!

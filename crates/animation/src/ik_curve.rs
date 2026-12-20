@@ -138,6 +138,7 @@ impl SpineLut {
 /// One curve at a time, parent first, FK refreshed before each joint (the
 /// same order the GPU pass walks). `lut` (the root's table) shapes the share
 /// profile; without it the profile is `t²`.
+// qual:allow(iosp) reason: "the stage: walk every curve and write each chain, which is a call per curve between two guards"
 pub fn apply_spine_curves(
     trs: &mut [JointTrs],
     parents: &[Option<JointId>],
@@ -154,6 +155,7 @@ pub fn apply_spine_curves(
 
 /// One curve: collect the chain root→end, normalize the shares and write
 /// each joint in parent-first order.
+// qual:allow(iosp) reason: "the curve: chain walk, share normalization and the parent-first write loop, each step a helper call"
 fn apply_curve(
     trs: &mut [JointTrs],
     parents: &[Option<JointId>],

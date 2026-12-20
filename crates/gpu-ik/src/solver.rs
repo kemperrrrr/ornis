@@ -1,4 +1,5 @@
 // qual:allow(srp, file_length=1552) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+// qual:allow(srp, max_independent_clusters=3) reason: "the module has three independent groups: word access, the solvers and the palette write"
 //! The IK → FK → palette compute pass.
 //!
 //! One invocation per root record. The pass copies the root's pre-IK local
