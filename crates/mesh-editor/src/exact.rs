@@ -430,7 +430,7 @@ fn bevel_all(mesh: &crate::MeshData, radius: f32) -> Result<crate::MeshData, cra
         return Err(crate::BridgeError::KernelFailed);
     }
     let mut beveled = crate::from_manifold(&out);
-    crate::recompute_normals(&mut beveled, None);
+    crate::recompute_normals(&mut beveled, None, crate::NormalMode::Smooth);
     Ok(beveled)
 }
 

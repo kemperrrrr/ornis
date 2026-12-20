@@ -30,6 +30,9 @@ pub struct EditableMesh {
     pub dirty: crate::MeshDirty,
     /// Frame-budget telemetry of the split.
     pub stats: crate::FrameStats,
+    /// Shading-normal rule applied after every preview op. Defaults to
+    /// [`crate::NormalMode::Smooth`]; split modes rebuild the preview arrays.
+    pub normal_mode: crate::NormalMode,
 }
 
 impl EditableMesh {
@@ -42,6 +45,7 @@ impl EditableMesh {
             base_seq: 0,
             dirty: crate::MeshDirty::new(),
             stats: crate::FrameStats::default(),
+            normal_mode: crate::NormalMode::Smooth,
         }
     }
 
@@ -79,6 +83,7 @@ impl EditableMesh {
     /// with side-wall quads, so the result stays a closed shell.
     pub fn apply_extrude(&mut self, faces: &[u32], depth: f32) {
         let started = Instant::now();
+        let normal_mode = self.normal_mode;
         let mesh = self.preview_or_clone();
         let tri_count = mesh.triangle_count();
         let mut affected: Vec<u32> = Vec::new();
@@ -121,7 +126,7 @@ impl EditableMesh {
             }
             affected.push(f as u32);
         }
-        crate::recompute_normals(mesh, None);
+        crate::recompute_normals(mesh, None, normal_mode);
         self.finish_preview(
             crate::MeshDirty::TOPO | crate::MeshDirty::NORMALS,
             &affected,
@@ -137,6 +142,7 @@ impl EditableMesh {
         let started = Instant::now();
         let mut affected: Vec<u32> = Vec::new();
         for _ in 0..levels {
+            let normal_mode = self.normal_mode;
             let mesh = self.preview_or_clone();
             let mut midpoints: HashMap<(u32, u32), u32> = HashMap::new();
             let mut new_indices = Vec::with_capacity(mesh.indices.len() * SUBDIVIDE_CHILD_TRIS);
@@ -153,7 +159,7 @@ impl EditableMesh {
                 new_indices.extend([a, mab, mca, mab, b, mbc, mca, mbc, c, mab, mbc, mca]);
             }
             mesh.indices = new_indices;
-            crate::recompute_normals(mesh, None);
+            crate::recompute_normals(mesh, None, normal_mode);
             affected.extend(0..mesh.triangle_count() as u32);
         }
         self.finish_preview(
