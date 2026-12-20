@@ -416,30 +416,40 @@ impl Renderer3D {
         let previous = read_lock(&self.previous_palette_buffer);
         let history = read_lock(&self.palette_history);
         let slot_bytes = u64::from(PALETTE_BYTE_SIZE as u32);
+        // One dispatch per shared IK record: every mesh of a root references
+        // the same draw, so the solve runs once.
+        let mut dispatched: Vec<*const crate::ik::IkDraw> = Vec::new();
         for custom in customs {
             let (Some(ik), SkinnedDraw::Gpu(_)) = (custom.ik, custom.draw) else {
                 continue;
             };
-            // The previous palette of this slot lives only in the history
-            // buffer: bring it back before the solve overwrites the slot.
-            if let Some((from, to)) = ik.history {
+            let key = ik as *const crate::ik::IkDraw;
+            if dispatched.contains(&key) {
+                continue;
+            }
+            dispatched.push(key);
+            // The previous palette of each slot lives only in the history
+            // buffer: bring it back before the solve overwrites the slots.
+            for (from, to) in &ik.history {
                 encoder.copy_buffer_to_buffer(
                     &history,
-                    u64::from(from) * slot_bytes,
+                    u64::from(*from) * slot_bytes,
                     &previous,
-                    u64::from(to) * slot_bytes,
+                    u64::from(*to) * slot_bytes,
                     slot_bytes,
                 );
             }
             self.ik_compute.record(device, encoder, ik, &palette);
-            // Publish this frame's result for the next frame's history copy.
-            encoder.copy_buffer_to_buffer(
-                &palette,
-                u64::from(ik.slot) * slot_bytes,
-                &history,
-                u64::from(ik.slot) * slot_bytes,
-                slot_bytes,
-            );
+            // Publish this frame's results for the next frame's history copy.
+            for slot in &ik.palette_slots {
+                encoder.copy_buffer_to_buffer(
+                    &palette,
+                    u64::from(*slot) * slot_bytes,
+                    &history,
+                    u64::from(*slot) * slot_bytes,
+                    slot_bytes,
+                );
+            }
         }
     }
 

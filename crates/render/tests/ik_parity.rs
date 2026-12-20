@@ -27,8 +27,8 @@ use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::units::{Clamped01, Seconds};
 use ornis_core::{Entity, SmartStore};
 use ornis_render::extraction::extract_render_data;
-use ornis_render::ik::{IkCompute, stage_ik_draw};
-use ornis_render::skinning::{PALETTE_BYTE_SIZE, PaletteHandle, SkinJoint};
+use ornis_render::ik::{IkBufferCache, IkCompute};
+use ornis_render::skinning::{PALETTE_BYTE_SIZE, SkinJoint};
 
 /// Joints of the test skeleton: a five-link chain.
 const JOINTS: usize = 5;
@@ -251,7 +251,8 @@ fn run_gpu(
             | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let draw = stage_ik_draw(device, ik, PaletteHandle::from_raw(SLOT), None);
+    let mut cache = IkBufferCache::default();
+    let draw = cache.stage(device, queue, ik, &[SLOT], Vec::new());
     let compute = IkCompute::new(device);
     let mut encoder = device.create_command_encoder(&Default::default());
     compute.record(device, &mut encoder, &draw, &palette);
@@ -420,6 +421,60 @@ fn ccd_chain_matches_the_cpu_reference_within_the_iterative_tolerance() {
             true,
         );
     }
+}
+
+#[test]
+fn meshes_of_one_root_share_one_ik_record() {
+    // The extraction packs one record per skeleton root: two meshes of the
+    // same root reference the same `Arc`, so the renderer dispatches one
+    // solve and writes both palette slots.
+    let (mut engine, root, mesh) = world(1.0, Vec3::new(1.0, 1.0, 0.5), false);
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        let skin = store
+            .read_lane::<SkinnedMesh>()
+            .and_then(|lane| lane.get(mesh).cloned())
+            .expect("skin");
+        let second = store.create_entity();
+        store.insert(second, TransformDesc::IDENTITY);
+        store.insert(
+            second,
+            MeshDesc::Custom {
+                positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                indices: vec![0, 1, 2],
+            },
+        );
+        store.insert(
+            second,
+            MaterialDesc::Dielectric {
+                base_color: [0.5, 0.5, 0.5],
+                roughness: Clamped01::new(0.5),
+                emission: [0.0, 0.0, 0.0],
+                metallic: ornis_core::Metallic::new(0.0),
+            },
+        );
+        store.insert(second, skin);
+    }
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        extract_render_data(store)
+    };
+    assert_eq!(upload.custom_meshes.len(), 2);
+    let first = upload.custom_meshes[0].ik.as_ref().expect("admitted");
+    let second = upload.custom_meshes[1].ik.as_ref().expect("admitted");
+    assert!(
+        std::sync::Arc::ptr_eq(first, second),
+        "one packed record per root, shared by its meshes"
+    );
+    assert_eq!(first.root, root);
+    assert!(
+        upload
+            .custom_meshes
+            .iter()
+            .all(|entry| entry.joint_palette.is_none())
+    );
 }
 
 #[test]

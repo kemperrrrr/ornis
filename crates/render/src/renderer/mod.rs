@@ -518,6 +518,8 @@ pub struct Renderer3D {
     /// staged pre-IK pose into the palette slots the skinned vertex stage
     /// reads, before any pass draws them.
     ik_compute: crate::ik::IkCompute,
+    /// Per-root GPU buffers of the IK pre-pass, reused across frames.
+    ik_buffer_cache: std::sync::Mutex<crate::ik::IkBufferCache>,
     /// Capacity of [`Renderer3D::palette_buffer`] in palette slots; grows
     /// on demand like the per-object buffer.
     max_palettes: std::sync::atomic::AtomicU32,

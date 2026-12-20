@@ -25,6 +25,8 @@ pub const EFFECTORS: u32 = 3;
 pub const SCRATCH: u32 = 4;
 /// Binding 5: joint palette storage (read-write).
 pub const PALETTES: u32 = 5;
+/// Binding 6: palette slot list (read-only): every slot of the root's meshes.
+pub const SLOTS: u32 = 6;
 
 // ── Per-root record (mirrors `IkRootMeta`) ───────────────────────────
 
@@ -44,14 +46,16 @@ pub const META_EFFECTOR_OFFSET: u32 = 19;
 pub const META_EFFECTOR_COUNT: u32 = 20;
 /// Word of the joint count.
 pub const META_JOINT_COUNT: u32 = 21;
-/// Word of the palette slot.
-pub const META_PALETTE_SLOT: u32 = 22;
 /// Word of the base-pull joint.
 pub const META_BASE_JOINT: u32 = 23;
 /// Word of the base-pull enabled flag.
 pub const META_BASE_ENABLED: u32 = 24;
 /// Word of the base-pull weight.
 pub const META_BASE_WEIGHT: u32 = 25;
+/// Word of the palette slot list offset (inside the root buffer).
+pub const META_SLOT_LIST_OFFSET: u32 = 26;
+/// Word of the palette slot count.
+pub const META_SLOT_COUNT: u32 = 27;
 
 // ── Local pose record (mirrors `IkJointLocal`) ───────────────────────
 

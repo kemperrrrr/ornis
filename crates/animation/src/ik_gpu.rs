@@ -278,7 +278,7 @@ pub struct IkRootMeta {
     pub effector_count: u32,
     /// Number of joints (also the palette write length).
     pub joint_count: u32,
-    /// Palette slot the pass writes.
+    /// Palette slot the pass writes (the first of the root's slots).
     pub palette_slot: u32,
     /// Base joint of the pull (from [`IkBasePullGpu::joint`]).
     pub base_joint: u32,
@@ -286,8 +286,13 @@ pub struct IkRootMeta {
     pub base_enabled: u32,
     /// Pull strength.
     pub base_weight: f32,
+    /// Word offset (inside the root-record buffer) of this root's palette slot
+    /// list: one solve writes every slot of every mesh bound to the root.
+    pub slot_list_offset: u32,
+    /// Number of palette slots at [`IkRootMeta::slot_list_offset`].
+    pub slot_count: u32,
     /// Padding to the record stride.
-    pub _pad: [u32; 6],
+    pub _pad: [u32; 4],
 }
 
 /// Words per [`IkRootMeta`] record.
@@ -320,7 +325,9 @@ impl IkRootMeta {
             base_joint: base.joint,
             base_enabled: base.enabled,
             base_weight: base.weight,
-            _pad: [0; 6],
+            slot_list_offset: 0,
+            slot_count: 0,
+            _pad: [0; 4],
         }
     }
 }
@@ -689,6 +696,8 @@ mod tests {
         assert_eq!(offset_of!(IkRootMeta, base_joint), 92);
         assert_eq!(offset_of!(IkRootMeta, base_enabled), 96);
         assert_eq!(offset_of!(IkRootMeta, base_weight), 100);
+        assert_eq!(offset_of!(IkRootMeta, slot_list_offset), 104);
+        assert_eq!(offset_of!(IkRootMeta, slot_count), 108);
     }
 
     #[test]
@@ -895,6 +904,9 @@ mod tests {
             (meta.base_joint, meta.base_enabled, meta.base_weight),
             (0, 1, 0.25)
         );
+        // The palette slot list is patched at upload time: one solve writes
+        // every mesh slot of the root.
+        assert_eq!((meta.slot_list_offset, meta.slot_count), (0, 0));
     }
 
     #[test]

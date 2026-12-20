@@ -22,12 +22,12 @@ use crate::layout::{
     EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_LOOK_AT,
     KIND_TWO_BONE, LAST_LANE, LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT,
     META_EFFECTOR_COUNT, META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET,
-    META_MODELS_OFFSET, META_PALETTE_SLOT, META_ROOT, META_SKELETON_OFFSET, PALETTE_JOINT_WORDS,
-    PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH,
-    SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT,
-    SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION,
-    SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS,
-    SKELETON_PARENT,
+    META_MODELS_OFFSET, META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET,
+    PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES,
+    ROOT_META_WORDS, ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT,
+    SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT, SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION,
+    SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION, SCRATCH_SCALE, SCRATCH_TRANSLATION,
+    SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS, SKELETON_PARENT, SLOTS,
 };
 use crate::math::{M4, Quat, V3, V4, abs_f32, finite};
 
@@ -997,42 +997,51 @@ fn write_palette(
     skeleton: &Storage<u32, 0, SKELETON>,
     skeleton_base: u32,
     palettes: &Storage<u32, 0, PALETTES, ReadWrite>,
-    palette_base: u32,
+    slots: &Storage<u32, 0, SLOTS>,
     joint_count: u32,
 ) {
     let root = load_m4(roots, meta + META_ROOT);
-    let mut joint = 0u32;
-    while joint < joint_count {
-        let local = local_matrix(scratch, base, joint);
-        let parent = parent_of(skeleton, skeleton_base, joint);
-        let model = if parent != JOINT_NONE && parent < joint {
-            load_m4(
+    let slot_list_offset = roots.load(meta + META_SLOT_LIST_OFFSET);
+    let slot_count = roots.load(meta + META_SLOT_COUNT);
+    // One solve, every mesh slot of the root: the list holds the slots the
+    // extraction grouped under this root.
+    let mut slot_index = 0u32;
+    while slot_index < slot_count {
+        let palette_base = slots.load(slot_list_offset + slot_index) * PALETTE_SLOT_WORDS;
+        let mut joint = 0u32;
+        while joint < joint_count {
+            let local = local_matrix(scratch, base, joint);
+            let parent = parent_of(skeleton, skeleton_base, joint);
+            let model = if parent != JOINT_NONE && parent < joint {
+                load_m4(
+                    palettes,
+                    palette_base + parent * PALETTE_JOINT_WORDS + PALETTE_MATRIX,
+                )
+                .mul(local)
+            } else {
+                root.mul(local)
+            };
+            store_m4(
                 palettes,
-                palette_base + parent * PALETTE_JOINT_WORDS + PALETTE_MATRIX,
-            )
-            .mul(local)
-        } else {
-            root.mul(local)
-        };
-        store_m4(
-            palettes,
-            palette_base + joint * PALETTE_JOINT_WORDS + PALETTE_MATRIX,
-            model,
-        );
-        joint += 1;
-    }
-    joint = 0u32;
-    while joint < joint_count {
-        let at = palette_base + joint * PALETTE_JOINT_WORDS;
-        let model = load_m4(palettes, at + PALETTE_MATRIX);
-        let inverse_bind = load_m4(
-            skeleton,
-            skeleton_base + joint * SKELETON_JOINT_WORDS + SKELETON_INVERSE_BIND,
-        );
-        let skin = model.mul(inverse_bind);
-        store_m4(palettes, at + PALETTE_MATRIX, skin);
-        store_m4(palettes, at + PALETTE_NORMAL, skin.normal_matrix());
-        joint += 1;
+                palette_base + joint * PALETTE_JOINT_WORDS + PALETTE_MATRIX,
+                model,
+            );
+            joint += 1;
+        }
+        joint = 0u32;
+        while joint < joint_count {
+            let at = palette_base + joint * PALETTE_JOINT_WORDS;
+            let model = load_m4(palettes, at + PALETTE_MATRIX);
+            let inverse_bind = load_m4(
+                skeleton,
+                skeleton_base + joint * SKELETON_JOINT_WORDS + SKELETON_INVERSE_BIND,
+            );
+            let skin = model.mul(inverse_bind);
+            store_m4(palettes, at + PALETTE_MATRIX, skin);
+            store_m4(palettes, at + PALETTE_NORMAL, skin.normal_matrix());
+            joint += 1;
+        }
+        slot_index += 1;
     }
 }
 
@@ -1065,8 +1074,9 @@ fn stage_locals(
 /// joint palette. One invocation per root; `id` past the root count is a
 /// no-op.
 #[gpu_entry(compute(threads(64)))]
+#[allow(clippy::too_many_arguments)]
 // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-// qual:allow(srp, max_parameters=7) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+// qual:allow(srp, max_parameters=8) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
 pub fn cs_main(
     id: u32,
     #[gpu(storage_buffer, group = 0, binding = 0, read_only)] roots: Storage<u32>,
@@ -1075,6 +1085,7 @@ pub fn cs_main(
     #[gpu(storage_buffer, group = 0, binding = 3, read_only)] effectors: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 4)] scratch: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 5)] palettes: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 6, read_only)] slots: Storage<u32>,
 ) {
     let root_count = roots.len() / ROOT_META_WORDS;
     if id >= root_count {
@@ -1087,7 +1098,6 @@ pub fn cs_main(
     let effector_offset = roots.load(meta + META_EFFECTOR_OFFSET);
     let effector_count = roots.load(meta + META_EFFECTOR_COUNT);
     let joint_count = roots.load(meta + META_JOINT_COUNT);
-    let palette_base = roots.load(meta + META_PALETTE_SLOT) * PALETTE_SLOT_WORDS;
     stage_locals(&locals, locals_offset, &scratch, base, joint_count);
     if roots.load(meta + META_BASE_ENABLED) != 0 {
         pull_base(
@@ -1121,7 +1131,7 @@ pub fn cs_main(
         &skeleton,
         skeleton_base,
         &palettes,
-        palette_base,
+        &slots,
         joint_count,
     );
 }

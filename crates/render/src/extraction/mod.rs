@@ -735,6 +735,12 @@ fn extract_with_stats(
     const CUSTOM_MESH_RESERVE: usize = 256;
     let lane_len = order.len();
     let mut soup_cache = SoupCache::with_capacity(lane_len.min(SOUP_CACHE_CAP));
+    // One GPU-IK record per skeleton root: every mesh of the root shares it
+    // (the pass solves once and writes every mesh's palette slot).
+    let mut ik_roots: std::collections::HashMap<
+        Entity,
+        Option<std::sync::Arc<crate::ik::IkEntry>>,
+    > = std::collections::HashMap::new();
     extracted
         .custom_meshes
         .reserve(lane_len.min(CUSTOM_MESH_RESERVE));
@@ -767,7 +773,12 @@ fn extract_with_stats(
             );
             let palette_fits = palette_ready(store, skin).is_some();
             let ik = if palette_fits {
-                gpu_ik_entry(store, skin, palette_fits)
+                ik_roots
+                    .entry(skin.skeleton)
+                    .or_insert_with(|| {
+                        gpu_ik_entry(store, skin, palette_fits).map(std::sync::Arc::new)
+                    })
+                    .clone()
             } else {
                 None
             };

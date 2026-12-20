@@ -100,13 +100,17 @@ pub struct CustomMeshEntry {
     pub lod: CustomLod,
     /// Packed GPU-IK inputs of this entry (issue #381): `Some` exactly when the
     /// root runs `IK → FK → palette` in the compute pass, so `joint_palette` is
-    /// `None` and the palette slot this entry gets is written by the GPU
+    /// `None` and the palette slots this entry gets are written by the GPU
     /// pre-pass instead of the host upload.
+    ///
+    /// Shared (`Arc`) across every mesh entry of the same skeleton root: the
+    /// extraction packs one record per root and the renderer dispatches one
+    /// solve for all of them.
     ///
     /// The CPU path (pre-skinned rows plus a `JointPose`-built palette) is the
     /// fallback for every failed admission (see
     /// [`IkGpuFallback`](ornis_animation::IkGpuFallback)).
-    pub ik: Option<crate::ik::IkEntry>,
+    pub ik: Option<std::sync::Arc<crate::ik::IkEntry>>,
 }
 
 /// Where a custom entry's detail levels come from (#126, step 3).
@@ -466,6 +470,7 @@ pub(super) fn gpu_ik_entry(
     entry.scratch_words =
         plan.joints * crate::ik::SCRATCH_JOINT_WORDS + crate::ik::SCRATCH_AIM_WORDS;
     entry.root_count = 1;
+    entry.root = skin.skeleton;
     Some(entry)
 }
 
