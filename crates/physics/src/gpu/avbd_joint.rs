@@ -3,11 +3,9 @@
 //! Contacts and joints share one upload token and buffer. This module owns the
 //! joint record ABI while `avbd_scene` owns the surrounding pair/point packing.
 //! The kernel assembles Ball, Fixed, Revolute, Prismatic, Distance, Rope,
-//! Spring, Wheel and Motor records from these. Gear keeps the CPU sweep (its
-//! coordination pass reads other joints and engine-level phase memory), and
-//! SixDof also stays on the CPU for now: its record layout exists, but the
-//! measured device dual diverges from the CPU (see
-//! [`crate::avbd::AvbdEngine::gpu_scene_supported`]).
+//! Spring, Wheel, SixDof and Motor records from these. Gear keeps the CPU
+//! sweep: its coordination pass reads other joints and engine-level phase
+//! memory.
 
 use super::avbd_scene::{GpuContactScene, GpuContactSceneError, f32_index};
 

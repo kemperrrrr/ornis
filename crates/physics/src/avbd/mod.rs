@@ -1194,6 +1194,7 @@ impl AvbdEngine {
                 AvbdJointKind::Rope => ornis_gpu_avbd::JOINT_KIND_ROPE as f32,
                 AvbdJointKind::Spring => ornis_gpu_avbd::JOINT_KIND_SPRING as f32,
                 AvbdJointKind::Wheel => ornis_gpu_avbd::JOINT_KIND_WHEEL as f32,
+                AvbdJointKind::SixDof => ornis_gpu_avbd::JOINT_KIND_SIXDOF as f32,
                 AvbdJointKind::Motor => ornis_gpu_avbd::JOINT_KIND_MOTOR as f32,
                 _ => return Err(format!("unsupported host joint kind at joint {index}")),
             };
@@ -1907,21 +1908,16 @@ impl AvbdEngine {
     /// Whether every constraint in the scene is one the GPU staging can emit.
     ///
     /// `gpu_joint_scene` ports `Ball`, `Fixed`, `Revolute`, `Prismatic`,
-    /// `Distance`, `Rope`, `Spring`, `Wheel` and `Motor` (hinge/slider limits
-    /// and limit duals included; motor impulses run on the host before the
-    /// sweep for every kind, and `Motor` has no device rows at all). Contact
-    /// rows (including the anisotropic friction frame and rolling/torsion
-    /// couples) are rebuilt on device from the packed scene, so every contact
-    /// mode is represented.
+    /// `Distance`, `Rope`, `Spring`, `Wheel`, `SixDof` and `Motor` (hinge/slider
+    /// limits and limit duals included; motor impulses run on the host before
+    /// the sweep for every kind, and `Motor` has no device rows at all).
+    /// Contact rows (including the anisotropic friction frame and
+    /// rolling/torsion couples) are rebuilt on device from the packed scene,
+    /// so every contact mode is represented.
     ///
-    /// Two kinds stay on the CPU, by decision rather than omission:
-    /// - `SixDof`: its per-axis dual is implemented in the kernel but was
-    ///   measured to diverge from CPU `dual_update` (isolated oracle:
-    ///   `lam_l[0]` 7461 vs 0.833 with identical staged inputs), so it is not
-    ///   dispatched until that is root-caused;
-    /// - `Gear`: it coordinates two other joints and carries engine-held
-    ///   continuous phase memory, which the per-joint device record does not
-    ///   express.
+    /// `Gear` stays on the CPU by decision rather than omission: it
+    /// coordinates two other joints and carries engine-held continuous phase
+    /// memory, which the per-joint device record does not express.
     #[cfg(feature = "gpu")]
     pub fn gpu_scene_supported(&self) -> bool {
         self.joints.iter().all(|j| {
@@ -1935,6 +1931,7 @@ impl AvbdEngine {
                     | AvbdJointKind::Rope
                     | AvbdJointKind::Spring
                     | AvbdJointKind::Wheel
+                    | AvbdJointKind::SixDof
                     | AvbdJointKind::Motor
             )
         })
@@ -2093,6 +2090,7 @@ impl AvbdEngine {
                 AvbdJointKind::Rope => GpuJointKind::Rope,
                 AvbdJointKind::Spring => GpuJointKind::Spring,
                 AvbdJointKind::Wheel => GpuJointKind::Wheel,
+                AvbdJointKind::SixDof => GpuJointKind::SixDof,
                 AvbdJointKind::Motor => GpuJointKind::Motor,
                 // G14: never drop a constraint silently. The engine preflight
                 // (`gpu_scene_supported`) keeps such a scene on the CPU, but a
@@ -2257,9 +2255,9 @@ impl AvbdEngine {
     /// Emits the primal rows of `Ball`, `Fixed`, `Revolute` and `Prismatic`
     /// with ALPHA regularization, duals, per-axis penalties, ball-socket
     /// geometric stiffness, hinge/slide angular rows and one-sided limits,
-    /// mirroring `AvbdEngine::solve_body`. `Distance`, `Rope` and `Spring` have
-    /// no host-row reference: they are assembled only from the packed scene on
-    /// device. Other joint kinds are declined by
+    /// mirroring `AvbdEngine::solve_body`. `Distance`, `Rope`, `Spring`,
+    /// `Wheel`, `SixDof` and `Motor` have no host-row reference: they are
+    /// assembled only from the packed scene on device. `Gear` is declined by
     /// [`AvbdEngine::gpu_scene_supported`], so the scene keeps the CPU sweep
     /// rather than losing the constraint. The packed-scene device path ignores
     /// these compatibility rows (`joint_count > 0`); they remain the staged
@@ -3711,23 +3709,42 @@ mod contact_scene_tests {
     #[test]
     fn contact_scene_reports_an_unstaged_joint_kind() {
         let mut engine = AvbdEngine::new(Vec3::ZERO);
+        // qual:allow(dry, fragment) reason: "the two-hinge-plus-gear roster repeats the other joint fixtures; the unsupported-kind assertion is the subject"
         let a = engine.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 1.0));
         let b = engine.add_body(RigidBody::new_sphere(Vec3::new(1.0, 0.0, 0.0), 0.25, 1.0));
+        let c = engine.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
+        let hinge = |engine: &mut AvbdEngine, x, y| {
+            engine
+                .add_joint(
+                    x,
+                    y,
+                    JointKind::Revolute {
+                        local_anchor_a: Vec3::ZERO,
+                        local_anchor_b: Vec3::ZERO,
+                        local_axis_a: Vec3::Y,
+                        local_axis_b: Vec3::Y,
+                        limit: None,
+                        motor: None,
+                    },
+                )
+                .expect("hinge joint")
+        };
+        let first = hinge(&mut engine, a, b);
+        let second = hinge(&mut engine, b, c);
         engine
             .add_joint(
                 a,
-                b,
-                JointKind::SixDof {
-                    local_anchor_a: Vec3::ZERO,
-                    local_anchor_b: Vec3::ZERO,
-                    linear: [crate::joint::AxisConfig::Free; 3],
-                    angular: [crate::joint::AxisConfig::Free; 3],
+                c,
+                JointKind::Gear {
+                    joint_a: first,
+                    joint_b: second,
+                    ratio: 2.0,
                 },
             )
-            .expect("six-DOF joint");
+            .expect("gear joint");
         match engine.gpu_contact_scene() {
             Err(crate::gpu::GpuContactSceneError::UnsupportedJointKind { joint, kind }) => {
-                assert_eq!((joint, kind), (0, "SixDof"));
+                assert_eq!((joint, kind), (2, "Gear"));
             }
             other => panic!("expected a typed unsupported-joint error, got {other:?}"),
         }
@@ -4067,6 +4084,102 @@ mod contact_scene_tests {
                 "{kind:?} limit dual: device {actual_limit} vs CPU {expected_limit}"
             );
         }
+    }
+
+    /// SixDof device dual: per-axis locked (linear X, angular Z) and limited
+    /// (linear Y, angular Y) rows plus the dual-owned `sacc` accumulators must
+    /// match the real CPU `dual_update` term by term over two passes.
+    ///
+    /// The fixture warms every dual lane and pushes both limited axes past
+    /// their windows, so the locked equality, the one-sided limit state and
+    /// its penalty ramp are all exercised.
+    #[test]
+    fn device_joint_dual_matches_cpu_for_sixdof() {
+        use crate::joint::AxisConfig;
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = AvbdEngine::new(Vec3::ZERO);
+        let a = cpu.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 1.0));
+        let b = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
+        cpu.add_joint(
+            a,
+            b,
+            JointKind::SixDof {
+                local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
+                local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
+                linear: [
+                    AxisConfig::Locked,
+                    AxisConfig::Limited {
+                        min: -0.1,
+                        max: 0.1,
+                    },
+                    AxisConfig::Free,
+                ],
+                angular: [
+                    AxisConfig::Free,
+                    AxisConfig::Limited {
+                        min: -0.2,
+                        max: 0.2,
+                    },
+                    AxisConfig::Locked,
+                ],
+            },
+        )
+        .expect("six-DOF joint fixture");
+        cpu.ensure_scratch();
+        cpu.joints[0].lam_l = [-1.0, 0.2, 0.3];
+        cpu.joints[0].pen_l = [100.0, 200.0, 300.0];
+        cpu.joints[0].lam_a = [-0.4, 0.5, -0.6];
+        cpu.joints[0].pen_a = [400.0, 500.0, 600.0];
+        cpu.joints[0].sacc = [1.0, -2.0, 3.0, -4.0, 5.0, -6.0];
+        cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
+        cpu.bodies[1].position = Vec3::new(2.07, 0.34, -0.03);
+        cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
+        cpu.bodies[1].orientation = Quat::from_rotation_y(0.5) * Quat::from_rotation_z(-0.4);
+        let (systems, rows, scene) = cpu
+            .gpu_avbd_multi_scene_systems(DT_STEP)
+            .expect("joint scene");
+        assert_eq!(scene.joints, 1);
+        assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
+        // qual:allow(dry, fragment) reason: "pose staging repeats every device joint oracle; the dual fixture values are the subject"
+        let poses: Vec<_> = cpu
+            .bodies
+            .iter()
+            .map(|body| {
+                crate::gpu::GpuAvbdPose::new(body.position.to_array(), body.orientation.to_array())
+            })
+            .collect();
+        // qual:allow(dry, fragment) reason: "solver setup repeats every device joint oracle; the packed SixDof record is the subject"
+        let solver =
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 128, 1024)
+                .expect("multi solver");
+        solver.upload(&systems, &rows).expect("systems upload");
+        solver.upload_poses(&poses);
+        let scene_id = solver.upload_scene(&scene).expect("scene upload");
+        for pass in 0..2 {
+            cpu.dual_update();
+            solver
+                .dual_update_scene(scene_id)
+                .expect("device joint dual");
+            let updated = solver.download_scene(scene_id).expect("scene download");
+            let kind = AvbdJointKind::SixDof;
+            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+            let base = updated.joints_off;
+            for lane in 0..cpu.joints[0].sacc.len() {
+                let actual = updated.words[base + ornis_gpu_avbd::SCENE_JOINT_SACC as usize + lane];
+                let expected = cpu.joints[0].sacc[lane];
+                let tolerance = joint_dual_tolerance("sacc", actual, expected);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "pass {pass} sacc[{lane}]: device {actual} vs CPU {expected}"
+                );
+            }
+        }
+        assert!(
+            cpu.joints[0].sacc.iter().any(|value| *value != 0.0),
+            "the six-DOF fixture must engage a limited axis"
+        );
     }
 
     /// Hinge and slider primal rows (linear, tangent angular, limits) track the

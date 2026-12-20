@@ -2368,7 +2368,7 @@ impl JointDual {
     /// commit into the dual-owned `sacc` slots (zeroed when clear), penalties
     /// capped at [`LIMIT_PEN_MAX`] for limited and [`PENALTY_MAX`] for locked
     /// (CPU `SixDof`).
-    // qual:allow(test_quality, untested) reason: "six-DOF duals are not dispatched yet: the device dual was measured to diverge from CPU dual_update"
+    // qual:allow(test_quality, untested) reason: "shader helper; the committed six-DOF device dual oracle compares it with the real CPU dual_update"
     // qual:allow(complexity, max_cognitive=59) reason: "six axes (linear and angular) each branch free/locked/limited like the CPU match"
     // qual:allow(complexity, max_nesting_depth=6) reason: "axis -> code -> limit state -> bound is the physical nesting of one SixDof update"
     // qual:allow(complexity, max_function_lines=114) reason: "the linear and angular halves mirror the CPU's two matches and share the frame helpers"
