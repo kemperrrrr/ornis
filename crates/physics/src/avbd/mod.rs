@@ -110,6 +110,7 @@
 
 mod assembly;
 mod joints_ext;
+mod pair_csr;
 mod rows;
 mod sleep;
 
@@ -530,6 +531,9 @@ pub struct AvbdEngine {
     gravity: Vec3,
     bodies: Vec<RigidBody>,
     pairs: Vec<AvbdPair>,
+    /// Body→pair CSR over `pairs`, rebuilt lazily after any pair-list change
+    /// so the primal sweep visits only a body's own rows.
+    pair_csr: pair_csr::PairCsr,
     joints: Vec<AvbdJoint>,
     prev_touch: BTreeSet<(usize, usize)>,
     prev_trigger: BTreeSet<(usize, usize)>,
@@ -1847,6 +1851,7 @@ impl AvbdEngine {
             gravity,
             bodies: Vec::new(),
             pairs: Vec::new(),
+            pair_csr: pair_csr::PairCsr::default(),
             joints: Vec::new(),
             prev_touch: BTreeSet::new(),
             prev_trigger: BTreeSet::new(),
@@ -2816,6 +2821,7 @@ impl PhysicsEngine for AvbdEngine {
             p.b = map(p.b);
             true
         });
+        self.pair_csr.invalidate();
         let removed = self.joints.iter().map(|j| j.a == hi || j.b == hi).collect();
         self.retain_joints(removed);
         for j in &mut self.joints {
@@ -4906,6 +4912,7 @@ mod contact_scene_tests {
         let mut empty = cpu.pairs[0].clone();
         empty.points.clear();
         cpu.pairs.insert(0, empty);
+        cpu.pair_csr.invalidate();
         let (systems, rows, scene) = cpu
             .gpu_avbd_multi_scene_systems(DT_STEP)
             .expect("contact scene");
