@@ -35,7 +35,7 @@ pub use exact::{
     WorkerConfig,
 };
 pub use mesh_data::{MeshData, MeshError};
-pub use normals::{recompute_normals, to_physics_arrays, to_physics_arrays_gated};
+pub use normals::{NormalMode, recompute_normals, to_physics_arrays, to_physics_arrays_gated};
 pub use ops::{BooleanKind, EditOp};
 pub use refit::{Millis, RefitBudget, RefitDecision, RefitDefer, SwapDecision, decide_swap};
 pub use stats::{FrameStats, PreviewStats};

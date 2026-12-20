@@ -21,7 +21,7 @@
 //! | node name | [`ModelNode::name`] (`None` when omitted) | `EntityDesc.name` (unnamed → `mesh_{node}_{prim}`) |
 //! | primitive `POSITION` | [`LoadedMesh::positions`] (possibly duplicated at tangent seams) | `MeshDesc::Custom.positions` |
 //! | primitive indices (`u8`/`u16`/`u32`) | [`LoadedMesh::indices`] as `u32` (possibly remapped; absent → sequential) | `MeshDesc::Custom.indices` |
-//! | primitive `NORMAL` | [`LoadedMesh::normals`] (`Some`, verbatim) | stored in `MeshAttributes`; extraction is opt-in |
+//! | primitive `NORMAL` | [`LoadedMesh::normals`] (`Some`, verbatim) | stored in `MeshAttributes` as the `Imported` normal mode; upload keeps it |
 //! | absent `NORMAL` | [`LoadedMesh::normals`] is `None`; [`LoadedMesh::resolved_normals`] recomputes area-weighted (as `custom_mesh_data`) | `mesh_upload::custom_mesh_data` |
 //! | primitive `TEXCOORD_0` | [`LoadedMesh::uvs`] (`Some`, cast to `f32`) | stored in `MeshAttributes`; extraction is opt-in |
 //! | absent `TEXCOORD_0` | [`LoadedMesh::uvs`] is `None`; [`LoadedMesh::resolved_uvs`] rebuilds with a box projection (as `custom_mesh_data`) | `mesh_upload::custom_mesh_data` |

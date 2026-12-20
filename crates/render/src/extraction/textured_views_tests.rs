@@ -108,6 +108,20 @@ fn mirrored_gltf_scene_ecs_textured_and_disabled_paths() {
     assert_eq!(split.vertices[4].normal, original.vertices[0].normal);
     assert_ne!(split.vertices[4].handedness, split.vertices[0].handedness);
 
+    // The requested normal mode still wins when the textured view supplies
+    // the topology: Flat replaces the view's resolved smooth normals.
+    let mut flat = desc.mesh_attributes.clone().unwrap();
+    flat.normal_mode = ornis_assets::scene::NormalMode::Flat;
+    let store = engine.world_mut().store_mut().unwrap();
+    store.insert(entity, flat);
+    let (textured, _, _) = extract_textured_with_changes(store);
+    assert_eq!(textured.custom_meshes[0].vertices.len(), 6);
+    assert_eq!(
+        textured.custom_meshes[0].vertices[0].normal,
+        [0.0, 0.0, 1.0],
+        "flat face normal replaces the view's resolved normal"
+    );
+
     let mut corrupt = desc.mesh_attributes.clone().unwrap();
     let ornis_assets::mesh_views::TexturedView::Ready(view) =
         &mut corrupt.mesh_views.as_mut().unwrap().textured
