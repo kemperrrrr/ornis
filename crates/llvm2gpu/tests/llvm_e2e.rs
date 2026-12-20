@@ -279,6 +279,47 @@ merge:
     );
 }
 
+/// A `phi` inside an inlined pointer helper must have its predecessor labels
+/// moved into the helper's namespace together with the values: the edge from
+/// the prefixed latch is otherwise unfindable when the merge is lowered.
+#[test]
+fn a_phi_inside_an_inlined_helper_keeps_its_prefixed_predecessors() {
+    let ir = r#"
+define internal float @pick(ptr %p, i32 %offset) {
+start:
+  %at = getelementptr inbounds nuw float, ptr %p, i32 %offset
+  %value = load float, ptr %at, align 4
+  %positive = fcmp ogt float %value, 0.000000e+00
+  br i1 %positive, label %keep, label %flip
+keep:
+  br label %merge
+flip:
+  %negated = fsub float -0.000000e+00, %value
+  br label %merge
+merge:
+  %result = phi float [ %value, %keep ], [ %negated, %flip ]
+  ret float %result
+}
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  %buf = alloca [4 x float], align 4
+  store float 1.000000e+00, ptr %buf, align 4
+  %r = call float @pick(ptr %buf, i32 0)
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float %r)
+  ret void
+}
+"#;
+    let translated = translate(ir).expect("a phi inside an inlined helper lowers");
+    assert!(!translated.wgsl.contains("fn pick"));
+    let module = naga::front::wgsl::parse_str(&translated.wgsl).expect("valid WGSL");
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator.validate(&module).expect("valid module");
+}
+
 /// Many inlines in one function are not recursion.
 ///
 /// The cap used to be the recursion check, so a kernel with more than 256
@@ -5179,8 +5220,8 @@ fn pointer_helpers_match_the_cpu_on_gpu() {
 ///
 /// This is the shape a deferred-lighting walk would like: the loop cannot
 /// return three sums, so it writes them into a caller-owned struct through a
-/// pointer WGSL cannot name. Pinning the rejection keeps the answer recorded —
-/// the walk has to stay one function so its accumulators are plain locals.
+/// pointer WGSL cannot name. The pointer inliner follows the alloca through
+/// the loop phi, so the walk may be split into helpers.
 const POINTER_ACCUMULATOR_RS: &str = r#"
 #![no_std]
 #![no_main]
@@ -5223,18 +5264,19 @@ pub extern "C" fn cs_main(id: u32) -> f32 {
 "#;
 
 #[test]
-fn a_pointer_accumulated_across_a_loop_is_outside_the_subset() {
+fn a_pointer_accumulated_across_a_loop_lowers() {
     let Some(ir) = compile_ir(POINTER_ACCUMULATOR_RS) else {
         return;
     };
-    // The rejection is the documented boundary, not a bug: a `&mut` record
-    // whose fields are updated on every iteration outlives the single
-    // alloca the pointer inliner can follow, so the walker has to write its
-    // accumulators as locals in one function.
-    assert!(
-        translate(&ir).is_err(),
-        "a loop-carried `&mut` record translated — the lighting walk could be split into helpers"
+    // The alloca stays the same base across iterations; the phi carries its
+    // word offset. The lowered module must still be valid WGSL.
+    let translated = translate(&ir).expect("a loop-carried `&mut` record lowers");
+    let module = naga::front::wgsl::parse_str(&translated.wgsl).expect("valid WGSL");
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
     );
+    validator.validate(&module).expect("valid module");
 }
 
 /// A slice parameter: rustc passes the data pointer, the length is constant.

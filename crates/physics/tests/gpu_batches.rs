@@ -748,13 +748,13 @@ fn avbd_stub_cpu_fallback_advances() {
     );
 }
 
-/// Rung-1 wiring: the GPU flag defaults off; attaching the stub records
-/// the CPU fallback per completed step while the trajectory stays
-/// bit-identical to the unattached engine (same code path, honest
-/// fallback — unlike the Jacobi/GS GPU contact hybrid, which only
-/// promises tolerance).
+/// Rung-1 wiring: the GPU flag defaults off, and attaching the stub is inert
+/// — it never dispatches, so it must not count a GPU fallback. The trajectory
+/// stays bit-identical to the unattached engine (same code path, honest
+/// counter), unlike the Jacobi/GS GPU contact hybrid, which only promises
+/// tolerance.
 #[test]
-fn avbd_engine_gpu_flag_defaults_off_and_falls_back() {
+fn avbd_engine_gpu_stub_attachment_is_inert_and_counts_no_fallback() {
     use ornis_physics::avbd::AvbdEngine;
     use ornis_physics::engine::PhysicsEngine;
 
@@ -783,7 +783,11 @@ fn avbd_engine_gpu_flag_defaults_off_and_falls_back() {
         plain.step(1.0 / 60.0);
         wired.step(1.0 / 60.0);
     }
-    assert_eq!(wired.gpu_fallback_steps(), 60);
+    assert_eq!(
+        wired.gpu_fallback_steps(),
+        0,
+        "the stub never ran on device"
+    );
     assert_eq!(plain.gpu_fallback_steps(), 0);
     for h in 0usize..2 {
         let (bp, bw) = (
@@ -990,12 +994,11 @@ fn avbd_row_kernel_is_the_translated_artifact() {
     }
     assert!(source.contains("@compute @workgroup_size(64, 1, 1)"));
     assert!(source.contains(&format!("fn {}(", AVBD_ROW_ENTRY)));
-    // The LDL is two loops (factorize/solve plus back substitution) over the
-    // 36-word scratch the translator lowers local arrays into.
-    assert!(
-        source.matches("loop {").count() >= 2,
-        "expected the dense solve's loops"
-    );
+    // The LDL's factorization loop over the 36-word scratch the translator
+    // lowers local arrays into; the inner loops (and now the forward/back
+    // substitution) unroll at the canonical opt level once the row vectors are
+    // scalarized, so only the outer loop is guaranteed to survive as a loop.
+    assert!(source.contains("loop {"), "expected the dense solve's loop");
     assert!(source.contains("array<u32, 36>"), "no 6x6 scratch");
     // Both breakdown arms write the flag and the delta.
     assert!(source.contains("1f") && source.contains("0f"));
@@ -1588,13 +1591,20 @@ fn avbd_multi_constructor_reports_storage_buffer_limit() {
         return;
     };
     let result = WgpuAvbdMultiSolver::new(Arc::new(context.device), Arc::new(context.queue), 8, 8);
-    assert!(matches!(
-        result,
-        Err(GpuDispatchError::StorageBufferLimit {
-            required: ornis_physics::gpu::MULTI_REQUIRED_STORAGE_BUFFERS,
-            ..
-        })
-    ));
+    let message = match result {
+        Err(
+            error @ GpuDispatchError::StorageBufferLimit {
+                required: ornis_physics::gpu::MULTI_REQUIRED_STORAGE_BUFFERS,
+                ..
+            },
+        ) => error.to_string(),
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("downlevel defaults must not build the multi-row solver"),
+    };
+    assert!(
+        message.contains("max_storage_buffers_per_shader_stage"),
+        "the limit error must say how to raise it, got: {message}"
+    );
 }
 
 #[test]
@@ -1909,11 +1919,295 @@ fn avbd_gpu_sweep_does_not_move_static_anchor() {
     );
 }
 
+/// Hinge + slider scene: the whole device step (primal rows, angular rows,
+/// limit duals, motor impulses) runs without a single fallback and tracks the
+/// CPU trajectory within the documented drift limits.
+#[test]
+fn avbd_gpu_step_runs_hinge_and_slider_without_fallback() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("avbd_gpu_step_runs_hinge_and_slider_without_fallback: no adapter — skipped");
+        return;
+    };
+    use ornis_physics::{JointKind, PrismaticLimit, PrismaticMotor, RevoluteLimit, RevoluteMotor};
+    let mut cpu = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let mut handles = Vec::new();
+    for (position, mass) in [
+        (Vec3::new(0.0, 2.0, 0.0), 0.0),
+        (Vec3::new(0.0, 1.4, 0.0), 1.0),
+        (Vec3::new(0.8, 1.4, 0.0), 1.0),
+    ] {
+        handles.push(cpu.add_body(RigidBody::new_box(position, Vec3::splat(0.2), mass)));
+    }
+    let (anchor, hinge, slider) = (handles[0], handles[1], handles[2]);
+    let joints = [
+        (
+            anchor,
+            hinge,
+            JointKind::Revolute {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_axis_a: Vec3::Y,
+                local_axis_b: Vec3::Y,
+                limit: Some(RevoluteLimit {
+                    min: -0.5,
+                    max: 0.5,
+                }),
+                motor: Some(RevoluteMotor {
+                    target_speed: 1.5,
+                    max_torque: 4.0,
+                }),
+            },
+        ),
+        (
+            hinge,
+            slider,
+            JointKind::Prismatic {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_axis_a: Vec3::X,
+                local_axis_b: Vec3::X,
+                limit: Some(PrismaticLimit {
+                    min: -0.3,
+                    max: 0.3,
+                }),
+                motor: Some(PrismaticMotor {
+                    target_speed: 0.8,
+                    max_force: 6.0,
+                }),
+            },
+        ),
+    ];
+    for (a, b, spec) in joints {
+        cpu.add_joint(a, b, spec).expect("joint fixture");
+    }
+    let mut gpu = cpu.clone();
+    // qual:allow(dry, fragment) reason: "the attached-solver setup repeats every device test; extracting it would hide the capacities"
+    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
+        .expect("multi solver");
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    for _ in 0..120 {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+    }
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "hinge + slider must stay on the device"
+    );
+    for i in 0..3 {
+        let (bc, bg) = (
+            cpu.get_body(BodyHandle::from_raw(i as u32)).unwrap(),
+            gpu.get_body(BodyHandle::from_raw(i as u32)).unwrap(),
+        );
+        let drift = bc.position.distance(bg.position);
+        assert!(
+            drift < 0.05,
+            "body {i} drifted {drift}: cpu {:?} vs gpu {:?}",
+            bc.position,
+            bg.position
+        );
+    }
+}
+
+/// Every device-supported joint kind in one scene: ball, fixed, hinge, slider,
+/// rod, rope and spring all run through the whole device step with no fallback
+/// and stay on the CPU trajectory.
+#[test]
+// qual:allow(complexity, max_function_lines=188) reason: "one scene builds every supported kind and compares the whole trajectory; splitting would hide the roster"
+fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!(
+            "avbd_gpu_step_runs_every_supported_joint_kind_without_fallback: no adapter — skipped"
+        );
+        return;
+    };
+    use ornis_physics::avbd::AvbdEngine;
+    use ornis_physics::{
+        JointKind, JointMotor, MotorKind, MotorModel, PrismaticLimit, PrismaticMotor,
+        RevoluteLimit, RevoluteMotor, SpringIntegration, WheelSuspension,
+    };
+
+    /// One static anchor plus one dynamic body, spaced along X per joint.
+    fn spawn(engine: &mut AvbdEngine, x: f32, body_y: f32) -> (BodyHandle, BodyHandle) {
+        let anchor = engine.add_body(RigidBody::new_box(
+            Vec3::new(x, 2.0, 0.0),
+            Vec3::splat(0.2),
+            0.0,
+        ));
+        let body = engine.add_body(RigidBody::new_sphere(Vec3::new(x, body_y, 0.0), 0.15, 1.0));
+        (anchor, body)
+    }
+
+    let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let zero = (Vec3::ZERO, Vec3::ZERO);
+    let (a, b) = spawn(&mut cpu, 0.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Ball {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+        },
+    )
+    .expect("ball joint");
+    let (a, b) = spawn(&mut cpu, 3.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Fixed {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+        },
+    )
+    .expect("fixed joint");
+    let (a, b) = spawn(&mut cpu, 6.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Revolute {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            local_axis_a: Vec3::Y,
+            local_axis_b: Vec3::Y,
+            limit: Some(RevoluteLimit {
+                min: -0.5,
+                max: 0.5,
+            }),
+            motor: Some(RevoluteMotor {
+                target_speed: 1.5,
+                max_torque: 4.0,
+            }),
+        },
+    )
+    .expect("hinge joint");
+    let (a, b) = spawn(&mut cpu, 9.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Prismatic {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            local_axis_a: Vec3::X,
+            local_axis_b: Vec3::X,
+            limit: Some(PrismaticLimit {
+                min: -0.3,
+                max: 0.3,
+            }),
+            motor: Some(PrismaticMotor {
+                target_speed: 0.8,
+                max_force: 6.0,
+            }),
+        },
+    )
+    .expect("slider joint");
+    let (a, b) = spawn(&mut cpu, 12.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Distance {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+        },
+    )
+    .expect("distance joint");
+    let (a, b) = spawn(&mut cpu, 15.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Rope {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            max_distance: 1.5,
+        },
+    )
+    .expect("rope joint");
+    let (a, b) = spawn(&mut cpu, 18.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Spring {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            motor: JointMotor {
+                kind: MotorKind::Position,
+                target_position: 1.0,
+                target_velocity: 0.0,
+                stiffness: 50.0,
+                damping: 1.0,
+                max_force: 1000.0,
+                model: MotorModel::AccelerationBased,
+            },
+            integration: SpringIntegration::Implicit,
+        },
+    )
+    .expect("spring joint");
+    let (a, b) = spawn(&mut cpu, 21.0, 2.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Wheel {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            local_suspension_a: Vec3::Y,
+            local_suspension_b: Vec3::Y,
+            local_axle_a: Vec3::X,
+            local_axle_b: Vec3::X,
+            suspension: WheelSuspension {
+                frequency_hz: 2.0,
+                damping_ratio: 0.7,
+            },
+            motor: Some(RevoluteMotor {
+                target_speed: 1.0,
+                max_torque: 2.0,
+            }),
+        },
+    )
+    .expect("wheel joint");
+    let (a, b) = spawn(&mut cpu, 27.0, 1.0);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::Motor {
+            linear_target: Vec3::new(0.1, 0.0, 0.0),
+            angular_target: Vec3::new(0.0, 0.2, 0.0),
+            max_force: 1.0,
+            max_torque: 1.0,
+            correction: 0.3,
+        },
+    )
+    .expect("motor joint");
+    assert!(cpu.gpu_scene_supported(), "every staged kind is covered");
+    let mut gpu = cpu.clone();
+    // qual:allow(dry, fragment) reason: "the attached-solver setup repeats every device test; extracting it would hide the capacities"
+    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
+        .expect("multi solver");
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    for _ in 0..120 {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+    }
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "every supported joint kind must stay on the device"
+    );
+    for h in 0..cpu.body_count() {
+        let handle = BodyHandle::from_raw(h as u32);
+        let expected = cpu.get_body(handle).unwrap().position;
+        let actual = gpu.get_body(handle).unwrap().position;
+        let drift = expected.distance(actual);
+        assert!(
+            drift < 0.05,
+            "body {h} drifted {drift}: cpu {expected:?} vs gpu {actual:?}"
+        );
+    }
+}
+
 /// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
 ///
-/// `gpu_avbd_joint_rows_by_body` ports Ball and Fixed only. A hinge would lose
-/// its constraint silently, so the sweep has to decline the scene and let the
-/// counter record it.
+/// Gear and SixDof are not staged (gear coordinates two other joints with
+/// engine-held phase memory; six-DOF's device dual is not dispatched yet), so
+/// the sweep has to decline the scene and let the counter record it.
 #[test]
 fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
     let Some((device, queue)) = create_test_device() else {
@@ -1921,6 +2215,7 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
         return;
     };
     use ornis_physics::JointKind;
+    // qual:allow(dry, fragment) reason: "the engine setup repeats every joint device test; the joint spec below is the subject"
     let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
     let a = engine.add_body(RigidBody::new_box(
         Vec3::new(0.0, 2.0, 0.0),
@@ -1932,23 +2227,43 @@ fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
         Vec3::splat(0.2),
         1.0,
     ));
+    let c = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    let hinge = |engine: &mut ornis_physics::avbd::AvbdEngine, x, y| {
+        engine
+            .add_joint(
+                x,
+                y,
+                JointKind::Revolute {
+                    local_anchor_a: Vec3::ZERO,
+                    local_anchor_b: Vec3::ZERO,
+                    local_axis_a: Vec3::Y,
+                    local_axis_b: Vec3::Y,
+                    limit: None,
+                    motor: None,
+                },
+            )
+            .expect("hinge joint")
+    };
+    let first = hinge(&mut engine, a, b);
+    let second = hinge(&mut engine, b, c);
     engine
         .add_joint(
             a,
-            b,
-            JointKind::Revolute {
-                local_anchor_a: Vec3::ZERO,
-                local_anchor_b: Vec3::ZERO,
-                local_axis_a: Vec3::Y,
-                local_axis_b: Vec3::Y,
-                limit: None,
-                motor: None,
+            c,
+            JointKind::Gear {
+                joint_a: first,
+                joint_b: second,
+                ratio: 2.0,
             },
         )
-        .expect("revolute joint");
+        .expect("gear joint");
     assert!(
         !engine.gpu_scene_supported(),
-        "a Revolute scene must report itself unsupported"
+        "a Gear scene must report itself unsupported"
     );
     let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
         .expect("multi solver");
@@ -2067,6 +2382,7 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
     use ornis_physics::avbd::AvbdEngine;
 
     let dt = 1.0 / 60.0;
+    // qual:allow(dry, fragment) reason: "the engine setup repeats every joint device test; the sweep comparison below is the subject"
     let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
     let a = engine.add_body(RigidBody::new_box(
         Vec3::new(0.0, 2.0, 0.0),
@@ -2112,6 +2428,114 @@ fn avbd_multi_sweep_matches_solve_body_delta() {
         err <= 1e-3 * scale + 1e-4,
         "device delta {gpu_delta:?} vs solve_body {cpu_delta:?} (err {err})"
     );
+}
+
+/// Hinge and slider: the staged host-row reference (compatibility rows through
+/// `avbd_stage_multi_solve`) must agree with the real `solve_body` for every
+/// dynamic body, so the reference cannot agree with the kernel on a wrong
+/// answer.
+#[test]
+#[allow(deprecated)] // host-row-only parity deliberately exercises the compatibility API
+// qual:allow(dry, boilerplate) reason: "the two joint specs share the anchor fields and differ only in the kind-specific drive"
+fn avbd_staged_joint_rows_match_solve_body_for_hinge_and_slider() {
+    use ornis_physics::avbd::AvbdEngine;
+    use ornis_physics::{JointKind, PrismaticLimit, PrismaticMotor, RevoluteLimit, RevoluteMotor};
+
+    let dt = 1.0 / 60.0;
+    for slider in [false, true] {
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        let anchor = engine.add_body(RigidBody::new_sphere(Vec3::new(0.0, 2.0, 0.0), 0.1, 0.0));
+        let bob = engine.add_body(RigidBody::new_sphere(Vec3::new(0.0, 1.0, 0.0), 0.1, 1.0));
+        let tail = engine.add_body(RigidBody::new_sphere(Vec3::new(1.0, 1.0, 0.0), 0.1, 1.0));
+        let first = if slider {
+            JointKind::Prismatic {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_axis_a: Vec3::X,
+                local_axis_b: Vec3::X,
+                limit: Some(PrismaticLimit {
+                    min: -0.3,
+                    max: 0.3,
+                }),
+                motor: Some(PrismaticMotor {
+                    target_speed: 0.8,
+                    max_force: 6.0,
+                }),
+            }
+        } else {
+            JointKind::Revolute {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+                local_axis_a: Vec3::Y,
+                local_axis_b: Vec3::Y,
+                limit: Some(RevoluteLimit {
+                    min: -0.5,
+                    max: 0.5,
+                }),
+                motor: Some(RevoluteMotor {
+                    target_speed: 1.5,
+                    max_torque: 4.0,
+                }),
+            }
+        };
+        engine.add_joint(anchor, bob, first).expect("first joint");
+        engine
+            .add_joint(
+                bob,
+                tail,
+                JointKind::Revolute {
+                    local_anchor_a: Vec3::ZERO,
+                    local_anchor_b: Vec3::ZERO,
+                    local_axis_a: Vec3::Y,
+                    local_axis_b: Vec3::Y,
+                    limit: None,
+                    motor: None,
+                },
+            )
+            .expect("tail joint");
+        for _ in 0..30 {
+            engine.step(dt);
+        }
+        // Spheres of radius 0.1 kept ~1 m apart never contact, so the staged
+        // rows are exactly the joint rows (contacts would not be staged by
+        // the host-row compatibility API).
+        let (systems, rows) = engine.gpu_avbd_multi_systems(dt);
+        assert!(!rows.is_empty(), "joint rows must be staged");
+        let poses = poses_from(&engine.bodies_for_test());
+        let expected =
+            avbd_stage_multi_solve(&systems, &rows, &poses, dt).expect("row ranges valid");
+        let active = engine.gpu_active_bodies();
+        for (h, (delta, solved)) in expected.iter().enumerate() {
+            if !active[h] {
+                continue;
+            }
+            assert!(solved, "slider={slider} body {h}: staged LDL must succeed");
+            let handle = BodyHandle::from_raw(h as u32);
+            let before = engine.get_body(handle).unwrap();
+            let (before_position, before_orientation) = (before.position, before.orientation);
+            let mut cpu = engine.clone();
+            cpu.solve_body_for_test(h);
+            let after = cpu.get_body(handle).unwrap();
+            // `quat_integrate` left-multiplies the exponential, so the solved
+            // angular step is `q_after * q_before⁻¹` as a rotation vector.
+            let rotation = after.orientation * before_orientation.inverse();
+            let cpu_linear = after.position - before_position;
+            let cpu_angular = rotation.to_scaled_axis();
+            let staged_linear = Vec3::new(delta[0], delta[1], delta[2]);
+            let staged_angular = Vec3::new(delta[3], delta[4], delta[5]);
+            for (label, cpu_value, staged_value) in [
+                ("linear", cpu_linear, staged_linear),
+                ("angular", cpu_angular, staged_angular),
+            ] {
+                let error = (cpu_value - staged_value).length();
+                let scale = cpu_value.length().max(1e-6);
+                assert!(
+                    error <= 1e-3 * scale + 1e-4,
+                    "slider={slider} body {h} {label}: staged {staged_value:?} vs solve_body {cpu_value:?} (err {error})"
+                );
+            }
+        }
+    }
 }
 
 /// Rotated non-isotropic body: the world angular Hessian `R·diag(I)·Rᵀ/dt²`

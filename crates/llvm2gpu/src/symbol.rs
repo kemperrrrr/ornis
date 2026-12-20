@@ -99,22 +99,42 @@ fn stable_v0(symbol: &str) -> String {
             at = end;
             continue;
         }
+        // A bare `s<base-62>_` is the impl/trait disambiguator. It must be
+        // consumed whole: the digit after `s` would otherwise read as a
+        // `<length><identifier>` production and swallow the `_Cs…` that
+        // follows it (`…Ms5_Cs3dkc…` lost its crate hash that way).
+        if let Some(end) = v0_disambiguator_tag_end(bytes, at) {
+            stable.push_str(&symbol[at..end]);
+            at = end;
+            continue;
+        }
         stable.push(bytes[at] as char);
         at += 1;
     }
     stable
 }
 
-/// The end just past a v0 `Cs` + base62 + `_` disambiguator starting at `at`.
-pub(crate) fn v0_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
-    if bytes.get(at) != Some(&b'C') || bytes.get(at + 1) != Some(&b's') {
+/// End just past a v0 disambiguator at `at`: the `tag` bytes, a base-62 run
+/// and the closing `_`.
+fn disambiguator_end(bytes: &[u8], at: usize, tag: &[u8]) -> Option<usize> {
+    if !bytes.get(at..)?.starts_with(tag) {
         return None;
     }
-    let mut end = at + 2;
+    let mut end = at + tag.len();
     while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
         end += 1;
     }
-    (end > at + 2 && bytes.get(end) == Some(&b'_')).then_some(end + 1)
+    (end > at + tag.len() && bytes.get(end) == Some(&b'_')).then_some(end + 1)
+}
+
+/// End just past a bare v0 `s` + base-62 + `_` disambiguator at `at`.
+fn v0_disambiguator_tag_end(bytes: &[u8], at: usize) -> Option<usize> {
+    disambiguator_end(bytes, at, b"s")
+}
+
+/// The end just past a v0 `Cs` + base62 + `_` disambiguator starting at `at`.
+pub(crate) fn v0_disambiguator_end(bytes: &[u8], at: usize) -> Option<usize> {
+    disambiguator_end(bytes, at, b"Cs")
 }
 
 /// Replace environment hashes inside arbitrary text, for stable fingerprints.
@@ -300,14 +320,35 @@ fn segment(symbol: &str) -> Option<&str> {
 /// same closure would otherwise emit different WGSL and SPIR-V names. The
 /// rewrite uses [`stable_name`] and happens in place: the module can be
 /// hundreds of functions and cloning it just to rename them is wasted work.
+// qual:allow(complexity, max_cognitive=24) reason: "one loop per named arena (functions, locals, expressions, entry points) is the whole pass"
 pub(crate) fn stable_module(module: &mut naga::Module) {
     for (_, function) in module.functions.iter_mut() {
         if let Some(name) = function.name.as_mut() {
             *name = stable_module_name(name);
         }
+        // Naga names locals after the Rust value they carry (`_RNv…_sink`),
+        // and those names reach WGSL as `var` declarations.
+        for (_, local) in function.local_variables.iter_mut() {
+            if let Some(name) = local.name.as_mut() {
+                *name = stable_module_name(name);
+            }
+        }
+        for (_, name) in function.named_expressions.iter_mut() {
+            *name = stable_module_name(name);
+        }
     }
     for entry in &mut module.entry_points {
         entry.name = stable_module_name(&entry.name);
+        // An entry point owns a separate `Function`, so its locals are not
+        // reached by the loop above.
+        for (_, local) in entry.function.local_variables.iter_mut() {
+            if let Some(name) = local.name.as_mut() {
+                *name = stable_module_name(name);
+            }
+        }
+        for (_, name) in entry.function.named_expressions.iter_mut() {
+            *name = stable_module_name(name);
+        }
     }
     for (_, constant) in module.constants.iter_mut() {
         if let Some(name) = constant.name.as_mut() {
@@ -322,17 +363,23 @@ pub(crate) fn stable_module(module: &mut naga::Module) {
 }
 
 /// A Naga name, which may carry the translator's `const_` prefix before a
-/// Rust symbol (`const__RNv...`).
+/// Rust symbol (`const__RNv...`) or embed one after a field prefix
+/// (`out.RNv...`, escaped as `out_u002e_RNv...`).
 fn stable_module_name(name: &str) -> String {
-    match name.strip_prefix("const_") {
+    let stable = match name.strip_prefix("const_") {
         Some(symbol) => format!("const_{}", stable_name(symbol)),
         None => stable_name(name),
-    }
+    };
+    // Embedded symbols are not at the start of the name, so the whole-symbol
+    // rewrite above leaves them; the text-level hash normalizer catches them.
+    normalize_environment_hashes(&stable)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{imported, stable_module, stable_module_name, stable_name};
+    use super::{
+        imported, normalize_environment_hashes, stable_module, stable_module_name, stable_name,
+    };
 
     /// Both spellings of an import reduce to the bare symbol, and names that
     /// merely contain it do not.
@@ -378,6 +425,64 @@ mod tests {
             "_RNvNtNt3f32Cs_4libm4math4sinf4sinf",
             "a disambiguator after an identifier ending in a digit is still a hash"
         );
+    }
+
+    /// An `s<base-62>_` impl disambiguator precedes the crate root. Reading the
+    /// digit after `s` as a length prefix swallowed `_Cs…` and left the hash in
+    /// the name, so two build environments emitted different WGSL.
+    #[test]
+    fn impl_disambiguators_do_not_swallow_the_crate_hash() {
+        let a = stable_name("_RNvMs5_Cs3dkc1Qms593_14ornis_gpu_avbd25stamp_pair_contacts");
+        let b = stable_name("_RNvMs5_CseRMdckaoQ4A_14ornis_gpu_avbd25stamp_pair_contacts");
+        assert_eq!(a, b);
+        assert_eq!(a, "_RNvMs5_Cs_14ornis_gpu_avbd25stamp_pair_contacts");
+    }
+
+    /// Naga expression names embed a symbol after a field prefix, where the
+    /// whole-symbol rewrite cannot see it; the text normalizer reaches it.
+    #[test]
+    fn embedded_symbols_lose_their_environment_hash() {
+        assert_eq!(
+            normalize_environment_hashes(
+                "out_u002e_RNvMs5_Cs3dkc1Qms593_14ornis_gpu_avbdNtB5_9JointDual"
+            ),
+            "out_u002e_RNvMs5_Cs_14ornis_gpu_avbdNtB5_9JointDual"
+        );
+    }
+
+    /// Naga local variables reach WGSL as `var` declarations, so their names
+    /// need the same normalization as globals and functions.
+    #[test]
+    fn local_variable_names_are_normalized() {
+        let mut module = naga::Module::default();
+        let ty = module.types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Scalar(naga::Scalar {
+                    kind: naga::ScalarKind::Uint,
+                    width: 4,
+                }),
+            },
+            naga::Span::default(),
+        );
+        let mut function = naga::Function::default();
+        function.local_variables.append(
+            naga::LocalVariable {
+                name: Some("_RNvCs1234_7mycrate5twice".to_string()),
+                ty,
+                init: None,
+            },
+            naga::Span::default(),
+        );
+        module.functions.append(function, naga::Span::default());
+        stable_module(&mut module);
+        let name = module
+            .functions
+            .iter()
+            .next()
+            .and_then(|(_, function)| function.local_variables.iter().next())
+            .and_then(|(_, local)| local.name.as_deref());
+        assert_eq!(name, Some("_RNvCs_7mycrate5twice"));
     }
 
     /// A longer name that contains a symbol is a different symbol: this is the

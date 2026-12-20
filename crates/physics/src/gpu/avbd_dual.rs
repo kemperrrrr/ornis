@@ -6,7 +6,7 @@
 //! reference is **not** a drop-in replacement for the richer
 //! `AvbdEngine::dual_update` (touching/cone/rolling gates, per-component
 //! penalty ramps, joint duals); it pins the common dual core. Isotropic contact
-//! gates live in `cs_main_contact_dual`; Ball/Fixed joint gates live in
+//! gates live in `cs_main_contact_dual`; joint gates live in
 //! `cs_main_joint_dual`.
 
 /// One scalar dual state.
@@ -72,6 +72,10 @@ const UNIFORM_BLOCK_BYTES: u64 = 16;
 const MIN_BUFFER_CAP: usize = 64;
 
 /// Device scalar dual solver over `cs_main_dual`.
+///
+/// **Test-only reference path**: no engine attaches one. It pins the scalar
+/// dual core against [`avbd_dual_update_scalar`]; the engine's dual updates
+/// run through the fused multi-colour kernel ([`super::WgpuAvbdMultiSolver`]).
 pub struct WgpuAvbdDualSolver {
     device: std::sync::Arc<wgpu::Device>,
     queue: std::sync::Arc<wgpu::Queue>,
