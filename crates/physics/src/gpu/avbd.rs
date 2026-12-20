@@ -1366,6 +1366,40 @@ struct StagedScene {
     words: usize,
 }
 
+/// Whether a scene upload may keep the device's immutable pair region.
+///
+/// The pair records are the only scene words no kernel ever writes (the dual
+/// kernel mutates points and joint records from the point-region offset
+/// onward), so the device copy is exactly the previous upload's prefix. An
+/// upload decides between the two variants by bitwise comparison of that
+/// prefix; anything else is invalidated and written from word 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScenePrefix {
+    /// No previous upload, or the packed pair region changed.
+    Invalidated,
+    /// Pair region bit-identical to the device copy: write the mutable tail only.
+    Reused,
+}
+
+impl ScenePrefix {
+    fn decide(previous: Option<&StagedScene>, next: &StagedScene) -> Self {
+        match previous {
+            Some(previous) if previous.prefix_matches(next) => Self::Reused,
+            _ => Self::Invalidated,
+        }
+    }
+}
+
+impl StagedScene {
+    /// Whether the new snapshot's pair region is bit-identical to this one.
+    ///
+    /// Length and content are both checked: `points_off` is the prefix length,
+    /// and the pair words are the uploaded prefix itself.
+    fn prefix_matches(&self, next: &Self) -> bool {
+        self.id.points_off == next.id.points_off && self.pair_words == next.pair_words
+    }
+}
+
 fn staged_joint_endpoints(
     scene: &crate::gpu::GpuContactScene,
 ) -> Result<Vec<(u32, u32)>, GpuDispatchError> {
@@ -1736,6 +1770,9 @@ pub struct WgpuAvbdMultiSolver {
     /// Number of pose buffer copy-to-readback operations, for loop diagnostics.
     #[cfg(test)]
     pose_readback_copies: std::sync::atomic::AtomicU64,
+    /// Number of scene uploads that reused the immutable pair prefix.
+    #[cfg(test)]
+    scene_prefix_reuses: std::sync::atomic::AtomicU64,
     /// Unit-test fault injection after the fused submission has completed.
     #[cfg(test)]
     fail_after_submit: std::sync::atomic::AtomicBool,
@@ -2163,6 +2200,8 @@ impl WgpuAvbdMultiSolver {
             #[cfg(test)]
             pose_readback_copies: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            scene_prefix_reuses: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             fail_after_submit: std::sync::atomic::AtomicBool::new(false),
             max_bodies,
             max_rows,
@@ -2182,6 +2221,16 @@ impl WgpuAvbdMultiSolver {
     #[cfg(test)]
     pub fn pose_readback_copies(&self) -> u64 {
         self.pose_readback_copies
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Number of scene uploads that reused the immutable pair prefix.
+    ///
+    /// Diagnostic only: an upload reuses the prefix when the newly packed pair
+    /// region is bit-identical to the one already on the device.
+    #[cfg(test)]
+    pub fn scene_prefix_reuses(&self) -> u64 {
+        self.scene_prefix_reuses
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -2466,26 +2515,30 @@ impl WgpuAvbdMultiSolver {
         Ok(())
     }
 
-    /// Upload each body's live pose into the pose buffer.
+    /// Upload every body's live pose into the pose buffer in one write.
+    ///
+    /// The pose records are contiguous in the buffer, so the roster is packed
+    /// once and written as one range. One `write_buffer` per body made a
+    /// 33-body scene pay 33 separately staged small copies per step for the
+    /// same bytes.
     pub fn upload_poses(&self, poses: &[GpuAvbdPose]) {
         if poses.is_empty() {
             return;
         }
-        let mut words = [0.0f32; POSE_LANES as usize];
+        let lanes = POSE_LANES as usize;
+        let mut words = vec![0.0f32; poses.len() * lanes];
         for (index, pose) in poses.iter().enumerate() {
-            words[0] = pose.position[0];
-            words[1] = pose.position[1];
-            words[2] = pose.position[2];
-            words[4] = pose.orientation[0];
-            words[5] = pose.orientation[1];
-            words[6] = pose.orientation[2];
-            words[7] = pose.orientation[3];
-            self.queue.write_buffer(
-                &self.pose_buf,
-                index as u64 * GpuAvbdPose::STRIDE,
-                bytemuck::cast_slice(&words),
-            );
+            let base = index * lanes;
+            words[base] = pose.position[0];
+            words[base + 1] = pose.position[1];
+            words[base + 2] = pose.position[2];
+            words[base + 4] = pose.orientation[0];
+            words[base + 5] = pose.orientation[1];
+            words[base + 6] = pose.orientation[2];
+            words[base + 7] = pose.orientation[3];
         }
+        self.queue
+            .write_buffer(&self.pose_buf, 0, bytemuck::cast_slice(&words));
     }
 
     /// Read back the poses the kernel integrated for the first `count` bodies.
@@ -2600,9 +2653,25 @@ impl WgpuAvbdMultiSolver {
             .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
         staged.next_generation = staged.next_generation.wrapping_add(1);
         let snapshot = StagedScene::new(scene, self.scene_owner, staged.next_generation)?;
-        if !scene.words.is_empty() {
-            self.queue
-                .write_buffer(&self.scene_buf, 0, bytemuck::cast_slice(&scene.words));
+        // The pair region is never written by a kernel, so the device copy is
+        // exactly the previous upload's prefix. Reuse it when the new prefix is
+        // bit-identical; otherwise invalidate and rewrite the whole scene.
+        let prefix = ScenePrefix::decide(staged.scene.as_ref(), &snapshot);
+        #[cfg(test)]
+        if prefix == ScenePrefix::Reused {
+            self.scene_prefix_reuses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let from = match prefix {
+            ScenePrefix::Reused => snapshot.id.points_off as usize,
+            ScenePrefix::Invalidated => 0,
+        };
+        if from < scene.words.len() {
+            self.queue.write_buffer(
+                &self.scene_buf,
+                from as u64 * F32_BYTES,
+                bytemuck::cast_slice(&scene.words[from..]),
+            );
         }
         let scene_id = snapshot.id;
         // The upload and its token are one state transition; no atomic flag can
@@ -3228,5 +3297,210 @@ mod inertia_parity_tests {
         let iw = world_inertia(before.inertia, before.orientation);
         let off_diag = iw[0][1].abs() + iw[0][2].abs() + iw[1][2].abs();
         assert!(off_diag > 1e-3, "test body must have world off-diagonals");
+    }
+}
+
+#[cfg(test)]
+mod scene_prefix_tests {
+    use super::*;
+    use crate::gpu::avbd_scene::tests::pair;
+    use crate::gpu::{GpuContactPoint, GpuContactScene};
+
+    fn device() -> Option<(std::sync::Arc<wgpu::Device>, std::sync::Arc<wgpu::Queue>)> {
+        let mut limits = wgpu::Limits::downlevel_defaults();
+        limits.max_storage_buffers_per_shader_stage = MULTI_REQUIRED_STORAGE_BUFFERS;
+        let context = ornis_wgpu_backend::WgpuContext::for_tests_or_skip(limits)?;
+        Some((
+            std::sync::Arc::new(context.device),
+            std::sync::Arc::new(context.queue),
+        ))
+    }
+
+    fn solver(
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
+        scene_words: usize,
+    ) -> WgpuAvbdMultiSolver {
+        WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 64, scene_words)
+            .expect("multi solver")
+    }
+
+    fn point(lam: f32) -> GpuContactPoint {
+        GpuContactPoint {
+            ra: [0.1, 0.0, 0.0],
+            rb: [-0.1, 0.0, 0.0],
+            lam: [lam, 0.2, 0.0],
+            pen: [100.0, 10.0, 10.0],
+            stuck: true,
+            roll_lam: [0.1, -0.2, 0.3],
+        }
+    }
+
+    /// Copy `bytes` from a device buffer into its readback twin and map them.
+    fn readback_words(
+        solver: &WgpuAvbdMultiSolver,
+        source: &wgpu::Buffer,
+        target: &wgpu::Buffer,
+        bytes: u64,
+    ) -> Vec<f32> {
+        let mut encoder = solver
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("staging_readback"),
+            });
+        encoder.copy_buffer_to_buffer(source, 0, target, 0, bytes);
+        solver.queue.submit([encoder.finish()]);
+        super::super::wait_for_device(&solver.device).expect("device wait");
+        let slice = target.slice(0..bytes);
+        super::super::await_map(&solver.device, &slice).expect("map readback");
+        let words = match slice.get_mapped_range() {
+            Ok(view) => bytemuck::cast_slice(&view).to_vec(),
+            Err(_) => panic!("readback must map"),
+        };
+        target.unmap();
+        words
+    }
+
+    /// Read the first `words` words of the device scene buffer back.
+    fn device_scene_words(solver: &WgpuAvbdMultiSolver, words: usize) -> Vec<f32> {
+        readback_words(
+            solver,
+            &solver.scene_buf,
+            &solver.readback_scene,
+            words as u64 * F32_BYTES,
+        )
+    }
+
+    /// The pair region is cached across uploads by exact content; any change
+    /// to it invalidates the cache and rewrites from word 0, while point-only
+    /// changes keep the prefix and write just the mutable tail.
+    #[test]
+    fn pair_prefix_is_reused_until_its_content_changes() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut scene = GpuContactScene::pack(
+            &[pair(0, 1, 0, 1), pair(1, 2, 1, 1)],
+            &[point(-1.0), point(0.5)],
+        )
+        .expect("valid scene");
+        let solver = solver(device, queue, 256);
+        solver.upload_scene(&scene).expect("first upload");
+        assert_eq!(solver.scene_prefix_reuses(), 0, "nothing to reuse yet");
+        let first = device_scene_words(&solver, scene.words.len());
+        assert_eq!(first, scene.words);
+
+        // Identical scene: the pair prefix is reused, the tail is rewritten.
+        solver.upload_scene(&scene).expect("identical upload");
+        assert_eq!(solver.scene_prefix_reuses(), 1);
+        assert_eq!(
+            device_scene_words(&solver, scene.words.len()),
+            scene.words,
+            "reuse must leave the device scene bit-identical"
+        );
+
+        // Point-only change: prefix unchanged, so it is still reused.
+        scene.words[scene.points_off + super::super::avbd_scene::POINT_LAM] += 1.0;
+        solver.upload_scene(&scene).expect("point upload");
+        assert_eq!(solver.scene_prefix_reuses(), 2);
+        assert_eq!(device_scene_words(&solver, scene.words.len()), scene.words);
+
+        // Pair change: invalidation, full rewrite.
+        scene.words[super::super::avbd_scene::PAIR_GAP] += 1.0;
+        solver.upload_scene(&scene).expect("pair upload");
+        assert_eq!(
+            solver.scene_prefix_reuses(),
+            2,
+            "a changed pair word must invalidate the cached prefix"
+        );
+        assert_eq!(device_scene_words(&solver, scene.words.len()), scene.words);
+
+        // Topology change (one more pair) moves `points_off`: invalidated too.
+        let mut grown = GpuContactScene::pack(
+            &[pair(0, 1, 0, 1), pair(1, 2, 1, 1), pair(0, 2, 2, 1)],
+            &[point(-1.0), point(0.5), point(0.25)],
+        )
+        .expect("valid grown scene");
+        grown.words[..scene.points_off].copy_from_slice(&scene.words[..scene.points_off]);
+        solver.upload_scene(&grown).expect("grown upload");
+        assert_eq!(solver.scene_prefix_reuses(), 2);
+        assert_eq!(device_scene_words(&solver, grown.words.len()), grown.words);
+
+        // Pair-only scene: a reused prefix with no mutable tail writes nothing.
+        let pair_only = GpuContactScene::pack(&[pair(0, 1, 0, 0)], &[]).expect("pair-only scene");
+        solver.upload_scene(&pair_only).expect("pair-only upload");
+        let reuses = solver.scene_prefix_reuses();
+        solver
+            .upload_scene(&pair_only)
+            .expect("pair-only re-upload");
+        assert_eq!(solver.scene_prefix_reuses(), reuses + 1);
+        assert_eq!(
+            device_scene_words(&solver, pair_only.words.len()),
+            pair_only.words
+        );
+    }
+
+    /// The batched pose upload writes the kernel's exact 8-word layout,
+    /// including the zero pad lane, for every body.
+    #[test]
+    fn batched_pose_upload_writes_the_kernel_layout() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let solver = solver(device, queue, 64);
+        let poses = [
+            GpuAvbdPose::new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]),
+            GpuAvbdPose::new([-4.0, 5.5, 0.25], [0.5, -0.5, 0.5, 0.5]),
+        ];
+        solver.upload_poses(&poses);
+        let bytes = poses.len() as u64 * GpuAvbdPose::STRIDE;
+        let words = readback_words(&solver, &solver.pose_buf, &solver.readback_poses, bytes);
+        assert_eq!(
+            words,
+            vec![
+                1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, //
+                -4.0, 5.5, 0.25, 0.0, 0.5, -0.5, 0.5, 0.5
+            ]
+        );
+    }
+
+    /// The prefix cache assumes no kernel writes the pair region. Pin it: a
+    /// device dual update may change point and joint state, never a pair word.
+    #[test]
+    fn device_dual_update_leaves_the_pair_region_untouched() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let scene =
+            GpuContactScene::pack(&[pair(0, 1, 0, 1)], &[point(-1.0)]).expect("valid scene");
+        let solver = solver(device, queue, 256);
+        let bodies = [
+            RigidBody::new_box(glam::Vec3::ZERO, glam::Vec3::splat(0.5), 1.0),
+            RigidBody::new_box(glam::Vec3::new(0.0, 1.0, 0.0), glam::Vec3::splat(0.5), 1.0),
+        ];
+        let systems: Vec<_> = bodies
+            .iter()
+            .map(|body| {
+                let mut system =
+                    GpuAvbdMultiSystem::from_body_state(GpuAvbdMass::from_body(body), body, 0, 0);
+                system.pair_start = 0.0;
+                system.pair_count = 1.0;
+                system
+            })
+            .collect();
+        solver.upload(&systems, &[]).expect("systems");
+        let poses: Vec<_> = bodies
+            .iter()
+            .map(|body| GpuAvbdPose::new(body.position.to_array(), body.orientation.to_array()))
+            .collect();
+        solver.upload_poses(&poses);
+        let scene_id = solver.upload_scene(&scene).expect("scene");
+        solver.dual_update_scene(scene_id).expect("dual dispatch");
+        let prefix = solver.staged_pair_words(scene_id).expect("staged prefix");
+        assert_eq!(
+            device_scene_words(&solver, prefix.len()),
+            prefix,
+            "the dual kernel must not write the pair region"
+        );
     }
 }

@@ -496,7 +496,9 @@ fn pack_points(words: &mut [f32], points_off: usize, points: &[GpuContactPoint])
 pub(crate) mod tests {
     use super::*;
 
-    fn pair(a: u32, b: u32, start: u32, count: u32) -> GpuContactPair {
+    // pair is shared with the packed-scene tests: one constructor for the
+    // kernel-layout fixture keeps identical test records in one place.
+    pub(crate) fn pair(a: u32, b: u32, start: u32, count: u32) -> GpuContactPair {
         GpuContactPair {
             a,
             b,
