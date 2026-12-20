@@ -45,6 +45,22 @@ const BROWSERS: &[&str] = &[
 const GATE_TEXT: &str = "tolerance gate: max per-pixel <= 12/255, \
     mean <= 2/255, fraction <= 0.5%";
 
+/// The CDP screenshot driver (see the file for why the Playwright CLI is not
+/// enough). Embedded so the task does not depend on the source tree at run
+/// time; written next to the captured frame.
+const SCREENSHOT_DRIVER: &str = include_str!("e2e_screenshot.mjs");
+
+/// File names a Playwright browser directory may contain the Chromium
+/// executable under (Linux, Windows, macOS full build, macOS headless shell).
+const CHROMIUM_EXECUTABLES: &[&str] = &[
+    "chrome",
+    "chrome.exe",
+    "chrome-headless-shell",
+    "chrome-headless-shell.exe",
+    "Google Chrome for Testing",
+    "Chromium",
+];
+
 /// Honest skip: the pixel leg cannot run here, so there is nothing to fail.
 fn skip(reason: &str) -> ! {
     println!("SKIP wasm_pixel_e2e: {reason}");
@@ -81,12 +97,89 @@ fn probe_browser() -> Option<String> {
 
 /// `true` when a playwright browser cache already exists for this user.
 fn playwright_cached() -> bool {
+    playwright_cache_roots().iter().any(|d| d.is_dir())
+}
+
+/// Every Playwright browser cache root this platform can use.
+fn playwright_cache_roots() -> Vec<PathBuf> {
     let home = dirs_home();
     // `extend` (not conditional `push`) keeps the `mut` live on every
     // platform: Linux probes exactly one root, macOS/Windows add theirs.
     let mut dirs = vec![home.join(".cache/ms-playwright")];
     dirs.extend(platform_cache_extra(&home));
-    dirs.iter().any(|d| d.is_dir())
+    dirs
+}
+
+/// The Chromium executable inside the Playwright cache, if one is installed.
+///
+/// Playwright's `screenshot` CLI has no way to forward launch flags, so the
+/// harness launches this binary directly with [`CHROMIUM_WEBGPU_FLAGS`].
+fn playwright_chromium() -> Option<PathBuf> {
+    playwright_chromium_in(&playwright_cache_roots())
+}
+
+/// Highest-revision Chromium executable under `roots`.
+///
+/// The full build wins over the headless shell (it is what `chromium-<rev>`
+/// holds), and a directory without a known executable is ignored.
+fn playwright_chromium_in(roots: &[PathBuf]) -> Option<PathBuf> {
+    for prefix in ["chromium-", "chromium_headless_shell-"] {
+        let mut best: Option<(u64, PathBuf)> = None;
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(rev) = name
+                    .to_str()
+                    .and_then(|n| n.strip_prefix(prefix))
+                    .and_then(|r| r.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                let Some(exe) = find_chromium_executable(&entry.path()) else {
+                    continue;
+                };
+                if best.as_ref().map(|(b, _)| rev > *b).unwrap_or(true) {
+                    best = Some((rev, exe));
+                }
+            }
+        }
+        if let Some((_, exe)) = best {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+/// Breadth-first search for a known Chromium executable name under `dir`,
+/// bounded in depth: the cache layout differs per platform and Playwright
+/// version, the executable name does not.
+fn find_chromium_executable(dir: &Path) -> Option<PathBuf> {
+    const MAX_DEPTH: usize = 6;
+    let mut queue = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < MAX_DEPTH {
+                    queue.push((path, depth + 1));
+                }
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| CHROMIUM_EXECUTABLES.contains(&n))
+                .unwrap_or(false)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// At most one extra playwright root beyond the common Unix cache dir:
@@ -175,47 +268,50 @@ fn fetch_scene(port: u16) -> Option<Vec<u8>> {
 }
 
 /// Screenshot `url` into `out_png`. `true` when the file appears.
-/// Waits for the `#canvas` canvas and lets it settle, so the shot pins a
-/// rendered frame rather than a blank viewport.
+///
+/// Chromium (a system binary or the one from the Playwright cache) is driven
+/// by [`SCREENSHOT_DRIVER`]: the Playwright `screenshot` CLI forwards no
+/// launch flags, and a plain `--screenshot` fires at page load, before the
+/// WASM renderer has produced a frame. Firefox keeps its own headless flags.
 fn screenshot(browser: &str, url: &str, out_png: &Path) -> bool {
-    let status = if browser == "playwright-chromium" {
-        Command::new("npx")
-            .args([
-                "-y",
-                "playwright",
-                "screenshot",
-                "--browser=chromium",
-                &format!("--viewport-size={VIEWPORT}"),
-                "--wait-for-selector",
-                "#canvas",
-                "--wait-for-timeout",
-                "3000",
-                url,
-            ])
-            .arg(out_png)
-            .status()
-    } else if browser.contains("firefox") {
+    let status = if browser.contains("firefox") {
         Command::new(browser)
             .arg("--headless")
             .arg(format!("--screenshot={}", out_png.display()))
             .arg(url)
             .status()
     } else {
-        Command::new(browser)
-            .args([
-                "--headless",
-                "--disable-gpu-sandbox",
-                "--no-sandbox",
-                "--use-angle=swiftshader",
-                "--enable-unsafe-swiftshader",
-                "--timeout=20000",
-                &format!("--window-size={VIEWPORT}"),
-            ])
-            .arg(format!("--screenshot={}", out_png.display()))
+        let chromium = if browser == "playwright-chromium" {
+            match playwright_chromium() {
+                Some(exe) => exe,
+                None => {
+                    println!("playwright cache holds no chromium executable");
+                    return false;
+                }
+            }
+        } else {
+            PathBuf::from(browser)
+        };
+        let Some(driver) = write_screenshot_driver(out_png) else {
+            return false;
+        };
+        println!("chromium: {}", chromium.display());
+        Command::new("node")
+            .arg(&driver)
+            .arg(&chromium)
             .arg(url)
+            .arg(out_png)
+            .arg(VIEWPORT)
             .status()
     };
     status.map(|s| s.success()).unwrap_or(false) && out_png.is_file()
+}
+
+/// Write the embedded CDP driver next to the frame it captures.
+fn write_screenshot_driver(out_png: &Path) -> Option<PathBuf> {
+    let driver = out_png.with_file_name("e2e_screenshot.mjs");
+    std::fs::write(&driver, SCREENSHOT_DRIVER).ok()?;
+    Some(driver)
 }
 
 /// Compare `frame` against the golden (or bootstrap it). Always exit 0.
@@ -272,6 +368,27 @@ fn spawn_server(root: &Path, editor_dir: &Path) -> Child {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap_or_else(|e| skip(&format!("cannot spawn editor server: {e}")))
+}
+
+/// Build one wasm-pack package for the editor page. `crate_dir` is relative
+/// to the workspace root, `out_dir` is where the page imports it from.
+// qual:allow(test_quality, untested) reason: "runs wasm-pack against the workspace; no unit test can own that build"
+fn build_wasm_package(root: &Path, crate_dir: &str, out_dir: &Path) -> bool {
+    println!(
+        "xtask: wasm-pack build {crate_dir} --target web --out-dir {}",
+        out_dir.display()
+    );
+    Command::new("wasm-pack")
+        .arg("build")
+        .arg(root.join(crate_dir))
+        .arg("--target")
+        .arg("web")
+        .arg("--out-dir")
+        .arg(out_dir)
+        .current_dir(root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Poll `/api/scene` until the server publishes a non-empty scene.
@@ -404,25 +521,18 @@ pub fn e2e(args: &[String]) {
         skip("no wasm-pack");
     }
     let root = workspace_root();
-    let pkg = root.join("editor-v2/pkg");
-    println!("xtask: wasm-pack build crates/wasm --target web");
-    let built = Command::new("wasm-pack")
-        .arg("build")
-        .arg(root.join("crates/wasm"))
-        .arg("--target")
-        .arg("web")
-        .arg("--out-dir")
-        .arg(&pkg)
-        .current_dir(&root)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !built {
-        skip("wasm-pack build failed");
+    let editor_dir = root.join("editor-v2");
+    if !build_wasm_package(&root, "crates/wasm", &editor_dir.join("pkg")) {
+        skip("wasm-pack build failed (viewport wasm)");
+    }
+    // The Dioxus shell (the page that owns #canvas) is a second wasm
+    // package; without it /editor never mounts a canvas at all.
+    if !build_wasm_package(&root, "crates/editor-web", &editor_dir.join("pkg-web")) {
+        skip("wasm-pack build failed (editor frontend)");
     }
 
     println!("xtask: starting editor server on :{port}…");
-    let mut server = spawn_server(&root, &root.join("editor-v2"));
+    let mut server = spawn_server(&root, &editor_dir);
     let out_scene = out.join("scene.json");
     let out_frame = out.join("frame.png");
     let result = pixel_leg(port, &browser, &out_scene, &out_frame);
@@ -433,4 +543,83 @@ pub fn e2e(args: &[String]) {
     }
     println!("artifacts: {} {}", out_scene.display(), out_frame.display());
     compare_golden(&root, &out_frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cache roots always include the Unix `~/.cache/ms-playwright`.
+    #[test]
+    fn playwright_cache_roots_include_the_unix_cache() {
+        assert!(playwright_cache_roots()
+            .iter()
+            .any(|root| root.ends_with(".cache/ms-playwright")));
+    }
+
+    /// The wrapper is machine-dependent (there may be no installed browser),
+    /// but whatever it returns has to be a real file.
+    #[test]
+    fn playwright_chromium_is_none_or_a_file() {
+        if let Some(exe) = playwright_chromium() {
+            assert!(exe.is_file(), "{}", exe.display());
+        }
+    }
+
+    /// The highest cache revision wins, and a directory without a browser
+    /// executable is ignored.
+    #[test]
+    fn the_newest_cached_chromium_wins() {
+        let root = std::env::temp_dir().join(format!("ornis-e2e-cache-{}", std::process::id()));
+        for rev in ["100", "200"] {
+            let dir = root.join(format!("chromium-{rev}/chrome-linux"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("chrome"), b"").unwrap();
+        }
+        std::fs::create_dir_all(root.join("chromium-300/empty")).unwrap();
+        let found =
+            playwright_chromium_in(std::slice::from_ref(&root)).expect("a chromium executable");
+        assert!(
+            found.starts_with(root.join("chromium-200")),
+            "{}",
+            found.display()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The driver is written verbatim; the WebGPU flag and the canvas wait
+    /// are the parts the solid-red regression depends on.
+    #[test]
+    fn the_screenshot_driver_is_written_with_webgpu_flags() {
+        let root = std::env::temp_dir().join(format!("ornis-e2e-driver-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let driver = write_screenshot_driver(&root.join("frame.png")).expect("driver written");
+        let text = std::fs::read_to_string(&driver).unwrap();
+        assert!(text.contains("--enable-unsafe-webgpu"));
+        assert!(text.contains("#canvas"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The Playwright cache nests the executable behind a platform- and
+    /// version-specific layout; the search must not assume one shape.
+    #[test]
+    fn find_chromium_executable_searches_nested_layout() {
+        let root = std::env::temp_dir().join(format!("ornis-e2e-nested-{}", std::process::id()));
+        let nested = root.join("chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS");
+        std::fs::create_dir_all(&nested).unwrap();
+        let exe = nested.join("Google Chrome for Testing");
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(find_chromium_executable(&root), Some(exe));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A browser directory without a known executable name is not a browser.
+    #[test]
+    fn find_chromium_executable_ignores_unknown_files() {
+        let root = std::env::temp_dir().join(format!("ornis-e2e-empty-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("chrome-linux")).unwrap();
+        std::fs::write(root.join("chrome-linux/README"), b"").unwrap();
+        assert_eq!(find_chromium_executable(&root), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
