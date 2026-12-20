@@ -125,11 +125,14 @@ impl V3 {
     }
 }
 
-/// Whether `value` is a finite number (`1`) or not (`0`): `abs(x) <= f32::MAX`
-/// is false for both `NaN` and the infinities, and uses only a comparison
-/// and `abs`.
+/// Whether `value` is a finite number (`1`) or not (`0`).
+///
+/// The bound is `1e30` rather than `f32::MAX`: the WGSL printer's form of
+/// `f32::MAX` differs by one ulp between platforms (the checked-in artifact
+/// gate caught it), and an IK pose lane beyond `1e30` is already garbage.
+/// The CPU reference stays exact; the two only differ for absurd inputs.
 pub fn finite(value: f32) -> u32 {
-    if ornis_gpu_shader::abs(value) <= f32::MAX {
+    if ornis_gpu_shader::abs(value) <= 1.0e30 {
         1
     } else {
         0

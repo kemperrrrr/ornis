@@ -917,7 +917,7 @@ fn three_bone_phi(l1: f32, l2: f32, l3: f32, ratio: f32, distance: f32) -> f32 {
     let d = clamp_f32(distance, min_r, max_r);
     let mut best_lo = 0.0;
     let mut best_hi = 0.0;
-    let mut best_err = f32::MAX;
+    let mut best_err = 1.0e30;
     let mut found = 0u32;
     let mut lo = 0.0;
     let mut lo_sign = three_bone_radius(0.0, l1, l2, l3, ratio) - d;

@@ -532,17 +532,17 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                 } else {
                     let _e369 = _25_1[0u];
                     let _e370 = bitcast<f32>(_e369);
-                    if !((abs(_e370) <= 3.4028235e38f)) {
+                    if !((abs(_e370) <= 1e30f)) {
                         _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_37_u002e_0_u002e_sroa_u002e_0_u002e_1_ = 0u;
                     } else {
                         let _e381 = _25_1[(0u + 1u)];
                         let _e382 = bitcast<f32>(_e381);
-                        if !((abs(_e382) <= 3.4028235e38f)) {
+                        if !((abs(_e382) <= 1e30f)) {
                             _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_37_u002e_0_u002e_sroa_u002e_0_u002e_1_ = 0u;
                         } else {
                             let _e393 = _25_1[(0u + 2u)];
                             let _e394 = bitcast<f32>(_e393);
-                            if ((_e276 <= 0f) | !((abs(_e394) <= 3.4028235e38f))) {
+                            if ((_e276 <= 0f) | !((abs(_e394) <= 1e30f))) {
                                 _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_37_u002e_0_u002e_sroa_u002e_0_u002e_1_ = 0u;
                             } else {
                                 let _e409 = storage_0_2_[((_e359 * 20u) + skeleton_base_1)];
@@ -777,7 +777,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                                 let _e1038 = bitcast<f32>(_e1037);
                                                 let _e1040 = length(vec3<f32>(_e1026, _e1032, _e1038));
                                                 if (_e1040 > 0f) {
-                                                    if !((abs(_e1040) <= 3.4028235e38f)) {
+                                                    if !((abs(_e1040) <= 1e30f)) {
                                                         _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_37_u002e_v_desired[0u] = 0u;
                                                         _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_37_u002e_v_desired[(0u + 1u)] = 0u;
                                                         _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_37_u002e_v_desired[(0u + 2u)] = 0u;
@@ -1301,13 +1301,13 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                 aim[(0u + 2u)] = _e2679;
                 if ((_e2638 >= joint_count_1) | (_e2644 <= 0f)) {
                 } else {
-                    if !((abs(_e2650) <= 3.4028235e38f)) {
+                    if !((abs(_e2650) <= 1e30f)) {
                     } else {
-                        if !((abs(_e2656) <= 3.4028235e38f)) {
+                        if !((abs(_e2656) <= 1e30f)) {
                         } else {
-                            if !((abs(_e2662) <= 3.4028235e38f)) {
+                            if !((abs(_e2662) <= 1e30f)) {
                             } else {
-                                if ((!((abs(_e2668) <= 3.4028235e38f)) | !((abs(_e2674) <= 3.4028235e38f))) | !((abs(_e2680) <= 3.4028235e38f))) {
+                                if ((!((abs(_e2668) <= 1e30f)) | !((abs(_e2674) <= 1e30f))) | !((abs(_e2680) <= 1e30f))) {
                                 } else {
                                     if (dot(vec3<f32>(_e2668, _e2674, _e2680), vec3<f32>(_e2668, _e2674, _e2680)) > 0.000000000001f) {
                                         _RNvNtCs_12ornis_gpu_ik6solver9fk_refill(base_1, skeleton_base_1, joint_count_1);
@@ -1349,7 +1349,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                         current_1[0u] = bitcast<u32>(((_e2853 * cross(vec3<f32>(_e2792, _e2798, _e2804), vec3<f32>(_e2813, _e2819, _e2825)).x) + ((_e2809 * _e2813) + (_e2792 * _e2833))));
                                         current_1[(0u + 1u)] = bitcast<u32>((((_e2809 * _e2819) + (_e2798 * _e2833)) + (_e2853 * cross(vec3<f32>(_e2792, _e2798, _e2804), vec3<f32>(_e2813, _e2819, _e2825)).y)));
                                         current_1[(0u + 2u)] = bitcast<u32>((((_e2809 * _e2825) + (_e2804 * _e2833)) + (_e2853 * cross(vec3<f32>(_e2792, _e2798, _e2804), vec3<f32>(_e2813, _e2819, _e2825)).z)));
-                                        if ((!((abs(_e2743) <= 3.4028235e38f)) | !((abs(_e2744) <= 3.4028235e38f))) | !((abs(_e2745) <= 3.4028235e38f))) {
+                                        if ((!((abs(_e2743) <= 1e30f)) | !((abs(_e2744) <= 1e30f))) | !((abs(_e2745) <= 1e30f))) {
                                         } else {
                                             if (dot(vec3<f32>(_e2743, _e2744, _e2745), vec3<f32>(_e2743, _e2744, _e2745)) > 0.000000000001f) {
                                                 let _e2894 = current_1[0u];
@@ -1358,7 +1358,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                                 let _e2899 = bitcast<f32>(_e2898);
                                                 let _e2902 = current_1[(0u + 2u)];
                                                 let _e2903 = bitcast<f32>(_e2902);
-                                                if ((!((abs(_e2895) <= 3.4028235e38f)) | !((abs(_e2899) <= 3.4028235e38f))) | !((abs(_e2903) <= 3.4028235e38f))) {
+                                                if ((!((abs(_e2895) <= 1e30f)) | !((abs(_e2899) <= 1e30f))) | !((abs(_e2903) <= 1e30f))) {
                                                 } else {
                                                     if (dot(vec3<f32>(_e2895, _e2899, _e2903), vec3<f32>(_e2895, _e2899, _e2903)) > 0.000000000001f) {
                                                         let _e2928 = current_1[0u];
@@ -1601,7 +1601,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                 let _e3645 = storage_0_3_[_e3642];
                 let _e3646 = bitcast<f32>(_e3645);
                 if !((_e3628 <= 0f)) {
-                    if ((_e3617 == _e3622) | ((_e3622 >= joint_count_1) | ((_e3617 >= joint_count_1) | ((!((abs(_e3634) <= 3.4028235e38f)) | !((abs(_e3640) <= 3.4028235e38f))) | !((abs(_e3646) <= 3.4028235e38f)))))) {
+                    if ((_e3617 == _e3622) | ((_e3622 >= joint_count_1) | ((_e3617 >= joint_count_1) | ((!((abs(_e3634) <= 1e30f)) | !((abs(_e3640) <= 1e30f))) | !((abs(_e3646) <= 1e30f)))))) {
                     } else {
                         let _e3672 = ((_e3622 * 20u) + skeleton_base_1);
                         let _e3675 = storage_0_2_[_e3672];
@@ -1698,11 +1698,11 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                                 to_target[0u] = bitcast<u32>(_e3885);
                                                 to_target[(0u + 1u)] = bitcast<u32>(_e3886);
                                                 to_target[(0u + 2u)] = bitcast<u32>(_e3887);
-                                                if ((!((abs(_e3873) <= 3.4028235e38f)) | !((abs(_e3874) <= 3.4028235e38f))) | !((abs(_e3875) <= 3.4028235e38f))) {
+                                                if ((!((abs(_e3873) <= 1e30f)) | !((abs(_e3874) <= 1e30f))) | !((abs(_e3875) <= 1e30f))) {
                                                     _0_u002e_sroa_u002e_0_u002e_1_ = _e3811;
                                                 } else {
                                                     if (dot(vec3<f32>(_e3873, _e3874, _e3875), vec3<f32>(_e3873, _e3874, _e3875)) > 0.000000000001f) {
-                                                        if ((!((abs(_e3885) <= 3.4028235e38f)) | !((abs(_e3886) <= 3.4028235e38f))) | !((abs(_e3887) <= 3.4028235e38f))) {
+                                                        if ((!((abs(_e3885) <= 1e30f)) | !((abs(_e3886) <= 1e30f))) | !((abs(_e3887) <= 1e30f))) {
                                                             _0_u002e_sroa_u002e_0_u002e_1_ = _e3811;
                                                         } else {
                                                             if (dot(vec3<f32>(_e3885, _e3886, _e3887), vec3<f32>(_e3885, _e3886, _e3887)) > 0.000000000001f) {
@@ -2077,11 +2077,11 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                 let _e4890 = bitcast<f32>(_e4889);
                 if (((_e4844 >= joint_count_1) | (_e4849 >= joint_count_1)) | (_e4854 >= joint_count_1)) {
                 } else {
-                    if ((_e4862 >= f32(joint_count_1)) | ((_e4862 < 0f) | !((abs(_e4862) <= 3.4028235e38f)))) {
+                    if ((_e4862 >= f32(joint_count_1)) | ((_e4862 < 0f) | !((abs(_e4862) <= 1e30f)))) {
                     } else {
-                        if ((!((abs(_e4878) <= 3.4028235e38f)) | !((abs(_e4884) <= 3.4028235e38f))) | !((abs(_e4890) <= 3.4028235e38f))) {
+                        if ((!((abs(_e4878) <= 1e30f)) | !((abs(_e4884) <= 1e30f))) | !((abs(_e4890) <= 1e30f))) {
                         } else {
-                            if ((_e4868 <= 0f) | !((abs(_e4874) <= 3.4028235e38f))) {
+                            if ((_e4868 <= 0f) | !((abs(_e4874) <= 1e30f))) {
                             } else {
                                 let _e4926 = u32(_e4862);
                                 let _e4932 = storage_0_2_[((_e4926 * 20u) + skeleton_base_1)];
@@ -2187,7 +2187,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                                 let _e5137 = (_e5092 * _e5134);
                                                 let _e5139 = length(vec3<f32>(_e5121, _e5122, _e5123));
                                                 if (_e5139 > 0f) {
-                                                    if !((abs(_e5139) <= 3.4028235e38f)) {
+                                                    if !((abs(_e5139) <= 1e30f)) {
                                                         _81_u002e_sroa_u002e_7_u002e_3_ = 0f;
                                                         _81_u002e_sroa_u002e_5_u002e_3_ = 0f;
                                                         _81_u002e_sroa_u002e_0_u002e_3_ = 0f;
@@ -2296,7 +2296,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                                 let _e5395 = ((_e5099 * sin(0f)) + (_e5101 * sin(_e5291)));
                                                 index_u002e_sroa_u002e_0_1 = 1u;
                                                 best_hi_u002e_sroa_u002e_0_ = 0f;
-                                                best_err_u002e_sroa_u002e_0_ = 3.4028235e38f;
+                                                best_err_u002e_sroa_u002e_0_ = 1e30f;
                                                 found_u002e_sroa_u002e_0_ = 0u;
                                                 lo_u002e_sroa_u002e_0_ = 0f;
                                                 lo_sign_u002e_sroa_u002e_0_ = (sqrt(((_e5389 * _e5389) + (_e5395 * _e5395))) - _e5382);
@@ -3074,7 +3074,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                 let _e7830 = bitcast<f32>(_e7829);
                 let _e7832 = length(vec3<f32>(_e7818, _e7824, _e7830));
                 if (_e7832 > 0f) {
-                    if !((abs(_e7832) <= 3.4028235e38f)) {
+                    if !((abs(_e7832) <= 1e30f)) {
                         axis_u002e_sroa_u002e_0_u002e_0_ = 0f;
                         axis_u002e_sroa_u002e_7_u002e_0_ = 0f;
                         axis_u002e_sroa_u002e_9_u002e_0_ = 0f;
@@ -3094,7 +3094,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                 let _e7864 = axis_u002e_sroa_u002e_9_u002e_0_;
                 if (((_e7860 == 0f) & (_e7862 == 0f)) & (_e7864 == 0f)) {
                 } else {
-                    if ((_e7790 == _e7795) | ((_e7795 >= joint_count_1) | ((_e7790 >= joint_count_1) | ((_e7801 <= 0f) | !((abs(_e7807) <= 3.4028235e38f)))))) {
+                    if ((_e7790 == _e7795) | ((_e7795 >= joint_count_1) | ((_e7790 >= joint_count_1) | ((_e7801 <= 0f) | !((abs(_e7807) <= 1e30f)))))) {
                     } else {
                         chain[0u] = 0u;
                         chain[(0u + 1u)] = 0u;
@@ -3475,7 +3475,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                             }
                             let _e9195 = out_u002e_109_;
                             if !((_e9195 <= 0f)) {
-                                if !((abs(_e9195) <= 3.4028235e38f)) {
+                                if !((abs(_e9195) <= 1e30f)) {
                                 } else {
                                     position_u002e_sroa_u002e_0_ = 0u;
                                     loop {
@@ -3668,7 +3668,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                         switch _e9697 {
                             case 4u: {
                                 if _e9742 {
-                                    if !((abs(_e9740) <= 3.4028235e38f)) {
+                                    if !((abs(_e9740) <= 1e30f)) {
                                         axis1_u002e_sroa_u002e_0_u002e_0_ = 0f;
                                         axis1_u002e_sroa_u002e_8_u002e_0_ = 0f;
                                         axis1_u002e_sroa_u002e_10_u002e_0_ = 0f;
@@ -3688,9 +3688,9 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                 let _e9772 = axis1_u002e_sroa_u002e_10_u002e_0_;
                                 if (((_e9768 == 0f) & (_e9770 == 0f)) & (_e9772 == 0f)) {
                                 } else {
-                                    if !((abs(_e9727) <= 3.4028235e38f)) {
+                                    if !((abs(_e9727) <= 1e30f)) {
                                     } else {
-                                        if ((_e9727 > _e9733) | !((abs(_e9733) <= 3.4028235e38f))) {
+                                        if ((_e9727 > _e9733) | !((abs(_e9733) <= 1e30f))) {
                                         } else {
                                             let _e9793 = ((_e9702 * 36u) + base_1);
                                             let _e9795 = (_e9793 + 4u);
@@ -3713,7 +3713,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                             }
                             case 5u: {
                                 if _e9742 {
-                                    if !((abs(_e9740) <= 3.4028235e38f)) {
+                                    if !((abs(_e9740) <= 1e30f)) {
                                         axis1_u002e_sroa_u002e_0_u002e_0_1 = 0f;
                                         axis1_u002e_sroa_u002e_10_u002e_0_1 = 0f;
                                         axis1_u002e_sroa_u002e_12_u002e_0_ = 0f;
@@ -3733,7 +3733,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                 let _e9873 = axis1_u002e_sroa_u002e_12_u002e_0_;
                                 if (((_e9869 == 0f) & (_e9871 == 0f)) & (_e9873 == 0f)) {
                                 } else {
-                                    if ((_e9727 > 3.1415927f) | ((_e9727 < 0f) | !((abs(_e9727) <= 3.4028235e38f)))) {
+                                    if ((_e9727 > 3.1415927f) | ((_e9727 < 0f) | !((abs(_e9727) <= 1e30f)))) {
                                     } else {
                                         let _e9894 = ((_e9702 * 36u) + base_1);
                                         let _e9896 = (_e9894 + 4u);
@@ -3783,7 +3783,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                         let _e10037 = bitcast<f32>(_e10036);
                                         let _e10039 = length(vec3<f32>(_e10029, _e10033, _e10037));
                                         if (_e10039 > 0f) {
-                                            if !((abs(_e10039) <= 3.4028235e38f)) {
+                                            if !((abs(_e10039) <= 1e30f)) {
                                                 current_u002e_sroa_u002e_9_u002e_0_ = 0f;
                                                 current_u002e_sroa_u002e_11_u002e_0_ = 0f;
                                                 current_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -3812,7 +3812,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                                 let _e10095 = (_e10069 - (_e9873 * _e10085));
                                                 let _e10097 = length(vec3<f32>(_e10093, _e10094, _e10095));
                                                 if (_e10097 > 0f) {
-                                                    if !((abs(_e10097) <= 3.4028235e38f)) {
+                                                    if !((abs(_e10097) <= 1e30f)) {
                                                         perpendicular_u002e_sroa_u002e_9_u002e_0_ = 0f;
                                                         perpendicular_u002e_sroa_u002e_7_u002e_0_ = 0f;
                                                         perpendicular_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -3901,7 +3901,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                             }
                             default: {
                                 if _e9742 {
-                                    if !((abs(_e9740) <= 3.4028235e38f)) {
+                                    if !((abs(_e9740) <= 1e30f)) {
                                         axis_u002e_sroa_u002e_0_u002e_0_1 = 0f;
                                         axis_u002e_sroa_u002e_9_u002e_0_1 = 0f;
                                         axis_u002e_sroa_u002e_12_u002e_0_ = 0f;
@@ -3921,9 +3921,9 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                 let _e10384 = axis_u002e_sroa_u002e_12_u002e_0_;
                                 if (((_e10380 == 0f) & (_e10382 == 0f)) & (_e10384 == 0f)) {
                                 } else {
-                                    if !((abs(_e9727) <= 3.4028235e38f)) {
+                                    if !((abs(_e9727) <= 1e30f)) {
                                     } else {
-                                        if ((_e9733 < 0f) | ((_e9727 < 0f) | !((abs(_e9733) <= 3.4028235e38f)))) {
+                                        if ((_e9733 < 0f) | ((_e9727 < 0f) | !((abs(_e9733) <= 1e30f)))) {
                                         } else {
                                             let _e10409 = ((_e9702 * 36u) + base_1);
                                             let _e10411 = (_e10409 + 4u);
@@ -3966,7 +3966,7 @@ fn _RNvNtCs_12ornis_gpu_ik6solver15apply_effectors(base_1: u32, skeleton_base_1:
                                             if ((atan2(length(vec3<f32>(_e10483, _e10490, _e10497)), select(_e10504, -(_e10504), (_e10504 < 0f))) * 2f) > _e9727) {
                                                 let _e10516 = length(vec3<f32>(_e10483, _e10490, _e10497));
                                                 if (_e10516 > 0f) {
-                                                    if !((abs(_e10516) <= 3.4028235e38f)) {
+                                                    if !((abs(_e10516) <= 1e30f)) {
                                                         direction_u002e_sroa_u002e_10_u002e_0_ = 0f;
                                                         direction_u002e_sroa_u002e_7_u002e_0_ = 0f;
                                                         direction_u002e_sroa_u002e_0_u002e_0_ = 0f;
@@ -4252,17 +4252,17 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                             } else {
                                 let _e357 = _23_[0u];
                                 let _e358 = bitcast<f32>(_e357);
-                                if !((abs(_e358) <= 3.4028235e38f)) {
+                                if !((abs(_e358) <= 1e30f)) {
                                     _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_30_u002e_0_u002e_sroa_u002e_0_u002e_1_ = 0u;
                                 } else {
                                     let _e369 = _23_[(0u + 1u)];
                                     let _e370 = bitcast<f32>(_e369);
-                                    if !((abs(_e370) <= 3.4028235e38f)) {
+                                    if !((abs(_e370) <= 1e30f)) {
                                         _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_30_u002e_0_u002e_sroa_u002e_0_u002e_1_ = 0u;
                                     } else {
                                         let _e381 = _23_[(0u + 2u)];
                                         let _e382 = bitcast<f32>(_e381);
-                                        if ((_e254 <= 0f) | !((abs(_e382) <= 3.4028235e38f))) {
+                                        if ((_e254 <= 0f) | !((abs(_e382) <= 1e30f))) {
                                             _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_30_u002e_0_u002e_sroa_u002e_0_u002e_1_ = 0u;
                                         } else {
                                             let _e397 = storage_0_2_[((_e347 * 20u) + _e33)];
@@ -4497,7 +4497,7 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                                                             let _e1035 = bitcast<f32>(_e1034);
                                                             let _e1037 = length(vec3<f32>(_e1023, _e1029, _e1035));
                                                             if (_e1037 > 0f) {
-                                                                if !((abs(_e1037) <= 3.4028235e38f)) {
+                                                                if !((abs(_e1037) <= 1e30f)) {
                                                                     _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_30_u002e_v_desired[0u] = 0u;
                                                                     _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_30_u002e_v_desired[(0u + 1u)] = 0u;
                                                                     _RNvNtCs_12ornis_gpu_ik6solver10fold_chain_u0023_30_u002e_v_desired[(0u + 2u)] = 0u;
@@ -4815,7 +4815,7 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                 shift[0u] = bitcast<u32>(_e1914);
                 shift[(0u + 1u)] = bitcast<u32>(_e1915);
                 shift[(0u + 2u)] = bitcast<u32>(_e1916);
-                if ((!((abs(_e1914) <= 3.4028235e38f)) | !((abs(_e1915) <= 3.4028235e38f))) | !((abs(_e1916) <= 3.4028235e38f))) {
+                if ((!((abs(_e1914) <= 1e30f)) | !((abs(_e1915) <= 1e30f))) | !((abs(_e1916) <= 1e30f))) {
                 } else {
                     let _e1949 = storage_0_2_[((_e185 * 20u) + _e33)];
                     if (_e1949 < _e185) {
@@ -5425,7 +5425,7 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
                     let _e4432 = skin[(0u + 10u)];
                     let _e4433 = bitcast<f32>(_e4432);
                     let _e4448 = dot(vec3<f32>(cross(vec3<f32>(_e4385, _e4391, _e4397), vec3<f32>(_e4403, _e4409, _e4415)).x, cross(vec3<f32>(_e4385, _e4391, _e4397), vec3<f32>(_e4403, _e4409, _e4415)).y, cross(vec3<f32>(_e4385, _e4391, _e4397), vec3<f32>(_e4403, _e4409, _e4415)).z), vec3<f32>(_e4421, _e4427, _e4433));
-                    let _e4461 = select((1f / _e4448), 0f, (!((abs(_e4448) <= 3.4028235e38f)) | !((abs(_e4448) >= 0.000000000001f))));
+                    let _e4461 = select((1f / _e4448), 0f, (!((abs(_e4448) <= 1e30f)) | !((abs(_e4448) >= 0.000000000001f))));
                     if (_e4461 == 0f) {
                         _RNvMs2_NtCs_12ornis_gpu_ik4mathNtB5_2M413normal_matrix_u0023_33_u002e_zz_u002e_sroa_u002e_0_u002e_0_ = 1f;
                         _RNvMs2_NtCs_12ornis_gpu_ik4mathNtB5_2M413normal_matrix_u0023_33_u002e_zy_u002e_sroa_u002e_0_u002e_0_ = 0f;
