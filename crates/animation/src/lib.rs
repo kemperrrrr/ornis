@@ -85,14 +85,17 @@ pub use ik::{
 };
 
 mod ik_ccd;
+mod ik_curve;
 mod ik_gpu;
 mod ik_limits;
 mod ik_solve;
+pub use ik_curve::{SpineCurve, SpineCurves, SpineLut, apply_spine_curves};
 pub use ik_gpu::{
     IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE, IK_ROOT_META_WORDS,
     IK_SKELETON_JOINT_WORDS, IkBasePullGpu, IkEffectorGpu, IkGpuFallback, IkGpuPlan, IkGpuRequest,
-    IkJointLocal, IkLocalPose, IkMode, IkRootMeta, IkSkeletonJointGpu, pack_ik_effectors,
-    pack_ik_joint_locals, pack_ik_limits, pack_ik_skeleton, parents_ordered, root_model_matrix,
+    IkJointLocal, IkLocalPose, IkMode, IkRootMeta, IkSkeletonJointGpu, pack_ik_curves,
+    pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_skeleton, parents_ordered,
+    root_model_matrix,
 };
 pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
 
@@ -2263,6 +2266,8 @@ impl System for SkelSampleSystem {
             .reads_lane::<IkStack>()
             .reads_lane::<IkMode>()
             .reads_lane::<JointLimits>()
+            .reads_lane::<SpineCurves>()
+            .reads_lane::<SpineLut>()
             .reads_lane::<RetargetMap>()
             .writes_lane::<SkelPlayer>()
             .writes_lane::<SkelLayerStack>()
@@ -2947,6 +2952,8 @@ struct SampleLanes<'a> {
     ik: Option<&'a ComponentStore<IkStack>>,
     ik_mode: Option<&'a ComponentStore<IkMode>>,
     limits: Option<&'a ComponentStore<JointLimits>>,
+    curves: Option<&'a ComponentStore<SpineCurves>>,
+    lut: Option<&'a ComponentStore<SpineLut>>,
     retarget: Option<&'a ColdComponentStore<RetargetMap>>,
 }
 
@@ -2974,6 +2981,8 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     let ik = store.read_lane::<IkStack>();
     let ik_mode = store.read_lane::<IkMode>();
     let limits = store.read_lane::<JointLimits>();
+    let curves = store.read_lane::<SpineCurves>();
+    let lut = store.read_lane::<SpineLut>();
     let retarget = store.read_cold_lane::<RetargetMap>();
     // Blend lane: per-entity writes (drive targets of §4.2); a second lane guard never nests on the same lock.
     let mut ragdolls = store.write_lane::<RagdollBlend>();
@@ -2993,6 +3002,8 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         ik: ik.as_deref(),
         ik_mode: ik_mode.as_deref(),
         limits: limits.as_deref(),
+        curves: curves.as_deref(),
+        lut: lut.as_deref(),
         retarget: retarget.as_deref(),
     };
     for (entity, player) in players.entities.iter().zip(players.data.iter()) {
@@ -3168,6 +3179,18 @@ fn finish_pose(
     // (physics still wins) and before the model-matrix compose.
     if let Some(limits) = lanes.limits.and_then(|lane| lane.get(entity)) {
         apply_joint_limits(&mut scratch.pose_a.trs, limits);
+    }
+    // §8.11: spine/tail curves bend whole chains (optionally LUT-shaped),
+    // after the limits and still before the ragdoll blend.
+    if let Some(curves) = lanes.curves.and_then(|lane| lane.get(entity)) {
+        let lut = lanes.lut.and_then(|lane| lane.get(entity));
+        apply_spine_curves(
+            &mut scratch.pose_a.trs,
+            &skeleton.parents,
+            curves,
+            lut,
+            &mut scratch.ik_fk,
+        );
     }
     apply_ragdoll(blend, &mut scratch.pose_a);
     scratch.skel_locals.clear();

@@ -419,8 +419,8 @@ pub(super) fn gpu_ik_entry(
 ) -> Option<crate::ik::IkEntry> {
     use ornis_animation::{
         IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkRootMeta, IkStack, JointLimits,
-        RagdollBlend, RetargetMap, pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits,
-        pack_ik_skeleton, root_model_matrix,
+        RagdollBlend, RetargetMap, SpineCurves, SpineLut, pack_ik_curves, pack_ik_effectors,
+        pack_ik_joint_locals, pack_ik_limits, pack_ik_skeleton, root_model_matrix,
     };
     let skeletons = store.read_lane::<Skeleton>()?;
     let skeleton = skeletons.get(skin.skeleton)?;
@@ -468,6 +468,17 @@ pub(super) fn gpu_ik_entry(
         .and_then(|lane| lane.get(skin.skeleton).cloned())
     {
         effector_count += pack_ik_limits(&limits, &mut entry.effectors);
+    }
+    // §8.11: curves (and their optional table) follow the limits, the same
+    // order the sample stage applies them in.
+    if let Some(curves) = store
+        .read_lane::<SpineCurves>()
+        .and_then(|lane| lane.get(skin.skeleton).cloned())
+    {
+        let lut = store
+            .read_lane::<SpineLut>()
+            .and_then(|lane| lane.get(skin.skeleton).cloned());
+        effector_count += pack_ik_curves(&curves, lut.as_ref(), &mut entry.effectors);
     }
     let globals = store.read_lane::<ornis_core::GlobalTransform>();
     let transforms = store.read_lane::<TransformDesc>();

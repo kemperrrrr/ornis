@@ -27,7 +27,7 @@
 
 use glam::{Mat4, Vec3};
 
-use crate::{IkStack, JointId, JointLimits, JointTrs, Skeleton};
+use crate::{IkStack, JointId, JointLimits, JointTrs, Skeleton, SpineCurves, SpineLut};
 
 /// How a skeleton root's IK runs: on the host or in the GPU compute pass.
 ///
@@ -161,6 +161,10 @@ impl IkEffectorGpu {
     /// Swing-twist limit, design §8.10 (`aim` = twist axis, `target.xy` =
     /// swing/twist bounds).
     pub const KIND_SWING_TWIST: u32 = 6;
+    /// Spine/tail curve, design §8.11 (`aim` = bend axis with the LUT flag in
+    /// `w`, `target` = angle, LUT offset and dimensions in `x/y/z/w`, the
+    /// third dimension in `_pad[0]`).
+    pub const KIND_CURVE: u32 = 8;
     /// Three-bone analytic chain, design §8.2: `joints = [root, mid, end]`,
     /// `target.w` carries the tip joint index as a float, `aim.x` the
     /// second-to-first bend ratio.
@@ -652,6 +656,56 @@ pub fn pack_ik_limits(limits: &JointLimits, out: &mut Vec<u32>) -> u32 {
         );
     }
     ((out.len() - start) / IK_EFFECTOR_WORDS as usize) as u32
+}
+
+/// Packs spine/tail curves (and the optional 3D LUT) as effector records,
+/// after the stack and limits the CPU also applies them after.
+///
+/// Each curve is one record; the LUT values follow as raw `f32` words after
+/// the counted records, and the record's `target.y` is their word offset
+/// (the kernel reads the table from the same binding). Returns the record
+/// count — the LUT words are data, not effectors, and the pass's
+/// `effector_count` must not iterate them.
+pub fn pack_ik_curves(curves: &SpineCurves, lut: Option<&SpineLut>, out: &mut Vec<u32>) -> u32 {
+    let count = curves.curves.len().min(u32::MAX as usize) as u32;
+    let lut_offset = (out.len() + count as usize * IK_EFFECTOR_WORDS as usize) as u32;
+    // The record stores the last index per axis (dimension - 1): the shader
+    // never forms a `size - 1`, which LLVM would fold into a saturating
+    // subtraction the translator rejects.
+    let dims = lut.map_or([0, 0, 0], |lut| {
+        [
+            lut.dims[0].saturating_sub(1),
+            lut.dims[1].saturating_sub(1),
+            lut.dims[2].saturating_sub(1),
+        ]
+    });
+    for curve in &curves.curves {
+        extend_record(
+            out,
+            &IkEffectorGpu {
+                kind: IkEffectorGpu::KIND_CURVE,
+                joints: [curve.root.as_u32(), curve.end.as_u32(), IK_JOINT_NONE],
+                target: [
+                    curve.angle,
+                    lut_offset as f32,
+                    dims[0] as f32,
+                    dims[1] as f32,
+                ],
+                aim: [
+                    curve.axis.x,
+                    curve.axis.y,
+                    curve.axis.z,
+                    if lut.is_some() { 1.0 } else { 0.0 },
+                ],
+                weight: curve.weight.get(),
+                _pad: [dims[2] as f32, 0.0, 0.0],
+            },
+        );
+    }
+    if let Some(lut) = lut {
+        out.extend(lut.values.iter().map(|value| value.to_bits()));
+    }
+    count
 }
 
 /// The model-space root matrix of one skeleton root: its propagated

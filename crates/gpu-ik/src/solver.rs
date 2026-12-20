@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1490) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+// qual:allow(srp, file_length=1552) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
 //! The IK → FK → palette compute pass.
 //!
 //! One invocation per root record. The pass copies the root's pre-IK local
@@ -19,9 +19,9 @@ use ornis_gpu_shader::gpu_entry;
 
 use crate::layout::{
     COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS, EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT,
-    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_CONE, KIND_HINGE,
-    KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_THREE_BONE, KIND_TWO_BONE, LAST_LANE, LOCALS,
-    META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
+    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_CONE, KIND_CURVE,
+    KIND_HINGE, KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_THREE_BONE, KIND_TWO_BONE, LAST_LANE,
+    LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
     META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET, META_ROOT,
     META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET, PALETTE_JOINT_WORDS,
     PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH,
@@ -1289,6 +1289,223 @@ fn limit_swing_twist(
     1
 }
 
+/// Chain cap of the curve solver: the palette joint limit.
+const MAX_CHAIN: u32 = 128;
+/// Middle coordinate of the LUT probe (the reserved z axis).
+const CURVE_MID: f32 = 0.5;
+
+/// `a` when `a < b`, else `b`.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// `start + (end - start)·factor` (one lerp).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn mix_f32(start: f32, end: f32, factor: f32) -> f32 {
+    start + (end - start) * factor
+}
+
+/// One table entry, clamped to the dimensions (the CPU `SpineLut::at`).
+// qual:allow(srp, max_parameters=6) reason: "the effector table, the record address and the three table coordinates"
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn lut_at(
+    effectors: &Storage<u32, 0, EFFECTORS>,
+    offset: u32,
+    dims: (u32, u32, u32),
+    x: u32,
+    y: u32,
+    z: u32,
+) -> f32 {
+    // `last` is the stored dimension (0 allowed) and the table edge is
+    // `last + 1`, so no `x - 1` is ever formed: LLVM folds `max(x,1) - 1`
+    // into a saturating subtraction the translator rejects.
+    let (last_x, last_y) = (dims.0, dims.1);
+    let (dx, dy) = (last_x + 1, last_y + 1);
+    let index = min_u32(x, last_x) + dx * (min_u32(y, last_y) + dy * min_u32(z, dims.2));
+    load_f32(effectors, offset + index)
+}
+
+/// Trilinear sample of the staged table at `point` in `[0, 1]³`, clamped
+/// (the CPU `SpineLut::sample`).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn sample_lut(
+    effectors: &Storage<u32, 0, EFFECTORS>,
+    offset: u32,
+    dims: (u32, u32, u32),
+    point: V3,
+) -> f32 {
+    let (last_x, last_y, last_z) = (dims.0, dims.1, dims.2);
+    let scaled_x = clamp_f32(point.x, 0.0, 1.0) * last_x as f32;
+    let scaled_y = clamp_f32(point.y, 0.0, 1.0) * last_y as f32;
+    let scaled_z = clamp_f32(point.z, 0.0, 1.0) * last_z as f32;
+    let floor_x = ornis_gpu_shader::floor(scaled_x);
+    let floor_y = ornis_gpu_shader::floor(scaled_y);
+    let floor_z = ornis_gpu_shader::floor(scaled_z);
+    let x0 = min_u32(floor_x as u32, last_x);
+    let y0 = min_u32(floor_y as u32, last_y);
+    let z0 = min_u32(floor_z as u32, last_z);
+    let x1 = min_u32(x0 + 1, last_x);
+    let y1 = min_u32(y0 + 1, last_y);
+    let z1 = min_u32(z0 + 1, last_z);
+    let tx = scaled_x - floor_x;
+    let ty = scaled_y - floor_y;
+    let tz = scaled_z - floor_z;
+    let below = mix_f32(
+        mix_f32(
+            lut_at(effectors, offset, dims, x0, y0, z0),
+            lut_at(effectors, offset, dims, x1, y0, z0),
+            tx,
+        ),
+        mix_f32(
+            lut_at(effectors, offset, dims, x0, y1, z0),
+            lut_at(effectors, offset, dims, x1, y1, z0),
+            tx,
+        ),
+        ty,
+    );
+    let above = mix_f32(
+        mix_f32(
+            lut_at(effectors, offset, dims, x0, y0, z1),
+            lut_at(effectors, offset, dims, x1, y0, z1),
+            tx,
+        ),
+        mix_f32(
+            lut_at(effectors, offset, dims, x0, y1, z1),
+            lut_at(effectors, offset, dims, x1, y1, z1),
+            tx,
+        ),
+        ty,
+    );
+    mix_f32(below, above, tz)
+}
+
+/// Share of one joint: the staged LUT profile when present, else `t²`.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn curve_share(
+    effectors: &Storage<u32, 0, EFFECTORS>,
+    effector: u32,
+    lut_flag: f32,
+    angle: f32,
+    t: f32,
+) -> f32 {
+    if lut_flag == 0.0 {
+        return t * t;
+    }
+    let lut_offset = load_f32(effectors, effector + EFFECTOR_TARGET + 1) as u32;
+    let dims = (
+        load_f32(effectors, effector + EFFECTOR_TARGET + 2) as u32,
+        load_f32(effectors, effector + EFFECTOR_TARGET + LAST_LANE) as u32,
+        load_f32(effectors, effector + EFFECTOR_WEIGHT + 1) as u32,
+    );
+    max_f32(
+        sample_lut(
+            effectors,
+            lut_offset,
+            dims,
+            V3::new(t, clamp_f32(abs_f32(angle) / PI, 0.0, 1.0), CURVE_MID),
+        ),
+        0.0,
+    )
+}
+
+/// One spine/tail curve record (the CPU `apply_curve`): distributes the bend
+/// over the chain, parent first, with the `t²` profile or the 3D LUT.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(complexity, max_function_lines=81) reason: "one curve stage: the chain walk, the share table and the parent-first writes are the CPU reference in one function"
+// qual:allow(complexity, max_cyclomatic=21) reason: "the chain walk and the two loops mirror the CPU reference branch for branch"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+// qual:allow(srp, max_parameters=7) reason: "the scratch, skeleton and effector addresses: one curve's whole input"
+fn solve_curve(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+) -> u32 {
+    let root = effectors.load(effector + EFFECTOR_JOINTS);
+    let end = effectors.load(effector + EFFECTOR_JOINTS + 1);
+    let weight = load_f32(effectors, effector + EFFECTOR_WEIGHT);
+    let angle = load_f32(effectors, effector + EFFECTOR_TARGET);
+    let lut_flag = load_f32(effectors, effector + EFFECTOR_AIM + LAST_LANE);
+    let axis = load_v3(effectors, effector + EFFECTOR_AIM).v3_normalize_or_zero();
+    if axis == V3::ZERO
+        || finite(angle) == 0
+        || weight <= 0.0
+        || root >= joint_count
+        || end >= joint_count
+        || root == end
+    {
+        return 0;
+    }
+    // The chain, end first (the parent walk), exactly like the CPU.
+    let mut chain: [u32; MAX_CHAIN as usize] = [0; MAX_CHAIN as usize];
+    let mut count = 0u32;
+    let mut cursor = end;
+    let mut found_root = 0u32;
+    let mut running = 1u32;
+    while running == 1 && count < MAX_CHAIN {
+        chain[count as usize] = cursor;
+        count += 1;
+        if cursor == root {
+            found_root = 1;
+            running = 0;
+        } else if cursor >= joint_count {
+            running = 0;
+        } else {
+            let parent = parent_of(skeleton, skeleton_base, cursor);
+            if parent == JOINT_NONE || parent >= joint_count {
+                running = 0;
+            } else {
+                cursor = parent;
+            }
+        }
+    }
+    if found_root == 0 || count < 2 {
+        return 0;
+    }
+    // Shares from the profile, normalized so the chain bends by `angle`.
+    let mut shares: [f32; MAX_CHAIN as usize] = [0.0; MAX_CHAIN as usize];
+    let mut total = 0.0f32;
+    let mut slot = 0u32;
+    while slot < count {
+        // The tip is slot 0, the root slot count-1: `t` grows root → tip.
+        let t = (count - slot) as f32 / count as f32;
+        let raw = curve_share(effectors, effector, lut_flag, angle, t);
+        shares[slot as usize] = raw;
+        total += raw;
+        slot += 1;
+    }
+    if total <= 0.0 || finite(total) == 0 {
+        return 0;
+    }
+    let mut written = 0u32;
+    let mut position = 0u32;
+    while position < count {
+        // Parent first: the chain is end-first, so walk it backwards.
+        let joint = chain[(count - 1 - position) as usize];
+        let share = shares[(count - 1 - position) as usize] / total;
+        if share > 0.0 {
+            fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+            let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, joint);
+            let delta = Quat::from_axis_angle(axis, angle * share);
+            let local = local_rotation(scratch, base, joint);
+            let solved = parent.quat_inverse().mul(delta).mul(parent).mul(local);
+            let value = if weight >= 1.0 {
+                solved
+            } else {
+                local.quat_slerp(solved, weight)
+            };
+            set_local_rotation(scratch, base, joint, value);
+            written += 1;
+        }
+        position += 1;
+    }
+    written
+}
+
 /// One two-bone effector's pull contribution: writes the pull vector and
 /// its strength, and answers `0` when the solver would not run it (the CPU
 /// `base_shift` filter).
@@ -1477,6 +1694,17 @@ fn apply_effectors(
             );
         } else if kind == KIND_THREE_BONE {
             solve_three_bone(
+                scratch,
+                base,
+                skeleton,
+                skeleton_base,
+                joint_count,
+                effector,
+                effectors,
+            );
+        } else if kind == KIND_CURVE {
+            // §8.11 curves: whole-chain bend, after the limits.
+            solve_curve(
                 scratch,
                 base,
                 skeleton,

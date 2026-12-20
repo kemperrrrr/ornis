@@ -21,8 +21,8 @@ use glam::{Mat4, Quat, Vec3};
 use ornis_animation::{
     BasePull, CPU_GPU_TOLERANCE, CcdIk, ClipId, ConeLimit, Effector, HingeLimit, IkLocalPose,
     IkMode, IkStack, JointId, JointLimits, JointPose, JointTrack, Key, KeyTrack, LookAt, SkelClip,
-    SkelPlayer, SkelSampleSystem, Skeleton, SkinnedMesh, SwingTwistLimit, ThreeBoneIk, TwoBoneIk,
-    TwoBonePole, joint_normal_matrix, skinning_matrices,
+    SkelPlayer, SkelSampleSystem, Skeleton, SkinnedMesh, SpineCurve, SpineCurves, SpineLut,
+    SwingTwistLimit, ThreeBoneIk, TwoBoneIk, TwoBonePole, joint_normal_matrix, skinning_matrices,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::units::{Clamped01, Seconds};
@@ -150,6 +150,8 @@ fn register(store: &mut SmartStore) {
     store.register::<SkinnedMesh>();
     store.register::<TransformDesc>();
     store.register::<JointLimits>();
+    store.register::<SpineCurves>();
+    store.register::<SpineLut>();
     store.register_cold::<SkelClip>();
 }
 
@@ -221,6 +223,28 @@ fn world(stack: IkStack) -> (ornis_core::Engine, Entity, Entity) {
                 twist: 0.4,
             }],
         },
+    );
+    // §8.11: one spine curve over the whole chain, shaped by a staged 3D
+    // LUT (a ramp along x, different from the analytic `t²` profile).
+    store.insert(
+        root,
+        SpineCurves {
+            curves: vec![SpineCurve {
+                root: JointId::from_raw(0),
+                end: JointId::from_raw(4),
+                axis: Vec3::Z,
+                angle: 0.8,
+                weight: Clamped01::ONE,
+            }],
+        },
+    );
+    store.insert(
+        root,
+        SpineLut::new(
+            (0..64)
+                .map(|index| ((index % 4) as f32 + 1.0) / 4.0)
+                .collect(),
+        ),
     );
     store.insert(root, IkMode::Gpu);
     store.insert(root, IkLocalPose::default());
