@@ -132,7 +132,7 @@ impl V3 {
 /// gate caught it), and an IK pose lane beyond `1e30` is already garbage.
 /// The CPU reference stays exact; the two only differ for absurd inputs.
 pub fn finite(value: f32) -> u32 {
-    if ornis_gpu_shader::abs(value) <= 1.0e30 {
+    if ornis_gpu_shader::abs(value) <= FINITE_BOUND {
         1
     } else {
         0
@@ -562,6 +562,14 @@ const ACOS_C1: f32 = -0.214_598_8;
 /// `FRAC_PI_2` constant: glam's literal is what the CPU rounds with).
 #[allow(clippy::approx_constant)]
 const ACOS_C0: f32 = 1.570_796_3;
+
+/// Magnitude above which a pose lane is treated as non-finite on the GPU.
+///
+/// `f32::MAX` would be exact, but the WGSL printer's text form of it differs
+/// by one ulp between platforms (the checked-in artifact gate caught it), and
+/// an IK pose lane beyond `1e30` is already garbage. The CPU reference stays
+/// exact; the two only differ for absurd inputs.
+pub const FINITE_BOUND: f32 = 1.0e30;
 
 #[cfg(test)]
 mod tests {
