@@ -308,6 +308,28 @@ enum AvbdJointKind {
     Motor,
 }
 
+#[cfg(feature = "gpu")]
+impl AvbdJointKind {
+    /// Stable kind name for typed staging errors. The device scene stages a
+    /// subset ([`AvbdEngine::gpu_scene_supported`]); a caller of the
+    /// low-level staging API must be able to name the kind it lost.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ball => "Ball",
+            Self::Revolute => "Revolute",
+            Self::Prismatic => "Prismatic",
+            Self::Fixed => "Fixed",
+            Self::Distance => "Distance",
+            Self::Rope => "Rope",
+            Self::Spring => "Spring",
+            Self::Wheel => "Wheel",
+            Self::Gear => "Gear",
+            Self::SixDof => "SixDof",
+            Self::Motor => "Motor",
+        }
+    }
+}
+
 /// One gear side: referenced bodies, world axis, anchor levers and the
 /// live coordinate. `kind` selects torque (revolute) vs force
 /// (prismatic) gradients (mirrors the builtin `GearSideData`, minus the
@@ -526,10 +548,11 @@ pub struct AvbdEngine {
     /// hosts alternate sim/skip and hitch frames catch up — wall speed is
     /// exact on average without touching the tuned single-step dynamics.
     time_debt: f32,
-    /// Opt-in GPU AVBD dispatch (rung 2, `gpu` feature): attached via
-    /// [`AvbdEngine::set_gpu_avbd`], default off. Device execution stays
-    /// gated on the stub's `runs_on_device` (false on the CPU fallback
-    /// path), so an attached stub transparently takes the CPU fallback.
+    /// Opt-in legacy GPU AVBD attachment (rung 1, `gpu` feature): set via
+    /// [`AvbdEngine::set_gpu_avbd`], default off. The stub never dispatches
+    /// (`runs_on_device` is `false`), so attaching it changes no trajectory
+    /// and does not count a GPU fallback; device work attaches through
+    /// [`AvbdEngine::set_gpu_multi_solver`] instead.
     #[cfg(feature = "gpu")]
     gpu_avbd: Option<crate::gpu::GpuAvbdStub>,
     /// Opt-in rung-3 device solver for the primal sweep
@@ -561,8 +584,9 @@ pub struct AvbdEngine {
     /// `step_cpu` so the fallback counter is per completed step.
     #[cfg(feature = "gpu")]
     gpu_step_fell_back: bool,
-    /// Completed steps that fell back to CPU while a GPU dispatch was
-    /// attached (observability for the opt-in flag; never a physics input).
+    /// Completed steps that fell back to CPU while a device solver was
+    /// attached and attempted work (observability for the opt-in flag; never
+    /// a physics input). The inert rung-1 stub never counts here.
     #[cfg(feature = "gpu")]
     gpu_fallback_steps: u64,
     /// Optional wall-clock split of the device path, enabled by benchmarks
@@ -897,22 +921,22 @@ impl AvbdEngine {
         self.asleep.iter().filter(|&&s| s).count()
     }
 
-    /// Attach (`Some`) or detach (`None`) the opt-in GPU AVBD dispatch
-    /// (rung 2, `gpu` feature). Default off. An attached stub still runs
-    /// the CPU fallback until its `runs_on_device` turns true (no adapter
-    /// path yet), so attaching never changes the trajectory — only the
-    /// [`AvbdEngine::gpu_fallback_steps`] counter moves. The rung-2 device
-    /// solver ([`crate::gpu::WgpuAvbdSolver`]) is not attachable here yet:
-    /// it solves staged linear systems on the device, while engine stepping
-    /// needs host discovery staging rows into that solve (rung 3).
+    /// Attach (`Some`) or detach (`None`) the legacy rung-1 GPU AVBD stub
+    /// (`gpu` feature). Default off.
+    ///
+    /// The stub never dispatches: `runs_on_device` is `false` by construction,
+    /// so attaching it changes no trajectory and does **not** move
+    /// [`AvbdEngine::gpu_fallback_steps`] — a fallback is only counted when a
+    /// device solver was actually attempted and the CPU took over. Device
+    /// work attaches through [`AvbdEngine::set_gpu_multi_solver`].
     // qual:allow(dry, boilerplate) reason: "intentional opt-in setter matching set_gpu_multi_solver; no duplicated solver policy"
     #[cfg(feature = "gpu")]
     pub fn set_gpu_avbd(&mut self, stub: Option<crate::gpu::GpuAvbdStub>) {
         self.gpu_avbd = stub;
     }
 
-    /// Whether a GPU AVBD dispatch is attached (opt-in flag state, not
-    /// device execution — see `runs_on_device` on the stub).
+    /// Whether the legacy rung-1 stub is attached (opt-in flag state, not
+    /// device execution — the stub never dispatches).
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_enabled(&self) -> bool {
         self.gpu_avbd.is_some()
@@ -935,9 +959,11 @@ impl AvbdEngine {
     /// (static, kinematic, sleeping) are masked out and never written back.
     ///
     /// **Default stays off.** One step uses one submission and one pose
-    /// readback for at most 64 populated colours. Host discovery, colouring,
-    /// system assembly and scene staging run once per step. No performance
-    /// advantage over CPU is implied without the separate benchmark results.
+    /// readback for at most 64 populated colours; more colours are a typed
+    /// capacity fallback (an accepted limit, see `MAX_COLOR_SLOTS`). Host
+    /// discovery, colouring, system assembly and scene staging run once per
+    /// step. No performance advantage over CPU is implied without the separate
+    /// benchmark results.
     #[cfg(feature = "gpu")]
     pub fn set_gpu_multi_solver(
         &mut self,
@@ -1341,8 +1367,9 @@ impl AvbdEngine {
         Ok((incidence_off, incidence))
     }
 
-    /// Completed steps that fell back to CPU while a GPU dispatch was
-    /// attached. Zero when detached; observability only, never an input.
+    /// Completed steps that fell back to CPU while a device solver was
+    /// attached and attempted work. Zero when detached or when only the inert
+    /// rung-1 stub is attached; observability only, never an input.
     // qual:allow(dry, boilerplate) reason: "intentional zero-cost diagnostic getter for the documented fallback counter API"
     #[cfg(feature = "gpu")]
     pub fn gpu_fallback_steps(&self) -> u64 {
@@ -1999,7 +2026,7 @@ impl AvbdEngine {
         use crate::gpu::{GpuJoint, GpuJointKind};
 
         let mut joints = Vec::with_capacity(self.joints.len());
-        for joint in &self.joints {
+        for (index, joint) in self.joints.iter().enumerate() {
             let kind = match joint.kind {
                 AvbdJointKind::Ball => GpuJointKind::Ball,
                 AvbdJointKind::Fixed => GpuJointKind::Fixed,
@@ -2008,10 +2035,16 @@ impl AvbdEngine {
                 AvbdJointKind::Distance => GpuJointKind::Distance,
                 AvbdJointKind::Rope => GpuJointKind::Rope,
                 AvbdJointKind::Spring => GpuJointKind::Spring,
-                // G14: the low-level staging silently drops other kinds; the
-                // engine preflight (`gpu_scene_supported`) never reaches here
-                // with one, and a dropped record is caught on readback.
-                _ => continue,
+                // G14: never drop a constraint silently. The engine preflight
+                // (`gpu_scene_supported`) keeps such a scene on the CPU, but a
+                // low-level caller of this public staging API gets a typed
+                // error naming the joint and its kind instead of a short scene.
+                unsupported => {
+                    return Err(crate::gpu::GpuContactSceneError::UnsupportedJointKind {
+                        joint: index,
+                        kind: unsupported.as_str(),
+                    });
+                }
             };
             // The spring drive lives in the spec motor, not the limit/motor
             // slots; a spring without one is inert in every solver.
@@ -2071,8 +2104,10 @@ impl AvbdEngine {
     /// region.
     ///
     /// # Errors
-    /// Returns an error for self-contacts, out-of-roster endpoints, or indices
-    /// that cannot cross the packed device ABI.
+    /// Returns an error for self-contacts, out-of-roster endpoints, indices
+    /// that cannot cross the packed device ABI, or a joint kind the device
+    /// scene does not stage ([`crate::gpu::GpuContactSceneError::UnsupportedJointKind`],
+    /// which names the joint and its kind instead of dropping the constraint).
     #[cfg(feature = "gpu")]
     pub fn gpu_contact_scene(
         &self,
@@ -3017,12 +3052,6 @@ impl AvbdEngine {
         // `step_inner`) keeps the number aligned with completed steps.
         #[cfg(feature = "gpu")]
         let mut fell_back = false;
-        // The rung-2 stub never dispatches (its `runs_on_device` is `false` by
-        // construction), so an attached stub means every step is a CPU one.
-        #[cfg(feature = "gpu")]
-        if self.gpu_avbd.as_ref().is_some_and(|s| !s.runs_on_device()) {
-            fell_back = true;
-        }
         while self.time_debt >= DT_STEP && n < MAX_SUBSTEPS {
             self.time_debt -= DT_STEP;
             n += 1;
@@ -3593,6 +3622,35 @@ mod contact_scene_tests {
         // A one-word tail is neither "no incidence" nor "two per joint".
         scene.joint_incidence = 1;
         assert!(engine.gpu_apply_dual_scene(&scene).is_err());
+    }
+
+    /// G14: a low-level caller must never lose a joint constraint silently.
+    /// The engine preflight keeps such a scene on the CPU, but the public
+    /// staging API reports the unsupported kind instead of dropping it.
+    #[test]
+    fn contact_scene_reports_an_unstaged_joint_kind() {
+        let mut engine = AvbdEngine::new(Vec3::ZERO);
+        let a = engine.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 1.0));
+        let b = engine.add_body(RigidBody::new_sphere(Vec3::new(1.0, 0.0, 0.0), 0.25, 1.0));
+        engine
+            .add_joint(
+                a,
+                b,
+                JointKind::Motor {
+                    linear_target: Vec3::ZERO,
+                    angular_target: Vec3::ZERO,
+                    max_force: 1.0,
+                    max_torque: 1.0,
+                    correction: 0.0,
+                },
+            )
+            .expect("motor joint");
+        match engine.gpu_contact_scene() {
+            Err(crate::gpu::GpuContactSceneError::UnsupportedJointKind { joint, kind }) => {
+                assert_eq!((joint, kind), (0, "Motor"));
+            }
+            other => panic!("expected a typed unsupported-joint error, got {other:?}"),
+        }
     }
 
     #[test]

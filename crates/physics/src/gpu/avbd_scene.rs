@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=302) reason: "One packed-scene ABI module: pairs, points, joints and their validation errors share the same word layout; the typed unsupported-joint error pushed it just past the 300-line default"
 //! Device-side contact scene: pairs and points packed for the kernel.
 //!
 //! The kernel rebuilds each body's rows from live poses, so it needs the
@@ -128,6 +129,9 @@ pub enum GpuContactSceneError {
         /// Joint record index.
         joint: usize,
     },
+    /// A joint kind has no packed device record.
+    #[error("joint {joint} kind {kind} is not represented by the GPU scene")]
+    UnsupportedJointKind { joint: usize, kind: &'static str },
     /// A joint endpoint is outside the staged body roster.
     #[error("joint {joint} endpoints ({a}, {b}) exceed the staged body count {bodies}")]
     JointBodyIndexOutOfBounds {

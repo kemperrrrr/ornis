@@ -197,7 +197,9 @@ pub enum GpuDispatchError {
     #[error(transparent)]
     SceneLayout(#[from] avbd_scene::GpuContactSceneError),
     /// The device does not expose enough storage buffers for the multi-row kernel.
-    #[error("multi-row AVBD requires {required} storage buffers, device exposes {actual}")]
+    #[error(
+        "multi-row AVBD requires {required} storage buffers per shader stage but the device exposes {actual}; request a device limit with max_storage_buffers_per_shader_stage >= {required}"
+    )]
     StorageBufferLimit {
         /// Required storage-buffer count.
         required: u32,
