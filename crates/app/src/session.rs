@@ -8159,6 +8159,11 @@ mod tests {
         let model = ornis_gltf::load_slice(&authored_triangle_glb()).unwrap();
         let mesh = &model.primitives[0].mesh;
         let expected = ornis_assets::scene::MeshAttributes {
+            normal_mode: if mesh.normals.is_some() {
+                ornis_assets::scene::NormalMode::Imported
+            } else {
+                ornis_assets::scene::NormalMode::Smooth
+            },
             normals: mesh.normals.clone(),
             uvs: mesh.uvs.clone(),
             tangents: mesh.tangents.clone(),
@@ -8167,13 +8172,16 @@ mod tests {
         };
         let mut spawned = SmartStore::new();
         crate::anim_wiring::spawn_gltf_world(&mut spawned, &model);
-        let baseline = ornis_render::mesh_upload::custom_vertices(&mesh.positions, &mesh.indices)
-            .unwrap()
-            .0;
+        let authored_normal = expected.normals.as_ref().unwrap()[0];
+        let authored_uv = expected.uvs.as_ref().unwrap()[0];
+        let uploaded = ornis_render::extract_render_data(&spawned).custom_meshes[0].vertices[0];
         assert_eq!(
-            ornis_render::extract_render_data(&spawned).custom_meshes[0].vertices[0].handedness,
-            baseline[0].handedness
+            uploaded.normal, authored_normal,
+            "the static glTF NORMAL survives the upload"
         );
+        assert_eq!(uploaded.uv, authored_uv);
+        assert_eq!(uploaded.tangent, [1.0, 0.0, 0.0]);
+        assert_eq!(uploaded.handedness, [-1.0, 0.0]);
         let scene = ornis_assets::scene_from_model(&model);
         assert_eq!(scene.entities[0].mesh_attributes.as_ref(), Some(&expected));
 
@@ -8192,17 +8200,16 @@ mod tests {
             Some(&expected)
         );
         let replica = ornis_render::RenderWorld::from_scene(&snapshot.scene);
-        assert_eq!(
-            replica.frame_upload().custom_meshes[0].vertices[0].handedness,
-            baseline[0].handedness
-        );
+        let replicated = replica.frame_upload().custom_meshes[0].vertices[0];
+        assert_eq!(replicated.normal, authored_normal);
+        assert_eq!(replicated.handedness, [-1.0, 0.0]);
         let store = session.store().unwrap();
         let upload = ornis_render::extract_render_data(store);
         let vertices = &upload.custom_meshes[0].vertices;
-        assert_eq!(vertices[0].normal, baseline[0].normal);
-        assert_eq!(vertices[0].uv, baseline[0].uv);
-        assert_eq!(vertices[0].tangent, baseline[0].tangent);
-        assert_eq!(vertices[0].handedness, baseline[0].handedness);
+        assert_eq!(vertices[0].normal, authored_normal);
+        assert_eq!(vertices[0].uv, authored_uv);
+        assert_eq!(vertices[0].tangent, [1.0, 0.0, 0.0]);
+        assert_eq!(vertices[0].handedness, [-1.0, 0.0]);
     }
 
     #[test]

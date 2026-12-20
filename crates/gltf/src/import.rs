@@ -1909,6 +1909,21 @@ mod tests {
     }
 
     #[test]
+    fn authored_normals_are_imported_verbatim() {
+        let mut fixture = triangle();
+        // A shading normal that deliberately disagrees with the geometric +Z.
+        fixture.normals = Some(vec![[0.0, 1.0, 0.0]; 3]);
+        let scene = load_slice(&build_glb(&fixture)).expect("authored normals parse");
+        let mesh = &scene.primitives[0].mesh;
+        assert_eq!(mesh.normals, Some(vec![[0.0, 1.0, 0.0]; 3]));
+        assert_eq!(
+            mesh.resolved_normals(),
+            vec![[0.0, 1.0, 0.0]; 3],
+            "NORMAL wins over the smooth recomputation"
+        );
+    }
+
+    #[test]
     fn bad_index_skipped_with_counter() {
         let mut fixture = triangle();
         fixture.indices = FixtureIndices::U16(vec![0, 1, 9]);

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=330) reason: "tangent acceptance and the soup cache are the upload bridge"
+// qual:allow(srp, file_length=372) reason: "tangent acceptance and the soup cache are the upload bridge"
 //! Upload [`ornis_mesh_editor::MeshData`] to the GPU as a [`Mesh`].
 //!
 //! Adapter direction is one-way: `ornis-render` depends on
@@ -234,9 +234,13 @@ pub fn custom_vertices(
 
 /// Convert a custom soup while preserving valid per-vertex shading attributes.
 ///
-/// Missing, malformed or non-finite attributes use the same normal,
-/// box-projection UV and legacy tangent fallbacks as ordinary custom soups,
-/// independently.
+/// The mesh's [`NormalMode`](ornis_assets::scene::NormalMode) decides the
+/// normal rule: `Imported` (the legacy default) keeps authored normals when
+/// present and otherwise falls back to the smooth rebuild, `Smooth` always
+/// rebuilds, and `Flat`/`AutoSmooth` split vertices per face/smoothing group.
+/// Authored uvs survive either way (a split copies them per corner). Authored
+/// tangents are only used together with `Imported`: a regenerated normal lane
+/// invalidates the source frame, so tangents are recomputed instead.
 ///
 /// # Errors
 ///
@@ -246,46 +250,80 @@ pub fn custom_vertices_with_attributes(
     indices: &[u32],
     attributes: &ornis_assets::scene::MeshAttributes,
 ) -> Result<ConvertedSoup, UploadError> {
+    custom_vertices_with_mode(positions, indices, attributes, attributes.normal_mode)
+}
+
+/// [`custom_vertices_with_attributes`] with the normal rule overridden.
+///
+/// Hosts use this when the transport mode cannot be applied as stored (the
+/// extraction keeps the topology-preserving rule for morphing meshes, whose
+/// deltas are indexed by source vertex).
+///
+/// # Errors
+///
+/// Returns the same errors as [`custom_vertices`].
+pub fn custom_vertices_with_mode(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    attributes: &ornis_assets::scene::MeshAttributes,
+    normal_mode: ornis_assets::scene::NormalMode,
+) -> Result<ConvertedSoup, UploadError> {
+    use ornis_assets::scene::NormalMode as TransportMode;
+
     let mut mesh = custom_mesh_data(positions, indices)?;
-    if let Some(normals) = attributes.normals.as_ref().filter(|v| {
+    // Authored uvs go in before any split so the rebuild copies them per
+    // corner; the legacy path re-applied them after box projection, which
+    // ends in the same uvs.
+    let authored_uvs = attributes
+        .uvs
+        .as_ref()
+        .filter(|v| v.len() == positions.len() && v.iter().flatten().all(|x| x.is_finite()));
+    if let Some(uvs) = authored_uvs {
+        mesh.uvs.clone_from(uvs);
+    }
+    let authored_normals = attributes.normals.as_ref().filter(|v| {
         v.len() == positions.len()
             && v.iter().all(|n| {
                 n.iter().all(|x| x.is_finite())
                     && glam::Vec3::from_array(*n).length_squared() > MIN_SHADING_LEN2
             })
-    }) {
-        mesh.normals = normals
-            .iter()
-            .map(|normal| {
-                let vector = glam::Vec3::from_array(*normal);
-                // Already-unit authored frames keep their bits. Renormalizing
-                // them moves the last ulps and splits a seam copy from the
-                // legacy geometric normal.
-                if (vector.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON {
-                    vector.to_array()
-                } else {
-                    vector.normalize().to_array()
+    });
+    match normal_mode {
+        TransportMode::Imported => {
+            if let Some(normals) = authored_normals {
+                mesh.normals = normalize_normals(normals);
+                // The UV fallback depends on the resolved normals.
+                if authored_uvs.is_none() {
+                    apply_box_project_uvs(&mut mesh);
                 }
-            })
-            .collect();
-        // The UV fallback depends on the resolved normals.
-        apply_box_project_uvs(&mut mesh);
+            }
+        }
+        TransportMode::Smooth => {}
+        TransportMode::Flat => {
+            ornis_mesh_editor::recompute_normals(
+                &mut mesh,
+                None,
+                ornis_mesh_editor::NormalMode::Flat,
+            );
+        }
+        TransportMode::AutoSmooth { angle_degrees } => {
+            ornis_mesh_editor::recompute_normals(
+                &mut mesh,
+                None,
+                ornis_mesh_editor::NormalMode::AutoSmooth { angle_degrees },
+            );
+        }
     }
-    if let Some(uvs) = attributes
-        .uvs
-        .as_ref()
-        .filter(|v| v.len() == positions.len() && v.iter().flatten().all(|x| x.is_finite()))
+    if normal_mode == TransportMode::Imported
+        && let Some(tangents) = attributes.tangents.as_ref().filter(|v| {
+            v.len() == positions.len()
+                && v.iter().all(|t| {
+                    t.iter().all(|x| x.is_finite())
+                        && glam::Vec3::new(t[0], t[1], t[2]).length_squared() > MIN_SHADING_LEN2
+                        && tangent_sign(t[3]).is_some()
+                })
+        })
     {
-        mesh.uvs.clone_from(uvs);
-    }
-    if let Some(tangents) = attributes.tangents.as_ref().filter(|v| {
-        v.len() == positions.len()
-            && v.iter().all(|t| {
-                t.iter().all(|x| x.is_finite())
-                    && glam::Vec3::new(t[0], t[1], t[2]).length_squared() > MIN_SHADING_LEN2
-                    && tangent_sign(t[3]).is_some()
-            })
-    }) {
         let vertices = mesh
             .positions
             .iter()
@@ -305,6 +343,23 @@ pub fn custom_vertices_with_attributes(
     to_vertices(&mesh)
 }
 
+/// Authored normals as unit vectors: already-unit frames keep their bits
+/// (renormalizing moves the last ulps and splits a seam copy from the legacy
+/// geometric normal), longer or shorter ones are normalized.
+fn normalize_normals(normals: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    normals
+        .iter()
+        .map(|normal| {
+            let vector = glam::Vec3::from_array(*normal);
+            if (vector.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON {
+                vector.to_array()
+            } else {
+                vector.normalize().to_array()
+            }
+        })
+        .collect()
+}
+
 /// Deterministic hash of an inline `MeshDesc::Custom` soup (`positions` +
 /// `indices`; `f32` hashed by bits, so `0.0` and `-0.0` differ).
 ///
@@ -322,6 +377,17 @@ pub fn soup_hash(positions: &[[f32; 3]], indices: &[u32]) -> SoupHash {
     indices.len().hash(&mut hasher);
     indices.hash(&mut hasher);
     SoupHash::from_raw(hasher.finish())
+}
+
+/// Hashes a transport normal mode: the variant discriminant plus the
+/// auto-smooth angle by bits (`0.0` and `-0.0` differ, like every other
+/// float cache key here). The hash is frame-local, like [`SoupHash`].
+fn hash_normal_mode(mode: ornis_assets::scene::NormalMode, hasher: &mut impl Hasher) {
+    use ornis_assets::scene::NormalMode;
+    std::mem::discriminant(&mode).hash(hasher);
+    if let NormalMode::AutoSmooth { angle_degrees } = mode {
+        angle_degrees.to_bits().hash(hasher);
+    }
 }
 
 /// Per-frame Custom-soup conversion cache: dedups identical soups by
@@ -397,12 +463,28 @@ impl SoupCache {
     /// # Errors
     ///
     /// Returns the same errors as [`custom_vertices_with_attributes`].
-    // qual:allow(iosp) reason: "the cache key hashes every attribute lane and the hit counter updates from that same lookup"
     pub fn get_or_convert_with_attributes(
         &mut self,
         positions: &[[f32; 3]],
         indices: &[u32],
         attributes: &ornis_assets::scene::MeshAttributes,
+    ) -> Result<(ConvertedSoup, UploadCache), UploadError> {
+        self.get_or_convert_with_mode(positions, indices, attributes, attributes.normal_mode)
+    }
+
+    /// [`Self::get_or_convert_with_attributes`] with the normal rule
+    /// overridden (the effective mode is part of the cache key).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`custom_vertices_with_mode`].
+    // qual:allow(iosp) reason: "the cache key hashes every attribute lane and the hit counter updates from that same lookup"
+    pub fn get_or_convert_with_mode(
+        &mut self,
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        attributes: &ornis_assets::scene::MeshAttributes,
+        normal_mode: ornis_assets::scene::NormalMode,
     ) -> Result<(ConvertedSoup, UploadCache), UploadError> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         soup_hash(positions, indices).hash(&mut hasher);
@@ -420,12 +502,13 @@ impl SoupCache {
         hash_array(&attributes.normals, &mut hasher);
         hash_array(&attributes.uvs, &mut hasher);
         hash_array(&attributes.tangents, &mut hasher);
+        hash_normal_mode(normal_mode, &mut hasher);
         let key = SoupHash::from_raw(hasher.finish());
         if let Some(converted) = self.map.get(&key) {
             self.hits += 1;
             return Ok((converted.clone(), UploadCache::Hit));
         }
-        let converted = custom_vertices_with_attributes(positions, indices, attributes)?;
+        let converted = custom_vertices_with_mode(positions, indices, attributes, normal_mode)?;
         self.map.insert(key, converted.clone());
         self.misses += 1;
         Ok((converted, UploadCache::Miss))
@@ -554,6 +637,7 @@ mod tests {
         let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let indices = [0, 1, 2];
         let attrs = ornis_assets::scene::MeshAttributes {
+            normal_mode: Default::default(),
             normals: Some(vec![[0.0, 1.0, 0.0]; 3]),
             uvs: Some(vec![[0.8, 0.2], [0.2, 0.4], [0.3, 0.7]]),
             tangents: Some(vec![[0.0, 0.0, 1.0, -1.0]; 3]),
@@ -568,6 +652,7 @@ mod tests {
             assert_eq!(vertex.handedness, [-1.0, 0.0]);
         }
         let malformed = ornis_assets::scene::MeshAttributes {
+            normal_mode: Default::default(),
             normals: Some(vec![[1.0, 0.0, 0.0]]),
             uvs: None,
             tangents: Some(vec![]),
@@ -595,6 +680,7 @@ mod tests {
             "UV fallback uses authored normal"
         );
         let mirrored = ornis_assets::scene::MeshAttributes {
+            normal_mode: Default::default(),
             normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
             uvs: Some(vec![[0.0, 1.0], [1.0, 1.0], [0.0, 0.0]]),
             tangents: None,
@@ -623,6 +709,7 @@ mod tests {
         assert!((authored.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON);
         assert_ne!(raw, authored.normalize().to_array());
         let kept = ornis_assets::scene::MeshAttributes {
+            normal_mode: Default::default(),
             normals: Some(vec![raw; 3]),
             uvs: Some(vec![[0.0, 0.0]; 3]),
             tangents: Some(vec![[1.0, 0.0, 0.0, 1.0]; 3]),
@@ -709,6 +796,7 @@ mod tests {
         let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let indices = [0, 1, 2];
         let attrs = ornis_assets::scene::MeshAttributes {
+            normal_mode: Default::default(),
             normals: Some(vec![[0.0; 3]; 3]),
             uvs: Some(vec![[f32::NAN, 0.0]; 3]),
             tangents: Some(vec![[0.0, 0.0, 0.0, 1.0]; 3]),
@@ -963,5 +1051,98 @@ mod tests {
         let bad = custom_vertices(&positions, &[0, 1, 9]).expect_err("bad index");
         assert!(bad.is_index_out_of_range());
         assert!(!bad.is_empty_soup());
+    }
+
+    /// Two unit triangles sharing edge 0-1 at 90°: the fold of a cube edge.
+    fn folded_pair() -> ([[f32; 3]; 4], [u32; 6]) {
+        (
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            [0, 1, 2, 0, 1, 3],
+        )
+    }
+
+    #[test]
+    fn flat_mode_splits_every_face() {
+        let (positions, indices) = folded_pair();
+        let attributes = ornis_assets::scene::MeshAttributes {
+            normal_mode: ornis_assets::scene::NormalMode::Flat,
+            ..Default::default()
+        };
+        let (vertices, out_indices) =
+            custom_vertices_with_attributes(&positions, &indices, &attributes).unwrap();
+        assert_eq!(vertices.len(), 6, "one vertex per triangle corner");
+        assert_eq!(out_indices.len(), indices.len());
+        // First triangle lies in y=0 (normal +Y), second in x=0 (normal -X).
+        for vertex in &vertices[..3] {
+            assert_eq!(vertex.normal, [0.0, 1.0, 0.0]);
+        }
+        for vertex in &vertices[3..] {
+            assert_eq!(vertex.normal, [-1.0, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn auto_smooth_splits_only_above_the_angle() {
+        let (positions, indices) = folded_pair();
+        let attributes = |angle_degrees| ornis_assets::scene::MeshAttributes {
+            normal_mode: ornis_assets::scene::NormalMode::AutoSmooth { angle_degrees },
+            ..Default::default()
+        };
+        // The fold is 90°: 30° splits both shared corners, 100° welds them.
+        let (sharp, _) =
+            custom_vertices_with_attributes(&positions, &indices, &attributes(30.0)).unwrap();
+        assert_eq!(sharp.len(), 6);
+        let (round, _) =
+            custom_vertices_with_attributes(&positions, &indices, &attributes(100.0)).unwrap();
+        assert_eq!(round.len(), 4);
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        for vertex in &round[..2] {
+            assert!(
+                (vertex.normal[0] + s).abs() < 1e-6 && (vertex.normal[1] - s).abs() < 1e-6,
+                "averaged fold normal, got {:?}",
+                vertex.normal
+            );
+        }
+    }
+
+    #[test]
+    fn smooth_mode_ignores_authored_normals() {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let indices = [0, 1, 2];
+        let attributes = ornis_assets::scene::MeshAttributes {
+            normal_mode: ornis_assets::scene::NormalMode::Smooth,
+            normals: Some(vec![[0.0, 1.0, 0.0]; 3]),
+            ..Default::default()
+        };
+        let (vertices, _) =
+            custom_vertices_with_attributes(&positions, &indices, &attributes).unwrap();
+        for vertex in &vertices {
+            assert_eq!(vertex.normal, [0.0, 0.0, 1.0], "geometric normal wins");
+        }
+    }
+
+    #[test]
+    fn cache_separates_normal_modes() {
+        let (positions, indices) = folded_pair();
+        let mut cache = SoupCache::new();
+        let mut attributes = ornis_assets::scene::MeshAttributes::default();
+        let (_, first) = cache
+            .get_or_convert_with_attributes(&positions, &indices, &attributes)
+            .unwrap();
+        assert_eq!(first, UploadCache::Miss);
+        attributes.normal_mode = ornis_assets::scene::NormalMode::Flat;
+        let (_, second) = cache
+            .get_or_convert_with_attributes(&positions, &indices, &attributes)
+            .unwrap();
+        assert_eq!(second, UploadCache::Miss, "mode is part of the key");
+        let (_, third) = cache
+            .get_or_convert_with_attributes(&positions, &indices, &attributes)
+            .unwrap();
+        assert_eq!(third, UploadCache::Hit);
     }
 }

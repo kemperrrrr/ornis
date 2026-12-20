@@ -312,10 +312,54 @@ impl Default for Scene {
     }
 }
 
+/// How a custom mesh's shading normals are produced at upload.
+///
+/// Transport mirror of `ornis_mesh_editor::NormalMode` (this crate must not
+/// depend on the mesh editor, so the rule is restated here and converted in
+/// `ornis-render`). Absent in older scenes means [`Self::Imported`]: authored
+/// normals win, otherwise the legacy smooth area-weighted rebuild runs.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum NormalMode {
+    /// Use the authored `normals` when present, else smooth area-weighted.
+    #[default]
+    Imported,
+    /// Ignore authored normals: average every face touching a vertex.
+    Smooth,
+    /// One face normal per triangle (vertices split per face).
+    Flat,
+    /// Average only across edges whose faces differ by at most
+    /// `angle_degrees`; sharper edges split the vertex.
+    AutoSmooth {
+        /// Largest dihedral angle (degrees) that still averages.
+        angle_degrees: f32,
+    },
+}
+
+impl NormalMode {
+    /// Whether this is the legacy default ([`Self::Imported`]); used by
+    /// `skip_serializing_if` so old scenes keep their exact wire shape.
+    // Referenced by name from the serde attribute, which static analysis
+    // cannot see as a call.
+    #[allow(dead_code)]
+    pub const fn is_imported(&self) -> bool {
+        matches!(self, Self::Imported)
+    }
+
+    /// Whether this mode rebuilds the vertex list (mirror of the mesh
+    /// editor's rule: `Flat` and `AutoSmooth` split, the others keep
+    /// topology).
+    pub const fn splits_vertices(&self) -> bool {
+        matches!(self, Self::Flat | Self::AutoSmooth { .. })
+    }
+}
+
 /// Optional custom-mesh attributes in vertex order.
 ///
 /// Each present array must match the position count. Tangent `w` is the
 /// bitangent sign. Missing or malformed arrays are independently rebuilt.
+/// [`MeshAttributes::normal_mode`] selects how the normal lane is produced:
+/// the splitting modes (`Flat`, `AutoSmooth`) duplicate vertices at upload,
+/// so every array here still describes the source vertices.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MeshAttributes {
     /// Authored vertex normals.
@@ -327,6 +371,10 @@ pub struct MeshAttributes {
     /// Tangent direction and bitangent sign.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tangents: Option<Vec<[f32; 4]>>,
+    /// Normal generation rule for this mesh. Absent in older files, which
+    /// load as [`NormalMode::Imported`] (the historical behavior).
+    #[serde(default, skip_serializing_if = "NormalMode::is_imported")]
+    pub normal_mode: NormalMode,
     /// Imported original and generated textured topology, when available.
     ///
     /// A consumer must reject this data when the authoritative mesh or
