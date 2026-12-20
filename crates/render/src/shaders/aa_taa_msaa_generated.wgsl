@@ -114,12 +114,12 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -
                 let _e73 = bitcast<u32>(i32(_e71));
                 let _e75 = (0u - _e73);
                 if (bitcast<i32>(_e73) < bitcast<i32>(_e75)) {
-                    bounds_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 3.4028235e38f;
-                    bounds_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = 3.4028235e38f;
-                    bounds_u002e_sroa_u002e_10_u002e_0_u002e_lcssa = 3.4028235e38f;
-                    bounds_u002e_sroa_u002e_14_u002e_0_u002e_lcssa = -3.4028235e38f;
-                    bounds_u002e_sroa_u002e_18_u002e_0_u002e_lcssa = -3.4028235e38f;
-                    bounds_u002e_sroa_u002e_22_u002e_0_u002e_lcssa = -3.4028235e38f;
+                    bounds_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 3.4028234e38f;
+                    bounds_u002e_sroa_u002e_6_u002e_0_u002e_lcssa = 3.4028234e38f;
+                    bounds_u002e_sroa_u002e_10_u002e_0_u002e_lcssa = 3.4028234e38f;
+                    bounds_u002e_sroa_u002e_14_u002e_0_u002e_lcssa = -3.4028234e38f;
+                    bounds_u002e_sroa_u002e_18_u002e_0_u002e_lcssa = -3.4028234e38f;
+                    bounds_u002e_sroa_u002e_22_u002e_0_u002e_lcssa = -3.4028234e38f;
                     count_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 0f;
                     sum_sq_cg_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 0f;
                     sum_sq_co_u002e_sroa_u002e_0_u002e_0_u002e_lcssa = 0f;
@@ -136,12 +136,12 @@ fn fs_main(@builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32>) -
                     sum_sq_cg_u002e_sroa_u002e_0_u002e_0_ = 0f;
                     count_u002e_sroa_u002e_0_u002e_0_ = 0f;
                     dy_u002e_sroa_u002e_0_u002e_0_ = _e75;
-                    bounds_u002e_sroa_u002e_22_u002e_093_ = -3.4028235e38f;
-                    bounds_u002e_sroa_u002e_18_u002e_092_ = -3.4028235e38f;
-                    bounds_u002e_sroa_u002e_14_u002e_091_ = -3.4028235e38f;
-                    bounds_u002e_sroa_u002e_10_u002e_090_ = 3.4028235e38f;
-                    bounds_u002e_sroa_u002e_6_u002e_089_ = 3.4028235e38f;
-                    bounds_u002e_sroa_u002e_0_u002e_088_ = 3.4028235e38f;
+                    bounds_u002e_sroa_u002e_22_u002e_093_ = -3.4028234e38f;
+                    bounds_u002e_sroa_u002e_18_u002e_092_ = -3.4028234e38f;
+                    bounds_u002e_sroa_u002e_14_u002e_091_ = -3.4028234e38f;
+                    bounds_u002e_sroa_u002e_10_u002e_090_ = 3.4028234e38f;
+                    bounds_u002e_sroa_u002e_6_u002e_089_ = 3.4028234e38f;
+                    bounds_u002e_sroa_u002e_0_u002e_088_ = 3.4028234e38f;
                     loop {
                         let _e133 = sum_y_u002e_sroa_u002e_0_u002e_0_;
                         let _e135 = sum_co_u002e_sroa_u002e_0_u002e_0_;

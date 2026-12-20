@@ -16,33 +16,33 @@ var<storage> storage_0_1_: array<u32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    var base_tangent_u002e_sroa_u002e_9_u002e_0_: u32;
-    var base_tangent_u002e_sroa_u002e_6_u002e_0_: u32;
-    var base_tangent_u002e_sroa_u002e_0_u002e_0_: u32;
-    var base_normal_u002e_sroa_u002e_9_u002e_0_: u32;
-    var base_normal_u002e_sroa_u002e_6_u002e_0_: u32;
     var base_normal_u002e_sroa_u002e_0_u002e_0_: u32;
-    var target_u002e_sroa_u002e_0_: u32;
+    var base_normal_u002e_sroa_u002e_6_u002e_0_: u32;
+    var base_normal_u002e_sroa_u002e_9_u002e_0_: u32;
     var base_position_u002e_sroa_u002e_0_: f32;
     var base_position_u002e_sroa_u002e_4_: f32;
     var base_position_u002e_sroa_u002e_7_: f32;
+    var base_tangent_u002e_sroa_u002e_0_u002e_0_: u32;
+    var base_tangent_u002e_sroa_u002e_6_u002e_0_: u32;
+    var base_tangent_u002e_sroa_u002e_9_u002e_0_: u32;
     var normal_u002e_sroa_u002e_0_: f32;
     var normal_u002e_sroa_u002e_4_: f32;
     var normal_u002e_sroa_u002e_7_: f32;
+    var offset_u002e_sroa_u002e_0_u002e_0_: u32;
+    var offset_u002e_sroa_u002e_0_u002e_0_1: u32;
+    var out_u002e_12_: f32;
+    var out_u002e_12_1: f32;
+    var out_u002e_12_2: f32;
+    var out_u002e_4_: f32;
+    var out_u002e_4_1: f32;
+    var out_u002e_4_2: f32;
+    var out_u002e_8_: f32;
+    var out_u002e_8_1: f32;
+    var out_u002e_8_2: f32;
     var tangent_u002e_sroa_u002e_0_: f32;
     var tangent_u002e_sroa_u002e_4_: f32;
     var tangent_u002e_sroa_u002e_7_: f32;
-    var offset_u002e_sroa_u002e_0_u002e_0_: u32;
-    var offset_u002e_sroa_u002e_0_u002e_0_1: u32;
-    var out_u002e_4_: f32;
-    var out_u002e_8_: f32;
-    var out_u002e_12_: f32;
-    var out_u002e_4_1: f32;
-    var out_u002e_8_1: f32;
-    var out_u002e_12_1: f32;
-    var out_u002e_4_2: f32;
-    var out_u002e_8_2: f32;
-    var out_u002e_12_2: f32;
+    var target_u002e_sroa_u002e_0_: u32;
 
     let _e4 = uniform_struct_0_3_.f0_;
     if (global_invocation_id.x < _e4) {

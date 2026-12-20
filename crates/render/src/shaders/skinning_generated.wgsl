@@ -35,8 +35,8 @@ var<uniform> uniform_struct_0_0_: UniformStruct0_;
 
 @vertex
 fn vs_main_skinned(@builtin(instance_index) instance_index: u32, @location(0) in0_: vec3<f32>, @location(1) in1_: vec3<f32>, @location(2) in2_: vec2<f32>, @location(3) in3_: vec3<f32>, @location(4) @interpolate(flat) in4_: vec4<u32>, @location(5) in5_: vec4<f32>) -> VertexOut {
-    var vertex_out: VertexOut;
     var previous_w_u002e_sroa_u002e_0_u002e_0_: f32;
+    var vertex_out: VertexOut;
 
     let _e8 = (instance_index * 52u);
     let _e14 = (in4_.x << 5u);
