@@ -276,7 +276,10 @@ pub const MULTI_WORKGROUP: u32 = 64;
 const DUAL_JOINTS_OFF_SLOT: usize = 3;
 
 /// Words per packed joint record.
-pub const SCENE_JOINT_WORDS: u32 = 80;
+///
+/// The gear extension (referenced joints, ratio and step-start phase memory)
+/// is the tail of the record, so every pre-gear lane keeps its offset.
+pub const SCENE_JOINT_WORDS: u32 = 88;
 /// Joint body A index.
 pub const SCENE_JOINT_A: u32 = 0;
 /// Joint body B index.
@@ -356,6 +359,14 @@ pub const SCENE_JOINT_SIX_ANG_MIN: u32 = 67;
 pub const SCENE_JOINT_SIX_ANG_MAX: u32 = 70;
 /// SixDof one-sided limit forces: slots 0..3 linear XYZ, 3..6 angular XYZ.
 pub const SCENE_JOINT_SACC: u32 = 73;
+/// Gear only: indices of the two coordinated joint records.
+pub const SCENE_JOINT_GB: u32 = 80;
+/// Gear only: transmission ratio of `coord_a + ratio * coord_b = const`.
+pub const SCENE_JOINT_RATIO: u32 = 82;
+/// Gear only: step-start raw side coordinates, the unwrap reference.
+pub const SCENE_JOINT_PHASE_RAW: u32 = 83;
+/// Gear only: step-start continuous side coordinates (multi-turn aware).
+pub const SCENE_JOINT_PHASE_CONT: u32 = 85;
 
 /// Joint kind code for a ball joint (three linear anchor rows).
 pub const JOINT_KIND_BALL: u32 = 0;
@@ -385,6 +396,9 @@ pub const JOINT_KIND_WHEEL: u32 = 8;
 /// Joint kind code for a six-DOF joint (per-axis free/locked/limited rows in
 /// body A's assembly frame).
 pub const JOINT_KIND_SIXDOF: u32 = 9;
+/// Joint kind code for a gear: one shared row coupling the coordinates of two
+/// other revolute/prismatic joint records.
+pub const JOINT_KIND_GEAR: u32 = 10;
 
 /// SixDof axis config code for a free axis.
 pub const SIX_AXIS_FREE: u32 = 0;
@@ -642,7 +656,7 @@ fn quat_diff(a: [f32; ROT_LANES as usize], b: [f32; ROT_LANES as usize]) -> [f32
     }
     let s = length3(xyz[0], xyz[1], xyz[2]);
     if s < VEC_EPS {
-        return [0.0; 3];
+        return [0.0; LINEAR_DOFS as usize];
     }
     let w = abs(r[3]);
     let angle = 2.0 * atan2(s, w);
@@ -1829,6 +1843,127 @@ impl JointBody {
     }
 }
 
+/// One side of a gear row: the coordinated joint's bodies, world axis, anchor
+/// levers and its continuous coordinate.
+///
+/// The gear record references the coordinated joint by index; poses and
+/// anchors are resolved from that record exactly like the CPU `gear_sides`.
+#[derive(Clone, Copy)]
+struct GearSide {
+    a: u32,
+    b: u32,
+    /// `1` for a revolute side (angular coordinate), `0` for prismatic.
+    angular: u32,
+    axis: [f32; 3],
+    ra: [f32; 3],
+    rb: [f32; 3],
+    coord: f32,
+}
+
+impl GearSide {
+    /// Resolve side `k` of the gear record at `gear_base`.
+    ///
+    /// Mirrors the CPU `joint_coordinate` + `gear_sides` unwrap: the raw
+    /// coordinate comes from the referenced record (hinge twist minus its
+    /// reference, or slider anchor separation along A's axis minus its
+    /// reference), and an angular side is unwrapped against the gear's
+    /// step-start phase memory so a multi-turn hinge never jumps by `2*PI`.
+    #[inline(always)]
+    fn load<S: StorageAccess>(
+        poses: &Storage<f32, 0, 6, ReadWrite>,
+        scene: &Storage<f32, 0, 7, S>,
+        joints_off: u32,
+        gear_base: u32,
+        k: u32,
+    ) -> Self {
+        // Every joint record has a valid record 0 next to it, so the neutral
+        // (non-gear) record's zero reference cannot read out of bounds; its
+        // resolved side is simply never consulted.
+        let referenced = scene.load(gear_base + SCENE_JOINT_GB + k) as u32;
+        let base = joints_off + referenced * SCENE_JOINT_WORDS;
+        let a = scene.load(base + SCENE_JOINT_A) as u32;
+        let b = scene.load(base + SCENE_JOINT_B) as u32;
+        // Revolute sides unwrap their twist; prismatic sides measure meters.
+        let angular = if scene.load(base + SCENE_JOINT_KIND) as u32 == JOINT_KIND_REVOLUTE {
+            1
+        } else {
+            0
+        };
+        let axis_local = load_vec3(scene, base + SCENE_JOINT_AX_A);
+        let la = load_vec3(scene, base + SCENE_JOINT_LA);
+        let lb = load_vec3(scene, base + SCENE_JOINT_LB);
+        let ref_val = scene.load(base + SCENE_JOINT_REF);
+        let qa = load_quat(poses, a * POSE_STRIDE + POSE_ROT_OFFSET);
+        let qb = load_quat(poses, b * POSE_STRIDE + POSE_ROT_OFFSET);
+        let pa = load_vec3(poses, a * POSE_STRIDE);
+        let pb = load_vec3(poses, b * POSE_STRIDE);
+        let axis = normalize_or(quat_apply(qa, axis_local), [0.0, 0.0, 1.0]);
+        let ra = quat_apply(qa, la);
+        let rb = quat_apply(qb, lb);
+        let raw = if angular != 0 {
+            hinge_twist(qa, qb, axis_local) - ref_val
+        } else {
+            dot3(
+                axis[0],
+                axis[1],
+                axis[2],
+                pb[0] + rb[0] - pa[0] - ra[0],
+                pb[1] + rb[1] - pa[1] - ra[1],
+                pb[2] + rb[2] - pa[2] - ra[2],
+            ) - ref_val
+        };
+        let prev_raw = scene.load(gear_base + SCENE_JOINT_PHASE_RAW + k);
+        let prev_cont = scene.load(gear_base + SCENE_JOINT_PHASE_CONT + k);
+        let coord = if angular != 0 {
+            prev_cont + wrap_pi(raw - prev_raw)
+        } else {
+            raw
+        };
+        Self {
+            a,
+            b,
+            angular,
+            axis,
+            ra,
+            rb,
+            coord,
+        }
+    }
+}
+
+/// One gear side's stamp payload: the resolved side, its ratio coefficient and
+/// the shared row's penalty and force.
+#[derive(Clone, Copy)]
+struct GearStamp {
+    side: GearSide,
+    coef: f32,
+    pen: f32,
+    force: f32,
+}
+
+/// The gear half of one joint record: both coordinated sides and the ratio.
+///
+/// Kept as one field of [`JointDual`] so the joint record's ordinary ABI lanes
+/// and the gear coordination tail stay separate responsibilities.
+#[derive(Clone, Copy)]
+struct GearRow {
+    a: GearSide,
+    b: GearSide,
+    ratio: f32,
+}
+
+/// SixDof per-axis config plus the dual-owned one-sided limit state.
+#[derive(Clone, Copy)]
+struct SixAxes {
+    lin_code: [u32; 3],
+    lin_min: [f32; 3],
+    lin_max: [f32; 3],
+    ang_code: [u32; 3],
+    ang_min: [f32; 3],
+    ang_max: [f32; 3],
+    sacc: [f32; 6],
+}
+
 #[derive(Clone, Copy)]
 struct JointDual {
     a: JointBody,
@@ -1855,13 +1990,9 @@ struct JointDual {
     bx_b: [f32; 3],
     susp_freq: f32,
     susp_damping: f32,
-    six_lin_code: [u32; 3],
-    six_lin_min: [f32; 3],
-    six_lin_max: [f32; 3],
-    six_ang_code: [u32; 3],
-    six_ang_min: [f32; 3],
-    six_ang_max: [f32; 3],
-    sacc: [f32; 6],
+    six: SixAxes,
+    /// Gear half of the record (neutral for every other kind).
+    gear: GearRow,
 }
 
 /// Rotated anchors and offsets shared by every joint row domain.
@@ -1930,10 +2061,17 @@ impl JointDual {
         systems: &Storage<f32, 0, 0, A>,
         poses: &Storage<f32, 0, 6, ReadWrite>,
         scene: &Storage<f32, 0, 7, S>,
+        joints_off: u32,
         base: u32,
     ) -> Self {
         let a_body = scene.load(base + SCENE_JOINT_A) as u32;
         let b_body = scene.load(base + SCENE_JOINT_B) as u32;
+        let kind = scene.load(base + SCENE_JOINT_KIND) as u32;
+        let gear = GearRow {
+            a: GearSide::load(poses, scene, joints_off, base, 0),
+            b: GearSide::load(poses, scene, joints_off, base, 1),
+            ratio: scene.load(base + SCENE_JOINT_RATIO),
+        };
         Self {
             a: JointBody::load(systems, poses, a_body),
             b: JointBody::load(systems, poses, b_body),
@@ -1943,7 +2081,7 @@ impl JointDual {
             lb: load_vec3(scene, base + SCENE_JOINT_LB),
             dref: load_vec3(scene, base + SCENE_JOINT_DREF),
             q_ref: load_quat(scene, base + SCENE_JOINT_QREF),
-            kind: scene.load(base + SCENE_JOINT_KIND) as u32,
+            kind,
             ax_a: load_vec3(scene, base + SCENE_JOINT_AX_A),
             ax_b: load_vec3(scene, base + SCENE_JOINT_AX_B),
             ref_val: scene.load(base + SCENE_JOINT_REF),
@@ -1959,28 +2097,31 @@ impl JointDual {
             bx_b: load_vec3(scene, base + SCENE_JOINT_BX_B),
             susp_freq: scene.load(base + SCENE_JOINT_SUSP_FREQ),
             susp_damping: scene.load(base + SCENE_JOINT_SUSP_DAMPING),
-            six_lin_code: [
-                scene.load(base + SCENE_JOINT_SIX_LIN_CODE) as u32,
-                scene.load(base + SCENE_JOINT_SIX_LIN_CODE + 1) as u32,
-                scene.load(base + SCENE_JOINT_SIX_LIN_CODE + 2) as u32,
-            ],
-            six_lin_min: load_vec3(scene, base + SCENE_JOINT_SIX_LIN_MIN),
-            six_lin_max: load_vec3(scene, base + SCENE_JOINT_SIX_LIN_MAX),
-            six_ang_code: [
-                scene.load(base + SCENE_JOINT_SIX_ANG_CODE) as u32,
-                scene.load(base + SCENE_JOINT_SIX_ANG_CODE + 1) as u32,
-                scene.load(base + SCENE_JOINT_SIX_ANG_CODE + 2) as u32,
-            ],
-            six_ang_min: load_vec3(scene, base + SCENE_JOINT_SIX_ANG_MIN),
-            six_ang_max: load_vec3(scene, base + SCENE_JOINT_SIX_ANG_MAX),
-            sacc: [
-                scene.load(base + SCENE_JOINT_SACC),
-                scene.load(base + SCENE_JOINT_SACC + 1),
-                scene.load(base + SCENE_JOINT_SACC + 2),
-                scene.load(base + SCENE_JOINT_SACC + 3),
-                scene.load(base + SCENE_JOINT_SACC + 4),
-                scene.load(base + SCENE_JOINT_SACC + 5),
-            ],
+            six: SixAxes {
+                lin_code: [
+                    scene.load(base + SCENE_JOINT_SIX_LIN_CODE) as u32,
+                    scene.load(base + SCENE_JOINT_SIX_LIN_CODE + 1) as u32,
+                    scene.load(base + SCENE_JOINT_SIX_LIN_CODE + 2) as u32,
+                ],
+                lin_min: load_vec3(scene, base + SCENE_JOINT_SIX_LIN_MIN),
+                lin_max: load_vec3(scene, base + SCENE_JOINT_SIX_LIN_MAX),
+                ang_code: [
+                    scene.load(base + SCENE_JOINT_SIX_ANG_CODE) as u32,
+                    scene.load(base + SCENE_JOINT_SIX_ANG_CODE + 1) as u32,
+                    scene.load(base + SCENE_JOINT_SIX_ANG_CODE + 2) as u32,
+                ],
+                ang_min: load_vec3(scene, base + SCENE_JOINT_SIX_ANG_MIN),
+                ang_max: load_vec3(scene, base + SCENE_JOINT_SIX_ANG_MAX),
+                sacc: [
+                    scene.load(base + SCENE_JOINT_SACC),
+                    scene.load(base + SCENE_JOINT_SACC + 1),
+                    scene.load(base + SCENE_JOINT_SACC + 2),
+                    scene.load(base + SCENE_JOINT_SACC + 3),
+                    scene.load(base + SCENE_JOINT_SACC + 4),
+                    scene.load(base + SCENE_JOINT_SACC + 5),
+                ],
+            },
+            gear,
         }
     }
 
@@ -2380,20 +2521,20 @@ impl JointDual {
                 self.b.side.pos[2] + rb[2] - self.a.side.pos[2] - ra[2] - d[2],
             ];
             let sep = dot3(dir[0], dir[1], dir[2], evec[0], evec[1], evec[2]);
-            if self.six_lin_code[i] == SIX_AXIS_LOCKED {
+            if self.six.lin_code[i] == SIX_AXIS_LOCKED {
                 if abs(sep) >= C_EPS {
                     lam[i] += pen[i] * sep;
                     pen[i] = (pen[i] + DUAL_BETA * abs(sep)).min(PENALTY_MAX);
                     scene.store(base + SCENE_JOINT_LAM_L + i as u32, lam[i]);
                     scene.store(base + SCENE_JOINT_PEN_L + i as u32, pen[i]);
                 }
-            } else if self.six_lin_code[i] == SIX_AXIS_LIMITED {
+            } else if self.six.lin_code[i] == SIX_AXIS_LIMITED {
                 let state = warm_limit_state(
                     sep,
-                    self.six_lin_min[i],
-                    self.six_lin_max[i],
+                    self.six.lin_min[i],
+                    self.six.lin_max[i],
                     LIMIT_SLOP_LIN,
-                    self.sacc[i],
+                    self.six.sacc[i],
                 );
                 if state == 0 {
                     scene.store(base + SCENE_JOINT_SACC + i as u32, 0.0);
@@ -2412,13 +2553,13 @@ impl JointDual {
                         self.b.side.pos0[2] + rb0[2] - self.a.side.pos0[2] - ra0[2] - d0[2],
                     );
                     let bound = if lower {
-                        self.six_lin_min[i]
+                        self.six.lin_min[i]
                     } else {
-                        self.six_lin_max[i]
+                        self.six.lin_max[i]
                     };
                     let c = regularized_limit(sep, initial, bound, lower);
                     if abs(c) >= C_EPS {
-                        let f = pen[i] * c + self.sacc[i];
+                        let f = pen[i] * c + self.six.sacc[i];
                         let dual = if lower { f.min(0.0) } else { f.max(0.0) };
                         scene.store(base + SCENE_JOINT_SACC + i as u32, dual);
                         pen[i] = (pen[i] + DUAL_BETA * abs(c)).min(LIMIT_PEN_MAX);
@@ -2435,7 +2576,7 @@ impl JointDual {
         let mut i = 0usize;
         while i < LINEAR_DOFS as usize {
             let e = unit_axis(i);
-            if self.six_ang_code[i] == SIX_AXIS_LOCKED {
+            if self.six.ang_code[i] == SIX_AXIS_LOCKED {
                 let c = dot3(diff[0], diff[1], diff[2], e[0], e[1], e[2]);
                 if abs(c) >= C_EPS {
                     lam_a[i] += pen_a[i] * c;
@@ -2443,14 +2584,14 @@ impl JointDual {
                     scene.store(base + SCENE_JOINT_LAM_A + i as u32, lam_a[i]);
                     scene.store(base + SCENE_JOINT_PEN_A + i as u32, pen_a[i]);
                 }
-            } else if self.six_ang_code[i] == SIX_AXIS_LIMITED {
+            } else if self.six.ang_code[i] == SIX_AXIS_LIMITED {
                 let travel = hinge_twist(self.a.q, self.b.q, e) - quat_twist(self.q_ref, e);
                 let state = warm_limit_state(
                     travel,
-                    self.six_ang_min[i],
-                    self.six_ang_max[i],
+                    self.six.ang_min[i],
+                    self.six.ang_max[i],
                     LIMIT_SLOP_ANG,
-                    self.sacc[LINEAR_DOFS as usize + i],
+                    self.six.sacc[LINEAR_DOFS as usize + i],
                 );
                 if state == 0 {
                     scene.store(base + SCENE_JOINT_SACC + LINEAR_DOFS + i as u32, 0.0);
@@ -2458,13 +2599,13 @@ impl JointDual {
                     let lower = state == 1;
                     let initial = hinge_twist(self.a.q0, self.b.q0, e) - quat_twist(self.q_ref, e);
                     let bound = if lower {
-                        self.six_ang_min[i]
+                        self.six.ang_min[i]
                     } else {
-                        self.six_ang_max[i]
+                        self.six.ang_max[i]
                     };
                     let c = regularized_limit(travel, initial, bound, lower);
                     if abs(c) >= C_EPS {
-                        let f = pen_a[i] * c + self.sacc[LINEAR_DOFS as usize + i];
+                        let f = pen_a[i] * c + self.six.sacc[LINEAR_DOFS as usize + i];
                         let dual = if lower { f.min(0.0) } else { f.max(0.0) };
                         scene.store(base + SCENE_JOINT_SACC + LINEAR_DOFS + i as u32, dual);
                         pen_a[i] = (pen_a[i] + JOINT_DUAL_BETA_ANG * abs(c)).min(LIMIT_PEN_MAX);
@@ -2480,11 +2621,61 @@ impl JointDual {
     // qual:allow(test_quality, untested) reason: "shader helper; the device joint dual oracle covers every domain it dispatches"
     #[inline(always)]
     fn update_all(&self, scene: &Storage<f32, 0, 7, ReadWrite>, base: u32, frames: &JointFrames) {
+        if self.kind == JOINT_KIND_GEAR {
+            // The shared gear row owns lam_l[0]/pen_l[0] and reads the
+            // coordinated records; the per-joint domains do not apply.
+            let c = self.gear.a.coord + self.gear.ratio * self.gear.b.coord - self.ref_val;
+            if abs(c) >= C_EPS {
+                let lam = scene.load(base + SCENE_JOINT_LAM_L);
+                let pen = scene.load(base + SCENE_JOINT_PEN_L);
+                scene.store(base + SCENE_JOINT_LAM_L, lam + pen * c);
+                scene.store(
+                    base + SCENE_JOINT_PEN_L,
+                    (pen + DUAL_BETA * abs(c)).min(LIMIT_PEN_MAX),
+                );
+            }
+            return;
+        }
         self.update_linear(scene, base, frames);
         self.update_fixed_angular(scene, base);
         self.update_tangent_angular(scene, base);
         self.update_limit(scene, base);
         self.update_sixdof(scene, base);
+    }
+
+    /// One gear side on the body it owns: the shared row scaled by the side's
+    /// coefficient (CPU gear stamp, linear sign `-1` on side A and `+1` on
+    /// side B, angular gradient `-axis` on A and `+axis` on B).
+    #[inline(always)]
+    fn stamp_gear_side(
+        index: u32,
+        h: &mut [f32; MATRIX_ELEMS],
+        b: &mut [f32; DOF],
+        stamp: GearStamp,
+    ) {
+        let pen_c = stamp.pen * stamp.coef * stamp.coef;
+        let f_c = stamp.force * stamp.coef;
+        if stamp.side.angular != 0 {
+            if index == stamp.side.a {
+                stamp_angular(
+                    h,
+                    b,
+                    [
+                        -stamp.side.axis[0],
+                        -stamp.side.axis[1],
+                        -stamp.side.axis[2],
+                    ],
+                    pen_c,
+                    f_c,
+                );
+            } else if index == stamp.side.b {
+                stamp_angular(h, b, stamp.side.axis, pen_c, f_c);
+            }
+        } else if index == stamp.side.a {
+            stamp_contact_row(h, b, stamp.side.axis, stamp.side.ra, -1.0, pen_c, f_c);
+        } else if index == stamp.side.b {
+            stamp_contact_row(h, b, stamp.side.axis, stamp.side.rb, 1.0, pen_c, f_c);
+        }
     }
 
     // qual:allow(test_quality, untested) reason: "device joint primal/dual parity is exercised by the fused Ball/Fixed scene test"
@@ -2661,7 +2852,7 @@ impl JointDual {
             while i < LINEAR_DOFS as usize {
                 let e = unit_axis(i);
                 let dir = normalize_or(quat_apply(self.a.q, e), e);
-                let code = self.six_lin_code[i];
+                let code = self.six.lin_code[i];
                 if code == SIX_AXIS_LOCKED || code == SIX_AXIS_LIMITED {
                     let d = quat_apply(self.a.q, self.dref);
                     let evec = [
@@ -2685,10 +2876,10 @@ impl JointDual {
                     if code == SIX_AXIS_LIMITED {
                         let state = warm_limit_state(
                             sep,
-                            self.six_lin_min[i],
-                            self.six_lin_max[i],
+                            self.six.lin_min[i],
+                            self.six.lin_max[i],
                             LIMIT_SLOP_LIN,
-                            self.sacc[i],
+                            self.six.sacc[i],
                         );
                         if state == 0 {
                             i += 1;
@@ -2715,12 +2906,12 @@ impl JointDual {
                                 - d0[2],
                         );
                         let bound = if lower {
-                            self.six_lin_min[i]
+                            self.six.lin_min[i]
                         } else {
-                            self.six_lin_max[i]
+                            self.six.lin_max[i]
                         };
                         c = regularized_limit(sep, initial, bound, lower);
-                        let f_raw = pen[i] * c + self.sacc[i];
+                        let f_raw = pen[i] * c + self.six.sacc[i];
                         force = if lower {
                             f_raw.min(0.0)
                         } else {
@@ -2893,7 +3084,7 @@ impl JointDual {
             while i < LINEAR_DOFS as usize {
                 let e = unit_axis(i);
                 let dir = normalize_or(quat_apply(self.a.q, e), e);
-                let code = self.six_ang_code[i];
+                let code = self.six.ang_code[i];
                 if code == SIX_AXIS_LOCKED || code == SIX_AXIS_LIMITED {
                     let mut c = dot3(diff[0], diff[1], diff[2], e[0], e[1], e[2]);
                     let mut f = pen[i] * c + lam[i];
@@ -2902,10 +3093,10 @@ impl JointDual {
                         let travel = hinge_twist(self.a.q, self.b.q, e) - quat_twist(self.q_ref, e);
                         let state = warm_limit_state(
                             travel,
-                            self.six_ang_min[i],
-                            self.six_ang_max[i],
+                            self.six.ang_min[i],
+                            self.six.ang_max[i],
                             LIMIT_SLOP_ANG,
-                            self.sacc[LINEAR_DOFS as usize + i],
+                            self.six.sacc[LINEAR_DOFS as usize + i],
                         );
                         if state == 0 {
                             i += 1;
@@ -2915,12 +3106,12 @@ impl JointDual {
                         let initial =
                             hinge_twist(self.a.q0, self.b.q0, e) - quat_twist(self.q_ref, e);
                         let bound = if lower {
-                            self.six_ang_min[i]
+                            self.six.ang_min[i]
                         } else {
-                            self.six_ang_max[i]
+                            self.six.ang_max[i]
                         };
                         c = regularized_limit(travel, initial, bound, lower);
-                        let f_raw = pen[i] * c + self.sacc[LINEAR_DOFS as usize + i];
+                        let f_raw = pen[i] * c + self.six.sacc[LINEAR_DOFS as usize + i];
                         f = if lower {
                             f_raw.min(0.0)
                         } else {
@@ -3171,6 +3362,7 @@ impl JointDual {
 
     // qual:allow(test_quality, untested) reason: "complete device joint row assembly is compared with the CPU primal/dual sweep"
     // qual:allow(srp, max_parameters=6) reason: "row assembly adds the timestep the spring damping needs to the five joint/frame inputs"
+    // qual:allow(iosp) reason: "one row-domain sequence per joint record; the gear dispatches to its shared-row stamp first"
     fn stamp_primal_rows(
         &self,
         scene: &Storage<f32, 0, 7, ReadWrite>,
@@ -3180,6 +3372,34 @@ impl JointDual {
         b: &mut [f32; DOF],
         dt: f32,
     ) {
+        if self.kind == JOINT_KIND_GEAR {
+            // One shared row spanning both domains; the coordinated joints
+            // supply the coordinate of each side.
+            let pen = scene.load(base + SCENE_JOINT_PEN_L);
+            let lam = scene.load(base + SCENE_JOINT_LAM_L);
+            let c = self.gear.a.coord + self.gear.ratio * self.gear.b.coord - self.ref_val;
+            let f = pen * c + lam;
+            if row_live(c, f) {
+                let first = GearStamp {
+                    side: self.gear.a,
+                    coef: 1.0,
+                    pen,
+                    force: f,
+                };
+                Self::stamp_gear_side(index, h, b, first);
+                Self::stamp_gear_side(
+                    index,
+                    h,
+                    b,
+                    GearStamp {
+                        side: self.gear.b,
+                        coef: self.gear.ratio,
+                        ..first
+                    },
+                );
+            }
+            return;
+        }
         let frames = self.frames();
         let fl = if self.kind == JOINT_KIND_SPRING {
             self.stamp_spring_row(index, h, b, dt)
@@ -3203,7 +3423,7 @@ fn joint_dual_lane<A: StorageAccess>(
     joints_off: u32,
 ) {
     let base = joints_off + index * SCENE_JOINT_WORDS;
-    let dual = JointDual::load(systems, poses, scene, base);
+    let dual = JointDual::load(systems, poses, scene, joints_off, base);
     let frames = dual.frames();
     dual.update_all(scene, base, &frames);
 }
@@ -3258,6 +3478,7 @@ struct JointSweep {
 /// Stamp joint rows for one body from the packed scene and live poses.
 // qual:allow(srp, max_parameters=6) reason: "three shader resources, the assembled system/residual and one joint sweep context"
 // qual:allow(test_quality, untested) reason: "scene joint assembly is exercised by the fused Ball/Fixed trajectory and three-colour readback tests"
+// qual:allow(iosp) reason: "one CSR walk stamps every incident joint of a body; the gear record resolves its coordinated sides inside the same visit"
 fn stamp_scene_joint_rows<A: StorageAccess>(
     systems: &Storage<f32, 0, 0, A>,
     poses: &Storage<f32, 0, 6, ReadWrite>,
@@ -3272,7 +3493,7 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
     while entry < sweep.count {
         let joint_index = scene.load(sweep.incidence_off + sweep.start + entry) as u32;
         let base = sweep.joints_off + joint_index * SCENE_JOINT_WORDS;
-        let dual = JointDual::load(systems, poses, scene, base);
+        let dual = JointDual::load(systems, poses, scene, sweep.joints_off, base);
         dual.stamp_primal_rows(scene, base, sweep.index, h, b, sweep.dt);
         entry += 1;
     }
@@ -3293,6 +3514,7 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_multi")]`.
 // qual:allow(complexity, max_function_lines=179) reason: "one entry sequences the inertial block, joint rows, contact scratch copy and the dense solve"
+// qual:allow(iosp) reason: "the kernel entry is one staged sequence (inertial, joints, contacts, solve); splitting it would scatter the shared registers"
 pub fn cs_main_multi(
     #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
     #[gpu(storage_buffer, group = 0, binding = 1)] rows: Storage<f32>,

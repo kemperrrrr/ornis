@@ -59,31 +59,49 @@ pub fn endpoint_adjacency(
     node_count: usize,
     edges: &[(u32, u32)],
 ) -> Result<CsrAdjacency, CsrError> {
-    let mut ranges = vec![CsrRange { start: 0, count: 0 }; node_count];
-    for &(a, b) in edges {
-        count_incident(&mut ranges, node_count, a)?;
+    // An undirected edge is two `(node, edge)` incidences; a self-edge is one.
+    let mut incidences = Vec::with_capacity(edges.len().saturating_mul(2));
+    for (index, &(a, b)) in edges.iter().enumerate() {
+        let edge = checked_index(index)?;
+        incidences.push((a, edge));
         if a != b {
-            count_incident(&mut ranges, node_count, b)?;
+            incidences.push((b, edge));
         }
     }
+    payload_adjacency(node_count, &incidences)
+}
 
+/// Build stable CSR adjacency from `(node, payload)` incidences.
+///
+/// Unlike [`endpoint_adjacency`], the second value is a payload, not another
+/// node: each incidence lands in exactly one node's range, in input order.
+/// This is the shape a multi-body constraint needs when one record (payload)
+/// is incident to more than two bodies, e.g. a gear row coupling four bodies.
+///
+/// # Errors
+///
+/// Returns [`CsrError::EndpointOutOfBounds`] for a node outside
+/// `0..node_count` or [`CsrError::IndexOverflow`] when an index cannot cross
+/// the `u32` device ABI.
+pub fn payload_adjacency(
+    node_count: usize,
+    incidences: &[(u32, u32)],
+) -> Result<CsrAdjacency, CsrError> {
+    let mut ranges = vec![CsrRange { start: 0, count: 0 }; node_count];
+    for &(node, _) in incidences {
+        count_incident(&mut ranges, node_count, node)?;
+    }
     let mut total = 0usize;
     for range in &mut ranges {
         range.start = checked_index(total)?;
         total = total
             .checked_add(range.count as usize)
             .ok_or(CsrError::IndexOverflow(total))?;
-        // Reuse `count` as the write cursor while filling, then restore it.
         range.count = range.start;
     }
-
     let mut indices = vec![0; total];
-    for (index, &(a, b)) in edges.iter().enumerate() {
-        let edge = checked_index(index)?;
-        write_incident(&mut ranges, &mut indices, a, edge);
-        if a != b {
-            write_incident(&mut ranges, &mut indices, b, edge);
-        }
+    for &(node, payload) in incidences {
+        write_incident(&mut ranges, &mut indices, node, payload);
     }
     for range in &mut ranges {
         range.count = checked_index((range.count - range.start) as usize)?;
@@ -153,6 +171,30 @@ mod tests {
             Err(CsrError::EndpointOutOfBounds {
                 endpoint: 2,
                 node_count: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn payload_adjacency_files_one_record_per_node_in_input_order() {
+        // One record incident to three nodes, then a second record on node 1.
+        let (indices, ranges) = payload_adjacency(3, &[(2, 7), (0, 7), (1, 7), (1, 9)])
+            .expect("valid incidences")
+            .into_parts();
+        assert_eq!(indices, [7, 7, 9, 7]);
+        assert_eq!(
+            ranges,
+            &[
+                CsrRange { start: 0, count: 1 },
+                CsrRange { start: 1, count: 2 },
+                CsrRange { start: 3, count: 1 },
+            ]
+        );
+        assert_eq!(
+            payload_adjacency(1, &[(1, 0)]),
+            Err(CsrError::EndpointOutOfBounds {
+                endpoint: 1,
+                node_count: 1,
             })
         );
     }

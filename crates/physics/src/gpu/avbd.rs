@@ -1353,7 +1353,9 @@ pub(super) struct SceneMetadata {
 struct StagedScene {
     id: GpuAvbdSceneId,
     endpoints: Vec<(u32, u32)>,
-    joint_endpoints: Vec<(u32, u32)>,
+    /// Per joint, the endpoint pairs its row acts on: one pair for an ordinary
+    /// joint, both coordinated joints' pairs for a gear.
+    joint_endpoints: Vec<Vec<(u32, u32)>>,
     /// Immutable pair words retained so dual-state readback can rebuild a scene.
     pair_words: Vec<f32>,
     points: usize,
@@ -1402,7 +1404,7 @@ impl StagedScene {
 
 fn staged_joint_endpoints(
     scene: &crate::gpu::GpuContactScene,
-) -> Result<Vec<(u32, u32)>, GpuDispatchError> {
+) -> Result<Vec<Vec<(u32, u32)>>, GpuDispatchError> {
     let mut endpoints = Vec::with_capacity(scene.joints);
     for joint in 0..scene.joints {
         let malformed = || {
@@ -1424,10 +1426,46 @@ fn staged_joint_endpoints(
             .get(base + crate::gpu::JOINT_B)
             .copied()
             .ok_or_else(&malformed)?;
-        endpoints.push((
+        let mut segments = vec![(
             super::avbd_scene::exact_u32(a).ok_or_else(&malformed)?,
             super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
-        ));
+        )];
+        // A gear's row acts on the union of both coordinated joints'
+        // endpoints; record both pairs so incidence validation can check them.
+        let kind = scene
+            .words
+            .get(base + ornis_gpu_avbd::SCENE_JOINT_KIND as usize)
+            .copied()
+            .ok_or_else(&malformed)?;
+        if kind as u32 == ornis_gpu_avbd::JOINT_KIND_GEAR {
+            for side in 0..2 {
+                let referenced = scene
+                    .words
+                    .get(base + ornis_gpu_avbd::SCENE_JOINT_GB as usize + side)
+                    .copied()
+                    .and_then(super::avbd_scene::exact_u32)
+                    .ok_or_else(&malformed)?;
+                let rbase = (referenced as usize)
+                    .checked_mul(crate::gpu::JOINT_WORDS)
+                    .and_then(|offset| offset.checked_add(scene.joints_off))
+                    .filter(|offset| *offset < scene.words.len())
+                    .ok_or_else(&malformed)?;
+                let ra = scene
+                    .words
+                    .get(rbase + crate::gpu::JOINT_A)
+                    .copied()
+                    .and_then(super::avbd_scene::exact_u32)
+                    .ok_or_else(&malformed)?;
+                let rb = scene
+                    .words
+                    .get(rbase + crate::gpu::JOINT_B)
+                    .copied()
+                    .and_then(super::avbd_scene::exact_u32)
+                    .ok_or_else(&malformed)?;
+                segments.push((ra, rb));
+            }
+        }
+        endpoints.push(segments);
     }
     if scene.joints_off > scene.words.len() {
         return Err(crate::gpu::GpuContactSceneError::MalformedPointRegion {
@@ -1873,17 +1911,19 @@ fn validate_staged_systems(
             .into());
         }
     }
-    for (joint, &(a, b)) in scene.joint_endpoints.iter().enumerate() {
-        if a as usize >= systems.len() || b as usize >= systems.len() {
-            return Err(
-                crate::gpu::GpuContactSceneError::JointBodyIndexOutOfBounds {
-                    joint,
-                    a,
-                    b,
-                    bodies: systems.len(),
-                }
-                .into(),
-            );
+    for (joint, segments) in scene.joint_endpoints.iter().enumerate() {
+        for &(a, b) in segments {
+            if a as usize >= systems.len() || b as usize >= systems.len() {
+                return Err(
+                    crate::gpu::GpuContactSceneError::JointBodyIndexOutOfBounds {
+                        joint,
+                        a,
+                        b,
+                        bodies: systems.len(),
+                    }
+                    .into(),
+                );
+            }
         }
     }
     for (body, system) in systems.iter().enumerate() {
@@ -1959,8 +1999,15 @@ fn validate_joint_range(
         let Some(joint) = joint else {
             return Err(crate::gpu::GpuContactSceneError::MalformedJoint { joint: entry }.into());
         };
-        let (a, b) = scene.joint_endpoints[joint as usize];
-        if a as usize != body && b as usize != body {
+        let segments = &scene.joint_endpoints[joint as usize];
+        let owns = segments
+            .iter()
+            .any(|&(a, b)| a as usize == body || b as usize == body);
+        if !owns {
+            let (a, b) = segments
+                .first()
+                .copied()
+                .unwrap_or((body as u32, body as u32));
             return Err(
                 crate::gpu::GpuContactSceneError::JointBodyMismatch { body, joint, a, b }.into(),
             );

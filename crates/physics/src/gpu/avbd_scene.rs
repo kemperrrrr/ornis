@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=302) reason: "One packed-scene ABI module: pairs, points, joints and their validation errors share the same word layout; the typed unsupported-joint error pushed it just past the 300-line default"
+// qual:allow(srp, file_length=319) reason: "One packed-scene ABI module: pairs, points, joints, gear reference errors and their validation share the same word layout"
 //! Device-side contact scene: pairs and points packed for the kernel.
 //!
 //! The kernel rebuilds each body's rows from live poses, so it needs the
@@ -132,6 +132,30 @@ pub enum GpuContactSceneError {
     /// A joint kind has no packed device record.
     #[error("joint {joint} kind {kind} is not represented by the GPU scene")]
     UnsupportedJointKind { joint: usize, kind: &'static str },
+    /// A gear side references a joint record outside the packed joint list.
+    #[error(
+        "gear joint {joint} side {side} references joint {referenced}, outside the packed joint list"
+    )]
+    GearReferenceOutOfRange {
+        /// Gear record index.
+        joint: usize,
+        /// Gear side (0 or 1).
+        side: usize,
+        /// Referenced joint index.
+        referenced: u32,
+    },
+    /// A gear side references a joint kind that has no gear coordinate.
+    #[error(
+        "gear joint {joint} side {side} references joint {referenced}, which is not a revolute/prismatic joint"
+    )]
+    GearReferenceKind {
+        /// Gear record index.
+        joint: usize,
+        /// Gear side (0 or 1).
+        side: usize,
+        /// Referenced joint index.
+        referenced: u32,
+    },
     /// A joint endpoint is outside the staged body roster.
     #[error("joint {joint} endpoints ({a}, {b}) exceed the staged body count {bodies}")]
     JointBodyIndexOutOfBounds {
@@ -309,7 +333,8 @@ pub struct GpuContactScene {
     /// Word offset of the body→joint incidence list (`joints_off + joints *
     /// JOINT_WORDS` once attached).
     pub joint_incidence_off: usize,
-    /// Entries in the body→joint incidence list (two per joint).
+    /// Entries in the body→joint incidence list: one per body each joint row
+    /// acts on (two per ordinary joint, up to four for a gear).
     pub joint_incidence: usize,
 }
 
@@ -324,8 +349,9 @@ fn validate_scene_inputs(
     for pair in pairs {
         validate_pair(pair, points.len())?;
     }
-    for joint in joints {
+    for (index, joint) in joints.iter().enumerate() {
         super::avbd_joint::validate_joint(joint)?;
+        joint.device_bodies(index, joints)?;
     }
     Ok(())
 }
