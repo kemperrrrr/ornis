@@ -21,7 +21,7 @@ pub(super) struct Session {
 }
 
 pub(super) fn open() -> Option<Session> {
-    match pollster::block_on(request()) {
+    match request() {
         Some(session) => Some(session),
         None => absent(),
     }
@@ -36,27 +36,11 @@ fn absent() -> Option<Session> {
     None
 }
 
-async fn request() -> Option<Session> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        backend_options: wgpu::BackendOptions::default(),
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        display: None,
-    });
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions::default())
-        .await
-        .ok()?;
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("wasm2gpu cull ab"),
-            required_features: timestamps(&adapter),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        })
-        .await
-        .ok()?;
+fn request() -> Option<Session> {
+    // Shared cached instance/adapter; the timestamp device is cached and
+    // created under the global device lock (issue #143).
+    let adapter = crate::gpu_test::adapter().ok()?.clone();
+    let (device, queue) = crate::gpu_test::device(timestamps(&adapter), false).ok()?;
     Some(session(adapter, device, queue))
 }
 

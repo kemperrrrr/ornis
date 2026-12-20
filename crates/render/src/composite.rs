@@ -184,24 +184,11 @@ mod tests {
     }
 
     /// None when no adapter is available (headless CI without lavapipe).
+    ///
+    /// Shared bootstrap: one cached instance/adapter per process and
+    /// serialized device creation (issue #143).
     fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        pollster::block_on(async {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::all(),
-                flags: wgpu::InstanceFlags::empty(),
-                backend_options: wgpu::BackendOptions::default(),
-                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-                display: None,
-            });
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions::default())
-                .await
-                .ok()?;
-            adapter
-                .request_device(&wgpu::DeviceDescriptor::default())
-                .await
-                .ok()
-        })
+        crate::try_headless_device()
     }
 
     fn solid_texture(

@@ -19,24 +19,12 @@ pub(crate) use probe::yawed_eye;
 
 /// None when no adapter is available (CI without GPU and without
 /// lavapipe); the tests below skip in that case.
+///
+/// The shared bootstrap [`crate::try_headless_device`] caches one
+/// instance/adapter per process and serializes device creation, so these
+/// tests no longer race the Vulkan loader on lavapipe (issue #143).
 pub(super) fn try_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            display: None,
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-            .ok()?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()
-    })
+    crate::try_headless_device()
 }
 
 #[test]
