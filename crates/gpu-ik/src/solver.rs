@@ -1010,9 +1010,11 @@ fn solve_three_bone(
     effector: u32,
     effectors: &Storage<u32, 0, EFFECTORS>,
 ) -> u32 {
-    let root = effectors.load(effector + EFFECTOR_JOINTS);
-    let mid = effectors.load(effector + EFFECTOR_JOINTS + 1);
-    let end = effectors.load(effector + EFFECTOR_JOINTS + 2);
+    let (root, mid, end) = (
+        effectors.load(effector + EFFECTOR_JOINTS),
+        effectors.load(effector + EFFECTOR_JOINTS + 1),
+        effectors.load(effector + EFFECTOR_JOINTS + 2),
+    );
     // The tip has no joint lane: `target.w` carries it as a float.
     let tip_value = load_f32(effectors, effector + EFFECTOR_TARGET + LAST_LANE);
     let weight = load_f32(effectors, effector + EFFECTOR_WEIGHT);

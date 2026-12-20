@@ -355,10 +355,10 @@ fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec
         scene
             .renderer
             .stage_custom_meshes(&scene.device, &scene.queue, &upload.custom_meshes);
-    assert_eq!(staged.len(), 1, "valid entry stages");
     scene
         .renderer
         .upload_materials(&scene.device, &scene.queue, &upload.materials);
+    assert_eq!(staged.len(), 1, "valid entry stages");
     let instances: Vec<ornis_render::InstanceData> =
         staged.iter().map(|entry| entry.instance).collect();
     scene

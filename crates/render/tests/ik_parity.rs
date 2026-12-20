@@ -248,9 +248,9 @@ fn world(stack: IkStack) -> (ornis_core::Engine, Entity, Entity) {
         ),
     );
     store.insert(root, IkMode::Gpu);
-    store.insert(root, IkLocalPose::default());
     let mesh = store.create_entity();
     store.insert(mesh, TransformDesc::IDENTITY);
+    store.insert(root, IkLocalPose::default());
     store.insert(
         mesh,
         MeshDesc::Custom {

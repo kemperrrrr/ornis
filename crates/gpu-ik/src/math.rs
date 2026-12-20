@@ -108,11 +108,13 @@ impl V3 {
 
     /// Cross product.
     pub fn cross3(self, other: Self) -> Self {
-        Self::new(
-            cross_lane::<0>(self.x, self.y, self.z, other.x, other.y, other.z),
-            cross_lane::<1>(self.x, self.y, self.z, other.x, other.y, other.z),
-            cross_lane::<2>(self.x, self.y, self.z, other.x, other.y, other.z),
-        )
+        let (ax, ay, az) = (self.x, self.y, self.z);
+        let (bx, by, bz) = (other.x, other.y, other.z);
+        Self {
+            x: cross_lane::<0>(ax, ay, az, bx, by, bz),
+            y: cross_lane::<1>(ax, ay, az, bx, by, bz),
+            z: cross_lane::<2>(ax, ay, az, bx, by, bz),
+        }
     }
 
     /// Whether every lane is finite (`1`) or not (`0`).

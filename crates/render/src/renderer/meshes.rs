@@ -600,6 +600,64 @@ impl Renderer3D {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Stages one IK compute record per skeleton root and returns, per
+    /// entry, the shared draw record and the previous frame's palette slot
+    /// (the motion-history source).
+    ///
+    /// Entries of the same root share one `IkDraw`: the kernel solves once
+    /// and writes every slot of the group. The per-root buffers come from
+    /// [`IkBufferCache`](crate::ik::IkBufferCache), rewritten in place.
+    // qual:allow(srp, max_parameters=6) reason: "the device, the queue, the entries and their resolved slots: one staging pass"
+    fn stage_ik_groups(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entries: &[CustomMeshEntry],
+        entry_slots: &[Option<PaletteHandle>],
+    ) -> (
+        Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>>,
+        Vec<Option<u32>>,
+    ) {
+        let mut groups: Vec<(&crate::ik::IkEntry, Vec<(usize, u32)>)> = Vec::new();
+        let mut group_of: std::collections::HashMap<*const crate::ik::IkEntry, usize> =
+            std::collections::HashMap::new();
+        let mut ik_previous: Vec<Option<u32>> = vec![None; entries.len()];
+        for (index, entry) in entries.iter().enumerate() {
+            let (Some(input), Some(slot)) = (entry.ik.as_deref(), entry_slots[index]) else {
+                continue;
+            };
+            ik_previous[index] = read_lock(&self.previous_ik_slots)
+                .get(&entry.entity)
+                .copied();
+            let key = input as *const crate::ik::IkEntry;
+            let position = *group_of.entry(key).or_insert_with(|| {
+                groups.push((input, Vec::new()));
+                groups.len() - 1
+            });
+            groups[position].1.push((index, slot.get()));
+        }
+        let mut ik_draws: Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>> =
+            (0..entries.len()).map(|_| None).collect();
+        for (input, members) in groups {
+            let slots: Vec<u32> = members.iter().map(|(_, slot)| *slot).collect();
+            let history: Vec<(u32, u32)> = members
+                .iter()
+                .filter_map(|(index, slot)| ik_previous[*index].map(|previous| (previous, *slot)))
+                .collect();
+            let draw = {
+                let mut ik_cache = self
+                    .ik_buffer_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::ik::Shared::new(ik_cache.stage(device, queue, input, &slots, history))
+            };
+            for (index, _) in members {
+                ik_draws[index] = Some(crate::ik::Shared::clone(&draw));
+            }
+        }
+        (ik_draws, ik_previous)
+    }
+
     /// Stage one frame's custom entries into per-entity GPU meshes.
     ///
     /// Production upload for
@@ -686,43 +744,7 @@ impl Renderer3D {
         // Group the entries by their shared GPU-IK record: one solve writes
         // every mesh's palette slot of the root (the extraction packs the
         // record once per root).
-        let mut groups: Vec<(&crate::ik::IkEntry, Vec<(usize, u32)>)> = Vec::new();
-        let mut group_of: std::collections::HashMap<*const crate::ik::IkEntry, usize> =
-            std::collections::HashMap::new();
-        let mut ik_previous: Vec<Option<u32>> = vec![None; entries.len()];
-        for (index, entry) in entries.iter().enumerate() {
-            let (Some(input), Some(slot)) = (entry.ik.as_deref(), entry_slots[index]) else {
-                continue;
-            };
-            ik_previous[index] = read_lock(&self.previous_ik_slots)
-                .get(&entry.entity)
-                .copied();
-            let key = input as *const crate::ik::IkEntry;
-            let position = *group_of.entry(key).or_insert_with(|| {
-                groups.push((input, Vec::new()));
-                groups.len() - 1
-            });
-            groups[position].1.push((index, slot.get()));
-        }
-        let mut ik_draws: Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>> =
-            (0..entries.len()).map(|_| None).collect();
-        for (input, members) in groups {
-            let slots: Vec<u32> = members.iter().map(|(_, slot)| *slot).collect();
-            let history: Vec<(u32, u32)> = members
-                .iter()
-                .filter_map(|(index, slot)| ik_previous[*index].map(|previous| (previous, *slot)))
-                .collect();
-            let draw = {
-                let mut ik_cache = self
-                    .ik_buffer_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                crate::ik::Shared::new(ik_cache.stage(device, queue, input, &slots, history))
-            };
-            for (index, _) in members {
-                ik_draws[index] = Some(crate::ik::Shared::clone(&draw));
-            }
-        }
+        let (ik_draws, ik_previous) = self.stage_ik_groups(device, queue, entries, &entry_slots);
         let mut staged = Vec::with_capacity(entries.len());
         let mut ik_slots: Vec<(Entity, u32)> = Vec::new();
         let mut cache = write_lock(&self.custom_mesh_cache);
