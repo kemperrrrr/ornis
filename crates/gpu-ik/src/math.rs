@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=401) reason: "one cohesive module: the scalar quaternion and matrix mirror of glam, split only by type"
+// qual:allow(srp, file_length=402) reason: "one cohesive module: the scalar quaternion and matrix mirror of glam, split only by type"
 //! Scalar quaternion and matrix math for the IK kernel.
 //!
 //! Every routine mirrors the exact `glam` algorithm the CPU reference

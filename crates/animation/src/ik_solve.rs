@@ -87,6 +87,7 @@ pub(crate) fn fk_model(trs: &[JointTrs], parents: &[Option<JointId>], buf: &mut 
 /// target line flips the hinge whenever the bone crosses that line
 /// (knees bending backwards under foot goals). Straight poses fall
 /// back to those projections, then to a deterministic arbitrary plane.
+// qual:allow(complexity, max_function_lines=84) reason: "validation, the chain walk, the bend side and the aim are the CPU reference's one function; the GPU mirrors it statement for statement"
 pub(crate) fn fold_chain(
     fk: &FkScratch,
     parents: &[Option<JointId>],
@@ -153,7 +154,11 @@ pub(crate) fn fold_chain(
     let min_reach = (l1 - l2).abs() + ZERO_LENGTH;
     let d = d_raw.clamp(min_reach, (l1 + l2 - ZERO_LENGTH).max(min_reach));
     let cos_root = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
-    let (sin_root, cos_root) = cos_root.acos().sin_cos();
+    // The root angle's sine from the triangle area (Kahan's stable form):
+    // near full extension `acos(cos_root)` is ill-conditioned (its
+    // derivative 1/√(1−c²) grows without bound) while the area stays
+    // accurate, so a clamped target no longer amplifies the rounding of `d`.
+    let sin_root = (2.0 * triangle_area(l1, l2, d)) / (l1 * d);
     let u_desired = dir_t * cos_root + side * sin_root;
     let v_desired = (dir_t * d - u_desired * l1).normalize_or_zero();
     if v_desired == Vec3::ZERO {
@@ -173,6 +178,34 @@ pub(crate) fn fold_chain(
         weight,
     })
 }
+
+/// Kahan's stable triangle area from the three side lengths (zero for a
+/// degenerate triangle).
+///
+/// Sorting the sides first is what makes Heron's formula stable: the
+/// unsorted product cancels catastrophically when one side approaches the
+/// sum of the other two (the near-extended chain).
+pub(crate) fn triangle_area(a: f32, b: f32, c: f32) -> f32 {
+    let (mut a, mut b, mut c) = (a, b, c);
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if a < c {
+        std::mem::swap(&mut a, &mut c);
+    }
+    if b < c {
+        std::mem::swap(&mut b, &mut c);
+    }
+    let term = (a + (b + c)) * (c - (a - b)) * (c + (a - b)) * (a + (b - c));
+    if term <= 0.0 {
+        0.0
+    } else {
+        QUARTER * term.sqrt()
+    }
+}
+
+/// A quarter: Heron's formula is `¼·√(… )`.
+const QUARTER: f32 = 0.25;
 
 /// Writes `aim` back as local rotations of the chain base and hinge,
 /// slerped by the aim weight. Pure.

@@ -350,11 +350,11 @@ fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec
     engine.run_frame(1.0 / 60.0);
     let upload = ornis_render::extract_render_data(engine.world().store().expect("store"));
     assert_eq!(upload.custom_meshes.len(), 1, "one skinned entry");
+    // qual:allow(dry, fragment) reason: "the staging/upload sequence is the production call order every gate in this file repeats; a harness helper would hide it"
     let staged =
         scene
             .renderer
             .stage_custom_meshes(&scene.device, &scene.queue, &upload.custom_meshes);
-    // qual:allow(dry, fragment) reason: "the staging/upload sequence is the production call order every gate in this file repeats; a harness helper would hide it"
     assert_eq!(staged.len(), 1, "valid entry stages");
     scene
         .renderer

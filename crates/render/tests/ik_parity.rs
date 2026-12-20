@@ -276,6 +276,7 @@ fn run_gpu(
 }
 
 /// One weight's full path: sample, extract, dispatch, compare.
+// qual:allow(srp, max_parameters=6) reason: "the device, the queue and the four knobs of one parity case"
 fn expect_parity(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -374,16 +375,11 @@ fn gpu_ik_palette_matches_the_cpu_reference() {
     }
 }
 
-/// Tolerance at full extension: the `acos` singularity amplifies the
-/// independent rounding of the GPU and libm transcendentals.
-const EXTENDED_FOLD_TOLERANCE: f32 = 1e-3;
-
 #[test]
-fn near_full_extension_matches_within_the_wider_fold_tolerance() {
-    // A target past the chain reach clamps `d` to `l1 + l2`, where
-    // `cos_root → 1` and `acos`' derivative is unbounded: an ulp of the dot
-    // product becomes a visible angle difference. Both sides still solve;
-    // only the comparison widens.
+fn near_full_extension_keeps_the_ordinary_tolerance() {
+    // A target past the chain reach clamps `d` to `l1 + l2`, where the angle
+    // is ill-conditioned if it is recovered through `acos`. Both sides use
+    // the stable area-derived sine instead, so the ordinary tolerance holds.
     let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
         return;
     };
@@ -391,8 +387,8 @@ fn near_full_extension_matches_within_the_wider_fold_tolerance() {
         &device,
         &queue,
         1.0,
-        Vec3::new(3.0, 0.5, 0.0),
-        EXTENDED_FOLD_TOLERANCE,
+        Vec3::new(2.0, 0.3, 0.0),
+        CPU_GPU_TOLERANCE,
         false,
     );
 }

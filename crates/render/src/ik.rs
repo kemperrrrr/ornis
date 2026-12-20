@@ -198,7 +198,7 @@ impl IkBufferCache {
             if let Some(offset) = roots.get_mut(META_SLOT_LIST_OFFSET as usize) {
                 *offset = 0;
             }
-            if let Some(slot) = roots.get_mut(22) {
+            if let Some(slot) = roots.get_mut(META_PALETTE_SLOT as usize) {
                 *slot = *first;
             }
         }

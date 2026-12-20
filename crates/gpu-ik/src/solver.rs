@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=898) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+// qual:allow(srp, file_length=947) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
 //! The IK → FK → palette compute pass.
 //!
 //! One invocation per root record. The pass copies the root's pre-IK local
@@ -41,6 +41,42 @@ const AIM_EPSILON_SQ: f32 = 1e-12;
 fn max_f32(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
+
+/// Kahan's stable triangle area from the three side lengths (zero for a
+/// degenerate triangle) — the CPU `triangle_area`, with explicit swaps.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// The swaps are written out: `core::mem::swap` lowers to pointer arguments
+// the translator rejects, while scalar moves stay in the supported subset.
+#[allow(clippy::manual_swap)]
+fn triangle_area(a: f32, b: f32, c: f32) -> f32 {
+    let mut a = a;
+    let mut b = b;
+    let mut c = c;
+    if a < b {
+        let swap = a;
+        a = b;
+        b = swap;
+    }
+    if a < c {
+        let swap = a;
+        a = c;
+        c = swap;
+    }
+    if b < c {
+        let swap = b;
+        b = c;
+        c = swap;
+    }
+    let term = (a + (b + c)) * (c - (a - b)) * (c + (a - b)) * (a + (b - c));
+    if term <= 0.0 {
+        0.0
+    } else {
+        QUARTER * ornis_gpu_shader::sqrt(term)
+    }
+}
+
+/// A quarter: Heron's formula is `¼·√(… )`.
+const QUARTER: f32 = 0.25;
 
 /// `value` clamped to `low..=high` with the SDK's comparison order.
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
@@ -388,9 +424,9 @@ fn fold_chain(
     let min_reach = abs_f32(l1 - l2) + ZERO_LENGTH;
     let d = clamp_f32(d_raw, min_reach, max_f32(l1 + l2 - ZERO_LENGTH, min_reach));
     let cos_root = clamp_f32((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d), -1.0, 1.0);
-    let angle = ornis_gpu_shader::acos(cos_root);
-    let sin_root = ornis_gpu_shader::sin(angle);
-    let cos_root = ornis_gpu_shader::cos(angle);
+    // Kahan's stable area for the sine (see the CPU `triangle_area`): near
+    // full extension the angle is ill-conditioned while the area is not.
+    let sin_root = (2.0 * triangle_area(l1, l2, d)) / (l1 * d);
     let u_desired = dir_t.scale(cos_root).add(side.scale(sin_root));
     let v_desired = dir_t.scale(d).sub(u_desired.scale(l1)).normalize_or_zero();
     if v_desired == V3::ZERO {
