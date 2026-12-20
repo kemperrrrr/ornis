@@ -11,10 +11,13 @@ use super::*;
 use crate::constants::{AXIS_REST_LEN2, DEGENERATE_LEN2, NEAR_ZERO};
 use crate::distance::box_box_signed_gap;
 use glam::Mat3;
+use rustc_hash::FxHashMap;
 use std::f32::consts::TAU;
 
 /// Midpoint / half-extent scale.
 const HALF: f32 = 0.5;
+/// Number of spatial axes in a point or vector.
+const AXIS_COUNT: usize = 3;
 /// Anisotropic contact frame (ODE `fdir1`/`mu`/`mu2` parity, local mirror of
 /// the builtin rule): body A wins `t1` (its local dir to world, projected
 /// onto the plane ⊥ `n`); degenerate projections fall back to the default
@@ -429,7 +432,16 @@ impl AvbdEngine {
     /// Pure per-pair discovery (no `&mut`, safe under rayon): prefilter,
     /// witness distance, signed gap, frame, manifold points and the wake
     /// vote. Returns `None` for pairs that stay unknown this step.
-    fn discover_pair(&self, ia: usize, ib: usize) -> Option<Discovered> {
+    ///
+    /// `pair_index` maps the current pairs by their stored endpoint order to
+    /// their position in `self.pairs`, so existence and warmstart lookups are
+    /// O(1) instead of a scan per candidate.
+    fn discover_pair(
+        &self,
+        ia: usize,
+        ib: usize,
+        pair_index: &FxHashMap<(usize, usize), usize>,
+    ) -> Option<Discovered> {
         let (a, b) = (&self.bodies[ia], &self.bodies[ib]);
         if !pair_allowed(a, b) {
             return None;
@@ -477,6 +489,34 @@ impl AvbdEngine {
         if (a.position - b.position).length() > ra + rb + GEN_MARGIN {
             return None;
         }
+        // Box-Box: the SAT signed gap is independent of the witness distance,
+        // so a non-trigger pair that is provably out of reach and not yet live
+        // can reject before the box-box distance query and manifold expansion.
+        // The creation reach below is at most
+        // `GEN_MARGIN + |relative velocity| * DT_STEP` (the approach is a
+        // clamped dot with a unit normal), so rejecting at that bound cannot
+        // drop a pair the gate would keep. The value is reused below.
+        let box_signed = match (&a.shape, &b.shape) {
+            (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) => {
+                Some(box_box_signed_gap(
+                    a.position,
+                    a.orientation,
+                    *ha,
+                    b.position,
+                    b.orientation,
+                    *hb,
+                ))
+            }
+            _ => None,
+        };
+        if let Some(signed) = box_signed
+            && !a.is_trigger
+            && !b.is_trigger
+            && signed > GEN_MARGIN + (b.velocity - a.velocity).length() * DT_STEP
+            && !pair_index.contains_key(&(ia, ib))
+        {
+            return None;
+        }
         let d = shape_distance(
             ShapeRef {
                 shape: &a.shape,
@@ -495,19 +535,7 @@ impl AvbdEngine {
         // Every other arm is already signed. All gates below
         // (trigger, creation, shell, wake backstop, touch) read
         // this, never the raw oracle distance.
-        let signed = match (&a.shape, &b.shape) {
-            (Shape::Box { half_extents: ha }, Shape::Box { half_extents: hb }) => {
-                box_box_signed_gap(
-                    a.position,
-                    a.orientation,
-                    *ha,
-                    b.position,
-                    b.orientation,
-                    *hb,
-                )
-            }
-            _ => d.dist,
-        };
+        let signed = box_signed.unwrap_or(d.dist);
         if a.is_trigger || b.is_trigger {
             return Some(Discovered {
                 ia,
@@ -537,13 +565,9 @@ impl AvbdEngine {
         // and those no longer collide (no-collide above). A half-space
         // is the exception: it has no center, so the center rule itself
         // is the bug once the other body has crossed the plane.
-        let stored = self
-            .pairs
-            .iter()
-            .find(|p| p.a == ia && p.b == ib)
-            .map(|p| p.n);
+        let stored = pair_index.get(&(ia, ib)).map(|&idx| self.pairs[idx].n);
         let normal = orient_contact_normal(a, b, (d.point_a, d.point_b), d.dist, stored);
-        let exists = self.pairs.iter().any(|p| p.a == ia && p.b == ib);
+        let exists = pair_index.contains_key(&(ia, ib));
         // Swept creation: a fast approach covers `approach*dt`
         // this step, so the pair must exist (as a damper shell)
         // before burial — otherwise the body band-skips from "no
@@ -755,6 +779,83 @@ impl AvbdEngine {
         })
     }
 
+    /// First-wins index of the current pairs by their stored endpoint order.
+    ///
+    /// The merge and discovery both look pairs up by `(a, b)`; scanning the
+    /// list per near pair is quadratic in the pair count. Keying by the
+    /// stored order (not canonicalised) keeps every lookup bit-identical to
+    /// the linear scans it replaces, including pairs whose endpoints were
+    /// reordered by [`Self::remove_body`].
+    fn pair_index(&self) -> FxHashMap<(usize, usize), usize> {
+        let mut index = FxHashMap::default();
+        index.reserve(self.pairs.len());
+        for (idx, pair) in self.pairs.iter().enumerate() {
+            index.entry((pair.a, pair.b)).or_insert(idx);
+        }
+        index
+    }
+
+    /// Sorted sweep spans on the widest scene axis, or `None` for the
+    /// exhaustive fallback.
+    ///
+    /// Discovery rejects any pair whose centers are farther apart than
+    /// `ra + rb + GEN_MARGIN` (`ra`/`rb` are the shape bounding radii), so a
+    /// pair that misses that bound can never produce a contact. Sorting the
+    /// inflated intervals `[p - (r + GEN_MARGIN/2), p + (r + GEN_MARGIN/2)]`
+    /// and sweeping them yields exactly the pairs whose intervals overlap on
+    /// one axis - a superset of the sphere test. `discover_pair` still runs
+    /// every filter in the same order, and the discovered set is sorted
+    /// afterwards, so the result is identical to the exhaustive scan.
+    ///
+    /// `None` when a position is non-finite: interval order is meaningless
+    /// there and the pathological scene must keep the exhaustive scan.
+    fn sweep_spans(&self) -> Option<Vec<(f32, f32, usize)>> {
+        if self.bodies.iter().any(|body| !body.position.is_finite()) {
+            return None;
+        }
+        let mut lo = [f32::INFINITY; AXIS_COUNT];
+        let mut hi = [f32::NEG_INFINITY; AXIS_COUNT];
+        for body in &self.bodies {
+            let p = body.position.to_array();
+            for axis in 0..AXIS_COUNT {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let axis = (0..AXIS_COUNT)
+            .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
+            .unwrap_or(0);
+        let mut spans: Vec<(f32, f32, usize)> = self
+            .bodies
+            .iter()
+            .enumerate()
+            .map(|(h, body)| {
+                let reach = bound_radius(&body.shape) + GEN_MARGIN * HALF;
+                let p = body.position.to_array()[axis];
+                (p - reach, p + reach, h)
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Some(spans)
+    }
+
+    /// Pairs the sweep emits for span `i`: every later span that starts before
+    /// this one ends, canonicalised to `(lower, higher)`.
+    ///
+    /// Streamed on purpose: a dense scene where all bounds overlap degenerates
+    /// to O(n²) pairs, and materialising them would cost O(n²) memory where
+    /// the exhaustive scan used O(1).
+    fn sweep_neighbours(
+        spans: &[(f32, f32, usize)],
+        i: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (_, end, first) = spans[i];
+        spans[i + 1..]
+            .iter()
+            .take_while(move |&&(start, _, _)| start <= end)
+            .map(move |&(_, _, second)| (first.min(second), first.max(second)))
+    }
+
     /// Generate/persist contact pairs for this step. Returns the set of
     /// overlapping trigger pairs (canonical order).
     ///
@@ -766,14 +867,33 @@ impl AvbdEngine {
     /// into the simulation anywhere: 1-vs-N threads is bit-identical.
     pub(super) fn generate_pairs(&mut self) -> BTreeSet<(usize, usize)> {
         let n = self.bodies.len();
-        let mut discovered: Vec<Discovered> = if n > Self::PAR_DISCOVERY_BODIES {
+        let pair_index = self.pair_index();
+        let spans = self.sweep_spans();
+        let mut discovered: Vec<Discovered> = if let Some(spans) = &spans {
+            if n > Self::PAR_DISCOVERY_BODIES {
+                use rayon::prelude::*;
+                spans
+                    .par_iter()
+                    .enumerate()
+                    .flat_map_iter(|(i, _)| {
+                        Self::sweep_neighbours(spans, i)
+                            .filter_map(|(ia, ib)| self.discover_pair(ia, ib, &pair_index))
+                    })
+                    .collect()
+            } else {
+                (0..n)
+                    .flat_map(|i| Self::sweep_neighbours(spans, i))
+                    .filter_map(|(ia, ib)| self.discover_pair(ia, ib, &pair_index))
+                    .collect()
+            }
+        } else if n > Self::PAR_DISCOVERY_BODIES {
             use rayon::prelude::*;
             (0..n)
                 .into_par_iter()
                 .flat_map(|ia| {
                     let mut out = Vec::new();
                     for ib in (ia + 1)..n {
-                        if let Some(d) = self.discover_pair(ia, ib) {
+                        if let Some(d) = self.discover_pair(ia, ib, &pair_index) {
                             out.push(d);
                         }
                     }
@@ -784,7 +904,7 @@ impl AvbdEngine {
             let mut out = Vec::new();
             for ia in 0..n {
                 for ib in (ia + 1)..n {
-                    if let Some(d) = self.discover_pair(ia, ib) {
+                    if let Some(d) = self.discover_pair(ia, ib, &pair_index) {
                         out.push(d);
                     }
                 }
@@ -808,7 +928,7 @@ impl AvbdEngine {
             }
             // Persist duals by matching material anchors (5cm window).
             if d.exists {
-                let Some(idx) = self.pairs.iter().position(|p| p.a == ia && p.b == ib) else {
+                let Some(idx) = pair_index.get(&(ia, ib)).copied() else {
                     continue;
                 };
                 seen[idx] = true;
@@ -1108,5 +1228,136 @@ impl AvbdEngine {
         rhs[ANGULAR_OFFSET] += force * axis.x;
         rhs[4] += force * axis.y;
         rhs[5] += force * axis.z;
+    }
+}
+
+#[cfg(test)]
+mod broadphase_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Deterministic xorshift so the scene mix is reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+
+        fn unit(&mut self) -> f32 {
+            self.next_u32() as f32 / u32::MAX as f32
+        }
+
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+    }
+
+    fn mixed_scene(seed: u64) -> AvbdEngine {
+        let mut rng = Rng(seed);
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        for i in 0..48 {
+            let position = Vec3::new(
+                rng.range(-4.0, 4.0),
+                rng.range(-2.0, 2.0),
+                rng.range(-4.0, 4.0),
+            );
+            let body = match i % 4 {
+                0 => RigidBody::new_box(
+                    position,
+                    Vec3::new(
+                        rng.range(0.1, 1.0),
+                        rng.range(0.1, 1.0),
+                        rng.range(0.1, 1.0),
+                    ),
+                    1.0,
+                ),
+                1 => RigidBody::new_sphere(position, rng.range(0.1, 0.7), 1.0),
+                // Large static floor-like box: its inflated interval spans the scene.
+                2 => RigidBody::new_box(position, Vec3::new(4.0, 0.5, 4.0), 0.0),
+                _ => RigidBody::new_box(position, Vec3::splat(0.2), 1.0),
+            };
+            engine.add_body(body);
+        }
+        engine
+    }
+
+    /// The sweep must never lose a pair the exhaustive sphere prefilter admits.
+    #[test]
+    fn sweep_covers_the_sphere_prefilter() {
+        for seed in 1..=32 {
+            let engine = mixed_scene(seed);
+            let spans = engine.sweep_spans().expect("finite scene");
+            let candidates: HashSet<(usize, usize)> = (0..spans.len())
+                .flat_map(|i| AvbdEngine::sweep_neighbours(&spans, i))
+                .collect();
+            let n = engine.bodies.len();
+            for ia in 0..n {
+                for ib in (ia + 1)..n {
+                    let (a, b) = (&engine.bodies[ia], &engine.bodies[ib]);
+                    let admit = (a.position - b.position).length()
+                        <= bound_radius(&a.shape) + bound_radius(&b.shape) + GEN_MARGIN;
+                    if admit {
+                        assert!(
+                            candidates.contains(&(ia, ib)),
+                            "seed {seed}: pair ({ia}, {ib}) lost by the sweep"
+                        );
+                    }
+                }
+            }
+            for &(a, b) in &candidates {
+                assert!(
+                    a < b && b < n,
+                    "seed {seed}: malformed candidate ({a}, {b})"
+                );
+            }
+        }
+    }
+
+    /// Non-finite coordinates fall back to the exhaustive scan instead of
+    /// trusting an interval order NaN breaks.
+    #[test]
+    fn sweep_falls_back_to_the_exhaustive_scan_for_non_finite_positions() {
+        let mut engine = mixed_scene(7);
+        engine.bodies[3].position.x = f32::NAN;
+        assert!(engine.sweep_spans().is_none());
+    }
+
+    /// The pair index must answer exactly like the linear scans it replaces,
+    /// including duplicate entries and pairs whose endpoints were reordered
+    /// by `remove_body`.
+    #[test]
+    fn pair_index_matches_linear_lookup() {
+        let mut engine = mixed_scene(3);
+        let point = |ra: Vec3| AvbdPoint {
+            ra,
+            rb: Vec3::ZERO,
+            lam: [0.0; ANGULAR_OFFSET],
+            pen: [PENALTY_INIT; ANGULAR_OFFSET],
+            stuck: true,
+            roll_lam: [0.0; ANGULAR_OFFSET],
+        };
+        let pair = |a: usize, b: usize, n: Vec3, points: Vec<AvbdPoint>| AvbdPair {
+            a,
+            b,
+            n,
+            mu: [0.0; 2],
+            gap: 0.0,
+            points,
+        };
+        // Inverted endpoint order plus a duplicate: first wins, like `position`.
+        engine.pairs.push(pair(5, 2, Vec3::Y, vec![point(Vec3::X)]));
+        engine.pairs.push(pair(2, 5, Vec3::X, vec![point(Vec3::Y)]));
+        engine.pairs.push(pair(5, 2, Vec3::Z, Vec::new()));
+        let index = engine.pair_index();
+        for ia in 0..engine.bodies.len() {
+            for ib in 0..engine.bodies.len() {
+                let linear = engine.pairs.iter().position(|p| p.a == ia && p.b == ib);
+                assert_eq!(index.get(&(ia, ib)).copied(), linear, "({ia}, {ib})");
+            }
+        }
     }
 }
