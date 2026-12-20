@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=301) reason: "one module of GPU resource builders (storage, textures, samplers, uniforms, struct layouts); the private zero for non-finite constants is the same concern"
 //! Module resources: storage, textures, samplers and workgroup buffers.
 
 use super::SCALAR_WIDTH;
@@ -66,6 +67,9 @@ pub(crate) struct Builders {
     pub(crate) structs: Vec<Vec<u8>>,
     /// Which textures declare the multisampled type (and load sample 0).
     pub(crate) sampling: crate::TextureSampling,
+    /// Private zero `u32` global for materialising non-finite `f32` bits
+    /// without a constant Tint would fold and reject, created on first use.
+    pub(crate) opaque_zero_var: Option<naga::Handle<naga::GlobalVariable>>,
 }
 
 impl Builders {
@@ -92,6 +96,7 @@ impl Builders {
             function_names: HashSet::new(),
             structs: structs.iter().map(|tags| tags.to_vec()).collect(),
             sampling,
+            opaque_zero_var: None,
         }
     }
 

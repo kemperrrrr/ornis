@@ -110,14 +110,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// `NAN`/`INFINITY` constants are ordinary `f32` immediates in its IR, so
     /// the value is materialised as the bits it is instead of being rejected —
     /// or, worse, replaced by a number.
+    ///
+    /// The pattern is XOR-ed with a private zero instead of bitcast straight
+    /// from a literal: Tint folds the literal form to `NaN`/`+inf` and rejects
+    /// the module, while a private-variable read is not a constant and keeps
+    /// the exact value at run time (see `Builders::opaque_zero`).
     pub(crate) fn float_bits(
         &mut self,
         out: &mut naga::Block,
         bits: u32,
     ) -> naga::Handle<naga::Expression> {
+        let zero_var = self.builders.opaque_zero();
+        let zero_ptr = self.expr(out, naga::Expression::GlobalVariable(zero_var));
+        let zero = self.expr(out, naga::Expression::Load { pointer: zero_ptr });
         let word = self.u32_literal(out, bits);
+        let xored = self.binary(out, naga::BinaryOperator::ExclusiveOr, zero, word);
         let ty = scalar(&mut self.builders.module, naga::ScalarKind::Float);
-        self.expr(out, naga::Expression::Bitcast { expr: word, ty })
+        self.expr(out, naga::Expression::Bitcast { expr: xored, ty })
     }
 
     /// Bitcast a stored `u32` word to `f32`.

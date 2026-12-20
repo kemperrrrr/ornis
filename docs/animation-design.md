@@ -253,7 +253,7 @@ writes_lane: JointPose`. Уровни: после `anim_sample` (разные л
 - **Фаза D (L): GPU-скининг.** Joint-storage-буфер, вершинный шейдер
   `Σ w·M·v`, residency-протокол §2.3, per-skeleton выбор CPU/GPU, удаление
   per-frame upload с hot-пути. Критерий: паритет картинки CPU vs GPU
-  (tolerance как `docs/WASM_PIXEL_E2E.md:44-48`: mean ≤ 2/255), upload/кадр → 0
+  (tolerance как в `docs/WASM_PIXEL_E2E.md`, раздел «Golden tolerances»: mean ≤ 2/255), upload/кадр → 0
   при статичной позе (`Both`).
 - **Фаза E (M, опционально): бленд/маски.** `weight` в плеерах, кроссфейд N→M кадров,
   верх/низ маски; иерархия `Parent` + `GlobalTransform` для

@@ -13,6 +13,7 @@ struct UniformStruct0_ {
 var<storage> storage_0_1_: array<f32>;
 @group(0) @binding(0)
 var<uniform> uniform_struct_0_0_: UniformStruct0_;
+var<private> opaque_zero: u32 = 0u;
 @group(0) @binding(2)
 var<storage, read_write> storage_0_2_: array<f32>;
 
@@ -247,35 +248,38 @@ fn cs_main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     let _e329 = (_e327 == floor(_e327));
     let _e336 = pow(abs(_e326), _e327);
     let _e338 = (_e326 < 0f);
-    let _e358 = (_e40 + 1f);
-    let _e362 = bitcast<u32>(_e358);
-    let _e365 = (_e362 & 2147483647u);
-    let _e366 = (bitcast<u32>(2f) & 2147483647u);
-    let _e373 = (_e365 & 2139095040u);
-    let _e374 = (_e366 & 2139095040u);
-    let _e375 = (_e373 >= 8388608u);
-    let _e376 = (_e374 >= 8388608u);
-    let _e382 = select(_e366, ((_e366 & 8388607u) | 8388608u), _e376);
-    let _e388 = ((_e374 >> 23u) - select(0u, 1u, _e376));
-    let _e392 = (_e366 == 2139095040u);
-    let _e398 = (((_e365 >= 2139095040u) || ((_e366 >= 2139095040u) && !(_e392))) || (_e366 == 0u));
-    let _e400 = (_e392 || (_e365 < _e366));
-    fmod_u002e_shift = select((((_e373 >> 23u) - select(0u, 1u, _e375)) - _e388), 0u, (_e398 || _e400));
-    fmod_u002e_remainder = (select(_e365, ((_e365 & 8388607u) | 8388608u), _e375) % _e382);
-    fmod_u002e_divisor = _e382;
+    let _e345 = opaque_zero;
+    let _e355 = opaque_zero;
+    let _e364 = (_e40 + 1f);
+    let _e368 = bitcast<u32>(_e364);
+    let _e371 = (_e368 & 2147483647u);
+    let _e372 = (bitcast<u32>(2f) & 2147483647u);
+    let _e379 = (_e371 & 2139095040u);
+    let _e380 = (_e372 & 2139095040u);
+    let _e381 = (_e379 >= 8388608u);
+    let _e382 = (_e380 >= 8388608u);
+    let _e388 = select(_e372, ((_e372 & 8388607u) | 8388608u), _e382);
+    let _e394 = ((_e380 >> 23u) - select(0u, 1u, _e382));
+    let _e398 = (_e372 == 2139095040u);
+    let _e404 = (((_e371 >= 2139095040u) || ((_e372 >= 2139095040u) && !(_e398))) || (_e372 == 0u));
+    let _e406 = (_e398 || (_e371 < _e372));
+    fmod_u002e_shift = select((((_e379 >> 23u) - select(0u, 1u, _e381)) - _e394), 0u, (_e404 || _e406));
+    fmod_u002e_remainder = (select(_e371, ((_e371 & 8388607u) | 8388608u), _e381) % _e388);
+    fmod_u002e_divisor = _e388;
     loop {
-        let _e410 = fmod_u002e_shift;
-        if (_e410 == 0u) {
+        let _e416 = fmod_u002e_shift;
+        if (_e416 == 0u) {
             break;
         } else {
-            let _e414 = min(_e410, 7u);
-            let _e416 = fmod_u002e_remainder;
-            let _e418 = fmod_u002e_divisor;
-            fmod_u002e_remainder = ((_e416 << _e414) % _e418);
-            fmod_u002e_shift = (_e410 - _e414);
+            let _e420 = min(_e416, 7u);
+            let _e422 = fmod_u002e_remainder;
+            let _e424 = fmod_u002e_divisor;
+            fmod_u002e_remainder = ((_e422 << _e420) % _e424);
+            fmod_u002e_shift = (_e416 - _e420);
         }
     }
-    let _e427 = fmod_u002e_remainder;
-    storage_0_2_[global_invocation_id.x] = (((((((exp(_e26) + ((((floor((_e40 + 0.5f)) + _e46) + _e52) + _e179) + ((sin(_e181) + cos(_e181)) + tan(_e181)))) + _e322) + _e323) + pow(_e323, 0.5f)) + select(select(select(_e336, select(_e336, -(_e336), (fract((abs(_e327) * 0.5f)) == 0.5f)), (_e338 && _e329)), bitcast<f32>(2143289344u), (_e338 && !(_e329))), bitcast<f32>(2139095040u), ((_e326 == 0f) && (_e327 < 0f)))) + atan2(_e16, (_e11 + 3f))) + select(select(bitcast<f32>((bitcast<u32>((f32(_e427) * bitcast<f32>(select(((_e388 - 22u) << 23u), (1u << _e388), (_e388 < 23u))))) | (_e362 & 2147483648u))), _e358, _e400), bitcast<f32>(2143289344u), _e398));
+    let _e433 = fmod_u002e_remainder;
+    let _e448 = opaque_zero;
+    storage_0_2_[global_invocation_id.x] = (((((((exp(_e26) + ((((floor((_e40 + 0.5f)) + _e46) + _e52) + _e179) + ((sin(_e181) + cos(_e181)) + tan(_e181)))) + _e322) + _e323) + pow(_e323, 0.5f)) + select(select(select(_e336, select(_e336, -(_e336), (fract((abs(_e327) * 0.5f)) == 0.5f)), (_e338 && _e329)), bitcast<f32>((_e345 ^ 2143289344u)), (_e338 && !(_e329))), bitcast<f32>((_e355 ^ 2139095040u)), ((_e326 == 0f) && (_e327 < 0f)))) + atan2(_e16, (_e11 + 3f))) + select(select(bitcast<f32>((bitcast<u32>((f32(_e433) * bitcast<f32>(select(((_e394 - 22u) << 23u), (1u << _e394), (_e394 < 23u))))) | (_e368 & 2147483648u))), _e364, _e406), bitcast<f32>((_e448 ^ 2143289344u)), _e404));
     return;
 }

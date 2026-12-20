@@ -354,6 +354,7 @@ mod loops;
 mod lowerer;
 mod memory;
 mod memory_ops;
+mod opaque;
 mod pow;
 mod prune;
 mod stage;
