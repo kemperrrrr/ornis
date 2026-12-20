@@ -62,46 +62,29 @@ fn edge_holds(pixels: &[u8]) -> bool {
 }
 
 /// Opens an adapter + device + queue. The adapter is returned because
-/// [`negotiate_sample_count`] needs it; this is why this is not the shared
-/// [`crate::try_headless_device`] (device/queue only — pairing a re-requested
-/// adapter with an unrelated device would be a correctness hazard).
+/// [`negotiate_sample_count`] needs it; the shared context hands out the
+/// same cached adapter the device was requested from.
 fn open_adapter() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            display: None,
-        });
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-        {
-            Ok(adapter) => adapter,
-            Err(err) => {
-                assert!(
-                    !crate::gpu_required(),
-                    "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {err}"
-                );
-                return None;
-            }
-        };
-        let (device, queue) = match adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                assert!(
-                    !crate::gpu_required(),
-                    "ORNIS_REQUIRE_GPU is set but no wgpu device: {err}"
-                );
-                return None;
-            }
-        };
-        Some((adapter, device, queue))
-    })
+    let adapter = match crate::gpu_test::adapter() {
+        Ok(adapter) => adapter.clone(),
+        Err(error) => {
+            assert!(
+                !crate::gpu_required(),
+                "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {error}"
+            );
+            return None;
+        }
+    };
+    match crate::gpu_test::device(wgpu::Features::empty(), false) {
+        Ok((device, queue)) => Some((adapter, device, queue)),
+        Err(error) => {
+            assert!(
+                !crate::gpu_required(),
+                "ORNIS_REQUIRE_GPU is set but no wgpu device: {error}"
+            );
+            None
+        }
+    }
 }
 
 fn render_shift(device: &wgpu::Device, queue: &wgpu::Queue, shift: u32) -> Vec<u8> {

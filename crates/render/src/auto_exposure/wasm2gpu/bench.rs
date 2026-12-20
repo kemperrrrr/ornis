@@ -79,30 +79,17 @@ struct ProductionFrame<'a> {
 }
 
 fn open_session(warmup: usize, repeats: usize) -> Option<Session> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        backend_options: Default::default(),
-        memory_budget_thresholds: Default::default(),
-        display: None,
-    });
-    let adapter =
-        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        {
-            Ok(adapter) => adapter,
-            Err(err) => return no_adapter(err.to_string()),
-        };
+    // Shared cached instance/adapter and serialized device creation
+    // (issue #143).
+    let adapter = match crate::gpu_test::adapter() {
+        Ok(adapter) => adapter,
+        Err(err) => return no_adapter(err.to_string()),
+    };
     let info = adapter.get_info();
-    let (device, queue) =
-        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("wasm2gpu auto-exposure A/B"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        })) {
-            Ok(pair) => pair,
-            Err(err) => return no_adapter(err.to_string()),
-        };
+    let (device, queue) = match crate::gpu_test::device(wgpu::Features::empty(), false) {
+        Ok(pair) => pair,
+        Err(err) => return no_adapter(err),
+    };
     Some(Session {
         header: adapter_header(&info, warmup, repeats),
         device,

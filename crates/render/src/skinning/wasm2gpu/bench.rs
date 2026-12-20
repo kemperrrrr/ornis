@@ -67,32 +67,20 @@ struct Session {
 
 impl Session {
     fn open(report: &mut String) -> Option<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: Default::default(),
-            memory_budget_thresholds: Default::default(),
-            display: None,
-        });
-        let adapter = match pollster::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        ) {
+        // Shared cached instance/adapter and serialized device creation
+        // (issue #143).
+        let adapter = match crate::gpu_test::adapter() {
             Ok(adapter) => adapter,
-            Err(err) => return no_adapter(&err.to_string()),
+            Err(err) => return no_adapter(err),
         };
         let info = adapter.get_info();
         report.push_str(&format!(
             "adapter: {}\nbackend: {:?}\ndevice_type: {:?}\n",
             info.name, info.backend, info.device_type,
         ));
-        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("wasm2gpu skinning A/B"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        })) {
+        match crate::gpu_test::device(wgpu::Features::empty(), false) {
             Ok((device, queue)) => Some(Self { device, queue }),
-            Err(err) => no_adapter(&err.to_string()),
+            Err(err) => no_adapter(&err),
         }
     }
 }
