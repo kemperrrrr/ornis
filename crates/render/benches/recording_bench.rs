@@ -39,24 +39,6 @@ const FAR: f32 = 10.0;
 /// Default dielectric specular roughness for the bench material.
 const DEFAULT_ROUGHNESS: f32 = 0.5;
 
-async fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        backend_options: wgpu::BackendOptions::default(),
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        display: None,
-    });
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions::default())
-        .await
-        .ok()?;
-    adapter
-        .request_device(&wgpu::DeviceDescriptor::default())
-        .await
-        .ok()
-}
-
 fn target_view(device: &wgpu::Device) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
@@ -78,7 +60,7 @@ fn target_view(device: &wgpu::Device) -> wgpu::TextureView {
 }
 
 fn bench_recording(c: &mut Criterion) {
-    let Some((device, queue)) = pollster::block_on(device()) else {
+    let Some((device, queue)) = ornis_render::try_headless_device() else {
         eprintln!("SKIP: no wgpu adapter (run on any machine with lavapipe/GPU)");
         return;
     };

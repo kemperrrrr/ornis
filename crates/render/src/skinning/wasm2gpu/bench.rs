@@ -71,7 +71,7 @@ impl Session {
         // (issue #143).
         let adapter = match crate::gpu_test::adapter() {
             Ok(adapter) => adapter,
-            Err(err) => return no_adapter(err),
+            Err(err) => return no_adapter(&err),
         };
         let info = adapter.get_info();
         report.push_str(&format!(

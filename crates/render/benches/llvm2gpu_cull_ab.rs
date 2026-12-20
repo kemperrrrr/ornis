@@ -121,28 +121,12 @@ struct Device {
 }
 
 fn device() -> Option<Device> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        memory_budget_thresholds: Default::default(),
-        backend_options: Default::default(),
-        display: None,
-    });
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
+    // One shared instance/adapter and a serialized, cached device (#527);
+    // `WGPU_BACKEND` selects the backends in `ornis_render::gpu_test`.
+    let adapter = ornis_render::gpu_test::adapter().ok()?;
     let info = adapter.get_info();
     let features = wgpu::Features::TIMESTAMP_QUERY & adapter.features();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("llvm2gpu cull ab"),
-        default_queue: wgpu::QueueDescriptor { label: None },
-        required_features: features,
-        required_limits: wgpu::Limits::default(),
-        memory_hints: Default::default(),
-        trace: Default::default(),
-        experimental_features: Default::default(),
-    }))
-    .ok()?;
+    let (device, queue) = ornis_render::gpu_test::device(features, false).ok()?;
     Some(Device {
         timestamps: device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
         period_ns: queue.get_timestamp_period(),

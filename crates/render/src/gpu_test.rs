@@ -6,7 +6,7 @@
 //! SIGSEGV in `vkGetDeviceProcAddr` inside `vkCreateDevice`, about one run in
 //! ten). One instance, one adapter and one cached device per successful
 //! request remove both sides of that race: the whole device acquisition
-//! (cache lookup and `vkCreateDevice`) runs under [`DEVICE_LOCK`], and no
+//! (cache lookup and `vkCreateDevice`) runs under `DEVICE_LOCK`, and no
 //! device is torn down while the test binary runs because the caches are
 //! process-lifetime `OnceLock`s. A `wgpu::Device` is a cloneable handle, so
 //! dropping a test's copy never destroys the underlying device. A failed
@@ -72,18 +72,27 @@ pub(crate) fn context() -> Result<&'static GpuContext, &'static str> {
 }
 
 /// The shared adapter (the instance stays alive behind it).
-pub(crate) fn adapter() -> Result<&'static wgpu::Adapter, &'static str> {
-    context().map(|context| &context.adapter)
+///
+/// Integration-test and bench binaries reach this through the `test-util`
+/// feature; the in-crate tests through `cfg(test)`. `WGPU_BACKEND` selects
+/// the instance backends (see the module docs).
+pub fn adapter() -> Result<&'static wgpu::Adapter, String> {
+    context()
+        .map(|context| &context.adapter)
+        .map_err(str::to_owned)
 }
 
 /// A cached device for `wanted` features (intersected with the adapter's)
 /// and the requested limits, or the request error.
 ///
-/// The whole acquisition runs under [`DEVICE_LOCK`]: a successful device is
+/// The whole acquisition runs under `DEVICE_LOCK`: a successful device is
 /// cached and every later request clones the same handle, while a failed
 /// request is returned and retried by the next caller. The device is never
 /// dropped during the run, so creation cannot race a teardown.
-pub(crate) fn device(
+///
+/// Integration-test and bench binaries reach this through the `test-util`
+/// feature, exactly like [`adapter`].
+pub fn device(
     wanted: wgpu::Features,
     raise_storage_limit: bool,
 ) -> Result<(wgpu::Device, wgpu::Queue), String> {

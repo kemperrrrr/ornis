@@ -65,9 +65,18 @@ pub mod gpu_culling;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_resources;
 /// Shared GPU-test context (cached instance/adapter, serialized device
-/// creation) behind the headless test bootstraps.
+/// creation) behind the headless test bootstraps and the integration-test /
+/// bench harnesses: one `wgpu::Instance`/`wgpu::Adapter` per process and a
+/// global lock around every `request_device`.
+///
+/// `#[doc(hidden)]`: public only so integration-test and bench binaries
+/// (separate crate roots that never compile this library under `cfg(test)`)
+/// reach it under the `test-util` feature; the package's own dev-dependency
+/// on itself enables that feature for every test and bench build. Not a
+/// stable API.
 #[cfg(any(test, feature = "test-util"))]
-mod gpu_test;
+#[doc(hidden)]
+pub mod gpu_test;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
 pub mod ibl;
 mod legacy_tangent;

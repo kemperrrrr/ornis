@@ -11,24 +11,10 @@ const H: u32 = 90;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 fn try_adapter() -> Option<(wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            display: None,
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-            .ok()?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await
-            .ok()?;
-        Some((device, queue))
-    })
+    // The shared per-process instance/adapter and the serialized, cached
+    // device of `ornis_render::gpu_test` (#527); `WGPU_BACKEND` is honoured
+    // there.
+    ornis_render::gpu_test::device(wgpu::Features::empty(), false).ok()
 }
 
 fn surface_config() -> wgpu::SurfaceConfiguration {
