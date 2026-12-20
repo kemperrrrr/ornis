@@ -42,7 +42,7 @@ fn auto_run(walk_pairs: u64) -> Option<Vec<bool>> {
     };
     let mut runs = Vec::with_capacity(AUTO_RUNS);
     for _ in 0..AUTO_RUNS {
-        runs.push(bench.frames(&mut cull, (&view, &instances), &record)?);
+        runs.push(bench.frames(&mut cull, (&view, &instances), record)?);
     }
     let run: Run = runs.pop()?;
     assert_dag_parity(&run, &dag, &bench, &view);
