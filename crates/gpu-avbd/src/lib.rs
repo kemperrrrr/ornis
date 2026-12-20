@@ -1861,6 +1861,17 @@ struct GearSide {
 }
 
 impl GearSide {
+    /// Neutral side for records that are not gears.
+    const NEUTRAL: Self = Self {
+        a: 0,
+        b: 0,
+        angular: 0,
+        axis: [0.0; 3],
+        ra: [0.0; 3],
+        rb: [0.0; 3],
+        coord: 0.0,
+    };
+
     /// Resolve side `k` of the gear record at `gear_base`.
     ///
     /// Mirrors the CPU `joint_coordinate` + `gear_sides` unwrap: the raw
@@ -1950,6 +1961,16 @@ struct GearRow {
     a: GearSide,
     b: GearSide,
     ratio: f32,
+}
+
+impl GearRow {
+    /// Neutral tail for records that are not gears: no coordinated sides are
+    /// resolved, so a non-gear joint pays no extra scene loads on the hot path.
+    const NEUTRAL: Self = Self {
+        a: GearSide::NEUTRAL,
+        b: GearSide::NEUTRAL,
+        ratio: 0.0,
+    };
 }
 
 /// SixDof per-axis config plus the dual-owned one-sided limit state.
@@ -2067,10 +2088,16 @@ impl JointDual {
         let a_body = scene.load(base + SCENE_JOINT_A) as u32;
         let b_body = scene.load(base + SCENE_JOINT_B) as u32;
         let kind = scene.load(base + SCENE_JOINT_KIND) as u32;
-        let gear = GearRow {
-            a: GearSide::load(poses, scene, joints_off, base, 0),
-            b: GearSide::load(poses, scene, joints_off, base, 1),
-            ratio: scene.load(base + SCENE_JOINT_RATIO),
+        // Only a gear resolves the two coordinated records: every other kind
+        // keeps the neutral tail without touching the scene again.
+        let gear = if kind == JOINT_KIND_GEAR {
+            GearRow {
+                a: GearSide::load(poses, scene, joints_off, base, 0),
+                b: GearSide::load(poses, scene, joints_off, base, 1),
+                ratio: scene.load(base + SCENE_JOINT_RATIO),
+            }
+        } else {
+            GearRow::NEUTRAL
         };
         Self {
             a: JointBody::load(systems, poses, a_body),

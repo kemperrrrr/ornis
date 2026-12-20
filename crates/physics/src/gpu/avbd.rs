@@ -1444,6 +1444,7 @@ fn staged_joint_endpoints(
                     .get(base + ornis_gpu_avbd::SCENE_JOINT_GB as usize + side)
                     .copied()
                     .and_then(super::avbd_scene::exact_u32)
+                    .filter(|referenced| (*referenced as usize) < scene.joints)
                     .ok_or_else(&malformed)?;
                 let rbase = (referenced as usize)
                     .checked_mul(crate::gpu::JOINT_WORDS)

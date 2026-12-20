@@ -129,9 +129,6 @@ pub enum GpuContactSceneError {
         /// Joint record index.
         joint: usize,
     },
-    /// A joint kind has no packed device record.
-    #[error("joint {joint} kind {kind} is not represented by the GPU scene")]
-    UnsupportedJointKind { joint: usize, kind: &'static str },
     /// A gear side references a joint record outside the packed joint list.
     #[error(
         "gear joint {joint} side {side} references joint {referenced}, outside the packed joint list"

@@ -2362,9 +2362,10 @@ impl AvbdEngine {
     ///
     /// # Errors
     /// Returns an error for self-contacts, out-of-roster endpoints, indices
-    /// that cannot cross the packed device ABI, or a joint kind the device
-    /// scene does not stage ([`crate::gpu::GpuContactSceneError::UnsupportedJointKind`],
-    /// which names the joint and its kind instead of dropping the constraint).
+    /// that cannot cross the packed device ABI, or a malformed gear reference
+    /// ([`crate::gpu::GpuContactSceneError::GearReferenceOutOfRange`] /
+    /// [`crate::gpu::GpuContactSceneError::GearReferenceKind`]) instead of
+    /// dropping the constraint.
     #[cfg(feature = "gpu")]
     // qual:allow(iosp) reason: "one packing pass interleaves pairs, points and joint records; the returned ranges are its result"
     pub fn gpu_contact_scene(
@@ -2451,12 +2452,10 @@ impl AvbdEngine {
     /// with ALPHA regularization, duals, per-axis penalties, ball-socket
     /// geometric stiffness, hinge/slide angular rows and one-sided limits,
     /// mirroring `AvbdEngine::solve_body`. `Distance`, `Rope`, `Spring`,
-    /// `Wheel`, `SixDof` and `Motor` have no host-row reference: they are
-    /// assembled only from the packed scene on device. `Gear` is declined by
-    /// [`AvbdEngine::gpu_scene_supported`], so the scene keeps the CPU sweep
-    /// rather than losing the constraint. The packed-scene device path ignores
-    /// these compatibility rows (`joint_count > 0`); they remain the staged
-    /// host reference for `avbd_stage_multi_solve`.
+    /// `Wheel`, `SixDof`, `Motor` and `Gear` have no host-row reference: they
+    /// are assembled only from the packed scene on device. The packed-scene
+    /// device path ignores these compatibility rows (`joint_count > 0`); they
+    /// remain the staged host reference for `avbd_stage_multi_solve`.
     ///
     /// **Keep in sync with `AvbdEngine::solve_body`** (`avbd/assembly.rs`).
     #[cfg(feature = "gpu")]
