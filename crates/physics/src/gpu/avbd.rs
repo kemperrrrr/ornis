@@ -10,11 +10,11 @@
 //! ([`GpuAvbdMultiSystem`] + flattened [`GpuAvbdRow`], pure-angular rows
 //! included) with dense 6x6 LDL; `cs_main_dual`
 //! (`crate::gpu::avbd_dual_wgsl`, `avbd_dual_generated.wgsl`) is the scalar
-//! dual update (`crate::gpu::WgpuAvbdDualSolver`), while
-//! `cs_main_contact_dual` applies the full contact gates (elliptical Coulomb
-//! cone on the packed friction frame, rolling/torsion couples) in a packed
-//! scene and shares the unified colour-loop submission with primal and joint
-//! dual work. This module owns what the
+//! dual update (`crate::gpu::WgpuAvbdDualSolver`), while `cs_main_scene_dual`
+//! applies the full contact gates (elliptical Coulomb cone on the packed
+//! friction frame, rolling/torsion couples) and every supported joint gate in
+//! one dispatch over a packed scene, sharing the unified colour-loop
+//! submission with the primal work. This module owns what the
 //! kernels read and what the host stages: [`GpuAvbdMass`] and the CPU
 //! references ([`avbd_inertial_hessian_diag`], [`avbd_diag_solve_cpu`],
 //! [`avbd_stamp_row_cpu`], [`avbd_stamp_angular_row_cpu`],
@@ -35,9 +35,7 @@ use ornis_macros::WgslStruct;
 mod multi_colors;
 mod multi_dual;
 
-pub use multi_dual::{
-    AVBD_CONTACT_DUAL_ENTRY, AVBD_JOINT_DUAL_ENTRY, avbd_contact_dual_wgsl, avbd_joint_dual_wgsl,
-};
+pub use multi_dual::{AVBD_SCENE_DUAL_ENTRY, avbd_scene_dual_wgsl};
 
 use super::{GpuBodyState, GpuDispatchError};
 use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, SPATIAL_DOF, solve_6x6, world_inertia};
@@ -1546,7 +1544,7 @@ struct ColorSlots {
     /// the lifetime of the buffers.
     bind_groups: Vec<std::sync::OnceLock<wgpu::BindGroup>>,
     /// Dual-kernel bind group: reads the slot-0 systems by body index.
-    contact_dual_bind_group: std::sync::OnceLock<wgpu::BindGroup>,
+    scene_dual_bind_group: std::sync::OnceLock<wgpu::BindGroup>,
 }
 
 fn slot_bytes(
@@ -1638,7 +1636,7 @@ impl ColorSlots {
             row_buf,
             readback_ok,
             bind_groups: (0..capacity).map(|_| std::sync::OnceLock::new()).collect(),
-            contact_dual_bind_group: std::sync::OnceLock::new(),
+            scene_dual_bind_group: std::sync::OnceLock::new(),
         })
     }
 
@@ -1696,10 +1694,9 @@ pub struct WgpuAvbdMultiSolver {
     device: std::sync::Arc<wgpu::Device>,
     queue: std::sync::Arc<wgpu::Queue>,
     pipeline: wgpu::ComputePipeline,
-    contact_dual_pipeline: wgpu::ComputePipeline,
-    joint_dual_pipeline: wgpu::ComputePipeline,
+    scene_dual_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    contact_dual_layout: wgpu::BindGroupLayout,
+    scene_dual_layout: wgpu::BindGroupLayout,
     /// Owning staging state: the sweep writes `sys_buf`/`row_buf` and maps the
     /// readback buffers through `&self`, so two *concurrent* sweeps on one
     /// solver would overwrite each other's staging and re-map a live readback.
@@ -2038,18 +2035,17 @@ impl WgpuAvbdMultiSolver {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let mut contact_dual_entries = bind_group_entries;
-        contact_dual_entries[4] = storage(MULTI_BINDING_POSES, true);
-        contact_dual_entries[5] = storage(MULTI_BINDING_SCENE, false);
-        let contact_dual_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("physics_avbd_contact_dual_bgl"),
-                entries: &contact_dual_entries,
-            });
-        let contact_dual_pipeline_layout =
+        let mut scene_dual_entries = bind_group_entries;
+        scene_dual_entries[4] = storage(MULTI_BINDING_POSES, true);
+        scene_dual_entries[5] = storage(MULTI_BINDING_SCENE, false);
+        let scene_dual_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("physics_avbd_scene_dual_bgl"),
+            entries: &scene_dual_entries,
+        });
+        let scene_dual_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("physics_avbd_contact_dual_layout"),
-                bind_group_layouts: &[Some(&contact_dual_layout)],
+                label: Some("physics_avbd_scene_dual_layout"),
+                bind_group_layouts: &[Some(&scene_dual_layout)],
                 immediate_size: 0,
             });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -2060,28 +2056,14 @@ impl WgpuAvbdMultiSolver {
             compilation_options: Default::default(),
             cache: None,
         });
-        let dual_shader = compile_avbd_shader(
-            &device,
-            "physics_avbd_contact_dual",
-            avbd_contact_dual_wgsl(),
-        );
-        let contact_dual_pipeline =
+        let dual_shader =
+            compile_avbd_shader(&device, "physics_avbd_scene_dual", avbd_scene_dual_wgsl());
+        let scene_dual_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("physics_avbd_contact_dual_pipeline"),
-                layout: Some(&contact_dual_pipeline_layout),
+                label: Some("physics_avbd_scene_dual_pipeline"),
+                layout: Some(&scene_dual_pipeline_layout),
                 module: &dual_shader,
-                entry_point: Some(AVBD_CONTACT_DUAL_ENTRY),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-        let joint_dual_shader =
-            compile_avbd_shader(&device, "physics_avbd_joint_dual", avbd_joint_dual_wgsl());
-        let joint_dual_pipeline =
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("physics_avbd_joint_dual_pipeline"),
-                layout: Some(&contact_dual_pipeline_layout),
-                module: &joint_dual_shader,
-                entry_point: Some(AVBD_JOINT_DUAL_ENTRY),
+                entry_point: Some(AVBD_SCENE_DUAL_ENTRY),
                 compilation_options: Default::default(),
                 cache: None,
             });
@@ -2160,10 +2142,9 @@ impl WgpuAvbdMultiSolver {
             device,
             queue,
             pipeline,
-            contact_dual_pipeline,
-            joint_dual_pipeline,
+            scene_dual_pipeline,
             bind_group_layout,
-            contact_dual_layout,
+            scene_dual_layout,
             color_slots: std::sync::Mutex::new(color_slots),
             systems_binding,
             rows_binding,
@@ -2304,15 +2285,15 @@ impl WgpuAvbdMultiSolver {
 
     /// Dual-kernel bind group, cached with the slot buffers it references.
     ///
-    /// The dual kernels read `systems` by body index (mass only, identical in
+    /// The dual kernel reads `systems` by body index (mass only, identical in
     /// every colour slot), so slot 0's range is bound. The group lives in
     /// [`ColorSlots`] so growing the slots cannot leave a stale binding behind.
-    fn contact_dual_bind_group<'a>(&self, slots: &'a ColorSlots) -> &'a wgpu::BindGroup {
-        slots.contact_dual_bind_group.get_or_init(|| {
+    fn scene_dual_bind_group<'a>(&self, slots: &'a ColorSlots) -> &'a wgpu::BindGroup {
+        slots.scene_dual_bind_group.get_or_init(|| {
             let count_offset = self.device.limits().min_uniform_buffer_offset_alignment as u64;
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("physics_avbd_contact_dual_bg"),
-                layout: &self.contact_dual_layout,
+                label: Some("physics_avbd_scene_dual_bg"),
+                layout: &self.scene_dual_layout,
                 entries: &self.colour_bind_group_entries(slots, 0, count_offset),
             })
         })
@@ -2811,7 +2792,7 @@ impl WgpuAvbdMultiSolver {
         let bind_group = self.color_bind_group(&slots, 0);
         self.encode_primal_pass(&mut encoder, bind_group, groups);
         if let Some(metadata) = dual_metadata {
-            self.encode_contact_dual_readback(&mut encoder, &slots, metadata)?;
+            self.encode_scene_dual_readback(&mut encoder, &slots, metadata)?;
         }
         // Copy only the live prefix: the deltas the kernel wrote and their flags.
         encoder.copy_buffer_to_buffer(
