@@ -99,12 +99,31 @@ chrome.stdio[4].on('data', (chunk) => {
   }
 });
 
+// A request that never answers (a hung browser, a lost navigation) must not
+// hang the harness forever.
+const requestTimeoutMs = 60000;
+
 function send(method, params = {}, sessionId) {
   const id = nextId++;
   const message = { id, method, params };
   if (sessionId) message.sessionId = sessionId;
   chrome.stdio[3].write(`${JSON.stringify(message)}\0`);
-  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => fail(`${method} got no answer in ${requestTimeoutMs} ms`),
+      requestTimeoutMs,
+    );
+    pending.set(id, {
+      resolve: (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      reject: (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    });
+  });
 }
 
 function fail(reason) {

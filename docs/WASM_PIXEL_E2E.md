@@ -26,9 +26,9 @@ This is recorded honestly, not papered over:
 ## Manual run
 
 Prerequisites: `cargo`, `node` (the screenshot driver is plain Node, no npm
-packages), `wasm-pack`, a browser (`chromium`/`google-chrome`/`firefox`) or a
-playwright cache. The harness supplies the WebGPU launch flags itself, so no
-manual adapter setup is needed.
+packages), `npx` (only for `ORNIS_E2E_INSTALL=1`), `wasm-pack`, a browser
+(`chromium`/`google-chrome`/`firefox`) or a playwright cache. The harness
+supplies the WebGPU launch flags itself, so no manual adapter setup is needed.
 
 ```sh
 cargo xtask e2e [--port 3420] [--out /tmp/ornis-e2e]
@@ -42,17 +42,23 @@ for the Dioxus shell), starts `cargo run --features editor-only` (fixed port
 through `xtask/src/e2e_screenshot.mjs`: Chromium (system binary or the one in
 the playwright cache) driven over the Chrome DevTools Protocol with
 `--enable-unsafe-webgpu`, the SwiftShader flags, and
-`--enable-features=CDPScreenshotNewSurface`. The shot is taken only after
-`window.OrnisViewport.onReady`, so it pins a rendered frame rather than a
-boot-time blank. When ImageMagick `compare` exists and
-`editor-v2/e2e_golden.png` is present the task reports the RMSE. Any missing
-capability is an honest `SKIP` (exit 0).
+`--enable-features=CDPScreenshotNewSurface`. On the Chromium path the shot is
+taken only after `window.OrnisViewport.onReady`, so it pins a rendered frame
+rather than a boot-time blank (Firefox has no such hook and shoots at load).
+When ImageMagick `compare` exists and `editor-v2/e2e_golden.png` is present the
+task reports the RMSE and exits non-zero when it exceeds the gate below. Any
+missing capability is an honest `SKIP` (exit 0).
 
 ## Golden tolerances (never bytewise)
 
 - max per-pixel absolute diff ≤ 12/255,
 - mean absolute diff ≤ 2/255,
 - mismatched-pixel fraction ≤ 0.5%.
+
+The harness enforces the mean bound as `RMSE ≤ 2/255` (RMSE is never below
+the mean absolute diff, so this is at least as strict) and exits non-zero
+when an existing golden is exceeded; the per-pixel and fraction bounds remain
+a manual check of the reported metric.
 
 First run bootstraps the golden: with no `editor-v2/e2e_golden.png` the
 harness stores the screenshot under `--out` for manual review; promote it

@@ -12,9 +12,10 @@
 //!
 //! # Errors
 //!
-//! Exits non-zero only on bad CLI usage. Every missing environment
-//! capability (toolchain, browser, adapter, golden) is a `SKIP` with
-//! exit 0, never a failure.
+//! Exits non-zero on bad CLI usage and when an existing golden is exceeded
+//! (or its metric cannot be read). Every missing environment capability
+//! (toolchain, browser, adapter, golden) is a `SKIP` with exit 0, never a
+//! failure.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -95,9 +96,13 @@ fn probe_browser() -> Option<String> {
     None
 }
 
-/// `true` when a playwright browser cache already exists for this user.
+/// `true` when a Playwright Chromium executable is already cached.
+///
+/// The cache directory alone is not enough: a Playwright install can hold
+/// only the ffmpeg/headless-shell entries, and the harness would then report
+/// a misleading "screenshot failed (likely no WebGPU adapter)".
 fn playwright_cached() -> bool {
-    playwright_cache_roots().iter().any(|d| d.is_dir())
+    playwright_chromium().is_some()
 }
 
 /// Every Playwright browser cache root this platform can use.
@@ -113,7 +118,8 @@ fn playwright_cache_roots() -> Vec<PathBuf> {
 /// The Chromium executable inside the Playwright cache, if one is installed.
 ///
 /// Playwright's `screenshot` CLI has no way to forward launch flags, so the
-/// harness launches this binary directly with [`CHROMIUM_WEBGPU_FLAGS`].
+/// harness launches this binary directly with the WebGPU flags embedded in
+/// [`SCREENSHOT_DRIVER`].
 fn playwright_chromium() -> Option<PathBuf> {
     playwright_chromium_in(&playwright_cache_roots())
 }
@@ -153,13 +159,13 @@ fn playwright_chromium_in(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// Breadth-first search for a known Chromium executable name under `dir`,
+/// Depth-first search for a known Chromium executable name under `dir`,
 /// bounded in depth: the cache layout differs per platform and Playwright
 /// version, the executable name does not.
 fn find_chromium_executable(dir: &Path) -> Option<PathBuf> {
     const MAX_DEPTH: usize = 6;
-    let mut queue = vec![(dir.to_path_buf(), 0usize)];
-    while let Some((current, depth)) = queue.pop() {
+    let mut pending = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&current) else {
             continue;
         };
@@ -167,7 +173,7 @@ fn find_chromium_executable(dir: &Path) -> Option<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 if depth < MAX_DEPTH {
-                    queue.push((path, depth + 1));
+                    pending.push((path, depth + 1));
                 }
             } else if path
                 .file_name()
@@ -314,7 +320,33 @@ fn write_screenshot_driver(out_png: &Path) -> Option<PathBuf> {
     Some(driver)
 }
 
-/// Compare `frame` against the golden (or bootstrap it). Always exit 0.
+/// RMSE bound for the golden compare.
+///
+/// The documented mean-absolute tolerance (2/255) applied to RMSE. RMSE is
+/// never below the mean absolute difference, so this is at least as strict
+/// as the documented mean gate; the per-pixel and fraction gates still need
+/// a manual look at the metric.
+const RMSE_GATE: f64 = 2.0 / 255.0;
+
+/// The normalized RMSE ImageMagick printed, if it is parseable.
+///
+/// `compare -metric RMSE` prints `absolute (normalized)`, e.g. `0 (0)` or
+/// `1234.5 (0.0188)`; the normalized value is the one the gate uses.
+fn rmse_value(output: &str) -> Option<f64> {
+    let text = output.trim();
+    let value = text
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(value, _)| value)
+        .unwrap_or(text)
+        .trim();
+    value.parse::<f64>().ok()
+}
+
+/// Compare `frame` against the golden, or bootstrap the golden.
+///
+/// Exits 1 when the RMSE exceeds [`RMSE_GATE`] and 2 when the metric cannot
+/// be read at all; a missing golden or ImageMagick is still an honest skip.
 fn compare_golden(root: &Path, frame: &Path) -> ! {
     let golden = root.join("editor-v2/e2e_golden.png");
     if !golden.is_file() {
@@ -326,33 +358,47 @@ fn compare_golden(root: &Path, frame: &Path) -> ! {
         );
         exit(0);
     }
-    if have("compare") {
-        let out = Command::new("compare")
-            .arg("-metric")
-            .arg("RMSE")
-            .arg(&golden)
-            .arg(frame)
-            .arg("null:")
-            .output();
-        match out {
-            Ok(o) => println!(
-                "RMSE: {}",
-                String::from_utf8_lossy(&[o.stdout, o.stderr].concat())
-                    .trim()
-                    .replace('\n', " | ")
-            ),
-            Err(e) => println!("compare failed to run: {e}"),
-        }
-        println!("{GATE_TEXT}");
-        println!("(automated threshold parsing is manual for now — inspect the RMSE above)");
-    } else {
+    if !have("compare") {
         println!(
             "no ImageMagick 'compare' — stored {} next to {} for manual review",
             frame.display(),
             golden.display()
         );
+        exit(0);
     }
-    exit(0);
+    let output = match Command::new("compare")
+        .arg("-metric")
+        .arg("RMSE")
+        .arg(&golden)
+        .arg(frame)
+        .arg("null:")
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            println!("compare failed to run: {error}");
+            exit(2);
+        }
+    };
+    let metric = String::from_utf8_lossy(&[output.stdout, output.stderr].concat())
+        .trim()
+        .replace('\n', " | ");
+    println!("RMSE: {metric}");
+    println!("{GATE_TEXT}");
+    match rmse_value(&metric) {
+        Some(rmse) if rmse <= RMSE_GATE => {
+            println!("RMSE gate: PASS ({rmse:.6} <= {RMSE_GATE:.6})");
+            exit(0);
+        }
+        Some(rmse) => {
+            println!("RMSE gate: FAIL ({rmse:.6} > {RMSE_GATE:.6})");
+            exit(1);
+        }
+        None => {
+            println!("RMSE gate: FAIL (unreadable metric '{metric}')");
+            exit(2);
+        }
+    }
 }
 
 fn spawn_server(root: &Path, editor_dir: &Path) -> Child {
@@ -502,6 +548,9 @@ pub fn e2e(args: &[String]) {
                     if !ok {
                         skip("playwright browser install failed");
                     }
+                    if !playwright_cached() {
+                        skip("playwright cache still has no chromium executable");
+                    }
                 } else {
                     skip(
                         "no browser binary and no playwright cache \
@@ -598,6 +647,15 @@ mod tests {
         assert!(text.contains("--enable-unsafe-webgpu"));
         assert!(text.contains("#canvas"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `compare -metric RMSE` prints `absolute (normalized)`; the gate reads
+    /// the normalized value and refuses to guess when the line is not one.
+    #[test]
+    fn rmse_parses_the_normalized_metric() {
+        assert_eq!(rmse_value("0 (0)"), Some(0.0));
+        assert_eq!(rmse_value("1234.5 (0.0188)"), Some(0.0188));
+        assert_eq!(rmse_value("compare: images must have the same size"), None);
     }
 
     /// The Playwright cache nests the executable behind a platform- and
