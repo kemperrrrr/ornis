@@ -2,7 +2,8 @@
 //!
 //! Each colour owns a system/row slot in the shared buffers. One compute pass
 //! per iteration records the primal dispatches in colour order, then the
-//! contact and joint duals; a sweep repeats that pass for every solver
+//! scene dual (contact pairs and joint records in one dispatch); a sweep
+//! repeats that pass for every solver
 //! iteration inside **one** submission, followed by a single final pose
 //! readback. Poses and dual state stay in their device buffers, so the host
 //! pays no per-iteration round trip.
