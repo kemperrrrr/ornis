@@ -107,10 +107,15 @@ const PARAMS_USAGE: wgpu::BufferUsages =
 /// Usage of the walk buffer: only the kernel writes and reads it.
 const WALKED_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE;
 /// Usage of the walk's counts: the kernel counts into them, the host
-/// zeroes them before every walk, the device gates read them back.
+/// zeroes them before every walk, and with `test-util` the device gates
+/// read them back.
 const COUNTS_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_DST)
-    .union(wgpu::BufferUsages::COPY_SRC);
+    .union(if cfg!(feature = "test-util") {
+        wgpu::BufferUsages::COPY_SRC
+    } else {
+        wgpu::BufferUsages::empty()
+    });
 /// Usage of the passes' dispatch args.
 const DISPATCH_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::INDIRECT);

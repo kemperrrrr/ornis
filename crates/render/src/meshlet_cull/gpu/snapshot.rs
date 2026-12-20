@@ -135,6 +135,23 @@ impl MeshletCull {
             ..snapshot
         })
     }
+
+    /// Reads back the counts of the last hierarchy walk (after its
+    /// submit): entry `depth` the queue entries the pass before queued
+    /// for pass `depth` (`0` at the root: that pass reads the listed
+    /// instances), the last the pairs the walk found, each before the
+    /// clamp to its room. [`None`] when the last culling did not walk
+    /// ([`Self::walked`]) or the readback failed.
+    ///
+    /// `#[doc(hidden)]`: public only for the device gate, not a stable API.
+    // qual:api — external consumer is the meshlet parity gate (separate crate root).
+    #[doc(hidden)]
+    pub fn walk_counts(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u32>> {
+        let (counts, passes) = self.walk_readback()?;
+        let bytes = u64::from(passes + 1) * WORD_BYTES;
+        let read = crate::read_bytes_back(device, queue, counts, bytes)?;
+        Some(bytemuck::pod_collect_to_vec(&read))
+    }
 }
 
 impl MeshletCull {
@@ -175,24 +192,5 @@ impl MeshletCull {
                 .filter(|&&word| word != 0)
                 .count(),
         })
-    }
-}
-
-impl MeshletCull {
-    /// Reads back the counts of the last hierarchy walk (after its
-    /// submit): entry `depth` the queue entries the pass before queued
-    /// for pass `depth` (`0` at the root: that pass reads the listed
-    /// instances), the last the pairs the walk found, each before the
-    /// clamp to its room. [`None`] when the last culling did not walk
-    /// ([`Self::walked`]) or the readback failed.
-    ///
-    /// `#[doc(hidden)]`: public only for the device gate, not a stable API.
-    // qual:api — external consumer is the meshlet parity gate (separate crate root).
-    #[doc(hidden)]
-    pub fn walk_counts(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u32>> {
-        let (counts, passes) = self.walk_readback()?;
-        let bytes = u64::from(passes + 1) * WORD_BYTES;
-        let read = crate::read_bytes_back(device, queue, counts, bytes)?;
-        Some(bytemuck::pod_collect_to_vec(&read))
     }
 }

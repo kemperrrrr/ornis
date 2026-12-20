@@ -22,7 +22,10 @@
 //!    outside the frustum holds no meshlet `cs_main_meshlet`'s frustum
 //!    test keeps, and one whose LOD sphere's error surely does not show
 //!    leaves nothing the cut draws below it: either way the entry ends
-//!    there (`node_outside`, `ornis_gpu_cluster_lod::walk::walk_node`). Otherwise
+//!    there (`node_frustum`, `ornis_gpu_cluster_lod::walk::walk_node`). A
+//!    node wholly inside the frustum queues its children with
+//!    [`CONTAINED_BIT`] set in the instance word, and their subtree skips
+//!    the frustum test (it could drop nothing there). Otherwise
 //!    a node queues its children for the next pass, and a leaf tests each
 //!    member as `cs_main_meshlet`'s LOD test does (`cut_miss`), appending
 //!    the instance and each cluster of its cut to the pairs.
@@ -78,7 +81,7 @@ use ornis_gpu_shader::TYPE_TAG_U32;
 use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::gpu_entry;
 
-use crate::geometry::{Model, node_sphere, sphere_outside};
+use crate::geometry::{Model, nearest_reach, node_sphere};
 use crate::{
     COUNT_WORD_FIELD, DISPATCH_WORDS, EYE_FIELD, LOD_FIRST_FIELD, LOD_SCALE_FIELD, MeshletParams,
     RECORD_WORDS, REGION_FIELD, REGION_FIRST_FIELD, WORKGROUP, append, load_model,
@@ -155,22 +158,61 @@ struct Pairs {
     room: u32,
 }
 
-/// Whether node `node` of `instance`'s model lies wholly outside the
-/// frustum of `params`: its bounds ([`NODE_BOUNDS_WORD`]) hold the sphere
-/// of every meshlet below, and the grown sphere ([`node_sphere`]) drops
-/// only nodes whose every meshlet `cs_main_meshlet`'s frustum test drops.
+/// Bit of a queued entry's instance word: the entry's node lies wholly
+/// inside the frustum, and so does its subtree, which skips the frustum
+/// test (`node_frustum`). A `PerObject` index stays below it.
+pub const CONTAINED_BIT: u32 = 1 << 31;
+/// What [`node_frustum`] returns for a node wholly outside the frustum.
+const OUTSIDE: u32 = u32::MAX;
+
+/// The frustum test of node `node` of the entry's model: how far its grown
+/// sphere ([`node_sphere`]; it holds the sphere of every meshlet below)
+/// reaches to the inner side of the nearest plane, and that reach.
 // qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
 #[inline(always)]
-fn node_outside(
+fn node_reach(
     params: &Uniform<MeshletParams, 0, 0>,
     nodes: &Storage<f32, 0, 16, ReadOnly>,
-    model: Model,
-    node: u32,
-) -> bool {
+    (model, node): (Model, u32),
+) -> (f32, f32) {
     let at = node * NODE_WORDS + NODE_BOUNDS_WORD;
     let center = (nodes.load(at), nodes.load(at + 1), nodes.load(at + 2));
     let radius = nodes.load(node * NODE_WORDS + NODE_BOUNDS_RADIUS_WORD);
-    sphere_outside(params, node_sphere(model, center, radius))
+    let sphere = node_sphere(model, center, radius);
+    (nearest_reach(params, sphere), sphere.reach)
+}
+
+/// The entry's frustum verdict from its instance word's `contained` bit:
+/// [`OUTSIDE`] for a node wholly beyond a plane (its meshlets all fail
+/// `cs_main_meshlet`'s frustum test), else the bit its children inherit —
+/// [`CONTAINED_BIT`] once a node lies wholly inside every plane. A
+/// contained entry skips the test: it could drop nothing.
+///
+/// The test runs before `walk_node`'s LOD test: the bounds share the LOD
+/// sphere's record, and contained subtrees skip the test altogether, so
+/// only the entries straddling a plane pay for it; testing it after the
+/// LOD test would split the walk the selection shares.
+// qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
+#[inline(always)]
+fn node_frustum(
+    params: &Uniform<MeshletParams, 0, 0>,
+    nodes: &Storage<f32, 0, 16, ReadOnly>,
+    entry: (Model, u32),
+    contained: u32,
+) -> u32 {
+    let reach = || node_reach(params, nodes, entry);
+    if contained != 0 {
+        return contained;
+    }
+    let (nearest, own) = reach();
+    if nearest < 0.0 {
+        return OUTSIDE;
+    }
+    // The centre lies further than the sphere's reach inside every plane.
+    if nearest > own + own {
+        return CONTAINED_BIT;
+    }
+    0
 }
 
 /// Tests each member of a leaf as `cs_main_meshlet`'s LOD test does and
@@ -253,7 +295,7 @@ pub fn cs_main_meshlet_walk_args(
 }
 
 /// Visits entry `y · row · WORKGROUP + id` of pass `depth`: drops it when
-/// its node lies wholly outside the frustum (`node_outside`) or its
+/// its node lies wholly outside the frustum (`node_frustum`) or its
 /// error surely does not show, else queues the node's children
 /// for the next pass or, for a leaf, appends the instance with each member
 /// in its cut to the pairs.
@@ -300,15 +342,21 @@ pub fn cs_main_meshlet_walk(
     let here = (depth & 1) * region;
     let at = here + entry * ENTRY_WORDS;
     // Pass `0` walks each listed instance from the root.
-    let (object, node) = if depth > 0 {
+    let (word, node) = if depth > 0 {
         (walked.load(at), walked.load(at + 1))
     } else {
         (visible.load(region_first + entry), 0)
     };
+    let object = word & (CONTAINED_BIT - 1);
+    let model = load_model(&objects, object * RECORD_WORDS);
+    let contained = node_frustum(&params, &nodes, (model, node), word & CONTAINED_BIT);
+    if contained == OUTSIDE {
+        return;
+    }
     let node_visit = NodeVisit {
-        instance: object,
+        instance: object | contained,
         node,
-        model: load_model(&objects, object * RECORD_WORDS),
+        model,
         view: LodView { eye, lod_scale },
         next: Queue {
             count_word: depth + 1,
@@ -316,9 +364,6 @@ pub fn cs_main_meshlet_walk(
             room,
         },
     };
-    if node_outside(&params, &nodes, node_visit.model, node) {
-        return;
-    }
     let members = walk_node(node_visit, &nodes, &tree, &walked, &counts);
     let visit = Visit {
         view: node_visit.view,

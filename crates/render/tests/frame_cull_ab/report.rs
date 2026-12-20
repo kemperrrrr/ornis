@@ -74,7 +74,7 @@ pub(super) struct Series {
 /// (whose `kept` then counts the pairs past the stream's room), and the
 /// entries its hierarchy walk queued per depth and the pairs it found
 /// (#385); empty without either.
-pub(super) fn stream_note(series: &Series) -> String {
+pub(super) fn meshlets_note(series: &Series) -> String {
     let stream = series
         .stream
         .map(|(pairs, triangles)| format!(", stream pairs {pairs} triangles {triangles}"));

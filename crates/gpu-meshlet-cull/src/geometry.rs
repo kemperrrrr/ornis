@@ -101,21 +101,16 @@ fn row_with_bound(
     (a + b + c + rw, abs(a) + abs(b) + abs(c) + abs(rw))
 }
 
-/// The meshlet's sphere in the world: centre `model · c`, radius `r`
-/// times the largest column length, grown by [`SPHERE_SLACK`] and by
-/// [`ROUNDING`] times the magnitudes of the centre's terms.
+/// The sphere of world radius `radius` about `model · center`, grown by
+/// [`SPHERE_SLACK`] and by [`ROUNDING`] times the magnitudes of the
+/// centre's terms.
 #[inline(always)]
-pub(crate) fn world_sphere(model: Model, bounds: Bounds) -> Sphere {
+fn sphere_about(model: Model, center: (f32, f32, f32), radius: f32) -> Sphere {
     let ((x, size_x), (y, size_y), (z, size_z)) = (
-        row_with_bound((model.x.0, model.y.0, model.z.0, model.w.0), bounds.center),
-        row_with_bound((model.x.1, model.y.1, model.z.1, model.w.1), bounds.center),
-        row_with_bound((model.x.2, model.y.2, model.z.2, model.w.2), bounds.center),
+        row_with_bound((model.x.0, model.y.0, model.z.0, model.w.0), center),
+        row_with_bound((model.x.1, model.y.1, model.z.1, model.w.1), center),
+        row_with_bound((model.x.2, model.y.2, model.z.2, model.w.2), center),
     );
-    let scale = greater(
-        greater(dot(model.x, model.x), dot(model.y, model.y)),
-        dot(model.z, model.z),
-    );
-    let radius = bounds.radius * sqrt(scale);
     Sphere {
         x,
         y,
@@ -123,6 +118,42 @@ pub(crate) fn world_sphere(model: Model, bounds: Bounds) -> Sphere {
         reach: radius + radius * SPHERE_SLACK + ROUNDING * (size_x + size_y + size_z),
         size: (size_x, size_y, size_z),
     }
+}
+
+/// The squared lengths of the model's columns.
+#[inline(always)]
+fn column_squares(model: Model) -> (f32, f32, f32) {
+    (
+        dot(model.x, model.x),
+        dot(model.y, model.y),
+        dot(model.z, model.z),
+    )
+}
+
+/// The meshlet's sphere in the world: [`sphere_about`] `model · c`, radius
+/// `r` times the largest column length (the stretch of a model without
+/// shear).
+#[inline(always)]
+pub(crate) fn world_sphere(model: Model, bounds: Bounds) -> Sphere {
+    let (xx, yy, zz) = column_squares(model);
+    let scale = greater(greater(xx, yy), zz);
+    sphere_about(model, bounds.center, bounds.radius * sqrt(scale))
+}
+
+/// A bound on the square of the model's largest stretch (its 3×3's largest
+/// singular value), shear included: Gershgorin's bound on the largest
+/// eigenvalue of the Gram matrix `Mᵀ·M` — each column's squared length
+/// plus the magnitudes of its dot products with the other two. With
+/// orthogonal columns that is the largest squared column length
+/// ([`world_sphere`]'s scale), and it is never less: the magnitudes only
+/// add to the same squared lengths.
+#[inline(always)]
+pub(crate) fn stretch(model: Model) -> f32 {
+    let (xx, yy, zz) = column_squares(model);
+    let xy = abs(dot(model.x, model.y));
+    let xz = abs(dot(model.x, model.z));
+    let yz = abs(dot(model.y, model.z));
+    greater(greater(xx + xy + xz, yy + xy + yz), zz + xz + yz)
 }
 
 /// Clip lane `row` of the sphere's centre, how far the sphere spreads it
@@ -234,24 +265,25 @@ const FAR: usize = 5;
 const W: usize = 3;
 
 /// The world sphere of a hierarchy node's bounds (`center`, `radius` in
-/// object space: they hold the sphere of every meshlet below) —
-/// [`world_sphere`], grown once more by [`SPHERE_SLACK`] of its reach and
-/// by [`ROUNDING`] times the magnitudes of its centre's terms. A node
-/// [`sphere_outside`] drops then holds only meshlets [`outside_frustum`]
-/// drops, as computed and not only in exact arithmetic (for models
-/// without shear, as the meshlet's own test assumes): the meshlet's own
-/// slack already covers the rounding of its centre apart from the node's,
-/// and the growth is a margin on top for the rounding the device's plane
-/// dot may add (fused or reordered sums).
+/// object space): [`sphere_about`] with the radius scaled by the model's
+/// [`stretch`], then grown once more by [`SPHERE_SLACK`] of its reach and
+/// [`ROUNDING`] times the magnitudes of its centre's terms.
+///
+/// A node [`sphere_outside`] drops holds only meshlets [`outside_frustum`]
+/// drops, and only meshlets wholly beyond the plane in exact arithmetic:
+/// - the bounds hold the sphere of every meshlet below (the assets
+///   crate's invariant, checked on real DAGs by `check_bvh` in
+///   `ornis-assets`' `cluster_dag/tests/bvh.rs`);
+/// - the model moves a meshlet's centre from the node's by at most its
+///   stretch times their distance, shear included, and the stretch is at
+///   least the meshlet's own scale;
+/// - the meshlet's slack covers the rounding of its own centre, and the
+///   second growth the node's centre and the device's plane dot (fused
+///   or reordered sums) — checked against an `f64` oracle under several
+///   summation orders in `tests/node.rs`.
 #[inline(always)]
 pub(crate) fn node_sphere(model: Model, center: (f32, f32, f32), radius: f32) -> Sphere {
-    let bounds = Bounds {
-        center,
-        radius,
-        axis: (0.0, 0.0, 0.0),
-        cutoff: 1.0,
-    };
-    let sphere = world_sphere(model, bounds);
+    let sphere = sphere_about(model, center, radius * sqrt(stretch(model)));
     let (size_x, size_y, size_z) = sphere.size;
     Sphere {
         reach: sphere.reach + sphere.reach * SPHERE_SLACK + ROUNDING * (size_x + size_y + size_z),
@@ -267,11 +299,12 @@ pub(crate) fn plane_reach(sphere: Sphere, distance: f32, offset: f32) -> f32 {
     distance + sphere.reach + ROUNDING * abs(offset)
 }
 
-/// Whether `sphere` lies wholly beyond one of the six planes
-/// ([`plane_reach`]). Every plane is read unconditionally and the six
-/// reaches fold into one minimum: no boolean crosses a branch.
+/// How far `sphere` reaches to the inner side of the nearest of the six
+/// planes ([`plane_reach`]): negative when it surely lies wholly beyond
+/// one. Every plane is read unconditionally and the six reaches fold into
+/// one minimum: no boolean crosses a branch.
 #[inline(always)]
-pub(crate) fn sphere_outside(params: &Uniform<MeshletParams, 0, 0>, sphere: Sphere) -> bool {
+pub(crate) fn nearest_reach(params: &Uniform<MeshletParams, 0, 0>, sphere: Sphere) -> f32 {
     let at = |distance: f32, offset: f32| plane_reach(sphere, distance, offset);
     let (x, y, z) = (sphere.x, sphere.y, sphere.z);
     let left = at(
@@ -301,7 +334,14 @@ pub(crate) fn sphere_outside(params: &Uniform<MeshletParams, 0, 0>, sphere: Sphe
     lesser(
         lesser(lesser(left, right), lesser(bottom, top)),
         lesser(near, far),
-    ) < 0.0
+    )
+}
+
+/// Whether `sphere` lies wholly beyond one of the six planes
+/// ([`nearest_reach`]).
+#[inline(always)]
+pub(crate) fn sphere_outside(params: &Uniform<MeshletParams, 0, 0>, sphere: Sphere) -> bool {
+    nearest_reach(params, sphere) < 0.0
 }
 
 /// Whether the meshlet's world sphere ([`world_sphere`]) lies wholly
