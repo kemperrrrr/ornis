@@ -13,6 +13,15 @@ use super::{AXES, DEGENERATE, DeformableBody, HALF, TET_VERTS, TRI_VERTS};
 use crate::constants::TET_VOLUME_DIVISOR;
 use crate::soft::ClothPin;
 
+/// Contact radius of cloth particles as a fraction of the grid spacing
+/// (same idea as the XPBD strand fraction).
+const CLOTH_CONTACT_RADIUS_FRAC: f32 = 0.2;
+/// Contact radius of tet particles as a fraction of the cell size.
+const TET_CONTACT_RADIUS_FRAC: f32 = 0.1;
+/// Default Coulomb friction of deformable contacts (0.5 is the rigid sphere
+/// default in `RigidBody::new_sphere`).
+const DEFAULT_SOFT_FRICTION: f32 = 0.5;
+
 /// Cloth sheet construction parameters for
 /// [`DeformableBody::cloth_grid`](DeformableBody::cloth_grid).
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +116,7 @@ impl DeformableBody {
     /// interior edge. `desc.pin` uses the same vocabulary as the XPBD soft
     /// cloth ([`ClothPin`]). Degenerate sizes (fewer than 2 columns or rows)
     /// still produce particles, but no membrane elements.
+    // qual:allow(iosp) reason: "construction sequence: particles, cells, bending, pins, then the contact defaults derived from the spacing"
     pub fn cloth_grid(desc: ClothDesc) -> Self {
         let mut body = Self::empty();
         body.add_cloth_particles(&desc);
@@ -114,6 +124,9 @@ impl DeformableBody {
         body.add_cloth_bending(desc.bending);
         body.apply_cloth_pins(desc.pin, desc.cols, desc.rows);
         body.rebuild_element_csr();
+        body.contact_radius = desc.spacing * CLOTH_CONTACT_RADIUS_FRAC;
+        body.friction = DEFAULT_SOFT_FRICTION;
+        body.faces = body.surface.clone();
         body
     }
 
@@ -121,12 +134,17 @@ impl DeformableBody {
     /// `(subdivisions+1)^3` particle grid. The mesh is a closed tet filling,
     /// oriented to positive volume by construction (a reversed tet is
     /// swapped, never left inverted).
+    // qual:allow(iosp) reason: "construction sequence: particles, Kuhn tets, then the contact defaults derived from the cell size"
     // qual:api
     pub fn tet_cube(desc: TetDesc) -> Self {
         let mut body = Self::empty();
         body.add_tet_particles(&desc);
         body.add_tet_cells(&desc);
         body.rebuild_element_csr();
+        let cell = desc.size / (desc.subdivisions.max(1)) as f32;
+        body.contact_radius = cell * TET_CONTACT_RADIUS_FRAC;
+        body.friction = DEFAULT_SOFT_FRICTION;
+        body.faces = super::element::boundary_faces(&body.elements);
         body
     }
 

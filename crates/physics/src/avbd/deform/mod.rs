@@ -48,15 +48,17 @@
 //! block (`c/h`) and the gradient (`c/h (x - x0)`). Velocities are BDF1 from
 //! the solved positions.
 //!
-//! Elastic elements are pure primal rows: there is no dual state to
-//! warm-start (contact rows with duals arrive with #349). Sleep is an
-//! `Engine`-level concern (S6), and no rigid<->particle rows exist yet (S4):
-//! the deformable sweep is independent of the rigid sweep inside the shared
-//! iteration loop. Everything runs on the CPU; #350 moves it to the GPU.
+//! Elastic elements are primal rows; contact rows carry AVBD duals
+//! (`lambda`/penalty, warm-started by topology key) and are solved in the
+//! same sweep (#349): particle-particle, vertex-triangle, edge-edge and
+//! particle-rigid with friction. Attachment joints between a particle and a
+//! rigid body are still absent (S4). Sleep is an `Engine`-level concern (S6).
+//! Everything runs on the CPU; #350 moves it to the GPU.
 
 mod api;
 mod bend;
 mod builder;
+mod contact;
 mod element;
 mod math;
 mod membrane;
@@ -65,8 +67,11 @@ mod tet;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use self::contact::{ContactCsr, SoftContact};
+
 use glam::Vec3;
 
+use self::contact::SoftContactView;
 use self::element::Element;
 use super::rows::{inverse_symmetric, mat3_vec};
 
@@ -134,6 +139,15 @@ pub struct DeformableBody {
     /// Render-only cloth triangles (CCW from +Z); drives bending adjacency
     /// too, so it is the body's surface topology, not just an upload list.
     surface: Vec<[u32; TRI_VERTS]>,
+    /// Collision faces: the cloth surface, or the boundary faces of a tet
+    /// mesh. Two-sided; orientation is only inherited, never trusted.
+    faces: Vec<[u32; TRI_VERTS]>,
+    /// Contact sphere radius per particle (m, `0` disables contacts for this
+    /// body). Builders derive a default from the element size; the XPBD soft
+    /// path uses the same idea in `SoftBody::contact_radius`.
+    pub contact_radius: f32,
+    /// Coulomb friction coefficient of this body's contacts.
+    pub friction: f32,
     /// Mass-proportional damping rate (1/s, `0` = undamped). Enters the
     /// vertex block implicitly (`c/h` on the diagonal and `c/h (x - x0)` in
     /// the gradient), so it is timestep-independent and cannot overshoot.
@@ -154,6 +168,9 @@ impl DeformableBody {
             element_offsets: Vec::new(),
             topology_dirty: false,
             surface: Vec::new(),
+            faces: Vec::new(),
+            contact_radius: 0.0,
+            friction: 0.0,
             damping: 0.0,
         }
     }
@@ -176,6 +193,18 @@ impl DeformableBody {
     /// One reverse-index VBD sweep: every free particle solves its 3x3 block
     /// against the live element rows.
     pub(super) fn solve_sweep(&mut self, h: f32) {
+        self.solve_sweep_inner(h, None);
+    }
+
+    /// Sweep with the contact rows of this body's particles stamped into
+    /// each block (see [`SoftContactView`]). Without contacts this is the
+    /// plain element sweep, bit-identically.
+    pub(super) fn solve_sweep_with_contacts(&mut self, h: f32, contacts: &SoftContactView<'_>) {
+        self.solve_sweep_inner(h, Some(contacts));
+    }
+
+    /// Shared sweep body: element terms plus optional contact rows.
+    fn solve_sweep_inner(&mut self, h: f32, contacts: Option<&SoftContactView<'_>>) {
         if self.topology_dirty {
             self.rebuild_element_csr();
         }
@@ -192,6 +221,9 @@ impl DeformableBody {
             }
             let mass_over_h2 = inv_h2 / inv_mass;
             let (mut hess, mut grad) = self.vertex_terms(v);
+            if let Some(view) = contacts {
+                view.stamp_particle(v, &self.positions, &mut hess, &mut grad);
+            }
             for (i, row) in hess.iter_mut().enumerate() {
                 row[i] += mass_over_h2 + damp_over_h;
             }
