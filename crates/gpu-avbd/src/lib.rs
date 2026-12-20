@@ -265,15 +265,8 @@ pub const STICK_THRESH: f32 = 0.00001;
 /// Fixed penalty of the rolling/torsion rows (CPU `ROLL_PEN`): no dual ramp,
 /// the torque cap shapes the resistance.
 pub const ROLL_PEN: f32 = 100.0;
-/// Invocations along X in one `cs_main_contact_dual` workgroup.
-///
-/// `gpu_entry` requires a literal thread count; the generated-WGSL regression
-/// test keeps its `threads(64)` attribute tied to this host-dispatch constant.
-pub const CONTACT_DUAL_WORKGROUP: u32 = 64;
 /// Angular joint penalty growth per unit violation (CPU `BETA_ANG`).
 pub const JOINT_DUAL_BETA_ANG: f32 = 100.0;
-/// Invocations along X in one `cs_main_joint_dual` workgroup.
-pub const JOINT_DUAL_WORKGROUP: u32 = 64;
 /// Invocations along X in one `cs_main_multi` workgroup.
 ///
 /// `gpu_entry` requires a literal thread count; the generated-WGSL regression
@@ -1547,29 +1540,25 @@ impl ContactDual {
 /// One invocation owns one directed pair record, but only the record marked by
 /// `SCENE_PAIR_DUAL_OWNER` writes the shared point range. This prevents the two
 /// endpoint-adjacency records from accumulating the same dual state twice.
-#[gpu_entry(compute(threads(64)))]
-// qual:api — wasm export declared by `#[gpu_entry]`.
-pub fn cs_main_contact_dual(
-    #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
-    #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
-    #[gpu(storage_buffer, group = 0, binding = 6)] poses: Storage<f32, ReadWrite>,
-    #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32, ReadWrite>,
+// qual:allow(test_quality, untested) reason: "the lane is compared with the real CPU dual_update by the device contact-dual parity tests"
+fn contact_dual_lane<A: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, ReadWrite>,
+    index: u32,
+    points_off: u32,
 ) {
-    let index = global_invocation_lane::<0>();
-    if index >= count.field_u32::<0>() {
-        return;
-    }
     let pair_base = index * SCENE_PAIR_WORDS;
     if scene.load(pair_base + SCENE_PAIR_DUAL_OWNER) <= FLAG_BIAS {
         return;
     }
     let a_body = scene.load(pair_base + SCENE_PAIR_A) as u32;
     let b_body = scene.load(pair_base + SCENE_PAIR_B) as u32;
-    let n = load_vec3(&scene, pair_base + SCENE_PAIR_N);
-    let t1 = load_vec3(&scene, pair_base + SCENE_PAIR_T1);
+    let n = load_vec3(scene, pair_base + SCENE_PAIR_N);
+    let t1 = load_vec3(scene, pair_base + SCENE_PAIR_T1);
     let dual = ContactDual {
-        a: ContactDualBody::load(&systems, &poses, a_body),
-        b: ContactDualBody::load(&systems, &poses, b_body),
+        a: ContactDualBody::load(systems, poses, a_body),
+        b: ContactDualBody::load(systems, poses, b_body),
         n,
         mu: [
             scene.load(pair_base + SCENE_PAIR_MU),
@@ -1582,11 +1571,10 @@ pub fn cs_main_contact_dual(
     };
     let point_start = scene.load(pair_base + SCENE_PAIR_POINT_START) as u32;
     let point_count = scene.load(pair_base + SCENE_PAIR_POINT_COUNT) as u32;
-    let points_off = count.field_u32::<2>();
     let mut point_index = 0u32;
     while point_index < point_count {
         let point_base = points_off + (point_start + point_index) * SCENE_POINT_WORDS;
-        dual.update_point(&scene, point_base);
+        dual.update_point(scene, point_base);
         point_index += 1;
     }
 }
@@ -3206,22 +3194,50 @@ impl JointDual {
 }
 
 /// Device dual update for every supported joint record.
+// qual:allow(test_quality, untested) reason: "the lane is compared with the real CPU dual_update by the device joint-dual oracles"
+fn joint_dual_lane<A: StorageAccess>(
+    systems: &Storage<f32, 0, 0, A>,
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, ReadWrite>,
+    index: u32,
+    joints_off: u32,
+) {
+    let base = joints_off + index * SCENE_JOINT_WORDS;
+    let dual = JointDual::load(systems, poses, scene, base);
+    let frames = dual.frames();
+    dual.update_all(scene, base, &frames);
+}
+
+/// Device dual update for every domain of one packed scene.
+///
+/// Lane `i` runs the contact-pair update while `i < pairs` and the joint
+/// update while `i < joints`, so one dispatch over `max(pairs, joints)` lanes
+/// replaces the two ordered dispatches. The domains mutate disjoint scene
+/// regions (contact point ranges versus joint records) and share only
+/// read-only inputs (systems, poses), so they need no ordering between them;
+/// within each domain the ownership and one-record-per-joint invariants are
+/// unchanged.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`.
-pub fn cs_main_joint_dual(
+pub fn cs_main_scene_dual(
     #[gpu(storage_buffer, group = 0, binding = 0)] systems: Storage<f32>,
     #[gpu(uniform, group = 0, binding = 4)] count: Uniform<BodyCount>,
     #[gpu(storage_buffer, group = 0, binding = 6)] poses: Storage<f32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 7)] scene: Storage<f32, ReadWrite>,
 ) {
-    let index = global_invocation_lane::<0>();
-    if index >= count.field_u32::<1>() {
-        return;
+    let lane = global_invocation_lane::<0>();
+    if lane < count.field_u32::<0>() {
+        contact_dual_lane(&systems, &poses, &scene, lane, count.field_u32::<2>());
     }
-    let base = count.field_u32::<DUAL_JOINTS_OFF_SLOT>() + index * SCENE_JOINT_WORDS;
-    let dual = JointDual::load(&systems, &poses, &scene, base);
-    let frames = dual.frames();
-    dual.update_all(&scene, base, &frames);
+    if lane < count.field_u32::<1>() {
+        joint_dual_lane(
+            &systems,
+            &poses,
+            &scene,
+            lane,
+            count.field_u32::<DUAL_JOINTS_OFF_SLOT>(),
+        );
+    }
 }
 
 #[derive(Clone, Copy)]

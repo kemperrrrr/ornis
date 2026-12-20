@@ -1664,8 +1664,9 @@ impl AvbdEngine {
         //
         // An attached device solver runs the whole loop in one submission:
         // every colour's `cs_main_multi` dispatch over per-body CSR row
-        // ranges, followed by `cs_main_contact_dual` and `cs_main_joint_dual`,
-        // repeated for all `ITERS`. Device poses and packed dual state carry
+        // ranges, followed by the scene-level `cs_main_scene_dual` (contact
+        // pairs and joint records in one dispatch), repeated for all `ITERS`.
+        // Device poses and packed dual state carry
         // between iterations, so the host stages and reads back once per step.
         // A scene the device cannot take falls back to the authoritative CPU
         // sweep; the step-level counter is bumped once, never per
