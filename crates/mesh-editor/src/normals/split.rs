@@ -135,13 +135,16 @@ fn angle_cosine(angle_degrees: f32) -> f32 {
     angle.to_radians().cos()
 }
 
-/// Whether two face normals may share a smoothing group. A degenerate face
-/// (zero normal) smooths with anything: it contributes no direction, so
-/// splitting it off would only orphan a vertex.
+/// Whether two face normals may share a smoothing group.
+///
+/// A degenerate face (zero normal) never smooths: it contributes no
+/// direction, and welding it to two faces that differ would merge their
+/// groups through it (a spike bridging a sharp seam). It keeps its own
+/// group instead, resolved from the stored normal or [`FALLBACK_NORMAL`].
 fn smoothable(a: [f32; 3], b: [f32; 3], cos_limit: f32) -> bool {
     let (la, lb) = (length(a), length(b));
     if la <= f32::EPSILON || lb <= f32::EPSILON {
-        return true;
+        return false;
     }
     let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     dot / (la * lb) + ANGLE_COS_EPSILON >= cos_limit
@@ -194,14 +197,19 @@ fn build_split(
 }
 
 /// Normalize an accumulated face-normal sum; degenerate sums keep `stored`
-/// when it is a usable direction, else [`FALLBACK_NORMAL`].
+/// (normalized) when it is a usable direction, else [`FALLBACK_NORMAL`].
+/// The result is always unit length or zero-free, matching the
+/// [`crate::MeshData`] normal invariant.
 fn resolve_normal(sum: [f32; 3], stored: Option<[f32; 3]>) -> [f32; 3] {
     let len = length(sum);
     if len > f32::EPSILON {
         return [sum[0] / len, sum[1] / len, sum[2] / len];
     }
     match stored {
-        Some(n) if length(n) > f32::EPSILON && n.iter().all(|x| x.is_finite()) => n,
+        Some(n) if length(n) > f32::EPSILON && n.iter().all(|x| x.is_finite()) => {
+            let len = length(n);
+            [n[0] / len, n[1] / len, n[2] / len]
+        }
         _ => FALLBACK_NORMAL,
     }
 }

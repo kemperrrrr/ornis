@@ -78,6 +78,11 @@ fn corner_normals(positions: &[[f32; 3]]) -> Vec<[f32; 3]> {
 }
 
 /// Renders the unit cube with `mode` and returns the read-back pixels.
+///
+/// `unit_box` duplicates vertices per face, so the corner normals are
+/// assigned explicitly from the corner position: on the front face that is
+/// exactly the welded cube's averaged diagonal, while `Flat` recomputes the
+/// face normal. The sampled window never leaves that front face.
 fn render_cube(device: &wgpu::Device, queue: &wgpu::Queue, mode: NormalMode) -> Vec<u8> {
     let cube = ornis_mesh_editor::MeshData::unit_box();
     let mut engine = Engine::new();

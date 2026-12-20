@@ -1,4 +1,3 @@
-// qual:allow(srp, file_length=372) reason: "tangent acceptance and the soup cache are the upload bridge"
 //! Upload [`ornis_mesh_editor::MeshData`] to the GPU as a [`Mesh`].
 //!
 //! Adapter direction is one-way: `ornis-render` depends on
@@ -13,6 +12,10 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use crate::mesh::{Mesh, Vertex};
+
+mod normal_modes;
+
+pub use normal_modes::custom_vertices_with_mode;
 
 /// Spatial components in a position / normal.
 const VEC3_COMPONENTS: usize = 3;
@@ -253,113 +256,6 @@ pub fn custom_vertices_with_attributes(
     custom_vertices_with_mode(positions, indices, attributes, attributes.normal_mode)
 }
 
-/// [`custom_vertices_with_attributes`] with the normal rule overridden.
-///
-/// Hosts use this when the transport mode cannot be applied as stored (the
-/// extraction keeps the topology-preserving rule for morphing meshes, whose
-/// deltas are indexed by source vertex).
-///
-/// # Errors
-///
-/// Returns the same errors as [`custom_vertices`].
-pub fn custom_vertices_with_mode(
-    positions: &[[f32; 3]],
-    indices: &[u32],
-    attributes: &ornis_assets::scene::MeshAttributes,
-    normal_mode: ornis_assets::scene::NormalMode,
-) -> Result<ConvertedSoup, UploadError> {
-    use ornis_assets::scene::NormalMode as TransportMode;
-
-    let mut mesh = custom_mesh_data(positions, indices)?;
-    // Authored uvs go in before any split so the rebuild copies them per
-    // corner; the legacy path re-applied them after box projection, which
-    // ends in the same uvs.
-    let authored_uvs = attributes
-        .uvs
-        .as_ref()
-        .filter(|v| v.len() == positions.len() && v.iter().flatten().all(|x| x.is_finite()));
-    if let Some(uvs) = authored_uvs {
-        mesh.uvs.clone_from(uvs);
-    }
-    let authored_normals = attributes.normals.as_ref().filter(|v| {
-        v.len() == positions.len()
-            && v.iter().all(|n| {
-                n.iter().all(|x| x.is_finite())
-                    && glam::Vec3::from_array(*n).length_squared() > MIN_SHADING_LEN2
-            })
-    });
-    match normal_mode {
-        TransportMode::Imported => {
-            if let Some(normals) = authored_normals {
-                mesh.normals = normalize_normals(normals);
-                // The UV fallback depends on the resolved normals.
-                if authored_uvs.is_none() {
-                    apply_box_project_uvs(&mut mesh);
-                }
-            }
-        }
-        TransportMode::Smooth => {}
-        TransportMode::Flat => {
-            ornis_mesh_editor::recompute_normals(
-                &mut mesh,
-                None,
-                ornis_mesh_editor::NormalMode::Flat,
-            );
-        }
-        TransportMode::AutoSmooth { angle_degrees } => {
-            ornis_mesh_editor::recompute_normals(
-                &mut mesh,
-                None,
-                ornis_mesh_editor::NormalMode::AutoSmooth { angle_degrees },
-            );
-        }
-    }
-    if normal_mode == TransportMode::Imported
-        && let Some(tangents) = attributes.tangents.as_ref().filter(|v| {
-            v.len() == positions.len()
-                && v.iter().all(|t| {
-                    t.iter().all(|x| x.is_finite())
-                        && glam::Vec3::new(t[0], t[1], t[2]).length_squared() > MIN_SHADING_LEN2
-                        && tangent_sign(t[3]).is_some()
-                })
-        })
-    {
-        let vertices = mesh
-            .positions
-            .iter()
-            .zip(&mesh.normals)
-            .zip(&mesh.uvs)
-            .zip(tangents)
-            .map(|(((&position, &normal), &uv), tangent)| Vertex {
-                position,
-                normal,
-                uv,
-                tangent: [tangent[0], tangent[1], tangent[2]],
-                handedness: [tangent_sign(tangent[3]).unwrap_or(1.0), 0.0],
-            })
-            .collect();
-        return Ok((vertices, mesh.indices));
-    }
-    to_vertices(&mesh)
-}
-
-/// Authored normals as unit vectors: already-unit frames keep their bits
-/// (renormalizing moves the last ulps and splits a seam copy from the legacy
-/// geometric normal), longer or shorter ones are normalized.
-fn normalize_normals(normals: &[[f32; 3]]) -> Vec<[f32; 3]> {
-    normals
-        .iter()
-        .map(|normal| {
-            let vector = glam::Vec3::from_array(*normal);
-            if (vector.length_squared() - 1.0).abs() <= UNIT_NORMAL_LEN2_EPSILON {
-                vector.to_array()
-            } else {
-                vector.normalize().to_array()
-            }
-        })
-        .collect()
-}
-
 /// Deterministic hash of an inline `MeshDesc::Custom` soup (`positions` +
 /// `indices`; `f32` hashed by bits, so `0.0` and `-0.0` differ).
 ///
@@ -377,17 +273,6 @@ pub fn soup_hash(positions: &[[f32; 3]], indices: &[u32]) -> SoupHash {
     indices.len().hash(&mut hasher);
     indices.hash(&mut hasher);
     SoupHash::from_raw(hasher.finish())
-}
-
-/// Hashes a transport normal mode: the variant discriminant plus the
-/// auto-smooth angle by bits (`0.0` and `-0.0` differ, like every other
-/// float cache key here). The hash is frame-local, like [`SoupHash`].
-fn hash_normal_mode(mode: ornis_assets::scene::NormalMode, hasher: &mut impl Hasher) {
-    use ornis_assets::scene::NormalMode;
-    std::mem::discriminant(&mode).hash(hasher);
-    if let NormalMode::AutoSmooth { angle_degrees } = mode {
-        angle_degrees.to_bits().hash(hasher);
-    }
 }
 
 /// Per-frame Custom-soup conversion cache: dedups identical soups by
@@ -502,7 +387,7 @@ impl SoupCache {
         hash_array(&attributes.normals, &mut hasher);
         hash_array(&attributes.uvs, &mut hasher);
         hash_array(&attributes.tangents, &mut hasher);
-        hash_normal_mode(normal_mode, &mut hasher);
+        normal_modes::hash_normal_mode(normal_mode, &mut hasher);
         let key = SoupHash::from_raw(hasher.finish());
         if let Some(converted) = self.map.get(&key) {
             self.hits += 1;

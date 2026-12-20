@@ -69,9 +69,13 @@ pub use skinning::SkinInfluences;
 
 /// Opts a static custom mesh into its imported shading attributes.
 ///
-/// The caller must keep these attributes synchronized with geometry changes;
-/// the default without this component retains the legacy untextured frame.
-/// This marker alone does not bind material textures.
+/// Shading data that changes the normal lane is already honored without this
+/// marker: an authored `normals` lane, or the splitting `Flat`/`AutoSmooth`
+/// normal modes. The marker is for the remaining lanes (authored uvs or
+/// tangents on a mesh whose normals are neither authored nor split), which
+/// otherwise keep the legacy box-projected/geometric fallbacks. The caller
+/// must keep these attributes synchronized with geometry changes; this marker
+/// alone does not bind material textures.
 #[derive(Debug, Clone, Copy)]
 pub struct UseMeshAttributes;
 
@@ -918,6 +922,20 @@ fn extract_with_stats(
                 None
             };
             if ready && let Some(views) = attributes.and_then(|item| item.mesh_views.as_ref()) {
+                // The view supplies topology and tangent seams. A requested
+                // rule that changes the normal lane (a splitting mode, or
+                // `Smooth` discarding authored normals) still applies to it;
+                // the default no-NORMAL `Smooth` keeps the view's resolved
+                // normals, which were baked from the source topology.
+                let view_mode = match normal_mode {
+                    Some(mode) if mode.splits_vertices() => mode,
+                    Some(ornis_assets::scene::NormalMode::Smooth)
+                        if attributes.is_some_and(|item| item.normals.is_some()) =>
+                    {
+                        ornis_assets::scene::NormalMode::Smooth
+                    }
+                    _ => ornis_assets::scene::NormalMode::Imported,
+                };
                 match validated.as_ref().map(std::borrow::Cow::as_ref) {
                     Some(view) => match remap_textured_morphs(&morph_targets, views, view) {
                         Some(remapped) => {
@@ -925,7 +943,7 @@ fn extract_with_stats(
                             selected_positions = &view.positions;
                             selected_indices = &view.indices;
                             view_attributes = Some(ornis_assets::scene::MeshAttributes {
-                                normal_mode: ornis_assets::scene::NormalMode::Imported,
+                                normal_mode: view_mode,
                                 normals: view.normals.clone(),
                                 uvs: view.uvs.clone(),
                                 tangents: view.tangents.clone(),
@@ -1609,29 +1627,49 @@ mod tests {
     }
 
     #[test]
-    fn flat_normal_mode_reaches_the_upload() {
+    fn flat_normal_mode_splits_the_upload() {
         let mut store = SmartStore::new();
         let entity = store.create_entity();
         store.insert(entity, TransformDesc::IDENTITY);
+        // Planar quad with a shared diagonal: the two triangles share two
+        // corners, so Flat must split them while Smooth keeps them.
         store.insert(
             entity,
             MeshDesc::Custom {
-                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-                indices: vec![0, 1, 2],
+                positions: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
             },
         );
         store.insert(entity, test_material());
-        store.insert(
-            entity,
-            ornis_assets::scene::MeshAttributes {
-                normal_mode: ornis_assets::scene::NormalMode::Flat,
-                ..Default::default()
-            },
+        let attributes = |mode| ornis_assets::scene::MeshAttributes {
+            normal_mode: mode,
+            ..Default::default()
+        };
+        store.insert(entity, attributes(ornis_assets::scene::NormalMode::Flat));
+        let flat = extract_render_data(&store);
+        assert_eq!(
+            flat.custom_meshes[0].vertices.len(),
+            6,
+            "one vertex per triangle corner"
         );
-        let upload = extract_render_data(&store);
-        // The single triangle has no shared corner to split and its face
-        // normal is +Z; the mode still had to be transported to the upload.
-        assert_eq!(upload.custom_meshes[0].vertices[0].normal, [0.0, 0.0, 1.0]);
+        store.insert(entity, attributes(ornis_assets::scene::NormalMode::Smooth));
+        let smooth = extract_render_data(&store);
+        assert_eq!(
+            smooth.custom_meshes[0].vertices.len(),
+            4,
+            "shared corners stay shared"
+        );
+        for upload in [&flat, &smooth] {
+            assert_eq!(upload.custom_meshes[0].indices.len(), 6);
+            for vertex in upload.custom_meshes[0].vertices.iter() {
+                assert_eq!(vertex.normal, [0.0, 0.0, 1.0]);
+            }
+        }
     }
 
     #[test]

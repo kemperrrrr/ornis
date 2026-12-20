@@ -314,10 +314,14 @@ impl Default for Scene {
 
 /// How a custom mesh's shading normals are produced at upload.
 ///
-/// Transport mirror of `ornis_mesh_editor::NormalMode` (this crate must not
+/// Transport spelling of `ornis_mesh_editor::NormalMode` (this crate must not
 /// depend on the mesh editor, so the rule is restated here and converted in
-/// `ornis-render`). Absent in older scenes means [`Self::Imported`]: authored
-/// normals win, otherwise the legacy smooth area-weighted rebuild runs.
+/// `ornis-render`). The variants match by name but not by context: the mesh
+/// editor applies them to an existing normal lane, where `Imported` is a
+/// no-op, while the upload path starts from positions only, so `Imported`
+/// here means "prefer the authored `normals` lane, else fall back to the
+/// smooth area-weighted rebuild". Absent in older scenes means
+/// [`Self::Imported`], the historical upload behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub enum NormalMode {
     /// Use the authored `normals` when present, else smooth area-weighted.

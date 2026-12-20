@@ -102,6 +102,9 @@ fn entity_from_primitive(model: &Model, index: usize, primitive: &ModelPrimitive
             normal_mode: if primitive.mesh.normals.is_some() {
                 crate::scene::NormalMode::Imported
             } else {
+                // No NORMAL: glTF means "generate". Recorded explicitly so
+                // authored TANGENT (if any) is not paired with regenerated
+                // normals; the upload falls back to the same smooth rule.
                 crate::scene::NormalMode::Smooth
             },
             normals: primitive.mesh.normals.clone(),

@@ -56,12 +56,10 @@ impl NormalMode {
 /// (splitting vertices changes the index list, which a region-limited pass
 /// cannot express): `faces` is ignored. [`NormalMode::Imported`] is a no-op.
 pub fn recompute_normals(mesh: &mut crate::MeshData, faces: Option<&[u32]>, mode: NormalMode) {
-    match mode {
-        NormalMode::Imported => {}
-        NormalMode::Smooth => recompute_smooth(mesh, faces),
-        NormalMode::Flat | NormalMode::AutoSmooth { .. } => {
-            *mesh = split::split_normals(mesh, mode);
-        }
+    if mode.splits_vertices() {
+        *mesh = split::split_normals(mesh, mode);
+    } else if matches!(mode, NormalMode::Smooth) {
+        recompute_smooth(mesh, faces);
     }
 }
 
@@ -506,6 +504,134 @@ mod tests {
                 .any(|n| n[1].abs() > 0.1 && (n[0] * n[0] + n[2] * n[2]).sqrt() > 0.1),
             "smooth rim blends side and cap"
         );
+    }
+
+    #[test]
+    fn auto_smooth_angle_boundaries_weld_or_split() {
+        let count = |angle_degrees: f32| {
+            let mut mesh = welded_cube();
+            recompute_normals(&mut mesh, None, NormalMode::AutoSmooth { angle_degrees });
+            mesh.validate().expect("boundary split stays valid");
+            for n in &mesh.normals {
+                assert!((length(*n) - 1.0).abs() < 1e-5, "{angle_degrees}: {n:?}");
+            }
+            mesh.vertex_count()
+        };
+        // 0° keeps only coplanar pairs: one group per face meeting a corner.
+        assert_eq!(count(0.0), 24);
+        // 180° welds everything at a position.
+        assert_eq!(count(180.0), 8);
+        // Non-finite and out-of-range angles clamp to 0°/180°.
+        assert_eq!(count(f32::NAN), 24);
+        assert_eq!(count(f32::INFINITY), 24);
+        assert_eq!(count(-45.0), 24);
+        assert_eq!(count(360.0), 8);
+    }
+
+    #[test]
+    fn degenerate_spike_does_not_bridge_smoothing_groups() {
+        // Face A (normal -Y) and face B (normal -Z) meet at vertex 0; the
+        // collinear triangle D shares an edge with both. Welding through D
+        // would merge A and B into one averaged group.
+        let mut mesh = crate::MeshData {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [-2.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 5],
+            uvs: vec![[0.0; 2]; 5],
+            indices: vec![0, 1, 2, 0, 3, 4, 0, 1, 3],
+        };
+        recompute_normals(
+            &mut mesh,
+            None,
+            NormalMode::AutoSmooth {
+                angle_degrees: 180.0,
+            },
+        );
+        mesh.validate().expect("spike split stays valid");
+        let at_origin: Vec<[f32; 3]> = mesh
+            .normals
+            .iter()
+            .zip(&mesh.positions)
+            .filter(|(_, p)| **p == [0.0, 0.0, 0.0])
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(at_origin.len(), 3, "A, B and the degenerate D stay apart");
+        assert!(
+            at_origin.iter().all(|n| (length(*n) - 1.0).abs() < 1e-5),
+            "{at_origin:?}"
+        );
+        let averaged = glam::Vec3::new(0.0, -1.0, -1.0).normalize().to_array();
+        assert!(
+            !at_origin
+                .iter()
+                .any(|n| { (0..3).all(|axis| (n[axis] - averaged[axis]).abs() < 1e-5) }),
+            "A and B must not be averaged through D: {at_origin:?}"
+        );
+    }
+
+    #[test]
+    fn non_manifold_edge_splits_without_panic() {
+        // Three triangles share edge 0-1 (a book spine).
+        let mut mesh = crate::MeshData {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, -1.0, 0.0],
+            ],
+            normals: vec![[0.0, 1.0, 0.0]; 5],
+            uvs: vec![[0.0; 2]; 5],
+            indices: vec![0, 1, 2, 0, 1, 3, 0, 1, 4],
+        };
+        recompute_normals(
+            &mut mesh,
+            None,
+            NormalMode::AutoSmooth {
+                angle_degrees: 180.0,
+            },
+        );
+        mesh.validate().expect("non-manifold split stays valid");
+        assert_eq!(mesh.vertex_count(), 5, "both spine corners weld");
+        for n in &mesh.normals {
+            assert!((length(*n) - 1.0).abs() < 1e-5, "{n:?}");
+        }
+    }
+
+    #[test]
+    fn auto_smooth_output_order_is_deterministic() {
+        let mut first = cylinder(16);
+        let mut second = cylinder(16);
+        let mode = NormalMode::AutoSmooth {
+            angle_degrees: 30.0,
+        };
+        recompute_normals(&mut first, None, mode);
+        recompute_normals(&mut second, None, mode);
+        assert_eq!(first.positions, second.positions);
+        assert_eq!(first.normals, second.normals);
+        assert_eq!(first.uvs, second.uvs);
+        assert_eq!(first.indices, second.indices);
+    }
+
+    #[test]
+    fn degenerate_faces_normalize_the_stored_normal() {
+        let mut mesh = crate::MeshData {
+            positions: vec![[1.0, 1.0, 1.0]; 3],
+            // A non-unit stored direction must come out unit.
+            normals: vec![[0.0, 2.0, 0.0]; 3],
+            uvs: vec![[0.0; 2]; 3],
+            indices: vec![0, 1, 2],
+        };
+        recompute_normals(&mut mesh, None, NormalMode::Flat);
+        assert_eq!(mesh.normals, vec![[0.0, 1.0, 0.0]; 3]);
+        mesh.normals = vec![[f32::NAN, 0.0, 0.0]; 3];
+        recompute_normals(&mut mesh, None, NormalMode::Flat);
+        assert_eq!(mesh.normals, vec![[0.0, 1.0, 0.0]; 3]);
     }
 
     #[test]
