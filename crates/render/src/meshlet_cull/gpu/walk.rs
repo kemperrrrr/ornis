@@ -4,7 +4,8 @@
 //!
 //! Over a cluster DAG's geometry with its hierarchy
 //! ([`MeshletGeometry::of_cluster_dag`]), a frame staged with the walk on
-//! ([`MeshletCull::set_dag_walk`], the default) culls the first level not
+//! ([`MeshletCull::set_dag_walk`]; by default when enough pairs make it
+//! pay, see `switch`) culls the first level not
 //! by one invocation per pair of a listed instance and a cluster but by a
 //! walk from the hierarchy's root down: one pass per depth, then one pass
 //! over the pairs of the instances' LOD cuts it found, which the pair
@@ -32,9 +33,12 @@ use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTE
 use crate::meshlet_cull::MeshletGeometry;
 use passes::WalkPasses;
 use plan::{WALK_BYTES, WalkPlan, walk_plan, walk_records};
+use switch::WalkSwitch;
+pub use switch::{AUTO_WALK_PAIRS, DagWalkMode};
 
 mod passes;
 mod plan;
+mod switch;
 
 /// Entry sizing each pass's dispatch.
 const ARGS_ENTRY: &str = "cs_main_meshlet_walk_args";
@@ -146,23 +150,15 @@ impl PairSink {
 
 /// The walk's switch and, once a frame staged it, its pipelines and
 /// buffers.
+#[derive(Default)]
 pub(super) struct WalkSlot {
-    /// Whether frames walk a DAG's hierarchy ([`MeshletCull::set_dag_walk`]).
-    on: bool,
+    /// Whether frames walk a DAG's hierarchy ([`MeshletCull::set_dag_walk`]
+    /// and the automatic choice).
+    switch: WalkSwitch,
     /// Whether the last [`MeshletCull::record`] walked.
     walked: bool,
     /// The walk, built by the first frame staged with it.
     built: Option<DagWalk>,
-}
-
-impl Default for WalkSlot {
-    fn default() -> Self {
-        Self {
-            on: true,
-            walked: false,
-            built: None,
-        }
-    }
 }
 
 /// The walk's pipelines and buffers.
@@ -269,22 +265,6 @@ impl DagWalk {
 }
 
 impl MeshletCull {
-    /// Walks a cluster DAG's hierarchy instead of testing every pair of a
-    /// listed instance and a cluster (see the `walk` module docs), or
-    /// tests every pair with `false` (the in-run reference of the frame
-    /// A/B). Default on; geometry without a hierarchy tests every pair
-    /// either way. Takes effect at the next [`stage`](Self::stage).
-    pub fn set_dag_walk(&mut self, on: bool) {
-        self.walk.on = on;
-    }
-
-    /// Whether the last [`record`](Self::record) (or its occlusion or
-    /// stream variant) culled through the hierarchy walk.
-    #[must_use]
-    pub fn walked(&self) -> bool {
-        self.walk.walked
-    }
-
     /// Stages the walk of the frame [`stage`](Self::stage) is staging over
     /// `geometry` for a culler region of `region` slots: the pass records
     /// and the buffers. Stages none (the frame tests every pair) with the
@@ -302,7 +282,7 @@ impl MeshletCull {
             .iter_mut()
             .for_each(|walk| walk.staged = None);
         let first = self.records.first().filter(|record| record.meshlets > 0);
-        let (Some(tree), Some(_), true) = (&geometry.tree, first, self.walk.on) else {
+        let (Some(tree), Some(_), true) = (&geometry.tree, first, self.walk.switch.walks()) else {
             return;
         };
         let clusters = geometry

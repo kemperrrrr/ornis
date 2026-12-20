@@ -14,8 +14,9 @@ use ornis_assets::cluster_dag::ClusterDag;
 use ornis_assets::meshlets::MeshletSet;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    CLUSTER_LOD_THRESHOLD, MeshletGeometry, MeshletPair, MeshletReferenceInput, MeshletView,
-    cluster_dag_meshlets, meshlet_cull_dag_reference, meshlet_cull_dag_ties, meshlet_lod_scale,
+    CLUSTER_LOD_THRESHOLD, DagWalkMode, MeshletGeometry, MeshletPair, MeshletReferenceInput,
+    MeshletView, cluster_dag_meshlets, meshlet_cull_dag_reference, meshlet_cull_dag_ties,
+    meshlet_lod_scale,
 };
 
 use ornis_render::InstanceData;
@@ -59,7 +60,11 @@ fn dag_run(view: &MeshletView, (rows, walk): (u32, bool)) -> Option<(Run, Cluste
     let instances = field(Vec3::ZERO);
     let (bench, dag) = dag_bench(&instances)?;
     let mut cull = bench.cull((rows, ALL_LEVELS));
-    cull.set_dag_walk(walk);
+    cull.set_dag_walk(if walk {
+        DagWalkMode::Walk
+    } else {
+        DagWalkMode::Flat
+    });
     let run = bench.frames(&mut cull, (view, &instances), |cull, encoder| {
         cull.record((&bench.device, encoder), &bench.culler, &bench.geometry)
     })?;
@@ -96,7 +101,7 @@ pub(super) fn dag_reference(
 
 /// Asserts the kernel's pairs of `run` differ from the reference's on
 /// ties only; the reference's pairs.
-fn assert_dag_parity(
+pub(super) fn assert_dag_parity(
     run: &Run,
     dag: &ClusterDag,
     bench: &Bench,

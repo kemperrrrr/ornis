@@ -81,8 +81,8 @@ use super::{BatchDraw, Renderer3D, read_lock};
 use crate::gpu_culling::Culler;
 use crate::mesh::{LodLevel, Mesh};
 use crate::meshlet_cull::{
-    CLUSTER_LOD_THRESHOLD, MeshletCull, MeshletDraws, MeshletGeometry, MeshletOcclusionView,
-    MeshletScreen, MeshletStats, MeshletView, culls_under, meshlet_lod_scale,
+    CLUSTER_LOD_THRESHOLD, DagWalkMode, MeshletCull, MeshletDraws, MeshletGeometry,
+    MeshletOcclusionView, MeshletScreen, MeshletStats, MeshletView, culls_under, meshlet_lod_scale,
 };
 
 mod draw;
@@ -161,9 +161,9 @@ pub(super) struct MeshletDraw {
     /// Whether the culling keeps the meshlets that cover no pixel centre
     /// ([`Renderer3D::set_meshlet_pixel_culling`] off).
     keep_sub_pixel: bool,
-    /// Whether a cluster DAG's culling tests every pair instead of walking
-    /// its hierarchy ([`Renderer3D::set_meshlet_dag_walk`] off).
-    flat_dag: bool,
+    /// How a cluster DAG's culling chooses between walking its hierarchy
+    /// and testing every pair ([`Renderer3D::set_meshlet_dag_walk`]).
+    dag_walk: DagWalkMode,
     /// The shared batch mesh's meshlets.
     shared: Option<SharedMeshlets>,
     /// The culling, created by the first staged frame, dropped (its lists
@@ -272,7 +272,7 @@ impl MeshletDraw {
         cull.set_stats(self.stats);
         cull.set_triangle_stream(stream);
         cull.set_level_limit(MESHLET_LEVELS);
-        cull.set_dag_walk(!self.flat_dag);
+        cull.set_dag_walk(self.dag_walk);
         if !culls_under(&shared.geometry, &camera) {
             return MeshletDrawStatus::NoLodScale;
         }

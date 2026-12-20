@@ -6,6 +6,9 @@
 //! next frame (after that copy was submitted) starts the map, and a later
 //! frame reads the sum once the map completed — never blocking on the GPU.
 //! While one readback is in flight no other copy is recorded.
+//!
+//! The same machinery ([`MappedCopy`]) reads back the listed instance
+//! count the hierarchy walk's switch decides by (`walk::switch`, #385).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -29,9 +32,9 @@ const RECORD_BYTES: u64 = (MESHLET_DRAW_WORDS * std::mem::size_of::<u32>()) as u
 /// Where the readback stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    /// Nothing in flight: the next record copies the draw records.
+    /// Nothing in flight: the next record copies.
     Idle,
-    /// The records were copied in a recorded encoder.
+    /// The range was copied in a recorded encoder.
     Copied,
     /// The map was requested.
     Mapping,
@@ -41,12 +44,16 @@ enum Phase {
     Failed,
 }
 
-/// The mappable copy of the draw records and its phase.
-pub(super) struct KeptReadback {
-    /// `MAP_READ | COPY_DST`, grown to the records copied.
+/// One asynchronous readback: a mappable copy of a buffer range and its
+/// phase. The draw records' ([`KeptReadback`]) and the walk switch's
+/// listed count (`walk::switch`) both go through it.
+pub(super) struct MappedCopy {
+    /// `MAP_READ | COPY_DST`, grown to the bytes copied.
     buffer: wgpu::Buffer,
-    /// Draw records the last copy wrote: that frame's meshlet draws.
-    copied: u32,
+    /// Its label.
+    label: &'static str,
+    /// Bytes the last copy wrote.
+    copied: u64,
     /// Shared with the map callback.
     phase: Arc<Mutex<Phase>>,
 }
@@ -57,53 +64,44 @@ fn lock(phase: &Mutex<Phase>) -> std::sync::MutexGuard<'_, Phase> {
     phase.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Label of the mappable buffer.
-const LABEL: &str = "meshlet draws readback";
-/// Usage of the mappable buffer.
+/// Usage of a mappable buffer.
 const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST);
 
-/// The pairs `records` (draw records' words) count.
-fn kept_pairs(records: &[u32]) -> u32 {
-    records
-        .chunks_exact(MESHLET_DRAW_WORDS)
-        .map(|record| record[INSTANCE_COUNT_WORD])
-        .fold(0, u32::saturating_add)
-}
-
-impl KeptReadback {
-    /// An idle readback.
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+impl MappedCopy {
+    /// An idle readback into a buffer labelled `label`.
+    pub(super) fn new(device: &wgpu::Device, label: &'static str) -> Self {
         Self {
-            buffer: buffer(device, LABEL, wgpu::MAP_ALIGNMENT, USAGE),
+            buffer: buffer(device, label, wgpu::MAP_ALIGNMENT, USAGE),
+            label,
             copied: 0,
             phase: Arc::new(Mutex::new(Phase::Idle)),
         }
     }
 
-    /// Records the copy of the first `records` draw records of `draw` into
-    /// `encoder` (growing the mappable buffer to them), unless a readback
-    /// is in flight or there is no record.
+    /// Records the copy of `bytes` (a multiple of four) of `source` from
+    /// byte `offset` into `encoder`, growing the mappable buffer to them,
+    /// unless a readback is in flight or `bytes` is zero. Whether it
+    /// recorded.
     pub(super) fn copy(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        (draw, records): (&wgpu::Buffer, u32),
-    ) {
-        let bytes = RECORD_BYTES * u64::from(records);
+        (source, offset, bytes): (&wgpu::Buffer, u64, u64),
+    ) -> bool {
         if *lock(&self.phase) != Phase::Idle || bytes == 0 {
-            return;
+            return false;
         }
-        self.buffer = grown(device, (&self.buffer, bytes), (LABEL, USAGE));
-        encoder.copy_buffer_to_buffer(draw, 0, &self.buffer, 0, bytes);
-        self.copied = records;
+        self.buffer = grown(device, (&self.buffer, bytes), (self.label, USAGE));
+        encoder.copy_buffer_to_buffer(source, offset, &self.buffer, 0, bytes);
+        self.copied = bytes;
         *lock(&self.phase) = Phase::Copied;
+        true
     }
 
-    /// Advances the readback; the copied frame's stats once a map
-    /// completed. Call it after the encoder of the last [`copy`](Self::copy)
-    /// was submitted (the next frame): a map requested before that submit
-    /// would fail it.
-    pub(super) fn poll(&self) -> Option<MeshletStats> {
+    /// Advances the readback; the copied words once a map completed. Call
+    /// it after the encoder of the last [`copy`](Self::copy) was submitted
+    /// (the next frame): a map requested before that submit would fail it.
+    pub(super) fn poll(&self) -> Option<Vec<u32>> {
         let phase = *lock(&self.phase);
         match phase {
             Phase::Copied => {
@@ -125,7 +123,7 @@ impl KeptReadback {
         *lock(&self.phase) = Phase::Mapping;
         let phase = Arc::clone(&self.phase);
         self.buffer
-            .slice(..self.copied_bytes())
+            .slice(..self.copied)
             .map_async(wgpu::MapMode::Read, move |result| {
                 *lock(&phase) = match result {
                     Ok(()) => Phase::Mapped,
@@ -134,35 +132,78 @@ impl KeptReadback {
             });
     }
 
-    /// Sums the mapped records ([`None`] when the range cannot be read) and
-    /// unmaps the buffer.
-    fn take(&self) -> Option<MeshletStats> {
-        let kept = self
+    /// The mapped words ([`None`] when the range cannot be read); unmaps
+    /// the buffer.
+    fn take(&self) -> Option<Vec<u32>> {
+        let words = self
             .buffer
-            .slice(..self.copied_bytes())
+            .slice(..self.copied)
             .get_mapped_range()
             .ok()
-            .map(|bytes| kept_pairs(&bytemuck::pod_collect_to_vec(&bytes)));
+            .map(|bytes| bytemuck::pod_collect_to_vec(&bytes));
         self.buffer.unmap();
         *lock(&self.phase) = Phase::Idle;
-        let meshlets = self.copied;
-        kept.map(|kept| MeshletStats { kept, meshlets })
+        words
+    }
+}
+
+/// The mappable copy of the draw records.
+pub(super) struct KeptReadback {
+    /// The copy.
+    copy: MappedCopy,
+}
+
+/// Label of the draw records' mappable buffer.
+const LABEL: &str = "meshlet draws readback";
+
+/// The stats of a frame's copied draw records (their words).
+fn record_stats(records: &[u32]) -> MeshletStats {
+    let records = records.chunks_exact(MESHLET_DRAW_WORDS);
+    MeshletStats {
+        meshlets: u32::try_from(records.len()).unwrap_or(u32::MAX),
+        kept: records
+            .map(|record| record[INSTANCE_COUNT_WORD])
+            .fold(0, u32::saturating_add),
+    }
+}
+
+impl KeptReadback {
+    /// An idle readback.
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            copy: MappedCopy::new(device, LABEL),
+        }
     }
 
-    /// Bytes the last copy wrote.
-    fn copied_bytes(&self) -> u64 {
-        RECORD_BYTES * u64::from(self.copied)
+    /// Records the copy of the first `records` draw records of `draw` into
+    /// `encoder`, unless a readback is in flight or there is no record.
+    pub(super) fn copy(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        (draw, records): (&wgpu::Buffer, u32),
+    ) {
+        let bytes = RECORD_BYTES * u64::from(records);
+        self.copy.copy(device, encoder, (draw, 0, bytes));
+    }
+
+    /// Advances the readback; the copied frame's stats once a map
+    /// completed (see [`MappedCopy::poll`]).
+    pub(super) fn poll(&self) -> Option<MeshletStats> {
+        self.copy.poll().map(|records| record_stats(&records))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::kept_pairs;
+    use super::{MeshletStats, record_stats};
 
     #[test]
-    fn the_kept_pairs_sum_the_instance_counts() {
-        assert_eq!(kept_pairs(&[]), 0);
-        assert_eq!(kept_pairs(&[6, 3, 0, 0, 0, 9, 4, 6, 0, 0]), 7);
-        assert_eq!(kept_pairs(&[0, u32::MAX, 0, 0, 0, 0, 1, 0, 0, 0]), u32::MAX);
+    fn the_stats_count_the_records_and_sum_their_instance_counts() {
+        let stats = |kept, meshlets| MeshletStats { kept, meshlets };
+        assert_eq!(record_stats(&[]), stats(0, 0));
+        assert_eq!(record_stats(&[6, 3, 0, 0, 0, 9, 4, 6, 0, 0]), stats(7, 2));
+        let saturated = record_stats(&[0, u32::MAX, 0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(saturated, stats(u32::MAX, 2));
     }
 }

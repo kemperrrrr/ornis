@@ -363,7 +363,7 @@ impl Bench {
         self.renderer.set_shadow_lod(arm.shadow_lod);
         let room = if arm.stream { self.spec.stream_room } else { 0 };
         self.renderer.set_meshlet_triangle_stream(room);
-        self.renderer.set_meshlet_dag_walk(!arm.flat);
+        self.renderer.set_meshlet_dag_walk(arm.walk_mode());
         self.armed = 0;
         let first = series.samples.len();
         for index in 0..frames {

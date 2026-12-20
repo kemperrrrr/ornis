@@ -37,7 +37,10 @@
 //! but for ties — through the hierarchy walk and through the fallback
 //! testing every pair alike. The `dag_walk` module sends the walk's pairs
 //! to the first Hi-Z phase and to the triangle stream: the sinks must
-//! split the same cut as they split the flat test's pairs.
+//! split the same cut as they split the flat test's pairs. The
+//! `dag_switch` module gates the automatic choice between the walk and
+//! the pair test: it must follow the listed count it reads back, and draw
+//! the same cut either way.
 //!
 //! The pixel test (the `pixel` module) runs the field into a 16 × 12
 //! target, where most meshlets cover no pixel centre: the kernel must drop
@@ -47,6 +50,8 @@
 
 #[path = "meshlet_cull_parity/cluster_lod.rs"]
 mod cluster_lod;
+#[path = "meshlet_cull_parity/dag_switch.rs"]
+mod dag_switch;
 #[path = "meshlet_cull_parity/dag_walk.rs"]
 mod dag_walk;
 #[path = "meshlet_cull_parity/occlusion.rs"]
@@ -65,8 +70,9 @@ use ornis_render::gpu_culling::{Culler, LevelRanges};
 use ornis_render::lod::LodSelection;
 use ornis_render::mesh::sphere_soup;
 use ornis_render::meshlet_cull::{
-    MESHLET_DRAW_FEATURES, MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry, MeshletPair,
-    MeshletSnapshot, MeshletView, meshlet_cull_reference, meshlet_cull_ties, meshlet_draws,
+    DagWalkMode, MESHLET_DRAW_FEATURES, MESHLET_DRAW_WORDS, MeshletCull, MeshletGeometry,
+    MeshletPair, MeshletSnapshot, MeshletView, meshlet_cull_reference, meshlet_cull_ties,
+    meshlet_draws,
 };
 use ornis_render::{InstanceData, LodLevel, MaterialIdx, read_bytes_back, try_headless_device};
 
@@ -253,11 +259,14 @@ impl Bench {
     }
 
     /// A meshlet culling of at most `rows` workgroup rows per dispatch and
-    /// `levels` levels.
+    /// `levels` levels that walks a DAG's hierarchy whenever it has one
+    /// ([`DagWalkMode::Walk`]: the walk's gates must not depend on the
+    /// automatic choice, which the `dag_switch` module gates).
     fn cull(&self, (rows, levels): (u32, u32)) -> MeshletCull {
         let mut cull = MeshletCull::new(&self.device);
         cull.limit_rows(rows);
         cull.set_level_limit(levels);
+        cull.set_dag_walk(DagWalkMode::Walk);
         cull
     }
 

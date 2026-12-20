@@ -75,7 +75,10 @@ pub use dag::{CLUSTER_LOD_THRESHOLD, cluster_dag_meshlets, meshlet_lod_scale};
 pub use topology::{MeshletTopology, meshlet_topology};
 
 pub(crate) use gpu::MeshletDraws;
-pub use gpu::{MeshletCull, MeshletOcclusionView, MeshletStats, StreamDraw, TriangleStreamConfig};
+pub use gpu::{
+    AUTO_WALK_PAIRS, DagWalkMode, MeshletCull, MeshletOcclusionView, MeshletStats, StreamDraw,
+    TriangleStreamConfig,
+};
 #[cfg(feature = "test-util")]
 pub use gpu::{MeshletSnapshot, MeshletStreamSnapshot};
 #[cfg(all(test, not(feature = "test-util")))]
