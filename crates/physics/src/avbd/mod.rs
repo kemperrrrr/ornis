@@ -1778,8 +1778,16 @@ impl AvbdEngine {
         // sweep; the step-level counter is bumped once, never per
         // iteration/substep.
         // Deformables are CPU-only until #350: an attached device solver is
-        // bypassed (no device work is attempted, so no fallback is counted)
-        // rather than staging a partial scene.
+        // declined as an unsupported scene (one counted fallback per step,
+        // the #350 design rule) rather than staging a partial scene.
+        #[cfg(feature = "gpu")]
+        if self.gpu_sweep_attached && !self.deformables.is_empty() {
+            self.gpu_record_fallback(
+                GpuFallbackReason::UnsupportedScene,
+                "deformables are CPU-only until #350",
+            );
+            self.gpu_step_fell_back = true;
+        }
         #[cfg(feature = "gpu")]
         let plan = if self.gpu_sweep_attached && self.deformables.is_empty() {
             match self.gpu_colored_sweep(ITERS as u32) {
@@ -4056,6 +4064,36 @@ mod contact_scene_tests {
                 );
             }
         }
+    }
+
+    /// A deformable scene is declined by the device path as an unsupported
+    /// scene (#350 seam): one counted fallback per step, and the cloth still
+    /// steps on the CPU.
+    #[test]
+    fn deformable_scene_declines_device_with_unsupported_reason() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
+        let cloth = engine.add_deformable(super::DeformableBody::cloth_grid(
+            super::ClothDesc::new(Vec3::ZERO, 2, 2),
+        ));
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 4096)
+                .expect("multi solver"),
+        );
+        engine.set_gpu_multi_solver(Some(solver));
+        engine.step(super::DT_STEP);
+        assert_eq!(engine.gpu_fallback_steps(), 1);
+        assert_eq!(
+            engine.gpu_last_fallback_reason(),
+            Some(super::GpuFallbackReason::UnsupportedScene)
+        );
+        assert!(
+            engine.deformable(cloth).is_some(),
+            "cloth still steps on the CPU"
+        );
     }
 
     #[test]

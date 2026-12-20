@@ -113,6 +113,7 @@ impl DeformableBody {
         body.add_cloth_cells(&desc);
         body.add_cloth_bending(desc.bending);
         body.apply_cloth_pins(desc.pin, desc.cols, desc.rows);
+        body.rebuild_element_csr();
         body
     }
 
@@ -125,6 +126,7 @@ impl DeformableBody {
         let mut body = Self::empty();
         body.add_tet_particles(&desc);
         body.add_tet_cells(&desc);
+        body.rebuild_element_csr();
         body
     }
 
@@ -239,20 +241,15 @@ impl DeformableBody {
         self.inertial.push(position);
         self.inv_masses
             .push(if mass > 0.0 { 1.0 / mass } else { 0.0 });
-        self.adjacency.push(Vec::new());
+        self.topology_dirty = true;
         (self.positions.len() - 1) as u32
     }
 
     /// Append an element and register it in each referenced particle's
     /// adjacency list.
     pub(super) fn push_element(&mut self, element: Element) {
-        let index = self.elements.len() as u32;
-        for &v in element.vertices() {
-            if let Some(list) = self.adjacency.get_mut(v as usize) {
-                list.push(index);
-            }
-        }
         self.elements.push(element);
+        self.topology_dirty = true;
     }
 
     /// Append a StVK membrane triangle (skipped when degenerate at rest).

@@ -241,6 +241,43 @@ fn tet_gradient_matches_finite_difference_single() {
     check_four_vertex_element(x, |p| tet.energy(p), |k| tet.vertex_terms(&x, k).1);
 }
 
+/// Inverted tets stay finite: the determinant clamp is a guard, not a
+/// physical model (inversion-free handling is #349).
+#[test]
+fn inverted_tet_stays_finite() {
+    let tet = Tet {
+        v: [0, 1, 2, 3],
+        dm_inv: identity_3(),
+        rest_volume: 0.2,
+        mu: 60.0,
+        lambda: 30.0,
+    };
+    // Fourth vertex through the base plane: det F < 0.
+    let x = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0.1, 0.1, -0.5)];
+    let energy = tet.energy(&x);
+    let (hess, grad) = tet.vertex_terms(&x, 3);
+    assert!(energy.is_finite() && grad.is_finite());
+    assert!(hess.iter().flatten().all(|v| v.is_finite()));
+}
+
+/// A singular (flattened) tet is inert instead of producing NaN.
+#[test]
+fn singular_tet_is_inert() {
+    let tet = Tet {
+        v: [0, 1, 2, 3],
+        dm_inv: identity_3(),
+        rest_volume: 0.2,
+        mu: 60.0,
+        lambda: 30.0,
+    };
+    // Coplanar vertices: det F = 0.
+    let x = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(1.0, 1.0, 0.0)];
+    assert_eq!(tet.energy(&x), 0.0);
+    let (hess, grad) = tet.vertex_terms(&x, 0);
+    assert_eq!(grad, Vec3::ZERO);
+    assert!(hess.iter().flatten().all(|&v| v == 0.0));
+}
+
 /// Every membrane and bending element of a deformed cloth matches its
 /// finite-difference gradient at the in-body configuration.
 #[test]

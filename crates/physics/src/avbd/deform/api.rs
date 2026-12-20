@@ -47,9 +47,44 @@ impl DeformableBody {
         }
     }
 
-    /// Whether particle `index` is pinned (zero inverse mass).
+    /// Whether particle `index` is pinned (zero inverse mass); `false` for an
+    /// out-of-range index.
     pub fn is_pinned(&self, index: usize) -> bool {
-        self.inv_masses.get(index).copied().unwrap_or(0.0) <= 0.0
+        self.inv_masses.get(index).is_some_and(|&inv| inv <= 0.0)
+    }
+
+    /// Set the inverse mass of particle `index` (`0` pins it; a finite
+    /// non-negative value releases it). Returns `false` for an out-of-range
+    /// index or an invalid value.
+    // qual:test_helper
+    pub fn set_inverse_mass(&mut self, index: usize, inverse_mass: f32) -> bool {
+        if !inverse_mass.is_finite() || inverse_mass < 0.0 {
+            return false;
+        }
+        match self.inv_masses.get_mut(index) {
+            Some(slot) => {
+                *slot = inverse_mass;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set the velocity of particle `index` (m/s, seeds the next inertial
+    /// prediction). Returns `false` for an out-of-range index or a non-finite
+    /// value.
+    // qual:test_helper
+    pub fn set_velocity(&mut self, index: usize, velocity: Vec3) -> bool {
+        if !velocity.is_finite() {
+            return false;
+        }
+        match self.velocities.get_mut(index) {
+            Some(slot) => {
+                *slot = velocity;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Particle positions in index order (snapshot).

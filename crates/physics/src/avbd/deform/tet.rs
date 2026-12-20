@@ -1,4 +1,13 @@
 //! Neo-Hookean tetrahedron.
+//!
+//! # Inversion and singular configurations
+//!
+//! `det F` is floored at [`J_MIN`]: below it the force uses the clamped
+//! determinant together with the true `F^-T`, so it is a guard rather than
+//! the exact gradient of the clamped energy. A singular `F` makes the element
+//! inert (zero energy and force) for that evaluation instead of producing
+//! NaN. Both are temporary inversion handling; an inversion-free formulation
+//! is a measured option from #349 (Planar-DAT).
 
 use glam::Vec3;
 

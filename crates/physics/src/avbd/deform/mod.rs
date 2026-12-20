@@ -123,8 +123,14 @@ pub struct DeformableBody {
     inv_masses: Vec<f32>,
     /// Elastic elements (membrane/bending/tet).
     elements: Vec<Element>,
-    /// Particle -> element indices, ascending by construction.
-    adjacency: Vec<Vec<u32>>,
+    /// Particle -> element CSR values, grouped by particle.
+    element_indices: Vec<u32>,
+    /// CSR offsets: particle `v` owns
+    /// `element_indices[element_offsets[v]..element_offsets[v + 1]]`.
+    element_offsets: Vec<u32>,
+    /// Element topology changed since the last CSR rebuild; the sweep
+    /// rebuilds lazily (builders finalize eagerly).
+    topology_dirty: bool,
     /// Render-only cloth triangles (CCW from +Z); drives bending adjacency
     /// too, so it is the body's surface topology, not just an upload list.
     surface: Vec<[u32; TRI_VERTS]>,
@@ -144,7 +150,9 @@ impl DeformableBody {
             inertial: Vec::new(),
             inv_masses: Vec::new(),
             elements: Vec::new(),
-            adjacency: Vec::new(),
+            element_indices: Vec::new(),
+            element_offsets: Vec::new(),
+            topology_dirty: false,
             surface: Vec::new(),
             damping: 0.0,
         }
@@ -168,6 +176,9 @@ impl DeformableBody {
     /// One reverse-index VBD sweep: every free particle solves its 3x3 block
     /// against the live element rows.
     pub(super) fn solve_sweep(&mut self, h: f32) {
+        if self.topology_dirty {
+            self.rebuild_element_csr();
+        }
         let inv_h2 = 1.0 / (h * h);
         let damp_over_h = if self.damping > 0.0 {
             self.damping / h
@@ -207,8 +218,10 @@ impl DeformableBody {
     fn vertex_terms(&self, v: usize) -> ([[f32; AXES]; AXES], Vec3) {
         let mut hess = [[0.0f32; AXES]; AXES];
         let mut grad = Vec3::ZERO;
-        for k in 0..self.adjacency[v].len() {
-            let ei = self.adjacency[v][k] as usize;
+        let start = self.element_offsets[v] as usize;
+        let end = self.element_offsets[v + 1] as usize;
+        for &ei in &self.element_indices[start..end] {
+            let ei = ei as usize;
             let local = self.elements[ei].local_index(v);
             let (block, g) = self.elements[ei].vertex_terms(&self.positions, local);
             for (i, row) in hess.iter_mut().enumerate() {
@@ -219,5 +232,35 @@ impl DeformableBody {
             grad += g;
         }
         (hess, grad)
+    }
+
+    /// Rebuild the particle -> element CSR from the element list.
+    ///
+    /// Runs once after construction (and lazily on the first sweep after a
+    /// manual element append); the CSR is the GPU-facing fixed payload
+    /// `(start, count)` per particle, not a per-particle `Vec`.
+    fn rebuild_element_csr(&mut self) {
+        let n = self.positions.len();
+        let mut offsets = vec![0u32; n + 1];
+        for element in &self.elements {
+            for &v in element.vertices() {
+                offsets[v as usize + 1] += 1;
+            }
+        }
+        for i in 0..n {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut cursor = offsets.clone();
+        let mut indices = vec![0u32; offsets[n] as usize];
+        for (ei, element) in self.elements.iter().enumerate() {
+            for &v in element.vertices() {
+                let slot = &mut cursor[v as usize];
+                indices[*slot as usize] = ei as u32;
+                *slot += 1;
+            }
+        }
+        self.element_offsets = offsets;
+        self.element_indices = indices;
+        self.topology_dirty = false;
     }
 }
