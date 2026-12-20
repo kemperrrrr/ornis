@@ -304,7 +304,7 @@ impl Case {
     }
 
     /// The node's plane reach in `order`.
-    fn node_reach(&self, order: Order) -> f32 {
+    fn grown_reach(&self, order: Order) -> f32 {
         let (center, radius) = self.node;
         let reach = node_sphere(self.model, center, radius).reach;
         reach_in(order, (self.model, center), reach, self.plane)
@@ -320,7 +320,7 @@ impl Case {
     /// pair test drops and the oracle puts wholly beyond the plane;
     /// whether the kernel's order drops the node.
     fn assert_sound(&self, index: usize) -> bool {
-        let dropped = ORDERS.map(|order| self.node_reach(order) < 0.0);
+        let dropped = ORDERS.map(|order| self.grown_reach(order) < 0.0);
         if dropped.contains(&true) {
             for order in ORDERS {
                 let meshlet = self.meshlet_reach(order);
@@ -373,7 +373,7 @@ fn a_node_inside_every_plane_stays() {
         let shear = rng.unit() < 0.5;
         let case = Case::new(&mut rng, 0.5, shear);
         for order in ORDERS {
-            let node = case.node_reach(order);
+            let node = case.grown_reach(order);
             assert!(node >= 0.0, "case {index}, {order:?}: {node}");
         }
     }

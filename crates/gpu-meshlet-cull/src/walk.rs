@@ -300,8 +300,10 @@ pub fn cs_main_meshlet_walk_args(
 /// for the next pass or, for a leaf, appends the instance with each member
 /// in its cut to the pairs.
 ///
-/// Every uniform is read before the first branch, so no read is sunk into
-/// one. Bindings: see the module docs.
+/// Every scalar uniform field is read before the first branch, so no read
+/// is sunk into one; only the frustum planes are read later, by an entry
+/// `node_frustum` has to test (not dropped by the count, not contained).
+/// Bindings: see the module docs.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_walk")]`.

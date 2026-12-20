@@ -91,7 +91,7 @@ fn custom_entries() -> Vec<CustomMeshEntry> {
     let (positions, indices) = sphere_soup(1.0, sectors, stacks);
     let (vertices, indices) = custom_vertices(&positions, &indices).expect("valid sphere soup");
     let (vertices, indices): (Arc<[_]>, Arc<[u32]>) = (vertices.into(), indices.into());
-    grid(CUSTOM_COUNT)
+    grid(CUSTOM_COUNT, 1.0)
         .into_iter()
         .enumerate()
         .map(|(index, instance)| CustomMeshEntry {
