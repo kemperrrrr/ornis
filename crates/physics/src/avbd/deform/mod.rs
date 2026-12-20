@@ -1,0 +1,223 @@
+//! Deformable bodies for the AVBD engine (issue #348): 3-DOF particles with
+//! FEM elastic elements solved by vertex block descent (VBD) in the same
+//! iteration loop as the rigid AVBD sweep.
+//!
+//! # Representation
+//!
+//! A [`DeformableBody`] is a flat particle array (position, BDF1 baseline,
+//! velocity, inertial target, inverse mass) plus elements referencing
+//! particles by index. `inv_mass == 0` pins a particle: the block solve skips
+//! it and it is never integrated, so the pin is exact (a hard constraint
+//! without an ALM row). Pins are per-particle, not per-body, so one body can
+//! mix free and anchored vertices.
+//!
+//! # Elements
+//!
+//! - **Cloth membrane** (StVK): per triangle, the 2x3 deformation gradient
+//!   `F = Ds * Dm^-1`; Green strain `E = (F^T F - I)/2`; energy
+//!   `rest_area * (mu ||E||_F^2 + lambda/2 tr(E)^2)`. The per-vertex block
+//!   uses the exact gradient and the material tangent
+//!   `S = 2 mu E + lambda tr(E) I` clamped to PSD (StVK's full element
+//!   Hessian is indefinite under compression; VBD needs a PSD block).
+//! - **Bending**: one dihedral-angle hinge per interior edge (pair of
+//!   adjacent triangles), energy `k/2 (theta - theta0)^2`. The angle gradient
+//!   is analytic (`theta = atan2(S, C)` over the face normals); the block is
+//!   the Gauss-Newton `k g g^T`, PSD without eigenvalue work. Newton's
+//!   `edge_ke`/`edge_kd` is the same model; the VBD paper leaves the concrete
+//!   bending formula open, so this is the chosen, documented one. The exact
+//!   angle Hessian is not assembled: at bending stiffness far above the
+//!   vertex mass scale the GN step can slowly gain energy (measured: k = 1
+//!   N m/rad at 0.1 m spacing and 0.02 kg particles over hundreds of steps),
+//!   so the validated range is the physical cloth range (k = 1e-3 settles
+//!   cleanly). The exact angle Hessian is a candidate follow-up.
+//! - **Volume**: Neo-Hookean tets,
+//!   `Psi = mu/2 (I_C - 3) - mu ln J + lambda/2 (J - 1)^2`. The deviatoric log
+//!   term keeps the rest state stress-free and the energy rotation-invariant;
+//!   the volumetric term is the VBD quadratic penalty (no log in the volume
+//!   term). `det F` is clamped for inversion handling (inversion-free
+//!   formulations are a measured option from `avbd-deform-2`), and the exact
+//!   per-vertex block is projected to PSD.
+//!
+//! # Solver
+//!
+//! One reverse-index Gauss-Seidel sweep per AVBD iteration (inside
+//! [`AvbdEngine::step_inner`](super::AvbdEngine)): each free particle solves
+//! its 3x3 block `(m/h^2 I + sum_e H_e + c/h I) dx = -g`, with the inertial
+//! term and element rows evaluated at the live positions. Pinned particles
+//! are skipped. Mass-proportional (Rayleigh) damping `c` enters both the
+//! block (`c/h`) and the gradient (`c/h (x - x0)`). Velocities are BDF1 from
+//! the solved positions.
+//!
+//! Elastic elements are pure primal rows: there is no dual state to
+//! warm-start (contact rows with duals arrive with #349). Sleep is an
+//! `Engine`-level concern (S6), and no rigid<->particle rows exist yet (S4):
+//! the deformable sweep is independent of the rigid sweep inside the shared
+//! iteration loop. Everything runs on the CPU; #350 moves it to the GPU.
+
+mod api;
+mod bend;
+mod builder;
+mod element;
+mod math;
+mod membrane;
+mod tet;
+
+#[cfg(test)]
+mod tests;
+
+use glam::Vec3;
+
+use self::element::Element;
+use super::rows::{inverse_symmetric, mat3_vec};
+
+pub use builder::{ClothDesc, TetDesc};
+
+/// Cartesian axes per particle block (3 translational DOF).
+const AXES: usize = 3;
+/// Vertices of a cloth membrane triangle.
+const TRI_VERTS: usize = 3;
+/// Vertices of a tetrahedron (and of a bending hinge).
+const TET_VERTS: usize = 4;
+/// Half factor (midpoints, symmetric split).
+const HALF: f32 = 0.5;
+/// Determinant/length below which a rest element is degenerate.
+const DEGENERATE: f32 = 1e-12;
+
+/// Handle of a deformable body inside an [`AvbdEngine`](super::AvbdEngine).
+///
+/// Deformables live in their own dense registry, parallel to (and independent
+/// of) the rigid [`BodyHandle`](crate::body::BodyHandle) table. Removing a
+/// body swaps the last one into its slot, exactly like rigid handles, so only
+/// the removed and moved handles change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeformHandle(u32);
+
+impl DeformHandle {
+    /// Dense index in the engine's deformable registry.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Handle for a dense registry index.
+    pub(crate) fn from_index(index: usize) -> Self {
+        Self(index as u32)
+    }
+}
+
+/// A deformable body: particles plus FEM elastic elements.
+///
+/// Built by [`DeformableBody::cloth_grid`] or [`DeformableBody::tet_cube`],
+/// registered on an [`AvbdEngine`](super::AvbdEngine) with
+/// [`AvbdEngine::add_deformable`](super::AvbdEngine::add_deformable).
+#[derive(Clone, Debug)]
+pub struct DeformableBody {
+    /// Live positions (solved state).
+    positions: Vec<Vec3>,
+    /// Step-start positions (BDF1 velocity baseline).
+    prev_positions: Vec<Vec3>,
+    /// Particle velocities (m/s).
+    velocities: Vec<Vec3>,
+    /// Inertial target `x0 + h v + h^2 g` (block-descent reference).
+    inertial: Vec<Vec3>,
+    /// `1/m`; `0` pins the particle.
+    inv_masses: Vec<f32>,
+    /// Elastic elements (membrane/bending/tet).
+    elements: Vec<Element>,
+    /// Particle -> element indices, ascending by construction.
+    adjacency: Vec<Vec<u32>>,
+    /// Render-only cloth triangles (CCW from +Z); drives bending adjacency
+    /// too, so it is the body's surface topology, not just an upload list.
+    surface: Vec<[u32; TRI_VERTS]>,
+    /// Mass-proportional damping rate (1/s, `0` = undamped). Enters the
+    /// vertex block implicitly (`c/h` on the diagonal and `c/h (x - x0)` in
+    /// the gradient), so it is timestep-independent and cannot overshoot.
+    pub damping: f32,
+}
+
+impl DeformableBody {
+    /// Empty body (no particles, no elements).
+    pub(super) fn empty() -> Self {
+        Self {
+            positions: Vec::new(),
+            prev_positions: Vec::new(),
+            velocities: Vec::new(),
+            inertial: Vec::new(),
+            inv_masses: Vec::new(),
+            elements: Vec::new(),
+            adjacency: Vec::new(),
+            surface: Vec::new(),
+            damping: 0.0,
+        }
+    }
+
+    /// Inertial prediction of one step: refresh the BDF1 baseline, predict
+    /// free particles to `x0 + h v + h^2 g`, freeze pinned ones.
+    pub(super) fn begin_step(&mut self, h: f32, gravity: Vec3) {
+        for i in 0..self.positions.len() {
+            self.prev_positions[i] = self.positions[i];
+            if self.inv_masses[i] > 0.0 {
+                self.inertial[i] = self.positions[i] + self.velocities[i] * h + gravity * (h * h);
+                self.positions[i] = self.inertial[i];
+            } else {
+                self.velocities[i] = Vec3::ZERO;
+                self.inertial[i] = self.positions[i];
+            }
+        }
+    }
+
+    /// One reverse-index VBD sweep: every free particle solves its 3x3 block
+    /// against the live element rows.
+    pub(super) fn solve_sweep(&mut self, h: f32) {
+        let inv_h2 = 1.0 / (h * h);
+        let damp_over_h = if self.damping > 0.0 {
+            self.damping / h
+        } else {
+            0.0
+        };
+        for v in (0..self.positions.len()).rev() {
+            let inv_mass = self.inv_masses[v];
+            if inv_mass <= 0.0 {
+                continue;
+            }
+            let mass_over_h2 = inv_h2 / inv_mass;
+            let (mut hess, mut grad) = self.vertex_terms(v);
+            for (i, row) in hess.iter_mut().enumerate() {
+                row[i] += mass_over_h2 + damp_over_h;
+            }
+            grad += (self.positions[v] - self.inertial[v]) * mass_over_h2
+                + (self.positions[v] - self.prev_positions[v]) * damp_over_h;
+            let diag = Vec3::new(hess[0][0], hess[1][1], hess[2][2]);
+            let inv = inverse_symmetric(hess, diag);
+            self.positions[v] += mat3_vec(inv, -grad);
+        }
+    }
+
+    /// BDF1 velocity update from the solved positions.
+    pub(super) fn end_step(&mut self, h: f32) {
+        for i in 0..self.positions.len() {
+            if self.inv_masses[i] > 0.0 {
+                self.velocities[i] = (self.positions[i] - self.prev_positions[i]) / h;
+            }
+        }
+    }
+
+    /// Summed element gradient and Hessian block for particle `v` (no
+    /// inertial or damping terms) -- the shared core of the sweep and the
+    /// finite-difference correctness tests.
+    fn vertex_terms(&self, v: usize) -> ([[f32; AXES]; AXES], Vec3) {
+        let mut hess = [[0.0f32; AXES]; AXES];
+        let mut grad = Vec3::ZERO;
+        for k in 0..self.adjacency[v].len() {
+            let ei = self.adjacency[v][k] as usize;
+            let local = self.elements[ei].local_index(v);
+            let (block, g) = self.elements[ei].vertex_terms(&self.positions, local);
+            for (i, row) in hess.iter_mut().enumerate() {
+                for (j, slot) in row.iter_mut().enumerate() {
+                    *slot += block[i][j];
+                }
+            }
+            grad += g;
+        }
+        (hess, grad)
+    }
+}
