@@ -19,7 +19,7 @@ mod common;
 
 use glam::{Mat4, Quat, Vec3};
 use ornis_animation::{
-    BasePull, CPU_GPU_TOLERANCE, ClipId, Effector, IkLocalPose, IkMode, IkStack, JointId,
+    BasePull, CPU_GPU_TOLERANCE, CcdIk, ClipId, Effector, IkLocalPose, IkMode, IkStack, JointId,
     JointPose, JointTrack, Key, KeyTrack, LookAt, SkelClip, SkelPlayer, SkelSampleSystem, Skeleton,
     SkinnedMesh, TwoBoneIk, joint_normal_matrix, skinning_matrices,
 };
@@ -84,30 +84,42 @@ fn rotation(value: Quat) -> KeyTrack<Quat> {
 /// The IK stack under test: base pull, two two-bone chains (the pull's
 /// weighted mean and effector sequencing) and a look-at, all on the same
 /// weight.
-fn stack(weight: f32, target: Vec3) -> IkStack {
+fn stack(weight: f32, target: Vec3, with_ccd: bool) -> IkStack {
+    let mut effectors = vec![
+        Effector::TwoBone(TwoBoneIk {
+            root: JointId::from_raw(0),
+            mid: JointId::from_raw(1),
+            end: JointId::from_raw(2),
+            target,
+            weight: Clamped01::new(weight),
+        }),
+        Effector::TwoBone(TwoBoneIk {
+            root: JointId::from_raw(1),
+            mid: JointId::from_raw(2),
+            end: JointId::from_raw(3),
+            target: target + Vec3::new(0.5, -0.5, 0.25),
+            weight: Clamped01::new(weight),
+        }),
+        Effector::LookAt(LookAt {
+            joint: JointId::from_raw(3),
+            target: Vec3::new(2.0, 1.0, -1.0),
+            aim: Vec3::X,
+            weight: Clamped01::new(weight),
+        }),
+    ];
+    if with_ccd {
+        // Tail CCD: the iterative solver runs on the GPU too, with the CPU's
+        // iteration cap and early exit. The target is far past reach so both
+        // sides run every sweep.
+        effectors.push(Effector::Ccd(CcdIk {
+            root: JointId::from_raw(2),
+            end: JointId::from_raw(4),
+            target: Vec3::new(10.0, 10.0, 10.0),
+            weight: Clamped01::new(weight),
+        }));
+    }
     IkStack {
-        effectors: vec![
-            Effector::TwoBone(TwoBoneIk {
-                root: JointId::from_raw(0),
-                mid: JointId::from_raw(1),
-                end: JointId::from_raw(2),
-                target,
-                weight: Clamped01::new(weight),
-            }),
-            Effector::TwoBone(TwoBoneIk {
-                root: JointId::from_raw(1),
-                mid: JointId::from_raw(2),
-                end: JointId::from_raw(3),
-                target: target + Vec3::new(0.5, -0.5, 0.25),
-                weight: Clamped01::new(weight),
-            }),
-            Effector::LookAt(LookAt {
-                joint: JointId::from_raw(3),
-                target: Vec3::new(2.0, 1.0, -1.0),
-                aim: Vec3::X,
-                weight: Clamped01::new(weight),
-            }),
-        ],
+        effectors,
         base: Some(BasePull {
             joint: JointId::from_raw(0),
             weight: Clamped01::new(weight),
@@ -129,7 +141,7 @@ fn register(store: &mut SmartStore) {
 }
 
 /// One skinned triangle driven by the IK skeleton at `weight`.
-fn world(weight: f32, target: Vec3) -> (ornis_core::Engine, Entity, Entity) {
+fn world(weight: f32, target: Vec3, with_ccd: bool) -> (ornis_core::Engine, Entity, Entity) {
     let mut engine = ornis_core::Engine::new();
     let store = engine.world_mut().store_mut().expect("store");
     register(store);
@@ -172,7 +184,7 @@ fn world(weight: f32, target: Vec3) -> (ornis_core::Engine, Entity, Entity) {
             looping: true,
         },
     );
-    store.insert(root, stack(weight, target));
+    store.insert(root, stack(weight, target, with_ccd));
     store.insert(root, IkMode::Gpu);
     store.insert(root, IkLocalPose::default());
     let mesh = store.create_entity();
@@ -269,8 +281,9 @@ fn expect_parity(
     weight: f32,
     target: Vec3,
     tolerance: f32,
+    with_ccd: bool,
 ) {
-    let (mut engine, root, _mesh) = world(weight, target);
+    let (mut engine, root, _mesh) = world(weight, target, with_ccd);
     engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
     engine.run_frame(1.0 / 60.0);
     let upload = {
@@ -355,6 +368,7 @@ fn gpu_ik_palette_matches_the_cpu_reference() {
             weight,
             Vec3::new(1.0, 1.0, 0.5),
             CPU_GPU_TOLERANCE,
+            false,
         );
     }
 }
@@ -378,71 +392,64 @@ fn near_full_extension_matches_within_the_wider_fold_tolerance() {
         1.0,
         Vec3::new(3.0, 0.5, 0.0),
         EXTENDED_FOLD_TOLERANCE,
+        false,
     );
+}
+
+/// Tolerance of the iterative CCD chain: eight sweeps of arc/normalize
+/// amplify the independent rounding of CPU and GPU far more than one
+/// closed-form fold, and the early exit is a threshold (a one-sweep
+/// difference is a discrete jump). The math is the same on both sides; the
+/// comparison is honest about the iteration, not hiding a different solver.
+const CCD_TOLERANCE: f32 = 2e-3;
+
+#[test]
+fn ccd_chain_matches_the_cpu_reference_within_the_iterative_tolerance() {
+    // The CCD target is far past reach, so both sides run the full eight
+    // sweeps instead of racing the early-exit threshold.
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    for weight in [0.0, 0.5, 1.0] {
+        expect_parity(
+            &device,
+            &queue,
+            weight,
+            Vec3::new(1.0, 1.0, 0.5),
+            CCD_TOLERANCE,
+            true,
+        );
+    }
 }
 
 #[test]
 fn every_inadmissible_root_stays_on_the_cpu_path() {
-    use ornis_animation::CcdIk;
-    // No device needed: admission is a pure extraction decision.
-    let mut cases: Vec<Vec<Effector>> = vec![vec![Effector::Ccd(CcdIk {
-        root: JointId::from_raw(0),
-        end: JointId::from_raw(2),
-        target: Vec3::X,
-        weight: Clamped01::ONE,
-    })]];
-    // A two-bone effector past the palette limit is inadmissible too.
-    cases.push(vec![Effector::TwoBone(TwoBoneIk {
-        root: JointId::from_raw(0),
-        mid: JointId::from_raw(1),
-        end: JointId::from_raw(2),
-        target: Vec3::X,
-        weight: Clamped01::ONE,
-    })]);
-    for (index, effectors) in cases.into_iter().enumerate() {
-        let (mut engine, root, _mesh) = world(1.0, Vec3::new(1.0, 1.0, 0.5));
-        {
-            let store = engine.world_mut().store_mut().expect("store");
-            let base = if index == 0 {
-                None
-            } else {
-                // Over-limit skeleton: a 129-joint skeleton cannot stage.
-                let mut skeleton = skeleton();
-                let over = ornis_animation::JointLimit::GPU.index() + 1;
-                skeleton.parents = std::sync::Arc::from(vec![None; over]);
-                skeleton.inverse_bind = std::sync::Arc::from(vec![Mat4::IDENTITY; over]);
-                skeleton.rest =
-                    std::sync::Arc::from(vec![ornis_animation::JointTrs::IDENTITY; over]);
-                skeleton.joint_names = std::sync::Arc::from(
-                    (0..over).map(|i| format!("joint{i}")).collect::<Vec<_>>(),
-                );
-                store.insert(root, skeleton);
-                Some(BasePull {
-                    joint: JointId::from_raw(0),
-                    weight: Clamped01::ONE,
-                })
-            };
-            store.insert(root, IkStack { effectors, base });
-        }
-        engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
-        engine.run_frame(1.0 / 60.0);
-        let upload = {
-            let store = engine.world().store().expect("store");
-            extract_render_data(store)
-        };
-        let entry = &upload.custom_meshes[0];
-        assert!(entry.ik.is_none(), "case {index}: stays on the CPU");
-        if index == 0 {
-            assert!(
-                entry.joint_palette.is_some(),
-                "case {index}: the CPU palette still stages as the fallback"
-            );
-        } else {
-            assert_eq!(
-                entry.skinning,
-                ornis_animation::SkinningMode::Cpu,
-                "case {index}: an over-limit skeleton cannot stage a palette"
-            );
-        }
+    // A live `RagdollBlend` consumes the post-IK rotations (drive targets) and
+    // blends after IK, so the root cannot leave the CPU path. (CCD is
+    // admitted now; the over-limit case lives in the extraction tests.)
+    let (mut engine, root, _mesh) = world(1.0, Vec3::new(1.0, 1.0, 0.5), false);
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<ornis_animation::RagdollBlend>();
+        store.insert(
+            root,
+            ornis_animation::RagdollBlend {
+                physical: vec![ornis_animation::JointTrs::IDENTITY; JOINTS],
+                weights: vec![Clamped01::ONE; JOINTS],
+                ..Default::default()
+            },
+        );
     }
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        extract_render_data(store)
+    };
+    let entry = &upload.custom_meshes[0];
+    assert!(entry.ik.is_none(), "ragdoll root stays on the CPU");
+    assert!(
+        entry.joint_palette.is_some(),
+        "the CPU palette still stages as the fallback"
+    );
 }

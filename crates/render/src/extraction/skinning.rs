@@ -430,9 +430,13 @@ pub(super) fn gpu_ik_entry(
     let stack = stacks.as_ref().and_then(|lane| lane.get(skin.skeleton));
     let poses = store.read_lane::<IkLocalPose>();
     let pose = poses.as_ref().and_then(|lane| lane.get(skin.skeleton));
-    let ragdoll = store
-        .read_lane::<RagdollBlend>()
-        .is_some_and(|lane| lane.contains(skin.skeleton));
+    // A blend whose weights are all zero (`RagdollMode::Animated`) does not
+    // pose anything: #381 admits it. Any live weight consumes the post-IK
+    // rotations and blends after IK.
+    let ragdoll = store.read_lane::<RagdollBlend>().is_some_and(|lane| {
+        lane.get(skin.skeleton)
+            .is_some_and(|blend| blend.weights.iter().any(|weight| weight.get() > 0.0))
+    });
     let retargeted = store
         .read_cold_lane::<RetargetMap>()
         .is_some_and(|lane| lane.contains(skin.skeleton));

@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=710) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+// qual:allow(srp, file_length=898) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
 //! The IK → FK → palette compute pass.
 //!
 //! One invocation per root record. The pass copies the root's pre-IK local
@@ -19,11 +19,11 @@ use ornis_gpu_shader::gpu_entry;
 
 use crate::layout::{
     COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS, EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT,
-    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_LOOK_AT, KIND_TWO_BONE,
-    LAST_LANE, LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
-    META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET,
-    META_PALETTE_SLOT, META_ROOT, META_SKELETON_OFFSET, PALETTE_JOINT_WORDS, PALETTE_MATRIX,
-    PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH,
+    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_LOOK_AT,
+    KIND_TWO_BONE, LAST_LANE, LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT,
+    META_EFFECTOR_COUNT, META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET,
+    META_MODELS_OFFSET, META_PALETTE_SLOT, META_ROOT, META_SKELETON_OFFSET, PALETTE_JOINT_WORDS,
+    PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH,
     SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT,
     SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION,
     SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS,
@@ -497,6 +497,28 @@ fn solve_two_bone(
     1
 }
 
+/// The local rotation that turns direction `current` onto direction
+/// `target` at `joint`, written in the joint's parent frame (the shared tail
+/// of look-at and CCD).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=7) reason: "the scratch, skeleton and joint addresses plus the two directions"
+fn aimed_local(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint: u32,
+    current: V3,
+    target: V3,
+) -> Quat {
+    let delta = Quat::from_rotation_arc(current.normalize(), target.normalize());
+    let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, joint);
+    parent
+        .inverse()
+        .mul(delta)
+        .mul(model_rotation(scratch, base, joint))
+}
+
 /// Solves one look-at effector (the CPU `solve_look_at`). Returns whether
 /// the pose changed.
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
@@ -532,12 +554,15 @@ fn solve_look_at(
     if axis_ok(offset) == 0 || axis_ok(current) == 0 {
         return 0;
     }
-    let delta = Quat::from_rotation_arc(current.normalize(), offset.normalize());
-    let parent = parent_model_rotation(scratch, base, skeleton, skeleton_base, index);
-    let solved = parent
-        .inverse()
-        .mul(delta)
-        .mul(model_rotation(scratch, base, index));
+    let solved = aimed_local(
+        scratch,
+        base,
+        skeleton,
+        skeleton_base,
+        index,
+        current,
+        offset,
+    );
     let local = local_rotation(scratch, base, index);
     let value = if weight >= 1.0 {
         solved
@@ -545,6 +570,218 @@ fn solve_look_at(
         local.slerp(solved, weight)
     };
     set_local_rotation(scratch, base, index, value);
+    1
+}
+
+/// Iteration cap of the tail CCD (the CPU `CCD_ITERATIONS`): a fixed count
+/// keeps the solve deterministic and bounded.
+const CCD_ITERATIONS: u32 = 8;
+/// Convergence radius of the tip on the target (the CPU `CCD_REACH_EPS`).
+const CCD_REACH_EPS: f32 = 1e-4;
+/// Same-rotation cutoff of one CCD write (the CPU `CCD_WRITE_EPS`).
+const CCD_WRITE_EPS: f32 = 1e-6;
+
+/// Whether two quaternions agree lane by lane within `eps` (glam's
+/// `abs_diff_eq`): `1` or `0`.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn quat_abs_diff_eq(a: Quat, b: Quat, eps: f32) -> u32 {
+    if abs_f32(a.x - b.x) <= eps
+        && abs_f32(a.y - b.y) <= eps
+        && abs_f32(a.z - b.z) <= eps
+        && abs_f32(a.w - b.w) <= eps
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether `root` sits on the parent walk from `end` (the CPU chain check).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn is_ancestor(
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    root: u32,
+    end: u32,
+) -> u32 {
+    let mut cursor = parent_of(skeleton, skeleton_base, end);
+    let mut step = 0u32;
+    while step < joint_count && cursor != JOINT_NONE && cursor < joint_count {
+        if cursor == root {
+            return 1;
+        }
+        cursor = parent_of(skeleton, skeleton_base, cursor);
+        step += 1;
+    }
+    0
+}
+
+/// One CCD step (the CPU `ccd_step`): rotate `joint` in its parent frame so
+/// the direction to the tip turns onto the direction to the target, then
+/// refresh FK. Returns whether the local rotation changed.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=8) reason: "the scratch, skeleton and effector addresses plus the joint under test"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+#[allow(clippy::too_many_arguments)]
+fn ccd_step(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+    joint: u32,
+) -> u32 {
+    let end = effectors.load(effector + EFFECTOR_JOINTS + 1);
+    let target = load_v3(effectors, effector + EFFECTOR_TARGET);
+    let tip = model_position(scratch, base, end);
+    let origin = model_position(scratch, base, joint);
+    let to_tip = tip.sub(origin);
+    let to_target = target.sub(origin);
+    if axis_ok(to_tip) == 0 || axis_ok(to_target) == 0 {
+        return 0;
+    }
+    let solved = aimed_local(
+        scratch,
+        base,
+        skeleton,
+        skeleton_base,
+        joint,
+        to_tip,
+        to_target,
+    );
+    if quat_abs_diff_eq(solved, local_rotation(scratch, base, joint), CCD_WRITE_EPS) == 1 {
+        return 0;
+    }
+    set_local_rotation(scratch, base, joint, solved);
+    fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+    1
+}
+
+/// One tip-to-base CCD sweep (the CPU `ccd_sweep`): every chain joint but
+/// the tip, FK refreshed after each write. Returns whether anything moved.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=7) reason: "the scratch, skeleton and effector addresses: one sweep's whole input"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn ccd_sweep(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+) -> u32 {
+    let root = effectors.load(effector + EFFECTOR_JOINTS);
+    let end = effectors.load(effector + EFFECTOR_JOINTS + 1);
+    let mut moved = 0u32;
+    let mut cursor = parent_of(skeleton, skeleton_base, end);
+    let mut running = 1u32;
+    let mut step = 0u32;
+    while running == 1 && cursor != JOINT_NONE && cursor < joint_count && step < joint_count {
+        moved |= ccd_step(
+            scratch,
+            base,
+            skeleton,
+            skeleton_base,
+            joint_count,
+            effector,
+            effectors,
+            cursor,
+        );
+        if cursor == root {
+            running = 0;
+        } else {
+            cursor = parent_of(skeleton, skeleton_base, cursor);
+        }
+        step += 1;
+    }
+    moved
+}
+
+/// Solves one tail-chain CCD (the CPU `solve_ccd_ik`): up to
+/// [`CCD_ITERATIONS`] sweeps with an early exit at [`CCD_REACH_EPS`], then a
+/// per-joint slerp from the saved input rotations by the weight. Only
+/// rotations - bone lengths survive. Returns whether the pose changed.
+///
+/// The input rotations are saved in the model-matrix region of the scratch
+/// (only the palette stage reads it later, and it rewrites it first).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(srp, max_parameters=7) reason: "the scratch, skeleton and effector addresses: one solve's whole input"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn solve_ccd(
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    skeleton: &Storage<u32, 0, SKELETON>,
+    skeleton_base: u32,
+    joint_count: u32,
+    effector: u32,
+    effectors: &Storage<u32, 0, EFFECTORS>,
+) -> u32 {
+    let root = effectors.load(effector + EFFECTOR_JOINTS);
+    let end = effectors.load(effector + EFFECTOR_JOINTS + 1);
+    let weight = load_f32(effectors, effector + EFFECTOR_WEIGHT);
+    let target = load_v3(effectors, effector + EFFECTOR_TARGET);
+    if weight <= 0.0
+        || finite(target.x) * finite(target.y) * finite(target.z) == 0
+        || root >= joint_count
+        || end >= joint_count
+        || root == end
+        || is_ancestor(skeleton, skeleton_base, joint_count, root, end) == 0
+    {
+        return 0;
+    }
+    let mut joint = 0u32;
+    while joint < joint_count {
+        let rotation = local_rotation(scratch, base, joint);
+        store_quat(
+            scratch,
+            base + joint * SCRATCH_JOINT_WORDS + SCRATCH_MODEL,
+            rotation,
+        );
+        joint += 1;
+    }
+    let mut moved = 0u32;
+    let mut iteration = 0u32;
+    while iteration < CCD_ITERATIONS {
+        fk_refill(scratch, base, skeleton, skeleton_base, joint_count);
+        if model_position(scratch, base, end).sub(target).length() <= CCD_REACH_EPS {
+            // The CPU `break`: the sweep loop ends without another sweep.
+            iteration = CCD_ITERATIONS;
+        } else {
+            moved |= ccd_sweep(
+                scratch,
+                base,
+                skeleton,
+                skeleton_base,
+                joint_count,
+                effector,
+                effectors,
+            );
+            iteration += 1;
+        }
+    }
+    if moved == 0 {
+        return 0;
+    }
+    if weight < 1.0 {
+        let mut cursor = parent_of(skeleton, skeleton_base, end);
+        let mut running = 1u32;
+        let mut step = 0u32;
+        while running == 1 && cursor != JOINT_NONE && cursor < joint_count && step < joint_count {
+            let original = load_quat(scratch, base + cursor * SCRATCH_JOINT_WORDS + SCRATCH_MODEL);
+            let current = local_rotation(scratch, base, cursor);
+            set_local_rotation(scratch, base, cursor, original.slerp(current, weight));
+            if cursor == root {
+                running = 0;
+            } else {
+                cursor = parent_of(skeleton, skeleton_base, cursor);
+            }
+            step += 1;
+        }
+    }
     1
 }
 
@@ -715,8 +952,17 @@ fn apply_effectors(
                 effector,
                 effectors,
             );
+        } else if kind == KIND_CCD {
+            solve_ccd(
+                scratch,
+                base,
+                skeleton,
+                skeleton_base,
+                joint_count,
+                effector,
+                effectors,
+            );
         }
-        // CCD (reserved) is never admitted: the CPU reference keeps it.
         index += 1;
     }
 }

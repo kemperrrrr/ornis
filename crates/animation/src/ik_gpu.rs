@@ -36,7 +36,7 @@ use crate::{IkStack, JointId, JointTrs, Skeleton};
 /// render admission may still reject (the request is not a promise).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum IkMode {
-    /// Host-side [`apply_ik_stack`](crate::ik::apply_ik_stack) (the reference).
+    /// Host-side `apply_ik_stack` (the reference).
     #[default]
     Cpu,
     /// Compute pass `IK → FK → palette`; the host only stages inputs.
@@ -363,16 +363,17 @@ pub enum IkGpuFallback {
     /// order (the CPU `fk_model` treats such a joint as a root instead).
     #[error("skeleton parents are not ordered before children")]
     ParentOrder,
-    /// The stack carries an [`CcdIk`](crate::CcdIk) effector: the iterative
-    /// solver stays on the CPU in the first version.
-    #[error("the ik stack contains a ccd effector")]
-    CcdEffector,
+    /// The stack carries an effector that cannot run on the GPU (reserved
+    /// kinds beyond the implemented solvers).
+    #[error("the ik stack contains an unsupported effector")]
+    UnsupportedEffector,
     /// An effector names an out-of-range joint (raw lane inserts bypass
     /// the facade validation).
     #[error("an ik effector names a joint outside the skeleton")]
     EffectorOutOfRange,
-    /// A [`RagdollBlend`](crate::RagdollBlend) sits on the root: it consumes
-    /// the post-IK rotations and blends after IK.
+    /// A [`RagdollBlend`](crate::RagdollBlend) with a live joint weight sits
+    /// on the root: it consumes the post-IK rotations and blends after IK.
+    /// An all-zero blend (`RagdollMode::Animated`) is admitted.
     #[error("ragdoll blend is active on the root")]
     Ragdoll,
     /// A joint track of a shaping clip is bound to a hierarchy node, and the
@@ -397,7 +398,8 @@ pub struct IkGpuRequest<'a> {
     pub pose: Option<&'a IkLocalPose>,
     /// The root's skeleton.
     pub skeleton: &'a Skeleton,
-    /// Whether a [`RagdollBlend`](crate::RagdollBlend) lane entry exists.
+    /// Whether a [`RagdollBlend`](crate::RagdollBlend) lane entry with a live
+    /// weight exists (an all-zero Animated blend does not count).
     pub ragdoll: bool,
     /// Whether a [`RetargetMap`](crate::RetargetMap) sits on the root.
     pub retargeted: bool,
@@ -456,13 +458,6 @@ impl IkGpuRequest<'_> {
         }
         if !parents_ordered(&self.skeleton.parents) {
             return Err(IkGpuFallback::ParentOrder);
-        }
-        if stack
-            .effectors
-            .iter()
-            .any(|effector| matches!(effector, crate::Effector::Ccd(_)))
-        {
-            return Err(IkGpuFallback::CcdEffector);
         }
         if !stack
             .effectors
@@ -804,7 +799,8 @@ mod tests {
             request(&stack, &local, &unordered).admit(),
             Err(IkGpuFallback::ParentOrder)
         );
-        // CCD effector.
+        // A CCD effector is admitted too (one root runs in one invocation,
+        // so the sequential chain walk fits the GPU pass).
         let mut ccd = stack.clone();
         ccd.effectors.push(Effector::Ccd(crate::CcdIk {
             root: JointId::from_raw(0),
@@ -812,10 +808,7 @@ mod tests {
             target: Vec3::X,
             weight: Clamped01::ONE,
         }));
-        assert_eq!(
-            request(&ccd, &local, &rig).admit(),
-            Err(IkGpuFallback::CcdEffector)
-        );
+        assert!(request(&ccd, &local, &rig).admit().is_ok());
         // Out-of-range effector (raw insert bypasses the facade).
         let mut out = stack.clone();
         out.effectors[0] = Effector::TwoBone(TwoBoneIk {

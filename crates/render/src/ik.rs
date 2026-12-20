@@ -2,17 +2,17 @@
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
 //! `compose_model_matrices` → `skinning_matrices`: the sample stage solves IK
-//! into [`JointPose`] and the extraction turns that pose into palette bytes.
+//! into [`JointPose`](ornis_animation::JointPose) and the extraction turns that pose into palette bytes.
 //! This module stages the *pre-IK* pose instead and runs the compute pass
 //! `ornis-gpu-ik` writes: `IK → FK → SkinJoint` straight into the palette
 //! storage slot the skinned vertex stage reads at binding 3.
 //!
 //! # What runs where
 //!
-//! [`IkEntry`] is extraction data: the packed word blocks of one root (see
+//! [`IkEntry`](crate::ik::IkEntry) is extraction data: the packed word blocks of one root (see
 //! `ornis_animation`'s `ik_gpu` records) built only when
 //! [`IkGpuRequest::admit`](ornis_animation::IkGpuRequest::admit) accepts the
-//! root. [`IkDraw`] owns the uploaded GPU buffers, and [`IkCompute`] is the
+//! root. [`IkDraw`](crate::ik::IkDraw) owns the uploaded GPU buffers, and [`IkCompute`](crate::ik::IkCompute) is the
 //! pipeline: one invocation per root record, recorded by
 //! [`Renderer3D::render_custom_prepasses`](crate::renderer::Renderer3D::render_custom_prepasses)
 //! before the shadow and g-buffer passes that read the palette.
@@ -35,7 +35,7 @@ use crate::skinning::PaletteHandle;
 /// Entry point of the translated IK kernel (`ornis-gpu-ik`).
 pub const IK_ENTRY: &str = "cs_main";
 
-/// Words per palette slot (16 KiB), the stride of [`PaletteHandle`](crate::skinning::PaletteHandle).
+/// Words per palette slot (16 KiB), the stride of [`PaletteHandle`].
 // qual:api reason: the palette slot geometry is the contract shared with the kernel and the upload bytes
 pub const PALETTE_SLOT_WORDS: u32 = 4096;
 /// Words per palette joint: skin matrix then normal matrix.

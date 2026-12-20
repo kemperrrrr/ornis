@@ -86,6 +86,8 @@ pub const EFFECTOR_WEIGHT: u32 = 12;
 pub const KIND_TWO_BONE: u32 = 0;
 /// Solver kind: single-joint look-at.
 pub const KIND_LOOK_AT: u32 = 1;
+/// Solver kind: tail CCD.
+pub const KIND_CCD: u32 = 2;
 /// Joint sentinel: no joint.
 pub const JOINT_NONE: u32 = u32::MAX;
 

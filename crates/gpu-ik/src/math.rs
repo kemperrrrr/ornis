@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=376) reason: "one cohesive module: the scalar quaternion and matrix mirror of glam, split only by type"
+// qual:allow(srp, file_length=401) reason: "one cohesive module: the scalar quaternion and matrix mirror of glam, split only by type"
 //! Scalar quaternion and matrix math for the IK kernel.
 //!
 //! Every routine mirrors the exact `glam` algorithm the CPU reference
@@ -13,7 +13,6 @@
 //! math arms, so the unit tests here compare them against `glam`
 //! directly.
 
-use ornis_gpu_shader::acos;
 use ornis_gpu_shader::cos;
 use ornis_gpu_shader::cross_lane;
 use ornis_gpu_shader::dot3;
@@ -286,7 +285,7 @@ impl Quat {
             z = lz * reciprocal;
             w = lw * reciprocal;
         } else {
-            let theta = acos(dot);
+            let theta = acos_approx(dot);
             let scale1 = sin(theta * (1.0 - s));
             let scale2 = sin(theta * s);
             let reciprocal = 1.0 / sin(theta);
@@ -528,6 +527,47 @@ fn quat_to_axes(rotation: Quat) -> (V4, V4, V4) {
         V4::new(xz + wy, yz - wx, 1.0 - (xx + yy), 0.0),
     )
 }
+
+/// glam's `acos_approx` (the DirectXMath minimax polynomial): the angle the
+/// CPU reference's slerp uses, so both sides start from the same theta.
+pub fn acos_approx(v: f32) -> f32 {
+    let nonnegative = v >= 0.0;
+    let x = abs_f32(v);
+    let mut omx = 1.0 - x;
+    if omx < 0.0 {
+        omx = 0.0;
+    }
+    let root = sqrt(omx);
+    // 7-degree minimax approximation, coefficient order as glam writes it
+    // (Horner, one statement per coefficient: the same arithmetic, written so
+    // it can be read).
+    let mut result = ACOS_C7 * x + ACOS_C6;
+    result = result * x + ACOS_C5;
+    result = result * x + ACOS_C4;
+    result = result * x + ACOS_C3;
+    result = result * x + ACOS_C2;
+    result = result * x + ACOS_C1;
+    result = result * x + ACOS_C0;
+    result *= root;
+    if nonnegative { result } else { PI - result }
+}
+
+/// Minimax coefficient of the `acos` polynomial, `x⁷`.
+const ACOS_C7: f32 = -0.001_262_491_1;
+/// Minimax coefficient, `x⁶`.
+const ACOS_C6: f32 = 0.006_670_09;
+/// Minimax coefficient, `x⁵`.
+const ACOS_C5: f32 = -0.017_088_126;
+/// Minimax coefficient, `x⁴`.
+const ACOS_C4: f32 = 0.030_891_88;
+/// Minimax coefficient, `x³`.
+const ACOS_C3: f32 = -0.050_174_303;
+/// Minimax coefficient, `x²`.
+const ACOS_C2: f32 = 0.088_978_99;
+/// Minimax coefficient, `x`.
+const ACOS_C1: f32 = -0.214_598_8;
+/// Minimax coefficient, the constant term (`π/2`).
+const ACOS_C0: f32 = core::f32::consts::FRAC_PI_2;
 
 #[cfg(test)]
 mod tests {
