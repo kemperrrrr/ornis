@@ -24,7 +24,9 @@ name: Cull BVH
 #   scene, reported only, draws the GPU LOD cut of a cluster DAG against
 #   the mesh LOD chain and times its CPU selection, #385, and the
 #   `dag_large` scene, reported only, the same at 8× the size, its spheres
-#   straddling the frame's edges for the walk's node frustum test; the
+#   straddling the frame's edges for the walk's node frustum test, and
+#   the `dag_fine` scene, reported only, spheres the frustum's size over a
+#   finer DAG, enough pairs for the automatic walk choice, #385 step 5e; the
 #   `custom` scene, reported only, draws rigid custom meshes without and
 #   with their generated LOD, #126, each also with the per-triangle
 #   culling of #235) on
@@ -164,9 +166,9 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            scenes: cpu,vertex,cluster,occluded,dense,dag,dag_large,custom
+            scenes: cpu,vertex,cluster,occluded,dense,dag,dag_large,dag_fine,custom
           - os: ubuntu-latest
-            scenes: cpu,cluster,dag,dag_large,custom
+            scenes: cpu,cluster,dag,dag_large,dag_fine,custom
     env:
       # A missing adapter fails the job instead of skipping the A/B.
       ORNIS_REQUIRE_GPU: "1"

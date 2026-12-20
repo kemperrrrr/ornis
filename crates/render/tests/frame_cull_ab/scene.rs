@@ -65,7 +65,7 @@ pub(super) struct SceneSpec {
     pub(super) scale: f32,
 }
 
-pub(super) const SCENES: [SceneSpec; 7] = [
+pub(super) const SCENES: [SceneSpec; 8] = [
     SceneSpec {
         label: "vertex",
         count: 1_000_000,
@@ -171,6 +171,26 @@ pub(super) const SCENES: [SceneSpec; 7] = [
         stream_room: 65_536,
         dag: true,
         scale: 8.0,
+    },
+    // Spheres the size of the frustum over a fine DAG (#385 step 5e): 8 m
+    // spheres of 256×128 (about 2400 clusters in 12 levels), the nearest
+    // 13 m from the eye, so a near one's cut is fine and mostly outside the
+    // frame, and the 171 the frustum keeps make about 400 000 pairs for the
+    // pair test, past `AUTO_WALK_PAIRS`, where the walk visits only the
+    // instances' cuts. 4096 instances keep the walk's buffer (room for a
+    // pair of every slot and cluster) inside the default 128 MiB binding.
+    SceneSpec {
+        label: "dag_fine",
+        count: 4_096,
+        tessellation: (256, 128),
+        motion: Motion::Static,
+        audit: false,
+        all_lights: false,
+        far: 600.0,
+        occluded: false,
+        stream_room: 131_072,
+        dag: true,
+        scale: 16.0,
     },
 ];
 
