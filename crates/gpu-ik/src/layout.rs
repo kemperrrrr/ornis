@@ -101,6 +101,8 @@ pub const KIND_HINGE: u32 = 4;
 /// Solver kind: cone limit (the `aim` lane is the axis, the target holds
 /// the half angle).
 pub const KIND_CONE: u32 = 5;
+/// Solver kind: swing-twist limit (the `aim` lane is the twist axis, the
+pub const KIND_SWING_TWIST: u32 = 6;
 /// Solver kind: spine/tail curve (the `aim` lane is the axis with the LUT
 /// flag in `w`, the target holds the angle, the LUT offset and the table
 /// dimensions).
@@ -108,7 +110,6 @@ pub const KIND_CURVE: u32 = 8;
 /// Solver kind: three-bone analytic chain (the target's `w` lane carries the
 /// tip joint, the aim lane the second-to-first bend ratio).
 pub const KIND_THREE_BONE: u32 = 7;
-/// target holds the swing and twist bounds).
 /// Joint sentinel: no joint.
 pub const JOINT_NONE: u32 = u32::MAX;
 

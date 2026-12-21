@@ -417,19 +417,18 @@ impl Renderer3D {
         let history = read_lock(&self.palette_history);
         let slot_bytes = u64::from(PALETTE_BYTE_SIZE as u32);
         // One dispatch per shared IK record: every mesh of a root references
-        // the same draw, so the solve runs once.
-        let mut dispatched: Vec<*const crate::ik::IkDraw> = Vec::new();
-        for custom in customs {
-            let (Some(ik), SkinnedDraw::Gpu(_)) = (custom.ik, custom.draw) else {
-                continue;
-            };
-            let key = ik as *const crate::ik::IkDraw;
-            if dispatched.contains(&key) {
-                continue;
-            }
-            dispatched.push(key);
-            // The previous palette of each slot lives only in the history
-            // buffer: bring it back before the solve overwrites the slots.
+        // the same draw, so the solve runs once. Sorted by pointer, deduped.
+        let mut draws: Vec<&crate::ik::IkDraw> = customs
+            .iter()
+            .filter(|custom| matches!(custom.draw, SkinnedDraw::Gpu(_)))
+            .filter_map(|custom| custom.ik)
+            .collect();
+        draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
+        draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
+        // Pass 1: every history read, before any write (a later root's
+        // previous slot may be an earlier root's current slot when the dense
+        // order changes; interleaving would hand it a fresh palette).
+        for ik in &draws {
             for (from, to) in &ik.history {
                 encoder.copy_buffer_to_buffer(
                     &history,
@@ -439,8 +438,11 @@ impl Renderer3D {
                     slot_bytes,
                 );
             }
+        }
+        // Pass 2: solve, then publish this frame's results for the next
+        // frame's history copy.
+        for ik in &draws {
             self.ik_compute.record(device, encoder, ik, &palette);
-            // Publish this frame's results for the next frame's history copy.
             for slot in &ik.palette_slots {
                 encoder.copy_buffer_to_buffer(
                     &palette,

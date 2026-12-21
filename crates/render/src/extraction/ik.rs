@@ -13,12 +13,10 @@ use ornis_animation::{Skeleton, SkinnedMesh};
 use ornis_assets::scene::TransformDesc;
 use ornis_core::SmartStore;
 
-use super::skinning::palette_ready;
-
 /// Packs one root's GPU-IK inputs, or [`None`] when the root stays on the CPU
 /// path (mode off, failed admission, missing lanes, packing refusal).
 ///
-/// `palette_fits` is the [`palette_ready`] verdict of the same entry: the
+/// `palette_fits` is the [`palette_ready`](super::skinning::palette_ready) verdict of the same entry: the
 /// issue's first admission condition (its meshes can render through the GPU
 /// skin path). The packed root record carries `palette_slot = 0`; the upload
 /// patches the real slot before the compute pass runs.

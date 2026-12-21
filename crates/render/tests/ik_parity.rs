@@ -587,6 +587,38 @@ fn a_three_bone_stack_matches_the_cpu_reference() {
 }
 
 #[test]
+fn the_parity_stack_stages_every_solver_family() {
+    // No device: this pins what the GPU parity covers, so a family dropped
+    // from the scene (limits, curve, pole, ...) fails here instead of
+    // silently losing its parity check.
+    let (mut engine, root, _mesh) = world(stack(1.0, Vec3::new(1.0, 1.0, 0.5), false));
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        extract_render_data(store)
+    };
+    let ik = upload.custom_meshes[0].ik.as_ref().expect("admitted");
+    let kinds: Vec<u32> = ik
+        .effectors
+        .chunks_exact(16)
+        .map(|record| record[0])
+        .collect();
+    for kind in [
+        ornis_animation::IkEffectorGpu::KIND_TWO_BONE,
+        ornis_animation::IkEffectorGpu::KIND_LOOK_AT,
+        ornis_animation::IkEffectorGpu::KIND_POLE_TWO_BONE,
+        ornis_animation::IkEffectorGpu::KIND_HINGE,
+        ornis_animation::IkEffectorGpu::KIND_CONE,
+        ornis_animation::IkEffectorGpu::KIND_SWING_TWIST,
+        ornis_animation::IkEffectorGpu::KIND_CURVE,
+    ] {
+        assert!(kinds.contains(&kind), "missing staged kind {kind}");
+    }
+    let _ = root;
+}
+
+#[test]
 fn every_inadmissible_root_stays_on_the_cpu_path() {
     // A live `RagdollBlend` consumes the post-IK rotations (drive targets) and
     // blends after IK, so the root cannot leave the CPU path. (CCD is

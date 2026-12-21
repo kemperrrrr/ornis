@@ -21,7 +21,6 @@ use ornis_animation::SkinningMode;
 use ornis_animation::SkinningResources;
 use ornis_animation::canonical_staged_weights;
 use ornis_animation::skinning_matrices;
-use ornis_assets::scene::TransformDesc;
 use ornis_core::SmartStore;
 use std::sync::Arc;
 
