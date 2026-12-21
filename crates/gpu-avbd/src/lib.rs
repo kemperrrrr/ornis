@@ -228,6 +228,10 @@ const ROW_SIGN_WORD: u32 = ROW_WORD + 8;
 const DOF: usize = 6;
 /// Linear degrees of freedom: the first half of the 6-vector.
 const LINEAR_DOFS: u32 = 3;
+/// [`LINEAR_DOFS`] as an array length / index.
+const LINEAR: usize = LINEAR_DOFS as usize;
+/// Entries of the dense linear block (`LINEAR × LINEAR`).
+const LINEAR_ENTRIES: usize = LINEAR * LINEAR;
 /// Offset of the angular block inside the 6-vector.
 const ANGULAR_START: u32 = LINEAR_DOFS;
 /// Words per `(lambda, pen)` dual pair.
@@ -1174,59 +1178,59 @@ fn solve(h: &[f32; MATRIX_ELEMS], b: &[f32; DOF], out: &mut [f32; DOF]) -> f32 {
     ok
 }
 
-/// Dense LDLᵀ solve of the assembled particle block: the top-left `3×3` of
-/// the unified `6×6`.
-///
-/// A particle has no angular DOF and every row that touches it is linear-only
-/// (contact normal/friction, attachment, element gradient), so its exact block
-/// is `h[0..3][0..3]` of the same assembled system the rigid path solves. The
-/// caller reuses the whole row assembly and differs only here. Same pivot
-/// threshold and breakdown signal as [`solve`]: a non-positive pivot reports
-/// `0.0` and the partial factorization is discarded.
+/// LDLᵀ factorization of the top-left `3×3`: multiplier `L` and diagonal `D`,
+/// plus the breakdown signal (`1.0` when every pivot is positive).
 #[inline(always)]
-pub fn solve_3x3(h: &[f32; MATRIX_ELEMS], b: &[f32; 3], out: &mut [f32; 3]) -> f32 {
-    let mut l = [0.0f32; 9];
-    let mut d = [0.0f32; 3];
+fn factor_3x3(h: &[f32; MATRIX_ELEMS]) -> ([f32; LINEAR_ENTRIES], [f32; LINEAR], f32) {
+    let mut l = [0.0f32; LINEAR_ENTRIES];
+    let mut d = [0.0f32; LINEAR];
     let mut ok = 1.0;
     let mut i = 0u32;
-    while i < 3 {
+    while i < LINEAR_DOFS {
         let mut j = 0u32;
-        while j < 3 {
-            if j <= i {
-                let mut s = at(h, i, j);
-                let mut k = 0u32;
-                while k < 3 {
-                    if k < j {
-                        s -= l[(i * 3 + k) as usize] * d[k as usize] * l[(j * 3 + k) as usize];
-                    }
-                    k += 1;
+        while j <= i {
+            let mut s = at(h, i, j);
+            let mut k = 0u32;
+            while k < j {
+                s -= l[i as usize * LINEAR + k as usize]
+                    * d[k as usize]
+                    * l[j as usize * LINEAR + k as usize];
+                k += 1;
+            }
+            if i == j {
+                d[i as usize] = s;
+                l[i as usize * LINEAR + i as usize] = 1.0;
+                if s <= DEGENERATE_DT2 {
+                    ok = 0.0;
                 }
-                if i == j {
-                    if s <= DEGENERATE_DT2 {
-                        ok = 0.0;
-                    }
-                    d[i as usize] = s;
-                    l[(i * 3 + i) as usize] = 1.0;
-                }
-                if i != j {
-                    l[(i * 3 + j) as usize] = s / d[j as usize];
-                }
+            } else {
+                l[i as usize * LINEAR + j as usize] = s / d[j as usize];
             }
             j += 1;
         }
         i += 1;
     }
-    // Forward substitution `L y = b`, then `D z = y`.
-    let mut y = [0.0f32; 3];
-    let mut z = [0.0f32; 3];
+    (l, d, ok)
+}
+
+/// Solve `L D Lᵀ x = b` from a [`factor_3x3`] factorization: forward
+/// substitution `L y = b`, then `D z = y`, then back substitution
+/// `Lᵀ x = z`.
+#[inline(always)]
+fn substitute_3x3(
+    l: &[f32; LINEAR_ENTRIES],
+    d: &[f32; LINEAR],
+    b: &[f32; LINEAR],
+    out: &mut [f32; LINEAR],
+) {
+    let mut y = [0.0f32; LINEAR];
+    let mut z = [0.0f32; LINEAR];
     let mut i = 0u32;
-    while i < 3 {
+    while i < LINEAR_DOFS {
         let mut s = b[i as usize];
         let mut k = 0u32;
-        while k < 3 {
-            if k < i {
-                s -= l[(i * 3 + k) as usize] * y[k as usize];
-            }
+        while k < i {
+            s -= l[i as usize * LINEAR + k as usize] * y[k as usize];
             k += 1;
         }
         y[i as usize] = s;
@@ -1234,19 +1238,32 @@ pub fn solve_3x3(h: &[f32; MATRIX_ELEMS], b: &[f32; 3], out: &mut [f32; 3]) -> f
         i += 1;
     }
     let mut r = 0u32;
-    while r < 3 {
-        let i = 3 - 1 - r;
+    while r < LINEAR_DOFS {
+        let i = LINEAR_DOFS - 1 - r;
         let mut s = z[i as usize];
-        let mut k = 0u32;
-        while k < 3 {
-            if k > i {
-                s -= l[(k * 3 + i) as usize] * out[k as usize];
-            }
+        let mut k = i + 1;
+        while k < LINEAR_DOFS {
+            s -= l[k as usize * LINEAR + i as usize] * out[k as usize];
             k += 1;
         }
         out[i as usize] = s;
         r += 1;
     }
+}
+
+/// Dense LDLᵀ solve of the assembled particle block: the top-left `3×3` of
+/// the unified `6×6`.
+///
+/// A particle has no angular DOF and every row that touches it is linear-only
+/// (contact normal/friction, attachment, element gradient), so its exact block
+/// is `h[0..3][0..3]` of the same assembled system the rigid path solves. The
+/// caller reuses the whole row assembly and differs only here. Same pivot
+/// threshold and breakdown signal as the dense 6×6 solve: a non-positive
+/// pivot reports `0.0` and the partial factorization is discarded.
+#[inline(always)]
+pub fn solve_3x3(h: &[f32; MATRIX_ELEMS], b: &[f32; LINEAR], out: &mut [f32; LINEAR]) -> f32 {
+    let (l, d, ok) = factor_3x3(h);
+    substitute_3x3(&l, &d, b, out);
     ok
 }
 
@@ -1265,7 +1282,7 @@ fn solve_particle_lane(
     ok_flags: &Storage<f32, 0, 3, ReadWrite>,
     index: u32,
 ) {
-    let mut x = [0.0f32; 3];
+    let mut x = [0.0f32; LINEAR];
     let neg = [-b[0], -b[1], -b[2]];
     let ok = solve_3x3(h, &neg, &mut x);
     let state = index * STATE_WORDS;
@@ -4185,7 +4202,7 @@ mod tests {
         put(&mut h, 2, 1, 1.0);
         put(&mut h, 2, 2, 2.0);
         let b = [1.0f32, 2.0, 3.0];
-        let mut x = [0.0f32; 3];
+        let mut x = [0.0f32; LINEAR];
         assert!(solve_3x3(&h, &b, &mut x) > 0.5);
         // Residual h·x must equal b (the solve is exact in exact arithmetic;
         // f32 leaves a few ulps). `h` stores the lower triangle only.
@@ -4215,7 +4232,16 @@ mod tests {
         put(&mut h, 0, 0, 1.0);
         put(&mut h, 1, 1, -1.0);
         put(&mut h, 2, 2, 1.0);
-        let mut x = [0.0f32; 3];
+        let mut x = [0.0f32; LINEAR];
         assert!(solve_3x3(&h, &b, &mut x) <= 0.5);
+    }
+
+    #[test]
+    fn scene_element_abi_is_reserved_at_thirty_two_words() {
+        // The element region is empty in M0, but its record layout is part of
+        // the scene ABI: #350 fixes it at 32 words so host packing and kernel
+        // cannot drift when M1 starts reading it.
+        assert_eq!(SCENE_ELEMENT_WORDS, 32);
+        assert_eq!(SCENE_ELEMENT_WORDS as usize * 4, 128);
     }
 }

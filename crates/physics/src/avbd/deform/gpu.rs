@@ -17,7 +17,7 @@ use glam::Vec3;
 
 use crate::avbd::{ANGULAR_OFFSET, AvbdEngine, MARGIN};
 
-use super::contact::ParticleRef;
+use super::contact::{ParticleRef, SoftContact};
 use crate::gpu::{
     GpuAvbdEdge, GpuAvbdMultiSystem, GpuAvbdPose, GpuContactPair, GpuContactPoint,
     GpuContactSceneError,
@@ -118,54 +118,64 @@ impl AvbdEngine {
                 });
             }
         }
-        for (contact, c) in self.soft_contacts.iter().enumerate() {
-            let mut participants = 0usize;
-            for (side, entries, len) in [("a", &c.a, c.na), ("b", &c.b, c.nb)] {
-                if len == 0 {
-                    // Side B may be a rigid endpoint instead.
-                    if side == "b" && c.rigid.is_some() {
-                        continue;
-                    }
-                    return Some(GpuDeformUnsupported::ContactSide {
-                        contact,
-                        side,
-                        participants: 0,
-                    });
+        self.soft_contacts
+            .iter()
+            .enumerate()
+            .find_map(|(contact, c)| self.contact_projection_error(contact, c))
+    }
+
+    /// Why one soft contact is outside the M0 subset, if it is.
+    fn contact_projection_error(
+        &self,
+        contact: usize,
+        c: &SoftContact,
+    ) -> Option<GpuDeformUnsupported> {
+        let mut participants = 0usize;
+        for (side, entries, len) in [("a", &c.a, c.na), ("b", &c.b, c.nb)] {
+            if len == 0 {
+                // Side B may be a rigid endpoint instead.
+                if side == "b" && c.rigid.is_some() {
+                    continue;
                 }
-                if len > 1 {
-                    return Some(GpuDeformUnsupported::ContactSide {
-                        contact,
-                        side,
-                        participants: len as usize,
-                    });
-                }
-                participants += 1;
-                let entry = entries[0];
-                if entry.w != 1.0 {
-                    return Some(GpuDeformUnsupported::ContactWeight {
-                        contact,
-                        side,
-                        weight: entry.w,
-                    });
-                }
-                let inside = (entry.p.body as usize) < self.deformables.len()
-                    && (entry.p.particle as usize)
-                        < self.deformables[entry.p.body as usize].particle_count();
-                if !inside {
-                    return Some(GpuDeformUnsupported::ContactParticle {
-                        contact,
-                        body: entry.p.body,
-                        particle: entry.p.particle,
-                    });
-                }
-            }
-            if participants == 0 {
                 return Some(GpuDeformUnsupported::ContactSide {
                     contact,
-                    side: "a",
+                    side,
                     participants: 0,
                 });
             }
+            if len > 1 {
+                return Some(GpuDeformUnsupported::ContactSide {
+                    contact,
+                    side,
+                    participants: len as usize,
+                });
+            }
+            participants += 1;
+            let entry = entries[0];
+            if entry.w != 1.0 {
+                return Some(GpuDeformUnsupported::ContactWeight {
+                    contact,
+                    side,
+                    weight: entry.w,
+                });
+            }
+            let inside = (entry.p.body as usize) < self.deformables.len()
+                && (entry.p.particle as usize)
+                    < self.deformables[entry.p.body as usize].particle_count();
+            if !inside {
+                return Some(GpuDeformUnsupported::ContactParticle {
+                    contact,
+                    body: entry.p.body,
+                    particle: entry.p.particle,
+                });
+            }
+        }
+        if participants == 0 {
+            return Some(GpuDeformUnsupported::ContactSide {
+                contact,
+                side: "a",
+                participants: 0,
+            });
         }
         None
     }
@@ -239,7 +249,8 @@ impl AvbdEngine {
     }
 
     /// Edges of the unified constraint graph: the existing rigid pair/joint
-    /// edges plus every soft contact's vertex clique.
+    /// edges plus every soft contact's vertex clique and every element's
+    /// vertex clique.
     ///
     /// M0 contacts are single-particle pairs (or a particle and a rigid
     /// body), but the clique is written for the general weighted side so the
@@ -252,20 +263,18 @@ impl AvbdEngine {
         let vertex =
             |p: ParticleRef| n_rigid + base[p.body as usize] as usize + p.particle as usize;
         for contact in &self.soft_contacts {
-            let mut participants: Vec<usize> = Vec::new();
-            for entries in [&contact.a, &contact.b] {
-                for entry in entries {
-                    if entry.w != 0.0 {
-                        participants.push(vertex(entry.p));
-                    }
-                }
-            }
+            let mut participants: Vec<usize> = [&contact.a, &contact.b]
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.w != 0.0)
+                .map(|entry| vertex(entry.p))
+                .collect();
             if let Some(rigid) = contact.rigid {
                 participants.push(rigid.body as usize);
             }
-            for i in 0..participants.len() {
-                for k in (i + 1)..participants.len() {
-                    edges.push(GpuAvbdEdge::new(participants[i], participants[k]));
+            for (index, &a) in participants.iter().enumerate() {
+                for &b in &participants[index + 1..] {
+                    edges.push(GpuAvbdEdge::new(a, b));
                 }
             }
         }
@@ -273,13 +282,14 @@ impl AvbdEngine {
         // reads all of them, so they must never run in the same colour.
         for (index, body) in self.deformables.iter().enumerate() {
             for element in &body.elements {
-                let vertices = element.vertices();
-                for i in 0..vertices.len() {
-                    for k in (i + 1)..vertices.len() {
-                        edges.push(GpuAvbdEdge::new(
-                            n_rigid + base[index] as usize + vertices[i] as usize,
-                            n_rigid + base[index] as usize + vertices[k] as usize,
-                        ));
+                let participants: Vec<usize> = element
+                    .vertices()
+                    .iter()
+                    .map(|&v| n_rigid + base[index] as usize + v as usize)
+                    .collect();
+                for (slot, &a) in participants.iter().enumerate() {
+                    for &b in &participants[slot + 1..] {
+                        edges.push(GpuAvbdEdge::new(a, b));
                     }
                 }
             }
@@ -315,13 +325,17 @@ impl AvbdEngine {
         let base = self.gpu_particle_base();
         let vertex =
             |p: ParticleRef| n_rigid + base[p.body as usize] as usize + p.particle as usize;
+        // Soft points follow every rigid point in the shared packed region:
+        // the pair range must name the right record or the dual writes land on
+        // a rigid point and the soft point stays unowned.
+        let rigid_points: usize = self.pairs.iter().map(|pair| pair.points.len()).sum();
         let mut pairs = Vec::with_capacity(self.soft_contacts.len());
         let mut points = Vec::with_capacity(self.soft_contacts.len());
         for (contact, c) in self.soft_contacts.iter().enumerate() {
             let a_vertex = vertex(c.a[0].p);
             let (b_vertex, rb) = match c.rigid {
                 Some(rigid) => (rigid.body as usize, rigid.anchor.to_array()),
-                None => (vertex(c.b[0].p), [0.0; 3]),
+                None => (vertex(c.b[0].p), [0.0; ANGULAR_OFFSET]),
             };
             let c0 = c.taylor_c0();
             let gap = if c0 > 0.0 { c0 } else { c0 - MARGIN };
@@ -331,7 +345,7 @@ impl AvbdEngine {
                 n: c.n.to_array(),
                 mu: c.mu,
                 gap,
-                point_start: contact as u32,
+                point_start: (rigid_points + contact) as u32,
                 point_count: 1,
                 t1: crate::math::tangent_basis(c.n).0.to_array(),
                 // The soft contact has no rolling/torsion rows (#348/#349).
@@ -339,12 +353,12 @@ impl AvbdEngine {
                 mu_spin: 0.0,
             });
             points.push(GpuContactPoint {
-                ra: [0.0; 3],
+                ra: [0.0; ANGULAR_OFFSET],
                 rb,
                 lam: c.lam,
                 pen: c.pen,
                 stuck: false,
-                roll_lam: [0.0; 3],
+                roll_lam: [0.0; ANGULAR_OFFSET],
             });
         }
         Ok((pairs, points))
@@ -445,7 +459,7 @@ impl AvbdEngine {
             let expected_rb = contact
                 .rigid
                 .map(|r| r.anchor.to_array())
-                .unwrap_or([0.0; 3]);
+                .unwrap_or([0.0; ANGULAR_OFFSET]);
             for (axis, rb) in expected_rb.iter().copied().enumerate() {
                 for (label, offset, expected) in [
                     ("ra", ornis_gpu_avbd::SCENE_POINT_RA, 0.0f32),
@@ -482,5 +496,63 @@ impl AvbdEngine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avbd::{ClothDesc, DeformableBody};
+    use crate::body::RigidBody;
+    use crate::engine::PhysicsEngine;
+
+    /// A scene mixing a rigid-rigid pair and soft contacts must give every
+    /// point range a disjoint owner: the soft points start after all rigid
+    /// points, so each packed point is named by exactly its two directed pair
+    /// records and the dual writes never land on another contact's point.
+    #[test]
+    fn mixed_rigid_and_soft_points_have_disjoint_owned_ranges() {
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        // Two overlapping boxes: a rigid pair with at least one point.
+        engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(0.4, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+        ));
+        // A particle strand overlapping its neighbours: soft contacts.
+        let mut desc = ClothDesc::new(Vec3::new(0.0, 3.0, 0.0), 1, 3);
+        desc.spacing = 0.6;
+        let mut body = DeformableBody::cloth_grid(desc);
+        body.contact_radius = 0.4;
+        engine.add_deformable(body);
+        engine.step_cpu(1.0 / 60.0);
+        assert!(!engine.pairs.is_empty(), "the boxes must have a rigid pair");
+        assert!(
+            !engine.soft_contacts.is_empty(),
+            "the strand must contact itself"
+        );
+        let rigid_points: usize = engine.pairs.iter().map(|pair| pair.points.len()).sum();
+        assert!(rigid_points > 0);
+        let (scene, _ranges, _joint_ranges) = engine.gpu_contact_scene().expect("device scene");
+        assert_eq!(scene.points, rigid_points + engine.soft_contacts.len());
+        let mut covered = vec![0usize; scene.points];
+        for pair in 0..scene.pairs {
+            let base = pair * ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
+            let start =
+                scene.words[base + ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize] as usize;
+            let count =
+                scene.words[base + ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize] as usize;
+            for owners in covered
+                .get_mut(start..start + count)
+                .expect("point range inside the packed region")
+            {
+                *owners += 1;
+            }
+        }
+        assert!(
+            covered.iter().all(|&owners| owners == 2),
+            "each point is named by its two directed records: {covered:?}"
+        );
     }
 }

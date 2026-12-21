@@ -1583,7 +1583,18 @@ impl StagedScene {
             }
             .into());
         }
-        if scene.elements_off > scene.words.len() {
+        // The element region is a tail of fixed-size records (#350): its end is
+        // the region offset plus `elements × SCENE_ELEMENT_WORDS`. Empty in M0,
+        // so this is the scene end, but the layout is already the kernel's.
+        let element_extra_off = scene
+            .elements
+            .checked_mul(ornis_gpu_avbd::SCENE_ELEMENT_WORDS as usize)
+            .and_then(|extra| scene.elements_off.checked_add(extra))
+            .ok_or(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                elements_off: scene.elements_off,
+                words: scene.words.len(),
+            })?;
+        if element_extra_off > scene.words.len() {
             return Err(crate::gpu::GpuContactSceneError::MalformedElementRegion {
                 elements_off: scene.elements_off,
                 words: scene.words.len(),
