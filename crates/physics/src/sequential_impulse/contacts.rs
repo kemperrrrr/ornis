@@ -309,8 +309,8 @@ fn apply_warm_start(
 /// `m`. Shared preamble of the CPU island path (`solve_island_velocity`) and
 /// the GPU single-point path (`build_manifold_state`). `key` is the sorted
 /// global body-pair for warm-cache lookup. `full_support` selects the
-/// tall-stack warm-start mode (see [`apply_warm_start`]); flat/GPU paths
-/// pass false.
+/// tall-stack warm-start mode (see [`apply_warm_start`]): the flat path
+/// passes false, the GPU path passes it per contact component.
 /// Anisotropic contact frame (ODE `fdir1`/`mu`/`mu2` parity): returns the
 /// pair tangent basis plus the per-axis Coulomb coefficients.
 ///
@@ -449,12 +449,15 @@ impl SequentialImpulseEngine {
     /// Build one ManifoldState entry for a manifold at global body indices
     /// `i`/`j`. Thin wrapper over the shared `prepare_manifold_state`
     /// preamble; today only the GPU single-point path calls it.
+    /// `full_support` selects the tall-stack warm-start mode (see
+    /// [`apply_warm_start`]), exactly as the CPU island preamble does.
     #[allow(clippy::needless_range_loop)]
     #[allow(dead_code)]
     pub(super) fn build_manifold_state(
         ctx: &mut ManifoldCtx,
         m: &Manifold,
         key: (usize, usize),
+        full_support: bool,
     ) -> Option<ManifoldState> {
         prepare_manifold_state(
             &mut *ctx.bodies,
@@ -464,14 +467,15 @@ impl SequentialImpulseEngine {
             ctx.gate,
             ctx.sub_dt,
             ctx.mi,
-            false,
+            full_support,
             None,
         )
     }
 
     /// Contact velocity solve using the GPU for single-point manifolds
     /// (G7, `gpu` feature). Multi-point manifolds are dispatched on CPU
-    /// islands. This is a Jacobi/GS hybrid (not bit-identical).
+    /// islands. The GPU sweep is wave-ordered block Gauss-Seidel, not
+    /// bit-identical to the CPU path.
     #[cfg(feature = "gpu")]
     // Warm-point packing indexes parallel per-point arrays; a range loop is
     // the clearest form here (same style as the scalar solver).
@@ -484,9 +488,25 @@ impl SequentialImpulseEngine {
         sub_dt: f32,
         dt: f32,
     ) -> Vec<IslandWork> {
-        // Build global states for ALL active manifolds (shared preamble).
-        let mut global_states: Vec<ManifoldState> = Vec::with_capacity(active.len());
+        // Split first: single-point → GPU, multi-point → CPU islands. The
+        // islands below prepare (and warm-start) their own states, so
+        // preparing multi-point states here would apply warm start twice.
+        let mut single_mi: Vec<usize> = Vec::new();
+        let mut multi_mi: Vec<usize> = Vec::new();
         for &mi in &active {
+            if manifolds[mi].point_count == 1 {
+                single_mi.push(mi);
+            } else {
+                multi_mi.push(mi);
+            }
+        }
+
+        // Tall-stack warm-start policy per contact component, mirroring the
+        // CPU island preamble: a component is a union-find group over the
+        // dynamic bodies the single-point contacts join.
+        let full_support = contact_full_support(&self.bodies, manifolds, &single_mi);
+        let mut global_states: Vec<ManifoldState> = Vec::with_capacity(single_mi.len());
+        for (k, &mi) in single_mi.iter().enumerate() {
             let m = &manifolds[mi];
             let (i, j) = (m.body_a.index(), m.body_b.index());
             let key = (i.min(j), i.max(j));
@@ -499,53 +519,16 @@ impl SequentialImpulseEngine {
                 i,
                 j,
             };
-            if let Some(st) = Self::build_manifold_state(&mut ctx, m, key) {
+            if let Some(st) = Self::build_manifold_state(&mut ctx, m, key, full_support[k]) {
                 global_states.push(st);
             }
         }
 
-        // Split: single-point → GPU, multi-point → CPU islands.
-        let mut single_si: Vec<usize> = Vec::new();
-        let mut multi_mi: Vec<usize> = Vec::new();
-        for (si, st) in global_states.iter().enumerate() {
-            if st.count == 1 {
-                single_si.push(si);
-            } else {
-                multi_mi.push(st.mi);
-            }
-        }
-
-        // GPU solve single-point contacts.
+        // GPU solve single-point contacts. Waves are dispatched in order and
+        // each wave is disjoint over bodies, so no two workgroups race.
         let mut gpu_warm: WarmCache = FxHashMap::default();
-        if !single_si.is_empty()
-            && let Some(gpu) = self.gpu_solver.as_mut()
-        {
-            let (batches, num_batches) =
-                pack_single_point_batches(&self.bodies, &global_states, manifolds, &single_si);
-            if num_batches > 0 {
-                gpu.upload_bodies(&self.bodies);
-                gpu.upload_batches(&batches);
-                gpu.solve(num_batches, self.velocity_iterations, gate);
-                gpu.download_bodies(&mut self.bodies);
-                let mut dl_batches = batches;
-                gpu.download_acc(&mut dl_batches);
-                write_back_acc(&mut global_states, &single_si, &dl_batches);
-                // Persist warm cache for single-point manifolds.
-                for &si in &single_si {
-                    let st = &global_states[si];
-                    let m = &manifolds[st.mi];
-                    let key = (
-                        m.body_a.index().min(m.body_b.index()),
-                        m.body_a.index().max(m.body_b.index()),
-                    );
-                    let mut pts = [WarmPoint::empty(); MAX_MANIFOLD_POINTS];
-                    for k in 0..st.count {
-                        pts[k] = WarmPoint::observed(st, m, k, key);
-                    }
-                    gpu_warm.insert(key, (pts, st.count));
-                }
-            }
-        }
+        let gpu_position =
+            self.solve_single_point_gpu(manifolds, &mut global_states, gate, &mut gpu_warm);
 
         // CPU islands for multi-point manifolds. The island dispatch replaces
         // `warm_impulses` with the multi-point cache, so the GPU entries are
@@ -558,7 +541,51 @@ impl SequentialImpulseEngine {
             islands
         };
         self.warm_impulses.extend(gpu_warm);
+        self.gpu_position = gpu_position;
         islands
+    }
+
+    /// Solve the prepared single-point contacts on the device and persist
+    /// their warm-cache entries. Returns the position work item for them.
+    #[cfg(feature = "gpu")]
+    fn solve_single_point_gpu(
+        &mut self,
+        manifolds: &[Manifold],
+        states: &mut [ManifoldState],
+        gate: RestitutionGate,
+        warm_out: &mut WarmCache,
+    ) -> Option<IslandWork> {
+        if states.is_empty() {
+            return None;
+        }
+        let gpu = self.gpu_solver.as_mut()?;
+        let packed = pack_single_point_batches(&self.bodies, states, manifolds);
+        if packed.batches.is_empty() {
+            return None;
+        }
+        gpu.upload_bodies(&self.bodies);
+        gpu.upload_batches(&packed.batches);
+        gpu.solve_waves(&packed.waves, self.velocity_iterations, gate);
+        gpu.download_bodies(&mut self.bodies);
+        let mut dl_batches = packed.batches;
+        gpu.download_acc(&mut dl_batches);
+        write_back_acc(states, &packed.order, &dl_batches);
+        // Persist warm cache for single-point manifolds.
+        for st in states.iter() {
+            let m = &manifolds[st.mi];
+            let key = (
+                m.body_a.index().min(m.body_b.index()),
+                m.body_a.index().max(m.body_b.index()),
+            );
+            let mut pts = [WarmPoint::empty(); MAX_MANIFOLD_POINTS];
+            for (k, pt) in pts.iter_mut().enumerate().take(st.count) {
+                *pt = WarmPoint::observed(st, m, k, key);
+            }
+            warm_out.insert(key, (pts, st.count));
+        }
+        // The GPU path produces no CPU island for these contacts; hand their
+        // solved states to the position stage so the NGS pass covers them too.
+        gpu_position_island(&self.bodies, manifolds, states)
     }
 
     /// Velocity stage of the contact solver (G6 stage order, G7 island
@@ -577,6 +604,12 @@ impl SequentialImpulseEngine {
         sub_dt: f32,
         dt: f32,
     ) -> Vec<IslandWork> {
+        // The GPU position item belongs to exactly one substep: drop any
+        // leftover explicitly before this substep can produce a new one.
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_position = None;
+        }
         let active = self.collect_active_manifolds(manifolds);
         if active.is_empty() {
             self.warm_impulses.clear();
@@ -586,10 +619,12 @@ impl SequentialImpulseEngine {
         // --- GPU single-point path (G7) ---
         // When a GPU solver is attached, the whole velocity solve for
         // single-point manifolds moves to the GPU (`solve_contacts_velocity_gpu`),
-        // and multi-point manifolds keep the CPU island path. The GPU and CPU
-        // passes are NOT interleaved per Gauss-Seidel iteration (they run
-        // sequentially per substep) — a Jacobi/GS hybrid that is physically
+        // and multi-point manifolds keep the CPU island path. The GPU solves
+        // waves in order (disjoint contacts per wave), and the CPU islands run
+        // after it per substep: a block Gauss-Seidel sweep that is physically
         // correct but not bit-identical to the pure CPU path (see PLAN.md).
+        // The position stage still corrects the GPU-solved contacts (see
+        // `gpu_position`).
         // Contact hooks stay on the CPU island path, which alone implements
         // overrides (see the `hooks` module docs).
         #[cfg(feature = "gpu")]
@@ -649,6 +684,13 @@ impl SequentialImpulseEngine {
     pub(super) fn solve_contacts_position(&mut self, islands: &mut [IslandWork], dt: f32) {
         const PAR_MIN_ISLANDS: usize = 2;
         const PAR_MIN_MANIFOLDS: usize = 24;
+        // GPU-solved single-point contacts first, sequentially: the GPU
+        // velocity path leaves no island for them. Running before the island
+        // dispatch means the islands below re-gather the corrected poses; it
+        // is also why they may not run concurrently with it (they can share
+        // bodies, and only islands are disjoint by construction).
+        #[cfg(feature = "gpu")]
+        self.solve_gpu_position(dt);
         if islands.is_empty() {
             return;
         }
@@ -707,6 +749,47 @@ impl SequentialImpulseEngine {
                 if self.bodies[g].body_type == BodyType::Dynamic {
                     self.bodies[g] = isl.bodies[l].clone();
                 }
+            }
+        }
+    }
+
+    /// NGS position pass over the contacts the GPU velocity path solved (see
+    /// the `gpu_position` field). Sequential and in manifold order, so it is
+    /// deterministic; the adaptive iteration count mirrors the island path.
+    #[cfg(feature = "gpu")]
+    // qual:allow(iosp) reason: "one integration step: gather the solved island, size its iterations and run the NGS kernel; the gather/iter/solve/scatter sequence is the stage itself"
+    fn solve_gpu_position(&mut self, dt: f32) {
+        let Some(mut island) = self.gpu_position.take() else {
+            return;
+        };
+        // Re-gather: integration and the velocity solve moved the main array
+        // since the island was built.
+        for (l, &g) in island.body_idx.iter().enumerate() {
+            island.bodies[l] = self.bodies[g].clone();
+        }
+        let base_iters = self.position_iterations;
+        let max_speed = island
+            .bodies
+            .iter()
+            .filter(|b| b.body_type == BodyType::Dynamic)
+            .map(|b| b.velocity.length().max(b.angular_velocity.length()))
+            .fold(0.0f32, f32::max);
+        let max_pen = island
+            .manifolds
+            .iter()
+            .flat_map(|m| m.points[..m.point_count].iter().map(|p| p.penetration))
+            .fold(0.0f32, f32::max);
+        let iters = self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
+        Self::solve_island_position(
+            &mut island.bodies,
+            &island.manifolds,
+            &island.states,
+            iters,
+            self.contact_softness,
+        );
+        for (l, &g) in island.body_idx.iter().enumerate() {
+            if self.bodies[g].body_type == BodyType::Dynamic {
+                self.bodies[g] = island.bodies[l].clone();
             }
         }
     }
@@ -1357,6 +1440,109 @@ fn persist_warm_cache(
         next.insert(keys[st.mi], (pts, st.count));
     }
     next
+}
+
+/// Tall-stack warm-start flag per single-point contact (see
+/// [`apply_warm_start`]), keyed by its connected component: components are
+/// union-find groups over dynamic bodies only (statics anchor but never
+/// join), exactly like `partition_into_islands`, so a stack sees the island
+/// size the CPU path would give it.
+#[cfg(feature = "gpu")]
+fn contact_full_support(
+    bodies: &[RigidBody],
+    manifolds: &[Manifold],
+    single_mi: &[usize],
+) -> Vec<bool> {
+    let mut parent: Vec<usize> = (0..bodies.len()).collect();
+    for &mi in single_mi {
+        let m = &manifolds[mi];
+        let (a, b) = (m.body_a.index(), m.body_b.index());
+        if bodies[a].body_type == BodyType::Dynamic && bodies[b].body_type == BodyType::Dynamic {
+            let (ra, rb) = (union_find(&mut parent, a), union_find(&mut parent, b));
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+    }
+    let roots: Vec<usize> = single_mi
+        .iter()
+        .map(|&mi| {
+            let m = &manifolds[mi];
+            let dynamic = if bodies[m.body_a.index()].body_type == BodyType::Dynamic {
+                m.body_a.index()
+            } else {
+                m.body_b.index()
+            };
+            union_find(&mut parent, dynamic)
+        })
+        .collect();
+    let mut sizes: FxHashMap<usize, usize> = FxHashMap::default();
+    for &root in &roots {
+        *sizes.entry(root).or_insert(0) += 1;
+    }
+    roots
+        .iter()
+        .map(|root| stack_path_for_island(sizes.get(root).copied().unwrap_or(1)))
+        .collect()
+}
+
+/// Position-stage work item for the single-point contacts the GPU solved.
+///
+/// The GPU velocity path produces no CPU islands, so without this the NGS pass
+/// would skip those contacts entirely. The states are already solved; this
+/// only re-expresses them on an island-local body shard so the shared
+/// [`SequentialImpulseEngine::solve_island_position`] kernel can run them.
+#[cfg(feature = "gpu")]
+fn gpu_position_island(
+    bodies: &[RigidBody],
+    manifolds: &[Manifold],
+    states: &[ManifoldState],
+) -> Option<IslandWork> {
+    if states.is_empty() {
+        return None;
+    }
+    let mut body_idx: Vec<usize> = Vec::with_capacity(states.len() * 2);
+    for st in states {
+        body_idx.push(st.i);
+        body_idx.push(st.j);
+    }
+    body_idx.sort_unstable();
+    body_idx.dedup();
+    let local_of: FxHashMap<usize, usize> = body_idx
+        .iter()
+        .enumerate()
+        .map(|(local, &global)| (global, local))
+        .collect();
+    let mut island_manifolds = Vec::with_capacity(states.len());
+    let mut island_states = Vec::with_capacity(states.len());
+    let mut keys = Vec::with_capacity(states.len());
+    for st in states {
+        let m = &manifolds[st.mi];
+        let i = local_of[&st.i];
+        let j = local_of[&st.j];
+        let mut mc = m.clone();
+        mc.body_a = BodyHandle::from(i);
+        mc.body_b = BodyHandle::from(j);
+        let mut sc = st.clone();
+        sc.mi = island_manifolds.len();
+        sc.i = i;
+        sc.j = j;
+        keys.push((st.i.min(st.j), st.i.max(st.j)));
+        island_manifolds.push(mc);
+        island_states.push(sc);
+    }
+    Some(IslandWork {
+        bodies: body_idx
+            .iter()
+            .map(|&global| bodies[global].clone())
+            .collect(),
+        body_idx,
+        manifolds: island_manifolds,
+        keys,
+        states: island_states,
+        warm: FxHashMap::default(),
+        hook: Vec::new(),
+    })
 }
 
 /// Effective inverse mass of a tangent-direction friction constraint at one

@@ -266,6 +266,14 @@ pub struct SequentialImpulseEngine {
     /// wide path; multi-point manifolds stay on the CPU island path.
     #[cfg(feature = "gpu")]
     gpu_solver: Option<GpuSequentialImpulse>,
+    /// G7: position (NGS) work item for the contacts the GPU velocity path
+    /// solved this substep. The GPU path returns no CPU islands, so without
+    /// this the single-point contacts would never get a position correction
+    /// and penetration (and the stack) would sink over time. Built by the
+    /// velocity stage, consumed by the position stage; `None` when no GPU
+    /// contact was solved.
+    #[cfg(feature = "gpu")]
+    gpu_position: Option<IslandWork>,
     narrow_cache: FxHashMap<(usize, usize), NarrowCacheEntry>,
     sat_cache: SatCache,
     /// Optional Rapier-style contact hooks (`filter_pair` at the narrow
@@ -994,6 +1002,8 @@ impl SequentialImpulseEngine {
             hook_read_only: FxHashSet::default(),
             #[cfg(feature = "gpu")]
             gpu_solver: None,
+            #[cfg(feature = "gpu")]
+            gpu_position: None,
         }
     }
 
@@ -1084,11 +1094,13 @@ impl SequentialImpulseEngine {
 
     /// Attach a GPU contact solver (G7, `gpu` feature). When the GPU solver
     /// is present, single-point contacts are solved on the GPU and the CPU
-    /// wide-path is unused. The GPU solver is a Jacobi/GS hybrid (not
-    /// bit-identical to the CPU path); see the `gpu` module docs.
+    /// wide-path is unused. The GPU solver sweeps wave-ordered blocks of
+    /// contacts and is deterministic between runs, but not bit-identical to
+    /// the CPU path; see the `gpu` module docs.
     #[cfg(feature = "gpu")]
     pub fn set_gpu_solver(&mut self, solver: GpuSequentialImpulse) {
         self.gpu_solver = Some(solver);
+        self.gpu_position = None;
     }
 
     /// Number of sub-iterations the solver splits each `step(dt)` into

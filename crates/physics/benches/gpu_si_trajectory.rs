@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=331) reason: "a bench target is one file by cargo's harness contract: the trajectory, its parity check and the timing report are one measurement"
 //! GPU SI trajectories: one scene stepped by the CPU and the GPU solver side
 //! by side, reporting the trajectory next to the per-step cost.
 //!
@@ -15,12 +16,13 @@
 //! ORNIS_SI_STACKS=1 ORNIS_SI_PER_STACK=20 cargo bench ...   # narrow tower
 //! ```
 //!
-//! The default scene is `8 x 4` spheres: that is the tallest tower the GPU
-//! path still holds. `ORNIS_SI_PER_STACK=20` (or any taller stack) makes the
-//! GPU side sink through the floor while the CPU keeps the tower standing —
-//! the trajectory columns show the divergence, and the timings of that run are
-//! the cost of the wrong answer rather than of the solver. That sink is
-//! pre-existing (#286); this bench reports it and does not change the solver.
+//! The default scene is `8 x 4` spheres; `ORNIS_SI_PER_STACK=20` is the tall
+//! stack that used to sink through the floor (issue #286). The GPU path now
+//! solves contacts in waves (pairwise-disjoint bodies per dispatch) and runs
+//! the position pass for them too, so both scenes hold. The bench checks the
+//! trajectory against the CPU reference and replays the timed GPU runs to
+//! verify they are bit-identical; a divergence fails the bench instead of
+//! only being printed.
 //!
 //! Without an adapter the bench prints a note and exits zero; set
 //! `ORNIS_REQUIRE_GPU=1` to make a missing adapter a failure instead.
@@ -41,9 +43,9 @@ mod work {
     const DEFAULT_STACKS: usize = 8;
     /// Default spheres per stack (override with `ORNIS_SI_PER_STACK`).
     ///
-    /// Four is what the GPU path still holds: on taller stacks it lets the tower
-    /// sink and then fall through the floor while the CPU keeps it standing, so a
-    /// taller scene measures that divergence rather than the solver's cost.
+    /// Four keeps the default run short. Taller stacks are supported too (the
+    /// GPU path holds `8 x 20` within millimetres of the CPU); select them
+    /// with the env override.
     const DEFAULT_PER_STACK: usize = 4;
     /// Sphere radius (m).
     const RADIUS: f32 = 0.5;
@@ -65,8 +67,19 @@ mod work {
     const DEFAULT_BATCH_CAP: usize = 512;
     /// Warmup runs.
     const WARMUP: usize = 1;
-    /// Timed runs.
+    /// Timed runs (also replayed for the determinism check).
     const RUNS: usize = 3;
+    /// Allowed worst mean-height gap to the CPU reference (m). A healthy GPU
+    /// run tracks the CPU within millimetres (observed 0.011 on 8x4 and 0.001
+    /// on 8x20); a solver that loses the stack diverges by metres (the
+    /// pre-#286 race did).
+    const MEAN_TOLERANCE: f32 = 0.05;
+    /// Allowed worst per-body height drift from the CPU reference (m).
+    /// Observed 0.013 on 8x4 and 0.003 on 8x20.
+    const DRIFT_TOLERANCE: f32 = 0.1;
+    /// Allowed floor penetration (m): the bottom sphere may sink into the
+    /// ground by the solver's slop (observed 0.007), never by a body height.
+    const PENETRATION_TOLERANCE: f32 = 0.1;
 
     /// Device the GPU side steps on.
     struct Gpu {
@@ -112,7 +125,8 @@ mod work {
             batch_cap,
         };
         announce(&gpu, &layout);
-        trace(&gpu, &layout);
+        let verdict = trace(&gpu, &layout);
+        check(&verdict);
         time(&gpu, &layout);
     }
 
@@ -177,16 +191,25 @@ mod work {
         println!("step\tcpu mean y\tgpu mean y\tgpu-cpu max\tcpu ms/gpu ms");
     }
 
-    fn trace(gpu: &Gpu, layout: &Layout) {
+    /// Worst trajectory deviations seen over the sampled run.
+    #[derive(Default)]
+    struct Verdict {
+        mean_gap: f32,
+        drift: f32,
+        penetration: f32,
+    }
+
+    fn trace(gpu: &Gpu, layout: &Layout) -> Verdict {
         let mut cpu = scene(layout.stacks, layout.per_stack);
         let mut gpu_engine = solved(gpu, layout);
         let mut cpu_total = Duration::ZERO;
         let mut gpu_total = Duration::ZERO;
+        let mut verdict = Verdict::default();
         for step in 1..=STEPS {
             cpu_total += step_for(&mut cpu);
             gpu_total += step_for(&mut gpu_engine);
             if step % SAMPLE == 0 {
-                report(&Sample {
+                let sample = Sample {
                     step,
                     cpu_y: mean_y(&cpu, layout.bodies),
                     gpu_y: mean_y(&gpu_engine, layout.bodies),
@@ -195,25 +218,76 @@ mod work {
                     gpu_ms: per_step_ms(gpu_total, step),
                     penetration: floor_penetration(&gpu_engine, layout.bodies)
                         .max(floor_penetration(&cpu, layout.bodies)),
-                });
+                };
+                verdict.mean_gap = verdict.mean_gap.max((sample.cpu_y - sample.gpu_y).abs());
+                verdict.drift = verdict.drift.max(sample.drift);
+                verdict.penetration = verdict.penetration.max(sample.penetration);
+                report(&sample);
             }
         }
+        verdict
+    }
+
+    /// Fail the bench when the GPU trajectory leaves the CPU reference or the
+    /// floor. Timing deltas of a wrong solve are not a result.
+    fn check(verdict: &Verdict) {
+        println!();
+        println!(
+            "parity vs cpu: mean gap {:.4} m (tol {MEAN_TOLERANCE}), worst drift {:.4} m (tol {DRIFT_TOLERANCE}), floor penetration {:.4} m (tol {PENETRATION_TOLERANCE})",
+            verdict.mean_gap, verdict.drift, verdict.penetration,
+        );
+        assert!(
+            verdict.mean_gap <= MEAN_TOLERANCE,
+            "GPU mean height diverged from the CPU reference by {} m",
+            verdict.mean_gap
+        );
+        assert!(
+            verdict.drift <= DRIFT_TOLERANCE,
+            "a GPU body drifted {} m from the CPU reference",
+            verdict.drift
+        );
+        assert!(
+            verdict.penetration <= PENETRATION_TOLERANCE,
+            "GPU stack fell {} m through the floor",
+            verdict.penetration
+        );
     }
 
     fn time(gpu: &Gpu, layout: &Layout) {
         let mut cpu_runs = Vec::with_capacity(RUNS);
         let mut gpu_runs = Vec::with_capacity(RUNS);
+        let mut gpu_heights: Vec<Vec<u32>> = Vec::with_capacity(RUNS);
         for run in 0..WARMUP + RUNS {
-            let cpu = time_engine(&mut scene(layout.stacks, layout.per_stack));
-            let gpu_time = time_engine(&mut solved(gpu, layout));
+            let mut cpu_engine = scene(layout.stacks, layout.per_stack);
+            let mut gpu_engine = solved(gpu, layout);
+            let cpu = time_engine(&mut cpu_engine);
+            let gpu_time = time_engine(&mut gpu_engine);
             if run >= WARMUP {
                 cpu_runs.push(cpu);
                 gpu_runs.push(gpu_time);
+                gpu_heights.push(
+                    body_heights(&gpu_engine, layout.bodies)
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect(),
+                );
             }
         }
+        // Same scene, solver and device: the replay must be bit-identical. A
+        // racing dispatch fails here (lost body updates depend on timing).
+        for run in 1..gpu_heights.len() {
+            assert_eq!(
+                gpu_heights[0], gpu_heights[run],
+                "GPU run {run} diverged from run 0: dispatch is not deterministic"
+            );
+        }
+        println!();
+        println!(
+            "gpu determinism: {} timed runs bit-identical",
+            gpu_heights.len()
+        );
         let cpu_ms = median_ms(&cpu_runs);
         let gpu_ms = median_ms(&gpu_runs);
-        println!();
         println!(
             "per-step median: cpu {cpu_ms:.3} ms, gpu {gpu_ms:.3} ms, ratio {:.2}",
             cpu_ms / gpu_ms,
