@@ -77,13 +77,14 @@ const COUNT_WORD: u32 = BATCH_WORDS - 4;
 /// Uniform field carrying the pass's first batch index (`batch_base`).
 const BATCH_BASE_FIELD: usize = 3;
 
-/// Solver uniforms: the iteration index, the total, and the restitution flag.
+/// Solver uniforms: the iteration index, the total, the restitution flag and
+/// the pass's first batch index.
 pub struct Params;
 
 impl GpuStruct for Params {
     /// The only uniform struct in this crate.
     const ID: u32 = 0;
-    /// Three `u32` values and the padding the 16-byte block needs.
+    /// Four `u32` values: `iter`, `total`, `allow_rest`, `batch_base`.
     const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; 4];
 }
 

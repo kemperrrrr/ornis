@@ -38,11 +38,13 @@
 //!
 //! # Bulk dispatch (v2)
 //!
-//! `solve` records all iterations as back-to-back compute passes in ONE
-//! command encoder (per-pass params via dynamic uniform offsets) instead of
-//! one submit + blocking wait per iteration. Passes on a single queue keep
-//! dispatch-boundary memory visibility, so the Jacobi consistency model is
-//! unchanged — only the N−1 CPU round-trips are gone. The shader row calls
+//! `solve_waves` records every pass of a params chunk as back-to-back compute
+//! passes in ONE command encoder (per-pass params via dynamic uniform offsets)
+//! instead of one submit + blocking wait per iteration; a schedule larger than
+//! the params table continues in the next chunk rather than dropping passes.
+//! Passes on a single queue keep dispatch-boundary memory visibility, and the
+//! waves of one iteration run in order, so the sweep is a block Gauss-Seidel
+//! one. The shader row calls
 //! the shared `ornis_gpu_si::row` kernels (normal + friction clamp) translated
 //! `helpers(...)` — one source of truth with the CPU wide/scalar paths;
 //! anisotropic and rolling coefficients stay CPU-only.
@@ -112,11 +114,12 @@ pub const GPU_BODY_STRIDE: u64 = std::mem::size_of::<GpuBodyState>() as u64;
 /// Number of bytes per GPU batch (see `GpuBatch`; same compile-time check).
 pub const GPU_BATCH_STRIDE: u64 = std::mem::size_of::<GpuBatch>() as u64;
 
-/// Maximum solver passes per [`GpuSequentialImpulse::solve`] call (bulk
-/// dispatch uploads one params entry per pass, and a wave schedule costs
-/// `iterations × waves` entries; 8 velocity iterations over a handful of
-/// waves never approaches this — it is a buffer-size bound, not a physics
-/// bound).
+/// Passes per params chunk: the uniform table holds this many `(iter, total,
+/// rest, batch_base)` entries, and a solve that needs more splits its
+/// iteration-major pass list into chunks, one upload + submit + blocking wait
+/// each. A wave schedule costs `iterations × waves` passes (waves grow with
+/// the contacts sharing one body), so this is a buffer-size bound, never a
+/// reason to drop passes.
 const PARAMS_CAP: u64 = 1024;
 /// Minimum power-of-two body/batch capacity for SI GPU buffers.
 const MIN_BUFFER_CAP: usize = 64;
@@ -723,24 +726,33 @@ impl GpuSequentialImpulse {
     /// Across waves the updates are ordered, which is a block Gauss-Seidel
     /// sweep.
     ///
-    /// Bulk dispatch (v2): all passes go into ONE command encoder as
-    /// back-to-back compute passes — passes on one queue execute in order
-    /// with dispatch-boundary memory visibility. Per-pass params come from
-    /// the params table via dynamic uniform offsets (pass `(k, w)` reads
-    /// entry `(k, w)`: `(iter, total, rest, wave.first_batch)`).
-    /// One upload, one submit, one blocking wait per call.
+    /// The pass list is chunked to [`PARAMS_CAP`] entries per submission, so
+    /// a high-degree scene (many waves) or a large iteration budget costs
+    /// extra uploads and waits, never dropped passes. Within a chunk the
+    /// passes go into one command encoder as back-to-back compute passes:
+    /// passes on one queue execute in order with dispatch-boundary memory
+    /// visibility. Pass `(k, w)` reads params entry `(k, w)`:
+    /// `(iter, total, rest, wave.first_batch)`.
     pub fn solve_waves(
         &self,
         waves: &[SolveWave],
         iterations: u32,
         gate: crate::flags::RestitutionGate,
     ) {
-        let passes = iterations as usize * waves.len();
-        if iterations == 0 || waves.is_empty() || passes > PARAMS_CAP as usize {
+        if iterations == 0 || waves.is_empty() {
             return;
         }
-        // One upload for all passes (entries padded to the device stride).
         let params = solve_params_waves(iterations, waves, gate);
+        params
+            .chunks(PARAMS_CAP as usize)
+            .zip((0..params.len()).step_by(PARAMS_CAP as usize))
+            .for_each(|(chunk, first_pass)| self.submit_pass_chunk(waves, chunk, first_pass));
+    }
+
+    /// Upload one params chunk and submit its passes in order. Pass
+    /// `first_pass + k` of the schedule is entry `k` of `params`.
+    fn submit_pass_chunk(&self, waves: &[SolveWave], params: &[[u32; 4]], first_pass: usize) {
+        // Entries padded to the device stride.
         let mut blob = vec![0u8; params.len() * self.param_stride as usize];
         for (k, entry) in params.iter().enumerate() {
             let bytes: &[u8] = bytemuck::cast_slice(entry.as_slice());
@@ -754,26 +766,23 @@ impl GpuSequentialImpulse {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("physics_contact_bulk"),
             });
-        for k in 0..iterations {
-            for (w, wave) in waves.iter().enumerate() {
-                if wave.count == 0 {
-                    continue;
-                }
-                let pass = k * waves.len() as u32 + w as u32;
-                let Ok(offset) = u32::try_from(u64::from(pass) * self.param_stride) else {
-                    break;
-                };
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("physics_contact_pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.pipeline);
-                cpass.set_bind_group(0, &self.bind_group, &[offset]);
-                cpass.dispatch_workgroups(wave.count, 1, 1);
+        for (k, _) in params.iter().enumerate() {
+            let wave = &waves[(first_pass + k) % waves.len()];
+            if wave.count == 0 {
+                continue;
             }
+            let Ok(offset) = u32::try_from(k as u64 * self.param_stride) else {
+                break;
+            };
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("physics_contact_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.pipeline);
+            cpass.set_bind_group(0, &self.bind_group, &[offset]);
+            cpass.dispatch_workgroups(wave.count, 1, 1);
         }
         self.queue.submit([encoder.finish()]);
-        // Single barrier for the whole bulk (was: one per iteration).
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: None,

@@ -127,6 +127,30 @@ fn solve_params_waves_are_iteration_major() {
     );
 }
 
+/// The full pass list covers every `(iteration, wave)` pair even when it does
+/// not fit one params chunk: the solver splits it across submits instead of
+/// dropping the tail.
+#[test]
+fn solve_params_waves_cover_every_pass_beyond_one_chunk() {
+    let waves: Vec<SolveWave> = (0..129)
+        .map(|b| SolveWave {
+            first_batch: b,
+            count: 1,
+        })
+        .collect();
+    let params = solve_params_waves(8, &waves, RestitutionGate::Suppressed);
+    assert_eq!(params.len(), 8 * 129);
+    for k in 0..8u32 {
+        for w in 0..129u32 {
+            assert_eq!(
+                params[(k * 129 + w) as usize],
+                [k, 8, 0, w],
+                "pass (iter {k}, wave {w}) missing or out of order"
+            );
+        }
+    }
+}
+
 #[test]
 fn gpu_pack_produces_disjoint_batches() {
     let bodies = vec![
@@ -745,6 +769,61 @@ fn gpu_si_stacks_are_deterministic_and_track_cpu() {
         bottom > ground_half().y - 0.1,
         "stack fell through the floor: lowest bottom {bottom} m"
     );
+}
+
+/// More passes than the params table holds must not be dropped: 129 contacts
+/// sharing one body need 129 waves, and 8 iterations make 1032 passes
+/// (> `PARAMS_CAP`). The solver has to split the schedule across submits; a
+/// silent early return would leave the shared body's approach untouched.
+#[test]
+fn gpu_si_many_waves_do_not_drop_solver_passes() {
+    let Some((device, queue)) = create_test_device() else {
+        eprintln!("gpu_si_many_waves_do_not_drop_solver_passes: no wgpu adapter — skipped");
+        return;
+    };
+    const CONTACTS: u32 = 129;
+    let solver = GpuSequentialImpulse::new(device, queue, 2, CONTACTS as usize);
+    let floor = RigidBody::new_sphere(Vec3::new(0.0, -1.0, 0.0), 0.5, 0.0);
+    let mut sphere = RigidBody::new_sphere(Vec3::ZERO, 0.5, 1.0);
+    sphere.velocity = Vec3::new(0.0, -1.0, 0.0);
+    let contact = Vec3::new(0.0, -0.5, 0.0);
+    let mut batches = Vec::new();
+    for _ in 0..CONTACTS {
+        let mut batch = GpuBatch::zero();
+        batch.fill_lane(LaneInput {
+            lane: 0,
+            n: -Vec3::Y,
+            ra: contact - sphere.position,
+            rb: contact - floor.position,
+            target: 0.0,
+            mu: 0.0,
+            bias: 0.0,
+            acc_in: 0.0,
+            a: &sphere,
+            ba_idx: 0,
+            b: &floor,
+            bb_idx: 1,
+        });
+        batch.count = 1;
+        batches.push(batch);
+    }
+    let waves: Vec<SolveWave> = (0..CONTACTS)
+        .map(|b| SolveWave {
+            first_batch: b,
+            count: 1,
+        })
+        .collect();
+    solver.upload_bodies(&[sphere.clone(), floor.clone()]);
+    solver.upload_batches(&batches);
+    solver.solve_waves(&waves, 8, RestitutionGate::Suppressed);
+    let mut out = [sphere, floor];
+    solver.download_bodies(&mut out);
+    assert!(
+        out[0].velocity.y.abs() < 1e-2,
+        "shared body still approaching at {:?}: passes were dropped",
+        out[0].velocity
+    );
+    assert_eq!(out[1].velocity, Vec3::ZERO, "static must not move");
 }
 
 /// Rung-1 mass roster layout (no device): 16-byte stride, `inertia`

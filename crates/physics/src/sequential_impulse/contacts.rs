@@ -309,8 +309,8 @@ fn apply_warm_start(
 /// `m`. Shared preamble of the CPU island path (`solve_island_velocity`) and
 /// the GPU single-point path (`build_manifold_state`). `key` is the sorted
 /// global body-pair for warm-cache lookup. `full_support` selects the
-/// tall-stack warm-start mode (see [`apply_warm_start`]); flat/GPU paths
-/// pass false.
+/// tall-stack warm-start mode (see [`apply_warm_start`]): the flat path
+/// passes false, the GPU path passes it per contact component.
 /// Anisotropic contact frame (ODE `fdir1`/`mu`/`mu2` parity): returns the
 /// pair tangent basis plus the per-axis Coulomb coefficients.
 ///
@@ -501,11 +501,12 @@ impl SequentialImpulseEngine {
             }
         }
 
-        // The GPU set is solved as one wide group of contacts; the tall-stack
-        // warm-start policy keys off its size the same way an island's does.
-        let full_support = stack_path_for_island(single_mi.len());
+        // Tall-stack warm-start policy per contact component, mirroring the
+        // CPU island preamble: a component is a union-find group over the
+        // dynamic bodies the single-point contacts join.
+        let full_support = contact_full_support(&self.bodies, manifolds, &single_mi);
         let mut global_states: Vec<ManifoldState> = Vec::with_capacity(single_mi.len());
-        for &mi in &single_mi {
+        for (k, &mi) in single_mi.iter().enumerate() {
             let m = &manifolds[mi];
             let (i, j) = (m.body_a.index(), m.body_b.index());
             let key = (i.min(j), i.max(j));
@@ -518,7 +519,7 @@ impl SequentialImpulseEngine {
                 i,
                 j,
             };
-            if let Some(st) = Self::build_manifold_state(&mut ctx, m, key, full_support) {
+            if let Some(st) = Self::build_manifold_state(&mut ctx, m, key, full_support[k]) {
                 global_states.push(st);
             }
         }
@@ -603,6 +604,12 @@ impl SequentialImpulseEngine {
         sub_dt: f32,
         dt: f32,
     ) -> Vec<IslandWork> {
+        // The GPU position item belongs to exactly one substep: drop any
+        // leftover explicitly before this substep can produce a new one.
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu_position = None;
+        }
         let active = self.collect_active_manifolds(manifolds);
         if active.is_empty() {
             self.warm_impulses.clear();
@@ -1433,6 +1440,50 @@ fn persist_warm_cache(
         next.insert(keys[st.mi], (pts, st.count));
     }
     next
+}
+
+/// Tall-stack warm-start flag per single-point contact (see
+/// [`apply_warm_start`]), keyed by its connected component: components are
+/// union-find groups over dynamic bodies only (statics anchor but never
+/// join), exactly like `partition_into_islands`, so a stack sees the island
+/// size the CPU path would give it.
+#[cfg(feature = "gpu")]
+fn contact_full_support(
+    bodies: &[RigidBody],
+    manifolds: &[Manifold],
+    single_mi: &[usize],
+) -> Vec<bool> {
+    let mut parent: Vec<usize> = (0..bodies.len()).collect();
+    for &mi in single_mi {
+        let m = &manifolds[mi];
+        let (a, b) = (m.body_a.index(), m.body_b.index());
+        if bodies[a].body_type == BodyType::Dynamic && bodies[b].body_type == BodyType::Dynamic {
+            let (ra, rb) = (union_find(&mut parent, a), union_find(&mut parent, b));
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
+    }
+    let roots: Vec<usize> = single_mi
+        .iter()
+        .map(|&mi| {
+            let m = &manifolds[mi];
+            let dynamic = if bodies[m.body_a.index()].body_type == BodyType::Dynamic {
+                m.body_a.index()
+            } else {
+                m.body_b.index()
+            };
+            union_find(&mut parent, dynamic)
+        })
+        .collect();
+    let mut sizes: FxHashMap<usize, usize> = FxHashMap::default();
+    for &root in &roots {
+        *sizes.entry(root).or_insert(0) += 1;
+    }
+    roots
+        .iter()
+        .map(|root| stack_path_for_island(sizes.get(root).copied().unwrap_or(1)))
+        .collect()
 }
 
 /// Position-stage work item for the single-point contacts the GPU solved.

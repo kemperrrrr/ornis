@@ -43,9 +43,9 @@ mod work {
     const DEFAULT_STACKS: usize = 8;
     /// Default spheres per stack (override with `ORNIS_SI_PER_STACK`).
     ///
-    /// Four is what the GPU path still holds: on taller stacks it lets the tower
-    /// sink and then fall through the floor while the CPU keeps it standing, so a
-    /// taller scene measures that divergence rather than the solver's cost.
+    /// Four keeps the default run short. Taller stacks are supported too (the
+    /// GPU path holds `8 x 20` within millimetres of the CPU); select them
+    /// with the env override.
     const DEFAULT_PER_STACK: usize = 4;
     /// Sphere radius (m).
     const RADIUS: f32 = 0.5;
@@ -70,14 +70,16 @@ mod work {
     /// Timed runs (also replayed for the determinism check).
     const RUNS: usize = 3;
     /// Allowed worst mean-height gap to the CPU reference (m). A healthy GPU
-    /// run tracks the CPU within millimetres; a solver that loses the stack
-    /// diverges by metres (the pre-#286 race did).
-    const MEAN_TOLERANCE: f32 = 0.1;
+    /// run tracks the CPU within millimetres (observed 0.011 on 8x4 and 0.001
+    /// on 8x20); a solver that loses the stack diverges by metres (the
+    /// pre-#286 race did).
+    const MEAN_TOLERANCE: f32 = 0.05;
     /// Allowed worst per-body height drift from the CPU reference (m).
-    const DRIFT_TOLERANCE: f32 = 0.5;
+    /// Observed 0.013 on 8x4 and 0.003 on 8x20.
+    const DRIFT_TOLERANCE: f32 = 0.1;
     /// Allowed floor penetration (m): the bottom sphere may sink into the
-    /// ground by the solver's slop, never by a body height.
-    const PENETRATION_TOLERANCE: f32 = 0.25;
+    /// ground by the solver's slop (observed 0.007), never by a body height.
+    const PENETRATION_TOLERANCE: f32 = 0.1;
 
     /// Device the GPU side steps on.
     struct Gpu {

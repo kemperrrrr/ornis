@@ -1094,11 +1094,13 @@ impl SequentialImpulseEngine {
 
     /// Attach a GPU contact solver (G7, `gpu` feature). When the GPU solver
     /// is present, single-point contacts are solved on the GPU and the CPU
-    /// wide-path is unused. The GPU solver is a Jacobi/GS hybrid (not
-    /// bit-identical to the CPU path); see the `gpu` module docs.
+    /// wide-path is unused. The GPU solver sweeps wave-ordered blocks of
+    /// contacts and is deterministic between runs, but not bit-identical to
+    /// the CPU path; see the `gpu` module docs.
     #[cfg(feature = "gpu")]
     pub fn set_gpu_solver(&mut self, solver: GpuSequentialImpulse) {
         self.gpu_solver = Some(solver);
+        self.gpu_position = None;
     }
 
     /// Number of sub-iterations the solver splits each `step(dt)` into

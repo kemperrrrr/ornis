@@ -17,6 +17,8 @@ use bytemuck::Zeroable;
 
 /// Lanes per GPU contact batch (SoA width; matches `[f32; 4]` fields).
 const BATCH_LANES: usize = 4;
+/// Bits per chunk of a body's wave bitset.
+const WAVE_BITS: usize = u64::BITS as usize;
 /// Host-side stiffness floor: below this, `inv_k_*` is treated as zero.
 const STIFFNESS_EPS: f32 = 1e-10;
 /// Linear DOF / matrix row count for world-inertia packing.
@@ -389,6 +391,42 @@ pub fn contact_solver_wgsl() -> String {
 // Public API: pack GPU batches from engine data
 // ---------------------------------------------------------------------------
 
+/// Lowest wave no contact on body `a` or `b` occupies yet.
+///
+/// Each body carries a bitset of its used waves (see
+/// [`pack_single_point_batches`]); the first free wave is the lowest zero bit
+/// of the two sets' union.
+fn first_free_wave(body_waves: &FxHashMap<usize, Vec<u64>>, a: usize, b: usize) -> usize {
+    let used = |body: usize, chunk: usize| -> u64 {
+        body_waves
+            .get(&body)
+            .and_then(|bits| bits.get(chunk))
+            .copied()
+            .unwrap_or(0)
+    };
+    let chunks = body_waves
+        .get(&a)
+        .map_or(0, Vec::len)
+        .max(body_waves.get(&b).map_or(0, Vec::len));
+    for chunk in 0..chunks {
+        let free = !(used(a, chunk) | used(b, chunk));
+        if free != 0 {
+            return chunk * WAVE_BITS + free.trailing_zeros() as usize;
+        }
+    }
+    chunks * WAVE_BITS
+}
+
+/// Record body `body` as occupied in wave `wave`.
+fn mark_wave(body_waves: &mut FxHashMap<usize, Vec<u64>>, body: usize, wave: usize) {
+    let bits = body_waves.entry(body).or_default();
+    let chunk = wave / WAVE_BITS;
+    if bits.len() <= chunk {
+        bits.resize(chunk + 1, 0);
+    }
+    bits[chunk] |= 1u64 << (wave % WAVE_BITS);
+}
+
 /// Pack single-point manifold states into waves of pairwise-disjoint GPU
 /// batches.
 ///
@@ -408,25 +446,21 @@ pub fn pack_single_point_batches(
     states: &[ManifoldState],
     manifolds: &[Manifold],
 ) -> PackedBatches {
-    // Greedy contact colouring. `body_waves[b]` lists the waves already
-    // holding a contact on body `b`; the list is as long as the body's
-    // contact degree, so the scan stays linear in the contacts.
+    // Greedy contact colouring. `body_waves[b]` is a bitset of the waves
+    // already holding a contact on body `b`; the first free wave is the
+    // lowest zero bit of the union of the two bodies' sets, so the search is
+    // O(waves / 64) per contact instead of a linear scan of every wave.
     let mut waves: Vec<Vec<usize>> = Vec::new();
-    let mut body_waves: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut body_waves: FxHashMap<usize, Vec<u64>> = FxHashMap::default();
     for (si, st) in states.iter().enumerate() {
         let (i, j) = (st.i, st.j);
-        let mut wave = 0usize;
-        while body_waves.get(&i).is_some_and(|w| w.contains(&wave))
-            || body_waves.get(&j).is_some_and(|w| w.contains(&wave))
-        {
-            wave += 1;
-        }
+        let wave = first_free_wave(&body_waves, i, j);
         if wave == waves.len() {
             waves.push(Vec::new());
         }
         waves[wave].push(si);
-        body_waves.entry(i).or_default().push(wave);
-        body_waves.entry(j).or_default().push(wave);
+        mark_wave(&mut body_waves, i, wave);
+        mark_wave(&mut body_waves, j, wave);
     }
 
     let mut packed = PackedBatches::default();
@@ -705,6 +739,35 @@ mod tests {
             }
         }
         assert_eq!(solved, states.len(), "every contact solved exactly once");
+    }
+
+    /// A floor fan is the worst case for the wave search: every contact
+    /// shares the ground body, so each one opens a new wave and the ground's
+    /// bitset spans many `u64` chunks. This pins the measured cost of the
+    /// shared ground (N spheres on one floor need N waves): the kernel stores
+    /// both bodies' words unconditionally, so the ground is a real shared
+    /// write target and stays a conflict until the kernel stops storing
+    /// static bodies.
+    #[test]
+    fn a_wide_floor_fan_needs_one_wave_per_contact() {
+        const FAN: usize = 512;
+        let mut bodies = vec![RigidBody::new_box(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(50.0, 0.5, 50.0),
+            0.0,
+        )];
+        for k in 0..FAN {
+            bodies.push(RigidBody::new_sphere(
+                Vec3::new(k as f32, 0.0, 0.0),
+                0.5,
+                1.0,
+            ));
+        }
+        let manifolds: Vec<Manifold> = (0..FAN).map(|k| contact(0, k + 1)).collect();
+        let states: Vec<ManifoldState> = (0..FAN).map(|k| single_state(0, k + 1, k)).collect();
+        let packed = pack_single_point_batches(&bodies, &states, &manifolds);
+        assert_eq!(packed.waves.len(), FAN, "shared ground serialises the fan");
+        assert!(packed.waves.iter().all(|wave| wave.count == 1));
     }
 
     /// Wave-major batch order is not contact order: the write-back must follow
