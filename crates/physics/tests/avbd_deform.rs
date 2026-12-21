@@ -419,8 +419,9 @@ fn long_run_stays_finite() {
 }
 
 /// Deformables are a separate registry: adding and removing one never
-/// changes the rigid trajectory (no coupling rows yet), and handles stay
-/// independent of body handles.
+/// changes the rigid trajectory when it is out of contact reach, and handles
+/// stay independent of body handles. (In-range cloth now couples to rigid
+/// bodies through #349 contact rows; the contact gate covers that.)
 #[test]
 fn deformables_do_not_disturb_rigid_bodies() {
     fn run(with_cloth: bool) -> [f32; 3] {
@@ -436,7 +437,11 @@ fn deformables_do_not_disturb_rigid_bodies() {
             0.0,
         ));
         if with_cloth {
-            let handle = cloth(&mut engine);
+            // Far outside the box's bounding sphere plus the contact margin.
+            let handle = engine.add_deformable(DeformableBody::cloth_grid(ClothDesc {
+                origin: Vec3::new(100.0, 0.0, 0.0),
+                ..cloth_desc(8, 8, ClothPin::TopRow)
+            }));
             assert_eq!(engine.deformable_count(), 1);
             let _ = handle;
         }

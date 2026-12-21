@@ -104,8 +104,11 @@
 //! - Deformables (#348, S1-S3): 3-DOF particles swept by vertex block
 //!   descent in the same iteration loop, with StVK cloth membrane +
 //!   dihedral bending and Neo-Hookean tets (see `deform`). Pins are exact
-//!   (zero inverse mass). No rigid<->particle rows yet (S4), no particle
-//!   contacts (see #349), and the sweep is CPU-only (#350).
+//!   (zero inverse mass). Contacts (#349) add particle-particle,
+//!   vertex-triangle, edge-edge and particle-rigid AVBD rows with friction,
+//!   warm-started duals and a spatial-hash broadphase; rigid<->particle
+//!   attachment joints are still absent (S4), and the sweep is CPU-only
+//!   (#350).
 //! - Orientation integrates with the exact exponential map
 //!   (`exp(v/2)*q`, not chord Euler — the chord loses ~|w·dt|²/2 of angle
 //!   per step, i.e. 0.25%/step spin decay at 10 rad/s) and differentiates
@@ -121,6 +124,7 @@ mod rows;
 mod sleep;
 
 pub use deform::{ClothDesc, DeformHandle, DeformableBody, TetDesc};
+use deform::{ContactCsr, SoftContact};
 
 #[cfg(test)]
 mod contact_tests;
@@ -541,6 +545,20 @@ pub struct AvbdEngine {
     /// Deformable bodies (cloth/tets): a registry independent of the rigid
     /// table, swept by vertex block descent inside the iteration loop.
     deformables: Vec<DeformableBody>,
+    /// Contacts between deformable particles and against rigid bodies (#349),
+    /// regenerated each step with warm-started AVBD duals.
+    soft_contacts: Vec<SoftContact>,
+    /// Particle -> contact CSR over the flat deformable roster.
+    soft_particle_csr: ContactCsr,
+    /// Rigid body -> contact CSR.
+    soft_rigid_csr: ContactCsr,
+    /// Flat position snapshot of all deformable particles, refreshed per
+    /// iteration so cross-body contacts see the Gauss-Seidel order.
+    deform_positions: Vec<Vec3>,
+    /// Flat step-start position snapshot (constant within a step).
+    deform_prev: Vec<Vec3>,
+    /// Flat base offset of each deformable body in `deform_positions`.
+    deform_base: Vec<u32>,
     pairs: Vec<AvbdPair>,
     /// Body→pair CSR over `pairs`, rebuilt lazily after any pair-list change
     /// so the primal sweep visits only a body's own rows.
@@ -1765,6 +1783,11 @@ impl AvbdEngine {
         for body in &mut self.deformables {
             body.begin_step(DT_STEP, self.gravity);
         }
+        // Contacts (#349) are generated from the predicted positions of the
+        // step, after the rigid pair pass; their duals decay first (Eq. 19)
+        // and are then matched by key into the fresh contact list.
+        self.soft_contact_warmstart();
+        self.generate_soft_contacts();
         // Main loop: primal sweep in reverse handle order (official sweeps
         // its body list head-first, i.e. reverse creation order), then duals.
         //
@@ -1870,6 +1893,7 @@ impl AvbdEngine {
             supported[j.a] = true;
             supported[j.b] = true;
         }
+        self.soft_contact_support(&mut supported);
         let joint_ready = self.joint_sleep_ready();
         let mut freeze = self.asleep.clone();
         for (h, &sup) in supported.iter().enumerate() {
@@ -1927,10 +1951,9 @@ impl AvbdEngine {
                 }
             }
             // One VBD sweep per solver iteration, in the same loop as the
-            // rigid primal (the shared iteration budget of the issue).
-            for body in &mut self.deformables {
-                body.solve_sweep(DT_STEP);
-            }
+            // rigid primal (the shared iteration budget of the issue), with
+            // the particle contact rows (#349) folded into each block.
+            self.deform_contact_sweep();
             self.dual_update();
         }
     }
@@ -1942,6 +1965,12 @@ impl AvbdEngine {
             gravity,
             bodies: Vec::new(),
             deformables: Vec::new(),
+            soft_contacts: Vec::new(),
+            soft_particle_csr: ContactCsr::default(),
+            soft_rigid_csr: ContactCsr::default(),
+            deform_positions: Vec::new(),
+            deform_prev: Vec::new(),
+            deform_base: Vec::new(),
             pairs: Vec::new(),
             pair_csr: pair_csr::PairCsr::default(),
             joints: Vec::new(),
@@ -1998,9 +2027,10 @@ impl AvbdEngine {
     ///
     /// Deformables live in their own dense registry, parallel to the rigid
     /// body table: they step by vertex block descent in the same iteration
-    /// loop as the rigid AVBD sweep, but no rigid<->particle rows exist yet
-    /// (issue #348 scope S1-S3; attachment and particle contacts are S4 and
-    /// #349). Scenes without deformables pay nothing.
+    /// loop as the rigid AVBD sweep, and their contacts (#349) couple to
+    /// rigid bodies through ordinary AVBD rows. Rigid<->particle attachment
+    /// joints are still absent (see #349/#350). Scenes without deformables
+    /// pay nothing.
     // qual:api
     pub fn add_deformable(&mut self, body: DeformableBody) -> DeformHandle {
         self.deformables.push(body);
@@ -2014,6 +2044,13 @@ impl AvbdEngine {
         let index = handle.index();
         if index < self.deformables.len() {
             self.deformables.swap_remove(index);
+            // Contact rows name registry particles: the swap remapped them.
+            self.soft_contacts.clear();
+            self.soft_particle_csr = ContactCsr::default();
+            self.soft_rigid_csr = ContactCsr::default();
+            self.deform_base.clear();
+            self.deform_positions.clear();
+            self.deform_prev.clear();
         }
     }
 

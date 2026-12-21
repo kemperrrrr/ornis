@@ -880,6 +880,10 @@ impl AvbdEngine {
             // servo is bang-bang at single-step dt without substeps.
         }
 
+        // Particle-rigid contacts (#349): rigid side of the AVBD rows. Empty
+        // without deformables, so the rigid-only path is unchanged.
+        self.stamp_soft_contact_rows(h, &mut lhs, &mut rhs);
+
         let neg = [
             -rhs[0],
             -rhs[1],
