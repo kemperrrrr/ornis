@@ -107,7 +107,7 @@ pub struct IkEntry {
     pub skeleton: Vec<u32>,
     /// Packed effector records ([`IK_EFFECTOR_WORDS`] words each).
     pub effectors: Vec<u32>,
-    /// Ragdoll blend records ([`IK_RAGDOLL_JOINT_WORDS`](ornis_animation::IK_RAGDOLL_JOINT_WORDS)
+    /// Ragdoll blend records ([`IK_RAGDOLL_JOINT_WORDS`]
     /// words each, indexed by joint): staged only when the root opts into
     /// [`RagdollCompute::Gpu`](ornis_animation::RagdollCompute) and the blend
     /// is packable. Empty otherwise; the root record's

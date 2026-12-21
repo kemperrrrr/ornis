@@ -679,6 +679,25 @@ fn a_gpu_ragdoll_blend_matches_the_cpu_reference() {
 }
 
 #[test]
+fn a_per_joint_ragdoll_weight_matches_the_cpu_reference() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    // Distinct weights per joint catch an indexing bug the uniform case hides.
+    let mut blend = ragdoll(0.0);
+    for (index, weight) in blend.weights.iter_mut().enumerate() {
+        *weight = Clamped01::new(index as f32 / (JOINTS - 1) as f32);
+    }
+    expect_parity_with_blend(
+        &device,
+        &queue,
+        stack(0.5, Vec3::new(1.0, 1.0, 0.5), false),
+        Some(blend),
+        CPU_GPU_TOLERANCE,
+    );
+}
+
+#[test]
 fn the_ragdoll_gpu_mode_is_what_admits_the_root() {
     // With the mode the live blend rides the GPU pass; without it (the
     // default) the root stays on the CPU path, palette and all.
