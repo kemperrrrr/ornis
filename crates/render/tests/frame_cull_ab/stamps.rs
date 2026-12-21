@@ -96,14 +96,15 @@ impl Stamps {
         encoder.resolve_query_set(&self.queries, 0..count, &self.resolve, 0);
     }
 
-    /// GPU time of every timed encoder, `None` when a pair did not tick.
-    pub(super) fn read(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Option<(Duration, Duration)> {
+    /// GPU time of each timed encoder, `None` for one whose pair did not
+    /// tick or ran backwards — apart: a tiler may overlap one encoder's
+    /// empty brackets (Metal's shadow encoder), which must not drop the
+    /// other's time.
+    pub(super) fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> [Option<Duration>; 2] {
         let size = self.resolve.size();
-        let bytes = read_bytes_back(device, queue, &self.resolve, size)?;
+        let Some(bytes) = read_bytes_back(device, queue, &self.resolve, size) else {
+            return [None; 2];
+        };
         let stamps: Vec<u64> = bytes
             .chunks_exact(STAMP_BYTES as usize)
             .map(|word| u64::from_le_bytes(word.try_into().expect("8-byte word")))
@@ -114,7 +115,7 @@ impl Stamps {
             let nanos = end.checked_sub(start).filter(|_| start > 0)? as f64 * self.period_ns;
             Some(Duration::from_nanos(nanos as u64))
         };
-        Some((span(0)?, span(1)?))
+        [span(0), span(1)]
     }
 }
 

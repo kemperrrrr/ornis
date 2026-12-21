@@ -19,8 +19,9 @@ pub(super) struct Sample {
     pub(super) writes: Writes,
     pub(super) gbuffer: Duration,
     pub(super) shadows: Duration,
-    /// GPU timestamps of the g-buffer and shadow passes, when measured.
-    pub(super) gpu: Option<(Duration, Duration)>,
+    /// GPU timestamps of the g-buffer and shadow passes, each when
+    /// measured.
+    pub(super) gpu: [Option<Duration>; 2],
 }
 
 /// `queue.write_buffer` calls and bytes of one frame's instance upload
@@ -121,18 +122,17 @@ fn counts(samples: impl Iterator<Item = u64>) -> String {
     format!("{p50} {max}")
 }
 
-/// `p50 p99` of both GPU columns, or `unmeasured` when any frame lacks
-/// its timestamps.
+/// `p50 p99` of each GPU column, or `unmeasured` for a column some frame
+/// lacks.
 fn gpu_columns(samples: &[Sample]) -> String {
-    let gpu: Option<Vec<(Duration, Duration)>> = samples.iter().map(|s| s.gpu).collect();
-    match gpu {
-        Some(gpu) if !gpu.is_empty() => format!(
-            "gbuffer_gpu {} shadows_gpu {}",
-            column(gpu.iter().map(|pair| pair.0)),
-            column(gpu.iter().map(|pair| pair.1))
-        ),
-        _ => "gbuffer_gpu unmeasured shadows_gpu unmeasured".to_owned(),
-    }
+    let gpu = |index: usize| {
+        let times: Option<Vec<Duration>> = samples.iter().map(|s| s.gpu[index]).collect();
+        match times {
+            Some(times) if !times.is_empty() => column(times.into_iter()),
+            _ => "unmeasured".to_owned(),
+        }
+    };
+    format!("gbuffer_gpu {} shadows_gpu {}", gpu(0), gpu(1))
 }
 
 /// The `frame ab` line of one scene and mode.

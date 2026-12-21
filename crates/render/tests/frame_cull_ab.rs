@@ -309,7 +309,7 @@ impl Bench {
             },
             gbuffer,
             shadows,
-            gpu: stamps.and_then(|stamps| stamps.read(device, queue)),
+            gpu: stamps.map_or([None; 2], |stamps| stamps.read(device, queue)),
         }
     }
 
