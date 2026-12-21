@@ -721,10 +721,22 @@ fn record_pending_attach(
     else {
         return;
     };
+    // A degenerate node matrix has no usable inverse: the correction would be
+    // non-finite and poison the attached object's per-object record. The
+    // object keeps its CPU-staged matrix instead (the CPU reference pose is
+    // still correct).
+    let determinant = node_global.determinant();
+    if !determinant.is_finite() || determinant.abs() < 1e-12 {
+        return;
+    }
+    let correction = node_global.inverse() * instance_model;
+    if !correction.is_finite() {
+        return;
+    }
     out.push(PendingAttach {
         root,
         node,
-        correction: node_global.inverse() * instance_model,
+        correction,
         target: entity,
         kind,
     });

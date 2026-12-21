@@ -690,6 +690,10 @@ impl Renderer3D {
     /// `staged.iter().map(|entry| &entry.instance)` contiguously after
     /// the sphere instances and builds [`custom_draw_items`] over the
     /// result, so slots stay dense.
+    ///
+    /// This entry knows no sphere-instance slots: node-attached objects that
+    /// are drawn as shared sphere instances keep their CPU matrices here.
+    /// Production uses the slot-aware variant, which resolves them.
     // qual:api reason: public staging entry the gates and external render hosts call; production uses the slot-aware variant below
     pub fn stage_custom_meshes(
         &self,
