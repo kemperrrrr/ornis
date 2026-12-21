@@ -1903,14 +1903,17 @@ CPU/GPU-код невозможен, authoritative — CPU Strong-Confluence); �
   глубины 5 см для реституции убран; отскок разрешён, пока у пары
   нет кэшированного нормального импульса (`compute_restitution_bias`).
   Тесты `restitution_rebound_follows_e_squared` и
-  `zero_restitution_does_not_bounce` сняты с `#[ignore]`. R1-L2 🟡
-  частично: зависание `step()` снято (EPA в `gjk.rs` обрывается на
-  64 гранях или когда горизонт длиннее числа граней; тест
-  `epa_cylinder_box_overlap_returns`). Стек 200:1 всё ещё не
-  держится: лёгкая коробка съезжает, цилиндр проваливается.
-  `heavy_cylinder_on_light_box_stack_holds` остаётся `#[ignore]`.
-  Нужен другой бюджет итераций или солвер; глобальный подъём бюджета
-  сдвинет покоящиеся сцены.
+  `zero_restitution_does_not_bounce` сняты с `#[ignore]`. R1-L2 ✅
+  закрыт (#452): зависание `step()` было снято раньше (EPA в `gjk.rs`
+  обрывается на 64 гранях или когда горизонт длиннее числа граней;
+  тест `epa_cylinder_box_overlap_returns`), а недержание стека 200:1
+  вылечено hard-contact путём острова по отношению масс
+  (`HARD_RATIO_MIN` в `sequential_impulse/contacts.rs`): при ratio ≥ 50
+  warm start применяет полную опору покоящегося контакта, а бюджет
+  velocity-итераций масштабируется отношением (кап 8×). Обычные
+  сцены (ratio < 50) остаются на прежнем downscale-пути
+  бит-идентично. `known_limit_heavy_cylinder_on_light_box_stack_holds`
+  снят с `#[ignore]`.
   Открыто. Вращение при плоском ударе гранью: SI-солвер даёт |ω|≈10.9
   рад/с боксу, упавшему плашмя без начальной ω (determinism-сцена,
   e=0.3, удар −32 м/с) — артефакт порядка sequential impulses по 4

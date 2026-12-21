@@ -188,13 +188,75 @@ pub(crate) fn stack_velocity_iters(base_iters: u32, manifold_count: usize) -> u3
     )
 }
 
+/// Dynamic mass ratio (heaviest / lightest) inside one island shard.
+///
+/// Static and sleeping bodies are skipped: they are immovable for the solver
+/// (`inv_mass == 0`), so they are not part of the ratio a contact chain has
+/// to propagate through. An island with fewer than two movable bodies has
+/// ratio 1.
+#[inline]
+pub(crate) fn island_mass_ratio(bodies: &[crate::body::RigidBody]) -> f32 {
+    let mut lightest = f32::INFINITY;
+    let mut heaviest = 0.0f32;
+    for b in bodies {
+        if b.body_type != crate::body::BodyType::Dynamic || b.inv_mass <= 0.0 {
+            continue;
+        }
+        let m = 1.0 / b.inv_mass;
+        lightest = lightest.min(m);
+        heaviest = heaviest.max(m);
+    }
+    if lightest.is_finite() && lightest > 0.0 {
+        heaviest / lightest
+    } else {
+        1.0
+    }
+}
+
+/// Mass ratio above which an island takes the hard-contact path.
+///
+/// Sequential impulses converge at a rate set by the REDUCED mass: each sweep
+/// moves the heavy side by only `m_light / m_heavy` of the relative velocity,
+/// so support propagation needs O(ratio) sweeps. At 50:1 that fraction is
+/// already below 2 % per sweep and the base budget cannot rebuild a resting
+/// chain load; measured on the 200:1 heavy-cylinder-on-light-box scene, 8
+/// sweeps hold 4 % of the load while 32 hold the stack. Scenes at ordinary
+/// ratios stay on the downscaled resting path bit-exactly.
+pub(crate) const HARD_RATIO_MIN: f32 = 50.0;
+
+/// Hard-contact path predicate: the tall-stack criterion OR a dynamic mass
+/// ratio at/above [`HARD_RATIO_MIN`]. Kept in one place so the velocity,
+/// warm-start and position stages gate identically.
+#[inline]
+pub(crate) fn hard_path_for_island(manifold_count: usize, mass_ratio: f32) -> bool {
+    stack_path_for_island(manifold_count) || mass_ratio >= HARD_RATIO_MIN
+}
+
+/// Ratio per extra base-budget multiple: 25:1 buys one more multiple.
+const RATIO_ITERS_PER_BASE: f32 = 25.0;
+/// Cap on ratio-scaled velocity iters as a multiple of the base count
+/// (measured: 200:1 needs ~32 of the 8 base, i.e. 4×, with full support).
+const RATIO_ITERS_CAP_MUL: u32 = 8;
+
+/// Velocity budget for a high-ratio island: scale the base count by
+/// `ratio / 25`, capped at 8× base. Returns 0 below [`HARD_RATIO_MIN`] so the
+/// ordinary path keeps its exact downscaled budget.
+#[inline]
+pub(crate) fn ratio_velocity_iters(base_iters: u32, mass_ratio: f32) -> u32 {
+    if mass_ratio < HARD_RATIO_MIN {
+        return 0;
+    }
+    let scale = (mass_ratio / RATIO_ITERS_PER_BASE).ceil() as u32;
+    base_iters.saturating_mul(scale.clamp(1, RATIO_ITERS_CAP_MUL))
+}
+
 /// WarmStart stage: apply cached impulses once (Box2D pattern). Capped so the
 /// warm impulse can never push the pair APART faster than they currently
 /// approach: a stale cached impulse applied to a separating (or nearly static)
 /// contact is pure energy injection, repeated 240x/s (this was the high-spin
 /// pump).
 ///
-/// `full_support` (tall-stack path only): a contact that is NOT separating
+/// `full_support` (hard-contact path only): a contact that is NOT separating
 /// (`vn_pre <= target`, i.e. resting or approaching) applies the FULL cached
 /// impulse instead of the capped one. The cap neuters steady-state support —
 /// gravity loads both bodies equally, so a resting pair's relative approach
@@ -614,7 +676,17 @@ impl SequentialImpulseEngine {
                     .iter()
                     .flat_map(|m| m.points[..m.point_count].iter().map(|p| p.penetration))
                     .fold(0.0f32, f32::max);
-                self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters)
+                let adaptive =
+                    self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
+                // High mass ratios: NGS splits each correction by inverse
+                // mass, so the heavy side only sees 1/ratio of it. Keep the
+                // full base budget instead of the resting downscale; the
+                // light side is bounded by the ground contact anyway.
+                if island_mass_ratio(&isl.bodies) >= HARD_RATIO_MIN {
+                    adaptive.max(base_iters)
+                } else {
+                    adaptive
+                }
             })
             .collect();
         let mode = Dispatch::from(
@@ -1191,8 +1263,9 @@ fn prepare_island_states(
 ) -> Vec<ManifoldState> {
     // G2b: warm-start cache matches points by proximity, not by index —
     // manifold point order changes frame to frame (sorted by depth).
-    // Tall-stack islands apply full resting support (see `apply_warm_start`).
-    let full_support = stack_path_for_island(manifolds.len());
+    // Hard-contact islands (tall stacks, high mass ratios) apply full
+    // resting support (see `apply_warm_start`).
+    let full_support = hard_path_for_island(manifolds.len(), island_mass_ratio(bodies));
     let mut states: Vec<ManifoldState> = Vec::with_capacity(manifolds.len());
     for (mi, m) in manifolds.iter().enumerate() {
         let key = keys[mi];
@@ -1686,5 +1759,38 @@ mod tests {
         assert_eq!(vb_tracked, vb_plain, "tracking must not move a solve bit");
         assert!(drained > 0, "the tracked run must produce records");
         assert_eq!(drained_plain, 0, "untracked runs accumulate nothing");
+    }
+
+    /// Mass ratio is a dynamic-only quantity: the static floor (and a sleeping
+    /// body, staticified to zero inverse mass) never sets it, and one movable
+    /// mass reads as ratio 1.
+    #[test]
+    fn island_mass_ratio_counts_movable_masses_only() {
+        let floor = RigidBody::new_box(Vec3::ZERO, Vec3::splat(1.0), 0.0);
+        let light = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0);
+        let heavy = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 200.0);
+        let mut sleeper = RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 400.0);
+        sleeper.sleep_staticify();
+        assert_eq!(island_mass_ratio(&[floor.clone(), light.clone()]), 1.0);
+        assert_eq!(
+            island_mass_ratio(&[floor.clone(), light.clone(), sleeper]),
+            1.0
+        );
+        let ratio = island_mass_ratio(&[floor, light, heavy]);
+        assert!((ratio - 200.0).abs() < 1e-3, "ratio 200, got {ratio}");
+    }
+
+    /// The ratio-scaled budget only engages at/above the gate and saturates at
+    /// the cap: ordinary scenes keep their exact downscaled budget.
+    #[test]
+    fn ratio_velocity_iters_scales_only_above_gate() {
+        assert_eq!(ratio_velocity_iters(8, 1.0), 0);
+        assert_eq!(ratio_velocity_iters(8, 49.0), 0);
+        assert_eq!(ratio_velocity_iters(8, 50.0), 16); // ceil(50 / 25) = 2
+        assert_eq!(ratio_velocity_iters(8, 200.0), 64); // ceil(200 / 25) = 8
+        assert_eq!(ratio_velocity_iters(8, 10_000.0), 64); // capped at 8x
+        assert!(hard_path_for_island(2, 200.0), "high ratio takes the path");
+        assert!(!hard_path_for_island(2, 20.0), "ordinary ratio stays off");
+        assert!(hard_path_for_island(6, 1.0), "tall stack keeps the path");
     }
 }
