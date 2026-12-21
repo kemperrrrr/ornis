@@ -10,7 +10,7 @@
 //! whole.
 
 use ornis_animation::{
-    IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkRootMeta, IkStack, JointLimits,
+    IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkNodeGpu, IkRootMeta, IkStack, JointLimits,
     RagdollBlend, RagdollCompute, RetargetMap, Skeleton, SkinnedMesh, SpineCurves, SpineLut,
     pack_ik_curves, pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_ragdoll,
     pack_ik_skeleton, root_model_matrix,
@@ -31,12 +31,6 @@ pub(super) fn gpu_ik_entry(
     skin: &SkinnedMesh,
     palette_fits: bool,
 ) -> Option<crate::ik::IkEntry> {
-    use ornis_animation::{
-        IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkNodeGpu, IkRootMeta, IkStack,
-        JointLimits, RagdollBlend, RetargetMap, SpineCurves, SpineLut, pack_ik_curves,
-        pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_ragdoll, pack_ik_skeleton,
-        root_model_matrix,
-    };
     let skeletons = store.read_lane::<Skeleton>()?;
     let skeleton = skeletons.get(skin.skeleton)?;
     let mode = store

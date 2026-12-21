@@ -291,7 +291,11 @@ impl IkBuffers {
                 input | wgpu::BufferUsages::COPY_SRC,
             ),
             // Palette slot list, then the ragdoll records (side data).
-            slots: buffer("ik palette slots and ragdoll", bytes[5].max(Self::MIN_BYTES), input),
+            slots: buffer(
+                "ik palette slots and ragdoll",
+                bytes[5].max(Self::MIN_BYTES),
+                input,
+            ),
         }
     }
 
@@ -305,14 +309,13 @@ impl IkBuffers {
 
     /// Whether every buffer is big enough for `bytes` and the roots binding is
     /// exactly `bytes[0]` (a larger one would inflate the root count).
-    fn fits(&self, bytes: &[u64; 7]) -> bool {
+    fn fits(&self, bytes: &[u64; 6]) -> bool {
         self.roots.size() == bytes[0]
             && self.locals.size() >= bytes[1]
             && self.skeleton.size() >= bytes[2]
             && self.effectors.size() >= bytes[3]
             && self.scratch.size() >= bytes[4]
             && self.slots.size() >= bytes[5]
-            && self.ragdoll.size() >= bytes[6]
     }
 }
 
@@ -371,8 +374,8 @@ impl IkBufferCache {
             (entry.skeleton.len() as u64) * WORD_BYTES,
             (entry.effectors.len() as u64) * WORD_BYTES,
             (entry.scratch_words as u64) * WORD_BYTES,
-            (slots.len() as u64) * WORD_BYTES,
-            (entry.ragdoll.len() as u64) * WORD_BYTES,
+            // Side data: the palette slot list, then the ragdoll records.
+            ((slots.len() + entry.ragdoll.len()) as u64) * WORD_BYTES,
         ];
         let buffers = self
             .0
@@ -478,9 +481,6 @@ impl IkCompute {
                 entry(SCRATCH_BINDING, storage(false)),
                 entry(PALETTES_BINDING, storage(false)),
                 entry(SLOTS_BINDING, storage(true)),
-<<<<<<< HEAD
-                entry(RAGDOLL_BINDING, storage(true)),
-=======
                 entry(PER_OBJECTS_BINDING, storage(false)),
             ],
         });
@@ -598,9 +598,6 @@ mod tests {
             SCRATCH_BINDING,
             PALETTES_BINDING,
             SLOTS_BINDING,
-<<<<<<< HEAD
-            RAGDOLL_BINDING,
-=======
             PER_OBJECTS_BINDING,
         ] {
             assert!(
