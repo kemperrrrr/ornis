@@ -82,7 +82,7 @@ pub use avbd::{
 };
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
 pub use avbd_deform::{
-    AvbdDeformReference, avbd_deform_reference_dual, avbd_deform_reference_sweep,
+    AvbdDeformReference, AvbdDeformScene, avbd_deform_reference_dual, avbd_deform_reference_sweep,
 };
 pub use avbd_dual::{
     AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,

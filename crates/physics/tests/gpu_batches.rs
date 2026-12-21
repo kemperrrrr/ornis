@@ -1150,12 +1150,12 @@ fn avbd_diag_solve_device_round_trip() {
     // The count uniform is the 8-word #350 layout (32 bytes); dt stays one
     // `vec4`-sized block. A uniform block is one `UniformStruct` record, so
     // the bind group has to cover the whole block, not just the value word.
+    let count_buf = buffer("avbd diag count", &[0u8; 32], false);
+    queue.write_buffer(&count_buf, 0, &bodies.len().to_le_bytes());
+    let dt_buf = buffer("avbd diag dt", &[0u8; 16], false);
+    queue.write_buffer(&dt_buf, 0, &dt.to_le_bytes());
     queue.write_buffer(&mass_buf, 0, &mass_words);
     queue.write_buffer(&rhs_buf, 0, &rhs_words);
-    let count_buf = buffer("avbd diag count", &[0u8; 32], false);
-    let dt_buf = buffer("avbd diag dt", &[0u8; 16], false);
-    queue.write_buffer(&count_buf, 0, &bodies.len().to_le_bytes());
-    queue.write_buffer(&dt_buf, 0, &dt.to_le_bytes());
 
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("physics_avbd_diag"),

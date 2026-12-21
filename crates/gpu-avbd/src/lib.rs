@@ -82,8 +82,11 @@ const ANGULAR_WORD: u32 = 4;
 const DEGENERATE_DT2: f32 = ornis_gpu_abi::thresholds::DEGENERATE;
 
 /// Linear Hessian entry `m/dt²`, or `0.0` for statics and a degenerate `dt`.
+///
+/// Shared with the host reference sweep (`avbd_deform_reference_sweep`) so the
+/// CPU mirror of the kernel cannot drift.
 #[inline(always)]
-fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
+pub fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
     let mut h = 0.0;
     if inv_mass > 0.0 {
         let dt2 = dt * dt;
@@ -1274,6 +1277,8 @@ pub fn solve_3x3(h: &[f32; MATRIX_ELEMS], b: &[f32; LINEAR], out: &mut [f32; LIN
 /// so the angular delta stays zero. Writes the delta, the ok flag and the pose
 /// in place, exactly the contract of the rigid tail.
 #[inline(always)]
+// qual:allow(srp, max_parameters=6) reason: "one lane of the unified kernel: the assembled system and residual, the three storage handles it writes, and the lane index"
+// qual:allow(test_quality, untested) reason: "shader lane; the device parity tests run it through cs_main_multi, rustqual cannot call it on the host"
 fn solve_particle_lane(
     h: &[f32; MATRIX_ELEMS],
     b: &[f32; DOF],
@@ -4193,6 +4198,8 @@ mod tests {
 
     #[test]
     fn solve_3x3_solves_an_spd_block_and_reports_breakdown() {
+        // `ok` is `1.0` on success and `0.0` on breakdown; the flag boundary.
+        const SOLVED: f32 = 0.5;
         // h = [[4, 1, 0], [1, 3, 1], [0, 1, 2]] (SPD), b = [1, 2, 3].
         let mut h = [0.0f32; MATRIX_ELEMS];
         put(&mut h, 0, 0, 4.0);
@@ -4203,7 +4210,7 @@ mod tests {
         put(&mut h, 2, 2, 2.0);
         let b = [1.0f32, 2.0, 3.0];
         let mut x = [0.0f32; LINEAR];
-        assert!(solve_3x3(&h, &b, &mut x) > 0.5);
+        assert!(solve_3x3(&h, &b, &mut x) > SOLVED);
         // Residual h·x must equal b (the solve is exact in exact arithmetic;
         // f32 leaves a few ulps). `h` stores the lower triangle only.
         let mut row = 0usize;
@@ -4233,10 +4240,11 @@ mod tests {
         put(&mut h, 1, 1, -1.0);
         put(&mut h, 2, 2, 1.0);
         let mut x = [0.0f32; LINEAR];
-        assert!(solve_3x3(&h, &b, &mut x) <= 0.5);
+        assert!(solve_3x3(&h, &b, &mut x) <= SOLVED);
     }
 
     #[test]
+    // qual:allow(test_quality, no_sut) reason: "ABI pin: the constant record layout is the subject, there is no runtime object to exercise"
     fn scene_element_abi_is_reserved_at_thirty_two_words() {
         // The element region is empty in M0, but its record layout is part of
         // the scene ABI: #350 fixes it at 32 words so host packing and kernel

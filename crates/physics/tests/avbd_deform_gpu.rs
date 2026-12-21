@@ -10,13 +10,16 @@
 
 use glam::Vec3;
 use ornis_physics::RigidBody;
-use ornis_physics::avbd::{AvbdEngine, ClothDesc, DeformableBody, GpuFallbackReason};
+use ornis_physics::avbd::{AvbdEngine, ClothDesc, DeformHandle, DeformableBody, GpuFallbackReason};
 use ornis_physics::engine::PhysicsEngine;
 use ornis_physics::gpu::{GpuAvbdColoring, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver};
 
+type Device = std::sync::Arc<wgpu::Device>;
+type Queue = std::sync::Arc<wgpu::Queue>;
+
 /// Create a wgpu device/queue through the shared test policy. Initialization
 /// failure skips with a reason locally and fails under `ORNIS_REQUIRE_GPU`.
-fn create_test_device() -> Option<(std::sync::Arc<wgpu::Device>, std::sync::Arc<wgpu::Queue>)> {
+fn create_test_device() -> Option<(Device, Queue)> {
     let mut limits = wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffers_per_shader_stage = MULTI_REQUIRED_STORAGE_BUFFERS;
     let context = ornis_wgpu_backend::WgpuContext::for_tests_or_skip(limits)?;
@@ -26,12 +29,50 @@ fn create_test_device() -> Option<(std::sync::Arc<wgpu::Device>, std::sync::Arc<
     ))
 }
 
-fn solver(
-    device: std::sync::Arc<wgpu::Device>,
-    queue: std::sync::Arc<wgpu::Queue>,
-) -> WgpuAvbdMultiSolver {
+/// Device pair or a printed skip reason; the caller only has to `return`.
+fn device_or_skip(test: &str) -> Option<(Device, Queue)> {
+    let device = create_test_device();
+    if device.is_none() {
+        eprintln!("{test}: no wgpu adapter — skipped");
+    }
+    device
+}
+
+fn solver(device: Device, queue: Queue) -> WgpuAvbdMultiSolver {
     WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 8192)
         .expect("multi solver")
+}
+
+/// Attach a device solver to the GPU twin and run both engines in lockstep.
+fn step_both(
+    cpu: &mut AvbdEngine,
+    gpu: &mut AvbdEngine,
+    device: Device,
+    queue: Queue,
+    steps: usize,
+) {
+    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver(device, queue))));
+    for _ in 0..steps {
+        cpu.step(1.0 / 60.0);
+        gpu.step(1.0 / 60.0);
+    }
+}
+
+/// Every particle of `handle` tracks its CPU twin within `tolerance`.
+fn assert_particles_track(
+    cpu: &AvbdEngine,
+    gpu: &AvbdEngine,
+    handle: DeformHandle,
+    tolerance: f32,
+) {
+    let cpu_positions = cpu.deformable(handle).expect("cpu body").positions();
+    let gpu_positions = gpu.deformable(handle).expect("gpu body").positions();
+    for (index, (c, g)) in cpu_positions.iter().zip(&gpu_positions).enumerate() {
+        assert!(
+            c.distance(*g) < tolerance,
+            "particle {index} diverged: cpu {c:?} vs gpu {g:?}"
+        );
+    }
 }
 
 /// A vertical strand of particles without elastic elements (a one-column
@@ -45,10 +86,38 @@ fn particle_chain(rows: usize) -> DeformableBody {
     body
 }
 
+/// Engine with a static anchor and a dynamic bob joined by a Fixed joint.
+// qual:allow(dry, fragment) reason: "fixture constructor shape repeats the per-body setup of other AVBD test fixtures; extracting it would hide the values under test"
+fn joint_engine() -> AvbdEngine {
+    use ornis_physics::JointKind;
+    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let bob = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 2.5, 0.0),
+        Vec3::splat(0.2),
+        1.0,
+    ));
+    let anchor = engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::splat(0.2),
+        0.0,
+    ));
+    engine
+        .add_joint(
+            anchor,
+            bob,
+            JointKind::Fixed {
+                local_anchor_a: Vec3::ZERO,
+                local_anchor_b: Vec3::ZERO,
+            },
+        )
+        .expect("fixed joint");
+    engine
+}
+
 #[test]
 fn particle_contacts_step_on_device_without_fallback() {
-    let Some((device, queue)) = create_test_device() else {
-        eprintln!("particle_contacts_step_on_device_without_fallback: no wgpu adapter — skipped");
+    let Some((device, queue)) = device_or_skip("particle_contacts_step_on_device_without_fallback")
+    else {
         return;
     };
     let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
@@ -59,31 +128,20 @@ fn particle_contacts_step_on_device_without_fallback() {
     ));
     let handle = cpu.add_deformable(particle_chain(3));
     let mut gpu = cpu.clone();
-    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver(device, queue))));
-    for _ in 0..20 {
-        cpu.step(1.0 / 60.0);
-        gpu.step(1.0 / 60.0);
-    }
+    step_both(&mut cpu, &mut gpu, device, queue, 20);
     assert_eq!(
         gpu.gpu_fallback_steps(),
         0,
         "particle sphere contacts must stay on device, fell back with {:?}",
         gpu.gpu_last_fallback_reason()
     );
-    let cpu_positions = cpu.deformable(handle).expect("cpu body").positions();
-    let gpu_positions = gpu.deformable(handle).expect("gpu body").positions();
-    for (index, (c, g)) in cpu_positions.iter().zip(&gpu_positions).enumerate() {
-        assert!(
-            c.distance(*g) < 0.02,
-            "particle {index} diverged: cpu {c:?} vs gpu {g:?}"
-        );
-    }
+    assert_particles_track(&cpu, &gpu, handle, 0.02);
 }
 
 #[test]
 fn element_rows_fall_back_to_cpu_and_restore_exactly() {
-    let Some((device, queue)) = create_test_device() else {
-        eprintln!("element_rows_fall_back_to_cpu_and_restore_exactly: no wgpu adapter — skipped");
+    let Some((device, queue)) = device_or_skip("element_rows_fall_back_to_cpu_and_restore_exactly")
+    else {
         return;
     };
     let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
@@ -93,11 +151,7 @@ fn element_rows_fall_back_to_cpu_and_restore_exactly() {
         4,
     )));
     let mut gpu = cpu.clone();
-    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver(device, queue))));
-    for _ in 0..10 {
-        cpu.step(1.0 / 60.0);
-        gpu.step(1.0 / 60.0);
-    }
+    step_both(&mut cpu, &mut gpu, device, queue, 10);
     assert_eq!(
         gpu.gpu_fallback_steps(),
         10,
@@ -118,38 +172,14 @@ fn element_rows_fall_back_to_cpu_and_restore_exactly() {
 
 #[test]
 fn rigid_joint_and_particles_share_the_device_roster() {
-    let Some((device, queue)) = create_test_device() else {
-        eprintln!("rigid_joint_and_particles_share_the_device_roster: no wgpu adapter — skipped");
+    let Some((device, queue)) = device_or_skip("rigid_joint_and_particles_share_the_device_roster")
+    else {
         return;
     };
-    use ornis_physics::JointKind;
-    let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
-    let anchor = cpu.add_body(RigidBody::new_box(
-        Vec3::new(0.0, 3.0, 0.0),
-        Vec3::splat(0.2),
-        0.0,
-    ));
-    let bob = cpu.add_body(RigidBody::new_box(
-        Vec3::new(0.0, 2.5, 0.0),
-        Vec3::splat(0.2),
-        1.0,
-    ));
-    cpu.add_joint(
-        anchor,
-        bob,
-        JointKind::Fixed {
-            local_anchor_a: Vec3::ZERO,
-            local_anchor_b: Vec3::ZERO,
-        },
-    )
-    .expect("fixed joint");
+    let mut cpu = joint_engine();
     let handle = cpu.add_deformable(particle_chain(3));
     let mut gpu = cpu.clone();
-    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver(device, queue))));
-    for _ in 0..20 {
-        cpu.step(1.0 / 60.0);
-        gpu.step(1.0 / 60.0);
-    }
+    step_both(&mut cpu, &mut gpu, device, queue, 20);
     // The joint incidence list covers the rigid prefix while the contact pairs
     // cover the whole roster: one uniform, one CSR shape, no fallback.
     assert_eq!(
@@ -158,14 +188,7 @@ fn rigid_joint_and_particles_share_the_device_roster() {
         "joints + particles must share the device roster, fell back with {:?}",
         gpu.gpu_last_fallback_reason()
     );
-    let cpu_positions = cpu.deformable(handle).expect("cpu body").positions();
-    let gpu_positions = gpu.deformable(handle).expect("gpu body").positions();
-    for (index, (c, g)) in cpu_positions.iter().zip(&gpu_positions).enumerate() {
-        assert!(
-            c.distance(*g) < 0.02,
-            "particle {index} diverged: cpu {c:?} vs gpu {g:?}"
-        );
-    }
+    assert_particles_track(&cpu, &gpu, handle, 0.02);
 }
 
 #[test]

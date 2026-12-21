@@ -1183,11 +1183,7 @@ impl AvbdEngine {
         // both are pure functions of the engine state, and a colour only gates
         // its solve and attaches its row range. Build them once per step
         // instead of once per colour (bit-identical records either way).
-        // Particles follow the rigid bodies in the unified roster (#350).
-        let mut base_systems = self.gpu_avbd_inertial_systems(DT_STEP);
-        if base_systems.len() == self.bodies.len() {
-            base_systems.extend(self.gpu_deform_particle_systems());
-        }
+        let base_systems = self.gpu_avbd_inertial_systems(DT_STEP);
         let mut joint_rows = self.gpu_avbd_joint_rows_by_body();
         joint_rows.resize(base_systems.len(), Vec::new());
         let mut staged = Vec::new();
@@ -2315,7 +2311,8 @@ impl AvbdEngine {
         {
             return Vec::new();
         }
-        self.bodies
+        let mut systems: Vec<crate::gpu::GpuAvbdMultiSystem> = self
+            .bodies
             .iter()
             .enumerate()
             .map(|(h, b)| {
@@ -2354,7 +2351,12 @@ impl AvbdEngine {
                     0,
                 ))
             })
-            .collect()
+            .collect::<Vec<_>>();
+        // The unified vertex roster: particles follow the rigid prefix (#350).
+        // The early degenerate-timestep return above already covers them, so
+        // the roster stays index-aligned with the scene.
+        systems.extend(self.gpu_deform_particle_systems());
+        systems
     }
 
     /// Stage one gear's device reference tail: coordinated joint indices,
@@ -2957,11 +2959,6 @@ impl AvbdEngine {
         crate::gpu::GpuContactSceneError,
     > {
         let (mut systems, rows) = self.gpu_avbd_multi_systems(dt);
-        // The unified roster appends particles after the rigid prefix (#350);
-        // a rigid-only engine stages exactly the same systems as before.
-        if systems.len() == self.bodies.len() {
-            systems.extend(self.gpu_deform_particle_systems());
-        }
         let (scene, pair_ranges, joint_ranges) = self.gpu_contact_scene()?;
         attach_scene_ranges(&mut systems, &pair_ranges, &joint_ranges, None);
         Ok((systems, rows, scene))

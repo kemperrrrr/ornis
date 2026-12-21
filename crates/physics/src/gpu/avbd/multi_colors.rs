@@ -15,6 +15,25 @@ use super::{
 use crate::body::RigidBody;
 use crate::gpu::GpuContactScene;
 
+/// Host-side vertex data of one fused colour sweep.
+struct SweepRoster<'a, 'b> {
+    /// Rigid prefix of the vertex roster.
+    bodies: &'a mut [RigidBody],
+    /// Particle pose sink (`bodies.len()..count`), when the caller wants it.
+    particles: Option<&'a mut [GpuAvbdPose]>,
+    /// Live pose of every vertex.
+    poses: &'a [GpuAvbdPose],
+    /// One staged colour (systems plus compatibility rows).
+    colors: &'a [GpuAvbdColorInput<'b>],
+}
+
+/// Scene and timestep of one fused colour sweep.
+struct SweepScene<'a> {
+    scene_id: GpuAvbdSceneId,
+    active: &'a [bool],
+    dt: f32,
+}
+
 impl WgpuAvbdMultiSolver {
     // qual:allow(dry, boilerplate) reason: "typed capacity errors name resource/needed/capacity explicitly; struct-update syntax would obscure the failing slot contract"
     fn validate_color_inputs(
@@ -152,6 +171,9 @@ impl WgpuAvbdMultiSolver {
     /// state, an exceeded workgroup limit, or device failures.
     // qual:allow(srp, max_parameters=7) reason: "the loop entry adds the iteration count to the six sweep inputs"
     #[allow(clippy::too_many_arguments)]
+    // The rigid-only entry is kept as the low-level API of the same loop; the
+    // engine drives the vertex entry, the integration tests pin this one.
+    #[allow(dead_code)]
     pub fn sweep_color_iterations(
         &self,
         bodies: &mut [RigidBody],
@@ -163,34 +185,19 @@ impl WgpuAvbdMultiSolver {
         iters: u32,
     ) -> Result<GpuContactScene, GpuDispatchError> {
         self.sweep_colors_impl(
-            bodies, None, poses, colors, scene_id, active, dt, iters, None,
-        )
-    }
-
-    /// Profiling twin of [`Self::sweep_color_iterations`]. Benchmarks only.
-    #[doc(hidden)]
-    // qual:allow(srp, max_parameters=7) reason: "profiling twin takes the same loop inputs plus the profile sink"
-    #[allow(clippy::too_many_arguments)]
-    pub fn sweep_color_iterations_profiled(
-        &self,
-        bodies: &mut [RigidBody],
-        poses: &[GpuAvbdPose],
-        colors: &[GpuAvbdColorInput<'_>],
-        scene_id: GpuAvbdSceneId,
-        active: &[bool],
-        dt: f32,
-        iters: u32,
-    ) -> Result<(GpuContactScene, GpuSweepProfile), GpuDispatchError> {
-        let mut particles = [];
-        self.sweep_color_iterations_vertices_profiled(
-            bodies,
-            &mut particles,
-            poses,
-            colors,
-            scene_id,
-            active,
-            dt,
+            SweepRoster {
+                bodies,
+                particles: None,
+                poses,
+                colors,
+            },
+            SweepScene {
+                scene_id,
+                active,
+                dt,
+            },
             iters,
+            None,
         )
     }
 
@@ -219,13 +226,17 @@ impl WgpuAvbdMultiSolver {
         iters: u32,
     ) -> Result<GpuContactScene, GpuDispatchError> {
         self.sweep_colors_impl(
-            bodies,
-            Some(particles),
-            poses,
-            colors,
-            scene_id,
-            active,
-            dt,
+            SweepRoster {
+                bodies,
+                particles: Some(particles),
+                poses,
+                colors,
+            },
+            SweepScene {
+                scene_id,
+                active,
+                dt,
+            },
             iters,
             None,
         )
@@ -248,34 +259,42 @@ impl WgpuAvbdMultiSolver {
     ) -> Result<(GpuContactScene, GpuSweepProfile), GpuDispatchError> {
         let mut profile = GpuSweepProfile::default();
         let scene = self.sweep_colors_impl(
-            bodies,
-            Some(particles),
-            poses,
-            colors,
-            scene_id,
-            active,
-            dt,
+            SweepRoster {
+                bodies,
+                particles: Some(particles),
+                poses,
+                colors,
+            },
+            SweepScene {
+                scene_id,
+                active,
+                dt,
+            },
             iters,
             Some(&mut profile),
         )?;
         Ok((scene, profile))
     }
 
-    // qual:allow(srp, max_parameters=8) reason: "the implementation adds the iteration count and the optional profile sink to the six caller inputs"
     // qual:allow(iosp) reason: "the fused sweep is the integration boundary: it sequences upload, submit and readback of exactly one submission"
-    #[allow(clippy::too_many_arguments)]
     fn sweep_colors_impl(
         &self,
-        bodies: &mut [RigidBody],
-        particles: Option<&mut [GpuAvbdPose]>,
-        poses: &[GpuAvbdPose],
-        colors: &[GpuAvbdColorInput<'_>],
-        scene_id: GpuAvbdSceneId,
-        active: &[bool],
-        dt: f32,
+        roster: SweepRoster<'_, '_>,
+        scene: SweepScene<'_>,
         iters: u32,
         mut profile: Option<&mut GpuSweepProfile>,
     ) -> Result<GpuContactScene, GpuDispatchError> {
+        let SweepRoster {
+            bodies,
+            particles,
+            poses,
+            colors,
+        } = roster;
+        let SweepScene {
+            scene_id,
+            active,
+            dt,
+        } = scene;
         let started = std::time::Instant::now();
         let bodies_count = self.validate_color_inputs(bodies, active, poses, colors)?;
         let particle_count = bodies_count.saturating_sub(bodies.len());

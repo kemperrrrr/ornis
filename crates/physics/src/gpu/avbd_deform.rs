@@ -18,14 +18,19 @@
 //! `None`: it is a reference for the ported path, not a second full solver.
 
 use ornis_gpu_avbd::{
-    ALPHA, C_EPS, DUAL_BETA, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B,
-    SCENE_PAIR_DUAL_OWNER, SCENE_PAIR_GAP, SCENE_PAIR_MU, SCENE_PAIR_N, SCENE_PAIR_POINT_COUNT,
-    SCENE_PAIR_POINT_START, SCENE_PAIR_T1, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN,
-    SCENE_POINT_STUCK, SCENE_POINT_WORDS, STICK_THRESH, contact_force, solve_3x3,
+    ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
+    SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_WORDS,
+    contact_force, hessian_lin, solve_3x3,
 };
 
 use super::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
-use crate::constants::DEGENERATE_LEN2;
+
+mod dual;
+mod frame;
+
+use frame::{ContactFrame, LinearRow, dot3, pos0_of, put, row_live, stamp, vec3_at};
+
+pub use frame::AvbdDeformScene;
 
 /// Spatial DOF of the full vertex system (the 6×6 the kernel assembles).
 const DOF: usize = 6;
@@ -44,112 +49,6 @@ pub struct AvbdDeformReference {
     /// Packed scene words after the dual passes (point multipliers and
     /// penalties live here).
     pub scene_words: Vec<f32>,
-}
-
-/// Three words of a packed record as a vector.
-fn vec3_at(words: &[f32], base: usize) -> [f32; 3] {
-    [words[base], words[base + 1], words[base + 2]]
-}
-
-/// Cross product of two 3-vectors.
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-/// Dot product of two 3-vectors, in the kernel's operand order.
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-/// Step-start position of a staged vertex.
-fn pos0_of(system: &GpuAvbdMultiSystem) -> [f32; 3] {
-    [system.pos0[0], system.pos0[1], system.pos0[2]]
-}
-
-/// Write `h[row][col]` in the row-major 6×6.
-fn put(h: &mut [f32; DOF * DOF], row: usize, col: usize, value: f32) {
-    h[row * DOF + col] = value;
-}
-
-/// Add one entry to the lower triangle of the dense 6×6.
-fn h_add(h: &mut [f32; DOF * DOF], row: usize, col: usize, value: f32) {
-    h[row * DOF + col] += value;
-}
-
-/// Linear inertial Hessian, mirroring the kernel's `hessian_lin`.
-fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
-    let mut h = 0.0;
-    if inv_mass > 0.0 {
-        let dt2 = dt * dt;
-        if dt2 > DEGENERATE_LEN2 {
-            h = 1.0 / (inv_mass * dt2);
-        }
-    }
-    h
-}
-
-/// Whether a row carries a live violation or a live warm force.
-fn row_live(c: f32, f: f32) -> bool {
-    c.abs() >= C_EPS || f != 0.0
-}
-
-/// One linear row of a particle side: direction, side sign, penalty and the
-/// projected force along the axis.
-struct LinearRow {
-    axis: [f32; 3],
-    sign: f32,
-    pen: f32,
-    force: f32,
-}
-
-/// Stamp one linear row of a particle side into the 3×3 block.
-fn stamp(h: &mut [f32; DOF * DOF], b: &mut [f32; DOF], row: LinearRow) {
-    let na = [
-        row.axis[0] * row.sign,
-        row.axis[1] * row.sign,
-        row.axis[2] * row.sign,
-    ];
-    h_add(h, 0, 0, row.pen * na[0] * na[0]);
-    h_add(h, 1, 0, row.pen * na[1] * na[0]);
-    h_add(h, 1, 1, row.pen * na[1] * na[1]);
-    h_add(h, 2, 0, row.pen * na[2] * na[0]);
-    h_add(h, 2, 1, row.pen * na[2] * na[1]);
-    h_add(h, 2, 2, row.pen * na[2] * na[2]);
-    b[0] += row.force * na[0];
-    b[1] += row.force * na[1];
-    b[2] += row.force * na[2];
-}
-
-/// Normal frame and Coulomb coefficients of one packed contact.
-#[derive(Clone, Copy)]
-struct ContactFrame {
-    n: [f32; 3],
-    t1: [f32; 3],
-    t2: [f32; 3],
-    mu: [f32; 2],
-    gap: f32,
-}
-
-impl ContactFrame {
-    /// Read the frame from the pair record at `base`.
-    fn load(words: &[f32], base: usize) -> Self {
-        let n = vec3_at(words, base + SCENE_PAIR_N as usize);
-        let t1 = vec3_at(words, base + SCENE_PAIR_T1 as usize);
-        Self {
-            n,
-            t1,
-            t2: cross3(t1, n),
-            mu: [
-                words[base + SCENE_PAIR_MU as usize],
-                words[base + SCENE_PAIR_MU as usize + 1],
-            ],
-            gap: words[base + SCENE_PAIR_GAP as usize],
-        }
-    }
 }
 
 /// One packed contact side resolved for the sweeping vertex.
@@ -338,110 +237,29 @@ impl Sweep<'_> {
             }
         }
     }
-
-    /// One pair's dual update: only the record marked as dual owner writes the
-    /// shared point range, exactly like the kernel.
-    fn dual_pair(&self, words: &mut [f32], poses: &[GpuAvbdPose], pair: usize) {
-        let base = pair * SCENE_PAIR_WORDS as usize;
-        if words[base + SCENE_PAIR_DUAL_OWNER as usize] <= FLAG_BIAS {
-            return;
-        }
-        let a = words[base + SCENE_PAIR_A as usize] as u32 as usize;
-        let b = words[base + SCENE_PAIR_B as usize] as u32 as usize;
-        let frame = ContactFrame::load(words, base);
-        let point_start = words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize;
-        let point_count = words[base + SCENE_PAIR_POINT_COUNT as usize] as u32 as usize;
-        let delta = [
-            (poses[a].position[0] - self.systems[a].pos0[0])
-                - (poses[b].position[0] - self.systems[b].pos0[0]),
-            (poses[a].position[1] - self.systems[a].pos0[1])
-                - (poses[b].position[1] - self.systems[b].pos0[1]),
-            (poses[a].position[2] - self.systems[a].pos0[2])
-                - (poses[b].position[2] - self.systems[b].pos0[2]),
-        ];
-        for point in 0..point_count {
-            self.dual_point(words, point_start, point, frame, delta);
-        }
-    }
-
-    /// One point's dual update, mirroring `update_point` for particle
-    /// endpoints: zero levers and zero spin, no rolling/torsion.
-    fn dual_point(
-        &self,
-        words: &mut [f32],
-        point_start: usize,
-        point: usize,
-        frame: ContactFrame,
-        delta: [f32; 3],
-    ) {
-        let base = self.points_off + (point_start + point) * SCENE_POINT_WORDS as usize;
-        let mut lam = vec3_at(words, base + SCENE_POINT_LAM as usize);
-        let mut pen = vec3_at(words, base + SCENE_POINT_PEN as usize);
-        let c0 = if frame.gap > 0.0 {
-            0.0
-        } else {
-            frame.gap + MARGIN
-        };
-        let cn = c0 * (1.0 - ALPHA) + dot3(frame.n, delta);
-        let ct1 = dot3(frame.t1, delta);
-        let ct2 = dot3(frame.t2, delta);
-        let f = contact_force(cn, pen, lam, [ct1, ct2], frame.mu);
-        let ft = [pen[1] * ct1 + lam[1], pen[2] * ct2 + lam[2]];
-        let mu_max = frame.mu[0].max(frame.mu[1]);
-        let stuck = (ft[0] * ft[0] + ft[1] * ft[1]).sqrt() <= f[0].abs() * mu_max
-            && (ct1 * ct1 + ct2 * ct2).sqrt() < STICK_THRESH;
-        words[base + SCENE_POINT_STUCK as usize] = if stuck { 1.0 } else { 0.0 };
-        let touching = frame.gap <= 0.0;
-        if touching && cn.abs() >= C_EPS {
-            lam[0] = f[0];
-            if f[0] < 0.0 {
-                pen[0] = (pen[0] + DUAL_BETA * cn.abs()).min(PENALTY_MAX);
-            }
-        }
-        let bound = [f[0].abs() * frame.mu[0], f[0].abs() * frame.mu[1]];
-        let within_cone = bound[0] > 0.0
-            && bound[1] > 0.0
-            && (ft[0] / bound[0]) * (ft[0] / bound[0]) + (ft[1] / bound[1]) * (ft[1] / bound[1])
-                <= 1.0;
-        if touching {
-            lam[1] = f[1];
-            lam[2] = f[2];
-            if within_cone {
-                if ct1.abs() >= C_EPS {
-                    pen[1] = (pen[1] + DUAL_BETA * ct1.abs()).min(PENALTY_MAX);
-                }
-                if ct2.abs() >= C_EPS {
-                    pen[2] = (pen[2] + DUAL_BETA * ct2.abs()).min(PENALTY_MAX);
-                }
-            }
-        }
-        for (lane, (lambda, penalty)) in lam.iter().zip(&pen).enumerate() {
-            words[base + SCENE_POINT_LAM as usize + lane] = *lambda;
-            words[base + SCENE_POINT_PEN as usize + lane] = *penalty;
-        }
-    }
 }
 
 /// Run the colour-ordered particle sweep on the host.
 ///
-/// `systems` are the base vertex records (one per vertex, solve gates on),
-/// `poses` their live poses, `scene` the packed contacts and `colors` the
-/// per-vertex colour assignment (`GpuAvbdColoring::colors`). Pair ranges are
-/// derived from the scene in ascending pair order, exactly the CSR the device
-/// reads.
+/// `colors` is the per-vertex colour assignment
+/// (`GpuAvbdColoring::colors`). Pair ranges are derived from the scene in
+/// ascending pair order, exactly the CSR the device reads.
 ///
 /// Returns `None` for a roster outside the M0 particle subset: a non-particle
 /// vertex, joint or element records, rolling/torsion coefficients, or
 /// malformed indices.
 #[allow(dead_code)]
 pub fn avbd_deform_reference_sweep(
-    systems: &[GpuAvbdMultiSystem],
-    poses: &[GpuAvbdPose],
-    scene: &GpuContactScene,
+    input: AvbdDeformScene<'_>,
     colors: &[usize],
     iters: u32,
     dt: f32,
 ) -> Option<AvbdDeformReference> {
+    let AvbdDeformScene {
+        systems,
+        poses,
+        scene,
+    } = input;
     if systems.len() != poses.len() || systems.len() != colors.len() {
         return None;
     }
@@ -480,11 +298,12 @@ pub fn avbd_deform_reference_sweep(
 /// Returns the updated packed scene words, or `None` for a roster outside the
 /// M0 particle subset (see [`avbd_deform_reference_sweep`]).
 #[allow(dead_code)]
-pub fn avbd_deform_reference_dual(
-    systems: &[GpuAvbdMultiSystem],
-    poses: &[GpuAvbdPose],
-    scene: &GpuContactScene,
-) -> Option<Vec<f32>> {
+pub fn avbd_deform_reference_dual(input: AvbdDeformScene<'_>) -> Option<Vec<f32>> {
+    let AvbdDeformScene {
+        systems,
+        poses,
+        scene,
+    } = input;
     if systems.len() != poses.len() {
         return None;
     }
@@ -754,8 +573,12 @@ mod tests {
         };
         // Dual parity in isolation: the poses are inputs, identical on both
         // sides, so any difference is the update formula itself.
-        let reference =
-            avbd_deform_reference_dual(&systems, &poses, &scene).expect("particle subset");
+        let reference = avbd_deform_reference_dual(AvbdDeformScene {
+            systems: &systems,
+            poses: &poses,
+            scene: &scene,
+        })
+        .expect("particle subset");
         solver.upload(&systems, &[]).expect("systems upload");
         solver.upload_poses(&poses);
         let scene_id = solver.upload_scene(&scene).expect("scene upload");
@@ -780,9 +603,17 @@ mod tests {
         // back into later iterations, but the pose is the tight claim: the
         // device and the reference run the same block solve.
         for iterations in [1u32, 4] {
-            let reference =
-                avbd_deform_reference_sweep(&systems, &poses, &scene, &colors, iterations, dt)
-                    .expect("particle subset");
+            let reference = avbd_deform_reference_sweep(
+                AvbdDeformScene {
+                    systems: &systems,
+                    poses: &poses,
+                    scene: &scene,
+                },
+                &colors,
+                iterations,
+                dt,
+            )
+            .expect("particle subset");
             let (particles, _) = run(iterations);
             assert_poses_match(&particles, &reference.poses);
         }

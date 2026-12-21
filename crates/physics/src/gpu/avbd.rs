@@ -1549,65 +1549,11 @@ impl StagedScene {
         solver: u64,
         generation: u64,
     ) -> Result<Self, GpuDispatchError> {
-        let mut endpoints = Vec::with_capacity(scene.pairs);
-        for pair in 0..scene.pairs {
-            let malformed = || {
-                GpuDispatchError::SceneLayout(crate::gpu::GpuContactSceneError::MalformedPair {
-                    pair,
-                })
-            };
-            let base = pair
-                .checked_mul(crate::gpu::PAIR_WORDS)
-                .ok_or_else(&malformed)?;
-            let a = scene
-                .words
-                .get(base + crate::gpu::PAIR_A)
-                .copied()
-                .ok_or_else(&malformed)?;
-            let b = scene
-                .words
-                .get(base + crate::gpu::PAIR_B)
-                .copied()
-                .ok_or_else(&malformed)?;
-            endpoints.push((
-                super::avbd_scene::exact_u32(a).ok_or_else(&malformed)?,
-                super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
-            ));
-        }
+        let endpoints = staged_pair_endpoints(scene)?;
         let joints_off = scene.joints_off_u32()?;
         let joint_endpoints = staged_joint_endpoints(scene)?;
         let points_off = scene.points_off_u32()?;
-        if scene.elements != 0 || scene.element_incidence != 0 {
-            return Err(crate::gpu::GpuContactSceneError::UnsupportedElementRegion {
-                elements: scene.elements,
-            }
-            .into());
-        }
-        // The element region is a tail of fixed-size records (#350): its end is
-        // the region offset plus `elements × SCENE_ELEMENT_WORDS`. Empty in M0,
-        // so this is the scene end, but the layout is already the kernel's.
-        let element_extra_off = scene
-            .elements
-            .checked_mul(ornis_gpu_avbd::SCENE_ELEMENT_WORDS as usize)
-            .and_then(|extra| scene.elements_off.checked_add(extra))
-            .ok_or(crate::gpu::GpuContactSceneError::MalformedElementRegion {
-                elements_off: scene.elements_off,
-                words: scene.words.len(),
-            })?;
-        if element_extra_off > scene.words.len() {
-            return Err(crate::gpu::GpuContactSceneError::MalformedElementRegion {
-                elements_off: scene.elements_off,
-                words: scene.words.len(),
-            }
-            .into());
-        }
-        let elements_off = scene.elements_off_u32()?;
-        let elements = u32::try_from(scene.elements).map_err(|_| {
-            crate::gpu::GpuContactSceneError::IndexOverflow {
-                field: "elements",
-                value: scene.elements,
-            }
-        })?;
+        let (elements_off, elements) = staged_element_tail(scene)?;
         let pair_words = scene
             .words
             .get(..scene.points_off)
@@ -1640,6 +1586,74 @@ impl StagedScene {
             words: scene.words.len(),
         })
     }
+}
+
+/// Exact endpoint indices of every packed pair record.
+fn staged_pair_endpoints(
+    scene: &crate::gpu::GpuContactScene,
+) -> Result<Vec<(u32, u32)>, GpuDispatchError> {
+    let mut endpoints = Vec::with_capacity(scene.pairs);
+    for pair in 0..scene.pairs {
+        let malformed = || {
+            GpuDispatchError::SceneLayout(crate::gpu::GpuContactSceneError::MalformedPair { pair })
+        };
+        let base = pair
+            .checked_mul(crate::gpu::PAIR_WORDS)
+            .ok_or_else(&malformed)?;
+        let a = scene
+            .words
+            .get(base + crate::gpu::PAIR_A)
+            .copied()
+            .ok_or_else(&malformed)?;
+        let b = scene
+            .words
+            .get(base + crate::gpu::PAIR_B)
+            .copied()
+            .ok_or_else(&malformed)?;
+        endpoints.push((
+            super::avbd_scene::exact_u32(a).ok_or_else(&malformed)?,
+            super::avbd_scene::exact_u32(b).ok_or_else(&malformed)?,
+        ));
+    }
+    Ok(endpoints)
+}
+
+/// Validate the element tail of the scene and convert its `u32` slots.
+///
+/// The region is a tail of fixed-size records (#350): its end is the region
+/// offset plus `elements × SCENE_ELEMENT_WORDS`. Empty in M0, so this is the
+/// scene end, but the layout is already the kernel's.
+fn staged_element_tail(
+    scene: &crate::gpu::GpuContactScene,
+) -> Result<(u32, u32), GpuDispatchError> {
+    if scene.elements != 0 || scene.element_incidence != 0 {
+        return Err(crate::gpu::GpuContactSceneError::UnsupportedElementRegion {
+            elements: scene.elements,
+        }
+        .into());
+    }
+    let element_extra_off = scene
+        .elements
+        .checked_mul(ornis_gpu_avbd::SCENE_ELEMENT_WORDS as usize)
+        .and_then(|extra| scene.elements_off.checked_add(extra))
+        .ok_or(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+            elements_off: scene.elements_off,
+            words: scene.words.len(),
+        })?;
+    if element_extra_off > scene.words.len() {
+        return Err(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+            elements_off: scene.elements_off,
+            words: scene.words.len(),
+        }
+        .into());
+    }
+    let elements = u32::try_from(scene.elements).map_err(|_| {
+        crate::gpu::GpuContactSceneError::IndexOverflow {
+            field: "elements",
+            value: scene.elements,
+        }
+    })?;
+    Ok((scene.elements_off_u32()?, elements))
 }
 
 /// The scene-facing metadata retained from the latest systems upload.
@@ -2030,59 +2044,81 @@ fn validate_staged_systems(
         }
     }
     for (body, system) in systems.iter().enumerate() {
-        let dof_kind = system.dof_kind;
-        if dof_kind != ornis_gpu_avbd::DOF_KIND_RIGID as f32
-            && dof_kind != ornis_gpu_avbd::DOF_KIND_PARTICLE as f32
-        {
-            return Err(GpuDispatchError::UnknownDofKind {
-                body,
-                kind: dof_kind,
-            });
-        }
-        if dof_kind == ornis_gpu_avbd::DOF_KIND_PARTICLE as f32 {
-            // M0 solves particles with contact rows only: element rows and
-            // joint rows on a particle are not ported yet, and silently
-            // dropping them would diverge from the CPU sweep.
-            for (row, value) in [
-                ("joint_count", system.joint_count),
-                ("row_count", system.row_count),
-            ] {
-                if value != 0.0 {
-                    return Err(GpuDispatchError::UnsupportedParticleRow { body, row, value });
-                }
+        validate_staged_system(body, system, scene)?;
+    }
+    Ok(())
+}
+
+/// Validate one staged system against the scene: `dof_kind`, M0 row support,
+/// then its pair and joint CSR ranges.
+fn validate_staged_system(
+    body: usize,
+    system: &StagedSystem,
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    validate_dof_kind(body, system)?;
+    validate_pair_range(body, system, scene)?;
+    validate_joint_range(body, system, scene)
+}
+
+/// Validate the `dof_kind` tag and the rows M0 supports on a particle.
+fn validate_dof_kind(body: usize, system: &StagedSystem) -> Result<(), GpuDispatchError> {
+    let dof_kind = system.dof_kind;
+    if dof_kind != ornis_gpu_avbd::DOF_KIND_RIGID as f32
+        && dof_kind != ornis_gpu_avbd::DOF_KIND_PARTICLE as f32
+    {
+        return Err(GpuDispatchError::UnknownDofKind {
+            body,
+            kind: dof_kind,
+        });
+    }
+    if dof_kind == ornis_gpu_avbd::DOF_KIND_PARTICLE as f32 {
+        // M0 solves particles with contact rows only: element rows and
+        // joint rows on a particle are not ported yet, and silently
+        // dropping them would diverge from the CPU sweep.
+        for (row, value) in [
+            ("joint_count", system.joint_count),
+            ("row_count", system.row_count),
+        ] {
+            if value != 0.0 {
+                return Err(GpuDispatchError::UnsupportedParticleRow { body, row, value });
             }
         }
-        let (Some(start), Some(count)) = (
-            super::avbd_scene::exact_u32(system.pair_start),
-            super::avbd_scene::exact_u32(system.pair_count),
-        ) else {
-            return Err(crate::gpu::GpuContactSceneError::PairRangeNotExact { body }.into());
-        };
-        let end = (start as usize)
-            .checked_add(count as usize)
-            .filter(|end| *end <= scene.id.pairs);
-        let Some(end) = end else {
-            return Err(crate::gpu::GpuContactSceneError::PairRangeOutOfBounds {
-                body,
-                start,
-                count,
-                pairs: scene.id.pairs,
-            }
-            .into());
-        };
-        for pair in start as usize..end {
-            let (a, b) = scene.endpoints[pair];
-            if a as usize != body && b as usize != body {
-                return Err(crate::gpu::GpuContactSceneError::PairBodyMismatch {
-                    body,
-                    pair,
-                    a,
-                    b,
-                }
-                .into());
-            }
+    }
+    Ok(())
+}
+
+/// Validate one body's CSR pair range against the pair incidence list.
+fn validate_pair_range(
+    body: usize,
+    system: &StagedSystem,
+    scene: &StagedScene,
+) -> Result<(), GpuDispatchError> {
+    let (Some(start), Some(count)) = (
+        super::avbd_scene::exact_u32(system.pair_start),
+        super::avbd_scene::exact_u32(system.pair_count),
+    ) else {
+        return Err(crate::gpu::GpuContactSceneError::PairRangeNotExact { body }.into());
+    };
+    let end = (start as usize)
+        .checked_add(count as usize)
+        .filter(|end| *end <= scene.id.pairs);
+    let Some(end) = end else {
+        return Err(crate::gpu::GpuContactSceneError::PairRangeOutOfBounds {
+            body,
+            start,
+            count,
+            pairs: scene.id.pairs,
         }
-        validate_joint_range(body, system, scene)?;
+        .into());
+    };
+    for pair in start as usize..end {
+        let (a, b) = scene.endpoints[pair];
+        if a as usize != body && b as usize != body {
+            return Err(
+                crate::gpu::GpuContactSceneError::PairBodyMismatch { body, pair, a, b }.into(),
+            );
+        }
     }
     Ok(())
 }
@@ -2858,7 +2894,8 @@ impl WgpuAvbdMultiSolver {
 
     /// Write host-row-only uniforms; zero joints selects the compatibility path.
     fn write_params(&self, count: u32, points_off: u32, dt: f32) {
-        self.write_params_with_joints(count, 0, points_off, 0, 0, 0, dt);
+        self.write_count_uniform([count, 0, points_off, 0, 0, 0, 0, 0]);
+        self.write_dt_uniform(dt);
     }
 
     /// Write uniforms for a packed scene, including device joint row assembly.
@@ -2868,44 +2905,27 @@ impl WgpuAvbdMultiSolver {
         metadata: SceneMetadata,
         dt: f32,
     ) -> Result<(), GpuDispatchError> {
-        self.write_params_with_joints(
+        self.write_count_uniform([
             count,
             metadata.joints_u32()?,
             metadata.points_off,
             metadata.joints_off,
             metadata.elements_off,
             metadata.elements,
-            dt,
-        );
+            0,
+            0,
+        ]);
+        self.write_dt_uniform(dt);
         Ok(())
     }
 
     // Eight scalars are the fixed 8-word count uniform, not a Rust data API.
-    #[allow(clippy::too_many_arguments)]
-    fn write_params_with_joints(
-        &self,
-        count: u32,
-        joints: u32,
-        points_off: u32,
-        joints_off: u32,
-        elements_off: u32,
-        elements: u32,
-        dt: f32,
-    ) {
-        self.queue.write_buffer(
-            &self.count_buf,
-            0,
-            bytemuck::cast_slice(&[
-                count,
-                joints,
-                points_off,
-                joints_off,
-                elements_off,
-                elements,
-                0,
-                0,
-            ]),
-        );
+    fn write_count_uniform(&self, words: [u32; 8]) {
+        self.queue
+            .write_buffer(&self.count_buf, 0, bytemuck::cast_slice(&words));
+    }
+
+    fn write_dt_uniform(&self, dt: f32) {
         self.queue
             .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
     }
