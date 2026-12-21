@@ -90,7 +90,8 @@ pub(crate) fn images_have_textures(images: &MaterialImages) -> bool {
 use self::materials::MaterialKey;
 use self::materials::deduped_material_index;
 use self::skinning::bind_pose_entry;
-use self::skinning::gpu_ik_entry;
+mod ik;
+use self::ik::gpu_ik_entry;
 use self::skinning::gpu_joint_palette;
 use self::skinning::palette_ready;
 use self::skinning::skinned_entry;
