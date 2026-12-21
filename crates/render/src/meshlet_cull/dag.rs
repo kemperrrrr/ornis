@@ -17,6 +17,7 @@ use wgpu::util::DeviceExt;
 use super::{MeshletGeometry, meshlet_count};
 use crate::cluster_lod::lod_scale_of;
 use crate::detail_cull::perspective;
+use seeds::walk_seeds;
 
 /// The largest simplification error a drawn cluster may show, in pixels:
 /// the renderer's LOD threshold (#385, one pixel).
@@ -95,24 +96,32 @@ impl MeshletGeometry {
 }
 
 /// A cluster DAG's hierarchy on the device (`ClusterDag::gpu_bvh`): the
-/// meshlet culling walks it from the root down instead of testing every
-/// pair of a listed instance and a cluster (`MeshletCull::set_dag_walk`).
+/// meshlet culling walks it from its seeds (see `seeds`) down instead of
+/// testing every pair of a listed instance and a cluster
+/// (`MeshletCull::set_dag_walk`).
 pub(crate) struct DagTree {
     /// The node records.
     pub(crate) nodes: wgpu::Buffer,
-    /// The nodes' links, then the leaves' members.
+    /// The nodes' links, the leaves' members, then at word
+    /// [`Self::seeds_at`] the seed count and the seeds.
     pub(crate) links: wgpu::Buffer,
-    /// Nodes at each depth, the root's first: one walk pass each.
+    /// The word of the seed count in [`Self::links`].
+    pub(crate) seeds_at: u32,
+    /// Entries per instance of each walk pass at most: the seeds, then
+    /// the nodes of each depth below theirs.
     pub(crate) widths: Vec<u32>,
 }
 
 impl DagTree {
-    /// Uploads `bvh`; [`None`] unless it has one root, node `0` (the walk
-    /// starts there), or when its words pass `u32` indices — the culling
-    /// then tests every pair.
+    /// Uploads `bvh` with its seeds; [`None`] unless it has one root,
+    /// node `0`, or when its words pass `u32` indices — the culling then
+    /// tests every pair.
     fn upload(device: &wgpu::Device, bvh: &GpuBvh) -> Option<Self> {
         let rooted = bvh.widths.first() == Some(&1) && !bvh.nodes.is_empty();
-        let fits = u32::try_from(bvh.nodes.len().max(bvh.tree.len())).is_ok();
+        let (seeds, widths) = walk_seeds(&bvh.widths, &bvh.tree).filter(|_| rooted)?;
+        let seeds_at = u32::try_from(bvh.tree.len()).ok()?;
+        let words = bvh.tree.len() + 1 + seeds.len();
+        let fits = u32::try_from(bvh.nodes.len().max(words)).is_ok();
         let upload = |label, contents: &[u8]| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -120,10 +129,14 @@ impl DagTree {
                 usage: wgpu::BufferUsages::STORAGE,
             })
         };
-        (rooted && fits).then(|| Self {
+        let mut links = bvh.tree.clone();
+        links.push(seeds.len() as u32);
+        links.extend(&seeds);
+        fits.then(|| Self {
             nodes: upload("cluster DAG nodes", bytemuck::cast_slice(&bvh.nodes)),
-            links: upload("cluster DAG tree", bytemuck::cast_slice(&bvh.tree)),
-            widths: bvh.widths.clone(),
+            links: upload("cluster DAG tree", bytemuck::cast_slice(&links)),
+            seeds_at,
+            widths,
         })
     }
 }
@@ -174,5 +187,6 @@ pub(crate) fn culls_under(geometry: &MeshletGeometry, view: &super::MeshletView)
     !geometry.has_cluster_lod() || has_lod_cut(view)
 }
 
+mod seeds;
 #[cfg(test)]
 mod tests;

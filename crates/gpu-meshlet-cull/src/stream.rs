@@ -63,7 +63,7 @@
 //! | 0 | 12 | the triangles only: the meshlets' topology |
 //! | 0 | 13 | the triangles only: the vertex rows, read as `f32` words |
 //! | 0 | 14 | the triangles only: the stream's indices |
-//! | 0 | 15, 18 | `cs_main_meshlet_pairs_stream` only: the walk's pair pass (see [`crate::walk`]) |
+//! | 0 | 15, 18, 22 | `cs_main_meshlet_pairs_stream` only: the walk's pair pass (see [`crate::walk`]) |
 
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
@@ -224,7 +224,7 @@ struct StreamSinks {
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_pairs_stream")]`.
-// qual:allow(srp, max_parameters=10) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_pairs_stream(i32)`"
+// qual:allow(srp, max_parameters=11) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_pairs_stream(i32)`"
 #[allow(clippy::too_many_arguments)]
 pub fn cs_main_meshlet_pairs_stream(
     id: u32,
@@ -237,11 +237,12 @@ pub fn cs_main_meshlet_pairs_stream(
     #[gpu(storage_buffer, group = 0, binding = 7)] out: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 11)] pairs: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 22, read_only)] counts: Storage<u32, ReadOnly>,
 ) {
     let room = stream.field_u32::<ROOM_FIELD>();
     let count_word = stream.field_u32::<COUNT_WORD_FIELD>();
     let (object, meshlet, _, _, list_stride) =
-        walked_pair!(id, (params, walk), (objects, bounds, walked));
+        walked_pair!(id, (params, walk), (objects, bounds, walked, counts));
     let pair = (object, meshlet, list_stride);
     stream_or_append(StreamSinks { draw, out, pairs }, pair, (room, count_word));
 }

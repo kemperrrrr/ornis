@@ -137,10 +137,10 @@ impl MeshletCull {
     }
 
     /// Reads back the counts of the last hierarchy walk (after its
-    /// submit): entry `depth` the queue entries the pass before queued
-    /// for pass `depth` (`0` at the root: that pass reads the listed
-    /// instances), the last the pairs the walk found, each before the
-    /// clamp to its room. [`None`] when the last culling did not walk
+    /// submit): entry `depth` the queue entries of pass `depth` (the first
+    /// pass's each listed instance with each seed, a later pass's those
+    /// the pass before queued), the last the pairs the walk found, each
+    /// before the clamp to its room. [`None`] when the last culling did not walk
     /// ([`Self::walked`]) or the readback failed.
     ///
     /// `#[doc(hidden)]`: public only for the device gate, not a stable API.

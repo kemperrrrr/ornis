@@ -14,6 +14,8 @@ const WIDEST: u32 = 20;
 const WIDTHS: [u32; 3] = [1, 8, WIDEST];
 /// Its clusters.
 const CLUSTERS: u32 = 141;
+/// The word of its seed count in the tree.
+const SEEDS_AT: u32 = 77;
 /// A device's workgroup limit per dimension.
 const LIMIT: u32 = 65_535;
 /// A device's storage binding limit (128 MiB).
@@ -36,8 +38,8 @@ fn the_record_matches_the_kernel_layout() {
         field(kernel::PAIRS_AT_FIELD)
     );
     assert_eq!(
-        offset_of!(WalkParams, kept_at),
-        field(kernel::KEPT_AT_FIELD)
+        offset_of!(WalkParams, seeds_at),
+        field(kernel::SEEDS_AT_FIELD)
     );
     assert_eq!(
         offset_of!(WalkParams, pair_room),
@@ -48,27 +50,37 @@ fn the_record_matches_the_kernel_layout() {
 }
 
 #[test]
-fn the_walk_buffer_holds_two_regions_the_pairs_and_the_counts() {
-    let plan =
-        walk_plan(REGION, (&WIDTHS, CLUSTERS), (LIMIT, LIMIT), MAX_BYTES).expect("the walk fits");
+fn the_walk_buffer_holds_two_regions_and_the_pairs() {
+    let plan = walk_plan(
+        REGION,
+        (&WIDTHS, CLUSTERS, SEEDS_AT),
+        (LIMIT, LIMIT),
+        MAX_BYTES,
+    )
+    .expect("the walk fits");
     let record = plan.record;
     assert_eq!(record.room, REGION * WIDEST, "a region per widest depth");
     assert_eq!(record.pair_room, REGION * CLUSTERS, "a pair per cluster");
     assert_eq!(record.pairs_at, 2 * record.room * ENTRY_WORDS);
-    assert_eq!(
-        record.kept_at,
-        record.pairs_at + record.pair_room * ENTRY_WORDS
-    );
+    assert_eq!(plan.words, record.pairs_at + record.pair_room * ENTRY_WORDS);
     assert_eq!(record.passes as usize, WIDTHS.len());
-    assert_eq!(plan.words, record.kept_at + record.passes + 1);
+    assert_eq!(
+        record.seeds_at, SEEDS_AT,
+        "the seeds where the tree holds them"
+    );
     // The pairs are the most entries: their groups fit one row.
     assert_eq!(record.row, (REGION * CLUSTERS).div_ceil(WORKGROUP));
 }
 
 #[test]
 fn each_pass_record_caps_its_entries() {
-    let plan =
-        walk_plan(REGION, (&WIDTHS, CLUSTERS), (LIMIT, LIMIT), MAX_BYTES).expect("the walk fits");
+    let plan = walk_plan(
+        REGION,
+        (&WIDTHS, CLUSTERS, SEEDS_AT),
+        (LIMIT, LIMIT),
+        MAX_BYTES,
+    )
+    .expect("the walk fits");
     let records = walk_records(&plan);
     assert_eq!(
         records.len(),
@@ -94,27 +106,55 @@ fn each_pass_record_caps_its_entries() {
 #[test]
 fn a_walk_past_the_device_falls_back_to_the_pair_test() {
     let fits = |region, rows, max_bytes| {
-        walk_plan(region, (&WIDTHS, CLUSTERS), (rows, LIMIT), max_bytes).is_some()
+        walk_plan(
+            region,
+            (&WIDTHS, CLUSTERS, SEEDS_AT),
+            (rows, LIMIT),
+            max_bytes,
+        )
+        .is_some()
     };
-    let plan =
-        walk_plan(REGION, (&WIDTHS, CLUSTERS), (LIMIT, LIMIT), MAX_BYTES).expect("the walk fits");
+    let plan = walk_plan(
+        REGION,
+        (&WIDTHS, CLUSTERS, SEEDS_AT),
+        (LIMIT, LIMIT),
+        MAX_BYTES,
+    )
+    .expect("the walk fits");
     let bytes = u64::from(plan.words) * WORD_BYTES;
     assert!(fits(REGION, LIMIT, bytes), "exactly one binding");
     assert!(!fits(REGION, LIMIT, bytes - 1), "past one binding");
     assert!(!fits(u32::MAX / 2, LIMIT, u64::MAX), "past u32 words");
     // One workgroup per row: the pairs' groups pass the rows.
     let groups = (REGION * CLUSTERS).div_ceil(WORKGROUP);
-    assert!(walk_plan(REGION, (&WIDTHS, CLUSTERS), (1, groups), MAX_BYTES).is_some());
-    assert!(walk_plan(REGION, (&WIDTHS, CLUSTERS), (1, groups - 1), MAX_BYTES).is_none());
     assert!(
-        walk_plan(REGION, (&[], CLUSTERS), (LIMIT, LIMIT), MAX_BYTES).is_none(),
+        walk_plan(
+            REGION,
+            (&WIDTHS, CLUSTERS, SEEDS_AT),
+            (1, groups),
+            MAX_BYTES
+        )
+        .is_some()
+    );
+    assert!(
+        walk_plan(
+            REGION,
+            (&WIDTHS, CLUSTERS, SEEDS_AT),
+            (1, groups - 1),
+            MAX_BYTES
+        )
+        .is_none()
+    );
+    assert!(
+        walk_plan(REGION, (&[], CLUSTERS, SEEDS_AT), (LIMIT, LIMIT), MAX_BYTES).is_none(),
         "no hierarchy"
     );
 }
 
 #[test]
 fn an_empty_region_still_dispatches_one_workgroup_per_row() {
-    let plan = walk_plan(0, (&WIDTHS, CLUSTERS), (LIMIT, LIMIT), MAX_BYTES).expect("the walk fits");
+    let plan = walk_plan(0, (&WIDTHS, CLUSTERS, SEEDS_AT), (LIMIT, LIMIT), MAX_BYTES)
+        .expect("the walk fits");
     assert_eq!(plan.record.row, 1);
     assert_eq!(plan.record.room, 0);
 }
