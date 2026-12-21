@@ -25,11 +25,18 @@ use ornis_core::{Entity, SmartStore};
 /// issue's first admission condition (its meshes can render through the GPU
 /// skin path). The packed root record carries `palette_slot = 0`; the upload
 /// patches the real slot before the compute pass runs.
+// qual:allow(complexity, max_function_lines=158) reason: "one root's staging: admission and every packed block (locals, skeleton, effectors, limits, curves, node chain, meta) in the kernel's order"
 pub(super) fn gpu_ik_entry(
     store: &SmartStore,
     skin: &SkinnedMesh,
     palette_fits: bool,
 ) -> Option<crate::ik::IkEntry> {
+    use ornis_animation::{
+        IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkNodeGpu, IkRootMeta, IkStack,
+        JointLimits, RagdollBlend, RetargetMap, SpineCurves, SpineLut, pack_ik_curves,
+        pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_ragdoll, pack_ik_skeleton,
+        root_model_matrix,
+    };
     let skeletons = store.read_lane::<Skeleton>()?;
     let skeleton = skeletons.get(skin.skeleton)?;
     let mode = store
@@ -96,10 +103,93 @@ pub(super) fn gpu_ik_entry(
     if ragdoll_gpu {
         meta.ragdoll_enabled = 1;
     }
+    // Node-bound tracks (#532): the CPU node write propagates the *node*
+    // hierarchy, so pack every ancestor the propagation walks (parent first)
+    // with its fallback local. A bound record carries the solved joint and the
+    // channels the clip authored; an ancestor only carries its local, exactly
+    // like an untouched node. A node without a local `Transform` is skipped,
+    // as `publish_local_transforms` skips it.
+    let node_locals = store.read_lane::<ornis_core::Transform>();
+    let node_parents = store.read_lane::<ornis_core::ChildOf>();
+    let node_offset = plan.joints * crate::ik::SCRATCH_JOINT_WORDS + crate::ik::SCRATCH_AIM_WORDS;
+    let mut index_of: std::collections::HashMap<Entity, u32> = std::collections::HashMap::new();
+    for track in &pose.nodes {
+        if node_locals
+            .as_ref()
+            .is_none_or(|lane| lane.get(track.node).is_none())
+        {
+            continue;
+        }
+        // Ancestors of this node, nearest first; the loop stops at a parent
+        // the propagation would treat as a root (no `Transform`).
+        let mut chain = vec![track.node];
+        let mut current = track.node;
+        let mut steps = 0usize;
+        while steps < ornis_core::HIERARCHY_WALK_LIMIT {
+            steps += 1;
+            let Some(parent) = node_parents
+                .as_ref()
+                .and_then(|lane| lane.get(current))
+                .map(|link| link.parent())
+            else {
+                break;
+            };
+            if index_of.contains_key(&parent) {
+                break;
+            }
+            if node_locals
+                .as_ref()
+                .is_none_or(|lane| lane.get(parent).is_none())
+            {
+                break;
+            }
+            chain.push(parent);
+            current = parent;
+        }
+        for &entity in chain.iter().rev() {
+            if index_of.contains_key(&entity) {
+                continue;
+            }
+            let Some(local) = node_locals.as_ref().and_then(|lane| lane.get(entity)) else {
+                continue;
+            };
+            let record_index = index_of.len() as u32;
+            index_of.insert(entity, record_index);
+            let bound = pose.nodes.iter().find(|track| track.node == entity);
+            let parent = node_parents
+                .as_ref()
+                .and_then(|lane| lane.get(entity))
+                .map(|link| link.parent())
+                .and_then(|parent| index_of.get(&parent).copied())
+                .unwrap_or(ornis_animation::IK_JOINT_NONE);
+            let record = IkNodeGpu {
+                joint: bound.map_or(ornis_animation::IK_JOINT_NONE, |track| track.joint.as_u32()),
+                translation: bound.map_or(0, |track| u32::from(track.translation)),
+                rotation: bound.map_or(0, |track| u32::from(track.rotation)),
+                scale: bound.map_or(0, |track| u32::from(track.scale)),
+                attach_offset: 0,
+                attach_count: 0,
+                parent,
+                _pad: 0,
+                fallback_translation: local.translation.extend(0.0).to_array(),
+                fallback_rotation: local.rotation.get().to_array(),
+                fallback_scale: local.scale.extend(0.0).to_array(),
+                global: [0.0; ornis_animation::IK_NODE_GLOBAL_WORDS],
+                _tail: [0; ornis_animation::IK_NODE_TAIL_WORDS],
+            };
+            entry
+                .nodes
+                .extend_from_slice(bytemuck::cast_slice(std::slice::from_ref(&record)));
+            entry.node_entities.push(entity);
+        }
+    }
+    let node_count = (entry.nodes.len() / ornis_animation::IK_NODE_WORDS as usize) as u32;
+    meta.node_offset = node_offset;
+    meta.node_count = node_count;
+    meta.attach_count = 0;
     let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&meta));
     entry.roots.extend_from_slice(words);
-    entry.scratch_words =
-        plan.joints * crate::ik::SCRATCH_JOINT_WORDS + crate::ik::SCRATCH_AIM_WORDS;
+    entry.scratch_words = node_offset + entry.nodes.len() as u32;
     entry.root_count = 1;
     entry.root = skin.skeleton;
     Some(entry)

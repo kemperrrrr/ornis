@@ -279,7 +279,15 @@ fn node_bound_contributors_are_recorded() {
     let entry = published(&engine, root).expect("lane entry filled");
     assert!(
         entry.node_tracks,
-        "a node-bound contributor must be recorded for the admission gate"
+        "a node-bound contributor must be recorded"
+    );
+    assert_eq!(entry.nodes.len(), 1, "one node-bound joint");
+    let bound = entry.nodes[0];
+    assert_eq!(bound.joint, JointId::from_raw(1));
+    assert_eq!(bound.node, node);
+    assert!(
+        bound.translation && !bound.rotation && !bound.scale,
+        "only the authored channel is marked present"
     );
     // An unbound clip records the opposite fact.
     let mut plain = test_engine();
@@ -291,7 +299,9 @@ fn node_bound_contributors_are_recorded() {
         IkMode::Gpu,
     );
     plain.run_frame(0.0);
-    assert!(!published(&plain, plain_root).expect("filled").node_tracks);
+    let plain = published(&plain, plain_root).expect("filled");
+    assert!(!plain.node_tracks);
+    assert!(plain.nodes.is_empty());
 }
 
 #[test]

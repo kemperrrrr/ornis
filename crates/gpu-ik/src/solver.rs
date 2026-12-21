@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1552) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
+// qual:allow(srp, file_length=1693) reason: "one compute pass: layout helpers, the solver stages and the entry are one kernel, and splitting them would scatter the word contract"
 // qual:allow(srp, max_independent_clusters=3) reason: "the module has three independent groups: word access, the solvers and the palette write"
 //! The IK → FK → palette compute pass.
 //!
@@ -19,18 +19,22 @@ use ornis_gpu_shader::Storage;
 use ornis_gpu_shader::gpu_entry;
 
 use crate::layout::{
-    COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS, EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT,
-    EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_CONE, KIND_CURVE,
-    KIND_HINGE, KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_SWING_TWIST, KIND_THREE_BONE, KIND_TWO_BONE,
-    LAST_LANE, LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
-    META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET,
-    META_RAGDOLL_ENABLED, META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET,
-    PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES,
-    RAGDOLL_JOINT_WORDS, RAGDOLL_ROTATION, RAGDOLL_TRANSLATION, RAGDOLL_WEIGHT, ROOT_META_WORDS,
-    ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID,
-    SCRATCH_AIM_PARENT_ROOT, SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS,
-    SCRATCH_MODEL, SCRATCH_ROTATION, SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON,
-    SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS, SKELETON_PARENT, SLOTS,
+    ATTACH_LOCAL, ATTACH_SLOT, ATTACH_WORDS, COLUMN_WORDS, EFFECTOR_AIM, EFFECTOR_JOINTS,
+    EFFECTOR_KIND, EFFECTOR_TARGET, EFFECTOR_WEIGHT, EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS,
+    JOINT_NONE, KIND_CCD, KIND_CONE, KIND_CURVE, KIND_HINGE, KIND_LOOK_AT, KIND_POLE_TWO_BONE,
+    KIND_SWING_TWIST, KIND_THREE_BONE, KIND_TWO_BONE, LAST_LANE, LOCALS, META_BASE_ENABLED,
+    META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT, META_EFFECTOR_OFFSET, META_JOINT_COUNT,
+    META_LOCALS_OFFSET, META_MODELS_OFFSET, META_NODE_COUNT, META_NODE_OFFSET, META_RAGDOLL_ENABLED,
+    META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET, NODE_ATTACH_COUNT,
+    NODE_ATTACH_OFFSET, NODE_FALLBACK_ROTATION, NODE_FALLBACK_SCALE, NODE_FALLBACK_TRANSLATION,
+    NODE_GLOBAL_ROTATION, NODE_GLOBAL_SCALE, NODE_GLOBAL_TRANSLATION, NODE_JOINT, NODE_PARENT,
+    NODE_ROTATION, NODE_SCALE, NODE_TRANSLATION, NODE_WORDS, PALETTE_JOINT_WORDS, PALETTE_MATRIX,
+    PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, PER_OBJECT_MODEL, PER_OBJECT_NORMAL,
+    PER_OBJECT_WORDS, PER_OBJECTS, RAGDOLL_JOINT_WORDS, RAGDOLL_ROTATION, RAGDOLL_TRANSLATION,
+    RAGDOLL_WEIGHT, ROOT_META_WORDS, ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT,
+    SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT, SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION,
+    SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION, SCRATCH_SCALE, SCRATCH_TRANSLATION,
+    SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS, SKELETON_PARENT, SLOTS,
 };
 use crate::math::{M4, Quat, V3, V4, abs_f32, finite};
 
@@ -1806,6 +1810,172 @@ fn write_palette(
     }
 }
 
+/// `solved` when `flag != 0`, else `fallback` (one scalar, no aggregate
+/// select a phi would turn into a copy).
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+fn select_f32(flag: u32, solved: f32, fallback: f32) -> f32 {
+    if flag != 0 { solved } else { fallback }
+}
+
+/// Writes the node poses and the attached objects' per-object records.
+///
+/// For every node record the solved local TRS is masked by the channels the
+/// clip authored (absent channels keep the staged fallback, exactly the CPU
+/// node write), composed under the node's parent global TRS the same way
+/// `GlobalTransform::mul_local` does, and stored in the record. Every
+/// attachment then gets `node_global · correction` (plus its inverse
+/// transpose) written into its per-object slot in place, before the culling
+/// and draw passes read that buffer.
+// qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
+// qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
+fn write_nodes(
+    roots: &Storage<u32, 0, ROOTS>,
+    meta: u32,
+    scratch: &Storage<u32, 0, SCRATCH, ReadWrite>,
+    base: u32,
+    per_objects: &Storage<u32, 0, PER_OBJECTS, ReadWrite>,
+) {
+    let node_offset = roots.load(meta + META_NODE_OFFSET);
+    let node_count = roots.load(meta + META_NODE_COUNT);
+    let mut index = 0u32;
+    while index < node_count {
+        let record = base + node_offset + index * NODE_WORDS;
+        let joint = scratch.load(record + NODE_JOINT);
+        // Masked local TRS: solved channels where the clip authored them,
+        // the staged node fallback otherwise — exactly the CPU node write.
+        // Scalars first, one construction after: a phi over aggregates
+        // lowers to a rejected copy.
+        let mut tx = load_f32(scratch, record + NODE_FALLBACK_TRANSLATION);
+        let mut ty = load_f32(scratch, record + NODE_FALLBACK_TRANSLATION + 1);
+        let mut tz = load_f32(scratch, record + NODE_FALLBACK_TRANSLATION + 2);
+        let mut rx = load_f32(scratch, record + NODE_FALLBACK_ROTATION);
+        let mut ry = load_f32(scratch, record + NODE_FALLBACK_ROTATION + 1);
+        let mut rz = load_f32(scratch, record + NODE_FALLBACK_ROTATION + 2);
+        let mut rw = load_f32(scratch, record + NODE_FALLBACK_ROTATION + LAST_LANE);
+        let mut sx = load_f32(scratch, record + NODE_FALLBACK_SCALE);
+        let mut sy = load_f32(scratch, record + NODE_FALLBACK_SCALE + 1);
+        let mut sz = load_f32(scratch, record + NODE_FALLBACK_SCALE + 2);
+        if joint != JOINT_NONE {
+            let solved = local_translation(scratch, base, joint);
+            tx = select_f32(scratch.load(record + NODE_TRANSLATION), solved.x, tx);
+            ty = select_f32(scratch.load(record + NODE_TRANSLATION), solved.y, ty);
+            tz = select_f32(scratch.load(record + NODE_TRANSLATION), solved.z, tz);
+            let solved = local_scale(scratch, base, joint);
+            sx = select_f32(scratch.load(record + NODE_SCALE), solved.x, sx);
+            sy = select_f32(scratch.load(record + NODE_SCALE), solved.y, sy);
+            sz = select_f32(scratch.load(record + NODE_SCALE), solved.z, sz);
+            // The CPU normalizes the written rotation and keeps the node's
+            // when it is degenerate (`UnitQuat::normalize`); mirror both by
+            // writing only a normalized solved value.
+            if scratch.load(record + NODE_ROTATION) != 0 {
+                let solved = local_rotation(scratch, base, joint);
+                let length_squared = solved.x * solved.x
+                    + solved.y * solved.y
+                    + solved.z * solved.z
+                    + solved.w * solved.w;
+                if length_squared >= NODE_DEGENERATE_LEN2 && finite(length_squared) == 1 {
+                    let reciprocal = 1.0 / ornis_gpu_shader::sqrt(length_squared);
+                    rx = solved.x * reciprocal;
+                    ry = solved.y * reciprocal;
+                    rz = solved.z * reciprocal;
+                    rw = solved.w * reciprocal;
+                }
+            }
+        }
+        // Parent global TRS: node records are packed parent-before-child and
+        // store their output TRS, so the parent is already there. Identity at
+        // a hierarchy root (`GlobalTransform::from_local`).
+        let parent = scratch.load(record + NODE_PARENT);
+        let mut ptx = 0.0;
+        let mut pty = 0.0;
+        let mut ptz = 0.0;
+        let mut prx = 0.0;
+        let mut pry = 0.0;
+        let mut prz = 0.0;
+        let mut prw = 1.0;
+        let mut psx = 1.0;
+        let mut psy = 1.0;
+        let mut psz = 1.0;
+        if parent != JOINT_NONE {
+            let at = base + node_offset + parent * NODE_WORDS;
+            ptx = load_f32(scratch, at + NODE_GLOBAL_TRANSLATION);
+            pty = load_f32(scratch, at + NODE_GLOBAL_TRANSLATION + 1);
+            ptz = load_f32(scratch, at + NODE_GLOBAL_TRANSLATION + 2);
+            prx = load_f32(scratch, at + NODE_GLOBAL_ROTATION);
+            pry = load_f32(scratch, at + NODE_GLOBAL_ROTATION + 1);
+            prz = load_f32(scratch, at + NODE_GLOBAL_ROTATION + 2);
+            prw = load_f32(scratch, at + NODE_GLOBAL_ROTATION + LAST_LANE);
+            psx = load_f32(scratch, at + NODE_GLOBAL_SCALE);
+            psy = load_f32(scratch, at + NODE_GLOBAL_SCALE + 1);
+            psz = load_f32(scratch, at + NODE_GLOBAL_SCALE + 2);
+        }
+        let parent_rotation = Quat::from_xyzw(prx, pry, prz, prw);
+        // `GlobalTransform::mul_local`, operation for operation: translation
+        // through the parent's rotation and scale, scales multiplied, the
+        // rotation product renormalized with the parent kept when degenerate.
+        let scaled = V3::new(psx * tx, psy * ty, psz * tz);
+        let rotated = parent_rotation.rotate(scaled);
+        let gtx = ptx + rotated.x;
+        let gty = pty + rotated.y;
+        let gtz = ptz + rotated.z;
+        let gsx = psx * sx;
+        let gsy = psy * sy;
+        let gsz = psz * sz;
+        let combined = parent_rotation.mul(Quat::from_xyzw(rx, ry, rz, rw));
+        let mut gx = prx;
+        let mut gy = pry;
+        let mut gz = prz;
+        let mut gw = prw;
+        let length_squared = combined.x * combined.x
+            + combined.y * combined.y
+            + combined.z * combined.z
+            + combined.w * combined.w;
+        if length_squared >= NODE_DEGENERATE_LEN2 && finite(length_squared) == 1 {
+            let reciprocal = 1.0 / ornis_gpu_shader::sqrt(length_squared);
+            gx = combined.x * reciprocal;
+            gy = combined.y * reciprocal;
+            gz = combined.z * reciprocal;
+            gw = combined.w * reciprocal;
+        }
+        store_f32(scratch, record + NODE_GLOBAL_TRANSLATION, gtx);
+        store_f32(scratch, record + NODE_GLOBAL_TRANSLATION + 1, gty);
+        store_f32(scratch, record + NODE_GLOBAL_TRANSLATION + 2, gtz);
+        store_f32(scratch, record + NODE_GLOBAL_ROTATION, gx);
+        store_f32(scratch, record + NODE_GLOBAL_ROTATION + 1, gy);
+        store_f32(scratch, record + NODE_GLOBAL_ROTATION + 2, gz);
+        store_f32(scratch, record + NODE_GLOBAL_ROTATION + LAST_LANE, gw);
+        store_f32(scratch, record + NODE_GLOBAL_SCALE, gsx);
+        store_f32(scratch, record + NODE_GLOBAL_SCALE + 1, gsy);
+        store_f32(scratch, record + NODE_GLOBAL_SCALE + 2, gsz);
+        // The attached objects' correction was measured against the CPU
+        // `GlobalTransform` matrix, so build the same matrix here.
+        let model = M4::from_scale_rotation_translation(
+            V3::new(gsx, gsy, gsz),
+            Quat::from_xyzw(gx, gy, gz, gw),
+            V3::new(gtx, gty, gtz),
+        );
+        // Attached objects read the node's model and their object-local
+        // correction.
+        let attach_offset = scratch.load(record + NODE_ATTACH_OFFSET);
+        let attach_count = scratch.load(record + NODE_ATTACH_COUNT);
+        let mut attach = 0u32;
+        while attach < attach_count {
+            let source = base + attach_offset + attach * ATTACH_WORDS;
+            let slot = scratch.load(source + ATTACH_SLOT);
+            let object = model.mul(load_m4(scratch, source + ATTACH_LOCAL));
+            let at = slot * PER_OBJECT_WORDS;
+            store_m4(per_objects, at + PER_OBJECT_MODEL, object);
+            store_m4(per_objects, at + PER_OBJECT_NORMAL, object.normal_matrix());
+            attach += 1;
+        }
+        index += 1;
+    }
+}
+
+/// Squared length below which the node write keeps its previous rotation
+/// (`UnitQuat::normalize`'s threshold, `ornis_core::units`).
+const NODE_DEGENERATE_LEN2: f32 = 1e-12;
+
 /// Copies one root's local pose from the extraction buffer into scratch.
 // qual:allow(test_quality, untested) reason: "shader helper; the headless parity gate runs the generated WGSL on a device against the CPU reference"
 fn stage_locals(
@@ -1847,7 +2017,7 @@ pub fn cs_main(
     #[gpu(storage_buffer, group = 0, binding = 4)] scratch: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 5)] palettes: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 6, read_only)] slots: Storage<u32>,
-    #[gpu(storage_buffer, group = 0, binding = 7, read_only)] ragdoll: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 7)] per_objects: Storage<u32, ReadWrite>,
 ) {
     let root_count = roots.len() / ROOT_META_WORDS;
     if id >= root_count {
@@ -1890,21 +2060,24 @@ pub fn cs_main(
     // translation lerps toward the physical one, rotation slerps, the
     // animated scale stays (physics carries none), weight 0 is a no-op.
     if roots.load(meta + META_RAGDOLL_ENABLED) != 0 {
+        // The blend records ride the side-data buffer right after the palette
+        // slot list (binding 6), so the per-object patch keeps binding 7.
+        let ragdoll_base = roots.load(meta + META_SLOT_COUNT);
         let mut joint = 0u32;
         while joint < joint_count {
-            let at = joint * RAGDOLL_JOINT_WORDS;
-            let weight = load_f32(&ragdoll, at + RAGDOLL_WEIGHT);
+            let at = ragdoll_base + joint * RAGDOLL_JOINT_WORDS;
+            let weight = load_f32(&slots, at + RAGDOLL_WEIGHT);
             if weight > 0.0 {
                 let keep = 1.0 - weight;
                 let local_t = local_translation(&scratch, base, joint);
-                let physical_t = load_v3(&ragdoll, at + RAGDOLL_TRANSLATION);
+                let physical_t = load_v3(&slots, at + RAGDOLL_TRANSLATION);
                 store_v3(
                     &scratch,
                     base + joint * SCRATCH_JOINT_WORDS + SCRATCH_TRANSLATION,
                     local_t.scale_v3(keep).add(physical_t.scale_v3(weight)),
                 );
                 let local_r = local_rotation(&scratch, base, joint);
-                let physical_r = load_quat(&ragdoll, at + RAGDOLL_ROTATION);
+                let physical_r = load_quat(&slots, at + RAGDOLL_ROTATION);
                 set_local_rotation(
                     &scratch,
                     base,
@@ -1926,6 +2099,10 @@ pub fn cs_main(
         &slots,
         joint_count,
     );
+    // Node-bound tracks (#532): derive the node poses from the solved joints
+    // and patch the attached objects' per-object records in place. A root
+    // without node records does nothing.
+    write_nodes(&roots, meta, &scratch, base, &per_objects);
 }
 
 const _: () = {

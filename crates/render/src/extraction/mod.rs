@@ -17,6 +17,8 @@
 
 use glam::Mat4;
 use glam::Vec3;
+use ornis_animation::IkAttachGpu;
+use ornis_animation::IkLocalPose;
 use ornis_animation::MorphTarget;
 use ornis_animation::SkinnedMesh;
 use ornis_animation::SkinningMode;
@@ -647,6 +649,87 @@ fn entity_layer(
         .map_or(0, |layer| u32::from(layer.index()))
 }
 
+/// Where a pending attached object's per-object record will be staged.
+#[derive(Clone, Copy)]
+enum AttachKind {
+    /// Index into [`FrameUpload::instances`].
+    Instance(u32),
+    /// Index into [`FrameUpload::custom_meshes`].
+    Custom(u32),
+}
+
+/// One renderable hanging under a node of a GPU-IK root: the root entry and
+/// node record it belongs to, the object-local correction from the node down
+/// (`inverse(node_global) · instance_model`), and where its instance record
+/// lands.
+struct PendingAttach {
+    root: Entity,
+    node: Entity,
+    correction: Mat4,
+    target: Entity,
+    kind: AttachKind,
+}
+
+/// Records `entity` as a pending attached object when it hangs under a node
+/// of a GPU-IK root. A no-op with no node owner (the common frame) or for an
+/// entity that is not attached.
+///
+/// `instance_model` is the per-object model the extraction would draw; the
+/// correction `inverse(node_global) · instance_model` isolates the part below
+/// the node, so the GPU places it from the solved node without reading the
+/// post-IK pose back.
+fn record_pending_attach(
+    entity: Entity,
+    kind: AttachKind,
+    instance_model: Mat4,
+    node_owner: &std::collections::HashMap<Entity, Entity>,
+    parents: Option<&ornis_core::ComponentStore<ornis_core::ChildOf>>,
+    globals: Option<&ornis_core::ComponentStore<GlobalTransform>>,
+    out: &mut Vec<PendingAttach>,
+) {
+    if node_owner.is_empty() {
+        return;
+    }
+    let Some(parents) = parents else {
+        return;
+    };
+    if node_owner.contains_key(&entity) {
+        return;
+    }
+    // First ancestor owned by a GPU-IK root; bounded like every hierarchy
+    // walk.
+    let mut node = None;
+    let mut current = entity;
+    let mut steps = 0usize;
+    while let Some(link) = parents.get(current) {
+        steps += 1;
+        if steps > ornis_core::HIERARCHY_WALK_LIMIT {
+            return;
+        }
+        current = link.parent();
+        if let Some(&root) = node_owner.get(&current) {
+            node = Some((root, current));
+            break;
+        }
+    }
+    let Some((root, node)) = node else {
+        return;
+    };
+    let Some(node_global) = globals
+        .and_then(|lane| lane.get(node))
+        .map(|global| global.to_mat4())
+    else {
+        return;
+    };
+    out.push(PendingAttach {
+        root,
+        node,
+        correction: node_global.inverse() * instance_model,
+        target: entity,
+        kind,
+    });
+}
+
 /// Extracts complete renderable entities from the ECS store, counting
 /// every skip.
 ///
@@ -737,11 +820,34 @@ fn extract_with_stats(
     let lane_len = order.len();
     let mut soup_cache = SoupCache::with_capacity(lane_len.min(SOUP_CACHE_CAP));
     // One GPU-IK record per skeleton root: every mesh of the root shares it
-    // (the pass solves once and writes every mesh's palette slot).
-    let mut ik_roots: std::collections::HashMap<
-        Entity,
-        Option<crate::ik::Shared<crate::ik::IkEntry>>,
-    > = std::collections::HashMap::new();
+    // (the pass solves once and writes every mesh's palette slot). The entry
+    // is finalized after the walk, when the attached objects' slots are
+    // known; `ik_members` remembers which custom entries reference it.
+    let mut ik_roots: std::collections::HashMap<Entity, Option<crate::ik::IkEntry>> =
+        std::collections::HashMap::new();
+    let mut ik_members: std::collections::HashMap<Entity, Vec<usize>> =
+        std::collections::HashMap::new();
+    // Attached objects under node-bound joints (#532): the node owner map is
+    // built from the published GPU-IK poses, the plans are resolved after the
+    // walk (custom slots follow every sphere instance).
+    let ik_poses = store.read_lane::<IkLocalPose>();
+    let node_locals = store.read_lane::<ornis_core::Transform>();
+    let hierarchy_parents = store.read_lane::<ornis_core::ChildOf>();
+    let mut node_owner: std::collections::HashMap<Entity, Entity> =
+        std::collections::HashMap::new();
+    if let Some(poses) = ik_poses.as_deref() {
+        for (&root, pose) in poses.entities.iter().zip(poses.data.iter()) {
+            for track in &pose.nodes {
+                if node_locals
+                    .as_ref()
+                    .is_some_and(|lane| lane.get(track.node).is_some())
+                {
+                    node_owner.entry(track.node).or_insert(root);
+                }
+            }
+        }
+    }
+    let mut pending_attaches: Vec<PendingAttach> = Vec::new();
     extracted
         .custom_meshes
         .reserve(lane_len.min(CUSTOM_MESH_RESERVE));
@@ -773,17 +879,12 @@ fn extract_with_stats(
                 &mut stats,
             );
             let palette_fits = palette_ready(store, skin).is_some();
-            let ik = if palette_fits {
-                ik_roots
+            let ik_gpu = palette_fits
+                && ik_roots
                     .entry(skin.skeleton)
-                    .or_insert_with(|| {
-                        gpu_ik_entry(store, skin, palette_fits).map(crate::ik::Shared::new)
-                    })
-                    .clone()
-            } else {
-                None
-            };
-            let (skinning, joint_palette) = if ik.is_some() {
+                    .or_insert_with(|| gpu_ik_entry(store, skin, palette_fits))
+                    .is_some();
+            let (skinning, joint_palette) = if ik_gpu {
                 // The palette slot is produced by the IK compute pass, so
                 // the host stages no joint bytes from `JointPose`.
                 (SkinningMode::Gpu, None)
@@ -824,11 +925,12 @@ fn extract_with_stats(
             // A GPU-IK entry has no host palette to reproject from: its
             // previous palette lives only on the GPU, so temporal history
             // stays invalid in this version (the pass draws the current pose).
-            let motion_valid = if ik.is_some() {
+            let motion_valid = if ik_gpu {
                 MotionValidity::Invalid
             } else {
                 skin_motion_validity(skinning)
             };
+            let member = extracted.custom_meshes.len();
             extracted.custom_meshes.push(CustomMeshEntry {
                 entity,
                 vertices: vertices.into(),
@@ -841,12 +943,16 @@ fn extract_with_stats(
                 motion_valid,
                 skinning,
                 joint_palette,
-                ik,
+                // Filled after the walk, when the root entry is final.
+                ik: None,
                 pose,
                 morph_targets,
                 morph_stage,
                 lod: CustomLod::Off,
             });
+            if ik_gpu {
+                ik_members.entry(skin.skeleton).or_default().push(member);
+            }
             continue;
         }
         let Some((translation, rotation, scale)) = world_trs(
@@ -875,6 +981,15 @@ fn extract_with_stats(
             if let Some(cache) = geometry.as_mut()
                 && let Some(soup) = cache.reuse(entity, has_images, &mut stats)
             {
+                record_pending_attach(
+                    entity,
+                    AttachKind::Custom(extracted.custom_meshes.len() as u32),
+                    Mat4::from_scale_rotation_translation(scale, rotation, translation),
+                    &node_owner,
+                    hierarchy_parents.as_deref(),
+                    globals.as_deref(),
+                    &mut pending_attaches,
+                );
                 push_static_custom(
                     &mut extracted,
                     &mut seen,
@@ -1043,6 +1158,15 @@ fn extract_with_stats(
                     },
                 );
             }
+            record_pending_attach(
+                entity,
+                AttachKind::Custom(extracted.custom_meshes.len() as u32),
+                Mat4::from_scale_rotation_translation(scale, rotation, translation),
+                &node_owner,
+                hierarchy_parents.as_deref(),
+                globals.as_deref(),
+                &mut pending_attaches,
+            );
             push_static_custom(
                 &mut extracted,
                 &mut seen,
@@ -1107,6 +1231,15 @@ fn extract_with_stats(
             entity_layer(layers_guard.as_deref(), entity),
             &mut stats,
         );
+        record_pending_attach(
+            entity,
+            AttachKind::Instance(extracted.instances.len() as u32),
+            model,
+            &node_owner,
+            hierarchy_parents.as_deref(),
+            globals.as_deref(),
+            &mut pending_attaches,
+        );
         extracted.instances.push(InstanceData {
             model_matrix: model,
             normal_matrix: model.inverse().transpose(),
@@ -1114,7 +1247,74 @@ fn extract_with_stats(
         });
         extracted.instance_entities.push(entity);
     }
+    finalize_ik_entries(
+        &mut extracted,
+        &mut ik_roots,
+        &ik_members,
+        &pending_attaches,
+    );
     end_frame(extracted, stats, geometry)
+}
+
+/// Appends the attached objects' records to every admitted GPU-IK entry and
+/// publishes the shared entries to their custom meshes.
+///
+/// The per-object slots are provisional for custom entries (they follow the
+/// sphere instances and the staged custom order); staging patches them before
+/// the node buffer is uploaded (see
+/// [`IkEntry::attach_targets`](crate::ik::IkEntry::attach_targets)).
+fn finalize_ik_entries(
+    extracted: &mut FrameUpload,
+    ik_roots: &mut std::collections::HashMap<Entity, Option<crate::ik::IkEntry>>,
+    ik_members: &std::collections::HashMap<Entity, Vec<usize>>,
+    attaches: &[PendingAttach],
+) {
+    use ornis_animation::{
+        IK_ATTACH_WORDS, IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET, IK_NODE_WORDS,
+    };
+    let custom_base = extracted.instances.len() as u32;
+    for (root, entry) in ik_roots.iter_mut() {
+        let Some(entry) = entry else {
+            continue;
+        };
+        let node_offset = entry.roots[crate::ik::META_NODE_OFFSET as usize];
+        let node_count = entry.nodes.len() / IK_NODE_WORDS as usize;
+        for node in 0..node_count {
+            let record = node * IK_NODE_WORDS as usize;
+            let first = entry.nodes.len();
+            let node_entity = entry.node_entities.get(node).copied();
+            for plan in attaches
+                .iter()
+                .filter(|plan| plan.root == *root && Some(plan.node) == node_entity)
+            {
+                let slot = match plan.kind {
+                    AttachKind::Instance(slot) => slot,
+                    AttachKind::Custom(index) => custom_base + index,
+                };
+                let attach = IkAttachGpu {
+                    instance_slot: slot,
+                    _pad: [0; ornis_animation::IK_ATTACH_PAD_WORDS],
+                    local: plan.correction.to_cols_array_2d(),
+                };
+                entry
+                    .nodes
+                    .extend_from_slice(bytemuck::cast_slice(std::slice::from_ref(&attach)));
+                entry.attach_targets.push(plan.target);
+            }
+            let count = (entry.nodes.len() - first) / IK_ATTACH_WORDS as usize;
+            // The node record stores an absolute scratch word offset: the
+            // node block starts at `node_offset` in the scratch.
+            entry.nodes[record + IK_NODE_ATTACH_OFFSET as usize] = node_offset + first as u32;
+            entry.nodes[record + IK_NODE_ATTACH_COUNT as usize] = count as u32;
+        }
+        entry.roots[crate::ik::META_ATTACH_COUNT as usize] = entry.attach_targets.len() as u32;
+        entry.scratch_words =
+            entry.roots[crate::ik::META_NODE_OFFSET as usize] + entry.nodes.len() as u32;
+        let shared = crate::ik::Shared::new(entry.clone());
+        for &member in ik_members.get(root).map(Vec::as_slice).unwrap_or(&[]) {
+            extracted.custom_meshes[member].ik = Some(crate::ik::Shared::clone(&shared));
+        }
+    }
 }
 
 /// One static custom entry: its pose, material key and converted soup.

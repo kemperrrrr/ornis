@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=806) reason: "one staging module: custom/skinned mesh uploads, the instance slot map and every draw-recording variant are the renderer's mesh seam"
 //! Custom and skinned mesh upload, staging, and draw recording (color and shadow entries) for `Renderer3D`.
 use super::gbuffer::GbufferResolveSlot;
 use super::shadows::CUBE_FACE_COUNT;
@@ -607,28 +608,21 @@ impl Renderer3D {
     /// Entries of the same root share one `IkDraw`: the kernel solves once
     /// and writes every slot of the group. The per-root buffers come from
     /// [`IkBufferCache`](crate::ik::IkBufferCache), rewritten in place.
-    // qual:allow(srp, max_parameters=6) reason: "the device, the queue, the entries and their resolved slots: one staging pass"
     fn stage_ik_groups(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         entries: &[CustomMeshEntry],
         entry_slots: &[Option<PaletteHandle>],
-    ) -> (
-        Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>>,
-        Vec<Option<u32>>,
-    ) {
+        resolved: &std::collections::HashMap<Entity, u32>,
+    ) -> Vec<Option<crate::ik::Shared<crate::ik::IkDraw>>> {
         let mut groups: Vec<(&crate::ik::IkEntry, Vec<(usize, u32)>)> = Vec::new();
         let mut group_of: std::collections::HashMap<*const crate::ik::IkEntry, usize> =
             std::collections::HashMap::new();
-        let mut ik_previous: Vec<Option<u32>> = vec![None; entries.len()];
         for (index, entry) in entries.iter().enumerate() {
             let (Some(input), Some(slot)) = (entry.ik.as_deref(), entry_slots[index]) else {
                 continue;
             };
-            ik_previous[index] = read_lock(&self.previous_ik_slots)
-                .get(&entry.entity)
-                .copied();
             let key = input as *const crate::ik::IkEntry;
             let position = *group_of.entry(key).or_insert_with(|| {
                 groups.push((input, Vec::new()));
@@ -642,20 +636,27 @@ impl Renderer3D {
             let slots: Vec<u32> = members.iter().map(|(_, slot)| *slot).collect();
             let history: Vec<(u32, u32)> = members
                 .iter()
-                .filter_map(|(index, slot)| ik_previous[*index].map(|previous| (previous, *slot)))
+                .filter_map(|(index, slot)| {
+                    read_lock(&self.previous_ik_slots)
+                        .get(&entries[*index].entity)
+                        .map(|previous| (*previous, *slot))
+                })
                 .collect();
+            let nodes = input.nodes_with_slots(resolved);
             let draw = {
                 let mut ik_cache = self
                     .ik_buffer_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                crate::ik::Shared::new(ik_cache.stage(device, queue, input, &slots, history))
+                crate::ik::Shared::new(
+                    ik_cache.stage_with_nodes(device, queue, input, &nodes, &slots, history),
+                )
             };
             for (index, _) in members {
                 ik_draws[index] = Some(crate::ik::Shared::clone(&draw));
             }
         }
-        (ik_draws, ik_previous)
+        ik_draws
     }
 
     /// Stage one frame's custom entries into per-entity GPU meshes.
@@ -689,11 +690,34 @@ impl Renderer3D {
     /// `staged.iter().map(|entry| &entry.instance)` contiguously after
     /// the sphere instances and builds [`custom_draw_items`] over the
     /// result, so slots stay dense.
+    // qual:api reason: public staging entry the gates and external render hosts call; production uses the slot-aware variant below
     pub fn stage_custom_meshes(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         entries: &[CustomMeshEntry],
+    ) -> Vec<StagedCustomMesh> {
+        self.stage_custom_meshes_at(device, queue, entries, &[], 0)
+    }
+
+    /// [`Self::stage_custom_meshes`] with the per-object slots already known
+    /// for the sphere instances (`known_slots`) and the first custom slot
+    /// (`custom_base`).
+    ///
+    /// The GPU-IK node stage patches the per-object records of attached
+    /// objects; their slots are only final here, after the staging loop
+    /// decided which custom entries draw. Attachments whose target did not
+    /// stage are dropped by [`IkEntry::nodes_with_slots`](crate::ik::IkEntry::nodes_with_slots).
+    // qual:allow(iosp) reason: "one staging pass: palettes, per-entry uploads, the resolved slot map and the grouped IK stage are the frame's sequence"
+    // qual:allow(complexity, max_function_lines=150) reason: "one staging pass: palette staging, the per-entry loop with its skip verdicts, then the IK grouping over the final slots"
+    // qual:allow(complexity, max_cognitive=21) reason: "the loop carries the draw/shadow verdicts and the cache skip branches; splitting it would hide which entries reached the list"
+    pub fn stage_custom_meshes_at(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entries: &[CustomMeshEntry],
+        known_slots: &[(Entity, u32)],
+        custom_base: u32,
     ) -> Vec<StagedCustomMesh> {
         // Stage GPU palettes in entry order; absent entries fall back to CPU.
         // A GPU-IK entry stages a zero slot: the IK compute pass overwrites it
@@ -741,73 +765,103 @@ impl Renderer3D {
                 entry_palette_validity.push(None);
             }
         }
+        // Motion history is read before staging: the decision only needs the
+        // previous frame's palette slot per entry.
+        let ik_previous: Vec<Option<u32>> = entries
+            .iter()
+            .map(|entry| {
+                read_lock(&self.previous_ik_slots)
+                    .get(&entry.entity)
+                    .copied()
+            })
+            .collect();
+        let mut staged = Vec::with_capacity(entries.len());
+        // Entry index behind each staged mesh (staging may skip entries).
+        let mut staged_entries: Vec<usize> = Vec::with_capacity(entries.len());
+        {
+            let mut cache = write_lock(&self.custom_mesh_cache);
+            cache.begin_frame(!self.lod_selection().is_off());
+            for (index, entry) in entries.iter().enumerate() {
+                let handle = entry_slots[index];
+                let palette_motion_valid = entry_palette_validity[index];
+                let draw = entry.draw(handle).unwrap_or(SkinnedDraw::Cpu);
+                let shadow = entry.shadow_draw(handle).unwrap_or(SkinnedDraw::Cpu);
+                if entry.skinning.is_gpu() && matches!(draw, SkinnedDraw::Cpu) {
+                    self.invalidate_skin_palette_history(entry.entity);
+                }
+                let motion_valid = if entry.ik.is_some() {
+                    // The palette never reaches the host: motion is valid only
+                    // when last frame's slot can be copied as history on the GPU.
+                    if ik_previous[index].is_some() {
+                        MotionValidity::Valid
+                    } else {
+                        MotionValidity::Invalid
+                    }
+                } else {
+                    staged_motion_validity(
+                        entry.motion_valid,
+                        entry.skinning.is_gpu(),
+                        matches!(draw, SkinnedDraw::Gpu(_)),
+                        palette_motion_valid,
+                    )
+                };
+                let gpu_draw = matches!(draw, SkinnedDraw::Gpu(_));
+                let morph = entry
+                    .morph_stage
+                    .as_ref()
+                    .filter(|_| gpu_draw || !entry.skinning.is_gpu());
+                let Some(staged_entry) = cache.stage_entry(device, queue, entry, gpu_draw, morph)
+                else {
+                    self.invalidate_skin_palette_history(entry.entity);
+                    continue;
+                };
+                let Ok(staged_entry) = staged_entry else {
+                    if entry.skinning.is_gpu() {
+                        self.invalidate_skin_palette_history(entry.entity);
+                    }
+                    continue;
+                };
+                staged_entries.push(index);
+                staged.push(StagedCustomMesh {
+                    entity: entry.entity,
+                    mesh: staged_entry.mesh,
+                    morph: staged_entry.morph,
+                    // The IK pass owns this entry's palette slot; the grouped
+                    // solve is staged below, once every slot is final.
+                    ik: None,
+                    instance: entry.instance,
+                    motion_valid,
+                    draw,
+                    shadow,
+                    lod: 0,
+                });
+            }
+            cache.end_frame();
+        }
+        // Every drawn entity's final per-object slot: the known sphere slots
+        // plus the staged customs in draw order. The IK node stage resolves
+        // its attachment records through this map.
+        let mut resolved: std::collections::HashMap<Entity, u32> =
+            known_slots.iter().copied().collect();
+        for (staged_index, entry_index) in staged_entries.iter().enumerate() {
+            resolved.insert(
+                entries[*entry_index].entity,
+                custom_base + staged_index as u32,
+            );
+        }
         // Group the entries by their shared GPU-IK record: one solve writes
         // every mesh's palette slot of the root (the extraction packs the
         // record once per root).
-        let (ik_draws, ik_previous) = self.stage_ik_groups(device, queue, entries, &entry_slots);
-        let mut staged = Vec::with_capacity(entries.len());
+        let ik_draws = self.stage_ik_groups(device, queue, entries, &entry_slots, &resolved);
         let mut ik_slots: Vec<(Entity, u32)> = Vec::new();
-        let mut cache = write_lock(&self.custom_mesh_cache);
-        cache.begin_frame(!self.lod_selection().is_off());
-        for (index, entry) in entries.iter().enumerate() {
-            let handle = entry_slots[index];
-            let palette_motion_valid = entry_palette_validity[index];
-            let draw = entry.draw(handle).unwrap_or(SkinnedDraw::Cpu);
-            let shadow = entry.shadow_draw(handle).unwrap_or(SkinnedDraw::Cpu);
-            if entry.skinning.is_gpu() && matches!(draw, SkinnedDraw::Cpu) {
-                self.invalidate_skin_palette_history(entry.entity);
+        for (staged_index, entry_index) in staged_entries.iter().enumerate() {
+            staged[staged_index].ik = ik_draws[*entry_index].clone();
+            if let (Some(slot), Some(_)) =
+                (entry_slots[*entry_index], entries[*entry_index].ik.as_ref())
+            {
+                ik_slots.push((entries[*entry_index].entity, slot.get()));
             }
-            let motion_valid = if entry.ik.is_some() {
-                // The palette never reaches the host: motion is valid only
-                // when last frame's slot can be copied as history on the GPU.
-                if ik_previous[index].is_some() {
-                    MotionValidity::Valid
-                } else {
-                    MotionValidity::Invalid
-                }
-            } else {
-                staged_motion_validity(
-                    entry.motion_valid,
-                    entry.skinning.is_gpu(),
-                    matches!(draw, SkinnedDraw::Gpu(_)),
-                    palette_motion_valid,
-                )
-            };
-            let gpu_draw = matches!(draw, SkinnedDraw::Gpu(_));
-            let morph = entry
-                .morph_stage
-                .as_ref()
-                .filter(|_| gpu_draw || !entry.skinning.is_gpu());
-            let Some(staged_entry) = cache.stage_entry(device, queue, entry, gpu_draw, morph)
-            else {
-                self.invalidate_skin_palette_history(entry.entity);
-                continue;
-            };
-            let Ok(staged_entry) = staged_entry else {
-                if entry.skinning.is_gpu() {
-                    self.invalidate_skin_palette_history(entry.entity);
-                }
-                continue;
-            };
-            // The IK pass owns this entry's palette slot: the grouped solve
-            // (staged above) writes it before any draw reads it.
-            let ik = ik_draws[index].clone();
-            if let (Some(slot), Some(_)) = (entry_slots[index], entry.ik.as_ref()) {
-                ik_slots.push((entry.entity, slot.get()));
-            }
-            staged.push(StagedCustomMesh {
-                entity: entry.entity,
-                mesh: staged_entry.mesh,
-                morph: staged_entry.morph,
-                ik,
-                instance: entry.instance,
-                motion_valid,
-                draw,
-                shadow,
-                lod: 0,
-            });
         }
-        cache.end_frame();
         if !ik_slots.is_empty() || !read_lock(&self.previous_ik_slots).is_empty() {
             let slots: std::collections::HashMap<Entity, u32> = ik_slots.into_iter().collect();
             *write_lock(&self.previous_ik_slots) = slots;

@@ -440,9 +440,13 @@ impl Renderer3D {
             }
         }
         // Pass 2: solve, then publish this frame's results for the next
-        // frame's history copy.
+        // frame's history copy. The pass also patches the per-object records
+        // of objects attached to solved nodes, in place, before any pass
+        // draws them.
+        let per_object = read_lock(&self.per_object_buffer);
         for ik in &draws {
-            self.ik_compute.record(device, encoder, ik, &palette);
+            self.ik_compute
+                .record(device, encoder, ik, &palette, &per_object);
             for slot in &ik.palette_slots {
                 encoder.copy_buffer_to_buffer(
                     &palette,

@@ -217,8 +217,9 @@ fn unified_custom_path_keeps_spheres_pixel_identical() {
 }
 
 /// Three-joint chain with rest offsets, a driving clip and an IK stack, plus
-/// one skinned triangle. Returns the engine; `mode` selects the IK path.
-// qual:allow(complexity, max_function_lines=127) reason: "one fixture: lanes, one root, one mesh; splitting it would only spread the setup of a single scene"
+/// one skinned triangle and one object attached to a node. Returns the
+/// engine; `mode` selects the IK path.
+// qual:allow(complexity, max_function_lines=151) reason: "one fixture: lanes, one root, one node with an attached object and one skinned mesh; splitting it would only spread the setup of a single scene"
 fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
     use ornis_animation::{
         BasePull, ClipId, Effector, IkLocalPose, IkMode, IkStack, JointTrack, Key, KeyTrack,
@@ -236,7 +237,34 @@ fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
         store.register::<IkLocalPose>();
         store.register::<SkelPlayer>();
         store.register_cold::<SkelClip>();
+        store.register::<ornis_core::Transform>();
+        store.register::<ornis_core::GlobalTransform>();
+        store.register::<ornis_core::ChildOf>();
     }
+    // A hierarchy node mirrors joint 1: the clip drives it through the joint
+    // track, and an attach object hangs under it (#532).
+    let (node, _attached) = {
+        let store = engine.world_mut().store_mut().expect("store");
+        let node = store.create_entity();
+        let local = ornis_core::Transform::from_translation(glam::Vec3::X);
+        store.insert(node, local);
+        store.insert(node, ornis_core::GlobalTransform::from_local(local));
+        let attached = store.create_entity();
+        let local = ornis_core::Transform::from_translation(glam::Vec3::new(0.0, 1.0, 0.0));
+        store.insert(attached, local);
+        store.insert(attached, ornis_core::GlobalTransform::from_local(local));
+        store.insert(attached, ornis_core::ChildOf(node));
+        store.insert(attached, TransformDesc::IDENTITY);
+        store.insert(
+            attached,
+            MeshDesc::Custom {
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                indices: vec![0, 1, 2],
+            },
+        );
+        store.insert(attached, orange_dielectric());
+        (node, attached)
+    };
     let root = {
         let store = engine.world_mut().store_mut().expect("store");
         let playlist = store.create_entity();
@@ -247,7 +275,7 @@ fn push_ik_triangle(engine: &mut Engine, mode: ornis_animation::IkMode) {
                 duration: 10.0,
                 tracks: vec![JointTrack {
                     joint: JointId::from_raw(1),
-                    node: None,
+                    node: Some(node),
                     translation: KeyTrack::linear(Vec::new()),
                     rotation: KeyTrack::linear(vec![Key {
                         time: 0.0,
@@ -349,7 +377,22 @@ fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec
     push_ik_triangle(&mut engine, mode);
     engine.run_frame(1.0 / 60.0);
     let upload = ornis_render::extract_render_data(engine.world().store().expect("store"));
-    assert_eq!(upload.custom_meshes.len(), 1, "one skinned entry");
+    assert_eq!(
+        upload.custom_meshes.len(),
+        2,
+        "one skinned entry and one attached object"
+    );
+    if mode.is_gpu() {
+        let ik = upload
+            .custom_meshes
+            .iter()
+            .find_map(|entry| entry.ik.as_ref())
+            .expect("the node-tracked root is admitted");
+        assert!(
+            !ik.attach_targets.is_empty(),
+            "the attached object is staged into the GPU node pass"
+        );
+    }
     // qual:allow(dry, fragment) reason: "the staging/upload sequence is the production call order every gate in this file repeats; a harness helper would hide it"
     let staged =
         scene
@@ -358,7 +401,7 @@ fn ik_frame(scene: &common::HeadlessScene, mode: ornis_animation::IkMode) -> Vec
     scene
         .renderer
         .upload_materials(&scene.device, &scene.queue, &upload.materials);
-    assert_eq!(staged.len(), 1, "valid entry stages");
+    assert_eq!(staged.len(), 2, "valid entries stage");
     let instances: Vec<ornis_render::InstanceData> =
         staged.iter().map(|entry| entry.instance).collect();
     scene

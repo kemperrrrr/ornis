@@ -91,12 +91,17 @@ mod ik_limits;
 mod ik_solve;
 pub use ik_curve::{SpineCurve, SpineCurves, SpineLut, apply_spine_curves};
 pub use ik_gpu::{
-    IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE,
-    IK_RAGDOLL_JOINT_WORDS, IK_ROOT_META_WORDS, IK_SKELETON_JOINT_WORDS, IkBasePullGpu,
-    IkEffectorGpu, IkGpuFallback, IkGpuPlan, IkGpuRequest, IkJointLocal, IkLocalPose, IkMode,
-    IkRagdollJoint, IkRootMeta, IkSkeletonJointGpu, pack_ik_curves, pack_ik_effectors,
-    pack_ik_joint_locals, pack_ik_limits, pack_ik_ragdoll, pack_ik_skeleton, parents_ordered,
-    root_model_matrix,
+    IK_ATTACH_LOCAL, IK_ATTACH_PAD_WORDS, IK_ATTACH_SLOT, IK_ATTACH_WORDS, IK_BASE_PULL_WORDS,
+    IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE, IK_NODE_ATTACH_COUNT,
+    IK_NODE_ATTACH_OFFSET, IK_NODE_FALLBACK_ROTATION, IK_NODE_FALLBACK_SCALE,
+    IK_NODE_FALLBACK_TRANSLATION, IK_NODE_GLOBAL_ROTATION, IK_NODE_GLOBAL_SCALE,
+    IK_NODE_GLOBAL_TRANSLATION, IK_NODE_GLOBAL_WORDS, IK_NODE_JOINT, IK_NODE_PARENT,
+    IK_NODE_ROTATION, IK_NODE_SCALE, IK_NODE_TAIL_WORDS, IK_NODE_TRANSLATION, IK_NODE_WORDS,
+    IK_RAGDOLL_JOINT_WORDS, IK_ROOT_META_WORDS, IK_SKELETON_JOINT_WORDS, IkAttachGpu,
+    IkBasePullGpu, IkEffectorGpu, IkGpuFallback, IkGpuPlan, IkGpuRequest, IkJointLocal,
+    IkLocalPose, IkMode, IkNodeGpu, IkNodeTrack, IkRagdollJoint, IkRootMeta, IkSkeletonJointGpu,
+    pack_ik_curves, pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_ragdoll,
+    pack_ik_skeleton, parents_ordered, root_model_matrix,
 };
 pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
 
@@ -3223,12 +3228,15 @@ fn finish_pose(
 ///
 /// Opt-in lane: only an existing entry is filled (the facade that sets
 /// [`IkMode::Gpu`] inserts it), so a CPU-only scene pays one lane lookup.
-/// `node_tracks` records whether any clip shaping this root binds a joint
-/// to a hierarchy node ([`JointTrack::node`]) — the CPU writes those nodes
-/// from the post-IK pose the GPU path never produces.
+/// `nodes` lists the joint tracks bound to hierarchy nodes
+/// ([`JointTrack::node`]) in the order the CPU node write visits them, with
+/// the channels the clip actually authored: the GPU pass derives those node
+/// poses and the attached objects' records from the solved joints instead of
+/// reading the post-IK pose back. A retargeted root writes no nodes, so it
+/// publishes none.
 fn publish_ik_local_pose(
     lanes: &SampleLanes<'_>,
-    scratch: &AnimScratch,
+    scratch: &mut AnimScratch,
     entity: Entity,
     ik_pose: Option<&mut ComponentStore<IkLocalPose>>,
 ) {
@@ -3244,12 +3252,49 @@ fn publish_ik_local_pose(
     };
     pose.locals.clear();
     pose.locals.extend_from_slice(&scratch.pose_a.trs);
-    pose.node_tracks = scratch
-        .contributors
-        .iter()
-        .filter_map(|id| lanes.clips.get(id.0))
-        .flat_map(|clip| clip.tracks.iter())
-        .any(|track| track.node.is_some());
+    pose.nodes.clear();
+    // `finish_pose` skips the node write for a retargeted root, so the GPU
+    // records nothing for it either.
+    if !lanes
+        .retarget
+        .is_some_and(|lane| lane.get(entity).is_some())
+    {
+        let painted = &mut scratch.node_painted;
+        painted.clear();
+        painted.resize(scratch.pose_a.trs.len(), false);
+        for track in scratch
+            .contributors
+            .iter()
+            .filter_map(|id| lanes.clips.get(id.0))
+            .flat_map(|clip| clip.tracks.iter())
+        {
+            let joint = track.joint.index();
+            if joint >= painted.len() || painted[joint] {
+                continue;
+            }
+            painted[joint] = true;
+            let Some(node) = track.node else {
+                continue;
+            };
+            if pose.nodes.iter().any(|entry| entry.node == node) {
+                continue;
+            }
+            let [translation, rotation, scale] = scratch
+                .pose_a
+                .present
+                .get(joint)
+                .copied()
+                .unwrap_or_default();
+            pose.nodes.push(IkNodeTrack {
+                joint: track.joint,
+                node,
+                translation,
+                rotation,
+                scale,
+            });
+        }
+    }
+    pose.node_tracks = !pose.nodes.is_empty();
 }
 
 /// Samples one playing cursor: base clip, optional crossfade, the overlay
