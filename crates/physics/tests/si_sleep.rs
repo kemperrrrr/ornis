@@ -363,6 +363,120 @@ fn large_teleport_into_rest_hits_like_fast_wall() {
     );
 }
 
+/// 32-box tower (#454, PLAN G7 "high-stack rocking" residue): sleeps as ONE
+/// island and stays asleep.
+///
+/// Spawn is a rest pose with 1 cm overlap per contact (pitch 0.79). The
+/// PLAN's gapped spawn (0.82) sits on a chaotic stability boundary: moving
+/// one box by 1e-7 m flips it from "asleep by step 66" to "diverges at
+/// ~48 m/s", and x86_64-Linux CI does not sleep within 240 steps at the same
+/// commit where aarch64 does. Sleep timing there is not a cross-platform
+/// invariant, so this pin uses the overlapped rest pose, which sleeps by
+/// step 38 for every perturbation up to 1e-3 m (measured).
+#[test]
+fn tall_stack_32_sleeps_as_one_island_and_stays_asleep() {
+    /// Box half-extent (m): 0.8 m cubes, the stack-scene geometry.
+    const HALF: f32 = 0.4;
+    /// Vertical pitch (m): half + half − 1 cm rest overlap.
+    const PITCH: f32 = 0.79;
+    /// Tower height in boxes.
+    const LEVELS: usize = 32;
+    let mut physics = SequentialImpulseEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    physics.add_body(RigidBody::new_box(
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(10.0, 0.5, 10.0),
+        0.0,
+    ));
+    let mut handles = Vec::new();
+    for level in 0..LEVELS {
+        handles.push(physics.add_body(RigidBody::new_box(
+            Vec3::new(0.0, HALF + level as f32 * PITCH, 0.0),
+            Vec3::splat(HALF),
+            1.0,
+        )));
+    }
+    // A 32-body island needs its capped 0.6 s sleep dwell (36 steps); the
+    // tower settles immediately, so it is asleep by step 38. 240 is a
+    // generous ceiling. Sleep is island-atomic: the tower is either fully
+    // awake or fully asleep, never half-frozen.
+    let mut slept_step = None;
+    for step in 0..240 {
+        physics.step(1.0 / 60.0);
+        let awake = handles.iter().filter(|&&h| !physics.is_asleep(h)).count();
+        assert!(
+            awake == 0 || awake == LEVELS,
+            "sleep must be island-atomic, got {awake}/{LEVELS} awake at step {}",
+            step + 1
+        );
+        if awake == 0 && slept_step.is_none() {
+            slept_step = Some(step + 1);
+        }
+    }
+    assert!(
+        slept_step.is_some(),
+        "32-box tower must sleep; still awake after 240 steps"
+    );
+    // One island for the whole tower (a split tower can sleep in pieces).
+    let root = physics.debug_island_info(handles[0]).unwrap().0;
+    for (level, &h) in handles.iter().enumerate() {
+        assert_eq!(
+            physics.debug_island_info(h).unwrap().0,
+            root,
+            "box {level} left the tower island"
+        );
+    }
+    // Rest shape: no sideways sway and a top within the measured settling
+    // range (measured: ~1 cm of net sink, < 1 cm sway).
+    let nominal_top = HALF + (LEVELS - 1) as f32 * PITCH;
+    for (level, &h) in handles.iter().enumerate() {
+        let b = physics.get_body(h).unwrap();
+        assert!(
+            b.position.x.abs() < 0.05 && b.position.z.abs() < 0.05,
+            "box {level} swayed sideways: {:?}",
+            b.position
+        );
+        let nominal = HALF + level as f32 * PITCH;
+        assert!(
+            (b.position.y - nominal).abs() < 0.2,
+            "box {level} rest height ≈{nominal}, got {}",
+            b.position.y
+        );
+    }
+    let top = physics.get_body(*handles.last().unwrap()).unwrap();
+    assert!(
+        (top.position.y - nominal_top).abs() < 0.2,
+        "top box rest height ≈{nominal_top}, got {}",
+        top.position.y
+    );
+    // Frozen: 60 further steps leave every body asleep and bit-identical.
+    let frozen: Vec<Vec3> = handles
+        .iter()
+        .map(|&h| physics.get_body(h).unwrap().position)
+        .collect();
+    for _ in 0..60 {
+        physics.step(1.0 / 60.0);
+    }
+    for (level, &h) in handles.iter().enumerate() {
+        assert!(
+            physics.is_asleep(h),
+            "box {level} woke after the tower slept"
+        );
+        assert_eq!(
+            physics.get_body(h).unwrap().position,
+            frozen[level],
+            "sleeping tower must not move (box {level})"
+        );
+    }
+    // Wake coherence: waking one member wakes the whole island.
+    physics.wake_island(handles[0].index());
+    for (level, &h) in handles.iter().enumerate() {
+        assert!(
+            !physics.is_asleep(h),
+            "waking box 0 must wake the tower (box {level} stayed asleep)"
+        );
+    }
+}
+
 /// Parked kinematics cost nothing: an unmoved zero-velocity kinematic
 /// plus a sleeping dynamic still take the fully-sleeping fast path —
 /// the driver snapshot must not invent phantom motion.
