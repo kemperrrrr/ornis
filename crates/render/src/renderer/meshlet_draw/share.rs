@@ -67,8 +67,9 @@ impl Renderer3D {
     }
 
     /// Test-only readback of the counts of the last frame's hierarchy walk
-    /// (`MeshletCull::walk_counts`): per pass the entries it was queued,
-    /// the last the pairs the walk found; [`None`] when the frame did not
+    /// (`MeshletCull::walk_counts`): per pass its entries (the first's
+    /// the listed instances times the seeds), the last the pairs the walk
+    /// found; [`None`] when the frame did not
     /// walk ([`meshlet_dag_walked`](Self::meshlet_dag_walked)).
     // qual:api — the external consumer is the frame A/B (a separate crate root), invisible to the in-crate call graph.
     #[cfg(feature = "test-util")]

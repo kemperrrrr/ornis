@@ -151,6 +151,51 @@ pub fn walk_dispatch(count: u32, row: u32) -> (u32, u32) {
     (x, groups.div_ceil(row))
 }
 
+/// What entries `slot..slot + count` of a pass add to its dispatch record
+/// (`x`, `y`, `z`), positions capped at `cap`, `row` workgroups per row:
+/// the growth of [`walk_dispatch`] from `slot` to `slot + count`, and `z`
+/// from `0` to `1` for the entries from slot `0`. [`walk_dispatch`] only
+/// grows with the count, and a pass's ranges tile its slots from `0`, so
+/// the additions of every range, in any order, sum to `walk_dispatch` of
+/// the pass's capped count and a `z` of `1` — or all `0` for no entries:
+/// the producers size the dispatch with relaxed atomic adds alone, and
+/// none waits for the others (see [`grow_dispatch`]).
+#[must_use]
+#[inline(always)]
+pub fn dispatch_growth(slot: u32, count: u32, cap: u32, row: u32) -> (u32, u32, u32) {
+    let end = slot + count;
+    let start = if slot < cap { slot } else { cap };
+    let end = if end < cap { end } else { cap };
+    let (x0, y0) = walk_dispatch(start, row);
+    let (x1, y1) = walk_dispatch(end, row);
+    let z = if slot == 0 && count > 0 { 1 } else { 0 };
+    (x1 - x0, y1 - y0, z)
+}
+
+/// Adds the [`dispatch_growth`] of entries `slot..slot + count` to
+/// dispatch record `record` of `dispatch` (zeroed by the host before the
+/// walk): one atomic add per word that grows, none for a range within the
+/// workgroups the ranges before it opened — most of them.
+#[inline(always)]
+pub fn grow_dispatch<const GROUP: u32, const BINDING: u32>(
+    dispatch: &Storage<AtomicU32, GROUP, BINDING, ReadWrite>,
+    record: u32,
+    (slot, count): (u32, u32),
+    (cap, row): (u32, u32),
+) {
+    let (x, y, z) = dispatch_growth(slot, count, cap, row);
+    let at = record * DISPATCH_WORDS;
+    if x > 0 {
+        dispatch.atomic_add(at, x);
+    }
+    if y > 0 {
+        dispatch.atomic_add(at + 1, y);
+    }
+    if z > 0 {
+        dispatch.atomic_add(at + 2, z);
+    }
+}
+
 /// The pass and instance of one queue entry under visit.
 #[derive(Clone, Copy)]
 struct Visit {
@@ -201,11 +246,20 @@ pub struct NodeVisit {
     pub next: Queue,
 }
 
+/// What [`walk_node`] did with an entry.
+#[derive(Clone, Copy)]
+pub struct Walked {
+    /// A leaf's members (none for a dropped or an inner node).
+    pub members: Children,
+    /// The slots an inner node's children took in the next pass's region:
+    /// the first and how many (none for a dropped node or a leaf).
+    pub queued: Children,
+}
+
 /// Visits a queue entry: drops it when its node's error surely does not
 /// show (`node_misses`), queues the instance with each child of an
-/// inner node for the next pass, and gives a leaf's members — none for a
-/// dropped or an inner node. Any bindings: the meshlet culling's walk
-/// visits its entries the same way.
+/// inner node for the next pass, and gives a leaf's members. Any
+/// bindings: the meshlet culling's walk visits its entries the same way.
 #[inline(always)]
 pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUNTS: u32>(
     visit: NodeVisit,
@@ -213,23 +267,35 @@ pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUN
     tree: &Storage<u32, 0, TREE, ReadOnly>,
     queue: &Storage<u32, 0, QUEUE, ReadWrite>,
     counts: &Storage<AtomicU32, 0, COUNTS, ReadWrite>,
-) -> Children {
+) -> Walked {
     let none = Children { first: 0, count: 0 };
     let node_culled = || node_misses(visit.model, load_node(nodes, visit.node), visit.view);
     let queue_up = |children| queue_children(queue, counts, visit.instance, children, visit.next);
     if node_culled() {
-        return none;
+        return Walked {
+            members: none,
+            queued: none,
+        };
     }
     let link = visit.node * LINK_WORDS;
     let first = tree.load(link);
     let span = tree.load(link + 1);
     if span < LEAF_BIT {
-        queue_up(Children { first, count: span });
-        return none;
+        let slot = queue_up(Children { first, count: span });
+        return Walked {
+            members: none,
+            queued: Children {
+                first: slot,
+                count: span,
+            },
+        };
     }
-    Children {
-        first,
-        count: span - LEAF_BIT,
+    Walked {
+        members: Children {
+            first,
+            count: span - LEAF_BIT,
+        },
+        queued: none,
     }
 }
 
@@ -254,10 +320,10 @@ fn load_node<const GROUP: u32, const BINDING: u32>(
 }
 
 /// Queues `instance` with each of `children` (nodes) for the next pass:
-/// one atomic add for the slots, then the entries. A region holds the
-/// widest depth, so the slots always fit; were they not to, the entries
-/// would be dropped rather than written past it. Any bindings, for
-/// [`walk_node`].
+/// one atomic add for the slots, then the entries; returns the first
+/// slot. A region holds the widest depth, so the slots always fit; were
+/// they not to, the entries would be dropped rather than written past it.
+/// Any bindings, for [`walk_node`].
 #[inline(always)]
 fn queue_children<const QUEUE: u32, const COUNTS: u32>(
     queue: &Storage<u32, 0, QUEUE, ReadWrite>,
@@ -265,10 +331,10 @@ fn queue_children<const QUEUE: u32, const COUNTS: u32>(
     instance: u32,
     children: Children,
     next: Queue,
-) {
+) -> u32 {
     let slot = counts.atomic_add(next.count_word, children.count);
     if slot + children.count > next.room {
-        return;
+        return slot;
     }
     let mut child = 0;
     while child < children.count {
@@ -277,6 +343,7 @@ fn queue_children<const QUEUE: u32, const COUNTS: u32>(
         queue.store(at + 1, children.first + child);
         child += 1;
     }
+    slot
 }
 
 /// Tests each member of a leaf as `cs_main_cluster_lod` does and marks
@@ -383,7 +450,7 @@ pub fn cs_main_dag_walk(
             room,
         },
     };
-    let members = walk_node(node_visit, &nodes, &tree, &queue, &counts);
+    let members = walk_node(node_visit, &nodes, &tree, &queue, &counts).members;
     let visit = Visit {
         view: node_visit.view,
         model: node_visit.model,

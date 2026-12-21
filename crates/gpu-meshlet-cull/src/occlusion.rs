@@ -12,7 +12,7 @@
 //!    host zeroes it before the phase). A pair past the deferred room
 //!    ([`ROOM_FIELD`]) is drawn instead: it errs toward drawing.
 //!    `cs_main_meshlet_pairs_early` does the same over the pairs of the
-//!    hierarchy walk ([`crate::walk`], bindings 15 and 18).
+//!    hierarchy walk ([`crate::walk`], bindings 15, 18 and 19).
 //! 2. The host draws the lists and rebuilds the pyramid from that depth.
 //! 3. `cs_main_meshlet_late_args` (one invocation) clamps the deferred
 //!    count to the room, stores it after the deferred pairs, and sizes the
@@ -210,7 +210,7 @@ fn defer_or_append(
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_pairs_early")]`.
-// qual:allow(srp, max_parameters=11) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_pairs_early(i32)`"
+// qual:allow(srp, max_parameters=12) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_pairs_early(i32)`"
 #[allow(clippy::too_many_arguments)]
 pub fn cs_main_meshlet_pairs_early(
     id: u32,
@@ -224,11 +224,12 @@ pub fn cs_main_meshlet_pairs_early(
     #[gpu(storage_buffer, group = 0, binding = 9)] deferred: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 10, read_only)] pyramid: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 19)] counts: Storage<AtomicU32, ReadWrite>,
 ) {
     let room = occlusion.field_u32::<ROOM_FIELD>();
     let count_word = occlusion.field_u32::<DEFERRED_WORD_FIELD>();
     let (object, meshlet, model, shape, list_stride) =
-        walked_pair!(id, (params, walk), (objects, bounds, walked));
+        walked_pair!(id, (params, walk), (objects, bounds, walked, counts));
     let kept = Kept {
         pair: (object, meshlet),
         sphere: world_sphere(model, shape),

@@ -1,13 +1,14 @@
 //! Host checks of the DAG geometry (#385): the flattened levels, the
-//! view's LOD scale, and the reference's LOD cut against the DAG's own CPU
-//! selection.
+//! view's LOD scale, the reference's LOD cut against the DAG's own CPU
+//! selection, and the walk's seeds.
 
 use std::collections::BTreeSet;
 
 use glam::{Mat4, Vec2, Vec3};
-use ornis_assets::cluster_dag::{ClusterDag, ClusterLod, DagView};
+use ornis_assets::cluster_dag::{ClusterDag, ClusterLod, DagView, GPU_LEAF_BIT};
 use ornis_assets::meshlets::MeshletSet;
 
+use super::seeds::{MAX_SEEDS, walk_seeds};
 use super::{CLUSTER_LOD_THRESHOLD, cluster_dag_meshlets, has_lod_cut, meshlets_in_bounds};
 use crate::cluster_lod::cluster_lod_scale;
 use crate::meshlet_cull::reference::{
@@ -336,4 +337,67 @@ fn the_walk_reads_each_node_s_bounds_from_its_record() {
         assert_eq!(record[at..at + 3], node.center);
         assert_eq!(record[NODE_BOUNDS_RADIUS_WORD as usize], node.radius);
     }
+}
+
+/// A tree's links (see `walk_seeds`): `(first, count)` per node, the leaf
+/// bit on a leaf's count.
+fn links(nodes: &[(u32, u32, bool)]) -> Vec<u32> {
+    nodes
+        .iter()
+        .flat_map(|&(first, count, leaf)| [first, count | if leaf { GPU_LEAF_BIT } else { 0 }])
+        .collect()
+}
+
+#[test]
+fn the_walk_starts_at_the_deepest_narrow_depth_with_the_leaves_above() {
+    // The root, three children (the first a leaf), four grandchildren.
+    let tree = links(&[
+        (1, 3, false),
+        (0, 2, true),
+        (4, 2, false),
+        (6, 2, false),
+        (2, 1, true),
+        (3, 1, true),
+        (4, 1, true),
+        (5, 1, true),
+    ]);
+    let (seeds, widths) = walk_seeds(&[1, 3, 4], &tree).expect("a hierarchy");
+    assert_eq!(
+        seeds,
+        [1, 4, 5, 6, 7],
+        "the leaf above, then the deepest depth"
+    );
+    assert_eq!(widths, [5], "one pass, over the seeds");
+    // Past the most seeds the walk starts above, and walks the rest.
+    let wide = [1, 8, MAX_SEEDS + 1, 10];
+    let nodes = wide.iter().sum::<u32>() as usize;
+    let tree = links(&vec![(0, 1, false); nodes]);
+    let (seeds, widths) = walk_seeds(&wide, &tree).expect("a hierarchy");
+    assert_eq!(seeds, (1..9).collect::<Vec<u32>>());
+    assert_eq!(widths, [8, MAX_SEEDS + 1, 10]);
+    assert_eq!(walk_seeds(&[], &[]), None, "no root");
+    assert_eq!(walk_seeds(&[1, 3], &tree[..4]), None, "links missing");
+}
+
+#[test]
+fn the_seeds_cover_every_leaf_of_a_dag_once() {
+    let bvh = sphere_dag().gpu_bvh();
+    let (seeds, widths) = walk_seeds(&bvh.widths, &bvh.tree).expect("a hierarchy");
+    assert!(seeds.len() as u32 <= MAX_SEEDS && !seeds.is_empty());
+    assert_eq!(widths[0], seeds.len() as u32);
+    assert!(widths.len() < bvh.widths.len(), "the seeds skip passes");
+    let span = |node: u32| (bvh.tree[node as usize * 2], bvh.tree[node as usize * 2 + 1]);
+    let leaves = |from: Vec<u32>| {
+        let (mut stack, mut found) = (from, Vec::new());
+        while let Some(node) = stack.pop() {
+            match span(node) {
+                (_, count) if count >= GPU_LEAF_BIT => found.push(node),
+                (first, count) => stack.extend(first..first + count),
+            }
+        }
+        found.sort_unstable();
+        found
+    };
+    let all = leaves(vec![0]);
+    assert_eq!(leaves(seeds), all, "each leaf under exactly one seed");
 }

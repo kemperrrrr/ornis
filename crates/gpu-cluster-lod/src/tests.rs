@@ -1,7 +1,7 @@
 use crate::lod::{
     LodBounds, LodView, Model, Sphere, error_margin, largest_scale, node_misses, selected,
 };
-use crate::walk::walk_dispatch;
+use crate::walk::{dispatch_growth, walk_dispatch};
 use crate::{DRAWN, KEEP_BAND, SKIPPED, WORKGROUP};
 
 /// The parent error of a root in the GPU records (`GPU_ROOT_ERROR`).
@@ -352,4 +352,53 @@ fn a_walk_pass_dispatches_whole_workgroups_over_its_entries() {
         assert!(x * y * WORKGROUP >= count && x <= 16, "{count}");
         assert!((x * (y - 1)) * WORKGROUP < count, "{count}: no idle row");
     }
+}
+
+/// Ranges per test pass.
+const RANGES: usize = 12;
+
+/// Sums the [`dispatch_growth`] of consecutive ranges of `sizes` taken in
+/// `order` (the ranges tile the slots from `0` as the atomic adds hand
+/// them out; the order is that of the adds' arrival).
+fn grown(
+    sizes: &[u32; RANGES],
+    order: &[usize; RANGES],
+    (cap, row): (u32, u32),
+) -> (u32, u32, u32) {
+    let mut slots = [0; RANGES];
+    for range in 1..RANGES {
+        slots[range] = slots[range - 1] + sizes[range - 1];
+    }
+    order.iter().fold((0, 0, 0), |(x, y, z), &range| {
+        let (dx, dy, dz) = dispatch_growth(slots[range], sizes[range], cap, row);
+        (x + dx, y + dy, z + dz)
+    })
+}
+
+/// The producers of a pass grow its dispatch record to exactly
+/// `walk_dispatch` of its capped count, `z` one, whatever order their adds
+/// land in — and leave it all zero for no entries.
+#[test]
+fn the_dispatch_growth_of_every_range_sums_to_the_pass_dispatch() {
+    let sizes = [3, 0, 8, 64, 1, 1, 61, 129, 0, 5, 700, 2];
+    let total: u32 = sizes.iter().sum();
+    let forward = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let backward = [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+    let shuffled = [7, 2, 10, 0, 5, 11, 3, 9, 1, 6, 4, 8];
+    for (cap, row) in [(u32::MAX, 4), (total, 1), (200, 2), (64, 8), (1, 3), (0, 5)] {
+        let capped = total.min(cap);
+        let (x, y) = walk_dispatch(capped, row);
+        let expected = (x, y, 1);
+        for order in [&forward, &backward, &shuffled] {
+            assert_eq!(
+                grown(&sizes, order, (cap, row)),
+                expected,
+                "cap {cap}, row {row}"
+            );
+        }
+    }
+    assert_eq!(grown(&[0; RANGES], &shuffled, (u32::MAX, 4)), (0, 0, 0));
+    // A range inside the workgroups opened before it adds nothing.
+    assert_eq!(dispatch_growth(10, 5, u32::MAX, 4), (0, 0, 0));
+    assert_eq!(dispatch_growth(60, 5, u32::MAX, 4), (1, 0, 0));
 }
