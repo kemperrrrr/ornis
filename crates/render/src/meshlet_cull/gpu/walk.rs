@@ -14,7 +14,7 @@
 //! appends to the lists — or, with the two Hi-Z phases or the triangle
 //! stream, defers or streams as their entries do. The args entry (one
 //! workgroup) counts and sizes the first pass; each pass is then one
-//! indirect dispatch, sized by the invocations of the pass before as they
+//! indirect dispatch, sized by the workgroups of the pass before as they
 //! queue (the dispatch records zeroed with the counts), all in the
 //! culling's compute pass after the args dispatches that reset the
 //! instance counts. See the kernel's `walk` module docs for the passes and

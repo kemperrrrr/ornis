@@ -60,6 +60,10 @@ use ornis_gpu_shader::gpu_entry;
 use crate::lod::{LodView, Model, Sphere, node_misses, selected};
 use crate::{DRAWN, EYE_FIELD, LOD_SCALE_FIELD, LOD_WORDS, WORKGROUP, load_lod, load_model};
 
+mod dispatch;
+
+pub use dispatch::{dispatch_growth, grow_dispatch, walk_dispatch};
+
 /// The pass record (`48` bytes, laid out like the host struct): the eye
 /// as a `vec4`, the LOD scale, then `u32`s up to [`DEPTH_FIELD`] (padded
 /// to a `vec4`).
@@ -136,66 +140,6 @@ pub const DISPATCH_WORDS: u32 = 3;
 /// under a node the walk skips.
 pub const NODE_BAND: f32 = 1.0 / 4096.0;
 
-/// The workgroups of a walk pass over `count` entries, at most `row` per
-/// row (at least one): `(x, y)` of its dispatch record, `x · y`
-/// workgroups of [`WORKGROUP`] invocations covering every entry. The
-/// clamp keeps the division from a panic path: its call would link the
-/// dependency closure into the meshlet culling's module, whose entries'
-/// uniform struct ids clash with this crate's.
-#[must_use]
-#[inline(always)]
-pub fn walk_dispatch(count: u32, row: u32) -> (u32, u32) {
-    let row = if row > 0 { row } else { 1 };
-    let groups = count.div_ceil(WORKGROUP);
-    let x = if groups < row { groups } else { row };
-    (x, groups.div_ceil(row))
-}
-
-/// What entries `slot..slot + count` of a pass add to its dispatch record
-/// (`x`, `y`, `z`), positions capped at `cap`, `row` workgroups per row:
-/// the growth of [`walk_dispatch`] from `slot` to `slot + count`, and `z`
-/// from `0` to `1` for the entries from slot `0`. [`walk_dispatch`] only
-/// grows with the count, and a pass's ranges tile its slots from `0`, so
-/// the additions of every range, in any order, sum to `walk_dispatch` of
-/// the pass's capped count and a `z` of `1` — or all `0` for no entries:
-/// the producers size the dispatch with relaxed atomic adds alone, and
-/// none waits for the others (see [`grow_dispatch`]).
-#[must_use]
-#[inline(always)]
-pub fn dispatch_growth(slot: u32, count: u32, cap: u32, row: u32) -> (u32, u32, u32) {
-    let end = slot + count;
-    let start = if slot < cap { slot } else { cap };
-    let end = if end < cap { end } else { cap };
-    let (x0, y0) = walk_dispatch(start, row);
-    let (x1, y1) = walk_dispatch(end, row);
-    let z = if slot == 0 && count > 0 { 1 } else { 0 };
-    (x1 - x0, y1 - y0, z)
-}
-
-/// Adds the [`dispatch_growth`] of entries `slot..slot + count` to
-/// dispatch record `record` of `dispatch` (zeroed by the host before the
-/// walk): one atomic add per word that grows, none for a range within the
-/// workgroups the ranges before it opened — most of them.
-#[inline(always)]
-pub fn grow_dispatch<const GROUP: u32, const BINDING: u32>(
-    dispatch: &Storage<AtomicU32, GROUP, BINDING, ReadWrite>,
-    record: u32,
-    (slot, count): (u32, u32),
-    (cap, row): (u32, u32),
-) {
-    let (x, y, z) = dispatch_growth(slot, count, cap, row);
-    let at = record * DISPATCH_WORDS;
-    if x > 0 {
-        dispatch.atomic_add(at, x);
-    }
-    if y > 0 {
-        dispatch.atomic_add(at + 1, y);
-    }
-    if z > 0 {
-        dispatch.atomic_add(at + 2, z);
-    }
-}
-
 /// The pass and instance of one queue entry under visit.
 #[derive(Clone, Copy)]
 struct Visit {
@@ -246,20 +190,56 @@ pub struct NodeVisit {
     pub next: Queue,
 }
 
-/// What [`walk_node`] did with an entry.
+/// What an entry's node holds for the walk: nothing when its error
+/// surely does not show (`node_misses`), else an inner node's children
+/// (a range of node indices) or a leaf's members (a range of tree words).
 #[derive(Clone, Copy)]
-pub struct Walked {
-    /// A leaf's members (none for a dropped or an inner node).
+pub struct Expanded {
+    /// An inner node's children.
+    pub children: Children,
+    /// A leaf's members.
     pub members: Children,
-    /// The slots an inner node's children took in the next pass's region:
-    /// the first and how many (none for a dropped node or a leaf).
-    pub queued: Children,
+}
+
+/// Expands node `node` of an instance with model `model` under `view`
+/// (see [`Expanded`]), writing nothing: [`walk_node`] queues the children
+/// itself, the meshlet culling's walk gathers its workgroup's first. Any
+/// bindings.
+#[inline(always)]
+pub fn expand_node<const NODES: u32, const TREE: u32>(
+    (model, node, view): (Model, u32, LodView),
+    nodes: &Storage<f32, 0, NODES, ReadOnly>,
+    tree: &Storage<u32, 0, TREE, ReadOnly>,
+) -> Expanded {
+    let none = Children { first: 0, count: 0 };
+    if node_misses(model, load_node(nodes, node), view) {
+        return Expanded {
+            children: none,
+            members: none,
+        };
+    }
+    let link = node * LINK_WORDS;
+    let first = tree.load(link);
+    let span = tree.load(link + 1);
+    if span < LEAF_BIT {
+        return Expanded {
+            children: Children { first, count: span },
+            members: none,
+        };
+    }
+    Expanded {
+        children: none,
+        members: Children {
+            first,
+            count: span - LEAF_BIT,
+        },
+    }
 }
 
 /// Visits a queue entry: drops it when its node's error surely does not
-/// show (`node_misses`), queues the instance with each child of an
-/// inner node for the next pass, and gives a leaf's members. Any
-/// bindings: the meshlet culling's walk visits its entries the same way.
+/// show, queues the instance with each child of an inner node for the
+/// next pass, and returns a leaf's members ([`expand_node`]; none for an
+/// inner or a dropped node). Any bindings.
 #[inline(always)]
 pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUNTS: u32>(
     visit: NodeVisit,
@@ -267,36 +247,12 @@ pub fn walk_node<const NODES: u32, const TREE: u32, const QUEUE: u32, const COUN
     tree: &Storage<u32, 0, TREE, ReadOnly>,
     queue: &Storage<u32, 0, QUEUE, ReadWrite>,
     counts: &Storage<AtomicU32, 0, COUNTS, ReadWrite>,
-) -> Walked {
-    let none = Children { first: 0, count: 0 };
-    let node_culled = || node_misses(visit.model, load_node(nodes, visit.node), visit.view);
-    let queue_up = |children| queue_children(queue, counts, visit.instance, children, visit.next);
-    if node_culled() {
-        return Walked {
-            members: none,
-            queued: none,
-        };
+) -> Children {
+    let expanded = expand_node((visit.model, visit.node, visit.view), nodes, tree);
+    if expanded.children.count > 0 {
+        queue_children(queue, counts, visit.instance, expanded.children, visit.next);
     }
-    let link = visit.node * LINK_WORDS;
-    let first = tree.load(link);
-    let span = tree.load(link + 1);
-    if span < LEAF_BIT {
-        let slot = queue_up(Children { first, count: span });
-        return Walked {
-            members: none,
-            queued: Children {
-                first: slot,
-                count: span,
-            },
-        };
-    }
-    Walked {
-        members: Children {
-            first,
-            count: span - LEAF_BIT,
-        },
-        queued: none,
-    }
+    expanded.members
 }
 
 /// The LOD sphere of node `node` in the node records (any binding, for
@@ -320,8 +276,7 @@ fn load_node<const GROUP: u32, const BINDING: u32>(
 }
 
 /// Queues `instance` with each of `children` (nodes) for the next pass:
-/// one atomic add for the slots, then the entries; returns the first
-/// slot. A region holds the widest depth, so the slots always fit; were
+/// one atomic add for the slots, then the entries. A region holds the widest depth, so the slots always fit; were
 /// they not to, the entries would be dropped rather than written past it.
 /// Any bindings, for [`walk_node`].
 #[inline(always)]
@@ -331,10 +286,10 @@ fn queue_children<const QUEUE: u32, const COUNTS: u32>(
     instance: u32,
     children: Children,
     next: Queue,
-) -> u32 {
+) {
     let slot = counts.atomic_add(next.count_word, children.count);
     if slot + children.count > next.room {
-        return slot;
+        return;
     }
     let mut child = 0;
     while child < children.count {
@@ -343,7 +298,6 @@ fn queue_children<const QUEUE: u32, const COUNTS: u32>(
         queue.store(at + 1, children.first + child);
         child += 1;
     }
-    slot
 }
 
 /// Tests each member of a leaf as `cs_main_cluster_lod` does and marks
@@ -450,7 +404,7 @@ pub fn cs_main_dag_walk(
             room,
         },
     };
-    let members = walk_node(node_visit, &nodes, &tree, &queue, &counts).members;
+    let members = walk_node(node_visit, &nodes, &tree, &queue, &counts);
     let visit = Visit {
         view: node_visit.view,
         model: node_visit.model,
