@@ -64,6 +64,19 @@ pub mod gpu_culling;
 /// `RenderWorld` extraction + `ornis-wasm`, not through this module.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_resources;
+/// Shared GPU-test context (cached instance/adapter, serialized device
+/// creation) behind the headless test bootstraps and the integration-test /
+/// bench harnesses: one `wgpu::Instance`/`wgpu::Adapter` per process and a
+/// global lock around every `request_device`.
+///
+/// `#[doc(hidden)]`: public only so integration-test and bench binaries
+/// (separate crate roots that never compile this library under `cfg(test)`)
+/// reach it under the `test-util` feature; the package's own dev-dependency
+/// on itself enables that feature for every test and bench build. Not a
+/// stable API.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod gpu_test;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
 pub mod ibl;
 mod legacy_tangent;
@@ -140,7 +153,11 @@ pub fn gpu_required() -> bool {
 /// has them, as the runner and the shell do.
 ///
 /// This is the single bootstrap every GPU-gated test and bench calls, so
-/// they share one code path instead of three near-copies. When
+/// they share one code path instead of three near-copies. The instance and
+/// adapter are cached per process and device creation is serialized by a
+/// global lock (see the `gpu_test` module); `WGPU_BACKEND` selects the
+/// instance backends, falling back to all of them when it is unset, empty,
+/// or names no known backend. When
 /// [`gpu_required`] holds (`ORNIS_REQUIRE_GPU` — non-empty, not `"0"`; the
 /// CI `test` shard sets `=1`) a missing adapter or device panics instead of
 /// returning `None`, so it can never turn a GPU gate into a pass; unset or
@@ -198,60 +215,35 @@ pub fn try_profile_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 /// [`try_profile_headless_device`]), and `label` names the calling
 /// bootstrap in the skip and assert messages (one skip path, reported for
 /// every caller).
+///
+/// The instance/adapter come from the shared `gpu_test` context and the
+/// device from its cache, so parallel GPU tests never race the Vulkan
+/// loader with concurrent `vkCreateDevice`/`vkDestroyDevice` (issue #143).
 #[cfg(any(test, feature = "test-util"))]
 fn headless_device(
     label: &str,
     wanted: wgpu::Features,
     raise_storage_limit: bool,
 ) -> Option<(wgpu::Device, wgpu::Queue)> {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            display: None,
-        });
-        let adapter = match instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-        {
-            Ok(adapter) => adapter,
-            Err(err) => {
-                assert!(
-                    !gpu_required(),
-                    "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {err}"
-                );
-                eprintln!("SKIPPED ({label}): no wgpu adapter — GPU gate skipped");
-                return None;
-            }
-        };
-        let adapter_limits = adapter.limits();
-        let required_limits = if raise_storage_limit {
-            wgpu::Limits {
-                max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
-                ..wgpu::Limits::default()
-            }
-        } else {
-            wgpu::Limits::default()
-        };
-        let descriptor = wgpu::DeviceDescriptor {
-            required_features: wanted & adapter.features(),
-            required_limits,
-            ..Default::default()
-        };
-        match adapter.request_device(&descriptor).await {
-            Ok(pair) => Some(pair),
-            Err(err) => {
-                assert!(
-                    !gpu_required(),
-                    "ORNIS_REQUIRE_GPU is set but no wgpu device: {err}"
-                );
-                eprintln!("SKIPPED ({label}): no wgpu device — GPU gate skipped");
-                None
-            }
+    if let Err(error) = gpu_test::context() {
+        assert!(
+            !gpu_required(),
+            "ORNIS_REQUIRE_GPU is set but no wgpu adapter: {error}"
+        );
+        eprintln!("SKIPPED ({label}): no wgpu adapter ({error}) — GPU gate skipped");
+        return None;
+    }
+    match gpu_test::device(wanted, raise_storage_limit) {
+        Ok(pair) => Some(pair),
+        Err(error) => {
+            assert!(
+                !gpu_required(),
+                "ORNIS_REQUIRE_GPU is set but no wgpu device: {error}"
+            );
+            eprintln!("SKIPPED ({label}): no wgpu device ({error}) — GPU gate skipped");
+            None
         }
-    })
+    }
 }
 
 /// Copies `bytes` from `src` into a mapping buffer and reads them back

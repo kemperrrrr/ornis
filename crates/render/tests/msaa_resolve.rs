@@ -154,7 +154,7 @@ fn render_plan_pixels(
 
 #[test]
 fn msaa_4x_resolve_is_deterministic_and_close_to_1x() {
-    let Some((adapter, device, queue)) = pollster::block_on(common::request_device()) else {
+    let Some((adapter, device, queue)) = common::request_device() else {
         eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
         return;
     };
@@ -256,7 +256,7 @@ fn msaa_plan_renders_nonblack_at_negotiated_count() {
     // at the same negotiated count) must render the sphere, not a clear
     // color. On the documented 1x fallback this exercises the 1x plan
     // path; on true 4x it proves the pool MSAA + renderer-resolve wiring.
-    let Some((adapter, device, queue)) = pollster::block_on(common::request_device()) else {
+    let Some((adapter, device, queue)) = common::request_device() else {
         eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
         return;
     };

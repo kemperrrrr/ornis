@@ -248,6 +248,16 @@ active-100k) и #112.
   rigid+soft»; XPBD-путь для soft остаётся запасным (issues
   #348, #349 и #350). Для жидкостей (PLAN D2) рекомендация
   «брать XPBD, не AVBD» не меняется.
+  **2026-12-20:** CPU-деформации в AVBD: `avbd/deform/` (StVK-ткань +
+  двугранный изгиб, Neo-Hookean тетраэдры, пины как hard-констрейнты)
+  шагают в общем AVBD-цикле; XPBD-путь soft не тронут и остаётся
+  путём по умолчанию до A/B. Rigid↔soft привязка и
+  `Engine`-интеграция (сон, события, снапшоты) остаются S4–S6
+  (#349, #350).
+  **2026-12-21:** контакты деформируемых (#349): self-collision
+  (particle–particle, vertex–triangle, edge–edge) и particle–rigid
+  AVBD-рядами с трением и warm start внутри того же итерационного
+  цикла; DAT-усечение (C5a/C5b) и attachment-ряды остаются на #350.
 
 ## Актуализация 2026-09-20: SI-переименование, GameWorld, иерархия физики, xtask e2e
 
@@ -375,8 +385,9 @@ active-100k) и #112.
   Quality-гейт шардирован (fast/clippy/test/gpu/docs + сводный report);
   локально то же самое — `cargo xtask quality --ci`.
 - **Остаток по solver-треку:** GPU AVBD rung 3 (residual, поза, contact и
-  Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring/Wheel/Motor joint rows (лимиты
-  включительно), оба
+  Ball/Fixed/Revolute/Prismatic/Distance/Rope/Spring/Wheel/SixDof/Gear/Motor
+  joint rows (лимиты включительно; gear фаза обновляется на хосте раз за шаг,
+  ряд и dual — на устройстве), оба
   dual-update из device scene на устройстве;
   device-resident loop всего `ITERS`-шага ✅ (#296): все colours, duals и
   итерации идут одной submission, позы и dual state читаются один раз за

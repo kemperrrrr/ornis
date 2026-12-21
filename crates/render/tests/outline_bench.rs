@@ -87,26 +87,13 @@ impl Bench<'_> {
 }
 
 fn open() -> Option<(wgpu::Device, wgpu::Queue, bool)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        backend_options: wgpu::BackendOptions::default(),
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        display: None,
-    });
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
     let wanted = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
-    let features = wanted & adapter.features();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("outline bench"),
-        required_features: features,
-        required_limits: wgpu::Limits::default(),
-        ..Default::default()
-    }))
-    .ok()?;
-    let timed = features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+    // One shared instance/adapter and a serialized, cached device (#527);
+    // `wanted` is intersected with the adapter's features there.
+    let (device, queue) = ornis_render::gpu_test::device(wanted, false).ok()?;
+    let timed = device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
     Some((device, queue, timed))
 }
 

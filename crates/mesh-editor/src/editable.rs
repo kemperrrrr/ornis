@@ -30,6 +30,12 @@ pub struct EditableMesh {
     pub dirty: crate::MeshDirty,
     /// Frame-budget telemetry of the split.
     pub stats: crate::FrameStats,
+    /// Shading-normal rule of the display copy ([`Self::shaded_view`]).
+    ///
+    /// Defaults to [`crate::NormalMode::Smooth`]. The rule never changes the
+    /// working topology: split modes duplicate vertices only in the view
+    /// handed to the GPU, so boolean/exact ops keep a welded mesh.
+    pub normal_mode: crate::NormalMode,
 }
 
 impl EditableMesh {
@@ -42,12 +48,34 @@ impl EditableMesh {
             base_seq: 0,
             dirty: crate::MeshDirty::new(),
             stats: crate::FrameStats::default(),
+            normal_mode: crate::NormalMode::Smooth,
         }
     }
 
     /// Currently displayed mesh: preview when present, else base.
     pub fn view(&self) -> &crate::MeshData {
         self.preview.as_ref().unwrap_or(&self.base)
+    }
+
+    /// Mesh to display or upload: [`Self::view`] with [`Self::normal_mode`]
+    /// applied.
+    ///
+    /// Borrowed for the topology-preserving modes (`Smooth` is what the
+    /// preview ops maintain, `Imported` keeps the stored lane); owned and
+    /// vertex-split for `Flat`/`AutoSmooth`. The working mesh is never
+    /// replaced, so a split view cannot leak into the next edit.
+    // qual:api — public display/upload entry; the editor track is the in-tree consumer.
+    pub fn shaded_view(&self) -> std::borrow::Cow<'_, crate::MeshData> {
+        match self.normal_mode {
+            crate::NormalMode::Flat | crate::NormalMode::AutoSmooth { .. } => {
+                let mut shaded = self.view().clone();
+                crate::recompute_normals(&mut shaded, None, self.normal_mode);
+                std::borrow::Cow::Owned(shaded)
+            }
+            crate::NormalMode::Smooth | crate::NormalMode::Imported => {
+                std::borrow::Cow::Borrowed(self.view())
+            }
+        }
     }
 
     /// Apply a rigid transform incrementally (`O(n)` over vertices).
@@ -121,7 +149,7 @@ impl EditableMesh {
             }
             affected.push(f as u32);
         }
-        crate::recompute_normals(mesh, None);
+        crate::recompute_normals(mesh, None, crate::NormalMode::Smooth);
         self.finish_preview(
             crate::MeshDirty::TOPO | crate::MeshDirty::NORMALS,
             &affected,
@@ -153,7 +181,7 @@ impl EditableMesh {
                 new_indices.extend([a, mab, mca, mab, b, mbc, mca, mbc, c, mab, mbc, mca]);
             }
             mesh.indices = new_indices;
-            crate::recompute_normals(mesh, None);
+            crate::recompute_normals(mesh, None, crate::NormalMode::Smooth);
             affected.extend(0..mesh.triangle_count() as u32);
         }
         self.finish_preview(
@@ -533,5 +561,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(edit.preview.is_some(), "newer preview survives");
+    }
+
+    #[test]
+    fn split_normal_mode_only_shapes_the_shaded_view() {
+        let mut edit = EditableMesh::new(crate::MeshData::unit_box());
+        let welded = edit.view().vertex_count();
+        assert!(matches!(edit.shaded_view(), std::borrow::Cow::Borrowed(_)));
+        edit.normal_mode = crate::NormalMode::Flat;
+        assert_eq!(edit.shaded_view().vertex_count(), 36, "flat splits corners");
+        assert_eq!(
+            edit.view().vertex_count(),
+            welded,
+            "the working mesh stays welded"
+        );
+        // A preview op keeps the working mesh welded too; the view is split
+        // on demand.
+        edit.apply_extrude(&[0], 0.1);
+        assert!(edit.view().vertex_count() > welded);
+        assert_eq!(
+            edit.shaded_view().vertex_count(),
+            3 * edit.view().triangle_count()
+        );
+    }
+
+    #[test]
+    fn transform_keeps_the_normal_mode() {
+        let mut edit = EditableMesh::new(crate::MeshData::unit_box());
+        let mode = crate::NormalMode::AutoSmooth {
+            angle_degrees: 40.0,
+        };
+        edit.normal_mode = mode;
+        edit.apply_transform(glam::Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        assert_eq!(edit.normal_mode, mode, "transform only moves normals");
+        assert!(matches!(edit.shaded_view(), std::borrow::Cow::Owned(_)));
     }
 }

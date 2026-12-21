@@ -99,6 +99,14 @@ fn entity_from_primitive(model: &Model, index: usize, primitive: &ModelPrimitive
         mesh: MeshDesc::Custom { positions, indices },
         material: material_from_gltf(&primitive.material),
         mesh_attributes: Some(crate::scene::MeshAttributes {
+            normal_mode: if primitive.mesh.normals.is_some() {
+                crate::scene::NormalMode::Imported
+            } else {
+                // No NORMAL: glTF means "generate". Recorded explicitly so
+                // authored TANGENT (if any) is not paired with regenerated
+                // normals; the upload falls back to the same smooth rule.
+                crate::scene::NormalMode::Smooth
+            },
             normals: primitive.mesh.normals.clone(),
             uvs: primitive.mesh.uvs.clone(),
             tangents: primitive.mesh.tangents.clone(),
@@ -431,6 +439,26 @@ mod tests {
         let b: crate::scene::MeshAttributes = serde_json::from_str(json).unwrap();
         assert_eq!(a, b);
         assert!(a.mesh_views.is_none());
+        assert_eq!(a.normal_mode, crate::scene::NormalMode::Imported);
+        // The default mode stays off the wire; an explicit one round-trips.
+        assert!(!ron::to_string(&a).unwrap().contains("normal_mode"));
+        let flat = crate::scene::MeshAttributes {
+            normal_mode: crate::scene::NormalMode::AutoSmooth {
+                angle_degrees: 45.0,
+            },
+            ..Default::default()
+        };
+        let text = ron::to_string(&flat).unwrap();
+        assert!(text.contains("normal_mode"));
+        assert_eq!(
+            ron::from_str::<crate::scene::MeshAttributes>(&text).unwrap(),
+            flat
+        );
+        let json = serde_json::to_string(&flat).unwrap();
+        assert_eq!(
+            serde_json::from_str::<crate::scene::MeshAttributes>(&json).unwrap(),
+            flat
+        );
     }
 
     #[test]

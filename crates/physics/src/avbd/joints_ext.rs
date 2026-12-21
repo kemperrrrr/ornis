@@ -916,5 +916,8 @@ impl AvbdEngine {
             g.lam_l[0] += g.pen_l[0] * c;
             g.pen_l[0] = (g.pen_l[0] + BETA * c.abs()).min(LIM_PEN_MAX);
         }
+        // Particle contacts last: their rows act on both blocks (rigid side
+        // and particle side), so their duals commit after the rigid duals.
+        self.soft_contact_dual_update();
     }
 }

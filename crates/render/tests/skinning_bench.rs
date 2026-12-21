@@ -283,28 +283,12 @@ fn storage(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// A headless device; `timed` says whether timestamps are available.
+/// A headless device from the shared test context (#527); `timed` says
+/// whether timestamps are available.
 fn open() -> Option<(wgpu::Device, wgpu::Queue, bool)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        memory_budget_thresholds: Default::default(),
-        backend_options: Default::default(),
-        display: None,
-    });
-    let adapter =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
-    let wanted = wgpu::Features::TIMESTAMP_QUERY;
-    let features = wanted & adapter.features();
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("skinning bench"),
-        required_features: features,
-        required_limits: wgpu::Limits::default(),
-        ..Default::default()
-    }))
-    .ok()?;
-    let timed = features.contains(wgpu::Features::TIMESTAMP_QUERY);
+    let (device, queue) =
+        ornis_render::gpu_test::device(wgpu::Features::TIMESTAMP_QUERY, false).ok()?;
+    let timed = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
     Some((device, queue, timed))
 }
 

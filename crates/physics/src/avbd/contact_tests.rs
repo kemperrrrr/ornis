@@ -184,3 +184,67 @@ fn tangent_basis_is_orthonormal() {
         assert!((t1.length() - 1.0).abs() < 1e-6);
     }
 }
+
+/// Assert every body's CSR slice is exactly the sequence a full scan would
+/// visit, in the same order. `solve_body`'s row stamping is unchanged, so
+/// equal sequences mean bit-identical results.
+fn assert_pair_csr_matches_scan(engine: &mut AvbdEngine) {
+    engine.pair_csr.ensure(engine.bodies.len(), &engine.pairs);
+    for h in 0..engine.bodies.len() {
+        let (start, count) = engine.pair_csr.range(h);
+        let csr: Vec<usize> = (start..start + count)
+            .map(|slot| engine.pair_csr.pair(slot))
+            .collect();
+        let scan: Vec<usize> = (0..engine.pairs.len())
+            .filter(|&pi| engine.pairs[pi].a == h || engine.pairs[pi].b == h)
+            .collect();
+        assert_eq!(csr, scan, "body {h}: CSR must be the scan sequence");
+    }
+}
+
+#[test]
+fn pair_csr_matches_scan_on_a_generated_scene() {
+    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(50.0, 1.0, 50.0),
+        0.0,
+    ));
+    for i in 0..6 {
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(i as f32 * 0.3 - 0.75, 0.4 + i as f32 * 0.5, 0.0),
+            Vec3::splat(0.4),
+            1.0,
+        ));
+    }
+    engine.add_body(RigidBody::new_sphere(Vec3::new(0.2, 1.5, 0.1), 0.5, 1.0));
+    engine.ensure_scratch();
+    engine.pos0 = engine.bodies.iter().map(|b| b.position).collect();
+    engine.rot0 = engine.bodies.iter().map(|b| b.orientation).collect();
+    engine.generate_pairs();
+    assert!(engine.pairs.len() > 1, "scene must produce contact pairs");
+    assert_pair_csr_matches_scan(&mut engine);
+}
+
+#[test]
+fn pair_csr_tracks_pair_mutations_through_steps() {
+    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(50.0, 1.0, 50.0),
+        0.0,
+    ));
+    for i in 0..4 {
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(0.1 * i as f32, 0.4 + 0.81 * i as f32, 0.0),
+            Vec3::splat(0.4),
+            1.0,
+        ));
+    }
+    // Pairs are pushed and swap-removed while the stacks settle; a missed
+    // invalidation leaves a stale order and fails the scan comparison.
+    for _ in 0..8 {
+        engine.step(DT_STEP);
+        assert_pair_csr_matches_scan(&mut engine);
+    }
+}

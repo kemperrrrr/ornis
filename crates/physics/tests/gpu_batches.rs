@@ -31,6 +31,22 @@ fn poses_from(bodies: &[RigidBody]) -> Vec<GpuAvbdPose> {
         .collect()
 }
 
+/// Revolute joint spec shared by the every-kind roster: one construction,
+/// parameterized by limit and motor.
+fn hinge_spec(
+    limit: Option<ornis_physics::RevoluteLimit>,
+    motor: Option<ornis_physics::RevoluteMotor>,
+) -> ornis_physics::JointKind {
+    ornis_physics::JointKind::Revolute {
+        local_anchor_a: Vec3::ZERO,
+        local_anchor_b: Vec3::ZERO,
+        local_axis_a: Vec3::Y,
+        local_axis_b: Vec3::Y,
+        limit,
+        motor,
+    }
+}
+
 /// Create a rung-3 solver and run one `cs_main_multi` sweep over already-staged
 /// inputs, writing the solved deltas back into `bodies`.
 fn sweep_staged(
@@ -1146,25 +1162,31 @@ fn avbd_diag_solve_device_round_trip() {
     });
     // Bindings 0 and 1 are read-only in the artifact; only the delta is
     // read-write.
-    let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+    let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
+        ty,
         count: None,
     };
-    let uniform = |binding: u32| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+    let storage = |binding: u32, read_only: bool| {
+        entry(
+            binding,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        )
+    };
+    let uniform = |binding: u32| {
+        entry(
+            binding,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        )
     };
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("physics_avbd_diag"),
@@ -2010,10 +2032,10 @@ fn avbd_gpu_step_runs_hinge_and_slider_without_fallback() {
 }
 
 /// Every device-supported joint kind in one scene: ball, fixed, hinge, slider,
-/// rod, rope and spring all run through the whole device step with no fallback
-/// and stay on the CPU trajectory.
+/// rod, rope, spring, wheel, motor and six-DOF all run through the whole device
+/// step with no fallback and stay on the CPU trajectory.
 #[test]
-// qual:allow(complexity, max_function_lines=188) reason: "one scene builds every supported kind and compares the whole trajectory; splitting would hide the roster"
+// qual:allow(complexity, max_function_lines=240) reason: "one scene builds every supported kind (gear included) and compares the whole trajectory; splitting would hide the roster"
 fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     let Some((device, queue)) = create_test_device() else {
         eprintln!(
@@ -2023,7 +2045,7 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     };
     use ornis_physics::avbd::AvbdEngine;
     use ornis_physics::{
-        JointKind, JointMotor, MotorKind, MotorModel, PrismaticLimit, PrismaticMotor,
+        AxisConfig, JointKind, JointMotor, MotorKind, MotorModel, PrismaticLimit, PrismaticMotor,
         RevoluteLimit, RevoluteMotor, SpringIntegration, WheelSuspension,
     };
 
@@ -2040,6 +2062,8 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
 
     let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
     let zero = (Vec3::ZERO, Vec3::ZERO);
+    // One hinge spec source for the limited hinge and both gear sides.
+    let hinge_base = hinge_spec(None, None);
     let (a, b) = spawn(&mut cpu, 0.0, 2.0);
     cpu.add_joint(
         a,
@@ -2064,20 +2088,16 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     cpu.add_joint(
         a,
         b,
-        JointKind::Revolute {
-            local_anchor_a: zero.0,
-            local_anchor_b: zero.1,
-            local_axis_a: Vec3::Y,
-            local_axis_b: Vec3::Y,
-            limit: Some(RevoluteLimit {
+        hinge_spec(
+            Some(RevoluteLimit {
                 min: -0.5,
                 max: 0.5,
             }),
-            motor: Some(RevoluteMotor {
+            Some(RevoluteMotor {
                 target_speed: 1.5,
                 max_torque: 4.0,
             }),
-        },
+        ),
     )
     .expect("hinge joint");
     let (a, b) = spawn(&mut cpu, 9.0, 2.0);
@@ -2176,6 +2196,50 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
         },
     )
     .expect("motor joint");
+    let (a, b) = spawn(&mut cpu, 30.0, 1.5);
+    cpu.add_joint(
+        a,
+        b,
+        JointKind::SixDof {
+            local_anchor_a: zero.0,
+            local_anchor_b: zero.1,
+            linear: [
+                AxisConfig::Locked,
+                AxisConfig::Limited {
+                    min: -0.1,
+                    max: 0.1,
+                },
+                AxisConfig::Free,
+            ],
+            angular: [
+                AxisConfig::Free,
+                AxisConfig::Limited {
+                    min: -0.2,
+                    max: 0.2,
+                },
+                AxisConfig::Locked,
+            ],
+        },
+    )
+    .expect("six-DOF joint");
+    let (a, b) = spawn(&mut cpu, 33.0, 1.5);
+    let (c, d) = spawn(&mut cpu, 36.0, 1.5);
+    let gear_a = cpu
+        .add_joint(a, b, hinge_base)
+        .expect("gear hinge on side A");
+    let gear_b = cpu
+        .add_joint(c, d, hinge_base)
+        .expect("gear hinge on side B");
+    cpu.add_joint(
+        a,
+        c,
+        JointKind::Gear {
+            joint_a: gear_a,
+            joint_b: gear_b,
+            ratio: 2.0,
+        },
+    )
+    .expect("gear joint");
     assert!(cpu.gpu_scene_supported(), "every staged kind is covered");
     let mut gpu = cpu.clone();
     // qual:allow(dry, fragment) reason: "the attached-solver setup repeats every device test; extracting it would hide the capacities"
@@ -2203,77 +2267,94 @@ fn avbd_gpu_step_runs_every_supported_joint_kind_without_fallback() {
     }
 }
 
-/// B3 gate: a joint kind the GPU staging cannot emit falls back to the CPU.
-///
-/// Gear and SixDof are not staged (gear coordinates two other joints with
-/// engine-held phase memory; six-DOF's device dual is not dispatched yet), so
-/// the sweep has to decline the scene and let the counter record it.
+/// Gear runs through the whole device step beside a contact stack: the
+/// four-body row is staged, the colouring separates it, the dual is updated on
+/// device and the CPU trajectory is tracked with no fallback.
 #[test]
-fn avbd_gpu_sweep_falls_back_on_unsupported_joint() {
+fn avbd_gpu_step_runs_gear_without_fallback() {
     let Some((device, queue)) = create_test_device() else {
-        eprintln!("avbd_gpu_sweep_falls_back_on_unsupported_joint: no adapter — skipped");
+        eprintln!("avbd_gpu_step_runs_gear_without_fallback: no adapter — skipped");
         return;
     };
     use ornis_physics::JointKind;
-    // qual:allow(dry, fragment) reason: "the engine setup repeats every joint device test; the joint spec below is the subject"
-    let mut engine = ornis_physics::avbd::AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
-    let a = engine.add_body(RigidBody::new_box(
-        Vec3::new(0.0, 2.0, 0.0),
-        Vec3::splat(0.2),
-        0.0,
-    ));
-    let b = engine.add_body(RigidBody::new_box(
-        Vec3::new(0.0, 1.0, 0.0),
-        Vec3::splat(0.2),
-        1.0,
-    ));
-    let c = engine.add_body(RigidBody::new_box(
-        Vec3::new(0.0, 0.0, 0.0),
-        Vec3::splat(0.2),
-        1.0,
-    ));
-    let hinge = |engine: &mut ornis_physics::avbd::AvbdEngine, x, y| {
-        engine
-            .add_joint(
-                x,
-                y,
-                JointKind::Revolute {
-                    local_anchor_a: Vec3::ZERO,
-                    local_anchor_b: Vec3::ZERO,
-                    local_axis_a: Vec3::Y,
-                    local_axis_b: Vec3::Y,
-                    limit: None,
-                    motor: None,
-                },
-            )
-            .expect("hinge joint")
-    };
-    let first = hinge(&mut engine, a, b);
-    let second = hinge(&mut engine, b, c);
-    engine
-        .add_joint(
-            a,
-            c,
+    // Both ratio signs: the row's force scales by the side coefficient, so a
+    // sign error on the second side would cancel only for a positive ratio.
+    for ratio in [2.0f32, -2.0] {
+        let mut cpu = avbd_stack(2, 0.0);
+        let ground = BodyHandle::from_raw(0);
+        let arm_a = cpu.add_body(RigidBody::new_box(
+            Vec3::new(1.0, 1.5, 0.0),
+            Vec3::new(0.6, 0.1, 0.1),
+            1.0,
+        ));
+        let arm_b = cpu.add_body(RigidBody::new_box(
+            Vec3::new(3.0, 1.5, 0.0),
+            Vec3::new(0.6, 0.1, 0.1),
+            1.0,
+        ));
+        let hinge = |engine: &mut ornis_physics::avbd::AvbdEngine, body| {
+            engine
+                .add_joint(
+                    ground,
+                    body,
+                    JointKind::Revolute {
+                        local_anchor_a: Vec3::ZERO,
+                        local_anchor_b: Vec3::ZERO,
+                        local_axis_a: Vec3::Y,
+                        local_axis_b: Vec3::Y,
+                        limit: None,
+                        motor: None,
+                    },
+                )
+                .expect("hinge joint")
+        };
+        let first = hinge(&mut cpu, arm_a);
+        let second = hinge(&mut cpu, arm_b);
+        cpu.add_joint(
+            arm_a,
+            arm_b,
             JointKind::Gear {
                 joint_a: first,
                 joint_b: second,
-                ratio: 2.0,
+                ratio,
             },
         )
         .expect("gear joint");
-    assert!(
-        !engine.gpu_scene_supported(),
-        "a Gear scene must report itself unsupported"
-    );
-    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 64, 1024, 4096)
-        .expect("multi solver");
-    engine.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
-    engine.step(1.0 / 60.0);
-    assert_eq!(
-        engine.gpu_fallback_steps(),
-        1,
-        "the unsupported scene must be counted as one CPU fallback"
-    );
+        assert!(cpu.gpu_scene_supported(), "gear is a device kind now");
+        let mut gpu = cpu.clone();
+        gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(
+            WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device.clone(),
+                queue.clone(),
+                64,
+                1024,
+                4096,
+            )
+            .expect("multi solver"),
+        )));
+        // A geared contact stack is chaotic: the device/CPU parity contract is
+        // a short-horizon bound, not a long-run trajectory identity.
+        for _ in 0..30 {
+            cpu.step(1.0 / 60.0);
+            gpu.step(1.0 / 60.0);
+        }
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "ratio {ratio}: gear must stay on device: {:?} {:?}",
+            gpu.gpu_last_fallback_reason(),
+            gpu.gpu_last_fallback_error()
+        );
+        for h in 0..cpu.body_count() {
+            let handle = BodyHandle::from_raw(h as u32);
+            let drift = cpu
+                .get_body(handle)
+                .unwrap()
+                .position
+                .distance(gpu.get_body(handle).unwrap().position);
+            assert!(drift < 0.05, "ratio {ratio}: body {h} drifted {drift}");
+        }
+    }
 }
 
 /// Contact friction modes are represented by the packed scene, so they now

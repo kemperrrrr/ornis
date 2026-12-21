@@ -1497,7 +1497,7 @@ start:
 "#;
     let translated = translate(ir).expect("f32::MAX lowers");
     assert!(
-        translated.wgsl.contains("3.4028235e38f"),
+        translated.wgsl.contains("3.4028234e38f"),
         "{}",
         translated.wgsl
     );
@@ -6287,14 +6287,15 @@ start:
 "#;
     let translated_const = translate(ir_const).expect("const pow(abs(0), -n) lowers");
     // The const form should emit plain pow, not the runtime +inf select.
-    // The runtime +inf select is emitted as bitcast<f32>(2139095040u) (0x7f800000).
+    // The runtime +inf select is emitted as bitcast<f32>(opaque_zero ^ 2139095040u)
+    // (0x7f800000), XOR-ed with a private zero so Tint cannot fold it to +inf.
     assert!(
         translated_const.wgsl.contains("pow("),
         "const pow(abs(0), -n) must include plain pow; got:\n{}",
         translated_const.wgsl
     );
     assert!(
-        !translated_const.wgsl.contains("bitcast<f32>(2139095040u)"),
+        !translated_const.wgsl.contains("2139095040u"),
         "const pow(abs(0), -n) must NOT emit +inf select bitcast; got:\n{}",
         translated_const.wgsl
     );
@@ -6319,9 +6320,7 @@ start:
     let translated_runtime = translate(ir_runtime).expect("runtime pow(base, exp) lowers");
     // The runtime form *must* emit the +inf select for zero base with negative exponent.
     assert!(
-        translated_runtime
-            .wgsl
-            .contains("bitcast<f32>(2139095040u)"),
+        translated_runtime.wgsl.contains("2139095040u"),
         "runtime pow(base, exp) must emit +inf select bitcast for zero handling; got:\n{}",
         translated_runtime.wgsl
     );

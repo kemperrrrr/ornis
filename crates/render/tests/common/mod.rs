@@ -47,37 +47,26 @@ pub struct HeadlessScene {
 }
 
 /// Adapter triple for gates that build their own targets (MSAA/ortho):
-/// same acquisition as [`HeadlessScene`], with the adapter kept for
-/// sample-count negotiation.
-pub async fn request_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    request_device_with(wgpu::Features::empty()).await
+/// the process-wide shared adapter and a cached device, or `None` when the
+/// host has no wgpu adapter.
+pub fn request_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    request_device_with(wgpu::Features::empty())
 }
 
 /// Like [`request_device`], requesting `features` intersected with what the
 /// adapter actually offers. A host without those features still returns a
 /// device; the caller checks `device.features()`.
+///
+/// Every binary gets one cached instance/adapter and a serialized device
+/// creation from `ornis_render::gpu_test`, so parallel GPU gates in one
+/// binary never race the Vulkan loader (#527); `WGPU_BACKEND` is honoured
+/// there.
 #[allow(dead_code)]
-pub async fn request_device_with(
+pub fn request_device_with(
     features: wgpu::Features,
 ) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::all(),
-        flags: wgpu::InstanceFlags::empty(),
-        backend_options: wgpu::BackendOptions::default(),
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        display: None,
-    });
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions::default())
-        .await
-        .ok()?;
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            required_features: features & adapter.features(),
-            ..Default::default()
-        })
-        .await
-        .ok()?;
+    let adapter = ornis_render::gpu_test::adapter().ok()?.clone();
+    let (device, queue) = ornis_render::gpu_test::device(features, false).ok()?;
     Some((adapter, device, queue))
 }
 
@@ -87,7 +76,7 @@ pub async fn request_device_with(
 /// skipping: a missing adapter must not turn a GPU gate into a pass.
 /// An explicit `ORNIS_REQUIRE_GPU=0` keeps the skip.
 pub fn adapter_or_skip() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    finish_adapter(pollster::block_on(request_device()))
+    finish_adapter(request_device())
 }
 
 /// [`adapter_or_skip`] for a device that asks for `features` (intersected
@@ -98,7 +87,7 @@ pub fn adapter_or_skip() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
 pub fn adapter_or_skip_with(
     features: wgpu::Features,
 ) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    finish_adapter(pollster::block_on(request_device_with(features)))
+    finish_adapter(request_device_with(features))
 }
 
 fn finish_adapter(

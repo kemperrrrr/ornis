@@ -184,6 +184,39 @@ fn lowered_wgsl(ir: &str) -> String {
         .expect("the module prints")
 }
 
+/// A non-finite `f32` immediate is materialised through a private zero.
+///
+/// `bitcast<f32>(literal)` is a constant expression: Tint folds it to
+/// `NaN`/`+inf` and rejects the module. Reading a private variable is not
+/// constant, so the XOR keeps the exact bits at run time without being folded.
+#[test]
+pub(crate) fn non_finite_float_bits_go_through_a_private_zero() {
+    let wgsl = lowered_wgsl(
+        r#"
+declare void @storage_write_f32(i32, i32, i32, float)
+define dso_local void @cs_main(i32 %id) {
+start:
+  call void @storage_write_f32(i32 0, i32 0, i32 %id, float 0x7FF0000000000000)
+  ret void
+}
+"#,
+    );
+    assert!(
+        wgsl.contains("var<private> opaque_zero: u32 = 0u;"),
+        "{wgsl}"
+    );
+    assert!(wgsl.contains("^ 2139095040u"), "{wgsl}");
+    // The emitted WGSL is reparsed and revalidated by `emit`; a private
+    // global must survive that round trip.
+    let parsed = naga::front::wgsl::parse_str(&wgsl).expect("the WGSL reparses");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&parsed)
+    .expect("the reparsed module validates");
+}
+
 #[test]
 pub(crate) fn an_inline_counter_is_dropped_from_a_local_name() {
     assert_eq!(local_label("lo.sroa.0.0.i1522"), "lo.sroa.0.0");

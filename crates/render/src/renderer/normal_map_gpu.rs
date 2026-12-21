@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1140) reason: "one headless gate: the relief reference, occlusion and the MSAA interior check share the plane and the readback"
+// qual:allow(srp, file_length=1030) reason: "one headless gate: the relief reference, occlusion and the MSAA interior check share the plane and the readback"
 //! Headless gate for tangent-space normals and occlusion (#155).
 //!
 //! A plane carries a two-texel normal map under an oblique light. An independent
@@ -626,49 +626,10 @@ fn reference_pixel(x: u32, y: u32, texels: [[u8; 4]; 2], scale: f32) -> f32 {
 }
 
 fn relief_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    // The shared bootstrap explicitly enables all backends, so WGPU_BACKEND
-    // alone does not force Vulkan. Honour it here to actually exercise lavapipe
-    // or MoltenVK when requested.
-    if std::env::var("WGPU_BACKEND").as_deref() != Ok("vulkan") {
-        return crate::try_headless_device();
-    }
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            flags: wgpu::InstanceFlags::empty(),
-            backend_options: wgpu::BackendOptions::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            display: None,
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await;
-        let adapter = match adapter {
-            Ok(adapter) => adapter,
-            Err(error) => {
-                assert!(
-                    !crate::gpu_required(),
-                    "Vulkan adapter unavailable: {error}"
-                );
-                eprintln!("SKIPPED: Vulkan adapter unavailable: {error}");
-                return None;
-            }
-        };
-        let info = adapter.get_info();
-        assert_eq!(info.backend, wgpu::Backend::Vulkan);
-        eprintln!("normal-map Vulkan adapter: {info:?}");
-        let device = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
-            .await;
-        match device {
-            Ok(pair) => Some(pair),
-            Err(error) => {
-                assert!(!crate::gpu_required(), "Vulkan device unavailable: {error}");
-                eprintln!("SKIPPED: Vulkan device unavailable: {error}");
-                None
-            }
-        }
-    })
+    // The shared bootstrap honours WGPU_BACKEND through the cached instance
+    // (issue #143), so a Vulkan request actually exercises lavapipe or
+    // MoltenVK instead of silently staying on the default backend.
+    crate::try_headless_device()
 }
 
 #[test]

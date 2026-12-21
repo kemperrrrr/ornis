@@ -1,13 +1,11 @@
+// qual:allow(srp, file_length=309) reason: "one packed-joint ABI module: every kind's lanes, its layout constants and the incidence attach live together because they are one record format"
 //! Packed joint metadata and dual-state layout for AVBD scenes.
 //!
 //! Contacts and joints share one upload token and buffer. This module owns the
 //! joint record ABI while `avbd_scene` owns the surrounding pair/point packing.
-//! The kernel assembles Ball, Fixed, Revolute, Prismatic, Distance, Rope,
-//! Spring, Wheel and Motor records from these. Gear keeps the CPU sweep (its
-//! coordination pass reads other joints and engine-level phase memory), and
-//! SixDof also stays on the CPU for now: its record layout exists, but the
-//! measured device dual diverges from the CPU (see
-//! [`crate::avbd::AvbdEngine::gpu_scene_supported`]).
+//! The kernel assembles every joint kind from these, including Gear: a gear
+//! record references the two coordinated joint records and carries the
+//! step-start phase memory that unwraps a multi-turn hinge coordinate.
 
 use super::avbd_scene::{GpuContactScene, GpuContactSceneError, f32_index};
 
@@ -84,6 +82,14 @@ pub(crate) const JOINT_SIX_ANG_MIN: usize = ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_
 pub(crate) const JOINT_SIX_ANG_MAX: usize = ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_MAX as usize;
 /// Offset of the SixDof one-sided limit forces.
 pub(crate) const JOINT_SACC: usize = ornis_gpu_avbd::SCENE_JOINT_SACC as usize;
+/// Offset of the gear's two coordinated joint indices.
+pub(crate) const JOINT_GB: usize = ornis_gpu_avbd::SCENE_JOINT_GB as usize;
+/// Offset of the gear transmission ratio.
+pub(crate) const JOINT_RATIO: usize = ornis_gpu_avbd::SCENE_JOINT_RATIO as usize;
+/// Offset of the gear's step-start raw side coordinates.
+pub(crate) const JOINT_PHASE_RAW: usize = ornis_gpu_avbd::SCENE_JOINT_PHASE_RAW as usize;
+/// Offset of the gear's step-start continuous side coordinates.
+pub(crate) const JOINT_PHASE_CONT: usize = ornis_gpu_avbd::SCENE_JOINT_PHASE_CONT as usize;
 
 /// Joint kinds whose complete primal/dual state is handled on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +119,9 @@ pub enum GpuJointKind {
     /// Free 6-DOF motor: no position rows; its deadbeat velocity impulse runs
     /// on the host before the sweep.
     Motor,
+    /// Gear: one shared row coupling the coordinates of two coordinated
+    /// revolute/prismatic joint records, with step-start phase memory.
+    Gear,
 }
 
 /// Rows of the three-lane constraint domains (anchor linear, weld angular).
@@ -135,6 +144,7 @@ impl GpuJointKind {
             Self::Wheel => ornis_gpu_avbd::JOINT_KIND_WHEEL,
             Self::SixDof => ornis_gpu_avbd::JOINT_KIND_SIXDOF,
             Self::Motor => ornis_gpu_avbd::JOINT_KIND_MOTOR,
+            Self::Gear => ornis_gpu_avbd::JOINT_KIND_GEAR,
         };
         code as f32
     }
@@ -149,6 +159,9 @@ impl GpuJointKind {
             Self::Distance | Self::Rope | Self::Spring => 1.0,
             Self::SixDof => FULL_ROWS,
             Self::Motor => 0.0,
+            // One shared row that may stamp in the linear domain, the angular
+            // domain or both, depending on the coordinated joints' kinds.
+            Self::Gear => 1.0,
         }
     }
 
@@ -158,6 +171,8 @@ impl GpuJointKind {
             Self::Ball | Self::Distance | Self::Rope | Self::Spring | Self::Motor => 0.0,
             Self::Fixed | Self::SixDof => FULL_ROWS,
             Self::Revolute | Self::Prismatic | Self::Wheel => TANGENT_ROWS,
+            // See the linear count: the gear row's domain follows its sides.
+            Self::Gear => 1.0,
         }
     }
 }
@@ -222,6 +237,14 @@ pub struct GpuJoint {
     pub lam_a: [f32; 3],
     /// Angular penalties.
     pub pen_a: [f32; 3],
+    /// Gear only: indices of the two coordinated joint records.
+    pub gb: [u32; 2],
+    /// Gear only: transmission ratio of `coord_a + ratio * coord_b = const`.
+    pub ratio: f32,
+    /// Gear only: step-start raw side coordinates (the unwrap reference).
+    pub phase_raw: [f32; 2],
+    /// Gear only: step-start continuous side coordinates (multi-turn aware).
+    pub phase_cont: [f32; 2],
 }
 
 /// Check one joint's own invariants.
@@ -239,6 +262,55 @@ pub(super) fn validate_joint(joint: &GpuJoint) -> Result<(), GpuContactSceneErro
     f32_index(joint.a as usize, "joint.a")?;
     f32_index(joint.b as usize, "joint.b")?;
     Ok(())
+}
+
+impl GpuJoint {
+    /// Bodies this record's row acts on.
+    ///
+    /// Every ordinary joint acts on its two endpoints. A gear holds no bodies
+    /// of its own: its row coordinates two other joint records, so it acts on
+    /// the deduplicated union of both sides' endpoints (up to four bodies).
+    ///
+    /// # Errors
+    /// Returns [`GpuContactSceneError::GearReferenceOutOfRange`] when a gear
+    /// references a missing joint record, or
+    /// [`GpuContactSceneError::GearReferenceKind`] when a referenced record is
+    /// not a revolute/prismatic joint.
+    pub(crate) fn device_bodies(
+        &self,
+        joint: usize,
+        joints: &[GpuJoint],
+    ) -> Result<Vec<u32>, GpuContactSceneError> {
+        if self.kind != GpuJointKind::Gear {
+            return Ok(vec![self.a, self.b]);
+        }
+        let mut bodies = Vec::new();
+        for (side, referenced) in self.gb.iter().copied().enumerate() {
+            let record = joints.get(referenced as usize).ok_or(
+                GpuContactSceneError::GearReferenceOutOfRange {
+                    joint,
+                    side,
+                    referenced,
+                },
+            )?;
+            if !matches!(
+                record.kind,
+                GpuJointKind::Revolute | GpuJointKind::Prismatic
+            ) {
+                return Err(GpuContactSceneError::GearReferenceKind {
+                    joint,
+                    side,
+                    referenced,
+                });
+            }
+            for body in [record.a, record.b] {
+                if !bodies.contains(&body) {
+                    bodies.push(body);
+                }
+            }
+        }
+        Ok(bodies)
+    }
 }
 
 pub(super) fn write_joints(
@@ -312,6 +384,27 @@ pub(super) fn write_joints(
         for (lane, value) in joint.sacc.iter().enumerate() {
             words[base + JOINT_SACC + lane] = *value;
         }
+        write_gear_tail(words, base, joint)?;
+    }
+    Ok(())
+}
+
+/// Write the gear reference tail: coordinated joint indices, ratio and the
+/// step-start phase memory. Zeroed for every other kind (fixed layout).
+fn write_gear_tail(
+    words: &mut [f32],
+    base: usize,
+    joint: &GpuJoint,
+) -> Result<(), GpuContactSceneError> {
+    for (lane, value) in joint.gb.iter().enumerate() {
+        words[base + JOINT_GB + lane] = f32_index(*value as usize, "gear.gb")?;
+    }
+    words[base + JOINT_RATIO] = joint.ratio;
+    for (lane, value) in joint.phase_raw.iter().enumerate() {
+        words[base + JOINT_PHASE_RAW + lane] = *value;
+    }
+    for (lane, value) in joint.phase_cont.iter().enumerate() {
+        words[base + JOINT_PHASE_CONT + lane] = *value;
     }
     Ok(())
 }
@@ -342,20 +435,27 @@ impl GpuContactScene {
     ///
     /// `joints` must be exactly the records packed into this scene. Returns
     /// `(start, count)` per body, the range the kernel reads from each system
-    /// record. The list is ordered by body, so a joint with two endpoints
-    /// appears once in each endpoint's range.
+    /// record. The list is ordered by body; a joint appears once in the range
+    /// of every body its row acts on (two endpoints, or up to four for a gear).
     ///
     /// # Errors
     /// Returns [`GpuContactSceneError::Adjacency`] when a joint endpoint is
-    /// outside `bodies`, and [`GpuContactSceneError::IndexNotExact`] when a
-    /// joint index does not fit an exact `f32` lane.
+    /// outside `bodies`, [`GpuContactSceneError::IndexNotExact`] when a joint
+    /// index does not fit an exact `f32` lane, and the gear reference errors of
+    /// [`GpuJoint::device_bodies`] for a malformed gear.
     pub fn attach_joint_incidence(
         &mut self,
         bodies: usize,
         joints: &[GpuJoint],
     ) -> Result<Vec<(u32, u32)>, GpuContactSceneError> {
-        let edges: Vec<_> = joints.iter().map(|joint| (joint.a, joint.b)).collect();
-        let (order, ranges) = ornis_wgpu_backend::endpoint_adjacency(bodies, &edges)?.into_parts();
+        let mut incidences = Vec::new();
+        for (index, joint) in joints.iter().enumerate() {
+            for body in joint.device_bodies(index, joints)? {
+                incidences.push((body, index as u32));
+            }
+        }
+        let (order, ranges) =
+            ornis_wgpu_backend::payload_adjacency(bodies, &incidences)?.into_parts();
         self.joint_incidence_off = self.words.len();
         self.joint_incidence = order.len();
         for index in order {
@@ -434,6 +534,10 @@ mod tests {
             pen_l: [100.0, 200.0, 300.0],
             lam_a: [-4.0, -5.0, -6.0],
             pen_a: [400.0, 500.0, 600.0],
+            gb: [0, 1],
+            ratio: 2.5,
+            phase_raw: [0.3, -0.4],
+            phase_cont: [6.5, -6.9],
         }
     }
 
@@ -505,6 +609,16 @@ mod tests {
         for (lane, expected) in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0].into_iter().enumerate() {
             assert_eq!(scene.words[base + JOINT_SACC + lane], expected);
         }
+        assert_eq!(scene.words[base + JOINT_GB], 0.0);
+        assert_eq!(scene.words[base + JOINT_GB + 1], 1.0);
+        assert_eq!(scene.words[base + JOINT_RATIO], 2.5);
+        assert_eq!(scene.words[base + JOINT_PHASE_RAW], 0.3);
+        assert_eq!(scene.words[base + JOINT_PHASE_RAW + 1], -0.4);
+        assert_eq!(scene.words[base + JOINT_PHASE_CONT], 6.5);
+        assert_eq!(scene.words[base + JOINT_PHASE_CONT + 1], -6.9);
+        // The gear tail occupies the record up to its last used lane; the
+        // final word stays reserved for the next extension.
+        assert_eq!(JOINT_PHASE_CONT + 1, JOINT_WORDS - 2);
     }
 
     #[test]
@@ -520,6 +634,12 @@ mod tests {
             (GpuJointKind::Motor, 7.0, 0.0, 0.0),
             (GpuJointKind::Wheel, 8.0, 3.0, 2.0),
             (GpuJointKind::SixDof, 9.0, 3.0, 3.0),
+            (
+                GpuJointKind::Gear,
+                ornis_gpu_avbd::JOINT_KIND_GEAR as f32,
+                1.0,
+                1.0,
+            ),
         ];
         for (kind, code, linear, angular) in expected {
             let record = GpuJoint {
@@ -527,9 +647,25 @@ mod tests {
                 motor: None,
                 ..joint(kind)
             };
+            // A gear references two live joint records; give it one revolute
+            // record for both sides so the reference validation has a target.
+            let joints = if kind == GpuJointKind::Gear {
+                vec![
+                    GpuJoint {
+                        kind: GpuJointKind::Revolute,
+                        ..joint(GpuJointKind::Revolute)
+                    },
+                    GpuJoint {
+                        gb: [0, 0],
+                        ..record
+                    },
+                ]
+            } else {
+                vec![record]
+            };
             let scene =
-                GpuContactScene::pack_with_joints(&[], &[], &[record]).expect("valid joint scene");
-            let base = scene.joints_off;
+                GpuContactScene::pack_with_joints(&[], &[], &joints).expect("valid joint scene");
+            let base = scene.joints_off + (joints.len() - 1) * JOINT_WORDS;
             assert_eq!(scene.words[base + JOINT_KIND], code, "{kind:?} kind code");
             assert_eq!(
                 scene.words[base + JOINT_LIN_ROWS],

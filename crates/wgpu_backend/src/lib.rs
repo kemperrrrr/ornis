@@ -45,7 +45,7 @@ pub mod smart_buffer;
 pub use auto_lane::AutoLane;
 pub use buffer::{create_buffer_from_slice, create_buffer_from_store};
 pub use context::{WgpuContext, WgpuContextError};
-pub use csr::{CsrAdjacency, CsrError, CsrRange, endpoint_adjacency};
+pub use csr::{CsrAdjacency, CsrError, CsrRange, endpoint_adjacency, payload_adjacency};
 pub use dispatcher::{DispatchConfig, ExecutionTarget, Platform, choose_platform};
 pub use execute::{CpuExecutor, ExecuteLane, GpuExecutor, dispatch_lane, dispatch_with};
 pub use gpu_lanes::GpuLanes;

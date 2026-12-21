@@ -95,15 +95,15 @@ impl AvbdEngine {
         rhs[ANGULAR_OFFSET + 1] = ra.y;
         rhs[ANGULAR_OFFSET + 2] = ra.z;
 
-        // Contact rows.
-        for pi in 0..self.pairs.len() {
-            let (is_a, is_b) = {
-                let p = &self.pairs[pi];
-                (p.a == h, p.b == h)
-            };
-            if !is_a && !is_b {
-                continue;
-            }
+        // Contact rows: only the pairs that name this body, in the same
+        // ascending pair order the former full scan visited them (the CSR is
+        // rebuilt once per step, not per body).
+        self.pair_csr.ensure(self.bodies.len(), &self.pairs);
+        let (pair_start, pair_count) = self.pair_csr.range(h);
+        for slot in pair_start..pair_start + pair_count {
+            let pi = self.pair_csr.pair(slot);
+            // The CSR only lists pairs naming this body, so `!is_a` means B.
+            let is_a = self.pairs[pi].a == h;
             let sign = if is_a { 1.0 } else { -1.0 };
             for qi in 0..self.pairs[pi].points.len() {
                 let (n, mu, pt) = {
@@ -879,6 +879,10 @@ impl AvbdEngine {
             // (see `motor_impulse`), not as penalty servos. A fixed-gain
             // servo is bang-bang at single-step dt without substeps.
         }
+
+        // Particle-rigid contacts (#349): rigid side of the AVBD rows. Empty
+        // without deformables, so the rigid-only path is unchanged.
+        self.stamp_soft_contact_rows(h, &mut lhs, &mut rhs);
 
         let neg = [
             -rhs[0],

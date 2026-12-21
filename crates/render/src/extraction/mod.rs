@@ -69,9 +69,13 @@ pub use skinning::SkinInfluences;
 
 /// Opts a static custom mesh into its imported shading attributes.
 ///
-/// The caller must keep these attributes synchronized with geometry changes;
-/// the default without this component retains the legacy untextured frame.
-/// This marker alone does not bind material textures.
+/// Shading data that changes the normal lane is already honored without this
+/// marker: an authored `normals` lane, or the splitting `Flat`/`AutoSmooth`
+/// normal modes. The marker is for the remaining lanes (authored uvs or
+/// tangents on a mesh whose normals are neither authored nor split), which
+/// otherwise keep the legacy box-projected/geometric fallbacks. The caller
+/// must keep these attributes synchronized with geometry changes; this marker
+/// alone does not bind material textures.
 #[derive(Debug, Clone, Copy)]
 pub struct UseMeshAttributes;
 
@@ -861,10 +865,34 @@ fn extract_with_stats(
                 .as_ref()
                 .and_then(|lane| lane.get(entity))
                 .is_some();
-            let attributes = (explicitly_enabled || (textured && has_images))
-                .then(|| mesh_attributes.as_ref().and_then(|lane| lane.get(entity)))
+            let authored_attributes = mesh_attributes.as_ref().and_then(|lane| lane.get(entity));
+            // Authored shading data (a normal lane or a splitting rule) is
+            // honored without the opt-in marker: a glTF NORMAL must not be
+            // dropped just because no texture asked for attributes. An
+            // explicit `Smooth` without normals changes nothing, so it keeps
+            // the legacy path (and its box-projected uvs).
+            let carries_shading = authored_attributes.is_some_and(|attributes| {
+                attributes.normals.is_some()
+                    || matches!(
+                        attributes.normal_mode,
+                        ornis_assets::scene::NormalMode::Flat
+                            | ornis_assets::scene::NormalMode::AutoSmooth { .. }
+                    )
+            });
+            let attributes = (explicitly_enabled || (textured && has_images) || carries_shading)
+                .then_some(authored_attributes)
                 .flatten();
             let mut morph_targets = static_morph_targets(store, entity);
+            // Morph deltas are indexed by source vertex while a split normal
+            // mode rebuilds the vertex list: morphing entities keep the
+            // topology and the topology-preserving rule.
+            let normal_mode = attributes.map(|attributes| {
+                if !morph_targets.is_empty() && attributes.normal_mode.splits_vertices() {
+                    ornis_assets::scene::NormalMode::Imported
+                } else {
+                    attributes.normal_mode
+                }
+            });
             let mut fallback = None;
             let mut view_attributes = None;
             let mut selected_positions = positions;
@@ -894,6 +922,20 @@ fn extract_with_stats(
                 None
             };
             if ready && let Some(views) = attributes.and_then(|item| item.mesh_views.as_ref()) {
+                // The view supplies topology and tangent seams. A requested
+                // rule that changes the normal lane (a splitting mode, or
+                // `Smooth` discarding authored normals) still applies to it;
+                // the default no-NORMAL `Smooth` keeps the view's resolved
+                // normals, which were baked from the source topology.
+                let view_mode = match normal_mode {
+                    Some(mode) if mode.splits_vertices() => mode,
+                    Some(ornis_assets::scene::NormalMode::Smooth)
+                        if attributes.is_some_and(|item| item.normals.is_some()) =>
+                    {
+                        ornis_assets::scene::NormalMode::Smooth
+                    }
+                    _ => ornis_assets::scene::NormalMode::Imported,
+                };
                 match validated.as_ref().map(std::borrow::Cow::as_ref) {
                     Some(view) => match remap_textured_morphs(&morph_targets, views, view) {
                         Some(remapped) => {
@@ -901,6 +943,7 @@ fn extract_with_stats(
                             selected_positions = &view.positions;
                             selected_indices = &view.indices;
                             view_attributes = Some(ornis_assets::scene::MeshAttributes {
+                                normal_mode: view_mode,
                                 normals: view.normals.clone(),
                                 uvs: view.uvs.clone(),
                                 tangents: view.tangents.clone(),
@@ -922,13 +965,21 @@ fn extract_with_stats(
                     }
                 }
             }
-            let converted = match view_attributes.as_ref().or(attributes) {
-                Some(attributes) => soup_cache.get_or_convert_with_attributes(
+            let converted = match (view_attributes.as_ref(), attributes) {
+                // The textured view already carries final per-split-vertex
+                // lanes, so its own `Imported` mode is the right rule.
+                (Some(view), _) => soup_cache.get_or_convert_with_attributes(
+                    selected_positions,
+                    selected_indices,
+                    view,
+                ),
+                (None, Some(attributes)) => soup_cache.get_or_convert_with_mode(
                     selected_positions,
                     selected_indices,
                     attributes,
+                    normal_mode.unwrap_or(attributes.normal_mode),
                 ),
-                None => soup_cache.get_or_convert(selected_positions, selected_indices),
+                (None, None) => soup_cache.get_or_convert(selected_positions, selected_indices),
             };
             let Ok(((vertices, soup_indices), outcome)) = converted else {
                 stats.skipped_bad_custom += 1;
@@ -1456,6 +1507,7 @@ mod tests {
             store.insert(
                 entity,
                 ornis_assets::scene::MeshAttributes {
+                    normal_mode: ornis_assets::scene::NormalMode::Imported,
                     normals: Some(vec![[0.0, 0.0, 1.0]; 3]),
                     uvs: Some(vec![[0.2, 0.3], [0.8, 0.3], [0.2, 0.9]]),
                     tangents: Some(vec![[1.0, 0.0, 0.0, sign]; 3]),
@@ -1500,6 +1552,7 @@ mod tests {
             store.insert(
                 entity,
                 ornis_assets::scene::MeshAttributes {
+                    normal_mode: ornis_assets::scene::NormalMode::Imported,
                     normals: None,
                     uvs: None,
                     tangents: None,
@@ -1532,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_attributes_are_disabled_by_default() {
+    fn imported_attributes_apply_when_they_carry_shading() {
         let mut store = SmartStore::new();
         let entity = store.create_entity();
         store.insert(entity, TransformDesc::IDENTITY);
@@ -1547,6 +1600,7 @@ mod tests {
         store.insert(
             entity,
             ornis_assets::scene::MeshAttributes {
+                normal_mode: ornis_assets::scene::NormalMode::Imported,
                 normals: Some(vec![[0.0, 0.0, -1.0]; 3]),
                 uvs: Some(vec![[0.2, 0.3]; 3]),
                 tangents: Some(vec![[1.0, 0.0, 0.0, -1.0]; 3]),
@@ -1556,12 +1610,70 @@ mod tests {
         );
         let upload = extract_render_data(&store);
         let vertex = &upload.custom_meshes[0].vertices[0];
-        assert_eq!(vertex.normal, [0.0, 0.0, 1.0]);
-        assert_ne!(vertex.uv, [0.2, 0.3]);
+        assert_eq!(vertex.normal, [0.0, 0.0, -1.0], "authored NORMAL is kept");
+        assert_eq!(vertex.uv, [0.2, 0.3]);
+        assert_eq!(vertex.tangent, [1.0, 0.0, 0.0]);
+        assert_eq!(vertex.handedness, [-1.0, 0.0]);
+        // An attribute bundle without shading data still needs the opt-in.
+        store.insert(
+            entity,
+            ornis_assets::scene::MeshAttributes {
+                uvs: Some(vec![[0.2, 0.3]; 3]),
+                ..Default::default()
+            },
+        );
+        let upload = extract_render_data(&store);
+        assert_ne!(upload.custom_meshes[0].vertices[0].uv, [0.2, 0.3]);
     }
 
     #[test]
-    fn textured_extraction_enables_imported_attributes_only_for_image_materials() {
+    fn flat_normal_mode_splits_the_upload() {
+        let mut store = SmartStore::new();
+        let entity = store.create_entity();
+        store.insert(entity, TransformDesc::IDENTITY);
+        // Planar quad with a shared diagonal: the two triangles share two
+        // corners, so Flat must split them while Smooth keeps them.
+        store.insert(
+            entity,
+            MeshDesc::Custom {
+                positions: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+            },
+        );
+        store.insert(entity, test_material());
+        let attributes = |mode| ornis_assets::scene::MeshAttributes {
+            normal_mode: mode,
+            ..Default::default()
+        };
+        store.insert(entity, attributes(ornis_assets::scene::NormalMode::Flat));
+        let flat = extract_render_data(&store);
+        assert_eq!(
+            flat.custom_meshes[0].vertices.len(),
+            6,
+            "one vertex per triangle corner"
+        );
+        store.insert(entity, attributes(ornis_assets::scene::NormalMode::Smooth));
+        let smooth = extract_render_data(&store);
+        assert_eq!(
+            smooth.custom_meshes[0].vertices.len(),
+            4,
+            "shared corners stay shared"
+        );
+        for upload in [&flat, &smooth] {
+            assert_eq!(upload.custom_meshes[0].indices.len(), 6);
+            for vertex in upload.custom_meshes[0].vertices.iter() {
+                assert_eq!(vertex.normal, [0.0, 0.0, 1.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn textured_extraction_keeps_imported_attributes_across_material_images() {
         let mut store = SmartStore::new();
         let entity = store.create_entity();
         store.insert(entity, TransformDesc::IDENTITY);
@@ -1570,6 +1682,7 @@ mod tests {
         store.insert(
             entity,
             ornis_assets::scene::MeshAttributes {
+                normal_mode: ornis_assets::scene::NormalMode::Imported,
                 normals: Some(vec![[0.0, 0.0, -1.0]; 4]),
                 uvs: Some(vec![[0.2, 0.3]; 4]),
                 tangents: Some(vec![[1.0, 0.0, 0.0, -1.0]; 4]),
@@ -1578,7 +1691,9 @@ mod tests {
             },
         );
         store.insert(entity, MaterialImages::default());
-        assert_ne!(
+        // Authored shading data applies with or without bound images; the
+        // textured path is not the only way in any more.
+        assert_eq!(
             extract_textured_with_changes(&store).0.custom_meshes[0].vertices[0].uv,
             [0.2, 0.3]
         );
@@ -1592,7 +1707,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_ne!(
+        assert_eq!(
             extract_render_data(&store).custom_meshes[0].vertices[0].uv,
             [0.2, 0.3]
         );

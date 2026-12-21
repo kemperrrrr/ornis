@@ -134,7 +134,7 @@ fn painted_bbox(pixels: &[u8]) -> (i32, i32, f64) {
 
 #[test]
 fn ortho_box_bbox_matches_view_height_and_holds_across_distances() {
-    let Some((_, device, queue)) = pollster::block_on(common::request_device()) else {
+    let Some((_, device, queue)) = common::request_device() else {
         eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
         return;
     };

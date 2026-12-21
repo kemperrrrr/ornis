@@ -25,22 +25,29 @@ This is recorded honestly, not papered over:
 
 ## Manual run
 
-Prerequisites: `cargo`, `node`/`npx`, `wasm-pack`, a browser
-(`chromium`/`google-chrome`/`firefox`) or a playwright cache, and a WebGPU
-adapter (real GPU or SwiftShader with `--enable-unsafe-swiftshader`).
+Prerequisites: `cargo`, `node` (the screenshot driver is plain Node, no npm
+packages), `npx` (only for `ORNIS_E2E_INSTALL=1`), `wasm-pack`, a browser
+(`chromium`/`google-chrome`/`firefox`) or a playwright cache. The harness
+supplies the WebGPU launch flags itself, so no manual adapter setup is needed.
 
 ```sh
 cargo xtask e2e [--port 3420] [--out /tmp/ornis-e2e]
 ORNIS_E2E_INSTALL=1 cargo xtask e2e   # allow browser download
 ```
 
-The task builds the viewport exactly like `cargo xtask editor`
-(`wasm-pack build crates/wasm --target web --out-dir editor-v2/pkg`), starts
-`cargo run --features editor-only` (fixed port 3420, `editor-v2/` frontend),
-polls `/api/scene`, captures `frame.png` of the `#canvas` canvas
-(`editor-v2/index.html` served at `/editor`), and — when ImageMagick `compare` exists
-and `editor-v2/e2e_golden.png` is present — reports the RMSE. Any missing
-capability is an honest `SKIP` (exit 0).
+The task builds both wasm packages the page imports (`crates/wasm` →
+`editor-v2/pkg` for the viewport, `crates/editor-web` → `editor-v2/pkg-web`
+for the Dioxus shell), starts `cargo run --features editor-only` (fixed port
+3420, `editor-v2/` frontend), polls `/api/scene`, and captures `frame.png`
+through `xtask/src/e2e_screenshot.mjs`: Chromium (system binary or the one in
+the playwright cache) driven over the Chrome DevTools Protocol with
+`--enable-unsafe-webgpu`, the SwiftShader flags, and
+`--enable-features=CDPScreenshotNewSurface`. On the Chromium path the shot is
+taken only after `window.OrnisViewport.onReady`, so it pins a rendered frame
+rather than a boot-time blank (Firefox has no such hook and shoots at load).
+When ImageMagick `compare` exists and `editor-v2/e2e_golden.png` is present the
+task reports the RMSE and exits non-zero when it exceeds the gate below. Any
+missing capability is an honest `SKIP` (exit 0).
 
 ## Golden tolerances (never bytewise)
 
@@ -48,21 +55,45 @@ capability is an honest `SKIP` (exit 0).
 - mean absolute diff ≤ 2/255,
 - mismatched-pixel fraction ≤ 0.5%.
 
+The harness enforces the mean bound as `RMSE ≤ 2/255` (RMSE is never below
+the mean absolute diff, so this is at least as strict) and exits non-zero
+when an existing golden is exceeded; the per-pixel and fraction bounds remain
+a manual check of the reported metric.
+
 First run bootstraps the golden: with no `editor-v2/e2e_golden.png` the
 harness stores the screenshot under `--out` for manual review; promote it
 to `editor-v2/e2e_golden.png` only after visual sign-off. Re-render with the
 default orbit camera (`viewport.js` → `start_renderer('canvas')`) and a
 fixed 800×600 viewport so runs are comparable.
 
-## Known gap 2026-09-20: headless canvas renders solid red
+## Resolved 2026-12-20: headless canvas renders the scene
 
-Two harness runs captured a solid dark-red `#bevy` canvas even with a
-warm published scene (5 entities, v5) after `#bevy` + 3 s settle, so the
-golden is deliberately NOT bootstrapped from those shots. Probable cause:
-headless playwright-chromium gets no WebGPU adapter (the CLI cannot
-forward `--enable-unsafe-swiftshader`; only the system-chromium path
-carries SwiftShader flags). Next step: software-WebGPU provisioning for
-the playwright path (or a node-driven launch with explicit args), then
-re-run → visual sign-off → promote. The harness already waits for a
-published non-empty scene before shooting, so the empty-scene failure
-mode is closed regardless.
+The 2026-09-20 gap (solid dark-red canvas, no golden) had two independent
+causes, both fixed:
+
+1. **The harness never launched a browser with WebGPU.** `npx playwright
+   screenshot` forwards no launch flags, so headless Chromium exposed
+   `navigator.gpu` but `requestAdapter()` returned `null`. The harness now
+   finds the Chromium executable (system `PATH` or the playwright cache) and
+   drives it itself over CDP with `--enable-unsafe-webgpu` (the missing
+   switch), the SwiftShader flags, and
+   `--enable-features=CDPScreenshotNewSurface` (without it
+   `Page.captureScreenshot` does not see the WebGPU canvas at all). It shoots
+   only after `window.OrnisViewport.onReady`, because SwiftShader device
+   creation takes seconds and a fixed sleep captured a blank frame. `/editor`
+   also needs `editor-v2/pkg-web`, which the task now builds too.
+2. **Tint, Chrome's WGSL compiler, rejected generated WGSL that naga
+   accepts.** Constant `bitcast<f32>(2139095040u)`/`(2143289344u)`
+   (`+inf`/`NaN`) and the `f32::MAX` literal `3.4028235e38f` (above
+   `f32::MAX`, rejected before rounding) failed to parse, so the composite
+   and TAA pipelines were invalid and the viewport stayed black. Fixed in
+   `llvm2gpu`: non-finite bit patterns are XOR-ed with a private zero (not a
+   constant, so Tint cannot fold it; the value is unchanged at run time),
+   `f32::MAX` is written as `3.4028234e38f` (rounds back to `f32::MAX`), and
+   `canonical_wgsl` no longer sorts an attributed declaration away from its
+   `@group/@binding`. All affected checked-in artifacts were regenerated.
+
+Verified on macOS with Playwright Chromium 149 and the SwiftShader adapter
+(`google/swiftshader`): the captured frame is the rendered editor scene, not
+a solid fill; `editor-v2/e2e_golden.png` was promoted after visual sign-off,
+and a second run reports RMSE 0.

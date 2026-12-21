@@ -3157,9 +3157,9 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "manifold-rust"
-version = "0.19.9"
+version = "0.19.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d01746bc201f21888889ceb91ceb415f7003385418d1d0766a7306baa10bebe"
+checksum = "384dd7f4b2a33567b9b33bf3e28ba157e78c1f767a7f8f363bd6e492f14b307f"
 dependencies = [
  "clipper2-rust",
  "dashu-int",
@@ -4381,7 +4381,7 @@ dependencies = [
  "criterion",
  "ornis-core",
  "ornis-render",
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4454,6 +4454,7 @@ dependencies = [
  "ornis-gpu-volume-probe",
  "ornis-macros",
  "ornis-mesh-editor",
+ "ornis-render",
  "ornis-schedule",
  "ornis-texture",
  "ornis-wasm2gpu-testkit",
@@ -5015,9 +5016,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
  "serde",

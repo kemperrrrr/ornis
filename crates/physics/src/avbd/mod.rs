@@ -101,6 +101,14 @@
 //!   attractor) is knife-edge sensitive: hot-loop code motion alone flips
 //!   the slider outcome. Don't churn the limit rows cosmetically; M2 must
 //!   robustify (damp) the chase itself.
+//! - Deformables (#348, S1-S3): 3-DOF particles swept by vertex block
+//!   descent in the same iteration loop, with StVK cloth membrane +
+//!   dihedral bending and Neo-Hookean tets (see `deform`). Pins are exact
+//!   (zero inverse mass). Contacts (#349) add particle-particle,
+//!   vertex-triangle, edge-edge and particle-rigid AVBD rows with friction,
+//!   warm-started duals and a spatial-hash broadphase; rigid<->particle
+//!   attachment joints are still absent (S4), and the sweep is CPU-only
+//!   (#350).
 //! - Orientation integrates with the exact exponential map
 //!   (`exp(v/2)*q`, not chord Euler — the chord loses ~|w·dt|²/2 of angle
 //!   per step, i.e. 0.25%/step spin decay at 10 rad/s) and differentiates
@@ -109,9 +117,14 @@
 //!   renormalizes).
 
 mod assembly;
+mod deform;
 mod joints_ext;
+mod pair_csr;
 mod rows;
 mod sleep;
+
+pub use deform::{ClothDesc, DeformHandle, DeformableBody, TetDesc};
+use deform::{ContactCsr, SoftContact};
 
 #[cfg(test)]
 mod contact_tests;
@@ -308,28 +321,6 @@ enum AvbdJointKind {
     Motor,
 }
 
-#[cfg(feature = "gpu")]
-impl AvbdJointKind {
-    /// Stable kind name for typed staging errors. The device scene stages a
-    /// subset ([`AvbdEngine::gpu_scene_supported`]); a caller of the
-    /// low-level staging API must be able to name the kind it lost.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ball => "Ball",
-            Self::Revolute => "Revolute",
-            Self::Prismatic => "Prismatic",
-            Self::Fixed => "Fixed",
-            Self::Distance => "Distance",
-            Self::Rope => "Rope",
-            Self::Spring => "Spring",
-            Self::Wheel => "Wheel",
-            Self::Gear => "Gear",
-            Self::SixDof => "SixDof",
-            Self::Motor => "Motor",
-        }
-    }
-}
-
 /// One gear side: referenced bodies, world axis, anchor levers and the
 /// live coordinate. `kind` selects torque (revolute) vs force
 /// (prismatic) gradients (mirrors the builtin `GearSideData`, minus the
@@ -481,6 +472,35 @@ enum GpuColoredSweep {
     },
 }
 
+/// One staged colour: per-body systems and flattened compatibility rows.
+#[cfg(feature = "gpu")]
+type StagedColour = (
+    Vec<crate::gpu::GpuAvbdMultiSystem>,
+    Vec<crate::gpu::GpuAvbdRow>,
+);
+
+/// Device tail of one joint record that only a gear fills: coordinated joint
+/// indices, transmission ratio and the step-start phase memory.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+struct GpuGearTail {
+    gb: [u32; 2],
+    ratio: f32,
+    phase_raw: [f32; 2],
+    phase_cont: [f32; 2],
+}
+
+#[cfg(feature = "gpu")]
+impl GpuGearTail {
+    /// Empty tail for every non-gear joint.
+    const NEUTRAL: Self = Self {
+        gb: [0; 2],
+        ratio: 0.0,
+        phase_raw: [0.0; 2],
+        phase_cont: [0.0; 2],
+    };
+}
+
 /// How one step's solver iteration loop is executed.
 #[cfg(feature = "gpu")]
 enum IterationPlan {
@@ -522,7 +542,27 @@ fn gpu_dispatch_fallback_reason(error: &crate::gpu::GpuDispatchError) -> GpuFall
 pub struct AvbdEngine {
     gravity: Vec3,
     bodies: Vec<RigidBody>,
+    /// Deformable bodies (cloth/tets): a registry independent of the rigid
+    /// table, swept by vertex block descent inside the iteration loop.
+    deformables: Vec<DeformableBody>,
+    /// Contacts between deformable particles and against rigid bodies (#349),
+    /// regenerated each step with warm-started AVBD duals.
+    soft_contacts: Vec<SoftContact>,
+    /// Particle -> contact CSR over the flat deformable roster.
+    soft_particle_csr: ContactCsr,
+    /// Rigid body -> contact CSR.
+    soft_rigid_csr: ContactCsr,
+    /// Flat position snapshot of all deformable particles, refreshed per
+    /// iteration so cross-body contacts see the Gauss-Seidel order.
+    deform_positions: Vec<Vec3>,
+    /// Flat step-start position snapshot (constant within a step).
+    deform_prev: Vec<Vec3>,
+    /// Flat base offset of each deformable body in `deform_positions`.
+    deform_base: Vec<u32>,
     pairs: Vec<AvbdPair>,
+    /// Body→pair CSR over `pairs`, rebuilt lazily after any pair-list change
+    /// so the primal sweep visits only a body's own rows.
+    pair_csr: pair_csr::PairCsr,
     joints: Vec<AvbdJoint>,
     prev_touch: BTreeSet<(usize, usize)>,
     prev_trigger: BTreeSet<(usize, usize)>,
@@ -1001,7 +1041,7 @@ impl AvbdEngine {
     /// subsequent CPU sweep is reproducible and the fallback is counted once in
     /// `gpu_fallback_steps`.
     #[cfg(feature = "gpu")]
-    #[allow(deprecated)] // engine intentionally uses its joint-only compatibility staging
+    // qual:allow(iosp) reason: "one staging → submit → readback sequence; splitting it would hand out half a submission"
     fn gpu_colored_sweep(&mut self, iters: u32) -> Option<GpuColoredSweep> {
         let started = std::time::Instant::now();
         let profiling = self.gpu_profile.is_some();
@@ -1048,7 +1088,6 @@ impl AvbdEngine {
                 )
             })
             .collect();
-        let color_of = coloring.colors().to_vec();
         let poses: Vec<crate::gpu::GpuAvbdPose> = self
             .bodies
             .iter()
@@ -1056,32 +1095,7 @@ impl AvbdEngine {
             .collect();
         let mut measured = None;
         let result = (|| -> Result<crate::gpu::GpuContactScene, (GpuFallbackReason, String)> {
-            let mut staged = Vec::new();
-            for color in 0..colors {
-                let in_color: Vec<bool> = color_of.iter().map(|c| *c == color).collect();
-                if !in_color.iter().any(|c| *c) {
-                    continue;
-                }
-                let (mut systems, rows) = self.gpu_avbd_colored_systems(DT_STEP, &in_color);
-                if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
-                    return Err((
-                        GpuFallbackReason::Capacity,
-                        format!(
-                            "colour {color}: {} systems and {} rows exceed allocated capacity",
-                            systems.len(),
-                            rows.len()
-                        ),
-                    ));
-                }
-                attach_scene_ranges(&mut systems, &pair_ranges, &joint_ranges, Some(&in_color));
-                staged.push((systems, rows));
-            }
-            if staged.is_empty() {
-                return Err((
-                    GpuFallbackReason::Invariant,
-                    "active colouring has no populated colour".to_owned(),
-                ));
-            }
+            let staged = self.gpu_stage_colours(&solver, &coloring, &pair_ranges, &joint_ranges)?;
             let colors: Vec<_> = staged
                 .iter()
                 .map(|(systems, rows)| crate::gpu::GpuAvbdColorInput::new(systems, rows))
@@ -1133,6 +1147,56 @@ impl AvbdEngine {
         Some(GpuColoredSweep::DeviceScene { scene, rollback })
     }
 
+    /// Stage every populated colour's systems and rows for one fused sweep.
+    ///
+    /// Colour-independent inputs are built once: inertial systems and
+    /// compatibility joint rows are shared, and a colour only gates its solve,
+    /// attaches its row range and its share of the scene's CSR ranges.
+    #[cfg(feature = "gpu")]
+    // qual:allow(iosp) reason: "one colour list is the staging unit: the loop interleaves mask, capacity check and scene-range attach per colour; splitting would hand out half a colour"
+    fn gpu_stage_colours(
+        &self,
+        solver: &crate::gpu::WgpuAvbdMultiSolver,
+        coloring: &crate::gpu::GpuAvbdColoring,
+        pair_ranges: &[(u32, u32)],
+        joint_ranges: &[(u32, u32)],
+    ) -> Result<Vec<StagedColour>, (GpuFallbackReason, String)> {
+        // Inertial systems and compatibility joint rows are colour-independent:
+        // both are pure functions of the engine state, and a colour only gates
+        // its solve and attaches its row range. Build them once per step
+        // instead of once per colour (bit-identical records either way).
+        let base_systems = self.gpu_avbd_inertial_systems(DT_STEP);
+        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        let mut staged = Vec::new();
+        for color in 0..coloring.color_count() {
+            let in_color: Vec<bool> = coloring.colors().iter().map(|c| *c == color).collect();
+            if !in_color.iter().any(|c| *c) {
+                continue;
+            }
+            let (mut systems, rows) =
+                Self::gpu_avbd_colored_systems_from(&base_systems, &joint_rows, &in_color);
+            if systems.is_empty() || !solver.can_stage(systems.len(), rows.len()) {
+                return Err((
+                    GpuFallbackReason::Capacity,
+                    format!(
+                        "colour {color}: {} systems and {} rows exceed allocated capacity",
+                        systems.len(),
+                        rows.len()
+                    ),
+                ));
+            }
+            attach_scene_ranges(&mut systems, pair_ranges, joint_ranges, Some(&in_color));
+            staged.push((systems, rows));
+        }
+        if staged.is_empty() {
+            return Err((
+                GpuFallbackReason::Invariant,
+                "active colouring has no populated colour".to_owned(),
+            ));
+        }
+        Ok(staged)
+    }
+
     #[cfg(feature = "gpu")]
     fn gpu_restore_iteration(&mut self, rollback: &[(Vec3, Quat, Vec3, Vec3)]) {
         for (body, &(position, orientation, velocity, angular_velocity)) in
@@ -1178,7 +1242,8 @@ impl AvbdEngine {
     }
 
     #[cfg(feature = "gpu")]
-    // qual:allow(complexity, max_function_lines=109) reason: "one pass compares every immutable word of a joint record; splitting by field group would re-read the same record"
+    // qual:allow(complexity, max_function_lines=85) reason: "one pass compares every immutable word of a joint record; splitting by field group would re-read the same record"
+    // qual:allow(iosp) reason: "one validation pass over every immutable word of a joint record; a split by field group would re-read the same record"
     fn gpu_validate_joint_dual_metadata(
         &self,
         scene: &crate::gpu::GpuContactScene,
@@ -1194,8 +1259,9 @@ impl AvbdEngine {
                 AvbdJointKind::Rope => ornis_gpu_avbd::JOINT_KIND_ROPE as f32,
                 AvbdJointKind::Spring => ornis_gpu_avbd::JOINT_KIND_SPRING as f32,
                 AvbdJointKind::Wheel => ornis_gpu_avbd::JOINT_KIND_WHEEL as f32,
+                AvbdJointKind::Gear => ornis_gpu_avbd::JOINT_KIND_GEAR as f32,
+                AvbdJointKind::SixDof => ornis_gpu_avbd::JOINT_KIND_SIXDOF as f32,
                 AvbdJointKind::Motor => ornis_gpu_avbd::JOINT_KIND_MOTOR as f32,
-                _ => return Err(format!("unsupported host joint kind at joint {index}")),
             };
             let indices_match = [
                 (ornis_gpu_avbd::SCENE_JOINT_A, joint.a as f32),
@@ -1252,47 +1318,99 @@ impl AvbdEngine {
             ]
             .into_iter()
             .all(|(offset, expected)| scene.words[base + offset as usize] == expected);
-            let mut six_match = true;
-            for axis in 0..ANGULAR_OFFSET {
-                for (config, code, min, max) in [
-                    (
-                        joint.six_lin[axis],
-                        ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_CODE,
-                        ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_MIN,
-                        ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_MAX,
-                    ),
-                    (
-                        joint.six_ang[axis],
-                        ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_CODE,
-                        ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_MIN,
-                        ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_MAX,
-                    ),
-                ] {
-                    let (code_value, lo, hi) = match config {
-                        crate::joint::AxisConfig::Free => {
-                            (ornis_gpu_avbd::SIX_AXIS_FREE as f32, 0.0, 0.0)
-                        }
-                        crate::joint::AxisConfig::Locked => {
-                            (ornis_gpu_avbd::SIX_AXIS_LOCKED as f32, 0.0, 0.0)
-                        }
-                        crate::joint::AxisConfig::Limited { min, max } => {
-                            (ornis_gpu_avbd::SIX_AXIS_LIMITED as f32, min, max)
-                        }
-                    };
-                    six_match &= scene.words[base + code as usize + axis] == code_value
-                        && scene.words[base + min as usize + axis] == lo
-                        && scene.words[base + max as usize + axis] == hi;
-                }
-            }
-            if !(indices_match && anchors_match && rotation_matches && scalar_match && six_match) {
+            let six_match = Self::gpu_sixdof_metadata_matches(joint, scene, base);
+            let gear_match = Self::gpu_gear_metadata_matches(joint, scene, base);
+            if !(indices_match
+                && anchors_match
+                && rotation_matches
+                && scalar_match
+                && six_match
+                && gear_match)
+            {
                 return Err(format!("device joint metadata mismatch at joint {index}"));
             }
         }
         Ok(())
     }
 
+    /// Whether one joint's SixDof axis configs and limit windows match the
+    /// packed record at `base`.
+    #[cfg(feature = "gpu")]
+    fn gpu_sixdof_metadata_matches(
+        joint: &AvbdJoint,
+        scene: &crate::gpu::GpuContactScene,
+        base: usize,
+    ) -> bool {
+        let mut six_match = true;
+        for axis in 0..ANGULAR_OFFSET {
+            for (config, code, min, max) in [
+                (
+                    joint.six_lin[axis],
+                    ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_CODE,
+                    ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_MIN,
+                    ornis_gpu_avbd::SCENE_JOINT_SIX_LIN_MAX,
+                ),
+                (
+                    joint.six_ang[axis],
+                    ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_CODE,
+                    ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_MIN,
+                    ornis_gpu_avbd::SCENE_JOINT_SIX_ANG_MAX,
+                ),
+            ] {
+                let (code_value, lo, hi) = match config {
+                    crate::joint::AxisConfig::Free => {
+                        (ornis_gpu_avbd::SIX_AXIS_FREE as f32, 0.0, 0.0)
+                    }
+                    crate::joint::AxisConfig::Locked => {
+                        (ornis_gpu_avbd::SIX_AXIS_LOCKED as f32, 0.0, 0.0)
+                    }
+                    crate::joint::AxisConfig::Limited { min, max } => {
+                        (ornis_gpu_avbd::SIX_AXIS_LIMITED as f32, min, max)
+                    }
+                };
+                six_match &= scene.words[base + code as usize + axis] == code_value
+                    && scene.words[base + min as usize + axis] == lo
+                    && scene.words[base + max as usize + axis] == hi;
+            }
+        }
+        six_match
+    }
+
+    /// Whether one gear's references and phase memory match the packed record
+    /// at `base` (both immutable during a sweep: the kernel only writes the
+    /// gear's own dual, so a mismatch means the readback scene is not the
+    /// staged one).
+    #[cfg(feature = "gpu")]
+    fn gpu_gear_metadata_matches(
+        joint: &AvbdJoint,
+        scene: &crate::gpu::GpuContactScene,
+        base: usize,
+    ) -> bool {
+        if joint.kind != AvbdJointKind::Gear {
+            return true;
+        }
+        let mut matches =
+            scene.words[base + ornis_gpu_avbd::SCENE_JOINT_RATIO as usize] == joint.gratio;
+        for (side, referenced) in joint.gb.iter().copied().enumerate() {
+            matches &= scene.words[base + ornis_gpu_avbd::SCENE_JOINT_GB as usize + side]
+                == referenced as f32;
+        }
+        if let Some((raw, cont)) = joint.gear_mem {
+            for side in 0..2 {
+                matches &= scene.words
+                    [base + ornis_gpu_avbd::SCENE_JOINT_PHASE_RAW as usize + side]
+                    == raw[side];
+                matches &= scene.words
+                    [base + ornis_gpu_avbd::SCENE_JOINT_PHASE_CONT as usize + side]
+                    == cont[side];
+            }
+        }
+        matches
+    }
+
     #[cfg(feature = "gpu")]
     // qual:allow(complexity, max_function_lines=86) reason: "layout validation, point apply and joint apply share one record walk"
+    // qual:allow(iosp) reason: "one validated readback transaction: length checks, metadata checks and host writes must not be split across a partial apply"
     fn gpu_apply_dual_scene(&mut self, scene: &crate::gpu::GpuContactScene) -> Result<(), String> {
         let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
         let expected_points = self
@@ -1382,9 +1500,10 @@ impl AvbdEngine {
 
     /// Expected `(incidence_off, incidence)` tail of a device dual scene.
     ///
-    /// Joint records may be followed by the CSR incidence list, two entries
-    /// (one per endpoint) per joint. [`crate::gpu::GpuContactScene::attach_joint_incidence`]
-    /// is optional for low-level dual-only callers, so a scene that ends right
+    /// Joint records may be followed by the CSR incidence list, one entry per
+    /// body each joint row acts on (two per ordinary joint, up to four for a
+    /// gear). [`crate::gpu::GpuContactScene::attach_joint_incidence`] is
+    /// optional for low-level dual-only callers, so a scene that ends right
     /// after the joint records is accepted too; any other tail length is a
     /// layout mismatch.
     #[cfg(feature = "gpu")]
@@ -1397,13 +1516,13 @@ impl AvbdEngine {
         let joint_words = joints
             .checked_mul(ornis_gpu_avbd::SCENE_JOINT_WORDS as usize)
             .ok_or_else(|| "device dual scene joint length overflow".to_owned())?;
+        let expected = self.joint_incidence_entries();
         let incidence = match scene.joint_incidence {
             0 => 0,
-            incidence if incidence == 2 * joints => incidence,
+            incidence if incidence == expected => incidence,
             incidence => {
                 return Err(format!(
-                    "device dual scene incidence mismatch: {incidence} entries for {joints} joints (expected 0 or {})",
-                    2 * joints,
+                    "device dual scene incidence mismatch: {incidence} entries for {joints} joints (expected 0 or {expected})",
                 ));
             }
         };
@@ -1659,6 +1778,16 @@ impl AvbdEngine {
             self.bodies[h].position = self.inertial[h];
             self.bodies[h].orientation = self.inertial_rot[h];
         }
+        // Deformable particles share the inertial prediction and are then
+        // swept by vertex block descent inside the same iteration loop.
+        for body in &mut self.deformables {
+            body.begin_step(DT_STEP, self.gravity);
+        }
+        // Contacts (#349) are generated from the predicted positions of the
+        // step, after the rigid pair pass; their duals decay first (Eq. 19)
+        // and are then matched by key into the fresh contact list.
+        self.soft_contact_warmstart();
+        self.generate_soft_contacts();
         // Main loop: primal sweep in reverse handle order (official sweeps
         // its body list head-first, i.e. reverse creation order), then duals.
         //
@@ -1671,8 +1800,19 @@ impl AvbdEngine {
         // A scene the device cannot take falls back to the authoritative CPU
         // sweep; the step-level counter is bumped once, never per
         // iteration/substep.
+        // Deformables are CPU-only until #350: an attached device solver is
+        // declined as an unsupported scene (one counted fallback per step,
+        // the #350 design rule) rather than staging a partial scene.
         #[cfg(feature = "gpu")]
-        let plan = if self.gpu_sweep_attached {
+        if self.gpu_sweep_attached && !self.deformables.is_empty() {
+            self.gpu_record_fallback(
+                GpuFallbackReason::UnsupportedScene,
+                "deformables are CPU-only until #350",
+            );
+            self.gpu_step_fell_back = true;
+        }
+        #[cfg(feature = "gpu")]
+        let plan = if self.gpu_sweep_attached && self.deformables.is_empty() {
             match self.gpu_colored_sweep(ITERS as u32) {
                 Some(GpuColoredSweep::HostDual) => IterationPlan::HostDual,
                 Some(GpuColoredSweep::DeviceScene { scene, rollback }) => {
@@ -1729,6 +1869,10 @@ impl AvbdEngine {
             };
             b.orientation = b.orientation.normalize();
         }
+        // Deformable BDF1 velocities from the solved positions.
+        for body in &mut self.deformables {
+            body.end_step(DT_STEP);
+        }
         // Sleep bookkeeping (builtin parity, per body instead of per island):
         // slow dynamics accumulate quiet time and freeze; motion resets.
         // Support rule: only a body with a TOUCHING pair (signed gap) or a
@@ -1749,6 +1893,7 @@ impl AvbdEngine {
             supported[j.a] = true;
             supported[j.b] = true;
         }
+        self.soft_contact_support(&mut supported);
         let joint_ready = self.joint_sleep_ready();
         let mut freeze = self.asleep.clone();
         for (h, &sup) in supported.iter().enumerate() {
@@ -1805,6 +1950,10 @@ impl AvbdEngine {
                     self.solve_body(h);
                 }
             }
+            // One VBD sweep per solver iteration, in the same loop as the
+            // rigid primal (the shared iteration budget of the issue), with
+            // the particle contact rows (#349) folded into each block.
+            self.deform_contact_sweep();
             self.dual_update();
         }
     }
@@ -1815,7 +1964,15 @@ impl AvbdEngine {
         Self {
             gravity,
             bodies: Vec::new(),
+            deformables: Vec::new(),
+            soft_contacts: Vec::new(),
+            soft_particle_csr: ContactCsr::default(),
+            soft_rigid_csr: ContactCsr::default(),
+            deform_positions: Vec::new(),
+            deform_prev: Vec::new(),
+            deform_base: Vec::new(),
             pairs: Vec::new(),
+            pair_csr: pair_csr::PairCsr::default(),
             joints: Vec::new(),
             prev_touch: BTreeSet::new(),
             prev_trigger: BTreeSet::new(),
@@ -1859,10 +2016,98 @@ impl AvbdEngine {
         self.bodies.len()
     }
 
+    /// Number of registered deformable bodies.
+    // qual:api
+    pub fn deformable_count(&self) -> usize {
+        self.deformables.len()
+    }
+
+    /// Register a deformable body (cloth sheet or tet solid) and return its
+    /// handle.
+    ///
+    /// Deformables live in their own dense registry, parallel to the rigid
+    /// body table: they step by vertex block descent in the same iteration
+    /// loop as the rigid AVBD sweep, and their contacts (#349) couple to
+    /// rigid bodies through ordinary AVBD rows. Rigid<->particle attachment
+    /// joints are still absent (see #349/#350). Scenes without deformables
+    /// pay nothing.
+    // qual:api
+    pub fn add_deformable(&mut self, body: DeformableBody) -> DeformHandle {
+        self.deformables.push(body);
+        DeformHandle::from_index(self.deformables.len() - 1)
+    }
+
+    /// Remove a deformable body (swap-remove, like rigid handles: only the
+    /// removed and moved handles change). No-op for a stale handle.
+    // qual:api
+    pub fn remove_deformable(&mut self, handle: DeformHandle) {
+        let index = handle.index();
+        if index < self.deformables.len() {
+            self.deformables.swap_remove(index);
+            // Contact rows name registry particles: the swap remapped them.
+            self.soft_contacts.clear();
+            self.soft_particle_csr = ContactCsr::default();
+            self.soft_rigid_csr = ContactCsr::default();
+            self.deform_base.clear();
+            self.deform_positions.clear();
+            self.deform_prev.clear();
+        }
+    }
+
+    /// Read access to a deformable body.
+    // qual:api
+    pub fn deformable(&self, handle: DeformHandle) -> Option<&DeformableBody> {
+        self.deformables.get(handle.index())
+    }
+
+    /// Mutable access to a deformable body (external position edits and
+    /// pinning between steps).
+    // qual:api
+    pub fn deformable_mut(&mut self, handle: DeformHandle) -> Option<&mut DeformableBody> {
+        self.deformables.get_mut(handle.index())
+    }
+
+    /// Bodies a joint's row acts on, deduplicated.
+    ///
+    /// Ordinary joints act on their two endpoints. A gear coordinates two
+    /// other joint records, so its row acts on the union of both sides'
+    /// endpoints (up to four bodies) and the colouring has to separate all of
+    /// them: within a colour at most one body of a gear may be solved, exactly
+    /// like the CPU's sequential row update.
+    #[cfg(feature = "gpu")]
+    fn joint_device_bodies(&self, joint: &AvbdJoint) -> Vec<usize> {
+        if joint.kind != AvbdJointKind::Gear {
+            return vec![joint.a, joint.b];
+        }
+        let mut bodies = Vec::new();
+        for referenced in joint.gb {
+            if let Some(side) = self.joints.get(referenced) {
+                for body in [side.a, side.b] {
+                    if !bodies.contains(&body) {
+                        bodies.push(body);
+                    }
+                }
+            }
+        }
+        bodies
+    }
+
+    /// Entries [`Self::gpu_contact_scene`] attaches to the joint incidence list:
+    /// one per body each joint row acts on.
+    #[cfg(feature = "gpu")]
+    fn joint_incidence_entries(&self) -> usize {
+        self.joints
+            .iter()
+            .map(|joint| self.joint_device_bodies(joint).len())
+            .sum()
+    }
+
     /// Contact + joint graph edges for race-free GPU primal sweeps.
     ///
     /// This is host discovery only; it does not stage solver rows or dispatch
-    /// GPU work. Self-edges are harmless and ignored by graph coloring.
+    /// GPU work. Joint edges are the cliques of the bodies a row couples, so a
+    /// gear contributes all pairs of its up-to-four coordinated bodies.
+    /// Self-edges are harmless and ignored by graph coloring.
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_edges(&self) -> Vec<crate::gpu::GpuAvbdEdge> {
         let mut edges = Vec::with_capacity(self.pairs.len() + self.joints.len());
@@ -1871,11 +2116,14 @@ impl AvbdEngine {
                 .iter()
                 .map(|p| crate::gpu::GpuAvbdEdge::new(p.a, p.b)),
         );
-        edges.extend(
-            self.joints
-                .iter()
-                .map(|j| crate::gpu::GpuAvbdEdge::new(j.a, j.b)),
-        );
+        for joint in &self.joints {
+            let bodies = self.joint_device_bodies(joint);
+            for i in 0..bodies.len() {
+                for k in (i + 1)..bodies.len() {
+                    edges.push(crate::gpu::GpuAvbdEdge::new(bodies[i], bodies[k]));
+                }
+            }
+        }
         edges
     }
 
@@ -1907,37 +2155,36 @@ impl AvbdEngine {
 
     /// Whether every constraint in the scene is one the GPU staging can emit.
     ///
-    /// `gpu_joint_scene` ports `Ball`, `Fixed`, `Revolute`, `Prismatic`,
-    /// `Distance`, `Rope`, `Spring`, `Wheel` and `Motor` (hinge/slider limits
-    /// and limit duals included; motor impulses run on the host before the
-    /// sweep for every kind, and `Motor` has no device rows at all). Contact
-    /// rows (including the anisotropic friction frame and rolling/torsion
-    /// couples) are rebuilt on device from the packed scene, so every contact
-    /// mode is represented.
+    /// `gpu_joint_scene` ports every joint kind: `Ball`, `Fixed`, `Revolute`,
+    /// `Prismatic`, `Distance`, `Rope`, `Spring`, `Wheel`, `SixDof`, `Motor`
+    /// and `Gear` (hinge/slider limits and limit duals included; motor impulses
+    /// run on the host before the sweep for every kind, and `Motor` has no
+    /// device rows at all). Contact rows (including the anisotropic friction
+    /// frame and rolling/torsion couples) are rebuilt on device from the packed
+    /// scene, so every contact mode is represented.
     ///
-    /// Two kinds stay on the CPU, by decision rather than omission:
-    /// - `SixDof`: its per-axis dual is implemented in the kernel but was
-    ///   measured to diverge from CPU `dual_update` (isolated oracle:
-    ///   `lam_l[0]` 7461 vs 0.833 with identical staged inputs), so it is not
-    ///   dispatched until that is root-caused;
-    /// - `Gear`: it coordinates two other joints and carries engine-held
-    ///   continuous phase memory, which the per-joint device record does not
-    ///   express.
+    /// A gear is staged as a record referencing its two coordinated joint
+    /// records plus the step-start phase memory; its single shared row is
+    /// stamped by each coordinated body in its own colour (the colouring adds
+    /// the gear's four-body clique) and its dual is updated once per
+    /// iteration by the gear record's lane.
     #[cfg(feature = "gpu")]
     pub fn gpu_scene_supported(&self) -> bool {
-        self.joints.iter().all(|j| {
-            matches!(
-                j.kind,
-                AvbdJointKind::Ball
-                    | AvbdJointKind::Fixed
-                    | AvbdJointKind::Revolute
-                    | AvbdJointKind::Prismatic
-                    | AvbdJointKind::Distance
-                    | AvbdJointKind::Rope
-                    | AvbdJointKind::Spring
-                    | AvbdJointKind::Wheel
-                    | AvbdJointKind::Motor
-            )
+        // Every `AvbdJointKind` has a device record now. The exhaustive match
+        // (no wildcard) keeps a future kind a compile error here instead of a
+        // silent fallback.
+        self.joints.iter().all(|j| match j.kind {
+            AvbdJointKind::Ball
+            | AvbdJointKind::Fixed
+            | AvbdJointKind::Revolute
+            | AvbdJointKind::Prismatic
+            | AvbdJointKind::Distance
+            | AvbdJointKind::Rope
+            | AvbdJointKind::Spring
+            | AvbdJointKind::Wheel
+            | AvbdJointKind::Gear
+            | AvbdJointKind::SixDof
+            | AvbdJointKind::Motor => true,
         })
     }
 
@@ -2077,7 +2324,71 @@ impl AvbdEngine {
             .collect()
     }
 
+    /// Stage one gear's device reference tail: coordinated joint indices,
+    /// transmission ratio and step-start phase memory.
+    ///
+    /// Both sides must be live revolute/prismatic records (the shared row
+    /// reads their coordinates). Before the first step (or in a standalone
+    /// staging call) raw coordinates stand in for the phase memory, the same
+    /// fallback `gear_sides` uses.
     #[cfg(feature = "gpu")]
+    // qual:allow(iosp) reason: "one gear record projection: reference validation, phase memory and ABI widening are one read of the joint"
+    fn gpu_gear_record(
+        &self,
+        index: usize,
+        joint: &AvbdJoint,
+    ) -> Result<GpuGearTail, crate::gpu::GpuContactSceneError> {
+        if joint.kind != AvbdJointKind::Gear {
+            return Ok(GpuGearTail::NEUTRAL);
+        }
+        let mut raw = [0.0f32; 2];
+        for (side, referenced) in joint.gb.iter().copied().enumerate() {
+            let Some(record) = self.joints.get(referenced) else {
+                return Err(crate::gpu::GpuContactSceneError::GearReferenceOutOfRange {
+                    joint: index,
+                    side,
+                    referenced: referenced as u32,
+                });
+            };
+            if !matches!(
+                record.kind,
+                AvbdJointKind::Revolute | AvbdJointKind::Prismatic
+            ) {
+                return Err(crate::gpu::GpuContactSceneError::GearReferenceKind {
+                    joint: index,
+                    side,
+                    referenced: referenced as u32,
+                });
+            }
+            raw[side] =
+                Self::joint_coordinate(record, &self.bodies[record.a], &self.bodies[record.b])
+                    .unwrap_or(0.0);
+        }
+        let (phase_raw, phase_cont) = joint.gear_mem.unwrap_or((raw, raw));
+        let gb = [
+            u32::try_from(joint.gb[0]).map_err(|_| {
+                crate::gpu::GpuContactSceneError::IndexOverflow {
+                    field: "gear.gb[0]",
+                    value: joint.gb[0],
+                }
+            })?,
+            u32::try_from(joint.gb[1]).map_err(|_| {
+                crate::gpu::GpuContactSceneError::IndexOverflow {
+                    field: "gear.gb[1]",
+                    value: joint.gb[1],
+                }
+            })?,
+        ];
+        Ok(GpuGearTail {
+            gb,
+            ratio: joint.gratio,
+            phase_raw,
+            phase_cont,
+        })
+    }
+
+    #[cfg(feature = "gpu")]
+    // qual:allow(iosp) reason: "one record walk packs every joint kind; per-kind splits would duplicate the shared field mapping"
     fn gpu_joint_scene(
         &self,
     ) -> Result<Vec<crate::gpu::GpuJoint>, crate::gpu::GpuContactSceneError> {
@@ -2094,17 +2405,9 @@ impl AvbdEngine {
                 AvbdJointKind::Rope => GpuJointKind::Rope,
                 AvbdJointKind::Spring => GpuJointKind::Spring,
                 AvbdJointKind::Wheel => GpuJointKind::Wheel,
+                AvbdJointKind::Gear => GpuJointKind::Gear,
+                AvbdJointKind::SixDof => GpuJointKind::SixDof,
                 AvbdJointKind::Motor => GpuJointKind::Motor,
-                // G14: never drop a constraint silently. The engine preflight
-                // (`gpu_scene_supported`) keeps such a scene on the CPU, but a
-                // low-level caller of this public staging API gets a typed
-                // error naming the joint and its kind instead of a short scene.
-                unsupported => {
-                    return Err(crate::gpu::GpuContactSceneError::UnsupportedJointKind {
-                        joint: index,
-                        kind: unsupported.as_str(),
-                    });
-                }
             };
             // The spring drive lives in the spec motor, not the limit/motor
             // slots; a spring without one is inert in every solver.
@@ -2112,6 +2415,7 @@ impl AvbdEngine {
                 Some(motor) => (motor.stiffness, motor.damping, motor.model),
                 None => (0.0, 0.0, crate::joint::MotorModel::ForceBased),
             };
+            let gear = self.gpu_gear_record(index, joint)?;
             joints.push(GpuJoint {
                 a: u32::try_from(joint.a).map_err(|_| {
                     crate::gpu::GpuContactSceneError::IndexOverflow {
@@ -2152,6 +2456,10 @@ impl AvbdEngine {
                 pen_l: joint.pen_l,
                 lam_a: joint.lam_a,
                 pen_a: joint.pen_a,
+                gb: gear.gb,
+                ratio: gear.ratio,
+                phase_raw: gear.phase_raw,
+                phase_cont: gear.phase_cont,
             });
         }
         Ok(joints)
@@ -2171,10 +2479,12 @@ impl AvbdEngine {
     ///
     /// # Errors
     /// Returns an error for self-contacts, out-of-roster endpoints, indices
-    /// that cannot cross the packed device ABI, or a joint kind the device
-    /// scene does not stage ([`crate::gpu::GpuContactSceneError::UnsupportedJointKind`],
-    /// which names the joint and its kind instead of dropping the constraint).
+    /// that cannot cross the packed device ABI, or a malformed gear reference
+    /// ([`crate::gpu::GpuContactSceneError::GearReferenceOutOfRange`] /
+    /// [`crate::gpu::GpuContactSceneError::GearReferenceKind`]) instead of
+    /// dropping the constraint.
     #[cfg(feature = "gpu")]
+    // qual:allow(iosp) reason: "one packing pass interleaves pairs, points and joint records; the returned ranges are its result"
     pub fn gpu_contact_scene(
         &self,
     ) -> Result<GpuContactSceneStaging, crate::gpu::GpuContactSceneError> {
@@ -2258,13 +2568,11 @@ impl AvbdEngine {
     /// Emits the primal rows of `Ball`, `Fixed`, `Revolute` and `Prismatic`
     /// with ALPHA regularization, duals, per-axis penalties, ball-socket
     /// geometric stiffness, hinge/slide angular rows and one-sided limits,
-    /// mirroring `AvbdEngine::solve_body`. `Distance`, `Rope` and `Spring` have
-    /// no host-row reference: they are assembled only from the packed scene on
-    /// device. Other joint kinds are declined by
-    /// [`AvbdEngine::gpu_scene_supported`], so the scene keeps the CPU sweep
-    /// rather than losing the constraint. The packed-scene device path ignores
-    /// these compatibility rows (`joint_count > 0`); they remain the staged
-    /// host reference for `avbd_stage_multi_solve`.
+    /// mirroring `AvbdEngine::solve_body`. `Distance`, `Rope`, `Spring`,
+    /// `Wheel`, `SixDof`, `Motor` and `Gear` have no host-row reference: they
+    /// are assembled only from the packed scene on device. The packed-scene
+    /// device path ignores these compatibility rows (`joint_count > 0`); they
+    /// remain the staged host reference for `avbd_stage_multi_solve`.
     ///
     /// **Keep in sync with `AvbdEngine::solve_body`** (`avbd/assembly.rs`).
     #[cfg(feature = "gpu")]
@@ -2632,28 +2940,23 @@ impl AvbdEngine {
         self.solve_body(h);
     }
 
-    /// Stage one colour's worth of the scene for a colour-ordered sweep.
+    /// Derive one colour's systems from the step's shared base records.
     ///
-    /// The body list keeps scene indices so writeback lands on the right body.
-    /// Only the selected colour receives compatibility joint rows; contact and
-    /// packed joint rows are rebuilt on device. Bodies outside the
-    /// colour retain real mass, shape and pose for their neighbours, but their
-    /// independent solve gate is disabled.
+    /// `base` is [`Self::gpu_avbd_inertial_systems`] and `joint_rows` is
+    /// [`Self::gpu_avbd_joint_rows_by_body`] for the same engine state. Both
+    /// are colour-independent pure functions of `&self`, so a colour only
+    /// gates its solve and attaches its row range: rebuilding them per colour
+    /// repeats identical work with bit-identical output.
     #[cfg(feature = "gpu")]
-    #[deprecated(note = "joint rows only; pair ranges require the device-scene API")]
-    #[must_use]
-    pub fn gpu_avbd_colored_systems(
-        &self,
-        dt: f32,
+    fn gpu_avbd_colored_systems_from(
+        base: &[crate::gpu::GpuAvbdMultiSystem],
+        joint_rows: &[Vec<crate::gpu::GpuAvbdRow>],
         in_color: &[bool],
     ) -> (
         Vec<crate::gpu::GpuAvbdMultiSystem>,
         Vec<crate::gpu::GpuAvbdRow>,
     ) {
-        let mut systems = self.gpu_avbd_inertial_systems(dt);
-        // Build the same compatibility-row oracle used by the CPU comparison;
-        // packed-scene dispatches rebuild these rows from live poses instead.
-        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        let mut systems = base.to_vec();
         let mut flat_rows = Vec::new();
         for (h, system) in systems.iter_mut().enumerate() {
             if !in_color.get(h).copied().unwrap_or(false) {
@@ -2672,6 +2975,31 @@ impl AvbdEngine {
             system.row_count = count as f32;
         }
         (systems, flat_rows)
+    }
+
+    /// Stage one colour's worth of the scene for a colour-ordered sweep.
+    ///
+    /// The body list keeps scene indices so writeback lands on the right body.
+    /// Only the selected colour receives compatibility joint rows; contact and
+    /// packed joint rows are rebuilt on device. Bodies outside the
+    /// colour retain real mass, shape and pose for their neighbours, but their
+    /// independent solve gate is disabled.
+    #[cfg(feature = "gpu")]
+    #[deprecated(note = "joint rows only; pair ranges require the device-scene API")]
+    #[must_use]
+    pub fn gpu_avbd_colored_systems(
+        &self,
+        dt: f32,
+        in_color: &[bool],
+    ) -> (
+        Vec<crate::gpu::GpuAvbdMultiSystem>,
+        Vec<crate::gpu::GpuAvbdRow>,
+    ) {
+        let base = self.gpu_avbd_inertial_systems(dt);
+        // Build the same compatibility-row oracle used by the CPU comparison;
+        // packed-scene dispatches rebuild these rows from live poses instead.
+        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        Self::gpu_avbd_colored_systems_from(&base, &joint_rows, in_color)
     }
 
     fn ensure_scratch(&mut self) {
@@ -2768,6 +3096,7 @@ impl PhysicsEngine for AvbdEngine {
             p.b = map(p.b);
             true
         });
+        self.pair_csr.invalidate();
         let removed = self.joints.iter().map(|j| j.a == hi || j.b == hi).collect();
         self.retain_joints(removed);
         for j in &mut self.joints {
@@ -3389,6 +3718,40 @@ mod contact_scene_tests {
         assert_eq!(engine.gpu_coloring_cached().colors(), &[0, 1, 1]);
     }
 
+    /// Reusing the step's base systems across colours must be bit-identical to
+    /// the public per-colour staging entry, which rebuilds both inputs.
+    #[test]
+    fn shared_colour_base_is_bit_identical_to_a_per_colour_rebuild() {
+        let mut engine = stack(2, 0.0);
+        // One CPU step fills the inertial scratch the staging reads.
+        engine.step(DT_STEP);
+        let coloring = engine.gpu_avbd_coloring();
+        let base = engine.gpu_avbd_inertial_systems(DT_STEP);
+        let joint_rows = engine.gpu_avbd_joint_rows_by_body();
+        for color in 0..coloring.color_count() {
+            let in_color: Vec<bool> = (0..engine.body_count())
+                .map(|h| coloring.colors()[h] == color)
+                .collect();
+            if !in_color.iter().any(|&inside| inside) {
+                continue;
+            }
+            let (shared, shared_rows) =
+                AvbdEngine::gpu_avbd_colored_systems_from(&base, &joint_rows, &in_color);
+            #[allow(deprecated)] // the per-colour entry is the reference being replaced
+            let (fresh, fresh_rows) = engine.gpu_avbd_colored_systems(DT_STEP, &in_color);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(shared.as_slice()),
+                bytemuck::cast_slice::<_, u8>(fresh.as_slice()),
+                "colour {color} systems"
+            );
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(shared_rows.as_slice()),
+                bytemuck::cast_slice::<_, u8>(fresh_rows.as_slice()),
+                "colour {color} rows"
+            );
+        }
+    }
+
     #[test]
     #[allow(deprecated)] // the fixture measures the compatibility staging's capacity contract
     fn colour_capacity_preflight_restores_the_cpu_step_without_dispatch() {
@@ -3437,21 +3800,29 @@ mod contact_scene_tests {
         assert_cpu_fallback_eq(&cpu, &gpu);
     }
 
+    /// A gear's shared row couples up to four bodies: the colouring must
+    /// separate all of them (each colour then solves at most one body of the
+    /// row, matching the CPU's sequential stamp) and the whole step must run
+    /// on the device instead of falling back.
     #[test]
-    fn unsupported_joint_preflight_skips_the_device_without_dispatch() {
+    fn gear_row_separates_its_four_body_clique_and_runs_on_device() {
         let Some((device, queue)) = device() else {
             return;
         };
-        let mut engine = three_colour_fixed_engine(1);
-        // A gear coordinates two other joints with engine-held phase memory
-        // and has no device joint record: the preflight must decline the whole
-        // sweep before staging or dispatch, not discover it on readback.
-        // (Every other joint kind is staged.)
-        let hinge = |engine: &mut AvbdEngine, a, b| {
+        let mut engine = AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
+        let mut handles = Vec::new();
+        for index in 0..4 {
+            handles.push(engine.add_body(crate::body::RigidBody::new_box(
+                glam::Vec3::new(index as f32 * 0.8, 1.5, 0.0),
+                glam::Vec3::splat(0.2),
+                1.0,
+            )));
+        }
+        let hinge = |engine: &mut AvbdEngine, x, y| {
             engine
                 .add_joint(
-                    crate::body::BodyHandle::from_raw(a),
-                    crate::body::BodyHandle::from_raw(b),
+                    x,
+                    y,
                     crate::joint::JointKind::Revolute {
                         local_anchor_a: glam::Vec3::ZERO,
                         local_anchor_b: glam::Vec3::ZERO,
@@ -3463,42 +3834,236 @@ mod contact_scene_tests {
                 )
                 .expect("hinge joint")
         };
-        let first = hinge(&mut engine, 0, 1);
-        let second = hinge(&mut engine, 1, 2);
-        let added = engine.add_joint(
-            crate::body::BodyHandle::from_raw(0),
-            crate::body::BodyHandle::from_raw(2),
-            crate::joint::JointKind::Gear {
-                joint_a: first,
-                joint_b: second,
-                ratio: 2.0,
-            },
-        );
-        assert!(added.is_ok(), "gear joint");
+        let first = hinge(&mut engine, handles[0], handles[1]);
+        let second = hinge(&mut engine, handles[2], handles[3]);
+        engine
+            .add_joint(
+                handles[0],
+                handles[2],
+                crate::joint::JointKind::Gear {
+                    joint_a: first,
+                    joint_b: second,
+                    ratio: 2.0,
+                },
+            )
+            .expect("gear joint");
+        assert!(engine.gpu_scene_supported(), "gear is a device kind now");
+        let colors = engine.gpu_avbd_coloring().colors().to_vec();
+        for a in 0..4 {
+            for b in (a + 1)..4 {
+                assert_ne!(colors[a], colors[b], "gear clique {a}-{b} shares a colour");
+            }
+        }
+        let (scene, _, ranges) = engine.gpu_contact_scene().expect("gear scene stages");
+        assert_eq!(scene.joint_incidence, 8, "2 + 2 + 4 coordinated bodies");
+        assert_eq!(ranges.len(), 4);
 
         let mut cpu = engine.clone();
         let mut gpu = engine;
         let solver = std::sync::Arc::new(
-            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 1024, 1024)
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 1024, 4096)
                 .expect("multi solver"),
         );
-        gpu.set_gpu_multi_solver(Some(solver.clone()));
-        cpu.step(super::DT_STEP);
-        gpu.step(super::DT_STEP);
-
-        assert_eq!(gpu.gpu_fallback_steps(), 1);
+        gpu.set_gpu_multi_solver(Some(solver));
+        for _ in 0..30 {
+            cpu.step(super::DT_STEP);
+            gpu.step(super::DT_STEP);
+        }
         assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "gear must stay on device: {:?} {:?}",
             gpu.gpu_last_fallback_reason(),
-            Some(super::GpuFallbackReason::UnsupportedScene)
+            gpu.gpu_last_fallback_error()
         );
+        for h in 0..4 {
+            let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+            assert!(error < 0.05, "body {h} drifted {error}");
+        }
+    }
+
+    /// Gear phase across steps: a motor spins one hinge past a full turn while
+    /// a gear ties it to a second hinge. The step-start phase memory keeps the
+    /// ratio residual continuous (a raw-coordinate kernel would snap by `2*PI`
+    /// at the crossing) and the device step tracks the CPU one with no
+    /// fallback.
+    #[test]
+    fn gear_phase_stays_continuous_across_steps_on_device() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
+        let ground = cpu.add_body(crate::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, -0.5, 0.0),
+            glam::Vec3::new(4.0, 0.5, 4.0),
+            0.0,
+        ));
+        let arm_a = cpu.add_body(crate::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, 1.0, 0.0),
+            glam::Vec3::new(0.6, 0.1, 0.1),
+            1.0,
+        ));
+        let arm_b = cpu.add_body(crate::body::RigidBody::new_box(
+            glam::Vec3::new(2.0, 1.0, 0.0),
+            glam::Vec3::new(0.6, 0.1, 0.1),
+            1.0,
+        ));
+        let hinge = |engine: &mut AvbdEngine, body| {
+            engine
+                .add_joint(
+                    ground,
+                    body,
+                    JointKind::Revolute {
+                        local_anchor_a: glam::Vec3::ZERO,
+                        local_anchor_b: glam::Vec3::ZERO,
+                        local_axis_a: glam::Vec3::Y,
+                        local_axis_b: glam::Vec3::Y,
+                        limit: None,
+                        motor: Some(crate::joint::RevoluteMotor {
+                            target_speed: 12.0,
+                            max_torque: 40.0,
+                        }),
+                    },
+                )
+                .expect("hinge joint")
+        };
+        let first = hinge(&mut cpu, arm_a);
+        let second = hinge(&mut cpu, arm_b);
+        let gear = cpu
+            .add_joint(
+                arm_a,
+                arm_b,
+                JointKind::Gear {
+                    joint_a: first,
+                    joint_b: second,
+                    ratio: 1.5,
+                },
+            )
+            .expect("gear joint");
+        let mut gpu = cpu.clone();
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 1024, 4096)
+                .expect("multi solver"),
+        );
+        gpu.set_gpu_multi_solver(Some(solver));
+        for _ in 0..60 {
+            cpu.step(super::DT_STEP);
+            gpu.step(super::DT_STEP);
+        }
+        assert_eq!(
+            gpu.gpu_fallback_steps(),
+            0,
+            "gear must stay on device: {:?} {:?}",
+            gpu.gpu_last_fallback_reason(),
+            gpu.gpu_last_fallback_error()
+        );
+        let (_, cont) = cpu.joints[gear.index()]
+            .gear_mem
+            .expect("phase memory refreshes every step");
         assert!(
-            gpu.gpu_last_fallback_error()
-                .is_some_and(|error| error.contains("not represented")),
-            "fallback must name the unsupported scene, got {:?}",
-            gpu.gpu_last_fallback_error()
+            cont[0].abs() > std::f32::consts::TAU,
+            "fixture must cross a full turn, got {cont:?}"
         );
-        assert_eq!(solver.pose_readback_copies(), 0);
-        assert_cpu_fallback_eq(&cpu, &gpu);
+        for h in 0..cpu.body_count() {
+            let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+            assert!(error < 0.05, "body {h} drifted {error}");
+        }
+    }
+
+    /// Gear primal+dual against the real CPU colour-ordered sweep, one fused
+    /// iteration at a time: the shared row's four-body gradient and the gear
+    /// dual must match the sequential CPU reference.
+    #[test]
+    fn device_iterations_track_colored_cpu_for_gear() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = AvbdEngine::new(glam::Vec3::new(0.0, -9.81, 0.0));
+        let mut arms = Vec::new();
+        for x in [0.0f32, 1.0] {
+            arms.push(cpu.add_body(crate::body::RigidBody::new_box(
+                glam::Vec3::new(x, 1.5, 0.0),
+                glam::Vec3::new(0.6, 0.1, 0.1),
+                1.0,
+            )));
+        }
+        let anchor = cpu.add_body(crate::body::RigidBody::new_box(
+            glam::Vec3::new(0.0, 2.0, 0.0),
+            glam::Vec3::splat(0.2),
+            0.0,
+        ));
+        let hinge = |engine: &mut AvbdEngine, body| {
+            engine
+                .add_joint(
+                    anchor,
+                    body,
+                    JointKind::Revolute {
+                        local_anchor_a: glam::Vec3::ZERO,
+                        local_anchor_b: glam::Vec3::ZERO,
+                        local_axis_a: glam::Vec3::Y,
+                        local_axis_b: glam::Vec3::Y,
+                        limit: None,
+                        motor: None,
+                    },
+                )
+                .expect("hinge joint")
+        };
+        let first = hinge(&mut cpu, arms[0]);
+        let second = hinge(&mut cpu, arms[1]);
+        cpu.add_joint(
+            arms[0],
+            arms[1],
+            JointKind::Gear {
+                joint_a: first,
+                joint_b: second,
+                ratio: 2.0,
+            },
+        )
+        .expect("gear joint");
+        // Settle so the gear rows carry a real load.
+        for _ in 0..5 {
+            cpu.step(DT_STEP);
+        }
+        let mut gpu = cpu.clone();
+        gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device, queue, 64, 4096, 32_768,
+            )
+            .expect("multi solver"),
+        )));
+        for iteration in 0..5 {
+            let coloring = cpu.gpu_avbd_coloring();
+            let active = cpu.gpu_active_bodies();
+            for color in 0..coloring.color_count() {
+                for h in coloring.bodies_in_color(color) {
+                    if active[h] {
+                        cpu.solve_body(h);
+                    }
+                }
+            }
+            cpu.dual_update();
+            let staged = gpu.gpu_colored_sweep(1).expect("device sweep");
+            let super::GpuColoredSweep::DeviceScene { scene, .. } = staged else {
+                panic!("iteration {iteration}: gear must run on the device");
+            };
+            gpu.gpu_apply_dual_scene(&scene)
+                .expect("validated joint dual apply");
+            for h in 0..cpu.body_count() {
+                let error = cpu.bodies[h].position.distance(gpu.bodies[h].position);
+                assert!(
+                    error <= 1e-3,
+                    "iteration {iteration} body {h}: position error {error}"
+                );
+            }
+            for (actual, expected) in gpu.joints.iter().zip(&cpu.joints) {
+                assert!(
+                    (actual.lam_l[0] - expected.lam_l[0]).abs() <= 1e-2,
+                    "iteration {iteration}: gear dual {} vs {}",
+                    actual.lam_l[0],
+                    expected.lam_l[0]
+                );
+            }
+        }
     }
 
     #[test]
@@ -3536,6 +4101,36 @@ mod contact_scene_tests {
                 );
             }
         }
+    }
+
+    /// A deformable scene is declined by the device path as an unsupported
+    /// scene (#350 seam): one counted fallback per step, and the cloth still
+    /// steps on the CPU.
+    #[test]
+    fn deformable_scene_declines_device_with_unsupported_reason() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
+        let cloth = engine.add_deformable(super::DeformableBody::cloth_grid(
+            super::ClothDesc::new(Vec3::ZERO, 2, 2),
+        ));
+        let solver = std::sync::Arc::new(
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 64, 4096)
+                .expect("multi solver"),
+        );
+        engine.set_gpu_multi_solver(Some(solver));
+        engine.step(super::DT_STEP);
+        assert_eq!(engine.gpu_fallback_steps(), 1);
+        assert_eq!(
+            engine.gpu_last_fallback_reason(),
+            Some(super::GpuFallbackReason::UnsupportedScene)
+        );
+        assert!(
+            engine.deformable(cloth).is_some(),
+            "cloth still steps on the CPU"
+        );
     }
 
     #[test]
@@ -3706,32 +4301,79 @@ mod contact_scene_tests {
         assert!(engine.gpu_apply_dual_scene(&scene).is_err());
     }
 
-    /// G14: a low-level caller must never lose a joint constraint silently.
-    /// The engine preflight keeps such a scene on the CPU, but the public
-    /// staging API reports the unsupported kind instead of dropping it.
+    /// A gear stages as a record referencing both coordinated joints, and the
+    /// incidence list covers every body its shared row acts on (once each,
+    /// even when the two sides share a body).
     #[test]
-    fn contact_scene_reports_an_unstaged_joint_kind() {
+    fn contact_scene_stages_gear_with_multi_body_incidence() {
         let mut engine = AvbdEngine::new(Vec3::ZERO);
         let a = engine.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 1.0));
         let b = engine.add_body(RigidBody::new_sphere(Vec3::new(1.0, 0.0, 0.0), 0.25, 1.0));
+        let c = engine.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
+        let hinge = |engine: &mut AvbdEngine, x, y| {
+            engine
+                .add_joint(
+                    x,
+                    y,
+                    JointKind::Revolute {
+                        local_anchor_a: Vec3::ZERO,
+                        local_anchor_b: Vec3::ZERO,
+                        local_axis_a: Vec3::Y,
+                        local_axis_b: Vec3::Y,
+                        limit: None,
+                        motor: None,
+                    },
+                )
+                .expect("hinge joint")
+        };
+        let first = hinge(&mut engine, a, b);
+        let second = hinge(&mut engine, b, c);
         engine
             .add_joint(
                 a,
-                b,
-                JointKind::SixDof {
-                    local_anchor_a: Vec3::ZERO,
-                    local_anchor_b: Vec3::ZERO,
-                    linear: [crate::joint::AxisConfig::Free; 3],
-                    angular: [crate::joint::AxisConfig::Free; 3],
+                c,
+                JointKind::Gear {
+                    joint_a: first,
+                    joint_b: second,
+                    ratio: 2.0,
                 },
             )
-            .expect("six-DOF joint");
-        match engine.gpu_contact_scene() {
-            Err(crate::gpu::GpuContactSceneError::UnsupportedJointKind { joint, kind }) => {
-                assert_eq!((joint, kind), (0, "SixDof"));
-            }
-            other => panic!("expected a typed unsupported-joint error, got {other:?}"),
+            .expect("gear joint");
+        let (scene, _, ranges) = engine.gpu_contact_scene().expect("gear scene stages");
+        assert_eq!(scene.joints, 3);
+        // Both hinges contribute both endpoints, the gear the union of the
+        // sides' bodies: {a, b} + {b, c} + {a, b, c} = 2 + 2 + 3.
+        assert_eq!(scene.joint_incidence, 7);
+        assert_eq!(engine.joint_incidence_entries(), 7);
+        let gear = 2u32;
+        for (body, expected) in [(0usize, 2u32), (1, 3), (2, 2)] {
+            let (start, count) = ranges[body];
+            assert_eq!(count, expected, "body {body} incident joint count");
+            let entries = &scene.words[scene.joint_incidence_off + start as usize
+                ..scene.joint_incidence_off + (start + count) as usize];
+            assert!(
+                entries.contains(&(gear as f32)),
+                "body {body} must own the gear row: {entries:?}"
+            );
         }
+        let gear_base =
+            scene.joints_off + gear as usize * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
+        assert_eq!(
+            scene.words[gear_base + ornis_gpu_avbd::SCENE_JOINT_KIND as usize],
+            ornis_gpu_avbd::JOINT_KIND_GEAR as f32
+        );
+        assert_eq!(
+            scene.words[gear_base + ornis_gpu_avbd::SCENE_JOINT_GB as usize],
+            0.0
+        );
+        assert_eq!(
+            scene.words[gear_base + ornis_gpu_avbd::SCENE_JOINT_GB as usize + 1],
+            1.0
+        );
+        assert_eq!(
+            scene.words[gear_base + ornis_gpu_avbd::SCENE_JOINT_RATIO as usize],
+            2.0
+        );
     }
 
     #[test]
@@ -3775,18 +4417,20 @@ mod contact_scene_tests {
 
     fn assert_joint_dual_eq(
         scene: &crate::gpu::GpuContactScene,
+        joint_index: usize,
         joint: &AvbdJoint,
         kind: AvbdJointKind,
+        expected_incidence: usize,
     ) {
         assert_eq!(
             (scene.joint_incidence_off, scene.joint_incidence),
             (
                 scene.joints_off + scene.joints * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize,
-                2 * scene.joints,
+                expected_incidence,
             ),
             "dual readback keeps the attached CSR incidence list after the joint records"
         );
-        let base = scene.joints_off;
+        let base = scene.joints_off + joint_index * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
         for (label, offset, expected) in [
             ("lam_l", ornis_gpu_avbd::SCENE_JOINT_LAM_L, joint.lam_l),
             ("pen_l", ornis_gpu_avbd::SCENE_JOINT_PEN_L, joint.pen_l),
@@ -3875,7 +4519,13 @@ mod contact_scene_tests {
                         .expect("device joint dual");
                 }
                 let updated = solver.download_scene(scene_id).expect("scene download");
-                assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+                assert_joint_dual_eq(
+                    &updated,
+                    0,
+                    &cpu.joints[0],
+                    kind,
+                    cpu.joint_incidence_entries(),
+                );
 
                 cpu.joints[0].lam_l = [0.0; ANGULAR_OFFSET];
                 cpu.joints[0].pen_l = [1.0; ANGULAR_OFFSET];
@@ -3921,7 +4571,13 @@ mod contact_scene_tests {
                     .expect("fused primal and dual");
                 let mut expected = applied.clone();
                 expected.dual_update();
-                assert_joint_dual_eq(&updated, &expected.joints[0], kind);
+                assert_joint_dual_eq(
+                    &updated,
+                    0,
+                    &expected.joints[0],
+                    kind,
+                    expected.joint_incidence_entries(),
+                );
                 applied
                     .gpu_apply_dual_scene(&updated)
                     .expect("validated joint apply");
@@ -4054,7 +4710,13 @@ mod contact_scene_tests {
                     .expect("device joint dual");
             }
             let updated = solver.download_scene(scene_id).expect("scene download");
-            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+            assert_joint_dual_eq(
+                &updated,
+                0,
+                &cpu.joints[0],
+                kind,
+                cpu.joint_incidence_entries(),
+            );
             let expected_limit = match kind {
                 AvbdJointKind::Revolute => cpu.joints[0].acc_lim,
                 _ => cpu.joints[0].lim_dual,
@@ -4068,6 +4730,117 @@ mod contact_scene_tests {
                 "{kind:?} limit dual: device {actual_limit} vs CPU {expected_limit}"
             );
         }
+    }
+
+    /// SixDof device dual: per-axis locked (linear X, angular Z) and limited
+    /// (linear Y upper, angular Y lower) rows plus the dual-owned `sacc`
+    /// accumulators must match the real CPU `dual_update` term by term over
+    /// two passes.
+    ///
+    /// The fixture warms every dual lane and moves both limited axes clearly
+    /// outside their windows (upper for linear Y, lower for angular Y), so the
+    /// regularized violation stays far from the `C_EPS` deadband, where driver
+    /// `atan2` rounding could otherwise decide the update. The locked
+    /// equality, the one-sided limit state and its penalty ramp are all
+    /// exercised.
+    #[test]
+    fn device_joint_dual_matches_cpu_for_sixdof() {
+        use crate::joint::AxisConfig;
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut cpu = AvbdEngine::new(Vec3::ZERO);
+        let a = cpu.add_body(RigidBody::new_sphere(Vec3::ZERO, 0.25, 1.0));
+        let b = cpu.add_body(RigidBody::new_sphere(Vec3::new(2.0, 0.0, 0.0), 0.25, 1.0));
+        cpu.add_joint(
+            a,
+            b,
+            JointKind::SixDof {
+                local_anchor_a: Vec3::new(0.2, 0.1, 0.0),
+                local_anchor_b: Vec3::new(-0.2, 0.1, 0.0),
+                linear: [
+                    AxisConfig::Locked,
+                    AxisConfig::Limited {
+                        min: -0.1,
+                        max: 0.1,
+                    },
+                    AxisConfig::Free,
+                ],
+                angular: [
+                    AxisConfig::Free,
+                    AxisConfig::Limited {
+                        min: -0.2,
+                        max: 0.2,
+                    },
+                    AxisConfig::Locked,
+                ],
+            },
+        )
+        .expect("six-DOF joint fixture");
+        cpu.ensure_scratch();
+        cpu.joints[0].lam_l = [-1.0, 0.2, 0.3];
+        cpu.joints[0].pen_l = [100.0, 200.0, 300.0];
+        cpu.joints[0].lam_a = [-0.4, 0.5, -0.6];
+        cpu.joints[0].pen_a = [400.0, 500.0, 600.0];
+        cpu.joints[0].sacc = [1.0, -2.0, 3.0, -4.0, 5.0, -6.0];
+        cpu.bodies[0].position = Vec3::new(0.03, -0.02, 0.01);
+        cpu.bodies[1].position = Vec3::new(2.07, 0.34, -0.03);
+        cpu.bodies[0].orientation = Quat::from_rotation_y(0.3);
+        // Relative Y twist ≈ -1.2 rad: the angular Y window (-0.2..0.2) is
+        // left by a wide margin, so rounding cannot flip the limit decision.
+        cpu.bodies[1].orientation = Quat::from_rotation_y(-0.9) * Quat::from_rotation_z(-0.4);
+        let (systems, rows, scene) = cpu
+            .gpu_avbd_multi_scene_systems(DT_STEP)
+            .expect("joint scene");
+        assert_eq!(scene.joints, 1);
+        assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
+        let poses = gpu_poses(&cpu);
+        let solver =
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 128, 1024)
+                .expect("multi solver");
+        solver.upload_poses(&poses);
+        solver.upload(&systems, &rows).expect("systems upload");
+        let scene_id = solver.upload_scene(&scene).expect("scene upload");
+        for pass in 0..2 {
+            cpu.dual_update();
+            solver
+                .dual_update_scene(scene_id)
+                .expect("device joint dual");
+            let updated = solver.download_scene(scene_id).expect("scene download");
+            let kind = AvbdJointKind::SixDof;
+            assert_joint_dual_eq(
+                &updated,
+                0,
+                &cpu.joints[0],
+                kind,
+                cpu.joint_incidence_entries(),
+            );
+            let base = updated.joints_off;
+            for lane in 0..cpu.joints[0].sacc.len() {
+                let actual = updated.words[base + ornis_gpu_avbd::SCENE_JOINT_SACC as usize + lane];
+                let expected = cpu.joints[0].sacc[lane];
+                let tolerance = joint_dual_tolerance("sacc", actual, expected);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "pass {pass} sacc[{lane}]: device {actual} vs CPU {expected}"
+                );
+            }
+        }
+        // Only the limited lanes commit one-sided forces: linear Y (upper,
+        // index 1, positive) and angular Y (lower, index 4, negative). The
+        // other lanes are pre-seeded, so they cannot prove engagement. The
+        // magnitude gate rules out a deadband-only update: with the axes well
+        // outside their windows the committed force is O(1e2), not rounding.
+        assert!(
+            cpu.joints[0].sacc[1] > 1.0,
+            "upper-limited linear Y must commit a positive force, sacc = {:?}",
+            cpu.joints[0].sacc
+        );
+        assert!(
+            cpu.joints[0].sacc[4] < -1.0,
+            "lower-limited angular Y must commit a negative force, sacc = {:?}",
+            cpu.joints[0].sacc
+        );
     }
 
     /// Hinge and slider primal rows (linear, tangent angular, limits) track the
@@ -4289,7 +5062,13 @@ mod contact_scene_tests {
                     .expect("device joint dual");
             }
             let updated = solver.download_scene(scene_id).expect("scene download");
-            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+            assert_joint_dual_eq(
+                &updated,
+                0,
+                &cpu.joints[0],
+                kind,
+                cpu.joint_incidence_entries(),
+            );
             if kind == AvbdJointKind::Rope {
                 assert!(cpu.joints[0].lam_l[0] >= 0.0, "rope tension is one-sided");
             }
@@ -4700,6 +5479,7 @@ mod contact_scene_tests {
         let mut empty = cpu.pairs[0].clone();
         empty.points.clear();
         cpu.pairs.insert(0, empty);
+        cpu.pair_csr.invalidate();
         let (systems, rows, scene) = cpu
             .gpu_avbd_multi_scene_systems(DT_STEP)
             .expect("contact scene");
@@ -5335,7 +6115,13 @@ mod contact_scene_tests {
                     .expect("device joint dual");
             }
             let updated = solver.download_scene(scene_id).expect("scene download");
-            assert_joint_dual_eq(&updated, &cpu.joints[0], kind);
+            assert_joint_dual_eq(
+                &updated,
+                0,
+                &cpu.joints[0],
+                kind,
+                cpu.joint_incidence_entries(),
+            );
             let base = updated.joints_off;
             for lane in 0..cpu.joints[0].sacc.len() {
                 let actual = updated.words[base + ornis_gpu_avbd::SCENE_JOINT_SACC as usize + lane];
@@ -5346,6 +6132,118 @@ mod contact_scene_tests {
                     "{kind:?} sacc[{lane}]: device {actual} vs CPU {expected}"
                 );
             }
+        }
+    }
+
+    /// Gear device dual oracle: the shared row's multiplier and its capped
+    /// penalty ramp match the real CPU gear pass for both ratio signs, with a
+    /// phase memory two turns away from the live raw coordinates.
+    ///
+    /// Only `prev_cont` carries multi-turn history; a kernel that used the raw
+    /// twist would see a residual off by `2*PI*(1 + ratio)` and land on a
+    /// completely different multiplier.
+    #[test]
+    fn device_joint_dual_matches_cpu_for_gear_with_multi_turn_phase() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        for ratio in [2.0f32, -2.0] {
+            let mut cpu = AvbdEngine::new(Vec3::ZERO);
+            let a = cpu.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.3), 1.0));
+            let b = cpu.add_body(RigidBody::new_box(
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::splat(0.3),
+                1.0,
+            ));
+            let c = cpu.add_body(RigidBody::new_box(
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::splat(0.3),
+                1.0,
+            ));
+            let hinge = |engine: &mut AvbdEngine, x, y| {
+                engine
+                    .add_joint(
+                        x,
+                        y,
+                        JointKind::Revolute {
+                            local_anchor_a: Vec3::ZERO,
+                            local_anchor_b: Vec3::ZERO,
+                            local_axis_a: Vec3::Y,
+                            local_axis_b: Vec3::Y,
+                            limit: None,
+                            motor: None,
+                        },
+                    )
+                    .expect("hinge joint")
+            };
+            let first = hinge(&mut cpu, a, b);
+            let second = hinge(&mut cpu, b, c);
+            let gear = cpu
+                .add_joint(
+                    a,
+                    c,
+                    JointKind::Gear {
+                        joint_a: first,
+                        joint_b: second,
+                        ratio,
+                    },
+                )
+                .expect("gear joint");
+            cpu.ensure_scratch();
+            // Non-zero raw twists: the sides are no longer at their assembly
+            // reference, so the unwrap actually has something to unwrap.
+            cpu.bodies[1].orientation = Quat::from_rotation_y(2.5);
+            cpu.bodies[2].orientation = Quat::from_rotation_y(-1.7);
+            let raw = |cpu: &AvbdEngine, r: usize| {
+                let side = &cpu.joints[r];
+                AvbdEngine::joint_coordinate(side, &cpu.bodies[side.a], &cpu.bodies[side.b])
+                    .unwrap_or(0.0)
+            };
+            let raw0 = raw(&cpu, first.index());
+            let raw1 = raw(&cpu, second.index());
+            let gi = gear.index();
+            let tau = std::f32::consts::TAU;
+            cpu.joints[gi].gear_mem = Some(([raw0, raw1], [raw0 + 2.0 * tau, raw1 - 2.0 * tau]));
+            cpu.joints[gi].lam_l[0] = -3.0;
+            cpu.joints[gi].pen_l[0] = 500.0;
+            let (systems, rows, scene) = cpu
+                .gpu_avbd_multi_scene_systems(DT_STEP)
+                .expect("joint scene");
+            assert_eq!(scene.joints, 3);
+            assert_eq!(scene.pairs, 0, "fixture isolates joint duals");
+            let poses: Vec<_> = cpu
+                .bodies
+                .iter()
+                .map(|body| {
+                    crate::gpu::GpuAvbdPose::new(
+                        body.position.to_array(),
+                        body.orientation.to_array(),
+                    )
+                })
+                .collect();
+            let solver = crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
+                device.clone(),
+                queue.clone(),
+                8,
+                128,
+                2048,
+            )
+            .expect("multi solver");
+            solver.upload(&systems, &rows).expect("systems upload");
+            solver.upload_poses(&poses);
+            let scene_id = solver.upload_scene(&scene).expect("scene upload");
+            cpu.dual_update();
+            solver
+                .dual_update_scene(scene_id)
+                .expect("device joint dual");
+            let updated = solver.download_scene(scene_id).expect("scene download");
+            assert_joint_dual_eq(
+                &updated,
+                gi,
+                &cpu.joints[gi],
+                AvbdJointKind::Gear,
+                cpu.joint_incidence_entries(),
+            );
         }
     }
 
@@ -5406,13 +6304,12 @@ mod contact_scene_tests {
             cpu.step(DT_STEP);
         }
         let mut gpu = cpu.clone();
-        let solver = std::sync::Arc::new(
+        gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(
             crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(
                 device, queue, 64, 4096, 32_768,
             )
             .expect("multi solver"),
-        );
-        gpu.set_gpu_multi_solver(Some(solver));
+        )));
         for iteration in 0..5 {
             let coloring = cpu.gpu_avbd_coloring();
             let active = cpu.gpu_active_bodies();

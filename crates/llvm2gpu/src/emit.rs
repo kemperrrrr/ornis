@@ -1,5 +1,6 @@
-// qual:allow(srp, file_length=311) reason: "one module: validate, print WGSL, rewrite Tint-hostile literals and emit SPIR-V"
 //! Validate the naga module and print WGSL plus per-stage SPIR-V.
+
+mod tint;
 
 use crate::error::TranslateError;
 
@@ -90,7 +91,9 @@ fn capabilities(module: &naga::Module) -> naga::valid::Capabilities {
 /// names. Each run of consecutive declarations is ordered by name, except
 /// that a declaration whose initializer mentions another name of the run
 /// stays after it: the order is a topological order with the name as the
-/// tie-breaker. A run with a dependency cycle keeps its source order.
+/// tie-breaker. A run with a dependency cycle keeps its source order, and a
+/// declaration directly under an attribute line (`@group(0) @binding(0)`) is
+/// never moved out from under it.
 /// SPIR-V is emitted from the naga module, not from this text. Line endings
 /// become `\n`.
 ///
@@ -174,8 +177,13 @@ pub fn canonical_wgsl(wgsl: &str) -> String {
     }
     let mut output = String::with_capacity(wgsl.len());
     let mut lines = wgsl.lines().peekable();
+    // An attribute line (`@group(0) @binding(0)`) belongs to the declaration
+    // that follows it: reordering that declaration would move the attribute
+    // onto a different variable.
+    let mut attributed = false;
     while let Some(line) = lines.next() {
         if !is_var_declaration(line) {
+            attributed = line.trim_start().starts_with('@');
             output.push_str(line);
             output.push('\n');
             continue;
@@ -190,65 +198,19 @@ pub fn canonical_wgsl(wgsl: &str) -> String {
             };
             block.push(declaration.to_owned());
         }
-        sort_var_block(&mut block);
+        if !attributed {
+            sort_var_block(&mut block);
+        }
         for declaration in block {
             output.push_str(&declaration);
             output.push('\n');
         }
+        attributed = false;
     }
     if !wgsl.is_empty() && !wgsl.ends_with('\n') {
         output.pop();
     }
     output
-}
-
-/// Rewrites integer-form `f32` literals that Tint rejects.
-///
-/// Naga prints an `f32` literal as its shortest decimal form, which for
-/// `f32::MAX` is the 39-digit integer `340282350000000000000000000000000000000f`.
-/// WGSL accepts an integer literal as `f32` only when it is exactly
-/// representable; that one is not, so Tint (the browser compiler) rejects the
-/// module while naga rounds it to `f32::MAX`. The literal is rewritten as the
-/// round-trip decimal of the `f32` it denotes (`3.4028235e38f`), which both
-/// compilers parse to the same value.
-pub(crate) fn tint_safe_float_literals(wgsl: &str) -> String {
-    let mut out = String::with_capacity(wgsl.len());
-    let mut token = String::new();
-    for character in wgsl.chars() {
-        let word = character.is_ascii_alphanumeric() || character == '_' || character == '.';
-        if word {
-            token.push(character);
-        } else {
-            flush_token(&mut token, &mut out);
-            out.push(character);
-        }
-    }
-    flush_token(&mut token, &mut out);
-    out
-}
-
-/// Appends the fixed `token` to `out` and clears it.
-fn flush_token(token: &mut String, out: &mut String) {
-    out.push_str(&fixed_literal(token));
-    token.clear();
-}
-
-/// `token` unchanged, or the round-trip form of an integer `f32` literal.
-fn fixed_literal(token: &str) -> String {
-    let Some(digits) = token.strip_suffix('f') else {
-        return token.to_string();
-    };
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return token.to_string();
-    }
-    let Ok(value) = digits.parse::<f64>() else {
-        return token.to_string();
-    };
-    let rounded = value as f32;
-    if !rounded.is_finite() || f64::from(rounded) == value {
-        return token.to_string();
-    }
-    format!("{rounded:?}f")
 }
 
 // qual:allow(iosp) reason: "validation, canonical WGSL and SPIR-V are one translation of the same module"
@@ -271,7 +233,7 @@ pub(super) fn emit(mut module: naga::Module) -> Result<Translated, TranslateErro
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities(&module))
             .validate(&module)
             .map_err(|err| entry_context(&entries, naga_chain(&err)))?;
-    let wgsl = canonical_wgsl(&tint_safe_float_literals(
+    let wgsl = canonical_wgsl(&tint::tint_safe_float_literals(
         &naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
             .map_err(|err| entry_context(&entries, err.to_string()))?,
     ));
@@ -416,29 +378,6 @@ fn reparse_spirv(words: &[u32]) -> Result<(), TranslateError> {
 #[cfg(test)]
 mod tests {
     use super::canonical_wgsl;
-    use super::tint_safe_float_literals;
-
-    #[test]
-    fn integer_float_literals_become_tint_safe() {
-        // Naga's form of `f32::MAX`: the integer is not exactly representable,
-        // so Tint rejects it while naga rounds.
-        assert_eq!(
-            tint_safe_float_literals("bounds = 340282350000000000000000000000000000000f;"),
-            "bounds = 3.4028235e38f;"
-        );
-        // Exactly representable literals and non-literals stay byte-identical.
-        for text in [
-            "x = 1f;",
-            "y = 1.5f;",
-            "z = -2.0e3f;",
-            "id = 1234u;",
-            "hex = 0x7f;",
-            "var _e12f: f32;",
-            "name_42 = other_7f;",
-        ] {
-            assert_eq!(tint_safe_float_literals(text), text);
-        }
-    }
 
     #[test]
     fn leading_var_declarations_sort_by_name() {
@@ -446,6 +385,20 @@ mod tests {
         let sorted = "fn main() {\n    var a: i32;\n    var b: i32;\n    let x = a;\n}\n";
         assert_eq!(canonical_wgsl(swapped), sorted);
         assert_eq!(canonical_wgsl(sorted), sorted);
+    }
+
+    /// An attributed declaration owns the line above it: sorting a run that
+    /// starts there would move `@group/@binding` onto another variable (the
+    /// private zero a non-finite `f32` needs would inherit a storage binding).
+    #[test]
+    fn an_attributed_declaration_is_not_sorted_away() {
+        let text =
+            "@group(0) @binding(0)\nvar<storage> b: array<f32>;\nvar<private> a: u32 = 0u;\n";
+        assert_eq!(canonical_wgsl(text), text);
+        // The same two declarations without an attribute do sort.
+        let swapped = "var<storage> b: array<f32>;\nvar<private> a: u32 = 0u;\n";
+        let sorted = "var<private> a: u32 = 0u;\nvar<storage> b: array<f32>;\n";
+        assert_eq!(canonical_wgsl(swapped), sorted);
     }
 
     #[test]
