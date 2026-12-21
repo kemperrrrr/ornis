@@ -15,12 +15,12 @@ use crate::soft::ClothPin;
 
 /// Contact radius of cloth particles as a fraction of the grid spacing
 /// (same idea as the XPBD strand fraction).
-const CLOTH_CONTACT_RADIUS_FRAC: f32 = 0.2;
+pub(super) const CLOTH_CONTACT_RADIUS_FRAC: f32 = 0.2;
 /// Contact radius of tet particles as a fraction of the cell size.
 const TET_CONTACT_RADIUS_FRAC: f32 = 0.1;
 /// Default Coulomb friction of deformable contacts (0.5 is the rigid sphere
 /// default in `RigidBody::new_sphere`).
-const DEFAULT_SOFT_FRICTION: f32 = 0.5;
+pub(super) const DEFAULT_SOFT_FRICTION: f32 = 0.5;
 
 /// Cloth sheet construction parameters for
 /// [`DeformableBody::cloth_grid`](DeformableBody::cloth_grid).
@@ -213,7 +213,7 @@ impl DeformableBody {
     }
 
     /// Apply a [`ClothPin`] selection to a `cols x rows` grid.
-    fn apply_cloth_pins(&mut self, pin: ClothPin, cols: usize, rows: usize) {
+    pub(super) fn apply_cloth_pins(&mut self, pin: ClothPin, cols: usize, rows: usize) {
         let grid = (0..rows).flat_map(|r| (0..cols).map(move |c| (c, r)));
         for (c, r) in grid {
             let pinned = match pin {

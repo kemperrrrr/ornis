@@ -125,7 +125,7 @@ mod pair_csr;
 mod rows;
 mod sleep;
 
-pub use deform::{ClothDesc, DeformHandle, DeformableBody, TetDesc};
+pub use deform::{ClothDesc, DeformHandle, DeformableBody, StrandDesc, TetDesc};
 use deform::{ContactCsr, SoftContact};
 
 #[cfg(test)]
@@ -1448,27 +1448,45 @@ impl AvbdEngine {
             .and_then(|words| scene.points_off.checked_add(words))
             .ok_or_else(|| "device dual scene length overflow".to_owned())?;
         // Joint records may be followed by the CSR incidence list; see
-        // `expected_dual_joint_tail` for the accepted shapes.
+        // `expected_dual_joint_tail` for the accepted shapes. Elements are the
+        // scene tail after that list (#350).
         let (expected_incidence_off, expected_incidence) =
             self.expected_dual_joint_tail(expected_words, scene)?;
-        let expected_total_words = expected_incidence_off
+        let expected_elements_off = expected_incidence_off
             .checked_add(expected_incidence)
             .ok_or_else(|| "device dual scene joint length overflow".to_owned())?;
+        let expected_elements = self.gpu_element_count();
+        let expected_element_incidence = self.gpu_element_incidence_entries();
+        let expected_element_incidence_off = expected_elements
+            .checked_mul(crate::gpu::ELEMENT_WORDS)
+            .and_then(|words| expected_elements_off.checked_add(words))
+            .ok_or_else(|| "device dual scene element length overflow".to_owned())?;
+        let expected_total_words = expected_element_incidence_off
+            .checked_add(expected_element_incidence)
+            .ok_or_else(|| "device dual scene element length overflow".to_owned())?;
         if scene.points != expected_points
             || scene.joints_off != expected_words
             || scene.joints != self.joints.len()
             || scene.joint_incidence_off != expected_incidence_off
+            || scene.elements_off != expected_elements_off
+            || scene.elements != expected_elements
+            || scene.element_incidence_off != expected_element_incidence_off
+            || scene.element_incidence != expected_element_incidence
             || scene.words.len() != expected_total_words
             || scene.pairs != GPU_PAIR_INCIDENCES * (self.pairs.len() + self.soft_contacts.len())
         {
             return Err(format!(
-                "device dual scene mismatch: {} points/{expected_points} expected, {} joints/{} expected, joints_off {}/{expected_words} expected, incidence_off {}/{expected_incidence_off} expected, {} incidence/{expected_incidence} expected, {} words/{expected_total_words} expected, {} pair records/{} expected",
+                "device dual scene mismatch: {} points/{expected_points} expected, {} joints/{} expected, joints_off {}/{expected_words} expected, incidence_off {}/{expected_incidence_off} expected, {} incidence/{expected_incidence} expected, elements_off {}/{expected_elements_off} expected, {} elements/{expected_elements} expected, element incidence_off {}/{expected_element_incidence_off} expected, {} element incidence/{expected_element_incidence} expected, {} words/{expected_total_words} expected, {} pair records/{} expected",
                 scene.points,
                 scene.joints,
                 self.joints.len(),
                 scene.joints_off,
                 scene.joint_incidence_off,
                 scene.joint_incidence,
+                scene.elements_off,
+                scene.elements,
+                scene.element_incidence_off,
+                scene.element_incidence,
                 scene.words.len(),
                 scene.pairs,
                 GPU_PAIR_INCIDENCES * (self.pairs.len() + self.soft_contacts.len()),
@@ -1477,6 +1495,7 @@ impl AvbdEngine {
         self.gpu_validate_contact_dual_anchors(scene)?;
         self.gpu_validate_soft_dual_anchors(scene, rigid_points)?;
         self.gpu_validate_joint_dual_metadata(scene)?;
+        self.gpu_validate_element_metadata(&scene.words, scene.elements_off)?;
         let mut index = 0usize;
         for pair in &mut self.pairs {
             for point in &mut pair.points {
@@ -2046,8 +2065,8 @@ impl AvbdEngine {
         self.deformables.len()
     }
 
-    /// Register a deformable body (cloth sheet or tet solid) and return its
-    /// handle.
+    /// Register a deformable body (cloth sheet, tet solid or distance chain)
+    /// and return its handle.
     ///
     /// Deformables live in their own dense registry, parallel to the rigid
     /// body table: they step by vertex block descent in the same iteration
@@ -2604,6 +2623,17 @@ impl AvbdEngine {
 
         let mut scene = crate::gpu::GpuContactScene::pack_with_joints(&ordered, &points, &joints)?;
         let joint_ranges = scene.attach_joint_incidence(self.bodies.len(), &joints)?;
+        // Elements are the scene tail after the joint incidence list (#350).
+        // The per-vertex ranges they return must be exactly the ranges already
+        // staged in the particle system records, or a particle would read a
+        // neighbour's element slice.
+        let elements = self.gpu_element_scene();
+        let element_ranges = scene.attach_elements(self.gpu_vertex_count(), &elements)?;
+        debug_assert_eq!(
+            element_ranges,
+            self.gpu_element_ranges(),
+            "packed element incidence must match the staged particle CSR"
+        );
         Ok((scene, ranges, joint_ranges))
     }
 
@@ -3003,6 +3033,14 @@ impl AvbdEngine {
         let mut systems = base.to_vec();
         let mut flat_rows = Vec::new();
         for (h, system) in systems.iter_mut().enumerate() {
+            if system.is_particle() {
+                // A particle's row words are its element CSR range, not host
+                // rows: keep them staged and only gate the solve.
+                if !in_color.get(h).copied().unwrap_or(false) {
+                    system.disable_solve();
+                }
+                continue;
+            }
             if !in_color.get(h).copied().unwrap_or(false) {
                 // Neighbours still need the real mass for separated dampers
                 // and the real shape/pose for every row. Gate only this solve.
@@ -4334,9 +4372,13 @@ mod contact_scene_tests {
         let (mut scene, _, _) = engine.gpu_contact_scene().expect("joint scene");
         assert!(scene.joints > 0);
         assert_eq!(scene.joint_incidence, 2 * scene.joints);
-        // Drop the optional CSR list, as `pack_with_joints` alone would.
+        // Drop the optional CSR list, as `pack_with_joints` alone would. The
+        // element region is the tail after it, so its offset moves back too:
+        // a truncated scene must describe its tail consistently.
         scene.words.truncate(scene.joint_incidence_off);
         scene.joint_incidence = 0;
+        scene.elements_off = scene.words.len();
+        scene.element_incidence_off = scene.words.len();
         engine
             .gpu_apply_dual_scene(&scene)
             .expect("joint records without incidence are a valid low-level scene");
@@ -4348,6 +4390,42 @@ mod contact_scene_tests {
     /// A gear stages as a record referencing both coordinated joints, and the
     /// incidence list covers every body its shared row acts on (once each,
     /// even when the two sides share a body).
+    /// A packed element kind the kernel does not stamp is a typed refusal at
+    /// upload, never a silently dropped row.
+    #[test]
+    fn device_upload_rejects_unported_element_kind() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let solver =
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 4, 4, 1024)
+                .expect("multi solver");
+        let mut scene = crate::gpu::GpuContactScene::pack(&[], &[]).expect("empty scene");
+        let mut element = crate::gpu::GpuElement {
+            kind: ornis_gpu_avbd::ELEMENT_KIND_EDGE + 1,
+            vertices: [0, 1, 0, 0],
+            vertex_count: 2,
+            payload: [0.0; ornis_gpu_avbd::SCENE_ELEMENT_PAYLOAD_WORDS as usize],
+            lam: [0.0; ornis_gpu_avbd::SCENE_ELEMENT_DUAL_SLOTS as usize],
+            pen: [0.0; ornis_gpu_avbd::SCENE_ELEMENT_DUAL_SLOTS as usize],
+        };
+        element.payload[ornis_gpu_avbd::ELEMENT_EDGE_REST as usize] = 0.1;
+        element.pen[0] = 10.0;
+        scene.attach_elements(2, &[element]).expect("packed");
+        let error = solver
+            .upload_scene(&scene)
+            .expect_err("unported element kind must be rejected");
+        assert!(
+            matches!(
+                error,
+                crate::gpu::GpuDispatchError::SceneLayout(
+                    crate::gpu::GpuContactSceneError::UnsupportedElementKind { .. }
+                )
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
     #[test]
     fn contact_scene_stages_gear_with_multi_body_incidence() {
         let mut engine = AvbdEngine::new(Vec3::ZERO);

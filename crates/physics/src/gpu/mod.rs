@@ -93,8 +93,10 @@ pub use avbd_dual::{
 };
 pub use avbd_joint::{GpuJoint, GpuJointKind};
 pub(crate) use avbd_joint::{JOINT_A, JOINT_B, JOINT_WORDS};
-pub use avbd_scene::{GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError};
-pub(crate) use avbd_scene::{PAIR_A, PAIR_B, PAIR_WORDS};
+pub(crate) use avbd_scene::{ELEMENT_WORDS, PAIR_A, PAIR_B, PAIR_WORDS};
+pub use avbd_scene::{
+    GpuContactPair, GpuContactPoint, GpuContactScene, GpuContactSceneError, GpuElement,
+};
 pub use si_batches::{
     GpuBatch, LaneInput, SI_CONTACT_ENTRY, contact_solver_wgsl, pack_single_point_batches,
     write_back_acc,

@@ -1,34 +1,39 @@
 //! CPU colour-ordered reference sweep for the unified AVBD vertex roster
-//! (#350 M0).
+//! (#350).
 //!
-//! Mirrors `cs_main_multi` + `cs_main_scene_dual` for the M0 particle subset:
-//! every vertex is a deformable particle (`dof_kind = PARTICLE`), contacts are
-//! the packed sphere pairs, no joint or element records are staged. The sweep
+//! Mirrors `cs_main_multi` + `cs_main_scene_dual` for the ported particle
+//! subset: every vertex is a deformable particle (`dof_kind = PARTICLE`),
+//! contacts are the packed sphere pairs, elements are distance (edge) records
+//! read through the vertex CSR, and no joint records are staged. The sweep
 //! runs the same sequence the device encodes: for every solver iteration, the
 //! colours in order (vertices ascending inside a colour), then one dual pass
-//! over the packed point ranges.
+//! over the packed point ranges and element records.
 //!
 //! A particle row is linear-only, so the reference assembles just the
 //! top-left `3×3` the kernel solves and shares [`solve_3x3`] with it; the
-//! contact force projection ([`contact_force`]) is the same function the
-//! kernel calls. Orientation is never integrated.
+//! contact force projection ([`contact_force`]) and the edge gradient/Hessian
+//! ([`edge_vertex_terms`]) are the same functions the kernel calls.
+//! Orientation is never integrated.
 //!
-//! Anything outside the M0 particle subset (a rigid vertex, joint records,
-//! element records, rolling/torsion coefficients) makes the sweep return
-//! `None`: it is a reference for the ported path, not a second full solver.
+//! Anything outside the ported particle subset (a rigid vertex, joint
+//! records, an unported element kind, rolling/torsion coefficients) makes the
+//! sweep return `None`: it is a reference for the ported path, not a second
+//! full solver.
 
 use ornis_gpu_avbd::{
-    ALPHA, C_EPS, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT,
-    SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS, SCENE_POINT_LAM, SCENE_POINT_PEN, SCENE_POINT_WORDS,
-    contact_force, hessian_lin, solve_3x3,
+    SCENE_PAIR_A, SCENE_PAIR_B, SCENE_PAIR_POINT_COUNT, SCENE_PAIR_POINT_START, SCENE_PAIR_WORDS,
+    SCENE_POINT_WORDS, hessian_lin, solve_3x3,
 };
 
 use super::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
 
+mod contact;
 mod dual;
+mod element;
 mod frame;
 
-use frame::{ContactFrame, LinearRow, dot3, pos0_of, put, row_live, stamp, vec3_at};
+use element::ElementBlock;
+use frame::put;
 
 pub use frame::AvbdDeformScene;
 
@@ -51,162 +56,31 @@ pub struct AvbdDeformReference {
     pub scene_words: Vec<f32>,
 }
 
-/// One packed contact side resolved for the sweeping vertex.
-struct PairSide {
-    sign: f32,
-    frame: ContactFrame,
-    point_start: usize,
-    point_count: usize,
-    /// Step displacement of side A minus side B (zero spin on particles).
-    delta: [f32; 3],
-    inv_mass_sum: f32,
-    a_vel: [f32; 3],
-    b_vel: [f32; 3],
-}
-
 /// Shared inputs of one reference sweep: the staged vertex records and the
 /// scene offsets. Scene words are passed per call because the dual pass
 /// mutates them.
 struct Sweep<'a> {
     systems: &'a [GpuAvbdMultiSystem],
     points_off: usize,
+    elements_off: usize,
     dt: f32,
 }
 
+/// Per-vertex incidence of one staged scene: pair records and element records,
+/// both in ascending record order.
+struct SceneRanges {
+    pairs: Vec<Vec<usize>>,
+    elements: Vec<Vec<usize>>,
+}
+
 impl Sweep<'_> {
-    /// Resolve pair `pair` for `vertex`, or `None` when it names another body.
-    fn pair_side(
-        &self,
-        words: &[f32],
-        poses: &[GpuAvbdPose],
-        pair: usize,
-        vertex: usize,
-    ) -> Option<PairSide> {
-        let base = pair * SCENE_PAIR_WORDS as usize;
-        let a = words[base + SCENE_PAIR_A as usize] as u32 as usize;
-        let other = words[base + SCENE_PAIR_B as usize] as u32 as usize;
-        let is_a = a == vertex;
-        if !is_a && other != vertex {
-            return None;
-        }
-        let (a_pos, b_pos, a_pos0, b_pos0, a_vel, b_vel) = if is_a {
-            (
-                poses[vertex].position,
-                poses[other].position,
-                pos0_of(&self.systems[vertex]),
-                pos0_of(&self.systems[other]),
-                self.systems[vertex].state.velocity,
-                self.systems[other].state.velocity,
-            )
-        } else {
-            (
-                poses[other].position,
-                poses[vertex].position,
-                pos0_of(&self.systems[other]),
-                pos0_of(&self.systems[vertex]),
-                self.systems[other].state.velocity,
-                self.systems[vertex].state.velocity,
-            )
-        };
-        Some(PairSide {
-            sign: if is_a { 1.0 } else { -1.0 },
-            frame: ContactFrame::load(words, base),
-            point_start: words[base + SCENE_PAIR_POINT_START as usize] as u32 as usize,
-            point_count: words[base + SCENE_PAIR_POINT_COUNT as usize] as u32 as usize,
-            delta: [
-                (a_pos[0] - a_pos0[0]) - (b_pos[0] - b_pos0[0]),
-                (a_pos[1] - a_pos0[1]) - (b_pos[1] - b_pos0[1]),
-                (a_pos[2] - a_pos0[2]) - (b_pos[2] - b_pos0[2]),
-            ],
-            inv_mass_sum: self.systems[a].mass.inv_mass + self.systems[other].mass.inv_mass,
-            a_vel,
-            b_vel,
-        })
-    }
-
-    /// Stamp one point's rows into the 3×3 block of the sweeping vertex.
-    fn stamp_point(
-        &self,
-        h: &mut [f32; DOF * DOF],
-        b: &mut [f32; DOF],
-        words: &[f32],
-        side: &PairSide,
-        point: usize,
-    ) {
-        let frame = &side.frame;
-        let point_base = self.points_off + (side.point_start + point) * SCENE_POINT_WORDS as usize;
-        let lam = vec3_at(words, point_base + SCENE_POINT_LAM as usize);
-        let pen = vec3_at(words, point_base + SCENE_POINT_PEN as usize);
-        let touching = frame.gap <= 0.0;
-        let c0 = if touching { frame.gap + MARGIN } else { 0.0 };
-        let cn = c0 * (1.0 - ALPHA) + dot3(frame.n, side.delta);
-        let base_row = LinearRow {
-            axis: frame.n,
-            sign: side.sign,
-            pen: 0.0,
-            force: 0.0,
-        };
-        if !touching {
-            // Separated damper, mirroring the kernel's imminence gate and
-            // reduced-mass stiffness.
-            let approach = dot3(
-                [
-                    side.b_vel[0] - side.a_vel[0],
-                    side.b_vel[1] - side.a_vel[1],
-                    side.b_vel[2] - side.a_vel[2],
-                ],
-                frame.n,
-            )
-            .max(0.0);
-            if frame.gap - approach * self.dt <= 0.0
-                && cn.abs() >= C_EPS
-                && side.inv_mass_sum > VEC_EPS
-            {
-                let npts = (side.point_count as f32).max(1.0);
-                let m_red = 1.0 / side.inv_mass_sum;
-                let pen_d = (2.0 * m_red / (self.dt * self.dt) / npts).min(PENALTY_MAX);
-                let f_d = (pen_d * cn).min(0.0);
-                stamp(
-                    h,
-                    b,
-                    LinearRow {
-                        pen: pen_d,
-                        force: f_d,
-                        ..base_row
-                    },
-                );
-            }
-            return;
-        }
-        let ct1 = dot3(frame.t1, side.delta);
-        let ct2 = dot3(frame.t2, side.delta);
-        let f = contact_force(cn, pen, lam, [ct1, ct2], frame.mu);
-        for (axis, live, pen, force) in [
-            (frame.n, row_live(cn, f[0]), pen[0], f[0]),
-            (frame.t1, row_live(ct1, f[1]), pen[1], f[1]),
-            (frame.t2, row_live(ct2, f[2]), pen[2], f[2]),
-        ] {
-            if live {
-                stamp(
-                    h,
-                    b,
-                    LinearRow {
-                        axis,
-                        pen,
-                        force,
-                        ..base_row
-                    },
-                );
-            }
-        }
-    }
-
     /// One vertex's primal solve.
     fn solve_vertex(
         &self,
         words: &[f32],
         poses: &mut [GpuAvbdPose],
         pairs: &[usize],
+        elements: &[usize],
         vertex: usize,
     ) {
         let system = &self.systems[vertex];
@@ -229,6 +103,17 @@ impl Sweep<'_> {
                 }
             }
         }
+        // Elements stamp after contacts, in ascending element order (the
+        // kernel's order).
+        let mut block = ElementBlock {
+            h: &mut h,
+            b: &mut b,
+            words,
+            poses: &*poses,
+        };
+        for &element in elements {
+            self.stamp_element(&mut block, element, vertex);
+        }
         let mut x = [0.0f32; LINEAR];
         let ok = solve_3x3(&h, &[-b[0], -b[1], -b[2]], &mut x);
         if ok > FLAG_BIAS {
@@ -245,9 +130,9 @@ impl Sweep<'_> {
 /// (`GpuAvbdColoring::colors`). Pair ranges are derived from the scene in
 /// ascending pair order, exactly the CSR the device reads.
 ///
-/// Returns `None` for a roster outside the M0 particle subset: a non-particle
-/// vertex, joint or element records, rolling/torsion coefficients, or
-/// malformed indices.
+/// Returns `None` for a roster outside the ported particle subset: a
+/// non-particle vertex, joint records, an unported element kind,
+/// rolling/torsion coefficients, or malformed indices.
 #[allow(dead_code)]
 pub fn avbd_deform_reference_sweep(
     input: AvbdDeformScene<'_>,
@@ -268,6 +153,7 @@ pub fn avbd_deform_reference_sweep(
     let sweep = Sweep {
         systems,
         points_off: scene.points_off,
+        elements_off: scene.elements_off,
         dt,
     };
     let mut poses = poses.to_vec();
@@ -278,7 +164,13 @@ pub fn avbd_deform_reference_sweep(
                 if colors[vertex] != color || system.flags[0] <= FLAG_BIAS {
                     continue;
                 }
-                sweep.solve_vertex(&words, &mut poses, &ranges[vertex], vertex);
+                sweep.solve_vertex(
+                    &words,
+                    &mut poses,
+                    &ranges.pairs[vertex],
+                    &ranges.elements[vertex],
+                    vertex,
+                );
             }
         }
         for pair in 0..scene.pairs {
@@ -291,12 +183,12 @@ pub fn avbd_deform_reference_sweep(
     })
 }
 
-/// One dual pass on the host, mirroring `cs_main_scene_dual` for the M0
+/// One dual pass on the host, mirroring `cs_main_scene_dual` for the ported
 /// particle subset. Poses are inputs here, so a dual-only comparison against
 /// the device sees no primal divergence.
 ///
 /// Returns the updated packed scene words, or `None` for a roster outside the
-/// M0 particle subset (see [`avbd_deform_reference_sweep`]).
+/// ported subset (see [`avbd_deform_reference_sweep`]).
 #[allow(dead_code)]
 pub fn avbd_deform_reference_dual(input: AvbdDeformScene<'_>) -> Option<Vec<f32>> {
     let AvbdDeformScene {
@@ -311,6 +203,7 @@ pub fn avbd_deform_reference_dual(input: AvbdDeformScene<'_>) -> Option<Vec<f32>
     let sweep = Sweep {
         systems,
         points_off: scene.points_off,
+        elements_off: scene.elements_off,
         dt: 0.0,
     };
     let mut words = scene.words.clone();
@@ -320,18 +213,23 @@ pub fn avbd_deform_reference_dual(input: AvbdDeformScene<'_>) -> Option<Vec<f32>
     Some(words)
 }
 
-/// Validate the M0 particle subset and return each vertex's incident pair
-/// indices in ascending record order.
+/// Validate the ported particle subset and return each vertex's incident pair
+/// and element indices, both in ascending record order.
 fn particle_scene_ranges(
     systems: &[GpuAvbdMultiSystem],
     scene: &GpuContactScene,
-) -> Option<Vec<Vec<usize>>> {
-    if scene.joints != 0 || scene.elements != 0 {
+) -> Option<SceneRanges> {
+    if scene.joints != 0 || !systems.iter().all(GpuAvbdMultiSystem::is_particle) {
         return None;
     }
-    if !systems.iter().all(GpuAvbdMultiSystem::is_particle) {
-        return None;
-    }
+    Some(SceneRanges {
+        pairs: pair_ranges(systems, scene)?,
+        elements: element::element_ranges(systems, scene)?,
+    })
+}
+
+/// Incident pair records per vertex, in ascending record order.
+fn pair_ranges(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Option<Vec<Vec<usize>>> {
     let mut ranges = vec![Vec::new(); systems.len()];
     for pair in 0..scene.pairs {
         let base = pair * SCENE_PAIR_WORDS as usize;
@@ -372,8 +270,11 @@ mod tests {
     use super::*;
     use crate::gpu::{
         GpuAvbdColorInput, GpuAvbdColoring, GpuAvbdEdge, GpuContactPair, GpuContactPoint,
-        MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver,
+        GpuElement, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver,
     };
+    use ornis_gpu_avbd::{MARGIN, SCENE_POINT_LAM, SCENE_POINT_PEN};
+
+    use super::frame::dot3;
 
     fn device() -> Option<(std::sync::Arc<wgpu::Device>, std::sync::Arc<wgpu::Queue>)> {
         let mut limits = wgpu::Limits::downlevel_defaults();
@@ -387,13 +288,7 @@ mod tests {
 
     /// Four particles in a line, overlapping by `0.1` with their neighbours:
     /// three sphere contacts, a 2-colourable chain.
-    fn chain_fixture() -> (
-        Vec<GpuAvbdMultiSystem>,
-        Vec<GpuAvbdPose>,
-        GpuContactScene,
-        Vec<usize>,
-        Vec<bool>,
-    ) {
+    fn chain_fixture() -> Fixture {
         let dt = 1.0 / 60.0;
         let radius = 0.5f32;
         let spacing = 0.9f32;
@@ -465,9 +360,13 @@ mod tests {
             .map(|pair| GpuAvbdEdge::new(pair.a as usize, pair.b as usize))
             .collect();
         let coloring = GpuAvbdColoring::color(positions.len(), &edges);
-        let colors = coloring.colors().to_vec();
-        let active = vec![true; positions.len()];
-        (systems, poses, scene, colors, active)
+        Fixture {
+            active: vec![true; positions.len()],
+            systems,
+            poses,
+            scene,
+            colors: coloring.colors().to_vec(),
+        }
     }
 
     /// Per-colour staged systems: only the colour's vertices keep their solve
@@ -477,7 +376,7 @@ mod tests {
         systems: &[GpuAvbdMultiSystem],
         scene: &GpuContactScene,
         colors: &[usize],
-    ) -> Vec<(Vec<GpuAvbdMultiSystem>, Vec<crate::gpu::GpuAvbdRow>)> {
+    ) -> Vec<StagedColor> {
         let color_count = colors.iter().max().map(|max| max + 1).unwrap_or(0);
         let mut ranges = vec![(0u32, 0u32); systems.len()];
         for pair in 0..scene.pairs {
@@ -508,6 +407,94 @@ mod tests {
             .collect()
     }
 
+    /// Device solver for a fixture scene plus its staged colour list.
+    fn solver_and_colors(
+        device: std::sync::Arc<wgpu::Device>,
+        queue: std::sync::Arc<wgpu::Queue>,
+        systems: &[GpuAvbdMultiSystem],
+        scene: &GpuContactScene,
+        colors: &[usize],
+    ) -> (WgpuAvbdMultiSolver, Vec<StagedColor>) {
+        let solver =
+            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 8, scene.words.len())
+                .expect("multi solver");
+        (solver, staged_colors(systems, scene, colors))
+    }
+
+    /// One staged reference scene: vertex records, live poses, packed contacts
+    /// and elements, colour assignment and solve gates.
+    struct Fixture {
+        systems: Vec<GpuAvbdMultiSystem>,
+        poses: Vec<GpuAvbdPose>,
+        scene: GpuContactScene,
+        colors: Vec<usize>,
+        active: Vec<bool>,
+    }
+
+    /// One staged colour: systems plus compatibility rows.
+    type StagedColor = (Vec<GpuAvbdMultiSystem>, Vec<crate::gpu::GpuAvbdRow>);
+
+    /// Colour inputs of a staged colour list.
+    fn color_inputs<'a>(staged: &'a [StagedColor]) -> Vec<GpuAvbdColorInput<'a>> {
+        staged
+            .iter()
+            .map(|(systems, rows)| GpuAvbdColorInput::new(systems, rows))
+            .collect()
+    }
+
+    /// One device colour sweep at `iterations`, returning the final poses.
+    fn device_sweep(
+        solver: &WgpuAvbdMultiSolver,
+        inputs: &[GpuAvbdColorInput<'_>],
+        fixture: &Fixture,
+        dt: f32,
+        iterations: u32,
+    ) -> Vec<GpuAvbdPose> {
+        let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
+        let mut particles = fixture.poses.clone();
+        solver
+            .sweep_color_iterations_vertices(
+                &mut [],
+                &mut particles,
+                &fixture.poses,
+                inputs,
+                scene_id,
+                &fixture.active,
+                dt,
+                iterations,
+            )
+            .expect("device sweep");
+        particles
+    }
+
+    /// Run the device sweep at each iteration count, compare every pose with
+    /// the CPU colour-ordered reference, and return the last device poses.
+    fn assert_matches_reference(
+        solver: &WgpuAvbdMultiSolver,
+        inputs: &[GpuAvbdColorInput<'_>],
+        fixture: &Fixture,
+        dt: f32,
+        iterations: &[u32],
+    ) -> Vec<GpuAvbdPose> {
+        let mut last = Vec::new();
+        for &count in iterations {
+            let reference = avbd_deform_reference_sweep(
+                AvbdDeformScene {
+                    systems: &fixture.systems,
+                    poses: &fixture.poses,
+                    scene: &fixture.scene,
+                },
+                &fixture.colors,
+                count,
+                dt,
+            )
+            .expect("ported subset");
+            last = device_sweep(solver, inputs, fixture, dt, count);
+            assert_poses_match(&last, &reference.poses);
+        }
+        last
+    }
+
     /// Assert the device poses track the reference within primal tolerance.
     fn assert_poses_match(device: &[GpuAvbdPose], reference: &[GpuAvbdPose]) {
         for (vertex, (device, reference)) in device.iter().zip(reference).enumerate() {
@@ -527,9 +514,114 @@ mod tests {
         }
     }
 
-    /// Device vs CPU colour-ordered reference on a particle-only sphere
-    /// contact scene: packed duals and poses must agree within device float
-    /// tolerance (never bit-identical by promise).
+    /// A pinned chain of `count` particles joined by distance elements, with
+    /// the element CSR staged in each system record exactly like the engine.
+    fn element_chain_fixture(count: usize) -> Fixture {
+        let dt = 1.0 / 60.0;
+        let spacing = 0.5f32;
+        let stiffness = 100.0f32;
+        let positions: Vec<[f32; 3]> = (0..count)
+            .map(|i| [0.0, -(i as f32) * spacing, 0.0])
+            .collect();
+        let gravity = [0.0f32, -9.81, 0.0];
+        let poses: Vec<GpuAvbdPose> = positions
+            .iter()
+            .map(|p| GpuAvbdPose::new(*p, [0.0, 0.0, 0.0, 1.0]))
+            .collect();
+        let elements: Vec<GpuElement> = (0..count.saturating_sub(1))
+            .map(|i| {
+                let mut vertices = [0u32; ornis_gpu_avbd::SCENE_ELEMENT_VERTEX_SLOTS as usize];
+                vertices[0] = i as u32;
+                vertices[1] = i as u32 + 1;
+                let mut payload = [0.0f32; ornis_gpu_avbd::SCENE_ELEMENT_PAYLOAD_WORDS as usize];
+                payload[ornis_gpu_avbd::ELEMENT_EDGE_REST as usize] = spacing;
+                payload[ornis_gpu_avbd::ELEMENT_EDGE_STIFFNESS as usize] = stiffness;
+                let mut pen = [0.0f32; ornis_gpu_avbd::SCENE_ELEMENT_DUAL_SLOTS as usize];
+                pen[0] = stiffness;
+                GpuElement {
+                    kind: ornis_gpu_avbd::ELEMENT_KIND_EDGE,
+                    vertices,
+                    vertex_count: 2,
+                    payload,
+                    lam: [0.0; ornis_gpu_avbd::SCENE_ELEMENT_DUAL_SLOTS as usize],
+                    pen,
+                }
+            })
+            .collect();
+        let mut scene = GpuContactScene::pack(&[], &[]).expect("empty scene");
+        let ranges = scene
+            .attach_elements(count, &elements)
+            .expect("element region");
+        let systems: Vec<GpuAvbdMultiSystem> = positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                // First particle pinned: inv_mass 0 gates its solve off.
+                let inv_mass = if i == 0 { 0.0 } else { 1.0 };
+                let inertial = [
+                    p[0] + gravity[0] * dt * dt,
+                    p[1] + gravity[1] * dt * dt,
+                    p[2] + gravity[2] * dt * dt,
+                ];
+                let mut system =
+                    GpuAvbdMultiSystem::from_particle(inv_mass, 0.05, [0.0; LINEAR], *p, inertial);
+                let (start, count) = ranges[i];
+                system.row_start = start as f32;
+                system.row_count = count as f32;
+                if inv_mass <= 0.0 {
+                    system.disable_solve();
+                }
+                system
+            })
+            .collect();
+        let edges: Vec<GpuAvbdEdge> = (0..count.saturating_sub(1))
+            .map(|i| GpuAvbdEdge::new(i, i + 1))
+            .collect();
+        let coloring = GpuAvbdColoring::color(count, &edges);
+        Fixture {
+            active: systems.iter().map(|system| system.flags[0] > 0.5).collect(),
+            systems,
+            poses,
+            scene,
+            colors: coloring.colors().to_vec(),
+        }
+    }
+
+    /// Device vs CPU colour-ordered reference on an edge chain: the poses
+    /// after one and four iterations must agree, and the pinned particle must
+    /// not move. (Element rows are primal-only in M1, so there is no element
+    /// dual to compare in isolation.)
+    #[test]
+    fn particle_edge_chain_matches_the_colour_ordered_reference() {
+        let Some((device, queue)) = device() else {
+            eprintln!(
+                "particle_edge_chain_matches_the_colour_ordered_reference: no wgpu adapter — skipped"
+            );
+            return;
+        };
+        let fixture = element_chain_fixture(5);
+        assert_eq!(fixture.scene.elements, 4);
+        assert_eq!(
+            fixture.colors.iter().copied().max(),
+            Some(1),
+            "edge chain uses two colours"
+        );
+        let (solver, staged) = solver_and_colors(
+            device,
+            queue,
+            &fixture.systems,
+            &fixture.scene,
+            &fixture.colors,
+        );
+        let inputs = color_inputs(&staged);
+        let particles =
+            assert_matches_reference(&solver, &inputs, &fixture, 1.0 / 60.0, &[1u32, 4]);
+        assert_eq!(
+            particles[0].position, fixture.poses[0].position,
+            "the pinned particle must not move"
+        );
+    }
+
     #[test]
     fn particle_sphere_contacts_match_the_colour_ordered_reference() {
         let Some((device, queue)) = device() else {
@@ -539,54 +631,38 @@ mod tests {
             return;
         };
         let dt = 1.0 / 60.0;
-        let (systems, poses, scene, colors, active) = chain_fixture();
+        let fixture = chain_fixture();
         assert_eq!(
-            colors.iter().max().copied().unwrap_or(0) + 1,
+            fixture.colors.iter().max().copied().unwrap_or(0) + 1,
             2,
             "chain is 2-colourable"
         );
-        let solver =
-            WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 8, 8, scene.words.len())
-                .expect("multi solver");
-        let staged = staged_colors(&systems, &scene, &colors);
-        let inputs: Vec<GpuAvbdColorInput<'_>> = staged
-            .iter()
-            .map(|(systems, rows)| GpuAvbdColorInput::new(systems, rows))
-            .collect();
-        let run = |iterations: u32| {
-            // Re-uploading resets the packed dual state between runs.
-            let scene_id = solver.upload_scene(&scene).expect("scene upload");
-            let mut particles = poses.clone();
-            let readback = solver
-                .sweep_color_iterations_vertices(
-                    &mut [],
-                    &mut particles,
-                    &poses,
-                    &inputs,
-                    scene_id,
-                    &active,
-                    dt,
-                    iterations,
-                )
-                .expect("device sweep");
-            (particles, readback)
-        };
+        let (solver, staged) = solver_and_colors(
+            device,
+            queue,
+            &fixture.systems,
+            &fixture.scene,
+            &fixture.colors,
+        );
+        let inputs = color_inputs(&staged);
         // Dual parity in isolation: the poses are inputs, identical on both
         // sides, so any difference is the update formula itself.
         let reference = avbd_deform_reference_dual(AvbdDeformScene {
-            systems: &systems,
-            poses: &poses,
-            scene: &scene,
+            systems: &fixture.systems,
+            poses: &fixture.poses,
+            scene: &fixture.scene,
         })
         .expect("particle subset");
-        solver.upload(&systems, &[]).expect("systems upload");
-        solver.upload_poses(&poses);
-        let scene_id = solver.upload_scene(&scene).expect("scene upload");
+        solver
+            .upload(&fixture.systems, &[])
+            .expect("systems upload");
+        solver.upload_poses(&fixture.poses);
+        let scene_id = solver.upload_scene(&fixture.scene).expect("scene upload");
         solver.dual_update_scene(scene_id).expect("device dual");
         let readback = solver.download_scene(scene_id).expect("dual readback");
         let point_words = SCENE_POINT_WORDS as usize;
-        for point in 0..scene.points {
-            let base = scene.points_off + point * point_words;
+        for point in 0..fixture.scene.points {
+            let base = fixture.scene.points_off + point * point_words;
             for lane in 0..3 {
                 for offset in [SCENE_POINT_LAM as usize, SCENE_POINT_PEN as usize] {
                     let device = readback.words[base + offset + lane];
@@ -602,20 +678,6 @@ mod tests {
         // Primal parity: one colour-ordered loop, then four. The dual feeds
         // back into later iterations, but the pose is the tight claim: the
         // device and the reference run the same block solve.
-        for iterations in [1u32, 4] {
-            let reference = avbd_deform_reference_sweep(
-                AvbdDeformScene {
-                    systems: &systems,
-                    poses: &poses,
-                    scene: &scene,
-                },
-                &colors,
-                iterations,
-                dt,
-            )
-            .expect("particle subset");
-            let (particles, _) = run(iterations);
-            assert_poses_match(&particles, &reference.poses);
-        }
+        assert_matches_reference(&solver, &inputs, &fixture, dt, &[1u32, 4]);
     }
 }

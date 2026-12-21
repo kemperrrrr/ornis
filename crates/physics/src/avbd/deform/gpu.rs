@@ -1,30 +1,33 @@
-//! GPU projection of the deformable roster (#350 M0).
+//! GPU projection of the deformable roster (#350).
 //!
 //! One vertex roster: rigid bodies keep their indices `0..n_rigid` unchanged,
 //! particles follow in registry order (`n_rigid..n_vertex`). Everything the
 //! device kernel reads is indexed by that roster: system records, poses, the
-//! pair CSR and colouring. A particle is a vertex record with
+//! pair CSR, the element CSR and colouring. A particle is a vertex record with
 //! `dof_kind = PARTICLE`, identity orientation and zero material anchors.
 //!
-//! M0 ports the particle primal for **sphere contacts only**: every contact
-//! row must name a single particle per side with unit weight (or replace one
-//! side by a rigid body), elements are not stamped, and damping has no scene
-//! record. Anything outside that subset is a typed [`GpuDeformUnsupported`]
-//! and the step falls back to the authoritative CPU sweep with one counted
-//! fallback.
+//! Ported rows: sphere contacts (single unit-weight particle per side, or one
+//! side a rigid body) and distance (edge) elements. Damping has no device
+//! scene record yet, and other element kinds (membrane, bending, tet) are
+//! later milestones. Anything outside that subset is a typed
+//! [`GpuDeformUnsupported`] and the step falls back to the authoritative CPU
+//! sweep with one counted fallback.
 
 use crate::avbd::AvbdEngine;
 
 use super::contact::{ParticleRef, SoftContact};
+use super::element::Element;
 use crate::gpu::{GpuAvbdEdge, GpuAvbdMultiSystem, GpuAvbdPose};
 
+mod element;
 mod scene;
 
-/// Why the deformable roster cannot be projected onto the M0 device kernel.
+/// Why the deformable roster cannot be projected onto the device kernel.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
 pub(crate) enum GpuDeformUnsupported {
-    /// Elastic element rows are not stamped on the device yet (#350 M2/M3).
-    #[error("deformable body {body} has {elements} elements, not stamped in M0")]
+    /// The body carries an element kind the device kernel does not stamp yet
+    /// (#350 M2/M3).
+    #[error("deformable body {body} has {elements} elements of an unported kind")]
     Elements {
         /// Deformable registry index.
         body: usize,
@@ -32,7 +35,7 @@ pub(crate) enum GpuDeformUnsupported {
         elements: usize,
     },
     /// Mass-proportional damping has no device scene record yet.
-    #[error("deformable body {body} has damping {damping}, not represented in M0")]
+    #[error("deformable body {body} has damping {damping}, not represented on the device")]
     Damping {
         /// Deformable registry index.
         body: usize,
@@ -41,7 +44,7 @@ pub(crate) enum GpuDeformUnsupported {
     },
     /// A contact side is not one unit-weight particle.
     #[error(
-        "contact {contact} side {side} has {participants} participants, M0 stages one unit-weight particle per side"
+        "contact {contact} side {side} has {participants} participants, the device stages one unit-weight particle per side"
     )]
     ContactSide {
         /// Soft-contact index.
@@ -52,7 +55,7 @@ pub(crate) enum GpuDeformUnsupported {
         participants: usize,
     },
     /// A contact side carries a non-unit weight.
-    #[error("contact {contact} side {side} has weight {weight}, M0 stages unit weights")]
+    #[error("contact {contact} side {side} has weight {weight}, the device stages unit weights")]
     ContactWeight {
         /// Soft-contact index.
         contact: usize,
@@ -120,14 +123,19 @@ impl AvbdEngine {
         self.bodies.len() + self.gpu_particle_base().last().copied().unwrap_or(0) as usize
     }
 
-    /// Why the current deformable roster cannot run on the M0 kernel.
+    /// Why the current deformable roster cannot run on the device kernel.
     ///
-    /// `None` means the projection is supported: no elements, no damping,
-    /// every contact a single unit-weight particle per side (rigid endpoint
-    /// allowed on side B), every referenced particle in range.
+    /// `None` means the projection is supported: every element is a ported
+    /// kind (M1: distance edges), no damping, every contact a single
+    /// unit-weight particle per side (rigid endpoint allowed on side B), every
+    /// referenced particle in range.
     pub(crate) fn gpu_deform_projection_error(&self) -> Option<GpuDeformUnsupported> {
         for (index, body) in self.deformables.iter().enumerate() {
-            if !body.elements.is_empty() {
+            if body
+                .elements
+                .iter()
+                .any(|element| !matches!(element, Element::Edge(_)))
+            {
                 return Some(GpuDeformUnsupported::Elements {
                     body: index,
                     elements: body.elements.len(),
@@ -146,7 +154,7 @@ impl AvbdEngine {
             .find_map(|(contact, c)| self.contact_projection_error(contact, c))
     }
 
-    /// Why one soft contact is outside the M0 subset, if it is.
+    /// Why one soft contact is outside the device subset, if it is.
     // qual:allow(dry, boilerplate) reason: "an enum variant has no struct-update form; one closure is the shortest shared construction of the side error"
     fn contact_projection_error(
         &self,
@@ -200,7 +208,7 @@ impl AvbdEngine {
         None
     }
 
-    /// Record the M0 projection refusal, if any, as one counted fallback.
+    /// Record the projection refusal, if any, as one counted fallback.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_deform_ready(&mut self) -> bool {
         match self.gpu_deform_projection_error() {
@@ -216,9 +224,16 @@ impl AvbdEngine {
     }
 
     /// Particle vertex records appended after the rigid systems.
+    ///
+    /// Each record carries its element CSR range in `row_start`/`row_count`
+    /// (the kernel's element walk), exactly the ranges
+    /// [`GpuContactScene::attach_elements`](crate::gpu::GpuContactScene::attach_elements)
+    /// produces for the packed scene.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_deform_particle_systems(&self) -> Vec<GpuAvbdMultiSystem> {
+        let ranges = self.gpu_element_ranges();
         let mut systems = Vec::new();
+        let mut vertex = self.bodies.len();
         for body in &self.deformables {
             for particle in 0..body.particle_count() {
                 let inv_mass = body.inv_masses[particle];
@@ -229,10 +244,14 @@ impl AvbdEngine {
                     body.prev_positions[particle].to_array(),
                     body.inertial[particle].to_array(),
                 );
+                let (start, count) = ranges[vertex];
+                system.row_start = start as f32;
+                system.row_count = count as f32;
                 if inv_mass <= 0.0 {
                     system.disable_solve();
                 }
                 systems.push(system);
+                vertex += 1;
             }
         }
         systems
@@ -272,9 +291,9 @@ impl AvbdEngine {
     /// edges plus every soft contact's vertex clique and every element's
     /// vertex clique.
     ///
-    /// M0 contacts are single-particle pairs (or a particle and a rigid
+    /// Device contacts are single-particle pairs (or a particle and a rigid
     /// body), but the clique is written for the general weighted side so the
-    /// colouring stays correct when element rows join.
+    /// colouring stays correct for multi-participant rows.
     #[cfg(feature = "gpu")]
     pub(crate) fn gpu_vertex_edges(&self) -> Vec<GpuAvbdEdge> {
         let mut edges = self.gpu_avbd_edges();

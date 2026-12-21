@@ -30,6 +30,14 @@
 //!   N m/rad at 0.1 m spacing and 0.02 kg particles over hundreds of steps),
 //!   so the validated range is the physical cloth range (k = 1e-3 settles
 //!   cleanly). The exact angle Hessian is a candidate follow-up.
+//! - **Distance (edge)**: one row `C = |x1 - x0| - rest` per pair of
+//!   particles, solved as a primal penalty row with fixed `stiffness`. M1 is
+//!   primal-only: the packed record reserves its `lam`/`pen` slots and writes
+//!   `pen = stiffness`, `lam = 0`; element duals are a #348 design decision
+//!   (a fixed-penalty ALM update measured unstable on an underdamped chain).
+//!   The gradient and Gauss-Newton block are the shared
+//!   `ornis_gpu_avbd::edge_vertex_terms`, the exact function the device
+//!   kernel calls.
 //! - **Volume**: Neo-Hookean tets,
 //!   `Psi = mu/2 (I_C - 3) - mu ln J + lambda/2 (J - 1)^2`. The deviatoric log
 //!   term keeps the rest state stress-free and the energy rotation-invariant;
@@ -59,11 +67,13 @@ mod api;
 mod bend;
 mod builder;
 mod contact;
+mod edge;
 mod element;
 #[cfg(feature = "gpu")]
 mod gpu;
 mod math;
 mod membrane;
+mod strand;
 mod tet;
 
 #[cfg(test)]
@@ -78,6 +88,7 @@ use self::element::Element;
 use super::rows::{inverse_symmetric, mat3_vec};
 
 pub use builder::{ClothDesc, TetDesc};
+pub use strand::StrandDesc;
 
 /// Cartesian axes per particle block (3 translational DOF).
 const AXES: usize = 3;

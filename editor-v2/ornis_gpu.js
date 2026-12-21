@@ -19,10 +19,17 @@ const unavailable = (name) => () => {
 
 export const global_invocation_lane = unavailable("global_invocation_lane");
 export const gpu_abs = unavailable("gpu_abs");
+export const gpu_atan2 = unavailable("gpu_atan2");
+export const gpu_cos = unavailable("gpu_cos");
 export const gpu_cross3_lane = unavailable("gpu_cross3_lane");
+export const gpu_dot2_xy = unavailable("gpu_dot2_xy");
 export const gpu_dot3_xyz = unavailable("gpu_dot3_xyz");
+export const gpu_floor = unavailable("gpu_floor");
+export const gpu_length3_xyz = unavailable("gpu_length3_xyz");
+export const gpu_sin = unavailable("gpu_sin");
 export const gpu_sqrt = unavailable("gpu_sqrt");
 export const local_invocation_index = unavailable("local_invocation_index");
 export const storage_read_f32 = unavailable("storage_read_f32");
 export const storage_write_f32 = unavailable("storage_write_f32");
+export const uniform_field_f32 = unavailable("uniform_field_f32");
 export const uniform_field_u32 = unavailable("uniform_field_u32");
