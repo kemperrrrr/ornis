@@ -63,7 +63,7 @@
 //! | 0 | 12 | the triangles only: the meshlets' topology |
 //! | 0 | 13 | the triangles only: the vertex rows, read as `f32` words |
 //! | 0 | 14 | the triangles only: the stream's indices |
-//! | 0 | 15, 18, 19 | `cs_main_meshlet_pairs_stream` only: the walk's pair pass (see [`crate::walk`]) |
+//! | 0 | 15, 18, 22 | `cs_main_meshlet_pairs_stream` only: the walk's pair pass (see [`crate::walk`]) |
 
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
@@ -237,7 +237,7 @@ pub fn cs_main_meshlet_pairs_stream(
     #[gpu(storage_buffer, group = 0, binding = 7)] out: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 11)] pairs: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
-    #[gpu(storage_buffer, group = 0, binding = 19)] counts: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 22, read_only)] counts: Storage<u32, ReadOnly>,
 ) {
     let room = stream.field_u32::<ROOM_FIELD>();
     let count_word = stream.field_u32::<COUNT_WORD_FIELD>();

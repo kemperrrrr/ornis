@@ -12,7 +12,7 @@
 //!    host zeroes it before the phase). A pair past the deferred room
 //!    ([`ROOM_FIELD`]) is drawn instead: it errs toward drawing.
 //!    `cs_main_meshlet_pairs_early` does the same over the pairs of the
-//!    hierarchy walk ([`crate::walk`], bindings 15, 18 and 19).
+//!    hierarchy walk ([`crate::walk`], bindings 15, 18 and 22).
 //! 2. The host draws the lists and rebuilds the pyramid from that depth.
 //! 3. `cs_main_meshlet_late_args` (one invocation) clamps the deferred
 //!    count to the room, stores it after the deferred pairs, and sizes the
@@ -224,7 +224,7 @@ pub fn cs_main_meshlet_pairs_early(
     #[gpu(storage_buffer, group = 0, binding = 9)] deferred: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 10, read_only)] pyramid: Storage<f32, ReadOnly>,
     #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
-    #[gpu(storage_buffer, group = 0, binding = 19)] counts: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 22, read_only)] counts: Storage<u32, ReadOnly>,
 ) {
     let room = occlusion.field_u32::<ROOM_FIELD>();
     let count_word = occlusion.field_u32::<DEFERRED_WORD_FIELD>();

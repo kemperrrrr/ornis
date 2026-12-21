@@ -36,7 +36,7 @@ use super::{BORROWED_COUNT, MeshletCull, PARAMS_BINDING, PARAMS_BYTES, WORD_BYTE
 use crate::meshlet_cull::MeshletGeometry;
 use layout::{
     ARGS_ENTRY, ARGS_STORAGE, BOUNDS_BINDING, COUNTS_BINDING, DISPATCH_BINDING, DRAW_BINDING,
-    EARLY_ENTRY, LISTED_BINDING, NODES_BINDING, OUTPUT_BINDING, PAIR_DISPATCH_BINDING, PAIRS_ENTRY,
+    EARLY_ENTRY, LISTED_BINDING, NODES_BINDING, OUTPUT_BINDING, PAIR_COUNTS_BINDING, PAIRS_ENTRY,
     PAIRS_STORAGE, STREAM_ENTRY, TREE_BINDING, UNIFORMS, WALK_BINDING, WALK_ENTRY, WALK_STORAGE,
     WALKED_BINDING,
 };
@@ -55,10 +55,11 @@ const PARAMS_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
 /// Usage of the walk buffer: only the kernel writes and reads it.
 const WALKED_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE;
-/// Usage of the walk's counts: the kernel counts into them, the host
-/// zeroes them before every walk, and with `test-util` the device gates
-/// read them back.
+/// Usage of the walk's counts: the kernel counts into them (and grows the
+/// pair pass's dispatch args after them), the host zeroes them before
+/// every walk, and with `test-util` the device gates read them back.
 const COUNTS_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::INDIRECT)
     .union(wgpu::BufferUsages::COPY_DST)
     .union(if cfg!(feature = "test-util") {
         wgpu::BufferUsages::COPY_SRC
@@ -125,12 +126,13 @@ pub(super) struct DagWalk {
     stride: u64,
     /// The queue regions and the pairs.
     walked: wgpu::Buffer,
-    /// The walk's counts.
+    /// The walk's counts, then (from record `passes`) the pair pass's
+    /// dispatch record.
     counts: wgpu::Buffer,
-    /// The dispatch records: the even passes', the odd passes' (one per
-    /// pass, at the pass's index), the pair pass's (one) — a pass may not
-    /// write the buffer it is dispatched from.
-    dispatch: [wgpu::Buffer; 3],
+    /// The passes' dispatch records: the even passes', the odd passes' (one
+    /// per pass, at the pass's index) — a pass may not write the buffer it
+    /// is dispatched from.
+    dispatch: [wgpu::Buffer; 2],
     /// The passes of the staged frame (the pair pass's index), until the
     /// record.
     staged: Option<u32>,
@@ -199,10 +201,11 @@ impl DagWalk {
         );
         let walked = u64::from(plan.words) * WORD_BYTES;
         self.walked = grow(&self.walked, walked, "meshlet walk", WALKED_USAGE);
-        let counts = passes * WORD_BYTES;
-        self.counts = grow(&self.counts, counts, "meshlet walk counts", COUNTS_USAGE);
+        // A record per pass: the counts' words, then the pair pass's
+        // record at its index, from word `3 · (passes - 1)`, past them.
         let dispatch = passes * DISPATCH_BYTES;
-        for parity in &mut self.dispatch[..2] {
+        self.counts = grow(&self.counts, dispatch, "meshlet walk counts", COUNTS_USAGE);
+        for parity in &mut self.dispatch {
             *parity = grow(parity, dispatch, DISPATCH_LABEL, DISPATCH_USAGE);
         }
         queue.write_buffer(&self.params, 0, &bytes);
@@ -287,7 +290,7 @@ impl MeshletCull {
         let record = (WALK_BINDING, &built.params, NonZeroU64::new(WALK_BYTES));
         let walked = (WALKED_BINDING, &built.walked, None);
         let counts = (COUNTS_BINDING, &built.counts, None);
-        let [even, odd, pair] = &built.dispatch;
+        let [even, odd] = &built.dispatch;
         let args = [
             level,
             record,
@@ -309,7 +312,6 @@ impl MeshletCull {
                 walked,
                 counts,
                 (DISPATCH_BINDING, next, None),
-                (PAIR_DISPATCH_BINDING, pair, None),
             ]
         };
         let lists = [
@@ -320,7 +322,7 @@ impl MeshletCull {
             (DRAW_BINDING, &*draw, None),
             (OUTPUT_BINDING, &*output, None),
             walked,
-            counts,
+            (PAIR_COUNTS_BINDING, &built.counts, None),
         ];
         let pairs: Vec<GroupEntry<'_>> = lists.into_iter().chain(sink_entries).collect();
         let passes = WalkPasses {
@@ -331,6 +333,7 @@ impl MeshletCull {
             ],
             pairs: built.pairs[sink as usize].bind(device, &pairs),
             dispatch: built.dispatch.clone(),
+            counts: built.counts.clone(),
             passes,
             stride: built.stride,
         };

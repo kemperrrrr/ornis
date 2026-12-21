@@ -40,12 +40,14 @@
 //! pass's dispatch record by the workgroups its slots open
 //! (`ornis_gpu_cluster_lod::walk::grow_dispatch`). The ranges tile the
 //! slots from `0`, so the record ends exactly sized, by relaxed atomic adds
-//! alone, with no invocation waiting for another. The records sit in three
-//! buffers, as a pass may not write the buffer it is dispatched from:
-//! record `depth` of pass `depth` in the even passes' buffer or the odd
-//! passes', the pair pass's alone in the third. A pass grows the next
-//! pass's record in the other parity's buffer (binding 20) and the pair
-//! pass's (binding 21).
+//! alone, with no invocation waiting for another. A pass may not write the
+//! buffer it is dispatched from, so record `depth` of pass `depth` sits in
+//! the even passes' buffer or the odd passes', and a pass grows the next
+//! pass's in the other parity's (binding 20). The pair pass's record is
+//! record [`PASSES_FIELD`] of the walk's counts (from word
+//! `3 · passes`, past the count words), which every walk pass writes
+//! anyway; the pair pass reads its count from them through a read-only
+//! binding (22), which may share the dispatch's buffer.
 //!
 //! The walk buffer holds the two queue regions ([`ROOM_FIELD`] entries of
 //! [`ENTRY_WORDS`] words each, the region of pass `depth` first when
@@ -77,9 +79,9 @@
 //! | 0 | 16 | node records: `ornis_gpu_cluster_lod::walk::NODE_WORDS` `f32`s per node |
 //! | 0 | 17 | the tree: `ornis_gpu_cluster_lod::walk::LINK_WORDS` `u32`s per node, the leaves' members, the seeds |
 //! | 0 | 18 | the walk buffer: the queue regions, the pairs |
-//! | 0 | 19 | the walk's counts (atomic) |
+//! | 0 | 19 | the walk's counts, then the pair pass's dispatch record (atomic; not the pair entries) |
 //! | 0 | 20 | the walk entry: the dispatch records of the passes of the other parity; the args entry: the even passes' (atomic) |
-//! | 0 | 21 | the walk entry only: the pair pass's dispatch record (atomic) |
+//! | 0 | 22 | the pair entries only: the walk's counts (read-only) |
 
 use ornis_gpu_cluster_lod::walk::{
     Children, NODE_BOUNDS_RADIUS_WORD, NODE_BOUNDS_WORD, NODE_WORDS, NodeVisit, Queue,
@@ -234,9 +236,10 @@ fn node_frustum(
 
 /// Tests each member of a leaf as `cs_main_meshlet`'s LOD test does and
 /// appends the instance with each member of its cut to the pairs (one
-/// atomic add per pair, and the pair pass's dispatch grown by the
-/// workgroup a pair opens; a pair past the room is dropped rather than
-/// written past it, which the host's room rules out).
+/// atomic add per pair, and the pair pass's dispatch — record
+/// `pairs.count_word` of the counts — grown by the workgroup a pair opens;
+/// a pair past the room is dropped rather than written past it, which the
+/// host's room rules out).
 // qual:allow(test_quality, untested) reason: "reads and writes GPU bindings; the device gate `tests/meshlet_cull_parity.rs` runs it"
 #[inline(always)]
 fn cut_members(
@@ -247,7 +250,6 @@ fn cut_members(
     ),
     walked: &Storage<u32, 0, 18, ReadWrite>,
     counts: &Storage<AtomicU32, 0, 19, ReadWrite>,
-    dispatch: &Storage<AtomicU32, 0, 21, ReadWrite>,
 ) {
     let mut member = 0;
     while member < members.count {
@@ -256,7 +258,7 @@ fn cut_members(
         if cut_miss(visit.model, lod, visit.view) <= 0.0 {
             let slot = counts.atomic_add(pairs.count_word, 1);
             let sizing = (pairs.room, pairs.row);
-            grow_dispatch(dispatch, 0, (slot, 1), sizing);
+            grow_dispatch(counts, pairs.count_word, (slot, 1), sizing);
             if slot < pairs.room {
                 let at = pairs.at + slot * ENTRY_WORDS;
                 walked.store(at, visit.object);
@@ -316,7 +318,7 @@ pub fn cs_main_meshlet_walk_args(
 /// queues the node's children for the next pass or, for a leaf, appends
 /// the instance with each member in its cut to the pairs; either grows the
 /// dispatch record of the pass it queues for: record `depth + 1` of the
-/// other parity's buffer, or the pair pass's.
+/// other parity's buffer, or the pair pass's in the counts.
 ///
 /// Every scalar uniform field is read before the first branch, so no read
 /// is sunk into one; only the frustum planes are read later, by an entry
@@ -325,7 +327,7 @@ pub fn cs_main_meshlet_walk_args(
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source
 // attribute, not the macro's `#[unsafe(export_name = "cs_main_meshlet_walk")]`.
-// qual:allow(srp, max_parameters=12) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_walk(i32)`"
+// qual:allow(srp, max_parameters=11) reason: "one parameter per pass binding; `#[gpu_entry]` strips the zero-sized resources, so the compiled entry is `cs_main_meshlet_walk(i32)`"
 #[allow(clippy::too_many_arguments)]
 pub fn cs_main_meshlet_walk(
     id: u32,
@@ -339,7 +341,6 @@ pub fn cs_main_meshlet_walk(
     #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 19)] counts: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 20)] next: Storage<AtomicU32, ReadWrite>,
-    #[gpu(storage_buffer, group = 0, binding = 21)] pair_pass: Storage<AtomicU32, ReadWrite>,
 ) {
     let eye = (
         params.vec4_lane::<EYE_FIELD, 0>(),
@@ -404,7 +405,7 @@ pub fn cs_main_meshlet_walk(
         row,
     };
     let leaf = (visit, walked_node.members, pairs);
-    cut_members(leaf, (&bounds, &tree), &walked, &counts, &pair_pass);
+    cut_members(leaf, (&bounds, &tree), &walked, &counts);
 }
 
 /// Entry `entry` of the first pass: listed instance `entry / seeds` (its
@@ -448,7 +449,7 @@ pub fn cs_main_meshlet_pairs(
     #[gpu(storage_buffer, group = 0, binding = 6)] draw: Storage<AtomicU32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 7)] out: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 18)] walked: Storage<u32, ReadWrite>,
-    #[gpu(storage_buffer, group = 0, binding = 19)] counts: Storage<AtomicU32, ReadWrite>,
+    #[gpu(storage_buffer, group = 0, binding = 22, read_only)] counts: Storage<u32, ReadOnly>,
 ) {
     let (object, meshlet, _, _, list_stride) =
         walked_pair!(id, (params, walk), (objects, bounds, walked, counts));

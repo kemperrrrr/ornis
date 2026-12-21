@@ -116,7 +116,7 @@
 //! | 0 | 9 | the two-phase entries only: the deferred pairs, then their clamped count |
 //! | 0 | 10 | the two-phase entries only: the Hi-Z pyramid |
 //! | 0 | 11–14 | the stream entries only: see [`stream`] |
-//! | 0 | 15–20 | the walk and pair entries only: see [`walk`] |
+//! | 0 | 15–20, 22 | the walk and pair entries only: see [`walk`] |
 
 #![no_std]
 #![warn(missing_docs)]
@@ -460,7 +460,7 @@ macro_rules! walked_pair {
         let cap = $walk.field_u32::<{ $crate::walk::CAP_FIELD }>();
         let pair =
             ::ornis_gpu_shader::global_invocation_lane::<1>() * row * $crate::WORKGROUP + $id;
-        let count = $counts.atomic_add(depth, 0);
+        let count = $counts.load(depth);
         if pair >= count || pair >= cap {
             return;
         }

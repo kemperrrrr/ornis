@@ -31,13 +31,15 @@ pub(super) const NODES_BINDING: u32 = 16;
 pub(super) const TREE_BINDING: u32 = 17;
 /// Binding of the walk buffer.
 pub(super) const WALKED_BINDING: u32 = 18;
-/// Binding of the walk's counts.
+/// Binding of the walk's counts, then the pair pass's dispatch args (the
+/// walk entries).
 pub(super) const COUNTS_BINDING: u32 = 19;
 /// Binding of the dispatch args the walk entry grows for the passes of
 /// the other parity (the args entry: for the even ones).
 pub(super) const DISPATCH_BINDING: u32 = 20;
-/// Binding of the pair pass's dispatch args.
-pub(super) const PAIR_DISPATCH_BINDING: u32 = 21;
+/// Binding of the walk's counts, read-only (the pair entries: the pair
+/// pass is dispatched from the same buffer).
+pub(super) const PAIR_COUNTS_BINDING: u32 = 22;
 /// Uniforms of every walk entry: the level records and the pass records
 /// (both at a dynamic offset).
 pub(super) const UNIFORMS: [UniformBinding; 2] = [
@@ -53,8 +55,9 @@ pub(super) const ARGS_STORAGE: [StorageBinding; 4] = [
     (DISPATCH_BINDING, true),
 ];
 /// Storage bindings of the walk entry: records, visible slots, bounds,
-/// nodes, tree, walk buffer, walk's counts, both dispatch args.
-pub(super) const WALK_STORAGE: [StorageBinding; 9] = [
+/// nodes, tree, walk buffer, walk's counts (with the pair pass's dispatch
+/// args), the other parity's dispatch args — the eight a stage may bind.
+pub(super) const WALK_STORAGE: [StorageBinding; 8] = [
     (1, false),
     (2, false),
     (BOUNDS_BINDING, false),
@@ -63,16 +66,16 @@ pub(super) const WALK_STORAGE: [StorageBinding; 9] = [
     (WALKED_BINDING, true),
     (COUNTS_BINDING, true),
     (DISPATCH_BINDING, true),
-    (PAIR_DISPATCH_BINDING, true),
 ];
 /// Storage bindings of the pair entry: records, bounds, draw buffer,
-/// lists, walk buffer, walk's counts (the entries only read the last two,
-/// but the shared module declares them read-write for the walk entry).
+/// lists, walk buffer (the entries only read it, but the shared module
+/// declares it read-write for the walk entry), walk's counts (read-only,
+/// as the pass is dispatched from their buffer).
 pub(super) const PAIRS_STORAGE: [StorageBinding; 6] = [
     (1, false),
     (BOUNDS_BINDING, false),
     (DRAW_BINDING, true),
     (OUTPUT_BINDING, true),
     (WALKED_BINDING, true),
-    (COUNTS_BINDING, true),
+    (PAIR_COUNTS_BINDING, false),
 ];

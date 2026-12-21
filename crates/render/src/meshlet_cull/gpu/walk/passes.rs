@@ -12,9 +12,11 @@ pub(in super::super) struct WalkPasses {
     pub(super) walk: [(wgpu::ComputePipeline, wgpu::BindGroup); 2],
     /// The pair entry's.
     pub(super) pairs: (wgpu::ComputePipeline, wgpu::BindGroup),
-    /// The passes' dispatch args: the even passes', the odd passes', the
-    /// pair pass's.
-    pub(super) dispatch: [wgpu::Buffer; 3],
+    /// The passes' dispatch args: the even passes', the odd passes'.
+    pub(super) dispatch: [wgpu::Buffer; 2],
+    /// The walk's counts, with the pair pass's dispatch args at record
+    /// [`Self::passes`].
+    pub(super) counts: wgpu::Buffer,
     /// The walk's depths: the index of the pair pass.
     pub(super) passes: u32,
     /// Bytes between two pass records.
@@ -34,14 +36,14 @@ impl WalkPasses {
         pass.dispatch_workgroups(1, 1, 1);
         for depth in 0..=self.passes {
             let parity = (depth % 2) as usize;
-            let ((pipeline, group), (dispatch, at)) = match depth < self.passes {
-                true => (&self.walk[parity], (parity, depth)),
-                false => (&self.pairs, (2, 0)),
+            let ((pipeline, group), dispatch) = match depth < self.passes {
+                true => (&self.walk[parity], &self.dispatch[parity]),
+                false => (&self.pairs, &self.counts),
             };
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &offsets(depth));
-            let offset = u64::from(at) * DISPATCH_BYTES;
-            pass.dispatch_workgroups_indirect(&self.dispatch[dispatch], offset);
+            let offset = u64::from(depth) * DISPATCH_BYTES;
+            pass.dispatch_workgroups_indirect(dispatch, offset);
         }
     }
 }
