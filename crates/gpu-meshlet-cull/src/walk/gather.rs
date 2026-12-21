@@ -4,15 +4,18 @@
 //! per queue, and each invocation writes its entries from its share of
 //! them.
 
-use ornis_gpu_cluster_lod::walk::{Children, grow_dispatch};
-use ornis_gpu_cluster_lod::{LOD_WORDS, cut_miss, load_lod};
+use ornis_gpu_cluster_lod::walk::{Children, expand_node, grow_dispatch};
+use ornis_gpu_cluster_lod::{LOD_WORDS, LodView, cut_miss, load_lod};
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::ReadOnly;
 use ornis_gpu_shader::ReadWrite;
 use ornis_gpu_shader::Storage;
+use ornis_gpu_shader::Uniform;
 use ornis_gpu_shader::WorkgroupAtomicU32;
 
-use super::{ENTRY_WORDS, Visit};
+use super::{CONTAINED_BIT, ENTRY_WORDS, OUTSIDE, Visit, node_frustum};
+use crate::geometry::Model;
+use crate::{MeshletParams, RECORD_WORDS, load_model};
 
 /// Workgroup word of the pass's count, read once per workgroup.
 const COUNT_WORD: u32 = 0;
@@ -66,7 +69,6 @@ impl Share {
 /// Opens the workgroup's gather: invocation `0` zeroes the totals and reads
 /// count word `depth` once for the workgroup (an atomic read: one per
 /// workgroup, not one per invocation). The caller's barrier follows.
-// qual:allow(test_quality, untested) reason: "reads and writes GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
 #[inline(always)]
 pub(super) fn open(lane: u32, counts: &Storage<AtomicU32, 0, 19, ReadWrite>, depth: u32) {
     if lane == 0 {
@@ -153,7 +155,6 @@ pub(super) struct Sizing {
 /// in the other parity's buffer, the pair pass's (record `passes`) in the
 /// counts. The workgroups' ranges tile the slots from `0` as the
 /// invocations' did, so the records still end exactly sized.
-// qual:allow(test_quality, untested) reason: "reads and writes GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
 #[inline(always)]
 pub(super) fn claim(
     (counts, next): (
@@ -182,6 +183,7 @@ pub(super) fn claim(
 
 /// The entry's first slots (after the second barrier): the workgroup's
 /// [`claim`]ed ones plus its offsets from [`take`].
+// qual:allow(test_quality, untested) reason: "reads workgroup memory; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
 #[inline(always)]
 pub(super) fn first_slots((children, pairs): (u32, u32)) -> (u32, u32) {
     (
@@ -248,5 +250,68 @@ pub(super) fn write_pairs(
             slot += 1;
         }
         member += 1;
+    }
+}
+
+/// Gathers entry `(word, node)` of the pass (see [`Share`]), writing
+/// nothing: an entry whose node lies wholly outside the frustum
+/// (`super::node_frustum`) or whose error surely does not show finds nothing;
+/// else an inner node's children queue with the entry's frustum verdict,
+/// and a leaf's members are tested for the cut.
+// qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
+#[inline(always)]
+pub(super) fn visit_entry(
+    (word, node): (u32, u32),
+    (view, lod_first): (LodView, u32),
+    (params, objects, nodes): (
+        &Uniform<MeshletParams, 0, 0>,
+        &Storage<f32, 0, 1, ReadOnly>,
+        &Storage<f32, 0, 16, ReadOnly>,
+    ),
+    leaves: (
+        &Storage<f32, 0, 5, ReadOnly>,
+        &Storage<u32, 0, 17, ReadOnly>,
+    ),
+) -> Share {
+    let object = word & (CONTAINED_BIT - 1);
+    let model = load_model(objects, object * RECORD_WORDS);
+    let visit = Visit {
+        view,
+        model,
+        object,
+        lod_first,
+    };
+    let contained = node_frustum(params, nodes, (model, node), word & CONTAINED_BIT);
+    if contained == OUTSIDE {
+        return Share::idle(visit);
+    }
+    let expanded = expand_node((model, node, view), nodes, leaves.1);
+    let (hits, hit_count) = leaf_hits(visit, expanded.members, leaves);
+    Share {
+        visit,
+        instance: object | contained,
+        children: expanded.children,
+        members: expanded.members,
+        hits,
+        hit_count,
+    }
+}
+
+/// The visit of an entry past the pass's count: no instance, nothing
+/// found.
+// qual:allow(test_quality, untested) reason: "the visit of an invocation past the pass's count; only the device gate `tests/meshlet_cull_parity/dag_walk.rs` reaches it"
+#[inline(always)]
+pub(super) fn no_visit(view: LodView, lod_first: u32) -> Visit {
+    let zero = (0.0, 0.0, 0.0);
+    Visit {
+        view,
+        model: Model {
+            x: zero,
+            y: zero,
+            z: zero,
+            w: zero,
+        },
+        object: 0,
+        lod_first,
     }
 }

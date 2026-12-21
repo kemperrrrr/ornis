@@ -93,7 +93,7 @@
 
 use ornis_gpu_cluster_lod::LodView;
 use ornis_gpu_cluster_lod::walk::{
-    NODE_BOUNDS_RADIUS_WORD, NODE_BOUNDS_WORD, NODE_WORDS, expand_node, grow_dispatch,
+    NODE_BOUNDS_RADIUS_WORD, NODE_BOUNDS_WORD, NODE_WORDS, grow_dispatch,
 };
 use ornis_gpu_shader::AtomicU32;
 use ornis_gpu_shader::GpuStruct;
@@ -110,8 +110,8 @@ use gather::{Share, Sizing};
 
 mod gather;
 use crate::{
-    COUNT_WORD_FIELD, EYE_FIELD, LOD_FIRST_FIELD, LOD_SCALE_FIELD, MeshletParams, RECORD_WORDS,
-    REGION_FIELD, REGION_FIRST_FIELD, WORKGROUP, append, load_model,
+    COUNT_WORD_FIELD, EYE_FIELD, LOD_FIRST_FIELD, LOD_SCALE_FIELD, MeshletParams, REGION_FIELD,
+    REGION_FIRST_FIELD, WORKGROUP, append,
 };
 
 /// The walk's pass record (struct 3, `32` bytes, laid out like the host
@@ -232,68 +232,6 @@ fn node_frustum(
     0
 }
 
-/// Gathers entry `(word, node)` of the pass (see [`Share`]), writing
-/// nothing: an entry whose node lies wholly outside the frustum
-/// (`node_frustum`) or whose error surely does not show finds nothing;
-/// else an inner node's children queue with the entry's frustum verdict,
-/// and a leaf's members are tested for the cut.
-// qual:allow(test_quality, untested) reason: "reads GPU bindings; the device gate `tests/meshlet_cull_parity/dag_walk.rs` runs it"
-#[inline(always)]
-fn visit_entry(
-    (word, node): (u32, u32),
-    (view, lod_first): (LodView, u32),
-    (params, objects, nodes): (
-        &Uniform<MeshletParams, 0, 0>,
-        &Storage<f32, 0, 1, ReadOnly>,
-        &Storage<f32, 0, 16, ReadOnly>,
-    ),
-    leaves: (
-        &Storage<f32, 0, 5, ReadOnly>,
-        &Storage<u32, 0, 17, ReadOnly>,
-    ),
-) -> Share {
-    let object = word & (CONTAINED_BIT - 1);
-    let model = load_model(objects, object * RECORD_WORDS);
-    let visit = Visit {
-        view,
-        model,
-        object,
-        lod_first,
-    };
-    let contained = node_frustum(params, nodes, (model, node), word & CONTAINED_BIT);
-    if contained == OUTSIDE {
-        return Share::idle(visit);
-    }
-    let expanded = expand_node((model, node, view), nodes, leaves.1);
-    let (hits, hit_count) = gather::leaf_hits(visit, expanded.members, leaves);
-    Share {
-        visit,
-        instance: object | contained,
-        children: expanded.children,
-        members: expanded.members,
-        hits,
-        hit_count,
-    }
-}
-
-/// The visit of an entry past the pass's count: no instance, nothing
-/// found.
-#[inline(always)]
-fn no_visit(view: LodView, lod_first: u32) -> Visit {
-    let zero = (0.0, 0.0, 0.0);
-    Visit {
-        view,
-        model: Model {
-            x: zero,
-            y: zero,
-            z: zero,
-            w: zero,
-        },
-        object: 0,
-        lod_first,
-    }
-}
-
 /// Counts the entries of the first pass (see the module docs), each
 /// listed instance with each seed, into count word `0` and sizes its
 /// dispatch, `walk_dispatch` of them, into dispatch record `0` of the even
@@ -341,7 +279,7 @@ pub fn cs_main_meshlet_walk_args(
 /// [`CAP_FIELD`] of its count) in three steps around two workgroup
 /// barriers, every invocation reaching both (no early return):
 ///
-/// 1. it gathers its entry (`visit_entry`: dropped, or an inner node's
+/// 1. it gathers its entry (`gather::visit_entry`: dropped, or an inner node's
 ///    children, or a leaf's members in the cut) and adds what it queues
 ///    and finds to the workgroup's totals;
 /// 2. invocation `0` takes the workgroup's slots, one global add per queue
@@ -401,9 +339,9 @@ pub fn cs_main_meshlet_walk(
             seed_entry((&visible, &tree), (region_first, seeds_at), entry)
         };
         let bindings = (&params, &objects, &nodes);
-        visit_entry(queued, (view, lod_first), bindings, (&bounds, &tree))
+        gather::visit_entry(queued, (view, lod_first), bindings, (&bounds, &tree))
     } else {
-        Share::idle(no_visit(view, lod_first))
+        Share::idle(gather::no_visit(view, lod_first))
     };
     let offsets = gather::take(share);
     workgroup_barrier();
