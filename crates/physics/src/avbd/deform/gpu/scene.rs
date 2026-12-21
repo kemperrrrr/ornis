@@ -1,6 +1,7 @@
 use super::AvbdEngine;
 use super::ParticleRoster;
 use crate::avbd::ANGULAR_OFFSET;
+use crate::avbd::deform::element::Element;
 use crate::gpu::{GpuAvbdPose, GpuContactPair, GpuContactPoint, GpuContactSceneError};
 use glam::Vec3;
 use ornis_gpu_avbd::MARGIN;
@@ -78,6 +79,77 @@ impl AvbdEngine {
     pub(crate) fn gpu_apply_particle_poses(&mut self, poses: &[GpuAvbdPose]) -> Result<(), String> {
         check_particle_count(poses.len(), self.deformable_particle_count())?;
         self.write_particle_poses(poses);
+        Ok(())
+    }
+
+    /// Element records the packed scene carries: every element of every
+    /// registered body, in body then element order.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_element_count(&self) -> usize {
+        self.deformables
+            .iter()
+            .map(|body| body.elements.len())
+            .sum()
+    }
+
+    /// Vertex→element incidence entries of the packed scene: one per vertex
+    /// an element references.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_element_incidence_entries(&self) -> usize {
+        self.deformables
+            .iter()
+            .flat_map(|body| &body.elements)
+            .map(|element| element.vertices().len())
+            .sum()
+    }
+
+    /// Validate the device element region against the registry.
+    ///
+    /// M1 element rows are primal-only: the records carry no device-updated
+    /// dual state, so this checks that the readback is the staged region
+    /// (kind, rest data and penalty per record) instead of committing anything.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_validate_element_metadata(
+        &self,
+        words: &[f32],
+        elements_off: usize,
+    ) -> Result<(), String> {
+        let element_words = ornis_gpu_avbd::SCENE_ELEMENT_WORDS as usize;
+        let base_offsets = self.gpu_particle_base();
+        let rigid = self.bodies.len() as u32;
+        let mut index = 0usize;
+        for (body_index, body) in self.deformables.iter().enumerate() {
+            for element in &body.elements {
+                let Element::Edge(edge) = element else {
+                    continue;
+                };
+                let base = elements_off
+                    .checked_add(index * element_words)
+                    .ok_or_else(|| "device element region overflow".to_owned())?;
+                let record = words
+                    .get(base..base + element_words)
+                    .ok_or_else(|| format!("device element {index} is truncated"))?;
+                let kind = record[ornis_gpu_avbd::SCENE_ELEMENT_KIND as usize] as u32;
+                let rest = record[ornis_gpu_avbd::SCENE_ELEMENT_PAYLOAD as usize
+                    + ornis_gpu_avbd::ELEMENT_EDGE_REST as usize];
+                let stiffness = record[ornis_gpu_avbd::SCENE_ELEMENT_PAYLOAD as usize
+                    + ornis_gpu_avbd::ELEMENT_EDGE_STIFFNESS as usize];
+                let v0 = rigid + base_offsets[body_index] + edge.v[0];
+                let v1 = rigid + base_offsets[body_index] + edge.v[1];
+                if kind != ornis_gpu_avbd::ELEMENT_KIND_EDGE
+                    || rest != edge.rest_length
+                    || stiffness != edge.stiffness
+                    || record[ornis_gpu_avbd::SCENE_ELEMENT_V0 as usize] != v0 as f32
+                    || record[ornis_gpu_avbd::SCENE_ELEMENT_V1 as usize] != v1 as f32
+                {
+                    return Err(format!(
+                        "device element metadata mismatch at element {index}: kind {kind}, rest {rest}/{}, stiffness {stiffness}/{}",
+                        edge.rest_length, edge.stiffness
+                    ));
+                }
+                index += 1;
+            }
+        }
         Ok(())
     }
 

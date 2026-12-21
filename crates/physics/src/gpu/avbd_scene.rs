@@ -36,11 +36,11 @@
 //! # Element region (#350)
 //!
 //! Elastic elements are appended after the joint incidence list:
-//! `[pairs][points][joints][joint incidence][elements][element extra]`. A
-//! particle reads its elements through a per-particle CSR range carried in
+//! `[pairs][points][joints][joint incidence][elements][element incidence]`.
+//! A particle reads its elements through a per-particle CSR range carried in
 //! the system record's `row_start`/`row_count` words, exactly like a rigid
-//! body reads host rows. The region is empty in M0: its offset is the end of
-//! the scene and the kernel stages no element rows yet.
+//! body reads host rows. M1 stages distance (edge) elements; the region is
+//! empty when a body has no elements.
 
 /// Largest integer exactly representable in an `f32` index lane.
 pub(crate) const F32_EXACT_MAX: usize = 1 << 24;
@@ -91,8 +91,11 @@ pub(crate) const POINT_STUCK: usize = ornis_gpu_avbd::SCENE_POINT_STUCK as usize
 pub(crate) const POINT_ROLL_LAM: usize = ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize;
 use super::avbd_joint::{GpuJoint, JOINT_WORDS};
 
+mod element;
 mod error;
 
+pub use element::GpuElement;
+pub(crate) use element::{ELEMENT_KIND, ELEMENT_V0, ELEMENT_VERTEX_COUNT, ELEMENT_WORDS};
 pub use error::GpuContactSceneError;
 
 pub(crate) fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {
@@ -173,15 +176,14 @@ pub struct GpuContactScene {
     /// acts on (two per ordinary joint, up to four for a gear).
     pub joint_incidence: usize,
     /// Word offset of the element region, after the joint incidence list
-    /// (#350). M0 stages an empty region, so this is the end of the scene.
+    /// (#350). Without elements this is the end of the scene.
     pub elements_off: usize,
-    /// Element records in the region. M0 stages none: element stamping lands
-    /// with the cloth/volume milestones.
+    /// Element records in the region.
     pub elements: usize,
-    /// Word offset of the particle→element incidence list (`elements_off +
-    /// elements * ELEMENT_WORDS`). M0: empty.
+    /// Word offset of the vertex→element incidence list (`elements_off +
+    /// elements * ELEMENT_WORDS`).
     pub element_incidence_off: usize,
-    /// Entries in the particle→element incidence list. M0: empty.
+    /// Entries in the vertex→element incidence list.
     pub element_incidence: usize,
 }
 
@@ -424,7 +426,8 @@ pub(crate) mod tests {
         assert_eq!(scene.points, 3);
         assert_eq!(scene.points_off, 2 * PAIR_WORDS);
         assert_eq!(scene.words.len(), 2 * PAIR_WORDS + 3 * POINT_WORDS);
-        // M0 stages an empty element region at the end of the scene.
+        // `pack` alone stages no element region: it is the end of the scene
+        // until `attach_elements` appends records.
         assert_eq!(scene.elements, 0);
         assert_eq!(scene.elements_off, scene.words.len());
         // First pair's header.

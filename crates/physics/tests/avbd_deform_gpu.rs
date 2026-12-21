@@ -10,9 +10,12 @@
 
 use glam::Vec3;
 use ornis_physics::RigidBody;
-use ornis_physics::avbd::{AvbdEngine, ClothDesc, DeformHandle, DeformableBody, GpuFallbackReason};
+use ornis_physics::avbd::{
+    AvbdEngine, ClothDesc, DeformHandle, DeformableBody, GpuFallbackReason, StrandDesc,
+};
 use ornis_physics::engine::PhysicsEngine;
 use ornis_physics::gpu::{GpuAvbdColoring, MULTI_REQUIRED_STORAGE_BUFFERS, WgpuAvbdMultiSolver};
+use ornis_physics::soft::ClothPin;
 
 type Device = std::sync::Arc<wgpu::Device>;
 type Queue = std::sync::Arc<wgpu::Queue>;
@@ -134,6 +137,118 @@ fn particle_contacts_step_on_device_without_fallback() {
         0,
         "particle sphere contacts must stay on device, fell back with {:?}",
         gpu.gpu_last_fallback_reason()
+    );
+    assert_particles_track(&cpu, &gpu, handle, 0.02);
+}
+
+/// A pinned distance chain, pre-bent sideways so its edges start stretched
+/// (the M1 element roster under load).
+fn pinned_strand(count: usize) -> DeformableBody {
+    let mut desc = StrandDesc::new(Vec3::new(0.0, 2.0, 0.0), count);
+    desc.stiffness = 2000.0;
+    desc.pin = ClothPin::TopRow;
+    let mut body = DeformableBody::strand(desc);
+    for i in 0..count {
+        let position = body.position(i).expect("chain particle") + Vec3::X * (0.04 * i as f32);
+        assert!(body.set_position(i, position));
+    }
+    body
+}
+
+/// Edge elements step on the device with zero fallbacks and track the CPU
+/// chain over 180 steps; the pin never moves.
+#[test]
+fn edge_chain_steps_on_device_without_fallback() {
+    let Some((device, queue)) = device_or_skip("edge_chain_steps_on_device_without_fallback")
+    else {
+        return;
+    };
+    let mut cpu = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    let handle = cpu.add_deformable(pinned_strand(5));
+    let mut gpu = cpu.clone();
+    step_both(&mut cpu, &mut gpu, device, queue, 180);
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "edge elements must stay on device, fell back with {:?}",
+        gpu.gpu_last_fallback_reason()
+    );
+    let cpu_positions = cpu.deformable(handle).expect("cpu body").positions();
+    let gpu_positions = gpu.deformable(handle).expect("gpu body").positions();
+    assert_eq!(
+        gpu_positions[0], cpu_positions[0],
+        "the pinned particle is the same on both paths"
+    );
+    assert_eq!(gpu_positions[0], Vec3::new(0.0, 2.0, 0.0), "the pin holds");
+    for (label, positions) in [("cpu", &cpu_positions), ("gpu", &gpu_positions)] {
+        assert!(
+            positions.iter().all(|p| p.is_finite()),
+            "{label} chain went non-finite: {positions:?}"
+        );
+    }
+    let drift = cpu_positions
+        .iter()
+        .zip(&gpu_positions)
+        .map(|(c, g)| c.distance(*g))
+        .fold(0.0f32, f32::max);
+    // Measured baseline on Metal: 0.004 m after 180 steps. The device and CPU
+    // run different Gauss-Seidel orders (colour order vs reverse index), so the
+    // gate is trajectory parity in tolerance, not an identical trace; 0.02 is
+    // 5x the measured drift and 1/5 of the 0.1 m rest length.
+    assert!(
+        drift < 0.02,
+        "device chain drifted {drift} from the CPU chain"
+    );
+    // Quality metric next to the trajectory drift (the design's rule for
+    // chaotic chains): both runs must satisfy the distance rows to the same
+    // band, so a lucky trajectory cannot hide a bad solve.
+    let max_stretch = |positions: &[Vec3]| {
+        positions
+            .windows(2)
+            .map(|pair| ((pair[1] - pair[0]).length() / 0.1 - 1.0).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let (stretch_cpu, stretch_gpu) = (max_stretch(&cpu_positions), max_stretch(&gpu_positions));
+    // The hanging chain's static equilibrium is up to ~20 % stretch on the
+    // loaded top edge (4 particles at 2 kN/m); the band catches blowups only.
+    assert!(
+        stretch_cpu < 0.25 && stretch_gpu < 0.25,
+        "chain stretch cpu {stretch_cpu} gpu {stretch_gpu} exceeds the rest-length band"
+    );
+}
+
+/// Rigid bodies, joints, particles and elements share one device roster.
+#[test]
+fn rigid_joint_particles_and_elements_share_the_device_roster() {
+    let Some((device, queue)) =
+        device_or_skip("rigid_joint_particles_and_elements_share_the_device_roster")
+    else {
+        return;
+    };
+    let mut cpu = joint_engine();
+    let handle = cpu.add_deformable(pinned_strand(4));
+    let mut gpu = cpu.clone();
+    step_both(&mut cpu, &mut gpu, device, queue, 20);
+    assert_eq!(
+        gpu.gpu_fallback_steps(),
+        0,
+        "joints + particles + elements must share the device roster, fell back with {:?}",
+        gpu.gpu_last_fallback_reason()
+    );
+    // The element region is live in the packed scene and the particle system
+    // records carry its CSR range.
+    let (scene, _, _) = gpu.gpu_contact_scene().expect("device scene");
+    assert_eq!(scene.elements, 3, "three edges of a four-particle chain");
+    assert_eq!(
+        scene.element_incidence, 6,
+        "each edge is incident to both endpoints"
+    );
+    let systems = gpu.gpu_avbd_inertial_systems(1.0 / 60.0);
+    let first_particle = &systems[gpu.body_count()];
+    assert!(first_particle.is_particle());
+    assert!(
+        first_particle.row_count > 0.0,
+        "the pinned first particle still stages its edge range"
     );
     assert_particles_track(&cpu, &gpu, handle, 0.02);
 }

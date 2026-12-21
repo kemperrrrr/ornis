@@ -55,8 +55,8 @@ impl GpuStruct for BodyCount {
     /// `[body_count, joints, points_off, joints_off, elements_off, elements,
     /// pad, pad]` (8 u32, 32 B). Every region offset is a word index into the
     /// scene buffer; the joint count and offsets keep slots 1 and 3 so the
-    /// pre-element ABI is a strict prefix. The element region is empty in M0
-    /// (#350) but its slots are reserved now so the layout does not move again.
+    /// pre-element ABI is a strict prefix. Slots 4/5 carry the element region
+    /// (#350), empty when no body has elements.
     const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; 8];
 }
 
@@ -489,10 +489,51 @@ pub const DOF_KIND_PARTICLE: u32 = 1;
 /// Words per packed element record (#350 scene ABI).
 ///
 /// Elements are appended after the joint incidence list and read through a
-/// per-particle CSR. M0 reserves the region but stages no elements; the
-/// record layout is fixed here so the host packing and the kernel cannot
-/// drift when M1 starts reading it.
+/// per-particle CSR. The record is `[kind, v0..v3, vertex_count, extra_start,
+/// extra_count, payload[16], lam[4], pen[4]]`; the region is empty until a
+/// supported element kind is staged (M1: edge elements).
 pub const SCENE_ELEMENT_WORDS: u32 = 32;
+/// Vertex slots in an element record (`v0..v3`).
+pub const SCENE_ELEMENT_VERTEX_SLOTS: u32 = 4;
+/// Most vertices one element record may reference (the four slots).
+pub const SCENE_ELEMENT_MAX_VERTICES: u32 = SCENE_ELEMENT_VERTEX_SLOTS;
+/// Payload words in an element record (per-kind meaning).
+pub const SCENE_ELEMENT_PAYLOAD_WORDS: u32 = 16;
+/// Dual slots in an element record (`lam` and `pen` each).
+pub const SCENE_ELEMENT_DUAL_SLOTS: u32 = 4;
+/// Word 0 of an element record: the element kind (see [`ELEMENT_KIND_EDGE`]).
+pub const SCENE_ELEMENT_KIND: u32 = 0;
+/// Words 1..4 of an element record: vertex indices (only the first
+/// `vertex_count` are meaningful).
+pub const SCENE_ELEMENT_V0: u32 = 1;
+/// Second vertex slot of an element record.
+pub const SCENE_ELEMENT_V1: u32 = 2;
+/// Word 5: vertices this element actually references (2..4). Words 6/7 are
+/// the variadic extra-vertex `(start, count)`, zero for an edge.
+pub const SCENE_ELEMENT_VERTEX_COUNT: u32 = 5;
+/// Words 8..23: per-kind rest data and material parameters.
+pub const SCENE_ELEMENT_PAYLOAD: u32 = 8;
+/// Words 24..27: ALM multipliers, one per row slot.
+pub const SCENE_ELEMENT_LAM: u32 = 24;
+/// Words 28..31: penalty stiffness, one per row slot.
+pub const SCENE_ELEMENT_PEN: u32 = 28;
+
+/// Element kind code of a distance (edge) element: one primal row
+/// `C = |x1 - x0| - rest` at fixed penalty stiffness (its reserved multiplier
+/// slot stays zero in M1).
+///
+/// The `Element` enum order in `ornis-physics` is the ABI: membrane `0`,
+/// bending `1`, tet `2`, then this edge `3`. Only the ported kind is named
+/// here; unported kinds gain their constants with their milestone.
+pub const ELEMENT_KIND_EDGE: u32 = 3;
+
+/// Edge payload word: rest length (m), relative to [`SCENE_ELEMENT_PAYLOAD`].
+pub const ELEMENT_EDGE_REST: u32 = 0;
+/// Edge payload word: penalty stiffness (N/m).
+pub const ELEMENT_EDGE_STIFFNESS: u32 = 1;
+/// Edge payload word: damping rate (1/s, `0` in M1: body damping is still
+/// declined before staging).
+pub const ELEMENT_EDGE_DAMPING: u32 = 2;
 
 // Contact scene layout: the host reuses these constants for packing.
 /// Words per packed contact pair.
@@ -1268,6 +1309,67 @@ pub fn solve_3x3(h: &[f32; MATRIX_ELEMS], b: &[f32; LINEAR], out: &mut [f32; LIN
     let (l, d, ok) = factor_3x3(h);
     substitute_3x3(&l, &d, b, out);
     ok
+}
+
+/// One vertex of a distance (edge) element resolved for stamping.
+#[derive(Clone, Copy)]
+pub struct EdgeVertex {
+    /// Position of the first endpoint.
+    pub x0: [f32; LINEAR],
+    /// Position of the second endpoint.
+    pub x1: [f32; LINEAR],
+    /// Rest length (m).
+    pub rest_length: f32,
+    /// Penalty stiffness (N/m).
+    pub pen: f32,
+    /// Row multiplier (N); M1 edge staging passes zero.
+    pub lambda: f32,
+    /// Which endpoint this block belongs to (`0` or `1`).
+    pub local: u32,
+}
+
+/// Gradient and Hessian block of one vertex of a distance (edge) element.
+///
+/// The element is the single row `C = |x1 - x0| - rest` with row force
+/// `pen·C + λ` acting along the unit direction `n = (x1 - x0)/|x1 - x0|`
+/// (pulling the endpoints together when stretched). [`EdgeVertex::local`]
+/// `0` is the first endpoint (`-force·n`), `1` the second (`+force·n`).
+///
+/// The Hessian is the Gauss-Newton block `pen·n nᵀ`: exact for the linearised
+/// row, PSD by construction, so a vertex block solve never sees an indefinite
+/// element (the geometric term is dropped, like the bending hinge's GN block).
+/// A zero-length edge contributes no direction and therefore no rows.
+///
+/// Shared by the CPU deform sweep (`Edge::vertex_terms` in `ornis-physics`)
+/// and the device kernel so the two implementations cannot drift.
+#[inline(always)]
+pub fn edge_vertex_terms(
+    edge: EdgeVertex,
+    grad: &mut [f32; LINEAR],
+    hess: &mut [[f32; LINEAR]; LINEAR],
+) {
+    let d = [
+        edge.x1[0] - edge.x0[0],
+        edge.x1[1] - edge.x0[1],
+        edge.x1[2] - edge.x0[2],
+    ];
+    let len = length3(d[0], d[1], d[2]);
+    let mut n = [0.0f32; LINEAR];
+    if len > VEC_EPS {
+        n = [d[0] / len, d[1] / len, d[2] / len];
+    }
+    let force = edge.pen * (len - edge.rest_length) + edge.lambda;
+    let sign = if edge.local == 0 { -1.0 } else { 1.0 };
+    let mut i = 0u32;
+    while i < LINEAR_DOFS {
+        grad[i as usize] = sign * force * n[i as usize];
+        let mut j = 0u32;
+        while j < LINEAR_DOFS {
+            hess[i as usize][j as usize] = edge.pen * n[i as usize] * n[j as usize];
+            j += 1;
+        }
+        i += 1;
+    }
 }
 
 /// One particle lane of `cs_main_multi`: solve the top-left `3×3` and integrate
@@ -3625,12 +3727,13 @@ fn joint_dual_lane<A: StorageAccess>(
 /// Device dual update for every domain of one packed scene.
 ///
 /// Lane `i` runs the contact-pair update while `i < pairs` and the joint
-/// update while `i < joints`, so one dispatch over `max(pairs, joints)` lanes
-/// replaces the two ordered dispatches. The domains mutate disjoint scene
-/// regions (contact point ranges versus joint records) and share only
-/// read-only inputs (systems, poses), so they need no ordering between them;
-/// within each domain the ownership and one-record-per-joint invariants are
-/// unchanged.
+/// update while `i < joints`, so one dispatch over the larger count replaces
+/// two ordered dispatches. The domains mutate disjoint scene regions (contact
+/// point ranges and joint records) and share only read-only inputs (systems,
+/// poses), so they need no ordering between them; within each domain the
+/// ownership and one-record-per-joint invariants are unchanged. Element
+/// records are primal-only in M1 (#350): they carry no dual state the device
+/// updates, so they take no lanes.
 #[gpu_entry(compute(threads(64)))]
 // qual:api — wasm export declared by `#[gpu_entry]`.
 pub fn cs_main_scene_dual(
@@ -3651,6 +3754,80 @@ pub fn cs_main_scene_dual(
             lane,
             count.field_u32::<DUAL_JOINTS_OFF_SLOT>(),
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ElementSweep {
+    /// Vertex being solved.
+    index: u32,
+    /// First entry of this vertex's CSR range in the element incidence list.
+    start: u32,
+    /// Number of elements incident to this vertex.
+    count: u32,
+    /// Word offset of the packed element records.
+    elements_off: u32,
+    /// Element records in the region (the incidence list follows them).
+    elements: u32,
+}
+
+/// Stamp element rows for one particle from the packed scene and live poses.
+///
+/// Walks the vertex's element CSR range in ascending element order (the CPU
+/// sweep order is part of the parity contract) and stamps each row into the
+/// top-left `3×3` of the unified system: a particle has no angular DOF, and
+/// every element row is linear-only.
+// qual:allow(test_quality, untested) reason: "shader helper; the device chain parity test runs it through cs_main_multi"
+fn stamp_scene_element_rows<S: StorageAccess>(
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    scene: &Storage<f32, 0, 7, S>,
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    sweep: ElementSweep,
+) {
+    let incidence_off = sweep.elements_off + sweep.elements * SCENE_ELEMENT_WORDS;
+    let mut entry = 0u32;
+    while entry < sweep.count {
+        let element = scene.load(incidence_off + sweep.start + entry) as u32;
+        let base = sweep.elements_off + element * SCENE_ELEMENT_WORDS;
+        let kind = scene.load(base + SCENE_ELEMENT_KIND) as u32;
+        if kind == ELEMENT_KIND_EDGE {
+            let v0 = scene.load(base + SCENE_ELEMENT_V0) as u32;
+            let v1 = scene.load(base + SCENE_ELEMENT_V1) as u32;
+            let rest = scene.load(base + SCENE_ELEMENT_PAYLOAD + ELEMENT_EDGE_REST);
+            let pen = scene.load(base + SCENE_ELEMENT_PEN);
+            let lam = scene.load(base + SCENE_ELEMENT_LAM);
+            let x0 = load_vec3(poses, v0 * POSE_STRIDE);
+            let x1 = load_vec3(poses, v1 * POSE_STRIDE);
+            let mut local = 1u32;
+            if v0 == sweep.index {
+                local = 0;
+            }
+            let mut grad = [0.0f32; LINEAR];
+            let mut hess = [[0.0f32; LINEAR]; LINEAR];
+            edge_vertex_terms(
+                EdgeVertex {
+                    x0,
+                    x1,
+                    rest_length: rest,
+                    pen,
+                    lambda: lam,
+                    local,
+                },
+                &mut grad,
+                &mut hess,
+            );
+            h_add(h, 0, 0, hess[0][0]);
+            h_add(h, 1, 0, hess[1][0]);
+            h_add(h, 1, 1, hess[1][1]);
+            h_add(h, 2, 0, hess[2][0]);
+            h_add(h, 2, 1, hess[2][1]);
+            h_add(h, 2, 2, hess[2][2]);
+            b[0] += grad[0];
+            b[1] += grad[1];
+            b[2] += grad[2];
+        }
+        entry += 1;
     }
 }
 
@@ -3801,8 +3978,7 @@ pub fn cs_main_multi(
             },
         );
     }
-    let row_start = systems.load(base + ROW_START_WORD) as u32;
-    let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
+    let dof_kind = systems.load(base + MULTI_DOF_KIND_WORD) as u32;
     // Contact rows are the hot path, and the dense `h` below stays a
     // thread-local array because the LDL indexes it dynamically. Stamp them
     // into a scratch copy that is only touched with constant indices (so the
@@ -3826,7 +4002,11 @@ pub fn cs_main_multi(
         },
     );
     copy_lower(&mut h, &contact_h);
-    if joint_count == 0 {
+    if joint_count == 0 && dof_kind == DOF_KIND_RIGID {
+        // Only a rigid body reads the flattened host-row buffer; a particle's
+        // row words are its element CSR range.
+        let row_start = systems.load(base + ROW_START_WORD) as u32;
+        let row_count = systems.load(base + ROW_COUNT_WORD) as u32;
         let mut row_index = 0u32;
         while row_index < row_count {
             let row_base = (row_start + row_index) * ROW_WORDS;
@@ -3857,11 +4037,24 @@ pub fn cs_main_multi(
             row_index += 1;
         }
     }
-    let dof_kind = systems.load(base + MULTI_DOF_KIND_WORD) as u32;
     if dof_kind == DOF_KIND_PARTICLE {
         // The row assembly above is the whole 6×6; a particle's exact block is
-        // its top-left 3×3 (linear-only rows, no angular DOF). Only the solve
-        // and the pose integration differ from the rigid path.
+        // its top-left 3×3 (linear-only rows, no angular DOF). Elements stamp
+        // after contacts, in ascending element order. Only the solve and the
+        // pose integration differ from the rigid path.
+        stamp_scene_element_rows(
+            &poses,
+            &scene,
+            &mut h,
+            &mut b,
+            ElementSweep {
+                index,
+                start: systems.load(base + ROW_START_WORD) as u32,
+                count: systems.load(base + ROW_COUNT_WORD) as u32,
+                elements_off: count.field_u32::<4>(),
+                elements: count.field_u32::<5>(),
+            },
+        );
         solve_particle_lane(&h, &b, &poses, &delta, &ok_flags, index);
         return;
     }
@@ -4246,10 +4439,112 @@ mod tests {
     #[test]
     // qual:allow(test_quality, no_sut) reason: "ABI pin: the constant record layout is the subject, there is no runtime object to exercise"
     fn scene_element_abi_is_reserved_at_thirty_two_words() {
-        // The element region is empty in M0, but its record layout is part of
-        // the scene ABI: #350 fixes it at 32 words so host packing and kernel
-        // cannot drift when M1 starts reading it.
-        assert_eq!(SCENE_ELEMENT_WORDS, 32);
-        assert_eq!(SCENE_ELEMENT_WORDS as usize * 4, 128);
+        // The element record layout is part of the scene ABI: #350 fixes it at
+        // 32 words so host packing and kernel cannot drift. Header (8),
+        // payload (16), lam (4), pen (4) tile the record exactly: kind, four
+        // vertex slots, vertex count, extra start/count.
+        for (offset, expected) in [
+            (SCENE_ELEMENT_KIND, 0),
+            (SCENE_ELEMENT_V0, 1),
+            (SCENE_ELEMENT_V1, SCENE_ELEMENT_V0 + 1),
+            (SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_V0 + 4),
+            (SCENE_ELEMENT_PAYLOAD, SCENE_ELEMENT_VERTEX_COUNT + 3),
+            (
+                SCENE_ELEMENT_LAM,
+                SCENE_ELEMENT_PAYLOAD + SCENE_ELEMENT_PAYLOAD_WORDS,
+            ),
+            (
+                SCENE_ELEMENT_PEN,
+                SCENE_ELEMENT_LAM + SCENE_ELEMENT_DUAL_SLOTS,
+            ),
+            (
+                SCENE_ELEMENT_WORDS,
+                SCENE_ELEMENT_PEN + SCENE_ELEMENT_DUAL_SLOTS,
+            ),
+        ] {
+            assert_eq!(offset, expected, "element record word {offset}");
+        }
+        assert_eq!(SCENE_ELEMENT_WORDS as usize * 4, 128, "128-byte record");
+        assert_eq!(SCENE_ELEMENT_VERTEX_SLOTS, 4);
+        assert_eq!(SCENE_ELEMENT_PAYLOAD_WORDS, 16);
+        assert_eq!(SCENE_ELEMENT_DUAL_SLOTS, 4);
+        // The edge is the fourth kind, after membrane, bending and tet, and
+        // its payload opens with rest, stiffness and damping.
+        assert_eq!(ELEMENT_KIND_EDGE, 3);
+        for (slot, expected) in [
+            (ELEMENT_EDGE_REST, 0),
+            (ELEMENT_EDGE_STIFFNESS, 1),
+            (ELEMENT_EDGE_DAMPING, 2),
+        ] {
+            assert_eq!(slot, expected, "edge payload word {slot}");
+        }
+    }
+
+    #[test]
+    fn edge_vertex_terms_are_a_psd_distance_block() {
+        let x0 = [0.0f32, 0.0, 0.0];
+        let x1 = [2.0f32, 0.0, 0.0];
+        let (rest, pen, lambda) = (1.0f32, 4.0f32, 0.5f32);
+        let mut g0 = [0.0f32; 3];
+        let mut h0 = [[0.0f32; 3]; 3];
+        edge_vertex_terms(
+            EdgeVertex {
+                x0,
+                x1,
+                rest_length: rest,
+                pen,
+                lambda,
+                local: 0,
+            },
+            &mut g0,
+            &mut h0,
+        );
+        let mut g1 = [0.0f32; 3];
+        let mut h1 = [[0.0f32; 3]; 3];
+        edge_vertex_terms(
+            EdgeVertex {
+                x0,
+                x1,
+                rest_length: rest,
+                pen,
+                lambda,
+                local: 1,
+            },
+            &mut g1,
+            &mut h1,
+        );
+        // C = 1, force = 4*1 + 0.5 = 4.5 along +X.
+        assert!((g0[0] + 4.5).abs() < 1e-6, "g0={g0:?}");
+        assert!((g1[0] - 4.5).abs() < 1e-6, "g1={g1:?}");
+        // Endpoint gradients sum to zero (translation invariance).
+        for lane in 0..3 {
+            assert!((g0[lane] + g1[lane]).abs() < 1e-6);
+        }
+        // GN Hessian: pen·nnᵀ = diag(4, 0, 0), symmetric and PSD.
+        assert!((h0[0][0] - 4.0).abs() < 1e-6);
+        assert_eq!(h0[1][1], 0.0);
+        assert_eq!(h0[0][1], 0.0);
+        assert_eq!(h0, h1);
+    }
+
+    #[test]
+    fn edge_vertex_terms_are_inert_at_zero_length() {
+        let x = [1.0f32, 2.0, 3.0];
+        let mut grad = [0.0f32; 3];
+        let mut hess = [[0.0f32; 3]; 3];
+        edge_vertex_terms(
+            EdgeVertex {
+                x0: x,
+                x1: x,
+                rest_length: 0.5,
+                pen: 10.0,
+                lambda: 0.0,
+                local: 0,
+            },
+            &mut grad,
+            &mut hess,
+        );
+        assert_eq!(grad, [0.0; 3]);
+        assert_eq!(hess, [[0.0; 3]; 3]);
     }
 }

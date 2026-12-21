@@ -299,6 +299,7 @@ fn cloth_elements_match_finite_difference_in_body() {
                 checked += 1;
             }
             Element::Tet(_) => {}
+            Element::Edge(_) => {}
         }
     }
     assert!(checked > 0, "cloth carries membrane/bending elements");

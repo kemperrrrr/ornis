@@ -1,4 +1,5 @@
-use super::{ContactFrame, FLAG_BIAS, Sweep, dot3, vec3_at};
+use super::frame::{ContactFrame, dot3, vec3_at};
+use super::{FLAG_BIAS, Sweep};
 use crate::gpu::GpuAvbdPose;
 use ornis_gpu_avbd::{
     ALPHA, C_EPS, DUAL_BETA, MARGIN, PENALTY_MAX, SCENE_PAIR_A, SCENE_PAIR_B,

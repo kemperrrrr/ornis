@@ -7,10 +7,14 @@ use glam::Vec3;
 use super::AXES;
 use super::TRI_VERTS;
 use super::bend::Bend;
+use super::edge::Edge;
 use super::membrane::Membrane;
 use super::tet::Tet;
 
 /// Elastic element of a [`DeformableBody`](super::DeformableBody).
+///
+/// The variant order is the packed device ABI (`ornis_gpu_avbd`'s
+/// `ELEMENT_KIND_*`): membrane, bending, tet, edge. Do not reorder.
 #[derive(Clone, Debug)]
 pub(super) enum Element {
     /// StVK cloth membrane triangle.
@@ -19,6 +23,8 @@ pub(super) enum Element {
     Bend(Bend),
     /// Neo-Hookean tetrahedron.
     Tet(Tet),
+    /// Distance (edge) row between two particles.
+    Edge(Edge),
 }
 
 impl Element {
@@ -28,6 +34,7 @@ impl Element {
             Element::Membrane(e) => &e.v,
             Element::Bend(e) => &e.v,
             Element::Tet(e) => &e.v,
+            Element::Edge(e) => &e.v,
         }
     }
 
@@ -45,6 +52,7 @@ impl Element {
             Element::Membrane(e) => e.energy(x),
             Element::Bend(e) => e.energy(x),
             Element::Tet(e) => e.energy(x),
+            Element::Edge(e) => e.energy(x),
         }
     }
 
@@ -54,6 +62,7 @@ impl Element {
             Element::Membrane(e) => e.vertex_terms(x, local),
             Element::Bend(e) => e.vertex_terms(x, local),
             Element::Tet(e) => e.vertex_terms(x, local),
+            Element::Edge(e) => e.vertex_terms(x, local),
         }
     }
 }

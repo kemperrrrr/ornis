@@ -184,4 +184,58 @@ pub enum GpuContactSceneError {
         /// Actual packed word count.
         words: usize,
     },
+    /// An element names a vertex count outside the supported `2..=4`.
+    #[error("element {element} has {vertex_count} vertices, supported is 2..=4")]
+    ElementVertexCount {
+        /// Element record index.
+        element: usize,
+        /// The invalid vertex count.
+        vertex_count: u32,
+    },
+    /// An element names a duplicate or out-of-roster vertex.
+    #[error("element {element} names vertex {vertex}, duplicated or outside 0..{bodies}")]
+    ElementVertex {
+        /// Element record index.
+        element: usize,
+        /// The invalid vertex index.
+        vertex: u32,
+        /// Number of staged systems.
+        bodies: usize,
+    },
+    /// A body's CSR element range is not an exact non-negative `f32` range.
+    #[error("body {body} has a non-integer or negative element range")]
+    ElementRangeNotExact {
+        /// Body whose range is malformed.
+        body: usize,
+    },
+    /// A body's CSR element range exceeds the element incidence list.
+    #[error(
+        "body {body} element range starting at {start} with count {count} exceeds 0..{incidence}"
+    )]
+    ElementRangeOutOfBounds {
+        /// Body whose range is invalid.
+        body: usize,
+        /// First incidence entry.
+        start: u32,
+        /// Number of entries.
+        count: u32,
+        /// Available incidence entries.
+        incidence: usize,
+    },
+    /// A body's CSR element range names an element that does not contain it.
+    #[error("body {body} owns element {element}")]
+    ElementVertexMismatch {
+        /// Body whose CSR range is invalid.
+        body: usize,
+        /// Element record index.
+        element: u32,
+    },
+    /// The element kind is not ported to the device kernel.
+    #[error("element {element} has kind {kind}, not stamped by this kernel")]
+    UnsupportedElementKind {
+        /// Element record index.
+        element: usize,
+        /// The unported kind code.
+        kind: u32,
+    },
 }
