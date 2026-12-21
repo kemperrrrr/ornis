@@ -153,6 +153,34 @@ pub(super) fn wrap_pi(x: f32) -> f32 {
     (x + PI).rem_euclid(TAU) - PI
 }
 
+/// SixDof angular row error for axis `i`, shared by the primal stamp and the
+/// dual commit so both always see the same `C`.
+///
+/// All axes locked (weld): the rotation-vector component `diff . e`.
+/// Exactly one axis open (the planar plane lock: two locked, one free): the
+/// twist-independent swing error, mirroring the SI position pass
+/// (`crate::joint::sixdof_swing_axis`): the free axis of B (carried by
+/// `q_ref`) rotates toward A's free axis, and the locked axes measure that
+/// swing. The rotation vector's component perpendicular to a large twist is
+/// scaled by `(theta/2)/tan(theta/2)` and turned by `theta/2`; near a half
+/// turn the lock vanishes and then pushes the wrong way, pumping the body
+/// out of the plane (measured: a spinning planar disc lost the lock at
+/// |w| ~ 7 rad/s and tilted to 0.9 rad). The swing `ua x ub` keeps its
+/// magnitude under twist (its direction turns with the body), so the hold
+/// survives the whole free travel.
+pub(super) fn sixdof_ang_error(j: &AvbdJoint, a: &RigidBody, b: &RigidBody, i: usize) -> f32 {
+    let e = SIXDOF_FRAME[i];
+    if let Some(k) = crate::joint::sixdof_swing_axis(&j.six_ang) {
+        let ua = (a.orientation * SIXDOF_FRAME[k]).normalize_or(SIXDOF_FRAME[k]);
+        let ub =
+            (b.orientation * (j.q_ref.conjugate() * SIXDOF_FRAME[k])).normalize_or(SIXDOF_FRAME[k]);
+        let dir = (a.orientation * e).normalize_or(e);
+        return ua.cross(ub).dot(dir);
+    }
+    let qrel = a.orientation.conjugate() * b.orientation;
+    quat_diff_vec(qrel, j.q_ref).dot(e)
+}
+
 /// Which travel bound (if any) a joint violates: `Some(true)` = lower,
 /// `Some(false)` = upper, `None` = freely inside the window. Mirrors the
 /// official `hinge_limit_state` (one-sided velocity blocks + slop).
@@ -357,6 +385,36 @@ fn box_corners(shape: &Shape) -> Vec<Vec3> {
                     for &sz in &[-1.0f32, 1.0] {
                         out.push(Vec3::new(sx * h.x, sy * h.y, sz * h.z));
                     }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Candidate material support points of a shape for manifold expansion:
+/// box corners, convex-hull vertices, and both cylinder rim circles. They
+/// seed the coincident point set of a box-involved pair, so a face or a
+/// resting edge gets several points instead of a single flickering witness
+/// (a witness-only hull manifold let a thin prism creep into the floor box).
+fn support_corners(shape: &Shape) -> Vec<Vec3> {
+    match shape {
+        Shape::Box { .. } => box_corners(shape),
+        Shape::ConvexHull(hull) => hull.vertices().to_vec(),
+        Shape::Cylinder {
+            radius,
+            half_height,
+        } => {
+            // Both rim circles (axis = local Y), 8 samples each.
+            const RIM_SAMPLES: usize = 8;
+            let (r, hh) = (*radius, *half_height);
+            let mut out = Vec::with_capacity(RIM_SAMPLES * 2);
+            for i in 0..RIM_SAMPLES {
+                let a = std::f32::consts::TAU * i as f32 / RIM_SAMPLES as f32;
+                let (s, c) = a.sin_cos();
+                for y in [-hh, hh] {
+                    out.push(Vec3::new(r * c, y, r * s));
                 }
             }
             out
@@ -657,7 +715,7 @@ impl AvbdEngine {
                 (ib, d.point_b, -1.0f32, pb_c),
             ] {
                 let body = &self.bodies[h];
-                for corner in box_corners(&body.shape) {
+                for corner in support_corners(&body.shape) {
                     let world = body.position + body.orientation * corner;
                     let along = (world - witness).dot(sign * normal);
                     if along.abs() > EXPAND_SLOP + (-signed).max(0.0) {
