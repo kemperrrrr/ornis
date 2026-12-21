@@ -17,7 +17,7 @@ use crate::soft::ClothPin;
 ///
 /// A strand is a one-column chain of particles joined by distance (edge)
 /// elements: the simplest elastic body that exercises the element path
-/// (chain stretch, pins, warm-started element rows).
+/// (chain stretch, pins, element CSR).
 #[derive(Clone, Copy, Debug)]
 pub struct StrandDesc {
     /// Top particle position (the chain runs toward `-Y`).

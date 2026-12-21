@@ -32,6 +32,7 @@ mod dual;
 mod element;
 mod frame;
 
+use element::ElementBlock;
 use frame::put;
 
 pub use frame::AvbdDeformScene;
@@ -104,8 +105,14 @@ impl Sweep<'_> {
         }
         // Elements stamp after contacts, in ascending element order (the
         // kernel's order).
+        let mut block = ElementBlock {
+            h: &mut h,
+            b: &mut b,
+            words,
+            poses: &*poses,
+        };
         for &element in elements {
-            self.stamp_element(&mut h, &mut b, words, poses, element, vertex);
+            self.stamp_element(&mut block, element, vertex);
         }
         let mut x = [0.0f32; LINEAR];
         let ok = solve_3x3(&h, &[-b[0], -b[1], -b[2]], &mut x);

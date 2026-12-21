@@ -169,13 +169,6 @@ pub enum GpuContactSceneError {
     /// The endpoint-to-CSR conversion failed.
     #[error(transparent)]
     Adjacency(#[from] ornis_wgpu_backend::CsrError),
-    /// The element region is non-empty but this kernel does not stamp
-    /// elements yet (#350 M0 reserves the region only).
-    #[error("element region with {elements} records is not supported by this kernel")]
-    UnsupportedElementRegion {
-        /// Element records the scene carries.
-        elements: usize,
-    },
     /// The element-region offset exceeds the packed word buffer.
     #[error("element-region word offset {elements_off} exceeds packed scene length {words}")]
     MalformedElementRegion {

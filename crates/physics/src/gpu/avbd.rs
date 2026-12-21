@@ -2197,38 +2197,73 @@ fn validate_element_range(
     if system.dof_kind != ornis_gpu_avbd::DOF_KIND_PARTICLE as f32 {
         return Ok(());
     }
+    element_range_check(
+        body,
+        system.row_start,
+        system.row_count,
+        &ElementIncidence {
+            vertices: &scene.element_vertices,
+            words: &scene.element_incidence_words,
+            len: scene.element_incidence,
+            elements_off: scene.elements_off as usize,
+        },
+    )
+    .map_err(Into::into)
+}
+
+/// Packed vertex→element incidence list as the range check reads it.
+struct ElementIncidence<'a> {
+    /// Vertex indices of every element record.
+    vertices: &'a [Vec<u32>],
+    /// CSR entries (element indices).
+    words: &'a [f32],
+    /// Number of valid entries in `words`.
+    len: usize,
+    /// Element-region offset, for the malformed-entry error.
+    elements_off: usize,
+}
+
+/// Core of the element CSR range check, pure so every error variant has a
+/// direct test.
+fn element_range_check(
+    body: usize,
+    row_start: f32,
+    row_count: f32,
+    incidence: &ElementIncidence<'_>,
+) -> Result<(), crate::gpu::GpuContactSceneError> {
+    use crate::gpu::GpuContactSceneError;
     let (Some(start), Some(count)) = (
-        super::avbd_scene::exact_u32(system.row_start),
-        super::avbd_scene::exact_u32(system.row_count),
+        super::avbd_scene::exact_u32(row_start),
+        super::avbd_scene::exact_u32(row_count),
     ) else {
-        return Err(crate::gpu::GpuContactSceneError::ElementRangeNotExact { body }.into());
+        return Err(GpuContactSceneError::ElementRangeNotExact { body });
     };
     let end = (start as usize)
         .checked_add(count as usize)
-        .filter(|end| *end <= scene.element_incidence);
+        .filter(|end| *end <= incidence.len);
     let Some(end) = end else {
-        return Err(crate::gpu::GpuContactSceneError::ElementRangeOutOfBounds {
+        return Err(GpuContactSceneError::ElementRangeOutOfBounds {
             body,
             start,
             count,
-            incidence: scene.element_incidence,
-        }
-        .into());
+            incidence: incidence.len,
+        });
     };
     for entry in start as usize..end {
-        let element = super::avbd_scene::exact_u32(scene.element_incidence_words[entry])
-            .filter(|element| (*element as usize) < scene.element_vertices.len());
+        let element = incidence
+            .words
+            .get(entry)
+            .copied()
+            .and_then(super::avbd_scene::exact_u32)
+            .filter(|element| (*element as usize) < incidence.vertices.len());
         let Some(element) = element else {
-            return Err(crate::gpu::GpuContactSceneError::MalformedElementRegion {
-                elements_off: scene.elements_off as usize,
-                words: scene.words,
-            }
-            .into());
+            return Err(GpuContactSceneError::MalformedElementRegion {
+                elements_off: incidence.elements_off,
+                words: incidence.len,
+            });
         };
-        if !scene.element_vertices[element as usize].contains(&(body as u32)) {
-            return Err(
-                crate::gpu::GpuContactSceneError::ElementVertexMismatch { body, element }.into(),
-            );
+        if !incidence.vertices[element as usize].contains(&(body as u32)) {
+            return Err(GpuContactSceneError::ElementVertexMismatch { body, element });
         }
     }
     Ok(())
@@ -2855,7 +2890,7 @@ impl WgpuAvbdMultiSolver {
             count,
             self.device.limits().max_compute_workgroups_per_dimension,
         )?;
-        self.write_params(count, points_off, dt);
+        self.write_params(count, points_off, dt)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3040,9 +3075,33 @@ impl WgpuAvbdMultiSolver {
     }
 
     /// Write host-row-only uniforms; zero joints selects the compatibility path.
-    fn write_params(&self, count: u32, points_off: u32, dt: f32) {
+    fn write_params(&self, count: u32, points_off: u32, dt: f32) -> Result<(), GpuDispatchError> {
+        // This path writes an empty element region. A particle with element
+        // rows would make the kernel read element 0 for every CSR entry, so
+        // reject it instead of staging a half-truth: element rows belong to
+        // the packed-scene entry.
+        {
+            let staged = self
+                .staged_state
+                .lock()
+                .map_err(|_| GpuDispatchError::SceneStatePoisoned)?;
+            for systems in &staged.systems {
+                for (body, system) in systems.iter().enumerate() {
+                    if system.dof_kind == ornis_gpu_avbd::DOF_KIND_PARTICLE as f32
+                        && system.row_count != 0.0
+                    {
+                        return Err(GpuDispatchError::UnsupportedParticleRow {
+                            body,
+                            row: "row_count",
+                            value: system.row_count,
+                        });
+                    }
+                }
+            }
+        }
         self.write_count_uniform([count, 0, points_off, 0, 0, 0, 0, 0]);
         self.write_dt_uniform(dt);
+        Ok(())
     }
 
     /// Write uniforms for a packed scene, including device joint row assembly.
@@ -3381,7 +3440,7 @@ impl WgpuAvbdMultiSolver {
             count,
             self.device.limits().max_compute_workgroups_per_dimension,
         )?;
-        self.write_params(count, points_off, dt);
+        self.write_params(count, points_off, dt)?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -3867,6 +3926,82 @@ mod scene_prefix_tests {
             device_scene_words(&solver, prefix.len()),
             prefix,
             "the dual kernel must not write the pair region"
+        );
+    }
+}
+
+#[cfg(test)]
+mod element_range_tests {
+    use super::{ElementIncidence, element_range_check};
+    use crate::gpu::GpuContactSceneError;
+
+    /// Two edge records over vertices `[[0, 1], [1, 2]]`; vertex `1` owns both.
+    fn edges() -> Vec<Vec<u32>> {
+        vec![vec![0, 1], vec![1, 2]]
+    }
+
+    fn incidence<'a>(vertices: &'a [Vec<u32>], words: &'a [f32]) -> ElementIncidence<'a> {
+        ElementIncidence {
+            vertices,
+            words,
+            len: words.len(),
+            elements_off: 0,
+        }
+    }
+
+    #[test]
+    fn accepts_a_range_that_names_this_vertex() {
+        let (vertices, words) = (edges(), [0.0f32, 1.0]);
+        assert_eq!(
+            element_range_check(1, 0.0, 2.0, &incidence(&vertices, &words)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_non_exact_range_words() {
+        let (vertices, words) = (edges(), [0.0f32]);
+        assert_eq!(
+            element_range_check(1, 0.5, 1.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::ElementRangeNotExact { body: 1 })
+        );
+    }
+
+    #[test]
+    fn rejects_a_range_past_the_incidence_list() {
+        let (vertices, words) = (edges(), [0.0f32, 1.0]);
+        assert_eq!(
+            element_range_check(1, 0.0, 3.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::ElementRangeOutOfBounds {
+                body: 1,
+                start: 0,
+                count: 3,
+                incidence: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_an_element_that_does_not_name_this_vertex() {
+        let (vertices, words) = (edges(), [0.0f32]);
+        assert_eq!(
+            element_range_check(2, 0.0, 1.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::ElementVertexMismatch {
+                body: 2,
+                element: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_malformed_incidence_entry() {
+        let (vertices, words) = (edges(), [7.0f32]);
+        assert_eq!(
+            element_range_check(1, 0.0, 1.0, &incidence(&vertices, &words)),
+            Err(GpuContactSceneError::MalformedElementRegion {
+                elements_off: 0,
+                words: 1,
+            })
         );
     }
 }

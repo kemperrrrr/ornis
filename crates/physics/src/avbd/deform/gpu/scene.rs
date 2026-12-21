@@ -9,8 +9,8 @@ use ornis_gpu_avbd::MARGIN;
 impl AvbdEngine {
     /// Packed pair and point records of the soft contacts, in contact order.
     ///
-    /// Precondition: [`Self::gpu_deform_projection_error`] is `None` (the M0
-    /// contact subset). The engine checks it before staging; a low-level
+    /// Precondition: [`Self::gpu_deform_projection_error`] is `None` (the
+    /// ported subset). The engine checks it before staging; a low-level
     /// caller that skips the check gets a debug assertion, exactly like other
     /// packed-scene preconditions that the upload then validates.
     ///
@@ -28,7 +28,7 @@ impl AvbdEngine {
     ) -> Result<(Vec<GpuContactPair>, Vec<GpuContactPoint>), GpuContactSceneError> {
         debug_assert!(
             self.gpu_deform_projection_error().is_none(),
-            "soft contacts are packed only for the M0 device subset: {:?}",
+            "soft contacts are packed only for the ported device subset: {:?}",
             self.gpu_deform_projection_error()
         );
         // Soft points follow every rigid point in the shared packed region:
@@ -109,6 +109,7 @@ impl AvbdEngine {
     /// dual state, so this checks that the readback is the staged region
     /// (kind, rest data and penalty per record) instead of committing anything.
     #[cfg(feature = "gpu")]
+    // qual:allow(iosp) reason: "one validated readback transaction: the record walk and the per-record checks must not be split across a partial apply"
     pub(crate) fn gpu_validate_element_metadata(
         &self,
         words: &[f32],
@@ -129,25 +130,71 @@ impl AvbdEngine {
                 let record = words
                     .get(base..base + element_words)
                     .ok_or_else(|| format!("device element {index} is truncated"))?;
-                let kind = record[ornis_gpu_avbd::SCENE_ELEMENT_KIND as usize] as u32;
-                let rest = record[ornis_gpu_avbd::SCENE_ELEMENT_PAYLOAD as usize
-                    + ornis_gpu_avbd::ELEMENT_EDGE_REST as usize];
-                let stiffness = record[ornis_gpu_avbd::SCENE_ELEMENT_PAYLOAD as usize
-                    + ornis_gpu_avbd::ELEMENT_EDGE_STIFFNESS as usize];
                 let v0 = rigid + base_offsets[body_index] + edge.v[0];
                 let v1 = rigid + base_offsets[body_index] + edge.v[1];
-                if kind != ornis_gpu_avbd::ELEMENT_KIND_EDGE
-                    || rest != edge.rest_length
-                    || stiffness != edge.stiffness
-                    || record[ornis_gpu_avbd::SCENE_ELEMENT_V0 as usize] != v0 as f32
+                if record[ornis_gpu_avbd::SCENE_ELEMENT_V0 as usize] != v0 as f32
                     || record[ornis_gpu_avbd::SCENE_ELEMENT_V1 as usize] != v1 as f32
                 {
                     return Err(format!(
-                        "device element metadata mismatch at element {index}: kind {kind}, rest {rest}/{}, stiffness {stiffness}/{}",
-                        edge.rest_length, edge.stiffness
+                        "device element endpoint mismatch at element {index}: expected ({v0}, {v1})"
                     ));
                 }
+                Self::validate_edge_record(index, record, edge.rest_length, edge.stiffness)?;
                 index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check one packed edge record: kind and vertex count, the payload edge
+    /// words, the unused header slots, and the reserved dual slots (M1 writes
+    /// `pen[0] = stiffness` and zero everywhere else).
+    fn validate_edge_record(
+        index: usize,
+        record: &[f32],
+        rest_length: f32,
+        stiffness: f32,
+    ) -> Result<(), String> {
+        use ornis_gpu_avbd as abi;
+        let word = |offset: u32| record[offset as usize];
+        let kind = word(abi::SCENE_ELEMENT_KIND) as u32;
+        if kind != abi::ELEMENT_KIND_EDGE
+            || word(abi::SCENE_ELEMENT_VERTEX_COUNT) != 2.0
+            || word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_REST) != rest_length
+            || word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_STIFFNESS) != stiffness
+        {
+            return Err(format!(
+                "device element payload mismatch at element {index}: kind {kind}, rest {}, stiffness {}",
+                word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_REST),
+                word(abi::SCENE_ELEMENT_PAYLOAD + abi::ELEMENT_EDGE_STIFFNESS),
+            ));
+        }
+        // Unused header slots: v2/v3 and the variadic extra-vertex pair.
+        for slot in 2..abi::SCENE_ELEMENT_VERTEX_SLOTS {
+            if word(abi::SCENE_ELEMENT_V0 + slot) != 0.0 {
+                return Err(format!(
+                    "device element vertex slot {slot} is set at element {index}"
+                ));
+            }
+        }
+        for offset in [
+            abi::SCENE_ELEMENT_VERTEX_COUNT + 1,
+            abi::SCENE_ELEMENT_VERTEX_COUNT + 2,
+        ] {
+            if word(offset) != 0.0 {
+                return Err(format!(
+                    "device element header word {offset} is set at element {index}"
+                ));
+            }
+        }
+        for slot in 0..abi::SCENE_ELEMENT_DUAL_SLOTS {
+            let expected_pen = if slot == 0 { stiffness } else { 0.0 };
+            if word(abi::SCENE_ELEMENT_LAM + slot) != 0.0
+                || word(abi::SCENE_ELEMENT_PEN + slot) != expected_pen
+            {
+                return Err(format!(
+                    "device element dual slot {slot} mismatch at element {index}"
+                ));
             }
         }
         Ok(())

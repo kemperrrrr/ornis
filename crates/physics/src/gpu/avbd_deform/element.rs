@@ -8,42 +8,51 @@ use super::frame::h_add;
 use super::{DOF, LINEAR, Sweep};
 use crate::gpu::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
 use ornis_gpu_avbd::{
-    ELEMENT_EDGE_REST, ELEMENT_KIND_EDGE, EdgeVertex, SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM,
-    SCENE_ELEMENT_PAYLOAD, SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_V1,
-    SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_WORDS, edge_vertex_terms,
+    ELEMENT_EDGE_REST, ELEMENT_KIND_EDGE, EdgeVertex, SCENE_ELEMENT_KIND, SCENE_ELEMENT_PAYLOAD,
+    SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_V1, SCENE_ELEMENT_VERTEX_COUNT,
+    SCENE_ELEMENT_WORDS, edge_vertex_terms,
 };
+
+/// One vertex block being stamped plus the scene inputs the element rows read.
+pub(super) struct ElementBlock<'a> {
+    /// Assembled top-left system of the sweeping vertex.
+    pub(super) h: &'a mut [f32; DOF * DOF],
+    /// Residual of the sweeping vertex.
+    pub(super) b: &'a mut [f32; DOF],
+    /// Packed scene words.
+    pub(super) words: &'a [f32],
+    /// Live pose of every vertex.
+    pub(super) poses: &'a [GpuAvbdPose],
+}
 
 impl Sweep<'_> {
     /// Stamp one element's row into the top-left 3×3 block of `vertex`,
     /// mirroring the kernel's `stamp_scene_element_rows`.
     pub(super) fn stamp_element(
         &self,
-        h: &mut [f32; DOF * DOF],
-        b: &mut [f32; DOF],
-        words: &[f32],
-        poses: &[GpuAvbdPose],
+        block: &mut ElementBlock<'_>,
         element: usize,
         vertex: usize,
     ) {
         let base = self.elements_off + element * SCENE_ELEMENT_WORDS as usize;
-        if words[base + SCENE_ELEMENT_KIND as usize] as u32 != ELEMENT_KIND_EDGE {
+        if block.words[base + SCENE_ELEMENT_KIND as usize] as u32 != ELEMENT_KIND_EDGE {
             return;
         }
-        let v0 = words[base + SCENE_ELEMENT_V0 as usize] as u32 as usize;
-        let v1 = words[base + SCENE_ELEMENT_V1 as usize] as u32 as usize;
-        let rest = words[base + SCENE_ELEMENT_PAYLOAD as usize + ELEMENT_EDGE_REST as usize];
-        let pen = words[base + SCENE_ELEMENT_PEN as usize];
-        let lam = words[base + SCENE_ELEMENT_LAM as usize];
+        let v0 = block.words[base + SCENE_ELEMENT_V0 as usize] as u32 as usize;
+        let v1 = block.words[base + SCENE_ELEMENT_V1 as usize] as u32 as usize;
+        let rest = block.words[base + SCENE_ELEMENT_PAYLOAD as usize + ELEMENT_EDGE_REST as usize];
+        let pen = block.words[base + SCENE_ELEMENT_PEN as usize];
         let local = u32::from(v0 != vertex);
         let mut grad = [0.0f32; LINEAR];
         let mut hess = [[0.0f32; LINEAR]; LINEAR];
         edge_vertex_terms(
             EdgeVertex {
-                x0: poses[v0].position,
-                x1: poses[v1].position,
+                x0: block.poses[v0].position,
+                x1: block.poses[v1].position,
                 rest_length: rest,
                 pen,
-                lambda: lam,
+                // M1 rows are primal-only, exactly like the kernel.
+                lambda: 0.0,
                 local,
             },
             &mut grad,
@@ -51,9 +60,9 @@ impl Sweep<'_> {
         );
         for (row, hess_row) in hess.iter().enumerate() {
             for (col, value) in hess_row.iter().enumerate().take(row + 1) {
-                h_add(h, row, col, *value);
+                h_add(block.h, row, col, *value);
             }
-            b[row] += grad[row];
+            block.b[row] += grad[row];
         }
     }
 }

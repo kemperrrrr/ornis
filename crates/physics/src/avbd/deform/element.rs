@@ -13,8 +13,10 @@ use super::tet::Tet;
 
 /// Elastic element of a [`DeformableBody`](super::DeformableBody).
 ///
-/// The variant order is the packed device ABI (`ornis_gpu_avbd`'s
-/// `ELEMENT_KIND_*`): membrane, bending, tet, edge. Do not reorder.
+/// The variant order is the intended packed device ABI: membrane, bending,
+/// tet, edge. Only the ported edge is pinned by a test today
+/// (`ornis_gpu_avbd::ELEMENT_KIND_EDGE = 3`); unported kinds get their code
+/// and layout test with their milestone. Do not reorder.
 #[derive(Clone, Debug)]
 pub(super) enum Element {
     /// StVK cloth membrane triangle.

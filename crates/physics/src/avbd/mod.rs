@@ -4390,6 +4390,42 @@ mod contact_scene_tests {
     /// A gear stages as a record referencing both coordinated joints, and the
     /// incidence list covers every body its shared row acts on (once each,
     /// even when the two sides share a body).
+    /// A packed element kind the kernel does not stamp is a typed refusal at
+    /// upload, never a silently dropped row.
+    #[test]
+    fn device_upload_rejects_unported_element_kind() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let solver =
+            crate::gpu::WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 4, 4, 1024)
+                .expect("multi solver");
+        let mut scene = crate::gpu::GpuContactScene::pack(&[], &[]).expect("empty scene");
+        let mut element = crate::gpu::GpuElement {
+            kind: ornis_gpu_avbd::ELEMENT_KIND_EDGE + 1,
+            vertices: [0, 1, 0, 0],
+            vertex_count: 2,
+            payload: [0.0; ornis_gpu_avbd::SCENE_ELEMENT_PAYLOAD_WORDS as usize],
+            lam: [0.0; ornis_gpu_avbd::SCENE_ELEMENT_DUAL_SLOTS as usize],
+            pen: [0.0; ornis_gpu_avbd::SCENE_ELEMENT_DUAL_SLOTS as usize],
+        };
+        element.payload[ornis_gpu_avbd::ELEMENT_EDGE_REST as usize] = 0.1;
+        element.pen[0] = 10.0;
+        scene.attach_elements(2, &[element]).expect("packed");
+        let error = solver
+            .upload_scene(&scene)
+            .expect_err("unported element kind must be rejected");
+        assert!(
+            matches!(
+                error,
+                crate::gpu::GpuDispatchError::SceneLayout(
+                    crate::gpu::GpuContactSceneError::UnsupportedElementKind { .. }
+                )
+            ),
+            "unexpected error: {error:?}"
+        );
+    }
+
     #[test]
     fn contact_scene_stages_gear_with_multi_body_incidence() {
         let mut engine = AvbdEngine::new(Vec3::ZERO);

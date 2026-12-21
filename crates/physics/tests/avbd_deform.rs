@@ -284,7 +284,7 @@ fn determinism_run_to_run() {
     fn run() -> Vec<[f32; 3]> {
         let mut engine = AvbdEngine::new(GRAVITY);
         let handle = cloth(&mut engine);
-        engine.deformable_mut(handle).expect("registered").damping = 10.0;
+        engine.deformable_mut(handle).expect("registered").damping = 1.0;
         for _ in 0..120 {
             engine.step(DT);
         }
@@ -408,7 +408,7 @@ fn settled_cloth_shape_close_to_xpbd() {
         0.0,
         ClothPin::TopRow,
     );
-    sheet.damping = 10.0;
+    sheet.damping = 1.0;
     let soft = xpbd.add_soft_body(sheet);
     for _ in 0..600 {
         xpbd.step(DT);
@@ -442,7 +442,7 @@ fn long_run_stays_finite() {
         4,
         ClothPin::Corners,
     )));
-    engine.deformable_mut(handle).expect("registered").damping = 10.0;
+    engine.deformable_mut(handle).expect("registered").damping = 1.0;
     for step in 0..2000 {
         engine.step(DT);
         if step % 100 == 0 {

@@ -270,8 +270,10 @@ active-100k) и #112.
   живой (32-word записи + per-particle CSR через `row_start/row_count`),
   distance/edge-элементы решаются ядром на top-left 3×3 из общей
   математики `ornis_gpu_avbd::edge_vertex_terms` (её же зовёт CPU-sweep),
-  пины (`inv_mass = 0`) держатся, element-дуалы warm-start'ятся в
-  записи; цепочка проходит 180-шаговый паритет с CPU при 0 fallback'ов.
+  пины (`inv_mass = 0`) держатся; M1-ряды primal-only: `lam`/`pen` слоты
+  записи зарезервированы (`pen` = stiffness, `lam` = 0), дуалы элементов
+  остаются решением #348. Цепочка проходит 180-шаговый паритет с CPU при
+  0 fallback'ов.
   Ткань (M2), объёмы (M3), self-collision/coupling (M4) и
   non-penetration (M5) остаются следующими вехами.
 

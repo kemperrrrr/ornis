@@ -513,7 +513,8 @@ pub const SCENE_ELEMENT_V1: u32 = 2;
 pub const SCENE_ELEMENT_VERTEX_COUNT: u32 = 5;
 /// Words 8..23: per-kind rest data and material parameters.
 pub const SCENE_ELEMENT_PAYLOAD: u32 = 8;
-/// Words 24..27: ALM multipliers, one per row slot.
+/// Words 24..27: reserved ALM multipliers, one per row slot (zero in M1:
+/// element rows are primal-only).
 pub const SCENE_ELEMENT_LAM: u32 = 24;
 /// Words 28..31: penalty stiffness, one per row slot.
 pub const SCENE_ELEMENT_PEN: u32 = 28;
@@ -3796,7 +3797,6 @@ fn stamp_scene_element_rows<S: StorageAccess>(
             let v1 = scene.load(base + SCENE_ELEMENT_V1) as u32;
             let rest = scene.load(base + SCENE_ELEMENT_PAYLOAD + ELEMENT_EDGE_REST);
             let pen = scene.load(base + SCENE_ELEMENT_PEN);
-            let lam = scene.load(base + SCENE_ELEMENT_LAM);
             let x0 = load_vec3(poses, v0 * POSE_STRIDE);
             let x1 = load_vec3(poses, v1 * POSE_STRIDE);
             let mut local = 1u32;
@@ -3811,7 +3811,9 @@ fn stamp_scene_element_rows<S: StorageAccess>(
                     x1,
                     rest_length: rest,
                     pen,
-                    lambda: lam,
+                    // Element rows are primal-only in M1: the record's lam
+                    // slot stays zero, and the CPU edge has no dual either.
+                    lambda: 0.0,
                     local,
                 },
                 &mut grad,

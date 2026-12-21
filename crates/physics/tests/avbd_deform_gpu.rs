@@ -1,10 +1,11 @@
-//! Deformable particles on the unified AVBD device roster (#350 M0).
+//! Deformable particles on the unified AVBD device roster (#350 M0/M1).
 //!
-//! Gates: a particle-only contact scene (no elastic elements, sphere contacts)
-//! steps on the device with zero fallbacks and tracks the CPU trajectory; a
-//! scene with element rows declines as one counted `UnsupportedScene` per step
-//! and the authoritative CPU sweep stays bit-identical to a CPU-only twin; a
-//! rigid-only engine colours exactly the rigid graph it always did.
+//! Gates: particle contact scenes and distance-edge chains step on the device
+//! with zero fallbacks and track the CPU trajectory (the chain over 180 steps);
+//! a scene with unported element kinds (cloth membrane/bending) declines as one
+//! counted `UnsupportedScene` per step and the authoritative CPU sweep stays
+//! bit-identical to a CPU-only twin; a rigid-only engine colours exactly the
+//! rigid graph it always did.
 
 #![cfg(feature = "gpu")]
 
