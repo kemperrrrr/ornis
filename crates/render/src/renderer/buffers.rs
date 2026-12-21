@@ -454,6 +454,7 @@ impl Renderer3D {
     /// Ensure the palette buffer fits `needed` slots, growing it (and only
     /// it — skinned bind groups are built per draw from the live buffer, so
     /// no pass needs rebinding here) when it does not.
+    // qual:allow(dry, boilerplate) reason: "three buffers of one slot layout grow together; a helper would hide the history's extra usages"
     fn ensure_palette_capacity(&self, device: &wgpu::Device, needed: usize) {
         let grown = {
             let old = read_lock(&self.palette_buffer);

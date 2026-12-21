@@ -296,6 +296,7 @@ impl ControlRig {
     /// the solvers' §8.7 gate skips them (no panic without `glam-assert`);
     /// through the typed facade the validation rejects the whole set.
     /// Pure.
+    // qual:allow(dry, boilerplate) reason: "one match arm per effector kind, each rebuilding the same record with only its payload changed"
     pub fn into_stack(self, root_world: Mat4) -> IkStack {
         let to_model = root_world.inverse();
         let effectors = self
