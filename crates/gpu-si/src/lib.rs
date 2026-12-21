@@ -74,6 +74,8 @@ const FRICTION_EPS: f32 = ornis_gpu_abi::thresholds::FRICTION_DUST;
 const BATCH_LANES: u32 = 4;
 /// The `count` word: the last word before the record's padding.
 const COUNT_WORD: u32 = BATCH_WORDS - 4;
+/// Uniform field carrying the pass's first batch index (`batch_base`).
+const BATCH_BASE_FIELD: usize = 3;
 
 /// Solver uniforms: the iteration index, the total, and the restitution flag.
 pub struct Params;
@@ -106,7 +108,7 @@ pub fn cs_main_contact(
     // First batch of this pass in the batch buffer. A pass solves one wave of
     // pairwise-disjoint batches, and the waves are dispatched back to back
     // over the same buffer, so the wave's batches are not at offset zero.
-    let batch_base = params.field_u32::<3>();
+    let batch_base = params.field_u32::<BATCH_BASE_FIELD>();
     // The host dispatches one workgroup per batch, so the global invocation id
     // counts lanes: `id - lane` is the batch's first invocation, and dividing
     // by the batch width gives its index within the pass.
