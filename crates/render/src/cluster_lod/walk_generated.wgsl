@@ -27,8 +27,8 @@ var<storage, read_write> storage_0_7_: array<u32>;
 
 @compute @workgroup_size(64, 1, 1)
 fn cs_main_dag_walk(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
-    var _0_u002e_sroa_u002e_0_u002e_0_: u32;
-    var _0_u002e_sroa_u002e_4_u002e_0_: u32;
+    var _54_u002e_sroa_u002e_0_u002e_1_: u32;
+    var _54_u002e_sroa_u002e_6_u002e_1_: u32;
     var child_u002e_sroa_u002e_0_u002e_0_: u32;
     var member_u002e_sroa_u002e_0_u002e_0_: u32;
 
@@ -106,8 +106,8 @@ fn cs_main_dag_walk(@builtin(global_invocation_id) global_invocation_id: vec3<u3
                     storage_0_5_[(_e275 | 1u)] = (_e271 + _e250);
                     let _e284 = (_e271 + 1u);
                     if (_e284 == _e255) {
-                        _0_u002e_sroa_u002e_4_u002e_0_ = 0u;
-                        _0_u002e_sroa_u002e_0_u002e_0_ = 0u;
+                        _54_u002e_sroa_u002e_6_u002e_1_ = 0u;
+                        _54_u002e_sroa_u002e_0_u002e_1_ = 0u;
                         break;
                     } else {
                         child_u002e_sroa_u002e_0_u002e_0_ = _e284;
@@ -115,19 +115,19 @@ fn cs_main_dag_walk(@builtin(global_invocation_id) global_invocation_id: vec3<u3
                     }
                 }
             } else {
-                _0_u002e_sroa_u002e_4_u002e_0_ = 0u;
-                _0_u002e_sroa_u002e_0_u002e_0_ = 0u;
+                _54_u002e_sroa_u002e_6_u002e_1_ = 0u;
+                _54_u002e_sroa_u002e_0_u002e_1_ = 0u;
             }
         } else {
-            _0_u002e_sroa_u002e_4_u002e_0_ = (_e255 & 2147483647u);
-            _0_u002e_sroa_u002e_0_u002e_0_ = _e250;
+            _54_u002e_sroa_u002e_6_u002e_1_ = (_e255 & 2147483647u);
+            _54_u002e_sroa_u002e_0_u002e_1_ = _e250;
         }
     } else {
-        _0_u002e_sroa_u002e_4_u002e_0_ = 0u;
-        _0_u002e_sroa_u002e_0_u002e_0_ = 0u;
+        _54_u002e_sroa_u002e_6_u002e_1_ = 0u;
+        _54_u002e_sroa_u002e_0_u002e_1_ = 0u;
     }
-    let _e304 = _0_u002e_sroa_u002e_4_u002e_0_;
-    let _e306 = _0_u002e_sroa_u002e_0_u002e_0_;
+    let _e304 = _54_u002e_sroa_u002e_6_u002e_1_;
+    let _e306 = _54_u002e_sroa_u002e_0_u002e_1_;
     if (_e304 == 0u) {
         return;
     } else {
