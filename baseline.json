@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "quality_score": 0.8185482797730381,
-  "iosp_score": 0.979036729036729,
-  "violations": 242,
-  "total": 17530,
+  "quality_score": 0.8198852784259371,
+  "iosp_score": 0.979249182021698,
+  "violations": 241,
+  "total": 17632,
   "complexity_warnings": 73,
   "magic_number_warnings": 200,
   "nesting_depth_warnings": 19,
@@ -14,7 +14,7 @@
   "dead_code_warnings": 388,
   "dead_type_warnings": 0,
   "fragment_groups": 734,
-  "boilerplate_warnings": 332,
+  "boilerplate_warnings": 331,
   "srp_struct_warnings": 24,
   "srp_module_warnings": 111,
   "wildcard_import_warnings": 45,
@@ -23,12 +23,12 @@
   "coupling_cycles": 0,
   "tq_no_assertion_warnings": 0,
   "tq_no_sut_warnings": 7,
-  "tq_untested_warnings": 134,
+  "tq_untested_warnings": 132,
   "tq_uncovered_warnings": 0,
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2958,
+  "total_findings": 2954,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -421,11 +421,6 @@
       "line": 206
     },
     {
-      "name": "pack_single_point_batches",
-      "file": "crates/physics/src/gpu/si_batches.rs",
-      "line": 394
-    },
-    {
       "name": "SoftBody::chain",
       "file": "crates/physics/src/soft.rs",
       "line": 370
@@ -663,47 +658,47 @@
     {
       "name": "AvbdEngine::step_inner",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 1571
+      "line": 1598
     },
     {
       "name": "AvbdEngine::gpu_avbd_joint_rows_by_body",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2583
+      "line": 2627
     },
     {
       "name": "AvbdEngine::gpu_avbd_multi_systems",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 2868
+      "line": 2912
     },
     {
       "name": "AvbdEngine::add_joint",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 3138
+      "line": 3182
     },
     {
       "name": "AvbdEngine::step_cpu",
       "file": "crates/physics/src/avbd/mod.rs",
-      "line": 3436
+      "line": 3480
     },
     {
       "name": "shape_min_dimension",
       "file": "crates/physics/src/avbd/rows.rs",
-      "line": 376
+      "line": 434
     },
     {
       "name": "AvbdEngine::discover_pair",
       "file": "crates/physics/src/avbd/rows.rs",
-      "line": 439
+      "line": 497
     },
     {
       "name": "AvbdEngine::generate_pairs",
       "file": "crates/physics/src/avbd/rows.rs",
-      "line": 868
+      "line": 926
     },
     {
       "name": "AvbdEngine::friction_levers",
       "file": "crates/physics/src/avbd/rows.rs",
-      "line": 1109
+      "line": 1167
     },
     {
       "name": "AvbdEngine::solve_body",
@@ -713,57 +708,57 @@
     {
       "name": "SequentialImpulseEngine::solve_contacts_velocity_gpu",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 479
+      "line": 483
     },
     {
       "name": "SequentialImpulseEngine::solve_contacts_velocity",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 573
+      "line": 600
     },
     {
       "name": "SequentialImpulseEngine::solve_contacts_position",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 649
+      "line": 684
     },
     {
       "name": "SequentialImpulseEngine::solve_island_velocity",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 853
+      "line": 936
     },
     {
       "name": "SequentialImpulseEngine::solve_scalar_velocity_step",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 914
+      "line": 997
     },
     {
       "name": "SequentialImpulseEngine::solve_scalar_friction",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1013
+      "line": 1096
     },
     {
       "name": "SequentialImpulseEngine::solve_island_position",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1200
+      "line": 1283
     },
     {
       "name": "run_velocity_iterations",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1293
+      "line": 1376
     },
     {
       "name": "SequentialImpulseEngine::solve_flat_velocity",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1407
+      "line": 1593
     },
     {
       "name": "SequentialImpulseEngine::solve_one_flat_shard",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1453
+      "line": 1639
     },
     {
       "name": "SequentialImpulseEngine::solve_flat_position",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1552
+      "line": 1738
     },
     {
       "name": "SequentialImpulseEngine::update_sleep",
@@ -783,12 +778,12 @@
     {
       "name": "SequentialImpulseEngine::restore_world",
       "file": "crates/physics/src/sequential_impulse/mod.rs",
-      "line": 533
+      "line": 541
     },
     {
       "name": "SequentialImpulseEngine::step",
       "file": "crates/physics/src/sequential_impulse/mod.rs",
-      "line": 1313
+      "line": 1325
     },
     {
       "name": "apply_positional_rotation",
