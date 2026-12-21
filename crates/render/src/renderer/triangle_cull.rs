@@ -55,6 +55,7 @@ pub use snapshot::TriangleCullSnapshot;
 use super::{CustomGbufferDraw, Renderer3D, SkinnedDraw, read_lock};
 use crate::mesh::LodLevel;
 use crate::morph::VERTEX_WORDS;
+use crate::skinning::PALETTE_BYTE_SIZE;
 
 /// Triangles below which a custom draw is not culled: a dispatch per tiny
 /// mesh costs more than its triangles.
@@ -375,8 +376,9 @@ impl Renderer3D {
     }
 
     /// Records the per-frame compute pre-passes of the custom draws: the
-    /// morph pass (`render_morph_prepass`),
-    /// then the triangle culling of #235 when it is on.
+    /// morph pass (`render_morph_prepass`), the IK pass
+    /// (`render_ik_prepass`, issue #381), then the triangle culling of #235
+    /// when it is on.
     ///
     /// Call **after the camera and instance uploads and before any pass
     /// that draws custom geometry**, with the custom draws the passes will
@@ -391,7 +393,66 @@ impl Renderer3D {
         customs: &[CustomGbufferDraw<'_>],
     ) {
         self.render_morph_prepass(device, encoder, customs);
+        self.render_ik_prepass(device, encoder, customs);
         self.record_triangle_cull(device, encoder, customs);
+    }
+
+    /// Records every entry's IK compute pre-pass into `encoder` (issue
+    /// #381): the pass writes each GPU-IK entry's palette slot, so it must
+    /// be ordered before the shadow and g-buffer passes that bind it.
+    ///
+    /// Entries without an [`IkDraw`](crate::ik::IkDraw) record nothing. The
+    /// motion history rotates here (previous slot in, solved slot out), so
+    /// it assumes one call per frame — the shipped schedule's single
+    /// `RenderFrame3D::render`; a second call in the same frame would
+    /// rotate the history one frame early.
+    fn render_ik_prepass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        customs: &[CustomGbufferDraw<'_>],
+    ) {
+        let palette = read_lock(&self.palette_buffer);
+        let previous = read_lock(&self.previous_palette_buffer);
+        let history = read_lock(&self.palette_history);
+        let slot_bytes = u64::from(PALETTE_BYTE_SIZE as u32);
+        // One dispatch per shared IK record: every mesh of a root references
+        // the same draw, so the solve runs once. Sorted by pointer, deduped.
+        let mut draws: Vec<&crate::ik::IkDraw> = customs
+            .iter()
+            .filter(|custom| matches!(custom.draw, SkinnedDraw::Gpu(_)))
+            .filter_map(|custom| custom.ik)
+            .collect();
+        draws.sort_unstable_by_key(|ik| *ik as *const crate::ik::IkDraw);
+        draws.dedup_by_key(|ik| *ik as *const crate::ik::IkDraw);
+        // Pass 1: every history read, before any write (a later root's
+        // previous slot may be an earlier root's current slot when the dense
+        // order changes; interleaving would hand it a fresh palette).
+        for ik in &draws {
+            for (from, to) in &ik.history {
+                encoder.copy_buffer_to_buffer(
+                    &history,
+                    u64::from(*from) * slot_bytes,
+                    &previous,
+                    u64::from(*to) * slot_bytes,
+                    slot_bytes,
+                );
+            }
+        }
+        // Pass 2: solve, then publish this frame's results for the next
+        // frame's history copy.
+        for ik in &draws {
+            self.ik_compute.record(device, encoder, ik, &palette);
+            for slot in &ik.palette_slots {
+                encoder.copy_buffer_to_buffer(
+                    &palette,
+                    u64::from(*slot) * slot_bytes,
+                    &history,
+                    u64::from(*slot) * slot_bytes,
+                    slot_bytes,
+                );
+            }
+        }
     }
 
     /// Plans and records this frame's culling dispatches and keeps the

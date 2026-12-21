@@ -1136,6 +1136,14 @@ impl EntityMut<'_> {
         crate::anim_wiring::set_control_rig(&mut *self.store, self.entity, rig)
     }
 
+    /// Selects the IK execution mode of this skeleton root (issue #381,
+    /// [`set_skel_ik_mode`](crate::anim_wiring::set_skel_ik_mode)): CPU
+    /// (the reference, default) or a GPU request the render admission may
+    /// still reject. Returns whether the root carries a [`Skeleton`].
+    pub fn set_ik_mode(&mut self, mode: ornis_animation::IkMode) -> bool {
+        crate::anim_wiring::set_skel_ik_mode(&mut *self.store, self.entity, mode)
+    }
+
     /// The [`Skeleton`] of this entity (an `Arc` clone — cheap), when it
     /// carries one (§8.8 setup: joint lookups, mask authoring).
     pub fn skeleton(&self) -> Option<Skeleton> {

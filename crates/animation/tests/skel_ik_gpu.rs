@@ -1,0 +1,330 @@
+//! GPU-IK contract at the sample stage (design §8.9): a root in
+//! [`IkMode::Gpu`] publishes its pre-IK local pose into [`IkLocalPose`],
+//! while [`JointPose`] keeps the CPU reference exactly as before. The
+//! compute pass itself is gated in `ornis-render`; this file pins the
+//! host-side half: what is published, when, and what is not.
+
+use glam::{Mat4, Vec3};
+use ornis_animation::{
+    BasePull, Effector, IkLocalPose, IkMode, IkStack, JointId, JointPose, JointTrack, JointTrs,
+    Key, KeyTrack, SkelClip, SkelPlayer, SkelSampleSystem, Skeleton, TwoBoneIk,
+};
+use ornis_assets::scene::TransformDesc;
+use ornis_core::units::{Clamped01, Seconds};
+use ornis_core::{Engine, Entity, Stage};
+
+/// Three-joint chain: joint `i` sits one unit along +X of its parent.
+fn chain(joints: usize) -> Skeleton {
+    let rest = (0..joints)
+        .map(|index| JointTrs {
+            translation: if index == 0 { Vec3::ZERO } else { Vec3::X },
+            rotation: glam::Quat::IDENTITY,
+            scale: Vec3::ONE,
+        })
+        .collect();
+    Skeleton::new(
+        (0..joints)
+            .map(|index| {
+                if index == 0 {
+                    None
+                } else {
+                    Some(JointId::from_raw((index - 1) as u32))
+                }
+            })
+            .collect(),
+        vec![Mat4::IDENTITY; joints],
+        (0..joints).map(|index| format!("joint{index}")).collect(),
+    )
+    .with_rest(rest)
+}
+
+/// Constant translation track on one joint, optionally bound to a node.
+fn translate(joint: u32, value: Vec3, node: Option<Entity>) -> JointTrack {
+    JointTrack {
+        joint: JointId::from_raw(joint),
+        node,
+        translation: KeyTrack::linear(vec![Key { time: 0.0, value }]),
+        rotation: KeyTrack::linear(Vec::new()),
+        scale: KeyTrack::linear(Vec::new()),
+    }
+}
+
+/// Two-bone stack on the first three joints, base pull on the root.
+fn stack() -> IkStack {
+    IkStack {
+        effectors: vec![Effector::TwoBone(TwoBoneIk {
+            root: JointId::from_raw(0),
+            mid: JointId::from_raw(1),
+            end: JointId::from_raw(2),
+            target: Vec3::new(1.0, 2.0, 0.0),
+            weight: Clamped01::ONE,
+        })],
+        base: Some(BasePull {
+            joint: JointId::from_raw(0),
+            weight: Clamped01::ONE,
+        }),
+    }
+}
+
+/// Engine with the sample system on `PostFrame` and every IK lane.
+// qual:allow(dry, duplicate) reason: "each test binary builds its own minimal engine; sharing the fixture across binaries would pull the whole common module in"
+fn test_engine() -> Engine {
+    {
+        let mut engine = Engine::new();
+        let store = engine.world_mut().store_mut().expect("store");
+        store.register::<SkelPlayer>();
+        store.register::<Skeleton>();
+        store.register::<JointPose>();
+        store.register::<IkStack>();
+        store.register::<IkMode>();
+        store.register::<IkLocalPose>();
+        store.register::<TransformDesc>();
+        store.register_cold::<SkelClip>();
+        engine.add_stage_system(Stage::PostFrame, SkelSampleSystem::new());
+        engine
+    }
+}
+
+/// Root with `joints` chain joints, an identity pose, a playing clip and
+/// the optional IK stack/mode/lane. Returns the root.
+fn spawn_root(
+    engine: &mut Engine,
+    joints: usize,
+    tracks: Vec<JointTrack>,
+    ik: bool,
+    mode: IkMode,
+) -> Entity {
+    let store = engine.world_mut().store_mut().expect("store");
+    let playlist = store.create_entity();
+    store.insert_cold(
+        playlist,
+        SkelClip {
+            name: "ik".to_string(),
+            duration: 10.0,
+            tracks,
+        },
+    );
+    let root = store.create_entity();
+    store.insert(root, TransformDesc::IDENTITY);
+    store.insert(root, chain(joints));
+    store.insert(root, JointPose::identity(joints));
+    store.insert(
+        root,
+        SkelPlayer {
+            clip: ornis_animation::ClipId(playlist),
+            time: Seconds::ZERO,
+            speed: Seconds::new(1.0),
+            weight: Clamped01::ONE,
+            playing: true,
+            looping: true,
+        },
+    );
+    if ik {
+        store.insert(root, stack());
+        store.insert(root, mode);
+        store.insert(root, IkLocalPose::default());
+    }
+    root
+}
+
+fn matrices(engine: &Engine, root: Entity) -> Vec<Mat4> {
+    engine
+        .world()
+        .store()
+        .expect("store")
+        .read_lane::<JointPose>()
+        .and_then(|lane| lane.get(root).map(|pose| pose.matrices.clone()))
+        .expect("pose")
+}
+
+fn published(engine: &Engine, root: Entity) -> Option<IkLocalPose> {
+    engine
+        .world()
+        .store()
+        .expect("store")
+        .read_lane::<IkLocalPose>()
+        .and_then(|lane| lane.get(root).cloned())
+}
+
+#[test]
+fn gpu_mode_publishes_the_pre_ik_pose_and_keeps_the_cpu_reference() {
+    let tracks = vec![translate(0, Vec3::new(2.0, 0.0, 0.0), None)];
+    // Reference: the same scene without IK.
+    let mut reference = test_engine();
+    let plain = spawn_root(&mut reference, 3, tracks.clone(), false, IkMode::Cpu);
+    reference.run_frame(0.0);
+    // GPU mode: the stack is live, the pre-IK pose is published.
+    let mut gpu = test_engine();
+    let solved = spawn_root(&mut gpu, 3, tracks, true, IkMode::Gpu);
+    gpu.run_frame(0.0);
+    let entry = published(&gpu, solved).expect("lane entry filled");
+    assert_eq!(entry.locals.len(), 3);
+    assert!(!entry.node_tracks);
+    // The published locals are exactly the reference pose: composed through
+    // the skeleton they reproduce the reference model matrices.
+    let local_matrices: Vec<Mat4> = entry
+        .locals
+        .iter()
+        .map(|trs| Mat4::from_scale_rotation_translation(trs.scale, trs.rotation, trs.translation))
+        .collect();
+    let skeleton = gpu
+        .world()
+        .store()
+        .expect("store")
+        .read_lane::<Skeleton>()
+        .and_then(|lane| lane.get(solved).cloned())
+        .expect("skeleton");
+    let mut composed = Vec::new();
+    ornis_animation::compose_model_matrices(
+        &skeleton,
+        &local_matrices,
+        &Mat4::IDENTITY,
+        &mut composed,
+    )
+    .expect("chain composes");
+    for (joint, model) in composed.iter().enumerate() {
+        let expected = matrices(&reference, plain)[joint];
+        assert!(
+            model.abs_diff_eq(expected, 1e-5),
+            "joint {joint} pre-IK pose drifted: {model:?} vs {expected:?}"
+        );
+    }
+    // The CPU reference still solved the stack into `JointPose`.
+    let solved_matrices = matrices(&gpu, solved);
+    let reference_matrices = matrices(&reference, plain);
+    assert!(
+        solved_matrices
+            .iter()
+            .zip(&reference_matrices)
+            .any(|(a, b)| !a.abs_diff_eq(*b, 1e-5)),
+        "the CPU solver must still run for the reference pose: {solved_matrices:?} vs {reference_matrices:?}"
+    );
+}
+
+#[test]
+fn cpu_mode_and_missing_stack_publish_nothing() {
+    let tracks = vec![translate(0, Vec3::new(2.0, 0.0, 0.0), None)];
+    let mut cpu = test_engine();
+    let root_cpu = spawn_root(&mut cpu, 3, tracks.clone(), true, IkMode::Cpu);
+    cpu.run_frame(0.0);
+    let entry = published(&cpu, root_cpu).expect("entry kept");
+    assert!(entry.locals.is_empty(), "cpu mode stages no locals");
+    // A lane entry without a stack stays empty too.
+    let mut bare = test_engine();
+    let root_bare = spawn_root(&mut bare, 3, tracks, false, IkMode::Cpu);
+    bare.world_mut()
+        .store_mut()
+        .expect("store")
+        .insert(root_bare, IkLocalPose::default());
+    bare.run_frame(0.0);
+    let entry = published(&bare, root_bare).expect("entry kept");
+    assert!(entry.locals.is_empty());
+}
+
+#[test]
+fn the_lane_is_opt_in_and_never_created() {
+    // GPU mode and a stack, but no `IkLocalPose` entry: the sampler must not
+    // create the lane (same opt-in rule as `RootMotionDelta`).
+    let mut engine = test_engine();
+    let store = engine.world_mut().store_mut().expect("store");
+    let playlist = store.create_entity();
+    store.insert_cold(
+        playlist,
+        SkelClip {
+            name: "ik".to_string(),
+            duration: 10.0,
+            tracks: vec![translate(0, Vec3::X, None)],
+        },
+    );
+    let root = store.create_entity();
+    store.insert(root, TransformDesc::IDENTITY);
+    store.insert(root, chain(3));
+    store.insert(root, JointPose::identity(3));
+    store.insert(
+        root,
+        SkelPlayer {
+            clip: ornis_animation::ClipId(playlist),
+            time: Seconds::ZERO,
+            speed: Seconds::new(1.0),
+            weight: Clamped01::ONE,
+            playing: true,
+            looping: true,
+        },
+    );
+    store.insert(root, stack());
+    store.insert(root, IkMode::Gpu);
+    engine.run_frame(0.0);
+    assert!(
+        engine
+            .world()
+            .store()
+            .expect("store")
+            .read_lane::<IkLocalPose>()
+            .and_then(|lane| lane.get(root).cloned())
+            .is_none(),
+        "the sample stage never creates the lane"
+    );
+}
+
+#[test]
+fn node_bound_contributors_are_recorded() {
+    let mut engine = test_engine();
+    let store = engine.world_mut().store_mut().expect("store");
+    let node = store.create_entity();
+    store.insert(node, TransformDesc::IDENTITY);
+    // The track drives joint 1 and also writes the node's local transform.
+    let tracks = vec![translate(1, Vec3::new(0.5, 0.0, 0.0), Some(node))];
+    let root = spawn_root(&mut engine, 3, tracks, true, IkMode::Gpu);
+    engine.run_frame(0.0);
+    let entry = published(&engine, root).expect("lane entry filled");
+    assert!(
+        entry.node_tracks,
+        "a node-bound contributor must be recorded for the admission gate"
+    );
+    // An unbound clip records the opposite fact.
+    let mut plain = test_engine();
+    let plain_root = spawn_root(
+        &mut plain,
+        3,
+        vec![translate(0, Vec3::X, None)],
+        true,
+        IkMode::Gpu,
+    );
+    plain.run_frame(0.0);
+    assert!(!published(&plain, plain_root).expect("filled").node_tracks);
+}
+
+#[test]
+fn published_locals_are_the_input_of_the_cpu_solver() {
+    // The published pose equals the pose the CPU reference starts from even
+    // when the solver then moves it: a half-weight two-bone solve changes
+    // the chain, so the pre-IK snapshot must differ from the final pose.
+    let mut engine = test_engine();
+    let root = spawn_root(
+        &mut engine,
+        3,
+        vec![translate(0, Vec3::new(0.1, 0.0, 0.0), None)],
+        true,
+        IkMode::Gpu,
+    );
+    engine.run_frame(0.0);
+    let entry = published(&engine, root).expect("filled");
+    let final_pose = matrices(&engine, root);
+    let local_matrix = |trs: &JointTrs| {
+        Mat4::from_scale_rotation_translation(trs.scale, trs.rotation, trs.translation)
+    };
+    assert!(
+        entry
+            .locals
+            .iter()
+            .enumerate()
+            .any(|(joint, trs)| !local_matrix(trs).abs_diff_eq(final_pose[joint], 1e-5)),
+        "IK must have moved the final pose away from the published input"
+    );
+    // Every published record round-trips through the storage layout.
+    for trs in &entry.locals {
+        let record = ornis_animation::IkJointLocal::from_trs(trs);
+        assert_eq!(record.to_trs(), *trs);
+    }
+    let _ = JointTrs::IDENTITY;
+}

@@ -942,6 +942,7 @@ impl Renderer3D {
                 draw: SkinnedDraw::Cpu,
                 shadow: SkinnedDraw::Cpu,
                 morph: None,
+                ik: None,
                 lod: 0,
             }));
         }
@@ -1920,6 +1921,7 @@ mod tests {
             draw: SkinnedDraw::Cpu,
             shadow: SkinnedDraw::Cpu,
             morph: None,
+            ik: None,
             lod: 0,
         }];
         let (target, target_view) = offscreen_target(&device, W, H);

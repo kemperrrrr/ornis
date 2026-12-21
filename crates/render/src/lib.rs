@@ -79,6 +79,8 @@ pub mod gpu_resources;
 pub mod gpu_test;
 /// Split-sum image-based lighting (BRDF LUT, prefilter, irradiance).
 pub mod ibl;
+/// GPU IK → FK → joint palette compute pass (issue #381).
+pub mod ik;
 mod legacy_tangent;
 /// Typed directional light spawned into a world light rig.
 pub mod light;

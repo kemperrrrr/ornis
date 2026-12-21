@@ -102,6 +102,7 @@ fn custom_entries() -> Vec<CustomMeshEntry> {
             motion_valid: MotionValidity::Valid,
             skinning: SkinningMode::Cpu,
             joint_palette: None,
+            ik: None,
             pose: MeshPose::Skinned,
             morph_targets: Vec::new().into(),
             morph_stage: None,

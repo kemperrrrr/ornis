@@ -79,12 +79,25 @@ use events::{CursorStep, emit_step};
 mod ik;
 use ik::apply_ik_stack;
 pub use ik::{
-    BasePull, CcdIk, ControlRig, Effector, FkScratch, IkStack, LookAt, TwoBoneIk, solve_ccd_ik,
-    solve_look_at, solve_two_bone_ik,
+    BasePull, CcdIk, ControlRig, Effector, FkScratch, IkStack, LookAt, ThreeBoneIk, TwoBoneIk,
+    TwoBonePole, solve_ccd_ik, solve_look_at, solve_three_bone_ik, solve_two_bone_ik,
+    solve_two_bone_pole,
 };
 
 mod ik_ccd;
+mod ik_curve;
+mod ik_gpu;
+mod ik_limits;
 mod ik_solve;
+pub use ik_curve::{SpineCurve, SpineCurves, SpineLut, apply_spine_curves};
+pub use ik_gpu::{
+    IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE, IK_ROOT_META_WORDS,
+    IK_SKELETON_JOINT_WORDS, IkBasePullGpu, IkEffectorGpu, IkGpuFallback, IkGpuPlan, IkGpuRequest,
+    IkJointLocal, IkLocalPose, IkMode, IkRootMeta, IkSkeletonJointGpu, pack_ik_curves,
+    pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_skeleton, parents_ordered,
+    root_model_matrix,
+};
+pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
 
 mod retarget;
 pub use retarget::RetargetMap;
@@ -2251,6 +2264,10 @@ impl System for SkelSampleSystem {
             .reads_lane::<JointMask>()
             .reads_lane::<SkelTree>()
             .reads_lane::<IkStack>()
+            .reads_lane::<IkMode>()
+            .reads_lane::<JointLimits>()
+            .reads_lane::<SpineCurves>()
+            .reads_lane::<SpineLut>()
             .reads_lane::<RetargetMap>()
             .writes_lane::<SkelPlayer>()
             .writes_lane::<SkelLayerStack>()
@@ -2260,6 +2277,7 @@ impl System for SkelSampleSystem {
             .writes_lane::<AnimEventQueue>()
             .writes_lane::<RootMotionDelta>()
             .writes_lane::<JointPose>()
+            .writes_lane::<IkLocalPose>()
             .writes_lane::<RagdollBlend>()
             .writes_lane::<Transform>()
             .writes_lane::<Children>()
@@ -2932,6 +2950,10 @@ struct SampleLanes<'a> {
     trees: Option<&'a ColdComponentStore<SkelTree>>,
     tree_players: Option<&'a ComponentStore<SkelTreePlayer>>,
     ik: Option<&'a ComponentStore<IkStack>>,
+    ik_mode: Option<&'a ComponentStore<IkMode>>,
+    limits: Option<&'a ComponentStore<JointLimits>>,
+    curves: Option<&'a ComponentStore<SpineCurves>>,
+    lut: Option<&'a ComponentStore<SpineLut>>,
     retarget: Option<&'a ColdComponentStore<RetargetMap>>,
 }
 
@@ -2957,11 +2979,16 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
     let trees = store.read_cold_lane::<SkelTree>();
     let tree_players = store.read_lane::<SkelTreePlayer>();
     let ik = store.read_lane::<IkStack>();
+    let ik_mode = store.read_lane::<IkMode>();
+    let limits = store.read_lane::<JointLimits>();
+    let curves = store.read_lane::<SpineCurves>();
+    let lut = store.read_lane::<SpineLut>();
     let retarget = store.read_cold_lane::<RetargetMap>();
     // Blend lane: per-entity writes (drive targets of §4.2); a second lane guard never nests on the same lock.
     let mut ragdolls = store.write_lane::<RagdollBlend>();
     let mut inertias = store.write_lane::<SkelInertia>();
     let mut poses = store.write_lane::<JointPose>();
+    let mut ik_poses = store.write_lane::<IkLocalPose>();
     let lanes = SampleLanes {
         clips: &clips,
         skeletons: &skeletons,
@@ -2973,6 +3000,10 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
         trees: trees.as_deref(),
         tree_players: tree_players.as_deref(),
         ik: ik.as_deref(),
+        ik_mode: ik_mode.as_deref(),
+        limits: limits.as_deref(),
+        curves: curves.as_deref(),
+        lut: lut.as_deref(),
         retarget: retarget.as_deref(),
     };
     for (entity, player) in players.entities.iter().zip(players.data.iter()) {
@@ -2999,6 +3030,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
             scratch,
             blend,
             inertia,
+            ik_poses.as_deref_mut(),
         ) {
             Some(()) => stats.sampled += 1,
             None => stats.skipped_bad_skin += 1,
@@ -3013,6 +3045,7 @@ fn collect_pose_work(store: &SmartStore, stats: &mut SkelSampleStats, scratch: &
             poses.as_deref_mut(),
             scratch,
             ragdolls.as_deref_mut(),
+            ik_poses.as_deref_mut(),
         );
         stats.sampled += sampled;
         stats.skipped_bad_skin += skipped;
@@ -3029,6 +3062,7 @@ fn sample_tree_roots(
     mut poses: Option<&mut ComponentStore<JointPose>>,
     scratch: &mut AnimScratch,
     mut ragdolls: Option<&mut ComponentStore<RagdollBlend>>,
+    mut ik_poses: Option<&mut ComponentStore<IkLocalPose>>,
 ) -> (u32, u32) {
     let mut sampled = 0;
     let mut skipped = 0;
@@ -3036,7 +3070,15 @@ fn sample_tree_roots(
         let blend = ragdolls
             .as_deref_mut()
             .and_then(|lane| lane.get_mut(*entity));
-        match sample_tree_entity(*entity, player, lanes, poses.as_deref_mut(), scratch, blend) {
+        match sample_tree_entity(
+            *entity,
+            player,
+            lanes,
+            poses.as_deref_mut(),
+            scratch,
+            blend,
+            ik_poses.as_deref_mut(),
+        ) {
             Some(()) => sampled += 1,
             None => skipped += 1,
         }
@@ -3107,6 +3149,8 @@ fn apply_ragdoll(blend: Option<&mut RagdollBlend>, pose: &mut BlendedPose) {
 /// Composes the entity's model matrices from the blended pose and routes
 /// node writes, committing the pose. Shared tail of [`sample_entity`] and
 /// [`sample_tree_entity`].
+// qual:allow(srp, max_parameters=7) reason: "the entity, the read lanes, the scratch, the pose stores and the ragdoll blend: one sample's whole tail"
+// qual:allow(iosp) reason: "the tail is the pipeline itself: solve, blend, compose and route, each a call between two decisions"
 fn finish_pose(
     entity: Entity,
     lanes: &SampleLanes<'_>,
@@ -3114,7 +3158,12 @@ fn finish_pose(
     scratch: &mut AnimScratch,
     pose: &mut JointPose,
     blend: Option<&mut RagdollBlend>,
+    ik_pose: Option<&mut ComponentStore<IkLocalPose>>,
 ) -> Option<()> {
+    // GPU-IK roots publish their pre-IK local pose before the CPU solver
+    // runs: the render extraction packs exactly these locals for the
+    // compute pass, while the CPU path below stays the reference.
+    publish_ik_local_pose(lanes, scratch, entity, ik_pose);
     // Design §8.2: IK corrects the animated pose after the tree/layer
     // stack and before the ragdoll blend — where physics weights are up,
     // physics wins.
@@ -3123,6 +3172,23 @@ fn finish_pose(
             &mut scratch.pose_a.trs,
             &skeleton.parents,
             stack,
+            &mut scratch.ik_fk,
+        );
+    }
+    // §8.10: joint limits clamp the solved pose before the ragdoll blend
+    // (physics still wins) and before the model-matrix compose.
+    if let Some(limits) = lanes.limits.and_then(|lane| lane.get(entity)) {
+        apply_joint_limits(&mut scratch.pose_a.trs, limits);
+    }
+    // §8.11: spine/tail curves bend whole chains (optionally LUT-shaped),
+    // after the limits and still before the ragdoll blend.
+    if let Some(curves) = lanes.curves.and_then(|lane| lane.get(entity)) {
+        let lut = lanes.lut.and_then(|lane| lane.get(entity));
+        apply_spine_curves(
+            &mut scratch.pose_a.trs,
+            &skeleton.parents,
+            curves,
+            lut,
             &mut scratch.ik_fk,
         );
     }
@@ -3152,6 +3218,39 @@ fn finish_pose(
     Some(())
 }
 
+/// Publishes the pre-IK local pose of one GPU-IK root into [`IkLocalPose`].
+///
+/// Opt-in lane: only an existing entry is filled (the facade that sets
+/// [`IkMode::Gpu`] inserts it), so a CPU-only scene pays one lane lookup.
+/// `node_tracks` records whether any clip shaping this root binds a joint
+/// to a hierarchy node ([`JointTrack::node`]) — the CPU writes those nodes
+/// from the post-IK pose the GPU path never produces.
+fn publish_ik_local_pose(
+    lanes: &SampleLanes<'_>,
+    scratch: &AnimScratch,
+    entity: Entity,
+    ik_pose: Option<&mut ComponentStore<IkLocalPose>>,
+) {
+    let gpu = lanes
+        .ik_mode
+        .and_then(|lane| lane.get(entity))
+        .is_some_and(|mode| mode.is_gpu());
+    if !gpu || lanes.ik.and_then(|lane| lane.get(entity)).is_none() {
+        return;
+    }
+    let Some(pose) = ik_pose.and_then(|lane| lane.get_mut(entity)) else {
+        return;
+    };
+    pose.locals.clear();
+    pose.locals.extend_from_slice(&scratch.pose_a.trs);
+    pose.node_tracks = scratch
+        .contributors
+        .iter()
+        .filter_map(|id| lanes.clips.get(id.0))
+        .flat_map(|clip| clip.tracks.iter())
+        .any(|track| track.node.is_some());
+}
+
 /// Samples one playing cursor: base clip, optional crossfade, the overlay
 /// layer stack (bottom-up), then model matrices into `poses` and node
 /// writes into `scratch`.
@@ -3161,6 +3260,8 @@ fn finish_pose(
 /// not match the joint count. The caller counts it. A missing outgoing
 /// clip reads as rest. Absent [`TransformDesc`] roots at identity
 /// (lenient); everything else is strict.
+// qual:allow(srp, max_parameters=6) reason: "one sample's whole input: the entity, its player, the read lanes, the two pose stores, the scratch and the blend lanes"
+#[allow(clippy::too_many_arguments)]
 fn sample_entity(
     entity: Entity,
     player: &SkelPlayer,
@@ -3169,6 +3270,7 @@ fn sample_entity(
     scratch: &mut AnimScratch,
     blend: Option<&mut RagdollBlend>,
     inertia: Option<&mut SkelInertia>,
+    ik_pose: Option<&mut ComponentStore<IkLocalPose>>,
 ) -> Option<()> {
     let clip = lanes.clips.get(player.clip.0)?;
     let (skeleton, _) = strict_skeleton(lanes, entity)?;
@@ -3183,7 +3285,7 @@ fn sample_entity(
         scratch,
         inertia,
     )?;
-    finish_pose(entity, lanes, skeleton, scratch, pose, blend)
+    finish_pose(entity, lanes, skeleton, scratch, pose, blend, ik_pose)
 }
 
 /// Blends one root's base clip, optional crossfade and the overlay layer
@@ -3328,6 +3430,7 @@ fn sample_tree_entity(
     poses: Option<&mut ComponentStore<JointPose>>,
     scratch: &mut AnimScratch,
     blend: Option<&mut RagdollBlend>,
+    ik_pose: Option<&mut ComponentStore<IkLocalPose>>,
 ) -> Option<()> {
     let tree = lanes.trees?.get(entity)?;
     let (skeleton, count) = strict_skeleton(lanes, entity)?;
@@ -3354,7 +3457,7 @@ fn sample_tree_entity(
         .pose_a
         .clone_from(scratch.tree_poses.get(nodes.checked_sub(1)?)?);
     overlay_layers(entity, lanes, count, &skeleton.rest, scratch)?;
-    finish_pose(entity, lanes, skeleton, scratch, pose, blend)
+    finish_pose(entity, lanes, skeleton, scratch, pose, blend, ik_pose)
 }
 
 /// Local channels for joint tracks bound to a hierarchy node.
@@ -3417,18 +3520,7 @@ fn root_matrix(
     transforms: Option<&ComponentStore<TransformDesc>>,
     entity: Entity,
 ) -> Mat4 {
-    // A skeleton root inside a model hierarchy carries the propagated
-    // world transform: without it every instance of a model would skin
-    // at the origin (overlapping copies of the same character).
-    if let Some(global) = globals.and_then(|lane| lane.get(entity)) {
-        return global.to_mat4();
-    }
-    let Some(desc) = transforms.and_then(|lane| lane.get(entity)) else {
-        return Mat4::IDENTITY;
-    };
-    // `TransformDesc::rotation` is a `UnitQuat`: normalized by type, so
-    // no degenerate-quaternion guard is needed before the matrix.
-    Mat4::from_scale_rotation_translation(desc.scale, desc.rotation.get(), desc.translation)
+    root_model_matrix(globals, transforms, entity)
 }
 
 /// CPU skinning pass (system name `skel_skin_cpu`).
