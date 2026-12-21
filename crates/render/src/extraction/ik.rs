@@ -9,9 +9,14 @@
 //! reads. Any failure returns [`None`] and the entry stays on the CPU path,
 //! whole.
 
-use ornis_animation::{Skeleton, SkinnedMesh};
+use ornis_animation::{
+    IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkRootMeta, IkStack, JointLimits,
+    RagdollBlend, RagdollCompute, RetargetMap, Skeleton, SkinnedMesh, SpineCurves, SpineLut,
+    pack_ik_curves, pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_ragdoll,
+    pack_ik_skeleton, root_model_matrix,
+};
 use ornis_assets::scene::TransformDesc;
-use ornis_core::SmartStore;
+use ornis_core::{Entity, SmartStore};
 
 /// Packs one root's GPU-IK inputs, or [`None`] when the root stays on the CPU
 /// path (mode off, failed admission, missing lanes, packing refusal).
@@ -25,11 +30,6 @@ pub(super) fn gpu_ik_entry(
     skin: &SkinnedMesh,
     palette_fits: bool,
 ) -> Option<crate::ik::IkEntry> {
-    use ornis_animation::{
-        IkBasePullGpu, IkGpuRequest, IkLocalPose, IkMode, IkRootMeta, IkStack, JointLimits,
-        RagdollBlend, RetargetMap, SpineCurves, SpineLut, pack_ik_curves, pack_ik_effectors,
-        pack_ik_joint_locals, pack_ik_limits, pack_ik_skeleton, root_model_matrix,
-    };
     let skeletons = store.read_lane::<Skeleton>()?;
     let skeleton = skeletons.get(skin.skeleton)?;
     let mode = store
@@ -43,13 +43,20 @@ pub(super) fn gpu_ik_entry(
     let stack = stacks.as_ref().and_then(|lane| lane.get(skin.skeleton));
     let poses = store.read_lane::<IkLocalPose>();
     let pose = poses.as_ref().and_then(|lane| lane.get(skin.skeleton));
-    // A blend whose weights are all zero (`RagdollMode::Animated`) does not
-    // pose anything: #381 admits it. Any live weight consumes the post-IK
-    // rotations and blends after IK.
-    let ragdoll = store.read_lane::<RagdollBlend>().is_some_and(|lane| {
-        lane.get(skin.skeleton)
-            .is_some_and(|blend| blend.weights.iter().any(|weight| weight.get() > 0.0))
-    });
+    // A live `RagdollBlend` may only leave the CPU path when the root also
+    // opted into the GPU blend (`RagdollCompute::Gpu`) and the records pack:
+    // then the compute pass blends the physical pose before FK, exactly like
+    // the CPU sample stage does after IK. Without the mode, or with unpackable
+    // data, the root stays on the CPU path (the fallback of #381).
+    let ragdolls = store.read_lane::<RagdollBlend>();
+    let blend = ragdolls.as_ref().and_then(|lane| lane.get(skin.skeleton));
+    let ragdoll = blend.is_some_and(|blend| blend.weights.iter().any(|weight| weight.get() > 0.0));
+    let ragdoll_gpu = ragdoll
+        && store
+            .read_lane::<RagdollCompute>()
+            .and_then(|lane| lane.get(skin.skeleton).copied())
+            .unwrap_or_default()
+            .is_gpu();
     let retargeted = store
         .read_cold_lane::<RetargetMap>()
         .is_some_and(|lane| lane.contains(skin.skeleton));
@@ -59,6 +66,7 @@ pub(super) fn gpu_ik_entry(
         pose,
         skeleton,
         ragdoll,
+        ragdoll_gpu,
         retargeted,
         palette_fits,
     };
@@ -68,31 +76,26 @@ pub(super) fn gpu_ik_entry(
     let mut entry = crate::ik::IkEntry::default();
     pack_ik_joint_locals(&pose.locals, &mut entry.locals);
     pack_ik_skeleton(skeleton, &mut entry.skeleton).ok()?;
-    let mut effector_count = pack_ik_effectors(stack, &mut entry.effectors);
-    // §8.10: limits follow the stack in the same record stream, so the GPU
-    // applies them after every effector exactly like the sample stage.
-    if let Some(limits) = store
-        .read_lane::<JointLimits>()
-        .and_then(|lane| lane.get(skin.skeleton).cloned())
-    {
-        effector_count += pack_ik_limits(&limits, &mut entry.effectors);
-    }
-    // §8.11: curves (and their optional table) follow the limits, the same
-    // order the sample stage applies them in.
-    if let Some(curves) = store
-        .read_lane::<SpineCurves>()
-        .and_then(|lane| lane.get(skin.skeleton).cloned())
-    {
-        let lut = store
-            .read_lane::<SpineLut>()
-            .and_then(|lane| lane.get(skin.skeleton).cloned());
-        effector_count += pack_ik_curves(&curves, lut.as_ref(), &mut entry.effectors);
-    }
+    let effector_count = pack_effector_stream(store, skin.skeleton, stack, &mut entry.effectors);
     let globals = store.read_lane::<ornis_core::GlobalTransform>();
     let transforms = store.read_lane::<TransformDesc>();
     let root = root_model_matrix(globals.as_deref(), transforms.as_deref(), skin.skeleton);
     let base = IkBasePullGpu::pack(stack.base.as_ref());
-    let meta = IkRootMeta::new(root, 0, 0, 0, 0, effector_count, plan.joints, 0, base);
+    if ragdoll_gpu {
+        // The kernel indexes one record per joint: a blend out of step with
+        // the skeleton cannot be staged (the CPU blend would skip it too).
+        let blend = blend?;
+        if blend.physical.len() != plan.joints as usize {
+            return None;
+        }
+        if !pack_ik_ragdoll(blend, &mut entry.ragdoll) {
+            return None;
+        }
+    }
+    let mut meta = IkRootMeta::new(root, 0, 0, 0, 0, effector_count, plan.joints, 0, base);
+    if ragdoll_gpu {
+        meta.ragdoll_enabled = 1;
+    }
     let words: &[u32] = bytemuck::cast_slice(std::slice::from_ref(&meta));
     entry.roots.extend_from_slice(words);
     entry.scratch_words =
@@ -100,6 +103,35 @@ pub(super) fn gpu_ik_entry(
     entry.root_count = 1;
     entry.root = skin.skeleton;
     Some(entry)
+}
+
+/// Packs the effector stream of one root in sample order: the authored stack,
+/// then joint limits (§8.10), then spine curves with their optional LUT
+/// (§8.11) — the order the CPU sample stage applies them. Returns the packed
+/// effector count.
+fn pack_effector_stream(
+    store: &SmartStore,
+    root: Entity,
+    stack: &IkStack,
+    out: &mut Vec<u32>,
+) -> u32 {
+    let mut count = pack_ik_effectors(stack, out);
+    if let Some(limits) = store
+        .read_lane::<JointLimits>()
+        .and_then(|lane| lane.get(root).cloned())
+    {
+        count += pack_ik_limits(&limits, out);
+    }
+    if let Some(curves) = store
+        .read_lane::<SpineCurves>()
+        .and_then(|lane| lane.get(root).cloned())
+    {
+        let lut = store
+            .read_lane::<SpineLut>()
+            .and_then(|lane| lane.get(root).cloned());
+        count += pack_ik_curves(&curves, lut.as_ref(), out);
+    }
+    count
 }
 
 #[cfg(test)]

@@ -112,6 +112,40 @@ pub enum RagdollMode {
     },
 }
 
+/// Where the ragdoll pose blend runs (hot lane on the skeleton root,
+/// [`RagdollCompute::Cpu`] by default) — the same per-entry switch shape as
+/// [`crate::IkMode`]:
+///
+/// - [`RagdollCompute::Cpu`]: the sample stage blends the physical pose over
+///   the finished animated pose ([`ragdoll_blend`] in `apply_ragdoll`) and
+///   the render extraction keeps the root on the CPU IK path when the blend
+///   carries a live weight.
+/// - [`RagdollCompute::Gpu`]: the GPU IK compute pass blends the physical
+///   pose into its working locals after the effectors (IK, limits, curves)
+///   and before FK/palette, so an active ragdoll no longer forces the root
+///   off the GPU path. Only meaningful together with [`crate::IkMode::Gpu`];
+///   the drive targets ([`RagdollBlend::anim_rotations`]) are still recorded
+///   by the sample stage, because the hinge servos live in the CPU chain.
+///
+/// The physical pose itself is still solved by the CPU Featherstone chain
+/// (the ABA step of §5) and uploaded, not read back: the mode moves the
+/// blend, not the chain solve.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RagdollCompute {
+    /// Host-side blend in the sample stage (the reference).
+    #[default]
+    Cpu,
+    /// Blend inside the GPU IK compute pass before FK and the palette write.
+    Gpu,
+}
+
+impl RagdollCompute {
+    /// Whether this mode asks the GPU IK pass to blend the ragdoll pose.
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Self::Gpu)
+    }
+}
+
 /// Per-frame ragdoll input of one skeleton root (hot lane, filled by the
 /// app's ragdoll seam before sampling — `docs/ragdoll-design.md` §2.3):
 /// physical local poses and per-joint blend weights (`1` = physics).
@@ -507,6 +541,13 @@ mod tests {
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
         }
+    }
+
+    #[test]
+    fn ragdoll_compute_defaults_to_the_cpu_blend() {
+        assert_eq!(RagdollCompute::default(), RagdollCompute::Cpu);
+        assert!(!RagdollCompute::default().is_gpu());
+        assert!(RagdollCompute::Gpu.is_gpu());
     }
 
     #[test]

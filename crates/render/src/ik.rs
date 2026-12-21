@@ -5,7 +5,10 @@
 //! into [`JointPose`](ornis_animation::JointPose) and the extraction turns that pose into palette bytes.
 //! This module stages the *pre-IK* pose instead and runs the compute pass
 //! `ornis-gpu-ik` writes: `IK → FK → SkinJoint` straight into the palette
-//! storage slot the skinned vertex stage reads at binding 3.
+//! storage slot the skinned vertex stage reads at binding 3. An active
+//! ragdoll is blended between IK and FK when the root opts into
+//! [`RagdollCompute::Gpu`](ornis_animation::RagdollCompute): its physical
+//! pose is uploaded, never read back.
 //!
 //! # What runs where
 //!
@@ -25,8 +28,8 @@
 //! given.
 
 use ornis_animation::{
-    IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_ROOT_META_WORDS,
-    IK_SKELETON_JOINT_WORDS,
+    IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_RAGDOLL_JOINT_WORDS,
+    IK_ROOT_META_WORDS, IK_SKELETON_JOINT_WORDS,
 };
 
 /// Entry point of the translated IK kernel (`ornis-gpu-ik`).
@@ -60,6 +63,7 @@ const EFFECTORS_BINDING: u32 = 3;
 const SCRATCH_BINDING: u32 = 4;
 const PALETTES_BINDING: u32 = 5;
 const SLOTS_BINDING: u32 = 6;
+const RAGDOLL_BINDING: u32 = 7;
 
 /// Word of the palette slot list offset inside a root record
 /// (`IkRootMeta::slot_list_offset`).
@@ -67,12 +71,16 @@ pub const META_SLOT_LIST_OFFSET: u32 = 26;
 /// Word of the palette slot count inside a root record
 /// (`IkRootMeta::slot_count`).
 pub const META_SLOT_COUNT: u32 = 27;
+/// Word of the ragdoll blend flag inside a root record
+/// (`IkRootMeta::ragdoll_enabled`).
+pub const META_RAGDOLL_ENABLED: u32 = 28;
 
 const _: () = {
     // The record widths come from the animation contract; the kernel crate
     // repeats them in its own layout module and the parity test compares the
     // two WGSL-visible sides.
     assert!(IK_JOINT_LOCAL_WORDS == 12);
+    assert!(IK_RAGDOLL_JOINT_WORDS == 12);
     assert!(IK_EFFECTOR_WORDS == 16);
     assert!(IK_SKELETON_JOINT_WORDS == 20);
     assert!(IK_ROOT_META_WORDS == 32);
@@ -99,6 +107,12 @@ pub struct IkEntry {
     pub skeleton: Vec<u32>,
     /// Packed effector records ([`IK_EFFECTOR_WORDS`] words each).
     pub effectors: Vec<u32>,
+    /// Ragdoll blend records ([`IK_RAGDOLL_JOINT_WORDS`]
+    /// words each, indexed by joint): staged only when the root opts into
+    /// [`RagdollCompute::Gpu`](ornis_animation::RagdollCompute) and the blend
+    /// is packable. Empty otherwise; the root record's
+    /// [`META_RAGDOLL_ENABLED`] flag then stays `0`.
+    pub ragdoll: Vec<u32>,
     /// Solver scratch words the records address.
     pub scratch_words: u32,
     /// Number of root records (the dispatch size).
@@ -115,6 +129,7 @@ impl Default for IkEntry {
             locals: Vec::new(),
             skeleton: Vec::new(),
             effectors: Vec::new(),
+            ragdoll: Vec::new(),
             scratch_words: 0,
             root_count: 0,
             root: ornis_core::Entity::new(0),
@@ -131,6 +146,7 @@ pub struct IkBuffers {
     effectors: wgpu::Buffer,
     scratch: wgpu::Buffer,
     slots: wgpu::Buffer,
+    ragdoll: wgpu::Buffer,
 }
 
 impl IkBuffers {
@@ -141,7 +157,7 @@ impl IkBuffers {
     const MIN_BYTES: u64 = 256;
 
     /// Set sized for `bytes` (roots exact, the rest at least the minimum).
-    fn with_sizes(device: &wgpu::Device, bytes: &[u64; 6]) -> Self {
+    fn with_sizes(device: &wgpu::Device, bytes: &[u64; 7]) -> Self {
         let buffer = |label: &str, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -157,18 +173,20 @@ impl IkBuffers {
             effectors: buffer("ik effectors", bytes[3].max(Self::MIN_BYTES)),
             scratch: buffer("ik solver scratch", bytes[4].max(Self::MIN_BYTES)),
             slots: buffer("ik palette slots", bytes[5].max(Self::MIN_BYTES)),
+            ragdoll: buffer("ik ragdoll blend", bytes[6].max(Self::MIN_BYTES)),
         }
     }
 
     /// Whether every buffer is big enough for `bytes` and the roots binding is
     /// exactly `bytes[0]` (a larger one would inflate the root count).
-    fn fits(&self, bytes: &[u64; 6]) -> bool {
+    fn fits(&self, bytes: &[u64; 7]) -> bool {
         self.roots.size() == bytes[0]
             && self.locals.size() >= bytes[1]
             && self.skeleton.size() >= bytes[2]
             && self.effectors.size() >= bytes[3]
             && self.scratch.size() >= bytes[4]
             && self.slots.size() >= bytes[5]
+            && self.ragdoll.size() >= bytes[6]
     }
 }
 
@@ -211,6 +229,7 @@ impl IkBufferCache {
             (entry.effectors.len() as u64) * WORD_BYTES,
             (entry.scratch_words as u64) * WORD_BYTES,
             (slots.len() as u64) * WORD_BYTES,
+            (entry.ragdoll.len() as u64) * WORD_BYTES,
         ];
         let buffers = self
             .0
@@ -232,6 +251,7 @@ impl IkBufferCache {
         write(&buffers.skeleton, &entry.skeleton);
         write(&buffers.effectors, &entry.effectors);
         write(&buffers.slots, slots);
+        write(&buffers.ragdoll, &entry.ragdoll);
         IkDraw {
             buffers,
             root_count: entry.root_count,
@@ -303,6 +323,7 @@ impl IkCompute {
                 entry(SCRATCH_BINDING, storage(false)),
                 entry(PALETTES_BINDING, storage(false)),
                 entry(SLOTS_BINDING, storage(true)),
+                entry(RAGDOLL_BINDING, storage(true)),
             ],
         });
         // qual:allow(dry, fragment) reason: "the pipeline-layout bootstrap is the same wgpu sequence every compute pass needs; sharing it across modules would couple unrelated passes"
@@ -370,6 +391,10 @@ impl IkCompute {
                     binding: SLOTS_BINDING,
                     resource: draw.buffers.slots.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: RAGDOLL_BINDING,
+                    resource: draw.buffers.ragdoll.as_entire_binding(),
+                },
             ],
         });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -414,6 +439,7 @@ mod tests {
             SCRATCH_BINDING,
             PALETTES_BINDING,
             SLOTS_BINDING,
+            RAGDOLL_BINDING,
         ] {
             assert!(
                 bindings.contains(&(0, binding)),

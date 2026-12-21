@@ -91,10 +91,11 @@ mod ik_limits;
 mod ik_solve;
 pub use ik_curve::{SpineCurve, SpineCurves, SpineLut, apply_spine_curves};
 pub use ik_gpu::{
-    IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE, IK_ROOT_META_WORDS,
-    IK_SKELETON_JOINT_WORDS, IkBasePullGpu, IkEffectorGpu, IkGpuFallback, IkGpuPlan, IkGpuRequest,
-    IkJointLocal, IkLocalPose, IkMode, IkRootMeta, IkSkeletonJointGpu, pack_ik_curves,
-    pack_ik_effectors, pack_ik_joint_locals, pack_ik_limits, pack_ik_skeleton, parents_ordered,
+    IK_BASE_PULL_WORDS, IK_EFFECTOR_WORDS, IK_JOINT_LOCAL_WORDS, IK_JOINT_NONE,
+    IK_RAGDOLL_JOINT_WORDS, IK_ROOT_META_WORDS, IK_SKELETON_JOINT_WORDS, IkBasePullGpu,
+    IkEffectorGpu, IkGpuFallback, IkGpuPlan, IkGpuRequest, IkJointLocal, IkLocalPose, IkMode,
+    IkRagdollJoint, IkRootMeta, IkSkeletonJointGpu, pack_ik_curves, pack_ik_effectors,
+    pack_ik_joint_locals, pack_ik_limits, pack_ik_ragdoll, pack_ik_skeleton, parents_ordered,
     root_model_matrix,
 };
 pub use ik_limits::{ConeLimit, HingeLimit, JointLimits, SwingTwistLimit, apply_joint_limits};
@@ -124,8 +125,8 @@ mod tree_sync;
 mod tree_weights;
 pub use freeform::freeform_cache;
 pub use ragdoll::{
-    RagdollBase, RagdollBlend, RagdollBone, RagdollDesc, RagdollError, RagdollFade, RagdollLimit,
-    RagdollMode, RagdollMotor, RagdollShape, ragdoll_blend,
+    RagdollBase, RagdollBlend, RagdollBone, RagdollCompute, RagdollDesc, RagdollError, RagdollFade,
+    RagdollLimit, RagdollMode, RagdollMotor, RagdollShape, ragdoll_blend,
 };
 pub use tree::{
     FREEFORM_MAX_POINTS, FREEFORM_MAX_TRIANGLES, FreeformCache, MachineCursor, SkelTree,
