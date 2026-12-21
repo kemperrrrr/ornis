@@ -42,6 +42,7 @@ pub(crate) use draw::MeshletDraws;
 pub use occlusion::MeshletOcclusionView;
 pub use readback::MeshletStats;
 pub use stream::{StreamDraw, TriangleStreamConfig};
+pub use walk::{AUTO_WALK_PAIRS, DagWalkMode};
 
 /// Entry point of the kernel.
 const ENTRY: &str = "cs_main_meshlet";
@@ -270,9 +271,11 @@ impl MeshletCull {
     /// does not hold it yet, then one compute pass of the args dispatches
     /// (resetting the culled meshlets' counts) and one culling dispatch per
     /// level with meshlets (several for a level of more meshlets than a
-    /// dispatch has rows), each sized by its args dispatch. Then, with
+    /// dispatch has rows), each sized by its args dispatch. Then, under
+    /// [`DagWalkMode::Auto`] over a hierarchy, the copy of the first
+    /// level's listed count the walk's choice follows, and with
     /// [`Self::set_stats`] on, the copy of the drawn meshlets' records for
-    /// the readback, unless one is in flight.
+    /// the readback, each unless its readback is in flight.
     ///
     /// Whether it recorded: [`false`] (nothing recorded) unless the last
     /// `stage` staged `geometry` and no `record` followed it.
@@ -345,6 +348,7 @@ impl MeshletCull {
             passes.record_tail(&mut pass);
         }
         drop(pass);
+        self.copy_walk_count((device, &mut *encoder), culler, geometry);
         if self.stats_on {
             self.readback
                 .copy(device, encoder, (&self.draw, self.lists.drawn));

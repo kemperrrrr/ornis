@@ -35,6 +35,12 @@
 //!   spheres, the grid's spacing too) under the same camera, many of them
 //!   straddling the frame's edges: what the walk's frustum test of a node
 //!   drops shows as `found` below the `select` line's clusters.
+//! - `dag_fine` (#385 step 5e): 8 m spheres of 256×128 (16× the `dag`
+//!   grid) over their finer DAG, the nearest 13 m from the eye: each
+//!   sphere about the frustum's size, a near one's cut fine and mostly
+//!   outside the frame, and the pair test's pairs (171 instances × about
+//!   2400 clusters) past `meshlet_cull::AUTO_WALK_PAIRS`, where the
+//!   automatic choice walks.
 //!
 //! Every frame runs the production upload (`upload_instances_with_changes`
 //! through the `profile_upload_changed` hook: changed-only record build,
@@ -112,7 +118,7 @@
 //! drawn at their source mesh (`off`) and at their per-entity LOD (`lod`).
 //!
 //! `ORNIS_FRAME_AB_SCENES=cpu` (or `vertex`, `cluster`, `occluded`, `dense`, `dag`,
-//! `dag_large`, `custom`, a comma list) runs those scenes only.
+//! `dag_large`, `dag_fine`, `custom`, a comma list) runs those scenes only.
 
 #![cfg(feature = "test-util")]
 
@@ -363,7 +369,7 @@ impl Bench {
         self.renderer.set_shadow_lod(arm.shadow_lod);
         let room = if arm.stream { self.spec.stream_room } else { 0 };
         self.renderer.set_meshlet_triangle_stream(room);
-        self.renderer.set_meshlet_dag_walk(!arm.flat);
+        self.renderer.set_meshlet_dag_walk(arm.walk_mode());
         self.armed = 0;
         let first = series.samples.len();
         for index in 0..frames {

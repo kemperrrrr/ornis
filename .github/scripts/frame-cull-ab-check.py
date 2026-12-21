@@ -74,6 +74,8 @@ prints no `ratios` line (the gates read `ratios` of the gated scenes only:
 a REPORTED scene may lack it). So is `dag_large` (REPORTED, #385 step
 5d): the `dag` scene at 8× the size, its spheres straddling the frame's
 edges, where the walk's frustum test of a node drops parts of the cut.
+So is `dag_fine` (REPORTED, #385 step 5e): spheres about the frustum's
+size over a finer DAG, enough pairs for the automatic choice to walk.
 
 Exit code 1 on a failed check, or when no line was parsed.
 """
@@ -101,7 +103,7 @@ RATIO_UPLOAD_FRAME = 1.15
 NOTICES = 10
 NOTICE_CHARS = 4096
 # Scenes in the table but outside the gates.
-REPORTED = {"custom", "dag", "dag_large", "dense"}
+REPORTED = {"custom", "dag", "dag_fine", "dag_large", "dense"}
 
 NUM = r"([0-9.]+)"
 PAIR = rf"{NUM} {NUM}"

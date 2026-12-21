@@ -6,7 +6,7 @@ use ornis_assets::meshlets::MeshletSet;
 
 use super::{SharedMeshlets, fits_mesh};
 use crate::mesh::Mesh;
-use crate::meshlet_cull::MeshletGeometry;
+use crate::meshlet_cull::{DagWalkMode, MeshletGeometry};
 use crate::renderer::Renderer3D;
 
 impl Renderer3D {
@@ -45,15 +45,17 @@ impl Renderer3D {
     /// DAG's hierarchy from the root down, testing only the pairs of each
     /// instance's LOD cut, or tests every pair of a listed instance and a
     /// cluster (`MeshletCull::set_dag_walk`): the same pairs either way.
-    /// Default on; off is the in-run reference of the frame A/B.
-    // qual:api — public switch; the frame A/B (separate crate root) turns it off for its reference arm.
-    pub fn set_meshlet_dag_walk(&self, enabled: bool) {
-        self.meshlet_state().flat_dag = !enabled;
+    /// Default [`DagWalkMode::Auto`]: the walk once enough pairs make it
+    /// pay; [`DagWalkMode::Flat`] is the in-run reference of the frame A/B.
+    // qual:api — public switch; the frame A/B (separate crate root) sets each arm's mode.
+    pub fn set_meshlet_dag_walk(&self, mode: DagWalkMode) {
+        self.meshlet_state().dag_walk = mode;
     }
 
     /// Whether the last frame's meshlet culling walked a cluster DAG's
-    /// hierarchy (`MeshletCull::walked`): off with
-    /// [`set_meshlet_dag_walk`](Self::set_meshlet_dag_walk) off, without
+    /// hierarchy (`MeshletCull::walked`): off under
+    /// [`DagWalkMode::Flat`] or while [`DagWalkMode::Auto`] chose the pair
+    /// test (see [`set_meshlet_dag_walk`](Self::set_meshlet_dag_walk)), without
     /// a DAG shared, and when the walk did not fit the device (the
     /// culling then tests every pair).
     // qual:api — public status; the frame A/B (separate crate root) checks it.

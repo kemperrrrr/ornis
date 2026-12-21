@@ -1,5 +1,6 @@
 //! The interleaved arms of the frame A/B and their block order.
 
+use ornis_render::meshlet_cull::DagWalkMode;
 use ornis_render::{FrameCulling, LodSelection, ShadowLod};
 
 /// One interleaved block kind: a culling mode, whether the instance
@@ -32,6 +33,19 @@ pub(super) struct Arm {
     pub(super) stream: bool,
     pub(super) dag: bool,
     pub(super) flat: bool,
+}
+
+impl Arm {
+    /// The DAG walk the arm's block sets: the pair test when `flat`, else
+    /// the walk — never the automatic choice, which would run a scene's
+    /// walking and `_flat` arms alike.
+    pub(super) const fn walk_mode(&self) -> DagWalkMode {
+        if self.flat {
+            DagWalkMode::Flat
+        } else {
+            DagWalkMode::Walk
+        }
+    }
 }
 
 /// LOD boundaries of the `lod` arm (#126): the scenes' spheres of radius
