@@ -1,0 +1,68 @@
+# TEMPORARY (#385): prints rustqual's SRP module findings of the files this
+# branch touches as annotations. Removed right after.
+name: SRP diagnostics (temporary)
+on:
+  push:
+    branches: [arena/ef74dd4a-ornis]
+    paths:
+      - ".github/workflows/srp-diag-tmp.yml"
+permissions:
+  contents: read
+jobs:
+  srp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@9ca9f0b320e19763058bc9531663c225d20db487 # 1.97
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: quality
+          save-if: false
+          workspaces: |
+            third_party/rustqual -> target
+      - run: cargo build --release --manifest-path third_party/rustqual/Cargo.toml
+      - name: Findings
+        run: |
+          ./third_party/rustqual/target/release/rustqual --save-baseline /tmp/cur.json > /tmp/out.txt 2>&1 || true
+          grep -n -i -B1 -A4 "gpu-meshlet-cull/src/walk\|gpu-cluster-lod/src/walk\|frame_cull_ab\|meshlet_cull/gpu/walk" /tmp/out.txt | grep -i -B1 -A4 "srp\|module\|cluster\|lines" | head -60 > /tmp/hit.txt || true
+          grep -n "SRP_MODULE\|SRP-MODULE\|srp_module" /tmp/out.txt | head -5 >> /tmp/hit.txt || true
+          python3 - <<'PY'
+          import json
+          d = json.load(open('/tmp/cur.json'))
+          def walk(o, path=''):
+              if isinstance(o, dict):
+                  for k, v in o.items():
+                      walk(v, path + '/' + k)
+              elif isinstance(o, list):
+                  for x in o:
+                      s = json.dumps(x)
+                      if ('module' in path.lower() or 'srp' in path.lower()) and any(p in s for p in ['gpu-meshlet-cull/src/walk', 'gpu-cluster-lod/src/walk', 'frame_cull_ab', 'meshlet_cull/gpu/walk']):
+                          print(path, s[:400])
+                      walk(x, path)
+          walk(d)
+          PY
+          python3 - >> /tmp/hit.txt <<'PY'
+          import json
+          d = json.load(open('/tmp/cur.json'))
+          print('keys', list(d.keys())[:40])
+          PY
+          msg=$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' /tmp/hit.txt | cut -c1-60000)
+          echo "::error::SRPDIAG%0A$msg"
+          python3 - > /tmp/j.txt <<'PY' || true
+          import json
+          d = json.load(open('/tmp/cur.json'))
+          def walk(o, path=''):
+              if isinstance(o, dict):
+                  for k, v in o.items():
+                      walk(v, path + '/' + k)
+              elif isinstance(o, list):
+                  for x in o:
+                      s = json.dumps(x)
+                      if any(p in s for p in ['gpu-meshlet-cull/src/walk', 'gpu-cluster-lod/src/walk', 'frame_cull_ab', 'meshlet_cull/gpu/walk']) and len(s) < 2000:
+                          print(path, s[:600])
+                      else:
+                          walk(x, path)
+          walk(d)
+          PY
+          msg2=$(sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' /tmp/j.txt | cut -c1-60000)
+          echo "::error::SRPJSON%0A$msg2"
