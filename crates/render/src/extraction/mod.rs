@@ -24,6 +24,10 @@ use ornis_animation::SkinnedMesh;
 use ornis_animation::SkinningMode;
 use ornis_assets::material_images::MaterialImages;
 use ornis_assets::scene::MaterialDesc;
+
+/// Determinant floor below which a node matrix has no usable inverse (the
+/// same floor the skinning palette uses for degenerate joints).
+const DEGENERATE_DETERMINANT: f32 = 1e-12;
 use ornis_assets::scene::MeshDesc;
 use ornis_assets::scene::Scene;
 use ornis_assets::scene::TransformDesc;
@@ -726,7 +730,7 @@ fn record_pending_attach(
     // object keeps its CPU-staged matrix instead (the CPU reference pose is
     // still correct).
     let determinant = node_global.determinant();
-    if !determinant.is_finite() || determinant.abs() < 1e-12 {
+    if !determinant.is_finite() || determinant.abs() < DEGENERATE_DETERMINANT {
         return;
     }
     let correction = node_global.inverse() * instance_model;
