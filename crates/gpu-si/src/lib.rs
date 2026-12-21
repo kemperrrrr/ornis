@@ -15,11 +15,14 @@
 //! |---|---|---|
 //! | 0 | 8 | body state: velocity, pad, angular, pad |
 //! | 1 | 312 | one contact batch (see [`layout`]), read-write accumulators |
-//! | 2 | 4 | uniforms: `iter`, `total`, `allow_rest`, pad |
+//! | 2 | 4 | uniforms: `iter`, `total`, `allow_rest`, `batch_base` |
 //!
-//! The host dispatches one four-thread workgroup per batch, so the global
-//! invocation id is `batch * 4 + lane`; the batch's `count` word retires the
-//! unused lanes of the last batch.
+//! The host dispatches one four-thread workgroup per batch of a pass, so the
+//! global invocation id is `(batch - batch_base) * 4 + lane`; the batch's
+//! `count` word retires the unused lanes of the last batch. `batch_base` lets
+//! one buffer hold every wave of a solve: a wave is a set of batches that are
+//! pairwise disjoint over bodies, so no two workgroups of one pass write the
+//! same body state.
 //!
 //! Every local here is a scalar. The kernel reads 77 lane groups out of the
 //! batch record, and keeping the walk scalar (a `+ lane` on a constant word
@@ -97,16 +100,20 @@ pub fn cs_main_contact(
 ) {
     let id = global_invocation_lane::<0>();
     let lane = local_invocation_index();
-    // The host dispatches one workgroup per batch, so the global invocation id
-    // counts lanes: `id - lane` is the batch's first invocation, and dividing
-    // by the batch width gives its index.
-    let base = (id - lane) / BATCH_LANES * BATCH_WORDS;
-    if lane >= batch_buf.load(base + COUNT_WORD).to_bits() {
-        return;
-    }
     let iter = params.field_u32::<0>();
     let total = params.field_u32::<1>();
     let allow_rest = params.field_u32::<2>();
+    // First batch of this pass in the batch buffer. A pass solves one wave of
+    // pairwise-disjoint batches, and the waves are dispatched back to back
+    // over the same buffer, so the wave's batches are not at offset zero.
+    let batch_base = params.field_u32::<3>();
+    // The host dispatches one workgroup per batch, so the global invocation id
+    // counts lanes: `id - lane` is the batch's first invocation, and dividing
+    // by the batch width gives its index within the pass.
+    let base = (batch_base + (id - lane) / BATCH_LANES) * BATCH_WORDS;
+    if lane >= batch_buf.load(base + COUNT_WORD).to_bits() {
+        return;
+    }
 
     // Body state bases: the batch carries global body indices as `u32` words.
     let body_a = batch_buf.load(base + BODY_A + lane).to_bits() * BODY_WORDS;

@@ -27,11 +27,12 @@
 //!
 //! # Hybrid model
 //!
-//! Multi-point (block-LCP) manifolds stay on the CPU island path. The GPU
-//! and CPU pass are NOT interleaved at Gauss-Seidel granularity — they run
-//! sequentially per iteration. This is a Jacobi/GS hybrid that converges
-//! slightly differently from the pure CPU path. Consequently the GPU path
-//! is NOT bit-identical to the CPU solver. It is off by default and intended
+//! Multi-point (block-LCP) manifolds stay on the CPU island path. Single-point
+//! contacts are packed into waves: a wave holds pairwise-disjoint contacts, so
+//! one dispatch runs it without two workgroups writing the same body, and the
+//! waves are dispatched in order — a deterministic block Gauss-Seidel sweep.
+//! The device pass is still NOT bit-identical to the CPU solver (different
+//! iteration order and float evaluation). It is off by default and intended
 //! for visual-scale scenes where the Strong-Confluence CPU path is adequate
 //! for deterministic simulation and the GPU accelerates the visual bulk.
 //!
@@ -112,14 +113,42 @@ pub const GPU_BODY_STRIDE: u64 = std::mem::size_of::<GpuBodyState>() as u64;
 pub const GPU_BATCH_STRIDE: u64 = std::mem::size_of::<GpuBatch>() as u64;
 
 /// Maximum solver passes per [`GpuSequentialImpulse::solve`] call (bulk
-/// dispatch uploads one params entry per pass; 8 velocity iterations ×
-/// substeps never approach this — it is a buffer-size bound, not a
-/// physics bound).
-const PARAMS_CAP: u64 = 64;
+/// dispatch uploads one params entry per pass, and a wave schedule costs
+/// `iterations × waves` entries; 8 velocity iterations over a handful of
+/// waves never approaches this — it is a buffer-size bound, not a physics
+/// bound).
+const PARAMS_CAP: u64 = 1024;
 /// Minimum power-of-two body/batch capacity for SI GPU buffers.
 const MIN_BUFFER_CAP: usize = 64;
 /// Bytes reserved for a single uniform params entry (`vec4`).
 const UNIFORM_ENTRY_BYTES: u64 = 16;
+
+/// One wave of contact batches: batches `first_batch..first_batch + count`
+/// are pairwise disjoint over bodies, so one dispatch can solve them without
+/// two workgroups writing the same body state. Waves are dispatched in order,
+/// which makes the sweep a deterministic block Gauss-Seidel pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolveWave {
+    /// Index of the wave's first batch in the packed batch buffer.
+    pub first_batch: u32,
+    /// Batches in the wave (one workgroup each).
+    pub count: u32,
+}
+
+/// Packed GPU contact work: wave-major batches plus the contact each lane
+/// solved.
+#[derive(Clone, Default)]
+pub struct PackedBatches {
+    /// Batches in dispatch order (wave-major).
+    pub batches: Vec<GpuBatch>,
+    /// Wave table indexing `batches`.
+    pub waves: Vec<SolveWave>,
+    /// Manifold-state index of every lane in `batches`, in batch/lane order:
+    /// the k-th entry is the contact solved by the k-th lane of the flattened
+    /// batch list. `write_back_acc` walks it to put the solved impulses back
+    /// on the right states (the wave-major batch order is not contact order).
+    pub order: Vec<usize>,
+}
 
 /// Per-pass solver params `(iter, total, allow_rest, 0)` for a bulk
 /// dispatch: pass `k` reads entry `k`, so the shader sees the same
@@ -129,6 +158,30 @@ pub fn solve_params(iterations: u32, gate: crate::flags::RestitutionGate) -> Vec
     (0..iterations)
         .map(|k| [k, iterations, u32::from(gate.is_enabled()), 0])
         .collect()
+}
+
+/// Per-pass solver params for a wave schedule: pass `(k, w)` is iteration `k`
+/// of wave `w` and carries the wave's first batch in the fourth word, which
+/// the kernel adds to its batch index. Iteration-major, so the passes run as
+/// `w0 w1 … w0 w1 …` (one GS sweep per iteration).
+/// Pure (no device) so unit tests pin the layout.
+pub fn solve_params_waves(
+    iterations: u32,
+    waves: &[SolveWave],
+    gate: crate::flags::RestitutionGate,
+) -> Vec<[u32; 4]> {
+    let mut params = Vec::with_capacity(iterations as usize * waves.len());
+    for k in 0..iterations {
+        for wave in waves {
+            params.push([
+                k,
+                iterations,
+                u32::from(gate.is_enabled()),
+                wave.first_batch,
+            ]);
+        }
+    }
+    params
 }
 
 /// Boolean-compat wrapper for [`solve_params`] (kept for tests).
@@ -646,26 +699,50 @@ impl GpuSequentialImpulse {
         let _ = self.try_download_acc(batches);
     }
 
-    /// Run the GPU contact solver for `iterations` GS iterations plus one
-    /// restitution pass if `gate` is enabled (folded into the last
+    /// Run the GPU contact solver over one wave: `iterations` GS iterations
+    /// plus one restitution pass if `gate` is enabled (folded into the last
     /// iteration by the shader, as before).
     ///
-    /// Bulk dispatch (v2): all iterations go into ONE command encoder as
-    /// back-to-back compute passes — passes on one queue execute in order
-    /// with the same dispatch-boundary memory visibility as the old
-    /// one-submit-per-iteration loop, so the Jacobi/across-batch
-    /// consistency model is unchanged. Per-pass params come from the
-    /// params table via dynamic uniform offsets (pass `k` reads entry
-    /// `k`: identical `(iter, total, rest)` values to the old loop).
-    /// One upload, one submit, one blocking wait per call instead of one
-    /// CPU round-trip per iteration.
+    /// Equivalent to [`solve_waves`](Self::solve_waves) with a single wave
+    /// spanning the whole batch list.
     pub fn solve(&self, num_batches: u32, iterations: u32, gate: crate::flags::RestitutionGate) {
-        if u64::from(iterations) > PARAMS_CAP || iterations == 0 || num_batches == 0 {
+        self.solve_waves(
+            &[SolveWave {
+                first_batch: 0,
+                count: num_batches,
+            }],
+            iterations,
+            gate,
+        );
+    }
+
+    /// Run the GPU contact solver over a wave schedule: for every GS
+    /// iteration, each wave is dispatched in order. Within a wave, batches
+    /// are pairwise disjoint over bodies, so no two workgroups write the
+    /// same body state and the result is deterministic for a given device.
+    /// Across waves the updates are ordered, which is a block Gauss-Seidel
+    /// sweep.
+    ///
+    /// Bulk dispatch (v2): all passes go into ONE command encoder as
+    /// back-to-back compute passes — passes on one queue execute in order
+    /// with dispatch-boundary memory visibility. Per-pass params come from
+    /// the params table via dynamic uniform offsets (pass `(k, w)` reads
+    /// entry `(k, w)`: `(iter, total, rest, wave.first_batch)`).
+    /// One upload, one submit, one blocking wait per call.
+    pub fn solve_waves(
+        &self,
+        waves: &[SolveWave],
+        iterations: u32,
+        gate: crate::flags::RestitutionGate,
+    ) {
+        let passes = iterations as usize * waves.len();
+        if iterations == 0 || waves.is_empty() || passes > PARAMS_CAP as usize {
             return;
         }
         // One upload for all passes (entries padded to the device stride).
-        let mut blob = vec![0u8; iterations as usize * self.param_stride as usize];
-        for (k, entry) in solve_params(iterations, gate).iter().enumerate() {
+        let params = solve_params_waves(iterations, waves, gate);
+        let mut blob = vec![0u8; params.len() * self.param_stride as usize];
+        for (k, entry) in params.iter().enumerate() {
             let bytes: &[u8] = bytemuck::cast_slice(entry.as_slice());
             let base = k * self.param_stride as usize;
             blob[base..base + bytes.len()].copy_from_slice(bytes);
@@ -678,16 +755,22 @@ impl GpuSequentialImpulse {
                 label: Some("physics_contact_bulk"),
             });
         for k in 0..iterations {
-            let Ok(offset) = u32::try_from(u64::from(k) * self.param_stride) else {
-                break;
-            };
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("physics_contact_pass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.pipeline);
-            cpass.set_bind_group(0, &self.bind_group, &[offset]);
-            cpass.dispatch_workgroups(num_batches, 1, 1);
+            for (w, wave) in waves.iter().enumerate() {
+                if wave.count == 0 {
+                    continue;
+                }
+                let pass = k * waves.len() as u32 + w as u32;
+                let Ok(offset) = u32::try_from(u64::from(pass) * self.param_stride) else {
+                    break;
+                };
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("physics_contact_pass"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.pipeline);
+                cpass.set_bind_group(0, &self.bind_group, &[offset]);
+                cpass.dispatch_workgroups(wave.count, 1, 1);
+            }
         }
         self.queue.submit([encoder.finish()]);
         // Single barrier for the whole bulk (was: one per iteration).

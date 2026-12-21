@@ -1,22 +1,22 @@
 //! GPU single-point contact batches: layout, packing and the SI compute kernel.
 //!
 //! Owns [`GpuBatch`]/[`LaneInput`] (SoA lanes over disjoint bodies, packed by
-//! [`pack_single_point_batches`]), the artifacts the host pipeline loads
-//! ([`contact_solver_wgsl`], translated from `ornis_gpu_si` through LLVM IR) and
-//! the batch layout the kernel walks word by word. Moved verbatim from `gpu.rs`
-//! (phase 3).
+//! [`pack_single_point_batches`] into waves that are disjoint across
+//! workgroups), the artifacts the host pipeline loads ([`contact_solver_wgsl`],
+//! translated from `ornis_gpu_si` through LLVM IR) and the batch layout the
+//! kernel walks word by word. Moved verbatim from `gpu.rs` (phase 3).
 
 use glam::Vec3;
 use ornis_macros::WgslStruct;
+use rustc_hash::FxHashMap;
 
+use super::{PackedBatches, SolveWave};
 use crate::body::RigidBody;
 use crate::engine::{Manifold, ManifoldState};
 use bytemuck::Zeroable;
 
 /// Lanes per GPU contact batch (SoA width; matches `[f32; 4]` fields).
 const BATCH_LANES: usize = 4;
-/// Body-index scratch capacity while packing a batch (2 bodies × [`BATCH_LANES`]).
-const BATCH_BODY_SLOTS: usize = 8;
 /// Host-side stiffness floor: below this, `inv_k_*` is treated as zero.
 const STIFFNESS_EPS: f32 = 1e-10;
 /// Linear DOF / matrix row count for world-inertia packing.
@@ -389,99 +389,92 @@ pub fn contact_solver_wgsl() -> String {
 // Public API: pack GPU batches from engine data
 // ---------------------------------------------------------------------------
 
-/// Pack single-point manifold states into GPU batches.
-/// Returns the batches and their count.
+/// Pack single-point manifold states into waves of pairwise-disjoint GPU
+/// batches.
+///
+/// Contacts are greedily coloured in input order: a contact joins the first
+/// wave in which neither of its bodies is already used, so a dispatch that
+/// runs one wave can never have two workgroups update the same body. The old
+/// flat packing only kept bodies disjoint inside one batch, and every contact
+/// of a stack chain landed in a different batch — those batches shared
+/// bodies across workgroups and raced. Within a wave up to [`BATCH_LANES`]
+/// contacts share one batch. Wave order is the solve order, so the sweep is
+/// deterministic.
+///
+/// Returns the packed batches, the wave table indexing them and the contact
+/// each lane solved (see [`PackedBatches`]).
 pub fn pack_single_point_batches(
     bodies: &[RigidBody],
     states: &[ManifoldState],
     manifolds: &[Manifold],
-    single_indices: &[usize], // indices into states
-) -> (Vec<GpuBatch>, u32) {
-    // Group into batches of ≤4 disjoint contacts (same strategy as
-    // build_solver_steps, but using global body indices).
-    let mut batches: Vec<GpuBatch> = Vec::new();
-    let mut cur = GpuBatch::zero();
-    let mut cur_len = 0usize;
-    let mut cur_bodies: [usize; BATCH_BODY_SLOTS] = [usize::MAX; BATCH_BODY_SLOTS];
-    let mut cur_n = 0usize;
-
-    fn flush_batch(
-        batches: &mut Vec<GpuBatch>,
-        cur: &mut GpuBatch,
-        cur_len: &mut usize,
-        cur_bodies: &mut [usize; BATCH_BODY_SLOTS],
-        cur_n: &mut usize,
-    ) {
-        if *cur_len == 0 {
-            return;
-        }
-        cur.count = *cur_len as u32;
-        batches.push(*cur);
-        *cur = GpuBatch::zero();
-        *cur_len = 0;
-        *cur_n = 0;
-        *cur_bodies = [usize::MAX; BATCH_BODY_SLOTS];
-    }
-
-    for &si in single_indices {
-        let st = &states[si];
-        let m = &manifolds[st.mi];
+) -> PackedBatches {
+    // Greedy contact colouring. `body_waves[b]` lists the waves already
+    // holding a contact on body `b`; the list is as long as the body's
+    // contact degree, so the scan stays linear in the contacts.
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    let mut body_waves: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for (si, st) in states.iter().enumerate() {
         let (i, j) = (st.i, st.j);
-        let conflicts = cur_bodies[..cur_n].contains(&i) || cur_bodies[..cur_n].contains(&j);
-        if cur_len >= BATCH_LANES || conflicts {
-            flush_batch(
-                &mut batches,
-                &mut cur,
-                &mut cur_len,
-                &mut cur_bodies,
-                &mut cur_n,
-            );
+        let mut wave = 0usize;
+        while body_waves.get(&i).is_some_and(|w| w.contains(&wave))
+            || body_waves.get(&j).is_some_and(|w| w.contains(&wave))
+        {
+            wave += 1;
         }
-        let p = m.points[0].world_point;
-        let ra = p - bodies[i].position;
-        let rb = p - bodies[j].position;
-        cur.fill_lane(LaneInput {
-            lane: cur_len,
-            n: m.normal,
-            ra,
-            rb,
-            target: st.target[0],
-            mu: st.mu,
-            bias: st.bias[0],
-            acc_in: st.acc[0],
-            a: &bodies[i],
-            ba_idx: i as u32,
-            b: &bodies[j],
-            bb_idx: j as u32,
-        });
-        cur_bodies[cur_n] = i;
-        cur_bodies[cur_n + 1] = j;
-        cur_n += 2;
-        cur_len += 1;
-        cur.count = cur_len as u32;
+        if wave == waves.len() {
+            waves.push(Vec::new());
+        }
+        waves[wave].push(si);
+        body_waves.entry(i).or_default().push(wave);
+        body_waves.entry(j).or_default().push(wave);
     }
-    flush_batch(
-        &mut batches,
-        &mut cur,
-        &mut cur_len,
-        &mut cur_bodies,
-        &mut cur_n,
-    );
 
-    let count = batches.len() as u32;
-    (batches, count)
+    let mut packed = PackedBatches::default();
+    for wave in &waves {
+        let first_batch = packed.batches.len() as u32;
+        for chunk in wave.chunks(BATCH_LANES) {
+            let mut batch = GpuBatch::zero();
+            for (lane, &si) in chunk.iter().enumerate() {
+                let st = &states[si];
+                let m = &manifolds[st.mi];
+                let (i, j) = (st.i, st.j);
+                let p = m.points[0].world_point;
+                batch.fill_lane(LaneInput {
+                    lane,
+                    n: m.normal,
+                    ra: p - bodies[i].position,
+                    rb: p - bodies[j].position,
+                    target: st.target[0],
+                    mu: st.mu,
+                    bias: st.bias[0],
+                    acc_in: st.acc[0],
+                    a: &bodies[i],
+                    ba_idx: i as u32,
+                    b: &bodies[j],
+                    bb_idx: j as u32,
+                });
+                packed.order.push(si);
+            }
+            batch.count = chunk.len() as u32;
+            packed.batches.push(batch);
+        }
+        packed.waves.push(SolveWave {
+            first_batch,
+            count: packed.batches.len() as u32 - first_batch,
+        });
+    }
+    packed
 }
 
 /// Write GPU batch accumulated impulses back to the ManifoldState array
 /// (for warm-cache persistence).
-pub fn write_back_acc(
-    states: &mut [ManifoldState],
-    single_indices: &[usize],
-    batches: &[GpuBatch],
-) {
+///
+/// `order` is [`PackedBatches::order`]: batch order is wave-major, not
+/// contact order, so the lanes must be walked in the order they were packed.
+pub fn write_back_acc(states: &mut [ManifoldState], order: &[usize], batches: &[GpuBatch]) {
     let mut bi = 0usize;
     let mut lane = 0usize;
-    for &si in single_indices {
+    for &si in order {
         if lane >= batches[bi].count as usize {
             bi += 1;
             lane = 0;
@@ -493,11 +486,13 @@ pub fn write_back_acc(
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuBatch, LaneInput};
-    use crate::body::RigidBody;
+    use super::{GpuBatch, LaneInput, pack_single_point_batches, write_back_acc};
+    use crate::body::{BodyHandle, RigidBody};
+    use crate::engine::{Manifold, ManifoldPoint, ManifoldState};
     use crate::gpu::GPU_BATCH_STRIDE;
     use glam::Vec3;
     use ornis_gpu_si::layout;
+    use rustc_hash::FxHashMap;
 
     /// Every lane group the kernel addresses must sit exactly where the Rust
     /// record puts it: the artifact reads the batch as words, so a field that
@@ -632,5 +627,111 @@ mod tests {
             1,
             "count must be where the kernel reads it"
         );
+    }
+
+    /// One single-point manifold between bodies `i` and `j`.
+    fn contact(i: usize, j: usize) -> Manifold {
+        Manifold {
+            body_a: BodyHandle::from(i),
+            body_b: BodyHandle::from(j),
+            normal: Vec3::Y,
+            point_count: 1,
+            points: [ManifoldPoint {
+                world_point: Vec3::new(0.0, i as f32 + 0.5, 0.0),
+                penetration: 0.01,
+            }; 4],
+        }
+    }
+
+    /// Single-point state for the manifold at index `mi` between `i` and `j`.
+    fn single_state(i: usize, j: usize, mi: usize) -> ManifoldState {
+        ManifoldState {
+            mi,
+            i,
+            j,
+            count: 1,
+            acc: [0.0; 4],
+            acc_friction: [0.0; 4],
+            acc_friction2: [0.0; 4],
+            bias: [0.0; 4],
+            target: [0.0; 4],
+            mu: 0.3,
+            mu2: 0.3,
+            mu_roll: 0.0,
+            mu_spin: 0.0,
+            acc_roll: [0.0; 4],
+            acc_roll2: [0.0; 4],
+            acc_spin: [0.0; 4],
+            t1: Vec3::X,
+            t2: Vec3::Z,
+            surface_velocity: Vec3::ZERO,
+            la: [Vec3::ZERO; 4],
+            lb: [Vec3::ZERO; 4],
+            pen0: [0.0; 4],
+        }
+    }
+
+    /// A wave runs all of its batches in one dispatch, so no body may appear in
+    /// two batches of the same wave: two workgroups writing one body state is
+    /// the race that sank tall stacks (the old flat packing put every contact
+    /// of a chain in its own batch and dispatched them all together).
+    #[test]
+    fn packed_waves_never_share_a_body_across_batches() {
+        // Chain 0-1-2-…-9: consecutive contacts share a body.
+        let bodies: Vec<RigidBody> = (0..10)
+            .map(|i| RigidBody::new_sphere(Vec3::new(0.0, i as f32, 0.0), 0.5, 1.0))
+            .collect();
+        let manifolds: Vec<Manifold> = (0..9).map(|i| contact(i, i + 1)).collect();
+        let states: Vec<ManifoldState> = (0..9).map(|i| single_state(i, i + 1, i)).collect();
+        let packed = pack_single_point_batches(&bodies, &states, &manifolds);
+        // A chain needs exactly two waves: even and odd contacts.
+        assert_eq!(packed.waves.len(), 2, "chain colours: {:?}", packed.waves);
+        let mut seen: FxHashMap<usize, bool> = FxHashMap::default();
+        let mut solved = 0usize;
+        for wave in &packed.waves {
+            seen.clear();
+            for batch in
+                &packed.batches[wave.first_batch as usize..(wave.first_batch + wave.count) as usize]
+            {
+                for lane in 0..batch.count as usize {
+                    for body in [batch.body_a[lane], batch.body_b[lane]] {
+                        assert!(
+                            seen.insert(body as usize, true).is_none(),
+                            "body {body} is touched by two batches of one wave"
+                        );
+                    }
+                    solved += 1;
+                }
+            }
+        }
+        assert_eq!(solved, states.len(), "every contact solved exactly once");
+    }
+
+    /// Wave-major batch order is not contact order: the write-back must follow
+    /// the lane order, or a state receives its neighbour's impulse.
+    #[test]
+    fn write_back_acc_follows_lane_order_not_contact_order() {
+        let bodies: Vec<RigidBody> = (0..4)
+            .map(|i| RigidBody::new_sphere(Vec3::new(0.0, i as f32, 0.0), 0.5, 1.0))
+            .collect();
+        // Chain 0-1-2-3: contacts 0 and 2 are disjoint (wave 0), contact 1
+        // shares bodies with both (wave 1). Packed order is [0, 2, 1].
+        let manifolds = vec![contact(0, 1), contact(1, 2), contact(2, 3)];
+        let mut states = vec![
+            single_state(0, 1, 0),
+            single_state(1, 2, 1),
+            single_state(2, 3, 2),
+        ];
+        let mut packed = pack_single_point_batches(&bodies, &states, &manifolds);
+        assert_eq!(packed.order, vec![0, 2, 1]);
+        // Distinct impulses per lane: batch 0 carries contacts 0 and 2, batch
+        // 1 carries contact 1.
+        packed.batches[0].acc[0] = 11.0;
+        packed.batches[0].acc[1] = 22.0;
+        packed.batches[1].acc[0] = 33.0;
+        write_back_acc(&mut states, &packed.order, &packed.batches);
+        assert_eq!(states[0].acc[0], 11.0);
+        assert_eq!(states[2].acc[0], 22.0);
+        assert_eq!(states[1].acc[0], 33.0);
     }
 }
