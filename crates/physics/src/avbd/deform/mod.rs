@@ -60,6 +60,8 @@ mod bend;
 mod builder;
 mod contact;
 mod element;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod math;
 mod membrane;
 mod tet;

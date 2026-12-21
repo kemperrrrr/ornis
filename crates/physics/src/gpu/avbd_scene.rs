@@ -1,4 +1,3 @@
-// qual:allow(srp, file_length=319) reason: "One packed-scene ABI module: pairs, points, joints, gear reference errors and their validation share the same word layout"
 //! Device-side contact scene: pairs and points packed for the kernel.
 //!
 //! The kernel rebuilds each body's rows from live poses, so it needs the
@@ -33,6 +32,15 @@
 //! appends a CSR body→joint list after the joint records, and the system
 //! record carries `[joint_start, joint_count]`. The kernel derives the list
 //! offset from the joint region offset and count already in the uniform.
+//!
+//! # Element region (#350)
+//!
+//! Elastic elements are appended after the joint incidence list:
+//! `[pairs][points][joints][joint incidence][elements][element extra]`. A
+//! particle reads its elements through a per-particle CSR range carried in
+//! the system record's `row_start`/`row_count` words, exactly like a rigid
+//! body reads host rows. The region is empty in M0: its offset is the end of
+//! the scene and the kernel stages no element rows yet.
 
 /// Largest integer exactly representable in an `f32` index lane.
 pub(crate) const F32_EXACT_MAX: usize = 1 << 24;
@@ -83,178 +91,9 @@ pub(crate) const POINT_STUCK: usize = ornis_gpu_avbd::SCENE_POINT_STUCK as usize
 pub(crate) const POINT_ROLL_LAM: usize = ornis_gpu_avbd::SCENE_POINT_ROLL_LAM as usize;
 use super::avbd_joint::{GpuJoint, JOINT_WORDS};
 
-/// Why a contact scene cannot cross the packed `f32`/`u32` device ABI.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum GpuContactSceneError {
-    /// An index would be rounded when stored in an `f32` lane.
-    #[error("{field} index {value} exceeds the exact f32 integer range")]
-    IndexNotExact {
-        /// Name of the invalid index.
-        field: &'static str,
-        /// Invalid value.
-        value: usize,
-    },
-    /// A pair references points outside the packed point region.
-    #[error("point range starting at {start} with count {count} is outside 0..{points}")]
-    PointRangeOutOfBounds {
-        /// First point index.
-        start: u32,
-        /// Number of points.
-        count: u32,
-        /// Available point count.
-        points: usize,
-    },
-    /// Packed words or the point-region offset do not fit the `u32` shader ABI.
-    #[error("packed scene word offset {0} does not fit the u32 shader ABI")]
-    WordOffsetOverflow(usize),
-    /// A host-side body index or element count does not fit the `u32` shader ABI.
-    #[error("{field} value {value} does not fit the u32 shader ABI")]
-    IndexOverflow {
-        /// Name of the invalid index or count.
-        field: &'static str,
-        /// Invalid value.
-        value: usize,
-    },
-    /// The point-region offset exceeds the packed word buffer.
-    #[error("point-region word offset {points_off} exceeds packed scene length {words}")]
-    MalformedPointRegion {
-        /// Declared word offset of the point region.
-        points_off: usize,
-        /// Actual packed word count.
-        words: usize,
-    },
-    /// A packed joint record is truncated or contains a non-integer endpoint.
-    #[error("packed joint record {joint} is malformed")]
-    MalformedJoint {
-        /// Joint record index.
-        joint: usize,
-    },
-    /// A gear side references a joint record outside the packed joint list.
-    #[error(
-        "gear joint {joint} side {side} references joint {referenced}, outside the packed joint list"
-    )]
-    GearReferenceOutOfRange {
-        /// Gear record index.
-        joint: usize,
-        /// Gear side (0 or 1).
-        side: usize,
-        /// Referenced joint index.
-        referenced: u32,
-    },
-    /// A gear side references a joint kind that has no gear coordinate.
-    #[error(
-        "gear joint {joint} side {side} references joint {referenced}, which is not a revolute/prismatic joint"
-    )]
-    GearReferenceKind {
-        /// Gear record index.
-        joint: usize,
-        /// Gear side (0 or 1).
-        side: usize,
-        /// Referenced joint index.
-        referenced: u32,
-    },
-    /// A joint endpoint is outside the staged body roster.
-    #[error("joint {joint} endpoints ({a}, {b}) exceed the staged body count {bodies}")]
-    JointBodyIndexOutOfBounds {
-        /// Joint record index.
-        joint: usize,
-        /// Body A index.
-        a: u32,
-        /// Body B index.
-        b: u32,
-        /// Number of staged systems.
-        bodies: usize,
-    },
-    /// A packed pair record is truncated or contains a non-integer endpoint.
-    #[error("packed pair record {pair} is malformed")]
-    MalformedPair {
-        /// Pair incidence record index.
-        pair: usize,
-    },
-    /// A contact endpoint is outside the staged body roster.
-    #[error("pair {pair} endpoints ({a}, {b}) exceed the staged body count {bodies}")]
-    BodyIndexOutOfBounds {
-        /// Pair incidence record index.
-        pair: usize,
-        /// Body A index.
-        a: u32,
-        /// Body B index.
-        b: u32,
-        /// Number of staged systems.
-        bodies: usize,
-    },
-    /// A body's CSR range is not an exact non-negative `f32` integer range.
-    #[error("body {body} has a non-integer or negative pair range")]
-    PairRangeNotExact {
-        /// Body whose range is malformed.
-        body: usize,
-    },
-    /// A body's CSR range exceeds the packed pair region.
-    #[error("body {body} pair range starting at {start} with count {count} exceeds 0..{pairs}")]
-    PairRangeOutOfBounds {
-        /// Body whose range is invalid.
-        body: usize,
-        /// First pair incidence record.
-        start: u32,
-        /// Number of records.
-        count: u32,
-        /// Available incidence records.
-        pairs: usize,
-    },
-    /// A body's CSR range names a pair that does not contain that body.
-    #[error("body {body} owns pair {pair} with endpoints ({a}, {b})")]
-    PairBodyMismatch {
-        /// Body whose CSR range is invalid.
-        body: usize,
-        /// Pair incidence record index.
-        pair: usize,
-        /// Body A index.
-        a: u32,
-        /// Body B index.
-        b: u32,
-    },
-    /// A body's CSR joint range is not an exact non-negative `f32` integer range.
-    #[error("body {body} has a non-integer or negative joint range")]
-    JointRangeNotExact {
-        /// Body whose range is malformed.
-        body: usize,
-    },
-    /// A body's CSR joint range exceeds the joint incidence list.
-    #[error(
-        "body {body} joint range starting at {start} with count {count} exceeds 0..{incidence}"
-    )]
-    JointRangeOutOfBounds {
-        /// Body whose range is invalid.
-        body: usize,
-        /// First incidence entry.
-        start: u32,
-        /// Number of entries.
-        count: u32,
-        /// Available incidence entries.
-        incidence: usize,
-    },
-    /// A body's CSR joint range names a joint that does not contain that body.
-    #[error("body {body} owns joint {joint} with endpoints ({a}, {b})")]
-    JointBodyMismatch {
-        /// Body whose CSR range is invalid.
-        body: usize,
-        /// Joint record index.
-        joint: u32,
-        /// Body A index.
-        a: u32,
-        /// Body B index.
-        b: u32,
-    },
-    /// A contact would constrain a body against itself.
-    #[error("self-contact on body {body} is not supported")]
-    SelfContact {
-        /// Body named by both endpoints.
-        body: u32,
-    },
-    /// The endpoint-to-CSR conversion failed.
-    #[error(transparent)]
-    Adjacency(#[from] ornis_wgpu_backend::CsrError),
-}
+mod error;
+
+pub use error::GpuContactSceneError;
 
 pub(crate) fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {
     if value > F32_EXACT_MAX {
@@ -333,6 +172,17 @@ pub struct GpuContactScene {
     /// Entries in the body→joint incidence list: one per body each joint row
     /// acts on (two per ordinary joint, up to four for a gear).
     pub joint_incidence: usize,
+    /// Word offset of the element region, after the joint incidence list
+    /// (#350). M0 stages an empty region, so this is the end of the scene.
+    pub elements_off: usize,
+    /// Element records in the region. M0 stages none: element stamping lands
+    /// with the cloth/volume milestones.
+    pub elements: usize,
+    /// Word offset of the particle→element incidence list (`elements_off +
+    /// elements * ELEMENT_WORDS`). M0: empty.
+    pub element_incidence_off: usize,
+    /// Entries in the particle→element incidence list. M0: empty.
+    pub element_incidence: usize,
 }
 
 fn validate_scene_inputs(
@@ -416,6 +266,12 @@ impl GpuContactScene {
             joints: joints.len(),
             joint_incidence_off: total_words,
             joint_incidence: 0,
+            // No elements are packed yet; the region starts after the joint
+            // records and moves past the incidence list when it is attached.
+            elements_off: total_words,
+            elements: 0,
+            element_incidence_off: total_words,
+            element_incidence: 0,
         })
     }
 
@@ -437,6 +293,16 @@ impl GpuContactScene {
     pub fn joints_off_u32(&self) -> Result<u32, GpuContactSceneError> {
         u32::try_from(self.joints_off)
             .map_err(|_| GpuContactSceneError::WordOffsetOverflow(self.joints_off))
+    }
+
+    /// Element-region offset in the shader's `u32` uniform ABI.
+    ///
+    /// # Errors
+    /// Returns [`GpuContactSceneError::WordOffsetOverflow`] for a manually
+    /// constructed scene whose offset does not fit `u32`.
+    pub fn elements_off_u32(&self) -> Result<u32, GpuContactSceneError> {
+        u32::try_from(self.elements_off)
+            .map_err(|_| GpuContactSceneError::WordOffsetOverflow(self.elements_off))
     }
 }
 
@@ -558,6 +424,9 @@ pub(crate) mod tests {
         assert_eq!(scene.points, 3);
         assert_eq!(scene.points_off, 2 * PAIR_WORDS);
         assert_eq!(scene.words.len(), 2 * PAIR_WORDS + 3 * POINT_WORDS);
+        // M0 stages an empty element region at the end of the scene.
+        assert_eq!(scene.elements, 0);
+        assert_eq!(scene.elements_off, scene.words.len());
         // First pair's header.
         assert_eq!(scene.words[PAIR_A], 0.0);
         assert_eq!(scene.words[PAIR_B], 1.0);

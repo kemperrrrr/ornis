@@ -1,0 +1,380 @@
+//! GPU projection of the deformable roster (#350 M0).
+//!
+//! One vertex roster: rigid bodies keep their indices `0..n_rigid` unchanged,
+//! particles follow in registry order (`n_rigid..n_vertex`). Everything the
+//! device kernel reads is indexed by that roster: system records, poses, the
+//! pair CSR and colouring. A particle is a vertex record with
+//! `dof_kind = PARTICLE`, identity orientation and zero material anchors.
+//!
+//! M0 ports the particle primal for **sphere contacts only**: every contact
+//! row must name a single particle per side with unit weight (or replace one
+//! side by a rigid body), elements are not stamped, and damping has no scene
+//! record. Anything outside that subset is a typed [`GpuDeformUnsupported`]
+//! and the step falls back to the authoritative CPU sweep with one counted
+//! fallback.
+
+use crate::avbd::AvbdEngine;
+
+use super::contact::{ParticleRef, SoftContact};
+use crate::gpu::{GpuAvbdEdge, GpuAvbdMultiSystem, GpuAvbdPose};
+
+mod scene;
+
+/// Why the deformable roster cannot be projected onto the M0 device kernel.
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
+pub(crate) enum GpuDeformUnsupported {
+    /// Elastic element rows are not stamped on the device yet (#350 M2/M3).
+    #[error("deformable body {body} has {elements} elements, not stamped in M0")]
+    Elements {
+        /// Deformable registry index.
+        body: usize,
+        /// Element count of the body.
+        elements: usize,
+    },
+    /// Mass-proportional damping has no device scene record yet.
+    #[error("deformable body {body} has damping {damping}, not represented in M0")]
+    Damping {
+        /// Deformable registry index.
+        body: usize,
+        /// Damping rate (1/s).
+        damping: f32,
+    },
+    /// A contact side is not one unit-weight particle.
+    #[error(
+        "contact {contact} side {side} has {participants} participants, M0 stages one unit-weight particle per side"
+    )]
+    ContactSide {
+        /// Soft-contact index.
+        contact: usize,
+        /// `"a"` or `"b"`.
+        side: &'static str,
+        /// Participants on that side.
+        participants: usize,
+    },
+    /// A contact side carries a non-unit weight.
+    #[error("contact {contact} side {side} has weight {weight}, M0 stages unit weights")]
+    ContactWeight {
+        /// Soft-contact index.
+        contact: usize,
+        /// `"a"` or `"b"`.
+        side: &'static str,
+        /// The weight.
+        weight: f32,
+    },
+    /// A contact names a particle outside the flat roster.
+    #[error("contact {contact} names particle {body}.{particle}, outside the roster")]
+    ContactParticle {
+        /// Soft-contact index.
+        contact: usize,
+        /// Deformable registry index.
+        body: u32,
+        /// Particle index inside the body.
+        particle: u32,
+    },
+}
+
+/// Unified-roster mapping of the deformable particles: rigid bodies first,
+/// then particles in registry order.
+///
+/// Both the contact packing and the colouring walk the same mapping, so it
+/// lives in one place instead of a repeated index formula.
+pub(crate) struct ParticleRoster {
+    n_rigid: usize,
+    base: Vec<u32>,
+}
+
+impl ParticleRoster {
+    /// Roster of `engine`'s current registry.
+    pub(crate) fn new(engine: &AvbdEngine) -> Self {
+        Self {
+            n_rigid: engine.bodies.len(),
+            base: engine.gpu_particle_base(),
+        }
+    }
+
+    /// Staged vertex index of a registry particle.
+    pub(crate) fn vertex(&self, p: ParticleRef) -> usize {
+        self.n_rigid + self.base[p.body as usize] as usize + p.particle as usize
+    }
+}
+
+impl AvbdEngine {
+    /// Flat base offset of every deformable body in the particle roster,
+    /// with the total as the trailing entry.
+    ///
+    /// Recomputed from the registry instead of the per-step scratch so
+    /// standalone staging calls (tests, tools) see the same roster as a step.
+    pub(crate) fn gpu_particle_base(&self) -> Vec<u32> {
+        let mut base = Vec::with_capacity(self.deformables.len() + 1);
+        let mut total = 0u32;
+        for body in &self.deformables {
+            base.push(total);
+            total += body.particle_count() as u32;
+        }
+        base.push(total);
+        base
+    }
+
+    /// Unified vertex count: rigid bodies first, then all particles.
+    pub(crate) fn gpu_vertex_count(&self) -> usize {
+        self.bodies.len() + self.gpu_particle_base().last().copied().unwrap_or(0) as usize
+    }
+
+    /// Why the current deformable roster cannot run on the M0 kernel.
+    ///
+    /// `None` means the projection is supported: no elements, no damping,
+    /// every contact a single unit-weight particle per side (rigid endpoint
+    /// allowed on side B), every referenced particle in range.
+    pub(crate) fn gpu_deform_projection_error(&self) -> Option<GpuDeformUnsupported> {
+        for (index, body) in self.deformables.iter().enumerate() {
+            if !body.elements.is_empty() {
+                return Some(GpuDeformUnsupported::Elements {
+                    body: index,
+                    elements: body.elements.len(),
+                });
+            }
+            if body.damping != 0.0 {
+                return Some(GpuDeformUnsupported::Damping {
+                    body: index,
+                    damping: body.damping,
+                });
+            }
+        }
+        self.soft_contacts
+            .iter()
+            .enumerate()
+            .find_map(|(contact, c)| self.contact_projection_error(contact, c))
+    }
+
+    /// Why one soft contact is outside the M0 subset, if it is.
+    // qual:allow(dry, boilerplate) reason: "an enum variant has no struct-update form; one closure is the shortest shared construction of the side error"
+    fn contact_projection_error(
+        &self,
+        contact: usize,
+        c: &SoftContact,
+    ) -> Option<GpuDeformUnsupported> {
+        let mut participants = 0usize;
+        for (side, entries, len) in [("a", &c.a, c.na), ("b", &c.b, c.nb)] {
+            let side_error = |participants| GpuDeformUnsupported::ContactSide {
+                contact,
+                side,
+                participants,
+            };
+            if len == 0 {
+                // Side B may be a rigid endpoint instead.
+                if side == "b" && c.rigid.is_some() {
+                    continue;
+                }
+                return Some(side_error(0));
+            }
+            if len > 1 {
+                return Some(side_error(len as usize));
+            }
+            participants += 1;
+            let entry = entries[0];
+            if entry.w != 1.0 {
+                return Some(GpuDeformUnsupported::ContactWeight {
+                    contact,
+                    side,
+                    weight: entry.w,
+                });
+            }
+            let inside = (entry.p.body as usize) < self.deformables.len()
+                && (entry.p.particle as usize)
+                    < self.deformables[entry.p.body as usize].particle_count();
+            if !inside {
+                return Some(GpuDeformUnsupported::ContactParticle {
+                    contact,
+                    body: entry.p.body,
+                    particle: entry.p.particle,
+                });
+            }
+        }
+        if participants == 0 {
+            return Some(GpuDeformUnsupported::ContactSide {
+                contact,
+                side: "a",
+                participants: 0,
+            });
+        }
+        None
+    }
+
+    /// Record the M0 projection refusal, if any, as one counted fallback.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_deform_ready(&mut self) -> bool {
+        match self.gpu_deform_projection_error() {
+            None => true,
+            Some(error) => {
+                self.gpu_record_fallback(
+                    crate::avbd::GpuFallbackReason::UnsupportedScene,
+                    error.to_string(),
+                );
+                false
+            }
+        }
+    }
+
+    /// Particle vertex records appended after the rigid systems.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_deform_particle_systems(&self) -> Vec<GpuAvbdMultiSystem> {
+        let mut systems = Vec::new();
+        for body in &self.deformables {
+            for particle in 0..body.particle_count() {
+                let inv_mass = body.inv_masses[particle];
+                let mut system = GpuAvbdMultiSystem::from_particle(
+                    inv_mass,
+                    body.contact_radius,
+                    body.velocities[particle].to_array(),
+                    body.prev_positions[particle].to_array(),
+                    body.inertial[particle].to_array(),
+                );
+                if inv_mass <= 0.0 {
+                    system.disable_solve();
+                }
+                systems.push(system);
+            }
+        }
+        systems
+    }
+
+    /// Unified pose staging: rigid bodies then particles, the particles with
+    /// identity orientation (their quaternion lanes are never integrated).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_vertex_poses(&self) -> Vec<GpuAvbdPose> {
+        let mut poses: Vec<GpuAvbdPose> = self
+            .bodies
+            .iter()
+            .map(|b| GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array()))
+            .collect();
+        for body in &self.deformables {
+            for position in &body.positions {
+                poses.push(GpuAvbdPose::new(position.to_array(), [0.0, 0.0, 0.0, 1.0]));
+            }
+        }
+        poses
+    }
+
+    /// Unified per-vertex activity: the rigid solve/awake gate followed by
+    /// the particle `inv_mass > 0` gate (particles never sleep).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_vertex_active(&self) -> Vec<bool> {
+        let mut active = self.gpu_active_bodies();
+        for body in &self.deformables {
+            for &inv_mass in &body.inv_masses {
+                active.push(inv_mass > 0.0);
+            }
+        }
+        active
+    }
+
+    /// Edges of the unified constraint graph: the existing rigid pair/joint
+    /// edges plus every soft contact's vertex clique and every element's
+    /// vertex clique.
+    ///
+    /// M0 contacts are single-particle pairs (or a particle and a rigid
+    /// body), but the clique is written for the general weighted side so the
+    /// colouring stays correct when element rows join.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_vertex_edges(&self) -> Vec<GpuAvbdEdge> {
+        let mut edges = self.gpu_avbd_edges();
+        let roster = ParticleRoster::new(self);
+        for contact in &self.soft_contacts {
+            let mut participants: Vec<usize> = [&contact.a, &contact.b]
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.w != 0.0)
+                .map(|entry| roster.vertex(entry.p))
+                .collect();
+            if let Some(rigid) = contact.rigid {
+                participants.push(rigid.body as usize);
+            }
+            for (index, &a) in participants.iter().enumerate() {
+                for &b in &participants[index + 1..] {
+                    edges.push(GpuAvbdEdge::new(a, b));
+                }
+            }
+        }
+        // Every vertex pair of an element is a clique: a per-vertex block solve
+        // reads all of them, so they must never run in the same colour.
+        for (index, body) in self.deformables.iter().enumerate() {
+            for element in &body.elements {
+                let participants: Vec<usize> = element
+                    .vertices()
+                    .iter()
+                    .map(|&v| {
+                        roster.vertex(ParticleRef {
+                            body: index as u32,
+                            particle: v,
+                        })
+                    })
+                    .collect();
+                for (slot, &a) in participants.iter().enumerate() {
+                    for &b in &participants[slot + 1..] {
+                        edges.push(GpuAvbdEdge::new(a, b));
+                    }
+                }
+            }
+        }
+        edges
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avbd::{ClothDesc, DeformableBody};
+    use crate::body::RigidBody;
+    use crate::engine::PhysicsEngine;
+    use glam::Vec3;
+
+    /// A scene mixing a rigid-rigid pair and soft contacts must give every
+    /// point range a disjoint owner: the soft points start after all rigid
+    /// points, so each packed point is named by exactly its two directed pair
+    /// records and the dual writes never land on another contact's point.
+    #[test]
+    fn mixed_rigid_and_soft_points_have_disjoint_owned_ranges() {
+        let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+        // Two overlapping boxes: a rigid pair with at least one point.
+        engine.add_body(RigidBody::new_box(Vec3::ZERO, Vec3::splat(0.5), 1.0));
+        engine.add_body(RigidBody::new_box(
+            Vec3::new(0.4, 0.0, 0.0),
+            Vec3::splat(0.5),
+            1.0,
+        ));
+        // A particle strand overlapping its neighbours: soft contacts.
+        let mut desc = ClothDesc::new(Vec3::new(0.0, 3.0, 0.0), 1, 3);
+        desc.spacing = 0.6;
+        let mut body = DeformableBody::cloth_grid(desc);
+        body.contact_radius = 0.4;
+        engine.add_deformable(body);
+        engine.step_cpu(1.0 / 60.0);
+        assert!(!engine.pairs.is_empty(), "the boxes must have a rigid pair");
+        assert!(
+            !engine.soft_contacts.is_empty(),
+            "the strand must contact itself"
+        );
+        let rigid_points: usize = engine.pairs.iter().map(|pair| pair.points.len()).sum();
+        assert!(rigid_points > 0);
+        let (scene, _ranges, _joint_ranges) = engine.gpu_contact_scene().expect("device scene");
+        assert_eq!(scene.points, rigid_points + engine.soft_contacts.len());
+        let mut covered = vec![0usize; scene.points];
+        for pair in 0..scene.pairs {
+            let base = pair * ornis_gpu_avbd::SCENE_PAIR_WORDS as usize;
+            let start =
+                scene.words[base + ornis_gpu_avbd::SCENE_PAIR_POINT_START as usize] as usize;
+            let count =
+                scene.words[base + ornis_gpu_avbd::SCENE_PAIR_POINT_COUNT as usize] as usize;
+            for owners in covered
+                .get_mut(start..start + count)
+                .expect("point range inside the packed region")
+            {
+                *owners += 1;
+            }
+        }
+        assert!(
+            covered.iter().all(|&owners| owners == 2),
+            "each point is named by its two directed records: {covered:?}"
+        );
+    }
+}

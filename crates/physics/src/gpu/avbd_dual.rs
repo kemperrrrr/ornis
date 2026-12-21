@@ -68,7 +68,9 @@ pub fn avbd_dual_update_scalar(
 /// Number of bytes per scalar dual record.
 pub const GPU_AVBD_DUAL_STRIDE: u64 = std::mem::size_of::<GpuAvbdDual>() as u64;
 const F32_BYTES: u64 = 4;
-const UNIFORM_BLOCK_BYTES: u64 = 16;
+/// Bytes of one uniform block: the 8-word count block and the 4-word dual
+/// params both fit (the count block grew with the #350 element slots).
+const UNIFORM_BLOCK_BYTES: u64 = 32;
 const MIN_BUFFER_CAP: usize = 64;
 
 /// Device scalar dual solver over `cs_main_dual`.

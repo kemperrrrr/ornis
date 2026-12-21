@@ -100,7 +100,16 @@ impl WgpuAvbdMultiSolver {
         self.queue.write_buffer(
             &self.count_buf,
             self.device.limits().min_uniform_buffer_offset_alignment as u64,
-            bytemuck::cast_slice(&[pairs, joints, metadata.points_off, metadata.joints_off]),
+            bytemuck::cast_slice(&[
+                pairs,
+                joints,
+                metadata.points_off,
+                metadata.joints_off,
+                metadata.elements_off,
+                metadata.elements,
+                0,
+                0,
+            ]),
         );
         Ok(metadata)
     }
@@ -223,6 +232,10 @@ impl WgpuAvbdMultiSolver {
             joints: metadata.joints,
             joint_incidence_off,
             joint_incidence,
+            elements_off: metadata.words,
+            elements: 0,
+            element_incidence_off: metadata.words,
+            element_incidence: 0,
         })
     }
 
@@ -318,7 +331,7 @@ impl WgpuAvbdMultiSolver {
             MultiSweepMode::StagedWithDual(scene_id),
             dt,
         )?;
-        self.apply_device_poses(bodies, input.systems.len(), &output.oks, active)?;
+        self.apply_device_poses(bodies, None, input.systems.len(), &output.oks, active)?;
         output.dual_scene.ok_or(GpuDispatchError::SceneRequired)
     }
 }

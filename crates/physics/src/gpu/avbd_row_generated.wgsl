@@ -3,6 +3,10 @@ struct UniformStruct0_ {
     f1_: u32,
     f2_: u32,
     f3_: u32,
+    f4_: u32,
+    f5_: u32,
+    f6_: u32,
+    f7_: u32,
 }
 
 struct UniformStruct1_ {

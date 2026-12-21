@@ -52,9 +52,12 @@ pub struct BodyCount;
 impl GpuStruct for BodyCount {
     /// The count uniform is struct 0.
     const ID: u32 = 0;
-    /// `count`, reserved, point-region offset, pad. The point offset is a word
-    /// index into the scene buffer; word 1 is reserved for future scene atlases.
-    const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; 4];
+    /// `[body_count, joints, points_off, joints_off, elements_off, elements,
+    /// pad, pad]` (8 u32, 32 B). Every region offset is a word index into the
+    /// scene buffer; the joint count and offsets keep slots 1 and 3 so the
+    /// pre-element ABI is a strict prefix. The element region is empty in M0
+    /// (#350) but its slots are reserved now so the layout does not move again.
+    const FIELD_TAGS: &'static [u8] = &[TYPE_TAG_U32; 8];
 }
 
 /// Timestep uniform: `dt` and three pad words.
@@ -79,8 +82,11 @@ const ANGULAR_WORD: u32 = 4;
 const DEGENERATE_DT2: f32 = ornis_gpu_abi::thresholds::DEGENERATE;
 
 /// Linear Hessian entry `m/dt²`, or `0.0` for statics and a degenerate `dt`.
+///
+/// Shared with the host reference sweep (`avbd_deform_reference_sweep`) so the
+/// CPU mirror of the kernel cannot drift.
 #[inline(always)]
-fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
+pub fn hessian_lin(inv_mass: f32, dt: f32) -> f32 {
     let mut h = 0.0;
     if inv_mass > 0.0 {
         let dt2 = dt * dt;
@@ -225,6 +231,10 @@ const ROW_SIGN_WORD: u32 = ROW_WORD + 8;
 const DOF: usize = 6;
 /// Linear degrees of freedom: the first half of the 6-vector.
 const LINEAR_DOFS: u32 = 3;
+/// [`LINEAR_DOFS`] as an array length / index.
+const LINEAR: usize = LINEAR_DOFS as usize;
+/// Entries of the dense linear block (`LINEAR × LINEAR`).
+const LINEAR_ENTRIES: usize = LINEAR * LINEAR;
 /// Offset of the angular block inside the 6-vector.
 const ANGULAR_START: u32 = LINEAR_DOFS;
 /// Words per `(lambda, pen)` dual pair.
@@ -446,8 +456,13 @@ const ROW_KIND_OFFSET: u32 = 9;
 /// joint range (2), pad (2).
 const MULTI_SYSTEM_WORDS: u32 = 40;
 /// Word of `row_start` inside a rung-3 system record.
+///
+/// For a rigid body this is the first scalar row in the flattened row buffer.
+/// For a particle it is the first entry of the particle's element CSR range in
+/// the scene's element incidence list (a particle never stages host rows).
 const ROW_START_WORD: u32 = 12;
-/// Word of `row_count` inside a rung-3 system record.
+/// Word of `row_count` inside a rung-3 system record (element CSR count for a
+/// particle, see [`ROW_START_WORD`]).
 const ROW_COUNT_WORD: u32 = 13;
 /// Word of `pair_start` inside a rung-3 system record (offset 128).
 const PAIR_START_WORD: u32 = 32;
@@ -459,6 +474,25 @@ const SOLVE_ENABLED_WORD: u32 = 34;
 const JOINT_START_WORD: u32 = 36;
 /// Word of this body's incident joint count.
 const JOINT_COUNT_WORD: u32 = 37;
+/// Word of `dof_kind` inside a rung-3 system record (`pad[0]`).
+///
+/// The 40-word record keeps its size: the particle kind reinterprets the two
+/// trailing pad words instead of growing every record (20 % more staging on
+/// every body, rigid ones included, for naming clarity only).
+pub const MULTI_DOF_KIND_WORD: u32 = 38;
+/// `dof_kind` of a rigid body: 6 DOF, full `6×6` solve and pose integration.
+pub const DOF_KIND_RIGID: u32 = 0;
+/// `dof_kind` of a deformable particle: 3 DOF, `3×3` linear solve and
+/// position-only integration (orientation stays identity).
+pub const DOF_KIND_PARTICLE: u32 = 1;
+
+/// Words per packed element record (#350 scene ABI).
+///
+/// Elements are appended after the joint incidence list and read through a
+/// per-particle CSR. M0 reserves the region but stages no elements; the
+/// record layout is fixed here so the host packing and the kernel cannot
+/// drift when M1 starts reading it.
+pub const SCENE_ELEMENT_WORDS: u32 = 32;
 
 // Contact scene layout: the host reuses these constants for packing.
 /// Words per packed contact pair.
@@ -1145,6 +1179,139 @@ fn solve(h: &[f32; MATRIX_ELEMS], b: &[f32; DOF], out: &mut [f32; DOF]) -> f32 {
         r += 1;
     }
     ok
+}
+
+/// LDLᵀ factorization of the top-left `3×3`: multiplier `L` and diagonal `D`,
+/// plus the breakdown signal (`1.0` when every pivot is positive).
+#[inline(always)]
+fn factor_3x3(h: &[f32; MATRIX_ELEMS]) -> ([f32; LINEAR_ENTRIES], [f32; LINEAR], f32) {
+    let mut l = [0.0f32; LINEAR_ENTRIES];
+    let mut d = [0.0f32; LINEAR];
+    let mut ok = 1.0;
+    let mut i = 0u32;
+    while i < LINEAR_DOFS {
+        let mut j = 0u32;
+        while j <= i {
+            let mut s = at(h, i, j);
+            let mut k = 0u32;
+            while k < j {
+                s -= l[i as usize * LINEAR + k as usize]
+                    * d[k as usize]
+                    * l[j as usize * LINEAR + k as usize];
+                k += 1;
+            }
+            if i == j {
+                d[i as usize] = s;
+                l[i as usize * LINEAR + i as usize] = 1.0;
+                if s <= DEGENERATE_DT2 {
+                    ok = 0.0;
+                }
+            } else {
+                l[i as usize * LINEAR + j as usize] = s / d[j as usize];
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    (l, d, ok)
+}
+
+/// Solve `L D Lᵀ x = b` from a [`factor_3x3`] factorization: forward
+/// substitution `L y = b`, then `D z = y`, then back substitution
+/// `Lᵀ x = z`.
+#[inline(always)]
+fn substitute_3x3(
+    l: &[f32; LINEAR_ENTRIES],
+    d: &[f32; LINEAR],
+    b: &[f32; LINEAR],
+    out: &mut [f32; LINEAR],
+) {
+    let mut y = [0.0f32; LINEAR];
+    let mut z = [0.0f32; LINEAR];
+    let mut i = 0u32;
+    while i < LINEAR_DOFS {
+        let mut s = b[i as usize];
+        let mut k = 0u32;
+        while k < i {
+            s -= l[i as usize * LINEAR + k as usize] * y[k as usize];
+            k += 1;
+        }
+        y[i as usize] = s;
+        z[i as usize] = s / d[i as usize];
+        i += 1;
+    }
+    let mut r = 0u32;
+    while r < LINEAR_DOFS {
+        let i = LINEAR_DOFS - 1 - r;
+        let mut s = z[i as usize];
+        let mut k = i + 1;
+        while k < LINEAR_DOFS {
+            s -= l[k as usize * LINEAR + i as usize] * out[k as usize];
+            k += 1;
+        }
+        out[i as usize] = s;
+        r += 1;
+    }
+}
+
+/// Dense LDLᵀ solve of the assembled particle block: the top-left `3×3` of
+/// the unified `6×6`.
+///
+/// A particle has no angular DOF and every row that touches it is linear-only
+/// (contact normal/friction, attachment, element gradient), so its exact block
+/// is `h[0..3][0..3]` of the same assembled system the rigid path solves. The
+/// caller reuses the whole row assembly and differs only here. Same pivot
+/// threshold and breakdown signal as the dense 6×6 solve: a non-positive
+/// pivot reports `0.0` and the partial factorization is discarded.
+#[inline(always)]
+pub fn solve_3x3(h: &[f32; MATRIX_ELEMS], b: &[f32; LINEAR], out: &mut [f32; LINEAR]) -> f32 {
+    let (l, d, ok) = factor_3x3(h);
+    substitute_3x3(&l, &d, b, out);
+    ok
+}
+
+/// One particle lane of `cs_main_multi`: solve the top-left `3×3` and integrate
+/// position only.
+///
+/// The orientation quaternion of a particle is identity and is never touched,
+/// so the angular delta stays zero. Writes the delta, the ok flag and the pose
+/// in place, exactly the contract of the rigid tail.
+#[inline(always)]
+// qual:allow(srp, max_parameters=6) reason: "one lane of the unified kernel: the assembled system and residual, the three storage handles it writes, and the lane index"
+// qual:allow(test_quality, untested) reason: "shader lane; the device parity tests run it through cs_main_multi, rustqual cannot call it on the host"
+fn solve_particle_lane(
+    h: &[f32; MATRIX_ELEMS],
+    b: &[f32; DOF],
+    poses: &Storage<f32, 0, 6, ReadWrite>,
+    delta: &Storage<f32, 0, 2, ReadWrite>,
+    ok_flags: &Storage<f32, 0, 3, ReadWrite>,
+    index: u32,
+) {
+    let mut x = [0.0f32; LINEAR];
+    let neg = [-b[0], -b[1], -b[2]];
+    let ok = solve_3x3(h, &neg, &mut x);
+    let state = index * STATE_WORDS;
+    if ok > FLAG_BIAS {
+        delta.store(state, x[0]);
+        delta.store(state + 1, x[1]);
+        delta.store(state + 2, x[2]);
+        delta.store(state + ANGULAR_WORD, 0.0);
+        delta.store(state + ANGULAR_WORD + 1, 0.0);
+        delta.store(state + ANGULAR_WORD + 2, 0.0);
+        ok_flags.store(index, 1.0);
+        let p = index * POSE_STRIDE;
+        poses.store(p, poses.load(p) + x[0]);
+        poses.store(p + 1, poses.load(p + 1) + x[1]);
+        poses.store(p + 2, poses.load(p + 2) + x[2]);
+    } else {
+        delta.store(state, 0.0);
+        delta.store(state + 1, 0.0);
+        delta.store(state + 2, 0.0);
+        delta.store(state + ANGULAR_WORD, 0.0);
+        delta.store(state + ANGULAR_WORD + 1, 0.0);
+        delta.store(state + ANGULAR_WORD + 2, 0.0);
+        ok_flags.store(index, 0.0);
+    }
 }
 
 /// Friction basis `[t1, t2]` from the packed primary tangent: `t2 = t1 × n`.
@@ -3535,6 +3702,10 @@ fn stamp_scene_joint_rows<A: StorageAccess>(
 /// (with a zeroed delta), and `-1.0` when the body is skipped by the solve gate:
 /// a fused colour sweep reduces slots with `max`, so skipped slots stay neutral
 /// while a real breakdown still clears the body's flag.
+///
+/// The same entry serves deformable particles (#350): `dof_kind` in the system
+/// record selects the top-left `3×3` solve and position-only integration, with
+/// the rest of the row assembly shared unchanged.
 #[gpu_entry(compute(threads(64)))]
 // Eight separate arguments are the fixed wgpu binding ABI, not a Rust data API.
 #[allow(clippy::too_many_arguments)]
@@ -3685,6 +3856,14 @@ pub fn cs_main_multi(
             }
             row_index += 1;
         }
+    }
+    let dof_kind = systems.load(base + MULTI_DOF_KIND_WORD) as u32;
+    if dof_kind == DOF_KIND_PARTICLE {
+        // The row assembly above is the whole 6×6; a particle's exact block is
+        // its top-left 3×3 (linear-only rows, no angular DOF). Only the solve
+        // and the pose integration differ from the rigid path.
+        solve_particle_lane(&h, &b, &poses, &delta, &ok_flags, index);
+        return;
     }
     let mut x = [0.0f32; DOF];
     // The CPU `solve_body` solves `h · dx = -rhs` (the Newton step against the
@@ -4015,5 +4194,62 @@ mod tests {
             }
             row += 1;
         }
+    }
+
+    #[test]
+    fn solve_3x3_solves_an_spd_block_and_reports_breakdown() {
+        // `ok` is `1.0` on success and `0.0` on breakdown; the flag boundary.
+        const SOLVED: f32 = 0.5;
+        // h = [[4, 1, 0], [1, 3, 1], [0, 1, 2]] (SPD), b = [1, 2, 3].
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        put(&mut h, 0, 0, 4.0);
+        put(&mut h, 1, 0, 1.0);
+        put(&mut h, 1, 1, 3.0);
+        put(&mut h, 2, 0, 0.0);
+        put(&mut h, 2, 1, 1.0);
+        put(&mut h, 2, 2, 2.0);
+        let b = [1.0f32, 2.0, 3.0];
+        let mut x = [0.0f32; LINEAR];
+        assert!(solve_3x3(&h, &b, &mut x) > SOLVED);
+        // Residual h·x must equal b (the solve is exact in exact arithmetic;
+        // f32 leaves a few ulps). `h` stores the lower triangle only.
+        let mut row = 0usize;
+        while row < 3 {
+            let mut sum = 0.0f32;
+            let mut col = 0usize;
+            while col < 3 {
+                let entry = if col <= row {
+                    h[row * DOF + col]
+                } else {
+                    h[col * DOF + row]
+                };
+                sum += entry * x[col];
+                col += 1;
+            }
+            assert!(
+                (sum - b[row]).abs() < 1e-5,
+                "row {row}: {sum} != {}",
+                b[row]
+            );
+            row += 1;
+        }
+        // A non-positive pivot is a breakdown, and only the linear block counts:
+        // the angular half may be degenerate without affecting the solve.
+        let mut h = [0.0f32; MATRIX_ELEMS];
+        put(&mut h, 0, 0, 1.0);
+        put(&mut h, 1, 1, -1.0);
+        put(&mut h, 2, 2, 1.0);
+        let mut x = [0.0f32; LINEAR];
+        assert!(solve_3x3(&h, &b, &mut x) <= SOLVED);
+    }
+
+    #[test]
+    // qual:allow(test_quality, no_sut) reason: "ABI pin: the constant record layout is the subject, there is no runtime object to exercise"
+    fn scene_element_abi_is_reserved_at_thirty_two_words() {
+        // The element region is empty in M0, but its record layout is part of
+        // the scene ABI: #350 fixes it at 32 words so host packing and kernel
+        // cannot drift when M1 starts reading it.
+        assert_eq!(SCENE_ELEMENT_WORDS, 32);
+        assert_eq!(SCENE_ELEMENT_WORDS as usize * 4, 128);
     }
 }

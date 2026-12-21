@@ -63,6 +63,7 @@
 
 mod avbd;
 mod avbd_coloring;
+mod avbd_deform;
 mod avbd_dual;
 mod avbd_joint;
 mod avbd_scene;
@@ -80,6 +81,9 @@ pub use avbd::{
     avbd_stamp_angular_row_cpu, avbd_stamp_row_cpu, avbd_stub_wgsl,
 };
 pub use avbd_coloring::{GpuAvbdColoring, GpuAvbdEdge};
+pub use avbd_deform::{
+    AvbdDeformReference, AvbdDeformScene, avbd_deform_reference_dual, avbd_deform_reference_sweep,
+};
 pub use avbd_dual::{
     AVBD_DUAL_ENTRY, GPU_AVBD_DUAL_STRIDE, GpuAvbdDual, GpuAvbdDualUpdate, WgpuAvbdDualSolver,
     avbd_dual_update_scalar, avbd_dual_wgsl,
@@ -235,6 +239,24 @@ pub enum GpuDispatchError {
     /// The staged scene lock was poisoned by a previous failure.
     #[error("staged scene state is unavailable after a poisoned lock")]
     SceneStatePoisoned,
+    /// A system record carries a `dof_kind` the kernel does not define.
+    #[error("body {body} has unknown dof_kind {kind}")]
+    UnknownDofKind {
+        /// Vertex whose record is malformed.
+        body: usize,
+        /// The unknown kind value.
+        kind: f32,
+    },
+    /// A particle stages rows the M0 kernel does not solve yet.
+    #[error("particle {body} stages {row} = {value}, which M0 does not support")]
+    UnsupportedParticleRow {
+        /// Vertex whose record carries the row.
+        body: usize,
+        /// Name of the unsupported field.
+        row: &'static str,
+        /// Staged value.
+        value: f32,
+    },
 }
 
 /// Wait for submitted device work without discarding backend polling errors.

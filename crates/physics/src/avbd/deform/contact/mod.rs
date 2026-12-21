@@ -224,6 +224,15 @@ impl SoftContact {
         self
     }
 
+    /// Step-start normal residual `c0` stored at generation (positive when
+    /// separated, the AVBD Taylor point of the primal and dual).
+    ///
+    /// Read by the GPU projection: it encodes `c0` into the packed signed gap.
+    #[cfg(feature = "gpu")]
+    pub(super) fn taylor_c0(&self) -> f32 {
+        self.c0
+    }
+
     /// Copy up to [`MAX_SIDE`] weighted entries into a side array.
     fn fill(
         slots: &mut [WeightedParticle; MAX_SIDE],
@@ -287,7 +296,7 @@ impl SoftContact {
     ///
     /// `pos`/`pos0` are particle positions now and at step start; `rigid`
     /// returns the world contact point now and at step start.
-    fn residuals(
+    pub(super) fn residuals(
         &self,
         mut pos: impl FnMut(ParticleRef) -> Vec3,
         mut pos0: impl FnMut(ParticleRef) -> Vec3,
