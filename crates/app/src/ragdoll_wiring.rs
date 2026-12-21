@@ -7,8 +7,8 @@
 
 use glam::{Quat, Vec3};
 use ornis_animation::{
-    JointMask, JointTrs, MaskId, RagdollBlend, RagdollDesc, RagdollError, RagdollFade, RagdollMode,
-    Skeleton,
+    JointMask, JointTrs, MaskId, RagdollBlend, RagdollCompute, RagdollDesc, RagdollError,
+    RagdollFade, RagdollMode, Skeleton,
 };
 use ornis_core::units::Clamped01;
 use ornis_core::{Entity, Seconds, SmartStore};
@@ -90,6 +90,7 @@ fn install_ragdoll(
     store.register::<RagdollRuntime>();
     store.register::<RagdollBlend>();
     store.register::<RagdollMode>();
+    store.register::<RagdollCompute>();
     store.insert_cold(root, desc);
     store.insert(root, runtime);
     store.insert(
@@ -103,6 +104,9 @@ fn install_ragdoll(
         },
     );
     store.insert(root, RagdollMode::Animated);
+    // A reinstall owns the root anew: the compute placement of the replaced
+    // chain does not survive it (the GPU blend is an explicit opt-in again).
+    store.insert(root, RagdollCompute::Cpu);
     spawn_proxies(store, root, links);
     Ok(())
 }
@@ -159,6 +163,9 @@ fn clear_proxies(store: &mut SmartStore, root: Entity) -> usize {
 pub fn clear_ragdoll(store: &mut SmartStore, root: Entity) -> bool {
     let had = crate::anim_wiring::clear_root_lanes::<RagdollDesc, RagdollRuntime>(store, root);
     crate::anim_wiring::clear_root_hot_lanes::<RagdollBlend, RagdollMode>(store, root);
+    if let Some(mut computes) = store.write_lane::<RagdollCompute>() {
+        computes.remove(root);
+    }
     clear_proxies(store, root);
     if let Some(mut fades) = store.write_lane::<RagdollFade>() {
         fades.remove(root);
@@ -299,6 +306,26 @@ pub fn set_ragdoll_weight(store: &mut SmartStore, root: Entity, joint: usize, w:
         return false;
     };
     *pin = Some(Clamped01::new(w));
+    true
+}
+
+// qual:api — typed compute-placement switch for hosts; in-tree callers land
+// with the gameplay bindings, hosts own the policy.
+/// Chooses where the ragdoll pose blend runs ([`RagdollCompute`], §4.1):
+/// `Cpu` (the default, the sample stage) or `Gpu` (inside the GPU IK pass,
+/// which then admits a live ragdoll root instead of falling back to the CPU).
+/// The mode only matters together with `IkMode::Gpu`; the drive targets keep
+/// coming from the sample stage either way, because the hinge servos live in
+/// the CPU chain. Returns `false` (writing nothing) without an installed
+/// ragdoll on the root.
+pub fn set_ragdoll_compute(store: &mut SmartStore, root: Entity, mode: RagdollCompute) -> bool {
+    let installed = store
+        .read_lane::<RagdollBlend>()
+        .is_some_and(|blends| blends.contains(root));
+    if !installed {
+        return false;
+    }
+    store.insert(root, mode);
     true
 }
 
@@ -584,6 +611,33 @@ mod tests {
                 .and_then(|m| m.get(root).copied()),
             Some(RagdollMode::Animated)
         );
+    }
+
+    #[test]
+    fn ragdoll_compute_is_opt_in_and_owned_by_the_install() {
+        let mut store = SmartStore::new();
+        let root = store.create_entity();
+        store.register::<Skeleton>();
+        store.insert(root, chain());
+        // No chain: the switch writes nothing (and does not create the lane).
+        assert!(!set_ragdoll_compute(&mut store, root, RagdollCompute::Gpu));
+        assert!(store.read_lane::<RagdollCompute>().is_none());
+        set_ragdoll(&mut store, root, desc(), Vec3::new(0.0, -9.8, 0.0)).unwrap();
+        let read = |store: &SmartStore| {
+            store
+                .read_lane::<RagdollCompute>()
+                .and_then(|lane| lane.get(root).copied())
+        };
+        assert_eq!(read(&store), Some(RagdollCompute::Cpu), "install is opt-in");
+        assert!(set_ragdoll_compute(&mut store, root, RagdollCompute::Gpu));
+        assert_eq!(read(&store), Some(RagdollCompute::Gpu));
+        // A reinstall owns the root anew: the placement resets.
+        set_ragdoll(&mut store, root, desc(), Vec3::new(0.0, -9.8, 0.0)).unwrap();
+        assert_eq!(read(&store), Some(RagdollCompute::Cpu));
+        // Clearing the ragdoll drops the placement with it.
+        assert!(set_ragdoll_compute(&mut store, root, RagdollCompute::Gpu));
+        assert!(clear_ragdoll(&mut store, root));
+        assert_eq!(read(&store), None);
     }
 
     #[test]

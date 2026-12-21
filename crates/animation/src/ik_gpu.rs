@@ -27,7 +27,9 @@
 
 use glam::{Mat4, Vec3};
 
-use crate::{IkStack, JointId, JointLimits, JointTrs, Skeleton, SpineCurves, SpineLut};
+use crate::{
+    IkStack, JointId, JointLimits, JointTrs, RagdollBlend, Skeleton, SpineCurves, SpineLut,
+};
 
 /// How a skeleton root's IK runs: on the host or in the GPU compute pass.
 ///
@@ -87,6 +89,39 @@ pub struct IkJointLocal {
 
 /// Words per [`IkJointLocal`] record.
 pub const IK_JOINT_LOCAL_WORDS: u32 = 12;
+
+/// One joint of the ragdoll blend as a storage record: the physical local
+/// transform (`docs/ragdoll-design.md` §4.1; its scale is unused — the blend
+/// keeps the animated scale) and the live blend weight (`1` = physics).
+///
+/// Packed by [`pack_ik_ragdoll`] from [`RagdollBlend`]; the GPU IK pass
+/// blends it over its working locals after the effectors and before FK when
+/// the root record flags it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct IkRagdollJoint {
+    /// Physical local translation (`xyz`, `w = 0`).
+    pub translation: [f32; 4],
+    /// Physical local rotation `xyzw`.
+    pub rotation: [f32; 4],
+    /// Live blend weight in lane 0, the rest padding.
+    pub weight: [f32; 4],
+}
+
+/// Words per [`IkRagdollJoint`] record.
+pub const IK_RAGDOLL_JOINT_WORDS: u32 = 12;
+
+impl IkRagdollJoint {
+    /// Packs one physical local pose and its weight (the scale of `trs` is
+    /// dropped: the blend never takes physics scale).
+    pub fn from_parts(trs: &JointTrs, weight: ornis_core::units::Clamped01) -> Self {
+        Self {
+            translation: trs.translation.extend(0.0).to_array(),
+            rotation: trs.rotation.to_array(),
+            weight: [weight.get(), 0.0, 0.0, 0.0],
+        }
+    }
+}
 
 impl IkJointLocal {
     /// Packs one local transform.
@@ -335,8 +370,11 @@ pub struct IkRootMeta {
     pub slot_list_offset: u32,
     /// Number of palette slots at [`IkRootMeta::slot_list_offset`].
     pub slot_count: u32,
+    /// Whether the pass blends a staged ragdoll pose (`0`/`1`): the records
+    /// are [`IkRagdollJoint`] entries indexed by joint in the ragdoll buffer.
+    pub ragdoll_enabled: u32,
     /// Padding to the record stride.
-    pub _pad: [u32; 4],
+    pub _pad: [u32; 3],
 }
 
 /// Words per [`IkRootMeta`] record.
@@ -371,7 +409,8 @@ impl IkRootMeta {
             base_weight: base.weight,
             slot_list_offset: 0,
             slot_count: 0,
-            _pad: [0; 4],
+            ragdoll_enabled: 0,
+            _pad: [0; 3],
         }
     }
 }
@@ -423,8 +462,11 @@ pub enum IkGpuFallback {
     #[error("an ik effector names a joint outside the skeleton")]
     EffectorOutOfRange,
     /// A [`RagdollBlend`](crate::RagdollBlend) with a live joint weight sits
-    /// on the root: it consumes the post-IK rotations and blends after IK.
-    /// An all-zero blend (`RagdollMode::Animated`) is admitted.
+    /// on the root and its blend is not staged for the GPU
+    /// ([`RagdollCompute::Gpu`](crate::RagdollCompute) absent): it consumes
+    /// the post-IK rotations and blends after IK. An all-zero blend
+    /// (`RagdollMode::Animated`) is admitted, and so is a live blend whose
+    /// GPU records are staged.
     #[error("ragdoll blend is active on the root")]
     Ragdoll,
     /// A joint track of a shaping clip is bound to a hierarchy node, and the
@@ -452,6 +494,11 @@ pub struct IkGpuRequest<'a> {
     /// Whether a [`RagdollBlend`](crate::RagdollBlend) lane entry with a live
     /// weight exists (an all-zero Animated blend does not count).
     pub ragdoll: bool,
+    /// Whether that live blend is staged for the GPU pass
+    /// ([`RagdollCompute::Gpu`](crate::RagdollCompute) on the root and the
+    /// records packed): only then may the root leave the CPU path with a
+    /// live ragdoll weight.
+    pub ragdoll_gpu: bool,
     /// Whether a [`RetargetMap`](crate::RetargetMap) sits on the root.
     pub retargeted: bool,
     /// Whether the root's skinned meshes stage the GPU palette.
@@ -517,7 +564,7 @@ impl IkGpuRequest<'_> {
         {
             return Err(IkGpuFallback::EffectorOutOfRange);
         }
-        if self.ragdoll {
+        if self.ragdoll && !self.ragdoll_gpu {
             return Err(IkGpuFallback::Ragdoll);
         }
         if pose.node_tracks && !self.retargeted {
@@ -551,6 +598,32 @@ pub fn pack_ik_joint_locals(locals: &[JointTrs], out: &mut Vec<u32>) {
     for trs in locals {
         extend_record(out, &IkJointLocal::from_trs(trs));
     }
+}
+
+/// Packs the ragdoll blend of one root into [`IK_RAGDOLL_JOINT_WORDS`]-word
+/// records, returning whether the blend is stageable.
+///
+/// Refuses (leaving `out` empty) when the physical pose or the weight table
+/// is out of step with the other, or a physical lane is non-finite: the CPU
+/// blend would skip such a frame too (`apply_ragdoll`), and a GPU path must
+/// then stay on the CPU rather than blend garbage. `out` is cleared and
+/// refilled so a frame reuses the buffer.
+pub fn pack_ik_ragdoll(blend: &RagdollBlend, out: &mut Vec<u32>) -> bool {
+    out.clear();
+    if blend.physical.len() != blend.weights.len() {
+        return false;
+    }
+    if !blend
+        .physical
+        .iter()
+        .all(|trs| trs.translation.is_finite() && trs.rotation.is_finite() && trs.scale.is_finite())
+    {
+        return false;
+    }
+    for (trs, weight) in blend.physical.iter().zip(&blend.weights) {
+        extend_record(out, &IkRagdollJoint::from_parts(trs, *weight));
+    }
+    true
 }
 
 /// Packs the effectors of `stack` into [`IK_EFFECTOR_WORDS`]-word records
@@ -802,6 +875,7 @@ mod tests {
             pose: Some(pose),
             skeleton,
             ragdoll: false,
+            ragdoll_gpu: false,
             retargeted: false,
             palette_fits: true,
         }
@@ -842,6 +916,14 @@ mod tests {
         assert_eq!(offset_of!(IkRootMeta, base_weight), 100);
         assert_eq!(offset_of!(IkRootMeta, slot_list_offset), 104);
         assert_eq!(offset_of!(IkRootMeta, slot_count), 108);
+        assert_eq!(offset_of!(IkRootMeta, ragdoll_enabled), 112);
+        assert_eq!(
+            size_of::<IkRagdollJoint>(),
+            IK_RAGDOLL_JOINT_WORDS as usize * 4
+        );
+        assert_eq!(offset_of!(IkRagdollJoint, translation), 0);
+        assert_eq!(offset_of!(IkRagdollJoint, rotation), 16);
+        assert_eq!(offset_of!(IkRagdollJoint, weight), 32);
     }
 
     #[test]
@@ -857,6 +939,40 @@ mod tests {
         // Reusing the buffer replaces, never appends.
         pack_ik_joint_locals(&locals[..2], &mut words);
         assert_eq!(words.len(), 2 * IK_JOINT_LOCAL_WORDS as usize);
+    }
+
+    #[test]
+    fn ragdoll_packing_carries_pose_and_weight() {
+        let blend = RagdollBlend {
+            physical: vec![
+                JointTrs {
+                    translation: Vec3::new(0.25, -0.5, 0.75),
+                    rotation: Quat::from_rotation_x(0.4),
+                    scale: Vec3::splat(7.0),
+                },
+                JointTrs::IDENTITY,
+            ],
+            weights: vec![Clamped01::new(0.5), Clamped01::ZERO],
+            ..Default::default()
+        };
+        let mut words = Vec::new();
+        assert!(pack_ik_ragdoll(&blend, &mut words));
+        let records: &[IkRagdollJoint] = bytemuck::cast_slice(&words);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].translation, [0.25, -0.5, 0.75, 0.0]);
+        assert_eq!(records[0].rotation, Quat::from_rotation_x(0.4).to_array());
+        assert_eq!(records[0].weight, [0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(records[1].weight, [0.0, 0.0, 0.0, 0.0]);
+        // The physical scale is never staged: the blend keeps the animated one.
+        assert_eq!(records[0].translation[3], 0.0);
+        // A length mismatch or a non-finite physical lane refuses, empty.
+        let mut broken = blend.clone();
+        broken.weights.pop();
+        assert!(!pack_ik_ragdoll(&broken, &mut words));
+        assert!(words.is_empty(), "no partial record");
+        let mut broken = blend;
+        broken.physical[1].translation.x = f32::NAN;
+        assert!(!pack_ik_ragdoll(&broken, &mut words));
     }
 
     #[test]
@@ -1007,6 +1123,10 @@ mod tests {
         let mut req = request(&stack, &local, &rig);
         req.ragdoll = true;
         assert_eq!(req.admit(), Err(IkGpuFallback::Ragdoll));
+        // A live ragdoll whose blend records are staged is admitted: the
+        // kernel blends it before FK and the palette write.
+        req.ragdoll_gpu = true;
+        assert!(req.admit().is_ok());
         let mut bound = local.clone();
         bound.node_tracks = true;
         assert_eq!(

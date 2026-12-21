@@ -27,6 +27,9 @@ pub const SCRATCH: u32 = 4;
 pub const PALETTES: u32 = 5;
 /// Binding 6: palette slot list (read-only): every slot of the root's meshes.
 pub const SLOTS: u32 = 6;
+// Binding 7 is the ragdoll blend record stream (`RAGDOLL_JOINT_WORDS` each),
+// declared by `cs_main`'s last storage parameter; no layout constant names it
+// because the kernel reads it only through record offsets.
 
 // ── Per-root record (mirrors `IkRootMeta`) ───────────────────────────
 
@@ -56,6 +59,8 @@ pub const META_BASE_WEIGHT: u32 = 25;
 pub const META_SLOT_LIST_OFFSET: u32 = 26;
 /// Word of the palette slot count.
 pub const META_SLOT_COUNT: u32 = 27;
+/// Word of the ragdoll blend flag (`0`/`1`).
+pub const META_RAGDOLL_ENABLED: u32 = 28;
 
 // ── Local pose record (mirrors `IkJointLocal`) ───────────────────────
 
@@ -138,6 +143,17 @@ pub const SCRATCH_AIM_PARENT_MID: u32 = 4;
 pub const SCRATCH_AIM_DELTA_ROOT: u32 = 8;
 /// Aim word: solved hinge delta.
 pub const SCRATCH_AIM_DELTA_MID: u32 = 12;
+
+// ── Ragdoll blend record (mirrors `IkRagdollJoint`) ──────────────────
+
+/// Words per ragdoll blend record.
+pub const RAGDOLL_JOINT_WORDS: u32 = 12;
+/// Word of the physical local translation (`xyz`, `w` padding).
+pub const RAGDOLL_TRANSLATION: u32 = 0;
+/// Word of the physical local rotation (`xyzw`).
+pub const RAGDOLL_ROTATION: u32 = 4;
+/// Word of the live blend weight (lane 0, rest padding).
+pub const RAGDOLL_WEIGHT: u32 = 8;
 
 // ── Palette storage ─────────────────────────────────────────────────
 

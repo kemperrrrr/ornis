@@ -5,9 +5,9 @@
 //! One invocation per root record. The pass copies the root's pre-IK local
 //! pose into scratch, runs the §8.7 base pull, applies every effector in
 //! order (each solver refills FK first, exactly like the CPU reference),
-//! then composes model matrices with the root transform and full local
-//! matrices and writes `SkinJoint` records (skin matrix + inverse
-//! transpose) into the root's palette slot.
+//! optionally blends the staged ragdoll pose, then composes model matrices
+//! with the root transform and full local matrices and writes `SkinJoint`
+//! records (skin matrix + inverse transpose) into the root's palette slot.
 //!
 //! Every stage mirrors `ornis-animation`'s CPU solvers operation for
 //! operation; see [`crate::math`] for why the formulation is copied rather
@@ -23,13 +23,14 @@ use crate::layout::{
     EFFECTOR_WORDS, EFFECTORS, JOINT_LOCAL_WORDS, JOINT_NONE, KIND_CCD, KIND_CONE, KIND_CURVE,
     KIND_HINGE, KIND_LOOK_AT, KIND_POLE_TWO_BONE, KIND_SWING_TWIST, KIND_THREE_BONE, KIND_TWO_BONE,
     LAST_LANE, LOCALS, META_BASE_ENABLED, META_BASE_JOINT, META_BASE_WEIGHT, META_EFFECTOR_COUNT,
-    META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET, META_ROOT,
-    META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET, PALETTE_JOINT_WORDS,
-    PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES, ROOT_META_WORDS, ROOTS, SCRATCH,
-    SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID, SCRATCH_AIM_PARENT_ROOT,
-    SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS, SCRATCH_MODEL, SCRATCH_ROTATION,
-    SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON, SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS,
-    SKELETON_PARENT, SLOTS,
+    META_EFFECTOR_OFFSET, META_JOINT_COUNT, META_LOCALS_OFFSET, META_MODELS_OFFSET,
+    META_RAGDOLL_ENABLED, META_ROOT, META_SKELETON_OFFSET, META_SLOT_COUNT, META_SLOT_LIST_OFFSET,
+    PALETTE_JOINT_WORDS, PALETTE_MATRIX, PALETTE_NORMAL, PALETTE_SLOT_WORDS, PALETTES,
+    RAGDOLL_JOINT_WORDS, RAGDOLL_ROTATION, RAGDOLL_TRANSLATION, RAGDOLL_WEIGHT, ROOT_META_WORDS,
+    ROOTS, SCRATCH, SCRATCH_AIM_DELTA_MID, SCRATCH_AIM_DELTA_ROOT, SCRATCH_AIM_PARENT_MID,
+    SCRATCH_AIM_PARENT_ROOT, SCRATCH_FK_POSITION, SCRATCH_FK_ROTATION, SCRATCH_JOINT_WORDS,
+    SCRATCH_MODEL, SCRATCH_ROTATION, SCRATCH_SCALE, SCRATCH_TRANSLATION, SKELETON,
+    SKELETON_INVERSE_BIND, SKELETON_JOINT_WORDS, SKELETON_PARENT, SLOTS,
 };
 use crate::math::{M4, Quat, V3, V4, abs_f32, finite};
 
@@ -1836,7 +1837,7 @@ fn stage_locals(
 #[gpu_entry(compute(threads(64)))]
 #[allow(clippy::too_many_arguments)]
 // qual:allow(iosp) reason: "a GPU kernel: every storage read and write is a call and the solver branches are logic; there is no allocatable host state to split out"
-// qual:allow(srp, max_parameters=8) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
+// qual:allow(srp, max_parameters=9) reason: "a dispatch stage takes its buffers and block offsets together; one record of the pass, not separable concerns"
 pub fn cs_main(
     id: u32,
     #[gpu(storage_buffer, group = 0, binding = 0, read_only)] roots: Storage<u32>,
@@ -1846,6 +1847,7 @@ pub fn cs_main(
     #[gpu(storage_buffer, group = 0, binding = 4)] scratch: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 5)] palettes: Storage<u32, ReadWrite>,
     #[gpu(storage_buffer, group = 0, binding = 6, read_only)] slots: Storage<u32>,
+    #[gpu(storage_buffer, group = 0, binding = 7, read_only)] ragdoll: Storage<u32>,
 ) {
     let root_count = roots.len() / ROOT_META_WORDS;
     if id >= root_count {
@@ -1883,6 +1885,36 @@ pub fn cs_main(
         effector_offset,
         effector_count,
     );
+    // The ragdoll blends after every effector (IK, limits, curves), exactly
+    // where the CPU sample stage applies it over the solved local pose:
+    // translation lerps toward the physical one, rotation slerps, the
+    // animated scale stays (physics carries none), weight 0 is a no-op.
+    if roots.load(meta + META_RAGDOLL_ENABLED) != 0 {
+        let mut joint = 0u32;
+        while joint < joint_count {
+            let at = joint * RAGDOLL_JOINT_WORDS;
+            let weight = load_f32(&ragdoll, at + RAGDOLL_WEIGHT);
+            if weight > 0.0 {
+                let keep = 1.0 - weight;
+                let local_t = local_translation(&scratch, base, joint);
+                let physical_t = load_v3(&ragdoll, at + RAGDOLL_TRANSLATION);
+                store_v3(
+                    &scratch,
+                    base + joint * SCRATCH_JOINT_WORDS + SCRATCH_TRANSLATION,
+                    local_t.scale_v3(keep).add(physical_t.scale_v3(weight)),
+                );
+                let local_r = local_rotation(&scratch, base, joint);
+                let physical_r = load_quat(&ragdoll, at + RAGDOLL_ROTATION);
+                set_local_rotation(
+                    &scratch,
+                    base,
+                    joint,
+                    local_r.quat_slerp(physical_r, weight),
+                );
+            }
+            joint += 1;
+        }
+    }
     write_palette(
         &roots,
         meta,

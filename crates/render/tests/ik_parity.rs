@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=580) reason: "one gate binary: the scene, the reference and the readback are one test file; splitting it would duplicate the harness"
+// qual:allow(srp, file_length=700) reason: "one gate binary: the scene, the reference and the readback are one test file, now including the ragdoll blend parity; splitting it would duplicate the harness"
 //! GPU-IK palette parity (issue #381): the compute pass `IK → FK →`
 //! palette` must write the same `SkinJoint` records as the CPU reference
 //! `apply_ik_stack` → `compose_model_matrices` → `skinning_matrices` →
@@ -21,9 +21,10 @@ mod common;
 use glam::{Mat4, Quat, Vec3};
 use ornis_animation::{
     BasePull, CPU_GPU_TOLERANCE, CcdIk, ClipId, ConeLimit, Effector, HingeLimit, IkLocalPose,
-    IkMode, IkStack, JointId, JointLimits, JointPose, JointTrack, Key, KeyTrack, LookAt, SkelClip,
-    SkelPlayer, SkelSampleSystem, Skeleton, SkinnedMesh, SpineCurve, SpineCurves, SpineLut,
-    SwingTwistLimit, ThreeBoneIk, TwoBoneIk, TwoBonePole, joint_normal_matrix, skinning_matrices,
+    IkMode, IkStack, JointId, JointLimits, JointPose, JointTrack, JointTrs, Key, KeyTrack, LookAt,
+    RagdollBlend, RagdollCompute, SkelClip, SkelPlayer, SkelSampleSystem, Skeleton, SkinnedMesh,
+    SpineCurve, SpineCurves, SpineLut, SwingTwistLimit, ThreeBoneIk, TwoBoneIk, TwoBonePole,
+    joint_normal_matrix, skinning_matrices,
 };
 use ornis_assets::scene::{MaterialDesc, MeshDesc, TransformDesc};
 use ornis_core::units::{Clamped01, Seconds};
@@ -140,6 +141,26 @@ fn stack(weight: f32, target: Vec3, with_ccd: bool) -> IkStack {
     }
 }
 
+/// A physical ragdoll pose deviating from the animated one, blended at one
+/// uniform weight per joint (the scale is unused by the blend).
+fn ragdoll(weight: f32) -> RagdollBlend {
+    RagdollBlend {
+        physical: (0..JOINTS)
+            .map(|index| {
+                let joint = index as f32 + 1.0;
+                JointTrs {
+                    translation: Vec3::new(0.08, -0.04, 0.02) * joint,
+                    rotation: Quat::from_rotation_x(0.2 * joint)
+                        * Quat::from_rotation_z(-0.1 * joint),
+                    scale: Vec3::ONE,
+                }
+            })
+            .collect(),
+        weights: vec![Clamped01::new(weight); JOINTS],
+        ..Default::default()
+    }
+}
+
 /// Registers every lane the IK scene touches.
 fn register(store: &mut SmartStore) {
     store.register::<SkelPlayer>();
@@ -153,11 +174,16 @@ fn register(store: &mut SmartStore) {
     store.register::<JointLimits>();
     store.register::<SpineCurves>();
     store.register::<SpineLut>();
+    store.register::<RagdollBlend>();
+    store.register::<RagdollCompute>();
     store.register_cold::<SkelClip>();
 }
 
-/// One skinned triangle driven by the IK skeleton at `weight`.
-fn world(stack: IkStack) -> (ornis_core::Engine, Entity, Entity) {
+/// One skinned triangle driven by the IK skeleton at `weight`, with an
+/// optional ragdoll blend on the root: a blend installs the GPU compute
+/// placement too, so the root stays on the GPU path exactly when the mode
+/// allows it.
+fn world(stack: IkStack, ragdoll: Option<RagdollBlend>) -> (ornis_core::Engine, Entity, Entity) {
     let mut engine = ornis_core::Engine::new();
     let store = engine.world_mut().store_mut().expect("store");
     register(store);
@@ -279,6 +305,10 @@ fn world(stack: IkStack) -> (ornis_core::Engine, Entity, Entity) {
             vec![0, 1, 2],
         ),
     );
+    if let Some(blend) = ragdoll {
+        store.insert(root, blend);
+        store.insert(root, RagdollCompute::Gpu);
+    }
     (engine, root, mesh)
 }
 
@@ -340,7 +370,20 @@ fn run_gpu(
 /// One stack's full path: sample, extract, dispatch, compare.
 // qual:allow(srp, max_parameters=6) reason: "the device, the queue and the staged stack plus its tolerance"
 fn expect_parity(device: &wgpu::Device, queue: &wgpu::Queue, stack: IkStack, tolerance: f32) {
-    let (mut engine, root, _mesh) = world(stack);
+    expect_parity_with_blend(device, queue, stack, None, tolerance);
+}
+
+/// [`expect_parity`] with an optional ragdoll blend staged on the root: the
+/// CPU sample blends it after IK (the reference) and the kernel must blend
+/// the uploaded records at the same point.
+fn expect_parity_with_blend(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    stack: IkStack,
+    ragdoll: Option<RagdollBlend>,
+    tolerance: f32,
+) {
+    let (mut engine, root, _mesh) = world(stack, ragdoll);
     engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
     engine.run_frame(1.0 / 60.0);
     let upload = {
@@ -473,7 +516,7 @@ fn meshes_of_one_root_share_one_ik_record() {
     // The extraction packs one record per skeleton root: two meshes of the
     // same root reference the same `Arc`, so the renderer dispatches one
     // solve and writes both palette slots.
-    let (mut engine, root, mesh) = world(stack(1.0, Vec3::new(1.0, 1.0, 0.5), false));
+    let (mut engine, root, mesh) = world(stack(1.0, Vec3::new(1.0, 1.0, 0.5), false), None);
     {
         let store = engine.world_mut().store_mut().expect("store");
         let skin = store
@@ -591,7 +634,7 @@ fn the_parity_stack_stages_every_solver_family() {
     // No device: this pins what the GPU parity covers, so a family dropped
     // from the scene (limits, curve, pole, ...) fails here instead of
     // silently losing its parity check.
-    let (mut engine, root, _mesh) = world(stack(1.0, Vec3::new(1.0, 1.0, 0.5), false));
+    let (mut engine, root, _mesh) = world(stack(1.0, Vec3::new(1.0, 1.0, 0.5), false), None);
     engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
     engine.run_frame(1.0 / 60.0);
     let upload = {
@@ -619,11 +662,111 @@ fn the_parity_stack_stages_every_solver_family() {
 }
 
 #[test]
+fn a_gpu_ragdoll_blend_matches_the_cpu_reference() {
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    // The full weight range: 0 is the no-op, 0.5 the half blend, 1 physics.
+    for weight in [0.0, 0.5, 1.0] {
+        expect_parity_with_blend(
+            &device,
+            &queue,
+            stack(0.5, Vec3::new(1.0, 1.0, 0.5), false),
+            Some(ragdoll(weight)),
+            CPU_GPU_TOLERANCE,
+        );
+    }
+}
+
+#[test]
+fn the_ragdoll_gpu_mode_is_what_admits_the_root() {
+    // With the mode the live blend rides the GPU pass; without it (the
+    // default) the root stays on the CPU path, palette and all.
+    let (mut engine, _root, _mesh) = world(
+        stack(0.5, Vec3::new(1.0, 1.0, 0.5), false),
+        Some(ragdoll(0.5)),
+    );
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        extract_render_data(store)
+    };
+    assert!(upload.custom_meshes[0].ik.is_some(), "GPU blend admitted");
+    assert!(upload.custom_meshes[0].joint_palette.is_none());
+
+    let (mut engine, root, _mesh) = world(
+        stack(0.5, Vec3::new(1.0, 1.0, 0.5), false),
+        Some(ragdoll(0.5)),
+    );
+    {
+        let store = engine.world_mut().store_mut().expect("store");
+        store.insert(root, RagdollCompute::Cpu);
+    }
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        extract_render_data(store)
+    };
+    assert!(
+        upload.custom_meshes[0].ik.is_none(),
+        "the default mode keeps the CPU fallback"
+    );
+    assert!(upload.custom_meshes[0].joint_palette.is_some());
+}
+
+#[test]
+fn unpackable_ragdoll_data_falls_back_to_the_cpu_path() {
+    // A non-finite physical lane makes the CPU blend skip the frame; the GPU
+    // path must not stage it either (never a partial GPU result).
+    let mut broken = ragdoll(0.5);
+    broken.physical[2].translation = Vec3::splat(f32::NAN);
+    let (mut engine, _root, _mesh) =
+        world(stack(0.5, Vec3::new(1.0, 1.0, 0.5), false), Some(broken));
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        extract_render_data(store)
+    };
+    assert!(upload.custom_meshes[0].ik.is_none());
+    assert!(upload.custom_meshes[0].joint_palette.is_some());
+}
+
+#[test]
+fn the_gpu_ragdoll_blend_keeps_the_drive_targets_pre_blend() {
+    // `anim_rotations` is the sample's post-IK, pre-blend rotation: the drive
+    // servos of the chain read it on the next fixed tick, so at full weight
+    // it must still differ from the physical rotation the pose took.
+    let (mut engine, root, _mesh) = world(
+        stack(0.5, Vec3::new(1.0, 1.0, 0.5), false),
+        Some(ragdoll(1.0)),
+    );
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let store = engine.world().store().expect("store");
+    let blend = store
+        .read_lane::<RagdollBlend>()
+        .and_then(|lane| lane.get(root).cloned())
+        .expect("blend");
+    assert!(
+        blend
+            .anim_rotations
+            .iter()
+            .zip(&blend.physical)
+            .any(|(animated, physical)| *animated != physical.rotation),
+        "drives see the animated rotation, not the blended pose"
+    );
+}
+
+#[test]
 fn every_inadmissible_root_stays_on_the_cpu_path() {
-    // A live `RagdollBlend` consumes the post-IK rotations (drive targets) and
-    // blends after IK, so the root cannot leave the CPU path. (CCD is
-    // admitted now; the over-limit case lives in the extraction tests.)
-    let (mut engine, root, _mesh) = world(stack(1.0, Vec3::new(1.0, 1.0, 0.5), false));
+    // A live `RagdollBlend` without the GPU blend mode consumes the post-IK
+    // rotations (drive targets) and blends after IK, so the root cannot leave
+    // the CPU path. (CCD is admitted now; the over-limit case lives in the
+    // extraction tests.)
+    let (mut engine, root, _mesh) = world(stack(1.0, Vec3::new(1.0, 1.0, 0.5), false), None);
     {
         let store = engine.world_mut().store_mut().expect("store");
         store.register::<ornis_animation::RagdollBlend>();
