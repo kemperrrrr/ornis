@@ -50,6 +50,11 @@ rayon = "1.12"
 test-util = ["dep:pollster", "dep:ornis-wasm2gpu-testkit"]
 
 [dev-dependencies]
+# A self dev-dependency unifies `test-util` into every test and bench build of
+# this package (integration tests are separate crate roots that never compile
+# the library under `cfg(test)`), so the shared GPU-test context stays
+# reachable from them without turning the feature on for production builds.
+ornis-render = { path = ".", features = ["test-util"] }
 png = "0.18"
 proptest = "1"
 wgpu = "31"

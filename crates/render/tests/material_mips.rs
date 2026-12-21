@@ -249,12 +249,10 @@ fn ktx2_authored_mips_sample_on_fallback_and_native_devices() {
         verify_ktx_mips(&device, &queue, &image, TextureEncoding::Rgba8);
         let features = texture_compression_features(adapter.features());
         if !features.is_empty() {
+            // The same shared context serializes this device creation with
+            // every other GPU gate (#527).
             let (native_device, native_queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                    required_features: features,
-                    ..Default::default()
-                }))
-                .unwrap();
+                ornis_render::gpu_test::device(features, false).unwrap();
             verify_ktx_mips(
                 &native_device,
                 &native_queue,
@@ -326,7 +324,7 @@ fn verify_ktx_mips(
 }
 
 fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-    let result = pollster::block_on(common::request_device());
+    let result = common::request_device();
     if result.is_none() {
         assert!(std::env::var_os("CI").is_none(), "CI requires lavapipe");
         eprintln!("SKIP: no wgpu adapter");
@@ -370,11 +368,7 @@ fn non_block_aligned_basis_and_native_mips_fall_back_on_compression_device() {
         eprintln!("SKIP: no compression features");
         return;
     }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features: features,
-        ..Default::default()
-    }))
-    .unwrap();
+    let (device, queue) = ornis_render::gpu_test::device(features, false).unwrap();
     for bytes in [
         include_bytes!("../../texture/tests/data/uastc-30.ktx2").as_slice(),
         include_bytes!("../../texture/tests/data/bc7-30.ktx2").as_slice(),

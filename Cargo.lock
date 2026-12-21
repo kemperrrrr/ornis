@@ -4454,6 +4454,7 @@ dependencies = [
  "ornis-gpu-volume-probe",
  "ornis-macros",
  "ornis-mesh-editor",
+ "ornis-render",
  "ornis-schedule",
  "ornis-texture",
  "ornis-wasm2gpu-testkit",

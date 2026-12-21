@@ -77,7 +77,7 @@ fn frame_spec() -> FrameSpec {
 /// Runs `gate` with a device pair, or prints the single SKIP note and
 /// returns when no adapter exists — the only SKIP branch in this file.
 fn with_device(gate: impl FnOnce(&wgpu::Device, &wgpu::Queue)) {
-    let Some((_, device, queue)) = pollster::block_on(common::request_device()) else {
+    let Some((_, device, queue)) = common::request_device() else {
         eprintln!("SKIP: no wgpu adapter (CI runs this on lavapipe)");
         return;
     };
