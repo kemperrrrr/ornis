@@ -398,6 +398,9 @@ impl SequentialImpulseEngine {
         // islands never scale below the full base budget (the resting
         // downscale starves O(depth) support propagation) plus one sweep
         // per chain level above the gate, capped — see `stack_velocity_iters`.
+        // High mass ratios additionally scale the budget with the ratio: GS
+        // moves the heavy side by only m_light/m_heavy per sweep, so the
+        // base count cannot rebuild the chain load (see `HARD_RATIO_MIN`).
         let iters_per_island: Vec<u32> = islands
             .iter()
             .map(|isl| {
@@ -414,14 +417,15 @@ impl SequentialImpulseEngine {
                     .fold(0.0f32, f32::max);
                 let adaptive =
                     self.adaptive_iters_for_island_with_pen(max_speed, max_pen, dt, base_iters);
+                let ratio = super::contacts::island_mass_ratio(&isl.bodies);
+                let mut iters = adaptive;
                 if super::contacts::stack_path_for_island(isl.manifolds.len()) {
-                    adaptive.max(super::contacts::stack_velocity_iters(
+                    iters = iters.max(super::contacts::stack_velocity_iters(
                         base_iters,
                         isl.manifolds.len(),
-                    ))
-                } else {
-                    adaptive
+                    ));
                 }
+                iters.max(super::contacts::ratio_velocity_iters(base_iters, ratio))
             })
             .collect();
         Self::dispatch_islands(islands, mode, |idx, isl| {
