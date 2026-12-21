@@ -1,3 +1,4 @@
+// qual:allow(srp, file_length=367) reason: "one GPU-IK seam on the render side: the record layout, the buffer cache and the compute pass are the whole contract"
 //! GPU IK → FK → joint palette on the render path (issue #381).
 //!
 //! The CPU reference is [`ornis_animation`]'s `apply_ik_stack` →
@@ -63,7 +64,7 @@ const EFFECTORS_BINDING: u32 = 3;
 const SCRATCH_BINDING: u32 = 4;
 const PALETTES_BINDING: u32 = 5;
 const SLOTS_BINDING: u32 = 6;
-const RAGDOLL_BINDING: u32 = 7;
+const PER_OBJECTS_BINDING: u32 = 7;
 
 /// Word of the palette slot list offset inside a root record
 /// (`IkRootMeta::slot_list_offset`).
@@ -74,6 +75,25 @@ pub const META_SLOT_COUNT: u32 = 27;
 /// Word of the ragdoll blend flag inside a root record
 /// (`IkRootMeta::ragdoll_enabled`).
 pub const META_RAGDOLL_ENABLED: u32 = 28;
+/// Word of the node-record offset inside a root record
+/// (`IkRootMeta::node_offset`, relative to the root's scratch base).
+pub const META_NODE_OFFSET: u32 = 29;
+/// Word of the node-record count inside a root record.
+pub const META_NODE_COUNT: u32 = 30;
+/// Word of the attachment-record count inside a root record (the records
+/// start at `node_offset + node_count · IK_NODE_WORDS`).
+pub const META_ATTACH_COUNT: u32 = 31;
+/// Word of the scratch base offset inside a root record
+/// (`IkRootMeta::models_offset`).
+pub const META_MODELS_OFFSET: u32 = 18;
+
+/// Words per per-object record (mirrors `PerObjectGpu`: model, normal,
+/// previous model, material id, motion flag, padding).
+pub const PER_OBJECT_WORDS: u32 = 52;
+/// Word of the model matrix inside a per-object record.
+pub const PER_OBJECT_MODEL: u32 = 0;
+/// Word of the normal matrix inside a per-object record.
+pub const PER_OBJECT_NORMAL: u32 = 16;
 
 const _: () = {
     // The record widths come from the animation contract; the kernel crate
@@ -85,6 +105,8 @@ const _: () = {
     assert!(IK_SKELETON_JOINT_WORDS == 20);
     assert!(IK_ROOT_META_WORDS == 32);
     assert!(IK_BASE_PULL_WORDS == 4);
+    assert!(ornis_animation::IK_NODE_WORDS == 36);
+    assert!(ornis_animation::IK_ATTACH_WORDS == 20);
 };
 
 /// The translated IK compute module (checked in, `--check`ed in CI).
@@ -112,7 +134,24 @@ pub struct IkEntry {
     /// [`RagdollCompute::Gpu`](ornis_animation::RagdollCompute) and the blend
     /// is packable. Empty otherwise; the root record's
     /// [`META_RAGDOLL_ENABLED`] flag then stays `0`.
+    ///
+    /// They ride the side-data buffer after the palette slot list (binding 6),
+    /// so the per-object buffer keeps binding 7 for the attach patch.
     pub ragdoll: Vec<u32>,
+    /// Node and attachment records appended to the solver scratch
+    /// ([`IK_NODE_WORDS`](ornis_animation::IK_NODE_WORDS) /
+    /// [`IK_ATTACH_WORDS`](ornis_animation::IK_ATTACH_WORDS) each): the
+    /// pre-solved node inputs, the kernel's node global-TRS output and the
+    /// attached objects' records.
+    pub nodes: Vec<u32>,
+    /// Hierarchy node of each node record, in record order (parent records
+    /// precede their children). Extraction-only: the kernel addresses records
+    /// by index.
+    pub node_entities: Vec<ornis_core::Entity>,
+    /// Entity each attachment record places, parallel to the attachment
+    /// records in [`Self::nodes`] (in record order). Staging resolves them to
+    /// their final per-object slot, which the extraction can only predict.
+    pub attach_targets: Vec<ornis_core::Entity>,
     /// Solver scratch words the records address.
     pub scratch_words: u32,
     /// Number of root records (the dispatch size).
@@ -120,6 +159,76 @@ pub struct IkEntry {
     /// Skeleton root the record belongs to: the per-root buffer cache key and
     /// the grouping identity across a root's meshes.
     pub root: ornis_core::Entity,
+}
+
+impl IkEntry {
+    /// The node/attachment words with every attachment slot resolved through
+    /// `slots` (entity → final per-object slot).
+    ///
+    /// The extraction can only predict the custom slots (they follow the
+    /// sphere instances in staged order); staging knows which entries were
+    /// actually drawn, so it patches the records here. Attachments whose
+    /// target did not stage are dropped (their node record counts shrink), so
+    /// the pass never writes a slot that belongs to another object.
+    pub fn nodes_with_slots(
+        &self,
+        slots: &std::collections::HashMap<ornis_core::Entity, u32>,
+    ) -> Vec<u32> {
+        use ornis_animation::{
+            IK_ATTACH_SLOT, IK_ATTACH_WORDS, IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET,
+            IK_NODE_WORDS,
+        };
+        let node_count = self
+            .roots
+            .get(META_NODE_COUNT as usize)
+            .copied()
+            .unwrap_or(0) as usize;
+        if node_count == 0 || self.attach_targets.is_empty() {
+            return self.nodes.clone();
+        }
+        let node_words = node_count * IK_NODE_WORDS as usize;
+        if self.nodes.len() < node_words {
+            return self.nodes.clone();
+        }
+        let node_offset = self
+            .roots
+            .get(META_NODE_OFFSET as usize)
+            .copied()
+            .unwrap_or(0);
+        let mut out: Vec<u32> = self.nodes[..node_words].to_vec();
+        let mut target = 0usize;
+        for node in 0..node_count {
+            let record = node * IK_NODE_WORDS as usize;
+            // The record stores the absolute scratch offset; the words here
+            // start at the node block.
+            let offset = (self.nodes[record + IK_NODE_ATTACH_OFFSET as usize] as usize)
+                .saturating_sub(node_offset as usize);
+            let count = self.nodes[record + IK_NODE_ATTACH_COUNT as usize] as usize;
+            let first = out.len();
+            for attach in 0..count {
+                let source = offset + attach * IK_ATTACH_WORDS as usize;
+                let resolved = self
+                    .attach_targets
+                    .get(target)
+                    .and_then(|entity| slots.get(entity))
+                    .copied();
+                target += 1;
+                let Some(slot) = resolved else {
+                    continue;
+                };
+                let start = source.min(self.nodes.len());
+                let end = (source + IK_ATTACH_WORDS as usize).min(self.nodes.len());
+                let mut words = self.nodes[start..end].to_vec();
+                words.resize(IK_ATTACH_WORDS as usize, 0);
+                words[IK_ATTACH_SLOT as usize] = slot;
+                out.extend_from_slice(&words);
+            }
+            let kept = (out.len() - first) / IK_ATTACH_WORDS as usize;
+            out[record + IK_NODE_ATTACH_OFFSET as usize] = node_offset + first as u32;
+            out[record + IK_NODE_ATTACH_COUNT as usize] = kept as u32;
+        }
+        out
+    }
 }
 
 impl Default for IkEntry {
@@ -130,6 +239,9 @@ impl Default for IkEntry {
             skeleton: Vec::new(),
             effectors: Vec::new(),
             ragdoll: Vec::new(),
+            nodes: Vec::new(),
+            node_entities: Vec::new(),
+            attach_targets: Vec::new(),
             scratch_words: 0,
             root_count: 0,
             root: ornis_core::Entity::new(0),
@@ -146,7 +258,6 @@ pub struct IkBuffers {
     effectors: wgpu::Buffer,
     scratch: wgpu::Buffer,
     slots: wgpu::Buffer,
-    ragdoll: wgpu::Buffer,
 }
 
 impl IkBuffers {
@@ -157,36 +268,54 @@ impl IkBuffers {
     const MIN_BYTES: u64 = 256;
 
     /// Set sized for `bytes` (roots exact, the rest at least the minimum).
-    fn with_sizes(device: &wgpu::Device, bytes: &[u64; 7]) -> Self {
-        let buffer = |label: &str, size: u64| {
+    fn with_sizes(device: &wgpu::Device, bytes: &[u64; 6]) -> Self {
+        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage,
                 mapped_at_creation: false,
             })
         };
+        let input = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         Self {
-            roots: buffer("ik root records", bytes[0]),
-            locals: buffer("ik local pose", bytes[1].max(Self::MIN_BYTES)),
-            skeleton: buffer("ik skeleton topology", bytes[2].max(Self::MIN_BYTES)),
-            effectors: buffer("ik effectors", bytes[3].max(Self::MIN_BYTES)),
-            scratch: buffer("ik solver scratch", bytes[4].max(Self::MIN_BYTES)),
-            slots: buffer("ik palette slots", bytes[5].max(Self::MIN_BYTES)),
-            ragdoll: buffer("ik ragdoll blend", bytes[6].max(Self::MIN_BYTES)),
+            roots: buffer("ik root records", bytes[0], input),
+            locals: buffer("ik local pose", bytes[1].max(Self::MIN_BYTES), input),
+            skeleton: buffer("ik skeleton topology", bytes[2].max(Self::MIN_BYTES), input),
+            effectors: buffer("ik effectors", bytes[3].max(Self::MIN_BYTES), input),
+            // `COPY_SRC` lets a gate read the node stage's output back; the
+            // node poses live only in the scratch.
+            scratch: buffer(
+                "ik solver scratch",
+                bytes[4].max(Self::MIN_BYTES),
+                input | wgpu::BufferUsages::COPY_SRC,
+            ),
+            // Palette slot list, then the ragdoll records (side data).
+            slots: buffer(
+                "ik palette slots and ragdoll",
+                bytes[5].max(Self::MIN_BYTES),
+                input,
+            ),
         }
+    }
+
+    /// The solver scratch buffer: per joint the working pose and FK frames,
+    /// then the aim words and the node/attachment records (see
+    /// [`IkEntry::nodes`]). The node stage writes its global TRS here, so a
+    /// reader can inspect it without a readback pass.
+    pub fn scratch(&self) -> &wgpu::Buffer {
+        &self.scratch
     }
 
     /// Whether every buffer is big enough for `bytes` and the roots binding is
     /// exactly `bytes[0]` (a larger one would inflate the root count).
-    fn fits(&self, bytes: &[u64; 7]) -> bool {
+    fn fits(&self, bytes: &[u64; 6]) -> bool {
         self.roots.size() == bytes[0]
             && self.locals.size() >= bytes[1]
             && self.skeleton.size() >= bytes[2]
             && self.effectors.size() >= bytes[3]
             && self.scratch.size() >= bytes[4]
             && self.slots.size() >= bytes[5]
-            && self.ragdoll.size() >= bytes[6]
     }
 }
 
@@ -209,6 +338,23 @@ impl IkBufferCache {
         slots: &[u32],
         history: Vec<(u32, u32)>,
     ) -> IkDraw {
+        self.stage_with_nodes(device, queue, entry, &entry.nodes, slots, history)
+    }
+
+    /// [`Self::stage`] with the node/attachment words supplied by the caller:
+    /// the extraction packs them, but the attachment slots are only final
+    /// once the per-object staging knows which entries were drawn, so the
+    /// renderer patches them on the way here.
+    // qual:allow(srp, max_parameters=6) reason: "the device, the queue, the entry, its patched node words and the two per-root lists: one staging call"
+    pub fn stage_with_nodes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entry: &IkEntry,
+        nodes: &[u32],
+        slots: &[u32],
+        history: Vec<(u32, u32)>,
+    ) -> IkDraw {
         let mut roots = entry.roots.clone();
         if let Some(first) = slots.first() {
             // The slot list lives in its own binding, so its offset is zero.
@@ -228,8 +374,8 @@ impl IkBufferCache {
             (entry.skeleton.len() as u64) * WORD_BYTES,
             (entry.effectors.len() as u64) * WORD_BYTES,
             (entry.scratch_words as u64) * WORD_BYTES,
-            (slots.len() as u64) * WORD_BYTES,
-            (entry.ragdoll.len() as u64) * WORD_BYTES,
+            // Side data: the palette slot list, then the ragdoll records.
+            ((slots.len() + entry.ragdoll.len()) as u64) * WORD_BYTES,
         ];
         let buffers = self
             .0
@@ -250,8 +396,20 @@ impl IkBufferCache {
         write(&buffers.locals, &entry.locals);
         write(&buffers.skeleton, &entry.skeleton);
         write(&buffers.effectors, &entry.effectors);
-        write(&buffers.slots, slots);
-        write(&buffers.ragdoll, &entry.ragdoll);
+        // Palette slot list, then the ragdoll records: one side-data buffer
+        // (binding 6), so the attach patch keeps binding 7.
+        let mut side: Vec<u32> = slots.to_vec();
+        side.extend_from_slice(&entry.ragdoll);
+        write(&buffers.slots, &side);
+        // The node/attachment records live after the per-joint and aim blocks
+        // of the scratch; the kernel addresses them through the meta offsets.
+        if !nodes.is_empty() {
+            let at = (roots.get(META_MODELS_OFFSET as usize).copied().unwrap_or(0)
+                + roots.get(META_NODE_OFFSET as usize).copied().unwrap_or(0))
+                as u64
+                * WORD_BYTES;
+            queue.write_buffer(&buffers.scratch, at, bytemuck::cast_slice(nodes));
+        }
         IkDraw {
             buffers,
             root_count: entry.root_count,
@@ -323,7 +481,7 @@ impl IkCompute {
                 entry(SCRATCH_BINDING, storage(false)),
                 entry(PALETTES_BINDING, storage(false)),
                 entry(SLOTS_BINDING, storage(true)),
-                entry(RAGDOLL_BINDING, storage(true)),
+                entry(PER_OBJECTS_BINDING, storage(false)),
             ],
         });
         // qual:allow(dry, fragment) reason: "the pipeline-layout bootstrap is the same wgpu sequence every compute pass needs; sharing it across modules would couple unrelated passes"
@@ -355,6 +513,7 @@ impl IkCompute {
         encoder: &mut wgpu::CommandEncoder,
         draw: &IkDraw,
         palette: &wgpu::Buffer,
+        per_object: &wgpu::Buffer,
     ) {
         if draw.root_count == 0 {
             return;
@@ -392,8 +551,8 @@ impl IkCompute {
                     resource: draw.buffers.slots.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: RAGDOLL_BINDING,
-                    resource: draw.buffers.ragdoll.as_entire_binding(),
+                    binding: PER_OBJECTS_BINDING,
+                    resource: per_object.as_entire_binding(),
                 },
             ],
         });
@@ -439,7 +598,7 @@ mod tests {
             SCRATCH_BINDING,
             PALETTES_BINDING,
             SLOTS_BINDING,
-            RAGDOLL_BINDING,
+            PER_OBJECTS_BINDING,
         ] {
             assert!(
                 bindings.contains(&(0, binding)),
@@ -447,6 +606,49 @@ mod tests {
             );
         }
         assert!(wgsl_source().contains(&format!("fn {IK_ENTRY}(")));
+    }
+
+    #[test]
+    fn attachment_slots_patch_and_unresolved_ones_drop() {
+        use ornis_animation::{
+            IK_ATTACH_SLOT, IK_ATTACH_WORDS, IK_NODE_ATTACH_COUNT, IK_NODE_ATTACH_OFFSET,
+            IK_NODE_WORDS,
+        };
+        use ornis_core::Entity;
+        let node_offset = 8u32;
+        let kept = Entity::new(3);
+        let dropped = Entity::new(4);
+        let mut nodes = vec![0u32; (IK_NODE_WORDS + 2 * IK_ATTACH_WORDS) as usize];
+        nodes[IK_NODE_ATTACH_OFFSET as usize] = node_offset + IK_NODE_WORDS;
+        nodes[IK_NODE_ATTACH_COUNT as usize] = 2;
+        nodes[IK_NODE_WORDS as usize + IK_ATTACH_SLOT as usize] = 5;
+        nodes[(IK_NODE_WORDS + IK_ATTACH_WORDS) as usize + IK_ATTACH_SLOT as usize] = 6;
+        let mut roots = vec![0u32; IK_ROOT_META_WORDS as usize];
+        roots[META_NODE_OFFSET as usize] = node_offset;
+        roots[META_NODE_COUNT as usize] = 1;
+        let entry = IkEntry {
+            roots,
+            nodes,
+            attach_targets: vec![kept, dropped],
+            ..Default::default()
+        };
+        let mut slots = std::collections::HashMap::new();
+        slots.insert(kept, 7u32);
+        let patched = entry.nodes_with_slots(&slots);
+        assert_eq!(
+            patched[IK_NODE_ATTACH_COUNT as usize], 1,
+            "only the resolved attachment survives"
+        );
+        assert_eq!(
+            patched[IK_NODE_ATTACH_OFFSET as usize],
+            node_offset + IK_NODE_WORDS,
+            "the kept record moves to the attachment block"
+        );
+        assert_eq!(
+            patched[(IK_NODE_WORDS + IK_ATTACH_SLOT) as usize],
+            7,
+            "the slot is the staged one, not the extracted guess"
+        );
     }
 
     #[test]
@@ -460,9 +662,18 @@ mod tests {
         );
         assert_eq!(PALETTE_SLOT_WORDS * 4, PALETTE_BYTE_SIZE as u32);
         assert_eq!(PALETTE_JOINT_WORDS * 128, PALETTE_SLOT_WORDS);
-        // The scratch stride holds the working local, the FK frame, the model
-        // matrix and (per root) the aim.
+        // The scratch stride holds the working local, the FK frame and the
+        // model matrix; per root the aim follows.
         const { assert!(SCRATCH_JOINT_WORDS >= 20 + 16) };
         const { assert!(SCRATCH_AIM_WORDS >= 16) };
+        // The per-object record the node stage patches is the renderer's.
+        assert_eq!(
+            PER_OBJECT_WORDS as usize * 4,
+            std::mem::size_of::<crate::renderer::PerObjectGpu>()
+        );
+        assert_eq!(
+            std::mem::offset_of!(crate::renderer::PerObjectGpu, normal_matrix) as u32 / 4,
+            PER_OBJECT_NORMAL
+        );
     }
 }

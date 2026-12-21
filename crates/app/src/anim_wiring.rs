@@ -741,15 +741,16 @@ pub fn set_control_rig(store: &mut SmartStore, root: Entity, rig: ControlRig) ->
 /// compute pass `IK → FK → palette` ([`IkMode::Gpu`]).
 ///
 /// GPU mode is a **request**, not a promise: the render admission keeps the
-/// root on the CPU path when any §5 condition fails (a CCD effector, an
-/// active ragdoll blend, node-bound joint tracks without retargeting, an
-/// over-limit or unordered skeleton, no staged skin palette), and the CPU
-/// reference keeps running either way.
+/// root on the CPU path when any §5 condition fails (an active ragdoll
+/// blend, an over-limit or unordered skeleton, no staged skin palette), and
+/// the CPU reference keeps running either way. Node-bound joint tracks are
+/// admitted since #532: the pass computes the node poses and the attached
+/// objects' records as well.
 ///
-/// In GPU mode the sample stage publishes the pre-IK local pose into
-/// [`IkLocalPose`] for the renderer to pack; switching back to CPU removes
-/// that lane entry. Returns whether `root` carries a [`Skeleton`] (nothing
-/// is written without one).
+/// In GPU mode the sample stage publishes the pre-IK local pose (and the
+/// node tracks it drives) into [`IkLocalPose`] for the renderer to pack;
+/// switching back to CPU removes that lane entry. Returns whether `root`
+/// carries a [`Skeleton`] (nothing is written without one).
 pub fn set_skel_ik_mode(store: &mut SmartStore, root: Entity, mode: IkMode) -> bool {
     if store
         .read_lane::<Skeleton>()

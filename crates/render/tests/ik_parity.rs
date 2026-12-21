@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=700) reason: "one gate binary: the scene, the reference and the readback are one test file, now including the ragdoll blend parity; splitting it would duplicate the harness"
+// qual:allow(srp, file_length=896) reason: "one gate binary: the scene, the reference and the readback are one test file, now covering the Ragdoll and node-attach paths too; splitting it would duplicate the harness"
 //! GPU-IK palette parity (issue #381): the compute pass `IK → FK →`
 //! palette` must write the same `SkinJoint` records as the CPU reference
 //! `apply_ik_stack` → `compose_model_matrices` → `skinning_matrices` →
@@ -347,7 +347,15 @@ fn run_gpu(
     let draw = cache.stage(device, queue, ik, &[SLOT], Vec::new());
     let compute = IkCompute::new(device);
     let mut encoder = device.create_command_encoder(&Default::default());
-    compute.record(device, &mut encoder, &draw, &palette);
+    // The node stage patches attached objects' records in place; this scene
+    // has no attachments, so the buffer only has to exist (one record).
+    let per_object = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ik per-object"),
+        size: 52 * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    compute.record(device, &mut encoder, &draw, &palette, &per_object);
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ik readback"),
         size: PALETTE_BYTE_SIZE as u64,
@@ -659,6 +667,357 @@ fn the_parity_stack_stages_every_solver_family() {
         assert!(kinds.contains(&kind), "missing staged kind {kind}");
     }
     let _ = root;
+}
+
+/// Scene with node-bound joint tracks and objects attached under the nodes:
+/// a three-joint chain whose nodes mirror the skeleton rest, one sphere child
+/// of joint 1 and one static custom child of joint 2.
+///
+/// Joint 2's track authors rotation only, so its node translation must keep
+/// the staged fallback (the CPU node write does the same).
+// qual:allow(complexity, max_function_lines=129) reason: "one fixture: hierarchy nodes, two attached objects, the driving clip and the skinned root; splitting it would spread a single scene's setup"
+fn node_world() -> (ornis_core::Engine, Entity, Vec<Entity>, Vec<Entity>) {
+    use ornis_animation::{ClipId, JointTrack, KeyTrack, SkelPlayer};
+    use ornis_core::units::Seconds;
+    use ornis_core::{ChildOf, GlobalTransform, Transform};
+    let mut engine = ornis_core::Engine::new();
+    let store = engine.world_mut().store_mut().expect("store");
+    register(store);
+    store.register::<Transform>();
+    store.register::<GlobalTransform>();
+    store.register::<ChildOf>();
+    store.register::<ornis_core::Children>();
+    let rest = rest();
+    // Nodes mirror the skeleton rest under one root.
+    let mut nodes: Vec<Entity> = Vec::with_capacity(JOINTS);
+    for index in 0..JOINTS {
+        let node = store.create_entity();
+        let local = Transform {
+            translation: rest[index].translation,
+            rotation: ornis_core::units::UnitQuat::IDENTITY,
+            scale: rest[index].scale,
+        };
+        store.insert(node, local);
+        store.insert(node, GlobalTransform::from_local(local));
+        if index > 0 {
+            store.insert(node, ChildOf(nodes[index - 1]));
+        }
+        nodes.push(node);
+    }
+    // Objects attached to the nodes: a sphere under joint 1, a static custom
+    // under joint 2 (the custom slot is only known at staging).
+    let sphere = store.create_entity();
+    store.insert(
+        sphere,
+        Transform::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+    );
+    store.insert(sphere, GlobalTransform::from_local(Transform::IDENTITY));
+    store.insert(sphere, ChildOf(nodes[1]));
+    store.insert(sphere, TransformDesc::IDENTITY);
+    store.insert(
+        sphere,
+        MeshDesc::Sphere {
+            radius: ornis_core::units::PositiveF32::expect_valid(0.5),
+            segments: 16,
+            rings: 12,
+        },
+    );
+    store.insert(sphere, dielectric());
+    let custom = store.create_entity();
+    store.insert(
+        custom,
+        Transform::from_translation(Vec3::new(0.0, 0.0, 1.0)),
+    );
+    store.insert(custom, GlobalTransform::from_local(Transform::IDENTITY));
+    store.insert(custom, ChildOf(nodes[2]));
+    store.insert(custom, TransformDesc::IDENTITY);
+    store.insert(
+        custom,
+        MeshDesc::Custom {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            indices: vec![0, 1, 2],
+        },
+    );
+    store.insert(custom, dielectric());
+    let playlist = store.create_entity();
+    store.insert_cold(
+        playlist,
+        SkelClip {
+            name: "nodes".to_string(),
+            duration: 10.0,
+            tracks: vec![
+                JointTrack {
+                    joint: JointId::from_raw(1),
+                    node: Some(nodes[1]),
+                    translation: translation(Vec3::new(0.25, 0.5, 0.0)),
+                    rotation: rotation(Quat::from_rotation_z(0.4)),
+                    scale: KeyTrack::linear(Vec::new()),
+                },
+                JointTrack {
+                    joint: JointId::from_raw(2),
+                    node: Some(nodes[2]),
+                    translation: KeyTrack::linear(Vec::new()),
+                    rotation: rotation(Quat::from_rotation_y(-0.3)),
+                    scale: KeyTrack::linear(Vec::new()),
+                },
+            ],
+        },
+    );
+    let root = store.create_entity();
+    store.insert(root, TransformDesc::IDENTITY);
+    store.insert(root, skeleton());
+    store.insert(root, JointPose::identity(JOINTS));
+    store.insert(
+        root,
+        SkelPlayer {
+            clip: ClipId(playlist),
+            time: Seconds::ZERO,
+            speed: Seconds::new(1.0),
+            weight: Clamped01::ONE,
+            playing: true,
+            looping: true,
+        },
+    );
+    store.insert(root, stack(1.0, Vec3::new(1.0, 1.0, 0.5), false));
+    store.insert(root, IkMode::Gpu);
+    store.insert(root, IkLocalPose::default());
+    let mesh = store.create_entity();
+    store.insert(mesh, TransformDesc::IDENTITY);
+    store.insert(
+        mesh,
+        MeshDesc::Custom {
+            positions: vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            indices: vec![0, 1, 2],
+        },
+    );
+    store.insert(mesh, dielectric());
+    store.insert(
+        mesh,
+        SkinnedMesh::new(
+            root,
+            vec![[0, 1, 0, 0], [1, 2, 0, 0], [2, 3, 0, 0]],
+            vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec![[0.0, 0.0]; 3],
+            vec![0, 1, 2],
+        ),
+    );
+    (engine, root, nodes, vec![sphere, custom])
+}
+
+/// Neutral dielectric material.
+fn dielectric() -> MaterialDesc {
+    MaterialDesc::Dielectric {
+        base_color: [0.5, 0.5, 0.5],
+        roughness: Clamped01::new(0.5),
+        emission: [0.0, 0.0, 0.0],
+        metallic: ornis_core::Metallic::new(0.0),
+    }
+}
+
+/// One dispatched frame's readable outputs: the solver scratch (node models
+/// live there) and the per-object records the node stage patches.
+struct GpuNodeFrame {
+    scratch: Vec<u32>,
+    per_object: Vec<u32>,
+}
+
+/// Model matrix at word `at` of a `u32` buffer of `f32` bits.
+fn matrix_at(words: &[u32], at: usize) -> Mat4 {
+    let mut columns = [[0.0f32; 4]; 4];
+    for (column, lane) in columns.iter_mut().enumerate() {
+        for (row, value) in lane.iter_mut().enumerate() {
+            *value = f32::from_bits(words[at + column * 4 + row]);
+        }
+    }
+    Mat4::from_cols_array_2d(&columns)
+}
+
+/// Runs the compute pass of `entry` with its attachment slots resolved and
+/// reads the scratch and per-object buffers back (test-only readback; the
+/// frame path never does this).
+// qual:allow(dry, boilerplate) reason: "the wgpu buffer/encoder boilerplate is the direct form of a one-shot dispatch"
+fn run_gpu_nodes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    entry: &ornis_render::extraction::CustomMeshEntry,
+    per_object_slots: u32,
+    resolved: &std::collections::HashMap<Entity, u32>,
+) -> GpuNodeFrame {
+    let ik = entry.ik.as_ref().expect("the root is admitted");
+    let palette = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ik palette"),
+        size: u64::from(SLOT + 1) * PALETTE_BYTE_SIZE as u64,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let per_object = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ik per-object"),
+        size: u64::from(per_object_slots) * 52 * 4,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut cache = IkBufferCache::default();
+    let nodes = ik.nodes_with_slots(resolved);
+    let draw = cache.stage_with_nodes(device, queue, ik, &nodes, &[SLOT], Vec::new());
+    let compute = IkCompute::new(device);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    compute.record(device, &mut encoder, &draw, &palette, &per_object);
+    let scratch_bytes = u64::from(ik.scratch_words) * 4;
+    let scratch_read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ik scratch readback"),
+        size: scratch_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let object_read = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ik objects readback"),
+        size: u64::from(per_object_slots) * 52 * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_buffer_to_buffer(draw.buffers.scratch(), 0, &scratch_read, 0, scratch_bytes);
+    encoder.copy_buffer_to_buffer(
+        &per_object,
+        0,
+        &object_read,
+        0,
+        u64::from(per_object_slots) * 52 * 4,
+    );
+    queue.submit(Some(encoder.finish()));
+    let read = |buffer: &wgpu::Buffer| -> Vec<u8> {
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll readback");
+        slice.get_mapped_range().expect("mapped range").to_vec()
+    };
+    let scratch = bytemuck::cast_slice::<u8, u32>(&read(&scratch_read)).to_vec();
+    let per_object = bytemuck::cast_slice::<u8, u32>(&read(&object_read)).to_vec();
+    GpuNodeFrame {
+        scratch,
+        per_object,
+    }
+}
+
+#[test]
+fn node_poses_and_attached_objects_are_written_on_the_gpu() {
+    use ornis_animation::{
+        IK_NODE_GLOBAL_ROTATION, IK_NODE_GLOBAL_SCALE, IK_NODE_GLOBAL_TRANSLATION, IK_NODE_WORDS,
+    };
+    use ornis_core::GlobalTransform;
+    let Some((_adapter, device, queue)) = common::adapter_or_skip() else {
+        return;
+    };
+    let (mut engine, _root, nodes, attached) = node_world();
+    engine.add_stage_system(ornis_core::Stage::PostFrame, SkelSampleSystem::new());
+    engine.run_frame(1.0 / 60.0);
+    let upload = {
+        let store = engine.world().store().expect("store");
+        extract_render_data(store)
+    };
+    let entry = upload
+        .custom_meshes
+        .iter()
+        .find(|entry| entry.ik.is_some())
+        .expect("skinned entry");
+    let ik = entry.ik.as_ref().expect("admitted with node tracks");
+    // Final per-object slots: the sphere instances, then the staged customs
+    // in extraction order.
+    let mut resolved = std::collections::HashMap::new();
+    for (index, entity) in upload.instance_entities.iter().enumerate() {
+        resolved.insert(*entity, index as u32);
+    }
+    let custom_base = upload.instances.len() as u32;
+    for (index, entry) in upload.custom_meshes.iter().enumerate() {
+        resolved.insert(entry.entity, custom_base + index as u32);
+    }
+    let slots = custom_base + upload.custom_meshes.len() as u32;
+    assert_eq!(
+        ik.attach_targets.len(),
+        2,
+        "both attached objects are discovered"
+    );
+    let frame = run_gpu_nodes(&device, &queue, entry, slots, &resolved);
+    let store = engine.world().store().expect("store");
+    let globals = store.read_lane::<GlobalTransform>().expect("globals");
+    let node_offset = ik.roots[ornis_render::ik::META_NODE_OFFSET as usize] as usize;
+    let node_count = ik.roots[ornis_render::ik::META_NODE_COUNT as usize] as usize;
+    assert_eq!(
+        node_count, 3,
+        "the two bound nodes plus their shared root ancestor pack, parent first"
+    );
+    for (record, entity) in nodes[..node_count].iter().enumerate() {
+        let expected = globals.get(*entity).expect("propagated node");
+        let at = node_offset + record * IK_NODE_WORDS as usize;
+        let word = |offset: u32| f32::from_bits(frame.scratch[at + offset as usize]);
+        let translation = Vec3::new(
+            word(IK_NODE_GLOBAL_TRANSLATION),
+            word(IK_NODE_GLOBAL_TRANSLATION + 1),
+            word(IK_NODE_GLOBAL_TRANSLATION + 2),
+        );
+        let rotation = Quat::from_xyzw(
+            word(IK_NODE_GLOBAL_ROTATION),
+            word(IK_NODE_GLOBAL_ROTATION + 1),
+            word(IK_NODE_GLOBAL_ROTATION + 2),
+            word(IK_NODE_GLOBAL_ROTATION + 3),
+        );
+        let scale = Vec3::new(
+            word(IK_NODE_GLOBAL_SCALE),
+            word(IK_NODE_GLOBAL_SCALE + 1),
+            word(IK_NODE_GLOBAL_SCALE + 2),
+        );
+        assert!(
+            translation.abs_diff_eq(expected.translation, CPU_GPU_TOLERANCE)
+                && rotation.abs_diff_eq(expected.rotation.get(), CPU_GPU_TOLERANCE)
+                && scale.abs_diff_eq(expected.scale, CPU_GPU_TOLERANCE),
+            "node record {record} global drifts\n gpu {:?}/{:?}/{:?}\n cpu {:?}/{:?}/{:?}",
+            translation,
+            rotation,
+            scale,
+            expected.translation,
+            expected.rotation,
+            expected.scale
+        );
+    }
+    // Attached objects: the sphere's per-object record and the static
+    // custom's, both against the CPU extraction's model (the frame the CPU
+    // path would draw).
+    let sphere_slot = resolved[&attached[0]];
+    let custom_index = upload
+        .custom_meshes
+        .iter()
+        .position(|entry| entry.entity == attached[1])
+        .expect("custom instance");
+    let custom_slot = resolved[&attached[1]];
+    let expectations = [
+        (
+            sphere_slot,
+            upload.instances[sphere_slot as usize].model_matrix,
+        ),
+        (
+            custom_slot,
+            upload.custom_meshes[custom_index].instance.model_matrix,
+        ),
+    ];
+    for (slot, expected) in expectations {
+        let got = matrix_at(&frame.per_object, slot as usize * 52);
+        assert!(
+            got.abs_diff_eq(expected, CPU_GPU_TOLERANCE),
+            "attached slot {slot} drifts\n gpu {got:?}\n cpu {expected:?}"
+        );
+    }
+    assert_eq!(
+        ik.roots[ornis_render::ik::META_ATTACH_COUNT as usize],
+        2,
+        "both attached objects are packed"
+    );
 }
 
 #[test]

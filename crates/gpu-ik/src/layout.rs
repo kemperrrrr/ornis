@@ -25,11 +25,13 @@ pub const EFFECTORS: u32 = 3;
 pub const SCRATCH: u32 = 4;
 /// Binding 5: joint palette storage (read-write).
 pub const PALETTES: u32 = 5;
-/// Binding 6: palette slot list (read-only): every slot of the root's meshes.
+/// Binding 6: side data (read-only): the palette slot list of the root's
+/// meshes, then the ragdoll blend records (`RAGDOLL_JOINT_WORDS` each) at
+/// `slot_count`.
 pub const SLOTS: u32 = 6;
-// Binding 7 is the ragdoll blend record stream (`RAGDOLL_JOINT_WORDS` each),
-// declared by `cs_main`'s last storage parameter; no layout constant names it
-// because the kernel reads it only through record offsets.
+/// Binding 7: per-object records (read-write): the node stage patches the
+/// model/normal matrices of objects attached to solved nodes in place.
+pub const PER_OBJECTS: u32 = 7;
 
 // ── Per-root record (mirrors `IkRootMeta`) ───────────────────────────
 
@@ -61,6 +63,13 @@ pub const META_SLOT_LIST_OFFSET: u32 = 26;
 pub const META_SLOT_COUNT: u32 = 27;
 /// Word of the ragdoll blend flag (`0`/`1`).
 pub const META_RAGDOLL_ENABLED: u32 = 28;
+/// Word of the node-record offset (relative to the scratch base).
+pub const META_NODE_OFFSET: u32 = 29;
+/// Word of the node-record count.
+pub const META_NODE_COUNT: u32 = 30;
+/// Word of the attachment-record count (records start at
+/// `node_offset + node_count · IK_NODE_WORDS`).
+pub const META_ATTACH_COUNT: u32 = 31;
 
 // ── Local pose record (mirrors `IkJointLocal`) ───────────────────────
 
@@ -154,6 +163,53 @@ pub const RAGDOLL_TRANSLATION: u32 = 0;
 pub const RAGDOLL_ROTATION: u32 = 4;
 /// Word of the live blend weight (lane 0, rest padding).
 pub const RAGDOLL_WEIGHT: u32 = 8;
+
+// ── Node and attachment records (mirrors `IkNodeGpu` / `IkAttachGpu`) ──
+
+/// Words per node record.
+pub const NODE_WORDS: u32 = 36;
+/// Word of the solved joint index.
+pub const NODE_JOINT: u32 = 0;
+/// Word of the translation-present flag.
+pub const NODE_TRANSLATION: u32 = 1;
+/// Word of the rotation-present flag.
+pub const NODE_ROTATION: u32 = 2;
+/// Word of the scale-present flag.
+pub const NODE_SCALE: u32 = 3;
+/// Word of the first attachment record's offset.
+pub const NODE_ATTACH_OFFSET: u32 = 4;
+/// Word of the attachment record count.
+pub const NODE_ATTACH_COUNT: u32 = 5;
+/// Word of the parent node record index (`JOINT_NONE` at a hierarchy root).
+pub const NODE_PARENT: u32 = 6;
+/// Word of the fallback translation `vec4`.
+pub const NODE_FALLBACK_TRANSLATION: u32 = 8;
+/// Word of the fallback rotation `vec4`.
+pub const NODE_FALLBACK_ROTATION: u32 = 12;
+/// Word of the fallback scale `vec4`.
+pub const NODE_FALLBACK_SCALE: u32 = 16;
+/// Word of the output global translation.
+pub const NODE_GLOBAL_TRANSLATION: u32 = 20;
+/// Word of the output global rotation.
+pub const NODE_GLOBAL_ROTATION: u32 = 24;
+/// Word of the output global scale.
+pub const NODE_GLOBAL_SCALE: u32 = 28;
+
+// ── Per-object record (mirrors `PerObjectGpu`) ──────────────────────
+
+/// Words per per-object record.
+pub const PER_OBJECT_WORDS: u32 = 52;
+/// Word of the model matrix.
+pub const PER_OBJECT_MODEL: u32 = 0;
+/// Word of the normal matrix.
+pub const PER_OBJECT_NORMAL: u32 = 16;
+
+/// Words per attachment record.
+pub const ATTACH_WORDS: u32 = 20;
+/// Word of the per-object instance slot.
+pub const ATTACH_SLOT: u32 = 0;
+/// Word of the local matrix.
+pub const ATTACH_LOCAL: u32 = 4;
 
 // ── Palette storage ─────────────────────────────────────────────────
 

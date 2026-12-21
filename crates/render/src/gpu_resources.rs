@@ -846,6 +846,9 @@ impl System for RenderSubmit {
             .reads_lane::<crate::extraction::UseMeshAttributes>()
             .reads_lane::<Skeleton>()
             .reads_lane::<JointPose>()
+            .reads_lane::<ornis_animation::IkLocalPose>()
+            .reads_lane::<ornis_core::Transform>()
+            .reads_lane::<ornis_core::ChildOf>()
             .reads::<Mutex<crate::camera::OrbitCamera>>()
             .reads::<RenderLights>()
             .reads::<ColorGrading>()
@@ -999,9 +1002,23 @@ impl System for RenderSubmit {
         // stage per-entity meshes + palettes, then upload sphere and custom
         // instances contiguously — spheres occupy `0..n`, customs follow in
         // dense lane order, so `RenderPresent` draws slot ranges.
-        let mut staged =
-            fs.renderer
-                .stage_custom_meshes(&device.0, &queue.0, &extracted.custom_meshes);
+        // Sphere instances occupy `0..instances.len()`; the GPU-IK node
+        // stage resolves attached objects' slots against that prefix plus
+        // the staged customs.
+        let known_slots: Vec<(ornis_core::Entity, u32)> = extracted
+            .instance_entities
+            .iter()
+            .enumerate()
+            .map(|(index, entity)| (*entity, index as u32))
+            .collect();
+        let custom_base = extracted.instances.len() as u32;
+        let mut staged = fs.renderer.stage_custom_meshes_at(
+            &device.0,
+            &queue.0,
+            &extracted.custom_meshes,
+            &known_slots,
+            custom_base,
+        );
         // Mesh LOD of the static customs (#126): one color level per entry.
         fs.renderer.select_custom_lods(&view_proj, &mut staged);
         let mut instances = Vec::with_capacity(extracted.instances.len() + staged.len());

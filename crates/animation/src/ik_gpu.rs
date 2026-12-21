@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=491) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
+// qual:allow(srp, file_length=507) reason: "one contract module: the mode, the POD records, their packing and the admission gate are the whole GPU-IK seam"
 //! GPU-IK contract (design `docs/animation-design.md` §8.9): the mode
 //! switch, the POD records a compute pass reads, and the admission gate.
 //!
@@ -26,6 +26,7 @@
 //! "verdict, not clipping" rule as [`crate::SkinningResources::build`].
 
 use glam::{Mat4, Vec3};
+use ornis_core::Entity;
 
 use crate::{
     IkStack, JointId, JointLimits, JointTrs, RagdollBlend, Skeleton, SpineCurves, SpineLut,
@@ -65,11 +66,36 @@ pub struct IkLocalPose {
     /// Local TRS per joint, exactly the pose the CPU solver would start
     /// from (after tree/layer blending and inertia, before IK).
     pub locals: Vec<JointTrs>,
-    /// Whether a clip shaping this root binds a joint to a hierarchy node
-    /// ([`JointTrack::node`](crate::JointTrack::node)): the CPU writes those
-    /// nodes from the post-IK pose, which the GPU path does not produce.
-    /// A retargeted root is exempt (it writes no nodes either).
+    /// Joint tracks bound to hierarchy nodes
+    /// ([`JointTrack::node`](crate::JointTrack::node)), in the order the CPU
+    /// node write visits them (first track per joint wins across the clips
+    /// shaping the root, one entry per node). The GPU pass derives those
+    /// nodes' poses from the solved joints instead of reading them back on
+    /// the host; a retargeted root writes no nodes and publishes none.
+    pub nodes: Vec<IkNodeTrack>,
+    /// Whether [`Self::nodes`] is non-empty (the pre-#532 flag, kept for
+    /// readers that only need the yes/no).
     pub node_tracks: bool,
+}
+
+/// One joint track bound to a hierarchy node: which solved joint drives it
+/// and which channels the clip actually authored.
+///
+/// Absent channels keep the node's existing local value on the CPU path, so
+/// the GPU pass mixes them from the staged fallback (see
+/// [`IkNodeGpu`](crate::IkNodeGpu)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IkNodeTrack {
+    /// Animated joint index into the root's skeleton.
+    pub joint: JointId,
+    /// Hierarchy node entity the joint writes.
+    pub node: Entity,
+    /// Whether the clip supplies a translation channel.
+    pub translation: bool,
+    /// Whether the clip supplies a rotation channel.
+    pub rotation: bool,
+    /// Whether the clip supplies a scale channel.
+    pub scale: bool,
 }
 
 /// One joint of the local pose as a storage record: three padded `vec4`s.
@@ -147,6 +173,112 @@ impl IkJointLocal {
         }
     }
 }
+
+/// One node-bound joint as a storage record (issue #532): the input the GPU
+/// node stage reads and the global TRS it writes.
+///
+/// The record lives in the solver scratch after the per-joint block and the
+/// aim block; the kernel writes [`Self::global`] in place. `translation`,
+/// `rotation` and `scale` are `1` when the clip authored the channel, `0`
+/// when the node's staged fallback stays. `attach_offset` is the absolute
+/// word offset (inside the scratch buffer) of the node's first
+/// [`IkAttachGpu`], `attach_count` how many follow. `parent` links the node
+/// hierarchy so the kernel can compose parent-before-child, exactly like
+/// `ornis_core`'s transform propagation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct IkNodeGpu {
+    /// Solved joint index.
+    pub joint: u32,
+    /// `1` when the solved translation replaces the fallback.
+    pub translation: u32,
+    /// `1` when the solved rotation replaces the fallback.
+    pub rotation: u32,
+    /// `1` when the solved scale replaces the fallback.
+    pub scale: u32,
+    /// Word offset of the first attachment record.
+    pub attach_offset: u32,
+    /// Number of attachment records.
+    pub attach_count: u32,
+    /// Parent node record index, or [`IK_JOINT_NONE`] at a hierarchy root.
+    pub parent: u32,
+    /// Padding to the fallback block.
+    pub _pad: u32,
+    /// Node local translation the absent channel keeps (`xyz`, `w = 0`).
+    pub fallback_translation: [f32; 4],
+    /// Node local rotation the absent channel keeps (`xyzw`).
+    pub fallback_rotation: [f32; 4],
+    /// Node local scale the absent channel keeps (`xyz`, `w = 0`).
+    pub fallback_scale: [f32; 4],
+    /// Output: the node's global TRS, written by the kernel (translation
+    /// `xyz`, rotation `xyzw`, scale `xyz`) exactly as
+    /// [`GlobalTransform`](ornis_core::GlobalTransform) composes it.
+    pub global: [f32; IK_NODE_GLOBAL_WORDS],
+    /// Padding to the record width.
+    pub _tail: [u32; IK_NODE_TAIL_WORDS],
+}
+
+/// Words of the node global TRS output (`translation`, `rotation`, `scale`).
+pub const IK_NODE_GLOBAL_WORDS: usize = 12;
+/// Words of node-record padding after the global TRS.
+pub const IK_NODE_TAIL_WORDS: usize = 4;
+
+/// Words per [`IkNodeGpu`] record.
+pub const IK_NODE_WORDS: u32 = 36;
+/// Word of the solved joint index.
+pub const IK_NODE_JOINT: u32 = 0;
+/// Word of the translation-present flag.
+pub const IK_NODE_TRANSLATION: u32 = 1;
+/// Word of the rotation-present flag.
+pub const IK_NODE_ROTATION: u32 = 2;
+/// Word of the scale-present flag.
+pub const IK_NODE_SCALE: u32 = 3;
+/// Word of the first attachment record's offset.
+pub const IK_NODE_ATTACH_OFFSET: u32 = 4;
+/// Word of the attachment record count.
+pub const IK_NODE_ATTACH_COUNT: u32 = 5;
+/// Word of the parent node record index.
+pub const IK_NODE_PARENT: u32 = 6;
+/// Word of the fallback translation `vec4`.
+pub const IK_NODE_FALLBACK_TRANSLATION: u32 = 8;
+/// Word of the fallback rotation `vec4`.
+pub const IK_NODE_FALLBACK_ROTATION: u32 = 12;
+/// Word of the fallback scale `vec4`.
+pub const IK_NODE_FALLBACK_SCALE: u32 = 16;
+/// Word of the output global translation.
+pub const IK_NODE_GLOBAL_TRANSLATION: u32 = 20;
+/// Word of the output global rotation.
+pub const IK_NODE_GLOBAL_ROTATION: u32 = 24;
+/// Word of the output global scale.
+pub const IK_NODE_GLOBAL_SCALE: u32 = 28;
+
+/// One object attached under a node, as a storage record: the per-object slot
+/// its instance record lives in and its object-local correction.
+///
+/// The correction is `inverse(node_global) · instance_model`, measured at
+/// extraction: it isolates everything below the node (the attach chain plus
+/// the mesh's own size bake) from the node pose. The kernel computes
+/// `node_global · local` and writes it (with its inverse transpose) into the
+/// per-object record at `instance_slot`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct IkAttachGpu {
+    /// Per-object record slot of the attached renderable.
+    pub instance_slot: u32,
+    /// Padding to the matrix alignment.
+    pub _pad: [u32; IK_ATTACH_PAD_WORDS],
+    /// Local matrix from the node down to the attached object.
+    pub local: [[f32; 4]; 4],
+}
+
+/// Words per [`IkAttachGpu`] record.
+pub const IK_ATTACH_WORDS: u32 = 20;
+/// Word of the per-object instance slot.
+pub const IK_ATTACH_SLOT: u32 = 0;
+/// Words of padding between the slot and the matrix.
+pub const IK_ATTACH_PAD_WORDS: usize = 3;
+/// Word of the local matrix.
+pub const IK_ATTACH_LOCAL: u32 = 4;
 
 /// One IK effector as a storage record.
 ///
@@ -371,10 +503,16 @@ pub struct IkRootMeta {
     /// Number of palette slots at [`IkRootMeta::slot_list_offset`].
     pub slot_count: u32,
     /// Whether the pass blends a staged ragdoll pose (`0`/`1`): the records
-    /// are [`IkRagdollJoint`] entries indexed by joint in the ragdoll buffer.
+    /// are [`IkRagdollJoint`] entries indexed by joint, staged after the slot
+    /// list in the side-data buffer.
     pub ragdoll_enabled: u32,
-    /// Padding to the record stride.
-    pub _pad: [u32; 3],
+    /// Word offset (inside the solver scratch) of this root's first
+    /// [`IkNodeGpu`] record.
+    pub node_offset: u32,
+    /// Number of [`IkNodeGpu`] records.
+    pub node_count: u32,
+    /// Number of [`IkAttachGpu`] records (they start after the node records).
+    pub attach_count: u32,
 }
 
 /// Words per [`IkRootMeta`] record.
@@ -410,7 +548,9 @@ impl IkRootMeta {
             slot_list_offset: 0,
             slot_count: 0,
             ragdoll_enabled: 0,
-            _pad: [0; 3],
+            node_offset: 0,
+            node_count: 0,
+            attach_count: 0,
         }
     }
 }
@@ -469,11 +609,6 @@ pub enum IkGpuFallback {
     /// GPU records are staged.
     #[error("ragdoll blend is active on the root")]
     Ragdoll,
-    /// A joint track of a shaping clip is bound to a hierarchy node, and the
-    /// root is not retargeted: the node write needs the post-IK pose on the
-    /// host.
-    #[error("joint tracks are bound to hierarchy nodes")]
-    NodeTracks,
     /// The meshes of the root do not stage a GPU skin palette (over-limit
     /// skin, stale pose, bad joint indices).
     #[error("no gpu skin palette for the root's meshes")]
@@ -500,6 +635,9 @@ pub struct IkGpuRequest<'a> {
     /// live ragdoll weight.
     pub ragdoll_gpu: bool,
     /// Whether a [`RetargetMap`](crate::RetargetMap) sits on the root.
+    ///
+    /// Informational since #532: node-bound tracks no longer gate admission
+    /// (a retargeted root publishes no node tracks anyway).
     pub retargeted: bool,
     /// Whether the root's skinned meshes stage the GPU palette.
     pub palette_fits: bool,
@@ -567,9 +705,11 @@ impl IkGpuRequest<'_> {
         if self.ragdoll && !self.ragdoll_gpu {
             return Err(IkGpuFallback::Ragdoll);
         }
-        if pose.node_tracks && !self.retargeted {
-            return Err(IkGpuFallback::NodeTracks);
-        }
+        // Node-bound tracks no longer gate the GPU path (#532): the node
+        // poses and the attached objects' records are computed by the same
+        // compute pass from the solved joints. `retargeted` stays in the
+        // request as a description of the root; a retargeted root publishes
+        // no node tracks in the first place.
         if !self.palette_fits {
             return Err(IkGpuFallback::NoPalette);
         }
@@ -860,6 +1000,7 @@ mod tests {
                     scale: Vec3::splat(0.5 + index as f32),
                 })
                 .collect(),
+            nodes: Vec::new(),
             node_tracks: false,
         }
     }
@@ -917,6 +1058,9 @@ mod tests {
         assert_eq!(offset_of!(IkRootMeta, slot_list_offset), 104);
         assert_eq!(offset_of!(IkRootMeta, slot_count), 108);
         assert_eq!(offset_of!(IkRootMeta, ragdoll_enabled), 112);
+        assert_eq!(offset_of!(IkRootMeta, node_offset), 116);
+        assert_eq!(offset_of!(IkRootMeta, node_count), 120);
+        assert_eq!(offset_of!(IkRootMeta, attach_count), 124);
         assert_eq!(
             size_of::<IkRagdollJoint>(),
             IK_RAGDOLL_JOINT_WORDS as usize * 4
@@ -924,6 +1068,22 @@ mod tests {
         assert_eq!(offset_of!(IkRagdollJoint, translation), 0);
         assert_eq!(offset_of!(IkRagdollJoint, rotation), 16);
         assert_eq!(offset_of!(IkRagdollJoint, weight), 32);
+        assert_eq!(size_of::<IkNodeGpu>(), IK_NODE_WORDS as usize * 4);
+        assert_eq!(offset_of!(IkNodeGpu, joint), 0);
+        assert_eq!(offset_of!(IkNodeGpu, translation), 4);
+        assert_eq!(offset_of!(IkNodeGpu, rotation), 8);
+        assert_eq!(offset_of!(IkNodeGpu, scale), 12);
+        assert_eq!(offset_of!(IkNodeGpu, attach_offset), 16);
+        assert_eq!(offset_of!(IkNodeGpu, attach_count), 20);
+        assert_eq!(offset_of!(IkNodeGpu, parent), 24);
+        assert_eq!(offset_of!(IkNodeGpu, fallback_translation), 32);
+        assert_eq!(offset_of!(IkNodeGpu, fallback_rotation), 48);
+        assert_eq!(offset_of!(IkNodeGpu, fallback_scale), 64);
+        assert_eq!(offset_of!(IkNodeGpu, global), 80);
+        assert_eq!(offset_of!(IkNodeGpu, _tail), 128);
+        assert_eq!(size_of::<IkAttachGpu>(), IK_ATTACH_WORDS as usize * 4);
+        assert_eq!(offset_of!(IkAttachGpu, instance_slot), 0);
+        assert_eq!(offset_of!(IkAttachGpu, local), 16);
     }
 
     #[test]
@@ -1119,7 +1279,7 @@ mod tests {
             request(&out, &local, &rig).admit(),
             Err(IkGpuFallback::EffectorOutOfRange)
         );
-        // Ragdoll, node tracks, palette.
+        // Ragdoll, palette.
         let mut req = request(&stack, &local, &rig);
         req.ragdoll = true;
         assert_eq!(req.admit(), Err(IkGpuFallback::Ragdoll));
@@ -1127,13 +1287,18 @@ mod tests {
         // kernel blends it before FK and the palette write.
         req.ragdoll_gpu = true;
         assert!(req.admit().is_ok());
+        // Node-bound tracks are admitted (#532): the pass derives the node
+        // poses from the solved joints instead of reading them back.
         let mut bound = local.clone();
         bound.node_tracks = true;
-        assert_eq!(
-            request(&stack, &bound, &rig).admit(),
-            Err(IkGpuFallback::NodeTracks)
-        );
-        // Retargeted roots are exempt from the node-track reason.
+        bound.nodes.push(IkNodeTrack {
+            joint: JointId::from_raw(1),
+            node: ornis_core::Entity::new(7),
+            translation: true,
+            rotation: true,
+            scale: false,
+        });
+        assert!(request(&stack, &bound, &rig).admit().is_ok());
         let mut req = request(&stack, &bound, &rig);
         req.retargeted = true;
         assert!(req.admit().is_ok());
@@ -1146,7 +1311,6 @@ mod tests {
             IkGpuFallback::NoStack,
             IkGpuFallback::NoPose,
             IkGpuFallback::Ragdoll,
-            IkGpuFallback::NodeTracks,
             IkGpuFallback::NoPalette,
         ] {
             assert!(!reason.to_string().is_empty());
