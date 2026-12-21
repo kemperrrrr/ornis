@@ -1147,11 +1147,12 @@ fn avbd_diag_solve_device_round_trip() {
     let mass_buf = buffer("avbd diag mass", &mass_words, false);
     let rhs_buf = buffer("avbd diag rhs", &rhs_words, false);
     let delta_buf = buffer("avbd diag delta", &zeros, true);
-    // 16 bytes each: a uniform block is one `UniformStruct` record, so the
-    // bind group has to cover the whole block, not just the value word.
+    // The count uniform is the 8-word #350 layout (32 bytes); dt stays one
+    // `vec4`-sized block. A uniform block is one `UniformStruct` record, so
+    // the bind group has to cover the whole block, not just the value word.
     queue.write_buffer(&mass_buf, 0, &mass_words);
     queue.write_buffer(&rhs_buf, 0, &rhs_words);
-    let count_buf = buffer("avbd diag count", &[0u8; 16], false);
+    let count_buf = buffer("avbd diag count", &[0u8; 32], false);
     let dt_buf = buffer("avbd diag dt", &[0u8; 16], false);
     queue.write_buffer(&count_buf, 0, &bodies.len().to_le_bytes());
     queue.write_buffer(&dt_buf, 0, &dt.to_le_bytes());

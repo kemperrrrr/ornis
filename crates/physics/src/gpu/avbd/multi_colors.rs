@@ -50,7 +50,7 @@ impl WgpuAvbdMultiSolver {
                 });
             }
         }
-        if bodies.len() != bodies_count || active.len() != bodies_count {
+        if bodies.len() > bodies_count || active.len() != bodies_count {
             return Err(GpuDispatchError::SceneSnapshotMismatch);
         }
         // The slot `ok` reduction is a max: it only preserves a breakdown when
@@ -162,7 +162,9 @@ impl WgpuAvbdMultiSolver {
         dt: f32,
         iters: u32,
     ) -> Result<GpuContactScene, GpuDispatchError> {
-        self.sweep_colors_impl(bodies, poses, colors, scene_id, active, dt, iters, None)
+        self.sweep_colors_impl(
+            bodies, None, poses, colors, scene_id, active, dt, iters, None,
+        )
     }
 
     /// Profiling twin of [`Self::sweep_color_iterations`]. Benchmarks only.
@@ -179,9 +181,75 @@ impl WgpuAvbdMultiSolver {
         dt: f32,
         iters: u32,
     ) -> Result<(GpuContactScene, GpuSweepProfile), GpuDispatchError> {
+        let mut particles = [];
+        self.sweep_color_iterations_vertices_profiled(
+            bodies,
+            &mut particles,
+            poses,
+            colors,
+            scene_id,
+            active,
+            dt,
+            iters,
+        )
+    }
+
+    /// Unified-roster twin of [`Self::sweep_color_iterations`] (#350).
+    ///
+    /// `bodies` is the rigid prefix of the vertex roster; `particles` receives
+    /// the final pose of every particle vertex (`bodies.len()..count`), in
+    /// roster order. Particle poses integrate position only, so their
+    /// orientation lanes stay what the caller uploaded.
+    ///
+    /// # Errors
+    /// Same contract as [`Self::sweep_color_iterations`]; additionally a
+    /// particle slice shorter than the staged particle count is a
+    /// [`GpuDispatchError::SceneSnapshotMismatch`].
+    // qual:allow(srp, max_parameters=8) reason: "the vertex entry adds the particle pose sink to the loop inputs"
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_color_iterations_vertices(
+        &self,
+        bodies: &mut [RigidBody],
+        particles: &mut [GpuAvbdPose],
+        poses: &[GpuAvbdPose],
+        colors: &[GpuAvbdColorInput<'_>],
+        scene_id: GpuAvbdSceneId,
+        active: &[bool],
+        dt: f32,
+        iters: u32,
+    ) -> Result<GpuContactScene, GpuDispatchError> {
+        self.sweep_colors_impl(
+            bodies,
+            Some(particles),
+            poses,
+            colors,
+            scene_id,
+            active,
+            dt,
+            iters,
+            None,
+        )
+    }
+
+    /// Profiling twin of [`Self::sweep_color_iterations_vertices`].
+    #[doc(hidden)]
+    // qual:allow(srp, max_parameters=8) reason: "profiling twin takes the same vertex inputs plus the profile sink"
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_color_iterations_vertices_profiled(
+        &self,
+        bodies: &mut [RigidBody],
+        particles: &mut [GpuAvbdPose],
+        poses: &[GpuAvbdPose],
+        colors: &[GpuAvbdColorInput<'_>],
+        scene_id: GpuAvbdSceneId,
+        active: &[bool],
+        dt: f32,
+        iters: u32,
+    ) -> Result<(GpuContactScene, GpuSweepProfile), GpuDispatchError> {
         let mut profile = GpuSweepProfile::default();
         let scene = self.sweep_colors_impl(
             bodies,
+            Some(particles),
             poses,
             colors,
             scene_id,
@@ -199,6 +267,7 @@ impl WgpuAvbdMultiSolver {
     fn sweep_colors_impl(
         &self,
         bodies: &mut [RigidBody],
+        particles: Option<&mut [GpuAvbdPose]>,
         poses: &[GpuAvbdPose],
         colors: &[GpuAvbdColorInput<'_>],
         scene_id: GpuAvbdSceneId,
@@ -209,6 +278,10 @@ impl WgpuAvbdMultiSolver {
     ) -> Result<GpuContactScene, GpuDispatchError> {
         let started = std::time::Instant::now();
         let bodies_count = self.validate_color_inputs(bodies, active, poses, colors)?;
+        let particle_count = bodies_count.saturating_sub(bodies.len());
+        if particles.as_ref().map_or(0, |slice| slice.len()) < particle_count {
+            return Err(GpuDispatchError::SceneSnapshotMismatch);
+        }
         if bodies_count == 0 {
             // Degenerate roster: nothing to fuse, but every iteration still
             // advances the packed dual state, so run the dual loop iters times.
@@ -256,7 +329,7 @@ impl WgpuAvbdMultiSolver {
         let scene = self.map_contact_dual_scene(metadata)?;
         // No `ok` gate: the pose buffer holds the pose accumulated over every
         // iteration, and the kernel never writes a body whose LDL broke.
-        self.apply_device_poses(bodies, bodies_count, &[], active)?;
+        self.apply_device_poses(bodies, particles, bodies_count, &[], active)?;
         if let Some(profile) = profile.as_mut() {
             profile.staging += staged.duration_since(started);
             profile.submit_wait += submitted.duration_since(staged);

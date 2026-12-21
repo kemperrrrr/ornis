@@ -56,8 +56,12 @@ const MIN_BUFFER_CAP: usize = 64;
 const F32_BYTES: u64 = 4;
 /// Threshold shared by `f32`-encoded shader booleans on the host.
 pub(crate) const GPU_BOOL_THRESHOLD: f32 = 0.5;
-/// Bytes reserved for a single uniform block (`vec4`-sized params).
-const UNIFORM_BLOCK_BYTES: u64 = 16;
+/// Bytes reserved for a single uniform block.
+///
+/// The count block is 8 `u32` words (#350: body count, joints, point/joint/
+/// element offsets, element count and two pads); the dt block keeps the
+/// `vec4`-sized params shape.
+const UNIFORM_BLOCK_BYTES: u64 = 32;
 /// Bind-group slot for the body-count uniform.
 const BINDING_COUNT: u32 = 3;
 /// Bind-group slot for the dt uniform.
@@ -541,6 +545,60 @@ impl GpuAvbdMultiSystem {
         self.pos0 = [pos0[0], pos0[1], pos0[2], 0.0];
         self.rot0 = rot0;
         self
+    }
+
+    /// Whether this record is a deformable particle vertex.
+    pub fn is_particle(&self) -> bool {
+        self.pad[0] as u32 == ornis_gpu_avbd::DOF_KIND_PARTICLE
+    }
+
+    /// Pack a deformable particle vertex (#350 M0).
+    ///
+    /// A particle is a vertex record like a rigid body: `inv_mass` in the mass
+    /// roster (`0` pins it), velocity in the state slot, identity orientation,
+    /// zero material anchors and `dof_kind = PARTICLE`. `shape` keeps
+    /// `is_sphere = 1` and the particle contact radius, so the kernel's sphere
+    /// branch measures the Taylor `c0` from the packed signed gap exactly like
+    /// the CPU soft contact. `row_start`/`row_count` stay zero: M0 stages an
+    /// empty element region.
+    #[must_use]
+    pub fn from_particle(
+        inv_mass: f32,
+        radius: f32,
+        velocity: [f32; 3],
+        pos0: [f32; 3],
+        inertial: [f32; 3],
+    ) -> Self {
+        Self {
+            mass: GpuAvbdMass {
+                inertia: [0.0; ANGULAR_OFFSET],
+                inv_mass,
+            },
+            state: GpuBodyState::from_residual([
+                velocity[0],
+                velocity[1],
+                velocity[2],
+                0.0,
+                0.0,
+                0.0,
+            ]),
+            row_start: 0.0,
+            row_count: 0.0,
+            shape: [1.0, radius],
+            inertial: [inertial[0], inertial[1], inertial[2], 0.0],
+            inertial_rot: [0.0, 0.0, 0.0, 1.0],
+            pos0: [pos0[0], pos0[1], pos0[2], 0.0],
+            rot0: [0.0, 0.0, 0.0, 1.0],
+            pair_start: 0.0,
+            pair_count: 0.0,
+            // State slot carries velocities (separated damper reads it); the
+            // residual is rebuilt from `inertial` and the live pose. A pinned
+            // particle (zero inverse mass) is gated off like a static body.
+            flags: [if inv_mass > 0.0 { 1.0 } else { 0.0 }, 1.0],
+            joint_start: 0.0,
+            joint_count: 0.0,
+            pad: [ornis_gpu_avbd::DOF_KIND_PARTICLE as f32, 0.0],
+        }
     }
 }
 
@@ -1345,6 +1403,8 @@ pub(super) struct SceneMetadata {
     points_off: u32,
     joints: usize,
     joints_off: u32,
+    elements_off: u32,
+    elements: u32,
     words: usize,
 }
 
@@ -1365,6 +1425,11 @@ struct StagedScene {
     joint_incidence: usize,
     /// The incidence entries themselves (joint indices), for range validation.
     joint_incidence_words: Vec<f32>,
+    /// Element-region offset in the uploaded scene.
+    elements_off: u32,
+    /// Element records in the uploaded scene (empty until the element
+    /// milestones of #350).
+    elements: u32,
     words: usize,
 }
 
@@ -1512,6 +1577,26 @@ impl StagedScene {
         let joints_off = scene.joints_off_u32()?;
         let joint_endpoints = staged_joint_endpoints(scene)?;
         let points_off = scene.points_off_u32()?;
+        if scene.elements != 0 || scene.element_incidence != 0 {
+            return Err(crate::gpu::GpuContactSceneError::UnsupportedElementRegion {
+                elements: scene.elements,
+            }
+            .into());
+        }
+        if scene.elements_off > scene.words.len() {
+            return Err(crate::gpu::GpuContactSceneError::MalformedElementRegion {
+                elements_off: scene.elements_off,
+                words: scene.words.len(),
+            }
+            .into());
+        }
+        let elements_off = scene.elements_off_u32()?;
+        let elements = u32::try_from(scene.elements).map_err(|_| {
+            crate::gpu::GpuContactSceneError::IndexOverflow {
+                field: "elements",
+                value: scene.elements,
+            }
+        })?;
         let pair_words = scene
             .words
             .get(..scene.points_off)
@@ -1539,6 +1624,8 @@ impl StagedScene {
                 .get(scene.joint_incidence_off..)
                 .unwrap_or_default()
                 .to_vec(),
+            elements_off,
+            elements,
             words: scene.words.len(),
         })
     }
@@ -1551,6 +1638,10 @@ struct StagedSystem {
     pair_count: f32,
     joint_start: f32,
     joint_count: f32,
+    /// `dof_kind` (`0` rigid, `1` particle) from the system record.
+    dof_kind: f32,
+    /// Scalar rows of a rigid body or element CSR count of a particle.
+    row_count: f32,
 }
 
 enum MultiSweepMode<'a> {
@@ -1928,6 +2019,28 @@ fn validate_staged_systems(
         }
     }
     for (body, system) in systems.iter().enumerate() {
+        let dof_kind = system.dof_kind;
+        if dof_kind != ornis_gpu_avbd::DOF_KIND_RIGID as f32
+            && dof_kind != ornis_gpu_avbd::DOF_KIND_PARTICLE as f32
+        {
+            return Err(GpuDispatchError::UnknownDofKind {
+                body,
+                kind: dof_kind,
+            });
+        }
+        if dof_kind == ornis_gpu_avbd::DOF_KIND_PARTICLE as f32 {
+            // M0 solves particles with contact rows only: element rows and
+            // joint rows on a particle are not ported yet, and silently
+            // dropping them would diverge from the CPU sweep.
+            for (row, value) in [
+                ("joint_count", system.joint_count),
+                ("row_count", system.row_count),
+            ] {
+                if value != 0.0 {
+                    return Err(GpuDispatchError::UnsupportedParticleRow { body, row, value });
+                }
+            }
+        }
         let (Some(start), Some(count)) = (
             super::avbd_scene::exact_u32(system.pair_start),
             super::avbd_scene::exact_u32(system.pair_count),
@@ -2422,6 +2535,8 @@ impl WgpuAvbdMultiSolver {
                 pair_count: system.pair_count,
                 joint_start: system.joint_start,
                 joint_count: system.joint_count,
+                dof_kind: system.pad[0],
+                row_count: system.row_count,
             })
             .collect()
     }
@@ -2652,6 +2767,8 @@ impl WgpuAvbdMultiSolver {
             points_off: scene.id.points_off,
             joints: scene.joints,
             joints_off: scene.joints_off,
+            elements_off: scene.elements_off,
+            elements: scene.elements,
             words: scene.words,
         })
     }
@@ -2730,7 +2847,7 @@ impl WgpuAvbdMultiSolver {
 
     /// Write host-row-only uniforms; zero joints selects the compatibility path.
     fn write_params(&self, count: u32, points_off: u32, dt: f32) {
-        self.write_params_with_joints(count, 0, points_off, 0, dt);
+        self.write_params_with_joints(count, 0, points_off, 0, 0, 0, dt);
     }
 
     /// Write uniforms for a packed scene, including device joint row assembly.
@@ -2745,23 +2862,38 @@ impl WgpuAvbdMultiSolver {
             metadata.joints_u32()?,
             metadata.points_off,
             metadata.joints_off,
+            metadata.elements_off,
+            metadata.elements,
             dt,
         );
         Ok(())
     }
 
+    // Eight scalars are the fixed 8-word count uniform, not a Rust data API.
+    #[allow(clippy::too_many_arguments)]
     fn write_params_with_joints(
         &self,
         count: u32,
         joints: u32,
         points_off: u32,
         joints_off: u32,
+        elements_off: u32,
+        elements: u32,
         dt: f32,
     ) {
         self.queue.write_buffer(
             &self.count_buf,
             0,
-            bytemuck::cast_slice(&[count, joints, points_off, joints_off]),
+            bytemuck::cast_slice(&[
+                count,
+                joints,
+                points_off,
+                joints_off,
+                elements_off,
+                elements,
+                0,
+                0,
+            ]),
         );
         self.queue
             .write_buffer(&self.dt_buf, 0, bytemuck::cast_slice(&[dt, 0.0, 0.0, 0.0]));
@@ -3157,7 +3289,7 @@ impl WgpuAvbdMultiSolver {
             scene_id,
             dt,
         )?;
-        self.apply_device_poses(bodies, input.systems.len(), &oks, active)
+        self.apply_device_poses(bodies, None, input.systems.len(), &oks, active)
     }
 
     fn sweep_body_deltas_impl(
@@ -3175,12 +3307,13 @@ impl WgpuAvbdMultiSolver {
         // second submission here doubles the fixed latency per sweep.
         let (_deltas, oks) =
             self.sweep_round_trip(input.systems, input.rows, input.poses, input.scene, dt)?;
-        self.apply_device_poses(bodies, input.systems.len(), &oks, active)
+        self.apply_device_poses(bodies, None, input.systems.len(), &oks, active)
     }
 
     fn apply_device_poses(
         &self,
         bodies: &mut [RigidBody],
+        particles: Option<&mut [GpuAvbdPose]>,
         count: usize,
         oks: &[f32],
         active: &[bool],
@@ -3189,6 +3322,7 @@ impl WgpuAvbdMultiSolver {
         // re-applying the delta on the host. That is what lets a device loop
         // run several sweeps without returning in between.
         let device_poses = self.read_poses(count)?;
+        let mut particles = particles;
         let mut updated = 0usize;
         for h in 0..count {
             // An empty `oks` means the caller has no per-body gate: a loop
@@ -3207,12 +3341,18 @@ impl WgpuAvbdMultiSolver {
             let Some(pose) = device_poses.get(h) else {
                 continue;
             };
-            let Some(body) = bodies.get_mut(h) else {
-                continue;
-            };
-            body.position = glam::Vec3::from_array(pose.position);
-            body.orientation = glam::Quat::from_array(pose.orientation);
-            updated += 1;
+            if let Some(body) = bodies.get_mut(h) {
+                body.position = glam::Vec3::from_array(pose.position);
+                body.orientation = glam::Quat::from_array(pose.orientation);
+                updated += 1;
+            } else if let Some(slice) = particles.as_deref_mut()
+                && let Some(slot) = slice.get_mut(h - bodies.len())
+            {
+                // Particle vertices integrate position only; the orientation
+                // lanes read back what was uploaded (identity).
+                *slot = *pose;
+                updated += 1;
+            }
         }
         Ok(updated)
     }

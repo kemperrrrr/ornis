@@ -33,6 +33,15 @@
 //! appends a CSR body→joint list after the joint records, and the system
 //! record carries `[joint_start, joint_count]`. The kernel derives the list
 //! offset from the joint region offset and count already in the uniform.
+//!
+//! # Element region (#350)
+//!
+//! Elastic elements are appended after the joint incidence list:
+//! `[pairs][points][joints][joint incidence][elements][element extra]`. A
+//! particle reads its elements through a per-particle CSR range carried in
+//! the system record's `row_start`/`row_count` words, exactly like a rigid
+//! body reads host rows. The region is empty in M0: its offset is the end of
+//! the scene and the kernel stages no element rows yet.
 
 /// Largest integer exactly representable in an `f32` index lane.
 pub(crate) const F32_EXACT_MAX: usize = 1 << 24;
@@ -254,6 +263,21 @@ pub enum GpuContactSceneError {
     /// The endpoint-to-CSR conversion failed.
     #[error(transparent)]
     Adjacency(#[from] ornis_wgpu_backend::CsrError),
+    /// The element region is non-empty but this kernel does not stamp
+    /// elements yet (#350 M0 reserves the region only).
+    #[error("element region with {elements} records is not supported by this kernel")]
+    UnsupportedElementRegion {
+        /// Element records the scene carries.
+        elements: usize,
+    },
+    /// The element-region offset exceeds the packed word buffer.
+    #[error("element-region word offset {elements_off} exceeds packed scene length {words}")]
+    MalformedElementRegion {
+        /// Declared word offset of the element region.
+        elements_off: usize,
+        /// Actual packed word count.
+        words: usize,
+    },
 }
 
 pub(crate) fn f32_index(value: usize, field: &'static str) -> Result<f32, GpuContactSceneError> {
@@ -333,6 +357,17 @@ pub struct GpuContactScene {
     /// Entries in the body→joint incidence list: one per body each joint row
     /// acts on (two per ordinary joint, up to four for a gear).
     pub joint_incidence: usize,
+    /// Word offset of the element region, after the joint incidence list
+    /// (#350). M0 stages an empty region, so this is the end of the scene.
+    pub elements_off: usize,
+    /// Element records in the region. M0 stages none: element stamping lands
+    /// with the cloth/volume milestones.
+    pub elements: usize,
+    /// Word offset of the particle→element incidence list (`elements_off +
+    /// elements * ELEMENT_WORDS`). M0: empty.
+    pub element_incidence_off: usize,
+    /// Entries in the particle→element incidence list. M0: empty.
+    pub element_incidence: usize,
 }
 
 fn validate_scene_inputs(
@@ -416,6 +451,12 @@ impl GpuContactScene {
             joints: joints.len(),
             joint_incidence_off: total_words,
             joint_incidence: 0,
+            // No elements are packed yet; the region starts after the joint
+            // records and moves past the incidence list when it is attached.
+            elements_off: total_words,
+            elements: 0,
+            element_incidence_off: total_words,
+            element_incidence: 0,
         })
     }
 
@@ -437,6 +478,16 @@ impl GpuContactScene {
     pub fn joints_off_u32(&self) -> Result<u32, GpuContactSceneError> {
         u32::try_from(self.joints_off)
             .map_err(|_| GpuContactSceneError::WordOffsetOverflow(self.joints_off))
+    }
+
+    /// Element-region offset in the shader's `u32` uniform ABI.
+    ///
+    /// # Errors
+    /// Returns [`GpuContactSceneError::WordOffsetOverflow`] for a manually
+    /// constructed scene whose offset does not fit `u32`.
+    pub fn elements_off_u32(&self) -> Result<u32, GpuContactSceneError> {
+        u32::try_from(self.elements_off)
+            .map_err(|_| GpuContactSceneError::WordOffsetOverflow(self.elements_off))
     }
 }
 
@@ -558,6 +609,9 @@ pub(crate) mod tests {
         assert_eq!(scene.points, 3);
         assert_eq!(scene.points_off, 2 * PAIR_WORDS);
         assert_eq!(scene.words.len(), 2 * PAIR_WORDS + 3 * POINT_WORDS);
+        // M0 stages an empty element region at the end of the scene.
+        assert_eq!(scene.elements, 0);
+        assert_eq!(scene.elements_off, scene.words.len());
         // First pair's header.
         assert_eq!(scene.words[PAIR_A], 0.0);
         assert_eq!(scene.words[PAIR_B], 1.0);

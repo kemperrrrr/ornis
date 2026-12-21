@@ -468,8 +468,19 @@ enum GpuColoredSweep {
     HostDual,
     DeviceScene {
         scene: crate::gpu::GpuContactScene,
-        rollback: Vec<(Vec3, Quat, Vec3, Vec3)>,
+        rollback: SweepRollback,
     },
+}
+
+/// Host state a failed device attempt must restore.
+///
+/// Rigid bodies carry pose and both velocities (the separated damper reads
+/// them); particles carry positions only (their velocities are BDF1-derived
+/// after the step, and the device never writes them).
+#[cfg(feature = "gpu")]
+struct SweepRollback {
+    bodies: Vec<(Vec3, Quat, Vec3, Vec3)>,
+    particles: Vec<Vec3>,
 }
 
 /// One staged colour: per-body systems and flattened compatibility rows.
@@ -522,7 +533,9 @@ fn gpu_dispatch_fallback_reason(error: &crate::gpu::GpuDispatchError) -> GpuFall
         | Error::SceneRequired
         | Error::StateKindMismatch
         | Error::SceneSnapshotMismatch
-        | Error::SceneStatePoisoned => GpuFallbackReason::Invariant,
+        | Error::SceneStatePoisoned
+        | Error::UnknownDofKind { .. }
+        | Error::UnsupportedParticleRow { .. } => GpuFallbackReason::Invariant,
         Error::StorageBufferLimit { .. } | Error::WorkgroupLimit { .. } => {
             GpuFallbackReason::DeviceLimit
         }
@@ -1049,7 +1062,7 @@ impl AvbdEngine {
         if !self.gpu_scene_supported_cached() {
             return None;
         }
-        let (coloring, active) = (self.gpu_coloring_cached(), self.gpu_active_bodies());
+        let (coloring, active) = (self.gpu_coloring_cached(), self.gpu_vertex_active());
         let colors = coloring.color_count();
         // Nothing awake and no constraint to stamp is a successful no-op, not
         // a fallback. Reporting one made a settled stack count 180 fallbacks.
@@ -1076,23 +1089,24 @@ impl AvbdEngine {
         // the authoritative CPU sweep. Keep velocities too: they are part of
         // the next separated-damper snapshot even though the primal kernel does
         // not write them directly.
-        let rollback: Vec<_> = self
-            .bodies
-            .iter()
-            .map(|body| {
-                (
-                    body.position,
-                    body.orientation,
-                    body.velocity,
-                    body.angular_velocity,
-                )
-            })
-            .collect();
-        let poses: Vec<crate::gpu::GpuAvbdPose> = self
-            .bodies
-            .iter()
-            .map(|b| crate::gpu::GpuAvbdPose::new(b.position.to_array(), b.orientation.to_array()))
-            .collect();
+        let rollback = SweepRollback {
+            bodies: self
+                .bodies
+                .iter()
+                .map(|body| {
+                    (
+                        body.position,
+                        body.orientation,
+                        body.velocity,
+                        body.angular_velocity,
+                    )
+                })
+                .collect(),
+            particles: self.gpu_particle_positions(),
+        };
+        let poses = self.gpu_vertex_poses();
+        let mut particle_poses: Vec<crate::gpu::GpuAvbdPose> =
+            poses.iter().skip(self.bodies.len()).copied().collect();
         let mut measured = None;
         let result = (|| -> Result<crate::gpu::GpuContactScene, (GpuFallbackReason, String)> {
             let staged = self.gpu_stage_colours(&solver, &coloring, &pair_ranges, &joint_ranges)?;
@@ -1103,8 +1117,9 @@ impl AvbdEngine {
             let host_staging = started.elapsed();
             let scene = if profiling {
                 let (scene, sweep) = solver
-                    .sweep_color_iterations_profiled(
+                    .sweep_color_iterations_vertices_profiled(
                         &mut self.bodies,
+                        &mut particle_poses,
                         &poses,
                         &colors,
                         scene_id,
@@ -1117,8 +1132,9 @@ impl AvbdEngine {
                 scene
             } else {
                 solver
-                    .sweep_color_iterations(
+                    .sweep_color_iterations_vertices(
                         &mut self.bodies,
+                        &mut particle_poses,
                         &poses,
                         &colors,
                         scene_id,
@@ -1128,6 +1144,8 @@ impl AvbdEngine {
                     )
                     .map_err(|error| (gpu_dispatch_fallback_reason(&error), error.to_string()))?
             };
+            self.gpu_apply_particle_poses(&particle_poses)
+                .map_err(|error| (GpuFallbackReason::Invariant, error))?;
             Ok(scene)
         })();
         let scene = match result {
@@ -1165,8 +1183,13 @@ impl AvbdEngine {
         // both are pure functions of the engine state, and a colour only gates
         // its solve and attaches its row range. Build them once per step
         // instead of once per colour (bit-identical records either way).
-        let base_systems = self.gpu_avbd_inertial_systems(DT_STEP);
-        let joint_rows = self.gpu_avbd_joint_rows_by_body();
+        // Particles follow the rigid bodies in the unified roster (#350).
+        let mut base_systems = self.gpu_avbd_inertial_systems(DT_STEP);
+        if base_systems.len() == self.bodies.len() {
+            base_systems.extend(self.gpu_deform_particle_systems());
+        }
+        let mut joint_rows = self.gpu_avbd_joint_rows_by_body();
+        joint_rows.resize(base_systems.len(), Vec::new());
         let mut staged = Vec::new();
         for color in 0..coloring.color_count() {
             let in_color: Vec<bool> = coloring.colors().iter().map(|c| *c == color).collect();
@@ -1198,14 +1221,17 @@ impl AvbdEngine {
     }
 
     #[cfg(feature = "gpu")]
-    fn gpu_restore_iteration(&mut self, rollback: &[(Vec3, Quat, Vec3, Vec3)]) {
+    fn gpu_restore_iteration(&mut self, rollback: &SweepRollback) {
         for (body, &(position, orientation, velocity, angular_velocity)) in
-            self.bodies.iter_mut().zip(rollback)
+            self.bodies.iter_mut().zip(&rollback.bodies)
         {
             body.position = position;
             body.orientation = orientation;
             body.velocity = velocity;
             body.angular_velocity = angular_velocity;
+        }
+        if let Err(error) = self.gpu_restore_particle_positions(&rollback.particles) {
+            debug_assert!(false, "particle rollback failed: {error}");
         }
     }
 
@@ -1413,11 +1439,12 @@ impl AvbdEngine {
     // qual:allow(iosp) reason: "one validated readback transaction: length checks, metadata checks and host writes must not be split across a partial apply"
     fn gpu_apply_dual_scene(&mut self, scene: &crate::gpu::GpuContactScene) -> Result<(), String> {
         let point_words = ornis_gpu_avbd::SCENE_POINT_WORDS as usize;
-        let expected_points = self
+        let rigid_points = self
             .pairs
             .iter()
             .map(|pair| pair.points.len())
             .sum::<usize>();
+        let expected_points = rigid_points + self.soft_contacts.len();
         let expected_words = expected_points
             .checked_mul(point_words)
             .and_then(|words| scene.points_off.checked_add(words))
@@ -1434,7 +1461,7 @@ impl AvbdEngine {
             || scene.joints != self.joints.len()
             || scene.joint_incidence_off != expected_incidence_off
             || scene.words.len() != expected_total_words
-            || scene.pairs != GPU_PAIR_INCIDENCES * self.pairs.len()
+            || scene.pairs != GPU_PAIR_INCIDENCES * (self.pairs.len() + self.soft_contacts.len())
         {
             return Err(format!(
                 "device dual scene mismatch: {} points/{expected_points} expected, {} joints/{} expected, joints_off {}/{expected_words} expected, incidence_off {}/{expected_incidence_off} expected, {} incidence/{expected_incidence} expected, {} words/{expected_total_words} expected, {} pair records/{} expected",
@@ -1446,10 +1473,11 @@ impl AvbdEngine {
                 scene.joint_incidence,
                 scene.words.len(),
                 scene.pairs,
-                GPU_PAIR_INCIDENCES * self.pairs.len(),
+                GPU_PAIR_INCIDENCES * (self.pairs.len() + self.soft_contacts.len()),
             ));
         }
         self.gpu_validate_contact_dual_anchors(scene)?;
+        self.gpu_validate_soft_dual_anchors(scene, rigid_points)?;
         self.gpu_validate_joint_dual_metadata(scene)?;
         let mut index = 0usize;
         for pair in &mut self.pairs {
@@ -1468,6 +1496,7 @@ impl AvbdEngine {
                 index += 1;
             }
         }
+        self.gpu_apply_soft_duals(scene, index)?;
         for (index, joint) in self.joints.iter_mut().enumerate() {
             let base = scene.joints_off + index * ornis_gpu_avbd::SCENE_JOINT_WORDS as usize;
             for axis in 0..ANGULAR_OFFSET {
@@ -1800,19 +1829,18 @@ impl AvbdEngine {
         // A scene the device cannot take falls back to the authoritative CPU
         // sweep; the step-level counter is bumped once, never per
         // iteration/substep.
-        // Deformables are CPU-only until #350: an attached device solver is
-        // declined as an unsupported scene (one counted fallback per step,
-        // the #350 design rule) rather than staging a partial scene.
+        // Deformables join the unified vertex roster in M0 (#350): the step
+        // stays on device when the projection supports every particle row,
+        // and otherwise declines as an unsupported scene (one counted
+        // fallback per step, the #350 design rule) rather than staging a
+        // partial scene.
         #[cfg(feature = "gpu")]
-        if self.gpu_sweep_attached && !self.deformables.is_empty() {
-            self.gpu_record_fallback(
-                GpuFallbackReason::UnsupportedScene,
-                "deformables are CPU-only until #350",
-            );
+        let plan = if !self.gpu_sweep_attached {
+            IterationPlan::Cpu
+        } else if !self.gpu_deform_ready() {
             self.gpu_step_fell_back = true;
-        }
-        #[cfg(feature = "gpu")]
-        let plan = if self.gpu_sweep_attached && self.deformables.is_empty() {
+            IterationPlan::Cpu
+        } else {
             match self.gpu_colored_sweep(ITERS as u32) {
                 Some(GpuColoredSweep::HostDual) => IterationPlan::HostDual,
                 Some(GpuColoredSweep::DeviceScene { scene, rollback }) => {
@@ -1835,12 +1863,10 @@ impl AvbdEngine {
                     IterationPlan::Cpu
                 }
             }
-        } else {
-            IterationPlan::Cpu
         };
         #[cfg(feature = "gpu")]
         match plan {
-            IterationPlan::Device => {}
+            IterationPlan::Device => self.gpu_refresh_soft_gaps(),
             IterationPlan::HostDual => {
                 for _ in 0..ITERS {
                     self.dual_update();
@@ -2132,25 +2158,32 @@ impl AvbdEngine {
     /// replacing A–B with B–C changes which bodies may share a dispatch.
     #[cfg(feature = "gpu")]
     fn gpu_coloring_cached(&mut self) -> crate::gpu::GpuAvbdColoring {
-        let edges = self.gpu_avbd_edges();
+        let edges = self.gpu_vertex_edges();
         let stale = self
             .gpu_color_cache
             .as_ref()
             .is_none_or(|(cached, _)| cached != &edges);
         if stale {
-            let coloring = crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &edges);
+            let coloring = crate::gpu::GpuAvbdColoring::color(self.gpu_vertex_count(), &edges);
             self.gpu_color_cache = Some((edges, coloring));
         }
         match &self.gpu_color_cache {
             Some((_, coloring)) => coloring.clone(),
-            None => crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &self.gpu_avbd_edges()),
+            None => crate::gpu::GpuAvbdColoring::color(
+                self.gpu_vertex_count(),
+                &self.gpu_vertex_edges(),
+            ),
         }
     }
 
     /// Current contact + joint graph colored for parallel GPU primal sweeps.
+    ///
+    /// The graph is the unified vertex roster (#350): rigid bodies keep their
+    /// indices and particles follow, so a deformable scene colours the same
+    /// graph the kernel dispatches over.
     #[cfg(feature = "gpu")]
     pub fn gpu_avbd_coloring(&self) -> crate::gpu::GpuAvbdColoring {
-        crate::gpu::GpuAvbdColoring::color(self.bodies.len(), &self.gpu_avbd_edges())
+        crate::gpu::GpuAvbdColoring::color(self.gpu_vertex_count(), &self.gpu_vertex_edges())
     }
 
     /// Whether every constraint in the scene is one the GPU staging can emit.
@@ -2546,9 +2579,16 @@ impl AvbdEngine {
 
         let joints = self.gpu_joint_scene()?;
 
+        // Soft contacts share the pair/point regions (#350): one pair record
+        // per contact, appended after the rigid pairs so every rigid index is
+        // unchanged. The unified adjacency then indexes both rosters.
+        let (soft_pairs, soft_points) = self.gpu_soft_scene_records()?;
+        pairs.extend(soft_pairs);
+        points.extend(soft_points);
+
         let edges: Vec<_> = pairs.iter().map(|pair| (pair.a, pair.b)).collect();
         let (order, ranges) =
-            ornis_wgpu_backend::endpoint_adjacency(self.bodies.len(), &edges)?.into_parts();
+            ornis_wgpu_backend::endpoint_adjacency(self.gpu_vertex_count(), &edges)?.into_parts();
         let ordered: Vec<_> = order
             .into_iter()
             .map(|index| pairs[index as usize])
@@ -2917,6 +2957,11 @@ impl AvbdEngine {
         crate::gpu::GpuContactSceneError,
     > {
         let (mut systems, rows) = self.gpu_avbd_multi_systems(dt);
+        // The unified roster appends particles after the rigid prefix (#350);
+        // a rigid-only engine stages exactly the same systems as before.
+        if systems.len() == self.bodies.len() {
+            systems.extend(self.gpu_deform_particle_systems());
+        }
         let (scene, pair_ranges, joint_ranges) = self.gpu_contact_scene()?;
         attach_scene_ranges(&mut systems, &pair_ranges, &joint_ranges, None);
         Ok((systems, rows, scene))

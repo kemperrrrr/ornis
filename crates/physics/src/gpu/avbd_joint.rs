@@ -462,6 +462,10 @@ impl GpuContactScene {
             self.words
                 .push(f32_index(index as usize, "joint incidence")?);
         }
+        // The element region is the tail of the scene (#350). M0 stages it
+        // empty, so it starts where the joint incidence list ends.
+        self.elements_off = self.words.len();
+        self.element_incidence_off = self.words.len();
         Ok(ranges
             .into_iter()
             .map(|range| (range.start, range.count))
