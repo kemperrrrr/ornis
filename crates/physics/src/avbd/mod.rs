@@ -51,7 +51,9 @@
 //!   coordinates, closer to Box2D than the builtin velocity-only pass)
 //!   and [`crate::joint::JointKind::SixDof`] (per-axis free/locked/limited
 //!   rows in body A's live assembly frame, mirroring the builtin position
-//!   pass; limited forces in dual-owned per-axis slots) and
+//!   pass; locked rows measure the twist-independent swing when exactly one
+//!   axis is open, like the builtin swing hold, and the full rotation vector
+//!   otherwise; limited forces in dual-owned per-axis slots) and
 //!   [`crate::joint::JointKind::Motor`] (free 6-DOF velocity drive as a
 //!   deadbeat impulse, like the hinge/slide motors — no position rows,
 //!   the SI-only `correction` pull has no penalty counterpart here).

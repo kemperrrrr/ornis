@@ -325,6 +325,45 @@ fn sixdof_locked_dual_is_invariant_under_world_rotation() {
 }
 
 #[test]
+fn sixdof_swing_lock_is_twist_independent() {
+    // Plane-lock shape: two locked angular axes, the third free. The locked
+    // error must measure the swing (twist-independent), not the
+    // rotation-vector component whose perpendicular part is scaled by
+    // `(theta/2)/tan(theta/2)` and turned by half the twist: at a half turn
+    // the rotation-vector read of an X tilt vanishes while the tilt is
+    // still there, which is how a spinning planar body lost its lock.
+    use super::rows::sixdof_ang_error;
+    let mut e = row_scene(AvbdJointKind::SixDof);
+    e.joints[0].six_ang = [AxisConfig::Locked, AxisConfig::Locked, AxisConfig::Free];
+    e.joints[0].q_ref = Quat::IDENTITY;
+    let tilt = Quat::from_rotation_x(0.01);
+    e.bodies[1].orientation = tilt;
+    let flat = sixdof_ang_error(&e.joints[0], &e.bodies[0], &e.bodies[1], 0);
+    assert!((flat.abs() - 0.01).abs() < 1e-4, "flat swing {flat}");
+    for turns in [0.5f32, 1.0, 1.5] {
+        let angle = std::f32::consts::PI * turns;
+        e.bodies[1].orientation = Quat::from_rotation_z(angle) * tilt;
+        let swing = glam::Vec2::new(
+            sixdof_ang_error(&e.joints[0], &e.bodies[0], &e.bodies[1], 0),
+            sixdof_ang_error(&e.joints[0], &e.bodies[0], &e.bodies[1], 1),
+        );
+        // The swing vector is the tilt, turned with the twist (full angle).
+        let expected = glam::Vec2::new(angle.cos(), angle.sin()) * 0.01;
+        assert!(
+            (swing - expected).length() < 1e-3,
+            "swing lost at twist {turns}: {swing:?} vs {expected:?}"
+        );
+        let diff = quat_diff_vec(e.bodies[1].orientation, e.joints[0].q_ref);
+        if turns == 1.0 {
+            assert!(
+                diff.x.abs() < 1e-2,
+                "rotation-vector read should collapse at a half turn: {diff:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn small_inertia_keeps_balanced_warm_torque() {
     for mass in [0.01, 1.0, 100.0] {
         for radius in [0.01, 0.1, 1.0] {

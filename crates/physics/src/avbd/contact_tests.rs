@@ -248,3 +248,47 @@ fn pair_csr_tracks_pair_mutations_through_steps() {
         assert_pair_csr_matches_scan(&mut engine);
     }
 }
+
+#[test]
+fn thin_hull_rests_on_the_floor_box() {
+    // Planar prism hull dropped onto a box floor. A witness-only manifold
+    // (one point at a vertex) let it creep into the floor box and stay
+    // trapped inside (measured: y -> -1.03 after 600 steps); expanding the
+    // hull's own vertices gives the face manifold that holds it (y settles
+    // at the hull's half extent).
+    use crate::planar::{MotionPlane, PLANAR_THICKNESS, PlanarPose, PlanarShape, planar_body};
+    use glam::Vec2;
+    let mut engine = AvbdEngine::new(Vec3::new(0.0, -9.81, 0.0));
+    engine.add_body(RigidBody::new_box(
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(30.0, 1.0, 2.0),
+        0.0,
+    ));
+    let outline: Vec<Vec2> = (0..5)
+        .map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / 5.0;
+            Vec2::new(0.35 * a.cos(), 0.35 * a.sin())
+        })
+        .collect();
+    let body = planar_body(
+        &MotionPlane::XY,
+        &PlanarShape::Polygon { vertices: outline },
+        PlanarPose {
+            position: Vec2::new(0.0, 1.0),
+            angle: 0.3,
+        },
+        PLANAR_THICKNESS,
+        1.0,
+    )
+    .expect("hull builds");
+    let h = engine.add_body(body);
+    for _ in 0..300 {
+        engine.step(DT_STEP);
+    }
+    let b = &engine.bodies[h.index()];
+    assert!(
+        b.position.y > 0.1,
+        "thin hull must rest on the floor box, y {}",
+        b.position.y
+    );
+}
