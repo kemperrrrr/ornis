@@ -1,13 +1,13 @@
 {
   "version": 2,
-  "quality_score": 0.8182184061941898,
-  "iosp_score": 0.9789172306090578,
-  "violations": 243,
-  "total": 17496,
+  "quality_score": 0.8184764029903795,
+  "iosp_score": 0.979036729036729,
+  "violations": 242,
+  "total": 17530,
   "complexity_warnings": 73,
-  "magic_number_warnings": 200,
+  "magic_number_warnings": 201,
   "nesting_depth_warnings": 19,
-  "function_length_warnings": 133,
+  "function_length_warnings": 132,
   "unsafe_warnings": 12,
   "error_handling_warnings": 19,
   "duplicate_groups": 90,
@@ -16,7 +16,7 @@
   "fragment_groups": 734,
   "boilerplate_warnings": 332,
   "srp_struct_warnings": 24,
-  "srp_module_warnings": 109,
+  "srp_module_warnings": 111,
   "wildcard_import_warnings": 45,
   "sdp_violations": 0,
   "coupling_warnings": 0,
@@ -28,7 +28,7 @@
   "tq_untested_logic_warnings": 0,
   "structural_srp_warnings": 40,
   "structural_coupling_warnings": 23,
-  "total_findings": 2958,
+  "total_findings": 2959,
   "violation_details": [
     {
       "name": "EventLog::push",
@@ -143,12 +143,7 @@
     {
       "name": "RenderSubmit::run",
       "file": "crates/render/src/gpu_resources.rs",
-      "line": 862
-    },
-    {
-      "name": "Renderer3D::stage_custom_meshes",
-      "file": "crates/render/src/renderer/meshes.rs",
-      "line": 692
+      "line": 865
     },
     {
       "name": "Renderer3D::ensure_instance_capacity",
@@ -198,17 +193,17 @@
     {
       "name": "blend_position",
       "file": "crates/animation/src/lib.rs",
-      "line": 2168
+      "line": 2174
     },
     {
       "name": "blend_normal",
       "file": "crates/animation/src/lib.rs",
-      "line": 2188
+      "line": 2194
     },
     {
       "name": "bake_bind_transform",
       "file": "crates/animation/src/lib.rs",
-      "line": 3995
+      "line": 4041
     },
     {
       "name": "assemble_clips",
@@ -718,57 +713,57 @@
     {
       "name": "SequentialImpulseEngine::solve_contacts_velocity_gpu",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 417
+      "line": 479
     },
     {
       "name": "SequentialImpulseEngine::solve_contacts_velocity",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 511
+      "line": 573
     },
     {
       "name": "SequentialImpulseEngine::solve_contacts_position",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 587
+      "line": 649
     },
     {
       "name": "SequentialImpulseEngine::solve_island_velocity",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 781
+      "line": 853
     },
     {
       "name": "SequentialImpulseEngine::solve_scalar_velocity_step",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 842
+      "line": 914
     },
     {
       "name": "SequentialImpulseEngine::solve_scalar_friction",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 941
+      "line": 1013
     },
     {
       "name": "SequentialImpulseEngine::solve_island_position",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1128
+      "line": 1200
     },
     {
       "name": "run_velocity_iterations",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1220
+      "line": 1293
     },
     {
       "name": "SequentialImpulseEngine::solve_flat_velocity",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1334
+      "line": 1407
     },
     {
       "name": "SequentialImpulseEngine::solve_one_flat_shard",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1380
+      "line": 1453
     },
     {
       "name": "SequentialImpulseEngine::solve_flat_position",
       "file": "crates/physics/src/sequential_impulse/contacts.rs",
-      "line": 1479
+      "line": 1552
     },
     {
       "name": "SequentialImpulseEngine::update_sleep",

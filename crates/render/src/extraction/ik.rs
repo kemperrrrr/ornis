@@ -25,7 +25,8 @@ use ornis_core::{Entity, SmartStore};
 /// issue's first admission condition (its meshes can render through the GPU
 /// skin path). The packed root record carries `palette_slot = 0`; the upload
 /// patches the real slot before the compute pass runs.
-// qual:allow(complexity, max_function_lines=158) reason: "one root's staging: admission and every packed block (locals, skeleton, effectors, limits, curves, node chain, meta) in the kernel's order"
+// qual:allow(complexity, max_cognitive=23) reason: "the staging is one linear pass over the root's blocks; each block is a guard and a pack"
+// qual:allow(complexity, max_function_lines=158) reason: "one root's staging: admission and every packed block (locals, skeleton, effectors, limits, curves, ragdoll, node chain, meta) in the kernel's order"
 pub(super) fn gpu_ik_entry(
     store: &SmartStore,
     skin: &SkinnedMesh,

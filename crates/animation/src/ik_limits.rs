@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=145) reason: "one cohesive module: the three limit kinds and their one application stage"
+// qual:allow(srp, file_length=141) reason: "one cohesive module: the three limit kinds and their one application stage"
 //! Joint-angle limits (design §8.10): hinge, cone and swing-twist clamps
 //! applied to the solved local pose.
 //!
