@@ -1,20 +1,22 @@
-// qual:allow(srp, file_length=331) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/mesh vertex stages plus the fragment stage"
+// qual:allow(srp, file_length=358) reason: "one kernel module: the args kernel, the shared view helpers and the billboard/mesh vertex stages plus the fragment stage"
 // qual:allow(srp, max_independent_clusters=3) reason: "the atlas UV window is one small mapping beside the view helpers; both vertex stages share it"
 //! Particle draw: the indirect args kernel plus the vertex/fragment stages.
 //!
-//! The args kernel publishes two indirect records of the same live count: the
+//! The args kernel publishes the indirect records of the live count: one
+//! pair per rank window of the far-to-near list (a single pair over the whole
+//! list when the order is irrelevant), so the host can alternate the
 //! non-indexed billboard record and the indexed mesh record (index count of
-//! the frame's shared mesh). The billboard vertex stage expands one
-//! camera-facing quad per live particle record (four vertices, triangle strip,
-//! no vertex buffer); the mesh vertex stage draws the shared mesh once per
-//! particle (`vs_main_mesh`, indexed, the g-buffer vertex layout), transforming
-//! each vertex by the particle's position and size. Both stages write the same
-//! varyings, so the fragment stage runs unchanged for either: it turns the UV
-//! into a radial sprite, modulates it by the host-provided base-colour texture,
-//! fades it against the scene depth (soft particles: no hard seam where a
-//! sprite intersects geometry) and writes premultiplied colour, so one
-//! pipeline serves additive (`alpha = 0`) and alpha-blended emitters with
-//! `ONE / ONE_MINUS_SRC_ALPHA`.
+//! the frame's shared mesh) in depth order. The billboard vertex stage
+//! expands one camera-facing quad per live particle record (four vertices,
+//! triangle strip, no vertex buffer); the mesh vertex stage draws the shared
+//! mesh once per particle (`vs_main_mesh`, indexed, the g-buffer vertex
+//! layout), transforming each vertex by the particle's position and size.
+//! Both stages write the same varyings, so the fragment stage runs unchanged
+//! for either: it turns the UV into a radial sprite, modulates it by the
+//! host-provided base-colour texture, fades it against the scene depth (soft
+//! particles: no hard seam where a sprite intersects geometry) and writes
+//! premultiplied colour, so one pipeline serves additive (`alpha = 0`) and
+//! alpha-blended emitters with `ONE / ONE_MINUS_SRC_ALPHA`.
 
 use ornis_gpu_abi::particles::ARGS_BASE_VERTEX;
 use ornis_gpu_abi::particles::ARGS_FIRST_INDEX;
@@ -25,7 +27,9 @@ use ornis_gpu_abi::particles::ARGS_INDEX_COUNT;
 use ornis_gpu_abi::particles::ARGS_INDEX_INSTANCE_COUNT;
 use ornis_gpu_abi::particles::ARGS_INSTANCE_COUNT;
 use ornis_gpu_abi::particles::ARGS_VERTEX_COUNT;
+use ornis_gpu_abi::particles::ARGS_WINDOW_WORDS;
 use ornis_gpu_abi::particles::COL_CAMERA;
+use ornis_gpu_abi::particles::COL_DRAW;
 use ornis_gpu_abi::particles::COL_FORWARD;
 use ornis_gpu_abi::particles::COL_GRAVITY;
 use ornis_gpu_abi::particles::COL_INV_VIEW_PROJ;
@@ -124,13 +128,19 @@ fn capacity(params: Params) -> u32 {
     capacity as u32
 }
 
-/// Publishes the clamped live count as the two indirect draw records.
+/// Publishes the clamped live count as the indirect draw records.
 ///
 /// The counter holds the survivor count after the simulate dispatch (the
 /// spawns never touch it), so the live count is
 /// `min(survivors + total_spawns, capacity)`. It is written back with the
 /// clear kernel's read-and-adjust idiom (a wrapped `u32` difference), so the
 /// next frame's simulate reads the true live count.
+///
+/// The records are the `draw_windows` rank windows of the list
+/// ([`COL_DRAW`]): window `w` covers ranks
+/// `[w · ceil(live / draw_windows), min((w + 1) · ceil(live / draw_windows),
+/// live))` of both the billboard and the mesh record, so the host can
+/// alternate the two style draws over the windows in far-to-near order.
 // qual:api — wasm export declared by `#[gpu_entry]`; rustqual reads the source attribute, not the macro's export name.
 #[gpu_entry(compute(threads(1)))]
 pub fn cs_main_args(
@@ -156,17 +166,42 @@ pub fn cs_main_args(
     };
     counters.atomic_add(write_word(params), live.wrapping_sub(survivors));
     let (_, index_count, _, _) = column::<{ COL_VIEW }>(params);
+    // The index count travels as a bitcast `u32`: an `f32` word would round
+    // counts past 2^24.
+    let indices = f32::to_bits(index_count);
     args.store(ARGS_VERTEX_COUNT, QUAD_VERTICES);
     args.store(ARGS_INSTANCE_COUNT, live);
     args.store(ARGS_FIRST_VERTEX, 0);
     args.store(ARGS_FIRST_INSTANCE, 0);
-    // The index count travels as a bitcast `u32`: an `f32` word would round
-    // counts past 2^24.
-    args.store(ARGS_INDEX_COUNT, f32::to_bits(index_count));
+    args.store(ARGS_INDEX_COUNT, indices);
     args.store(ARGS_INDEX_INSTANCE_COUNT, live);
     args.store(ARGS_FIRST_INDEX, 0);
     args.store(ARGS_BASE_VERTEX, 0);
     args.store(ARGS_FIRST_INDEX_INSTANCE, 0);
+    let (windows_lane, _, _, _) = column::<{ COL_DRAW }>(params);
+    let windows = f32::to_bits(windows_lane);
+    let bucket = live.div_ceil(windows);
+    let mut window = 0;
+    while window < windows {
+        let start = window * bucket;
+        let count = if start < live {
+            let rest = live - start;
+            if rest < bucket { rest } else { bucket }
+        } else {
+            0
+        };
+        let base = window * ARGS_WINDOW_WORDS;
+        args.store(base + ARGS_VERTEX_COUNT, QUAD_VERTICES);
+        args.store(base + ARGS_INSTANCE_COUNT, count);
+        args.store(base + ARGS_FIRST_VERTEX, 0);
+        args.store(base + ARGS_FIRST_INSTANCE, start);
+        args.store(base + ARGS_INDEX_COUNT, indices);
+        args.store(base + ARGS_INDEX_INSTANCE_COUNT, count);
+        args.store(base + ARGS_FIRST_INDEX, 0);
+        args.store(base + ARGS_BASE_VERTEX, 0);
+        args.store(base + ARGS_FIRST_INDEX_INSTANCE, start);
+        window += 1;
+    }
 }
 
 /// Lane `ROW` of `view_proj · (x, y, z, w)`.

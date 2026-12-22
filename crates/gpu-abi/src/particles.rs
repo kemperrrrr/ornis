@@ -81,7 +81,7 @@ pub const STYLE_ALL: f32 = -1.0;
 /// the shader unpacks with `vec4_lane`, so the WGSL uniform layout (16-byte
 /// aligned vectors) and the plain `[[f32; 4]; N]` host struct agree by
 /// construction.
-pub const PARAM_COLUMNS: usize = 30;
+pub const PARAM_COLUMNS: usize = 31;
 /// `(dt, spawn_count, first_birth, seed)`.
 pub const COL_FRAME: usize = 0;
 /// `(capacity, counter_write, sort_k_shift, sort_j_shift)`.
@@ -170,6 +170,14 @@ pub const COL_FLIPBOOK: usize = 28;
 ///
 /// `mode` is [`FLIPBOOK_LOOP`] or [`FLIPBOOK_ONCE`]; the other lanes are zero.
 pub const COL_FLIPBOOK_MODE: usize = 29;
+/// `(draw_windows, reserved, reserved, reserved)`.
+///
+/// `draw_windows` is the number of rank window pairs of the draw-indirect
+/// buffer the recording publishes ([`DRAW_WINDOWS`] when alpha billboard and
+/// mesh particles interleave, `1` when the list order is irrelevant). The
+/// args kernel splits the live list into `draw_windows` windows of
+/// `ceil(live / draw_windows)` ranks; the host draws exactly as many pairs.
+pub const COL_DRAW: usize = 30;
 
 /// Field kind that adds no acceleration.
 pub const FIELD_NONE: u32 = 0;
@@ -225,15 +233,29 @@ pub const DEPTH_CLEAR: f32 = 1.0;
 /// instead of dividing by zero.
 pub const MIN_NORMAL_LEN2: f32 = 1.0e-30;
 
-/// `u32` words of the draw-indirect buffer.
+/// Rank windows the alpha draw splits the sorted list into.
 ///
-/// Two records follow each other: the non-indexed billboard record at
-/// [`ARGS_BILLBOARD`] (`DrawIndirectArgs`: `(vertex_count, instance_count,
-/// first_vertex, first_instance)`) and the indexed mesh record at
-/// [`ARGS_MESH`] (`DrawIndexedIndirectArgs`: `(index_count, instance_count,
-/// first_index, base_vertex, first_instance)`).
-pub const ARGS_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_MESH_WORDS;
-/// First word of the billboard record.
+/// Billboard and mesh particles are two pipelines, so their draws are
+/// style-major; alternating the pair over the far-to-near list in rank
+/// windows keeps the blending order exact as long as one window holds one
+/// particle, and bounds an inversion to two particles of the same window
+/// (`ceil(live / DRAW_WINDOWS)` consecutive ranks) beyond that. Additive
+/// emitters need no order: their draws commute over the windows.
+pub const DRAW_WINDOWS: u32 = 16;
+/// `u32` words of one window pair: the billboard record then the mesh record.
+pub const ARGS_WINDOW_WORDS: u32 = ARGS_BILLBOARD_WORDS + ARGS_MESH_WORDS;
+/// `u32` words of the draw-indirect buffer: [`DRAW_WINDOWS`] window pairs.
+///
+/// Window `w` starts at `w * ARGS_WINDOW_WORDS` and holds the non-indexed
+/// billboard record at [`ARGS_BILLBOARD`] (`DrawIndirectArgs`:
+/// `(vertex_count, instance_count, first_vertex, first_instance)`) followed
+/// by the indexed mesh record at [`ARGS_MESH`] (`DrawIndexedIndirectArgs`:
+/// `(index_count, instance_count, first_index, base_vertex, first_instance)`).
+/// The args kernel writes one pair per rank window of the list and the host
+/// draws them in order; a recording with a single window draws the whole
+/// list as one pair.
+pub const ARGS_WORDS: u32 = ARGS_WINDOW_WORDS * DRAW_WINDOWS;
+/// First word of the billboard record of a window.
 pub const ARGS_BILLBOARD: u32 = 0;
 /// Words of the non-indexed billboard record.
 pub const ARGS_BILLBOARD_WORDS: u32 = 4;

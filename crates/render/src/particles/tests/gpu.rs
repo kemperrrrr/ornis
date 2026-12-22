@@ -1,4 +1,4 @@
-// qual:allow(srp, file_length=1530) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
+// qual:allow(srp, file_length=1673) reason: "one device test module: the shared bootstrap plus one test per parity aspect (list, field, sort, 4x depth, soft fade, collision, empty no-op, sprite texture, mesh style and its style gate)"
 //! Device tests of the particle simulation and draw.
 //!
 //! Each test takes the shared headless bootstrap: without an adapter it
@@ -289,9 +289,14 @@ fn sprite_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureVi
 /// Side of the read target in texels (see [`read_target`]).
 const TARGET_SIDE: usize = 64;
 
+/// Lane `lane` of pixel `(x, y)` in a target readback.
+fn target_lane(words: &[u16], x: usize, y: usize, lane: usize) -> f32 {
+    half_to_f32(words[(y * TARGET_SIDE + x) * 4 + lane])
+}
+
 /// Alpha word of pixel `(x, y)` in a target readback.
 fn target_alpha(words: &[u16], x: usize, y: usize) -> f32 {
-    half_to_f32(words[(y * TARGET_SIDE + x) * 4 + 3])
+    target_lane(words, x, y, 3)
 }
 
 /// One frame of a static emitter whose billboard exactly covers the target,
@@ -1663,4 +1668,167 @@ fn gpu_parity_mesh_style_draws_the_shared_mesh() {
         mesh.num_indices,
         "the mesh index count round-trips through the bitcast"
     );
+}
+
+/// Near and far half-alpha colours of the cross-style order tests: the near
+/// red must composite over the far green.
+const NEAR_COLOR: Vec4 = Vec4::new(1.0, 0.0, 0.0, 0.5);
+const FAR_COLOR: Vec4 = Vec4::new(0.0, 1.0, 0.0, 0.5);
+
+/// World positions of the near and far particles: both on the camera axis, at
+/// view depths 1.5 and 3 of the test camera.
+const NEAR_ORIGIN: Vec3 = Vec3::new(0.0, 0.0, 0.5);
+const FAR_ORIGIN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
+
+/// Expected target at the centre pixel: near over far,
+/// `near + far · (1 - near.alpha)`.
+const EXPECTED_CENTER: [f32; 4] = [0.5, 0.25, 0.0, 0.75];
+
+/// One emitter of the order tests: `per_emitter` particles at `origin` with
+/// `color`, drawn in `style`.
+fn one_particle(
+    entity: u32,
+    style: ParticleStyle,
+    color: Vec4,
+    origin: Vec3,
+    per_emitter: u32,
+) -> EmitterInstance {
+    EmitterInstance::placed(
+        Entity::new(entity),
+        ParticleEmitter {
+            // One frame reserves the whole per-emitter cap, so the list holds
+            // exactly `per_emitter` particles per style.
+            spawn_rate: 60_000.0,
+            lifetime: [10.0, 10.0],
+            speed: [0.0, 0.0],
+            size: [1.0, 1.0],
+            color_start: color,
+            color_end: color,
+            blend: super::ParticleBlend::Alpha,
+            style,
+            max_particles: per_emitter,
+            seed: 5,
+            ..Default::default()
+        },
+        origin,
+        Quat::IDENTITY,
+    )
+}
+
+/// One deferred frame of a near and a far alpha emitter of the given styles
+/// over the shared quad; returns the target readback and the indirect args.
+fn draw_style_pair(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    near_style: ParticleStyle,
+    far_style: ParticleStyle,
+    per_emitter: u32,
+) -> (Vec<u16>, Vec<u32>) {
+    let (target, target_view) = target_texture(device);
+    let (_depth, depth_view) = depth_texture(device);
+    let camera = ParticleCamera::from_uniform(&camera_uniform());
+    clear_target(device, queue, &target_view);
+    clear_depth(device, queue, &depth_view, abi::DEPTH_CLEAR);
+    let mesh = crate::mesh::create_quad(device, [1.0, 1.0]);
+    let emitters = [
+        one_particle(1, near_style, NEAR_COLOR, NEAR_ORIGIN, per_emitter),
+        one_particle(2, far_style, FAR_COLOR, FAR_ORIGIN, per_emitter),
+    ];
+    let settings = ParticleSettings {
+        dt: 1.0 / 60.0,
+        gravity: Vec3::ZERO,
+        ..Default::default()
+    };
+    let mut state = ParticleState::default();
+    state.update(&emitters, settings);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    state.record(
+        device,
+        queue,
+        &mut encoder,
+        &camera,
+        &depth_view,
+        &target_view,
+        1,
+        ParticleLayer::Deferred,
+        Some(&mesh),
+    );
+    queue.submit([encoder.finish()]);
+    let args_bytes = crate::read_bytes_back(
+        device,
+        queue,
+        state.gpu().expect("particle gpu resources").args(),
+        abi::ARGS_WORDS as u64 * 4,
+    )
+    .expect("args readback");
+    let args: Vec<u32> = bytemuck::cast_slice(&args_bytes).to_vec();
+    (read_target(device, queue, &target), args)
+}
+
+#[test]
+fn gpu_parity_alpha_styles_composite_in_depth_order() {
+    // The two pipelines draw style-major, so without the depth interleave the
+    // fixed order only matches the depth order of one of the two pairings.
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    for (near, far) in [
+        (ParticleStyle::Billboard, ParticleStyle::Mesh),
+        (ParticleStyle::Mesh, ParticleStyle::Billboard),
+    ] {
+        let (words, _) = draw_style_pair(&device, &queue, near, far, 1);
+        for (lane, want) in EXPECTED_CENTER.iter().enumerate() {
+            let got = target_lane(&words, 32, 32, lane);
+            assert!(
+                (got - want).abs() < 0.03,
+                "near {near:?} over far {far:?}, lane {lane}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_parity_mixed_styles_publish_depth_windows() {
+    let Some((device, queue)) = crate::try_headless_device() else {
+        return;
+    };
+    // One window per particle while the list is short, equal rank buckets
+    // once it is longer than the window count.
+    for per_emitter in [1, abi::DRAW_WINDOWS] {
+        let (_, args) = draw_style_pair(
+            &device,
+            &queue,
+            ParticleStyle::Billboard,
+            ParticleStyle::Mesh,
+            per_emitter,
+        );
+        let live = 2 * per_emitter;
+        let bucket = live.div_ceil(abi::DRAW_WINDOWS);
+        let mut covered = 0;
+        for window in 0..abi::DRAW_WINDOWS {
+            let base = window as usize * abi::ARGS_WINDOW_WORDS as usize;
+            let expected = live.saturating_sub(window * bucket).min(bucket);
+            let count = args[base + abi::ARGS_INSTANCE_COUNT as usize];
+            assert_eq!(
+                count, expected,
+                "window {window} of {live} holds {bucket} ranks"
+            );
+            assert_eq!(
+                args[base + abi::ARGS_FIRST_INSTANCE as usize],
+                window * bucket
+            );
+            assert_eq!(args[base + abi::ARGS_INDEX_INSTANCE_COUNT as usize], count);
+            assert_eq!(
+                args[base + abi::ARGS_FIRST_INDEX_INSTANCE as usize],
+                window * bucket
+            );
+            assert_eq!(args[base + abi::ARGS_VERTEX_COUNT as usize], 4);
+            assert!(
+                args[base + abi::ARGS_INDEX_COUNT as usize] > 0,
+                "the shared mesh has indices"
+            );
+            covered += count;
+        }
+        assert_eq!(covered, live, "the windows cover the live list");
+    }
 }
