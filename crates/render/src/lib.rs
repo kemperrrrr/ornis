@@ -372,6 +372,8 @@ pub use renderer::{
     TransparencyOptions, TriangleCulling, ViewCullCounts, custom_draw_items, forward_blend_state,
     negotiate_sample_count, normalize_sample_count, sort_by_depth, upload_vertex_rows,
 };
+// The IES profile upload report and atlas capacity (see `set_ies_profiles`).
+pub use renderer::{IesProfileStats, MAX_IES_PROFILES};
 /// Test-util readbacks of the Hi-Z occlusion pass (#233) and its CPU
 /// reference (#160).
 #[cfg(feature = "test-util")]

@@ -10,13 +10,15 @@
 //! the per-light specular/diffuse split and the minimum shadow visibility that
 //! the forward pass sums away.
 //!
-//! Bindings follow the deferred pass's table exactly (0–22). The walk itself is
+//! Bindings follow the deferred pass's table exactly (0–22 and the IES atlas
+//! at 24). The walk itself is
 //! shared with the forward pass: `ornis-gpu-pbr` exposes the shadow selectors
 //! and the radiance product parameterised over their binding numbers, so the
 //! difference between the two passes is only which slots those numbers name.
 
 #![warn(missing_docs)]
 
+mod ies;
 mod layout;
 mod msaa;
 mod walk;
@@ -78,7 +80,7 @@ const ALPHA_LANE: u32 = 3;
 /// loaded rather than sampled: a filtering sampler would blend two indices into
 /// a record that belongs to neither.
 #[gpu_entry(fragment)]
-// qual:allow(srp, max_parameters=23) reason: "one parameter per binding the deferred pass declares; the attributes above are the table"
+// qual:allow(srp, max_parameters=24) reason: "one parameter per binding the deferred pass declares; the attributes above are the table"
 #[allow(clippy::too_many_arguments)]
 pub fn fs_main_lighting(
     #[gpu(uniform, group = 0, binding = 0)] camera: Uniform<Camera>,
@@ -104,6 +106,7 @@ pub fn fs_main_lighting(
     #[gpu(storage_buffer, group = 0, binding = 20, read_only)] clustered_lights: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 21, read_only)] cluster_light_indices: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 22, read_only)] cluster_grid: Storage<u32>,
+    #[gpu(texture_2d, group = 0, binding = 24)] ies_atlas: Texture2d,
 ) {
     let u = fragment_input_lane::<UV_LOC, 2, 0>();
     let w = fragment_input_lane::<UV_LOC, 2, 1>();
@@ -173,6 +176,7 @@ pub fn fs_main_lighting(
         &csm_tex,
         &clustered_lights,
         &cluster_light_indices,
+        &ies_atlas,
     );
     fragment_store(color.x, color.y, color.z, opacity);
 }
@@ -213,6 +217,7 @@ pub fn fs_main_lighting_textured(
     #[gpu(storage_buffer, group = 0, binding = 21, read_only)] cluster_light_indices: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 22, read_only)] cluster_grid: Storage<u32>,
     #[gpu(texture_2d, group = 0, binding = 23)] emissive_rg_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 24)] ies_atlas: Texture2d,
 ) {
     let u = fragment_input_lane::<UV_LOC, 2, 0>();
     let w = fragment_input_lane::<UV_LOC, 2, 1>();
@@ -294,6 +299,7 @@ pub fn fs_main_lighting_textured(
         &csm_tex,
         &clustered_lights,
         &cluster_light_indices,
+        &ies_atlas,
     );
     fragment_store(color.x, color.y, color.z, opacity);
 }

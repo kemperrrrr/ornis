@@ -43,6 +43,7 @@ mod forward;
 mod frame_cull;
 mod gbuffer;
 mod ibl_bind;
+mod ies;
 mod lights;
 mod mesh_cache;
 mod meshes;
@@ -86,6 +87,7 @@ pub use forward::{
 };
 pub use frame_cull::{CullDisengaged, FrameCullStats, FrameCulling, ViewCullCounts};
 pub use gbuffer::{GBufferTextures, GbufferTargets, TexturedGbufferDraw, TexturedGbufferPass};
+pub use ies::{IesProfileStats, MAX_IES_PROFILES};
 pub use lights::CsmCamera;
 pub(crate) use lights::{GpuLight, LIGHT_KIND_DIRECTIONAL, LightingUniform};
 pub use lights::{LightUploadStats, MAX_LIGHTS, ShadingDebug, count_light_drops};
@@ -757,6 +759,16 @@ pub struct Renderer3D {
     /// [`ShadingDebug`] discriminant, so [`set_lights`](Self::set_lights)
     /// (`&self`) can rewrite the uniform without clearing the debug view.
     shading_debug: std::sync::atomic::AtomicU32,
+    /// IES photometric atlas bound to the deferred lighting entries: slot 0
+    /// is the flat-1.0 sentinel, [`set_ies_profiles`](Self::set_ies_profiles)
+    /// fills the rest.
+    ies_atlas: ies::IesAtlas,
+    /// Profiles accepted by the last IES upload; valid light slots are
+    /// `1..=count`.
+    ies_profile_count: std::sync::atomic::AtomicU32,
+    /// Report of the last IES upload, read via
+    /// [`ies_profile_stats`](Self::ies_profile_stats).
+    last_ies_stats: std::sync::RwLock<IesProfileStats>,
 }
 
 impl Renderer3D {
@@ -1056,8 +1068,8 @@ impl Renderer3D {
     /// Bytes allocated by the persistent renderer textures: the five
     /// g-buffer MRTs plus depth, lighting and forward targets, temporal
     /// history targets (only after the first TAA resolve), shadow-map
-    /// arrays/cubes and the CSM pool, and — when [`MSAA_SAMPLE_COUNT`] is
-    /// active — the single-sample resolve targets.
+    /// arrays/cubes and the CSM pool, the IES photometric atlas, and — when
+    /// [`MSAA_SAMPLE_COUNT`] is active — the single-sample resolve targets.
     pub fn texture_budget(&self) -> u64 {
         let bpp = crate::transient_pool::format_bytes_per_pixel;
         let w = self.width as u64;
@@ -1106,12 +1118,15 @@ impl Renderer3D {
             * csm_size.height as u64
             * csm_size.depth_or_array_layers as u64;
         let atlas = self.atlas_image_bytes();
+        let ies = bpp(wgpu::TextureFormat::R32Float) as u64
+            * ornis_texture::IES_ATLAS_SIZE as u64
+            * ornis_texture::IES_ATLAS_SIZE as u64;
         let history = if self.aa_passes.has_history() {
             2 * bpp(crate::renderer::aa::HISTORY_FORMAT) as u64 * w * h
         } else {
             0
         };
-        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas
+        gbuffer + pbr + forward + resolves + history + shadow + cubes + csm + atlas + ies
     }
 
     /// Bytes of the atlas depth image, or zero until the first enable.

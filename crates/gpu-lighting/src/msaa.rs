@@ -172,7 +172,7 @@ fn luminance(color: Vec3) -> f32 {
 /// average across such an edge is a colour no surface has.
 #[gpu_entry(fragment)]
 // qual:allow(complexity, max_function_lines=130) reason: "one linear pass: read the resolved layers once, walk the samples, resolve. The parts the loop body needs are helpers; splitting the entry itself would only move the accumulators into a struct the translator cannot carry across the loop"
-// qual:allow(srp, max_parameters=23) reason: "one parameter per binding the deferred pass declares; the attributes above are the table"
+// qual:allow(srp, max_parameters=24) reason: "one parameter per binding the deferred pass declares; the attributes above are the table"
 #[allow(clippy::too_many_arguments)]
 pub fn fs_main_lighting_msaa(
     #[gpu(uniform, group = 0, binding = 0)] camera: Uniform<Camera>,
@@ -198,6 +198,7 @@ pub fn fs_main_lighting_msaa(
     #[gpu(storage_buffer, group = 0, binding = 20, read_only)] clustered_lights: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 21, read_only)] cluster_light_indices: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 22, read_only)] cluster_grid: Storage<u32>,
+    #[gpu(texture_2d, group = 0, binding = 24)] ies_atlas: Texture2d,
 ) {
     let u = fragment_input_lane::<UV_LOC, 2, 0>();
     let w = fragment_input_lane::<UV_LOC, 2, 1>();
@@ -291,6 +292,7 @@ pub fn fs_main_lighting_msaa(
             &csm_tex,
             &clustered_lights,
             &cluster_light_indices,
+            &ies_atlas,
         );
         let karis = covered / (KARIS_LUMA_BIAS + luminance(lit));
         acc = add3(acc, scale3(lit, karis));
@@ -333,7 +335,7 @@ pub fn fs_main_lighting_msaa(
 /// and IBL. Emission is multiplied before that factor.
 #[gpu_entry(fragment)]
 #[allow(clippy::too_many_arguments)]
-// qual:allow(srp, max_parameters=24) reason: "one parameter per textured deferred binding"
+// qual:allow(srp, max_parameters=25) reason: "one parameter per textured deferred binding"
 // qual:allow(complexity, max_function_lines=146) reason: "the 4x resolve plus the resolved material maps; splitting the loop would move its accumulators into a struct"
 // qual:api — GPU export declared by `#[gpu_entry]`.
 pub fn fs_main_lighting_textured_msaa(
@@ -361,6 +363,7 @@ pub fn fs_main_lighting_textured_msaa(
     #[gpu(storage_buffer, group = 0, binding = 21, read_only)] cluster_light_indices: Storage<u32>,
     #[gpu(storage_buffer, group = 0, binding = 22, read_only)] cluster_grid: Storage<u32>,
     #[gpu(texture_2d, group = 0, binding = 23)] emissive_rg_tex: Texture2d,
+    #[gpu(texture_2d, group = 0, binding = 24)] ies_atlas: Texture2d,
 ) {
     let u = fragment_input_lane::<UV_LOC, 2, 0>();
     let w = fragment_input_lane::<UV_LOC, 2, 1>();
@@ -469,6 +472,7 @@ pub fn fs_main_lighting_textured_msaa(
             &csm_tex,
             &clustered_lights,
             &cluster_light_indices,
+            &ies_atlas,
         );
         let karis = covered / (KARIS_LUMA_BIAS + luminance(lit));
         acc = add3(acc, scale3(lit, karis));

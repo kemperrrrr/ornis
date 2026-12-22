@@ -2271,6 +2271,7 @@ mod tests {
             0.0,
             0.0,
             0,
+            &[],
         );
         let v = glam::Vec3::new(1.0, 1.0, 1.0).normalize();
         assert_eq!(built.uniform.lights[0].shadow_vp, dir_shadow_vp(v));
