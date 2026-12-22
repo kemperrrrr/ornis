@@ -1,17 +1,17 @@
 //! Camera output textures: offscreen render targets shared with materials.
 //!
-//! A [`CameraDesc`] with [`CameraTarget::Texture`] renders its view into a
-//! named texture instead of the window, and a [`MaterialRenderTargets`] slot
+//! A `CameraDesc` with `CameraTarget::Texture` renders its view into a
+//! named texture instead of the window, and a `MaterialRenderTargets` slot
 //! of a material samples that texture by the same name. This module owns the
-//! GPU side of that link: [`CameraTextures`] keeps one texture per name in the
-//! material [`TextureCache`] (so the existing bind-group assembly resolves it
-//! like any uploaded image) and recreates it on a size or format change
-//! *without* changing the name, which is what keeps the material binding
-//! alive across a resize.
+//! GPU side of that link: `CameraTextures` keeps one texture per name in the
+//! material [`TextureCache`](crate::textures::TextureCache) (so the existing
+//! bind-group assembly resolves it like any uploaded image) and recreates it
+//! on a size or format change *without* changing the name, which is what
+//! keeps the material binding alive across a resize.
 //!
-//! Rendering order is the other half: [`CameraPass::from_desc`] turns a
+//! Rendering order is the other half: `CameraPass::from_desc` turns a
 //! texture camera into the view-projection of its own output size, and
-//! [`ordered`] sorts the passes by [`CameraDesc::order`] so a camera showing
+//! `ordered` sorts the passes by `CameraDesc::order` so a camera showing
 //! another camera's texture runs after it. The window camera always runs
 //! last (see the submit system), so a texture camera can never sample its own
 //! output in the same frame.
@@ -87,7 +87,7 @@ pub struct CameraTexture {
 /// Entries are keyed by [`RenderTextureId`]; [`Self::ensure`] reuses a texture
 /// while its authored size and format stay the same and replaces the GPU
 /// texture in place when they change. Handles may be renumbered by
-/// [`TextureCache::evict_unused`], so callers resolve through
+/// `TextureCache::evict_unused`, so callers resolve through
 /// [`Self::handle`] after eviction instead of storing handles.
 #[derive(Debug, Default)]
 pub struct CameraTextures {
