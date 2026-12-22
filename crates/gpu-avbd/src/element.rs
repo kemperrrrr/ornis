@@ -447,7 +447,10 @@ pub fn element_vertex(
         bend_vertex(x, payload, local, grad, hess);
         return;
     }
-    edge_vertex(x, payload, local, lambda, pen, grad, hess);
+    if kind == ELEMENT_KIND_EDGE as f32 {
+        edge_vertex(x, payload, local, lambda, pen, grad, hess);
+    }
+    // Any other kind (the tet until M3) stays inert.
 }
 
 /// Scalar row residuals `C` of one element in the fixed row order, written
@@ -681,7 +684,14 @@ mod tests {
 
     #[test]
     fn unported_kind_has_inert_terms_and_no_rows() {
-        let x = [[0.0f32; AXES]; MAX_ELEMENT_VERTICES];
+        // A non-degenerate configuration with a live penalty: only the kind
+        // guard keeps the tet inert (the edge formula would fire otherwise).
+        let x = [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
         let payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
         let mut grad = [1.0f32; AXES];
         let mut hess = [[1.0f32; AXES]; AXES];
@@ -691,7 +701,7 @@ mod tests {
             &x,
             &payload,
             0.0,
-            0.0,
+            5.0,
             &mut grad,
             &mut hess,
         );
