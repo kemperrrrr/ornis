@@ -252,6 +252,13 @@ fn rigid_joint_particles_and_elements_share_the_device_roster() {
     assert_particles_track(&cpu, &gpu, handle, 0.02);
 }
 
+/// Attach a device solver sized for the 32x32 cloth scene of the cloth gate.
+fn attach_cloth_solver(engine: &mut AvbdEngine, device: Device, queue: Queue) {
+    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 2048, 8, 300_000)
+        .expect("multi solver");
+    engine.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+}
+
 /// A pinned 32x32 cloth (membrane + bending): steps on the device with zero
 /// fallbacks, exact pins and finite poses, and tracks the CPU trajectory in
 /// tolerance.
@@ -275,9 +282,7 @@ fn cloth_steps_on_device_without_fallback() {
         })
         .collect();
     let mut gpu = cpu.clone();
-    let solver = WgpuAvbdMultiSolver::new_with_scene_capacity(device, queue, 2048, 8, 300_000)
-        .expect("multi solver");
-    gpu.set_gpu_multi_solver(Some(std::sync::Arc::new(solver)));
+    attach_cloth_solver(&mut gpu, device, queue);
     for _ in 0..5 {
         cpu.step(1.0 / 60.0);
         gpu.step(1.0 / 60.0);

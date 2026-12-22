@@ -20,6 +20,7 @@ use super::element::Element;
 use crate::gpu::{GpuAvbdEdge, GpuAvbdMultiSystem, GpuAvbdPose};
 
 mod element;
+mod element_validate;
 mod scene;
 
 /// Why the deformable roster cannot be projected onto the device kernel.

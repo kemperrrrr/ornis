@@ -34,6 +34,7 @@ impl Sweep<'_> {
     /// The kernel walks the CSR range once per kind (membrane, bending, edge),
     /// filtering by the packed kind word; this does the same so the device and
     /// the reference accumulate in the same order.
+    // qual:allow(iosp) reason: "the kind-pass loop is the accumulation-order contract and each match issues one shared block call; there is no second call graph to split off"
     pub(super) fn stamp_elements(
         &self,
         block: &mut ElementBlock<'_>,
@@ -46,14 +47,14 @@ impl Sweep<'_> {
                 if block.words[base + SCENE_ELEMENT_KIND as usize] as u32 != kind {
                     continue;
                 }
-                self.stamp_element(block, base, vertex);
+                Self::stamp_element(block, base, vertex);
             }
         }
     }
 
     /// Stamp one element record at `base` into the top-left 3×3 block of
     /// `vertex` with the shared [`element_vertex`].
-    fn stamp_element(&self, block: &mut ElementBlock<'_>, base: usize, vertex: usize) {
+    fn stamp_element(block: &mut ElementBlock<'_>, base: usize, vertex: usize) {
         let word = |offset: u32| block.words[base + offset as usize];
         let kind = word(SCENE_ELEMENT_KIND);
         let vertex_count = word(SCENE_ELEMENT_VERTEX_COUNT) as u32;

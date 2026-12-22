@@ -3864,6 +3864,20 @@ fn stamp_scene_element_rows<S: StorageAccess>(
     stamp_edge_rows(poses, scene, h, b, sweep);
 }
 
+/// Add one element's 3x3 block and gradient to the assembled particle system.
+#[inline(always)]
+fn stamp_element_block(
+    h: &mut [f32; MATRIX_ELEMS],
+    b: &mut [f32; DOF],
+    grad: &[f32; LINEAR],
+    hess: &[[f32; LINEAR]; LINEAR],
+) {
+    stamp_lower_3(h, hess);
+    b[0] += grad[0];
+    b[1] += grad[1];
+    b[2] += grad[2];
+}
+
 /// Load the 16 payload words of one packed element record.
 #[inline(always)]
 fn load_payload<S: StorageAccess>(
@@ -3915,10 +3929,7 @@ fn stamp_membrane_rows<S: StorageAccess>(
             let mut grad = [0.0f32; LINEAR];
             let mut hess = [[0.0f32; LINEAR]; LINEAR];
             membrane_vertex(&x, &payload, local, &mut grad, &mut hess);
-            stamp_lower_3(h, &hess);
-            b[0] += grad[0];
-            b[1] += grad[1];
-            b[2] += grad[2];
+            stamp_element_block(h, b, &grad, &hess);
         }
         entry += 1;
     }
@@ -3966,10 +3977,7 @@ fn stamp_bend_rows<S: StorageAccess>(
             let mut grad = [0.0f32; LINEAR];
             let mut hess = [[0.0f32; LINEAR]; LINEAR];
             bend_vertex(&x, &payload, local, &mut grad, &mut hess);
-            stamp_lower_3(h, &hess);
-            b[0] += grad[0];
-            b[1] += grad[1];
-            b[2] += grad[2];
+            stamp_element_block(h, b, &grad, &hess);
         }
         entry += 1;
     }
@@ -4009,10 +4017,7 @@ fn stamp_edge_rows<S: StorageAccess>(
                 &mut grad,
                 &mut hess,
             );
-            stamp_lower_3(h, &hess);
-            b[0] += grad[0];
-            b[1] += grad[1];
-            b[2] += grad[2];
+            stamp_element_block(h, b, &grad, &hess);
         }
         entry += 1;
     }

@@ -250,18 +250,18 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
     var _RNvMs7_Cs_14ornis_gpu_avbdNtB5_9JointDual17stamp_primal_rows_u0023_254_u002e_wa_u002e_sroa_u002e_11_u002e_0_: f32;
     var _RNvMs7_Cs_14ornis_gpu_avbdNtB5_9JointDual17stamp_primal_rows_u0023_254_u002e_wa_u002e_sroa_u002e_6_u002e_1_: f32;
     var _RNvMs7_Cs_14ornis_gpu_avbdNtB5_9JointDual17stamp_primal_rows_u0023_254_u002e_wa_u002e_sroa_u002e_7_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_: u32;
-    var _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp: array<u32, 3>;
-    var _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_ret: array<u32, 1>;
-    var _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_: f32;
-    var _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_: u32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_: u32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp: array<u32, 3>;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_ret: array<u32, 1>;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_: f32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_: u32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_: f32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_: f32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_: f32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_: f32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_: f32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_: f32;
+    var _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_: f32;
     var angle_grad: array<u32, 12>;
     var axis_u002e_sroa_u002e_0_u002e_0_: f32;
     var axis_u002e_sroa_u002e_0_u002e_0_1: f32;
@@ -448,9 +448,9 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
     var d: array<u32, 6>;
     var dual: array<u32, 124>;
     var entry_u002e_sroa_u002e_0_: u32;
-    var entry_u002e_sroa_u002e_0_u002e_058_: u32;
-    var entry_u002e_sroa_u002e_0_u002e_072_: u32;
-    var entry_u002e_sroa_u002e_0_u002e_091_: u32;
+    var entry_u002e_sroa_u002e_0_u002e_061_: u32;
+    var entry_u002e_sroa_u002e_0_u002e_075_: u32;
+    var entry_u002e_sroa_u002e_0_u002e_094_: u32;
     var f_u002e_sroa_u002e_5_u002e_0_: f32;
     var f_u002e_sroa_u002e_8_u002e_0_: f32;
     var gear_u002e_sroa_u002e_0_u002e_sroa_u002e_0_u002e_0_: u32;
@@ -6845,7 +6845,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                 unnamed_31 = bitcast<f32>(_e18570);
                 unnamed_32 = bitcast<f32>(_e18566);
                 unnamed_33 = bitcast<f32>(_e18562);
-                entry_u002e_sroa_u002e_0_u002e_072_ = 0u;
+                entry_u002e_sroa_u002e_0_u002e_075_ = 0u;
                 unnamed_34 = bitcast<f32>(_e18516);
                 unnamed_35 = bitcast<f32>(_e18512);
                 loop {
@@ -6865,7 +6865,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                     let _e18703 = unnamed_31;
                     let _e18705 = unnamed_32;
                     let _e18707 = unnamed_33;
-                    let _e18709 = entry_u002e_sroa_u002e_0_u002e_072_;
+                    let _e18709 = entry_u002e_sroa_u002e_0_u002e_075_;
                     let _e18711 = unnamed_34;
                     let _e18713 = unnamed_35;
                     let _e18717 = storage_0_7_[(_e18709 + _e18589)];
@@ -7025,48 +7025,48 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                                 if (abs(_e19249) > 0.000000000001f) {
                                     let _e19273 = (_e19262 - _e19248);
                                     let _e19276 = sqrt((_e19257 + (_e19273 * _e19273)));
-                                    _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_ = (_e19273 / _e19276);
-                                    _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_ = (_e19249 / _e19276);
+                                    _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_ = (_e19273 / _e19276);
+                                    _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_ = (_e19249 / _e19276);
                                 } else {
                                     let _e19282 = !((_e19248 >= _e19251));
-                                    _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_ = select(0f, 1f, _e19282);
-                                    _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_ = select(1f, 0f, _e19282);
+                                    _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_ = select(0f, 1f, _e19282);
+                                    _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_ = select(1f, 0f, _e19282);
                                 }
-                                let _e19292 = _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_;
-                                let _e19294 = _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_;
+                                let _e19292 = _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_9_u002e_0_;
+                                let _e19294 = _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_v_u002e_sroa_u002e_0_u002e_0_;
                                 let _e19295 = (_e19262 * _e19294);
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_ = (_e19292 * (_e19262 * _e19292));
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_ = (_e19292 * _e19295);
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_ = (_e19294 * _e19295);
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_ = (_e19292 * (_e19262 * _e19292));
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_ = (_e19292 * _e19295);
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_ = (_e19294 * _e19295);
                             } else {
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_ = 0f;
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_ = 0f;
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_ = 0f;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_ = 0f;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_ = 0f;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_ = 0f;
                             }
                         } else {
-                            _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_ = _e19251;
-                            _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_ = _e19249;
-                            _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_ = _e19248;
+                            _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_ = _e19251;
+                            _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_ = _e19249;
+                            _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_ = _e19248;
                         }
-                        let _e19313 = _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_;
-                        let _e19315 = _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_;
-                        let _e19317 = _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_;
+                        let _e19313 = _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_10_u002e_0_;
+                        let _e19315 = _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_8_u002e_0_;
+                        let _e19317 = _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_s_u002e_sroa_u002e_0_u002e_0_;
                         switch select(select(0u, 1u, (_e18743 == global_invocation_id.x)), 2u, (_e18744 == global_invocation_id.x)) {
                             case 0u: {
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_ = (-(_e19117) - _e19129);
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_ = (-(_e19111) - _e19123);
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_ = (-(_e19117) - _e19129);
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_ = (-(_e19111) - _e19123);
                             }
                             case 1u: {
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_ = _e19117;
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_ = _e19111;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_ = _e19117;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_ = _e19111;
                             }
                             default: {
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_ = _e19129;
-                                _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_ = _e19123;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_ = _e19129;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_ = _e19123;
                             }
                         }
-                        let _e19329 = _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_;
-                        let _e19331 = _RNvNtCs_14ornis_gpu_avbd7element15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_;
+                        let _e19329 = _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_7_u002e_0_;
+                        let _e19331 = _RNvNtNtCs_14ornis_gpu_avbd7element8membrane15membrane_vertex_u0023_100_u002e_ra_u002e_sroa_u002e_0_u002e_0_;
                         let _e19346 = ((_e19208 * _e19331) + (_e19211 * _e19329));
                         let _e19349 = ((_e19214 * _e19331) + (_e19217 * _e19329));
                         let _e19352 = ((_e19220 * _e19331) + (_e19223 * _e19329));
@@ -7191,7 +7191,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                         unnamed_31 = _e19639;
                         unnamed_32 = _e19641;
                         unnamed_33 = _e19643;
-                        entry_u002e_sroa_u002e_0_u002e_072_ = _e19649;
+                        entry_u002e_sroa_u002e_0_u002e_075_ = _e19649;
                         unnamed_34 = _e19647;
                         unnamed_35 = _e19645;
                         continue;
@@ -7248,7 +7248,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                 unnamed_49 = bitcast<f32>(_e19841);
                 unnamed_50 = bitcast<f32>(_e19837);
                 unnamed_51 = bitcast<f32>(_e19833);
-                entry_u002e_sroa_u002e_0_u002e_091_ = 0u;
+                entry_u002e_sroa_u002e_0_u002e_094_ = 0u;
                 unnamed_52 = bitcast<f32>(_e19807);
                 unnamed_53 = _e19767;
                 loop {
@@ -7268,7 +7268,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                     let _e19942 = unnamed_49;
                     let _e19944 = unnamed_50;
                     let _e19946 = unnamed_51;
-                    let _e19948 = entry_u002e_sroa_u002e_0_u002e_091_;
+                    let _e19948 = entry_u002e_sroa_u002e_0_u002e_094_;
                     let _e19950 = unnamed_52;
                     let _e19952 = unnamed_53;
                     let _e19956 = storage_0_7_[(_e19948 + _e18589)];
@@ -7383,25 +7383,25 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                             let _e20450 = ((_e20444 * _e20444) + (_e20447 * _e20447));
                             let _e20451 = atan2(_e20444, _e20447);
                             if (_e20450 > 0.000000000001f) {
-                                _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_ = 0u;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_ = 0u;
                                 loop {
-                                    let _e20461 = _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_;
+                                    let _e20461 = _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_;
                                     let _e20466 = select(0f, 1f, (_e20461 == 0u));
                                     let _e20482 = (select(0f, 1f, (_e20461 == 1u)) - _e20466);
                                     let _e20483 = (select(0f, 1f, (_e20461 == 2u)) - _e20466);
                                     let _e20484 = (select(0f, 1f, (_e20461 == 3u)) - _e20466);
-                                    _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_ = 0u;
+                                    _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_ = 0u;
                                     loop {
-                                        let _e20491 = _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_;
-                                        _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp[0u] = 0u;
-                                        _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp[(0u + 1u)] = 0u;
-                                        _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp[(0u + 2u)] = 0u;
-                                        _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp[(0u + _e20491)] = bitcast<u32>(1f);
-                                        let _e20510 = _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp[0u];
+                                        let _e20491 = _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_;
+                                        _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp[0u] = 0u;
+                                        _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp[(0u + 1u)] = 0u;
+                                        _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp[(0u + 2u)] = 0u;
+                                        _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp[(0u + _e20491)] = bitcast<u32>(1f);
+                                        let _e20510 = _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp[0u];
                                         let _e20511 = bitcast<f32>(_e20510);
-                                        let _e20514 = _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp[(0u + 1u)];
+                                        let _e20514 = _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp[(0u + 1u)];
                                         let _e20515 = bitcast<f32>(_e20514);
-                                        let _e20518 = _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_dp[(0u + 2u)];
+                                        let _e20518 = _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_dp[(0u + 2u)];
                                         let _e20519 = bitcast<f32>(_e20518);
                                         let _e20522 = dot(vec3<f32>(_e20403, _e20404, _e20405), vec3<f32>(_e20511, _e20515, _e20519));
                                         let _e20532 = (_e20482 * _e20511);
@@ -7424,28 +7424,28 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                                         if (_e20648 == 3u) {
                                             break;
                                         } else {
-                                            _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_ = _e20648;
+                                            _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_axis_u002e_sroa_u002e_0_ = _e20648;
                                             continue;
                                         }
                                     }
                                     let _e20671 = (_e20461 + 1u);
                                     if (_e20671 == 4u) {
-                                        _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_ = _e20451;
+                                        _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_ = _e20451;
                                         break;
                                     } else {
-                                        _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_ = _e20671;
+                                        _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_vertex_u002e_sroa_u002e_0_ = _e20671;
                                         continue;
                                     }
                                 }
                             } else {
-                                _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_ = _e20451;
+                                _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_ = _e20451;
                             }
                         } else {
-                            _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_ = 0f;
+                            _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_ = 0f;
                         }
-                        let _e20698 = _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_;
-                        _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_ret[0u] = bitcast<u32>(_e20698);
-                        let _e20704 = _RNvNtCs_14ornis_gpu_avbd7element8dihedral_u0023_94_u002e_ret[0u];
+                        let _e20698 = _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_theta_u002e_sroa_u002e_0_u002e_0_;
+                        _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_ret[0u] = bitcast<u32>(_e20698);
+                        let _e20704 = _RNvNtNtCs_14ornis_gpu_avbd7element4bend8dihedral_u0023_94_u002e_ret[0u];
                         let _e20709 = (0u + (select(select(select(0u, 1u, (_e19987 == global_invocation_id.x)), 2u, (_e19988 == global_invocation_id.x)), 3u, (_e19989 == global_invocation_id.x)) * 3u));
                         let _e20712 = angle_grad[_e20709];
                         let _e20713 = bitcast<f32>(_e20712);
@@ -7550,7 +7550,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                         unnamed_49 = _e20820;
                         unnamed_50 = _e20822;
                         unnamed_51 = _e20824;
-                        entry_u002e_sroa_u002e_0_u002e_091_ = _e20830;
+                        entry_u002e_sroa_u002e_0_u002e_094_ = _e20830;
                         unnamed_52 = _e20828;
                         unnamed_53 = _e20826;
                         continue;
@@ -7616,7 +7616,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                 unnamed_67 = bitcast<f32>(_e20926);
                 unnamed_68 = bitcast<f32>(_e20922);
                 unnamed_69 = bitcast<f32>(_e20918);
-                entry_u002e_sroa_u002e_0_u002e_058_ = 0u;
+                entry_u002e_sroa_u002e_0_u002e_061_ = 0u;
                 unnamed_70 = bitcast<f32>(_e20902);
                 unnamed_71 = bitcast<f32>(_e20898);
                 loop {
@@ -7636,7 +7636,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                     let _e21029 = unnamed_67;
                     let _e21031 = unnamed_68;
                     let _e21033 = unnamed_69;
-                    let _e21035 = entry_u002e_sroa_u002e_0_u002e_058_;
+                    let _e21035 = entry_u002e_sroa_u002e_0_u002e_061_;
                     let _e21037 = unnamed_70;
                     let _e21039 = unnamed_71;
                     let _e21043 = storage_0_7_[(((_e18504 + _e18495) + (_e18507 << 5u)) + _e21035)];
@@ -7771,7 +7771,7 @@ fn cs_main_multi(@builtin(global_invocation_id) global_invocation_id: vec3<u32>)
                         unnamed_67 = _e21309;
                         unnamed_68 = _e21311;
                         unnamed_69 = _e21313;
-                        entry_u002e_sroa_u002e_0_u002e_058_ = _e21319;
+                        entry_u002e_sroa_u002e_0_u002e_061_ = _e21319;
                         unnamed_70 = _e21317;
                         unnamed_71 = _e21315;
                         continue;
