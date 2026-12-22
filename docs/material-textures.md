@@ -109,11 +109,11 @@ bindings and mesh UVs.
 
 A camera can render into a named texture instead of the window:
 `CameraDesc::output` is `CameraTarget::Window` by default (absent on the
-wire) or `CameraTarget::Texture(CameraTextureDesc { id, width, height,
-format })`. A material slot then samples that texture by the same name through
-`MaterialImages::render_targets` (`(base_color: "screen")`; the five roles
-match the image fields, and a set render target wins over a CPU image in the
-same slot).
+wire) or `CameraTarget::Texture { id, width, height, format }`. A material slot
+then samples that texture by the same name through
+`MaterialImages::render_targets` (`(base_color: "screen")`; only the color
+roles, base color and emissive, sample a camera output, and a set render
+target wins over a CPU image in the same slot).
 
 - The texture lives in the material `TextureCache` as a render-target entry
   (`GpuTexture::render_target`), so the existing bind-group assembly resolves

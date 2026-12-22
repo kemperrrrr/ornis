@@ -1404,6 +1404,12 @@ impl<'de> Deserialize<'de> for RenderTextureId {
     }
 }
 
+impl std::fmt::Display for RenderTextureId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Storage format of a camera output texture.
 ///
 /// The camera image is the composited frame, so every variant holds
@@ -1496,6 +1502,7 @@ impl CameraTextureDesc {
 /// values, and a newtype variant around a struct does not round-trip through
 /// that representation.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(try_from = "CameraTargetWire")]
 pub enum CameraTarget {
     /// The window (default).
     #[default]
@@ -1504,14 +1511,53 @@ pub enum CameraTarget {
     Texture {
         /// Name shared with material image slots.
         id: RenderTextureId,
-        /// Width in pixels.
+        /// Width in pixels (non-zero).
         width: u32,
-        /// Height in pixels.
+        /// Height in pixels (non-zero).
         height: u32,
         /// GPU storage format.
         #[serde(default)]
         format: RenderTextureFormat,
     },
+}
+
+/// Wire form of [`CameraTarget`]: deserialization validates the extent.
+#[derive(Deserialize)]
+enum CameraTargetWire {
+    Window,
+    Texture {
+        id: RenderTextureId,
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        format: RenderTextureFormat,
+    },
+}
+
+impl TryFrom<CameraTargetWire> for CameraTarget {
+    type Error = String;
+
+    fn try_from(wire: CameraTargetWire) -> Result<Self, Self::Error> {
+        match wire {
+            CameraTargetWire::Window => Ok(Self::Window),
+            CameraTargetWire::Texture {
+                id,
+                width,
+                height,
+                format,
+            } => {
+                if width == 0 || height == 0 {
+                    return Err("camera texture extent must be non-zero".into());
+                }
+                Ok(Self::Texture {
+                    id,
+                    width,
+                    height,
+                    format,
+                })
+            }
+        }
+    }
 }
 
 impl CameraTarget {
@@ -1588,7 +1634,7 @@ impl Default for CameraLayers {
 /// Viewing camera described look-at style.
 ///
 /// Vectors travel as `[f32; 3]`, `fov`/`near`/`far` as `f32`; the additive
-/// `projection`, `target`, `layers` and `order` fields ride alongside (absent
+/// `projection`, `output`, `layers` and `order` fields ride alongside (absent
 /// in older payloads, which load as a perspective camera into the window,
 /// seeing every layer, at order `0`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, RegisterComponent)]
@@ -4190,6 +4236,14 @@ Scene(
             ron::de::from_str::<CameraTextureDesc>(r#"(id: "x", width: 0, height: 4)"#).is_err()
         );
         assert!(ron::de::from_str::<RenderTextureId>(r#""""#).is_err());
+        assert!(
+            ron::de::from_str::<CameraTarget>(r#"Texture(id: "x", width: 0, height: 4)"#).is_err(),
+            "the camera target validates its extent too"
+        );
+        assert!(
+            serde_json::from_str::<CameraTarget>(r#"{"Texture":{"id":"x","width":4,"height":0}}"#)
+                .is_err()
+        );
     }
 
     #[test]

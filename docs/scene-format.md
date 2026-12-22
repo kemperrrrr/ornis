@@ -125,9 +125,12 @@ Scene(
   предупреждением.
 - Цель вывода камеры задаётся полем `output`: по умолчанию окно (поле не
   пишется), либо
-  `Texture((id: "screen", width: 256, height: 256, format: Rgba8UnormSrgb))`.
-  Текстура с этим `id` доступна материалам через `MaterialImages.render_targets`
-  (`render_targets: (base_color: "screen")`, роли те же, что у изображений):
+  `{"Texture": (id: "screen", width: 256, height: 256, format: "Rgba8UnormSrgb")}`
+  (payload компонента в JSON-форме: enum-вариант пишется как map, unit-вариант
+  формата — строкой). Текстура с этим `id` доступна материалам через
+  `MaterialImages.render_targets`
+  (`render_targets: (base_color: "screen")`; слоты цвета — base color и
+  emissive, data-роли камеру не сэмплят):
   камера рисует в неё раньше окна, а слот материала сэмплит результат. `layers`
   камеры — битовая маска видимых слоёв (по умолчанию все): объект с
   компонентом `RenderLayer` виден, только если его бит в маске, так

@@ -16,48 +16,36 @@ pub enum NormalMapFormat {
 
 /// Camera output textures bound to material image slots, by texture name.
 ///
-/// One optional [`RenderTextureId`] per [`TextureRole`]: when a slot names a
-/// texture, the material samples the image a camera renders into that
-/// texture instead of a CPU image ([`MaterialImages`] keeps both kinds, so a
-/// scene can mix them). The link is by name, not by GPU handle: a resize or a
-/// cache renumber re-resolves it and never breaks the binding.
+/// One optional [`RenderTextureId`] per color [`TextureRole`] (base color and
+/// emissive): when a slot names a texture, the material samples the image a
+/// camera renders into that texture instead of a CPU image
+/// ([`MaterialImages`] keeps both kinds, so a scene can mix them). Data roles
+/// (metallic-roughness, normal, occlusion) never sample a camera output: the
+/// camera image is color with an sRGB transfer function and would be decoded
+/// as data. The link is by name, not by GPU handle: a resize or a cache
+/// renumber re-resolves it and never breaks the binding.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaterialRenderTargets {
     /// Base-color slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_color: Option<RenderTextureId>,
-    /// Metallic-roughness slot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metallic_roughness: Option<RenderTextureId>,
     /// Emissive slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emissive: Option<RenderTextureId>,
-    /// Normal slot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub normal: Option<RenderTextureId>,
-    /// Occlusion slot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occlusion: Option<RenderTextureId>,
 }
 
 impl MaterialRenderTargets {
     /// True when no slot names a texture (the default, absent on the wire).
     pub fn is_empty(&self) -> bool {
-        self.base_color.is_none()
-            && self.metallic_roughness.is_none()
-            && self.emissive.is_none()
-            && self.normal.is_none()
-            && self.occlusion.is_none()
+        self.base_color.is_none() && self.emissive.is_none()
     }
 
-    /// Texture named for `role`, if any.
+    /// Texture named for `role`, if any. Data roles never resolve.
     pub fn get(&self, role: TextureRole) -> Option<&RenderTextureId> {
         match role {
             TextureRole::BaseColor => self.base_color.as_ref(),
-            TextureRole::MetallicRoughness => self.metallic_roughness.as_ref(),
             TextureRole::Emissive => self.emissive.as_ref(),
-            TextureRole::Normal => self.normal.as_ref(),
-            TextureRole::Occlusion => self.occlusion.as_ref(),
+            TextureRole::MetallicRoughness | TextureRole::Normal | TextureRole::Occlusion => None,
         }
     }
 }
@@ -375,7 +363,6 @@ mod tests {
             render_targets: MaterialRenderTargets {
                 base_color: Some(id.clone()),
                 emissive: Some(id),
-                ..Default::default()
             },
             ..Default::default()
         };

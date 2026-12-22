@@ -745,8 +745,12 @@ impl Renderer3D {
         let format = self.output_format();
         self.draw_composite(device, &mut rpass, &bind_group, false, format);
         drop(rpass);
-        self.record_cull_debug(device, encoder, inputs.target);
-        self.record_debug_draw(device, encoder, &inputs);
+        // The cull debug and immediate debug overlays assume the window target
+        // and its depth; a camera texture has neither.
+        if !self.external_output() {
+            self.record_cull_debug(device, encoder, inputs.target);
+            self.record_debug_draw(device, encoder, &inputs);
+        }
     }
 
     /// Composite plus the editor outline overlay in one render pass: the
@@ -893,6 +897,15 @@ impl Renderer3D {
     /// after.
     pub fn set_output_format(&self, format: Option<wgpu::TextureFormat>) {
         *write_lock(&self.output_format) = format;
+    }
+
+    /// Whether the next composite writes an external (camera) target.
+    ///
+    /// Overlays that assume the window's extent or depth (editor outline,
+    /// cull debug, immediate debug draw) are skipped while this holds: the
+    /// camera texture has its own size and no matching depth attachment.
+    pub(crate) fn external_output(&self) -> bool {
+        read_lock(&self.output_format).is_some()
     }
 
     /// Record the opt-in distance-fog mix: `hdr` through the fog blend into

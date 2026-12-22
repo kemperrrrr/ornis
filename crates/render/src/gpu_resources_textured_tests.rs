@@ -78,6 +78,21 @@ fn add_mesh(store: &mut SmartStore, x: f32, textured: bool) -> ornis_core::Entit
     entity
 }
 
+/// Surface configuration the headless textured gates render against.
+pub(super) fn surface_config(size: u32) -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        width: size,
+        height: size,
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+    }
+}
+
 pub(super) fn setup(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -108,17 +123,7 @@ pub(super) fn setup(
     );
     add_mesh(store, -1.0, false);
     let textured = add_mesh(store, 1.0, true);
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        width: 64,
-        height: 64,
-        present_mode: wgpu::PresentMode::AutoNoVsync,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats: vec![],
-        desired_maximum_frame_latency: 2,
-        color_space: wgpu::SurfaceColorSpace::Auto,
-    };
+    let config = surface_config(64);
     let mut renderer = Renderer3D::new(device, &config, 1);
     renderer.set_anti_alias(crate::AntiAliasMode::Off);
     let frame3d = if forward {

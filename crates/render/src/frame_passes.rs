@@ -1703,7 +1703,9 @@ impl<M: CompositeMode, O: FrameResource> FramePass for Composite<M, O> {
             return;
         };
         let dt = frame.renderer.frame_dt_seconds();
-        if let Some(outline) = &self.outline {
+        if let Some(outline) = &self.outline
+            && !frame.renderer.external_output()
+        {
             let flags = outline.state.snapshot();
             // A missing depth view must not leave the frame unpainted:
             // fall through to the plain composite below.

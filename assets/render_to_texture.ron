@@ -21,8 +21,39 @@ Scene(
                     rotation: (0.0, 0.0, 0.0, 1.0),
                     scale: (1.0, 1.0, 1.0),
                 ),
-                "Mesh": {"Quad": (size: (2.4, 1.6))},
-                "Material": {"Unlit": (color: (1.0, 1.0, 1.0))},
+                // A custom mesh: only custom meshes can carry a textured
+                // material (the shared sphere batch is drawn untextured), so
+                // a primitive Quad here would silently lose the camera image.
+                "Mesh": {"Custom": (
+                    positions: [
+                        (-1.2, -0.8, 0.0),
+                        (1.2, -0.8, 0.0),
+                        (1.2, 0.8, 0.0),
+                        (-1.2, 0.8, 0.0),
+                    ],
+                    indices: [0, 1, 2, 0, 2, 3],
+                )},
+                "MeshAttributes": (
+                    normals: [
+                        (0.0, 0.0, 1.0),
+                        (0.0, 0.0, 1.0),
+                        (0.0, 0.0, 1.0),
+                        (0.0, 0.0, 1.0),
+                    ],
+                    uvs: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+                    tangents: [
+                        (1.0, 0.0, 0.0, 1.0),
+                        (1.0, 0.0, 0.0, 1.0),
+                        (1.0, 0.0, 0.0, 1.0),
+                        (1.0, 0.0, 0.0, 1.0),
+                    ],
+                ),
+                // Lit material with a white base color: the base-color map is
+                // the camera image (Unlit ignores base-color maps).
+                "Material": {"Dielectric": (
+                    base_color: (1.0, 1.0, 1.0),
+                    roughness: 0.5,
+                )},
                 // Samples the camera output named "screen" as base color.
                 "MaterialImages": (render_targets: (base_color: "screen")),
                 // Not on layer 0: the screen camera does not draw it.

@@ -1,11 +1,13 @@
 //! Manual timing probe for one window-camera frame path (#528).
 //!
 //! Records the full deferred plan into an offscreen target a fixed number of
-//! times and prints the median/p95 CPU recording time. `#[ignore]`d so the
-//! normal suite stays fast:
+//! times and prints the median/p95 CPU *recording* time (`RenderFrame3D::render`
+//! without waiting for the GPU). It measures no GPU execution, so compare
+//! before/after numbers only from the same profile and machine:
 //!
 //! ```sh
 //! cargo test -p ornis-render --test window_frame_cost --release -- --ignored --nocapture
+//! cargo test -p ornis-render --test window_frame_cost -- --ignored --nocapture
 //! ```
 //!
 //! The probe uses only the pre-existing public API, so the same file compiles
@@ -20,9 +22,9 @@ use ornis_render::{
 /// Frame edge in pixels (small enough to keep a debug run quick).
 const SIZE: u32 = 256;
 /// Recorded frames per run (the first few are warm-up).
-const FRAMES: usize = 60;
+const FRAMES: usize = 200;
 /// Warm-up frames dropped before the statistics.
-const WARMUP: usize = 10;
+const WARMUP: usize = 20;
 /// Instance count of the frame.
 const INSTANCES: u32 = 8;
 

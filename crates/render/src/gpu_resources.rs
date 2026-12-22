@@ -396,10 +396,21 @@ fn refresh_uploaded_images(
     images: &[Option<ornis_assets::material_images::MaterialImages>],
     camera_textures: &[CameraTextureDesc],
 ) -> Result<(), String> {
-    let TexturedMaterials { cache, cameras, .. } = state;
+    let TexturedMaterials {
+        cache,
+        cameras,
+        table: last_table,
+        image_keys: last_keys,
+        ..
+    } = state;
     // Cameras gone from the scene release their textures; survivors age out
     // of the cache through the normal live-set cycle below.
+    let before = cameras.len();
     cameras.retain(|id| camera_textures.iter().any(|desc| desc.id == *id));
+    // A removed camera must reach `evict_unused` even when no material named
+    // it (the key comparison below would not notice), or its cache entry
+    // leaks.
+    let removed_camera = cameras.len() != before;
     cache.textures_mut().begin_use();
     // Camera textures must exist (and be marked live) before the material
     // table resolves their handles, and after `begin_use` cleared the set.
@@ -408,7 +419,7 @@ fn refresh_uploaded_images(
     }
     let bindings = cameras.bindings(cache.textures());
     let image_keys = material_image_keys(images, &bindings);
-    if image_keys == state.image_keys {
+    if image_keys == *last_keys && !removed_camera {
         return Ok(());
     }
     // Eviction renumbers handles only when an image dropped out. The table
@@ -427,8 +438,8 @@ fn refresh_uploaded_images(
             *entry = None;
         }
     }
-    state.table = table;
-    state.image_keys = image_keys;
+    *last_table = table;
+    *last_keys = image_keys;
     Ok(())
 }
 
@@ -578,11 +589,35 @@ fn texture_cameras(store: &SmartStore) -> (Vec<CameraPass>, Vec<CameraTextureDes
     );
     let mut textures: Vec<CameraTextureDesc> = Vec::new();
     for pass in &passes {
-        if !textures.iter().any(|texture| texture.id == pass.texture.id) {
-            textures.push(pass.texture.clone());
+        match textures
+            .iter()
+            .find(|texture| texture.id == pass.texture.id)
+        {
+            Some(known)
+                if known.width != pass.texture.width
+                    || known.height != pass.texture.height
+                    || known.format != pass.texture.format =>
+            {
+                warn_duplicate_camera_output(pass.id());
+            }
+            Some(_) => {}
+            None => textures.push(pass.texture.clone()),
         }
     }
     (passes, textures)
+}
+
+/// Warns once that two cameras render into one output name with different
+/// descriptors: the first in draw order defines the texture, the later one
+/// writes into it at the first one's extent.
+fn warn_duplicate_camera_output(id: &crate::render_targets::RenderTextureId) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "[ornis-render] several cameras share render texture `{id}` with different \
+             descriptors; the first in draw order defines it"
+        );
+    });
 }
 
 /// Whether `entity` is on a layer `pass` draws.
@@ -719,12 +754,21 @@ fn render_camera_passes(
         return;
     }
     let passes = std::mem::take(&mut state.camera_passes);
+    // Camera-filtered batches carry no entity identities, so their upload
+    // clears the per-entity motion history. Keep it aside and put it back
+    // before the window batch is uploaded again.
+    let history = {
+        let GpuFrameState { renderer, .. } = &mut *fs;
+        renderer.take_instance_history()
+    };
     for pass in &passes {
         record_camera_pass(device, queue, fs, mesh, customs, state, buffers, pass);
     }
     state.camera_passes = passes;
-    // Restore the window camera's batch and view for the main frame.
+    // Restore the window camera's batch, motion history and view for the
+    // main frame.
     let GpuFrameState { renderer, .. } = &mut *fs;
+    renderer.restore_instance_history(history);
     renderer.upload_instances_with_motion_flags(
         device,
         queue,
@@ -1144,7 +1188,8 @@ impl System for RenderSubmit {
             .reads::<GpuSurfaceState>()
     }
 
-    // qual:allow(complexity, max_cognitive=23) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_cognitive=26) reason: "one submit chooses the textured plan or the legacy plan and skips a bad frame"
+    // qual:allow(complexity, max_function_lines=244) reason: "the submit orchestrates extract, textured table, uploads and staging in frame order; splitting would hide that order"
     fn run(&self, resources: &Resources) {
         let Some(store) = resources.get::<SmartStore>() else {
             return;
@@ -1208,9 +1253,6 @@ impl System for RenderSubmit {
         // into their own textures before the window camera, and materials
         // sample those textures by name.
         let (camera_passes, camera_textures) = texture_cameras(store);
-        if textured.is_none() && !camera_passes.is_empty() {
-            warn_camera_targets_ignored();
-        }
         if let Some(textured) = textured {
             let mut state = textured.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = geometry_cache.take() {
@@ -1408,6 +1450,9 @@ fn publish_camera_frame(
     motion: Vec<MotionValidity>,
 ) {
     let Some(textured) = textured else {
+        if !camera_passes.is_empty() {
+            warn_camera_targets_ignored();
+        }
         return;
     };
     let has_cameras = !camera_passes.is_empty();
@@ -1749,6 +1794,41 @@ mod tests {
     use ornis_core::Engine;
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    /// Two cameras naming one output keep the first in draw order: its
+    /// descriptor defines the texture (a duplicate is warned about).
+    #[test]
+    fn texture_cameras_keep_the_first_descriptor_per_id() {
+        use ornis_assets::scene::{
+            CameraTarget, CameraTextureDesc, RenderTextureFormat, RenderTextureId,
+        };
+        let mut store = SmartStore::new();
+        let desc = |width, height, order| CameraDesc {
+            output: CameraTarget::Texture {
+                id: RenderTextureId::new("screen").unwrap(),
+                width,
+                height,
+                format: RenderTextureFormat::Rgba8Unorm,
+            },
+            order,
+            ..CameraDesc::default()
+        };
+        let first = store.create_entity();
+        store.insert(first, desc(64, 64, 0));
+        let second = store.create_entity();
+        store.insert(second, desc(32, 32, 1));
+        let (passes, textures) = texture_cameras(&store);
+        assert_eq!(passes.len(), 2);
+        assert_eq!(
+            textures,
+            [CameraTextureDesc {
+                id: RenderTextureId::new("screen").unwrap(),
+                width: 64,
+                height: 64,
+                format: RenderTextureFormat::Rgba8Unorm,
+            }]
+        );
+    }
 
     /// Perspective submit keeps the camera's near, far and view forward.
     /// `-forward` and `far * 0.25` both miss this.
