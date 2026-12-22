@@ -7,12 +7,14 @@
 //! `lam`/`pen` slots; `pen` carries the stiffness.
 //!
 //! The gradient and Gauss-Newton Hessian block come from the shared
-//! [`ornis_gpu_avbd::edge_vertex_terms`], the exact function the device kernel
-//! calls, so the CPU sweep and the GPU cannot drift.
+//! [`ornis_gpu_avbd::element_vertex`] (edge kind), the exact function the
+//! device kernel calls, so the CPU sweep and the GPU cannot drift.
 
 use glam::Vec3;
 
-use super::{AXES, HALF};
+use super::AXES;
+use super::HALF;
+use super::element::shared_vertex_terms;
 
 /// Distance element: two particle indices, a rest length and a penalty
 /// stiffness.
@@ -41,25 +43,18 @@ impl Edge {
 
     /// Gradient and PSD Hessian block of local vertex `local`.
     pub(super) fn vertex_terms(&self, x: &[Vec3], local: usize) -> ([[f32; AXES]; AXES], Vec3) {
-        let p0 = x[self.v[0] as usize];
-        let p1 = x[self.v[1] as usize];
-        let mut grad = [0.0f32; AXES];
-        let mut hess = [[0.0f32; AXES]; AXES];
-        ornis_gpu_avbd::edge_vertex_terms(
-            ornis_gpu_avbd::EdgeVertex {
-                x0: p0.to_array(),
-                x1: p1.to_array(),
-                rest_length: self.rest_length,
-                pen: self.stiffness,
-                // No ALM state on M1 elements: the reserved record slot stays
-                // zero and the row is the pure penalty force.
-                lambda: 0.0,
-                local: local as u32,
-            },
-            &mut grad,
-            &mut hess,
-        );
-        (hess, Vec3::from_array(grad))
+        let mut payload = [0.0f32; ornis_gpu_avbd::ELEMENT_PAYLOAD_WORDS];
+        payload[ornis_gpu_avbd::ELEMENT_EDGE_REST as usize] = self.rest_length;
+        payload[ornis_gpu_avbd::ELEMENT_EDGE_STIFFNESS as usize] = self.stiffness;
+        shared_vertex_terms(
+            &self.v,
+            x,
+            ornis_gpu_avbd::ELEMENT_KIND_EDGE,
+            &payload,
+            local,
+            0.0,
+            self.stiffness,
+        )
     }
 }
 

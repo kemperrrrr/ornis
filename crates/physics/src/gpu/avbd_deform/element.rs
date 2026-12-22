@@ -1,16 +1,18 @@
-//! Element rows of the CPU colour-ordered reference (#350 M1).
+//! Element rows of the CPU colour-ordered reference (#350 M1/M2).
 //!
 //! Mirrors the kernel's `stamp_scene_element_rows`: a vertex walks its element
-//! CSR range in ascending element order and stamps each distance row into the
-//! top-left `3×3` block with the shared [`edge_vertex_terms`].
+//! CSR range in ascending element order and stamps each element's block into
+//! the top-left `3×3` with the shared [`ornis_gpu_avbd::element_vertex`], the
+//! exact function the shader calls.
 
 use super::frame::h_add;
 use super::{DOF, LINEAR, Sweep};
 use crate::gpu::{GpuAvbdMultiSystem, GpuAvbdPose, GpuContactScene};
 use ornis_gpu_avbd::{
-    ELEMENT_EDGE_REST, ELEMENT_KIND_EDGE, EdgeVertex, SCENE_ELEMENT_KIND, SCENE_ELEMENT_PAYLOAD,
-    SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_V1, SCENE_ELEMENT_VERTEX_COUNT,
-    SCENE_ELEMENT_WORDS, edge_vertex_terms,
+    ELEMENT_KIND_BEND, ELEMENT_KIND_EDGE, ELEMENT_KIND_MEMBRANE, ELEMENT_PAYLOAD_WORDS,
+    MAX_ELEMENT_VERTICES, SCENE_ELEMENT_KIND, SCENE_ELEMENT_LAM, SCENE_ELEMENT_PAYLOAD,
+    SCENE_ELEMENT_PEN, SCENE_ELEMENT_V0, SCENE_ELEMENT_VERTEX_COUNT, SCENE_ELEMENT_WORDS,
+    element_vertex,
 };
 
 /// One vertex block being stamped plus the scene inputs the element rows read.
@@ -26,35 +28,61 @@ pub(super) struct ElementBlock<'a> {
 }
 
 impl Sweep<'_> {
-    /// Stamp one element's row into the top-left 3×3 block of `vertex`,
+    /// Stamp one vertex's incident elements into its top-left 3×3 block,
     /// mirroring the kernel's `stamp_scene_element_rows`.
-    pub(super) fn stamp_element(
+    ///
+    /// The kernel walks the CSR range once per kind (membrane, bending, edge),
+    /// filtering by the packed kind word; this does the same so the device and
+    /// the reference accumulate in the same order.
+    // qual:allow(iosp) reason: "the kind-pass loop is the accumulation-order contract and each match issues one shared block call; there is no second call graph to split off"
+    pub(super) fn stamp_elements(
         &self,
         block: &mut ElementBlock<'_>,
-        element: usize,
+        elements: &[usize],
         vertex: usize,
     ) {
-        let base = self.elements_off + element * SCENE_ELEMENT_WORDS as usize;
-        if block.words[base + SCENE_ELEMENT_KIND as usize] as u32 != ELEMENT_KIND_EDGE {
-            return;
+        for kind in [ELEMENT_KIND_MEMBRANE, ELEMENT_KIND_BEND, ELEMENT_KIND_EDGE] {
+            for &element in elements {
+                let base = self.elements_off + element * SCENE_ELEMENT_WORDS as usize;
+                if block.words[base + SCENE_ELEMENT_KIND as usize] as u32 != kind {
+                    continue;
+                }
+                Self::stamp_element(block, base, vertex);
+            }
         }
-        let v0 = block.words[base + SCENE_ELEMENT_V0 as usize] as u32 as usize;
-        let v1 = block.words[base + SCENE_ELEMENT_V1 as usize] as u32 as usize;
-        let rest = block.words[base + SCENE_ELEMENT_PAYLOAD as usize + ELEMENT_EDGE_REST as usize];
-        let pen = block.words[base + SCENE_ELEMENT_PEN as usize];
-        let local = u32::from(v0 != vertex);
+    }
+
+    /// Stamp one element record at `base` into the top-left 3×3 block of
+    /// `vertex` with the shared [`element_vertex`].
+    fn stamp_element(block: &mut ElementBlock<'_>, base: usize, vertex: usize) {
+        let word = |offset: u32| block.words[base + offset as usize];
+        let kind = word(SCENE_ELEMENT_KIND);
+        let vertex_count = word(SCENE_ELEMENT_VERTEX_COUNT) as u32;
+        let mut x = [[0.0f32; ornis_gpu_avbd::AXES]; MAX_ELEMENT_VERTICES];
+        let mut local = 0u32;
+        let mut slot = 0u32;
+        while slot < vertex_count {
+            let v = word(SCENE_ELEMENT_V0 + slot) as u32 as usize;
+            x[slot as usize] = block.poses[v].position;
+            if v == vertex {
+                local = slot;
+            }
+            slot += 1;
+        }
+        let mut payload = [0.0f32; ELEMENT_PAYLOAD_WORDS];
+        payload.copy_from_slice(
+            &block.words[base + SCENE_ELEMENT_PAYLOAD as usize
+                ..base + SCENE_ELEMENT_PAYLOAD as usize + ELEMENT_PAYLOAD_WORDS],
+        );
         let mut grad = [0.0f32; LINEAR];
         let mut hess = [[0.0f32; LINEAR]; LINEAR];
-        edge_vertex_terms(
-            EdgeVertex {
-                x0: block.poses[v0].position,
-                x1: block.poses[v1].position,
-                rest_length: rest,
-                pen,
-                // M1 rows are primal-only, exactly like the kernel.
-                lambda: 0.0,
-                local,
-            },
+        element_vertex(
+            kind,
+            local,
+            &x,
+            &payload,
+            word(SCENE_ELEMENT_LAM),
+            word(SCENE_ELEMENT_PEN),
             &mut grad,
             &mut hess,
         );
@@ -70,7 +98,7 @@ impl Sweep<'_> {
 /// Incident element records per vertex, in ascending record order.
 ///
 /// The vertex CSR range comes from the system record (exactly what the kernel
-/// reads), and every entry must name an edge that contains the vertex.
+/// reads), and every entry must name an element that contains the vertex.
 pub(super) fn element_ranges(
     systems: &[GpuAvbdMultiSystem],
     scene: &GpuContactScene,
@@ -97,9 +125,18 @@ pub(super) fn element_ranges(
                 return None;
             }
             let base = scene.elements_off + element * SCENE_ELEMENT_WORDS as usize;
-            let v0 = scene.words[base + SCENE_ELEMENT_V0 as usize] as u32;
-            let v1 = scene.words[base + SCENE_ELEMENT_V1 as usize] as u32;
-            if v0 != vertex as u32 && v1 != vertex as u32 {
+            let vertex_count = scene.words[base + SCENE_ELEMENT_VERTEX_COUNT as usize] as u32;
+            let mut contains = false;
+            let mut slot = 0u32;
+            while slot < vertex_count {
+                if scene.words[base + SCENE_ELEMENT_V0 as usize + slot as usize] as u32
+                    == vertex as u32
+                {
+                    contains = true;
+                }
+                slot += 1;
+            }
+            if !contains {
                 return None;
             }
             elements[vertex].push(element);
@@ -108,8 +145,8 @@ pub(super) fn element_ranges(
     Some(elements)
 }
 
-/// Every staged element record must be a distance edge over two distinct
-/// in-roster vertices.
+/// Every staged element record must be a ported kind over distinct in-roster
+/// vertices, with the vertex count its kind defines.
 fn validate_element_records(systems: &[GpuAvbdMultiSystem], scene: &GpuContactScene) -> Option<()> {
     for element in 0..scene.elements {
         let base = scene.elements_off + element * SCENE_ELEMENT_WORDS as usize;
@@ -120,16 +157,21 @@ fn validate_element_records(systems: &[GpuAvbdMultiSystem], scene: &GpuContactSc
                 .copied()
                 .and_then(crate::gpu::avbd_scene::exact_u32)
         };
-        if exact(SCENE_ELEMENT_KIND as usize)? != ELEMENT_KIND_EDGE {
+        let kind = exact(SCENE_ELEMENT_KIND as usize)?;
+        if !ornis_gpu_avbd::element_kind_ported(kind) {
             return None;
         }
-        if exact(SCENE_ELEMENT_VERTEX_COUNT as usize)? != 2 {
+        let expected = ornis_gpu_avbd::element_kind_vertices(kind);
+        if exact(SCENE_ELEMENT_VERTEX_COUNT as usize)? != expected {
             return None;
         }
-        let v0 = exact(SCENE_ELEMENT_V0 as usize)? as usize;
-        let v1 = exact(SCENE_ELEMENT_V1 as usize)? as usize;
-        if v0 >= systems.len() || v1 >= systems.len() || v0 == v1 {
-            return None;
+        let mut seen = [0u32; MAX_ELEMENT_VERTICES];
+        for slot in 0..expected as usize {
+            let v = exact(SCENE_ELEMENT_V0 as usize + slot)?;
+            if v as usize >= systems.len() || seen[..slot].contains(&v) {
+                return None;
+            }
+            seen[slot] = v;
         }
     }
     Some(())

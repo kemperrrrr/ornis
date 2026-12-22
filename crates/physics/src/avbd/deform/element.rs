@@ -13,10 +13,10 @@ use super::tet::Tet;
 
 /// Elastic element of a [`DeformableBody`](super::DeformableBody).
 ///
-/// The variant order is the intended packed device ABI: membrane, bending,
-/// tet, edge. Only the ported edge is pinned by a test today
-/// (`ornis_gpu_avbd::ELEMENT_KIND_EDGE = 3`); unported kinds get their code
-/// and layout test with their milestone. Do not reorder.
+/// The variant order is the packed device ABI: membrane, bending, tet, edge.
+/// M2 pins membrane `0`, bending `1` and edge `3` by a layout test
+/// (`ornis_gpu_avbd::ELEMENT_KIND_*`); the tet `2` is staged in M3. Do not
+/// reorder.
 #[derive(Clone, Debug)]
 pub(super) enum Element {
     /// StVK cloth membrane triangle.
@@ -94,4 +94,40 @@ pub(super) fn boundary_faces(elements: &[Element]) -> Vec<[u32; TRI_VERTS]> {
         .filter(|(count, _)| *count == 1)
         .map(|(_, face)| face)
         .collect()
+}
+
+/// Gradient and Hessian block of one vertex through the shared element seam.
+///
+/// Builds the packed-ABI view from the body-local element fields and calls
+/// [`ornis_gpu_avbd::element_vertex`], the function the device kernel runs:
+/// the CPU sweep and the shader share one implementation of every element's
+/// math.
+// qual:allow(srp, max_parameters=7) reason: "one adapter from body-local element fields to the packed ABI view; splitting it would hand out half a block"
+// qual:allow(iosp) reason: "the adapter gathers the element's positions and issues the one shared call -- that sequence is its whole job"
+pub(super) fn shared_vertex_terms(
+    vertices: &[u32],
+    x: &[Vec3],
+    kind: u32,
+    payload: &[f32; ornis_gpu_avbd::ELEMENT_PAYLOAD_WORDS],
+    local: usize,
+    lambda: f32,
+    pen: f32,
+) -> ([[f32; AXES]; AXES], Vec3) {
+    let mut positions = [[0.0f32; AXES]; ornis_gpu_avbd::MAX_ELEMENT_VERTICES];
+    for (slot, &index) in vertices.iter().enumerate() {
+        positions[slot] = x[index as usize].to_array();
+    }
+    let mut grad = [0.0f32; AXES];
+    let mut hess = [[0.0f32; AXES]; AXES];
+    ornis_gpu_avbd::element_vertex(
+        kind as f32,
+        local as u32,
+        &positions,
+        payload,
+        lambda,
+        pen,
+        &mut grad,
+        &mut hess,
+    );
+    (hess, Vec3::from_array(grad))
 }
