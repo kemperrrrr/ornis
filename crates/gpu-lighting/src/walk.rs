@@ -6,7 +6,7 @@
 //! accumulators live here rather than being summed away inside the walk. They
 //! are plain locals: a `&mut` record carried across the loop is outside the
 //! translator's subset.
-// qual:allow(srp, file_length=520) reason: "the walk, its two shadow-selector helpers and the decode frame read as one shader source; splitting them would move the accumulators away from the loop that feeds them"
+// qual:allow(srp, file_length=522) reason: "the walk, its two shadow-selector helpers and the decode frame read as one shader source; splitting them would move the accumulators away from the loop that feeds them"
 
 use ornis_gpu_openpbr::layers::debug_view;
 use ornis_gpu_openpbr::layers::evaluate_base_layer;
@@ -60,12 +60,14 @@ use ornis_gpu_shader::Vec3;
 use ornis_gpu_shader::cross_lane;
 use ornis_gpu_shader::dot3;
 
+use crate::ies::ies_intensity;
 use crate::layout::BRDF_LUT_BINDING;
 use crate::layout::CLUSTER_INDICES_BINDING;
 use crate::layout::CLUSTERED_LIGHTS_BINDING;
 use crate::layout::CSM_TEX_BINDING;
 use crate::layout::GROUP;
 use crate::layout::IBL_SAMPLER_BINDING;
+use crate::layout::IES_ATLAS_BINDING;
 use crate::layout::IRRADIANCE_BINDING;
 use crate::layout::LIGHTING_BINDING;
 use crate::layout::PREFILTER_BINDING;
@@ -238,7 +240,7 @@ fn light_visibility(
 
 /// `1.0` when `x >= edge`, `0.0` otherwise — the WGSL `step`.
 #[inline(always)]
-fn step(edge: f32, x: f32) -> f32 {
+pub(crate) fn step(edge: f32, x: f32) -> f32 {
     if x < edge { 0.0 } else { 1.0 }
 }
 
@@ -249,7 +251,7 @@ fn step(edge: f32, x: f32) -> f32 {
 /// the caller has already discarded. `ao` scales the ambient and IBL terms
 /// only — direct light, emission and unlit sprites stay untouched.
 // qual:allow(complexity, max_function_lines=300) reason: "one light walk plus the five additive terms and the debug picker it feeds; splitting the walk from its accumulators is what the debug views measure"
-// qual:allow(srp, max_parameters=12) reason: "the fragment sample and one parameter per binding the walk reads; the entry's attributes above are the table"
+// qual:allow(srp, max_parameters=13) reason: "the fragment sample, one parameter per binding the walk reads and the IES atlas; the entry's attributes above are the table"
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn shade(
@@ -265,6 +267,7 @@ pub(crate) fn shade(
     csm_tex: &DepthTexture2dArray<GROUP, CSM_TEX_BINDING>,
     clustered_lights: &Storage<u32, GROUP, CLUSTERED_LIGHTS_BINDING, ReadOnly>,
     cluster_light_indices: &Storage<u32, GROUP, CLUSTER_INDICES_BINDING, ReadOnly>,
+    ies_atlas: &Texture2d<GROUP, IES_ATLAS_BINDING>,
 ) -> Vec3 {
     let mat = sample.mat;
     let frame = sample.frame;
@@ -283,22 +286,25 @@ pub(crate) fn shade(
             sample.light_count,
             sample.span_offset,
         ));
-        let radiance = shaded_radiance::<
-            LIGHTING_BINDING,
-            SHADOW_TEX_BINDING,
-            SHADOW_CUBE_BINDING,
-            CSM_TEX_BINDING,
-            SHADOW_SAMPLER_BINDING,
-            CLUSTERED_LIGHTS_BINDING,
-        >(
-            lighting,
-            shadow_tex,
-            shadow_cube_tex,
-            csm_tex,
-            shadow_sampler,
-            &light,
-            clustered_lights,
-            &frame,
+        let radiance = scale3(
+            shaded_radiance::<
+                LIGHTING_BINDING,
+                SHADOW_TEX_BINDING,
+                SHADOW_CUBE_BINDING,
+                CSM_TEX_BINDING,
+                SHADOW_SAMPLER_BINDING,
+                CLUSTERED_LIGHTS_BINDING,
+            >(
+                lighting,
+                shadow_tex,
+                shadow_cube_tex,
+                csm_tex,
+                shadow_sampler,
+                &light,
+                clustered_lights,
+                &frame,
+            ),
+            ies_intensity(ies_atlas, clustered_lights, &light, &frame),
         );
         if sample.debug_view == debug_view::SHADOW {
             shadow_vis = min_f32(

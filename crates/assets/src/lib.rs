@@ -22,6 +22,8 @@ pub mod collider;
 pub mod error;
 /// Typed handles ([`Handle`]) and the [`Asset`] trait.
 pub mod handle;
+/// IESNA LM-63 photometric profiles (IES type C).
+pub mod ies;
 /// glTF [`Model`](ornis_gltf::Model) → flat [`scene`] wiring.
 #[cfg(feature = "gltf")]
 pub mod import;

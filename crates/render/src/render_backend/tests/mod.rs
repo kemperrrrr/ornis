@@ -6,6 +6,7 @@ mod clusters;
 mod csm_submit;
 mod custom_mesh;
 mod golden;
+mod ies;
 mod lights;
 mod probe;
 mod shadows_atlas;

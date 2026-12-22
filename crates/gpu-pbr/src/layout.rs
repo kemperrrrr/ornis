@@ -103,6 +103,16 @@ pub const LIGHT_ATLAS_V_WORD: u32 = 2;
 pub const LIGHT_ATLAS_SIZE_WORD: u32 = 3;
 /// Offset of `Light::direction`.
 pub const LIGHT_DIRECTION_WORD: u32 = 4;
+/// Offset of `Light::direction::w`, the IES profile slot (`0` = no profile).
+pub const LIGHT_IES_SLOT_WORD: u32 = LIGHT_DIRECTION_WORD + LANE_W;
+/// Slots along one axis of the IES atlas (8×8 slots of 128×128 texels).
+pub const IES_SLOTS_PER_AXIS: u32 = 8;
+/// Edge of one IES slot in texels.
+pub const IES_SLOT_SIZE: u32 = 128;
+/// Horizontal angle a slot column spans: a full turn.
+pub const IES_HORIZONTAL_DEG: f32 = 360.0;
+/// Vertical angle a slot row spans: nadir to zenith.
+pub const IES_VERTICAL_DEG: f32 = 180.0;
 /// Offset of `Light::position`.
 pub const LIGHT_POSITION_WORD: u32 = 8;
 /// Offset of `Light::color` (rgb plus intensity in `w`).

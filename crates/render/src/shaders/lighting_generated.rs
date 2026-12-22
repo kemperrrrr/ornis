@@ -33,7 +33,7 @@ pub(crate) fn per_sample_flag(sample_count: u32, keeps: bool) -> bool {
 /// Resource layout of the deferred-lighting pass: where each resource
 /// binds, when it is visible, under what name. Type names come from the
 /// Rust side (`WGSL_NAME` / `OPENPBR_WGSL_NAME`) — never retyped.
-pub const LIGHTING_RESOURCES: [Resource; 23] = [
+pub const LIGHTING_RESOURCES: [Resource; 24] = [
     Resource {
         group: 0,
         binding: 0,
@@ -218,6 +218,14 @@ pub const LIGHTING_RESOURCES: [Resource; 23] = [
         kind: ResourceKind::StorageReadArray(ClusterSpan::WGSL_NAME),
         min_size: None,
     },
+    Resource {
+        group: 0,
+        binding: 24,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        name: "ies_atlas",
+        kind: ResourceKind::TextureFloatUnfilterable,
+        min_size: None,
+    },
 ];
 
 /// Additional binding for emissive-map RG in the textured 1x g-buffer.
@@ -394,7 +402,7 @@ mod tests {
     fn lighting_resources_drive_the_layout() {
         use super::super::bgl_entry;
         use super::LIGHTING_RESOURCES;
-        assert_eq!(LIGHTING_RESOURCES.len(), 23);
+        assert_eq!(LIGHTING_RESOURCES.len(), 24);
         for r in LIGHTING_RESOURCES {
             let plain = bgl_entry(&r, false);
             let msaa = bgl_entry(&r, true);
@@ -441,7 +449,9 @@ mod tests {
                 ResourceKind::StorageReadArray(_) => {
                     matches!(ty.inner, naga::TypeInner::Array { .. })
                 }
-                ResourceKind::TextureFloat => matches!(ty.inner, naga::TypeInner::Image { .. }),
+                ResourceKind::TextureFloat | ResourceKind::TextureFloatUnfilterable => {
+                    matches!(ty.inner, naga::TypeInner::Image { .. })
+                }
                 ResourceKind::TextureUint => matches!(
                     ty.inner,
                     naga::TypeInner::Image {
@@ -496,13 +506,15 @@ mod tests {
     /// pinning the translator's variable names.
     #[test]
     fn one_x_source_is_the_translated_artifact() {
+        use super::LIGHTING_RESOURCES;
         let src = wgsl_source();
         assert!(src.starts_with("struct UniformStruct0_"));
-        assert_eq!(src.matches("@binding(").count(), 23);
-        for binding in 0..23 {
+        assert_eq!(src.matches("@binding(").count(), LIGHTING_RESOURCES.len());
+        for resource in LIGHTING_RESOURCES {
             assert!(
-                src.contains(&format!("@group(0) @binding({binding})")),
-                "binding {binding} missing"
+                src.contains(&format!("@group(0) @binding({})", resource.binding)),
+                "binding {} missing",
+                resource.binding
             );
         }
         assert!(src.contains("@fragment"));
@@ -520,13 +532,15 @@ mod tests {
     /// samples of one texel before it resolves.
     #[test]
     fn msaa_source_is_the_translated_artifact() {
+        use super::LIGHTING_RESOURCES;
         let src = wgsl_source_for_samples(4);
         assert_valid_wgsl("lighting_generated_msaa", &src);
-        assert_eq!(src.matches("@binding(").count(), 23);
-        for binding in 0..23 {
+        assert_eq!(src.matches("@binding(").count(), LIGHTING_RESOURCES.len());
+        for resource in LIGHTING_RESOURCES {
             assert!(
-                src.contains(&format!("@group(0) @binding({binding})")),
-                "binding {binding} missing"
+                src.contains(&format!("@group(0) @binding({})", resource.binding)),
+                "binding {} missing",
+                resource.binding
             );
         }
         assert!(src.contains("fn fs_main_lighting_msaa("), "{src}");

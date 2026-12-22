@@ -58,6 +58,9 @@ pub enum ResourceKind {
     StorageRw(&'static str),
     /// `var name: texture_2d<f32>`.
     TextureFloat,
+    /// `var name: texture_2d<f32>` bound to a non-filterable format
+    /// (`R32Float`): `textureLoad` only, no sampler.
+    TextureFloatUnfilterable,
     /// `var name: texture_2d<u32>`.
     TextureUint,
     /// `var name: texture_depth_2d`.
@@ -85,6 +88,7 @@ impl ResourceKind {
             Self::Uniform(ty) | Self::StorageRead(ty) | Self::StorageRw(ty) => ty.to_string(),
             Self::StorageReadArray(elem) => format!("array<{elem}>"),
             Self::TextureFloat => "texture_2d<f32>".to_string(),
+            Self::TextureFloatUnfilterable => "texture_2d<f32>".to_string(),
             Self::TextureUint => "texture_2d<u32>".to_string(),
             Self::TextureDepth => "texture_depth_2d".to_string(),
             Self::TextureDepthArray => "texture_depth_2d_array".to_string(),
@@ -146,6 +150,13 @@ impl ResourceKind {
                 sample_type: wgpu::TextureSampleType::Float {
                     filterable: !multisampled,
                 },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled,
+            },
+            Self::TextureFloatUnfilterable => wgpu::BindingType::Texture {
+                // `R32Float` without the float32-filterable feature: the IES
+                // atlas is `textureLoad`ed at computed texels, never sampled.
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled,
             },

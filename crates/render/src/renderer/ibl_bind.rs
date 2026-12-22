@@ -174,6 +174,7 @@ mod tests {
             0.0,
             0.0,
             0,
+            &[],
         );
         assert_eq!(base.uniform.ambient_color, [HALF, 0.25, 0.125, 1.0]);
         assert_eq!(base.uniform.lights[0].color, [HALF, 0.25, 0.125, 2.0]);
@@ -187,6 +188,7 @@ mod tests {
             0.0,
             0.0,
             0,
+            &[],
         );
         assert_eq!(scaled.uniform.ambient_color, [1.0, HALF, 0.25, 1.0]);
         assert_eq!(scaled.uniform.lights[0].color, [2.0, 1.0, HALF, 2.0]);

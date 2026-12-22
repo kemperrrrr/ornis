@@ -306,6 +306,9 @@ impl Renderer3D {
             ibl_weight_explicit: std::sync::atomic::AtomicBool::new(false),
             ibl_max_mip_bits: std::sync::atomic::AtomicU32::new(0),
             shading_debug: std::sync::atomic::AtomicU32::new(ShadingDebug::Beauty as u32),
+            ies_atlas: ies::IesAtlas::new(device),
+            ies_profile_count: std::sync::atomic::AtomicU32::new(0),
+            last_ies_stats: std::sync::RwLock::new(IesProfileStats::default()),
         }
     }
 
