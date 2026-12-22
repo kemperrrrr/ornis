@@ -13,7 +13,7 @@ use ornis_assets::cluster_dag::{ClusterDag, DagAttributes};
 use ornis_assets::{AssetServer, Model, ModelPrimitive};
 use wgpu::util::DeviceExt;
 
-use super::indirect_draw_gpu::surface_config;
+use super::indirect_draw_gpu::{offscreen_frame, surface_config};
 use super::meshlet_dag_gpu::frame_under;
 use super::{InstanceData, MaterialIdx, MeshletDrawStatus, Renderer3D, test_util};
 use crate::mesh::{MESH_VERTEX_USAGE, Mesh, Vertex};
@@ -151,17 +151,22 @@ fn gpu_parity_mannequin_raw_dag_flat_and_walk() {
                 );
                 frames.push(pixels);
             }
-            let background = &frames[0][..3];
+            // An actual empty g-buffer frame, rather than a corner pixel or
+            // alpha channel: lighting and composite can paint the background.
+            let empty = offscreen_frame(&device, &queue, &renderer, |encoder, g| {
+                renderer.render_gbuffer(&device, encoder, g, &mesh, 0);
+            });
             let foreground = frames[0]
                 .chunks_exact(4)
-                .filter(|p| &p[..3] != background)
+                .zip(empty.chunks_exact(4))
+                .filter(|(pixel, background)| pixel[..3] != background[..3])
                 .count();
             assert!(
                 foreground > 0,
                 "primitive {index}, distance {distance}: empty frame"
             );
-            assert_eq!(
-                frames[0], frames[1],
+            assert!(
+                frames[0] == frames[1],
                 "primitive {index}, distance {distance}: flat/walk pixels"
             );
             eprintln!(
